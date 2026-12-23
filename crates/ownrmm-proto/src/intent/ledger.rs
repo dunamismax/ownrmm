@@ -140,13 +140,22 @@ impl Ledger {
     /// full and this statement is older than every entry (`SI-27`). The script then does not start.
     pub fn use_once(&mut self, authorized: Authorized) -> Result<Started, Refusal> {
         let (statement, payload_sha256) = authorized.into_parts();
-        self.check(&statement.statement_id, statement.signed_ms, &payload_sha256, None)?;
-        if !self.make_room(statement.signed_ms) {
+        self.write(&statement.statement_id, statement.signed_ms, statement.expires_ms)?;
+        Ok(Started { statement_id: statement.statement_id, payload_sha256 })
+    }
+
+    /// Writes the entry of a statement that is used now and was not before.
+    pub(super) fn write(&mut self, statement_id: &Id, signed_ms: u64, expires_ms: u64) -> Result<(), Refusal> {
+        match self.entries.get(statement_id) {
+            Some(entry) if entry.withdrawn => return Err(Refusal::Withdrawn),
+            Some(_) => return Err(Refusal::AlreadyUsed),
+            None => {}
+        }
+        if signed_ms <= self.mark_ms || !self.make_room(signed_ms) {
             return Err(Refusal::TooOld);
         }
-        let entry = Entry { signed_ms: statement.signed_ms, expires_ms: statement.expires_ms, withdrawn: false };
-        self.entries.insert(statement.statement_id.clone(), entry);
-        Ok(Started { statement_id: statement.statement_id, payload_sha256 })
+        self.entries.insert(statement_id.clone(), Entry { signed_ms, expires_ms, withdrawn: false });
+        Ok(())
     }
 
     /// Writes that a statement was taken back: by a withdrawal (`SI-21`), or by a `job.cancel` for a job that has

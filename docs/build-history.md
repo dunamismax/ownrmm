@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P4.4a`)
+
+**2026-12-23 · Tracks A, O · Closed `P4.4a · Prove protected provisioning`.**
+
+- An installer property cannot carry the enrollment token. Hidden as well as Windows Installer allows, and kept off every command line, it is still written to `C:\Windows\Installer\inprogressinstallinfo.ipi`. On Server 2019 a real standard user read it there during ordinary installations, and a killed installation leaves the file behind. That path stops, as Q-49 decides.
+- A protected file that the package names, or finds in a fixed place, left nothing anywhere else on Windows 10 22H2 and LTSC 21H2, Windows 11 26H2 and Server 2019: silent, with a window, failed, cancelled, killed, repaired, removed, and started by an administrator or by `LocalSystem` ([the lab matrix](windows-lab-matrix.md), section 11).
+- The proof can be repeated: `installer/windows/provisioning-proof/prove.ps1`, with eight packages that leak on purpose and have to be caught. The new CI job `Installer input proof` runs it when its files change. It passed its first run on GitHub, on Windows Server 2025 (run `51352089355`). No dependency, no secret and no agent code was added.
+- Not tested: Group Policy, Datto RMM and the one-line install (`P4.4`), a signed package, ARM64, and a restart or a power cut in the middle.
+- Raised `Q-146` to `Q-148`. The owner kept the three defaults the same day, so `P4.4b` writes the MSI with Windows' own `msi.dll`. Not deployed (`Deploy: N/A`). **Next:** `P4.4b` (Track A), beside `P4.6s` (Tracks P and S).
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P4.6a`)
 
 **2026-12-23 · Track P · Closed `P4.6a · Define signed intent`.**

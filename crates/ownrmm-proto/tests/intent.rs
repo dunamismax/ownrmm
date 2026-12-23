@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, Sha256Hex};
+use ownrmm_proto::intent::protection::{EXCEPTION_ITEMS, EXCEPTIONS_BYTES, in_order};
 use ownrmm_proto::intent::*;
 use ownrmm_proto::job::{AgentJobState, FullOffer, Interpreter, Script};
 use ownrmm_proto::json;
@@ -199,13 +200,36 @@ fn si_30_every_vector_gets_the_answer_that_the_other_implementation_wrote() {
                 let highest = case["highest_serial"].as_u64().expect("a number");
                 check_trust_change(&envelope.expect("an envelope"), &machine.pc(), highest).map(|_| "ok")
             }
+            "exceptions" => {
+                let newest: Option<Envelope> = from(&case["newest"]);
+                let first = Machine::new(&vectors, None);
+                let newest = newest.map(|list| check_tenant_exceptions(&list, &first.pc(), None).expect("a list").1);
+                check_tenant_exceptions(&envelope.expect("an envelope"), &machine.pc(), newest.as_ref()).map(|_| "ok")
+            }
+            "pc_statement" => {
+                let asked = &case["asked"];
+                match asked["do"].as_str().expect("text") {
+                    "exceptions" => check_pc_exceptions(&envelope.expect("an envelope"), &machine.pc()),
+                    "remove" => check_removal(envelope.as_ref(), &from(&asked["request_id"]), &machine.pc()),
+                    "restart" => {
+                        let asked = RestartAsked {
+                            job_id: &from(&asked["job_id"]),
+                            expires_ms: from(&asked["expires_ms"]),
+                            away_sessions: from(&asked["away_sessions"]),
+                        };
+                        check_restart(envelope.as_ref(), &asked, &machine.pc())
+                    }
+                    other => panic!("nothing to do: {other}"),
+                }
+                .map(|_| "ok")
+            }
             other => panic!("no such check: {other}"),
         };
         let got = got.map_or_else(answer, str::to_owned);
         assert_eq!(got, case["expect"].as_str().expect("text"), "{name}");
         *answers.entry(got).or_default() += 1;
     }
-    assert_eq!(answers.values().sum::<usize>(), 122);
+    assert_eq!(answers.values().sum::<usize>(), 213);
     // Every reason that does not need a used statement, and every bound member, is among them.
     let reasons: BTreeSet<&str> = answers.keys().map(|answer| answer.split(':').next().unwrap_or(answer)).collect();
     for reason in [
@@ -239,6 +263,9 @@ fn si_30_every_vector_gets_the_answer_that_the_other_implementation_wrote() {
         "stdin",
         "timeout_s",
         "output_cap_bytes",
+        "kind",
+        "request_id",
+        "away_sessions",
     ] {
         assert!(answers.contains_key(&format!("mismatch:{member}")), "no vector changes {member} alone");
     }
@@ -745,18 +772,136 @@ fn pr_26_neither_kind_of_key_signs_for_the_other() {
     assert!(statement(&vectors).sign(&root).is_err());
     assert!(draft(&vectors, Vec::new()).sign(&alice).is_err());
     let families: Vec<KeyFamily> =
-        [Purpose::Script, Purpose::Withdrawal, Purpose::OperatorKeys, Purpose::TrustChange].map(Purpose::family).into();
+        [Purpose::Script, Purpose::Withdrawal, Purpose::Protection, Purpose::OperatorKeys, Purpose::TrustChange]
+            .map(Purpose::family)
+            .into();
     use KeyFamily::{Operator, TenantRoot};
-    assert_eq!(families, [Operator, Operator, TenantRoot, TenantRoot]);
+    assert_eq!(families, [Operator, Operator, Operator, TenantRoot, TenantRoot]);
+    assert!(exceptions(&vectors).sign(&root).is_err());
+    assert!(removal(&vectors).sign(&root).is_err());
     // The same bytes as a device's key are no operator's key.
     let device = PublicKey::from_bytes(KeyFamily::Device, &alice.public_key().to_bytes()).expect("a key");
     assert_ne!(device, alice.public_key());
 }
 
+/// The tenant's list of the vectors.
+fn exceptions(vectors: &Json) -> TenantExceptions {
+    let list = &vectors["exceptions"];
+    TenantExceptions {
+        tenant_id: from(&list["tenant_id"]),
+        signed_ms: from(&list["signed_ms"]),
+        expires_ms: from(&list["expires_ms"]),
+        exceptions: from(&list["exceptions"]),
+    }
+}
+
+/// One statement of the vectors for the one PC.
+fn pc_statement(payload: &Json, act: PcAct) -> PcStatement {
+    PcStatement {
+        tenant_id: from(&payload["tenant_id"]),
+        target: from(&payload["target"]),
+        statement_id: from(&payload["statement_id"]),
+        signed_ms: from(&payload["signed_ms"]),
+        expires_ms: from(&payload["expires_ms"]),
+        act,
+    }
+}
+
+fn removal(vectors: &Json) -> PcStatement {
+    pc_statement(&vectors["removal"], PcAct::RemoveAgent)
+}
+
+#[test]
+fn pf_13_pf_14_this_crate_writes_and_signs_the_same_bytes_as_the_other_implementation() {
+    let vectors = vectors();
+    let alice = alice(&vectors);
+    let case = |check: &str, name: &str| -> Envelope {
+        let cases = vectors["cases"].as_array().expect("cases");
+        let case = cases.iter().find(|case| case["check"] == check && case["name"] == name).expect("the case");
+        from(&case["envelope"])
+    };
+    let list = exceptions(&vectors);
+    assert_eq!(list.sign(&alice).expect("signs"), case("exceptions", "a first list"));
+    // The items are the same in whatever order they were chosen, and each is there once.
+    let mut twice: Vec<Exception> = list.exceptions.iter().rev().cloned().collect();
+    twice.extend(list.exceptions.clone());
+    assert_eq!(in_order(twice), list.exceptions);
+
+    let lower = PcAct::Exceptions(from(&vectors["pc_exceptions"]["exceptions"]));
+    let lower = pc_statement(&vectors["pc_exceptions"], lower);
+    assert_eq!(lower.sign(&alice).expect("signs"), case("pc_statement", "exceptions for one PC"));
+    assert_eq!(removal(&vectors).sign(&alice).expect("signs"), case("pc_statement", "a removal"));
+    let restart = pc_statement(&vectors["restart"], PcAct::Restart { away_sessions: AwaySessions::Wait });
+    assert_eq!(restart.sign(&alice).expect("signs"), case("pc_statement", "a restart"));
+}
+
+#[test]
+fn pf_13_a_full_list_fits_and_one_more_item_does_not() {
+    let vectors = vectors();
+    let alice = alice(&vectors);
+    let item = |n: usize| Exception {
+        family: "defender".to_owned(),
+        setting: "exclusion_paths".to_owned(),
+        value: json::Value::Str(format!(r"C:\Clinic\{n}")),
+        until_ms: None,
+    };
+    let list = |count: usize| TenantExceptions {
+        exceptions: in_order((0..count).map(item).collect()),
+        ..exceptions(&vectors)
+    };
+    let full = list(EXCEPTION_ITEMS).sign(&alice).expect("signs");
+    assert!(full.payload.0.len() < EXCEPTIONS_BYTES);
+    assert!(json::encode(&full, FRAME_BYTES_TO_AGENT / 2).is_ok(), "the key list and this fit into one frame");
+    assert!(list(EXCEPTION_ITEMS + 1).sign(&alice).is_err());
+    // 300 items of the longest text pass the count and not the size.
+    let long = |n: usize| Exception { value: json::Value::Str(format!("{n:0512}")), ..item(n) };
+    let big = TenantExceptions { exceptions: in_order((0..300).map(long).collect()), ..exceptions(&vectors) };
+    assert!(big.sign(&alice).is_err());
+}
+
+#[test]
+fn pf_14_pf_25_a_statement_for_one_pc_is_used_once_and_can_be_withdrawn() {
+    let vectors = vectors();
+    let alice = alice(&vectors);
+    let statement = removal(&vectors);
+    let envelope = statement.sign(&alice).expect("signs");
+    let request = statement.statement_id.clone();
+
+    let mut machine = Machine::new(&vectors, None);
+    let first = check_removal(Some(&envelope), &request, &machine.pc()).expect("signed");
+    assert_eq!(first.signer(), "Alice");
+    assert!(first.exceptions().is_empty(), "a removal lowers nothing");
+    // Two checks before the first use: only one of them can be used.
+    let second = check_removal(Some(&envelope), &request, &machine.pc()).expect("not used yet");
+    let leave = machine.ledger.use_statement(first).expect("the first use");
+    assert_eq!(leave.statement(), &statement);
+    assert_eq!(machine.ledger.use_statement(second), Err(Refusal::AlreadyUsed));
+    assert_eq!(check_removal(Some(&envelope), &request, &machine.pc()), Err(Refusal::AlreadyUsed));
+    // A used identifier starts no script either.
+    let run = Run::new();
+    assert_eq!(check_script(&run.asked(), &machine.pc()), Err(Refusal::AlreadyUsed));
+
+    let mut machine = Machine::new(&vectors, None);
+    let unused = check_removal(Some(&envelope), &request, &machine.pc()).expect("signed");
+    machine.ledger.withdraw(&Withdrawn {
+        statement_id: request.clone(),
+        signed_ms: statement.signed_ms,
+        expires_ms: statement.expires_ms,
+    });
+    assert_eq!(machine.ledger.use_statement(unused), Err(Refusal::Withdrawn));
+    assert_eq!(check_removal(Some(&envelope), &request, &machine.pc()), Err(Refusal::Withdrawn));
+
+    // The mark that a new record sets while a statement waits is seen when it is used.
+    let mut machine = Machine::new(&vectors, None);
+    let unused = check_removal(Some(&envelope), &request, &machine.pc()).expect("signed");
+    machine.ledger.join_at(machine.clocks.wall_ms);
+    assert_eq!(machine.ledger.use_statement(unused), Err(Refusal::TooOld));
+}
+
 /// The fuzz target's first inputs reach the readers, and what they accept has one form.
 #[test]
 fn si_20_the_fuzz_seeds_go_through_every_reader() {
-    let seeds: [&[u8]; 8] = [
+    let seeds: [&[u8]; 11] = [
         include_bytes!("../fuzz/seeds/intent-statement.json"),
         include_bytes!("../fuzz/seeds/intent-withdrawal.json"),
         include_bytes!("../fuzz/seeds/intent-leave.json"),
@@ -765,6 +910,9 @@ fn si_20_the_fuzz_seeds_go_through_every_reader() {
         include_bytes!("../fuzz/seeds/intent-trust-line.txt"),
         include_bytes!("../fuzz/seeds/intent-operator-line.txt"),
         include_bytes!("../fuzz/seeds/intent-ledger.json"),
+        include_bytes!("../fuzz/seeds/intent-exceptions.json"),
+        include_bytes!("../fuzz/seeds/intent-removal.json"),
+        include_bytes!("../fuzz/seeds/intent-restart.json"),
     ];
     for seed in seeds {
         ownrmm_proto::fuzz::decode_everything(seed);
@@ -774,6 +922,25 @@ fn si_20_the_fuzz_seeds_go_through_every_reader() {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// One changed bit anywhere in a signed list, removal or in their signatures, and nothing is allowed.
+    #[test]
+    fn pf_18_no_changed_bit_allows_anything(at in any::<prop::sample::Index>(), bit in 0..8u8, list in any::<bool>()) {
+        let vectors = vectors();
+        let machine = Machine::new(&vectors, None);
+        let alice = alice(&vectors);
+        let removal = removal(&vectors);
+        let mut envelope = if list { exceptions(&vectors).sign(&alice) } else { removal.sign(&alice) }.expect("signs");
+        let length = envelope.payload.0.len();
+        let at = at.index(length + 64);
+        if at < length { envelope.payload.0[at] ^= 1 << bit } else { envelope.signature.0[at - length] ^= 1 << bit }
+        if list {
+            prop_assert_eq!(check_tenant_exceptions(&envelope, &machine.pc(), None), Err(Refusal::BadSignature));
+        } else {
+            let got = check_removal(Some(&envelope), &removal.statement_id, &machine.pc());
+            prop_assert_eq!(got, Err(Refusal::BadSignature));
+        }
+    }
 
     /// One changed bit anywhere in what was signed, or in the signature, and nothing starts.
     #[test]

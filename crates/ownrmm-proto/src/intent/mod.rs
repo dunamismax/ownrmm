@@ -9,6 +9,7 @@
 //! - [`trust`]: the anchor a PC is given, the list of operator keys, a change of trust, and what a PC reports.
 //! - [`script`]: the statement for one run of one script, its withdrawal, and the check.
 //! - [`ledger`]: which statements were used.
+//! - [`protection`]: what lets a PC accept less protection, a removal of its agent or a restart (`PF-n`).
 //! - [`request`]: a run that waits for its signatures, between the server and the signing tool.
 
 use std::collections::BTreeMap;
@@ -24,11 +25,16 @@ use crate::limits::{JOB_LIFE_MS, KIB};
 use crate::sign::{Envelope, KeyFamily, PublicKey, Purpose, SignatureError};
 
 pub mod ledger;
+pub mod protection;
 pub mod request;
 pub mod script;
 pub mod trust;
 
 pub use ledger::{Ledger, Started};
+pub use protection::{
+    AwaySessions, ENFORCES_PROTECTION, Exception, MayAct, NewestList, PcAct, PcStatement, RestartAsked,
+    TenantExceptions, Unused, check_pc_exceptions, check_removal, check_restart, check_tenant_exceptions,
+};
 pub use request::{
     AcceptedStatement, CodeText, KEY_LIST_FILE_BYTES, KeyListFile, OpenSigningRequest, RequestProblem,
     SIGNED_REQUEST_BYTES, SIGNING_REQUEST_BYTES, SIGNING_TARGETS, SecretAsked, SignedRequest, SigningCode,
@@ -100,7 +106,8 @@ pub struct Clocks {
 
 impl Clocks {
     /// The first clock that has reached `expires_ms`. At the limit itself, the time is up (`PR-157`).
-    fn over(&self, expires_ms: u64) -> Option<Clock> {
+    #[must_use]
+    pub fn over(&self, expires_ms: u64) -> Option<Clock> {
         if self.signed_floor_ms >= expires_ms {
             Some(Clock::SignedFloor)
         } else if self.server_ms.is_some_and(|now| now >= expires_ms) {
@@ -160,7 +167,7 @@ impl SignedFloor {
     }
 }
 
-/// The member of an offer that is not what was signed (`SI-30`, row 16).
+/// The member of an offer or a request that is not what was signed (`SI-30`, row 16; `PF-23`, `PF-24`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs, reason = "each is the member it is named after")]
 pub enum Field {
@@ -174,6 +181,9 @@ pub enum Field {
     Stdin,
     TimeoutS,
     OutputCapBytes,
+    Kind,
+    RequestId,
+    AwaySessions,
 }
 
 impl Field {
@@ -191,6 +201,9 @@ impl Field {
             Self::Stdin => "stdin",
             Self::TimeoutS => "timeout_s",
             Self::OutputCapBytes => "output_cap_bytes",
+            Self::Kind => "kind",
+            Self::RequestId => "request_id",
+            Self::AwaySessions => "away_sessions",
         }
     }
 }
@@ -233,7 +246,8 @@ pub enum Refusal {
     TooOld,
     /// The offer is not what was signed.
     Mismatch(Field),
-    /// A key list or a trust change whose serial is not the next one (`SI-7`, `SI-13`).
+    /// A key list or a trust change whose serial is not the next one (`SI-7`, `SI-13`), or an exceptions list that is
+    /// not later than the last one (`PF-13`).
     StaleSerial,
 }
 
@@ -413,6 +427,12 @@ pub(crate) fn fuzz(data: &[u8]) {
     }
     if let Ok(change) = TrustChange::from_payload(data) {
         assert_eq!(change.to_payload().as_deref(), Ok(data), "a trust change has one form");
+    }
+    if let Ok(list) = TenantExceptions::from_payload(data) {
+        assert_eq!(list.to_payload().as_deref(), Ok(data), "an exceptions list has one form");
+    }
+    if let Ok(statement) = PcStatement::from_payload(data) {
+        assert_eq!(statement.to_payload().as_deref(), Ok(data), "a statement for one PC has one form");
     }
     if let Ok(root) = root
         && let Ok(list) = KeyList::from_payload(data, &root)

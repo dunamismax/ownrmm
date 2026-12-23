@@ -23,6 +23,9 @@ pub enum Purpose {
     Script,
     /// `ownrmm.v1.withdrawal`: an operator takes such a statement back (`SI-21`).
     Withdrawal,
+    /// `ownrmm.v1.protection`: an operator allows less protection, a removal of the agent or a restart (`PF-13`,
+    /// `PF-14`, `PF-23`, `PF-24`).
+    Protection,
     /// `ownrmm.v1.operator-keys`: a tenant's root key names the operator keys it trusts (`SI-11`).
     OperatorKeys,
     /// `ownrmm.v1.trust-change`: a tenant's root key takes one PC out of signed-script mode or gives it
@@ -32,12 +35,13 @@ pub enum Purpose {
 
 impl Purpose {
     /// Every purpose of v1.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Enroll,
         Self::Handshake,
         Self::ReleaseManifest,
         Self::Script,
         Self::Withdrawal,
+        Self::Protection,
         Self::OperatorKeys,
         Self::TrustChange,
     ];
@@ -51,6 +55,7 @@ impl Purpose {
             Self::ReleaseManifest => "ownrmm.v1.release-manifest",
             Self::Script => "ownrmm.v1.script",
             Self::Withdrawal => "ownrmm.v1.withdrawal",
+            Self::Protection => "ownrmm.v1.protection",
             Self::OperatorKeys => "ownrmm.v1.operator-keys",
             Self::TrustChange => "ownrmm.v1.trust-change",
         }
@@ -62,7 +67,7 @@ impl Purpose {
         match self {
             Self::Enroll | Self::Handshake => KeyFamily::Device,
             Self::ReleaseManifest => KeyFamily::Release,
-            Self::Script | Self::Withdrawal => KeyFamily::Operator,
+            Self::Script | Self::Withdrawal | Self::Protection => KeyFamily::Operator,
             Self::OperatorKeys | Self::TrustChange => KeyFamily::TenantRoot,
         }
     }

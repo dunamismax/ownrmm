@@ -1,5 +1,5 @@
-// Writes vectors.json: signed statements, key lists, withdrawals and trust changes, and what a PC has to answer to
-// each (docs/spec/signed-intent.md, SI-n).
+// Writes vectors.json: signed statements, key lists, withdrawals, trust changes and protection exceptions, and what a
+// PC has to answer to each (docs/spec/signed-intent.md, SI-n; docs/spec/protection-floor.md, PF-n).
 //
 //   node crates/ownrmm-proto/fixtures/intent/make.mjs            writes vectors.json beside this file
 //   node crates/ownrmm-proto/fixtures/intent/make.mjs --check    fails if vectors.json is not what it would write
@@ -334,6 +334,128 @@ trust('a new root that is not there', 'malformed', { ...leave, kind: 'replace_ro
 trust('a kind of a later step', 'unsupported', { ...leave, kind: 'rejoin' });
 trust('a key list used as one', 'malformed', leave, { envelope: heldList });
 
+// --- A tenant's exceptions list (PF-13, PF-15, PF-18). `newest` is the list the PC accepted last. ---
+const inOrder = (items) =>
+	items.map((item) => [Buffer.from(canonical(item)), item]).sort(([a], [b]) => Buffer.compare(a, b)).map(([, item]) => item);
+const defender = (setting, value, more = {}) => ({ family: 'defender', setting, value, ...more });
+const items = inOrder([
+	defender('exclusion_paths', 'C:\\Clinic\\Données'),
+	defender('network_protection', 'off', { until_ms: NOW + 7 * DAY }),
+	defender('drift_interval_minutes', 60),
+	{ family: 'windows_update', setting: 'update_plan', value: { enforcement_mode: 'enforce', maintenance_windows: [] } },
+	{ family: 'a_later_family', setting: 'something', value: 'x' }
+]);
+const exceptions = {
+	format: 1,
+	kind: 'tenant',
+	tenant_id: TENANT,
+	signed_ms: NOW - 30 * DAY,
+	expires_ms: NOW + 335 * DAY,
+	exceptions: items
+};
+const protect = (payload, signer = alice) => seal(signer, 'protection', payload);
+const allow = (name, expect, payload, change = {}) =>
+	add('exceptions', name, expect, { envelope: protect(payload), newest: null, ...change });
+const newest = protect(exceptions);
+allow('a first list', 'ok', exceptions);
+allow('the same list again', 'ok', exceptions, { newest });
+allow('a later list', 'ok', { ...exceptions, signed_ms: exceptions.signed_ms + 1 }, { newest });
+allow('an older list', 'stale_serial', { ...exceptions, signed_ms: exceptions.signed_ms - 1 }, { newest });
+allow('another list of the same moment', 'stale_serial', { ...exceptions, exceptions: [] }, { newest });
+allow('an empty list', 'ok', { ...exceptions, exceptions: [] });
+allow('signed before the mark, which is not for it', 'ok', exceptions, { pc: { mark_ms: NOW } });
+allow('no key list', 'no_key_list', exceptions, { pc: { list: null } });
+allow('no time from the server', 'no_time', exceptions, { pc: { server_ms: null } });
+allow('the key list has ended', 'key_list_expired:wall', exceptions, { pc: { wall_ms: list.expires_ms } });
+for (const [clock, name] of [['signed_floor_ms', 'signed_floor'], ['server_ms', 'server'], ['wall_ms', 'wall']]) {
+	const short = { ...exceptions, expires_ms: NOW + 60 * DAY };
+	allow(`it has ended by ${clock}`, `expired:${name}`, short, { pc: { [clock]: short.expires_ms } });
+}
+allow('signed ahead of the server', 'signed_in_future', { ...exceptions, signed_ms: NOW + 11 * MINUTE });
+allow('400 days', 'ok', { ...exceptions, expires_ms: exceptions.signed_ms + 400 * DAY });
+allow('longer than 400 days', 'malformed', { ...exceptions, expires_ms: exceptions.signed_ms + 400 * DAY + 1 });
+allow('made up by the server', 'unknown_signer', exceptions, { envelope: protect(exceptions, mallory) });
+allow('that key under the name of one that is on the list', 'bad_signature', exceptions, {
+	envelope: seal(mallory, 'protection', exceptions, alice.id)
+});
+allow('signed by the root key', 'unknown_signer', exceptions, { envelope: protect(exceptions, root) });
+allow('for another tenant', 'wrong_tenant', { ...exceptions, tenant_id: OTHER_TENANT });
+allow('a script used as one', 'malformed', exceptions, { envelope: signed(statement) });
+allow('a later format', 'unsupported', { ...exceptions, format: 2 });
+allow('a kind of a later step', 'unsupported', { ...exceptions, kind: 'site' });
+const having = (name, expect, list) => allow(name, expect, { ...exceptions, exceptions: list });
+having('items out of order', 'malformed', [...items].reverse());
+having('an item twice', 'malformed', [items[0], items[0]]);
+having('a member nobody knows', 'malformed', [defender('pua_protection', 'off', { only_on: 'LAB-PC' })]);
+having('an end that is null', 'malformed', [defender('pua_protection', 'off', { until_ms: null })]);
+having('an end before it was signed', 'malformed', [defender('pua_protection', 'off', { until_ms: exceptions.signed_ms })]);
+having('an end after more than 400 days', 'malformed', [
+	defender('pua_protection', 'off', { until_ms: exceptions.signed_ms + 400 * DAY + 1 })
+]);
+having('an end that has passed', 'ok', [defender('pua_protection', 'off', { until_ms: exceptions.signed_ms + 1 })]);
+having('no value', 'malformed', [{ family: 'defender', setting: 'pua_protection' }]);
+having('a value that is a list', 'malformed', [defender('exclusion_paths', ['C:\\A'])]);
+having('a value that is true', 'malformed', [defender('pua_protection', true)]);
+having('a text of 512 bytes', 'ok', [defender('exclusion_paths', 'x'.repeat(512))]);
+having('a longer text', 'malformed', [defender('exclusion_paths', 'x'.repeat(513))]);
+having('an empty text', 'malformed', [defender('exclusion_paths', '')]);
+having('a control character', 'malformed', [defender('exclusion_paths', 'C:\\A\u0085')]);
+having('a setting with a letter it cannot have', 'malformed', [defender('Exclusion_paths', 'C:\\A')]);
+
+// --- A statement for one PC (PF-14, PF-23 to PF-25). `asked` is what the server wants done. ---
+const forPc = { ...without(exceptions, 'exceptions'), target: statement.target, statement_id: JOB };
+const once = { signed_ms: NOW - MINUTE, expires_ms: NOW + 7 * DAY };
+const pcExceptions = { ...forPc, ...once, kind: 'pc', exceptions: items };
+const removal = { ...forPc, ...once, kind: 'remove_agent' };
+const restart = { ...forPc, signed_ms: NOW - MINUTE, expires_ms: NOW + DAY, kind: 'restart', away_sessions: 'wait' };
+const lower = { do: 'exceptions' };
+const remove = { do: 'remove', request_id: JOB };
+const reboot = { do: 'restart', job_id: JOB, expires_ms: restart.expires_ms, away_sessions: 'wait' };
+const act = (name, expect, payload, asked, change = {}) =>
+	add('pc_statement', name, expect, { envelope: protect(payload), asked, ...change });
+act('exceptions for one PC', 'ok', pcExceptions, lower);
+act('a removal', 'ok', removal, remove);
+act('a restart', 'ok', restart, reboot);
+act('a restart that waits for nobody', 'ok', { ...restart, away_sessions: 'after_notice' }, {
+	...reboot,
+	away_sessions: 'after_notice'
+});
+for (const [what, payload, asked] of [['exceptions', pcExceptions, lower], ['a removal', removal, remove], ['a restart', restart, reboot]]) {
+	act(`${what} for another PC`, 'wrong_device', { ...payload, target: { ...payload.target, device_id: OTHER_DEVICE } }, asked);
+	act(`${what} after a reinstall`, 'wrong_device', payload, asked, { pc: { device_key: b64(reinstalled.raw) } });
+	act(`${what} for a PC of another name`, 'wrong_hostname', { ...payload, target: { ...payload.target, hostname: 'LAB-PC' } }, asked);
+	act(`${what} for another tenant`, 'wrong_tenant', { ...payload, tenant_id: OTHER_TENANT }, asked);
+	act(`${what} signed at the mark`, 'too_old', payload, asked, { pc: { mark_ms: payload.signed_ms } });
+	act(`${what} that has ended`, 'expired:server', payload, asked, { pc: { server_ms: payload.expires_ms } });
+	act(`${what} by the server's own key`, 'unknown_signer', payload, asked, { envelope: protect(payload, mallory) });
+	act(`${what} without a key list`, 'no_key_list', payload, asked, { pc: { list: null } });
+	act(`${what} without a time`, 'no_time', payload, asked, { pc: { server_ms: null } });
+	act(`${what} with a member nobody knows`, 'malformed', { ...payload, force: true }, asked);
+	act(`a tenant's list as ${what}`, 'mismatch:kind', exceptions, asked);
+}
+act('a removal that nobody signed', 'unsigned', removal, remove, { envelope: null });
+act('a restart that nobody signed', 'unsigned', restart, reboot, { envelope: null });
+act('exceptions as a removal', 'mismatch:kind', pcExceptions, remove);
+act('a restart as a removal', 'mismatch:kind', restart, remove);
+act('a removal as a restart', 'mismatch:kind', removal, reboot);
+act('a removal as exceptions', 'mismatch:kind', removal, lower);
+act('a removal under another request', 'mismatch:request_id', removal, { ...remove, request_id: OTHER_JOB });
+act('a restart under another job', 'mismatch:job_id', restart, { ...reboot, job_id: OTHER_JOB });
+act('a restart with a later end', 'mismatch:expires_ms', restart, { ...reboot, expires_ms: reboot.expires_ms + 1 });
+act('a restart that waits for nobody and was signed to wait', 'mismatch:away_sessions', restart, {
+	...reboot,
+	away_sessions: 'after_notice'
+});
+act('no item at all', 'malformed', { ...pcExceptions, exceptions: [] }, lower);
+act('a removal with items', 'malformed', { ...removal, exceptions: items }, remove);
+act('a restart that says nothing of who is away', 'malformed', without(restart, 'away_sessions'), reboot);
+act('exceptions for more than 30 days', 'malformed', { ...pcExceptions, expires_ms: once.signed_ms + 30 * DAY + 10 * MINUTE + 1 }, lower);
+act('a restart for 24 hours and 10 minutes', 'ok', { ...restart, expires_ms: restart.signed_ms + DAY + 10 * MINUTE }, {
+	...reboot,
+	expires_ms: restart.signed_ms + DAY + 10 * MINUTE
+});
+act('a restart for longer', 'malformed', { ...restart, expires_ms: restart.signed_ms + DAY + 10 * MINUTE + 1 }, reboot);
+
 const line = (text) => `${text}.${sha256(text).toString('hex').slice(0, 8)}`;
 const vectors = {
 	about: 'Written by make.mjs. The keys are for tests and protect nothing.',
@@ -357,6 +479,10 @@ const vectors = {
 	withdrawal,
 	leave,
 	replace_root: replaceRoot,
+	exceptions,
+	pc_exceptions: pcExceptions,
+	removal,
+	restart,
 	cases
 };
 

@@ -377,6 +377,15 @@ impl<'a> Pc<'a> {
     fn list_in_force(&self) -> Result<&'a KeyList, Refusal> {
         self.keys.filter(|keys| keys.is_under(self.anchor)).ok_or(Refusal::NoKeyList)
     }
+
+    /// Rows 1 to 3 of `SI-30`: a key list, a time, and that the list has not ended.
+    pub(super) fn keys_in_force(&self) -> Result<&'a KeyList, Refusal> {
+        let keys = self.list_in_force()?;
+        if self.clocks.server_ms.is_none() {
+            return Err(Refusal::NoTime);
+        }
+        self.clocks.over(keys.expires_ms()).map_or(Ok(keys), |clock| Err(Refusal::KeyListExpired(clock)))
+    }
 }
 
 /// What the server asks a PC to run, as it was sent.
@@ -458,13 +467,7 @@ pub fn check_start(asked: &Asked<'_>, pc: &Pc<'_>, started: &Started) -> Result<
 
 fn check(asked: &Asked<'_>, pc: &Pc<'_>, started: Option<&Started>) -> Result<Authorized, Refusal> {
     // Rows 1 to 3.
-    let keys = pc.list_in_force()?;
-    if pc.clocks.server_ms.is_none() {
-        return Err(Refusal::NoTime);
-    }
-    if let Some(clock) = pc.clocks.over(keys.expires_ms()) {
-        return Err(Refusal::KeyListExpired(clock));
-    }
+    let keys = pc.keys_in_force()?;
     // Rows 4 to 7.
     let envelope = asked.statement.ok_or(Refusal::Unsigned)?;
     check_envelope(envelope, Purpose::Script, STATEMENT_BYTES)?;
