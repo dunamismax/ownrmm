@@ -20,15 +20,16 @@ trap 'rm -rf "$SCRATCH"' EXIT
 cases=0
 failures=0
 
-# Turns five true/false words (rust, server, agent, web, ops) into the filter's output on one line.
+# Turns true/false words (rust, server, agent, web, ops, installer) into the filter's output on one line. Few paths
+# start the installer job, so a list of five words means it does not start.
 as_output() {
-  local r s a w o
-  read -r r s a w o <<< "$1"
-  printf 'rust=%s server=%s agent=%s web=%s ops=%s ' "$r" "$s" "$a" "$w" "$o"
+  local r s a w o i
+  read -r r s a w o i <<< "$1"
+  printf 'rust=%s server=%s agent=%s web=%s ops=%s installer=%s ' "$r" "$s" "$a" "$w" "$o" "${i:-false}"
 }
 
 # Expects the filter's answer for the given paths (the remaining arguments,
-# one path each) to be `rust server agent web ops`, written as five true/false words.
+# one path each) to be `rust server agent web ops installer`, written as true/false words.
 expect_jobs() {
   local label="$1" want="$2" got
   shift 2
@@ -46,7 +47,7 @@ expect_jobs() {
 }
 
 nothing="false false false false false"
-everything="true true true true true"
+everything="true true true true true true"
 
 # Prose: no job.
 expect_jobs "prose at the root" "$nothing" README.md BUILD.md AGENTS.md CONTRIBUTING.md LICENSE
@@ -89,6 +90,7 @@ expect_jobs "a repository script" "false false false false true" scripts/ci-filt
 expect_jobs "the local Windows agent check and lab helper scripts" "false false false false true" scripts/check-windows-agent.sh scripts/lab-windows.sh
 expect_jobs "a deploy script" "false false false false true" deploy/update.sh
 expect_jobs "an installer file" "false false false false true" installer/windows/install.ps1
+expect_jobs "the installer proof, which only its Windows job runs" "false false false false false true" installer/windows/provisioning-proof/prove.ps1
 
 # More than one area.
 expect_jobs "the wire types reach rust, server, agent and web" "true true true true false" crates/ownrmm-proto/src/lib.rs
@@ -128,7 +130,7 @@ expect_jobs "prose in a directory nobody classified" "$everything" tools/README.
 expect_jobs "an unknown path beside prose" "$everything" README.md mystery/file
 
 cases=$((cases + 1))
-if [[ "$("$FILTER" --all 2> /dev/null | tr '\n' ' ')" == "rust=true server=true agent=true web=true ops=true " ]]; then
+if [[ "$("$FILTER" --all 2> /dev/null | tr '\n' ' ')" == "$(as_output "$everything")" ]]; then
   echo "ok    --all selects every job"
 else
   failures=$((failures + 1))

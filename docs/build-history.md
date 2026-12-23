@@ -15,6 +15,25 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-23 (`P4.4a`)
+
+- [x] **P4.4a · Prove protected provisioning** · Track A, O · Depends on: P1.6 (open, waived by Q-114), P2.6f (closed)
+  - Spec: TM-2, TM-39, TM-40, TM-42 to TM-46; PR-27 to PR-39, PR-133; MT-69, MT-95. Verified on Windows lab machines and in CI. Touches: installer, CI fixtures.
+  - [x] Before any real credential is used, install with synthetic marker values in place of the enrollment input. Check that no marker appears in [Windows Installer logging](https://learn.microsoft.com/en-us/windows/win32/msi/securing-the-installation) in its verbose and failure modes, in process arguments, in event logs, in the registry, in transforms or in transcripts. If MSI properties cannot meet every rule, stop, as Q-49 decides.
+  - Evidence: 2026-12-23, the commit "Prove how the MSI can take its enrollment input (P4.4a)". All 25 cases gave the expected result on Windows 10 22H2 and LTSC 21H2, Windows 11 26H2 and Server 2019, with 8 of 8 deliberate leaks caught on each and nothing left unread ([the lab matrix, section 11](windows-lab-matrix.md#11-what-windows-installer-writes-down-p44a)). MSI properties do not meet every rule, so that path stopped, as Q-49 decides.
+  - CI: the job `Installer input proof` is new and has not run on GitHub yet.
+  - Deployed: not applicable. No program that ships changed.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P4.3a`)
+
+**2026-12-23 · Track P · Closed `P4.3a · Specify terminal lifecycle`.**
+
+- `docs/spec/terminal.md` has RT-1 to RT-50. The frames are PR-196 to PR-199, the route, its record and the technicians' switch MT-159 to MT-162, and TM-58 and TM-59 are new controls. The types are in `ownrmm_proto::terminal`. No frame is sent yet, and `types.ts` did not change.
+- A terminal is one browser connection, one agent connection and one process tree, and ends with any of them, so there is nothing to join and no credential to steal. A 30-second lease ends it on the agent when nobody can reach it.
+- One independent reader read it twice, and another read the last corrections three times. They found 8 critical and about 40 major problems, all corrected. The worst: input approved before a sign-out could still be typed after it, a line typed ahead could run after a night's sleep, and a terminal's record could stay open with nobody to end it.
+- 13 facts that Microsoft's pages leave open wait for the lab (section 11). The first to settle is whether a pseudoconsole works for a service and leaves no console host behind.
+- Raised `Q-128` (the limits of time and number) and `Q-129` (one proof covers a terminal until it ends). The owner kept both defaults on 2026-12-22. No terminal opens in signed-script mode, and no signed one is planned (`Q-133`). Not deployed (`Deploy: N/A`). **Next:** `P4.6a`; `P4.3b` when Track A is free.
+
 ## Finished step moved from `BUILD.md` on 2026-12-23 (`P4.6a`)
 
 - [x] **P4.6a · Define signed intent** · Track P · Depends on: P1.4 (closed)

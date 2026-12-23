@@ -265,3 +265,63 @@ Recorded 2026-12-22 and 2026-12-23 (UTC). What the machines answered about Windo
 - **Only with the simulated driver:** `observed` with `superseded` and with `restart_pending`, a second restart that an update needs, a change of source while an update is watched, the full 30 minutes, and everything that section 9 lists as such.
 - **Native tests** on the build VM, with and without `lab-install`: as `SYSTEM`, 94 passed and 2 failed, because both make a "standard user" from their own token. Over SSH 89 passed and 7 failed, because nobody is signed in and DPAPI has no key for the logon (section 8). Both real online searches passed. One test had failed now and then because two of them used the update interface at once in one process, which the agent never does. They now take turns.
 - The four disposable VMs were restored to their newest clean checkpoint and passed `check-clean`. No update was installed on the build VM.
+
+---
+
+## 11. What Windows Installer writes down (`P4.4a`)
+
+Recorded 2026-12-23. The question of `Q-49`: can a Windows Installer package be given an enrollment input without exposing it? Random markers stood in for the token. No token was used and nothing was enrolled. The proof is [installer/windows/provisioning-proof/](../installer/windows/provisioning-proof/README.md): how it searches, and what it cannot see, is described there.
+
+**Answer.** An installer property cannot carry the token, whatever is done to hide it. A protected file can, when the installer is given its name or nothing at all.
+
+- **How it was run.** Each VM started from its clean checkpoint. `prove.ps1` built each package with Windows' own `msi.dll`, so no installer toolset was used. It searched while the installation was held open, after its end, after a repair and after removal. Each time it read every file that Windows' change journal said had been touched, and the registry keys written since. At the end it read the whole registry and every event log. On Windows 11 it then read every other file on the volume too (`-WholeVolume`), to check that the journal had missed nothing. Command-line auditing, PowerShell logging and transcripts, and the installer's own logging policy were on.
+- **Result:** every control was caught in every place it names, and no reference case left the marker anywhere but in the two protected files.
+
+| Windows | Build | Windows Installer | Cases as expected | Controls caught | Files read | Registry values read | Events read | Not readable |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Windows 10 Pro `22H2` | `19045.6456` | `5.0.19041.6328` | 25 of 25 | 8 of 8 | 4,390 | 519,616 | 2,172 | none |
+| Windows 10 IoT Enterprise LTSC `21H2` | `19044.7943` | `5.0.19041.7940` | 25 of 25 | 8 of 8 | 7,300 | 767,287 | 981 | none |
+| Windows 11 Pro `26H2` | `26300.10253` | `5.0.26100.10248` | 25 of 25 | 8 of 8 | 232,362 | 922,409 | 9,088 | none |
+| Windows Server 2019 Standard `1809` | `17763.9625` | `5.0.17763.9623` | 25 of 25 | 8 of 8 | 2,422 | 613,961 | 1,531 | none |
+
+The whole-volume check on Windows 11 read 199,165 files and found the marker nowhere that the journal had not already named. On the two versions of Windows 10 and on Server 2019 only the files the journal named were read. The runs on Windows 10 Pro and Windows 11 used a slightly later version of the search, which no longer counts a file that Windows deleted in the meantime as unreadable. The other two had no such file.
+
+### Where each way of handing over the input shows
+
+The same on all four versions, with one addition: on Windows 10 Pro a power trace that Windows happened to record (`energy-trace.etl` under `C:\ProgramData\Microsoft\Windows\Power Efficiency Diagnostics`) held the command line of the killed installation too.
+
+| Way | Where the marker was found |
+| --- | --- |
+| **Controls, which leak on purpose** | |
+| A plain property on the command line, also in a failed installation | Arguments of `msiexec.exe`, the Security log (event 4688), the installer log, the registry (a value the package wrote, and the uninstall entry), and in the failed one the Application log (event 1013) |
+| A property in a transform | The transform's cached copies in `C:\Windows\Installer` |
+| A value inside the package | The cached package in `C:\Windows\Installer`, and for a program in the package its temporary copy there |
+| A property given to a program as an argument | The Security log (event 4688) and the install script |
+| The package's own `RemoveFile` table deletes the input | `C:\Config.Msi`: Windows Installer keeps a copy for a rollback |
+| A PowerShell script that has the value in its text or output | The transcript, and events 800, 4103 and 4104 of PowerShell's logs |
+| **A hidden property** (`MsiHiddenProperties`, a hidden action target, read by code inside the installer) | |
+| On the command line | Arguments of `msiexec.exe`, event 4688, and the install script and its copies (next row). With the `Debug` policy at 7 also the installer log, as [Microsoft documents](https://learn.microsoft.com/en-us/windows/win32/msi/preventing-confidential-information-from-being-written-into-the-log-file) |
+| Through the API, so on no command line, also in a failed installation | The install script `C:\Windows\Installer\inprogressinstallinfo.ipi`, and temporary copies in `C:\Windows\Installer` and the system's temporary directory. Every user can read the script while the installation runs. The copies are for administrators only |
+| Typed into the package's own password field | The same install script and copies |
+| The installation is killed | The same install script stays on the disk until the next installation. A temporary copy in `C:\Windows\Installer` was still there after the product had been removed |
+| **A reference** | |
+| The protected file's name as a property: silent, with a window, with the `Debug` policy, repaired, removed | Only in the input file, and after it had been read only in the service's protected copy |
+| Failed, cancelled | Only in the input file, ready for another try. The protected copy was gone |
+| Killed, then installed again | Only in the two protected files. The second try used the input and erased it |
+| A file that standard users may read | Refused. The installation failed and nothing was copied |
+| No property at all, a fixed place: started by an administrator, by `LocalSystem` as another management tool does, and with the file written by a PowerShell script from its standard input | As with a name. Nothing in the transcript or in PowerShell's logs |
+
+**Tried as a standard user** on Windows Server 2019, with a local account made for it. During an installation through the API, with a hidden property and nothing on a command line, the account opened the install script 57 times over two installations and read the marker in 35 of them. It was refused each time it tried to open the input file (14 times) and the service's protected copies (461 times). On the other versions this is read from the access lists, which are the same.
+
+### What this decides for `P4.4b`
+
+- **The property path stops here,** as `Q-49` decides. The rule that fails is "no raw token reaches the command line, an MSI property or a log". Leaving out the command line does not repair it, because Windows Installer writes the properties of an elevated installation into its script on the disk.
+- **Build the reference.** A deferred action that runs as `LocalSystem` opens the file, checks through the open handle that only `SYSTEM` and Administrators can read it, and writes the service's protected copy. A commit action erases the input. A rollback action erases the copy.
+- **Never let the package's own tables touch the input.** `RemoveFile` makes a rollback copy in `C:\Config.Msi`. Whether a killed installation leaves that copy behind was not tried.
+- **What writes the file matters as much.** A PowerShell script has to take the value from standard input and use no cmdlet for it ([write-input.ps1](../installer/windows/provisioning-proof/write-input.ps1)).
+
+### Limits
+
+- **Not tested:** a Group Policy installation, a Datto RMM job and the one-line install, which belong to `P4.4`; a package that is signed; ARM64; a restart or a power cut in the middle; more than one user signed in.
+- **Not visible to the search:** compressed data, free space on the disk, the page file, memory, and a file made and deleted between two searches.
+- The four disposable VMs were restored to their newest clean checkpoint and passed `check-clean`. The build VM was not used.

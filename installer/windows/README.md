@@ -17,6 +17,10 @@ PowerShell 5.1-compatible install and uninstall scripts for `ownrmm-agent.exe` (
 - **Custody (`TM-39`, `TM-40`, `D-11`).** Installs into `C:\Program Files\OwnRMM` with a protected DACL (`SYSTEM` + `Administrators` full control, `Users` read+execute only), delegates protected `C:\ProgramData\OwnRMM` (`SYSTEM` + `Administrators`), `keys\` (`SYSTEM`-only DPAPI), `config.json`, `enroll.token`, and quoted SCM registration with crash recovery to `ownrmm-agent.exe install --enroll-token-stdin`, then starts the service and runs `ownrmm-agent.exe verify-custody`.
 - **TLS (`D-10`, `PR-1`, `PR-3`).** Release builds of `ownrmm-agent.exe` trust only compiled-in Mozilla roots on port 443 and refuse `-Port`, `-DevCaPath`, and `-ConnectAddr`.
 
+## What the MSI may do with the token (`P4.4a`)
+
+[provisioning-proof/](provisioning-proof/README.md) shows, on a disposable machine and in CI, where Windows Installer writes what it is given. An installer property cannot carry the token, however well it is hidden. The name of a protected file can. The results per Windows version are in [docs/windows-lab-matrix.md, section 11](../../docs/windows-lab-matrix.md#11-what-windows-installer-writes-down-p44a).
+
 ## Uninstall
 
 ```powershell

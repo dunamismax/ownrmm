@@ -48,6 +48,7 @@ jobs:
       agent: ${{ steps.decide.outputs.agent }}
       web: ${{ steps.decide.outputs.web }}
       ops: ${{ steps.decide.outputs.ops }}
+      installer: ${{ steps.decide.outputs.installer }}
     steps:
       - name: Check out the whole history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -303,6 +304,40 @@ jobs:
         run: |
           cargo clippy -p ownrmm-agent --features dev-ca,lab-install --all-targets --locked -- -D warnings
           cargo test -p ownrmm-agent --features dev-ca,lab-install --locked wu_
+
+  # Where Windows Installer writes what an installation is given (P4.4a). It
+  # installs small packages it builds with Windows' own msi.dll, with random
+  # markers in place of tokens, and searches the runner after each. Packages
+  # that leak on purpose must be caught, and the way P4.4b hands over its input
+  # must leave nothing. It turns up the runner's auditing first, so it has a
+  # runner of its own. Windows PowerShell 5.1, as on every supported Windows.
+  installer-proof:
+    name: Installer input proof
+    needs: filter
+    if: needs.filter.outputs.installer == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install, search, and compare with what each case must show
+        shell: powershell
+        env:
+          OWNRMM_PROOF_MACHINE: "1"
+        run: ./installer/windows/provisioning-proof/prove.ps1
+
+      # Paths and places only: no marker is in it, and no secret exists here.
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-input-proof
+          path: C:/OwnRMMProof/results.json
+          if-no-files-found: warn
+          retention-days: 7
 
   # The browser tests that need a real ownrmm-server (web/e2e, tagged @server),
   # which the web gate skips by name: it has no Rust toolchain and no database.

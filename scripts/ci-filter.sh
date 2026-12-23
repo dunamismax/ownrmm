@@ -10,14 +10,15 @@ set -euo pipefail
 #   scripts/ci-filter.sh --all           every job
 #   scripts/ci-filter.sh --explain       prints the rule each path on standard input matched
 #
-# It prints five lines, `rust=`, `server=`, `agent=`, `web=` and `ops=`, each
-# `true` or `false`:
+# It prints six lines, `rust=`, `server=`, `agent=`, `web=`, `ops=` and
+# `installer=`, each `true` or `false`:
 #
 #   rust    the Rust gate on Linux and Windows
 #   server  the real-server suite for server/CLI/DB or console changes
 #   agent   agent/agent-core/shared-agent changes: starts the three Windows agent builds
 #   web     the web gate for both the console and public site
 #   ops     shellcheck, actionlint, and the checks of the workflows themselves
+#   installer  the proof, on Windows, of where Windows Installer writes its input
 #
 # It fails safe. A path no rule names, a list of runs that names no passing run
 # or cannot be trusted, a base commit that is missing or is not an ancestor of
@@ -89,6 +90,8 @@ classify() {
     scripts/ci-agent-build.sh | scripts/pe-machine.sh | scripts/pe-imports.sh | scripts/agent-cannot-install.sh) echo "agent ops" ;;
     web/*) echo "server web" ;;
     site/*) echo web ;;
+    # A program of its own, that only its Windows job can run.
+    installer/windows/provisioning-proof/*) echo installer ;;
     scripts/* | deploy/* | installer/*) echo ops ;;
     # Prose at the repository root: README.md, BUILD.md, CONTRIBUTING.md.
     */*) echo unknown ;;
@@ -102,6 +105,7 @@ server=false
 agent=false
 web=false
 ops=false
+installer=false
 
 select_all() {
   rust=true
@@ -109,6 +113,7 @@ select_all() {
   agent=true
   web=true
   ops=true
+  installer=true
 }
 
 explain=false
@@ -137,6 +142,7 @@ note_path() {
           agent) agent=true ;;
           web) web=true ;;
           ops) ops=true ;;
+          installer) installer=true ;;
           *) fail "classify() named an unknown job '$job' for $path" ;;
         esac
       done
@@ -276,5 +282,5 @@ case "$mode" in
 esac
 
 if [[ "$explain" == false ]]; then
-  printf 'rust=%s\nserver=%s\nagent=%s\nweb=%s\nops=%s\n' "$rust" "$server" "$agent" "$web" "$ops"
+  printf 'rust=%s\nserver=%s\nagent=%s\nweb=%s\nops=%s\ninstaller=%s\n' "$rust" "$server" "$agent" "$web" "$ops" "$installer"
 fi

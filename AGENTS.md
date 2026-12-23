@@ -146,6 +146,7 @@ gh run list --limit 3 && gh run view <run-id> --log-failed
 | Rust gate (Windows) | `rust` | Workspace clippy and tests |
 | Rust gate (macOS) | Independent `macos.yml`, nightly 08:17 UTC or manual | Same steps as Windows. Check this workflow separately for failures. |
 | Agent build (3 Windows matrices) | `agent` | `ci-agent-build.sh`: `+crt-static` release build, probe, PE header/import checks, artifact upload, dynamic-CRT negative test |
+| Installer input proof | `installer` (`installer/windows/provisioning-proof/`) | On a Windows runner of its own: `prove.ps1` installs packages that carry a random marker and searches the runner for it (`P4.4a`) |
 | Console against a real server | `server` (backend or console, excludes site-only) | Builds `ownrmm-server`, `ownrmm-cli`, `web/`; cached Playwright browsers; 5-browser `pnpm e2e:server` (`OWNRMM_E2E_STACK_REQUIRED=1`) |
 | Web gate | `web` | `check`, `lint`, `test`, `build`, cached 5-browser `pnpm e2e` for `web/` + `site/`, `site/` pin parity |
 
@@ -273,7 +274,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for scoped manuals.
 | [docs/spec/](docs/spec/) | `threat-model.md` (`TM-n`), `protocol.md` (`PR-n`), `multi-tenancy.md` (`MT-n`), `operator-accounts.md` (`OA-n`), `defender-baseline.md` (`DF-n`) + sources, `inventory.md` (`IN-n`), `alerting.md` (`AL-n`), `patching.md` (`WU-n`), `terminal.md` (`RT-n`), `signed-intent.md` (`SI-n`), `remote-access-catalog.md`; after 1.0: `baselines.md`, `software.md`, `tools.md`, `monitoring.md`, `integrations.md`, `hardening.md` |
 | [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md) | Tables/locks/plans/sizes; enforced server security bounds/routes/headers/idle budgets |
 | [docs/design.md](docs/design.md), [docs/brand/](docs/brand/README.md) | Console tokens/contrast (`tokens.spec.ts` parity) and brand generator (`node docs/brand/draw.mjs`); `node docs/brand/console.mjs` retakes the console screenshots with made-up data |
-| [docs/lab-walkthrough.md](docs/lab-walkthrough.md), [installer/windows/README.md](installer/windows/README.md) | Lab-only Windows walkthrough for evaluators (`P1.10`); the unsigned install and uninstall scripts (`P1.6h`) |
+| [docs/lab-walkthrough.md](docs/lab-walkthrough.md), [installer/windows/README.md](installer/windows/README.md), [installer/windows/provisioning-proof/README.md](installer/windows/provisioning-proof/README.md) | Lab-only Windows walkthrough for evaluators (`P1.10`); the unsigned install and uninstall scripts (`P1.6h`); the proof of what Windows Installer writes down (`P4.4a`) |
 | [docs/windows-lab-matrix.md](docs/windows-lab-matrix.md), [docs/console-accessibility.md](docs/console-accessibility.md), [docs/compliance-matrix-benchmark.md](docs/compliance-matrix-benchmark.md) | Dated verification records: the agent on each Windows version, WCAG 2.2 AA, the 2,500-device compliance matrix |
 | [docs/community-priorities.md](docs/community-priorities.md) | Practitioner research and roadmap rationale |
 | [deploy/README.md](deploy/README.md), [deploy/site/README.md](deploy/site/README.md) | Server host runbook (`P1.9a`+) and `ownrmm.com` deploy runbook (`P0.7`) |
