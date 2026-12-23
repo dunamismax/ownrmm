@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Finished step moved from `BUILD.md` on 2026-12-22 (`P3.1c`)
+
+- [x] **P3.1c · Download and install** · Track A · Depends on: P3.1b (closed)
+  - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: os/windows WUA worker.
+  - [x] The agent searches, downloads and installs through the Windows Update Agent (WUA) COM interfaces (`IUpdateSession`, `IUpdateSearcher`, `IUpdateDownloader`, `IUpdateInstaller`) on a dedicated COM thread, with timeouts and cancellation, never blocking the agent's loop (R-8).
+    Evidence: 2026-12-22, a lab build (`lab-install`) as a service on Windows 10 LTSC, Windows 11 Pro and Windows Server 2019 against a real server: updates searched, downloaded, installed and verified, a running download cancelled, and the service killed and the power cut in the middle of an install ([the lab matrix](windows-lab-matrix.md), section 9).
+  - [x] Tests cover a result code (HRESULT) for each item, partial success, a busy Windows Update Agent, a pending reboot, declined licence terms, an update that needs attention, low disk space, a pause on a metered connection, cancellation and a late callback. The agent stores its intent before it starts. Operations that change the machine never overlap. After a completion whose outcome is uncertain, the agent scans again before any retry.
+    Evidence: 50 tests named for their rules in `crates/ownrmm-agent-core/src/tests/patch_work.rs`, and those of the worker and of results in `crates/ownrmm-proto/tests/patch.rs`. Seen on real Windows too: an HRESULT, a busy Windows, a pending restart, low disk space, a metered pause and a cancellation. With the simulated driver only: partial success in one operation, licence terms, an update that asks the user, and a completion after its limit.
+  - **Nothing installs by accident (`WU-4`).** A shipped agent has none of the calls that download or install (`scripts/agent-cannot-install.sh`, run on each build in CI), and no policy gives permission before `P3.2a`.
+  - CI: run [`51207210257`](https://github.com/dunamismax/ownrmm/actions/runs/51207210257) passed on `2b71f76`, its Windows jobs included.
+  - Deployed: not applicable. No server code changed.
+  - Note (from `P3.1b`): the scan runs in `crates/ownrmm-agent-core/src/patch.rs` (everything that decides) over `crates/ownrmm-agent/src/os/windows/wua.rs` (one COM thread, by `IDispatch`). The states of `WU-28` are `ownrmm_proto::patch::Worker`, already used for scans. The server already stores outcomes (`MT-158`). A machine that waits for a restart never has a complete scan, so `WU-41` and `WU-74` changed: read them again. `ownrmm-agent observe-updates` scans once and prints the report. Seen in passing, for section 16, item 5: an update that a restart finished was found by `IsInstalled=1` under the same identity.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-22 (`P1.15`)
+
+**2026-12-22 · Track O · Closed `P1.15 · Keep lab VMs reachable after a reboot`.**
+
+- All five Windows lab VMs run Tailscale in unattended mode. Each was restarted, nobody signed in, and SSH over the tailnet answered 25 to 55 seconds after the restart command ([the lab matrix](windows-lab-matrix.md), section 5).
+- The four disposable VMs have a new clean checkpoint with the setting. Each was restored, passed `check-clean`, was restarted once more from it and restored again. The old checkpoints are kept. The build VM kept its tools, cache and recovery checkpoint, and that recovery checkpoint does not have the setting.
+- The Windows 10 Pro VM was off the tailnet with this same fault. Turning the setting on through the Hyper-V host brought it back without a Windows sign-in. The two Windows 11 VMs do not accept SSH on the host's network, so that way in does not exist for them.
+- Not tested: a restart of the Hyper-V host, and an update of Tailscale. Only documents changed, so no suite ran. Not deployed (`Deploy: N/A`). **Next:** `P3.1b`.
+
 ## Finished step moved from `BUILD.md` on 2026-12-22 (`P3.1b`)
 
 - [x] **P3.1b · Scan and report** · Track A · Depends on: P3.1a (closed)

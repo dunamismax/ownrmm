@@ -11,15 +11,15 @@ What is left to build for OwnRMM 1.0 and on the road to 2.0, and where it stands
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). |
-| **Next step** | `P3.1c · Download and install` (Track A): built and proven in the lab, waiting for CI. Then `P3.1`. `P3.2c`, `P4.2a`, `P4.2b`, `P4.3a` and `P1.10` (the walkthrough, by a fresh session, Q-115) are ready too. |
-| **In progress** | `P3.1c` (Track A, with P, D and S reserved). Lab VMs reserved: Windows 10 Pro, Windows 10 LTSC, Windows 11 Pro, Windows Server 2019, and the build VM. |
-| **Background run** | None. CI passed on `ff9ac3a` (run `51171286956`), which covers `P3.1b`: the Windows gate had 1,154 tests pass and none fail. The scheduled macOS run of 2026-12-22 (`51102059667`, on `f3e1603`) is marked failed but ran no test: GitHub never assigned it a runner. |
+| **Next step** | `P3.1 · The Windows Update Agent driver` (Track A). `P3.2c`, `P4.2a`, `P4.2b`, `P4.3a` and `P1.10` (the walkthrough, by a fresh session, Q-115) are ready too. |
+| **In progress** | None (no active session, no lab VM reserved). |
+| **Background run** | None. CI passed on `2b71f76` (run `51207210257`), which covers `P3.1c`: the Windows gate had 1,207 tests pass and none fail, and the shipped Windows programs hold none of the calls that install updates. The scheduled macOS run of 2026-12-22 (`51102059667`, on `f3e1603`) is marked failed but ran no test: GitHub never assigned it a runner. |
 | **Community priorities** | The [operator research](docs/community-priorities.md) compares existing offerings and traces seven priorities to practitioner accounts and published evidence. At the Windows lab walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped or needed help. Each outside invitation requires the owner's approval (Q-43). |
-| **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design) and `Q-54` before `P15.2`. |
+| **Waiting on the owner** | Nothing that stops the next steps. `Q-126` and `Q-127` have defaults and are needed by `P3.2a` and `P3.2d`. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design) and `Q-54` before `P15.2`. |
 | **Live site** | `ownrmm-server` `6a775dd`, deployed 2026-12-22 with migration `0019`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `4feb88b`, deployed 2026-12-22 (from `4b603e5`), and names remote-access detection and rules as built. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
-| **`main`** | Ahead of the live server by `P3.1b`: the `patch.v1` feature and migration `0020`, which is additive and not deployed. Level with the live site at `4feb88b`. |
-| **Last updated** | 2026-12-22. The agent scans for updates and reports them, and the server keeps the reports (`P3.1b`). Not deployed. See the [handoff](#handoff-log). |
+| **`main`** | Ahead of the live server by `P3.1b` and `P3.1c`: the `patch.v1` feature, new names in the patch report, and migration `0020`, which is additive and not deployed. Level with the live site at `4feb88b`. |
+| **Last updated** | 2026-12-22. The agent can download and install updates, in lab builds only: nothing that ships can do it before `P3.2a` (`P3.1c`). See the [handoff](#handoff-log). |
 
 ## The 1.0 product
 
@@ -274,17 +274,7 @@ A machine enrolls, appears in the console, and runs a script while an operator w
 
 ## Phase 3 · Windows Update
 
-- [ ] **P3.1c · Download and install** · Track A · Depends on: P3.1b (closed)
-  - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: os/windows WUA worker.
-  - [ ] The agent searches, downloads and installs through the Windows Update Agent (WUA) COM interfaces (`IUpdateSession`, `IUpdateSearcher`, `IUpdateDownloader`, `IUpdateInstaller`) on a dedicated COM thread, with timeouts and cancellation, never blocking the agent's loop (R-8).
-    Evidence: 2026-12-22, a lab build (`lab-install`) as a service on Windows 10 LTSC, Windows 11 Pro and Windows Server 2019 against a real server: updates searched, downloaded, installed and verified, a running download cancelled, and the service killed and the power cut in the middle of an install ([the lab matrix](docs/windows-lab-matrix.md), section 9).
-  - [ ] Tests cover a result code (HRESULT) for each item, partial success, a busy Windows Update Agent, a pending reboot, declined licence terms, an update that needs attention, low disk space, a pause on a metered connection, cancellation and a late callback. The agent stores its intent before it starts. Operations that change the machine never overlap. After a completion whose outcome is uncertain, the agent scans again before any retry.
-    Evidence: 50 tests named for their rules in `crates/ownrmm-agent-core/src/tests/patch_work.rs`, and those of the worker and of results in `crates/ownrmm-proto/tests/patch.rs`. Seen on real Windows too: an HRESULT, a busy Windows, a pending restart, low disk space, a metered pause and a cancellation. With the simulated driver only: partial success in one operation, licence terms, an update that asks the user, and a completion after its limit.
-  - **Nothing installs by accident (`WU-4`).** A shipped agent has none of the calls that download or install (`scripts/agent-cannot-install.sh`, run on each build in CI), and no policy gives permission before `P3.2a`.
-  - Remaining: CI's Windows jobs on this commit.
-  - Note (from `P3.1b`): the scan runs in `crates/ownrmm-agent-core/src/patch.rs` (everything that decides) over `crates/ownrmm-agent/src/os/windows/wua.rs` (one COM thread, by `IDispatch`). The states of `WU-28` are `ownrmm_proto::patch::Worker`, already used for scans. The server already stores outcomes (`MT-158`). A machine that waits for a restart never has a complete scan, so `WU-41` and `WU-74` changed: read them again. `ownrmm-agent observe-updates` scans once and prints the report. Seen in passing, for section 16, item 5: an update that a restart finished was found by `IsInstalled=1` under the same identity.
-
-- [ ] **P3.1 · The Windows Update Agent driver** · Track A · Depends on: P3.1c
+- [ ] **P3.1 · The Windows Update Agent driver** · Track A · Depends on: P3.1c (closed)
   - Spec: TM-19, TM-45, TM-52; PR-65, PR-146, PR-149; MT-59, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: Windows update integration.
   - [ ] The driver is verified on Windows 10, Windows 11 and Windows Server lab machines, including a failed install and a reboot in the middle of one.
   - [ ] Compare each revision's own result with the installed state after the reboot. A successful status for the whole batch cannot, alone, close an update. Outcomes that stay unresolved are recorded separately.
@@ -650,6 +640,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-22 · Track A, P · Closed `P3.1c · Download and install`.**
+
+- The agent can download and install Windows updates, one at a time, with every check made again immediately before, the intent on disk first, and a search afterwards that decides what really happened. **No agent that ships can do it yet:** the calls are compiled only with the feature `lab-install`, no policy gives permission before `P3.2a`, and CI reads each finished program for those calls.
+- Two fresh-context readers found 3 critical and 26 major problems, one in the rules before the code and one in the code after the lab. All are corrected or placed in a later step (`patching.md`, section 20). The last corrections were read by nobody but their author.
+- The lab answered items 1, 5, 6, 9 and 12 of section 16 on Windows 10, 11 and Server 2019. Windows planned no restart after an install through this interface, with `AUOptions` 2 and without, for up to an hour. Windows 11 says that it is not busy in the middle of an install, and twice called an install a success that had changed nothing.
+- Proven on real machines: good installs, a failed one, the service killed and the power cut in the middle of one, a busy Windows, a metered connection, low disk space and a cancelled download ([the lab matrix](docs/windows-lab-matrix.md), section 9). Only simulated: licence terms, an update that asks the user, partial success in one operation, and an end after the time limit.
+- New questions with defaults: `Q-126` (a pause in Settings counts) and `Q-127` (no install on battery). Not deployed (`Deploy: N/A`): no server code changed. **Next:** `P3.1`.
+
 **2026-12-22 · Track P, D, S, A · Closed `P3.1b · Scan and report`.**
 
 - The agent scans for updates on a thread of its own and reports them; the server stores a report before it confirms it. It only looks: nothing is downloaded, installed or restarted, and the update settings of every lab machine were the same before and after each scan.
@@ -664,10 +662,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The cutover took under a second. A dump and audit anchor were taken first (3 chains, 0 broken). `app.jobs` had 6 rows, so the index builds held nothing up. Afterwards: 19 migrations applied, 3 chains unbroken, `/healthz` and the console answer through the proxy, no warning or error logged, no restart, every neighbouring site as before, and the host's `bin/coverage` finds no gap.
 - Not seen live: an agent reconnecting, because no lab agent had been connected for 6 days, and a withdrawal, which needs an operator. Tests prove both.
 - CI had failed on `d12e103`, for a test fault from `P2.7`: `rules-server.e2e.ts` looked for `13:26` where the page says `01:26 PM`, so it failed from 13:00 to 01:00 in New York. The test now asks the browser how it writes the time (420 passed in five projects). **Next:** `P3.1b`.
-
-**2026-12-22 · Track O · Closed `P1.15 · Keep lab VMs reachable after a reboot`.**
-
-- All five Windows lab VMs run Tailscale in unattended mode. Each was restarted, nobody signed in, and SSH over the tailnet answered 25 to 55 seconds after the restart command ([the lab matrix](docs/windows-lab-matrix.md), section 5).
-- The four disposable VMs have a new clean checkpoint with the setting. Each was restored, passed `check-clean`, was restarted once more from it and restored again. The old checkpoints are kept. The build VM kept its tools, cache and recovery checkpoint, and that recovery checkpoint does not have the setting.
-- The Windows 10 Pro VM was off the tailnet with this same fault. Turning the setting on through the Hyper-V host brought it back without a Windows sign-in. The two Windows 11 VMs do not accept SSH on the host's network, so that way in does not exist for them.
-- Not tested: a restart of the Hyper-V host, and an update of Tailscale. Only documents changed, so no suite ran. Not deployed (`Deploy: N/A`). **Next:** `P3.1b`.
