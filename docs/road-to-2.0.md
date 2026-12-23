@@ -290,7 +290,7 @@ Single sign-on was 1.0's until 2026-12-22 (Q-136). Its steps keep their numbers.
   - [ ] A code is consumed exactly once, on the device it was made for. Tests cover expiry, recovery while the device is offline, an interrupted repair and what a local administrator can still do. Nothing restricts recovery by an authorized owner.
 
 - [ ] **P15.4 · The second security review** · Track O, with fixes in every track · Depends on: Phases 7 and 9 to 12, P15.3, P15.5
-  - Spec: TM-1 to TM-56; MT-80, MT-95, MT-98; `docs/spec/hardening.md`. Touches: docs/security-review.md.
+  - Spec: TM-1 to TM-59; MT-80, MT-95, MT-98; `docs/spec/hardening.md`. Touches: docs/security-review.md.
   - Sessions: (a) one component per session, then (b) an independent retest.
   - [ ] An adversarial review covers everything added since 1.0. It is recorded in `docs/security-review.md` as `P6.2`'s was. Every finding is fixed or accepted by the owner.
   - [ ] The review applies P6.2 to each component added through Phase 15. A change made after the review and before 2.0 is reviewed the same way.
