@@ -6,7 +6,7 @@
 	const origin = 'https://ownrmm.com';
 	const title = 'OwnRMM: self-hosted RMM for Windows';
 	const description =
-		'Open-source remote monitoring and management for small IT teams. See what OwnRMM does on Windows today and what is left before version 1.0.';
+		'Open-source remote monitoring and management for Windows that you host yourself. The goal: a hacked server must not mean hacked PCs. See what works today and what is left before 1.0.';
 
 	const icons = {
 		external: 'M5 19 19 5M6 5h13v13',
@@ -15,8 +15,6 @@
 			'M6 3v12m12-6c0 6-8 3-10 7M9 18a3 3 0 1 1-6 0 3 3 0 1 1 6 0ZM21 6a3 3 0 1 1-6 0 3 3 0 1 1 6 0Z',
 		code: 'm7 6-6 6 6 6m10-12 6 6-6 6M14 3l-4 18',
 		cube: 'm12 2 9 5v10l-9 5-9-5V7Zm0 10 9-5m-9 5L3 7m9 5v10',
-		people:
-			'M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2m-3-14a4 4 0 1 1-8 0 4 4 0 1 1 8 0Zm4-3a4 4 0 0 1 0 7m1 4q4 1 4 6',
 		shield: 'M12 2Q7 5 3 5v6q0 7 9 11 9-4 9-11V5q-4 0-9-3Zm-4 10 3 3 5-6',
 		server: 'M3 3h18v7H3zM3 14h18v7H3zM6 6.5h2m-2 11h2',
 		agent: 'M2 4h20v13H2zM12 17v4m-5 0h10M5 11h4l2-4 3 7 2-3h3',
@@ -24,23 +22,15 @@
 		database: 'M21 6a9 4 0 1 1-18 0 9 4 0 1 1 18 0Zm0 0v12a9 4 0 0 1-18 0V6m0 6a9 4 0 0 0 18 0'
 	};
 	const principles = [
-		{ icon: 'code', name: 'Open source', text: 'MIT licensed' },
-		{ icon: 'cube', name: 'Built in Rust', text: 'Server and agent' },
-		{ icon: 'people', name: 'Multi-tenant', text: 'Isolated by design' },
-		{ icon: 'shield', name: 'No telemetry', text: 'Your data stays yours' }
+		{ icon: 'agent', name: 'Windows only', text: '10, 11 and Server' },
+		{ icon: 'code', name: 'MIT licensed', text: 'One edition, no paid tier' },
+		{ icon: 'cube', name: 'Small', text: 'Two programs, one database' },
+		{ icon: 'shield', name: 'No telemetry', text: 'It reports to you alone' }
 	] as const;
 	const working = [
 		{
 			name: 'Inventory',
-			text: 'Hardware, disks, software, services, local administrators, pending reboots and Windows 11 readiness for every machine.'
-		},
-		{
-			name: 'Defender policy',
-			text: 'The agent applies the Microsoft Defender settings you choose. It checks for drift every 15 to 60 minutes and repairs it, even when the server is offline.'
-		},
-		{
-			name: 'Compliance',
-			text: 'One screen shows which machines are compliant, drifting or failing, and the settings behind each result.'
+			text: 'Hardware, disks, disk encryption, software, services, local administrators and pending reboots. Each Windows 10 machine shows whether it can take Windows 11, and why not.'
 		},
 		{
 			name: 'Scripts',
@@ -52,12 +42,21 @@
 		},
 		{
 			name: 'Alerts',
-			text: 'Hear about low disk space, stopped services, new local administrators, unapproved remote-access tools or an unapproved Defender exclusion through Discord, Slack, ntfy, Pushover or your own webhook.'
+			text: 'Low disk space, stopped services, new local administrators, lost contact and remote-access tools you have not approved. Sent by email, Discord, Slack, ntfy, Pushover or your own webhook.'
+		},
+		{
+			name: 'Tenants and roles',
+			text: 'Keep several organizations apart on one server. Four roles decide who may see and do what in each, and the database itself refuses links between tenants.'
 		},
 		{
 			name: 'Audit log',
 			text: 'Each tenant has an append-only record of who did what. Its entries are hash-chained, so a check finds an altered one.'
 		}
+	];
+	const defender = [
+		'The agent checks for drift every 15 to 60 minutes and repairs it, even when the server cannot be reached.',
+		'A setting that Group Policy or another tool controls is reported, not fought over.',
+		'An exclusion your policy does not allow raises a high-severity alert.'
 	];
 	const parts = [
 		{
@@ -81,18 +80,63 @@
 			text: 'One database holds the job queue and audit trail. It enforces tenant boundaries on every tenant-owned row.'
 		}
 	] as const;
-	const protections = [
+	const attacks = [
 		{
-			name: 'A key for each device',
-			text: 'Every machine generates its own Ed25519 key. A stolen enrollment token cannot impersonate an enrolled device.'
+			name: 'An enrollment token',
+			text: 'The chance to add machines to one site, until the token expires or runs out of uses. It cannot impersonate a machine that is already enrolled.'
 		},
 		{
-			name: 'A second check for sensitive actions',
-			text: 'High-risk actions, such as running an unreviewed script, need an identity check from the last five minutes. The server enforces it.'
+			name: 'One managed PC',
+			text: 'That machine’s identity. Every agent makes its own Ed25519 key, no secret is shared between machines, and you can revoke one at once.'
 		},
 		{
-			name: 'Keys the server never has',
-			text: 'Before 1.0, agents will update themselves only from releases signed offline, and by default run only scripts signed on your own PC. Someone who takes over the server will not be able to sign either.'
+			name: 'An operator’s password',
+			text: 'Not enough to sign in. That takes a passkey, or the password with a one-time code. High-risk actions also need a proof from the last five minutes.'
+		},
+		{
+			name: 'The server itself',
+			text: 'Today, the ability to run commands as SYSTEM on every managed PC. This is the hole version 1.0 has to close.',
+			open: true
+		}
+	];
+	const signing = [
+		{
+			name: 'You sign',
+			text: 'A small tool on your own PC will show you the whole script and its targets, then sign them with a key the server never sees.'
+		},
+		{
+			name: 'The server delivers',
+			text: 'It will be able to hold a signed script back, but not to write one, change one or aim it at another machine.'
+		},
+		{
+			name: 'Each PC checks',
+			text: 'The agent will verify the signature, the target and the end date before anything runs, and refuse the rest.'
+		}
+	];
+	const questions = [
+		{
+			name: 'Can I use it now?',
+			text: 'Not on machines you care about. There is no release, and the development builds are unsigned and meant for disposable lab machines.'
+		},
+		{
+			name: 'Which Windows versions?',
+			text: 'The plan is x64 Windows 10 from version 1809, Windows 11, and Windows Server 2019 and later. So far the lab has covered Windows 10 21H2 and 22H2, Windows 11 and Server 2019. The server itself runs on Linux.'
+		},
+		{
+			name: 'What will it cost?',
+			text: 'Nothing. There is one edition with every feature in it, and no fee for each device. You supply the server.'
+		},
+		{
+			name: 'Has anyone outside reviewed its security?',
+			text: 'No. The project will audit itself in writing before 1.0, which is not the same thing, and this site will keep saying so until that changes.'
+		},
+		{
+			name: 'Does it include remote desktop?',
+			text: 'No. Version 1.0 will open RustDesk with one click and check that each machine points at your own relay.'
+		},
+		{
+			name: 'What else is it not?',
+			text: 'It is not an antivirus, a backup tool, a ticketing system or a way to manage phones, and no macOS or Linux agent is planned.'
 		}
 	];
 	const after = [
@@ -151,9 +195,10 @@
 			</picture>
 		</a>
 		<nav aria-label="Main">
-			<a href="#architecture">Architecture</a>
+			<a href="#today">Today</a>
 			<a href="#security">Security</a>
 			<a href="#roadmap">Roadmap</a>
+			<a href="#questions">Questions</a>
 			<a href="#source">Source</a>
 		</nav>
 		<a class="button small" href={tracker}>Build tracker {@render icon('external')}</a>
@@ -165,16 +210,20 @@
 		<div>
 			<a class="eyebrow stage" href="#status">In development</a>
 			<h1>
-				<span class="sr-only">OwnRMM — </span>Self-hosted RMM<br />for
-				<span class="accent">Windows.</span>
+				<span class="sr-only">OwnRMM — </span>A Windows RMM built for the day its
+				<span class="accent">server is hacked.</span>
 			</h1>
 			<p>
-				Open-source remote monitoring and management for small IT teams that want to host their own
-				server and pay no per-device fees.
+				Open-source remote monitoring and management that you host yourself. An RMM server can run
+				anything on every PC it manages. The goal here is that taking over the server is not enough
+				to take over the PCs.
+			</p>
+			<p class="note">
+				The checks that will enforce this are designed, not built yet. They come before version 1.0.
 			</p>
 			<div class="actions">
 				<a class="button primary" href={github}>{@render icon('branch')} View on GitHub</a>
-				<a class="button" href="#roadmap">See roadmap {@render icon('down')}</a>
+				<a class="button" href="#today">See what works {@render icon('down')}</a>
 			</div>
 		</div>
 		<picture>
@@ -203,7 +252,7 @@
 		<h2 id="today-heading">From inventory to alerts.</h2>
 		<p class="lead">
 			The server, Windows agent and console run together on lab machines with Windows 10, Windows 11
-			and Windows Server 2019. None of it is released yet.
+			and Windows Server 2019. Nothing is released yet.
 		</p>
 		<figure>
 			<picture>
@@ -227,6 +276,79 @@
 		</dl>
 	</section>
 
+	<section class="wrap block" id="defender" aria-labelledby="defender-heading">
+		<div class="split">
+			<div>
+				<p class="eyebrow">Also working today</p>
+				<h2 id="defender-heading">Defender settings that stay set.</h2>
+				<p class="lead">
+					Choose the Microsoft Defender protection and attack surface reduction rules once, as
+					policy. Every machine is then held to them, setting by setting.
+				</p>
+			</div>
+			<ul class="points">
+				{#each defender as item (item)}
+					<li>{item}</li>
+				{/each}
+			</ul>
+		</div>
+		<figure>
+			<picture>
+				<source srcset="/compliance-dark.png" media="(prefers-color-scheme: dark)" />
+				<img
+					src="/compliance-light.png"
+					width="1668"
+					height="1002"
+					alt="The console’s Defender compliance table for five machines: three compliant, one drifting and one failing. The failing one is open and shows that Group Policy, not OwnRMM, controls its cloud protection setting."
+				/>
+			</picture>
+			<figcaption>The console’s compliance table, shown with made-up machines.</figcaption>
+		</figure>
+	</section>
+
+	<section class="security" id="security" aria-labelledby="security-heading">
+		<div class="wrap block">
+			<div class="split">
+				<div>
+					<p class="eyebrow">Security model</p>
+					<h2 id="security-heading"><span id="contained">What if someone gets in?</span></h2>
+					<p class="lead">
+						An RMM runs commands with full system rights. So the design starts from one question: if
+						an attacker takes one part, what do they have?
+					</p>
+					<a class="text-link" href="{github}/blob/main/docs/spec/threat-model.md">
+						Read the threat model {@render icon('external')}
+					</a>
+				</div>
+				<dl class="rows">
+					{#each attacks as item (item.name)}
+						<div class={{ open: 'open' in item }}>
+							<dt>{item.name}</dt>
+							<dd>{item.text}</dd>
+						</div>
+					{/each}
+				</dl>
+			</div>
+			<div class="plan">
+				<p class="eyebrow">Planned for 1.0, not built yet</p>
+				<h3>How a hacked server will be stopped</h3>
+				<ol>
+					{#each signing as step (step.name)}
+						<li>
+							<strong>{step.name}</strong>
+							{step.text}
+						</li>
+					{/each}
+				</ol>
+				<p class="lead">
+					Agent updates, and any setting that weakens a PC’s protection, will need a signature too.
+					There will be limits: a hacked server could still read inventory, stop answering, and hold
+					back alerts and updates.
+				</p>
+			</div>
+		</div>
+	</section>
+
 	<section class="wrap block" id="architecture" aria-labelledby="arch-heading">
 		<p class="eyebrow">Architecture</p>
 		<h2 id="arch-heading">
@@ -246,37 +368,14 @@
 		</dl>
 	</section>
 
-	<section class="security" id="security" aria-labelledby="security-heading">
-		<div class="wrap split block">
-			<div>
-				<p class="eyebrow">Security model</p>
-				<h2 id="security-heading"><span id="contained">What if someone gets in?</span></h2>
-				<p class="lead">
-					An RMM runs commands with system privileges. The design limits what a stolen credential,
-					device or server can do.
-				</p>
-				<a class="text-link" href="{github}/blob/main/docs/spec/threat-model.md">
-					Read the threat model {@render icon('external')}
-				</a>
-			</div>
-			<dl class="rows">
-				{#each protections as item (item.name)}
-					<div>
-						<dt>{item.name}</dt>
-						<dd>{item.text}</dd>
-					</div>
-				{/each}
-			</dl>
-		</div>
-	</section>
-
 	<section class="wrap split block" id="roadmap" aria-labelledby="roadmap-heading">
 		<div>
 			<p class="eyebrow">Roadmap</p>
 			<h2 id="roadmap-heading">Built for Windows.</h2>
 			<p class="lead">
-				Version 1.0 must hold up against a server made deliberately hostile. It also needs a load
-				test, a security audit and at least 30 days alongside the tools it will replace.
+				Version 1.0 does not ship until a server made deliberately hostile fails to harm a PC. It
+				also needs a load test, a security audit and at least 30 days beside the tools it will
+				replace.
 			</p>
 			<a class="text-link" href={tracker}>Follow the build {@render icon('external')}</a>
 		</div>
@@ -285,7 +384,8 @@
 				<h2>Project status</h2>
 				<p>
 					<strong>There is nothing to install yet.</strong> Inventory, scripts, alerts and Defender
-					enforcement <a href="#today">work in the lab</a>. Windows Update comes next.
+					enforcement <a href="#today">work in the lab</a>. The agent can report missing Windows
+					updates; installing them in rings comes next.
 				</p>
 			</section>
 			<section id="does">
@@ -322,6 +422,19 @@
 		</div>
 	</section>
 
+	<section class="wrap block" id="questions" aria-labelledby="questions-heading">
+		<p class="eyebrow">Questions</p>
+		<h2 id="questions-heading">What a sysadmin would ask.</h2>
+		<dl class="parts answers">
+			{#each questions as item (item.name)}
+				<div>
+					<dt>{item.name}</dt>
+					<dd>{item.text}</dd>
+				</div>
+			{/each}
+		</dl>
+	</section>
+
 	<section class="band" id="source" aria-labelledby="source-heading">
 		<div class="wrap split block">
 			<div>
@@ -333,6 +446,9 @@
 						MIT License
 					</a>. Both repositories carry the same code.
 				</p>
+				<a class="text-link" href="{github}/blob/main/SECURITY.md">
+					Report a vulnerability {@render icon('external')}
+				</a>
 			</div>
 			<div class="repositories">
 				<a href={github}>github.com/dunamismax/ownrmm {@render icon('external')}</a>

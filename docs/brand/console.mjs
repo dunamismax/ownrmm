@@ -5,8 +5,9 @@
 //   (cd web && pnpm install --frozen-lockfile && pnpm build) && node docs/brand/console.mjs
 //
 // It serves web/build with web/scripts/serve-build.js, answers the console's requests itself, and
-// writes console-light.png and console-dark.png here and into site/static/. It needs web/'s
-// Playwright with its Chromium, and ImageMagick's `magick`.
+// writes console-*.png (the device list) and compliance-*.png (Defender compliance), light and
+// dark, here and into site/static/. It needs web/'s Playwright with its Chromium, and
+// ImageMagick's `magick`.
 
 import { execFileSync, spawn } from 'node:child_process';
 import { copyFileSync, rmSync } from 'node:fs';
@@ -38,7 +39,7 @@ const DEVICES = [
 	[0, 'EXAM-ROOM-02', '10.0.19045', 'standard', 0],
 	[0, 'XRAY-STATION', '10.0.19044', 'critical', 0],
 	[1, 'RECEPTION-01', '10.0.26300', 'standard', 0],
-	[1, 'OFFICE-LAPTOP', '10.0.26300', 'standard', 190],
+	[1, 'OFFICE-LAPTOP', '10.0.26300', 'standard', 45],
 	[1, 'FILE-SERVER', '10.0.17763', 'critical', 0]
 ].map(([site, hostname, os_version, ring, away], index) => ({
 	id: `dddddddd-dddd-4ddd-8ddd-${String(index + 1).padStart(12, '0')}`,
@@ -55,7 +56,115 @@ const DEVICES = [
 	revoked_ms: null
 }));
 
+// What each machine reports for the same Defender policy: 18 settings, and how they differ.
+const STATES = [
+	'not_applicable',
+	'not_enforced',
+	'defender_off',
+	'managed_elsewhere',
+	'not_auditable',
+	'error',
+	'compliant',
+	'repaired',
+	'drift'
+];
+const statesOf = (some) =>
+	Object.fromEntries(STATES.map((state) => [state, some[state] ?? 0]));
+const differs = (setting, state, desired, actual, owner = null, reason = null) => ({
+	setting,
+	state,
+	reason,
+	owner,
+	desired,
+	actual,
+	unmet_dependencies: []
+});
+const FINDINGS = {
+	'EXAM-ROOM-02': [
+		'drifting',
+		[differs('network_protection', 'repaired', 'block', 'block', null, 'value_mismatch')]
+	],
+	'RECEPTION-01': [
+		'failing',
+		[differs('cloud_protection', 'managed_elsewhere', 'high', 'default', 'group_policy')]
+	]
+};
+// Fewer machines than the device list, so that the picture is no taller than it is wide.
+const LEFT_OUT = ['FRONT-DESK-02', 'EXAM-ROOM-01', 'XRAY-STATION'];
+const COMPLIANCE = DEVICES.filter(({ hostname }) => !LEFT_OUT.includes(hostname)).map((device) => {
+	const [status, differing] = FINDINGS[device.hostname] ?? ['compliant', []];
+	const heard = Math.min(device.last_seen_ms, NOW - 6 * MINUTE);
+	const counts = { compliant: 18 - differing.length };
+	for (const field of differing) counts[field.state] = (counts[field.state] ?? 0) + 1;
+	return {
+		tenant_id: TENANT,
+		tenant_name: 'Harbour Clinic',
+		site_id: device.site_id,
+		site_name: SITES.find((site) => site.id === device.site_id).name,
+		device_id: device.id,
+		hostname: device.hostname,
+		ring: device.ring,
+		connected: device.connected,
+		last_seen_ms: device.last_seen_ms,
+		revoked_ms: null,
+		status,
+		stale_reason: null,
+		unknown_reason: null,
+		drift_interval_minutes: 30,
+		stale_after_ms: 66 * MINUTE,
+		last_observation_received_ms: heard,
+		last_observation_collected_ms: heard - 1_000,
+		last_observation_time_source: 'server_estimate',
+		policy_sha256_matches: true,
+		defender_running_mode: 'active',
+		tamper_protected: false,
+		tamper_protection_source: null,
+		signature_age_hours: 3,
+		signature_never_updated: false,
+		owners: differing.flatMap((field) => (field.owner === null ? [] : [field.owner])),
+		df56_counts: statesOf(counts),
+		differing_count: differing.length,
+		differing_fields: differing
+	};
+});
+const countOf = (devices) => {
+	const with_ = (status) => devices.filter((device) => device.status === status).length;
+	return {
+		total_devices: devices.length,
+		compliant: with_('compliant'),
+		drifting: with_('drifting'),
+		failing: with_('failing'),
+		not_applicable: with_('not_applicable'),
+		stale: with_('stale'),
+		unknown: with_('unknown'),
+		df56: Object.fromEntries(
+			STATES.map((state) => [
+				state,
+				devices.filter((device) => device.df56_counts[state] > 0).length
+			])
+		)
+	};
+};
+const TENANT_NAME = { tenant_id: TENANT, tenant_name: 'Harbour Clinic' };
+
 const ANSWERS = [
+	[
+		/\/compliance\/defender$/,
+		{
+			evaluated_at_ms: NOW,
+			totals: countOf(COMPLIANCE),
+			tenants: [{ ...TENANT_NAME, counts: countOf(COMPLIANCE) }],
+			sites: SITES.map((site) => ({
+				...TENANT_NAME,
+				site_id: site.id,
+				site_name: site.name,
+				counts: countOf(COMPLIANCE.filter((device) => device.site_id === site.id))
+			})),
+			sites_truncated: false,
+			devices: COMPLIANCE,
+			next_cursor: null
+		}
+	],
 	[
 		/\/api\/v1\/session$/,
 		{
@@ -78,6 +187,25 @@ const ANSWERS = [
 	[/\/tenants\/[^/]+\/devices$/, pageOf(DEVICES)]
 ];
 
+// The file's name, the page's address, a text that shows the page has its data, and what to
+// photograph once it has.
+const PICTURES = [
+	['console', '/devices', '8 shown', (page) => page],
+	[
+		'compliance',
+		'/compliance',
+		'Showing 5 matching devices',
+		async (page) => {
+			await page
+				.getByRole('row', { name: /RECEPTION-01/ })
+				.getByRole('button', { name: 'Show 1 diff' })
+				.click();
+			await page.mouse.move(0, 0);
+			return page.locator('.table-scroll').first();
+		}
+	]
+];
+
 const server = spawn(process.execPath, ['scripts/serve-build.js'], {
 	cwd: resolve(ROOT, 'web'),
 	env: { ...process.env, PORT: String(PORT), OWNRMM_CONSOLE_TLS: '' },
@@ -90,31 +218,42 @@ try {
 		await sleep(100);
 	}
 	const browser = await chromium.launch();
-	for (const colorScheme of ['light', 'dark']) {
-		const page = await browser.newPage({
-			colorScheme,
-			viewport: { width: 1280, height: 950 },
-			deviceScaleFactor: 1.5,
-			locale: 'en-US',
-			timezoneId: 'UTC'
-		});
-		await page.clock.setFixedTime(NOW);
-		await page.route('**/api/**', (route) => {
-			const { pathname } = new URL(route.request().url());
-			const answer = ANSWERS.find(([path]) => path.test(pathname))?.[1];
-			if (answer === undefined) console.error(`no made-up answer for ${pathname}`);
-			return answer === undefined
-				? route.fulfill({ status: 404, json: { error: 'not_found' } })
-				: route.fulfill({ json: answer });
-		});
-		await page.goto(`${BASE}/devices`);
-		await page.getByText('8 shown').waitFor();
-		const name = `console-${colorScheme}.png`;
-		const raw = resolve(HERE, `raw-${name}`);
-		await page.screenshot({ path: raw });
-		execFileSync('magick', [raw, '-strip', '-dither', 'None', '-colors', '128', `PNG8:${resolve(HERE, name)}`]);
-		rmSync(raw);
-		copyFileSync(resolve(HERE, name), resolve(ROOT, 'site/static', name));
+	for (const [picture, path, ready, subject] of PICTURES) {
+		for (const colorScheme of ['light', 'dark']) {
+			const page = await browser.newPage({
+				colorScheme,
+				viewport: { width: 1280, height: 950 },
+				deviceScaleFactor: 1.5,
+				locale: 'en-US',
+				timezoneId: 'UTC'
+			});
+			await page.clock.setFixedTime(NOW);
+			await page.route('**/api/**', (route) => {
+				const { pathname } = new URL(route.request().url());
+				const answer = ANSWERS.find(([known]) => known.test(pathname))?.[1];
+				if (answer === undefined) console.error(`no made-up answer for ${pathname}`);
+				return answer === undefined
+					? route.fulfill({ status: 404, json: { error: 'not_found' } })
+					: route.fulfill({ json: answer });
+			});
+			await page.goto(`${BASE}${path}`);
+			await page.getByText(ready).first().waitFor();
+			const name = `${picture}-${colorScheme}.png`;
+			const raw = resolve(HERE, `raw-${name}`);
+			await (await subject(page)).screenshot({ path: raw });
+			execFileSync('magick', [
+				raw,
+				'-strip',
+				'-dither',
+				'None',
+				'-colors',
+				'128',
+				`PNG8:${resolve(HERE, name)}`
+			]);
+			rmSync(raw);
+			copyFileSync(resolve(HERE, name), resolve(ROOT, 'site/static', name));
+			await page.close();
+		}
 	}
 	await browser.close();
 } finally {

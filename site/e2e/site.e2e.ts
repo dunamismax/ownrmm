@@ -28,16 +28,22 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			// What the step asks the page to say: what it is, its status, the architecture, the source.
 			for (const name of [
 				'From inventory to alerts.',
+				'Defender settings that stay set.',
 				'Status',
 				'Still to build for 1.0',
 				'After version 1.0',
 				'Architecture',
 				'What if someone gets in?',
+				'What a sysadmin would ask.',
 				'Source'
 			]) {
 				await expect(page.getByRole('heading', { level: 2, name })).toBeVisible();
 			}
 			await expect(page.getByText('There is nothing to install yet.')).toBeVisible();
+			// The containment promise is a goal until the hostile-server tests pass (D-29), and the page
+			// says so where it states the goal and where it explains the plan.
+			await expect(page.getByText('are designed, not built yet')).toBeVisible();
+			await expect(page.getByText('Planned for 1.0, not built yet')).toBeVisible();
 			// A link to the site names its one origin, and its preview is the site's own social card.
 			await expect(page.locator('link[rel="canonical"]')).toHaveAttribute(
 				'href',
@@ -86,7 +92,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
 			expect(images.map((image) => image.src)).toEqual([
 				`/wordmark-${colorScheme}.svg`,
 				`/hero-${colorScheme}.svg`,
-				`/console-${colorScheme}.png`
+				`/console-${colorScheme}.png`,
+				`/compliance-${colorScheme}.png`
 			]);
 			for (const image of images) expect(image.width, image.src).toBeGreaterThan(0);
 
@@ -131,8 +138,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
 				const hash = await link.getAttribute('href');
 				await expect(page.locator(hash ?? '')).toHaveCount(1);
 			}
-			await page.getByRole('link', { name: 'See roadmap' }).click();
-			await expect(page.locator('#roadmap-heading')).toBeInViewport();
+			await page.getByRole('link', { name: 'See what works' }).click();
+			await expect(page.locator('#today-heading')).toBeInViewport();
 			await page.locator('summary').click();
 			expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(
 				320
@@ -155,6 +162,8 @@ test('every response carries the security headers, and a path with no file is a 
 		'/hero-dark.svg',
 		'/console-light.png',
 		'/console-dark.png',
+		'/compliance-light.png',
+		'/compliance-dark.png',
 		'/social-card.png',
 		'/robots.txt'
 	]) {

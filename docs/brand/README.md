@@ -18,6 +18,7 @@ Three blue facets form an open cube around a hexagonal centre. The gaps separate
 | `banner-light.svg`, `banner-dark.svg` | The wordmark beside the same illustration | The top of the README |
 | `social-card.svg`, `social-card.png` | 1200 × 630 link preview | GitHub's social preview, uploaded by hand under the repository's settings; the site's `og:image`, copied into `site/static/` |
 | `console-light.png`, `console-dark.png` | The console's device list with made-up machines | The site and the README; copied into `site/static/` |
+| `compliance-light.png`, `compliance-dark.png` | The console's Defender compliance table with made-up machines | The site; copied into `site/static/` |
 
 `favicon.ico` (16, 32 and 48 px) and `apple-touch-icon.png` are written straight into `site/static/` and `web/static/`, and `social-card.png` is copied into `site/static/`. Each light and dark pair is chosen by the reader's colour scheme with `<picture>` and `prefers-color-scheme`, which needs no script.
 
@@ -44,15 +45,15 @@ node docs/brand/draw.mjs
 
 It needs Node (the version in `site/.node-version`), `rsvg-convert` (librsvg) and ImageMagick's `magick`. The social card's text is set in JetBrains Mono, which must be installed for `rsvg-convert` to find it; no font is committed, and nothing else uses one. Check the result by eye, in both schemes, before committing every file it changed.
 
-## Taking the console's picture again
+## Taking the console's pictures again
 
-[console.mjs](console.mjs) photographs the built console and answers its requests with made-up data. No server, database or real machine is involved. Run it when the device page changes, from the repository root:
+[console.mjs](console.mjs) photographs the built console and answers its requests with made-up data. No server, database or real machine is involved. Run it when the device or compliance page changes, from the repository root:
 
 ```sh
 (cd web && pnpm install --frozen-lockfile && pnpm build) && node docs/brand/console.mjs
 ```
 
-It needs the Chromium that `web/` installs for Playwright, and `magick`. The tenant, machines and people in it are invented. Keep it that way: a real hostname never goes in a picture. If the description of the picture changes, change its `alt` text in the README and on the site too.
+It needs the Chromium that `web/` installs for Playwright, and `magick`. The tenant, machines and people in it are invented. Keep it that way: a real hostname never goes in a picture. If what a picture shows changes, change its `alt` text on the site too, and in the README for the device list.
 
 ## Licenses
 
