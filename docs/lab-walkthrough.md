@@ -496,7 +496,7 @@ Record the following after completing (or stopping during) a walkthrough. For `P
 
 ```markdown
 - **Date / Revision:** YYYY-MM-DD / `<server-commit>` / agent CI run `<run-id>` (`sha256=<first-12>...`)
-- **Evaluator type:** Cold session (`P1.10b`) | Owner (`P1.10`) | Approved outside evaluator (`P1.10`, `Q-43`)
+- **Evaluator type:** Cold session (`P1.10b`) | Fresh session working through the screen (`P1.10`, `Q-115`) | Owner (`P1.10`) | Approved outside evaluator (`P1.10`, `Q-43`)
 - **Lab VM OS(es) tested:** e.g. Windows 10 Pro 22H2 (x64), Windows 11 Pro 26H2 (x64)
 - **Completed end-to-end?** Yes / No (if No, exact step where stopped)
 - **Elapsed time to first inventory:** `<mm:ss>` (from `install.ps1` start to all 7 sections visible in console)

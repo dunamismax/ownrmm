@@ -230,7 +230,7 @@ A client can hold a connection at three points without being served: before a re
 - **Body.** The deadline is for the whole body and starts when the request passes the guard: a body that keeps arriving a byte at a time does not move it. Bytes that have already arrived are read, late or not, so the server gives up only when it would otherwise wait. A request that gave way, or ran out of time, is answered and its connection closed, because what is left of its body is never read. Only a request that carried the proxy's mark gets this far.
 - **Upgrade.** A handler upgrades a connection through `listener::Connection::upgrade` and through nothing else. The upgraded connection is the same connection, in the same task: it still counts against the listener's connection bound, and a shutdown still ends it. It is *in progress* until its handler says it is complete (`Pending::established`), which for `GET /v1/agent/channel` happens only after `welcome` is written (`P1.3e`). While in progress it is held to the deadline (`agent_upgrade_timeout` 12 s on the agent listener, giving a 2-second margin over `PR-43`'s 10 s `4408` close per `PR-161`) and the bound (`agent_upgrades` 4,096); once complete it is held to its protocol's own rules (`PR-63` silence timer, frame bounds, and `bye` + `1012` at graceful shutdown).
 - **A password hash keeps its turn until it is computed.** A blocking worker cannot be stopped, so a hash that has begun runs to its end. The turn goes into the worker with the work and comes back when the worker has finished. A client that hangs up while its password is being hashed therefore frees nothing, and the number of workers hashing never passes the limit.
-- **The sums.** On each listener the three stage bounds together are fewer than its connections (1,024 + 256 + 4,096 of 8,192; 128 + 64 + 32 of 512), so with every stage held to its last place the listener still accepts. What is left on the agent listener, 2,816, holds the 2,500 channels 1.0 is proven with (D-23); `P6.1` measures whether these numbers survive a reconnect storm.
+- **The sums.** On each listener the three stage bounds together are fewer than its connections (1,024 + 256 + 4,096 of 8,192; 128 + 64 + 32 of 512), so with every stage held to its last place the listener still accepts. What is left on the agent listener, 2,816, holds the 500 channels 1.0 is proven with (D-23) and the 2,500 of `P17.2`; `P6.1` measures whether these numbers survive a reconnect storm.
 - **A fourth wait, with another rule.** A request that waits for its operator's turn ([section 14](#a-turn-before-a-connection)) is being answered, and holds a connection to the operator listener while it waits: 128 of them at most, which with the three stages are 352 of the listener's 512. At that bound, and at an operator's own 24, it is the newcomer that is refused, and not the one that has waited longest: there the order is the point, and the one that has waited longest is next. `mt_95_the_bounds_of_a_turn_are_the_documented_ones_and_stand_in_their_relations` holds the three numbers, the sum, and that 24 is more than twice the account's sign-in limit.
 - **The log** says `stage_full`, with the listener, the stage and how many gave way, at most once in ten seconds for one stage on one listener.
 
@@ -310,7 +310,7 @@ Stated plainly, so that nobody assumes more than is there.
 - **An ended session's row stays** in `sessions`. Nothing deletes old rows yet; `P6.3` adds the sweep. A row is one sign-in, which the limits bound.
 - **A password is not checked against any list of known passwords.** The rule is its length, 12 to 128 bytes, and it is never the only factor.
 - **A stored password hash keeps the parameters it was made with.** If the parameters of [section 15](#15-secrets-at-rest) are raised, a hash is not made again until its operator next changes their password.
-- **The loopback rule does not fit a container.** The Docker Compose kit (`P5.3`) puts the proxy and the server in two containers, where the server cannot listen on loopback. That step must add an explicit setting for it; until then the server only runs behind a proxy on the same host.
+- **The loopback rule does not fit a container.** The Docker Compose kit (`P5.3`) puts the proxy and the server in two containers, where the server cannot listen on loopback. `P5.3a` first tries one network namespace for both, which keeps loopback. Only if that cannot work does the step add an explicit setting, with the owner's approval. Until then the server only runs behind a proxy on the same host.
 
 ## 11. Sign-in
 
@@ -781,7 +781,7 @@ Report a vulnerability in private, through GitHub's private vulnerability report
 
 
 - Say what you found, how to reproduce it on a lab instance, and what it lets someone do. A report needs no exploit.
-- Do not test against an instance or a machine that is not yours. OwnRMM's agent runs as `SYSTEM` and `root`.
+- Do not test against an instance or a machine that is not yours. OwnRMM's agent runs as `SYSTEM`.
 - There is no bug bounty. Reports are read by the project's owner, and a fix is credited to the reporter in its advisory unless they ask otherwise.
-- OwnRMM is before 1.0 and has had no security audit (`P6.2`). [threat-model.md](spec/threat-model.md) says what it is built to resist and what remains.
+- OwnRMM is before 1.0 and has had no security audit (`P6.2`) and no outside review (Q-139). [threat-model.md](spec/threat-model.md) says what it is built to resist and what remains.
 

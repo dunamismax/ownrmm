@@ -4,7 +4,7 @@ The working manual for every coding agent and contributor. Read this file first,
 
 > **No AI attribution, ever.** Commit messages, tags, release notes, code, comments, docs and file headers never mention Claude, Anthropic, ChatGPT, OpenAI, Gemini or any other AI tool. No `Co-Authored-By` trailers, no "Generated with ..." lines, no tool signatures. Use the configured git identity and never change git config. Re-read every commit message before committing and strip anything your tooling added.
 
-> **This software runs commands as `SYSTEM` and `root` on other people's computers.** A mistake here is not a failed page load: it is a clinic's workstation rebooting mid-appointment, or an attacker with a whole fleet. Development builds talk only to lab machines. No enrollment token, device key, operator credential or signing key is ever written into this repository, a log, a commit message or a chat. When a rule in [§8](#8-conventions-and-invariants) or [§11](#11-security-baseline) is in your way, the rule stays and you ask the owner.
+> **This software runs commands as `SYSTEM` on other people's computers.** A mistake here is not a failed page load: it is a clinic's workstation rebooting mid-appointment, or an attacker with a whole fleet. Development builds talk only to lab machines. No enrollment token, device key, operator credential or signing key is ever written into this repository, a log, a commit message or a chat. When a rule in [§8](#8-conventions-and-invariants) or [§11](#11-security-baseline) is in your way, the rule stays and you ask the owner.
 
 ## 1. What OwnRMM is
 
@@ -87,7 +87,7 @@ ownrmm-proto          pure: wire types, Ed25519 sign/verify, manifests, WebAuthn
    │       ├──▶ ownrmm-server     server binary (axum + hyper + tokio)
    │       └──▶ ownrmm-cli        operator tool (offline signer needs no DB/network)
    └──▶ ownrmm-agent-core   agent loop, rustls TLS 1.3, job journal, OS traits, simulated driver
-           └──▶ ownrmm-agent      agent binary + src/os/{windows,macos,linux}: sole crate with `unsafe`
+           └──▶ ownrmm-agent      agent binary + src/os/windows: sole crate with `unsafe`
 ```
 
 Workspace rules checked by `scripts/check-workspace.sh`:
@@ -269,7 +269,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for scoped manuals.
 | `docs/build-history.md` | Finished steps/phases & older handoffs. **Do not read** during normal work; paste newest first at marker |
 | [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) | Project overview, dev setup/testing, reporting a vulnerability. When a step ships something the README or `site/` lists as still to build, move it to the built list in the same commit |
 | [licenses/](licenses/) | `rust-crates.md`, `web-packages.md`, `agent-dependencies.md`, `brand.md` |
-| [docs/spec/](docs/spec/) | `threat-model.md` (`TM-n`), `protocol.md` (`PR-n`), `multi-tenancy.md` (`MT-n`), `operator-accounts.md` (`OA-n`), `defender-baseline.md` (`DF-n`) + sources, `inventory.md` (`IN-n`), `alerting.md` (`AL-n`), `patching.md` (`WU-n`), `terminal.md` (`RT-n`); future: `software.md`, `baselines.md` |
+| [docs/spec/](docs/spec/) | `threat-model.md` (`TM-n`), `protocol.md` (`PR-n`), `multi-tenancy.md` (`MT-n`), `operator-accounts.md` (`OA-n`), `defender-baseline.md` (`DF-n`) + sources, `inventory.md` (`IN-n`), `alerting.md` (`AL-n`), `patching.md` (`WU-n`), `terminal.md` (`RT-n`), `remote-access-catalog.md`; after 1.0: `baselines.md`, `software.md`, `tools.md`, `monitoring.md`, `integrations.md`, `hardening.md` |
 | [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md) | Tables/locks/plans/sizes; enforced server security bounds/routes/headers/idle budgets |
 | [docs/design.md](docs/design.md), [docs/brand/](docs/brand/README.md) | Console tokens/contrast (`tokens.spec.ts` parity) and brand generator (`node docs/brand/draw.mjs`); `node docs/brand/console.mjs` retakes the console screenshots with made-up data |
 | [docs/lab-walkthrough.md](docs/lab-walkthrough.md), [installer/windows/README.md](installer/windows/README.md) | Lab-only Windows walkthrough for evaluators (`P1.10`); the unsigned install and uninstall scripts (`P1.6h`) |
@@ -297,4 +297,4 @@ Write plainly in short sentences; state facts with sources and mark anything unv
 
 ## 15. Context7 documentation lookup
 
-Use Context7 MCP for libraries, frameworks, SDKs and tools (axum, tokio, sqlx, rustls, `windows`/`windows-sys`, SvelteKit 3, Svelte 5 runes, Tailwind 4, Playwright, Caddy, WiX); skip for pure internal refactoring. Call `resolve-library-id`, pick the best authoritative match, call `query-docs` with specific questions, and implement against our pinned version. For operating systems (WUA, Defender, Windows services, `launchd`, `softwareupdate`), read primary vendor docs and cite the page in the spec.
+Use Context7 MCP for libraries, frameworks, SDKs and tools (axum, tokio, sqlx, rustls, `windows`/`windows-sys`, SvelteKit 3, Svelte 5 runes, Tailwind 4, Playwright, Caddy, WiX); skip for pure internal refactoring. Call `resolve-library-id`, pick the best authoritative match, call `query-docs` with specific questions, and implement against our pinned version. For Windows itself (WUA, Defender, services), read primary vendor docs and cite the page in the spec.

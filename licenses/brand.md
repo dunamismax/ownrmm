@@ -4,7 +4,7 @@ What the artwork in [docs/brand/](../docs/brand/README.md), `site/static/` and `
 
 The mark, the wordmark, the icons and the illustrations are original to OwnRMM, drawn as SVG shapes by `docs/brand/draw.mjs`, and released under the MIT License. They contain no font, image or icon set from anyone else.
 
-`console-light.png` and `console-dark.png`, in `docs/brand/` and `site/static/`, are pictures of OwnRMM's own console with invented data, taken by `docs/brand/console.mjs`. Their text is rendered in the fonts of the Mac they were taken on, and no font file is committed or served.
+`console-light.png`, `console-dark.png`, `compliance-light.png` and `compliance-dark.png`, in `docs/brand/` and `site/static/`, are pictures of OwnRMM's own console with invented data, taken by `docs/brand/console.mjs`. Their text is rendered in the fonts of the Mac they were taken on, and no font file is committed or served.
 
 | Work | Version | License | Where it appears | Shipped |
 | --- | --- | --- | --- | --- |

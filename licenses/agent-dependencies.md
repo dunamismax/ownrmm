@@ -1,6 +1,6 @@
 # The agent's dependencies, and why each is there
 
-Every crate in the agent's dependency tree runs as `SYSTEM` or `root` on every managed computer. So each **direct** dependency of `ownrmm-agent-core` or `ownrmm-agent` is listed here with the reason the agent needs it and what was considered instead, and the tree is kept as small as the work allows ([AGENTS.md](../AGENTS.md#3-autonomy-and-owner-gates)). Versions and licenses are in [rust-crates.md](rust-crates.md).
+Every crate in the agent's dependency tree runs as `SYSTEM` on every managed computer. So each **direct** dependency of `ownrmm-agent-core` or `ownrmm-agent` is listed here with the reason the agent needs it and what was considered instead, and the tree is kept as small as the work allows ([AGENTS.md](../AGENTS.md#3-autonomy-and-owner-gates)). Versions and licenses are in [rust-crates.md](rust-crates.md).
 
 Add the row in the commit that adds the dependency. A dependency with no row here does not go in.
 
@@ -22,7 +22,7 @@ Five, since `P1.6c` (2026-12-15); `windows-sys` is linked on Windows targets onl
 
 | Provider | Why the agent needs it | What it brings in | What it asks of a build |
 | --- | --- | --- | --- |
-| `aws-lc-rs` | Every primitive of a TLS 1.3 connection, with the post-quantum hybrid key exchange X25519MLKEM768 offered first. It is the provider `rustls` builds with by default | Linked: `aws-lc-rs` and `aws-lc-sys`, which is AWS-LC's C and assembly source (a 9.8 MB crate). At build time: `cc`, `cmake`, `dunce`, `find-msvc-tools`, `jobserver`, `pkg-config`, `shlex` | A C compiler on every target (clang, for `aarch64-pc-windows-msvc`, by its own guide). For `x86_64-pc-windows-msvc`, the NASM assembler: [.cargo/config.toml](../.cargo/config.toml) refuses the 26 object files that ship assembled inside the crate (Q-92 in `BUILD.md`), and its search for an AWS-LC installed on the build machine |
+| `aws-lc-rs` | Every primitive of a TLS 1.3 connection, with the post-quantum hybrid key exchange X25519MLKEM768 offered first. It is the provider `rustls` builds with by default | Linked: `aws-lc-rs` and `aws-lc-sys`, which is AWS-LC's C and assembly source (a 9.8 MB crate). At build time: `cc`, `cmake`, `dunce`, `find-msvc-tools`, `jobserver`, `pkg-config`, `shlex` | A C compiler on every target (clang, for `aarch64-pc-windows-msvc`, by its own guide). For `x86_64-pc-windows-msvc`, the NASM assembler: [.cargo/config.toml](../.cargo/config.toml) refuses the 26 object files that ship assembled inside the crate (Q-92 in `docs/decisions.md`), and its search for an AWS-LC installed on the build machine |
 
 ### How it was chosen
 
@@ -49,7 +49,7 @@ Why `aws-lc-rs`, though it is about 1 MB larger on Windows and takes about twice
 - **It has post-quantum key exchange,** and `ring` has none.
 - **On Windows x86-64 it is assembled from source.** A build of `ring` from the registry always links 12 object files that ship already assembled inside the crate (`pregenerated/*-x86_64-nasm.o`), and its `build.rs` has no switch that assembles their source instead. `aws-lc-sys` assembles its own with NASM, as it did in CI.
 
-What it costs, and what a later step watches: the size and the build time above; seven build-time crates against three; the two build settings; and a first message that no longer fits one packet, which some inspecting middleboxes mishandle (Q-93 in `BUILD.md`, for `P1.5b` to test).
+What it costs, and what a later step watches: the size and the build time above; seven build-time crates against three; the two build settings; and a first message that no longer fits one packet, which some inspecting middleboxes mishandle (Q-93 in `docs/decisions.md`, for `P1.5b` to test).
 
 ## Reaching the agent through `ownrmm-proto`
 

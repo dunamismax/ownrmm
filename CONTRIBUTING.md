@@ -4,7 +4,7 @@ How to set up a development machine from nothing and run every check. Read [AGEN
 
 OwnRMM is MIT licensed ([LICENSE](LICENSE)). By contributing you agree that your work is distributed under it. OwnRMM is written clean-room: do not read, copy or translate the source of any other RMM or remote-support product while working on it ([AGENTS.md](AGENTS.md#8-conventions-and-invariants)).
 
-> **This software runs commands as `SYSTEM` and `root` on other people's computers.** Development builds talk only to lab machines. Never put a token, a key or a real hostname in this repository, a log or a commit message.
+> **This software runs commands as `SYSTEM` on other people's computers.** Development builds talk only to lab machines. Never put a token, a key or a real hostname in this repository, a log or a commit message.
 
 ## What you need
 

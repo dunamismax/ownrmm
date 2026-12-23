@@ -136,7 +136,7 @@ Phases and steps keep the numbers they had, because specs, code and history name
 
 *Release 1.3.* What a sysadmin does every day without disturbing the person at the desk, and what they do when a machine looks compromised.
 
-- [ ] **P10.1 · Background tools** · Track P, D, S, A, W · Depends on: P1.4, P4.6, P4.7
+- [ ] **P10.1 · Background tools** · Track P, D, S, A, W · Depends on: P1.4 (closed), P4.6, P4.7
   - Spec: TM-16, TM-18, TM-23, TM-35, TM-40; MT-80, MT-95, MT-98; PR-149, PR-152; `docs/spec/tools.md`. Touches: tool frames and per-tool views.
   - Sessions, in this order: a. one session for each tool; b. the role matrix.
   - [ ] The tools:
@@ -150,7 +150,7 @@ Phases and steps keep the numbers they had, because specs, code and history name
   - [ ] Several of these can run code: an uploaded file, a service's program, a registry value. The spec lists each one. In signed-script mode each is signed like a script or refused, and the hostile-server test tries every one.
   - [ ] Policy names each tool separately. Tests cover a permission lost while a tool is in use, a handle from another device (which is refused), a result that hits its bound, and cleanup.
 
-- [ ] **P10.2 · Custom fields, saved filters and Wake-on-LAN** · Track P, D, S, A, W · Depends on: P7.1, P1.4, P2.7
+- [ ] **P10.2 · Custom fields, saved filters and Wake-on-LAN** · Track P, D, S, A, W · Depends on: P7.1, P1.4 (closed), P2.7 (closed)
   - Spec: TM-15, TM-23, TM-24; MT-80, MT-95, MT-98; PR-149, PR-152; `docs/spec/tools.md`. Touches: fields, filters and wake relay.
   - Sessions, in this order: a. custom fields; b. saved filters; c. the Wake-on-LAN relay.
   - [ ] Each tenant has its own custom fields, typed as text, number, date, choice or flag. Only a script's declared output or an operator writes a custom field. Custom fields are shown and filtered in the fleet table, and monitors can use them.
@@ -216,7 +216,7 @@ Phases and steps keep the numbers they had, because specs, code and history name
   - [ ] `ownrmm-cli` and a PowerShell module both work over the public API.
   - [ ] A test tries every permitted action with an expired token, a revoked scope, a foreign tenant and a step-up requirement. It shows that no unattended credential can stand in for a person's proof.
 
-- [ ] **P12.5 · The security event stream** · Track P, D, S, W · Depends on: P2.6
+- [ ] **P12.5 · The security event stream** · Track P, D, S, W · Depends on: P2.6 (closed)
   - Spec: TM-32, TM-34, TM-37, TM-38; MT-80, MT-95, MT-98; `docs/spec/integrations.md`. Touches: channel adapters and event delivery.
   - Sessions, in this order: a. signed webhooks; b. the SIEM stream; c. Microsoft Teams.
   - [ ] Microsoft Teams joins `P2.6`'s alert channels through a Workflows webhook (Microsoft retired Office 365 connectors in 2026).
@@ -238,7 +238,7 @@ Phases and steps keep the numbers they had, because specs, code and history name
   - [ ] A tenant's whole data (devices, inventory, history, policies, scripts, alerts and the audit chain) exports to a documented open format. `ownrmm-cli` verifies the audit chain in the export. Leaving OwnRMM is easy.
   - [ ] A test applies the same snapshot twice and shows that the second diff is empty. It shows that an apply is refused when it names another tenant's IDs, and when its preview is stale. It verifies the exported chains, and checks that credentials are left out of the export and that redactions hold.
 
-- [ ] **P12.7 · The reviewed script library** · Track P, D, S, A, W, O · Depends on: P1.4, P4.6
+- [ ] **P12.7 · The reviewed script library** · Track P, D, S, A, W, O · Depends on: P1.4 (closed), P4.6
   - Spec: TM-17, TM-42, TM-46, TM-50; MT-80, MT-95, MT-98; PR-149, PR-152; `docs/spec/integrations.md`. Touches: script fixtures and signed catalog.
   - Sessions: (a) one review per script, then (b) the manifest, then (c) the import.
   - [ ] Scripts live in the repository under the MIT license. Each has typed parameters, a test on lab machines and a review by someone who did not write it. Each release lists every script's hash in a manifest. The manifest is signed as releases are (D-12), under a signature purpose of its own (PR-20).

@@ -6,7 +6,7 @@ What OwnRMM protects, who attacks it, where the trust boundaries are, what an at
 
 **How to read it.** A control has an identifier (`TM-1`, `TM-2`, ...) that never changes and is never reused. Each names the step that builds it and the test or check that proves it. When that test is written it carries the control's identifier in its name or its first comment, so `grep TM-17` finds the proof; a control with no passing proof is an open finding at `P6.2`. Rules in the other specs are cited as `PR-n` ([protocol.md](protocol.md)) and `MT-n` ([multi-tenancy.md](multi-tenancy.md)).
 
-**What it rests on.** The settled decisions D-5 and D-10 to D-17, the risks R-3 to R-7 and R-10, and the answers Q-4, Q-7, Q-9 to Q-11, Q-17 and Q-19 in [BUILD.md](../../BUILD.md#settled-decisions), and the security baseline in [AGENTS.md](../../AGENTS.md#11-security-baseline).
+**What it rests on.** The settled decisions D-5 and D-10 to D-17, the risks R-3 to R-7 and R-10, and the answers Q-4, Q-7, Q-9 to Q-11, Q-17 and Q-19 in [BUILD.md](../../BUILD.md#settled-decisions) and [decisions.md](../decisions.md), and the security baseline in [AGENTS.md](../../AGENTS.md#11-security-baseline).
 
 Contents: [1. What is protected](#1-what-is-protected) · [2. Who attacks](#2-who-attacks) · [3. Trust boundaries](#3-trust-boundaries) · [4. Controls](#4-controls) · [5. What each compromise is worth](#5-what-each-compromise-is-worth) · [6. What remains](#6-what-remains) · [7. Assumptions](#7-assumptions) · [Second pass](#second-pass) · [Review amendments](#review-amendments--2026-12-12)
 
@@ -16,7 +16,7 @@ Contents: [1. What is protected](#1-what-is-protected) · [2. Who attacks](#2-wh
 
 In order of what their loss would cost:
 
-1. **The managed machines.** The agent runs as `SYSTEM` or `root` on every one. Whoever can make agents run code owns the fleet: every clinic workstation, every file on it, every credential typed into it. This is the asset every other one is measured against.
+1. **The managed machines.** The agent runs as `SYSTEM` on every one. Whoever can make agents run code owns the fleet: every clinic workstation, every file on it, every credential typed into it. This is the asset every other one is measured against.
 2. **What the agent is.** The program installed on each machine. An attacker who can replace it keeps the fleet through every clean-up short of reinstalling each machine.
 3. **Each machine's protection.** Defender's settings, its exclusions, and Windows updates. Weakening them quietly is how an attacker prepares a machine for something else.
 4. **Each tenant's data.** Inventory (software, local administrators, addresses), compliance gaps, script bodies and their output (which can hold personal or clinical data, Q-11), alerts, and the audit log. To an attacker the inventory and the compliance gaps are a map of where to go next.
@@ -187,7 +187,7 @@ Not modelled: an attacker with physical access to a machine and unlimited time (
 
 ## 5. What each compromise is worth
 
-What an attacker holds after taking each thing, with nothing else. "Default mode" means a tenant that has not turned on signed-script mode.
+What an attacker holds after taking each thing, with nothing else. "Default mode" here means a tenant without signed-script mode. The name is older than the decision of 2026-12-22 that a new tenant starts in signed-script mode (D-13, Q-131). `P4.6` builds that, and `P4.7a` rewrites this table to match.
 
 | An attacker who takes | Can | Cannot | Because |
 | --- | --- | --- | --- |
@@ -213,8 +213,8 @@ What an attacker holds after taking each thing, with nothing else. "Default mode
 These are true after every control above is built. None is hidden behind a control.
 
 1. **Whoever controls the server controls the fleet, in default mode.** Running commands on machines is what an RMM server is for. The updater requires a release signature. This cannot constrain arbitrary code already running as `SYSTEM` or `root`, including its access to local state and keys. Signed mode requires independent authorization for every code path (TM-18). For every other tenant, the server process, the database's write side, the public agent endpoint and the host are each worth `SYSTEM` on every machine (R-6).
-2. **The owner's instance shares its host with a dozen public sites, through 1.0** (Q-4). A flaw in any of those sites, in the shared proxy, in the shared PostgreSQL cluster or in the kernel is a path towards `root` on `ubuntu-vm`, and from there to item 1. What stands in the way is the host's own separation (a user and a sandboxed unit for each site, a database role for each application that cannot connect to another's database) and the operator hostname not being on the internet. That is separation between neighbours, not isolation. Tenants whose machines must not depend on it should turn on signed-script mode once `P4.6` exists, and `P6.2` reviews this item again with the real deployment in front of it.
-3. **Signed-script mode does not cover policy.** A server that has been taken over can still send a tenant in that mode a policy that turns Defender's protections off or adds exclusions, approve or decline its updates, and reboot its machines, because a policy is *what to do* and is not signed by an operator. It cannot run its own code there. Signing policy is not in the plan for 1.0.
+2. **The owner's instance shares its host with a dozen public sites, through 1.0** (Q-4). A flaw in any of those sites, in the shared proxy, in the shared PostgreSQL cluster or in the kernel is a path towards `root` on `ubuntu-vm`, and from there to item 1. What stands in the way is the host's own separation (a user and a sandboxed unit for each site, a database role for each application that cannot connect to another's database) and the operator hostname not being on the internet. That is separation between neighbours, not isolation. Tenants whose machines must not depend on it should be in signed-script mode once `P4.6` exists, and `P6.2` reviews this item again with the real deployment in front of it.
+3. **Signed-script mode does not cover policy.** A server that has been taken over can still send a tenant in that mode a policy that turns Defender's protections off or adds exclusions, approve or decline its updates, and reboot its machines, because a policy is *what to do* and is not signed by an operator. It cannot run its own code there. The owner decided on 2026-12-22 to close this before 1.0 (Q-132): `P4.7a` writes the rules and rewrites this item, and `P4.7` proves them. Until then it stands as written.
 4. **A stolen step-up.** A high-risk action needs a proof from the last five minutes. An attacker who takes a `tenant_admin`'s session inside that window, or who controls the operator's own workstation and waits, has the proof. Passkeys stop phishing; they do not stop malware beside the operator.
 5. **A library script is code.** An operator who may write a script into a library and run it has run an ad-hoc script by another name. D-14 asks for step-up on ad-hoc scripts and not on editing a library. The owner decided on 2026-12-10 that creating, editing and approving a library script needs step-up as well (Q-26), and the permission table in [multi-tenancy.md](multi-tenancy.md#10-roles-and-permissions) says so. That closes the side door to a session without the proof; item 4 still applies to one with it.
 6. **An endpoint can lie.** The server knows what an agent reports. A machine whose administrator is hostile can report a compliant Defender, a patched system and a clean inventory. OwnRMM manages machines for their owners; it does not attest them against their owners.
@@ -259,7 +259,7 @@ Done on 2026-12-10, with [protocol.md](protocol.md#second-pass)'s, by the author
 - Section 7 gained the host's clock and the rule about machine images.
 - Proofs corrected: TM-2 (a token names no site in the request), TM-6 (the handshake race), TM-7, TM-11 (the bound is now a number), TM-16.
 
-Not adopted: a control for secrets in script parameters. The audit log keeps parameters (D-15) and is kept for good; changing what it keeps is the owner's decision, so it is Q-29 in `BUILD.md` and item 7 of section 6.
+Not adopted: a control for secrets in script parameters. The audit log keeps parameters (D-15) and is kept for good; changing what it keeps is the owner's decision, so it is Q-29 in `docs/decisions.md` and item 7 of section 6.
 
 ## The owner's answers, 2026-12-10
 
@@ -313,7 +313,7 @@ Added when the server's bounds on how long a client can hold a request were buil
 
 - **TM-57 is new.** Before it, a request's body had no deadline, an upgraded connection would have stopped counting against its listener, and a password hash gave its turn back when its client hung up while its worker ran on. No rule asked for any of the three. `docs/security.md`, section 6, has the numbers.
 - **Section 6, item 16, was out of date.** It said a neighbour on the host could hold connections up to the listener's bound. It can no longer hold them; what it can still do is written there.
-- **What the rule at a bound costs** is stated in TM-57's row by reference: a flood of arrivals can displace a real connection that is, for an instant, the one held longest. The owner decided on 2026-12-13 that the one held longest gives way (Q-62 in `BUILD.md`) and that the sizes stay until `P6.1` measures them (Q-63).
+- **What the rule at a bound costs** is stated in TM-57's row by reference: a flood of arrivals can displace a real connection that is, for an instant, the one held longest. The owner decided on 2026-12-13 that the one held longest gives way (Q-62 in `docs/decisions.md`) and that the sizes stay until `P6.1` measures them (Q-63).
 - **An abandoned sign-in.** A sign-in whose client hangs up while its password is being hashed gets no answer and leaves no `operator.sign_in_failed` entry, though both sign-in limits were spent and the hash is computed to its end. TM-25 is not weakened by it, since nothing is answered. Whether MT-45 should be read to ask for the entry all the same was Q-64: the owner decided on 2026-12-13 to leave today's behaviour.
 
 ### Independent reading · 2026-12-13 (`P1.2v`)

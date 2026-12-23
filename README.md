@@ -166,7 +166,7 @@ Each control answers one question: if an attacker gets this, what do they have?
 | An operator's password | Nothing yet | Sign-in needs a passkey, or a password with a one-time code, and every high-risk action needs a fresh proof within five minutes |
 | The server | Today, the ability to run commands as `SYSTEM` on managed machines | This is what 1.0 closes. The planned updater accepts only releases signed offline. Signed scripts, on by default, and a protection floor will make each machine refuse the server's own code and weaker policy. The server will still be able to read inventory and to withhold updates and alerts |
 | The server's database role | Write access to operational data within its permissions, including the job queue, and the ability to append audit entries | Existing audit entries are hash-chained and protected from edits and deletion by that role |
-| The database owner | The ability to rewrite a whole chain and make it internally consistent | The planned daily off-host anchor lets an operator detect changes to the history it covers. The current verifier checks the chain's internal consistency |
+| The database owner | The ability to rewrite a whole chain and make it internally consistent | The planned daily off-host anchor lets an operator detect changes to the history it covers. The current verifier checks the chain's internal consistency, and compares it with an anchor it is given |
 
 Around that:
 
@@ -235,10 +235,10 @@ why containment, Windows hardening and patch evidence come first.
 | Phase | What | Status |
 | --- | --- | --- |
 | 0 | Foundations: the workspace, CI, the threat model and protocol specs, the wire types and the tenant schema | Done: the workspace skeleton, CI, the first four specs, the wire types and the tenant schema are in, and the project site is live at [ownrmm.com](https://ownrmm.com) |
-| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Built and running in the lab. Three checks are left, and they need a physical Windows machine, Windows Hello and an outside evaluator. See [Phase 1](BUILD.md#phase-1--the-core-slice) |
+| 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Built and running in the lab. Three checks are left, and they need a physical Windows machine, Windows Hello and somebody who did not write the guide to follow it. See [Phase 1](BUILD.md#phase-1--the-core-slice) |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Done: Defender policy, compliance, metrics, monitors, incidents, alert delivery, uninstall reporting, remote-access detection, and scheduled and triggered scripts |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Started: the agent scans and reports, and nothing installs yet |
-| 4 | Containment: the signed installer, updates signed offline, signed scripts and the protection floor. Beside it, the interactive shell, RustDesk and backup monitoring | Next, beside Phase 3 |
+| 4 | Containment: the signed installer, updates signed offline, signed scripts and the protection floor. Beside it, the interactive shell, RustDesk and backup monitoring | Started, beside Phase 3: the rules for the shell are written, and none of it works yet |
 | 5 | The public kit: the Docker Compose kit and the documentation site | Not started. It is built during the run of Phase 6 |
 | 6 | Proof: a hostile server, 500 simulated agents, a security audit, and a 30 to 60 day run beside the tools it replaces, then `v1.0.0` | Not started |
 | After 1.0 | [The road to 2.0](#after-10-the-road-to-20), six `1.x` releases | After `v1.0.0` |
@@ -276,7 +276,7 @@ ownrmm/
 │   ├── ownrmm-server/               The server: API, agent channel, scheduler, alerts
 │   ├── ownrmm-agent-core/           The agent's loop, transport and offline cache
 │   ├── ownrmm-agent/                The agent binary and its Windows backend
-│   └── ownrmm-cli/                  Host tool: first operator, account recovery, audit checks
+│   └── ownrmm-cli/                  Host tool: first operator, account recovery, audit checks, restores
 ├── web/                             The operator console
 ├── site/                            The public site, ownrmm.com
 ├── installer/                       Lab install scripts for Windows; the signed MSI comes in Phase 4
