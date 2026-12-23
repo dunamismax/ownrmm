@@ -8,9 +8,9 @@ The working manual for every coding agent and contributor. Read this file first,
 
 ## 1. What OwnRMM is
 
-A self-hosted, MIT-licensed remote monitoring and management platform written clean-room: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`), a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the sole state store (no Redis, no broker, no Node in production). Its first job is replacing Datto RMM and Kaseya on the owner's Windows 10/11 fleet; its second is being an RMM anyone can host and audit ([BUILD.md](BUILD.md#the-10-product)).
+A self-hosted, MIT-licensed remote monitoring and management platform written clean-room: one **Rust** server (`ownrmm-server`), one small **Rust** agent (`ownrmm-agent`), a static **SvelteKit 3 + Svelte 5** console, and **PostgreSQL 18** as the sole state store (no Redis, no broker, no Node in production). It is for Windows sysadmins, and its first promise is **hacked server, safe fleet** (D-29): whoever takes over the server cannot run their own code on a PC, replace its agent or weaken its protection. Its first job is replacing Datto RMM and Kaseya on the owner's Windows fleet ([BUILD.md](BUILD.md#the-10-product)). **No macOS or Linux agent is planned**, and neither is anything under [Not planned](docs/road-to-2.0.md#not-planned): do not build or propose it.
 
-Use [Now](BUILD.md#now) for current status. [D-1 through D-28](BUILD.md#settled-decisions) and [settled questions](docs/decisions.md) require owner approval to change. Prefer measured results and fail closed.
+Use [Now](BUILD.md#now) for current status. [D-1 through D-29](BUILD.md#settled-decisions) and [settled questions](docs/decisions.md) require owner approval to change. Prefer measured results and fail closed.
 
 ## 2. Session workflow
 
@@ -163,8 +163,8 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; as
 | `crates/ownrmm-server/`, `crates/ownrmm-cli/` | [crates/ownrmm-server/AGENTS.md](crates/ownrmm-server/AGENTS.md) | Server/CLI commands, protocol/API rules, route tables, guard order, turns/`Kept`, authz, server pitfalls |
 | `crates/ownrmm-agent/`, `crates/ownrmm-agent-core/` | [crates/ownrmm-agent/AGENTS.md](crates/ownrmm-agent/AGENTS.md) | Agent commands, Windows/static-CRT/Session 0 rules, `check-windows-agent.sh`, `lab-windows.sh`, Windows pitfalls |
 | `web/`, `site/` | [web/AGENTS.md](web/AGENTS.md) | Console/site commands, strict CSP, design tokens, TLS local origin, site deploy, WebKit/Playwright pitfalls |
-| Settled `Q-n` decisions | [docs/decisions.md](docs/decisions.md) | All 126 owner-settled `Q-n` answers |
-| Post-1.0 roadmap | [docs/road-to-2.0.md](docs/road-to-2.0.md) | Phases 7–17 and the 2.0 release checklist |
+| Settled `Q-n` decisions | [docs/decisions.md](docs/decisions.md) | Every owner-settled `Q-n` answer |
+| Post-1.0 roadmap | [docs/road-to-2.0.md](docs/road-to-2.0.md) | The six releases after 1.0, what is not planned, and the 2.0 release checklist |
 
 ### Clean room & spec first
 
@@ -175,6 +175,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; as
 
 ### Trust and commands
 
+- **Containment comes first (D-29).** Signed-script mode is the default for a new tenant (D-13, built by `P4.6`). Every new way to run code, change a setting or read a secret joins `P4.6`'s list or `P4.7`'s protection floor, and is signed or refused there. Never claim the promise in public before their hostile-server tests pass.
 - **Only the offline release key authorizes agent updates** (D-12, D-13). No agent protocol path lets the server replace the program or trusted keys. Privileged scripts remain a separate risk.
 - **No shared agent secret** (installers carry at most a short-lived enrollment token); **agent never listens**.
 - **Split agent/operator origins, listeners and routers** (D-16); **every command has an author** (no anonymous execution).
@@ -250,7 +251,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for area-specific pitfa
 
 ## 12. Repository boundaries
 
-- **MIT, clean-room** (D-1); keep `LICENSE` intact.
+- **MIT, clean-room** (D-1); keep `LICENSE` intact. Comparing with another RMM means its public documentation, release notes and advisories, never its source.
 - **RustDesk is AGPL:** integrate via `rustdesk://`, local status/config, and verified official installer only; never copy code or redistribute binaries.
 - **License ledger:** record exact versions and licenses for every added crate, npm package, font, icon, image or dataset in `licenses/`; no copyleft linked into server, agent or console.
 - **`ubuntu-vm-backup`** belongs to the owner; touch only OwnRMM's rows with approval.

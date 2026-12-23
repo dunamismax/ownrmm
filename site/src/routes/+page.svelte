@@ -91,18 +91,17 @@
 			text: 'High-risk actions, such as running an unreviewed script, need an identity check from the last five minutes. The server enforces it.'
 		},
 		{
-			name: 'An offline signing key',
-			text: 'Before 1.0, agents will update themselves only from releases signed offline. Someone who takes over the server will not be able to sign one.'
+			name: 'Keys the server never has',
+			text: 'Before 1.0, agents will update themselves only from releases signed offline, and by default run only scripts signed on your own PC. Someone who takes over the server will not be able to sign either.'
 		}
 	];
 	const after = [
-		'Deploy, update and remove applications in the same staged rings as Windows updates, and match installed software to published vulnerabilities.',
-		'Agents for macOS and Linux.',
-		'BitLocker and local administrator passwords managed as policy, with every key and password kept behind a second proof of identity.',
-		'Network discovery and SNMP, Windows Server roles, and more backup tools.',
-		'A public API, ticket connectors, and an MCP server for the AI tool you choose. OwnRMM hosts no model of its own.',
-		'Client reports, compliance evidence, an end-user tray app, and iOS and Android apps.',
-		'Multiple server instances, with a target of 25,000 agents in load tests.'
+		'BitLocker, local administrator passwords, the firewall and USB storage as policy, with a CIS baseline and evidence for insurers.',
+		'Applications patched in the same staged rings as Windows updates, installed software matched to known vulnerabilities, and Windows 11 upgrades.',
+		'Files, services, event logs and the registry in the background, and a way to cut off a compromised machine.',
+		'Windows Server roles and more backup tools.',
+		'A PowerShell module and API, a security event stream, single sign-on, and an MCP server for the AI tool you choose. OwnRMM hosts no model of its own.',
+		'Commands that each machine checks against your own passkey.'
 	];
 </script>
 
@@ -274,10 +273,10 @@
 	<section class="wrap split block" id="roadmap" aria-labelledby="roadmap-heading">
 		<div>
 			<p class="eyebrow">Roadmap</p>
-			<h2 id="roadmap-heading">Windows first.</h2>
+			<h2 id="roadmap-heading">Built for Windows.</h2>
 			<p class="lead">
-				Version 1.0 needs a load test with 2,500 simulated agents, a security audit and at least 30
-				days alongside the tools it will replace.
+				Version 1.0 must hold up against a server made deliberately hostile. It also needs a load
+				test, a security audit and at least 30 days alongside the tools it will replace.
 			</p>
 			<a class="text-link" href={tracker}>Follow the build {@render icon('external')}</a>
 		</div>
@@ -296,17 +295,17 @@
 						Windows updates in staged rings, with approvals, maintenance windows, reboot notices and
 						patch timing reports.
 					</li>
-					<li>An interactive shell, recorded in the audit log.</li>
-					<li>RustDesk launch and backup job monitoring.</li>
-					<li>A signed Windows installer and signed agent updates.</li>
-					<li>A Docker Compose kit, single sign-on and documentation for self-hosters.</li>
+					<li>Signed scripts, on by default, and a signed Windows installer and agent updates.</li>
+					<li>Machines that refuse weaker security policy unless a person signed it.</li>
+					<li>An interactive shell, RustDesk launch and backup job monitoring.</li>
+					<li>A Docker Compose kit and documentation for self-hosters.</li>
 				</ul>
 			</section>
 			<section id="after">
 				<h2>After version 1.0</h2>
 				<p>
-					Software deployment and vulnerability reporting come next, followed by macOS and Linux
-					agents.
+					More Windows hardening comes next, followed by application patching. No macOS or Linux
+					agent is planned.
 				</p>
 				<details>
 					<summary>Explore the road to 2.0</summary>

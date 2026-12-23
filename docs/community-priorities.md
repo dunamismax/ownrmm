@@ -20,6 +20,7 @@ The comparisons below use the projects' published terms and product documentatio
 | NetLock RMM | Its self-hosted Community Edition lists signed Windows agents, unlimited tenants and up to 25 devices. Its console documents a Members Portal key. [Edition comparison](https://netlockrmm.com/pricing/) · [Licensing documentation](https://docs.netlockrmm.com/docs/part-iv/a01-system-overview-and-licensing) | The same MIT edition remains usable as a team adds devices. The operator can install, upgrade and recover it using infrastructure under their control. |
 | OpenUEM | An open-source, self-hosted alternative already documents multi-tenancy, inventory, Windows update history, antivirus status, RustDesk assistance and software deployment. [Project overview](https://openuem.eu/docs/intro/) · [Feature guide](https://openuem.eu/docs/Introduction/features/) | Show the technician which policy controls a setting, what the endpoint observed while offline and which machines still need attention. Let evaluators compare that workflow with their existing one. |
 | Action1 | A team willing to use a cloud service can already patch its first 200 endpoints free. [Product announcement](https://www.action1.com/company-news/action1-expands-its-free-offering-to-200-endpoints/) · [Licensing](https://www.action1.com/documentation/licensing-and-subscription-allowance/) | Ownership must be worth the time someone spends on upgrades, backups and incident response. Measure that work during the trial. |
+| Breeze | An AGPL core with some commercial extensions, free to self-host without a device limit. Its documentation covers Windows, macOS and Linux agents, patch rings, third-party patching, remote desktop, ticketing, a Docker install, and guides for leaving Datto RMM and Kaseya. [Documentation](https://docs.breezermm.com/) · [Repository](https://github.com/LanternOps/breeze) | That a server taken over by an attacker cannot harm the PCs, and that Windows hardening holds offline. See [the comparison](#breeze-and-what-ownrmm-is-for). |
 
 OwnRMM's MIT license is in the repository today, and the agent enforces Defender policy offline in the lab. Signed installers and the self-hosting kit are roadmap items. Authenticode identifies the Windows publisher, and the offline release signature authenticates an update manifest to the agent. A newly signed installer can still prompt SmartScreen. A timed upgrade and restore will show what operating the proposed server stack costs a technician. In default mode a compromised server can issue privileged commands across the fleet. Even signed-script mode leaves it authority over Defender policy, patch approvals and reboots. [Build tracker](../BUILD.md) · [Microsoft on SmartScreen](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation) · [OwnRMM threat model](spec/threat-model.md#6-what-remains)
 
@@ -47,7 +48,30 @@ Keep the Windows milestones first. A lab walkthrough can show whether people can
 
 Every invitation outside the owner's team before 1.0 requires the owner's approval (Q-43). An evaluator uses their own instance, disposable lab machines and synthetic data, with the build's actual signing and audit status disclosed. Before the Compose kit (`P5.3`), an outside trial also requires building the server from source. Voluntary feedback fits the project's no-telemetry commitment. [Build tracker](../BUILD.md#open-questions)
 
+## Breeze, and what OwnRMM is for
+
+Reviewed 2026-12-22, from Breeze's public documentation, release notes and advisories. Its source was not read (D-1), and it was not installed. "None found" means that its documentation did not mention it.
+
+Breeze already documents most of what a technician does in a day. Matching it feature for feature would be a race that OwnRMM loses. The differences that matter to a Windows sysadmin are these:
+
+| | Breeze, as documented | OwnRMM |
+| --- | --- | --- |
+| Who can authorize an agent update | The server signs update manifests with a key of its own, which agents trust from enrollment ([signing](https://docs.breezermm.com/deploy/sign-your-own-packages/)) | Only a release key kept offline (`P4.5`, not built yet) |
+| Scripts signed by an operator and checked on the PC | None found | On by default (`P4.6`, not built yet) |
+| Policy that weakens protection | None found that needs a signature | Refused by the PC without one (`P4.7`, not built yet) |
+| Microsoft Defender | Policies for real-time protection, scans and exclusions ([security](https://docs.breezermm.com/features/security/)). No management of attack surface reduction rules found | Every setting and rule as policy, repaired offline, with an alert on an exclusion nobody allowed (built) |
+| Windows agent signing | The public Windows agent is unsigned, and each site signs its own ([code signing](https://docs.breezermm.com/deploy/code-signing/)) | One signed agent for every site (`P4.4`, not built yet) |
+| Third-party patching, remote desktop, ticketing, macOS and Linux | Documented | After 1.0, through RustDesk, through Zammad, and not planned |
+
+About 50 [advisories](https://github.com/LanternOps/breeze/security/advisories) were published from August to December 2026, two of them critical. Publishing and fixing them is to its credit. They also show how much an RMM server exposes, which is the reason for D-29.
+
+**One of OwnRMM's features is no longer unusual.** Breeze documents a [hash-chained audit log with anchors](https://docs.breezermm.com/reference/audit-logs/), and so does the small MIT project [Reins](https://github.com/V-T-V/reins). OwnRMM's writes the entry in the same transaction as the action, so an action that cannot be recorded does not happen. Do not present the chain itself as unique.
+
+**What followed.** On 2026-12-22 the owner made containment the first promise (D-29), put it before features in 1.0, and cut the road to 2.0 from 45 steps to 30 (D-27, Q-130 to Q-139).
+
 ## Beyond 1.0: the road to 2.0
+
+*The research below is from 2026-12-11. The owner cut the plan it led to on 2026-12-22, and the "In the plan" column shows the plan as it is now.*
 
 Reviewed 2026-12-11, the day the owner chose the road to 2.0 ([BUILD.md](../BUILD.md#road-to-20), D-27). Three surveys were made that day:
 
@@ -63,14 +87,14 @@ Figures are as each source published them. A vote board measures one vendor's ow
 | --- | --- | --- |
 | Third-party patching and software deployment | Kaseya 2024: 22% name it, up from 16%. Atera's board: Office updates, 791 votes | `P7.1`, `P7.2` |
 | An alert when an agent is removed; uninstall protection | Atera: alert on uninstall, 1,505 votes; password-protected uninstall, 1,654 | `P2.6` (1.0), `P15.5` |
-| Network discovery and SNMP | Kaseya 2024: discovery 37%, network monitoring 35%. Atera: UniFi, 1,010; discovery audit, 978 | Phase 11 |
-| Linux and macOS agents | Atera: Linux agent, 949. Tactical RMM's most-upvoted issue | Phase 8 |
-| Microsoft 365 | Atera: Office 365 integration, 1,598; onboarding and offboarding, 886 | `P13.6`, read-only |
-| PSA and documentation integration | Kaseya 2025: about 95% call integration essential. Atera: documentation management, 1,265 | `P12.4` |
-| Dashboards, client reports, white-labelling | Atera: custom dashboard, 1,574; white-label, 440 | Phase 13 |
-| Asset lifecycle | Atera: asset management, 822; archive retired devices, 325; battery health, 274 | `P10.5` |
-| A mobile app for technicians | Level's second most-requested idea (90) | `P14.1` |
-| An end-user tray app | Tactical RMM's third issue (17); Level, 56 | `P13.5` |
+| Network discovery and SNMP | Kaseya 2024: discovery 37%, network monitoring 35%. Atera: UniFi, 1,010; discovery audit, 978 | Not planned |
+| Linux and macOS agents | Atera: Linux agent, 949. Tactical RMM's most-upvoted issue | Not planned |
+| Microsoft 365 | Atera: Office 365 integration, 1,598; onboarding and offboarding, 886 | Not planned |
+| PSA and documentation integration | Kaseya 2025: about 95% call integration essential. Atera: documentation management, 1,265 | `P12.4`, Zammad only |
+| Dashboards, client reports, white-labelling | Atera: custom dashboard, 1,574; white-label, 440 | Evidence exports only (`P3.3`, `P9.5`) |
+| Asset lifecycle | Atera: asset management, 822; archive retired devices, 325; battery health, 274 | Not planned |
+| A mobile app for technicians | Level's second most-requested idea (90) | Not planned |
+| An end-user tray app | Tactical RMM's third issue (17); Level, 56 | Not planned |
 | Background tools | Level: registry editor, 45; event viewer, 40 | `P10.1` |
 | BitLocker reporting and keys | Atera: BitLocker reporting, 588 | `P1.6` (state), `P9.1` (keys) |
 | Wider backup monitoring | Atera: Veeam, 569; Synology, 407 | `P11.4` |
@@ -103,7 +127,7 @@ Sources:
 
 Level, Action1 and Intune are the exceptions on network monitoring.
 
-**OwnRMM's distinguishing features.** None of the nineteen products documents a hash-chained audit log, a step-up check on the server before a risky action, or agent updates signed by a key kept offline. Only Action1 enforces signed scripts, and only as an option. Only Intune and NetLock manage Defender as policy.
+**OwnRMM's distinguishing features.** *Breeze was not among the nineteen; see [above](#breeze-and-what-ownrmm-is-for).* None of the nineteen products documents a hash-chained audit log, a step-up check on the server before a risky action, or agent updates signed by a key kept offline. Only Action1 enforces signed scripts, and only as an option. Only Intune and NetLock manage Defender as policy.
 
 Attacks through RMM and remote-support products make these worth more:
 - [N-able N-central, 2026](https://n-able.com/blog/n-central-security-update-august-2-2026);
@@ -157,4 +181,4 @@ The January 2025 proposal is not final as of this review. Its regulatory agenda 
 - patch latency;
 - alerts on a removed agent and on an unexpected remote tool.
 
-The rest became the road to 2.0, with the largest gap first: applications, then the platforms operators ask for, then the rest. OwnRMM's distinguishing features stay invariants rather than features. D-27 lists what stays out even for 2.0.
+The rest became the first road to 2.0. Since 2026-12-22 that road is shorter and starts with Windows hardening ([road-to-2.0.md](road-to-2.0.md)).

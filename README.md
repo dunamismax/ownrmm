@@ -7,9 +7,9 @@
 </picture>
 </h1>
 
-**Remote monitoring and management you host yourself: one Rust server, one small
-Rust agent and one PostgreSQL database, for Windows 10 and 11 first, then
-macOS and Linux. MIT licensed, with no paid tier.**
+**Remote monitoring and management for Windows, hosted by you and built for the
+day somebody breaks into the server: one Rust server, one small Rust agent and
+one PostgreSQL database. MIT licensed, with no paid tier.**
 
 [What it does](#what-it-does) &middot;
 [Security model](#security-model) &middot;
@@ -37,9 +37,14 @@ In development &middot; Open source (MIT) &middot; Self-hosted &middot; No paid 
 An RMM is the tool an IT team uses to see, patch, secure and fix every computer
 it looks after. OwnRMM is one being built in the open, for a real fleet first: a
 mix of Windows 10 and Windows 11 workstations that Datto RMM and
-Kaseya manage today. Its first job is to replace them there. Its second is to
-be an RMM that anyone can run on their own server, read from end to end, and
-trust.
+Kaseya manage today. It is for Windows sysadmins and small IT teams.
+
+An RMM server can run anything on every PC it manages, which makes it the best
+target on the network. **OwnRMM's goal is that a hacked server does not mean a
+hacked fleet:** each PC checks for itself that a script, an agent update or a
+weaker security policy was signed by a person, with a key the server never has.
+Those checks are designed and not built yet. Version 1.0 does not ship until a
+server made deliberately hostile fails to get past them.
 
 Four choices shape it:
 
@@ -56,8 +61,8 @@ Four choices shape it:
   online or offline, and reports drift from. They are not scripts that are
   pushed and hoped for.
 - **The server is not trusted with everything.** An RMM runs commands as
-  `SYSTEM` or `root` on every machine it manages, so the design asks what each
-  compromise is worth to an attacker and makes the answer as small as it can.
+  `SYSTEM` on every machine it manages, so the design asks what each compromise
+  is worth to an attacker and makes the answer as small as it can.
 
 ## What it does
 
@@ -104,6 +109,10 @@ machines.
 
 ### Still to build for 1.0
 
+- **Survive a hacked server.** Agent updates signed by a key kept offline.
+  Scripts signed on the operator's own PC, on by default, and checked by each
+  machine before anything runs. Policy that weakens a machine's protection
+  needs a signature too.
 - **Patch Windows in rings.** Updates go through the Windows Update Agent in
   stages: canary machines at once, standard workstations a week later, critical
   machines two weeks later or by hand. Individual updates can be approved,
@@ -112,33 +121,32 @@ machines.
   Reports show how many days each update took to install against the target a
   tenant sets, the evidence insurers now ask for.
 - **Open a shell.** An interactive terminal on a machine, recorded in the audit
-  log.
+  log. What is typed cannot be signed, so it works only for an organization that
+  chose to go without signed scripts.
 - **Work with RustDesk instead of replacing it.** OwnRMM will find each
   machine's RustDesk ID, check that it points at your own relay, and put a
-  one-click connect on every device. It will install or repair RustDesk only
-  from an installer whose hash and signature it has verified.
+  one-click connect on every device.
 - **Watch the backups.** Duplicati job health is read on the machine, so no
-  backup passphrase is ever sent to the server, with an optional freshness
-  check on a Backblaze B2 bucket.
-- **Ship it safely.** A signed Windows installer, agent updates signed by a key
-  kept offline, a Docker Compose kit, optional single sign-on and
+  backup passphrase is ever sent to the server.
+- **Ship it.** A signed Windows installer, a Docker Compose kit and
   documentation for self-hosters.
 
 ## Platforms
 
-Every operating system runs the same agent code behind the same interfaces. A
-capability a machine does not have is reported as not applicable, never as an
-error.
+OwnRMM manages Windows 10, Windows 11 and Windows Server. No macOS or Linux
+agent is planned. The server runs on Linux.
 
-| | Windows 10, 11 and Server | macOS | Linux |
-| --- | --- | --- | --- |
-| **Runs as** | Windows service | `launchd` daemon | `systemd` service |
-| **Connection** | TLS 1.3 from the agent's own TLS stack, outbound only | The same | The same |
-| **Endpoint security** | Microsoft Defender as policy, with drift repair; another antivirus is reported | FileVault, Gatekeeper, SIP, XProtect, firewall | Firewall, SSH posture, automatic updates |
-| **Updates** | Windows Update Agent, rings, windows, reboot control | `softwareupdate`, Homebrew | `apt`, `dnf`, `pacman`, `zypper` |
-| **Scripts** | PowerShell, CMD | `zsh`, `bash`, `osascript` | `bash`, `sh`, `python3` |
-| **Shell** | ConPTY | POSIX PTY | POSIX PTY |
-| **Order of work** | 1.0 (in progress) | After 1.0 (Phase 8) | After 1.0 (Phase 8) |
+| | Windows 10, 11 and Server |
+| --- | --- |
+| **Runs as** | A Windows service |
+| **Connection** | TLS 1.3 from the agent's own TLS stack, outbound only |
+| **Endpoint security** | Microsoft Defender as policy, with drift repair; another antivirus is reported |
+| **Updates** | Windows Update Agent, rings, windows, reboot control (in progress) |
+| **Scripts** | PowerShell, CMD |
+| **Shell** | ConPTY (not built yet) |
+
+A capability a machine does not have is reported as not applicable, never as an
+error.
 
 **Windows targets.** The x64 agent targets Windows 10 version 1809
 and later, Windows 11, and Windows Server 2019 and later. ARM64 builds require
@@ -156,7 +164,7 @@ Each control answers one question: if an attacker gets this, what do they have?
 | An enrollment token | The chance to add machines to one site, until the token expires or runs out | Tokens are short-lived, bound to one tenant and site, and limited in uses. They cannot impersonate a machine that is already enrolled |
 | One managed machine | That machine's identity, and nothing else | Each agent makes its own Ed25519 key on the machine. There is no secret shared between agents, and a machine can be revoked at once |
 | An operator's password | Nothing yet | Sign-in needs a passkey, or a password with a one-time code, and every high-risk action needs a fresh proof within five minutes |
-| The server | In default mode, the ability to run commands as `SYSTEM` or `root` on managed machines | The planned updater accepts only releases signed offline. Arbitrary privileged commands still give the server control of the endpoint. Signed-script mode adds an independent signature check on the device |
+| The server | Today, the ability to run commands as `SYSTEM` on managed machines | This is what 1.0 closes. The planned updater accepts only releases signed offline. Signed scripts, on by default, and a protection floor will make each machine refuse the server's own code and weaker policy. The server will still be able to read inventory and to withhold updates and alerts |
 | The server's database role | Write access to operational data within its permissions, including the job queue, and the ability to append audit entries | Existing audit entries are hash-chained and protected from edits and deletion by that role |
 | The database owner | The ability to rewrite a whole chain and make it internally consistent | The planned daily off-host anchor lets an operator detect changes to the history it covers. The current verifier checks the chain's internal consistency |
 
@@ -178,9 +186,9 @@ Around that:
 
 To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
-Even with signed-script mode enabled, the server retains authority over
-Defender policy, patch approvals and reboots. The threat model explains these
-limits and identifies the test planned for each control.
+None of that containment is built yet, and it will have limits when it is. The
+threat model explains them and names the test planned for each control. No
+outside security review has been made.
 [Threat model](docs/spec/threat-model.md#6-what-remains)
 
 ## How it fits together
@@ -190,8 +198,8 @@ limits and identifies the test planned for each control.
  ─────────────────                    ───────────────────────
  Windows 10 / 11          ─┐
  Windows Server           ─┤          agent.<your-domain>
- macOS                    ─┼────────▶ /v1/agent/* and nothing else ──┐
- Linux                    ─┘          public                         │
+                           └────────▶ /v1/agent/* and nothing else ──┐
+                                      public                         │
    outbound TLS 1.3 on 443                                           ├──▶ ownrmm-server ──▶ PostgreSQL 18
    no listening port                  app.<your-domain>              │    one Rust binary   the only state
                                       console and operator API ──────┘    loopback only
@@ -203,7 +211,7 @@ limits and identifies the test planned for each control.
 | Hostname | Who uses it | What it serves |
 | --- | --- | --- |
 | `agent.<your-domain>` | Managed machines | Enrollment and the authenticated agent channel under `/v1/agent/`, rate limited. Nothing an operator would use |
-| `app.<your-domain>` | Technicians and administrators | The web console and its API. Kept on a private network where there is one; otherwise protected by passkeys, or a password with a one-time code, and optional single sign-on |
+| `app.<your-domain>` | Technicians and administrators | The web console and its API. Kept on a private network where there is one; otherwise protected by passkeys, or a password with a one-time code |
 | `ownrmm.com` | Everyone | This project's site, [live](https://ownrmm.com); the documentation joins it in Phase 5 |
 
 ## Stack
@@ -211,7 +219,7 @@ limits and identifies the test planned for each control.
 | Layer | What runs |
 | --- | --- |
 | Server | Rust: axum, tokio, sqlx and rustls, as one binary (`ownrmm-server`) |
-| Agent | Rust, one codebase for every operating system (`ownrmm-agent`), with its own TLS stack compiled in |
+| Agent | Rust (`ownrmm-agent`), with its own TLS stack compiled in |
 | Database | PostgreSQL 18 alone: the tenant-keyed schema, the job queue and the audit log |
 | Console | SvelteKit 3, Svelte 5, strict TypeScript and Tailwind CSS 4, built to static files |
 | Edge | Caddy for HTTPS, rate limits and the split between the two hostnames |
@@ -221,7 +229,7 @@ limits and identifies the test planned for each control.
 
 [BUILD.md](BUILD.md) is the tracker: every step, its acceptance criteria, the
 settled decisions and the questions still open. The operator research explains
-why Windows patch evidence, reliable job results and recovery come first.
+why containment, Windows hardening and patch evidence come first.
 [Community priorities](docs/community-priorities.md)
 
 | Phase | What | Status |
@@ -230,31 +238,29 @@ why Windows patch evidence, reliable job results and recovery come first.
 | 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Built and running in the lab. Three checks are left, and they need a physical Windows machine, Windows Hello and an outside evaluator. See [Phase 1](BUILD.md#phase-1--the-core-slice) |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Done: Defender policy, compliance, metrics, monitors, incidents, alert delivery, uninstall reporting, remote-access detection, and scheduled and triggered scripts |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Started: the agent scans and reports, and nothing installs yet |
-| 4 | RustDesk and backup monitoring, the interactive shell, the signed installer and signed self-update | Not started |
-| 5 | The public kit: the Docker Compose kit, single sign-on and the documentation site | Not started |
-| 6 | Proof: 2,500 simulated agents, a security audit, and a 30 to 60 day run beside the tools it replaces, then `v1.0.0` | Not started |
-| 7 to 17 | [The road to 2.0](#after-10-the-road-to-20), each phase a `1.x` release | After `v1.0.0` |
+| 4 | Containment: the signed installer, updates signed offline, signed scripts and the protection floor. Beside it, the interactive shell, RustDesk and backup monitoring | Next, beside Phase 3 |
+| 5 | The public kit: the Docker Compose kit and the documentation site | Not started. It is built during the run of Phase 6 |
+| 6 | Proof: a hostile server, 500 simulated agents, a security audit, and a 30 to 60 day run beside the tools it replaces, then `v1.0.0` | Not started |
+| After 1.0 | [The road to 2.0](#after-10-the-road-to-20), six `1.x` releases | After `v1.0.0` |
 
 ### After 1.0: the road to 2.0
 
-1.0 replaces the owner's own RMMs on a Windows fleet. 2.0 makes OwnRMM a
-complete RMM for other businesses, MSPs and sysadmins. Each phase below ships as
-a `1.x` release, in this order, and 2.0 is declared when all of them are done.
+1.0 replaces the owner's own RMMs on a Windows fleet. Six releases follow, in
+this order, and 2.0 is declared when all of them are done.
 [The road to 2.0](docs/road-to-2.0.md) has every step and what it must prove.
 
-| Phase | What |
+| Release | What |
 | --- | --- |
-| 7 | Deploy, update and remove applications (WinGet or your own packages) in the same rings as Windows updates; match installed software to published vulnerabilities; feature updates, drivers and firmware |
-| 8 | macOS and Linux agents |
-| 9 | BitLocker with recovery keys kept behind a second proof of identity, rotated local administrator passwords, firewall, screen lock and USB storage as policy, and a baseline aligned to CIS |
-| 10 | Files, processes, services, event logs and the registry without disturbing the user; custom fields and saved filters; deeper RustDesk support; isolating a compromised machine; battery and warranty |
-| 11 | Network discovery and SNMP, Windows Server roles, and more backup tools with a record of restore tests |
-| 12 | A public API with scoped tokens, policy as code, an MCP server for the AI tool you choose, ticket connectors (Zammad first), Microsoft Teams alerts, a SIEM stream, importers from other RMMs, and a community script library |
-| 13 | Scheduled client reports, compliance evidence packs (HIPAA, CIS, Cyber Essentials, Essential Eight, insurers), custom roles, SCIM, a client portal, branding, an end-user tray app, and read-only Microsoft 365 |
-| 14 | iOS and Android apps, and translations |
-| 15 | Two-person approval, device keys in the TPM, commands signed by the operator's own passkey, an uninstall that needs a code, and a second security review |
-| 16 | Several server instances, a database that survives a machine, and 25,000 agents by measurement |
-| 17 | `v2.0.0` |
+| 1.1 | Windows hardening: BitLocker and recovery keys, rotated local administrator passwords, firewall, screen lock and USB storage as policy, a CIS baseline, and evidence for auditors and insurers |
+| 1.2 | Applications deployed and patched in the same rings as Windows updates, installed software matched to known vulnerabilities, and Windows 11 upgrade campaigns |
+| 1.3 | Files, processes, services, event logs and the registry without disturbing the user; custom fields and saved filters; cutting a compromised machine off |
+| 1.4 | Windows Server roles, and more backup tools with a record of restore tests |
+| 1.5 | A PowerShell module and public API, a SIEM stream, Zammad tickets, policy as code, a reviewed script library, an MCP server for the AI tool you choose, and single sign-on |
+| 1.6 | Commands each machine checks against the operator's own passkey, an uninstall that needs a code, and a second security review |
+| 2.0 | 2,500 agents by measurement |
+
+macOS and Linux agents, mobile apps, a client portal and more are
+[not planned](docs/road-to-2.0.md#not-planned), so that the rest can be good.
 
 ## Repository layout
 
@@ -297,8 +303,9 @@ The source is on [GitHub](https://github.com/dunamismax/ownrmm) and
 
 ## What it is not
 
-- **Not open core.** There is one edition. Multi-tenancy, roles, single sign-on
-  and the audit log are in it.
+- **Not open core.** There is one edition, and every feature is in it.
+- **Not for macOS or Linux machines.** It manages Windows, and aims to do that
+  well.
 - **Not a hosted service.** You run it on your own server. `ownrmm.com` will
   hold documentation, not your fleet.
 - **Not a remote desktop tool.** It opens RustDesk for that, and builds no
@@ -306,8 +313,8 @@ The source is on [GitHub](https://github.com/dunamismax/ownrmm) and
 - **Not an antivirus.** It configures Microsoft Defender and proves the
   configuration held. It detects no malware itself.
 - **Not a backup tool.** It reports whether your backups ran.
-- **Not a ticketing system or a phone manager.** It opens and closes tickets
-  in the system you already use, and leaves phones and tablets to an MDM.
+- **Not a ticketing system or a phone manager.** It leaves tickets to
+  the system you already use, and phones and tablets to an MDM.
 - **No telemetry.** OwnRMM sends nothing to this project or to anyone else.
 
 ## Names
