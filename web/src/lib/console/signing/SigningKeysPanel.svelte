@@ -9,6 +9,7 @@
 	import { KEY_LIST_FILE_BYTES, listStatus } from '#lib/console/signing.ts';
 	import RequireSignatures from '#lib/console/signing/RequireSignatures.svelte';
 	import SignedModeCounts from '#lib/console/signing/SignedModeCounts.svelte';
+	import TrustChanges from '#lib/console/signing/TrustChanges.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
 	// Who may sign scripts for a tenant (MT-163). The list is made and signed by the root holder's tool, offline.
@@ -147,8 +148,10 @@
 	{#if otherRoot !== null}
 		<div class="notice notice-warn" role="alert">
 			<p>
-				This list was signed by <strong>another root key</strong> than the one stored for this tenant.
-				Storing it changes this server alone. A PC that trusts the old root key goes on trusting it.
+				This list was signed by <strong>another root key</strong> than the one stored for this
+				tenant. Storing it changes this server alone. A PC that trusts the old root key goes on
+				trusting it, and gets no newer list, until the old root key has signed the change for it:
+				<code>signing replace-root</code>.
 			</p>
 			<div class="row-actions">
 				<button type="button" class="button" disabled={saving} onclick={() => (otherRoot = null)}>
@@ -182,6 +185,7 @@
 			/>
 		</div>
 	{/if}
+	<TrustChanges {tenantId} listSerial={list?.serial ?? null} {canManage} />
 </section>
 
 <style>

@@ -7,7 +7,7 @@ use sqlx::PgConnection;
 use super::{T0, fixture_id, id, must, new_id, sqlstate, two_tenants};
 use crate::cross_tenant::Claimed;
 use crate::testing::{TestDatabase, run};
-use crate::{CommitTrustReportOutcome, Db, ErrorKind, Hold, TenantScope};
+use crate::{CarriedOut, CommitTrustReportOutcome, Db, ErrorKind, Hold, TenantScope};
 
 struct World {
     database: TestDatabase,
@@ -35,7 +35,7 @@ impl World {
         let mut tx = self.scope.begin(&self.db).await.expect("begin");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         let outcome = tx.commit_trust_report(&new_id(row), &self.device, report, at_ms).await.expect("stored");
-        if outcome == CommitTrustReportOutcome::Stored {
+        if matches!(outcome, CommitTrustReportOutcome::Stored(_)) {
             tx.commit().await.expect("commit");
         }
         outcome
@@ -73,19 +73,24 @@ fn anchored(serial: Option<u64>) -> TrustReportFrame {
 fn mt_165_the_last_report_takes_the_place_of_the_one_before() {
     run(async {
         let Some(world) = World::start().await else { return };
-        for (row, report) in [
-            anchored(None),
-            anchored(Some(3)),
-            plain(TrustState::Unreadable, None),
-            plain(TrustState::None, Some(5)),
-            anchored(Some((1 << 53) - 1)),
+        // `MT-175`, item 3: a serial that has risen is a change that was carried out, though none is stored here. The first
+        // report, and one after a record that could not be read, show no rise.
+        let rose = Some(CarriedOut { serial: 6, kind: None });
+        for (row, (report, carried_out)) in [
+            (anchored(None), None),
+            (anchored(Some(3)), None),
+            (plain(TrustState::None, Some(6)), rose),
+            (plain(TrustState::None, Some(6)), None),
+            (plain(TrustState::Unreadable, None), None),
+            (plain(TrustState::None, Some(7)), None),
+            (anchored(Some((1 << 53) - 1)), None),
         ]
         .into_iter()
         .enumerate()
         {
             let at_ms = T0 + row as u64;
             let row = 900 + u32::try_from(row).expect("small");
-            assert_eq!(world.send(row, &report, at_ms).await, CommitTrustReportOutcome::Stored);
+            assert_eq!(world.send(row, &report, at_ms).await, CommitTrustReportOutcome::Stored(carried_out));
             let mut tx = world.scope.begin_read(&world.db).await.expect("begin");
             let stored = tx.device_trust_report(&world.device).await.expect("read").expect("a report");
             assert_eq!((stored.report, stored.reported_at_ms), (report, at_ms));
@@ -140,7 +145,7 @@ fn mt_165_an_older_agent_takes_the_report_away_and_the_locks_have_their_order() 
         tx.lock_tenant(Hold::Shared).await.expect("tenant");
         assert!(matches!(
             tx.commit_trust_report(&new_id(902), &world.device, &anchored(None), T0).await,
-            Ok(CommitTrustReportOutcome::Stored)
+            Ok(CommitTrustReportOutcome::Stored(None))
         ));
         tx.forget_trust_report(&world.device).await.expect("the device's row is held");
         tx.commit().await.expect("commit");

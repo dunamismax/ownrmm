@@ -20,11 +20,6 @@ import type {
 	ComplianceStatus,
 	ConfirmTotpRequest,
 	CreateAlertRouteRequest,
-	CreatedEnrollmentToken,
-	CreatedJobs,
-	CreatedOperator,
-	CreatedScript,
-	CreatedSigningRequest,
 	CreateEnrollmentTokenRequest,
 	CreateOperatorRequest,
 	CreatePolicyRequest,
@@ -33,6 +28,11 @@ import type {
 	CreateSiteRequest,
 	CreateTagRequest,
 	CreateTenantRequest,
+	CreatedEnrollmentToken,
+	CreatedJobs,
+	CreatedOperator,
+	CreatedScript,
+	CreatedSigningRequest,
 	DefenderComplianceMatrixResponse,
 	DeviceDefenderComplianceDetail,
 	DeviceEffectivePolicy,
@@ -53,8 +53,8 @@ import type {
 	GlobalPolicyUpdateResponse,
 	InventoryHistoryEntry,
 	InventorySection,
-	IssuedSetupToken,
 	IssueSetupTokenRequest,
+	IssuedSetupToken,
 	JobInfo,
 	JobOutputPage,
 	JobSummary,
@@ -74,17 +74,15 @@ import type {
 	PolicyPreviewResponse,
 	PolicySummary,
 	PolicyUpdateResponse,
+	PrepareRuleSigningRequest,
 	PreviewGlobalPolicyRequest,
 	RenameSiteRequest,
+	RequireSignaturesRequest,
 	RuleInfo,
 	RuleInput,
 	RuleRunInfo,
 	RuleSummary,
-	PrepareRuleSigningRequest,
-	SignRuleRequest,
 	RunAdHocScriptRequest,
-	RequireSignaturesRequest,
-	SignAdHocScriptRequest,
 	RunLibraryScriptRequest,
 	SaveRuleRequest,
 	ScriptInfo,
@@ -97,12 +95,16 @@ import type {
 	SetupPasswordConfirmRequest,
 	SetupPasswordRequest,
 	SetupRequest,
+	SignAdHocScriptRequest,
 	SignInRequest,
+	SignRuleRequest,
+	SigningRequestInfo,
 	SiteInfo,
 	SiteOfflineMembersPage,
-	SigningRequestInfo,
 	SoftwareSearchHit,
 	StepUpRequest,
+	StoreTrustChangesRequest,
+	StoredTrustChanges,
 	TagInfo,
 	TagUpdateResponse,
 	TenantInfo,
@@ -111,6 +113,9 @@ import type {
 	TenantSigningInfo,
 	TenantSummary,
 	TestAlertRouteResponse,
+	TrustChangeState,
+	TrustChangesPage,
+	TrustPcsDownload,
 	UninstallSource,
 	UpdateAlertRouteRequest,
 	UpdateDevicePlacementRequest,
@@ -2077,6 +2082,58 @@ export class ApiClient {
 			method: 'GET',
 			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/signed-mode`,
 			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** The file of PCs for the root holder's tool (MT-174). The tool believes none of it. */
+	getTrustPcs(tenantId: string): Promise<TrustPcsDownload> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/trust-changes/pcs`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** How far the trust changes have come, by what each PC said last (MT-175). */
+	listTrustChanges(
+		tenantId: string,
+		query: { state?: TrustChangeState; after?: string } = {}
+	): Promise<TrustChangesPage> {
+		const asked = new URLSearchParams(query).toString();
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/trust-changes${asked && `?${asked}`}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** Stores what the root holder signed (MT-174). Each PC judges its own change. */
+	storeTrustChanges(tenantId: string, file: string): Promise<StoredTrustChanges> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/trust-changes`,
+			body: { file } satisfies StoreTrustChangesRequest,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'store signed changes of what PCs trust',
+			submissionKey: `store-trust-changes:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Takes a trust change off this server (MT-174). It binds nobody else who has it. */
+	cancelTrustChange(tenantId: string, deviceId: string): Promise<void> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/trust-changes/${encodeURIComponent(deviceId)}/cancel`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'take a signed change off this server',
+			submissionKey: `cancel-trust-change:${tenantId}:${deviceId}`,
 			tenantScoped: true
 		});
 	}

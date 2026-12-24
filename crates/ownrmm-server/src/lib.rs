@@ -101,6 +101,7 @@ pub mod smtp;
 pub mod state;
 pub mod stream;
 pub mod tenants;
+pub mod trust_changes;
 pub(crate) mod turns;
 pub mod ws;
 

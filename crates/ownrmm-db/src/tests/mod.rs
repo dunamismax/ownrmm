@@ -28,6 +28,7 @@ mod rules;
 mod signed_rules;
 mod signing;
 mod trust;
+mod trust_changes;
 mod uninstall;
 mod upgrade;
 mod withdrawal;
@@ -59,6 +60,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "device_remote_access_observations",
     "device_tags",
     "device_trust",
+    "device_trust_changes",
     "device_uninstall_history",
     "device_uninstall_requests",
     "devices",
@@ -121,6 +123,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_due_schedules",
     "x_due_stale_monitors",
     "x_enrollment_token_tenant",
+    "x_erase_trust_changes",
     "x_insert_metric_samples",
     "x_operator_tenants",
     "x_presence_flush",
@@ -397,6 +400,10 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                      now(), '{{}}');
          INSERT INTO app.device_trust (id, tenant_id, device_id, state, change_serial, reported_at)
              VALUES ('{trust}', '{tenant}', '{device}', 'none', 0, now());
+         INSERT INTO app.device_trust_changes
+                 (id, tenant_id, device_id, kind, serial, signed_at, expires_at, root_key, statement, stored_at, stored_by)
+             VALUES ('{trust_change}', '{tenant}', '{device}', 'leave', 1, now(), now() + interval '1 day', sha256(''),
+                     '{{}}', now(), '{ADMIN}');
          INSERT INTO app.device_patch_outcomes
                  (id, tenant_id, device_id, outcome_id, operation, update_id, revision, state, started_at,
                   started_source, changed_at, changed_source, licence_accepted, first_received_at, last_received_at)
@@ -480,6 +487,7 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         patch_outcome_id = t(0x2d),
         patch_update = t(0x2f),
         trust = t(0x30),
+        trust_change = t(0x32),
     );
     must(admin, &sql).await;
 }

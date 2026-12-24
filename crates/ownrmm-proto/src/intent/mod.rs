@@ -12,6 +12,7 @@
 //! - [`ledger`]: which statements were used, and what ran of each rule.
 //! - [`protection`]: what lets a PC accept less protection, a removal of its agent or a restart (`PF-n`).
 //! - [`record`]: the form in which a PC keeps all of it.
+//! - [`changes`]: trust changes on their way from the root holder to the PCs.
 //! - [`frames`]: what the channel carries about a PC's trust.
 //! - [`agent_state`]: what the agent says on its own PC, for the signing tool there.
 //! - [`request`]: a run that waits for its signatures, between the server and the signing tool.
@@ -30,6 +31,7 @@ use crate::limits::{JOB_LIFE_MS, KIB};
 use crate::sign::{Envelope, KeyFamily, PublicKey, Purpose, SignatureError};
 
 pub mod agent_state;
+pub mod changes;
 pub mod frames;
 pub mod ledger;
 pub mod protection;
@@ -41,6 +43,10 @@ pub mod script;
 pub mod trust;
 
 pub use agent_state::{AGENT_SERVICE, AGENT_STATE_KEY, AGENT_STATE_VALUE, AgentState};
+pub use changes::{
+    SignedTrustChange, TRUST_CHANGE_TEXT_BYTES, TRUST_CHANGES, TRUST_CHANGES_FILE_BYTES, TRUST_PCS,
+    TRUST_PCS_FILE_BYTES, TrustChangesFile, TrustPc, TrustPcsFile, stored_trust_change,
+};
 pub use frames::{
     SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustRefusal, TrustReportFrame, TrustState,
     TrustWithdraw, signed_mode_negotiated,
@@ -508,6 +514,13 @@ pub(crate) fn fuzz(data: &[u8]) {
             assert_eq!(SigningCode::parse(&code.shown()), Ok(code), "a code reads as it is shown");
         }
         let _ = KeyListFile::parse(text);
+        if let Ok(file) = TrustPcsFile::parse(text) {
+            assert!(file.pcs.len() <= TRUST_PCS && file.pcs.iter().all(|pc| pc.target.is_valid()));
+        }
+        if let Ok(file) = TrustChangesFile::parse(text) {
+            assert!((1..=TRUST_CHANGES).contains(&file.changes().len()));
+            assert!(file.changes().iter().all(|signed| signed.change.serial == file.serial()));
+        }
     }
     match OpenedRequest::read(data, SIGNING_REQUEST_BYTES) {
         Ok(OpenedRequest::Run(request)) if request.check(request.server_ms).is_ok() => {

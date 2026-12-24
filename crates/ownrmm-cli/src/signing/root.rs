@@ -30,7 +30,7 @@ fn key_path(folder: &Path) -> PathBuf {
 
 /// The last list that was signed. It is the file for the upload as well, so the tool never knows less than it gave
 /// away (`SI-52`, item 5).
-fn list_path(folder: &Path) -> PathBuf {
+pub fn list_path(folder: &Path) -> PathBuf {
     folder.join("key-list.json")
 }
 
@@ -68,11 +68,12 @@ pub fn new_root(screen: &mut dyn Screen, around: &Surroundings, folder: &Path) -
 }
 
 /// Whether this PC is still one without the agent (`SI-74`, items 4 and 6).
-fn still_allowed(around: &Surroundings) -> Result<(), End> {
+pub fn still_allowed(around: &Surroundings) -> Result<(), End> {
     may_use(&(around.here)(), KeyUse::Root, || Ok(Vec::new()))
 }
 
-fn root_file(folder: &Path) -> Result<(KeyFile, Id), End> {
+/// The root key in this folder, still sealed, and its tenant.
+pub fn root_file(folder: &Path) -> Result<(KeyFile, Id), End> {
     let path = key_path(folder);
     let text = read(&path)?.ok_or_else(|| format!("There is no root key in {}.", folder.display()))?;
     let file = KeyFile::parse(&text).map_err(|_| format!("{} is not a key file.", path.display()))?;
@@ -83,7 +84,7 @@ fn root_file(folder: &Path) -> Result<(KeyFile, Id), End> {
 }
 
 /// A list this root key signed for this tenant, whatever its serial.
-fn own_list(file: &KeyFile, tenant_id: &Id, envelope: &Envelope) -> Option<KeyList> {
+pub fn own_list(file: &KeyFile, tenant_id: &Id, envelope: &Envelope) -> Option<KeyList> {
     let anchor = TrustAnchor::new(tenant_id.clone(), *file.public_key(), 1).ok()?;
     KeyList::read(envelope, &anchor).ok()
 }

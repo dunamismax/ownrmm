@@ -593,6 +593,18 @@ pub(crate) async fn purge_expired_job_output_on(connection: &mut PgConnection, l
     convert::unsigned(i64::from(deleted))
 }
 
+/// `MT-173`: erases the statement of trust changes that can do no more: ended, or for a device that is gone. Gives how many,
+/// at most 500. Whoever gets that many calls again.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn erase_trust_changes(db: &Db) -> Result<u64, Error> {
+    let erased =
+        sqlx::query_scalar!(r#"SELECT app.x_erase_trust_changes(500) AS "erased!""#).fetch_one(&db.pool).await?;
+    convert::unsigned(i64::from(erased))
+}
+
 /// One tenant in a `super_admin`'s list of all of them (MT-44).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantSummary {

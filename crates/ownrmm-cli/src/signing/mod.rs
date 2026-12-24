@@ -7,8 +7,9 @@
 //! - [`text`] makes text safe to look at, [`screen`] shows and asks, [`https`] talks to the server.
 //! - [`here`] says whether a private key may be used on this PC at all.
 //! - [`home`] is what is kept on this PC. [`sign`] is the daily act, and [`rule`] what it shows of a
-//!   rule. [`root`] is what the root key does.
+//!   rule. [`root`] is what the root key does, and [`change`] how it changes what a PC trusts.
 
+mod change;
 mod here;
 mod home;
 mod https;
@@ -102,6 +103,10 @@ pub enum Command {
     Keys(PathBuf),
     /// `signing trust <folder>`
     Trust(PathBuf),
+    /// `signing leave <folder>`
+    Leave(PathBuf),
+    /// `signing replace-root <folder> <new folder>`
+    ReplaceRoot(PathBuf, PathBuf),
 }
 
 impl Command {
@@ -118,6 +123,8 @@ impl Command {
             ["signing", "new-root", path] => Self::NewRoot(folder(path)),
             ["signing", "keys", path] => Self::Keys(folder(path)),
             ["signing", "trust", path] => Self::Trust(folder(path)),
+            ["signing", "leave", path] => Self::Leave(folder(path)),
+            ["signing", "replace-root", path, new] => Self::ReplaceRoot(folder(path), folder(new)),
             _ => return None,
         })
     }
@@ -126,7 +133,7 @@ impl Command {
     const fn key_use(&self) -> Option<KeyUse> {
         match self {
             Self::Sign | Self::NewKey => Some(KeyUse::Operator),
-            Self::NewRoot(_) | Self::Keys(_) => Some(KeyUse::Root),
+            Self::NewRoot(_) | Self::Keys(_) | Self::Leave(_) | Self::ReplaceRoot(..) => Some(KeyUse::Root),
             Self::ShowKey | Self::AddTenant(_) | Self::Tenants | Self::Trust(_) => None,
         }
     }
@@ -180,6 +187,8 @@ fn carry_out(screen: &mut dyn Screen, around: &Surroundings, home: &Home, comman
         Command::NewRoot(folder) => root::new_root(screen, around, folder),
         Command::Keys(folder) => root::next_list(screen, around, folder),
         Command::Trust(folder) => root::trust(screen, folder),
+        Command::Leave(folder) => change::leave(screen, around, folder),
+        Command::ReplaceRoot(folder, new) => change::replace_root(screen, around, folder, new),
     }
 }
 

@@ -293,7 +293,7 @@ impl Record {
 }
 
 /// Whether two names are one to Windows, and to a person: without regard to case.
-fn same_name(one: &str, other: &str) -> bool {
+pub fn same_name(one: &str, other: &str) -> bool {
     one.to_lowercase() == other.to_lowercase()
 }
 

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use ownrmm_db::{ArchiveOutcome, Hold, TenantScope};
 use ownrmm_proto::api::{DeviceSignedModeInfo, TenantSignedModeInfo};
-use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed, SUBPROTOCOL_V1, ServerFrame, close};
+use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed, Hello, SUBPROTOCOL_V1, ServerFrame, close};
 use ownrmm_proto::encoding::{FixedBytes, Id};
 use ownrmm_proto::intent::{
     Containment, KeyList, SIGNED_MODE_FEATURE, TrustAck, TrustAnchor, TrustReport, TrustReportFrame, TrustState,
@@ -34,11 +34,17 @@ pub(super) struct Pc {
 
 impl Pc {
     pub(super) async fn connect(world: &World, shop: &Shop, which: usize, features: &[&str]) -> Self {
+        // The name that it enrolled with. What a `hello` says takes its place (PR-66).
+        let hello = Hello { hostname: format!("RECEPTION-{}", which + 1), ..sample_hello(features) };
+        Self::connect_as(world, shop, which, hello).await
+    }
+
+    pub(super) async fn connect_as(world: &World, shop: &Shop, which: usize, hello: Hello) -> Self {
         let mut ws = TestWsClient::connect(world.server.address(Listener::Agent), CLIENT, SUBPROTOCOL_V1).await;
         let own = key(KeyFamily::Device, u8::try_from(which + 1).expect("small"));
         let welcome = ws.authenticate(&shop.devices[which], &own, world.now_ms()).await;
         assert!(welcome.features.iter().any(|name| name == SIGNED_MODE_FEATURE), "PR-200: the server announces it");
-        ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(features)))).await;
+        ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(hello))).await;
         Self { ws, seq: 1 }
     }
 

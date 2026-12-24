@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use ownrmm_agent_core::clock::{OsRandom, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::Storage;
+use ownrmm_agent_core::store::{IdentityState, read_identity_state};
 use ownrmm_agent_core::trust::{LocalTrustAction, LocalTrustOutcome, LocalTrustRequest, Trust, TrustText};
 use ownrmm_agent_core::uninstall::generate_report_id;
 use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_START_PENDING};
@@ -46,7 +47,12 @@ pub fn show(service_name: &str, state_dir: Option<&Path>) -> Result<String, Stri
     let text = read_text(&storage);
     // The monotonic clock only matters for the signed floor, which is not shown.
     let trust = Trust::read(&storage, &text, 0);
-    Ok(trust_local::describe(&trust, &text, SystemWallClock.unix_ms()))
+    // One that cannot be read is not shown. What the PC trusts is what this is about.
+    let device_id = match read_identity_state(&storage) {
+        Ok(IdentityState::Enrolled { device_id, .. }) => Some(device_id),
+        _ => None,
+    };
+    Ok(trust_local::describe(&trust, &text, device_id.as_ref(), SystemWallClock.unix_ms()))
 }
 
 struct ThisPc<'a> {

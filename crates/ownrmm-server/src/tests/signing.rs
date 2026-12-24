@@ -87,6 +87,12 @@ impl Shop {
         shop
     }
 
+    /// One PC more, with the next key and name.
+    pub(super) async fn add_device(&mut self, world: &World) {
+        let seed = u8::try_from(self.devices.len() + 1).expect("small");
+        self.devices.push(device(world, &self.admin, &self.tenant, seed).await);
+    }
+
     pub(super) fn path(&self, rest: &str) -> String {
         format!("/api/v1/tenants/{}/{rest}", self.tenant)
     }

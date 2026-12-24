@@ -2,7 +2,12 @@
 	import type { DeviceSignedModeInfo } from '#lib/api/types.ts';
 	import { ConsoleApiError, RequestCancelledError } from '#lib/console/api.ts';
 	import { formatDateTime } from '#lib/console/format.ts';
-	import { describeContainment } from '#lib/console/signing.ts';
+	import {
+		describeContainment,
+		describeTrustChange,
+		describeTrustChangeKind,
+		TRUST_CHANGE_STATE_WORDS
+	} from '#lib/console/signing.ts';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
 	// What one PC says about signed-script mode (MT-165, SI-38). It shows no key and no trust line: an administrator
@@ -58,6 +63,12 @@
 		<p>{text.detail}</p>
 		{#if info.newest_list === false}
 			<p>It holds an older list of signing keys than this tenant's newest.</p>
+		{/if}
+		{#if info.change !== null}
+			<p data-testid="device-trust-change">
+				Signed by the root holder: <strong>{describeTrustChangeKind(info.change.kind)}.</strong>
+				{TRUST_CHANGE_STATE_WORDS[info.change.state].label}. {describeTrustChange(info.change)}
+			</p>
 		{/if}
 		{#if info.reported_ms !== null}
 			<dl class="kv-grid">

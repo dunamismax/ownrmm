@@ -386,6 +386,30 @@ export class SimulatedAgent {
 		);
 	}
 
+	/** Says which root key this PC trusts (PR-202). A real PC judges what it is sent; this one says what a test wants. */
+	sendTrustReport(
+		tenantId: string,
+		root: string,
+		changeSerial: number,
+		list: { list_serial: number; list_expires_ms: number } | null
+	): void {
+		this.#seq += 1;
+		this.#sendText(
+			JSON.stringify({
+				t: 'trust.report',
+				seq: this.#seq,
+				state: 'anchor',
+				anchor: { tenant_id: tenantId, root, ...list, mark_ms: 0, enforces: ['script'] },
+				change_serial: changeSerial
+			})
+		);
+	}
+
+	sendTrustAck(re: unknown): void {
+		this.#seq += 1;
+		this.#sendText(JSON.stringify({ t: 'trust.ack', seq: this.#seq, re, accepted: true }));
+	}
+
 	sendPolicyAck(sha256: string): void {
 		this.#seq += 1;
 		this.#sendText(

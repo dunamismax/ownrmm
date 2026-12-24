@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.device_trust_changes\n             SET reason = $4,\n                 detail = $5,\n                 refused_at = CASE WHEN $6 THEN 'epoch'::timestamptz + $7::bigint * interval '1 millisecond' END,\n                 statement = CASE WHEN $6 THEN NULL ELSE statement END\n             WHERE tenant_id = $1 AND device_id = $2 AND serial = $3 AND refused_at IS NULL AND done_at IS NULL\n             RETURNING kind",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_trust_changes",
+            "name": "kind"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Text",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f655c78c71441c39e763e7fa771dac2cc4bef6135b54544be9d253017e5f9af4"
+}

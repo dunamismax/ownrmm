@@ -612,6 +612,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                                     || (*method == "POST" && path.ends_with("/enrollment-tokens"))
                                     || (*method == "PUT"
                                         && (path.ends_with("/signing") || path.ends_with("/signed-mode")))
+                                    || (*method == "POST" && path.contains("/trust-changes"))
                                     || (*action == Action::EditGlobalLibraryAndPolicy
                                         && (path == "/api/v1/scripts" || path.starts_with("/api/v1/scripts/")))) =>
                         {
@@ -2056,7 +2057,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 125] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 129] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2180,6 +2181,10 @@ mod integration {
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/trust-changes"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/trust-changes/pcs"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/trust-changes"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/trust-changes/{device_id}/cancel"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
                 (Verb::Get, "/api/v1/audit"),
             ];
@@ -8359,6 +8364,76 @@ mod integration {
         }
     }
 
+    /// Storing a trust change and taking it off again (`MT-174`), for every member and proof. Both ask for a fresh proof.
+    async fn walk_trust_changes(
+        world: &World,
+        tenant: &Id,
+        admin_account: &Account,
+        members: &mut [Member],
+        device: &Id,
+        audit: &mut AuditCursor,
+        (store, take_off): (Access, Access),
+    ) {
+        use super::super::{signed_mode::holds, signing::key, trust_changes::file};
+        let scope = TenantScope::for_operator(&world.db, &admin_account.id, tenant).await.expect("lookup");
+        let mut tx = scope.expect("scope").begin(&world.db).await.expect("tx");
+        tx.lock_tenant(Hold::Shared).await.expect("lock");
+        let row = crate::entropy::new_id().expect("an id");
+        tx.commit_trust_report(&row, device, &holds(tenant, 1, None, 0), world.now_ms()).await.expect("stored");
+        tx.commit().await.expect("commit");
+        let changes = format!("/api/v1/tenants/{tenant}/trust-changes");
+        let own = format!("{changes}/{device}/cancel");
+        for path in [&changes, &own] {
+            assert_eq!(world.call("POST", path, None, Some("{}")).await.status, 401, "{path}");
+        }
+        let mut serial = 1;
+        for m in members.iter_mut() {
+            for proof in [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey] {
+                let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                let fresh = matches!(proof, Proof::FreshTotp | Proof::FreshPasskey);
+                let now_ms = world.now_ms();
+                let change = ownrmm_proto::intent::TrustChange {
+                    tenant_id: tenant.clone(),
+                    target: ownrmm_proto::intent::Target {
+                        device_id: device.clone(),
+                        device_key: ownrmm_proto::encoding::FixedBytes(
+                            key(ownrmm_proto::sign::KeyFamily::Device, 77).public_key().to_bytes(),
+                        ),
+                        hostname: "RECEPTION-77".to_owned(),
+                    },
+                    serial,
+                    signed_ms: now_ms,
+                    expires_ms: now_ms + 60_000_000,
+                    new_root: None,
+                };
+                let body = json!({ "file": file(&[change], 1) }).to_string();
+                for (path, body, access, status, action) in [
+                    (&changes, body.as_str(), store, 200, "device.trust_change_store"),
+                    (&own, "{}", take_off, 204, "device.trust_change_cancel"),
+                ] {
+                    let who = format!("{action} {} {proof:?}", m.account.email);
+                    let expect = match gate_expect(access, m, proof) {
+                        GateExpect::Allow if !fresh => GateExpect::StepUpRequired,
+                        other => other,
+                    };
+                    let r = world.call("POST", path, Some(&s), Some(body)).await;
+                    let (p, t) = audit.delta(world, tenant, admin_account).await;
+                    assert!(p.is_empty(), "{who}");
+                    if expect == GateExpect::Allow {
+                        assert_eq!(r.status, status, "{who}: {}", r.text());
+                        assert_eq!(actions(&t), [action], "{who}");
+                        assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        serial += 1;
+                    } else {
+                        assert_gate_refusal(&r, expect, &who);
+                        assert!(t.is_empty(), "{who}");
+                    }
+                }
+            }
+        }
+        assert!(serial > 1, "somebody stored one");
+    }
+
     /// The six routes of `MT-163` and `MT-164`, each with resources that exist, for every member and proof.
     #[allow(clippy::too_many_arguments)]
     async fn walk_signing_routes(
@@ -8476,9 +8551,16 @@ mod integration {
         }
         assert!(!required, "the tenant is as it was for the rest of the walk");
 
-        // What the PCs say (MT-165): two reads behind one row of the table, and never an entry.
+        let store = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/trust-changes");
+        let take_off = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/trust-changes/{device_id}/cancel");
+        walk_trust_changes(world, tenant, admin_account, members, &device, audit, (store, take_off)).await;
+
+        // What the PCs say (MT-165, MT-174): four reads behind one row of the table, and never an entry.
         let one_mode = format!("/api/v1/tenants/{tenant}/devices/{device}/signed-mode");
+        let changes = format!("/api/v1/tenants/{tenant}/trust-changes");
         for (path, route) in [
+            (changes.clone(), "/api/v1/tenants/{tenant_id}/trust-changes"),
+            (format!("{changes}/pcs"), "/api/v1/tenants/{tenant_id}/trust-changes/pcs"),
             (format!("/api/v1/tenants/{tenant}/signed-mode"), "/api/v1/tenants/{tenant_id}/signed-mode"),
             (one_mode, "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode"),
         ] {

@@ -11,11 +11,14 @@ import type {
 	SessionInfo,
 	SigningKeyListInfo,
 	SigningRequestState,
+	StoredTrustChanges,
 	TenantInfo,
 	TenantSignedModeInfo,
-	TenantSigningInfo
+	TenantSigningInfo,
+	TrustChangeInfo,
+	TrustChangesPage
 } from '../src/lib/api/types.ts';
-import { NEVER_SAID, NO_PCS } from './lib/signed-mode.ts';
+import { NEVER_SAID, NO_CHANGES, NO_PCS } from './lib/signed-mode.ts';
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
 // Signing on the scripts page (P4.6s, MT-163, MT-164) against made-up answers: who may sign, a list that
@@ -156,6 +159,7 @@ async function mount(
 		fake.signing = { ...fake.signing, key_list: keyList(Date.now() + 180 * DAY, 6) };
 		return json(route, fake.signing);
 	});
+	await page.route(`${BASE}/trust-changes`, (route) => json(route, NO_CHANGES));
 	const prepared = (route: Route, path: string) => {
 		fake.sent.push({ path, method: 'POST', body: route.request().postDataJSON() });
 		return json(
@@ -558,6 +562,140 @@ test('MT-165, SI-38: counts what the PCs say, and calls none of them protected',
 	await expect(counts).toContainText('Could not read what the PCs say.');
 });
 
+function trustChange(edit: Partial<TrustChangeInfo>): TrustChangeInfo {
+	return {
+		device_id: DEVICE,
+		hostname: 'RECEPTION-1',
+		site_name: 'Front desk',
+		kind: 'leave',
+		state: 'waiting',
+		signed_ms: Date.now() - DAY,
+		stored_ms: Date.now() - DAY,
+		sent_ms: null,
+		expires_ms: Date.now() + 6 * DAY,
+		done_ms: null,
+		reason: null,
+		detail: null,
+		...edit
+	};
+}
+
+test('MT-174, MT-175: trust changes are carried, listed by the PC that said so, and taken off', async ({
+	page
+}) => {
+	const seen = watch(page);
+	const fake = await mount(page, signing(keyList(Date.now() + 180 * DAY)));
+	const second = '99999999-9999-4999-8999-999999999999';
+	let shown: TrustChangesPage = NO_CHANGES;
+	let answer: StoredTrustChanges = {
+		kind: 'leave',
+		expires_ms: Date.now() + 7 * DAY,
+		stored: 2,
+		left_out: [{ device_id: DEVICE, hostname: 'SERVER-9', reason: 'wrong_hostname' }],
+		removals: [{ device_id: second, hostname: 'RECEPTION-2' }]
+	};
+	const asked: string[] = [];
+	await page.route(`${BASE}/trust-changes**`, (route) => {
+		const url = new URL(route.request().url());
+		if (route.request().method() === 'GET') {
+			asked.push(url.search);
+			return json(route, shown);
+		}
+		const body = route.request().postDataJSON() as { file: string };
+		fake.sent.push({ path: 'trust-changes', method: 'POST', body });
+		return body.file === 'too early'
+			? refused(route, 409, 'trust_changes_root_first', "Upload the new root key's list first.")
+			: json(route, answer);
+	});
+	await page.route(`${BASE}/trust-changes/pcs`, (route) =>
+		json(route, { file: '{"format":1}', pcs: 2 })
+	);
+	await page.route(`${BASE}/trust-changes/*/cancel`, (route) => {
+		fake.sent.push({ path: 'cancel', method: 'POST', body: null });
+		shown = NO_CHANGES;
+		return route.fulfill({ status: 204 });
+	});
+	await page.goto('/scripts', { waitUntil: 'networkidle' });
+	const panel = page.getByTestId('trust-changes');
+	await expect(panel.getByTestId('trust-change-counts')).toHaveCount(0);
+	const arriving = page.waitForEvent('download');
+	await panel.getByRole('button', { name: 'Download the file of PCs' }).click();
+	const download = await arriving;
+	expect(download.suggestedFilename()).toBe('pcs.json');
+	await expect(panel.getByRole('status')).toHaveText('The file has 2 PCs.');
+
+	const upload = (text: string) =>
+		panel.getByLabel('Upload signed changes').setInputFiles({
+			name: 'trust-changes-1.json',
+			mimeType: 'application/json',
+			buffer: Buffer.from(text)
+		});
+	await upload('too early');
+	await expect(panel.getByRole('alert')).toHaveText("Upload the new root key's list first.");
+	const [waits, refuses] = [
+		trustChange({ sent_ms: Date.now(), reason: 'expired', detail: 'wall' }),
+		trustChange({
+			device_id: second,
+			hostname: '<b>RECEPTION-2</b>',
+			state: 'refused',
+			reason: 'wrong_hostname'
+		})
+	];
+	shown = { ...NO_CHANGES, waiting: 1, refused: 1, items: [waits], next_cursor: DEVICE };
+	await upload('signed');
+	const stored = panel.getByTestId('stored-trust-changes');
+	await expect(stored).toContainText('Leaves signed-script mode: stored for 2 PCs.');
+	await expect(stored).toContainText('it runs whatever this server sends');
+	await expect(stored).toContainText('The agent will be removed');
+	await expect(stored.getByRole('listitem')).toHaveText([
+		'RECEPTION-2',
+		'SERVER-9: The PC has another name now. Make a new file of PCs and sign again.'
+	]);
+	await expect(panel.getByTestId('trust-change-counts').getByRole('listitem')).toHaveText([
+		'1 refused',
+		'1 waiting'
+	]);
+	const first = panel.locator(`[data-trust-change="${DEVICE}"]`);
+	await expect(first).toContainText("By the PC's own clock it has ended. Check that clock.");
+	shown = { ...shown, items: [refuses], next_cursor: null };
+	await panel.getByRole('button', { name: 'Show more changes' }).click();
+	await expect(first).toBeVisible();
+	await expect(panel.locator(`[data-trust-change="${second}"]`)).toContainText(
+		'<b>RECEPTION-2</b>'
+	);
+	expect(asked.at(-1)).toBe(`?after=${DEVICE}`);
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `trust changes, ${scheme}`);
+	}
+	await panel.getByLabel('Show').selectOption('refused');
+	await expect(first).toHaveCount(0);
+	expect(asked.at(-1)).toBe('?state=refused');
+
+	await panel.getByRole('button', { name: /Take off the change for/ }).click();
+	const dialog = page.getByRole('dialog');
+	await expect(dialog).toContainText(
+		'Whoever has the file or a backup of this server still has it'
+	);
+	await dialog.getByRole('button', { name: 'Take it off' }).click();
+	await expect(panel.getByRole('status').first()).toContainText('Taken off this server');
+	await expect(panel.getByTestId('trust-change-counts')).toHaveCount(0);
+	expect(fake.sent.map((sent) => sent.path)).toEqual(['trust-changes', 'trust-changes', 'cancel']);
+
+	// A new root key says nothing about leaving.
+	answer = { ...answer, kind: 'replace_root', stored: 1, left_out: [], removals: [] };
+	await upload('signed');
+	await expect(stored).toContainText('Trusts another root key: stored for 1 PC.');
+	await expect(stored).not.toContainText('runs whatever this server sends');
+	expect(seen.errors.filter((error) => !error.includes('409'))).toEqual([]);
+
+	// Who may not store may still look.
+	await mount(page, signing(keyList(Date.now() + 180 * DAY)), 'technician');
+	await page.reload({ waitUntil: 'networkidle' });
+	await expect(panel.getByRole('button', { name: 'Download the file of PCs' })).toBeVisible();
+	await expect(panel.getByLabel('Upload signed changes')).toHaveCount(0);
+});
+
 test('MT-165, SI-38: a device page says what the PC said last, and shows no key', async ({
 	page
 }) => {
@@ -606,7 +744,8 @@ test('MT-165, SI-38: a device page says what the PC said last, and shows no key'
 		list_serial: 5,
 		list_expires_ms: Date.now() + 90 * DAY,
 		newest_list: true,
-		mark_ms: 0
+		mark_ms: 0,
+		change: null
 	};
 	const cases: [DeviceSignedModeInfo, string, string][] = [
 		[NEVER_SAID, 'Has not said', 'older version'],
@@ -623,6 +762,15 @@ test('MT-165, SI-38: a device page says what the PC said last, and shows no key'
 		await expect(panel.locator('.badge')).toContainText(label);
 		await expect(panel).toContainText(detail);
 	}
+	info = {
+		...anchored,
+		state: 'other_anchor',
+		change: trustChange({ state: 'waiting', kind: 'replace_root' })
+	};
+	await page.goto(`/devices/${TENANT}/${DEVICE}`, { waitUntil: 'networkidle' });
+	await expect(panel.getByTestId('device-trust-change')).toHaveText(
+		'Signed by the root holder: Trusts another root key. Waiting. The PC gets it as soon as it is connected.'
+	);
 	for (const scheme of ['light', 'dark'] as const) {
 		await page.emulateMedia({ colorScheme: scheme });
 		await expectAccessible(page, `a device, ${scheme}`);

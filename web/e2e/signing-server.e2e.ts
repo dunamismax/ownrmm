@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from '@playwright/test';
@@ -19,6 +19,7 @@ import { watch } from './lib/watch.ts';
 
 const PASSPHRASE = 'four random words here';
 const ROOT_PASSPHRASE = 'another four random words';
+const NEW_ROOT_PASSPHRASE = 'four words for a new one';
 
 test.describe('signing a script against a real server', { tag: SERVER_TAG }, () => {
 	test.skip(!STACK, NO_STACK);
@@ -291,7 +292,77 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 					timeout: 1_000
 				});
 			}).toPass({ timeout: 45_000, intervals: [500] });
-			expect(seen.errors).toEqual([]);
+
+			// Another root key from far away (P4.6b2; SI-97, MT-174, MT-175): the PCs' file from the console, the
+			// signature from the tool, and the change on its way to the PC.
+			const newRoot = join(folder, 'new stick');
+			const relisted = await tool.run(
+				['signing', 'new-root', newRoot],
+				[
+					['Signing keys): ', tenantId],
+					['Passphrase: ', NEW_ROOT_PASSPHRASE],
+					['once more: ', NEW_ROOT_PASSPHRASE],
+					['no more): ', line],
+					['Whose key is it? ', 'Ada'],
+					['no more): ', ''],
+					['at most 400): ', ''],
+					['Enter alone: stop): ', NEW_ROOT_PASSPHRASE]
+				]
+			);
+			expect(relisted.code, relisted.shown).toBe(0);
+			const newTrust = readFileSync(join(newRoot, 'trust-line.txt'), 'utf8').trim();
+			const rootOf = (trustLine: string) => trustLine.split('.')[2] ?? '';
+			await agent.connect({ features: ['job.start-grant', 'signed-mode.v1'] });
+			// It is sent the list before it has said anything, and answers: one thing is on its way at a time.
+			const firstList = await agent.waitForFrame((frame) => frame.t === 'trust.keys', 30_000);
+			agent.sendTrustAck(firstList.seq);
+			agent.sendTrustReport(tenantId, rootOf(trust), 0, {
+				list_serial: Number(trust.split('.')[3]),
+				list_expires_ms: Date.now() + 86_400_000
+			});
+			await nav.getByRole('link', { name: 'Scripts' }).click();
+			await keys.getByLabel(/Upload a new list/).setInputFiles(join(newRoot, 'key-list.json'));
+			await keys.getByRole('button', { name: 'Replace the root key' }).click();
+			await expect(keys.getByText('Stored the list of signing keys.')).toBeVisible();
+			const changes = page.getByTestId('trust-changes');
+			const arriving = page.waitForEvent('download');
+			await changes.getByRole('button', { name: 'Download the file of PCs' }).click();
+			const pcs = join(folder, 'pcs.json');
+			await (await arriving).saveAs(pcs);
+			const replaced = await tool.run(
+				['signing', 'replace-root', root, newRoot],
+				[
+					['Type yes or no: ', 'yes'],
+					['Enter alone: stop): ', NEW_ROOT_PASSPHRASE],
+					['That file (Enter alone: stop): ', pcs],
+					['no more): ', 'reception-1'],
+					['no more): ', ''],
+					['at most 30): ', ''],
+					['-- Enter: go on.', ''],
+					['Enter alone: stop): ', ROOT_PASSPHRASE]
+				]
+			);
+			expect(replaced.code, replaced.shown).toBe(0);
+			for (const part of ['A NEW ROOT KEY FOR 1 PC', 'RECEPTION-1', 'Front desk', 'Ada']) {
+				expect(replaced.shown).toContain(part);
+			}
+			const written = readdirSync(root).find((name) => name.startsWith('trust-changes-')) ?? '';
+			const carried = agent.waitForFrame((frame) => frame.t === 'trust.change', 30_000);
+			await changes.getByLabel(/Upload signed changes/).setInputFiles(join(root, written));
+			await expect(changes.getByTestId('stored-trust-changes')).toContainText('stored for 1 PC');
+			const change = (await carried) as { seq: number; change: { purpose: string } };
+			expect(change.change.purpose).toBe('ownrmm.v1.trust-change');
+			const listArrives = agent.waitForFrame((frame) => frame.t === 'trust.keys', 30_000);
+			agent.sendTrustAck(change.seq);
+			agent.sendTrustReport(tenantId, rootOf(newTrust), Number(/\d+/.exec(written)?.[0]), null);
+			await listArrives;
+			await expect(async () => {
+				await changes.getByRole('button', { name: 'Refresh changes' }).click();
+				await expect(changes.locator('[data-trust-change]')).toContainText('Carried out', {
+					timeout: 1_000
+				});
+			}).toPass({ timeout: 20_000, intervals: [500] });
+			expect(seen.errors.filter((error) => !error.includes('409'))).toEqual([]);
 		} finally {
 			await agent.disconnect();
 			await context.close();

@@ -1084,6 +1084,8 @@ pub struct RestoreDatabaseReport {
     pub tenants_with_lost_jobs: u64,
     /// Total unfinished jobs ended as `lost` with all `secret_env_sealed` values erased.
     pub jobs_lost: u64,
+    /// Trust changes that waited for a PC, deleted (`MT-173`, item 3).
+    pub trust_changes_dropped: u64,
     /// Partitions created or dropped by retention reconciliation.
     pub partitions_changed: u32,
     /// Expired `job_output` rows purged by retention reconciliation.
@@ -1098,6 +1100,7 @@ pub struct RestoreDatabaseReport {
 /// 3. Ends every unfinished job (`queued`, `sent`, `acknowledged`, `granted`, `running`) across every tenant as
 ///    `lost`, erases every `jobs.secret_env_sealed`, and appends `job.restore_quarantined` to each affected
 ///    tenant's audit chain.
+///    Deletes every trust change that still waits for its PC (`MT-173`, item 3).
 /// 4. Appends one `restore.quarantined` entry to the platform audit chain when any row was sanitized.
 /// 5. Reconciles monthly partitions and purges expired `job_output` rows (`MT-111`).
 ///
@@ -1167,7 +1170,17 @@ pub(crate) async fn restore_quarantine_db_with(
 
     let jobs = quarantine_restored_jobs_in_tx(&mut tx, now, now_ms).await?;
 
-    if sessions_voided > 0 || ceremonies_voided > 0 || setup_tokens_voided > 0 || jobs.jobs_lost > 0 {
+    // MT-173, item 3: somebody may have taken one of them back since the backup, and a `leave` cannot be undone.
+    let trust_changes_dropped =
+        sqlx::query!("DELETE FROM app.device_trust_changes WHERE statement IS NOT NULL").execute(&mut *tx).await?;
+    let trust_changes_dropped = trust_changes_dropped.rows_affected();
+
+    if sessions_voided > 0
+        || ceremonies_voided > 0
+        || setup_tokens_voided > 0
+        || jobs.jobs_lost > 0
+        || trust_changes_dropped > 0
+    {
         let record = AuditRecord {
             time_ms: now_ms,
             actor: AuditActor::System,
@@ -1179,6 +1192,7 @@ pub(crate) async fn restore_quarantine_db_with(
                 ("sessions_voided".to_owned(), Value::Int(convert::ms(sessions_voided)?)),
                 ("setup_tokens_voided".to_owned(), Value::Int(convert::ms(setup_tokens_voided)?)),
                 ("tenants_with_lost_jobs".to_owned(), Value::Int(convert::ms(jobs.tenants_affected)?)),
+                ("trust_changes_dropped".to_owned(), Value::Int(convert::ms(trust_changes_dropped)?)),
             ]),
         };
         audit::append_platform(&mut tx, &[record]).await?;
@@ -1195,6 +1209,7 @@ pub(crate) async fn restore_quarantine_db_with(
         setup_tokens_voided,
         tenants_with_lost_jobs: jobs.tenants_affected,
         jobs_lost: jobs.jobs_lost,
+        trust_changes_dropped,
         partitions_changed: retention.partitions_changed,
         expired_output_rows_deleted: retention.rows_deleted,
     })
@@ -1526,6 +1541,8 @@ pub struct RestoreReadinessReport {
     pub unfinished_jobs: u64,
     /// Non-null `jobs.secret_env_sealed` values remaining (must be 0).
     pub sealed_job_secrets: u64,
+    /// Trust changes that still wait for a PC (must be 0; `MT-173`, item 3).
+    pub waiting_trust_changes: u64,
 }
 
 impl RestoreReadinessReport {
@@ -1538,6 +1555,7 @@ impl RestoreReadinessReport {
             && self.open_ceremonies == 0
             && self.unfinished_jobs == 0
             && self.sealed_job_secrets == 0
+            && self.waiting_trust_changes == 0
     }
 }
 
@@ -1555,7 +1573,8 @@ pub enum RestoreReleaseResult {
     },
 }
 
-async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<(u64, u64, u64, u64), Error> {
+/// The rows that keep a restored server closed, in the order of [`RestoreReadinessReport`].
+async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 5], Error> {
     let active_sessions =
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.sessions WHERE revoked_at IS NULL"#)
             .fetch_one(&mut *tx)
@@ -1575,12 +1594,17 @@ async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<(u64, u64, u
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.jobs WHERE secret_env_sealed IS NOT NULL"#)
             .fetch_one(&mut *tx)
             .await?;
-    Ok((
+    let waiting_trust_changes =
+        sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.device_trust_changes WHERE statement IS NOT NULL"#)
+            .fetch_one(&mut *tx)
+            .await?;
+    Ok([
         convert::unsigned(active_sessions)?,
         convert::unsigned(open_ceremonies)?,
         convert::unsigned(unfinished_jobs)?,
         convert::unsigned(sealed_job_secrets)?,
-    ))
+        convert::unsigned(waiting_trust_changes)?,
+    ])
 }
 
 /// Mechanically checks all TM-53 release gates (intact audit chains, optional anchor prefix-extension match,
@@ -1625,12 +1649,19 @@ pub(crate) async fn release_restore_quarantine_with(
         }
     };
     let sealed = verify_sealed_columns_in_tx(&mut read_tx, keys).await?;
-    let (active_sessions, open_ceremonies, unfinished_jobs, sealed_job_secrets) =
+    let [active_sessions, open_ceremonies, unfinished_jobs, sealed_job_secrets, waiting_trust_changes] =
         count_quarantine_blockers(&mut read_tx).await?;
     read_tx.rollback().await?;
 
-    let mut readiness =
-        RestoreReadinessReport { audit, sealed, active_sessions, open_ceremonies, unfinished_jobs, sealed_job_secrets };
+    let mut readiness = RestoreReadinessReport {
+        audit,
+        sealed,
+        active_sessions,
+        open_ceremonies,
+        unfinished_jobs,
+        sealed_job_secrets,
+        waiting_trust_changes,
+    };
     if !readiness.is_ready() {
         connection.close().await?;
         return Ok(RestoreReleaseResult::Blocked(readiness));
@@ -1641,14 +1672,16 @@ pub(crate) async fn release_restore_quarantine_with(
     sqlx::query!("SELECT singleton FROM app.platform_state WHERE singleton FOR NO KEY UPDATE")
         .fetch_one(&mut *write_tx)
         .await?;
-    let (active_now, ceremonies_now, unfinished_now, secrets_now) = count_quarantine_blockers(&mut write_tx).await?;
-    if active_now > 0 || ceremonies_now > 0 || unfinished_now > 0 || secrets_now > 0 {
+    let counts = count_quarantine_blockers(&mut write_tx).await?;
+    if counts.iter().any(|count| *count > 0) {
+        let [active_now, ceremonies_now, unfinished_now, secrets_now, changes_now] = counts;
         write_tx.rollback().await?;
         connection.close().await?;
         readiness.active_sessions = active_now;
         readiness.open_ceremonies = ceremonies_now;
         readiness.unfinished_jobs = unfinished_now;
         readiness.sealed_job_secrets = secrets_now;
+        readiness.waiting_trust_changes = changes_now;
         return Ok(RestoreReleaseResult::Blocked(readiness));
     }
 

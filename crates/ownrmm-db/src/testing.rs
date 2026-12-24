@@ -510,6 +510,31 @@ impl TestDatabase {
         self.change_one_row(format!("UPDATE app.devices SET os_family = '{os_family}' WHERE id = '{device}'")).await;
     }
 
+    /// Lets the one trust change that is stored end now, by the database's own clock.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn end_trust_change(&self) {
+        let ends = "UPDATE app.device_trust_changes SET signed_at = 'epoch', expires_at = now()";
+        self.change_one_row(ends.to_owned()).await;
+    }
+
+    /// Whether any trust change still has its statement.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails.
+    pub async fn has_trust_statement(&self) -> bool {
+        let mut admin = self.connect_as_superuser(true).await;
+        let found =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM app.device_trust_changes WHERE statement IS NOT NULL)");
+        match found.fetch_one(&mut admin).await {
+            Ok(found) => found,
+            Err(error) => panic!("{error}"),
+        }
+    }
+
     /// Gives a device another name, as its next `hello` would.
     ///
     /// # Panics

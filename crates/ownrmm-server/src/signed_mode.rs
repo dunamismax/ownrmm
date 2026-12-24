@@ -20,6 +20,7 @@ use crate::devices::DEVICE_PARAMETER;
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
+use crate::trust_changes::change_info;
 
 /// What a tenant has stored that a PC's report is set beside.
 struct Beside {
@@ -137,23 +138,28 @@ async fn try_device(
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let tenant = cleared.scope()?.tenant().clone();
     let mut reading = cleared.tenant_read(state).await?;
-    reading.tx.device_detail(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let detail = reading.tx.device_detail(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
     let settings = reading.tx.tenant_signing().await.map_err(failed)?;
     let stored = reading.tx.device_trust_report(&device_id).await.map_err(failed)?;
+    let change = reading.tx.device_trust_change(&device_id).await.map_err(failed)?;
     drop(reading);
 
-    let beside = Beside::new(tenant, settings.as_ref().and_then(|settings| settings.signing.as_ref()));
+    let now_ms = state.wall.now_ms();
+    let signing = settings.as_ref().and_then(|settings| settings.signing.as_ref());
+    let beside = Beside::new(tenant.clone(), signing);
     let stored = stored.as_ref();
+    let named = (device_id, detail.summary.hostname.unwrap_or_default(), None);
     let anchor = stored.and_then(|stored| stored.report.anchor.as_ref());
     Ok(respond::body(
         StatusCode::OK,
         &DeviceSignedModeInfo {
-            state: beside.state(stored, state.wall.now_ms()),
+            state: beside.state(stored, now_ms),
             reported_ms: stored.map(|stored| stored.reported_at_ms),
             list_serial: anchor.and_then(|anchor| anchor.list_serial),
             list_expires_ms: anchor.and_then(|anchor| anchor.list_expires_ms),
             newest_list: beside.newest(stored),
             mark_ms: anchor.map(|anchor| anchor.mark_ms),
+            change: change.map(|change| change_info(&tenant, signing, named, change, stored, now_ms)),
         },
     ))
 }

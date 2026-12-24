@@ -378,6 +378,17 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         let reports = maintenance::verify_audit_chains_with(database.migration_options()).await.expect("verify");
         let anchor = AuditAnchor::from_reports(&reports, T0 + 10).expect("anchor");
 
+        // MT-173, item 3: a trust change that waits, as the backup has it.
+        let waiting_change = format!(
+            "INSERT INTO app.device_trust_changes
+                 (id, tenant_id, device_id, kind, serial, signed_at, expires_at, root_key, statement, stored_at, stored_by)
+             VALUES (gen_random_uuid(), '{}', '{}', 'leave', 1, now(), now() + interval '1 day', sha256(''), 'x', now(),
+                     '{ADMIN}')",
+            tenant.as_str(),
+            device_id.as_str()
+        );
+        must(&mut admin, &waiting_change).await;
+
         // Attempt to release quarantine BEFORE sanitizing DB: must be BLOCKED (active session + open ceremony
         // + unfinished jobs + sealed job secret).
         let blocked = maintenance::release_restore_quarantine_with(
@@ -395,6 +406,7 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         assert_eq!(readiness.open_ceremonies, 1);
         assert_eq!(readiness.unfinished_jobs, 2);
         assert_eq!(readiness.sealed_job_secrets, 1);
+        assert_eq!(readiness.waiting_trust_changes, 1);
 
         // Run restore_quarantine_db: voids sessions and ceremonies, ends jobs as lost, erases secret_env_sealed,
         // and preserves cancel_resolved_at IS NULL on the pre-backup cancelled job (PR-156).
@@ -403,6 +415,8 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         assert_eq!(sanitized.sessions_voided, 1);
         assert_eq!(sanitized.ceremonies_voided, 1);
         assert_eq!(sanitized.jobs_lost, 2);
+        assert_eq!(sanitized.trust_changes_dropped, 1);
+        assert_eq!(count(&mut admin, "SELECT count(*) FROM app.device_trust_changes").await, 0);
         assert_eq!(sanitized.tenants_with_lost_jobs, 1);
         assert_eq!(count(&mut admin, "SELECT count(*) FROM app.sessions WHERE revoked_at IS NULL").await, 0);
         assert_eq!(count(&mut admin, "SELECT count(*) FROM app.ceremonies WHERE consumed_at IS NULL").await, 0);
@@ -462,6 +476,19 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         .await
         .expect("wrong keys");
         assert!(matches!(blocked_keys, RestoreReleaseResult::Blocked(r) if !r.sealed.is_ok()));
+
+        // A trust change alone that waits keeps the server closed.
+        must(&mut admin, &waiting_change).await;
+        let blocked_change = maintenance::release_restore_quarantine_with(
+            database.migration_options(),
+            &good_keys,
+            Some(&anchor),
+            T0 + 55,
+        )
+        .await
+        .expect("a waiting change");
+        assert!(matches!(blocked_change, RestoreReleaseResult::Blocked(r) if r.waiting_trust_changes == 1));
+        must(&mut admin, "DELETE FROM app.device_trust_changes").await;
 
         // Release with GOOD sealing keys and anchor (prefix-extension!) SUCCEEDS and returns the new platform head!
         let released = maintenance::release_restore_quarantine_with(

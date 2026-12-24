@@ -1,6 +1,7 @@
 //! What a device says about signed-script mode (`docs/spec/multi-tenancy.md`, `MT-165`; `docs/spec/protocol.md`,
 //! `PR-202`). It is the device's own word: it decides what is shown and which key list is sent, and nothing else.
 
+use ownrmm_proto::api::TrustChangeKind;
 use ownrmm_proto::encoding::{FixedBytes, Id};
 use ownrmm_proto::intent::{TrustReport, TrustReportFrame, TrustState};
 use sqlx::types::Uuid;
@@ -13,12 +14,22 @@ use crate::scope::TenantTx;
 /// What became of a report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommitTrustReportOutcome {
-    /// It is stored, once the transaction commits.
-    Stored,
+    /// It is stored, once the transaction commits, and says that the device has carried out a trust change since it reported
+    /// last (`MT-175`, item 3): the caller writes the audit entry.
+    Stored(Option<CarriedOut>),
     /// The device is gone or revoked.
     DeviceRevoked,
     /// The device's agent was removed (`PR-186`).
     DeviceAgentRemoved,
+}
+
+/// A trust change that a device says it has carried out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarriedOut {
+    /// Its serial.
+    pub serial: u64,
+    /// What it did, or `None` when no stored change has that serial.
+    pub kind: Option<TrustChangeKind>,
 }
 
 /// A stored report and when the server received it.
@@ -31,20 +42,20 @@ pub struct StoredTrustReport {
 }
 
 /// One row, as the queries below read it.
-struct Row {
-    state: String,
-    anchor_tenant_id: Option<Uuid>,
-    root_key: Option<Vec<u8>>,
-    list_serial: Option<i64>,
-    list_expires_ms: Option<i64>,
-    mark_ms: Option<i64>,
-    enforces: Option<Vec<String>>,
-    change_serial: Option<i64>,
-    reported_ms: i64,
+pub(crate) struct Row {
+    pub(crate) state: String,
+    pub(crate) anchor_tenant_id: Option<Uuid>,
+    pub(crate) root_key: Option<Vec<u8>>,
+    pub(crate) list_serial: Option<i64>,
+    pub(crate) list_expires_ms: Option<i64>,
+    pub(crate) mark_ms: Option<i64>,
+    pub(crate) enforces: Option<Vec<String>>,
+    pub(crate) change_serial: Option<i64>,
+    pub(crate) reported_ms: i64,
 }
 
 impl Row {
-    fn read(self) -> Result<StoredTrustReport, Error> {
+    pub(crate) fn read(self) -> Result<StoredTrustReport, Error> {
         let invalid = |what| Error::new(ErrorKind::Invalid, what);
         let number = |value: Option<i64>| value.map(convert::unsigned).transpose();
         let state = TrustState::parse(&self.state).ok_or_else(|| invalid("a stored trust state is unknown"))?;
@@ -107,6 +118,7 @@ impl TenantTx {
 
         // Place 13.
         self.held.take(Place::DeviceTrust, device, Hold::Exclusive)?;
+        let before = self.device_trust_report(device_id).await?.map(|stored| stored.report.change_serial);
         sqlx::query!(
             r#"INSERT INTO app.device_trust
                    (id, tenant_id, device_id, state, anchor_tenant_id, root_key, list_serial, list_expires_ms, mark_ms,
@@ -138,7 +150,14 @@ impl TenantTx {
         )
         .execute(&mut *self.tx)
         .await?;
-        Ok(CommitTrustReportOutcome::Stored)
+        let ended = self.follow_trust_report(device_id, report, received_at_ms).await?;
+        let carried_out = match (ended, before, report.change_serial) {
+            (Some(ended), _, _) => Some(CarriedOut { serial: ended.serial, kind: Some(ended.kind) }),
+            // A device that could not read its record said nothing about it, so nothing is concluded from that either.
+            (None, Some(Some(before)), Some(serial)) if serial > before => Some(CarriedOut { serial, kind: None }),
+            _ => None,
+        };
+        Ok(CommitTrustReportOutcome::Stored(carried_out))
     }
 
     /// Takes the report of a device away whose agent does not speak the feature (`MT-165`, item 3): what an earlier agent

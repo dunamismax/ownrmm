@@ -21,7 +21,7 @@ use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
     inventory, jobs, library, operators, policy_api, remote_access, rules, setup, signed_mode, signin, signing,
-    signing_rules, sites, stream, tenants,
+    signing_rules, sites, stream, tenants, trust_changes,
 };
 
 /// The methods a route may take.
@@ -523,6 +523,26 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode",
             action(Action::SeeDevices),
             signed_mode::device,
+        ),
+        // Trust changes that a root holder signed (MT-174, MT-175).
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/trust-changes", action(Action::SeeDevices), trust_changes::list),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/trust-changes/pcs",
+            action(Action::SeeDevices),
+            trust_changes::pcs,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/trust-changes",
+            action(Action::ChangeTenantSettings),
+            trust_changes::store,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/trust-changes/{device_id}/cancel",
+            action(Action::ChangeTenantSettings),
+            trust_changes::cancel,
         ),
         route(Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel", action(Action::CancelJob), jobs::cancel),
         route(

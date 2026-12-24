@@ -5,7 +5,11 @@ import type {
 	SigningKeyListInfo,
 	SigningRequestState,
 	TenantSignedModeInfo,
-	TenantSigningInfo
+	TenantSigningInfo,
+	TrustChangeInfo,
+	TrustChangeKind,
+	TrustChangeLeftOutReason,
+	TrustChangeState
 } from '#lib/api/types.ts';
 
 /**
@@ -23,6 +27,9 @@ export const SIGNED_EXPIRES_IN_S = 259_200;
 
 /** The largest key list file that is read (SI-52). */
 export const KEY_LIST_FILE_BYTES = 256 * 1024;
+
+/** The largest file of signed trust changes that is read (SI-96). */
+export const TRUST_CHANGES_FILE_BYTES = 480 * 1024;
 
 /** How long a rule's signature may be good, and what is proposed (MT-169, Q-160). */
 export const RULE_SIGNATURE_DAYS = { min: 7, max: 365 };
@@ -242,4 +249,100 @@ export function containmentCounts(
 	return CONTAINMENT_STATES.map((state) => ({ state, count: info[state] })).filter(
 		({ count }) => count > 0
 	);
+}
+
+/** What a trust change does to a PC (SI-7). */
+export function describeTrustChangeKind(kind: TrustChangeKind): string {
+	return kind === 'leave' ? 'Leaves signed-script mode' : 'Trusts another root key';
+}
+
+/** Every state of MT-175, the ones that need somebody first. */
+export const TRUST_CHANGE_STATES = [
+	'refused',
+	'held_back',
+	'overtaken',
+	'ended',
+	'waiting',
+	'carried_out'
+] as const satisfies readonly TrustChangeState[];
+
+export const TRUST_CHANGE_STATE_WORDS = {
+	refused: { label: 'Refused', tone: 'critical' },
+	held_back: { label: 'Held back', tone: 'warn' },
+	overtaken: { label: 'No longer fits', tone: 'warn' },
+	ended: { label: 'Ended', tone: 'warn' },
+	waiting: { label: 'Waiting', tone: 'neutral' },
+	carried_out: { label: 'Carried out', tone: 'ok' }
+} as const satisfies Record<TrustChangeState, { label: string; tone: ContainmentText['tone'] }>;
+
+/** What a PC's change stands at, and what to do about it. It goes by what the PC reported (MT-175). */
+export function describeTrustChange(
+	change: Pick<TrustChangeInfo, 'state' | 'sent_ms' | 'reason' | 'detail'>
+): string {
+	const why = change.reason === null ? null : describeTrustRefusal(change.reason, change.detail);
+	switch (change.state) {
+		case 'waiting':
+			if (why !== null) return `${why} The server tries again.`;
+			return change.sent_ms === null
+				? 'The PC gets it as soon as it is connected.'
+				: 'It was sent, and the PC has not said yet that it carried it out.';
+		case 'held_back':
+			return "This tenant's list of signing keys is not one of the new root key that is good now. The PC would run nothing, so the change is not sent. Upload that list.";
+		case 'refused':
+			return why ?? 'The PC did not take it.';
+		case 'ended':
+			return 'The PC did not carry it out before it ended. The root holder signs a new one.';
+		case 'overtaken':
+			return 'The PC has left the mode, trusts another root key by now, or took another change.';
+		case 'carried_out':
+			return 'The PC says that it has carried it out.';
+	}
+}
+
+function describeTrustRefusal(reason: string, detail: string | null): string {
+	switch (reason) {
+		case 'stale_serial':
+			return 'The PC has taken a change with a higher number. The clock of the PC that signed was behind, or another copy of the root key signed since.';
+		case 'not_in_mode':
+			return 'The PC is not in signed-script mode.';
+		case 'no_record':
+			return 'The PC could not read what it trusts.';
+		case 'not_stored':
+			return 'The PC could not write it to its disk.';
+		case 'no_time':
+			return 'The PC did not know the time yet.';
+		case 'unknown_signer':
+		case 'bad_signature':
+			return 'The PC trusts another root key than the one that signed.';
+		case 'expired':
+			return detail === 'wall'
+				? "By the PC's own clock it has ended. Check that clock."
+				: 'For the PC it has ended.';
+		case 'signed_in_future':
+			return "It was signed later than the PC's clock says it is now. Check that clock.";
+		default:
+			return describeCheck(reason, detail) ?? 'The PC did not take it.';
+	}
+}
+
+/** Why one PC's change was not stored (MT-174, item 3). */
+export function describeLeftOut(reason: TrustChangeLeftOutReason): string {
+	switch (reason) {
+		case 'no_such_pc':
+			return 'This tenant has no such PC, or its agent was removed.';
+		case 'wrong_device':
+			return 'The PC has another key now. Was it installed again?';
+		case 'not_in_mode':
+			return 'The PC says that it is not in signed-script mode.';
+		case 'no_record':
+			return 'The PC says that it cannot read what it trusts. That takes an administrator at the PC.';
+		case 'other_root':
+			return 'The PC says that it trusts another root key than the one that signed.';
+		case 'too_old':
+			return 'It was signed before the time from which the PC accepts signatures. Sign it again.';
+		case 'stale_serial':
+			return 'The PC has taken this change or a later one, or a later one is stored. If neither is so, the clock of the PC that signed was behind.';
+		case 'wrong_hostname':
+			return 'The PC has another name now. Make a new file of PCs and sign again.';
+	}
 }

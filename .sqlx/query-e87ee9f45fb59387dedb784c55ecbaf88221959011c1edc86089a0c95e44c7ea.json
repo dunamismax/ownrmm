@@ -1,0 +1,155 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kind, serial, root_key, new_root_key, new_list_serial, statement, reason, detail,\n                      round(extract(epoch FROM signed_at) * 1000)::bigint AS \"signed_ms!\",\n                      round(extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                      round(extract(epoch FROM stored_at) * 1000)::bigint AS \"stored_ms!\",\n                      round(extract(epoch FROM sent_at) * 1000)::bigint AS \"sent_ms\",\n                      round(extract(epoch FROM refused_at) * 1000)::bigint AS \"refused_ms\",\n                      round(extract(epoch FROM done_at) * 1000)::bigint AS \"done_ms\"\n               FROM app.device_trust_changes\n               WHERE tenant_id = $1 AND device_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_trust_changes",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "serial",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_trust_changes",
+            "name": "serial"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "root_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_trust_changes",
+            "name": "root_key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "new_root_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_trust_changes",
+            "name": "new_root_key"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "new_list_serial",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_trust_changes",
+            "name": "new_list_serial"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "statement",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_trust_changes",
+            "name": "statement"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_trust_changes",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "detail",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_trust_changes",
+            "name": "detail"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "signed_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "expires_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "stored_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "sent_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "refused_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "done_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "e87ee9f45fb59387dedb784c55ecbaf88221959011c1edc86089a0c95e44c7ea"
+}

@@ -111,12 +111,31 @@ pub(crate) async fn run_startup_roll(state: &Shared) -> Result<u32, ownrmm_db::E
     Ok(changed)
 }
 
+/// Erases what no trust change needs any more (`MT-173`, item 1), up to 5,000 in a pass.
+///
+/// A failure is logged and ends nothing else: the next pass tries again.
+async fn erase_trust_changes(state: &Shared) {
+    for _ in 0..10 {
+        match cross_tenant::erase_trust_changes(&state.db).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                let kind = format!("{:?}", error.kind());
+                state.log.warn("trust_changes_sweep_failed", &[("kind", Logged::Text(&kind))]);
+                break;
+            }
+        }
+    }
+}
+
 async fn drain_rollup_batches(
     state: &Shared,
     stop: &watch::Receiver<bool>,
 ) -> Result<(u32, u32, u32, bool, bool), ownrmm_db::Error> {
     let hours_per_call = state.bounds.metric_rollup_hours_per_call.clamp(1, METRIC_ROLLUP_HOURS_MAX);
     let max_batches = state.bounds.metric_rollup_max_batches_per_pass.max(1);
+    // Every 15 minutes, beside the rollups.
+    erase_trust_changes(state).await;
     let mut total_hours = 0u32;
     let mut total_rows = 0u32;
     let mut total_missing = 0u32;

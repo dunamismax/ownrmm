@@ -187,13 +187,69 @@ Sign a new list with `ownrmm-cli signing keys`, and answer `remove` for the key.
 
 The console and the tool say so 30 days ahead. Run `ownrmm-cli signing keys`, keep every key, and upload the new list. After the end nobody can sign, and PCs in signed-script mode will run no script until a new list arrives.
 
+### Give the PCs another root key
+
+Do this when the root key passes to somebody else, when a copy of it cannot be found, or once in some years. It takes the old root key and its passphrase. Without them, see [the next section](#when-the-root-key-is-lost).
+
+1. **Make the new root key,** in a folder of its own: `ownrmm-cli signing new-root F:\clinic-2027`. Put the same operators on its list.
+2. **Upload its list** (`key-list.json`) in the console, and confirm that you replace the root key. That changes the server alone. Every PC goes on with the list that it has.
+3. **Hand out the new trust line.** Each operator enters it with `ownrmm-cli signing add-tenant`. Put it into every installation command and Group Policy too: a PC that joins with the old line gets no list and runs nothing.
+4. **Get the file of PCs:** on the **Scripts** page, under **Signing keys**, press **Download the file of PCs**. Take `pcs.json` to the PC where you use the root key.
+5. **Sign,** with both folders at hand:
+
+   ```text
+   ownrmm-cli signing replace-root E:\clinic F:\clinic-2027
+   ```
+
+   The tool asks whether the clock of your PC is right, for the passphrase of the **new** key, for `pcs.json`, and for the PCs. Type their names one at a time, or `all`. It shows each of them with its site and identifier. The passphrase of the **old** key signs.
+6. **Upload the file that the tool wrote,** `trust-changes-….json` in the old folder, under **Upload signed changes**. Each PC that is connected changes at once and gets the new list in the same minute. One that is off does it when it comes back, for 30 days unless you chose fewer.
+7. **Keep the old root key until every PC is carried out.** For a PC that was off for longer, start again at step 4.
+
+The console says how far each PC is. That is the PC's word, passed on by the server. For the PCs that matter most, look on the PC itself: `ownrmm-agent trust show` prints the trust line.
+
+One act covers 500 PCs. With more, say `all` again with the same file: the tool takes those that it has not signed for yet.
+
+### Take a PC out of signed-script mode
+
+> **From then on whoever controls the server can run anything on that PC.** They can also keep what you signed, and use it at any time until it ends. Sign it only while you trust the server. To retire a PC, remove the agent on the PC instead.
+
+Get the file of PCs as above, and run:
+
+```text
+ownrmm-cli signing leave E:\clinic
+```
+
+Type the names of the PCs. The tool proposes 7 days, because a signed `leave` is a present to whoever has the server until it ends. Then upload the file that it wrote.
+
+The PC then runs what the server sends, signed or not. Scripts that wait without a signature are sent, and so is a removal of the agent that the PC had refused before. The console names those PCs when you upload.
+
+**If you signed one by mistake** and did not upload it, delete the file. If you uploaded it, press **Take off** in the console. A PC that was off then does not get it from this server, but a server that was taken over keeps it. What makes it worthless is a later change that the PC has carried out, or `trust new-record` on the PC itself.
+
+### What the tool says about trust changes
+
+| It says | What to do |
+| --- | --- |
+| Is that the right time? | The tool has nothing to compare with, and a PC that is kept offline often has a wrong clock. Look at another one. If it is wrong, set it right first |
+| A file was signed when this PC's clock said a time that has not come yet | One of the two times is wrong. If the clock is right now, that file was signed with a wrong one: move it to another folder |
+| Two or more PCs have that name | Type the identifier of the one you mean. `ownrmm-agent trust show` on the PC prints it. The site is only what the server says |
+| That PC trusts another root key, says the server | This key can sign nothing for it. Use the key that it trusts |
+| An earlier change for these PCs is still good | Until a PC has carried one out, the server can choose which of them it gets |
+
+| The console says | What to do |
+| --- | --- |
+| Upload the new root key's list first | Step 2 is missing. Without it the PCs would run nothing |
+| Held back | The tenant's list is not one of the new root key any more, or it has ended. Upload one |
+| The PC has another name now | It was renamed after you got the file. Get a new one, and sign for that PC again |
+| The PC has taken this change or a later one, or a later one is stored | If neither is so, the clock of the PC where you signed was behind, or the other copy of the root key signed last |
+| No longer fits | The PC has left the mode, or trusts another root key by now. Take the change off |
+
 ### When the root key is lost
 
 If every copy of the root key is gone, or its passphrase is, then **for the tenant's PCs nobody can ever again**:
 
 - add an operator, or remove one. A key that should go stays good until the list ends;
 - extend the list. When it ends, PCs in signed-script mode run no script at all;
-- take a PC out of signed-script mode from far away, or give it another root key from far away.
+- take a PC out of signed-script mode from far away, or give it another root key from far away: both need the root key that the PC trusts.
 
 What works until the list ends: the operators on it go on signing. Use that time. Make a new root key with `signing new-root`, upload its first list (the console asks whether you mean to replace the root key), hand out the new trust line, and give the new root key to **each PC, on that PC, as an administrator**:
 
@@ -203,11 +259,11 @@ What works until the list ends: the operators on it go on signing. Use that time
 
 What the PC trusted before is replaced. The PC then refuses everything that was signed up to about 20 minutes from now, so sign again after that.
 
-If the root key was **stolen**, do the same at once. Whoever has it can put their own key on a list, and together with the server run anything on every PC of the tenant.
+If the root key was **stolen**, do the same at once. Whoever has it can put their own key on a list, and together with the server run anything on every PC of the tenant. If you still have a copy yourself, [give the PCs another root key](#give-the-pcs-another-root-key) from far away as well, because it is quick. It proves nothing: a thief who also has the server can be faster, or tell the console that it was done. So go to each PC afterwards.
 
 ## Bring PCs that are enrolled already into signed-script mode
 
-> **Not for real PCs yet,** like everything else before the first release. Two things to know before you join one: a PC whose agent is older than this guide refuses **every** script until the agent is updated, and the console cannot remove the agent from a PC in the mode. That takes an administrator at the PC.
+> **Not for real PCs yet,** like everything else before the first release. Two things to know before you join one: a PC whose agent is older than this guide refuses **every** script until the agent is updated, and the console cannot remove the agent from a PC in the mode. That takes an administrator at the PC, or a signed [leave](#take-a-pc-out-of-signed-script-mode) first.
 
 **On the PC itself,** in a prompt that was started as an administrator:
 
@@ -236,7 +292,7 @@ The console says what each PC reported last: on the PC's own page, and counted u
 
 | Command on the PC | What it does |
 | --- | --- |
-| `trust show` | Says whether the PC is in the mode and whom it trusts. Changes nothing |
+| `trust show` | Says whether the PC is in the mode, whom it trusts and what its identifier is. Changes nothing |
 | `trust join <trust line>` | Puts the PC in the mode |
 | `trust new-record <trust line>` | Replaces what the PC trusts: after a lost or stolen root key, when it cannot read its record any more, or when its clock was far ahead as it joined |
 | `trust leave` | Takes the PC out of the mode. Whoever controls the server can then run anything on it |

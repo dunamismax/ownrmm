@@ -521,6 +521,68 @@ fn si_8_a_replaced_root_drops_the_list_and_only_the_new_one_counts() {
 }
 
 #[test]
+fn si_99_a_change_that_was_altered_misdirected_or_repeated_changes_nothing() {
+    for to in [None, Some(2)] {
+        let mut machine = Machine::in_mode(&anchor(1, 1));
+        let now = machine.wall();
+        let name = machine.driver.hostname.clone();
+        machine.session(vec![keys(list(1, 5, now, &[1]))]);
+        let before = machine.agent.trust().report();
+        let good = change(1, 7, now, to, &name);
+
+        // One changed bit anywhere, in what was signed or in the signature.
+        let length = good.payload.0.len();
+        let altered = (0..length + 64).map(|at| {
+            let mut bad = good.clone();
+            if at < length {
+                bad.payload.0[at] ^= 1
+            } else {
+                bad.signature.0[at - length] ^= 1
+            }
+            changed(bad)
+        });
+        for frames in altered.collect::<Vec<_>>().chunks(40) {
+            machine.session(frames.to_vec());
+            assert!(machine.acks().iter().all(|ack| *ack == refused("bad_signature")), "{:?}", machine.acks());
+        }
+        // The same bytes under another purpose, and what was signed for another PC that has this name or this identifier.
+        let as_a_list = Envelope { purpose: "ownrmm.v1.operator-keys".to_owned(), ..good.clone() };
+        let for_another = |device: [u8; 16], key: [u8; 32]| {
+            let target =
+                Target { device_id: Id::from_bytes(device), device_key: FixedBytes(key), hostname: name.clone() };
+            let change = TrustChange {
+                tenant_id: Id::from_bytes(TENANT),
+                target,
+                serial: 7,
+                signed_ms: now,
+                expires_ms: now + DAY,
+                new_root: None,
+            };
+            changed(change.sign(&root(1)).expect("signed"))
+        };
+        machine.session(vec![
+            changed(as_a_list),
+            for_another([0x77; 16], device_key().public_key().to_bytes()),
+            for_another(DEVICE, [0x44; 32]),
+        ]);
+        assert_eq!(machine.acks(), [refused("malformed"), refused("wrong_device"), refused("wrong_device")]);
+        assert_eq!(machine.agent.trust().report(), before, "nothing of it was kept");
+        assert_eq!(machine.on_disk().map(|record| record.change_serial()), Some(0));
+
+        // The change itself, once. Then it comes again, on this connection, on the next, and after a restart.
+        machine.session(vec![changed(good.clone()), changed(good.clone())]);
+        let again = if to.is_some() { "unknown_signer" } else { "not_in_mode" };
+        assert_eq!(machine.acks(), [accepted(), refused(again)]);
+        let after = machine.agent.trust().report();
+        let mut machine = machine.restarted();
+        machine.session(vec![changed(good)]);
+        assert_eq!(machine.acks(), [refused(again)]);
+        assert_eq!(machine.agent.trust().report(), after);
+        assert_eq!(after.change_serial, Some(7));
+    }
+}
+
+#[test]
 fn si_64_a_pc_that_cannot_read_its_name_takes_no_trust_change() {
     let mut machine = Machine::in_mode(&anchor(1, 1));
     machine.driver.name_unreadable = true;

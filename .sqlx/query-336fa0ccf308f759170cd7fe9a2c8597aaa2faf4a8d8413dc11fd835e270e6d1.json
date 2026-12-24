@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.device_trust_changes SET statement = NULL WHERE tenant_id = $1 AND device_id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "336fa0ccf308f759170cd7fe9a2c8597aaa2faf4a8d8413dc11fd835e270e6d1"
+}

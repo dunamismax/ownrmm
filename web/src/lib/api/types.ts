@@ -2599,7 +2599,163 @@ newest_list: boolean | null,
 /**
  * The time before which nothing that was signed counts on the PC (`SI-5`).
  */
-mark_ms: number | null, };
+mark_ms: number | null, 
+/**
+ * The last trust change that was stored for it, or `null` (`MT-175`).
+ */
+change: TrustChangeInfo | null, };
+
+export type TrustChangeKind = "leave" | "replace_root";
+
+export type TrustChangeState = "carried_out" | "refused" | "ended" | "overtaken" | "held_back" | "waiting";
+
+export type TrustChangeInfo = { 
+/**
+ * The PC.
+ */
+device_id: string, 
+/**
+ * The name it has now.
+ */
+hostname: string, 
+/**
+ * The name of its site, in a list of them.
+ */
+site_name: string | null, 
+/**
+ * What it does.
+ */
+kind: TrustChangeKind, 
+/**
+ * How far it has come.
+ */
+state: TrustChangeState, 
+/**
+ * When the root holder signed it, by their clock.
+ */
+signed_ms: number, 
+/**
+ * When this server was given it.
+ */
+stored_ms: number, 
+/**
+ * When it was sent to the PC first, or `null`.
+ */
+sent_ms: number | null, 
+/**
+ * When it ends.
+ */
+expires_ms: number, 
+/**
+ * When the PC said that it had carried it out, or `null`.
+ */
+done_ms: number | null, 
+/**
+ * Why the PC did not take it when it was sent last: one of the names of `PR-201`.
+ */
+reason: string | null, 
+/**
+ * The clock that the reason is about.
+ */
+detail: string | null, };
+
+export type TrustChangesPage = { 
+/**
+ * How many are carried out.
+ */
+carried_out: number, 
+/**
+ * How many were refused for good.
+ */
+refused: number, 
+/**
+ * How many ended before that.
+ */
+ended: number, 
+/**
+ * How many can not be carried out any more.
+ */
+overtaken: number, 
+/**
+ * How many are held back.
+ */
+held_back: number, 
+/**
+ * How many wait.
+ */
+waiting: number, 
+/**
+ * A page of them, by name.
+ */
+items: Array<TrustChangeInfo>, 
+/**
+ * The `after` of the next page, or `null` on the last.
+ */
+next_cursor: string | null, };
+
+export type TrustPcsDownload = { 
+/**
+ * The text of the file for the root holder's tool (`SI-91`).
+ */
+file: string, 
+/**
+ * How many PCs are in it.
+ */
+pcs: number, };
+
+export type StoreTrustChangesRequest = { 
+/**
+ * The text of the file that the root holder's tool wrote (`SI-96`).
+ */
+file: string, };
+
+export type TrustChangeLeftOutReason = "no_such_pc" | "wrong_device" | "not_in_mode" | "no_record" | "other_root" | "too_old" | "stale_serial" | "wrong_hostname";
+
+export type TrustChangeLeftOut = { 
+/**
+ * The PC that the change names.
+ */
+device_id: string, 
+/**
+ * The name that was signed.
+ */
+hostname: string, 
+/**
+ * Why.
+ */
+reason: TrustChangeLeftOutReason, };
+
+export type TrustChangeRemoval = { 
+/**
+ * The PC.
+ */
+device_id: string, 
+/**
+ * Its name.
+ */
+hostname: string, };
+
+export type StoredTrustChanges = { 
+/**
+ * What the changes do.
+ */
+kind: TrustChangeKind, 
+/**
+ * When they end.
+ */
+expires_ms: number, 
+/**
+ * How many are stored, those that were stored before included.
+ */
+stored: number, 
+/**
+ * The others.
+ */
+left_out: Array<TrustChangeLeftOut>, 
+/**
+ * The PCs that will remove their agent once they have left the mode, because somebody asked for it before (`SI-62`).
+ */
+removals: Array<TrustChangeRemoval>, };
 
 export type SigningRequestState = "waiting" | "opened" | "signed" | "ran";
 

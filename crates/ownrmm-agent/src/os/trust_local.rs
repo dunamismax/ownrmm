@@ -321,12 +321,16 @@ pub fn shown_time(ms: u64) -> String {
 
 /// What `trust show` prints: the truth on this PC, whatever a server says about it (`SI-38`).
 #[must_use]
-pub fn describe(trust: &Trust, config: &TrustText, wall_ms: u64) -> String {
+pub fn describe(trust: &Trust, config: &TrustText, device_id: Option<&Id>, wall_ms: u64) -> String {
     let mut out = String::new();
     // Writing to a `String` cannot fail.
     let mut line = |text: std::fmt::Arguments<'_>| {
         let _ = writeln!(out, "{text}");
     };
+    if let Some(device_id) = device_id {
+        // What a root holder compares when two PCs have one name (`SI-92`).
+        line(format_args!("Identifier   {device_id}"));
+    }
     match trust {
         Trust::Out(record) => {
             line(format_args!("This PC is NOT in signed-script mode. It runs whatever its server sends."));
@@ -425,7 +429,7 @@ pub fn self_check_portable() -> Result<(), String> {
     if carry_out(&leave(false), &mut Nobody).is_ok() || carry_out(&leave(true), &mut Nobody).is_err() {
         return Err("local trust command self-check failed".to_owned());
     }
-    if !describe(&Trust::Out(None), &TrustText::Absent, 0).contains("NOT in signed-script mode") {
+    if !describe(&Trust::Out(None), &TrustText::Absent, None, 0).contains("NOT in signed-script mode") {
         return Err("trust description self-check failed".to_owned());
     }
     Ok(())
@@ -490,7 +494,10 @@ mod tests {
     #[test]
     fn si_38_the_pc_itself_says_what_it_is() {
         let record = |mark| Box::new(TrustRecord::joining(anchor(), None, mark, 0));
-        let show = |trust: &Trust, text| describe(trust, &text, 1_766_534_400_000);
+        let show = |trust: &Trust, text| describe(trust, &text, None, 1_766_534_400_000);
+        let own = Id::from_bytes([7; 16]);
+        let named = describe(&Trust::Out(None), &TrustText::Absent, Some(&own), 0);
+        assert!(named.contains(own.as_str()) && !show(&Trust::Out(None), TrustText::Absent).contains("Identifier"));
         let inside = show(&Trust::In(record(Some(1_766_534_400_000))), TrustText::Absent);
         for part in [
             "is in signed-script mode.",

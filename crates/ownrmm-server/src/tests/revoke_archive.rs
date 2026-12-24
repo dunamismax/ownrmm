@@ -435,7 +435,8 @@ fn pr_110_pr_111_tm_6_mt_102_revoke_device_end_to_end_live_channel_jobs_secrets_
         let info: DeviceInfo = serde_json::from_slice(&revoked_reply.body).expect("DeviceInfo");
         assert_eq!(info.id, dev_a1);
         assert_eq!(info.site_id, site_a.id);
-        assert_eq!(info.hostname.as_deref(), Some("win11-a1"));
+        // PR-66: the name that it gave in its `hello`, and no longer the one it enrolled with.
+        assert_eq!(info.hostname.as_deref(), Some("lab-win11-01"));
         assert!(!info.connected, "MT-102/MT-105: revoke clears connected");
         assert!(info.revoked_ms.is_some());
         assert_eq!(info.enrollment_token_id, Some(tok_a.enrollment_token.id.clone()));

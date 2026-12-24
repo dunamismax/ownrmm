@@ -981,6 +981,27 @@ impl TenantTx {
         Ok(outcome)
     }
 
+    /// Stores the name that a device gave in its `hello`, when it is another one than before (`PR-66`, `SI-31`). A name of no
+    /// characters is none. The caller holds the device's row exclusively.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] or a database error.
+    pub async fn record_hello_name(&mut self, device_id: &Id, hostname: &str) -> Result<(), Error> {
+        let device = convert::uuid(device_id)?;
+        self.held.require_exclusive(Place::Device, device)?;
+        sqlx::query!(
+            "UPDATE app.devices SET hostname = nullif($3, '')
+             WHERE tenant_id = $1 AND id = $2 AND hostname IS DISTINCT FROM nullif($3, '')",
+            self.tenant,
+            device,
+            hostname,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     /// Persists `hello.policy_schemas`, `hello.policy_sha256`, and `policy_hello_sha256` under the device's
     /// exclusive lock (`MT-114` item 1, `PR-175` item 1).
     ///

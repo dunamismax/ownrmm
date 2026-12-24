@@ -57,6 +57,7 @@ mod signed_rules;
 mod signin;
 mod signing;
 mod sites_tokens;
+mod trust_changes;
 mod turns;
 mod uninstall;
 mod upgrade;

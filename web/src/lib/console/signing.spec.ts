@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { ScriptParameter, SigningKeyListInfo } from '#lib/api/types.ts';
+import type { ScriptParameter, SigningKeyListInfo, TrustChangeInfo } from '#lib/api/types.ts';
 import {
 	canSignRuns,
 	ruleSignatureStatus,
@@ -7,7 +7,9 @@ import {
 	containmentCounts,
 	describeCheck,
 	describeContainment,
+	describeLeftOut,
 	describeSigningState,
+	describeTrustChange,
 	listStatus,
 	withoutSecrets
 } from './signing.ts';
@@ -157,5 +159,58 @@ describe('the signature of a rule (SI-89, MT-169)', () => {
 		expect(describeSigningState('ran')).toBe('The script was started.');
 		expect(describeSigningState('ran', 'rule')).toBe('The rule was switched on.');
 		expect(describeSigningState('signed', 'rule')).not.toContain('script');
+	});
+});
+
+describe('trust changes (MT-174, MT-175)', () => {
+	const change = (edit: Partial<TrustChangeInfo>) =>
+		describeTrustChange({ state: 'waiting', sent_ms: null, reason: null, detail: null, ...edit });
+
+	it('says what each state means for the PC', () => {
+		expect(change({})).toBe('The PC gets it as soon as it is connected.');
+		expect(change({ sent_ms: 1 })).toContain('has not said yet');
+		expect(change({ state: 'held_back' })).toContain('Upload that list');
+		expect(change({ state: 'overtaken' })).toContain('trusts another root key by now');
+		expect(change({ state: 'carried_out' })).toBe('The PC says that it has carried it out.');
+	});
+
+	it('names every reason a PC can give, and one that it does not know', () => {
+		const reasons = [
+			'stale_serial',
+			'not_in_mode',
+			'no_record',
+			'not_stored',
+			'no_time',
+			'unknown_signer',
+			'bad_signature',
+			'expired',
+			'signed_in_future',
+			'wrong_hostname',
+			'wrong_device',
+			'wrong_tenant',
+			'too_old',
+			'malformed',
+			'unsupported'
+		];
+		const fallback = change({ state: 'refused', reason: 'something_new' });
+		expect(fallback).toBe('The PC did not take it.');
+		for (const reason of reasons) {
+			expect(change({ state: 'refused', reason }), reason).not.toBe(fallback);
+		}
+		expect(change({ reason: 'expired', detail: 'wall' })).toContain('Check that clock');
+	});
+
+	it('has words for every reason to leave a PC out', () => {
+		const reasons = [
+			'no_such_pc',
+			'wrong_device',
+			'not_in_mode',
+			'no_record',
+			'other_root',
+			'too_old',
+			'stale_serial',
+			'wrong_hostname'
+		] as const;
+		expect(new Set(reasons.map(describeLeftOut)).size).toBe(reasons.length);
 	});
 });

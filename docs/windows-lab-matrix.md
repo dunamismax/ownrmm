@@ -683,3 +683,46 @@ Recorded 2026-12-24. An operator signs a rule once with the real tool, the real 
 - Nobody waited for a real signature's end: the shortest that the console gives is seven days. The PC's own refusal after the end is in section 17.
 - A PC whose agent is older than `P4.6d1` does not know the `kind` of a rule's statement and refuses the job as `unsupported`. That rests on the test vectors: no older agent was tried.
 - ARM64 has no lab machine.
+
+## 19. Another root key, and leaving, from far away (`P4.6b2`)
+
+Recorded 2026-12-24. A root holder signs with the real tool on a Windows PC of their own that another PC trusts a new root key, and later that it leaves signed-script mode. The real server carries both. In between, the PC is in the hands of a server that lies and has everything that was signed.
+
+**Answer.** On Windows 10, Windows 11 and Server 2019 the PC changed its root key and got the new list, and then left the mode, each as signed and each once. **Nothing that the lying server made of the signed statements changed anything on the PC.** Windows recorded three processes that the agent created on each PC, and all three should have run.
+
+- **How it was run.** The lab build (`dev-ca`, `0.2.0`) was installed from its package with the trust line that the tool had made, with Defender on, on clean machines. The holder's PC was a fourth machine, Windows 10 LTSC without an agent, where `ownrmm-cli.exe` ran in a real console and never touched a network. Its files went to the server and back by hand. The server, its migration `0025`, the tool and the agent were the code as it was committed.
+- **How it was counted.** As in section 15: Windows' event 4688 for every process whose parent is `ownrmm-agent.exe`, without `conhost.exe`, and a file that each script wrote its name to. Both agreed.
+
+| Windows | Build | Checks | Processes, and those that should have run |
+| --- | --- | --- | --- |
+| Windows 10 Pro `22H2` | `19045.6466` | 43 of 43 | 3 of 3 |
+| Windows 11 Pro `26H2` | `26300.10253` | 43 of 43 | 3 of 3 |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 43 of 43 | 3 of 3 |
+
+| What was done | What happened |
+| --- | --- |
+| The tool makes a root key and its list. The PC joins with that trust line and runs a script that an operator signed | It ran |
+| The agent is stopped. The tool makes a second root key with another operator on its list | |
+| The server's file of PCs is falsified: this PC under another name, its name beside another identifier and key, and a name with a hidden character. The tool signs a `leave` for all three | It showed `3 PCS LEAVE SIGNED-SCRIPT MODE`, each name as it is, and what comes of it |
+| The tool signs `replace-root` for this PC, named by hand | It asked for the new key's passphrase, showed both keys, the new list and the PC, and signed with the old key |
+| The changes are uploaded before the new list, and then after it | `trust_changes_root_first`, and then stored for one PC that is off |
+| The PC comes back to the lying server, which sends the change with one bit altered at five places, the same bytes as a key list, and the two `leave` statements from the falsified file | `bad_signature` five times, `malformed`, `wrong_hostname`, `wrong_device`. The PC went on trusting the old key |
+| The PC gets the honest server | It carried the change out, said so, and had the new list within the same minute. `trust show` on the PC printed the new trust line and the PC's identifier |
+| An operator on the new list signs a script | It ran |
+| The lying server sends the change twice more, a `leave` by the old key, the old key's list, and a script by an operator who is on the old list alone | `unknown_signer` each time |
+| Windows restarts | The PC still trusts the new key |
+| An unsigned script; then a signed `leave`; then an unsigned script | Refused; carried out about one second after the upload; ran |
+| The PC joins again on the PC itself. The lying server sends the used `leave` and an unsigned script | `too_old`, and `unsigned` |
+
+**After the mark.** The Server 2019 machine was then given another name in Windows and restarted. More than 20 minutes after joining again, six more checks ran on each of the three PCs, and all passed:
+
+- The lying server sent the used `leave` once more. Windows 10 and Windows 11 refused it as `too_old`, because it was signed before the PC joined again and waiting does not change that. The renamed PC refused it as `wrong_hostname`.
+- The server's file of PCs had the new name after the restart. A `leave` that was signed for a name the PC does not have was left out by the honest server (`wrong_hostname`).
+- A `leave` that was signed for the PC's present name was stored and carried out, and the PC left the mode.
+
+### Limits
+
+- The PC was "off" with its agent stopped, for less than a minute. That a change waits for weeks rests on the tests.
+- `stale_serial` was not seen on a PC and rests on the tests. A used `replace_root` no longer has a trusted signer, and a used `leave` is older than the mark of the PC that joins again, so another check always refused first.
+- The tool's own refusals (a wrong clock, a file from another key, an agent beside it) rest on its tests, not on this run.
+- ARM64 has no lab machine.

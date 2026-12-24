@@ -27,6 +27,7 @@ use super::screen::Turn;
 use super::screen::scripted::{Does, Scripted};
 use super::*;
 
+mod changes;
 mod rules;
 
 /// 2026-12-23 14:05 UTC.

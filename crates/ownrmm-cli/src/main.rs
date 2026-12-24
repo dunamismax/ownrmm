@@ -54,6 +54,11 @@ ON AN OPERATOR'S OWN PC (docs/signing.md)
                  Sign the next list of operators' keys: add one, remove one, or only a new end date.
   signing trust <folder>
                  Print the tenant's trust line, which each operator enters in their own tool.
+  signing replace-root <folder> <folder of the new root key>
+                 Sign for PCs that you choose that they trust the new root key from then on.
+  signing leave <folder>
+                 Sign for PCs that you choose that they leave signed-script mode. Whoever controls the server
+                 can then run anything on them.
 
 ON THE SERVER
 

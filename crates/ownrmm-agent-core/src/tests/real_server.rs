@@ -3741,9 +3741,10 @@ fn run_agent_until(
 /// `P4.6c1`: from the operator's signature to the result, with the real server, its database and the real agent loop.
 #[test]
 fn si_29_si_34_mt_166_pr_203_a_real_server_delivers_what_was_signed_and_makes_nothing_unsigned() {
-    use ownrmm_proto::api::{CreatedScript, CreatedSigningRequest, DeviceSignedModeInfo};
+    use ownrmm_proto::api::{CreatedScript, CreatedSigningRequest, DeviceSignedModeInfo, TrustPcsDownload};
     use ownrmm_proto::intent::{
-        Containment, KeyEntry, KeyListDraft, KeyListFile, SecretSalt, SigningCode, SigningRequest, TrustAnchor,
+        Containment, KeyEntry, KeyListDraft, KeyListFile, NewRoot, SecretSalt, SignedTrustChange, SigningCode,
+        SigningRequest, TrustAnchor, TrustChange, TrustChangesFile, TrustPcsFile,
     };
 
     let Some(harness) = RealServerHarness::start() else {
@@ -3860,7 +3861,7 @@ fn si_29_si_34_mt_166_pr_203_a_real_server_delivers_what_was_signed_and_makes_no
     driver.inner.processes.on_spawn_once(move |spec| *sees.lock().expect("seen") = Some(spec.env.clone()));
     // A new process of the agent, which reads its record and its list from the disk.
     let agent = AgentLoop::open(cfg, &driver).expect("open again");
-    let (_agent, driver) = run_agent_until(&harness, agent, driver, "the signed script has run", &|| {
+    let (agent, driver) = run_agent_until(&harness, agent, driver, "the signed script has run", &|| {
         harness.get_job(&tenant, &job).summary.state == JobState::Finished
     });
     let done = harness.get_job(&tenant, &job);
@@ -3869,4 +3870,53 @@ fn si_29_si_34_mt_166_pr_203_a_real_server_delivers_what_was_signed_and_makes_no
     assert_eq!(env.get("PASSWORD").map(String::as_str), Some("marker-secret"));
     assert_eq!(driver.inner.processes.launch_counts.values().sum::<u64>(), 1);
     assert!(!harness.server_log_snapshot().contains("marker-secret"), "PR-144");
+
+    // `P4.6b2`: the root holder gives the PC another root key, and then lets it leave, both from far away (PR-207).
+    let new_root = SigningKey::from_seed(KeyFamily::TenantRoot, &[3; 32]);
+    let now_ms = SystemWallClock.unix_ms();
+    let draft = KeyListDraft {
+        tenant_id: tenant.clone(),
+        serial: 1,
+        signed_ms: now_ms,
+        expires_ms: now_ms + 90 * 86_400_000,
+        keys: vec![KeyEntry::for_scripts(&operator.public_key(), "Ada")],
+    };
+    let new_anchor = TrustAnchor::new(tenant.clone(), new_root.public_key(), 1).expect("an anchor");
+    let file = KeyListFile::new(new_anchor.clone(), draft.sign(&new_root).expect("a list")).expect("a file");
+    let in_json = |text: String| {
+        String::from_utf8(json::encode(&BTreeMap::from([("file", text)]), 65_536).expect("json")).expect("text")
+    };
+    let body = in_json(file.to_text().expect("text")).replacen('{', r#"{"replace_root":true,"#, 1);
+    let reply = call("PUT", &format!("/api/v1/tenants/{tenant}/signing"), cookie, &body);
+    assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+    assert_eq!(state(), Containment::OtherAnchor, "the server's list is another one, and nothing changed on the PC");
+    let store = |signer: &SigningKey, new_root: Option<NewRoot>, serial: u64| {
+        let download = call("GET", &format!("/api/v1/tenants/{tenant}/trust-changes/pcs"), cookie, "");
+        let download: TrustPcsDownload = json::decode(&download.body, 65_536).expect("a download");
+        let offered = TrustPcsFile::parse(&download.file).expect("the PCs");
+        assert_eq!(offered.pcs[0].root_key_id, signer.public_key().key_id(), "what the PC reported");
+        let now_ms = SystemWallClock.unix_ms();
+        let change = TrustChange {
+            tenant_id: tenant.clone(),
+            target: offered.pcs[0].target.clone(),
+            serial,
+            signed_ms: now_ms,
+            expires_ms: now_ms + 86_400_000,
+            new_root,
+        };
+        let signed = SignedTrustChange::read(change.sign(signer).expect("signed")).expect("a change");
+        let file = TrustChangesFile::new(vec![signed]).expect("a file").to_text().expect("text");
+        let reply = call("POST", &format!("/api/v1/tenants/{tenant}/trust-changes"), cookie, &in_json(file));
+        assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+        assert!(contains_subslice(&reply.body, br#""stored":1"#), "{}", String::from_utf8_lossy(&reply.body));
+    };
+    store(&root, Some(NewRoot { root: new_root.public_key(), min_list_serial: 1 }), 100);
+    let (agent, driver) = run_agent_until(&harness, agent, driver, "it trusts the new key and has its list", &|| {
+        state() == Containment::Contained
+    });
+    let held = agent.trust().anchor().expect("an anchor");
+    assert!(crate::trust::same_trust(held, &new_anchor));
+    store(&new_root, None, 101);
+    let (agent, _) = run_agent_until(&harness, agent, driver, "it has left", &|| state() == Containment::NotInMode);
+    assert!(agent.trust().allows_unsigned());
 }

@@ -150,6 +150,14 @@ pub enum SigningProblem {
     ListOld,
     /// `signing_root_differs`: the list is under another root key.
     RootDiffers,
+    /// `trust_changes_file`: the file holds no trust changes for this tenant (`MT-174`).
+    ChangesFile,
+    /// `trust_changes_time`: they have ended, or were signed by a clock that is ahead.
+    ChangesTime,
+    /// `trust_changes_root_first`: the tenant's list is not one of the new root key.
+    NewRootFirst,
+    /// `trust_changes_too_many`: the PCs do not fit in one file.
+    TooManyPcs,
     /// `signature_required`: the tenant requires a signature, and this run has none (`MT-166`, item 4).
     Required,
 }
@@ -157,10 +165,21 @@ pub enum SigningProblem {
 impl SigningProblem {
     fn status(self) -> StatusCode {
         match self {
-            Self::KeyUnknown | Self::Mismatch | Self::Clock | Self::Secret | Self::ListFile => StatusCode::BAD_REQUEST,
-            Self::NoKeyList | Self::Stale | Self::NotSigned | Self::ListOld | Self::RootDiffers | Self::Required => {
-                StatusCode::CONFLICT
-            }
+            Self::KeyUnknown
+            | Self::Mismatch
+            | Self::Clock
+            | Self::Secret
+            | Self::ListFile
+            | Self::ChangesFile
+            | Self::ChangesTime => StatusCode::BAD_REQUEST,
+            Self::NoKeyList
+            | Self::Stale
+            | Self::NotSigned
+            | Self::ListOld
+            | Self::RootDiffers
+            | Self::NewRootFirst
+            | Self::TooManyPcs
+            | Self::Required => StatusCode::CONFLICT,
         }
     }
 
@@ -176,6 +195,10 @@ impl SigningProblem {
             Self::ListFile => "signing_list_file",
             Self::ListOld => "signing_list_old",
             Self::RootDiffers => "signing_root_differs",
+            Self::ChangesFile => "trust_changes_file",
+            Self::ChangesTime => "trust_changes_time",
+            Self::NewRootFirst => "trust_changes_root_first",
+            Self::TooManyPcs => "trust_changes_too_many",
             Self::Required => "signature_required",
         }
     }
@@ -192,6 +215,12 @@ impl SigningProblem {
             Self::ListFile => "This file is not a list of signing keys for this tenant, or the list has ended.",
             Self::ListOld => "The server already has this list or a newer one.",
             Self::RootDiffers => "This list was signed by another root key than the one stored for this tenant.",
+            Self::ChangesFile => "This file holds no trust changes for this tenant.",
+            Self::ChangesTime => "These changes have ended, or the clock of the PC that signed them is ahead.",
+            Self::NewRootFirst => {
+                "Upload the new root key's list of signing keys first. Without it these PCs would run nothing."
+            }
+            Self::TooManyPcs => "This tenant has too many PCs in signed-script mode for one file.",
             Self::Required => "This tenant requires an operator's signature on every script.",
         }
     }

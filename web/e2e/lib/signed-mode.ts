@@ -2,7 +2,8 @@ import type { Page } from '@playwright/test';
 import type {
 	DeviceSignedModeInfo,
 	TenantSignedModeInfo,
-	TenantSigningInfo
+	TenantSigningInfo,
+	TrustChangesPage
 } from '../../src/lib/api/types.ts';
 
 /** What a PC that has never spoken of signed-script mode is shown as (MT-165). */
@@ -12,7 +13,8 @@ export const NEVER_SAID: DeviceSignedModeInfo = {
 	list_serial: null,
 	list_expires_ms: null,
 	newest_list: null,
-	mark_ms: null
+	mark_ms: null,
+	change: null
 };
 
 export const NO_PCS: TenantSignedModeInfo = {
@@ -26,6 +28,17 @@ export const NO_PCS: TenantSignedModeInfo = {
 	older_list: 0
 };
 
+export const NO_CHANGES: TrustChangesPage = {
+	carried_out: 0,
+	refused: 0,
+	ended: 0,
+	overtaken: 0,
+	held_back: 0,
+	waiting: 0,
+	items: [],
+	next_cursor: null
+};
+
 /** Answers how a tenant signs (MT-163, MT-165) on pages that are about something else. A later route wins over it. */
 export async function seedSignedMode(page: Page) {
 	const answer = (body: unknown) => ({
@@ -37,6 +50,9 @@ export async function seedSignedMode(page: Page) {
 		route.fulfill(answer({ signed_script_mode: false, key_list: null } satisfies TenantSigningInfo))
 	);
 	await page.route('**/api/v1/tenants/*/signed-mode', (route) => route.fulfill(answer(NO_PCS)));
+	await page.route('**/api/v1/tenants/*/trust-changes', (route) =>
+		route.fulfill(answer(NO_CHANGES))
+	);
 	await page.route('**/api/v1/tenants/*/devices/*/signed-mode', (route) =>
 		route.fulfill(answer(NEVER_SAID))
 	);

@@ -2478,6 +2478,191 @@ pub struct DeviceSignedModeInfo {
     pub newest_list: Option<bool>,
     /// The time before which nothing that was signed counts on the PC (`SI-5`).
     pub mark_ms: Option<u64>,
+    /// The last trust change that was stored for it, or `null` (`MT-175`).
+    pub change: Option<TrustChangeInfo>,
+}
+
+/// What a trust change does to a PC (`SI-7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum TrustChangeKind {
+    /// The PC leaves signed-script mode.
+    Leave,
+    /// The PC trusts another root key from then on.
+    ReplaceRoot,
+}
+
+impl TrustChangeKind {
+    /// Its name on the wire and in the database.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Leave => "leave",
+            Self::ReplaceRoot => "replace_root",
+        }
+    }
+
+    /// Reads [`Self::as_str`].
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::Leave, Self::ReplaceRoot].into_iter().find(|kind| kind.as_str() == text)
+    }
+}
+
+/// How far a trust change has come, by what its PC said last (`MT-175`, item 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum TrustChangeState {
+    /// The PC has carried it out.
+    CarriedOut,
+    /// The PC refused it for good.
+    Refused,
+    /// It ended before the PC carried it out.
+    Ended,
+    /// The PC cannot take it any more: it has left the mode, trusts another root key, or took a later change.
+    Overtaken,
+    /// The tenant's list is not one of the new root key that is good now. The PC would run nothing.
+    HeldBack,
+    /// It is sent to the PC as soon as that is connected.
+    Waiting,
+}
+
+/// One PC's trust change. It holds no statement and no root key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TrustChangeInfo {
+    /// The PC.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// The name it has now.
+    pub hostname: String,
+    /// The name of its site, in a list of them.
+    pub site_name: Option<String>,
+    /// What it does.
+    pub kind: TrustChangeKind,
+    /// How far it has come.
+    pub state: TrustChangeState,
+    /// When the root holder signed it, by their clock.
+    pub signed_ms: u64,
+    /// When this server was given it.
+    pub stored_ms: u64,
+    /// When it was sent to the PC first, or `null`.
+    pub sent_ms: Option<u64>,
+    /// When it ends.
+    pub expires_ms: u64,
+    /// When the PC said that it had carried it out, or `null`.
+    pub done_ms: Option<u64>,
+    /// Why the PC did not take it when it was sent last: one of the names of `PR-201`.
+    pub reason: Option<String>,
+    /// The clock that the reason is about.
+    pub detail: Option<String>,
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/trust-changes` (`MT-175`, item 1).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TrustChangesPage {
+    /// How many are carried out.
+    pub carried_out: u32,
+    /// How many were refused for good.
+    pub refused: u32,
+    /// How many ended before that.
+    pub ended: u32,
+    /// How many can not be carried out any more.
+    pub overtaken: u32,
+    /// How many are held back.
+    pub held_back: u32,
+    /// How many wait.
+    pub waiting: u32,
+    /// A page of them, by name.
+    pub items: Vec<TrustChangeInfo>,
+    /// The `after` of the next page, or `null` on the last.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub next_cursor: Option<Id>,
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/trust-changes/pcs` (`MT-174`, item 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TrustPcsDownload {
+    /// The text of the file for the root holder's tool (`SI-91`).
+    pub file: String,
+    /// How many PCs are in it.
+    pub pcs: u32,
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/trust-changes` (`MT-174`, item 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct StoreTrustChangesRequest {
+    /// The text of the file that the root holder's tool wrote (`SI-96`).
+    pub file: String,
+}
+
+/// Why one PC's change was not stored (`MT-174`, item 3). The first that fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum TrustChangeLeftOutReason {
+    /// The tenant has no such PC, or its agent was removed.
+    NoSuchPc,
+    /// The PC has another key.
+    WrongDevice,
+    /// The PC says that it is not in the mode, or has said nothing.
+    NotInMode,
+    /// The PC says that it cannot read what it trusts.
+    NoRecord,
+    /// The PC says that it trusts another root key than the one that signed.
+    OtherRoot,
+    /// It was signed before the time from which the PC accepts signatures.
+    TooOld,
+    /// The PC has taken a change with this number or a later one, or a later one is stored.
+    StaleSerial,
+    /// The PC has another name now.
+    WrongHostname,
+}
+
+/// A PC whose change was not stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TrustChangeLeftOut {
+    /// The PC that the change names.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// The name that was signed.
+    pub hostname: String,
+    /// Why.
+    pub reason: TrustChangeLeftOutReason,
+}
+
+/// A PC that a removal waits for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TrustChangeRemoval {
+    /// The PC.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Its name.
+    pub hostname: String,
+}
+
+/// What became of an upload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct StoredTrustChanges {
+    /// What the changes do.
+    pub kind: TrustChangeKind,
+    /// When they end.
+    pub expires_ms: u64,
+    /// How many are stored, those that were stored before included.
+    pub stored: u32,
+    /// The others.
+    pub left_out: Vec<TrustChangeLeftOut>,
+    /// The PCs that will remove their agent once they have left the mode, because somebody asked for it before (`SI-62`).
+    pub removals: Vec<TrustChangeRemoval>,
 }
 
 /// `PUT /api/v1/tenants/{tenant_id}/signing` (`MT-163`, item 2).
@@ -4875,6 +5060,16 @@ pub fn typescript() -> String {
         Containment::decl(&config),
         TenantSignedModeInfo::decl(&config),
         DeviceSignedModeInfo::decl(&config),
+        TrustChangeKind::decl(&config),
+        TrustChangeState::decl(&config),
+        TrustChangeInfo::decl(&config),
+        TrustChangesPage::decl(&config),
+        TrustPcsDownload::decl(&config),
+        StoreTrustChangesRequest::decl(&config),
+        TrustChangeLeftOutReason::decl(&config),
+        TrustChangeLeftOut::decl(&config),
+        TrustChangeRemoval::decl(&config),
+        StoredTrustChanges::decl(&config),
         SigningRequestState::decl(&config),
         CreatedSigningRequest::decl(&config),
         SigningRequestInfo::decl(&config),

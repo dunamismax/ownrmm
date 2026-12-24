@@ -27,7 +27,7 @@ use ownrmm_db::{
     StartGrantOutcome, TenantScope,
 };
 use ownrmm_policy::DeviceProfile;
-use ownrmm_proto::api::JobOutputPiece;
+use ownrmm_proto::api::{JobOutputPiece, TrustChangeState};
 use ownrmm_proto::channel::{
     AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
     HeartbeatAck, Hello, PROTOCOL_V1, PolicyAck, SUBPROTOCOL_V1, SeqCheck, ServerFrame, Welcome, close,
@@ -36,7 +36,9 @@ use ownrmm_proto::channel::{
 use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex, b64_encode};
 use ownrmm_proto::enroll::ErrorBody;
 use ownrmm_proto::event_log::{EventLogReport, EventLogReportAck, EventLogReportAckStatus, EventLogReportRejectReason};
-use ownrmm_proto::intent::{SIGNED_MODE_FEATURE, TrustAck, TrustKeys, TrustReportFrame};
+use ownrmm_proto::intent::{
+    SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustReportFrame, stored_trust_change,
+};
 use ownrmm_proto::inventory::{
     AssemblyOutcome, CompletedSection, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk,
     InventoryRejectReason, InventorySection, InventorySectionData, SectionAssembler,
@@ -80,6 +82,7 @@ use crate::scheduler;
 use crate::signed_mode::wants_list;
 use crate::signing::list_to_send;
 use crate::state::{AppState, Listener, Shared};
+use crate::trust_changes::{carried_out_entry, refused_entry};
 use crate::ws::{EarlyFrame, ServerWs, WsError, WsEvent, compute_accept_key, validate_client_key};
 
 const SEC_WEBSOCKET_KEY: HeaderName = HeaderName::from_static("sec-websocket-key");
@@ -1058,7 +1061,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
     let mut last_reported_policy_sha256: Option<Sha256Hex> = None;
     let mut last_compiled_policy_sha256: Option<Sha256Hex> = None;
     let mut policy_retry_deadline: Option<Instant> = None;
-    let mut trust = ListOnItsWay::default();
+    let mut trust = TrustOnItsWay::default();
     let mut last_hello_fallback: Option<DefenderHelloFallback> = None;
     let mut assembler = SectionAssembler::new();
     let mut assembly_permit: Option<OwnedSemaphorePermit> = None;
@@ -1099,7 +1102,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
         if let Some(pd) = policy_retry_deadline {
             active_deadline = active_deadline.min(pd);
         }
-        if let Some(retry) = trust.retry_at {
+        if let Some(retry) = trust.next_retry() {
             active_deadline = active_deadline.min(retry);
         }
         let timer = tokio::time::sleep_until(active_deadline);
@@ -1233,7 +1236,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                 }
             }
             () = ctx.trust_wake.notified(), if !ctx.agent_removed && hello_received && negotiated_features.contains(SIGNED_MODE_FEATURE) => {
-                match deliver_key_list_if_due(state, &ctx, ws, &mut send_seq, &mut trust).await {
+                match deliver_trust_if_due(state, &ctx, ws, &mut send_seq, &mut trust).await {
                     JobStep::Continue => {}
                     JobStep::CloseRevoked => {
                         close_with(ws, close::REVOKED, "revoked").await;
@@ -1277,9 +1280,8 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         ctx.policy_wake.notify_one();
                     }
                 }
-                // PR-201: a list that the PC could not take for a reason that can pass, or never answered, is offered again.
-                if trust.retry_at.is_some_and(|retry| now_inst >= retry) {
-                    trust = ListOnItsWay::default();
+                // PR-201, PR-207: what the PC could not take for a reason that can pass, or never answered, is offered again.
+                if trust.retry(now_inst) {
                     ctx.trust_wake.notify_one();
                 }
                 continue;
@@ -2045,6 +2047,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                             match handle_trust_report(state, &mut ctx, &report).await {
                                 // Not answered (PR-202). It may show that the PC needs the list.
                                 TrustReportStep::Stored => {
+                                    trust.heard();
                                     ctx.trust_wake.notify_one();
                                     // PR-204, item 2: what it could not judge before it may judge now, if it says
                                     // something else than before.
@@ -2085,13 +2088,26 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         }
                         AgentFrame::TrustAck(ack) => {
                             // An answer to nothing that was sent says nothing, and is not worth a line in the log.
-                            if trust.unanswered.is_some() && trust.unanswered == framed.re {
-                                if let Some(reason) = &ack.reason {
-                                    state.log.warn("key_list_refused", &[("reason", Logged::Text(reason))]);
+                            let answered = trust.answered(framed.re, &ack, state.bounds.trust_list_retry);
+                            if let (Some(carried), Some(reason)) = (answered, &ack.reason) {
+                                let what = match carried {
+                                    Carried::List => "key_list_refused",
+                                    Carried::Change(_) => "trust_change_refused",
+                                };
+                                state.log.warn(what, &[("reason", Logged::Text(reason))]);
+                            }
+                            if let Some(Carried::Change(serial)) = answered {
+                                if matches!(
+                                    store_change_refusal(state, &ctx, serial, &ack).await,
+                                    JobStep::CloseGoingAway
+                                ) {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
                                 }
-                                if trust.answered(&ack, state.bounds.trust_list_retry) {
-                                    ctx.trust_wake.notify_one();
-                                }
+                                // The list was not looked for while a change was on its way.
+                                ctx.trust_wake.notify_one();
+                            } else if answered.is_some() && trust.look_again {
+                                ctx.trust_wake.notify_one();
                             }
                         }
                         AgentFrame::UpdateStatus(_) => {
@@ -2571,7 +2587,7 @@ async fn handle_hello(
     last_reported_policy_sha256: &mut Option<Sha256Hex>,
     last_compiled_policy_sha256: &mut Option<Sha256Hex>,
     policy_retry_deadline: &mut Option<Instant>,
-    trust: &mut ListOnItsWay,
+    trust: &mut TrustOnItsWay,
     now_wall: u64,
 ) -> JobStep {
     // PR-137, PR-175 item 1: persist `journal_id`, `policy_schemas`, `reported_policy_sha256`, and
@@ -2647,6 +2663,12 @@ async fn handle_hello(
         }
         RecordHelloPolicyOutcome::Updated { needs_compile, .. } => needs_compile,
     };
+    // PR-66, SI-31: an operator signs for the name that the PC has now. A PC that was renamed says so here.
+    if let Err(err) = tx.record_hello_name(&ctx.device_id, &hello.hostname).await {
+        let _ = tx.rollback().await;
+        state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+        return JobStep::CloseGoingAway;
+    }
 
     let mut journal_changed = false;
     // AL-29.2: an alert this transaction opened wakes the delivery worker once it has committed.
@@ -2820,7 +2842,7 @@ async fn handle_hello(
 
     // PR-201: the key list goes before any `job.offer`, and is read after `mark_hello`, so none stored since is missed.
     if negotiated_features.contains(SIGNED_MODE_FEATURE) {
-        let step = deliver_key_list_if_due(state, ctx, ws, send_seq, trust).await;
+        let step = deliver_trust_if_due(state, ctx, ws, send_seq, trust).await;
         if !matches!(step, JobStep::Continue) {
             return step;
         }
@@ -2857,72 +2879,213 @@ async fn handle_hello(
     JobStep::Continue
 }
 
-/// The key list that this connection carries to its PC (`PR-201`).
+/// What this connection carries to its PC of what root holders signed (`PR-201`, `PR-207`): the key list and a trust change,
+/// one of them at a time.
 #[derive(Debug, Default)]
-struct ListOnItsWay {
-    /// The `seq` of the `trust.keys` that is not answered yet. No second one is sent meanwhile.
-    unanswered: Option<u64>,
+struct TrustOnItsWay {
+    /// The `seq` of the frame that is not answered yet, and what it was. No second one is sent meanwhile.
+    unanswered: Option<(u64, Carried)>,
+    /// The PC has taken this trust change, and has not said yet what it trusts now. Nothing is sent before it does.
+    taken: Option<u64>,
     /// There was a reason to look again while one was on its way.
     look_again: bool,
-    /// When to look again: after a refusal that can pass, or when no answer has come by then.
-    retry_at: Option<Instant>,
+    /// When to look again for a list: after a refusal that can pass, or when no answer has come by then.
+    list_retry_at: Option<Instant>,
+    /// The same for the trust change with this serial. Until then that one is left alone, and any other is not.
+    change_retry_at: Option<(Instant, u64)>,
+    /// Whether the PC has reported on this connection. Only that says whether an earlier sending was carried out.
+    reported: bool,
 }
 
-impl ListOnItsWay {
-    /// The reasons that can pass by themselves.
-    const PASSING: [&str; 4] = ["no_time", "not_stored", "signed_in_future", "expired"];
+/// What is on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carried {
+    /// The tenant's list.
+    List,
+    /// The trust change with this serial.
+    Change(u64),
+}
 
-    /// Takes the PC's answer. Whether to look now for what else there is to send.
-    fn answered(&mut self, ack: &TrustAck, retry: Duration) -> bool {
-        self.unanswered = None;
-        let passes = ack.reason.as_deref().is_some_and(|reason| Self::PASSING.contains(&reason));
-        self.retry_at = passes.then(|| Instant::now() + retry);
-        std::mem::take(&mut self.look_again)
+impl TrustOnItsWay {
+    /// The reasons that can pass by themselves.
+    const PASSING: [&str; 5] = ["no_time", "not_stored", "no_record", "signed_in_future", "expired"];
+
+    /// When there is something to do that nobody will wake this connection for.
+    fn next_retry(&self) -> Option<Instant> {
+        [self.list_retry_at, self.change_retry_at.map(|(at, _)| at)].into_iter().flatten().min()
+    }
+
+    /// Goes on after a time that has come. Whether there is something to look for.
+    fn retry(&mut self, now: Instant) -> bool {
+        let list = self.list_retry_at.take_if(|at| now >= *at).is_some();
+        let change = self.change_retry_at.take_if(|(at, _)| now >= *at).is_some();
+        match self.unanswered {
+            Some((_, Carried::List)) if list => self.unanswered = None,
+            Some((_, Carried::Change(_))) if change => self.unanswered = None,
+            _ => {}
+        }
+        if change {
+            self.taken = None;
+        }
+        list || change
+    }
+
+    /// Takes the PC's answer to the frame with this `seq`: what it was about, or `None` when nothing waited for it.
+    fn answered(&mut self, re: Option<u64>, ack: &TrustAck, retry: Duration) -> Option<Carried> {
+        let (_, carried) = self.unanswered.take_if(|(seq, _)| Some(*seq) == re)?;
+        let again = Self::passes(ack).then(|| Instant::now() + retry);
+        match carried {
+            Carried::List => self.list_retry_at = again,
+            // The PC says what it trusts now right behind its answer. If that never comes, the time of the sending counts.
+            Carried::Change(serial) if ack.accepted => self.taken = Some(serial),
+            Carried::Change(serial) => self.change_retry_at = again.map(|at| (at, serial)),
+        }
+        Some(carried)
+    }
+
+    fn passes(ack: &TrustAck) -> bool {
+        ack.reason.as_deref().is_some_and(|reason| Self::PASSING.contains(&reason))
+    }
+
+    /// The PC has said what it trusts.
+    fn heard(&mut self) {
+        self.reported = true;
+        if self.taken.take().is_some() {
+            self.change_retry_at = None;
+        }
     }
 }
 
-/// Sends the tenant's newest key list, unless the PC's last report shows that it is not for it (`PR-201`, `MT-165`).
-async fn deliver_key_list_if_due(
+/// Sends the PC what there is for it of what root holders signed: first its trust change (`PR-207`), and otherwise the
+/// tenant's newest key list (`PR-201`, `MT-165`).
+async fn deliver_trust_if_due(
     state: &Shared,
     ctx: &AuthenticatedCtx,
     ws: &mut ServerWs<Stream>,
     send_seq: &mut u64,
-    trust: &mut ListOnItsWay,
+    trust: &mut TrustOnItsWay,
 ) -> JobStep {
-    if trust.unanswered.is_some() {
+    if trust.unanswered.is_some() || trust.taken.is_some() {
         trust.look_again = true;
         return JobStep::Continue;
     }
-    let read = async {
-        let mut tx = ctx.scope.begin_read(&state.db).await?;
-        let signing = tx.tenant_signing().await?.and_then(|settings| settings.signing);
-        let stored = if signing.is_some() { tx.device_trust_report(&ctx.device_id).await? } else { None };
-        let _ = tx.rollback().await;
-        Ok::<_, ownrmm_db::Error>(signing.map(|signing| (signing, stored)))
+    trust.look_again = false;
+    let now_ms = state.wall.now_ms();
+    let due = async {
+        if trust.reported {
+            let left_alone = trust.change_retry_at.map(|(_, serial)| serial);
+            let change = change_to_send(state, ctx, left_alone, now_ms).await?;
+            if change.is_some() {
+                return Ok(change);
+            }
+        }
+        list_due(state, ctx, now_ms).await
     };
-    let (signing, stored) = match read.await {
-        Ok(Some(found)) => found,
+    let (carried, frame) = match due.await {
+        Ok(Some(due)) => due,
         Ok(None) => return JobStep::Continue,
         Err(err) => {
             state.log.error("trust_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
             return JobStep::CloseGoingAway;
         }
     };
-    let tenant = ctx.scope.tenant();
-    if !wants_list(tenant, &signing, stored.as_ref()) {
-        return JobStep::Continue;
-    }
-    let Some(key_list) = list_to_send(tenant, &signing, state.wall.now_ms()) else { return JobStep::Continue };
     let seq = *send_seq;
-    let frame = ServerFrame::TrustKeys(Box::new(TrustKeys { key_list }));
     let sent =
         send_server_frame(ws, &ctx.effective_limits, send_seq, None, frame, state.bounds.channel_write_timeout).await;
     if sent.is_err() {
         return JobStep::Closed;
     }
+    trust.unanswered = Some((seq, carried));
     let retry_at = Some(Instant::now() + state.bounds.trust_list_retry);
-    *trust = ListOnItsWay { unanswered: Some(seq), look_again: false, retry_at };
+    match carried {
+        Carried::List => trust.list_retry_at = retry_at,
+        Carried::Change(serial) => trust.change_retry_at = retry_at.map(|at| (at, serial)),
+    }
     JobStep::Continue
+}
+
+/// The tenant's newest list, unless the PC's last report shows that it is not for it.
+async fn list_due(
+    state: &Shared,
+    ctx: &AuthenticatedCtx,
+    now_ms: u64,
+) -> Result<Option<(Carried, ServerFrame)>, ownrmm_db::Error> {
+    let mut tx = ctx.scope.begin_read(&state.db).await?;
+    let signing = tx.tenant_signing().await?.and_then(|settings| settings.signing);
+    let stored = if signing.is_some() { tx.device_trust_report(&ctx.device_id).await? } else { None };
+    let _ = tx.rollback().await;
+    let tenant = ctx.scope.tenant();
+    let list = signing.filter(|signing| wants_list(tenant, signing, stored.as_ref()));
+    let list = list.and_then(|signing| list_to_send(tenant, &signing, now_ms));
+    Ok(list.map(|key_list| (Carried::List, ServerFrame::TrustKeys(Box::new(TrustKeys { key_list })))))
+}
+
+/// The PC's trust change, if it waits (`PR-207`, item 2) and is not the one that is left alone, once it is noted that it is
+/// sent.
+async fn change_to_send(
+    state: &Shared,
+    ctx: &AuthenticatedCtx,
+    left_alone: Option<u64>,
+    now_ms: u64,
+) -> Result<Option<(Carried, ServerFrame)>, ownrmm_db::Error> {
+    // Most PCs have none, so that is asked without a lock.
+    let mut tx = ctx.scope.begin_read(&state.db).await?;
+    let has_one = tx
+        .device_trust_change(&ctx.device_id)
+        .await?
+        .is_some_and(|change| change.statement.is_some() && Some(change.act.serial) != left_alone);
+    let _ = tx.rollback().await;
+    if !has_one || ctx.scope.is_read_only() {
+        return Ok(None);
+    }
+    let mut tx = ctx.scope.begin(&state.db).await?;
+    if tx.lock_tenant(Hold::Shared).await? != Some(false) {
+        let _ = tx.rollback().await;
+        return Ok(None);
+    }
+    let signing = tx.tenant_signing().await?.and_then(|settings| settings.signing);
+    let device = tx.lock_devices_for_trust_changes(std::slice::from_ref(&ctx.device_id)).await?.into_iter().next();
+    let report = device.as_ref().and_then(|device| device.report.as_ref()).map(|stored| &stored.report);
+    let waits = device.as_ref().and_then(|device| device.change.as_ref()).filter(|change| {
+        change.state(ctx.scope.tenant(), signing.as_ref(), report, now_ms) == TrustChangeState::Waiting
+            && change.fits(ctx.scope.tenant(), report) == Some(true)
+    });
+    let envelope = waits.and_then(|change| change.statement.as_deref()).map(stored_trust_change);
+    let (Some(change), Some(Ok(envelope))) = (waits, envelope) else {
+        let _ = tx.rollback().await;
+        return Ok(None);
+    };
+    let serial = change.act.serial;
+    tx.note_trust_change_sent(&ctx.device_id, serial, now_ms).await?;
+    tx.commit().await?;
+    let frame = ServerFrame::TrustChange(Box::new(TrustChangeFrame { change: envelope }));
+    Ok(Some((Carried::Change(serial), frame)))
+}
+
+/// Writes why the PC did not take its trust change (`MT-175`, item 4).
+async fn store_change_refusal(state: &Shared, ctx: &AuthenticatedCtx, serial: u64, ack: &TrustAck) -> JobStep {
+    let Some(reason) = ack.reason.as_deref() else { return JobStep::Continue };
+    let store = async {
+        let mut tx = ctx.scope.begin(&state.db).await?;
+        if tx.lock_tenant(Hold::Shared).await? != Some(false) {
+            return Ok(());
+        }
+        tx.lock_devices_for_trust_changes(std::slice::from_ref(&ctx.device_id)).await?;
+        let now_ms = state.wall.now_ms();
+        let why = (reason, ack.detail.as_deref());
+        let for_good = !TrustOnItsWay::passes(ack);
+        if let Some(ended) = tx.refuse_trust_change(&ctx.device_id, serial, why, for_good, now_ms).await? {
+            tx.audit(refused_entry(&ctx.device_id, ended, reason, now_ms));
+        }
+        tx.commit().await
+    };
+    match store.await {
+        Ok(()) => JobStep::Continue,
+        Err(err) => {
+            state.log.error("trust_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            JobStep::CloseGoingAway
+        }
+    }
 }
 
 /// What becomes of a `trust.report` (`PR-202`, `MT-165`, item 2).
@@ -2944,8 +3107,12 @@ async fn handle_trust_report(state: &Shared, ctx: &mut AuthenticatedCtx, report:
             let _ = tx.rollback().await;
             return Ok(CommitTrustReportOutcome::DeviceRevoked);
         }
-        let outcome = tx.commit_trust_report(&row_id, &ctx.device_id, report, state.wall.now_ms()).await?;
-        if outcome == CommitTrustReportOutcome::Stored {
+        let now_ms = state.wall.now_ms();
+        let outcome = tx.commit_trust_report(&row_id, &ctx.device_id, report, now_ms).await?;
+        if let CommitTrustReportOutcome::Stored(carried_out) = outcome {
+            if let Some(done) = carried_out {
+                tx.audit(carried_out_entry(&ctx.device_id, done, now_ms));
+            }
             tx.commit().await?;
         } else {
             let _ = tx.rollback().await;
@@ -2953,7 +3120,7 @@ async fn handle_trust_report(state: &Shared, ctx: &mut AuthenticatedCtx, report:
         Ok::<_, ownrmm_db::Error>(outcome)
     };
     match store.await {
-        Ok(CommitTrustReportOutcome::Stored) => TrustReportStep::Stored,
+        Ok(CommitTrustReportOutcome::Stored(_)) => TrustReportStep::Stored,
         Ok(CommitTrustReportOutcome::DeviceRevoked) => TrustReportStep::CloseRevoked,
         Ok(CommitTrustReportOutcome::DeviceAgentRemoved) => {
             ctx.agent_removed = true;

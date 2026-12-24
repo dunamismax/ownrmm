@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM app.device_trust_changes WHERE statement IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "4449cc5ad67b8c9454b181fae5b649d95de2f0ae65d1075ce4d2433b622082dc"
+}

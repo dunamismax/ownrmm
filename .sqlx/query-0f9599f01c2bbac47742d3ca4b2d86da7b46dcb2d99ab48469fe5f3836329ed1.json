@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.device_trust_changes\n                   (id, tenant_id, device_id, statement, kind, serial, signed_at, expires_at, root_key, new_root_key,\n                    new_list_serial, stored_at, stored_by)\n               SELECT n.id, $1, n.device_id, n.statement, $5, $6,\n                      'epoch'::timestamptz + $7::bigint * interval '1 millisecond',\n                      'epoch'::timestamptz + $8::bigint * interval '1 millisecond', $9, $10, $11,\n                      'epoch'::timestamptz + $12::bigint * interval '1 millisecond', $13\n               FROM unnest($2::uuid[], $3::uuid[], $4::text[]) AS n (id, device_id, statement)\n               ON CONFLICT (tenant_id, device_id) DO UPDATE\n               SET statement = EXCLUDED.statement,\n                   kind = EXCLUDED.kind,\n                   serial = EXCLUDED.serial,\n                   signed_at = EXCLUDED.signed_at,\n                   expires_at = EXCLUDED.expires_at,\n                   root_key = EXCLUDED.root_key,\n                   new_root_key = EXCLUDED.new_root_key,\n                   new_list_serial = EXCLUDED.new_list_serial,\n                   stored_at = EXCLUDED.stored_at,\n                   stored_by = EXCLUDED.stored_by,\n                   sent_at = NULL, refused_at = NULL, done_at = NULL, reason = NULL, detail = NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "UuidArray",
+        "TextArray",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Bytea",
+        "Bytea",
+        "Int8",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0f9599f01c2bbac47742d3ca4b2d86da7b46dcb2d99ab48469fe5f3836329ed1"
+}

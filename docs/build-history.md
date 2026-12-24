@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.6b2` closed on 2026-12-24
+
+- [x] **P4.6b2 · Trust changes from far away** · Track P, S, A, W · Depends on: P4.6b1 (closed)
+  - Spec: [signed-intent.md](spec/signed-intent.md) (SI-7, SI-8, SI-31 and section 11); PR-200 to PR-202; TM-17, TM-18, TM-50; MT-95, MT-163, MT-165. Touches: `ownrmm-cli signing`, server storage and routes, console.
+  - [x] The root holder's tool signs a `leave` and a `replace_root` for PCs that they choose, offline, and shows each PC by name with what will happen to it. Each statement is bound to one PC and to a serial that the server had no say in (PR-143). The tool says plainly that a `leave` gives the PC back to whoever controls the server.
+    - Evidence: the commit that closes this step. `ownrmm-cli signing leave` and `signing replace-root` (`crates/ownrmm-cli/src/signing/change.rs`, SI-90 to SI-99), 16 tests against a file of PCs that lies, judged by the check that a PC uses. The serial is the clock in seconds and one more than the holder's own files; the server's file has none, and nothing in it chooses a key. Before the passphrase it says that whoever controls the server can run anything on the PCs that leave.
+  - [x] The server stores the signed changes, sends each one to its PC, also to one that is offline now, and shows which PCs have carried theirs out. Storing them is behind step-up and has an audit entry for each PC. A server that changes one, sends it to another PC, or sends it again gets nowhere.
+    - Evidence: migration `0025`, `POST .../trust-changes` with a fresh proof and an entry for each PC, and PR-207 for the sending (`crates/ownrmm-server/src/tests/trust_changes.rs`, 10 tests; the permission walk has the four routes). `si_99_…` in the agent changes every byte, sends it to another PC and sends it again. The console lists each PC's change (`web/e2e/signing-flows.e2e.ts`), and `signing-server.e2e.ts` goes from the real tool through the console to the PC's connection.
+  - [x] Verified from the tool to the PC on Windows 10, 11 and Server: a `replace_root` followed by the first list of the new root, and a `leave`.
+    - Evidence: 43 of 43 checks on Windows 10 Pro, Windows 11 Pro and Server 2019, with the tool on a fourth Windows PC and Defender on ([lab matrix, section 19](windows-lab-matrix.md#19-another-root-key-and-leaving-from-far-away-p46b2)). A lying server got nothing from what was signed.
+  - The three ideas that `P4.6b1` left were checked. *The serial from the signer's clock* works, with two additions: the tool counts its own files too, and stops when one of them is ahead of the clock (SI-94). *Judging a file against the root key that each PC reported* works, and the new root key's list has to be here first (MT-174). *The file of PCs from the console* works as long as nobody believes it (SI-91).
+
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.6b2`)
+
+**2026-12-24 · Tracks P, S, A, W · Closed `P4.6c2 · Sign on a managed PC, and sign a one-off script`.** The `P4.6c` family is closed.
+
+- The signing tool now works on a PC with the agent, if that agent says itself that it runs only signed scripts, for a tenant that the operator has entered. The agent's word is one registry value that only `SYSTEM` and Administrators can write, and it counts only beside the process that Windows names for the service. The PC takes it back before it leaves the mode. The root key is still never used beside an agent.
+- On Windows 10, 11 and Server 2019 a standard user could not write it, delete it or answer in the agent's place, and a stopped, killed, older or renamed service made the tool refuse ([lab matrix, section 16](windows-lab-matrix.md#16-signing-on-a-pc-that-ownrmm-manages-p46c2)).
+- **Run ad-hoc script** on the Jobs page signs a one-off script and saves it nowhere. Library runs and one-off runs, signed or not, now share one path in the server, and the unsigned routes do what they did.
+- An independent reader found 1 major fault: where Windows is not on `C:`, the tool started programs that any user could have put there. It is corrected with nine minor ones, and each gap they found in the tests is closed.
+- Four alert tests waited for real milliseconds, and one failed on a slow CI runner. They and two others now go by the due time that is stored. The installer's test had a race too, found by CI afterwards: a service counts as stopped a moment before its process ends, so `lifecycle.ps1` now waits for the process. No question was raised. Not deployed (`Deploy: N/A`). **Next:** `P4.6d`.
+
 ## `P4.6d2` closed on 2026-12-24
 
 - [x] **P4.6d2 · Sign a rule, and warn before its end** · Track P, D, S, W · Depends on: P4.6d1 (closed), P4.6c2 (closed)
