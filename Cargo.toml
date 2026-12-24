@@ -170,6 +170,12 @@ unimplemented = "warn"
 unwrap_used = "warn"
 expect_used = "warn"
 
+# Line numbers in a backtrace and nothing more: full debug information more than
+# doubles what a build writes to target/. To look at variables in a debugger,
+# build with CARGO_PROFILE_DEV_DEBUG=2.
+[profile.dev]
+debug = "line-tables-only"
+
 # Argon2 is slow by design, and many times slower unoptimised: without this a
 # debug build spends seconds on every password hash, in every test that starts a
 # server. These two crates are optimised in every profile; nothing else is.

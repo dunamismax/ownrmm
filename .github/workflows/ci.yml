@@ -109,6 +109,9 @@ jobs:
       - name: Test the Windows lab helper offline
         run: ./scripts/test-lab-windows.sh
 
+      - name: Test what keeps a developer's target folder small
+        run: ./scripts/test-trim-target.sh
+
       - name: Test the PE header reader
         run: ./scripts/test-pe-machine.sh
 

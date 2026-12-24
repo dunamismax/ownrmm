@@ -14,6 +14,14 @@ rustflags = ["-C", "target-feature=+crt-static"]
 [target.aarch64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
 
+# Developers' Macs only: nothing that ships is built there. By default Cargo
+# keeps every object file on macOS because the debug information stays in them.
+# Each change to the code leaves more of them behind, and nothing deletes them:
+# one test program had 15 GB in 5,337 files. Packed puts the information in one
+# .dSYM beside each program and keeps no objects (scripts/trim-target.pl).
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "split-debuginfo=packed"]
+
 # Two settings for aws-lc-sys, the C and assembly under the agent's TLS crypto
 # provider (aws-lc-sys 0.48.0; licenses/agent-dependencies.md). Each makes a
 # build fail where it would otherwise quietly link something that is not the

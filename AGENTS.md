@@ -57,7 +57,7 @@ Use `D-n`, [docs/decisions.md](docs/decisions.md), and `Q-n` defaults rather tha
     - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked` (with a disposable `OWNRMM_TEST_DATABASE_URL`, `OWNRMM_TEST_DATABASE_REQUIRED=1` and `DATABASE_URL` unset); `./scripts/check-workspace.sh`; `./scripts/sqlx-prepare.sh --check` if SQL/migrations changed; `./scripts/check-windows-agent.sh` if `ownrmm-agent` or `ownrmm-agent-core` changed. Never mask exit codes with `| tail` without `pipefail`.
     - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy/test -p ownrmm-proto --all-targets --all-features --locked`, regenerate `web/src/lib/api/types.ts` ([§7](#7-commands)), run the web gate, fuzz changed decoders, and run the WebAuthn and signed-intent fixture `node` checks if fixtures/rules changed.
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`. If `web/scripts/`, Playwright config, or `@server` tests changed, run `pnpm e2e:server` in all five projects.
-    - **Deploy & CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, plus the test script for any check changed (`test-check-workspace.sh`, `test-check-workflows.sh`, `test-pe-machine.sh`, `test-pe-imports.sh`, `test-ci-postgres-version.sh`, `test-ci-install-browsers.sh`, `test-lab-windows.sh`). New root files, directories, embedded Rust inputs, CI scripts, or `check-workflows.sh` inputs must have rules in `scripts/ci-filter.sh`. For Caddy fragment edits, build `site/` and run `deploy/site/try-fragment.sh`.
+    - **Deploy & CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, plus the test script for any check changed (`test-check-workspace.sh`, `test-check-workflows.sh`, `test-pe-machine.sh`, `test-pe-imports.sh`, `test-ci-postgres-version.sh`, `test-ci-install-browsers.sh`, `test-lab-windows.sh`, `test-trim-target.sh`). New root files, directories, embedded Rust inputs, CI scripts, or `check-workflows.sh` inputs must have rules in `scripts/ci-filter.sh`. For Caddy fragment edits, build `site/` and run `deploy/site/try-fragment.sh`.
     - **Docs/prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/`, `licenses/`):** no suite required, except `docs/spec/multi-tenancy.md` (`cargo test -p ownrmm-server --locked`) and `docs/design.md` (`pnpm test` in `web/`).
   - **Windows code is judged on Windows:** run `./scripts/check-windows-agent.sh` locally first. For fast native feedback use the [Windows development VM](crates/ownrmm-agent/AGENTS.md#native-windows-tests). Prove via CI Windows jobs and Windows 10/11/Server lab VMs before ticking done.
 - **Stage explicit paths (`git commit -- <paths>`)** — never `git add -A`. Verify `git status` shows no stray files, build outputs, secrets, or `artifacts/`. Messages: imperative summary + concise body naming the `BUILD.md` step; **zero AI attribution**.
@@ -131,7 +131,8 @@ cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=
 shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh
 actionlint
 ./scripts/check-workflows.sh && ./scripts/test-check-workflows.sh
-./scripts/test-ci-filter.sh && ./scripts/test-lab-windows.sh
+./scripts/test-ci-filter.sh && ./scripts/test-lab-windows.sh && ./scripts/test-trim-target.sh
+./scripts/trim-target.pl --dry-run              # what it would delete from target/ (limit: 30 GB)
 ./scripts/test-pe-machine.sh && ./scripts/test-pe-imports.sh && ./scripts/test-ci-postgres-version.sh && ./scripts/test-ci-install-browsers.sh
 git diff --name-only origin/main | ./scripts/ci-filter.sh
 gh run list --limit 3 && gh run view <run-id> --log-failed
@@ -226,6 +227,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for area-specific pitfa
 - **`test-check-workspace.sh` copies `crates/` whole:** do not run alongside an active fuzz run (`P1.5a`).
 - **`cargo metadata` without `--all-features`** omits optional crates; check licenses with `--all-features`, check compiled trees with `cargo tree`.
 - **Feature-gated deprecations under `-D warnings`:** use `#[cfg_attr(feature = "...", expect(deprecated, reason = "..."))]`.
+- **`target/` is kept under 30 GB on the owner's Mac:** `launchd` runs `scripts/trim-target.pl` every half hour (`com.ownrmm.trim-target`, log in `~/Library/Logs/`), and it deletes our own crates' oldest builds while nothing is building. Builds there keep no object files (`.cargo/config.toml`). An environment that sets `RUSTFLAGS` turns that off, and the folder then grows by gigabytes a day. Delete a build folder of your own outside the repo when you are done with it.
 - **Mac build times use `sccache`** and are never cold-build baselines; CI has no `sccache`.
 - **Removing a feature in `Cargo.toml` can change `Cargo.lock`:** update both and verify with `cargo metadata --locked` (`P1.5a`).
 
