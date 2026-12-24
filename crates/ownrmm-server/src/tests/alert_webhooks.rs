@@ -907,8 +907,8 @@ fn p2_6e_s1_alert_route_crud_all_six_channels_sealed_secrets_ssrf_and_delete_in_
 fn p2_6e_s1_webhook_synthetic_ticketing_receiver_idempotent_retries_multi_tenant_markup_and_delayed_recovery() {
     run(async {
         let bounds = Bounds {
-            delivery_retry_base_backoff: Duration::from_millis(10),
-            delivery_retry_max_backoff: Duration::from_millis(20),
+            delivery_retry_base_backoff: Duration::from_secs(60),
+            delivery_retry_max_backoff: Duration::from_secs(600),
             ..roomy_bounds()
         };
         let Some(owned) = World::start(bounds).await else { return };
@@ -1062,8 +1062,8 @@ fn p2_6e_s1_webhook_synthetic_ticketing_receiver_idempotent_retries_multi_tenant
         assert_eq!(rep1.retried, 1, "Tenant A scheduled for retry after 503");
         assert_eq!(rep1.permanent_failures, 1, "PermFail A failed permanently on HTTP 400");
 
-        // Wait past retry backoff (10..20 ms) and run Sweep 2 -> Tenant A retries the EXACT same event_id -> 200!
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The retry becomes due, and Sweep 2 runs -> Tenant A retries the EXACT same event_id -> 200!
+        world.database.make_alert_retry_due().await;
         let rep2 = run_delivery_sweep_once(world.state(), &stop_rx).await;
         assert_eq!(rep2.delivered, 1, "Tenant A retry succeeded");
 
@@ -1139,7 +1139,7 @@ fn p2_6e_s1_webhook_synthetic_ticketing_receiver_idempotent_retries_multi_tenant
         assert_eq!(rep3.retried, 1, "recovery attempt 1 retried on 500");
 
         // Sweep 4: recovery attempt #2 -> receiver deduplicates event_seq 2, returns 200!
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        world.database.make_alert_retry_due().await;
         let rep4 = run_delivery_sweep_once(world.state(), &stop_rx).await;
         assert_eq!(rep4.delivered, 1, "recovery retry succeeded");
 

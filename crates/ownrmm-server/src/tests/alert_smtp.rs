@@ -522,8 +522,8 @@ fn al_41_smtp_real_delivery_starttls_implicit_tls_auth_markup_retries_duplicates
 
         let bounds = Bounds {
             delivery_sweep_interval: Duration::from_secs(3600),
-            delivery_retry_base_backoff: Duration::from_millis(10),
-            delivery_retry_max_backoff: Duration::from_millis(50),
+            delivery_retry_base_backoff: Duration::from_secs(60),
+            delivery_retry_max_backoff: Duration::from_secs(600),
             delivery_max_attempts: 3,
             outbound: OutboundBounds {
                 connect_timeout: Duration::from_secs(3),
@@ -647,7 +647,7 @@ fn al_41_smtp_real_delivery_starttls_implicit_tls_auth_markup_retries_duplicates
         assert_eq!(rep1.retried, 1, "STARTTLS 587 retries on 451");
 
         // Advance past retry backoff and sweep again -> STARTTLS 587 succeeds on attempt 2!
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        world.database.make_alert_retry_due().await;
         let rep2 = run_delivery_sweep_once(world.state(), &stop_rx).await;
         assert_eq!(rep2.delivered, 1, "STARTTLS 587 must succeed on retry attempt 2");
 

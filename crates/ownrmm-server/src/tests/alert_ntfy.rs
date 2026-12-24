@@ -40,6 +40,11 @@ use crate::state::Bounds;
 const PUBLIC_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
 /// Fixed wall time inside test certificate validity (`2020..2035`) and strictly before PostgreSQL `now()`.
 const VALID_WALL_MS: u64 = 1_700_000_000_000;
+/// So long that nothing is due by itself while a test runs. The tests move the due time instead.
+const BASE_BACKOFF_MS: u64 = 60_000;
+const MAX_BACKOFF_MS: u64 = 600_000;
+/// Longer than the longest backoff, so that it is cut to it.
+const RETRY_AFTER_S: u64 = 900;
 
 /// Closed allowlist of HTTP request header names that OwnRMM's ntfy adapter may ever emit (`AL-39.3`).
 const ALLOWED_NTFY_HEADERS: &[&str] = &[
@@ -372,8 +377,8 @@ fn synthetic_ntfy_token(label: &str) -> String {
 fn p2_6e_s4_al_39_ntfy_auth_unauth_markup_header_injection_retries_429_permanent_duplicate_and_delayed_recovery() {
     run(async {
         let bounds = Bounds {
-            delivery_retry_base_backoff: Duration::from_millis(15),
-            delivery_retry_max_backoff: Duration::from_millis(80),
+            delivery_retry_base_backoff: Duration::from_millis(BASE_BACKOFF_MS),
+            delivery_retry_max_backoff: Duration::from_millis(MAX_BACKOFF_MS),
             ..roomy_bounds()
         };
         let Some(owned) = World::start(bounds).await else { return };
@@ -410,7 +415,7 @@ fn p2_6e_s4_al_39_ntfy_auth_unauth_markup_header_injection_retries_429_permanent
                 path_primary.clone(),
                 VecDeque::from([
                     ScriptedNtfyResponse::status_body(500, "SENSITIVE_NTFY_500_BODY"),
-                    ScriptedNtfyResponse::rate_limited(1, "SENSITIVE_NTFY_429_BODY"),
+                    ScriptedNtfyResponse::rate_limited(RETRY_AFTER_S, "SENSITIVE_NTFY_429_BODY"),
                     ScriptedNtfyResponse::ok(),
                     ScriptedNtfyResponse::ok(),
                 ]),
@@ -565,19 +570,30 @@ fn p2_6e_s4_al_39_ntfy_auth_unauth_markup_header_injection_retries_429_permanent
         assert_eq!(rep1.retried, 1, "primary 500 must retry");
         assert_eq!(rep1.permanent_failures, 2, "403 and 400 must fail permanently on attempt 1");
 
-        // Sweep 2 (after 15..20 ms backoff): Primary gets `429 Retry-After: 1` (clamped to 80 ms).
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        // Sweep 2 (its first retry): Primary gets `429` with a `Retry-After` that is longer than the longest backoff.
+        world.database.make_alert_retry_due().await;
+        let before_ms = world.database.clock_ms().await;
         let rep2 = run_delivery_sweep_once(world.state(), &stop_rx).await;
         assert_eq!(rep2.retried, 1, "primary 429 must retry honoring Retry-After");
         assert_eq!(rep2.delivered, 0);
 
-        // Confirm `Retry-After` pushed attempt 3 past the 15 ms base backoff.
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        // AL-29.4: `Retry-After` moves the next try past what the backoff alone would give, and no further than the
+        // longest backoff. The stored time says so, however slow this machine is.
+        let waits_ms = world.database.alert_retry_due_ms().await;
+        let after_ms = world.database.clock_ms().await;
+        let longest = i64::try_from(MAX_BACKOFF_MS).expect("small");
+        assert!((before_ms + longest..=after_ms + longest).contains(&waits_ms), "{before_ms} {waits_ms} {after_ms}");
+        const {
+            assert!(
+                MAX_BACKOFF_MS > BASE_BACKOFF_MS * 3 * 5 / 4,
+                "the second backoff alone, with all its jitter, is shorter"
+            )
+        };
         let rep_early = run_delivery_sweep_once(world.state(), &stop_rx).await;
         assert_eq!(rep_early.attempts_claimed, 0, "429 Retry-After must delay retry past base backoff");
 
-        // Sweep 3 (after 80 ms clamp expires): Primary gets `200 OK` -> DELIVERED!
-        tokio::time::sleep(Duration::from_millis(75)).await;
+        // Sweep 3 (once that time has come): Primary gets `200 OK` -> DELIVERED!
+        world.database.make_alert_retry_due().await;
         let rep3 = run_delivery_sweep_once(world.state(), &stop_rx).await;
         assert_eq!(rep3.delivered, 1, "primary retry attempt 3 must succeed on 200 OK");
 

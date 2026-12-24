@@ -455,6 +455,61 @@ impl TestDatabase {
         self.change_one_row(statement).await;
     }
 
+    /// When the one alert delivery that waits for another try is due, in Unix
+    /// milliseconds. Deliveries are due by the database's clock, so a test compares with that one and never sleeps.
+    ///
+    /// # Panics
+    ///
+    /// If the query fails, or not exactly one delivery waits.
+    pub async fn alert_retry_due_ms(&self) -> i64 {
+        self.read_ms(
+            "SELECT (extract(epoch FROM next_attempt_at) * 1000)::bigint FROM app.alert_deliveries
+             WHERE status = 'retrying'",
+        )
+        .await
+    }
+
+    /// The database's own time, in Unix milliseconds.
+    ///
+    /// # Panics
+    ///
+    /// If the query fails.
+    pub async fn clock_ms(&self) -> i64 {
+        self.read_ms("SELECT (extract(epoch FROM clock_timestamp()) * 1000)::bigint").await
+    }
+
+    async fn read_ms(&self, query: &'static str) -> i64 {
+        let mut connection = self.connect_as_superuser(true).await;
+        let found = sqlx::query_scalar::<_, i64>(query).fetch_all(&mut connection).await;
+        let _ = connection.close().await;
+        match found.as_deref() {
+            Ok([ms]) => *ms,
+            Ok(rows) => panic!("one row was expected, and there are {}", rows.len()),
+            Err(_) => panic!("reading a time from a test's database failed"),
+        }
+    }
+
+    /// Makes the one alert delivery that waits for another try due now, however long it had to wait.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails, or not exactly one delivery waits.
+    pub async fn make_alert_retry_due(&self) {
+        let statement = "UPDATE app.alert_deliveries SET next_attempt_at = now() - interval '1 second'
+                         WHERE status = 'retrying'";
+        self.change_one_row(statement.to_owned()).await;
+    }
+
+    /// Makes a device one of another system, as its next `hello` would.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn set_device_os(&self, device: &ownrmm_proto::encoding::Id, os_family: &str) {
+        assert!(matches!(os_family, "windows" | "linux" | "macos"), "{os_family}");
+        self.change_one_row(format!("UPDATE app.devices SET os_family = '{os_family}' WHERE id = '{device}'")).await;
+    }
+
     /// Puts a tenant in signed-script mode, which nothing in the program does before `P4.6` (MT-156).
     ///
     /// # Panics
