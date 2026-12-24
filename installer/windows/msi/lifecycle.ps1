@@ -183,6 +183,18 @@ function Wait-Until([scriptblock]$Condition, [int]$Seconds, [string]$What) {
         Start-Sleep -Milliseconds 100
     }
 }
+# Stops the agent and waits until its process has ended. A service counts as stopped a moment before that, and Windows
+# deletes and changes no program that still runs.
+function Stop-Agent {
+    $id = (Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMAgent'").ProcessId
+    if (-not $id) { throw 'The agent does not run, so there is nothing to stop.' }
+    # Held open, so that no other process can get its number meanwhile.
+    $process = Get-Process -Id $id; $null = $process.Handle
+    Stop-Service OwnRMMAgent -NoWait
+    if (-not $process.WaitForExit(60000)) { throw "The agent's process $id still runs 60 s after its service was told to stop." }
+    $process.Dispose()
+    (Get-Service OwnRMMAgent).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(10))
+}
 function Wait-Hold($Setup) { Wait-Until { (Test-Path "$Work\waiting") -or $Setup.Ended } 120 'the hold'; if (-not (Test-Path "$Work\waiting")) { throw "It ended with $($Setup.Wait()) before the hold." } }
 function Continue-Setup { $null = New-Item -ItemType File -Path "$Work\go" -Force }
 
@@ -536,7 +548,7 @@ $cases = [ordered]@{
 
     'repair' = {
         Install-First; $before = Get-Settings
-        Stop-Service OwnRMMAgent; Remove-Item -LiteralPath $exe -Force; sc.exe failure OwnRMMAgent reset= 0 actions= '""' | Out-Null
+        Stop-Agent; Remove-Item -LiteralPath $exe -Force; sc.exe failure OwnRMMAgent reset= 0 actions= '""' | Out-Null
         icacls $program /inheritance:e | Out-Null
         Want (Invoke-Msi "/fomus ""$first"" /qn") 0 'the repair'
         Test-Agent $one 'repaired'; Want (Get-Settings) $before 'the settings'
@@ -547,13 +559,13 @@ $cases = [ordered]@{
     }
     'repair-damaged' = {
         # The same size and place, other bytes.
-        Install-First; Stop-Service OwnRMMAgent
+        Install-First; Stop-Agent
         $f = [System.IO.File]::Open($exe, 'Open', 'ReadWrite'); $f.Position = 100000; $f.WriteByte(1); $f.WriteByte(2); $f.Dispose()
         Want (Invoke-Msi "/fomus ""$first"" /qn") 0 'the repair'; Test-Agent $one 'repaired'
     }
     'upgrade-over-other-program' = {
         # The program on the disk is not the one that the old package installed, as after the agent's own update.
-        Install-First; $before = Get-Settings; Stop-Service OwnRMMAgent
+        Install-First; $before = Get-Settings; Stop-Agent
         $f = [System.IO.File]::Open($exe, 'Open', 'ReadWrite'); $f.Position = 100000; $f.WriteByte(1); $f.WriteByte(2); $f.Dispose()
         Want (Invoke-Msi "/i ""$second"" /qn") 0 'the upgrade'; Test-Agent $two 'upgraded'; Want (Get-Settings) $before 'the settings'
     }
@@ -595,7 +607,7 @@ $cases = [ordered]@{
     }
     'repair-during-a-removal' = {
         # The console removes the agent and has got as far as deleting the service. The deployment job runs again.
-        Install-First; Stop-Service OwnRMMAgent; sc.exe delete OwnRMMAgent | Out-Null
+        Install-First; Stop-Agent; sc.exe delete OwnRMMAgent | Out-Null
         Remove-Item "$state\enroll.token" -Force; Write-File "$state\removal.pending" ''
         $before = (Get-FileHash "$state\config.json").Hash
         Want (Invoke-Msi "/i ""$first"" /qn SERVERHOST=$serverHost") 1603 'without a token'; Want ((Get-Events) -contains 113) $true 'event 113'
@@ -697,12 +709,12 @@ $cases = [ordered]@{
     }
     'remove-damaged' = {
         # Nothing of ours can run any more. Windows can still remove the package.
-        Install-First; Stop-Service OwnRMMAgent; Remove-Item -LiteralPath $exe -Force
+        Install-First; Stop-Agent; Remove-Item -LiteralPath $exe -Force
         Want (Invoke-Msi "/x $($one.Code) /qn") 0 'the removal'; Test-Nothing 'removed'
     }
     'remove-planted-program' = {
         # Somebody deleted the state folder, and a user made it again with a program inside.
-        Install-First; Stop-Service OwnRMMAgent
+        Install-First; Stop-Agent
         takeown.exe /F $state /A /R /D Y 2>&1 | Out-Null; icacls.exe $state /reset /T /C /Q 2>&1 | Out-Null; Remove-Item $state -Recurse -Force
         $null = New-Item -ItemType Directory "$state\removal"; Set-Content "$state\keep.txt" 'keep'
         Add-Type -TypeDefinition ('static class P { static void Main() { System.IO.File.WriteAllText(@"WORK\planted-ran.txt", "x"); } }'.Replace('WORK', $Work)) -OutputAssembly "$state\removal\ownrmm-agent.exe" -OutputType ConsoleApplication
@@ -742,7 +754,7 @@ $cases = [ordered]@{
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
         New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'the script'
-        Stop-Service OwnRMMAgent; sc.exe delete OwnRMMAgent | Out-Null
+        Stop-Agent; sc.exe delete OwnRMMAgent | Out-Null
         $clean = {
             $a = New-ScheduledTaskAction -Execute $exe -Argument "msi finish-console-removal --state-dir $state"
             $null = Register-ScheduledTask -TaskName 'OwnRMM lifecycle' -Action $a -User 'S-1-5-18' -RunLevel Highest -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
@@ -758,7 +770,7 @@ $cases = [ordered]@{
     }
     'start-in-a-folder-of-others' = {
         # The state folder is gone, and a user made one of that name. The service must not make it its own (PK-9).
-        Install-First; Stop-Service OwnRMMAgent
+        Install-First; Stop-Agent
         takeown.exe /F $state /A /R /D Y 2>&1 | Out-Null; icacls.exe $state /reset /T /C /Q 2>&1 | Out-Null; Remove-Item $state -Recurse -Force
         Want ([AsUser]::Run('ownrmm-lifecycle', $password, "$env:SystemRoot\System32\cmd.exe /c md $state\theirs")) 0 'the user made it'
         $before = (Get-Acl -LiteralPath $state).Sddl
