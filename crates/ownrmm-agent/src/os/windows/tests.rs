@@ -3395,3 +3395,66 @@ fn wu_28_a_cancelled_search_ends_and_the_next_one_works() {
     let Some(PatchEvent::Scan(next)) = update_event(&mut backend, limit) else { panic!("the next one ends") };
     assert_eq!((next.number, next.search.expect("a good search").code), (2, 2));
 }
+
+/// The protection of a key as text: its owner and who may do what.
+fn key_protection(key: &str) -> String {
+    use windows_sys::Win32::Security::Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW;
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+    use windows_sys::Win32::System::Registry::RegGetKeySecurity;
+    let key = super::registry::open_hklm_readonly(key).expect("registry").expect("a key");
+    let what = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut buffer = vec![0_u64; 512];
+    let mut size = u32::try_from(buffer.len() * 8).expect("small");
+    // SAFETY: `buffer` is aligned and has `size` bytes.
+    assert_eq!(unsafe { RegGetKeySecurity(key.raw(), what, buffer.as_mut_ptr().cast(), &mut size) }, 0);
+    let mut text = std::ptr::null_mut();
+    // SAFETY: `buffer` holds the descriptor, and `text` receives a `LocalAlloc` string.
+    let done = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            buffer.as_mut_ptr().cast(),
+            1,
+            what,
+            &mut text,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(done, 0);
+    // SAFETY: the string is NUL-terminated and is freed after it was copied.
+    unsafe {
+        let length = (0..).take_while(|index| *text.add(*index) != 0).count();
+        let shown = String::from_utf16_lossy(std::slice::from_raw_parts(text, length));
+        windows_sys::Win32::Foundation::LocalFree(text.cast());
+        shown
+    }
+}
+
+#[test]
+fn si_74_only_administrators_can_say_it_and_nothing_is_left_after_the_service() {
+    use super::registry::{hklm_key_exists, read_hklm_string};
+    use super::state_value::{delete_key, say_in, take_back_in};
+    let key = format!(r"SOFTWARE\OwnRMM-test-state-{}", std::process::id());
+    assert_eq!(take_back_in(&key), Ok(()), "there is nothing to take back");
+    say_in(&key, "one").expect("said");
+    assert_eq!(read_hklm_string(&key, "State"), Ok(Some("one".to_owned())));
+    let protected = "O:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;BU)";
+    assert_eq!(key_protection(&key), protected);
+    take_back_in(&key).expect("taken back");
+    assert_eq!(read_hklm_string(&key, "State"), Ok(None));
+
+    // A key that somebody left open to everybody is closed before anything is said in it.
+    delete_key(&key);
+    let opened = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!(
+            "$k=[Microsoft.Win32.Registry]::LocalMachine.CreateSubKey('{key}'); \
+             $s=New-Object Security.AccessControl.RegistrySecurity; \
+             $s.SetSecurityDescriptorSddlForm('D:(A;;KA;;;WD)'); $k.SetAccessControl($s)"
+        ))
+        .status()
+        .expect("powershell");
+    assert!(opened.success() && key_protection(&key).contains("WD"), "{}", key_protection(&key));
+    say_in(&key, "two").expect("said");
+    assert_eq!(key_protection(&key), protected);
+    delete_key(&key);
+    assert_eq!(hklm_key_exists(&key), Ok(false));
+}

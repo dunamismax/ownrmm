@@ -562,3 +562,48 @@ The native tests of the agent ran on Server 2019, with real-time protection off 
 - The lying server was written for this proof. It does not have the honest server's database or its keys, and it did not try every kind of frame (`P4.6`, `P4.7`).
 - A cut of the power between the ledger and the process was tried on the simulated agent alone, at every write.
 - ARM64 has no lab machine.
+
+---
+
+## 16. Signing on a PC that OwnRMM manages (`P4.6c2`)
+
+Recorded 2026-12-24. The signing tool may use an operator's key on a PC with the agent only if the agent there says that it runs only signed scripts.
+
+**Answer.** On Windows 10, Windows 11 and Server 2019 the tool went on only beside a running agent that enforces, for a tenant that the operator had entered. A standard user could neither write nor delete the agent's word, nor answer in its place. In every doubtful state the tool refused.
+
+- **How it was run.** The lab builds of the agent from their packages, with Defender on, against an `ownrmm-server` behind a TLS 1.3 proxy. The tool ran as a standard user who was signed in like somebody at the PC, in a console window of their own. It was asked to make a key: it either refused, or asked for a passphrase.
+- **The same 24 steps** gave the same result on Windows 10 Pro `19045.6466`, Windows 10 IoT Enterprise LTSC `19044.7943`, Windows 11 Pro `26300.10253` and Server 2019 `17763.9625`.
+
+| State of the PC | The tool |
+| --- | --- |
+| No agent | Goes on |
+| An older agent in the mode, which says nothing | Refuses. After its upgrade: goes on |
+| The agent enforces, and the tenant is entered | Goes on. A command of the root key refuses |
+| The operator has entered another root key, or none | Refuses, and says to enter the tenant |
+| The service is stopped | Refuses. The value and its key are gone |
+| Stopped, and somebody put the last value back | Refuses: no process goes with it |
+| The process was killed | Refuses, though its value is still there. After the next start: goes on |
+| The agent runs as a service of another name | Refuses |
+| The PC leaves the mode after the passphrase was typed once | Refuses, and no key was made |
+| The PC has left the mode, or was given another root key | Refuses |
+| After a restart of Windows, before the agent runs | Refuses. The key is gone |
+
+**What a standard user tried, beside a running agent and before the tool was asked again:**
+
+| Attempt | Result |
+| --- | --- |
+| Write or delete the value, in either view of the registry; delete its key; open the key to change its protection | Access denied |
+| Stop the service, change it, or make another one | Access denied |
+| A value of the same name in the account's own virtual store | It could be made. The tool does not see it |
+| Programs `reg.exe` and `sc.exe` of their own that say what the agent would say, first in the path, in the current folder and in a folder that `SystemRoot` names | They could be made. The tool did not start them, and refused while `SystemRoot` was changed |
+
+### A script signed on the PC that runs it
+
+On all four PCs, as an administrator in a terminal: the tool made a key beside the agent, and the list with that key reached the PC. A one-off script with a parameter and a secret was prepared through the console's route. The tool showed it whole and signed it, and that same PC ran it once and returned its output. Nothing was saved in the library. The same script without a signature got `409 signature_required`.
+
+The release builds went through [lifecycle.ps1](../installer/windows/msi/lifecycle.ps1) again, in an ordinary administrator's prompt with Defender on: 62 of 62 cases on Windows 10 Pro, on Windows 11 Pro and on Server 2019. On Windows 11 Pro the new native test of the agent passed as an administrator and as `SYSTEM`, and so did the tool's own 52 tests of signing.
+
+### Limits
+
+- A PC whose Windows is not on `C:` was not at hand. The tool refuses there before it starts anything, which only a test of the code shows.
+- Two agents on one PC are not told apart in every case (SI-74, item 7).

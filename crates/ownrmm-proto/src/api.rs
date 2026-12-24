@@ -2091,6 +2091,70 @@ pub struct RunAdHocScriptRequest {
     pub expires_in_s: Option<u64>,
 }
 
+/// `POST /api/v1/tenants/{tenant_id}/signing-requests/ad-hoc`: prepares a one-off script for signing (`MT-168`). It has no
+/// `request_id`, because the server makes one, and no value of a secret, because the signing tool asks for it (`SI-48`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SignAdHocScriptRequest {
+    /// Distinct active target device identifiers in this tenant (`1..=100`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Array<string>"))]
+    pub device_ids: Vec<Id>,
+    /// Interpreter.
+    pub interpreter: Interpreter,
+    /// Script body: at most 262,144 UTF-8 bytes, no NUL.
+    pub body: String,
+    /// Positional arguments (must be empty for `powershell` and `cmd` on Windows, PR-135).
+    pub args: Vec<String>,
+    /// Public environment variables (none may use a PR-150 reserved name).
+    pub env: BTreeMap<String, String>,
+    /// Names of the secret environment variables. None of them is in `env`.
+    pub secret_env: Vec<String>,
+    /// Optional standard input encoded as unpadded base64url (at most 65,536 decoded bytes, PR-71), or `null`.
+    #[serde(deserialize_with = "present")]
+    pub stdin: Option<String>,
+    /// Timeout in seconds (`1..=86,400`).
+    pub timeout_s: u32,
+    /// Output cap in bytes (`0..=262,144`).
+    pub output_cap_bytes: u32,
+    /// How long the queued jobs stay eligible in seconds (`60..=2,592,000`), or `null` for 24 hours.
+    #[serde(deserialize_with = "present")]
+    pub expires_in_s: Option<u64>,
+}
+
+impl SignAdHocScriptRequest {
+    /// The run that is asked for, under the identifier that the server gave the request. Its secrets have names and no
+    /// values yet.
+    #[must_use]
+    pub fn into_run(self, request_id: Id) -> RunAdHocScriptRequest {
+        RunAdHocScriptRequest {
+            request_id,
+            device_ids: self.device_ids,
+            interpreter: self.interpreter,
+            body: self.body,
+            args: self.args,
+            env: self.env,
+            secret_env: self.secret_env,
+            stdin: self.stdin,
+            timeout_s: self.timeout_s,
+            output_cap_bytes: self.output_cap_bytes,
+            expires_in_s: self.expires_in_s,
+        }
+    }
+}
+
+impl fmt::Debug for SignAdHocScriptRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // PR-144: names and sizes, and never the text or a value.
+        f.debug_struct("SignAdHocScriptRequest")
+            .field("device_ids", &self.device_ids.len())
+            .field("body_bytes", &self.body.len())
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("secret_env", &self.secret_env)
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Debug for RunAdHocScriptRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // PR-144: never show body, args, env values, or stdin in Debug.
@@ -4749,6 +4813,7 @@ pub fn typescript() -> String {
         JobState::decl(&config),
         RunLibraryScriptRequest::decl(&config),
         RunAdHocScriptRequest::decl(&config),
+        SignAdHocScriptRequest::decl(&config),
         JobSummary::decl(&config),
         JobInfo::decl(&config),
         CreatedJobs::decl(&config),

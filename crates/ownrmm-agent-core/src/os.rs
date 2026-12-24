@@ -989,6 +989,16 @@ pub trait AgentDriver: fmt::Debug {
         Ok(())
     }
 
+    /// Says to whoever asks on this PC that this process enforces what `ENFORCES` names, under this anchor, or takes the
+    /// word back (`SI-74`). Nobody without administrator rights may be able to say it in the agent's place.
+    ///
+    /// # Errors
+    ///
+    /// A [`StorageError`]. When the word could not be taken back, the PC must not let go of the anchor.
+    fn say_enforced(&self, _in_force: Option<&TrustAnchor>) -> Result<(), StorageError> {
+        Ok(())
+    }
+
     /// Erases the token that the server refused. An installer may have written another one while that was on its way
     /// (`PK-13`): that one stays. So does one that cannot be read at this moment. It is refused once more, and goes then.
     fn erase_refused_token(&mut self, refused: &EnrollmentToken) {

@@ -467,6 +467,12 @@ pub fn operator_routes() -> Vec<Route> {
             signing::prepare,
         ),
         route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/signing-requests/ad-hoc",
+            action(Action::RunAdHocScript),
+            signing::prepare_ad_hoc,
+        ),
+        route(
             Verb::Get,
             "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}",
             action(Action::RunApprovedScript),

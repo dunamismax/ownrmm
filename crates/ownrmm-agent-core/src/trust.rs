@@ -301,6 +301,8 @@ pub struct TrustKeeper {
     /// Counts what a report would say differently.
     changes: u64,
     next_save_ms: u64,
+    /// Whether this process has given its word on this PC (`SI-74`), so that it has one to take back.
+    said: bool,
 }
 
 impl TrustKeeper {
@@ -316,9 +318,20 @@ impl TrustKeeper {
             Trust::Out(_) | Trust::In(_) => {}
         }
         let wait_ms = if matches!(trust, Trust::Unreadable(_)) { READ_AGAIN_MS } else { SAVE_FLOOR_MS };
-        let mut keeper = Self { trust, keys: None, changes: 0, next_save_ms: mono_ms.saturating_add(wait_ms) };
+        let mut keeper =
+            Self { trust, keys: None, changes: 0, next_save_ms: mono_ms.saturating_add(wait_ms), said: false };
         keeper.keys = keeper.read_keys();
+        keeper.say(driver);
         keeper
+    }
+
+    /// Says on this PC what holds now (`SI-74`, item 2). If that fails the signing tool only refuses.
+    fn say(&mut self, driver: &dyn AgentDriver) {
+        let in_force = if let Trust::In(record) = &self.trust { record.anchor() } else { None };
+        match driver.say_enforced(in_force) {
+            Ok(()) => self.said = in_force.is_some(),
+            Err(error) => driver.log().record(LogEvent::StoreFailure { area: "agent_state", error }),
+        }
     }
 
     /// The PC's trust as it is now.
@@ -387,10 +400,24 @@ impl TrustKeeper {
 
     /// Writes a record and only then goes by it (`SI-57`). For a change that a report shows.
     fn keep(&mut self, driver: &dyn AgentDriver, record: TrustRecord) -> Result<(), TrustRefusal> {
-        self.store(driver, record)?;
-        self.keys = self.read_keys();
-        self.changes = self.changes.saturating_add(1);
-        Ok(())
+        let stays = matches!((self.anchor(), record.anchor()), (Some(held), Some(next)) if same_trust(held, next));
+        // `SI-74`, item 2: the word goes before the anchor does. An operator may be about to type a passphrase.
+        if !stays
+            && self.said
+            && let Err(error) = driver.say_enforced(None)
+        {
+            driver.log().record(LogEvent::StoreFailure { area: "agent_state", error });
+            return Err(TrustRefusal::NotStored);
+        }
+        let stored = self.store(driver, record);
+        if stored.is_ok() {
+            self.keys = self.read_keys();
+            self.changes = self.changes.saturating_add(1);
+        }
+        if !stays {
+            self.say(driver);
+        }
+        stored
     }
 
     /// [`Self::keep`] for a change of the ledger and the floor alone: the anchor and the list stay what they are.
@@ -645,6 +672,7 @@ impl TrustKeeper {
             self.trust = trust;
             self.keys = self.read_keys();
             self.changes = self.changes.saturating_add(1);
+            self.say(driver);
         }
     }
 
@@ -703,6 +731,7 @@ impl TrustKeeper {
             self.trust = Trust::read(driver.storage(), &driver.trust_text(), mono_ms);
             self.keys = self.read_keys();
             self.changes = self.changes.saturating_add(1);
+            self.say(driver);
             self.next_save_ms = mono_ms.saturating_add(READ_AGAIN_MS);
             return LocalTrustOutcome::NotStored;
         }

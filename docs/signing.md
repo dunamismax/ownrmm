@@ -7,7 +7,11 @@ How an operator signs a script, so that a PC can tell that a person wanted it to
 ## What you need
 
 - **Your own PC with Windows 10 or 11** (macOS and Linux work too), and the one program `ownrmm-cli.exe`. Nothing else has to be installed.
-- **A PC that OwnRMM does not manage.** If a server is taken over, it can run its own code on any PC that does not check signatures yet, and could read your key there. The tool refuses to make or use a key on a PC where the OwnRMM agent is installed.
+- **The right PC.** If a server is taken over, it can run its own code on any PC that it manages and that does not check signatures. There it could read your key. So the tool makes and uses your key only on
+  - a PC without the OwnRMM agent, or
+  - a PC **in signed-script mode for a tenant that you have entered in the tool** ([step 4](#set-up-a-tenant)). The tool asks the agent there each time, and refuses if it gets no clear answer.
+
+  **The root key is never used on a PC with the agent.** And if a PC had the agent for a while without the mode, think of it as one where somebody else may have been: install Windows again before you keep a key there.
 - **The program from a source you trust**, which is never the OwnRMM server. Take it from where you got the server's release, and compare its checksum. For now that means building it: `cargo build -p ownrmm-cli --release --locked`.
 - **A terminal window** of at least 60 columns and 15 lines. The tool shows everything in it, a page at a time.
 
@@ -24,7 +28,7 @@ The server has neither. It holds only the list, which is public.
 
 You do this once. If you are the only operator, you do all of it yourself, in ten minutes.
 
-**1. Make your signing key.** On your own PC:
+**1. Make your signing key.** On your own PC. If that PC has the OwnRMM agent, it has to be in signed-script mode, and you do step 4 first:
 
 ```text
 ownrmm-cli signing new-key
@@ -82,6 +86,17 @@ The tool writes every time in UTC and says so. The console shows your PC's own t
 - **Never paste anything from the console into a command line.** A web page decides what is copied from it. That is why there is no copy button. Type the code.
 - **Never type your passphrase anywhere but at the tool's last question.** If a script asks for a secret with a name like `PASSPHRASE`, do not sign it.
 
+### If the tool says that this PC is no place for a key
+
+| It says | What to do |
+| --- | --- |
+| The agent does not say that it runs only signed scripts | The PC has the agent and is not in signed-script mode, or the agent is stopped, too old or was just restarted. Look with `ownrmm-agent trust show`, or use another PC |
+| This PC runs what is signed under a root key that the tool does not know | Enter that tenant first: `ownrmm-cli signing add-tenant`. If you do not know the root key either, ask its holder. Do not go on before that |
+| A root key is never used on such a PC | Take the USB stick to a PC without the agent |
+| Windows is not in `C:\Windows` | The tool cannot ask such a PC safely. Use another one |
+
+If the PC leaves the mode while you are reading, the tool stops before it asks for your passphrase or before it uses it, and nothing is signed.
+
 ### What the tool warns of
 
 | It says | What to do |
@@ -96,6 +111,12 @@ The tool writes every time in UTC and says so. The console shows your PC's own t
 | The list of keys ends soon | Ask the root holder for a new one |
 | The server may have your signatures all the same | Something failed after you signed. Look in the console before you sign again |
 
+## Sign a script that is not in the library
+
+For something that you need once, open **Jobs**, press **Run ad-hoc script**, type the script, choose the PCs, and press **Sign and run**. From there it goes as above: the console shows a code, and the tool shows the whole script. Nothing is saved in the library. The audit log records the run and who signed it, as for any script.
+
+Only an administrator can do this, and the console asks for a proof that it is you when the last one is more than five minutes old: once when you press the button, and perhaps once more when the script starts. Mark a password or a token as **Secret** and leave its value out: the tool asks for it.
+
 ## Look after the keys
 
 ### Back up a key
@@ -106,7 +127,7 @@ Copy the root key's folder again after each new list, because the last list is i
 
 ### Add a second operator
 
-1. They run `ownrmm-cli signing new-key` on their own PC and hand their line to the root holder.
+1. They run `ownrmm-cli signing new-key` on their own PC and hand their line to the root holder. On a PC with the OwnRMM agent they do step 4 first.
 2. The root holder downloads the current list in the console and runs `ownrmm-cli signing keys E:\clinic`. The tool asks for the downloaded file. Enter alone goes on from the copy beside the root key, and then nobody notices if that copy is an old one. Then it asks whether each key on the list stays, and then for new lines.
 3. The root holder uploads the new `key-list.json`.
 4. The new operator runs `ownrmm-cli signing add-tenant` with the trust line, which `ownrmm-cli signing trust E:\clinic` prints again.

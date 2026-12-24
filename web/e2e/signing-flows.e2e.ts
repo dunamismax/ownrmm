@@ -156,14 +156,15 @@ async function mount(
 		fake.signing = { ...fake.signing, key_list: keyList(Date.now() + 180 * DAY, 6) };
 		return json(route, fake.signing);
 	});
-	await page.route(`${BASE}/signing-requests**`, (route) => {
-		fake.sent.push({ path: 'prepare', method: 'POST', body: route.request().postDataJSON() });
+	const prepared = (route: Route, path: string) => {
+		fake.sent.push({ path, method: 'POST', body: route.request().postDataJSON() });
 		return json(
 			route,
 			{ id: REQUEST, code: 'K7QF-2MXD', ends_ms: Date.now() + 30 * 60_000, devices: 1 },
 			201
 		);
-	});
+	};
+	await page.route(`${BASE}/signing-requests**`, (route) => prepared(route, 'prepare'));
 	await page.route(`${BASE}/signing-requests/**`, (route) => {
 		const action = new URL(route.request().url()).pathname.split(`${REQUEST}`)[1] ?? '';
 		if (action !== '') fake.sent.push({ path: action, method: 'POST', body: null });
@@ -178,6 +179,17 @@ async function mount(
 			ends_ms: Date.now() + 30 * 60_000,
 			devices: 1
 		});
+	});
+	// The last route that fits wins.
+	await page.route(`${BASE}/signing-requests/ad-hoc`, (route) =>
+		prepared(route, 'prepare one-off')
+	);
+	await page.route(`${BASE}/jobs**`, (route) => {
+		if (route.request().method() === 'GET') return json(route, listOf([]));
+		fake.sent.push({ path: 'unsigned', method: 'POST', body: route.request().postDataJSON() });
+		return fake.signing.signed_script_mode
+			? refused(route, 409, 'signature_required', 'This tenant requires a signature.')
+			: json(route, { request_id: REQUEST, jobs: [] }, 201);
 	});
 	return fake;
 }
@@ -298,6 +310,103 @@ test('MT-163: nothing can be run until the page knows how this tenant runs scrip
 	await expect(page.getByRole('button', { name: 'Sign and run' })).toBeVisible();
 	await expect(page.locator('#run-param-TOKEN')).toHaveCount(0);
 	await expect(alert).toHaveCount(0);
+});
+
+async function openOneOff(page: Page) {
+	await page.goto('/jobs', { waitUntil: 'networkidle' });
+	await page.getByRole('button', { name: 'Run ad-hoc script' }).click();
+	await page.getByRole('checkbox', { name: /RECEPTION-1/ }).check();
+	await page.getByLabel('Script body').fill('whoami');
+}
+
+test('MT-168: signs a one-off script without saving it, and never asks for its secret', async ({
+	page
+}) => {
+	const seen = watch(page);
+	const fake = await mount(page, signing(keyList(Date.now() + 180 * DAY)));
+	await openOneOff(page);
+	await expect(page.getByLabel('Queue expiry (seconds)')).toHaveValue('259200');
+	for (const [name, value] of [
+		['WHO', 'Ada'],
+		['TOKEN', '']
+	] as const) {
+		await page.getByRole('button', { name: 'Add variable' }).click();
+		await page.getByLabel('Variable name').last().fill(name);
+		if (value !== '') await page.getByLabel('Value', { exact: true }).last().fill(value);
+	}
+	await page.getByRole('checkbox', { name: 'Secret' }).last().check();
+	await expect(page.getByTestId('secret-in-the-tool')).toContainText('signing tool asks');
+	await expect(page.getByLabel(/^Value/)).toHaveCount(1);
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `a one-off script, ${scheme}`);
+	}
+	await page.getByRole('button', { name: 'Sign and run' }).click();
+	await expect(page.getByTestId('signing-code')).toHaveText('K7QF-2MXD');
+	await expect(page.getByRole('heading', { level: 3, name: /Sign this run/ })).toBeVisible();
+	await expect(page.getByLabel('Script body')).toBeHidden();
+	await expectAccessible(page, 'the code of a one-off script');
+	expect(fake.sent).toEqual([
+		{
+			path: 'prepare one-off',
+			method: 'POST',
+			body: {
+				device_ids: [DEVICE],
+				interpreter: 'powershell',
+				body: 'whoami',
+				args: [],
+				env: { WHO: 'Ada' },
+				secret_env: ['TOKEN'],
+				stdin: null,
+				timeout_s: 300,
+				output_cap_bytes: 262_144,
+				expires_in_s: 259_200
+			}
+		}
+	]);
+	fake.state = 'signed';
+	await expect.poll(() => fake.sent.at(-1)?.path, { timeout: 10_000 }).toBe('/run');
+	await expect(page.getByTestId('sign-run')).toHaveCount(0);
+	expect(seen.errors).toEqual([]);
+});
+
+test('MT-166, MT-168: a one-off script goes unsigned only where the tenant lets it', async ({
+	page
+}) => {
+	const fake = await mount(page, signing(keyList(Date.now() + 180 * DAY)));
+	await openOneOff(page);
+	const expiry = page.getByLabel('Queue expiry (seconds)');
+	await expect(expiry).toHaveValue('259200');
+	await page.getByRole('checkbox', { name: 'Run without a signature' }).check();
+	await expect(expiry).toHaveValue('86400');
+	await expiry.fill('7200');
+	await page.getByRole('checkbox', { name: 'Run without a signature' }).uncheck();
+	await expect(expiry).toHaveValue('7200');
+	await page.getByRole('checkbox', { name: 'Run without a signature' }).check();
+	// Somebody requires signatures while this form is open.
+	fake.signing = { ...fake.signing, signed_script_mode: true };
+	await page.getByRole('button', { name: 'Queue ad-hoc script' }).click();
+	await expect(page.getByRole('alert')).toContainText('requires a signature');
+	await expect(page.getByRole('checkbox', { name: 'Run without a signature' })).toHaveCount(0);
+	await expect(page.getByRole('button', { name: 'Sign and run' })).toBeVisible();
+	await expect(page.getByLabel('Script body')).toHaveValue('whoami');
+
+	// No list, and nothing to sign with.
+	fake.signing = signing(null, true);
+	await openOneOff(page);
+	await expect(page.getByText('has no list of signing keys that is good now')).toBeVisible();
+	await expect(page.getByRole('button', { name: /Sign and run|Queue ad-hoc/ })).toHaveCount(0);
+
+	// The server cannot say, so nothing is offered until it can.
+	fake.unreadable = true;
+	await page.goto('/jobs', { waitUntil: 'networkidle' });
+	await page.getByRole('button', { name: 'Run ad-hoc script' }).click();
+	await expect(page.getByRole('alert')).toContainText('nothing can be run from here');
+	fake.unreadable = false;
+	fake.signing = signing(null);
+	await page.getByRole('button', { name: 'Try again' }).click();
+	await expect(page.getByRole('button', { name: 'Queue ad-hoc script' })).toBeVisible();
+	expect(fake.sent.map((one) => one.path)).toEqual(['unsigned']);
 });
 
 test('MT-163: says who may sign and when the list ends, and offers a signature only while it is good', async ({

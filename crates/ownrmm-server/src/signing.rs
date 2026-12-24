@@ -6,8 +6,8 @@
 //! that would come later.
 //!
 //! A request lives in memory alone ([`Registry`]). The tool's two routes write nothing durable, take no turn and start
-//! nothing: the jobs are made by [`run`], in the operator's own session, through the one path that every library run
-//! takes (`crate::jobs::plan_library_run`).
+//! nothing: the jobs are made by [`run`], in the operator's own session, through the one path that every run of its kind
+//! takes (`crate::jobs::plan_library_run`, `crate::jobs::plan_ad_hoc_run`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,27 +24,29 @@ use ownrmm_db::{
 };
 use ownrmm_proto::api::{
     CREDENTIAL_REQUEST_BYTES, CreatedJobs, CreatedSigningRequest, EmptyRequest, JOB_REQUEST_BYTES,
-    RequireSignaturesRequest, RunLibraryScriptRequest, SMALL_REQUEST_BYTES, ScriptParameter, SigningKeyInfo,
-    SigningKeyListInfo, SigningRequestInfo, SigningRequestState, TenantSigningInfo, UpdateTenantSigningRequest,
-    resolve_library_parameters,
+    RequireSignaturesRequest, ResolvedParameters, RunAdHocScriptRequest, RunLibraryScriptRequest, SMALL_REQUEST_BYTES,
+    ScriptParameter, SignAdHocScriptRequest, SigningKeyInfo, SigningKeyListInfo, SigningRequestInfo,
+    SigningRequestState, TenantSigningInfo, UpdateTenantSigningRequest, resolve_library_parameters,
 };
 use ownrmm_proto::audit::AuditActor;
-use ownrmm_proto::encoding::{FixedBytes, Id, OsFamily, Sha256Hex};
+use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, OsFamily, Sha256Hex};
 use ownrmm_proto::intent::{
     AcceptedStatement, KeyList, KeyListFile, OpenSigningRequest, RequestProblem, SIGNED_OFFER_BYTES,
-    SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS, SecretAsked, SignedRequest, SigningCode, SigningRequest, SigningTarget,
-    Target, TrustAnchor,
+    SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS, SignedRequest, SigningCode, SigningRequest, SigningTarget, Target,
+    TrustAnchor,
 };
 use ownrmm_proto::job::interpreter_supports_os;
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::sign::{Envelope, KeyFamily, PublicKey};
 use zeroize::Zeroize;
 
-use crate::access::Granted;
-use crate::authz::{Condition, Facts};
+use crate::access::{Cleared, Granted};
+use crate::authz::{Action, Condition, Facts, Verdict, decide};
 use crate::client::ClientKey;
 use crate::entropy::{new_id, random_bytes};
-use crate::jobs::{RunSecrets, job_summary, plan_library_run, queue_library_run, verify_offer_wire_bounds};
+use crate::jobs::{
+    RunPlan, RunSecrets, job_summary, plan_ad_hoc_run, plan_library_run, queue_run, verify_offer_wire_bounds,
+};
 use crate::ratelimit::Decision;
 use crate::respond::{self, Refusal, SigningProblem};
 use crate::session::database_refusal;
@@ -67,11 +69,62 @@ fn named(parameters: &RawPathParams) -> Result<Id, Refusal> {
 
 // ------------------------------------------------------------------------------------------------- the registry
 
+/// What the console asked to run, with the signing request's identifier and no value of a secret.
+enum Asked {
+    /// A version of a library.
+    Library(RunLibraryScriptRequest),
+    /// A one-off script (`MT-168`).
+    AdHoc(RunAdHocScriptRequest),
+}
+
+impl Asked {
+    /// Judges it, through the one path that a run of its kind takes. `signed` is what came with its signatures: the
+    /// secrets, and the end that was signed.
+    async fn plan(
+        &self,
+        state: &Shared,
+        cleared: &Cleared,
+        signed: Option<(&BTreeMap<String, String>, u64)>,
+    ) -> Result<RunPlan, Refusal> {
+        let kind = if signed.is_some() { RunSecrets::Given } else { RunSecrets::Later };
+        let end_ms = signed.map(|(_, end_ms)| end_ms);
+        let secrets = signed.into_iter().flat_map(|(secrets, _)| secrets.clone());
+        match self {
+            Self::Library(run) => {
+                let mut run = run.clone();
+                run.parameters.extend(secrets);
+                plan_library_run(state, cleared, &run, kind, end_ms).await
+            }
+            Self::AdHoc(run) => {
+                let mut run = run.clone();
+                run.env.extend(secrets);
+                plan_ad_hoc_run(state, cleared, &run, kind, end_ms).await
+            }
+        }
+    }
+
+    fn device_ids(&self) -> &[Id] {
+        match self {
+            Self::Library(run) => &run.device_ids,
+            Self::AdHoc(run) => &run.device_ids,
+        }
+    }
+
+    /// Whether somebody with this role may run it at all (`MT-70`). A library's version that is not approved is judged
+    /// when it runs.
+    fn is_for(&self, role: Role) -> bool {
+        let action = match self {
+            Self::Library(_) => Action::RunApprovedScript,
+            Self::AdHoc(_) => Action::RunAdHocScript,
+        };
+        !matches!(decide(action, role, Facts::none()), Verdict::Denied)
+    }
+}
+
 /// What was fixed when a request was prepared (`MT-164`, item 2).
 struct Prepared {
-    /// The run as the console asked for it, with this request's identifier and no secret.
-    run: RunLibraryScriptRequest,
-    /// The parameters that the version declares.
+    asked: Asked,
+    /// The parameters that a library's version declares.
     declared: Vec<ScriptParameter>,
     /// What the tool is shown. Its key list and its time are filled in when it is opened.
     view: SigningRequest,
@@ -519,18 +572,39 @@ async fn try_prepare(state: &Shared, granted: Granted, request_body: Body) -> Re
     let mut run: RunLibraryScriptRequest = respond::read_json(request_body, JOB_REQUEST_BYTES).await?;
     let id = new_id().map_err(|_| Refusal::Internal)?;
     run.request_id = id.clone();
+    prepare_asked(state, &cleared, id, Asked::Library(run)).await
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/signing-requests/ad-hoc`: prepares a one-off script for signing (`MT-168`).
+pub async fn prepare_ad_hoc(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request_body: Body,
+) -> Response {
+    answer(try_prepare_ad_hoc(&state.0, granted, request_body).await)
+}
+
+async fn try_prepare_ad_hoc(state: &Shared, granted: Granted, request_body: Body) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let request: SignAdHocScriptRequest = respond::read_json(request_body, JOB_REQUEST_BYTES).await?;
+    let id = new_id().map_err(|_| Refusal::Internal)?;
+    let run = request.into_run(id.clone());
+    prepare_asked(state, &cleared, id, Asked::AdHoc(run)).await
+}
+
+async fn prepare_asked(state: &Shared, cleared: &Cleared, id: Id, asked: Asked) -> Result<Response, Refusal> {
     let code = SigningCode::from_random(random_bytes().map_err(|_| Refusal::Internal)?);
     let operator = cleared.operator().id.clone();
     let tenant = cleared.scope()?.tenant().clone();
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
 
-    let mut plan = plan_library_run(state, &cleared, &run, RunSecrets::Later, None).await?;
+    let mut plan = asked.plan(state, cleared, None).await?;
     let now_ms = plan.change.now_ms;
     let settings = plan.change.tx.tenant_signing().await.map_err(failed)?;
     let (_, key_list) = list_in_force(&tenant, settings, now_ms)?;
-    let devices = plan.change.tx.signing_devices(&run.device_ids).await.map_err(failed)?;
+    let devices = plan.change.tx.signing_devices(asked.device_ids()).await.map_err(failed)?;
     // A device that has not said its name yet cannot be signed for: a PC refuses a statement for another name.
-    if devices.len() != run.device_ids.len() {
+    if devices.len() != asked.device_ids().len() {
         return Err(Refusal::Conflict);
     }
     let mut targets = Vec::with_capacity(devices.len());
@@ -545,24 +619,17 @@ async fn try_prepare(state: &Shared, granted: Granted, request_body: Body) -> Re
             site: device.site,
         });
     }
-    let mut secrets: Vec<SecretAsked> = plan
-        .declared
-        .iter()
-        .filter(|parameter| parameter.secret)
-        .map(|parameter| SecretAsked { name: parameter.name.clone(), required: parameter.required })
-        .collect();
-    secrets.sort_by(|a, b| a.name.cmp(&b.name));
     let view = SigningRequest {
         request_id: id.clone(),
         tenant_id: tenant.clone(),
         server_ms: now_ms,
         expires_ms: plan.expires_ms,
-        interpreter: plan.version.interpreter,
-        body: plan.version.body.clone(),
-        args: Vec::new(),
-        env: plan.resolved.public_env.clone(),
-        stdin: None,
-        secrets,
+        interpreter: plan.interpreter,
+        body: std::mem::take(&mut plan.body),
+        args: std::mem::take(&mut plan.args),
+        env: std::mem::take(&mut plan.resolved.public_env),
+        stdin: plan.stdin.take().map(Bytes),
+        secrets: std::mem::take(&mut plan.asked),
         timeout_s: plan.timeout_s,
         output_cap_bytes: u64::from(plan.output_cap_bytes),
         targets,
@@ -584,7 +651,7 @@ async fn try_prepare(state: &Shared, granted: Granted, request_body: Body) -> Re
         code_sha256: code.sha256(),
         ends_mono_ms: now_mono_ms.saturating_add(life_ms),
         ends_ms: now_ms.saturating_add(life_ms),
-        prepared: Arc::new(Prepared { run, declared, view }),
+        prepared: Arc::new(Prepared { asked, declared, view }),
         phase: Phase::Waiting,
         running: 0,
     };
@@ -683,11 +750,7 @@ async fn try_run(
             return Ok(respond::body(StatusCode::CREATED, &CreatedJobs { request_id: id, jobs }));
         }
     };
-    let mut request = prepared.run.clone();
-    request.parameters.extend(signed.secrets.iter().map(|(name, value)| (name.clone(), value.clone())));
-
-    let end_ms = prepared.view.expires_ms;
-    let mut plan = plan_library_run(state, &cleared, &request, RunSecrets::Given, Some(end_ms)).await?;
+    let mut plan = prepared.asked.plan(state, &cleared, Some((&signed.secrets, prepared.view.expires_ms))).await?;
     // Under the tenant's row: the list, and the names of the devices, are what a PC would judge by now.
     let settings = plan.change.tx.tenant_signing().await.map_err(failed)?;
     let (list, _) = list_in_force(&tenant, settings, plan.change.now_ms)?;
@@ -695,7 +758,7 @@ async fn try_run(
     if list.script_key(&signed.signer.key_id()) != Some(&signed.signer) {
         return Err(Refusal::Signing(SigningProblem::KeyUnknown));
     }
-    let devices = plan.change.tx.signing_devices(&request.device_ids).await.map_err(failed)?;
+    let devices = plan.change.tx.signing_devices(prepared.asked.device_ids()).await.map_err(failed)?;
     let as_signed = |target: &Target| {
         devices.iter().any(|device| {
             device.id == target.device_id
@@ -713,7 +776,7 @@ async fn try_run(
         registry.ran(&ran);
         drop(running);
     };
-    let jobs = queue_library_run(state, plan, &request, Some(&signed.statements), on_commit).await?;
+    let jobs = queue_run(state, plan, Some(&signed.statements), on_commit).await?;
     Ok(respond::body(StatusCode::CREATED, &CreatedJobs { request_id: id, jobs }))
 }
 
@@ -736,7 +799,7 @@ async fn found_by_code(state: &Shared, code: &str) -> Result<(Found, KeyList, En
     let scope = TenantScope::for_operator(&state.db, &found.operator, &found.tenant)
         .await
         .map_err(failed)?
-        .filter(|scope| !scope.is_read_only() && scope.role().is_some_and(|role| role != Role::Auditor))
+        .filter(|scope| !scope.is_read_only() && scope.role().is_some_and(|role| found.prepared.asked.is_for(role)))
         .ok_or(Refusal::NotFound)?;
     let mut tx = scope.begin_read(&state.db).await.map_err(failed)?;
     let settings = tx.tenant_signing().await.map_err(failed)?;
@@ -806,11 +869,27 @@ fn check_secrets(
     now_ms: u64,
 ) -> Result<(), Refusal> {
     let refused = Refusal::Signing(SigningProblem::Secret);
-    let mut parameters = prepared.run.parameters.clone();
-    parameters.extend(secrets.iter().map(|(name, value)| (name.clone(), value.clone())));
     let view = &prepared.view;
-    let on_windows = interpreter_supports_os(view.interpreter, OsFamily::Windows);
-    let resolved = resolve_library_parameters(&prepared.declared, &parameters, on_windows).map_err(|_| refused)?;
+    let resolved = match &prepared.asked {
+        Asked::Library(run) => {
+            let mut parameters = run.parameters.clone();
+            parameters.extend(secrets.iter().map(|(name, value)| (name.clone(), value.clone())));
+            let on_windows = interpreter_supports_os(view.interpreter, OsFamily::Windows);
+            resolve_library_parameters(&prepared.declared, &parameters, on_windows).map_err(|_| refused)?
+        }
+        // Exactly the ones that were named, each with a value that a job may have (PR-71).
+        Asked::AdHoc(_) => {
+            let named = secrets.keys().eq(view.secrets.iter().map(|secret| &secret.name));
+            if !named || secrets.values().any(|value| value.len() > 4096 || value.contains('\0')) {
+                return Err(refused);
+            }
+            ResolvedParameters {
+                public_env: view.env.clone(),
+                secret_values: secrets.clone(),
+                secret_env: secrets.keys().cloned().collect(),
+            }
+        }
+    };
     if !secret_env_fits_sealed_bound(&resolved.secret_values) {
         return Err(refused);
     }
@@ -825,7 +904,7 @@ fn check_secrets(
         &resolved.public_env,
         &resolved.secret_values,
         &resolved.secret_env,
-        None,
+        view.stdin.as_ref().map(|stdin| stdin.0.as_slice()),
         state.bounds.channel_frame_bytes_to_agent.saturating_sub(SIGNED_OFFER_BYTES),
     )
     .map_err(|_| refused)
@@ -878,7 +957,7 @@ mod tests {
             code_sha256: Sha256Hex::of(b"code"),
             ends_mono_ms: 10,
             ends_ms: 10,
-            prepared: Arc::new(Prepared { run, declared: Vec::new(), view }),
+            prepared: Arc::new(Prepared { asked: Asked::Library(run), declared: Vec::new(), view }),
             phase: Phase::Opened,
             running: 0,
         };

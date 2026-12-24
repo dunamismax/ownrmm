@@ -15,6 +15,7 @@ use ownrmm_proto::json;
 use ownrmm_proto::sign::SigningKey;
 use zeroize::{Zeroize, Zeroizing};
 
+use super::here::KeyUse;
 use super::home::{Home, KnownTenant, Record, repeated_names};
 use super::https::{Address, Failure, post};
 use super::screen::{Screen, Stop, ask, ask_hidden, go_on, show, show_and_wait};
@@ -64,8 +65,12 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, home: &Home) -> Resu
     let request = fetch(screen, &address, ca.as_deref(), &code)?;
     let checked = check(screen, around, home, &key_file, &tenants, &server, &request)?;
     let reviewed = Reviewed::by(screen, around, &checked, request)?;
+    // `SI-74`, item 4: somebody may have read for ten minutes, and the PC can have changed meanwhile.
+    let still = || around.allow(home, KeyUse::Operator);
+    still()?;
     let secrets = ask_secrets(screen, &reviewed.request)?;
-    let Some(key) = summary_and_passphrase(screen, around, &checked.tenant, &key_file, &reviewed, &secrets)? else {
+    let Some(key) = summary_and_passphrase(screen, around, &still, &checked.tenant, &key_file, &reviewed, &secrets)?
+    else {
         return Err(End::Nothing);
     };
     let signed = sign_reviewed(around, &reviewed, &key, &code, secrets)?;
@@ -480,6 +485,7 @@ fn ask_secrets(screen: &mut dyn Screen, request: &SigningRequest) -> Result<BTre
 fn summary_and_passphrase(
     screen: &mut dyn Screen,
     around: &Surroundings,
+    still: &dyn Fn() -> Result<(), End>,
     tenant: &KnownTenant,
     key_file: &KeyFile,
     reviewed: &Reviewed,
@@ -497,10 +503,12 @@ fn summary_and_passphrase(
     rows.push(Row::own("-".repeat(LEAST_RULE)));
     show(screen, &rows)?;
     for left in (0..TRIES).rev() {
+        still()?;
         let passphrase = ask_hidden(screen, "Type your signing passphrase to sign (Enter alone: sign nothing): ")?;
         if passphrase.is_empty() {
             return Ok(None);
         }
+        still()?;
         if let Ok(key) = key_file.open(passphrase.as_bytes()) {
             if secrets.values().any(|value| *value == *passphrase) {
                 return Err(

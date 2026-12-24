@@ -5,8 +5,10 @@
 //! PC. Everything else comes from the server, is untrusted text, and is shown before it is signed.
 //!
 //! - [`text`] makes text safe to look at, [`screen`] shows and asks, [`https`] talks to the server.
+//! - [`here`] says whether a private key may be used on this PC at all.
 //! - [`home`] is what is kept on this PC. [`sign`] is the daily act. [`root`] is what the root key does.
 
+mod here;
 mod home;
 mod https;
 mod root;
@@ -18,7 +20,6 @@ mod time;
 #[cfg(test)]
 mod tests;
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -26,6 +27,7 @@ use ownrmm_db::credentials::{KEY_FILE_PARAMS, KeyFile, KeyFileKind, PASSWORD_BYT
 use ownrmm_proto::intent::{TrustAnchor, operator_key_line};
 use ownrmm_proto::sign::SigningKey;
 
+use here::{Here, KeyUse, may_use};
 use home::{Home, KnownTenant, create, read};
 use https::{Address, is_ca};
 use screen::{Screen, Stop, Terminal, agrees, ask, ask_hidden, go_on, show};
@@ -38,8 +40,15 @@ pub struct Surroundings {
     pub now_ms: fn() -> u64,
     /// Bytes from the system's cryptographic random source.
     pub random32: fn() -> Option<[u8; 32]>,
-    /// Whether the OwnRMM agent is installed on this PC (`SI-54`).
-    pub managed: fn() -> bool,
+    /// What is found on this PC (`SI-54`, `SI-74`).
+    pub here: fn() -> Here,
+}
+
+impl Surroundings {
+    /// Looks at this PC now, and refuses the use of a private key unless it is a place for one (`SI-74`, item 4).
+    fn allow(&self, home: &Home, wanted: KeyUse) -> Result<(), End> {
+        may_use(&(self.here)(), wanted, || Ok(home.tenants()?))
+    }
 }
 
 /// How a command ended when it did not do what it was asked.
@@ -111,50 +120,19 @@ impl Command {
         })
     }
 
-    /// Whether it makes or uses a private key.
-    const fn uses_a_key(&self) -> bool {
-        matches!(self, Self::Sign | Self::NewKey | Self::NewRoot(_) | Self::Keys(_))
+    /// The private key that it makes or uses, if it does.
+    const fn key_use(&self) -> Option<KeyUse> {
+        match self {
+            Self::Sign | Self::NewKey => Some(KeyUse::Operator),
+            Self::NewRoot(_) | Self::Keys(_) => Some(KeyUse::Root),
+            Self::ShowKey | Self::AddTenant(_) | Self::Tenants | Self::Trust(_) => None,
+        }
     }
-}
-
-/// What `sc query` ends with for a service that does not exist.
-const NO_SUCH_SERVICE: i32 = 1060;
-
-/// Whether the agent is installed here: its program or its state where an install puts them, or its service. It is a
-/// sign for an honest PC. On one that a server has already misused, nothing that runs there can be believed, and an
-/// install that was given another folder, another state folder and another service name at once is not found (`Q-149`).
-fn agent_is_installed() -> bool {
-    if !cfg!(windows) {
-        return false;
-    }
-    let system = |name: &str| std::env::var_os(name);
-    is_traced(&agents_places(system), || {
-        // `sc query` ends with 0 for a service that exists, whatever its state.
-        let program = system("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        std::process::Command::new(program.join("System32").join("sc.exe"))
-            .args(["query", "OwnRMMAgent"])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .and_then(|answer| answer.status.code())
-    })
-}
-
-/// The folders that an install puts a folder of its own in: where Windows says they are, and where they usually are.
-fn agents_places(system: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
-    let mut places = vec![PathBuf::from(r"C:\Program Files"), PathBuf::from(r"C:\ProgramData")];
-    places.extend(["ProgramFiles", "ProgramW6432", "ProgramData"].into_iter().filter_map(system).map(PathBuf::from));
-    places
-}
-
-/// Whether the agent left a trace. A service that cannot be asked about may be there.
-fn is_traced(places: &[PathBuf], service: impl FnOnce() -> Option<i32>) -> bool {
-    places.iter().any(|place| place.join("OwnRMM").exists()) || service() != Some(NO_SUCH_SERVICE)
 }
 
 /// Runs a command in the terminal this program was started in.
 pub fn run(command: &Command) -> ExitCode {
-    let around = Surroundings { now_ms: crate::now_ms, random32: crate::random, managed: agent_is_installed };
+    let around = Surroundings { now_ms: crate::now_ms, random32: crate::random, here: here::look };
     let Some(home) = Home::of_account() else {
         eprintln!("ownrmm-cli: this account has no folder of its own to keep a key in");
         return ExitCode::from(2);
@@ -188,12 +166,8 @@ pub fn run(command: &Command) -> ExitCode {
 }
 
 fn carry_out(screen: &mut dyn Screen, around: &Surroundings, home: &Home, command: &Command) -> Result<(), End> {
-    if command.uses_a_key() && (around.managed)() {
-        return Err(
-            "The OwnRMM agent is installed on this PC. A server that has been taken over can run its own code \
-                    here, and would take your key. Use a PC that OwnRMM does not manage."
-                .into(),
-        );
+    if let Some(wanted) = command.key_use() {
+        around.allow(home, wanted)?;
     }
     match command {
         Command::Sign => sign::sign(screen, around, home),
@@ -208,12 +182,16 @@ fn carry_out(screen: &mut dyn Screen, around: &Surroundings, home: &Home, comman
 }
 
 /// Makes a key of this kind and seals it under a passphrase that is typed twice (`SI-43`).
+///
+/// `still` is asked before the passphrase is, and before the key is made: the PC may have changed meanwhile.
 fn new_key_file(
     screen: &mut dyn Screen,
     around: &Surroundings,
     kind: KeyFileKind,
     params: PasswordParams,
+    still: &dyn Fn() -> Result<(), End>,
 ) -> Result<KeyFile, End> {
+    still()?;
     screen.print("Choose a passphrase of at least 12 characters. Four or five random words are good.")?;
     screen.print("It cannot be reset. Without it the key is worth nothing.")?;
     let passphrase = loop {
@@ -226,6 +204,7 @@ fn new_key_file(
             screen.print("The two are not the same.")?;
         }
     };
+    still()?;
     let random = || (around.random32)().ok_or("The system gave no random bytes.");
     let seed = Zeroizing::new(random()?);
     let (mut salt, mut nonce) = ([0_u8; 16], [0_u8; 24]);
@@ -237,13 +216,21 @@ fn new_key_file(
     Ok(file)
 }
 
-/// Asks for a key's passphrase, three times at most. `None` when nothing was typed.
-fn open_key(screen: &mut dyn Screen, file: &KeyFile, question: &str) -> Result<Option<SigningKey>, End> {
+/// Asks for a key's passphrase, three times at most. `None` when nothing was typed. `still` is asked before the passphrase
+/// is, and before the key is opened with it (`SI-74`, item 4).
+fn open_key(
+    screen: &mut dyn Screen,
+    file: &KeyFile,
+    question: &str,
+    still: &dyn Fn() -> Result<(), End>,
+) -> Result<Option<SigningKey>, End> {
     for left in (0..3).rev() {
+        still()?;
         let passphrase = ask_hidden(screen, question)?;
         if passphrase.is_empty() {
             return Ok(None);
         }
+        still()?;
         if let Ok(key) = file.open(passphrase.as_bytes()) {
             go_on(screen)?;
             return Ok(Some(key));
@@ -262,7 +249,8 @@ fn new_key(screen: &mut dyn Screen, around: &Surroundings, home: &Home, params: 
             format!("There is a key already: {}. Move it away first if you want a new one.", path.display()).into()
         );
     }
-    let file = new_key_file(screen, around, KeyFileKind::Operator, params)?;
+    let still = || around.allow(home, KeyUse::Operator);
+    let file = new_key_file(screen, around, KeyFileKind::Operator, params, &still)?;
     home.make()?;
     create(&path, &file.to_text())?;
     screen.print(&format!("Made your key: {}", path.display()))?;

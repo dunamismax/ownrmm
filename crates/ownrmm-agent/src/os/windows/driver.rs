@@ -662,6 +662,8 @@ pub struct WindowsAgentDriver {
     lab_slot: Option<(u64, u64)>,
     service_name: Option<String>,
     exe_path: Option<PathBuf>,
+    /// This process is the service, and says so to whoever asks on this PC (`SI-74`).
+    speaks: bool,
 }
 
 impl fmt::Debug for WindowsAgentDriver {
@@ -716,6 +718,7 @@ impl WindowsAgentDriver {
             lab_slot: None,
             service_name: None,
             exe_path: None,
+            speaks: false,
         }
     }
 
@@ -725,6 +728,14 @@ impl WindowsAgentDriver {
     pub fn with_uninstall_context(mut self, service_name: String, exe_path: PathBuf) -> Self {
         self.service_name = Some(service_name);
         self.exe_path = Some(exe_path);
+        self
+    }
+
+    /// Lets this process say on this PC what it enforces (`SI-74`). Only the service does: a word counts beside the process
+    /// that Windows names for the service, and another process would only wipe out the one that counts.
+    #[must_use]
+    pub const fn speaking_for_the_service(mut self) -> Self {
+        self.speaks = true;
         self
     }
 
@@ -1074,6 +1085,14 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn settle_trust(&self) -> Result<(), StorageError> {
         settle_trust(&self.storage, &self.rng).map_err(|_| StorageError::Io(std::io::ErrorKind::Other))
+    }
+
+    fn say_enforced(&self, in_force: Option<&TrustAnchor>) -> Result<(), StorageError> {
+        match in_force {
+            _ if !self.speaks => Ok(()),
+            Some(anchor) => super::state_value::say(anchor),
+            None => super::state_value::take_back(),
+        }
     }
 
     fn own_name(&self) -> Option<String> {

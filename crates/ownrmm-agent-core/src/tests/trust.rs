@@ -1,6 +1,8 @@
 //! What a PC trusts, against a server that lies and a disk that fails (`docs/spec/signed-intent.md`, `SI-4` to `SI-14`,
 //! `SI-42`, `SI-56` to `SI-64`; `docs/spec/protocol.md`, `PR-200` to `PR-202`).
 
+use std::sync::{Arc, Mutex};
+
 use ownrmm_proto::channel::{
     AgentFrame, ErrorFrame, Framed, PolicySet, ServerFrame, UpdateOffer, Welcome, close, decode_agent_frame,
 };
@@ -765,4 +767,93 @@ fn pr_200_old_and_new_peers_in_both_directions() {
     assert_eq!(machine.reports(), [TrustReportFrame { state: TrustState::None, anchor: None, change_serial: Some(0) }]);
     assert_eq!(machine.acks(), [refused("not_in_mode"), refused("not_in_mode")]);
     assert_eq!(machine.on_disk(), None, "SI-5: no frame gives an anchor");
+}
+
+#[test]
+fn si_74_the_pc_says_what_it_enforces_and_takes_it_back_before_it_lets_go() {
+    let said = |machine: &Machine| machine.driver.said.lock().expect("said").clone();
+    // Outside the mode it says nothing, and in it the line in force. A new list changes nothing about that.
+    let mut machine = Machine::enrolled();
+    assert_eq!(said(&machine), None);
+    assert_eq!(machine.ask(LocalTrustAction::Join(anchor(1, 1)), true), LocalTrustOutcome::Done);
+    assert_eq!(said(&machine), Some(anchor(1, 1).to_string()));
+    let now = machine.wall();
+    machine.session(vec![keys(list(1, 2, now, &[3]))]);
+    assert_eq!(said(&machine), Some(anchor(1, 1).to_string()));
+    *machine.driver.said.lock().expect("said") = None;
+    let mut machine = machine.restarted();
+    assert_eq!(said(&machine), Some(anchor(1, 1).to_string()), "each process says it for itself");
+
+    // The word is gone at the moment the record changes, for another root key and for a leave.
+    for (action, after) in
+        [(LocalTrustAction::NewRecord(anchor(2, 1)), Some(anchor(2, 1).to_string())), (LocalTrustAction::Leave, None)]
+    {
+        let (word, seen) = (Arc::clone(&machine.driver.said), Arc::new(Mutex::new(None)));
+        let sees = Arc::clone(&seen);
+        machine.driver.storage.on_commit_once(TRUST_RECORD_PATH, move || {
+            *sees.lock().expect("seen") = Some(word.lock().expect("said").clone());
+        });
+        assert_eq!(machine.ask(action, true), LocalTrustOutcome::Done);
+        assert_eq!(*seen.lock().expect("seen"), Some(None), "SI-74: before the anchor");
+        assert_eq!(said(&machine), after);
+    }
+}
+
+#[test]
+fn si_74_a_pc_that_cannot_take_its_word_back_stays_in_the_mode() {
+    let mut machine = Machine::in_mode(&anchor(1, 1));
+    let held = Some(anchor(1, 1).to_string());
+    assert_eq!(*machine.driver.said.lock().expect("said"), held);
+    machine.driver.cannot_say = true;
+    assert_eq!(machine.ask(LocalTrustAction::Leave, true), LocalTrustOutcome::NotStored);
+    assert_eq!(machine.ask(LocalTrustAction::NewRecord(anchor(2, 1)), true), LocalTrustOutcome::NotStored);
+    let now = machine.wall();
+    let leave = change(1, 1, now, None, &machine.driver.hostname.clone());
+    machine.session(vec![changed(leave)]);
+    assert_eq!(machine.acks().last(), Some(&refused("not_stored")));
+    assert_eq!(machine.agent.trust().anchor(), Some(&anchor(1, 1)));
+    let frames = everything_unsigned(&machine);
+    machine.session(frames);
+    assert_eq!(machine.spawned(), 0);
+
+    // The word can be taken back, and the record cannot be written: the PC is in the mode, and says so again.
+    machine.driver.cannot_say = false;
+    let fault = WriteFault::SyncFile(StorageError::NoSpace);
+    machine.driver.storage.inject_fault(FaultRule::persistent(TRUST_RECORD_PATH, fault));
+    assert_eq!(machine.ask(LocalTrustAction::Leave, true), LocalTrustOutcome::NotStored);
+    assert_eq!(*machine.driver.said.lock().expect("said"), held);
+}
+
+#[test]
+fn si_74_a_pc_that_cannot_read_its_record_says_nothing() {
+    let machine = Machine::in_mode(&anchor(1, 1));
+    let whole = machine.driver.storage.raw_file(TRUST_RECORD_PATH).expect("a record");
+    assert!(machine.driver.storage.truncate_file(TRUST_RECORD_PATH, 9));
+    let mut machine = machine.restarted();
+    assert_eq!(*machine.driver.said.lock().expect("said"), None);
+    // Once it can be read again, it says it again.
+    machine.driver.storage.overwrite_raw(TRUST_RECORD_PATH, whole);
+    machine.driver.clock.advance_both_ms(HOUR);
+    machine.session(Vec::new());
+    assert_eq!(*machine.driver.said.lock().expect("said"), Some(anchor(1, 1).to_string()));
+}
+
+#[test]
+fn si_74_what_is_said_follows_the_disk_when_a_write_fails_halfway() {
+    // The new record is there, and only the last step of writing it failed: what is on the disk decides, and is said.
+    let mut machine = Machine::in_mode(&anchor(1, 1));
+    let fault = WriteFault::SyncDir { error: StorageError::NoSpace, rollback_replace: false };
+    machine.driver.storage.inject_fault(FaultRule::once(TRUST_RECORD_PATH, fault));
+    assert_eq!(machine.ask(LocalTrustAction::NewRecord(anchor(2, 1)), true), LocalTrustOutcome::NotStored);
+    let in_force = machine.agent.trust().anchor().map(ToString::to_string);
+    assert_eq!(*machine.driver.said.lock().expect("said"), in_force);
+
+    // A PC that never could give its word has none to take back, and its administrator can still leave.
+    let machine = Machine::in_mode(&anchor(1, 1));
+    let mut driver = machine.driver;
+    *driver.said.lock().expect("said") = None;
+    driver.cannot_say = true;
+    let mut machine = Machine::start(driver);
+    assert_eq!(machine.ask(LocalTrustAction::Leave, true), LocalTrustOutcome::Done);
+    assert!(machine.agent.trust().anchor().is_none());
 }

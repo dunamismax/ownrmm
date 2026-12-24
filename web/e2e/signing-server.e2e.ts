@@ -198,6 +198,41 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			const again = await tool.run(['sign'], [['console shows: ', code]]);
 			expect(again.code).toBe(1);
 			expect(again.shown).toContain('The server does not know this code');
+
+			// A one-off script (MT-168): signed the same way, and saved nowhere.
+			await nav.getByRole('link', { name: 'Jobs' }).click();
+			await page.getByRole('button', { name: 'Run ad-hoc script' }).click();
+			await page.getByRole('checkbox', { name: /RECEPTION-1/ }).check();
+			await page.getByLabel('Script body').fill('Write-Output one-off');
+			await page.getByRole('button', { name: 'Add variable' }).click();
+			await page.getByLabel('Variable name').fill('TOKEN');
+			await page.getByRole('checkbox', { name: 'Secret' }).check();
+			await page.getByRole('button', { name: 'Sign and run' }).click();
+			const second = (await page.getByTestId('signing-code').textContent()) ?? '';
+			const next = agent.waitForFrame(
+				(frame) => frame.t === 'job.offer' && frame.job_id !== offer.job_id,
+				90_000
+			);
+			const once = await tool.run(
+				['sign'],
+				[
+					['console shows: ', second],
+					['-- Enter: go on.', ''],
+					['\nTOKEN: ', 'typed-in-the-tool'],
+					['TOKEN once more: ', 'typed-in-the-tool'],
+					['sign nothing): ', PASSPHRASE]
+				]
+			);
+			expect(once.code, once.shown).toBe(0);
+			expect(once.shown).toContain('     1 | Write-Output one-off');
+			const sent = (await next) as { job_id: string; script: { body: string; env: object } };
+			expect(sent.script).toMatchObject({
+				body: 'Write-Output one-off',
+				env: { TOKEN: 'typed-in-the-tool' }
+			});
+			await expect(page).toHaveURL(new RegExp(`/jobs/${tenantId}/${sent.job_id}$`));
+			await nav.getByRole('link', { name: 'Scripts' }).click();
+			await expect(page.getByRole('button', { name: 'Inspect & run' })).toHaveCount(1);
 			expect(seen.errors).toEqual([]);
 		} finally {
 			await agent.disconnect();

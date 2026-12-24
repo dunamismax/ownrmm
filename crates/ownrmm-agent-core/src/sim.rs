@@ -1019,6 +1019,10 @@ pub struct SimulatedDriver {
     pub trust_requests: VecDeque<LocalTrustRequest>,
     /// The answers, in the order they were given.
     pub trust_answers: Vec<LocalTrustOutcome>,
+    /// What the PC says about itself to whoever asks there (`SI-74`): the trust line in force, or nothing.
+    pub said: Arc<Mutex<Option<String>>>,
+    /// That can neither be written nor taken back.
+    pub cannot_say: bool,
     /// The machine's name cannot be read (`SI-64`).
     pub name_unreadable: bool,
     /// Every policy enforcement pass executed by the agent loop.
@@ -1148,6 +1152,8 @@ impl SimulatedDriver {
             leftover_input: false,
             trust_requests: VecDeque::new(),
             trust_answers: Vec::new(),
+            said: Arc::new(Mutex::new(None)),
+            cannot_say: false,
             name_unreadable: false,
             enforced_policies: Vec::new(),
             resume_pending: Arc::new(AtomicBool::new(false)),
@@ -1547,6 +1553,16 @@ impl AgentDriver for SimulatedDriver {
 
     fn answer_local_trust_request(&mut self, _request_id: &Id, outcome: LocalTrustOutcome) {
         self.trust_answers.push(outcome);
+    }
+
+    fn say_enforced(&self, in_force: Option<&TrustAnchor>) -> Result<(), StorageError> {
+        if self.cannot_say {
+            return Err(StorageError::PermissionDenied);
+        }
+        if let Ok(mut said) = self.said.lock() {
+            *said = in_force.map(ToString::to_string);
+        }
+        Ok(())
     }
 
     fn os_info(&self) -> OsInfo {

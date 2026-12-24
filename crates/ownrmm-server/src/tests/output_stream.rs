@@ -65,7 +65,7 @@ where
     }
 }
 
-async fn step_up(world: &World, account: &Account, cookie: &str) {
+pub(super) async fn step_up(world: &World, account: &Account, cookie: &str) {
     let code = world.next_code(account);
     let reply =
         world.call("POST", "/api/v1/session/step-up", Some(cookie), Some(&sjson!({ "totp": code }).to_string())).await;

@@ -12,6 +12,7 @@ use ownrmm_proto::intent::{
 use ownrmm_proto::json;
 use ownrmm_proto::sign::{Envelope, PublicKey};
 
+use super::here::{KeyUse, may_use};
 use super::home::{create, make_folder, read, replace};
 use super::screen::{Screen, agrees, ask, show};
 use super::text::{Row, one_line};
@@ -52,12 +53,23 @@ pub fn new_root(screen: &mut dyn Screen, around: &Surroundings, folder: &Path) -
             Err(_) => screen.print("That is no identifier. It looks like 0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9.")?,
         }
     };
-    let file = new_key_file(screen, around, KeyFileKind::TenantRoot { tenant_id: tenant_id.clone() }, KEY_FILE_PARAMS)?;
+    let file = new_key_file(
+        screen,
+        around,
+        KeyFileKind::TenantRoot { tenant_id: tenant_id.clone() },
+        KEY_FILE_PARAMS,
+        &|| still_allowed(around),
+    )?;
     make_folder(folder)?;
     create(&path, &file.to_text())?;
     screen.print(&format!("Made the root key for tenant {tenant_id}: {}", path.display()))?;
     screen.print("Now the first list of keys that may sign scripts.")?;
     sign_list(screen, around, folder, &file, None, Vec::new())
+}
+
+/// Whether this PC is still one without the agent (`SI-74`, items 4 and 6).
+fn still_allowed(around: &Surroundings) -> Result<(), End> {
+    may_use(&(around.here)(), KeyUse::Root, || Ok(Vec::new()))
 }
 
 fn root_file(folder: &Path) -> Result<(KeyFile, Id), End> {
@@ -251,8 +263,8 @@ fn sign_list(
         rows.push(Row::own("NOBODY can sign with this list. PCs in signed-script mode then run no script."));
     }
     show(screen, &rows)?;
-    let Some(root) = open_key(screen, file, "Type the root key's passphrase to sign this list (Enter alone: stop): ")?
-    else {
+    let question = "Type the root key's passphrase to sign this list (Enter alone: stop): ";
+    let Some(root) = open_key(screen, file, question, &|| still_allowed(around))? else {
         return Err(End::Nothing);
     };
     let envelope = draft.sign(&root).map_err(|_| "The list cannot be signed as it is.")?;

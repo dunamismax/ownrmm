@@ -12,6 +12,7 @@
 //! - [`protection`]: what lets a PC accept less protection, a removal of its agent or a restart (`PF-n`).
 //! - [`record`]: the form in which a PC keeps all of it.
 //! - [`frames`]: what the channel carries about a PC's trust.
+//! - [`agent_state`]: what the agent says on its own PC, for the signing tool there.
 //! - [`request`]: a run that waits for its signatures, between the server and the signing tool.
 
 use std::collections::BTreeMap;
@@ -26,6 +27,7 @@ use crate::json::{self, Value};
 use crate::limits::{JOB_LIFE_MS, KIB};
 use crate::sign::{Envelope, KeyFamily, PublicKey, Purpose, SignatureError};
 
+pub mod agent_state;
 pub mod frames;
 pub mod ledger;
 pub mod protection;
@@ -34,6 +36,7 @@ pub mod request;
 pub mod script;
 pub mod trust;
 
+pub use agent_state::{AGENT_SERVICE, AGENT_STATE_KEY, AGENT_STATE_VALUE, AgentState};
 pub use frames::{
     SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustRefusal, TrustReportFrame, TrustState,
     TrustWithdraw, signed_mode_negotiated,

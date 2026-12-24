@@ -277,7 +277,7 @@ impl Home {
         let path = self.tenants_path();
         let Some(text) = read(&path)? else { return Ok(Vec::new()) };
         let file: TenantsFile = json::decode(text.trim_ascii().as_bytes(), FILE_BYTES)
-            .map_err(|_| format!("{} cannot be read. Enter the tenants again.", path.display()))?;
+            .map_err(|_| format!("{} cannot be read. Move it away, and enter the tenants again.", path.display()))?;
         if file.format != 1 || file.tenants.iter().any(|tenant| tenant.anchor().is_none()) {
             return Err(format!("{} cannot be read by this version of the tool.", path.display()));
         }

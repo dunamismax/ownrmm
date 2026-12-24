@@ -2054,7 +2054,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 122] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 123] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2167,6 +2167,7 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/remote-access-policy"),
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/remote-access-policy"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests/ad-hoc"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}/run"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}/cancel"),
@@ -8393,6 +8394,7 @@ mod integration {
             ("PUT", keys.clone()),
             ("PUT", mode.clone()),
             ("POST", requests.clone()),
+            ("POST", format!("{requests}/ad-hoc")),
             ("GET", nobodys.clone()),
             ("POST", format!("{nobodys}/run")),
             ("POST", format!("{nobodys}/cancel")),
@@ -8490,6 +8492,30 @@ mod integration {
                     let (p, t) = audit.delta(world, tenant, admin_account).await;
                     assert!(p.is_empty() && t.is_empty(), "{who}");
                 }
+            }
+        }
+
+        // A one-off script (MT-168): the row of the unsigned route, and no entry before it runs.
+        let access = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests/ad-hoc");
+        let unsigned = routes.iter().find(|r| r.path == "/api/v1/tenants/{tenant_id}/jobs/ad-hoc").expect("a route");
+        assert_eq!(access, unsigned.access);
+        for m in members.iter_mut() {
+            for proof in all_proofs {
+                let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                let who = format!("signing-requests/ad-hoc {} {proof:?}", m.account.email);
+                let body = json!({
+                    "device_ids": [device.as_str()], "interpreter": "powershell", "body": "whoami", "args": [],
+                    "env": {}, "secret_env": [], "stdin": null, "timeout_s": 60, "output_cap_bytes": 100,
+                    "expires_in_s": null,
+                })
+                .to_string();
+                let r = world.call("POST", &format!("{requests}/ad-hoc"), Some(&s), Some(&body)).await;
+                match gate_expect(access, m, proof) {
+                    GateExpect::Allow => assert_eq!(r.status, 201, "{who}: {}", r.text()),
+                    other => assert_gate_refusal(&r, other, &who),
+                }
+                let (p, t) = audit.delta(world, tenant, admin_account).await;
+                assert!(p.is_empty() && t.is_empty(), "{who}");
             }
         }
 

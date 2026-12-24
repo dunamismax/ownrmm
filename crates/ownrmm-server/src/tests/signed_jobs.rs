@@ -194,3 +194,67 @@ fn mt_166_a_tenant_that_requires_signatures() {
         owned.stop().await;
     });
 }
+
+/// Nothing of a one-off script gets lost on its way to the PC, with a signature and without one (`PR-71`, `MT-168`).
+#[test]
+fn mt_168_a_one_off_script_arrives_whole() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(bounds()).await else { return };
+        let world = &owned;
+        let shop = Shop::open(world).await;
+        let cookie = world.session(&shop.admin).await;
+        for device in &shop.devices {
+            // Only the interpreters of other systems take arguments (PR-135).
+            world.database.set_device_os(device, "linux").await;
+        }
+        let run = json!({
+            "device_ids": [shop.devices[0].as_str()], "interpreter": "bash", "body": "cat; echo \"$2\"",
+            "args": ["one", "two words"], "env": { "WHO": "Ada" }, "secret_env": ["PASSWORD"], "stdin": "bGluZQ",
+            "timeout_s": 77, "output_cap_bytes": 1000, "expires_in_s": 3600,
+        });
+        let mut unsigned = run.clone();
+        unsigned["request_id"] = json!(crate::entropy::new_id().expect("an id").as_str());
+        unsigned["env"]["PASSWORD"] = json!("hunter22-secret");
+        let reply = world.call("POST", &shop.path("jobs/ad-hoc"), Some(&cookie), Some(&unsigned.to_string())).await;
+        assert_eq!(reply.status, 201, "{}", reply.text());
+        let path = shop.path("signing-requests/ad-hoc");
+        let reply = world.call("POST", &path, Some(&cookie), Some(&run.to_string())).await;
+        assert_eq!(reply.status, 201, "{}", reply.text());
+        let made: ownrmm_proto::api::CreatedSigningRequest = serde_json::from_slice(&reply.body).expect("a request");
+        let view = opened(world, &made.code).await;
+        assert_eq!(view.args, ["one", "two words"]);
+        let signed = sign(&view, &made.code, 2, world.now_ms(), secrets());
+        assert_eq!(submit(world, &signed).await, (204, String::new()));
+        let reply = shop.run(world, &cookie, &made.id).await;
+        assert_eq!(reply.status, 201, "{}", reply.text());
+
+        let mut pc = Pc::connect(world, &shop, 0, &[START_GRANT_FEATURE, SIGNED_JOB_FEATURE]).await;
+        let mut kinds = Vec::new();
+        for _ in 0..2 {
+            let ServerFrame::JobOffer(offer) = pc.next().await.frame else { panic!("a job") };
+            let offer = match offer {
+                JobOffer::Full(offer) => {
+                    kinds.push("unsigned");
+                    *offer
+                }
+                JobOffer::Signed(signed) => {
+                    kinds.push("signed");
+                    signed.offer
+                }
+                JobOffer::Reminder(_) => panic!("a reminder"),
+            };
+            let script = offer.script;
+            assert_eq!((script.body.as_str(), script.args.as_slice()), ("cat; echo \"$2\"", view.args.as_slice()));
+            assert_eq!(script.stdin.map(|stdin| stdin.0), Some(b"line".to_vec()));
+            let env = [("PASSWORD", "hunter22-secret"), ("WHO", "Ada")];
+            assert!(script.env.iter().map(|(name, value)| (name.as_str(), value.as_str())).eq(env));
+            assert_eq!(
+                (script.secret_env, offer.timeout_s, offer.output_cap_bytes),
+                (vec!["PASSWORD".to_owned()], 77, 1000)
+            );
+        }
+        kinds.sort_unstable();
+        assert_eq!(kinds, ["signed", "unsigned"]);
+        owned.stop().await;
+    });
+}

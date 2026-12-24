@@ -1,9 +1,15 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import type { DeviceSummary, Interpreter, JobSummary } from '#lib/api/types.ts';
+	import type {
+		CreatedSigningRequest,
+		DeviceSummary,
+		Interpreter,
+		JobSummary,
+		TenantSigningInfo
+	} from '#lib/api/types.ts';
 	import {
 		ConsoleApiError,
 		DuplicateSubmissionError,
@@ -29,6 +35,8 @@
 		canRunUnapprovedOrAdHoc,
 		canSeeJobs
 	} from '#lib/console/permissions.ts';
+	import { canSignRuns, SIGNED_EXPIRES_IN_S } from '#lib/console/signing.ts';
+	import SignRunPanel from '#lib/console/signing/SignRunPanel.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -65,12 +73,19 @@
 	let adHocBody = $state('');
 	let adHocTimeoutS = $state<NumericInputValue>('300');
 	let adHocOutputCap = $state<NumericInputValue>('262144');
-	let adHocExpiresInS = $state<NumericInputValue>('86400');
+	const UNSIGNED_EXPIRES_IN_S = '86400';
+	let adHocExpiresInS = $state<NumericInputValue>(UNSIGNED_EXPIRES_IN_S);
 	let adHocEnv = $state<EnvDraft[]>([]);
 	let runningAdHoc = $state(false);
 	let adHocError = $state<string | null>(null);
 	let createdAdHocJobs = $state<JobSummary[]>([]);
 	let nextEnvKey = 1;
+	/** Who may sign for this tenant, or `null` until the server has said it. */
+	let signing = $state<TenantSigningInfo | null>(null);
+	let signingFailed = $state(false);
+	let signingLoadSeq = 0;
+	let signingRequest = $state<CreatedSigningRequest | null>(null);
+	let withoutSignature = $state(false);
 
 	let jobsLoadSeq = 0;
 	let devicesLoadSeq = 0;
@@ -87,6 +102,11 @@
 		for (const dev of devices) map[dev.id] = dev;
 		return map;
 	});
+
+	const signable = $derived(canSignRuns(signing, Date.now()));
+	const signedOnly = $derived(signing?.signed_script_mode ?? false);
+	/** SI-48: a run that will be signed asks for no secret here. */
+	const forSigning = $derived(signedOnly || (signable && !withoutSignature));
 
 	const activeDevices = $derived(devices.filter((d) => d.revoked_ms === null));
 
@@ -126,6 +146,40 @@
 			return;
 		}
 		void loadDevices(tenantId);
+	});
+
+	// How this tenant runs scripts, once somebody wants to run one here (MT-168).
+	$effect(() => {
+		const tenantId = selectedTenantId;
+		signingLoadSeq++;
+		signing = null;
+		signingFailed = false;
+		signingRequest = null;
+		withoutSignature = false;
+		if (consoleStore.status !== 'signed_in' || !tenantId || !showAdHoc || !allowAdHoc) return;
+		void loadSigning(tenantId);
+	});
+
+	async function loadSigning(tenantId: string) {
+		const seq = ++signingLoadSeq;
+		signingFailed = false;
+		try {
+			const found = await consoleStore.api.getTenantSigning(tenantId);
+			if (seq !== signingLoadSeq) return;
+			signing = found;
+		} catch {
+			if (seq === signingLoadSeq) signingFailed = true;
+		}
+	}
+
+	// A signed run waits three days for a PC and any other one day, until somebody types something else.
+	$effect(() => {
+		const [usual, other] = forSigning
+			? [String(SIGNED_EXPIRES_IN_S), UNSIGNED_EXPIRES_IN_S]
+			: [UNSIGNED_EXPIRES_IN_S, String(SIGNED_EXPIRES_IN_S)];
+		untrack(() => {
+			if (String(adHocExpiresInS) === other) adHocExpiresInS = usual;
+		});
 	});
 
 	// Load jobs whenever tenant or device filter changes.
@@ -262,20 +316,19 @@
 				adHocError = 'Every environment variable row needs a name.';
 				return;
 			}
-			if (name in env) {
+			if (name in env || secretNames.includes(name)) {
 				adHocError = `Duplicate environment variable "${name}".`;
 				return;
 			}
-			env[name] = row.value;
 			if (row.secret) secretNames.push(name);
+			if (!(row.secret && forSigning)) env[name] = row.value;
 		}
 		secretNames.sort();
 
 		runningAdHoc = true;
 		const tenantId = selectedTenantId;
 		try {
-			const result = await consoleStore.api.runAdHocScript(tenantId, {
-				request_id: generateRequestId(),
+			const run = {
 				device_ids: [...adHocDeviceIds],
 				interpreter: adHocInterpreter,
 				body: adHocBody,
@@ -286,16 +339,20 @@
 				timeout_s: timeoutS,
 				output_cap_bytes: outputCap,
 				expires_in_s: expiresInS
-			});
+			};
+			const prepared = forSigning
+				? await consoleStore.api.createAdHocSigningRequest(tenantId, run)
+				: null;
+			const result = prepared
+				? null
+				: await consoleStore.api.runAdHocScript(tenantId, {
+						request_id: generateRequestId(),
+						...run
+					});
 			// Clear secret values from component state immediately (TM-50).
 			adHocEnv = adHocEnv.map((row) => (row.secret ? { ...row, value: '' } : row));
-
-			if (result.jobs.length === 1 && result.jobs[0]) {
-				await goto(resolve('/jobs/[tenantId]/[jobId]', { tenantId, jobId: result.jobs[0].id }));
-			} else {
-				createdAdHocJobs = result.jobs;
-				void loadJobs(tenantId, deviceFilterId === '' ? undefined : deviceFilterId);
-			}
+			signingRequest = prepared;
+			if (result) await showCreated(tenantId, result.jobs);
 		} catch (error) {
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
 				return;
@@ -304,6 +361,9 @@
 				adHocError = jobAgentRemovedMessage(error.code) ?? error.message;
 				if (error.code === 'device_agent_removed') {
 					void loadDevices(tenantId);
+				} else if (error.code === 'signature_required') {
+					// Somebody has turned it on since this page was read (MT-166).
+					void loadSigning(tenantId);
 				}
 			} else {
 				adHocError =
@@ -311,6 +371,16 @@
 			}
 		} finally {
 			runningAdHoc = false;
+		}
+	}
+
+	async function showCreated(tenantId: string, made: JobSummary[]) {
+		signingRequest = null;
+		if (made.length === 1 && made[0]) {
+			await goto(resolve('/jobs/[tenantId]/[jobId]', { tenantId, jobId: made[0].id }));
+		} else {
+			createdAdHocJobs = made;
+			void loadJobs(tenantId, deviceFilterId === '' ? undefined : deviceFilterId);
 		}
 	}
 </script>
@@ -389,7 +459,45 @@
 						</div>
 					{/if}
 
-					<form class="section-grid" onsubmit={handleRunAdHoc} novalidate>
+					{#if signingRequest}
+						{const tenantId = $derived(selectedTenantId)}
+						{#key signingRequest.id}
+							<SignRunPanel
+								{tenantId}
+								heading="h3"
+								request={signingRequest}
+								onran={(made) => void showCreated(tenantId, made)}
+								onclosed={() => (signingRequest = null)}
+							/>
+						{/key}
+					{/if}
+
+					{#if signing === null}
+						{#if signingFailed}
+							<div class="notice notice-critical" role="alert">
+								<p>
+									The server did not say whether this tenant runs signed scripts only, so nothing
+									can be run from here.
+								</p>
+								<button
+									type="button"
+									class="button"
+									onclick={() => selectedTenantId && void loadSigning(selectedTenantId)}
+								>
+									Try again
+								</button>
+							</div>
+						{:else}
+							<p class="text-muted" role="status">Looking up how this tenant runs scripts…</p>
+						{/if}
+					{/if}
+
+					<form
+						class="section-grid"
+						onsubmit={handleRunAdHoc}
+						hidden={signing === null || signingRequest !== null}
+						novalidate
+					>
 						<fieldset class="os-fieldset">
 							<legend>Target devices ({adHocDeviceIds.length} selected)</legend>
 							{#if activeDevices.length === 0}
@@ -475,6 +583,13 @@
 								bind:value={adHocBody}></textarea>
 						</div>
 
+						{#if signable && !signedOnly}
+							<label class="check">
+								<input type="checkbox" disabled={runningAdHoc} bind:checked={withoutSignature} />
+								<span>Run without a signature</span>
+							</label>
+						{/if}
+
 						<div class="subpanel">
 							<div class="heading-row">
 								<h3>Environment parameters</h3>
@@ -499,21 +614,27 @@
 											bind:value={row.name}
 										/>
 									</div>
-									<div class="field">
-										<label for="adhoc-env-val-{row.key}">
-											Value
-											{#if row.secret}
-												<span class="badge badge-warn">Secret</span>
-											{/if}
-										</label>
-										<input
-											id="adhoc-env-val-{row.key}"
-											type={row.secret ? 'password' : 'text'}
-											autocomplete="off"
-											disabled={runningAdHoc}
-											bind:value={row.value}
-										/>
-									</div>
+									{#if row.secret && forSigning}
+										<p class="field-hint" data-testid="secret-in-the-tool">
+											The signing tool asks for this value. Do not type it anywhere on this page.
+										</p>
+									{:else}
+										<div class="field">
+											<label for="adhoc-env-val-{row.key}">
+												Value
+												{#if row.secret}
+													<span class="badge badge-warn">Secret</span>
+												{/if}
+											</label>
+											<input
+												id="adhoc-env-val-{row.key}"
+												type={row.secret ? 'password' : 'text'}
+												autocomplete="off"
+												disabled={runningAdHoc}
+												bind:value={row.value}
+											/>
+										</div>
+									{/if}
 									<label class="check">
 										<input type="checkbox" disabled={runningAdHoc} bind:checked={row.secret} />
 										Secret
@@ -533,13 +654,24 @@
 						</div>
 
 						<div class="row-actions">
-							<button
-								type="submit"
-								class="button button-primary"
-								disabled={runningAdHoc || adHocDeviceIds.length === 0}
-							>
-								{runningAdHoc ? 'Queueing ad-hoc run…' : 'Queue ad-hoc script'}
-							</button>
+							{#if forSigning && !signable}
+								<p class="notice notice-warn" role="note">
+									This tenant runs signed scripts only, and has no list of signing keys that is good
+									now.
+								</p>
+							{:else}
+								<button
+									type="submit"
+									class="button button-primary"
+									disabled={runningAdHoc || adHocDeviceIds.length === 0}
+								>
+									{#if forSigning}
+										{runningAdHoc ? 'Preparing…' : 'Sign and run'}
+									{:else}
+										{runningAdHoc ? 'Queueing ad-hoc run…' : 'Queue ad-hoc script'}
+									{/if}
+								</button>
+							{/if}
 						</div>
 					</form>
 				</section>

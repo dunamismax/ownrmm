@@ -15,11 +15,14 @@
 	let {
 		tenantId,
 		request,
+		heading = 'h4',
 		onran,
 		onclosed
 	}: {
 		tenantId: string;
 		request: CreatedSigningRequest;
+		/** What fits below the heading that this stands under. */
+		heading?: 'h3' | 'h4';
 		onran: (jobs: JobSummary[]) => void;
 		onclosed: () => void;
 	} = $props();
@@ -121,7 +124,7 @@
 </script>
 
 <section class="subpanel" aria-labelledby="sign-run-heading" data-testid="sign-run">
-	<h4 id="sign-run-heading">Sign this run on your own PC</h4>
+	<svelte:element this={heading} id="sign-run-heading">Sign this run on your own PC</svelte:element>
 	{#if gone}
 		<div class="notice notice-warn" role="alert">
 			This request has ended, or the server was restarted. Nothing was started. Prepare it again.

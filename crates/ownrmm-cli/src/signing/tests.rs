@@ -14,13 +14,14 @@ use std::time::{Duration, Instant};
 
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id};
 use ownrmm_proto::intent::{
-    AcceptedStatement, Asked, Clocks, Field, KeyEntry, KeyList, KeyListDraft, KeyListFile, Ledger, Pc, Refusal,
-    SecretAsked, SignedRequest, SigningRequest, SigningTarget, Target, check_script,
+    AcceptedStatement, AgentState, Asked, Clocks, Field, KeyEntry, KeyList, KeyListDraft, KeyListFile, Ledger, Pc,
+    Refusal, SecretAsked, SignedRequest, SigningRequest, SigningTarget, Target, check_script,
 };
 use ownrmm_proto::job::{FullOffer, Interpreter, Script};
 use ownrmm_proto::json;
 use ownrmm_proto::sign::{Envelope, KeyFamily, PublicKey};
 
+use super::here::{Answer, agents_places, ask as ask_windows, is_usual, judge, known_absent, look, running_process};
 use super::home::Record;
 use super::screen::Turn;
 use super::screen::scripted::{Does, Scripted};
@@ -34,7 +35,7 @@ const PASSPHRASE: &str = "correct horse battery";
 /// Small, so that the tests are quick. A test in `ownrmm-db` holds the tool's own cost.
 const QUICK: PasswordParams = PasswordParams { memory_kib: 64, passes: 1, lanes: 1 };
 
-const AROUND: Surroundings = Surroundings { now_ms: || NOW, random32: crate::random, managed: || false };
+const AROUND: Surroundings = Surroundings { now_ms: || NOW, random32: crate::random, here: || Here::NoAgent };
 
 fn id(byte: u8) -> Id {
     Id::from_bytes([byte; 16])
@@ -221,14 +222,12 @@ fn alices_home(folder: &Folder, server: &str) -> Home {
     let file = KeyFile::seal(KeyFileKind::Operator, &[2; 32], PASSPHRASE.as_bytes(), [7; 16], [8; 24], QUICK);
     home.make().expect("a folder");
     create(&home.key_path(), &file.expect("sealed").to_text()).expect("a key file");
-    home.store_tenants(vec![KnownTenant {
-        name: "Clinic A".to_owned(),
-        server: server.to_owned(),
-        trust: anchor().to_string(),
-        ca: None,
-    }])
-    .expect("the tenants");
+    home.store_tenants(vec![known(server)]).expect("the tenants");
     home
+}
+
+fn known(server: &str) -> KnownTenant {
+    KnownTenant { name: "Clinic A".to_owned(), server: server.to_owned(), trust: anchor().to_string(), ca: None }
 }
 
 /// What a dishonest server does to a request.
@@ -815,46 +814,228 @@ fn si_50_who_leaves_after_the_signatures_did_is_told_so() {
     assert!(outcome.handed_in.is_some() && folder.home().record().expect("readable").is_some());
 }
 
+/// What Windows prints for a service, as Windows 10 and Server 2019 do.
+fn service(state: &str, process: u32) -> Answer {
+    let text = format!(
+        "\r\nSERVICE_NAME: OwnRMMAgent \r\n        TYPE               : 10  WIN32_OWN_PROCESS  \r\n        STATE              \
+         : {state} \r\n                                (STOPPABLE, NOT_PAUSABLE, ACCEPTS_PRESHUTDOWN)\r\n        \
+         WIN32_EXIT_CODE    : 0  (0x0)\r\n        SERVICE_EXIT_CODE  : 0  (0x0)\r\n        CHECKPOINT         : \
+         0x0\r\n        WAIT_HINT          : 0x0\r\n        PID                : {process}\r\n        FLAGS              \
+         : \r\n"
+    );
+    Answer { code: 0, text }
+}
+
+fn value(text: &str) -> Answer {
+    let text = format!("\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\OwnRMMAgentState\r\n    State    REG_SZ    {text}\r\n\r\n");
+    Answer { code: 0, text }
+}
+
+fn says(process_id: u32, enforces: &str, trust: TrustAnchor) -> Box<AgentState> {
+    Box::new(AgentState { process_id, enforces: enforces.split('+').map(str::to_owned).collect(), trust })
+}
+
+const NO_VALUE: Answer = Answer { code: 1, text: String::new() };
+const NO_SERVICE: Answer = Answer { code: 1060, text: String::new() };
+
 #[test]
-fn si_54_the_agent_is_found_by_its_folders_and_by_its_service() {
-    let folder = Folder::new();
-    let (programs, state) = (folder.0.join("programs"), folder.0.join("state"));
-    let places = agents_places(|name| match name {
-        "ProgramFiles" => Some(programs.clone().into()),
-        "ProgramData" => Some(state.clone().into()),
-        _ => None,
-    });
-    for usual in [r"C:\Program Files", r"C:\ProgramData"] {
+fn si_54_the_agent_is_found_by_its_folders_its_service_and_its_word() {
+    let places = agents_places(|name| (name == "ProgramData").then(|| "elsewhere".into()));
+    for usual in [r"C:\Program Files", r"C:\ProgramData", "elsewhere"] {
         assert!(places.contains(&PathBuf::from(usual)), "{usual}");
     }
-    // The places of this test alone: a PC that runs it may have an agent.
-    let places: Vec<_> = places.into_iter().filter(|place| place.starts_with(&folder.0)).collect();
-    assert_eq!(places.len(), 2);
-    assert!(!is_traced(&places, || Some(1060)));
-    // The service is there, or nobody can say.
-    assert!(is_traced(&places, || Some(0)) && is_traced(&places, || Some(5)) && is_traced(&places, || None));
-    for place in [&programs, &state] {
-        fs::create_dir_all(place.join("OwnRMM")).expect("a folder");
-        assert!(is_traced(&places, || Some(1060)), "{}", place.display());
-        fs::remove_dir_all(place).expect("gone");
+    assert_eq!(judge(false, Some(&NO_VALUE), Some(&NO_SERVICE)), Here::NoAgent);
+    let denied = Answer { code: 5, text: String::new() };
+    let running = service("4  RUNNING", 4711);
+    let word = value(&says(4711, "script", anchor()).to_string());
+    for (folders, value, service) in [
+        (true, Some(&NO_VALUE), Some(&NO_SERVICE)),
+        (false, Some(&NO_VALUE), Some(&running)),
+        (false, Some(&NO_VALUE), Some(&denied)),
+        (false, Some(&NO_VALUE), None),
+        (false, Some(&denied), Some(&NO_SERVICE)),
+        (false, None, Some(&NO_SERVICE)),
+        // An agent whose service and folders have other names, and that is in the mode.
+        (false, Some(&word), Some(&NO_SERVICE)),
+    ] {
+        assert_eq!(judge(folders, value, service), Here::Silent, "{folders} {value:?} {service:?}");
     }
 }
 
 #[test]
-fn si_54_no_key_is_made_or_used_on_a_pc_that_the_agent_is_on() {
+fn si_74_the_word_counts_only_beside_the_process_that_runs_now() {
+    let state = says(4711, "script", anchor());
+    let word = value(&state.to_string());
+    let running = service("4  RUNNING", 4711);
+    assert_eq!(judge(true, Some(&word), Some(&running)), Here::Says(state.clone()));
+    // In another language the lines have other names and the same order.
+    let mut german = running.clone();
+    for (english, other) in
+        [("SERVICE_NAME", "DIENSTNAME"), ("STATE ", "STATUS"), ("TYPE", "TYP "), ("RUNNING", "LÄUFT")]
+    {
+        german.text = german.text.replace(english, other);
+    }
+    assert_eq!(judge(true, Some(&word), Some(&german)), Here::Says(state.clone()));
+
+    // A process that was killed, one that is starting or stopping, a stopped service, and one that Windows does not show.
+    let mut renamed = running.clone();
+    renamed.text = renamed.text.replace("OwnRMMAgent", "OwnRMMAgent2");
+    let mut short = running.clone();
+    short.text = short.text.replace("PID ", "PID;").replace("PID;               :", "PID");
+    for service in [
+        service("4  RUNNING", 4712),
+        service("2  START_PENDING", 4711),
+        service("3  STOP_PENDING", 4711),
+        service("1  STOPPED", 0),
+        service("7  PAUSED", 4711),
+        renamed,
+        short,
+        Answer { code: 5, ..running.clone() },
+        NO_SERVICE,
+    ] {
+        assert_eq!(judge(true, Some(&word), Some(&service)), Here::Silent, "{service:?}");
+    }
+    // Words in another form, two of them, and a Windows that is not where it belongs.
+    let two = Answer { code: 0, text: format!("{}{}", word.text, word.text) };
+    let binary = Answer { code: 0, text: word.text.replace("REG_SZ", "REG_EXPAND_SZ") };
+    for word in [value(""), value("yes"), value(&format!("{state} more")), two, binary, NO_VALUE] {
+        assert_eq!(judge(true, Some(&word), Some(&running)), Here::Silent, "{word:?}");
+    }
+}
+
+#[test]
+fn si_54_si_74_which_key_may_be_used_where() {
+    let known = vec![known("https://rmm.example.org")];
+    let other_root = TrustAnchor::new(id(9), key(KeyFamily::TenantRoot, 7).public_key(), 5).expect("an anchor");
+    let other_tenant = TrustAnchor::new(id(8), root().public_key(), 5).expect("an anchor");
+    let newer_line = TrustAnchor::new(id(9), root().public_key(), 6).expect("an anchor");
+    let refused = |here: &Here, wanted, tenants: &[KnownTenant]| match may_use(here, wanted, || Ok(tenants.to_vec())) {
+        Ok(()) => String::new(),
+        Err(End::Cannot(why)) => why,
+        Err(end) => panic!("{end:?}"),
+    };
+    for (here, tenants, words) in [
+        (Here::NoAgent, &known, ""),
+        (Here::Says(says(1, "script", anchor())), &known, ""),
+        (Here::Says(says(1, "protection+script", newer_line)), &known, ""),
+        (Here::Silent, &known, "does not say that it runs only signed"),
+        (Here::Elsewhere, &known, "Windows is not in C:\\Windows"),
+        (Here::Says(says(1, "protection", anchor())), &known, "does not check scripts"),
+        (Here::Says(says(1, "script", other_root)), &known, "does not know"),
+        (Here::Says(says(1, "script", other_tenant)), &known, "does not know"),
+        (Here::Says(says(1, "script", anchor())), &Vec::new(), "signing add-tenant"),
+    ] {
+        let why = refused(&here, KeyUse::Operator, tenants);
+        assert!(if words.is_empty() { why.is_empty() } else { why.contains(words) }, "{here:?}: {why}");
+        // The root key is never used beside an agent, whatever it says, or where nobody can tell.
+        assert_eq!(refused(&here, KeyUse::Root, tenants).is_empty(), here == Here::NoAgent);
+    }
+}
+
+#[test]
+fn si_54_no_key_is_made_or_used_beside_an_agent_that_is_silent() {
     let folder = Folder::new();
     let home = alices_home(&folder, "http://127.0.0.1:9");
-    let around = Surroundings { managed: || true, ..AROUND };
+    let around = Surroundings { here: || Here::Silent, ..AROUND };
     for command in
         [Command::Sign, Command::NewKey, Command::NewRoot(folder.0.join("root")), Command::Keys(folder.0.join("root"))]
     {
         let mut screen = Scripted::new([]);
         let Err(End::Cannot(why)) = carry_out(&mut screen, &around, &home, &command) else { panic!("it went on") };
-        assert!(why.contains("The OwnRMM agent is installed on this PC"));
+        assert!(why.contains("The OwnRMM agent is on this PC"));
         assert!(screen.questions.is_empty());
     }
     let mut screen = Scripted::new([]);
     assert_eq!(carry_out(&mut screen, &around, &home, &Command::Tenants), Ok(()), "looking is no harm");
+}
+
+#[test]
+fn si_74_windows_is_asked_only_where_nobody_else_can_have_put_its_programs() {
+    for usual in [r"C:\Windows", r"C:\WINDOWS", r"c:\windows"] {
+        assert!(is_usual(Some(usual.into())), "{usual}");
+    }
+    for other in [r"D:\Windows", r"C:\Windows\", r"C:\Users\bob\Windows", ""] {
+        assert!(!is_usual(Some(other.into())), "{other}");
+    }
+    assert!(!is_usual(None));
+    // Nothing was found, by a program that finds nothing at all.
+    let answer = |code| Some(Answer { code, text: String::new() });
+    assert_eq!(known_absent(answer(1), || answer(0)), answer(1));
+    assert_eq!(known_absent(answer(0), || panic!("there is no need")), answer(0));
+    for failed in [answer(1), None] {
+        assert_eq!(known_absent(answer(1), || failed), None);
+    }
+    // The real programs, on the machines that run this on Windows.
+    if cfg!(windows) {
+        let service = ask_windows("sc.exe", &["queryex", "EventLog"]).expect("sc.exe");
+        assert_eq!(service.code, 0);
+        assert!(running_process(&service.text, "EventLog").is_some_and(|process| process > 0), "{}", service.text);
+        assert_eq!(running_process(&service.text, "OwnRMMAgent"), None);
+        assert_eq!(ask_windows("sc.exe", &["queryex", "OwnRMM-no-such-service"]).expect("sc.exe").code, 1060);
+        let value = ask_windows("reg.exe", &["query", r"HKLM\SOFTWARE\OwnRMM-no-such-key", "/v", "State", "/reg:64"]);
+        assert_eq!(value.expect("reg.exe").code, 1);
+        // A machine that runs this may have an agent, and never one that says something to a test.
+        assert!(matches!(look(), Here::NoAgent | Here::Silent), "{:?}", look());
+    }
+}
+
+#[test]
+fn si_54_a_damaged_list_of_tenants_is_no_reason_against_a_pc_without_the_agent() {
+    let folder = Folder::new();
+    let home = folder.home();
+    home.make().expect("a folder");
+    fs::write(home.key_path().with_file_name("tenants.json"), "damaged").expect("written");
+    let mut screen = Scripted::new([Does::Hides(PASSPHRASE), Does::Hides(PASSPHRASE)]);
+    assert_eq!(new_key(&mut screen, &AROUND, &home, QUICK), Ok(()));
+    // Beside an agent it decides, and so it is needed.
+    let around = Surroundings { here: || Here::Says(says(1, "script", anchor())), ..AROUND };
+    let Err(End::Cannot(why)) = around.allow(&home, KeyUse::Operator) else { panic!("allowed") };
+    assert!(why.contains("Move it away"), "{why}");
+}
+
+thread_local! {
+    /// How often the tool still finds the PC in the mode.
+    static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A PC that is in the mode for the next `looks` looks, and has left it then.
+fn leaves_after(looks: u32) -> Surroundings {
+    LOOKS.set(looks);
+    let here = || {
+        let left = LOOKS.get();
+        LOOKS.set(left.saturating_sub(1));
+        if left > 0 { Here::Says(says(1, "script", anchor())) } else { Here::Silent }
+    };
+    Surroundings { here, ..AROUND }
+}
+
+#[test]
+fn si_74_a_pc_that_leaves_the_mode_meanwhile_gets_no_signature() {
+    // Before the secrets, before the passphrase, and after it was typed.
+    for looks in 1..4 {
+        let around = leaves_after(looks);
+        let folder = Folder::new();
+        let outcome = sign_on(Scripted::new(typed()), &around, vec![ok(&request()), DONE.to_owned()], &folder);
+        let Err(End::Cannot(why)) = outcome.end else { panic!("{looks}: {:?}", outcome.end) };
+        assert!(why.contains("Nothing was signed"), "{why}");
+        assert!(outcome.handed_in.is_none() && folder.home().record().expect("readable").is_none());
+        let asked = outcome.screen.questions.join("|");
+        assert_eq!(asked.contains("signing passphrase"), looks == 3, "{looks}: {asked}");
+    }
+    let folder = Folder::new();
+    let outcome = sign_on(Scripted::new(typed()), &leaves_after(4), vec![ok(&request()), DONE.to_owned()], &folder);
+    assert_eq!(outcome.end, Ok(()));
+    assert!(outcome.handed_in.is_some());
+
+    // The same for a new key: nothing is made.
+    for looks in 0..2 {
+        let folder = Folder::new();
+        let home = folder.home();
+        home.store_tenants(vec![known("https://rmm.example.org")]).expect("stored");
+        let mut screen = Scripted::new([Does::Hides(PASSPHRASE), Does::Hides(PASSPHRASE)]);
+        assert!(matches!(new_key(&mut screen, &leaves_after(looks), &home, QUICK), Err(End::Cannot(_))), "{looks}");
+        assert!(home.operator_key().is_err());
+    }
 }
 
 // ------------------------------------------------------------------------------------ keys, tenants and the lists
@@ -964,6 +1145,38 @@ fn download(folder: &Folder, envelope: &Envelope) -> String {
     let path = folder.0.join("download.json");
     fs::write(&path, serde_json::to_string(envelope).expect("json")).expect("written");
     path.display().to_string()
+}
+
+#[test]
+fn si_74_an_agent_that_appears_meanwhile_ends_the_use_of_the_root_key() {
+    thread_local! { static CLEAR: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    let here = || {
+        let left = CLEAR.get();
+        CLEAR.set(left.saturating_sub(1));
+        if left > 0 { Here::NoAgent } else { Here::Silent }
+    };
+    let around = Surroundings { here, ..AROUND };
+    // At the start, before the passphrase, and after it was typed.
+    for looks in 0..4 {
+        CLEAR.set(looks);
+        let folder = Folder::new();
+        let path = root_folder(&folder, None);
+        let does = [
+            Does::Types(""),
+            Does::Types("yes"),
+            Does::TypesOwned(operator_key_line(&alice().public_key())),
+            Does::Types("Alice"),
+            Does::Types(""),
+            Does::Types(""),
+            Does::Hides(PASSPHRASE),
+        ];
+        let mut screen = Scripted::new(does);
+        let end = carry_out(&mut screen, &around, &folder.home(), &Command::Keys(path.clone()));
+        assert_eq!(end.is_ok(), looks == 3, "{looks}: {end:?}");
+        assert_eq!(path.join("key-list.json").exists(), looks == 3, "{looks}");
+        let asked = screen.questions.iter().any(|question| question.contains("root key's passphrase"));
+        assert_eq!(asked, looks >= 2, "{looks}: {:?}", screen.questions);
+    }
 }
 
 #[test]

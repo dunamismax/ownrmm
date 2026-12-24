@@ -19,6 +19,7 @@ use serde_json::json;
 
 use super::authority::{flight, until, until_waiting};
 use super::client::Reply;
+use super::output_stream::step_up;
 use super::world::{Account, World, actions, detail_of};
 use super::*;
 use crate::entropy::new_id;
@@ -662,6 +663,219 @@ fn mt_164_the_tools_requests_are_limited_and_carry_the_origin() {
         }
         let reply = open(world, "0000-0000").await;
         assert_eq!((reply.status, error_code(&reply).as_str()), (429, "rate_limited"));
+        owned.stop().await;
+    });
+}
+
+/// A one-off script for the shop's two PCs, as the console asks for it.
+fn one_off(shop: &Shop) -> serde_json::Value {
+    json!({
+        "device_ids": shop.devices.iter().map(Id::as_str).collect::<Vec<_>>(),
+        "interpreter": "powershell",
+        "body": "Get-Content -; Write-Output marker-one-off",
+        "args": [],
+        "env": { "SERVICE": "Spooler" },
+        "secret_env": ["PASSWORD"],
+        "stdin": "bGluZQ",
+        "timeout_s": 77,
+        "output_cap_bytes": 1000,
+        "expires_in_s": 259_200,
+    })
+}
+
+async fn prepare_one_off(world: &World, shop: &Shop, cookie: &str, body: &serde_json::Value) -> Reply {
+    world.call("POST", &shop.path("signing-requests/ad-hoc"), Some(cookie), Some(&body.to_string())).await
+}
+
+#[test]
+fn mt_168_a_one_off_script_is_signed_without_a_library() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(bounds()).await else { return };
+        let world = &owned;
+        let shop = Shop::open(world).await;
+        let cookie = world.session(&shop.admin).await;
+        let reply = world.call("GET", &shop.path("scripts"), Some(&cookie), None).await;
+        let library = reply.text();
+        let before = world.tenant_audit(&shop.tenant, &shop.admin).await.len();
+
+        let reply = prepare_one_off(world, &shop, &cookie, &one_off(&shop)).await;
+        assert_eq!(reply.status, 201, "{}", reply.text());
+        let made: CreatedSigningRequest = serde_json::from_slice(&reply.body).expect("a signing request");
+
+        // The tool is shown all of it, and of the secret its name.
+        let view = opened(world, &made.code).await;
+        assert_eq!(view.body, "Get-Content -; Write-Output marker-one-off");
+        assert_eq!(view.env, BTreeMap::from([("SERVICE".to_owned(), "Spooler".to_owned())]));
+        assert_eq!(view.stdin.as_ref().map(|stdin| stdin.0.as_slice()), Some(b"line".as_slice()));
+        assert_eq!((view.timeout_s, view.output_cap_bytes, view.targets.len()), (77, 1000, 2));
+        let asked: Vec<_> = view.secrets.iter().map(|one| (one.name.as_str(), one.required)).collect();
+        assert_eq!(asked, [("PASSWORD", true)]);
+
+        // A secret that the job could not carry is refused at the hand-in.
+        let secret = |name: &str, value: String| BTreeMap::from([(name.to_owned(), value)]);
+        for wrong in [secret("PASSWORD", "x".repeat(4097)), secret("OTHER", "x".to_owned()), BTreeMap::new()] {
+            let mut signed = sign(&view, &made.code, 2, world.now_ms(), secrets());
+            signed.secrets = wrong;
+            assert_eq!(submit(world, &signed).await, (400, "signing_secret".to_owned()));
+        }
+        let signed = sign(&view, &made.code, 2, world.now_ms(), secrets());
+        assert_eq!(submit(world, &signed).await, (204, String::new()));
+
+        // MT-71, MT-168: running asks for a fresh proof again. Looking does not.
+        world.wall().advance_ms(301_000);
+        assert_eq!(world.call("POST", "/api/v1/session/activity", Some(&cookie), Some("{}")).await.status, 204);
+        assert_eq!(shop.state(world, &cookie, &made.id).await, Some(SigningRequestState::Signed));
+        let reply = shop.run(world, &cookie, &made.id).await;
+        assert_eq!((reply.status, error_code(&reply).as_str()), (403, "step_up_required"));
+        assert_eq!(world.tenant_audit(&shop.tenant, &shop.admin).await.len(), before);
+        step_up(world, &shop.admin, &cookie).await;
+        let reply = shop.run(world, &cookie, &made.id).await;
+        assert_eq!(reply.status, 201, "{}", reply.text());
+
+        // The jobs are ad-hoc jobs, with the record that an unsigned one leaves and the signer beside it.
+        let jobs: CreatedJobs = serde_json::from_slice(&reply.body).expect("jobs");
+        assert_eq!(jobs.jobs.len(), 2);
+        for job in &jobs.jobs {
+            assert_eq!((&job.tenant_script_version_id, &job.global_script_version_id), (&None, &None));
+        }
+        let entries = world.tenant_audit(&shop.tenant, &shop.admin).await;
+        let entries: Vec<_> = entries.iter().filter(|one| one.entry.action == "job.create").collect();
+        assert_eq!(entries.len(), 2);
+        let mut unsigned = one_off(&shop);
+        unsigned["request_id"] = json!(new_id().expect("an id").as_str());
+        unsigned["env"]["PASSWORD"] = json!("hunter22-secret");
+        let path = shop.path("jobs/ad-hoc");
+        assert_eq!(world.call("POST", &path, Some(&cookie), Some(&unsigned.to_string())).await.status, 201);
+        let all = world.tenant_audit(&shop.tenant, &shop.admin).await;
+        let plain = &all.last().expect("an entry").entry.detail;
+        let key_id = key(KeyFamily::Operator, 2).public_key().key_id();
+        for entry in entries {
+            assert_eq!(detail_of(entry, "signed_by"), Some(key_id.as_str()));
+            assert_eq!(entry.entry.detail.get("ad_hoc"), Some(&Value::Bool(true)));
+            let mut members: Vec<_> = entry.entry.detail.keys().collect();
+            members.retain(|name| *name != "signed_by");
+            assert_eq!(members, plain.keys().collect::<Vec<_>>());
+            for same in ["args", "body_sha256", "env", "interpreter", "output_cap_bytes", "secret_env", "timeout_s"] {
+                assert_eq!(entry.entry.detail[same], plain[same], "{same}");
+            }
+        }
+        // After a restart, the database alone answers with the same jobs (MT-164, item 5).
+        world.state().0.clock.advance_ms(30 * 60_000);
+        let again: CreatedJobs = serde_json::from_slice(&shop.run(world, &cookie, &made.id).await.body).expect("jobs");
+        assert_eq!(again.jobs.len(), 2);
+        assert!(again.jobs.iter().all(|job| jobs.jobs.iter().any(|one| one.id == job.id)));
+
+        // It is in no library, and neither the text nor the secret is in the log.
+        assert_eq!(world.call("GET", &shop.path("scripts"), Some(&cookie), None).await.text(), library);
+        let log = world.server.log.lines().join("\n");
+        assert!(!log.contains("marker-one-off") && !log.contains("hunter22"));
+        assert!(!world.database.audit_contains_substring("hunter22-secret").await);
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn mt_168_who_may_not_run_a_one_off_script_cannot_sign_or_run_one_either() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(bounds()).await else { return };
+        let world = &owned;
+        let shop = Shop::open(world).await;
+        let cookie = world.session(&shop.tech).await;
+        let refused = |reply: &Reply| (reply.status, error_code(reply));
+        let reply = prepare_one_off(world, &shop, &cookie, &one_off(&shop)).await;
+        assert_eq!(refused(&reply), (403, "permission_denied".to_owned()));
+
+        // An administrator who becomes a technician while the request waits, before and after the signatures.
+        for signed_before in [false, true] {
+            world.give(&shop.tenant, &shop.admin, &shop.tech, Role::TenantAdmin).await;
+            let cookie = world.session(&shop.tech).await;
+            let reply = prepare_one_off(world, &shop, &cookie, &one_off(&shop)).await;
+            assert_eq!(reply.status, 201, "{}", reply.text());
+            let made: CreatedSigningRequest = serde_json::from_slice(&reply.body).expect("a signing request");
+            let view = opened(world, &made.code).await;
+            let signed = sign(&view, &made.code, 2, world.now_ms(), secrets());
+            if signed_before {
+                assert_eq!(submit(world, &signed).await.0, 204);
+            }
+            world.give(&shop.tenant, &shop.admin, &shop.tech, Role::Technician).await;
+            assert_eq!(open(world, &made.code).await.status, 404);
+            assert_eq!(submit(world, &signed).await.0, 404);
+            let cookie = world.session(&shop.tech).await;
+            let reply = shop.run(world, &cookie, &made.id).await;
+            let expected = if signed_before { (403, "permission_denied") } else { (409, "signing_not_signed") };
+            assert_eq!(refused(&reply), (expected.0, expected.1.to_owned()));
+        }
+        let entries = world.tenant_audit(&shop.tenant, &shop.admin).await;
+        assert!(!actions(&entries).contains(&"job.create"));
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn mt_168_a_one_off_request_is_prepared_only_as_a_run_would_be_and_holds_no_secret() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(bounds()).await else { return };
+        let world = &owned;
+        let shop = Shop::open(world).await;
+        let cookie = world.session(&shop.admin).await;
+        type Change = fn(&mut serde_json::Value);
+        let wrong: [(&str, Change); 14] = [
+            ("a secret's value", |body| body["env"]["PASSWORD"] = json!("hunter22-secret")),
+            ("a request_id", |body| body["request_id"] = json!("77777777-7777-4777-8777-777777777771")),
+            ("a secret twice", |body| body["secret_env"] = json!(["PASSWORD", "PASSWORD"])),
+            ("a reserved secret", |body| body["secret_env"] = json!(["PATH"])),
+            ("a secret with no name", |body| body["secret_env"] = json!([""])),
+            ("names that Windows cannot tell apart", |body| body["secret_env"] = json!(["service"])),
+            ("too many names", |body| {
+                body["secret_env"] = json!((0..64).map(|n| format!("S{n}")).collect::<Vec<_>>());
+            }),
+            ("a reserved parameter", |body| body["env"] = json!({ "PATH": "x" })),
+            ("arguments for PowerShell", |body| body["args"] = json!(["one"])),
+            ("no device", |body| body["device_ids"] = json!([])),
+            ("no time", |body| body["timeout_s"] = json!(0)),
+            ("a NUL", |body| body["body"] = json!("a\u{0}b")),
+            ("a text that is too long", |body| body["body"] = json!("x".repeat(262_145))),
+            ("a standard input that is none", |body| body["stdin"] = json!("***")),
+        ];
+        for (what, change) in wrong {
+            let mut body = one_off(&shop);
+            change(&mut body);
+            let reply = prepare_one_off(world, &shop, &cookie, &body).await;
+            assert_eq!((reply.status, error_code(&reply).as_str()), (400, "bad_request"), "{what}");
+        }
+        let mut stranger = one_off(&shop);
+        stranger["device_ids"] = json!(["77777777-7777-4777-8777-777777777771"]);
+        assert_eq!(prepare_one_off(world, &shop, &cookie, &stranger).await.status, 404);
+        // Names of secrets that the audit entry cannot hold beside a parameter: as the unsigned route says too, at once.
+        let mut names = one_off(&shop);
+        names["env"] = json!((0..15).map(|n| (format!("E{n}"), "\\".repeat(2_000))).collect::<BTreeMap<_, _>>());
+        names["secret_env"] = json!((0..45).map(|n| format!("S{n}_{}", "N".repeat(123))).collect::<Vec<_>>());
+        let status = prepare_one_off(world, &shop, &cookie, &names).await.status;
+        assert_eq!(status, 400);
+        names["secret_env"] = json!(["PASSWORD"]);
+        assert_eq!(prepare_one_off(world, &shop, &cookie, &names).await.status, 201, "without them it fits");
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn pr_203_mt_168_a_text_that_fits_only_without_a_signature_is_refused_before_one() {
+    ownrmm_db::testing::run(async {
+        let frame = ownrmm_proto::intent::SIGNED_OFFER_BYTES + 20_000;
+        let Some(owned) = World::start(Bounds { channel_frame_bytes_to_agent: frame, ..bounds() }).await else {
+            return;
+        };
+        let world = &owned;
+        let shop = Shop::open(world).await;
+        let cookie = world.session(&shop.admin).await;
+        // A text that fits a frame only without a statement beside it.
+        let mut long = one_off(&shop);
+        long["body"] = json!("x".repeat(25_000));
+        assert_eq!(prepare_one_off(world, &shop, &cookie, &long).await.status, 400);
+        long["request_id"] = json!(new_id().expect("an id").as_str());
+        long["env"]["PASSWORD"] = json!("x");
+        let path = shop.path("jobs/ad-hoc");
+        assert_eq!(world.call("POST", &path, Some(&cookie), Some(&long.to_string())).await.status, 201);
         owned.stop().await;
     });
 }

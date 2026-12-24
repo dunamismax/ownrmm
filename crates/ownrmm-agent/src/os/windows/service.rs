@@ -889,10 +889,14 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
 
     report_service_status(status_handle, SERVICE_START_PENDING, NO_ERROR, 1, 15_000);
 
+    // `SI-74`, item 2: what another process left behind says nothing about this one. The key goes with it, so that nobody
+    // who opened it before it was protected still has it open.
+    super::state_value::forget();
     let exit_code = match run_service_body(&cfg, status_handle, ctrl_ptr, Arc::clone(&signal)) {
         Ok(()) => NO_ERROR,
         Err(_) => ERROR_ACCESS_DENIED,
     };
+    super::state_value::forget();
 
     report_service_status(status_handle, SERVICE_STOPPED, exit_code, 0, 0);
 
@@ -936,7 +940,8 @@ fn run_service_body(
         cfg.state_dir.join("enroll.token"),
         Arc::clone(&signal),
     )
-    .with_uninstall_context(cfg.service_name.clone(), exe_path);
+    .with_uninstall_context(cfg.service_name.clone(), exe_path)
+    .speaking_for_the_service();
     let mut agent = AgentLoop::open(loop_cfg, &driver).map_err(|_| CustodyError::Win32(1))?;
 
     // Execute any administrator-staged local identity reset (`PR-133`, `Q-55`) as `LocalSystem` before

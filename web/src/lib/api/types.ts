@@ -2190,6 +2190,48 @@ output_cap_bytes: number,
  */
 expires_in_s: number | null, };
 
+export type SignAdHocScriptRequest = { 
+/**
+ * Distinct active target device identifiers in this tenant (`1..=100`).
+ */
+device_ids: Array<string>, 
+/**
+ * Interpreter.
+ */
+interpreter: Interpreter, 
+/**
+ * Script body: at most 262,144 UTF-8 bytes, no NUL.
+ */
+body: string, 
+/**
+ * Positional arguments (must be empty for `powershell` and `cmd` on Windows, PR-135).
+ */
+args: Array<string>, 
+/**
+ * Public environment variables (none may use a PR-150 reserved name).
+ */
+env: { [key in string]: string }, 
+/**
+ * Names of the secret environment variables. None of them is in `env`.
+ */
+secret_env: Array<string>, 
+/**
+ * Optional standard input encoded as unpadded base64url (at most 65,536 decoded bytes, PR-71), or `null`.
+ */
+stdin: string | null, 
+/**
+ * Timeout in seconds (`1..=86,400`).
+ */
+timeout_s: number, 
+/**
+ * Output cap in bytes (`0..=262,144`).
+ */
+output_cap_bytes: number, 
+/**
+ * How long the queued jobs stay eligible in seconds (`60..=2,592,000`), or `null` for 24 hours.
+ */
+expires_in_s: number | null, };
+
 export type JobSummary = { 
 /**
  * The job's identifier.

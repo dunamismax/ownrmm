@@ -20,6 +20,7 @@ pub mod process;
 pub mod registry;
 pub mod remote_access;
 pub mod service;
+pub mod state_value;
 pub mod storage;
 pub mod trust;
 pub mod uninstall;

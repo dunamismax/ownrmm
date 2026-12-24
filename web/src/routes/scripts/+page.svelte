@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
@@ -295,10 +295,17 @@
 
 	function setSigning(found: TenantSigningInfo) {
 		signing = found;
-		if (canSignRuns(found, Date.now()) && runExpiresInS === '86400') {
-			runExpiresInS = String(SIGNED_EXPIRES_IN_S);
-		}
 	}
+
+	// A signed run waits three days for a PC and any other one day, until somebody types something else.
+	$effect(() => {
+		const [usual, other] = forSigning
+			? [String(SIGNED_EXPIRES_IN_S), '86400']
+			: ['86400', String(SIGNED_EXPIRES_IN_S)];
+		untrack(() => {
+			if (String(runExpiresInS) === other) runExpiresInS = usual;
+		});
+	});
 
 	// Initialize parameter values when the selected version changes.
 	$effect(() => {

@@ -82,6 +82,7 @@ import type {
 	RuleSummary,
 	RunAdHocScriptRequest,
 	RequireSignaturesRequest,
+	SignAdHocScriptRequest,
 	RunLibraryScriptRequest,
 	SaveRuleRequest,
 	ScriptInfo,
@@ -2091,6 +2092,23 @@ export class ApiClient {
 			allowStepUp: true,
 			actionLabel: 'prepare this script for signing',
 			submissionKey: `create-signing-request:${body.request_id}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Prepares a one-off script for the signing tool (MT-168). It saves nothing in a library, and starts nothing. */
+	createAdHocSigningRequest(
+		tenantId: string,
+		body: SignAdHocScriptRequest
+	): Promise<CreatedSigningRequest> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signing-requests/ad-hoc`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'prepare this script for signing',
+			submissionKey: `create-ad-hoc-signing-request:${tenantId}`,
 			tenantScoped: true
 		});
 	}

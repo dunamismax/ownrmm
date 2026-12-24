@@ -15,6 +15,26 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.6c2` closed on 2026-12-24
+
+- [x] **P4.6c2 · Sign on a managed PC, and sign a one-off script** · Track P, S, A, W · Depends on: P4.6c1 (closed)
+  - Spec: [signed-intent.md](spec/signed-intent.md) (SI-54, SI-74, SI-75), MT-164, MT-168; TM-17, TM-50. Verified on Windows lab machines. Touches: agent service, `ownrmm-cli signing`, signing requests, console.
+  - [x] The signing tool asks the agent on the same PC whether it enforces `script`, and makes or uses an operator's key only then. The answer comes from the agent itself, by a way that a standard user's program cannot stand in for (owner, 2026-12-23, Q-149). The commands of the root key still refuse on such a PC.
+    - Evidence: the commit that closes this step. `state_value.rs` in the agent, `here.rs` in the tool, and `si_54_…` and `si_74_…` in both and in `ownrmm-agent-core`. 24 steps on each of four Windows machines, as a standard user who was signed in there, gave the same result ([lab matrix, section 16](windows-lab-matrix.md#16-signing-on-a-pc-that-ownrmm-manages-p46c2)).
+  - [x] A one-off script can be signed without saving it to the library, with a page in the console for it (owner, 2026-12-23, Q-150).
+    - Evidence: `POST .../signing-requests/ad-hoc` and the form on the Jobs page. `mt_168_…` in `ownrmm-server` holds the roles, the proofs, the audit record and that every member reaches the PC. `web/e2e/signing-server.e2e.ts` signs one with the real tool in all five browser projects, and on the four Windows machines the real tool signed one on the managed PC that then ran it.
+  - Note (from `P4.6c1`): the rules are written and were read by somebody else: SI-74 (a volatile registry value that only `SYSTEM` and Administrators can write, compared with the running service's process) and SI-75 with MT-168 (`POST .../signing-requests/ad-hoc`). No code exists for either. The guide and the tool still say that a managed PC is no place for a key.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.6c2`)
+
+**2026-12-23 · Track O · Reviewed CI and removed macOS from it (owner's decision).**
+
+- The nightly macOS workflow is gone: nothing of OwnRMM runs there (Q-138). No other check, test, target or browser was dropped. A change to `site/` alone no longer starts the console's jobs, which read nothing of it.
+- The real-server suite set the pace: in 40 runs its job took 21 minutes in the middle and 27 at most. Each browser project now runs once on one of four runners, the console's other browser tests on three, and the site and the workspace rules have jobs of their own. The estimate for a whole run is 14 minutes, or 18 when the agent changes, against 21 in the middle and 28 at most.
+- Both cancelled runs had waited more than 20 minutes for Ubuntu packages from a slow mirror. `scripts/ci-install-browsers.sh` keeps those packages between runs and turns to another mirror after three minutes.
+- An independent reader found nothing that runs less, and three guards that the split had weakened. All three are repaired, and `test-ci-filter.sh` and a new web test fail if a browser project or a server test falls out of the split.
+- Two cases of `lifecycle.ps1` slept for a set time and then looked at the service. They now wait for what they are about, with a limit, and passed three times on Windows Server 2019. Not deployed (`Deploy: N/A`). **Next:** as in **Next step**, once the owner resumes runs.
+
 ## `P4.6c1` closed on 2026-12-24
 
 `P4.6c` was split. Its three criteria are here as they were, and hold. The two additions that the owner made on 2026-12-23 (Q-149, Q-150) are the criteria of `P4.6c2` in [BUILD.md](../BUILD.md).
