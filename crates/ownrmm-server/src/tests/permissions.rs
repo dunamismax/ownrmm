@@ -1027,7 +1027,10 @@ mod integration {
             assert!(platform.len() >= self.platform_len, "platform audit chain shrank");
             assert!(tenant_a_entries.len() >= self.tenant_a_len, "tenant audit chain shrank");
             let p_delta = platform[self.platform_len..].to_vec();
-            let t_delta = tenant_a_entries[self.tenant_a_len..].to_vec();
+            // The rule worker writes its own entries once a minute, whoever is walking: while signed-script mode is on
+            // it stops the rules that nobody signed.
+            let of_a_rule = |entry: &&StoredEntry| matches!(entry.entry.actor, AuditActor::Rule(_));
+            let t_delta = tenant_a_entries[self.tenant_a_len..].iter().filter(|e| !of_a_rule(e)).cloned().collect();
             self.platform_len = platform.len();
             self.tenant_a_len = tenant_a_entries.len();
             (p_delta, t_delta)
@@ -2057,7 +2060,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 129] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 132] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2181,6 +2184,9 @@ mod integration {
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/signature-withdrawals"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/signature-withdrawals/statements"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/signature-withdrawals"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/trust-changes"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/trust-changes/pcs"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/trust-changes"),
@@ -8434,6 +8440,59 @@ mod integration {
         assert!(serial > 1, "somebody stored one");
     }
 
+    /// Storing what was taken back (`MT-177`), for every member and proof. It can only stop something, and asks for none.
+    async fn walk_withdrawals(
+        world: &World,
+        tenant: &Id,
+        admin_account: &Account,
+        members: &mut [Member],
+        device: &Id,
+        audit: &mut AuditCursor,
+        store: Access,
+    ) {
+        use super::super::signature_withdrawals::file;
+        use ownrmm_proto::intent::{TakenBack, Withdrawal, Withdrawn};
+        let path = format!("/api/v1/tenants/{tenant}/signature-withdrawals");
+        assert_eq!(world.call("POST", &path, None, Some("{}")).await.status, 401);
+        let mut stored = 0;
+        for m in members.iter_mut() {
+            for proof in [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey] {
+                let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                let now_ms = world.now_ms();
+                let once = Withdrawn {
+                    statement_id: crate::entropy::new_id().expect("an id"),
+                    signed_ms: now_ms,
+                    expires_ms: now_ms + 60_000_000,
+                };
+                let withdrawal = Withdrawal {
+                    tenant_id: tenant.clone(),
+                    device_id: Some(device.clone()),
+                    every_pc: None,
+                    signed_ms: now_ms,
+                    withdrawn: TakenBack::Once(once),
+                };
+                let body = json!({ "file": file(&[withdrawal], 2) }).to_string();
+                let who = format!("signature.withdraw {} {proof:?}", m.account.email);
+                let r = world.call("POST", &path, Some(&s), Some(&body)).await;
+                let (p, t) = audit.delta(world, tenant, admin_account).await;
+                assert!(p.is_empty(), "{who}");
+                match gate_expect(store, m, proof) {
+                    GateExpect::Allow => {
+                        assert_eq!(r.status, 200, "{who}: {}", r.text());
+                        assert_eq!(actions(&t), ["signature.withdraw"], "{who}");
+                        assert_eq!(t[0].entry.actor, AuditActor::Operator(m.account.id.clone()));
+                        stored += 1;
+                    }
+                    expect => {
+                        assert_gate_refusal(&r, expect, &who);
+                        assert!(t.is_empty(), "{who}");
+                    }
+                }
+            }
+        }
+        assert!(stored > 0, "somebody stored one");
+    }
+
     /// The six routes of `MT-163` and `MT-164`, each with resources that exist, for every member and proof.
     #[allow(clippy::too_many_arguments)]
     async fn walk_signing_routes(
@@ -8555,12 +8614,18 @@ mod integration {
         let take_off = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/trust-changes/{device_id}/cancel");
         walk_trust_changes(world, tenant, admin_account, members, &device, audit, (store, take_off)).await;
 
-        // What the PCs say (MT-165, MT-174): four reads behind one row of the table, and never an entry.
+        let withdraw = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/signature-withdrawals");
+        walk_withdrawals(world, tenant, admin_account, members, &device, audit, withdraw).await;
+
+        // What the PCs say (MT-165, MT-174), and what was taken back (MT-177): six reads, and never an entry.
+        let taken_back = format!("/api/v1/tenants/{tenant}/signature-withdrawals");
         let one_mode = format!("/api/v1/tenants/{tenant}/devices/{device}/signed-mode");
         let changes = format!("/api/v1/tenants/{tenant}/trust-changes");
         for (path, route) in [
             (changes.clone(), "/api/v1/tenants/{tenant_id}/trust-changes"),
             (format!("{changes}/pcs"), "/api/v1/tenants/{tenant_id}/trust-changes/pcs"),
+            (taken_back.clone(), "/api/v1/tenants/{tenant_id}/signature-withdrawals"),
+            (format!("{taken_back}/statements"), "/api/v1/tenants/{tenant_id}/signature-withdrawals/statements"),
             (format!("/api/v1/tenants/{tenant}/signed-mode"), "/api/v1/tenants/{tenant_id}/signed-mode"),
             (one_mode, "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode"),
         ] {

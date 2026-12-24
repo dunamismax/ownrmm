@@ -76,7 +76,8 @@ fn change(root_seed: u8, serial: u64, signed_ms: u64, to: Option<u8>, hostname: 
 fn withdrawal(signer: u8, job_id: &Id, signed_ms: u64) -> Envelope {
     Withdrawal {
         tenant_id: Id::from_bytes(TENANT),
-        device_id: Id::from_bytes(DEVICE),
+        device_id: Some(Id::from_bytes(DEVICE)),
+        every_pc: None,
         signed_ms,
         withdrawn: TakenBack::Once(Withdrawn {
             statement_id: job_id.clone(),

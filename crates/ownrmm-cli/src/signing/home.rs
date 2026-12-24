@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use ownrmm_db::credentials::{KeyFile, KeyFileKind};
 use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex};
 use ownrmm_proto::intent::{
-    OpenedRequest, RuleSigningRequest, SignedTrigger, SigningRequest, SigningTarget, Target, TrustAnchor,
+    OpenedRequest, RuleSigningRequest, SignedTrigger, SigningRequest, SigningTarget, Target, TrustAnchor, Withdrawn,
 };
 use ownrmm_proto::json;
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,9 @@ struct SignedPc {
     device_id: Id,
     device_key: FixedBytes<32>,
     hostname: String,
+    /// When it was taken back (`SI-103`, item 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    taken_back_ms: Option<u64>,
 }
 
 /// One act of signing.
@@ -74,6 +77,9 @@ struct SignedAct {
     expires_ms: u64,
     /// A hash of what runs, without the secrets.
     runs: Sha256Hex,
+    /// The hash of the script's text, as the tool showed it. Not in what was signed before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script: Option<Sha256Hex>,
     pcs: Vec<SignedPc>,
 }
 
@@ -99,10 +105,92 @@ pub struct SignedRule {
     script: Sha256Hex,
     /// `schedule`, `enrollment` or `alert`.
     trigger: String,
-    /// When it was signed.
+    /// When it was signed: the latest time, if a clock was put back in between.
     pub signed_ms: u64,
     /// The end of the signature.
     pub ends_ms: u64,
+    /// The end of an earlier signature that ends later. A PC that never used this one still takes that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    earlier_ends_ms: Option<u64>,
+    /// When it was taken back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_back_ms: Option<u64>,
+}
+
+/// Something that was signed and can be taken back (`SI-101`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Good {
+    /// The tenant.
+    pub tenant_id: Id,
+    /// When it was signed.
+    pub signed_ms: u64,
+    /// Its end.
+    pub ends_ms: u64,
+    /// The hash of the script's text.
+    pub script: Option<Sha256Hex>,
+    /// What it is.
+    pub what: What,
+    /// Who signed it, when it is not from the tool's own record.
+    pub signer: Option<String>,
+    /// What the server calls it, when it is not from the tool's own record.
+    pub called: Option<String>,
+    /// When a rule was last taken back.
+    pub taken_back_ms: Option<u64>,
+}
+
+/// What was signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum What {
+    /// A script that runs once, on each of these PCs.
+    Run(Vec<GoodPc>),
+    /// A rule.
+    Rule {
+        /// The rule.
+        rule_id: Id,
+        /// What sets it off, in a word.
+        trigger: String,
+        /// The one PC that this statement names, if it names one.
+        names: Option<String>,
+    },
+}
+
+/// One PC of a run, with what takes its statement back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoodPc {
+    /// The PC.
+    pub device_id: Id,
+    /// Its name.
+    pub hostname: String,
+    /// The statement, with the later of each time where it was signed twice.
+    pub statement: Withdrawn,
+    /// When it was last taken back here.
+    pub taken_back_ms: Option<u64>,
+}
+
+/// Gives each statement for one run the latest times that any of these has for the same identifier and PC (`SI-101`, item 1),
+/// so that a PC does not forget it before the last of them has ended.
+pub fn widen(goods: &mut [Good]) {
+    let mut widest: BTreeMap<(Id, Id), (u64, u64)> = BTreeMap::new();
+    let pcs = |good: &mut Good| match &mut good.what {
+        What::Run(pcs) => std::mem::take(pcs),
+        What::Rule { .. } => Vec::new(),
+    };
+    let mut taken: Vec<Vec<GoodPc>> = goods.iter_mut().map(pcs).collect();
+    let of = |pc: &GoodPc| (pc.device_id.clone(), pc.statement.statement_id.clone());
+    for pc in taken.iter().flatten() {
+        let times = widest.entry(of(pc)).or_default();
+        *times = (times.0.max(pc.statement.signed_ms), times.1.max(pc.statement.expires_ms));
+    }
+    for (good, pcs) in goods.iter_mut().zip(&mut taken) {
+        for pc in pcs.iter_mut() {
+            if let Some((signed_ms, expires_ms)) = widest.get(&of(pc)) {
+                (pc.statement.signed_ms, pc.statement.expires_ms) = (*signed_ms, *expires_ms);
+            }
+        }
+        if let What::Run(into) = &mut good.what {
+            *into = std::mem::take(pcs);
+        }
+    }
 }
 
 /// What the tool remembers of what it signed. It holds no script and no secret.
@@ -122,6 +210,8 @@ pub struct Record {
 pub struct Remembered {
     /// How many of its PCs can still run the same thing from an earlier signature, and when the last of those ends.
     pub still_good: Option<(usize, u64)>,
+    /// For how many of those it was taken back.
+    pub taken_back: usize,
     /// The names that were another PC the last time, and when that was.
     pub other_pc: Vec<(String, u64)>,
 }
@@ -155,7 +245,7 @@ fn runs(request: &SigningRequest) -> Sha256Hex {
 }
 
 /// The kind of a trigger, as the record holds it.
-const fn trigger_kind(trigger: &SignedTrigger) -> &'static str {
+pub const fn trigger_kind(trigger: &SignedTrigger) -> &'static str {
     match trigger {
         SignedTrigger::Schedule(_) => "schedule",
         SignedTrigger::Enrollment {} => "enrollment",
@@ -187,7 +277,11 @@ impl Record {
     pub fn add_rule(&mut self, request: &RuleSigningRequest, signed_ms: u64) {
         let targets: Vec<&Target> = request.pcs.iter().flatten().map(|pc| &pc.target).collect();
         self.see(&request.tenant_id, &targets, signed_ms);
-        self.rules.retain(|rule| rule.tenant_id != request.tenant_id || rule.rule_id != request.rule_id);
+        let is_it = |rule: &SignedRule| rule.tenant_id == request.tenant_id && rule.rule_id == request.rule_id;
+        let before = self.rules.iter().position(is_it).map(|index| self.rules.remove(index));
+        // The latest time counts for whoever takes the rule back, also after a clock was put back.
+        let signed_ms = before.as_ref().map_or(signed_ms, |before| before.signed_ms.max(signed_ms));
+        let earlier_ms = before.as_ref().map(|before| before.earlier_ends_ms.unwrap_or(0).max(before.ends_ms));
         self.rules.push(SignedRule {
             tenant_id: request.tenant_id.clone(),
             rule_id: request.rule_id.clone(),
@@ -196,6 +290,8 @@ impl Record {
             trigger: trigger_kind(&request.trigger).to_owned(),
             signed_ms,
             ends_ms: request.signature_ends_ms,
+            earlier_ends_ms: earlier_ms.filter(|ends_ms| *ends_ms > request.signature_ends_ms),
+            taken_back_ms: before.and_then(|before| before.taken_back_ms).filter(|back_ms| *back_ms >= signed_ms),
         });
         let over = self.rules.len().saturating_sub(RULES);
         self.rules.drain(..over);
@@ -238,7 +334,7 @@ impl Record {
     pub fn about(&self, request: &SigningRequest, now_ms: u64) -> Remembered {
         let runs = runs(request);
         let mut good = BTreeSet::new();
-        let mut last_end = 0;
+        let (mut last_end, mut taken_back) = (0, BTreeSet::new());
         for act in &self.acts {
             if act.tenant_id == request.tenant_id && act.runs == runs && act.expires_ms > now_ms {
                 for pc in &act.pcs {
@@ -253,12 +349,94 @@ impl Record {
                     {
                         good.insert(pc.device_key.0);
                         last_end = last_end.max(act.expires_ms);
+                        if pc.taken_back_ms.is_some() {
+                            taken_back.insert(pc.device_key.0);
+                        }
                     }
                 }
             }
         }
         let other_pc = self.other_pcs(&request.tenant_id, request.targets.iter().map(|one| &one.target));
-        Remembered { still_good: (!good.is_empty()).then_some((good.len(), last_end)), other_pc }
+        Remembered {
+            still_good: (!good.is_empty()).then_some((good.len(), last_end)),
+            taken_back: taken_back.len(),
+            other_pc,
+        }
+    }
+
+    /// What can still run by what was signed here, the newest first (`SI-101`, item 1).
+    pub fn still_good(&self, now_ms: u64) -> Vec<Good> {
+        let mut goods: Vec<Good> = Vec::new();
+        for act in self.acts.iter().filter(|act| act.expires_ms > now_ms) {
+            let pc = |pc: &SignedPc| GoodPc {
+                device_id: pc.device_id.clone(),
+                hostname: pc.hostname.clone(),
+                statement: Withdrawn {
+                    statement_id: pc.job_id.clone(),
+                    signed_ms: act.signed_ms,
+                    expires_ms: act.expires_ms,
+                },
+                taken_back_ms: pc.taken_back_ms,
+            };
+            goods.push(Good {
+                tenant_id: act.tenant_id.clone(),
+                signed_ms: act.signed_ms,
+                ends_ms: act.expires_ms,
+                script: act.script,
+                what: What::Run(act.pcs.iter().map(pc).collect()),
+                signer: None,
+                called: None,
+                taken_back_ms: None,
+            });
+        }
+        for rule in &self.rules {
+            let ends_ms = rule.ends_ms.max(rule.earlier_ends_ms.unwrap_or(0));
+            if ends_ms > now_ms {
+                let (rule_id, trigger) = (rule.rule_id.clone(), rule.trigger.clone());
+                goods.push(Good {
+                    tenant_id: rule.tenant_id.clone(),
+                    signed_ms: rule.signed_ms,
+                    ends_ms,
+                    script: Some(rule.script),
+                    what: What::Rule { rule_id, trigger, names: None },
+                    signer: None,
+                    called: Some(rule.name.clone()),
+                    taken_back_ms: rule.taken_back_ms,
+                });
+            }
+        }
+        goods.sort_by_key(|good| std::cmp::Reverse(good.signed_ms));
+        widen(&mut goods);
+        goods
+    }
+
+    /// The latest time at which this rule was signed here.
+    pub fn rule_signed_ms(&self, tenant_id: &Id, rule_id: &Id) -> Option<u64> {
+        let is_it = |rule: &&SignedRule| rule.tenant_id == *tenant_id && rule.rule_id == *rule_id;
+        self.rules.iter().find(is_it).map(|rule| rule.signed_ms)
+    }
+
+    /// Notes what was taken back, and when.
+    pub fn take_back(&mut self, tenant_id: &Id, what: &What, back_ms: u64) {
+        match what {
+            What::Run(pcs) => {
+                let of_tenant = self.acts.iter_mut().filter(|act| act.tenant_id == *tenant_id);
+                for signed in of_tenant.flat_map(|act| &mut act.pcs) {
+                    let is_it =
+                        |pc: &GoodPc| pc.device_id == signed.device_id && pc.statement.statement_id == signed.job_id;
+                    if pcs.iter().any(is_it) {
+                        signed.taken_back_ms = Some(back_ms);
+                    }
+                }
+            }
+            What::Rule { rule_id, .. } => {
+                for rule in &mut self.rules {
+                    if rule.tenant_id == *tenant_id && rule.rule_id == *rule_id {
+                        rule.taken_back_ms = Some(back_ms);
+                    }
+                }
+            }
+        }
     }
 
     /// How many names and how many signed PCs it holds.
@@ -277,6 +455,7 @@ impl Record {
             device_id: one.target.device_id.clone(),
             device_key: one.target.device_key,
             hostname: one.target.hostname.clone(),
+            taken_back_ms: None,
         });
         let pcs = pcs.collect();
         self.acts.push(SignedAct {
@@ -284,6 +463,7 @@ impl Record {
             signed_ms,
             expires_ms: request.expires_ms,
             runs: runs(request),
+            script: Some(Sha256Hex::of(request.body.as_bytes())),
             pcs,
         });
         while self.acts.len() > 1 && self.acts.iter().map(|act| act.pcs.len()).sum::<usize>() > SIGNED_PCS {
@@ -323,6 +503,11 @@ impl Home {
     #[cfg(test)]
     pub fn at(folder: PathBuf) -> Self {
         Self(folder)
+    }
+
+    /// The file of what is taken back at this time (`SI-103`).
+    pub fn taken_back_path(&self, back_ms: u64) -> PathBuf {
+        self.0.join(format!("taken-back-{back_ms}.json"))
     }
 
     /// The operator's key file.
@@ -416,6 +601,15 @@ impl Home {
             OpenedRequest::Run(run) => record.add(run, signed_ms),
             OpenedRequest::Rule(rule) => record.add_rule(rule, signed_ms),
         }
+        self.store_record(&record)
+    }
+}
+
+impl Home {
+    /// Notes what was taken back, if there is a record of it here.
+    pub fn note_taken_back(&self, tenant_id: &Id, what: &What, back_ms: u64) -> Result<(), Problem> {
+        let Some(mut record) = self.record()? else { return Ok(()) };
+        record.take_back(tenant_id, what, back_ms);
         self.store_record(&record)
     }
 }

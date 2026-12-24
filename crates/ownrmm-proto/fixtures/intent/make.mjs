@@ -480,10 +480,22 @@ back('for another tenant', 'wrong_tenant', { ...withdrawal, tenant_id: OTHER_TEN
 back('made up by the server', 'unknown_signer', withdrawal, { envelope: seal(mallory, 'withdrawal', withdrawal) });
 back('signed in the future', 'signed_in_future', { ...withdrawal, signed_ms: NOW + 11 * MINUTE });
 back('a script used as one', 'malformed', withdrawal, { envelope: signed(statement) });
+const signedAt = (signed_ms) => ({ ...withdrawal, withdrawn: { statement_id: JOB, signed_ms, expires_ms: signed_ms + DAY } });
+back('of a statement that was signed 10 minutes later', 'ok', signedAt(NOW + 10 * MINUTE));
+back('of a statement from the future', 'malformed', signedAt(NOW + 10 * MINUTE + 1));
 const ruleBack = { ...withdrawal, withdrawn: { rule_id: OTHER_JOB, signed_ms: NOW - 5 * DAY } };
 back('of a rule', 'ok', ruleBack);
 back('of a rule that was signed 10 minutes later', 'ok', { ...ruleBack, withdrawn: { rule_id: OTHER_JOB, signed_ms: NOW + 10 * MINUTE } });
 back('of a rule from the future', 'malformed', { ...ruleBack, withdrawn: { rule_id: OTHER_JOB, signed_ms: NOW + 10 * MINUTE + 1 } });
+const everywhere = { ...without(ruleBack, 'device_id'), every_pc: true };
+back('of a rule on every PC', 'ok', everywhere);
+back('of a rule on every PC, for another tenant', 'wrong_tenant', { ...everywhere, tenant_id: OTHER_TENANT });
+back('of a rule on every PC, signed in the future', 'signed_in_future', { ...everywhere, signed_ms: NOW + 11 * MINUTE });
+back('of a rule on every PC, by nobody on the list', 'unknown_signer', everywhere, { envelope: seal(mallory, 'withdrawal', everywhere) });
+back('of a rule on no PC', 'malformed', without(ruleBack, 'device_id'));
+back('of a rule on every PC and on one', 'malformed', { ...ruleBack, every_pc: true });
+back('of a rule on not every PC', 'malformed', { ...everywhere, every_pc: false });
+back('of a statement on every PC', 'malformed', { ...without(withdrawal, 'device_id'), every_pc: true });
 back('of a rule and a statement', 'malformed', { ...ruleBack, withdrawn: { ...withdrawal.withdrawn, rule_id: OTHER_JOB } });
 
 // --- A trust change (SI-7, SI-8). `highest_serial` is that of the last one the PC accepted. ---

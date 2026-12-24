@@ -380,7 +380,11 @@ pub struct Withdrawal {
     /// The tenant.
     pub tenant_id: Id,
     /// The PC the statement was for. It carries no name: a renamed PC still accepts it.
-    pub device_id: Id,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<Id>,
+    /// Or `true`: every PC of the tenant, also one that joins later (`SI-100`). For a rule only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub every_pc: Option<bool>,
     /// When the withdrawal was signed, by the signer's clock.
     pub signed_ms: u64,
     /// What it takes back.
@@ -404,10 +408,16 @@ impl Withdrawal {
     }
 
     fn is_valid(&self) -> bool {
-        match &self.withdrawn {
-            TakenBack::Once(once) => life_is_valid(once.signed_ms, once.expires_ms, STATEMENT_LIFE_MS),
-            // Two operators' clocks may differ. A time far ahead would bar the rule for good.
-            TakenBack::Rule(rule) => rule.signed_ms <= self.signed_ms.saturating_add(SIGNER_CLOCK_MS),
+        let is_past = |signed_ms: u64| signed_ms <= self.signed_ms.saturating_add(SIGNER_CLOCK_MS);
+        match (&self.device_id, self.every_pc, &self.withdrawn) {
+            // Two operators' clocks may differ. A time far ahead would fill a ledger for good, or bar a rule.
+            (Some(_), None, TakenBack::Once(once)) => {
+                life_is_valid(once.signed_ms, once.expires_ms, STATEMENT_LIFE_MS) && is_past(once.signed_ms)
+            }
+            (Some(_), None, TakenBack::Rule(rule)) | (None, Some(true), TakenBack::Rule(rule)) => {
+                is_past(rule.signed_ms)
+            }
+            _ => false,
         }
     }
 
@@ -635,7 +645,7 @@ pub fn check_withdrawal(envelope: &Envelope, pc: &Pc<'_>) -> Result<Withdrawal, 
     if withdrawal.tenant_id != *pc.anchor.tenant_id() {
         return Err(Refusal::WrongTenant);
     }
-    if withdrawal.device_id != *pc.device_id {
+    if withdrawal.device_id.as_ref().is_some_and(|device_id| device_id != pc.device_id) {
         return Err(Refusal::WrongDevice);
     }
     pc.clocks.check_signed(withdrawal.signed_ms)?;

@@ -133,6 +133,11 @@ pub(crate) enum Place {
     AlertRoute,
     /// 13: a per-route alert delivery row (`alert_deliveries`, MT-95, MT-136; after `AlertRoute`).
     AlertDelivery,
+    /// 13: what an operator took back (`signature_withdrawals`, MT-95, MT-176; after the alerts that a stopped rule opens).
+    SignatureWithdrawal,
+    /// 13: what a device said about it (`signature_withdrawal_devices`, MT-95, MT-176), guarded by the row of `Device` at
+    /// place 11.
+    SignatureWithdrawalDevice,
     /// 13: one time a rule was set off (`rule_occurrences`, MT-95, MT-149; the last of place 13).
     RuleOccurrence,
     /// An operator's e-mail address, which is no row: the wait of an insert, or of a change, at the unique
@@ -205,6 +210,8 @@ impl Held {
             | Place::SiteOfflineMember
             | Place::AlertRoute
             | Place::AlertDelivery
+            | Place::SignatureWithdrawal
+            | Place::SignatureWithdrawalDevice
             | Place::Rule
             | Place::RuleOccurrence
             | Place::TenantScript

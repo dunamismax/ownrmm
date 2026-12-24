@@ -640,6 +640,26 @@ impl TestDatabase {
         let _ = connection.close().await;
     }
 
+    /// Fills a tenant's withdrawals (`MT-176`) with as many rules as are missing to `count`.
+    ///
+    /// # Panics
+    ///
+    /// If the insert fails.
+    pub async fn fill_signature_withdrawals(&self, tenant: &ownrmm_proto::encoding::Id, count: u32) {
+        let mut connection = self.connect_as_superuser(true).await;
+        let statement = format!(
+            "INSERT INTO app.signature_withdrawals
+                 (id, tenant_id, rule_id, withdrawn_signed_at, ends_at, statement, key_id, signed_at, stored_at, stored_by)
+             SELECT gen_random_uuid(), '{tenant}', gen_random_uuid(), now(), now() + interval '1 day', '{{}}', repeat('0', 16),
+                    now(), now() - n * interval '1 second', (SELECT id FROM app.operators LIMIT 1)
+             FROM generate_series(1, {count} - (SELECT count(*) FROM app.signature_withdrawals WHERE tenant_id = '{tenant}')) AS n",
+        );
+        if let Err(error) = sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut connection).await {
+            panic!("filling the withdrawals failed: {}", crate::Error::from(error));
+        }
+        let _ = connection.close().await;
+    }
+
     async fn change_one_row(&self, statement: String) {
         let mut connection = self.connect_as_superuser(true).await;
         match sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut connection).await {

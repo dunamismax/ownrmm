@@ -38,6 +38,11 @@ ON AN OPERATOR'S OWN PC (docs/signing.md)
   sign           Sign a script that was prepared in the console. Asks for the code the console shows,
                  shows everything that will run and where, and asks for your passphrase.
 
+  signing take-back [<file>]
+                 Take back a signature that is still good: a script that has not run, or a rule. Writes a file
+                 for the console. <file> is the console's file of what is signed, for a signature that this
+                 tool did not make.
+
   signing new-key
                  Make your signing key on this PC, and print the line for whoever holds the root key.
   signing show-key

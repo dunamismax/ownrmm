@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.rules\n             SET signed_high_at = greatest(signed_high_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d27ca0498f768c02cf7ebdcd5e01b0ab3fe2f8bd26651542d4e85083c1070837"
+}

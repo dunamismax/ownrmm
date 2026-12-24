@@ -726,3 +726,44 @@ Recorded 2026-12-24. A root holder signs with the real tool on a Windows PC of t
 - `stale_serial` was not seen on a PC and rests on the tests. A used `replace_root` no longer has a trusted signer, and a used `leave` is older than the mark of the PC that joins again, so another check always refused first.
 - The tool's own refusals (a wrong clock, a file from another key, an agent beside it) rest on its tests, not on this run.
 - ARM64 has no lab machine.
+
+## 20. A signature taken back, from the tool to the PC (`P4.6s2`)
+
+Recorded 2026-12-24. An operator takes back scripts and a rule with the real tool on a Windows PC, against the real server and against one that lies and has a copy of everything that was signed.
+
+**Answer.** On Windows 10, Windows 11 and Server 2019 the PC refused what was taken back from the moment it had the withdrawal, also after a restart, and again after its record was lost. **Until then what was taken back still ran:** the lying server held two withdrawals back, and ran a script and a rule that the operator had already taken back. The tool, the console and the guide say so.
+
+- **How it was run.** Clean machines with Defender on. The tool ran first, before anything else was put on the machine: no agent, no Visual C++ package and no `vcruntime140.dll`. Then the lab build (`dev-ca`, `0.2.0`) was installed from its package with the trust line, and the tool went on beside the agent (section 16), in a real console. The server, its migration `0026`, the tool and the agent were the code as it was committed.
+- **How it was counted.** As in section 15: Windows' event 4688 for every process whose parent is `ownrmm-agent.exe`, without `conhost.exe`, and a file that each script wrote its name to. Both agreed.
+
+| Windows | Build | Checks | Processes, and those that should have run |
+| --- | --- | --- | --- |
+| Windows 10 Pro `22H2` | `19045.6466` | 54 of 54 | 5 of 5 |
+| Windows 11 Pro `26H2` | `26300.10253` | 54 of 54 | 5 of 5 |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 54 of 54, one on a second look | 5 of 5 |
+
+The second look: a rule whose signer leaves the list is stopped at the server's next pass, within a minute. On Server 2019 the count of the audit entries came 3 seconds after the new list, and the pass 10 seconds after it.
+
+| What was done | What happened |
+| --- | --- |
+| The tool on the clean machine makes a key, and is asked to take something back | It said that nothing it signed is still good |
+| The operator signs three scripts and a rule for every PC while the PC is away. The server's statements are copied | |
+| The tool takes back the rule and two scripts from its own record, and the third from the console's file, which was falsified: one entry with a changed signature, one with a name full of control characters | It left out the entry that nobody on the list had signed, and showed the characters as `<U+202E>` and `<U+001B>` |
+| The four files are uploaded | The server stopped the rule with an alert, cancelled the three jobs, and said that no PC has any of it yet |
+| The lying server sends a withdrawal with one bit changed at four places, the same bytes as a trust change and as a key list, and withdrawals for another PC, by nobody on the list and for another tenant | `bad_signature` four times, `malformed` twice, `wrong_device`, `unknown_signer`, `wrong_tenant`. The PC had taken nothing back |
+| It keeps the withdrawals of one script and of the rule to itself, and offers both | **Both ran** |
+| It passes on the withdrawal of another script, twice, and offers that script twice | Accepted twice; `withdrawn` twice |
+| It passes on the withdrawal of the rule, and offers the rule as another job | `withdrawn`. `trust show` on the PC named the rule |
+| The PC gets the honest server | It had all four withdrawals at once, and the console said so |
+| A script is taken back while it runs | It ended within 1.5 seconds of the upload, and its process was gone |
+| The operator signs the rule again. The lying server repeats the old withdrawal, then the old signature, then the new one | Accepted; `withdrawn`; it ran |
+| Windows restarts. The lying server offers what was taken back | `withdrawn`, and for the rule `superseded`, because a newer signature had run |
+| The PC's record is damaged, and an administrator starts a new one | The honest server sent all five withdrawals again, and `trust show` had them |
+| The signer leaves the list | The console named nobody as the signer of the withdrawals, and the rule stopped |
+
+### Limits
+
+- A PC that a withdrawal reaches after weeks, a PC that joins later, a full record and the limit of 10,000 rest on the tests.
+- The tool asked the agent for its place a few seconds after the PC had joined the mode. In one trial it asked sooner and refused to sign, because the agent had not said yet that it runs only signed scripts. That is the safe side; the next try worked.
+- Nobody but the person who built it has followed the guide for this. `P1.10` has that test.
+- ARM64 has no lab machine.

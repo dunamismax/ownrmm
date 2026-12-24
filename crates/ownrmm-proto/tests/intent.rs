@@ -230,7 +230,7 @@ fn si_30_every_vector_gets_the_answer_that_the_other_implementation_wrote() {
         assert_eq!(got, case["expect"].as_str().expect("text"), "{name}");
         *answers.entry(got).or_default() += 1;
     }
-    assert_eq!(answers.values().sum::<usize>(), 293);
+    assert_eq!(answers.values().sum::<usize>(), 303);
     // Every reason that does not need a used statement, and every bound member, is among them.
     let reasons: BTreeSet<&str> = answers.keys().map(|answer| answer.split(':').next().unwrap_or(answer)).collect();
     for reason in [
@@ -288,7 +288,8 @@ fn si_20_this_crate_writes_and_signs_the_same_bytes_as_the_other_implementation(
 
     let taken_back = Withdrawal {
         tenant_id: from(&vectors["withdrawal"]["tenant_id"]),
-        device_id: from(&vectors["withdrawal"]["device_id"]),
+        device_id: Some(from(&vectors["withdrawal"]["device_id"])),
+        every_pc: None,
         signed_ms: from(&vectors["withdrawal"]["signed_ms"]),
         withdrawn: TakenBack::Once(Withdrawn::from(&statement(&vectors))),
     };

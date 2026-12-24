@@ -521,7 +521,8 @@ fn si_14_si_29_a_job_that_waited_is_judged_by_what_holds_now() {
             let now = machine.wall();
             let withdrawal = Withdrawal {
                 tenant_id: Id::from_bytes(TENANT),
-                device_id: Id::from_bytes(DEVICE),
+                device_id: Some(Id::from_bytes(DEVICE)),
+                every_pc: None,
                 signed_ms: now,
                 withdrawn: TakenBack::Once(Withdrawn { statement_id: job(1), signed_ms: now, expires_ms: now + HOUR }),
             };

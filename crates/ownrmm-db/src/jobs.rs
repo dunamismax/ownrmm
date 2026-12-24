@@ -2739,7 +2739,6 @@ impl TenantTx {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
         self.held.check_unknown_key(Place::Device)?;
         let job_uuid = convert::uuid(job)?;
-        let operator_uuid = convert::uuid(by_operator)?;
 
         // `jobs.device_id` is immutable: read it unlocked so we can lock Device (place 11) before Job (place 12).
         let Some(device_uuid) = sqlx::query_scalar!(
@@ -2761,7 +2760,20 @@ impl TenantTx {
         )
         .fetch_optional(&mut *self.tx)
         .await?;
+        self.cancel_job_of(device_uuid, job_uuid, by_operator, now_ms).await
+    }
 
+    /// The rest of [`TenantTx::cancel_job`], for a job of a device whose row is held.
+    pub(crate) async fn cancel_job_of(
+        &mut self,
+        device_uuid: Uuid,
+        job_uuid: Uuid,
+        by_operator: &Id,
+        now_ms: u64,
+    ) -> Result<CancelJobOutcome, Error> {
+        self.held.require_exclusive(Place::Device, device_uuid)?;
+        let operator_uuid = convert::uuid(by_operator)?;
+        let job = &convert::id(job_uuid);
         let Some(row) = self.lock_job_for_device(device_uuid, job_uuid).await? else {
             return Ok(CancelJobOutcome::NotFound);
         };

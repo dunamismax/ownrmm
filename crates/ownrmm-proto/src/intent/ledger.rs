@@ -149,6 +149,12 @@ impl Ledger {
         self.entries.is_empty()
     }
 
+    /// How many statements for one run were taken back, or belonged to a job that ended without a process (`SI-106`).
+    #[must_use]
+    pub fn taken_back(&self) -> usize {
+        self.entries.values().filter(|entry| entry.withdrawn).count()
+    }
+
     /// Drops what the signed floor says has been over for a day (`SI-27`): a signer's clock can have put the floor that
     /// far ahead (`SI-25`). No other clock may be given here.
     pub fn forget_ended(&mut self, signed_floor_ms: u64) {

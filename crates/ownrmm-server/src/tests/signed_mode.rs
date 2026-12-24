@@ -72,8 +72,11 @@ impl Pc {
         (KeyList::read(&keys.key_list, &anchor).expect("the list as it was signed").serial(), framed.seq)
     }
 
-    pub(super) async fn expect_list(&mut self, shop: &Shop) {
-        assert_eq!(self.list(shop).await.0, 5);
+    /// The tenant's first list comes next. Gives the frame's `seq`, which its answer names.
+    pub(super) async fn expect_list(&mut self, shop: &Shop) -> u64 {
+        let (serial, seq) = self.list(shop).await;
+        assert_eq!(serial, 5);
+        seq
     }
 
     /// That nothing else is on its way: the next thing that comes is the answer to a frame that this PC may not send.
@@ -268,7 +271,11 @@ fn mt_165_si_38_each_pc_is_counted_as_what_it_said_last() {
             assert!(lists <= 1, "one at a time");
             assert_eq!(all(world, &shop, &cookie).await, expected, "{report:?}");
             let mut again = Pc::connect(world, &shop, 0, &[SIGNED_MODE_FEATURE]).await;
-            if wanted { again.expect_list(&shop).await } else { again.silent().await }
+            if wanted {
+                again.expect_list(&shop).await;
+            } else {
+                again.silent().await;
+            }
         }
 
         // MT-165, item 4: a query is refused, and another tenant's device is not found.

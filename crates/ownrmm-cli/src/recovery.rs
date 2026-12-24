@@ -538,14 +538,15 @@ pub(crate) fn restore_quarantine_db() -> ExitCode {
         Ok(report) => {
             println!(
                 "Restored database sanitized: sessions_voided={} ceremonies_voided={} setup_tokens_voided={} \
-                 jobs_lost={} tenants_with_lost_jobs={} trust_changes_dropped={} partitions_changed={} \
-                 expired_output_rows_deleted={}",
+                 jobs_lost={} tenants_with_lost_jobs={} trust_changes_dropped={} \
+                 signed_rules_disabled={} partitions_changed={} expired_output_rows_deleted={}",
                 report.sessions_voided,
                 report.ceremonies_voided,
                 report.setup_tokens_voided,
                 report.jobs_lost,
                 report.tenants_with_lost_jobs,
                 report.trust_changes_dropped,
+                report.signed_rules_disabled,
                 report.partitions_changed,
                 report.expired_output_rows_deleted,
             );
@@ -657,6 +658,12 @@ fn print_blockers(readiness: &RestoreReadinessReport) {
         eprintln!(
             "BLOCKED  waiting_trust_changes={} (run `ownrmm-cli restore quarantine-db` first)",
             readiness.waiting_trust_changes
+        );
+    }
+    if readiness.enabled_signed_rules > 0 {
+        eprintln!(
+            "BLOCKED  enabled_signed_rules={} (run `ownrmm-cli restore quarantine-db` first)",
+            readiness.enabled_signed_rules
         );
     }
 }

@@ -47,7 +47,7 @@ impl Act {
 /// `ownrmm-cli signing leave <folder>`: takes PCs out of signed-script mode.
 pub fn leave(screen: &mut dyn Screen, around: &Surroundings, folder: &Path) -> Result<(), End> {
     let (file, tenant_id) = opened(screen, folder)?;
-    let confirmed_ms = right_time(screen, around)?;
+    let confirmed_ms = right_time(screen, around, WRONG_TIME)?;
     sign(screen, around, folder, (&file, &tenant_id, confirmed_ms), &Act::Leave)
 }
 
@@ -70,7 +70,7 @@ pub fn replace_root(screen: &mut dyn Screen, around: &Surroundings, folder: &Pat
                 new.display()
             )
         })?;
-    let now_ms = right_time(screen, around)?;
+    let now_ms = right_time(screen, around, WRONG_TIME)?;
     signed_by_now(&list, now_ms)?;
     if list.expires_ms() <= now_ms {
         return Err(
@@ -98,16 +98,27 @@ fn opened(screen: &mut dyn Screen, folder: &Path) -> Result<(KeyFile, Id), End> 
     Ok((file, tenant_id))
 }
 
-/// Shows this PC's time, and goes on only when somebody says that it is right (`SI-94`, item 3).
-fn right_time(screen: &mut dyn Screen, around: &Surroundings) -> Result<u64, End> {
+const WRONG_TIME: &str =
+    "Set this PC's clock right first. A change that is signed with a wrong clock can be used at a wrong time.";
+
+/// Shows this PC's time, and goes on only when somebody says that it is right (`SI-94`, item 3). `otherwise` says what to do.
+pub fn right_time(screen: &mut dyn Screen, around: &Surroundings, otherwise: &str) -> Result<u64, End> {
     let now_ms = (around.now_ms)();
     screen.print(&format!("This PC's clock says {}. The tool has nothing to compare it with.", moment(now_ms)))?;
-    if agrees(screen, "Is that the right time?")? {
-        Ok(now_ms)
-    } else {
-        Err("Set this PC's clock right first. A change that is signed with a wrong clock can be used at a wrong time."
-            .into())
+    if agrees(screen, "Is that the right time?")? { Ok(now_ms) } else { Err(otherwise.into()) }
+}
+
+/// Whether the clock still says what somebody said yes to: a time within the hours that a person may read.
+pub fn still_that_time(confirmed_ms: u64, now_ms: u64) -> Result<(), End> {
+    if now_ms < confirmed_ms || now_ms > confirmed_ms.saturating_add(READING_MS) {
+        return Err(format!(
+            "You said that it was {}, and this PC's clock now says {}. Look at the clock and start again. Nothing was signed.",
+            moment(confirmed_ms),
+            moment(now_ms)
+        )
+        .into());
     }
+    Ok(())
 }
 
 /// A list beside a root key is a second witness of the time (`SI-94`, item 3).
@@ -337,14 +348,7 @@ fn sign(
 
     // The time of the signature is that of now, and not of when somebody began to read.
     let now_ms = (around.now_ms)();
-    if now_ms < confirmed_ms || now_ms > confirmed_ms.saturating_add(READING_MS) {
-        return Err(format!(
-            "You said that it was {}, and this PC's clock now says {}. Look at the clock and start again. Nothing was signed.",
-            moment(confirmed_ms),
-            moment(now_ms)
-        )
-        .into());
-    }
+    still_that_time(confirmed_ms, now_ms)?;
     let serial = earlier.next_serial(now_ms)?;
     let expires_ms = now_ms.saturating_add(days * DAY_MS);
     warnings.extend(warn_of_names(&chosen, known.iter().chain(&left_out)));

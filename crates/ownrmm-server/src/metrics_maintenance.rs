@@ -128,6 +128,21 @@ async fn erase_trust_changes(state: &Shared) {
     }
 }
 
+/// Drops the withdrawals that are of no more use (`MT-176`, item 4), as [`erase_trust_changes`] does.
+async fn drop_signature_withdrawals(state: &Shared) {
+    for _ in 0..10 {
+        match cross_tenant::drop_signature_withdrawals(&state.db).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) => {
+                let kind = format!("{:?}", error.kind());
+                state.log.warn("signature_withdrawals_sweep_failed", &[("kind", Logged::Text(&kind))]);
+                break;
+            }
+        }
+    }
+}
+
 async fn drain_rollup_batches(
     state: &Shared,
     stop: &watch::Receiver<bool>,
@@ -136,6 +151,7 @@ async fn drain_rollup_batches(
     let max_batches = state.bounds.metric_rollup_max_batches_per_pass.max(1);
     // Every 15 minutes, beside the rollups.
     erase_trust_changes(state).await;
+    drop_signature_withdrawals(state).await;
     let mut total_hours = 0u32;
     let mut total_rows = 0u32;
     let mut total_missing = 0u32;

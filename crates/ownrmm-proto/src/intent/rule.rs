@@ -266,11 +266,12 @@ impl RuleStatement {
     ) -> Result<RuleRun, Refusal> {
         let entry = pc.ledger.rules().get(&self.rule_id);
         if let Some(entry) = entry {
+            // What was taken back covers every older statement, and says so (`SI-100`, item 2).
+            if entry.withdrawn && self.signed_ms <= entry.signed_ms {
+                return Err(Refusal::Withdrawn);
+            }
             if self.signed_ms < entry.signed_ms {
                 return Err(Refusal::Superseded);
-            }
-            if entry.withdrawn && self.signed_ms == entry.signed_ms {
-                return Err(Refusal::Withdrawn);
             }
         }
         if pc.on_probation {
@@ -525,6 +526,11 @@ impl RuleRuns {
 
     pub(super) fn holds(&self, run: &RuleRun) -> bool {
         self.0.get(&run.rule_id).is_some_and(|entry| entry.holds(run))
+    }
+
+    /// The rules whose signature was taken back here, and up to which time (`SI-106`).
+    pub fn taken_back(&self) -> impl Iterator<Item = (&Id, u64)> {
+        self.0.iter().filter(|(_, entry)| entry.withdrawn).map(|(rule_id, entry)| (rule_id, entry.signed_ms))
     }
 
     /// How many rules it knows.

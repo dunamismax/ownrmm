@@ -25,6 +25,7 @@ mod queue;
 mod recovery;
 mod remote_access;
 mod rules;
+mod signature_withdrawals;
 mod signed_rules;
 mod signing;
 mod trust;
@@ -77,6 +78,8 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "rule_occurrences",
     "rule_statements",
     "rules",
+    "signature_withdrawal_devices",
+    "signature_withdrawals",
     "site_offline_members",
     "sites",
     "tags",
@@ -113,6 +116,7 @@ pub(crate) const PLATFORM_TABLES: &[&str] = &[
 /// The functions of the spec's section 7: the complete list of `SECURITY DEFINER` functions (MT-35).
 pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_device_tenant",
+    "x_drop_signature_withdrawals",
     "x_due_alert_delivery",
     "x_due_alert_delivery_attempts",
     "x_due_job_expiry",
@@ -404,6 +408,14 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                  (id, tenant_id, device_id, kind, serial, signed_at, expires_at, root_key, statement, stored_at, stored_by)
              VALUES ('{trust_change}', '{tenant}', '{device}', 'leave', 1, now(), now() + interval '1 day', sha256(''),
                      '{{}}', now(), '{ADMIN}');
+         INSERT INTO app.signature_withdrawals
+                 (id, tenant_id, device_id, statement_id, withdrawn_signed_at, ends_at, statement, key_id, signed_at,
+                  stored_at, stored_by)
+             VALUES ('{withdrawal}', '{tenant}', '{device}', '{job}', now(), now() + interval '1 day', '{{}}',
+                     repeat('a', 16), now(), now(), '{ADMIN}');
+         INSERT INTO app.signature_withdrawal_devices
+                 (id, tenant_id, withdrawal_id, device_id, answered_at, reason)
+             VALUES ('{withdrawal_device}', '{tenant}', '{withdrawal}', '{device}', now(), 'no_time');
          INSERT INTO app.device_patch_outcomes
                  (id, tenant_id, device_id, outcome_id, operation, update_id, revision, state, started_at,
                   started_source, changed_at, changed_source, licence_accepted, first_received_at, last_received_at)
@@ -488,6 +500,8 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         patch_update = t(0x2f),
         trust = t(0x30),
         trust_change = t(0x32),
+        withdrawal = t(0x33),
+        withdrawal_device = t(0x34),
     );
     must(admin, &sql).await;
 }

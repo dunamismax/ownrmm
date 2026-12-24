@@ -15,6 +15,26 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.6s2` closed on 2026-12-24
+
+- [x] **P4.6s2 · Finish the signing tool** · Track P, S, W · Depends on: P4.6s1 (closed), P4.6b1 (closed)
+  - Spec: [signed-intent.md](spec/signed-intent.md), sections 11 and 15; SI-21, SI-53. Touches: `ownrmm-cli`, signing requests, console.
+  - [x] The tool takes back a statement (SI-21) from its own record or from the statement itself, never from what the server says about it, and the frame of `P4.6b1` (`trust.withdraw`) carries it.
+    - Evidence: the commit that closes this step. `ownrmm-cli signing take-back` (`crates/ownrmm-cli/src/signing/take_back.rs`, SI-100 to SI-106), 17 tests against a file that lies, judged by the check and the ledger of a PC. The server stores and sends it (migration `0026`, MT-176 to MT-178, PR-208, 11 tests over real sockets), and `web/e2e/signing-server.e2e.ts` goes from the real tool through the console to the PC's connection. 54 checks each on Windows 10 Pro, Windows 11 Pro and Server 2019 with an honest and a lying server and Defender on, all as they should be, one of them on a second look ([lab matrix, section 20](windows-lab-matrix.md#20-a-signature-taken-back-from-the-tool-to-the-pc-p46s2)).
+  - [x] It runs on Windows 11 with nothing else installed (Windows 10: done in `P4.6s1`).
+    - Evidence: on a clean Windows 11 Pro `26300.10253` with no agent, no Visual C++ package and no `vcruntime140.dll`, the tool made a key and took part in every signature and withdrawal of section 20. The same on Windows 10 Pro and Server 2019.
+  - The third criterion, a person who did not build it with the guide and a clock (R-17), moved to `P1.10` word for word and is open there.
+  - A rule's signature (note of `P4.6d1`) is taken back with one withdrawal for every PC, and not one for each: nobody could have signed for a PC that joins later, and the tool would have had to believe the server's list of PCs (SI-100). The honest server sends it also to PCs that join the mode later.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.6s2`)
+
+**2026-12-24 · Tracks P, A · Closed `P4.6d1 · Judge a signed rule on the PC`, and split `P4.6d`.**
+
+- One signature can now cover a schedule, an onboarding script or an alert's script until an end date. The PC checks each run by itself: the script and its parameters, the PC, the times, how often, and the end. It needs no list of time zones, because the signature carries the offsets from UTC. A server that invents an alert or an enrollment gets no more runs than were signed.
+- A run needs the server's clock and the PC's own to agree within 10 minutes, and what was used stays used however a clock is moved. A lying server and moved clocks got no other run on Windows 10, 11 and Server 2019, with Defender on: Windows logged 10 processes on each PC, and a signature allowed all 10 ([lab matrix, section 17](windows-lab-matrix.md#17-a-rule-signed-once-p46d1)).
+- The first independent reader found 1 critical and 9 major faults in the rules, before the code. The worst: an onboarding script that is signed again every half year could have run twice on every PC. The second read the code and found no way for a hostile server alone, and 1 major fault: a new record that is started while the PC's clock is behind gave a used slot back. All are corrected, and each of the 11 changes to the code that no test had noticed is noticed now.
+- **Nobody can sign a rule yet,** so a tenant in the mode still gets nothing from its schedules: `P4.6d2` builds the tool's, the server's and the console's half, and its rules are written. Raised `Q-160` and `Q-161`. The owner kept both defaults the same day. Not deployed (`Deploy: N/A`). **Next:** `P4.6d2`.
+
 ## `P4.6b2` closed on 2026-12-24
 
 - [x] **P4.6b2 · Trust changes from far away** · Track P, S, A, W · Depends on: P4.6b1 (closed)

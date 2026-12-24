@@ -20,8 +20,8 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    inventory, jobs, library, operators, policy_api, remote_access, rules, setup, signed_mode, signin, signing,
-    signing_rules, sites, stream, tenants, trust_changes,
+    inventory, jobs, library, operators, policy_api, remote_access, rules, setup, signature_withdrawals, signed_mode,
+    signin, signing, signing_rules, sites, stream, tenants, trust_changes,
 };
 
 /// The methods a route may take.
@@ -543,6 +543,25 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/trust-changes/{device_id}/cancel",
             action(Action::ChangeTenantSettings),
             trust_changes::cancel,
+        ),
+        // What operators took back (MT-177).
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/signature-withdrawals",
+            action(Action::CancelJob),
+            signature_withdrawals::list,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/signature-withdrawals/statements",
+            action(Action::CancelJob),
+            signature_withdrawals::statements,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/signature-withdrawals",
+            action(Action::CancelJob),
+            signature_withdrawals::store,
         ),
         route(Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel", action(Action::CancelJob), jobs::cancel),
         route(

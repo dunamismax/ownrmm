@@ -21,25 +21,25 @@ use super::*;
 use crate::rule_worker::run_rule_pass;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-const FEATURES: [&str; 3] = [START_GRANT_FEATURE, SIGNED_MODE_FEATURE, SIGNED_JOB_FEATURE];
+pub(super) const FEATURES: [&str; 3] = [START_GRANT_FEATURE, SIGNED_MODE_FEATURE, SIGNED_JOB_FEATURE];
 
 fn bounds() -> Bounds {
     Bounds { rule_sweep_interval: std::time::Duration::from_secs(3600), ..super::signed_mode::bounds() }
 }
 
-fn read<T: serde::de::DeserializeOwned>(reply: &Reply) -> T {
+pub(super) fn read<T: serde::de::DeserializeOwned>(reply: &Reply) -> T {
     serde_json::from_slice(&reply.body).unwrap_or_else(|error| panic!("{error}: {}", reply.text()))
 }
 
 /// A shop, and the operator who looks after its rules.
-struct Bench {
-    world: World,
-    shop: Shop,
-    admin: String,
+pub(super) struct Bench {
+    pub(super) world: World,
+    pub(super) shop: Shop,
+    pub(super) admin: String,
 }
 
 impl Bench {
-    async fn open() -> Option<Self> {
+    pub(super) async fn open() -> Option<Self> {
         let world = World::start(bounds()).await?;
         world.wall().stop();
         let shop = Shop::open(&world).await;
@@ -47,13 +47,13 @@ impl Bench {
         Some(Self { world, shop, admin })
     }
 
-    async fn ask(&self, method: &str, rest: &str, body: Option<&Value>) -> Reply {
+    pub(super) async fn ask(&self, method: &str, rest: &str, body: Option<&Value>) -> Reply {
         let body = body.map(Value::to_string);
         self.world.call(method, &self.shop.path(rest), Some(&self.admin), body.as_deref()).await
     }
 
     /// A rule that is switched off.
-    async fn rule(&self, name: &str, trigger: Value, target: Value) -> RuleSummary {
+    pub(super) async fn rule(&self, name: &str, trigger: Value, target: Value) -> RuleSummary {
         let body = json!({
             "name": name, "library": "tenant", "script_version_id": self.shop.plain_version.as_str(), "parameters": {},
             "trigger": trigger, "target": target, "cooldown_s": 3_600, "cutoff_runs": 5, "late_limit_s": 3_600,
@@ -65,20 +65,20 @@ impl Bench {
     }
 
     /// A schedule whose slot was `minutes` ago.
-    fn daily(&self, minutes: u64) -> Value {
+    pub(super) fn daily(&self, minutes: u64) -> Value {
         json!({
             "kind": "schedule", "local_minute": (self.world.now_ms() / 60_000 - minutes) % 1_440, "time_zone": "UTC",
             "weekdays": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"],
         })
     }
 
-    async fn prepare(&self, rule: &RuleSummary, days: u32) -> Reply {
+    pub(super) async fn prepare(&self, rule: &RuleSummary, days: u32) -> Reply {
         let body = json!({ "revision": rule.revision, "days": days });
         self.ask("POST", &format!("rules/{}/signing-requests", rule.id), Some(&body)).await
     }
 
     /// What the tool is shown for a code.
-    async fn opened(&self, code: &str) -> RuleSigningRequest {
+    pub(super) async fn opened(&self, code: &str) -> RuleSigningRequest {
         let body = json!({ "code": code }).to_string();
         let reply = self.world.call("POST", "/api/v1/signing/open", None, Some(&body)).await;
         assert_eq!(reply.status, 200, "{}", reply.text());
@@ -88,7 +88,13 @@ impl Bench {
         }
     }
 
-    async fn submit(&self, view: &RuleSigningRequest, code: &str, signer: u8, signed_ms: u64) -> (u16, String) {
+    pub(super) async fn submit(
+        &self,
+        view: &RuleSigningRequest,
+        code: &str,
+        signer: u8,
+        signed_ms: u64,
+    ) -> (u16, String) {
         let code = SigningCode::parse(code).expect("a code");
         let signed = view.sign(&key(KeyFamily::Operator, signer), &code, signed_ms).expect("signs");
         let body = serde_json::to_string(&signed).expect("JSON");
@@ -96,12 +102,12 @@ impl Bench {
         (reply.status, if reply.status == 204 { String::new() } else { error_code(&reply) })
     }
 
-    async fn use_it(&self, rule: &Id, request: &Id) -> Reply {
+    pub(super) async fn use_it(&self, rule: &Id, request: &Id) -> Reply {
         self.ask("POST", &format!("rules/{rule}/sign"), Some(&json!({ "request_id": request.as_str() }))).await
     }
 
     /// The whole way of a signature, by the technician's key.
-    async fn signed(&self, rule: &RuleSummary, days: u32) -> RuleSummary {
+    pub(super) async fn signed(&self, rule: &RuleSummary, days: u32) -> RuleSummary {
         let made: CreatedSigningRequest = read(&self.prepare(rule, days).await);
         let view = self.opened(&made.code).await;
         assert_eq!(self.submit(&view, &made.code, 2, self.world.now_ms()).await, (204, String::new()));
@@ -110,16 +116,16 @@ impl Bench {
         read::<RuleInfo>(&reply).summary
     }
 
-    async fn show(&self, rule: &Id) -> RuleSummary {
+    pub(super) async fn show(&self, rule: &Id) -> RuleSummary {
         read::<RuleInfo>(&self.ask("GET", &format!("rules/{rule}"), None).await).summary
     }
 
-    async fn require(&self) {
+    pub(super) async fn require(&self) {
         let reply = self.ask("PUT", "signed-mode", Some(&json!({ "required": true }))).await;
         assert_eq!(reply.status, 200, "{}", reply.text());
     }
 
-    async fn pass(&self) -> crate::rule_worker::RulePassReport {
+    pub(super) async fn pass(&self) -> crate::rule_worker::RulePassReport {
         run_rule_pass(&self.world.state().0).await
     }
 

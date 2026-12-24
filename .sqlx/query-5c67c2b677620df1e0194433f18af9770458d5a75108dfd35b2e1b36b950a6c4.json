@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM app.signature_withdrawal_devices\n                 WHERE tenant_id = $1 AND withdrawal_id = $2 AND (mark_ms IS NULL OR NOT $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5c67c2b677620df1e0194433f18af9770458d5a75108dfd35b2e1b36b950a6c4"
+}

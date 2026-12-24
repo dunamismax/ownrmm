@@ -9,6 +9,8 @@ import type {
 	ScriptInfo,
 	ScriptVersionInfo,
 	SessionInfo,
+	SignatureWithdrawalInfo,
+	SignatureWithdrawalsPage,
 	SigningKeyListInfo,
 	SigningRequestState,
 	StoredTrustChanges,
@@ -16,9 +18,10 @@ import type {
 	TenantSignedModeInfo,
 	TenantSigningInfo,
 	TrustChangeInfo,
-	TrustChangesPage
+	TrustChangesPage,
+	WithdrawnSignatures
 } from '../src/lib/api/types.ts';
-import { NEVER_SAID, NO_CHANGES, NO_PCS } from './lib/signed-mode.ts';
+import { NEVER_SAID, NO_CHANGES, NOTHING_TAKEN_BACK, NO_PCS } from './lib/signed-mode.ts';
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
 // Signing on the scripts page (P4.6s, MT-163, MT-164) against made-up answers: who may sign, a list that
@@ -160,6 +163,7 @@ async function mount(
 		return json(route, fake.signing);
 	});
 	await page.route(`${BASE}/trust-changes`, (route) => json(route, NO_CHANGES));
+	await page.route(`${BASE}/signature-withdrawals`, (route) => json(route, NOTHING_TAKEN_BACK));
 	const prepared = (route: Route, path: string) => {
 		fake.sent.push({ path, method: 'POST', body: route.request().postDataJSON() });
 		return json(
@@ -694,6 +698,124 @@ test('MT-174, MT-175: trust changes are carried, listed by the PC that said so, 
 	await page.reload({ waitUntil: 'networkidle' });
 	await expect(panel.getByRole('button', { name: 'Download the file of PCs' })).toBeVisible();
 	await expect(panel.getByLabel('Upload signed changes')).toHaveCount(0);
+});
+
+test('MT-177, SI-105: what was taken back is stored, and only the PCs say who has it', async ({
+	page
+}) => {
+	const seen = watch(page);
+	await mount(page, signing(keyList(Date.now() + 180 * DAY)));
+	const second = '99999999-9999-4999-8999-999999999999';
+	const taken = (edit: Partial<SignatureWithdrawalInfo>): SignatureWithdrawalInfo => ({
+		id: REQUEST,
+		device_id: null,
+		job_id: null,
+		rule_id: SCRIPT,
+		name: '<b>Nightly</b>',
+		withdrawn_signed_ms: Date.now() - DAY,
+		ends_ms: Date.now() + 90 * DAY,
+		signed_ms: Date.now() - DAY,
+		signer: 'Ada',
+		key_id: '0123456789abcdef',
+		stored_ms: Date.now(),
+		accepted: 1,
+		pending: 1,
+		outside: 2,
+		pending_pcs: [{ device_id: DEVICE, hostname: 'RECEPTION-1', reason: 'no_room' }],
+		...edit
+	});
+	let shown: SignatureWithdrawalsPage = NOTHING_TAKEN_BACK;
+	const asked: string[] = [];
+	const sent: string[] = [];
+	await page.route(`${BASE}/signature-withdrawals**`, (route) => {
+		if (route.request().method() === 'GET') {
+			asked.push(new URL(route.request().url()).search);
+			return json(route, shown);
+		}
+		const { file } = route.request().postDataJSON() as { file: string };
+		sent.push(file);
+		if (file === 'not one') {
+			return refused(route, 400, 'withdrawals_file', 'This file takes back no signature.');
+		}
+		return json(route, {
+			stored: 2,
+			over: 1,
+			no_such_pc: 0,
+			cancelled_jobs: 1,
+			rules: [
+				{ rule_id: SCRIPT, name: '<b>Nightly</b>', outcome: 'stopped' },
+				{ rule_id: second, name: null, outcome: 'unknown' }
+			]
+		} satisfies WithdrawnSignatures);
+	});
+	await page.route(`${BASE}/signature-withdrawals/statements`, (route) =>
+		json(route, { file: '{"format":1}', statements: 3, left_out: 4 })
+	);
+	await page.goto('/scripts', { waitUntil: 'networkidle' });
+	const panel = page.getByTestId('taken-back');
+	await expect(panel).toContainText('A PC refuses the script only once it has the withdrawal.');
+	await expect(panel.locator('[data-withdrawal]')).toHaveCount(0);
+	const arriving = page.waitForEvent('download');
+	await panel.getByRole('button', { name: 'Download what is signed' }).click();
+	expect((await arriving).suggestedFilename()).toBe('signed-statements.json');
+	await expect(panel.getByRole('status')).toHaveText(
+		'The file has 3 signatures. 4 more did not fit.'
+	);
+
+	const upload = (text: string) =>
+		panel.getByLabel('Upload what was taken back').setInputFiles({
+			name: 'taken-back-1.json',
+			mimeType: 'application/json',
+			buffer: Buffer.from(text)
+		});
+	await upload('not one');
+	await expect(panel.getByRole('alert')).toHaveText('This file takes back no signature.');
+	const left = taken({
+		id: second,
+		rule_id: null,
+		device_id: DEVICE,
+		job_id: SCRIPT,
+		name: 'LAB-2',
+		signer: null,
+		outside: 0
+	});
+	shown = { items: [taken({}), left], next_cursor: second };
+	await upload('signed');
+	const stored = panel.getByTestId('stored-withdrawals');
+	await expect(stored).toContainText('Stored. Each PC gets it as soon as it is connected.');
+	await expect(stored).toContainText('1 job was cancelled here.');
+	await expect(stored).toContainText('1 of what the file takes back had ended already.');
+	await expect(stored.getByRole('listitem')).toHaveText([
+		'<b>Nightly</b> is stopped. It needs a new signature to run again.',
+		'This server does not know the rule. Its PCs are told all the same.'
+	]);
+	const rule = panel.locator(`[data-withdrawal="${REQUEST}"]`);
+	await expect(rule).toContainText('The rule <b>Nightly</b>');
+	await expect(rule).toContainText('1 of 2 PCs have it');
+	await expect(rule).toContainText('2 PCs are not in signed-script mode and check no signature.');
+	await expect(rule).toContainText('RECEPTION-1: remembers too many rules already');
+	const run = panel.locator(`[data-withdrawal="${second}"]`);
+	await expect(run).toContainText('A script on LAB-2');
+	await expect(run).toContainText('Take it back once more with another key.');
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `taken back, ${scheme}`);
+	}
+	shown = {
+		items: [taken({ id: DEVICE, pending: 0, pending_pcs: [], outside: 0 })],
+		next_cursor: null
+	};
+	await panel.getByRole('button', { name: 'Show older ones' }).click();
+	await expect(panel.locator('[data-withdrawal]')).toHaveCount(3);
+	await expect(panel.locator(`[data-withdrawal="${DEVICE}"]`)).toContainText('1 PC has it');
+	expect(asked.at(-1)).toBe(`?after=${second}`);
+	expect(sent).toEqual(['not one', 'signed']);
+	expect(seen.errors.filter((error) => !error.includes('400'))).toEqual([]);
+
+	// A technician may take back too. Whoever only reads does not see it.
+	await mount(page, signing(keyList(Date.now() + 180 * DAY)), 'technician');
+	await page.reload({ waitUntil: 'networkidle' });
+	await expect(panel.getByLabel('Upload what was taken back')).toBeVisible();
 });
 
 test('MT-165, SI-38: a device page says what the PC said last, and shows no key', async ({

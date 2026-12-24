@@ -188,6 +188,8 @@ pub enum RuleStopReason {
     SignatureEnded,
     /// Its signature is no longer good: the signer's key is not on the tenant's list, or it does not fit the rule any more.
     SignatureRefused,
+    /// An operator took its signature back (`MT-178`).
+    SignatureWithdrawn,
 }
 
 impl RuleStopReason {
@@ -206,6 +208,7 @@ impl RuleStopReason {
             Self::NotSigned => "not_signed",
             Self::SignatureEnded => "signature_ended",
             Self::SignatureRefused => "signature_refused",
+            Self::SignatureWithdrawn => "signature_withdrawn",
         }
     }
 
@@ -222,6 +225,7 @@ impl RuleStopReason {
             Self::NotSigned,
             Self::SignatureEnded,
             Self::SignatureRefused,
+            Self::SignatureWithdrawn,
         ]
         .into_iter()
         .find(|reason| reason.as_str() == text)
@@ -254,6 +258,21 @@ pub struct RuleRecord {
     pub updated_ms: u64,
     /// The signature that covers it (`MT-169`). It is of the definition above: a change of that takes it away.
     pub signature: Option<RuleSignature>,
+}
+
+/// What became of a rule whose signature was taken back, with its name (`MT-177`, item 3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleWithdrawal {
+    /// It ran by that signature, and is stopped.
+    Stopped(String),
+    /// It was not enabled. If it had a signature, that is gone.
+    Dropped(String),
+    /// It is enabled and had no signature. It stays so.
+    Unsigned(String),
+    /// It has a later signature, which stays.
+    Later(String),
+    /// There is no such rule here.
+    Unknown,
 }
 
 /// What is known of a rule's signature without its statements (`MT-169`).
@@ -1664,6 +1683,58 @@ impl TenantTx {
             self.stop_locked_rule(&found, reason, None, None, now_ms).await?;
         }
         Ok(reason)
+    }
+
+    /// Locks these rules, before the first of them is stopped (`MT-95`): the alert of a stop comes after every rule.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], or a database error.
+    pub async fn lock_rules(&mut self, rules: &[Id]) -> Result<(), Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        for rule in rules {
+            self.lock_rule(convert::uuid(rule)?).await?;
+        }
+        Ok(())
+    }
+
+    /// Takes what was signed for a rule until `signed_ms` off this server, and stops the rule if that was its signature
+    /// (`MT-178`, item 2). The caller holds the tenant's row exclusively and, by [`TenantTx::lock_rules`], the rule's.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], or a database error.
+    pub async fn withdraw_rule_signature(
+        &mut self,
+        id: &Id,
+        signed_ms: u64,
+        now_ms: u64,
+    ) -> Result<RuleWithdrawal, Error> {
+        let rule = convert::uuid(id)?;
+        let Some(found) = self.lock_rule(rule).await? else { return Ok(RuleWithdrawal::Unknown) };
+        let name = found.definition.name.clone();
+        // One that was handed in and not used yet cannot be used any more (`MT-169`, item 4).
+        sqlx::query!(
+            "UPDATE app.rules
+             SET signed_high_at = greatest(signed_high_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')
+             WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            rule,
+            convert::ms(signed_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        match &found.signature {
+            Some(signature) if signature.signed_ms > signed_ms => return Ok(RuleWithdrawal::Later(name)),
+            Some(_) => self.drop_signature(rule).await?,
+            None if found.enabled => return Ok(RuleWithdrawal::Unsigned(name)),
+            None => return Ok(RuleWithdrawal::Dropped(name)),
+        }
+        if !found.enabled {
+            return Ok(RuleWithdrawal::Dropped(name));
+        }
+        self.stop_locked_rule(&found, RuleStopReason::SignatureWithdrawn, None, None, now_ms).await?;
+        Ok(RuleWithdrawal::Stopped(name))
     }
 
     async fn saved_rule(&mut self, id: &Id, offer: RuleOffer) -> Result<SaveRuleOutcome, Error> {

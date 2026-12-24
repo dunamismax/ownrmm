@@ -206,7 +206,7 @@ pub(super) async fn signing_script(
     serde_json::from_slice::<CreatedScript>(&reply.body).expect("a script").version.id
 }
 
-async fn approve(world: &World, admin: &Account, tenant: &Id, version: &Id, approved: bool) {
+pub(super) async fn approve(world: &World, admin: &Account, tenant: &Id, version: &Id, approved: bool) {
     let scope = TenantScope::for_operator(&world.db, &admin.id, tenant).await.expect("lookup").expect("scope");
     let mut tx = scope.begin(&world.db).await.expect("tx");
     tx.lock_tenant(Hold::Shared).await.expect("lock");

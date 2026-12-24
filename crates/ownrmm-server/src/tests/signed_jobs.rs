@@ -17,7 +17,7 @@ use super::world::{World, actions};
 use super::*;
 
 /// Runs the script with secrets through its signatures, and gives the jobs of the two PCs in the shop's order.
-async fn signed_run(world: &World, shop: &Shop, cookie: &str) -> Vec<Id> {
+pub(super) async fn signed_run(world: &World, shop: &Shop, cookie: &str) -> Vec<Id> {
     let made = shop.prepare(world, cookie).await;
     let view = opened(world, &made.code).await;
     let signed = sign(&view, &made.code, 2, world.now_ms(), secrets());
@@ -29,14 +29,14 @@ async fn signed_run(world: &World, shop: &Shop, cookie: &str) -> Vec<Id> {
     shop.devices.iter().map(of).collect()
 }
 
-async fn job(world: &World, shop: &Shop, cookie: &str, id: &Id) -> JobInfo {
+pub(super) async fn job(world: &World, shop: &Shop, cookie: &str, id: &Id) -> JobInfo {
     let reply = world.call("GET", &shop.path(&format!("jobs/{id}")), Some(cookie), None).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
     serde_json::from_slice(&reply.body).expect("a job")
 }
 
 /// What becomes of a job once the server has read the last frame.
-async fn becomes(world: &World, shop: &Shop, cookie: &str, id: &Id, state: JobState) -> JobInfo {
+pub(super) async fn becomes(world: &World, shop: &Shop, cookie: &str, id: &Id, state: JobState) -> JobInfo {
     for _ in 0..400 {
         let found = job(world, shop, cookie, id).await;
         if found.summary.state == state {

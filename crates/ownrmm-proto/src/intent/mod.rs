@@ -41,6 +41,7 @@ pub mod rule;
 pub mod rule_request;
 pub mod script;
 pub mod trust;
+pub mod withdrawals;
 
 pub use agent_state::{AGENT_SERVICE, AGENT_STATE_KEY, AGENT_STATE_VALUE, AgentState};
 pub use changes::{
@@ -73,6 +74,10 @@ pub use script::{
 pub use trust::{
     Containment, KeyEntry, KeyList, KeyListDraft, NewRoot, Reported, TrustAnchor, TrustChange, TrustReport,
     check_trust_change, containment, operator_key_from_line, operator_key_line,
+};
+pub use withdrawals::{
+    CALLED_BYTES, OfferedStatement, STATEMENTS, STATEMENTS_FILE_BYTES, SignedWithdrawal, StatementsFile,
+    WITHDRAWAL_TEXT_BYTES, WITHDRAWALS, WITHDRAWALS_FILE_BYTES, WithdrawalsFile, rule_signed_ms, stored_withdrawal,
 };
 
 /// The payload of a statement about a script (`SI-15`).
@@ -520,6 +525,13 @@ pub(crate) fn fuzz(data: &[u8]) {
         if let Ok(file) = TrustChangesFile::parse(text) {
             assert!((1..=TRUST_CHANGES).contains(&file.changes().len()));
             assert!(file.changes().iter().all(|signed| signed.change.serial == file.serial()));
+        }
+        if let Ok(file) = WithdrawalsFile::parse(text) {
+            assert!((1..=WITHDRAWALS).contains(&file.withdrawals().len()));
+            assert!(file.withdrawals().iter().all(|signed| signed.withdrawal.signed_ms == file.signed_ms()));
+        }
+        if let Ok(file) = StatementsFile::parse(text) {
+            assert!(file.statements.len() <= STATEMENTS);
         }
     }
     match OpenedRequest::read(data, SIGNING_REQUEST_BYTES) {

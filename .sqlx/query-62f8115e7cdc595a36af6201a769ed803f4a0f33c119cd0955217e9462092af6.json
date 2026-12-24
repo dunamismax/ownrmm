@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT v.id, coalesce(v.hostname, '') AS \"hostname!\", a.reason AS \"reason?\"\n                       FROM app.devices AS v\n                       JOIN app.device_trust AS t ON t.tenant_id = v.tenant_id AND t.device_id = v.id\n                       LEFT JOIN app.signature_withdrawal_devices AS a\n                           ON a.tenant_id = v.tenant_id AND a.withdrawal_id = $2 AND a.device_id = v.id\n                       WHERE v.tenant_id = $1 AND v.revoked_at IS NULL AND v.agent_removed_at IS NULL\n                         AND ($3::uuid IS NULL OR v.id = $3)\n                         AND (t.state = 'unreadable' OR (t.state = 'anchor' AND t.anchor_tenant_id = $1))\n                         AND (a.mark_ms IS NULL OR a.mark_ms <> coalesce(t.mark_ms, a.mark_ms))\n                       ORDER BY lower(v.hostname), v.hostname, v.id\n                       LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "hostname!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "reason?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signature_withdrawal_devices",
+            "name": "reason"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      true
+    ]
+  },
+  "hash": "62f8115e7cdc595a36af6201a769ed803f4a0f33c119cd0955217e9462092af6"
+}

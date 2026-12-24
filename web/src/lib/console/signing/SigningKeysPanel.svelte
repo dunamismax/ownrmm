@@ -9,6 +9,7 @@
 	import { KEY_LIST_FILE_BYTES, listStatus } from '#lib/console/signing.ts';
 	import RequireSignatures from '#lib/console/signing/RequireSignatures.svelte';
 	import SignedModeCounts from '#lib/console/signing/SignedModeCounts.svelte';
+	import TakenBack from '#lib/console/signing/TakenBack.svelte';
 	import TrustChanges from '#lib/console/signing/TrustChanges.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -18,12 +19,14 @@
 		tenantName,
 		signing,
 		canManage,
+		canTakeBack,
 		onchanged
 	}: {
 		tenantId: string;
 		tenantName: string;
 		signing: TenantSigningInfo;
 		canManage: boolean;
+		canTakeBack: boolean;
 		onchanged: (signing: TenantSigningInfo) => void;
 	} = $props();
 
@@ -184,6 +187,9 @@
 				onchange={upload}
 			/>
 		</div>
+	{/if}
+	{#if canTakeBack}
+		<TakenBack {tenantId} listSerial={list?.serial ?? null} />
 	{/if}
 	<TrustChanges {tenantId} listSerial={list?.serial ?? null} {canManage} />
 </section>

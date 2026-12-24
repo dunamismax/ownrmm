@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.rules\n         SET enabled = false, next_due_at = NULL, lease_until = NULL, revision = revision + 1,\n             updated_at = 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'\n         WHERE enabled AND signed_at IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f0deb52c7bcdb6f73771478c8826e8a63ff4f5cbb55696872c6035950a4c7a2a"
+}

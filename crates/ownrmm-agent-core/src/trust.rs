@@ -134,6 +134,13 @@ impl TrustRecord {
         self.ledger.rules().len()
     }
 
+    /// What was taken back here (`SI-106`): how many statements for one run, and each rule with the time up to which.
+    #[must_use]
+    pub fn taken_back(&self) -> (usize, Vec<(Id, u64)>) {
+        let rules = self.ledger.rules().taken_back().map(|(rule_id, signed_ms)| (rule_id.clone(), signed_ms));
+        (self.ledger.taken_back(), rules.collect())
+    }
+
     /// Fills the record with rules that ran at `run_ms`, for a test.
     #[cfg(test)]
     pub(crate) fn fill_with_rules(&mut self, run_ms: u64) {

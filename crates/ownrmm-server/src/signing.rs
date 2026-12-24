@@ -825,6 +825,11 @@ async fn try_run(
     if !signed.statements.iter().all(|one| as_signed(&one.statement.target)) {
         return Err(stale);
     }
+    // `MT-178`, item 3: no PC would run what was taken back meanwhile.
+    let statements: Vec<Id> = signed.statements.iter().map(|one| one.statement.statement_id.clone()).collect();
+    if plan.change.tx.any_taken_back(&statements).await.map_err(failed)? {
+        return Err(stale);
+    }
     // In the commit's own step: the secrets go when the jobs are there, whether or not the browser still is. The count
     // goes with it, so that a cancel is refused until the commit has an answer.
     let (registry, ran) = (Arc::clone(&state.signing), id.clone());

@@ -1,0 +1,43 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT w.id, w.statement\n               FROM app.signature_withdrawals AS w\n               JOIN app.device_trust AS t ON t.tenant_id = w.tenant_id AND t.device_id = $2 AND t.state = 'anchor'\n                                         AND t.anchor_tenant_id = w.tenant_id\n               JOIN app.tenant_settings AS s ON s.tenant_id = w.tenant_id AND s.id = w.tenant_id\n               LEFT JOIN app.signature_withdrawal_devices AS a ON a.tenant_id = w.tenant_id AND a.withdrawal_id = w.id\n                                                              AND a.device_id = $2\n               WHERE w.tenant_id = $1 AND (w.device_id = $2 OR w.device_id IS NULL)\n                 AND w.ends_at > 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n                 AND NOT (w.id = ANY($3))\n                 AND s.signing_key_list IS NOT NULL\n                 AND (s.signing_key_ids IS NULL OR w.key_id = ANY(s.signing_key_ids))\n                 -- Another mark than when it accepted: it may have forgotten.\n                 AND a.mark_ms IS DISTINCT FROM t.mark_ms\n               ORDER BY w.stored_at, w.id\n               LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signature_withdrawals",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "statement",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signature_withdrawals",
+            "name": "statement"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "8816264cc6fff66fdea41a2141033eb35ea28810fc3fbd485aaa35ce275dba8b"
+}

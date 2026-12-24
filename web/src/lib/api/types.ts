@@ -2757,6 +2757,150 @@ left_out: Array<TrustChangeLeftOut>,
  */
 removals: Array<TrustChangeRemoval>, };
 
+export type SignedStatementsDownload = { 
+/**
+ * The text of the file for the signing tool (`SI-101`, item 2).
+ */
+file: string, 
+/**
+ * How many statements are in it.
+ */
+statements: number, 
+/**
+ * How many did not fit.
+ */
+left_out: number, };
+
+export type WithdrawSignaturesRequest = { 
+/**
+ * The text of the file that the signing tool wrote (`SI-103`).
+ */
+file: string, };
+
+export type RuleWithdrawalOutcome = "stopped" | "dropped" | "unsigned" | "later" | "unknown";
+
+export type RuleWithdrawalInfo = { 
+/**
+ * The rule.
+ */
+rule_id: string, 
+/**
+ * Its name, if this server knows it.
+ */
+name: string | null, 
+/**
+ * What became of it.
+ */
+outcome: RuleWithdrawalOutcome, };
+
+export type WithdrawnSignatures = { 
+/**
+ * How many are stored, those that were stored before included.
+ */
+stored: number, 
+/**
+ * How many take back what has ended already.
+ */
+over: number, 
+/**
+ * How many are for a PC that this tenant does not have, or whose agent is gone.
+ */
+no_such_pc: number, 
+/**
+ * How many jobs were cancelled with them.
+ */
+cancelled_jobs: number, 
+/**
+ * The rules.
+ */
+rules: Array<RuleWithdrawalInfo>, };
+
+export type WithdrawalPendingPc = { 
+/**
+ * The PC.
+ */
+device_id: string, 
+/**
+ * Its name.
+ */
+hostname: string, 
+/**
+ * Why it did not take it, in its own words, if it was sent one.
+ */
+reason: string | null, };
+
+export type SignatureWithdrawalInfo = { 
+/**
+ * This entry.
+ */
+id: string, 
+/**
+ * The PC of a run, or null for a rule.
+ */
+device_id: string | null, 
+/**
+ * The job of a run, or null for a rule. This server may not know it.
+ */
+job_id: string | null, 
+/**
+ * The rule, or null for a run. This server may not know it.
+ */
+rule_id: string | null, 
+/**
+ * The name of the PC or of the rule, where this server knows it.
+ */
+name: string | null, 
+/**
+ * When it was signed what is taken back. For a rule, the last moment that is covered.
+ */
+withdrawn_signed_ms: number, 
+/**
+ * Until when the withdrawal is of use.
+ */
+ends_ms: number, 
+/**
+ * When the withdrawal was signed.
+ */
+signed_ms: number, 
+/**
+ * Who signed it, by the tenant's list, or null when that key has left it. No PC would take it then.
+ */
+signer: string | null, 
+/**
+ * The number of that key.
+ */
+key_id: string, 
+/**
+ * When it was stored.
+ */
+stored_ms: number, 
+/**
+ * How many PCs say that they have it.
+ */
+accepted: number, 
+/**
+ * How many PCs in signed-script mode do not have it.
+ */
+pending: number, 
+/**
+ * How many PCs are not in the mode, and check nothing.
+ */
+outside: number, 
+/**
+ * Some of those that do not have it, by name.
+ */
+pending_pcs: Array<WithdrawalPendingPc>, };
+
+export type SignatureWithdrawalsPage = { 
+/**
+ * At most 100, the last stored first.
+ */
+items: Array<SignatureWithdrawalInfo>, 
+/**
+ * The entry to ask for more with, or null at the end.
+ */
+next_cursor: string | null, };
+
 export type SigningRequestState = "waiting" | "opened" | "signed" | "ran";
 
 export type CreatedSigningRequest = { 
@@ -2979,7 +3123,7 @@ export type EnableRuleRequest = {
  */
 revision: number, };
 
-export type RuleStopCause = "author_disabled" | "author_not_permitted" | "version_not_approved" | "script_archived" | "loop_cutoff" | "time_zone_unknown" | "parameters_refused" | "refused_by_server" | "not_signed" | "signature_ended" | "signature_refused";
+export type RuleStopCause = "author_disabled" | "author_not_permitted" | "version_not_approved" | "script_archived" | "loop_cutoff" | "time_zone_unknown" | "parameters_refused" | "refused_by_server" | "not_signed" | "signature_ended" | "signature_refused" | "signature_withdrawn";
 
 export type RuleStop = { 
 /**

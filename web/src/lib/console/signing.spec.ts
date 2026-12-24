@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { ScriptParameter, SigningKeyListInfo, TrustChangeInfo } from '#lib/api/types.ts';
+import type {
+	ScriptParameter,
+	SigningKeyListInfo,
+	TrustChangeInfo,
+	SignatureWithdrawalInfo
+} from '#lib/api/types.ts';
 import {
 	canSignRuns,
 	ruleSignatureStatus,
@@ -8,8 +13,12 @@ import {
 	describeCheck,
 	describeContainment,
 	describeLeftOut,
+	describePending,
+	describeRuleWithdrawal,
 	describeSigningState,
 	describeTrustChange,
+	describeWithdrawalReach,
+	describeWithdrawn,
 	listStatus,
 	withoutSecrets
 } from './signing.ts';
@@ -212,5 +221,50 @@ describe('trust changes (MT-174, MT-175)', () => {
 			'wrong_hostname'
 		] as const;
 		expect(new Set(reasons.map(describeLeftOut)).size).toBe(reasons.length);
+	});
+});
+
+describe('what was taken back', () => {
+	const reach = (edit: Partial<SignatureWithdrawalInfo>) =>
+		describeWithdrawalReach({ accepted: 0, pending: 0, outside: 0, signer: 'Ada', ...edit });
+
+	it('counts only the PCs that say that they have it, and never calls a script stopped', () => {
+		expect(reach({ accepted: 2, pending: 3 })).toEqual({
+			label: '2 of 5 PCs have it',
+			tone: 'warn',
+			more: ''
+		});
+		expect(reach({ accepted: 1 })).toMatchObject({ label: '1 PC has it', tone: 'ok' });
+		expect(reach({ accepted: 4 })).toMatchObject({ label: '4 PCs have it', tone: 'ok' });
+		expect(reach({ outside: 1 })).toMatchObject({ label: 'No PC checks it', tone: 'neutral' });
+		expect(reach({ outside: 1 }).more).toContain('1 PC is not in signed-script mode');
+		expect(reach({ pending: 2, signer: null })).toMatchObject({
+			label: 'Not sent',
+			tone: 'critical'
+		});
+		expect(reach({ accepted: 2, signer: null }).tone).toBe('ok');
+	});
+
+	it('has words for every reason and every outcome', () => {
+		const reasons = [
+			null,
+			'unknown_signer',
+			'no_key_list',
+			'malformed',
+			'no_room',
+			'no_time',
+			'no_record',
+			'not_stored',
+			'signed_in_future'
+		];
+		const words = reasons.map((reason) => describePending({ reason }));
+		expect(new Set(words).size).toBe(reasons.length);
+		expect(words.every((text) => !text.endsWith('.'))).toBe(true);
+		const outcomes = (['stopped', 'dropped', 'unsigned', 'later', 'unknown'] as const).map(
+			(outcome) => describeRuleWithdrawal({ rule_id: 'r', name: 'Nightly', outcome })
+		);
+		expect(new Set(outcomes).size).toBe(5);
+		expect(describeWithdrawn({ rule_id: null, name: 'LAB-1' })).toBe('A script on LAB-1');
+		expect(describeWithdrawn({ rule_id: 'r', name: null })).toContain('does not know');
 	});
 });

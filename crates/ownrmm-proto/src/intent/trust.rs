@@ -240,6 +240,12 @@ impl KeyList {
         Ok(Some(list))
     }
 
+    /// The tenant.
+    #[must_use]
+    pub const fn tenant_id(&self) -> &Id {
+        &self.tenant_id
+    }
+
     /// The list's number.
     #[must_use]
     pub const fn serial(&self) -> u64 {

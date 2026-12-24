@@ -287,6 +287,10 @@ const STOP_TEXT: Record<RuleStopCause, { why: string; what: string }> = {
 	signature_refused: {
 		why: 'Its signature is no longer good for what the rule would run: the key was taken off this tenant’s list, or the time zone has new rules.',
 		what: 'Check what the rule does and who signed it, then sign it again. That switches it on.'
+	},
+	signature_withdrawn: {
+		why: 'An operator took its signature back.',
+		what: 'Find out why before anybody signs it again. The audit log says who uploaded the withdrawal.'
 	}
 };
 

@@ -373,6 +373,14 @@ pub fn describe(trust: &Trust, config: &TrustText, device_id: Option<&Id>, wall_
             if record.rules() > 0 {
                 line(format_args!("Rules        it remembers the runs of {} rules", record.rules()));
             }
+            // `SI-106`: the truth about what an operator took back, whatever the server says.
+            let (runs, rules) = record.taken_back();
+            if runs > 0 {
+                line(format_args!("Taken back   scripts that run once: {runs}, with those that were cancelled here"));
+            }
+            for (rule_id, signed_ms) in rules {
+                line(format_args!("Taken back   the rule {rule_id}, as signed until {}", shown_time(signed_ms)));
+            }
             // `SI-73`. What it does not check is said here as well, or somebody takes the mode for more than it is.
             line(format_args!("Checks       each {} before it starts", ENFORCES.join(", ")));
             line(format_args!(

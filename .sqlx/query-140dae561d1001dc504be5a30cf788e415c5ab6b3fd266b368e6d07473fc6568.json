@@ -1,0 +1,151 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH page AS MATERIALIZED (\n                   SELECT w.*\n                   FROM app.signature_withdrawals AS w\n                   WHERE w.tenant_id = $1\n                     AND ($2::uuid IS NULL OR (w.stored_at, w.id) < (\n                         SELECT b.stored_at, b.id FROM app.signature_withdrawals AS b WHERE b.tenant_id = $1 AND b.id = $2\n                     ))\n                   ORDER BY w.stored_at DESC, w.id DESC\n                   LIMIT $3\n               )\n               SELECT p.id, p.device_id, p.statement_id, p.rule_id, p.key_id, d.hostname, r.name AS \"rule_name?\",\n                      round(extract(epoch FROM p.withdrawn_signed_at) * 1000)::bigint AS \"withdrawn_ms!\",\n                      round(extract(epoch FROM p.ends_at) * 1000)::bigint AS \"ends_ms!\",\n                      round(extract(epoch FROM p.signed_at) * 1000)::bigint AS \"signed_ms!\",\n                      round(extract(epoch FROM p.stored_at) * 1000)::bigint AS \"stored_ms!\",\n                      c.accepted AS \"accepted!\", c.pending AS \"pending!\", c.outside AS \"outside!\"\n               FROM page AS p\n               LEFT JOIN app.devices AS d ON d.tenant_id = p.tenant_id AND d.id = p.device_id\n               LEFT JOIN app.rules AS r ON r.tenant_id = p.tenant_id AND r.id = p.rule_id\n               CROSS JOIN LATERAL (\n                   SELECT count(*) FILTER (WHERE s.has_it) AS accepted,\n                          count(*) FILTER (WHERE NOT s.has_it AND s.in_mode) AS pending,\n                          count(*) FILTER (WHERE NOT s.has_it AND NOT s.in_mode) AS outside\n                   FROM (\n                       SELECT a.mark_ms IS NOT NULL AND (t.mark_ms IS NULL OR a.mark_ms = t.mark_ms) AS has_it,\n                              coalesce(t.state = 'unreadable'\n                                       OR (t.state = 'anchor' AND t.anchor_tenant_id = v.tenant_id), false) AS in_mode\n                       FROM app.devices AS v\n                       LEFT JOIN app.device_trust AS t ON t.tenant_id = v.tenant_id AND t.device_id = v.id\n                       LEFT JOIN app.signature_withdrawal_devices AS a\n                           ON a.tenant_id = v.tenant_id AND a.withdrawal_id = p.id AND a.device_id = v.id\n                       WHERE v.tenant_id = $1 AND v.revoked_at IS NULL AND v.agent_removed_at IS NULL\n                         AND (p.device_id IS NULL OR v.id = p.device_id)\n                   ) AS s\n               ) AS c\n               ORDER BY p.stored_at DESC, p.id DESC",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signature_withdrawals",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signature_withdrawals",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "statement_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signature_withdrawals",
+            "name": "statement_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "rule_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "signature_withdrawals",
+            "name": "rule_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "key_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "signature_withdrawals",
+            "name": "key_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "rule_name?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rules",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "withdrawn_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "ends_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "signed_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "stored_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "accepted!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "pending!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "outside!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "140dae561d1001dc504be5a30cf788e415c5ab6b3fd266b368e6d07473fc6568"
+}

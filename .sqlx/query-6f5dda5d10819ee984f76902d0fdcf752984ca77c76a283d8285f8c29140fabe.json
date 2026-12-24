@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.signature_withdrawal_devices\n                   (id, tenant_id, withdrawal_id, device_id, answered_at, mark_ms, reason, detail)\n               SELECT $1, w.tenant_id, w.id, $4, 'epoch'::timestamptz + $5::bigint * interval '1 millisecond',\n                      CASE WHEN $6::boolean THEN coalesce(t.mark_ms, 0) END, $7, $8\n               FROM app.signature_withdrawals AS w\n               LEFT JOIN app.device_trust AS t ON t.tenant_id = w.tenant_id AND t.device_id = $4\n               WHERE w.tenant_id = $2 AND w.id = $3\n               ON CONFLICT (tenant_id, withdrawal_id, device_id) DO UPDATE\n               SET answered_at = EXCLUDED.answered_at, mark_ms = EXCLUDED.mark_ms, reason = EXCLUDED.reason,\n                   detail = EXCLUDED.detail",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Bool",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6f5dda5d10819ee984f76902d0fdcf752984ca77c76a283d8285f8c29140fabe"
+}

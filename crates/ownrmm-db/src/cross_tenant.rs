@@ -605,6 +605,19 @@ pub async fn erase_trust_changes(db: &Db) -> Result<u64, Error> {
     convert::unsigned(i64::from(erased))
 }
 
+/// `MT-176`, item 4: deletes withdrawals that are of no more use, with what each device said about them. Gives how many, at
+/// most 500. Whoever gets that many calls again.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn drop_signature_withdrawals(db: &Db) -> Result<u64, Error> {
+    let dropped = sqlx::query_scalar!(r#"SELECT app.x_drop_signature_withdrawals(500) AS "dropped!""#)
+        .fetch_one(&db.pool)
+        .await?;
+    convert::unsigned(i64::from(dropped))
+}
+
 /// One tenant in a `super_admin`'s list of all of them (MT-44).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantSummary {

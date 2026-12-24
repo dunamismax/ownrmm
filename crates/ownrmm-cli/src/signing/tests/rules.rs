@@ -19,7 +19,7 @@ fn berlin(weekdays: u8, local_minute: u16) -> SignedTrigger {
 }
 
 /// An honest rule: every working day at 02:30 in Berlin, for the whole tenant, for 180 days.
-fn rule() -> RuleSigningRequest {
+pub fn rule() -> RuleSigningRequest {
     RuleSigningRequest {
         request_id: id(50),
         tenant_id: id(9),

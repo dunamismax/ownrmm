@@ -2665,6 +2665,137 @@ pub struct StoredTrustChanges {
     pub removals: Vec<TrustChangeRemoval>,
 }
 
+/// `GET /api/v1/tenants/{tenant_id}/signature-withdrawals/statements` (`MT-177`, item 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SignedStatementsDownload {
+    /// The text of the file for the signing tool (`SI-101`, item 2).
+    pub file: String,
+    /// How many statements are in it.
+    pub statements: u32,
+    /// How many did not fit.
+    pub left_out: u32,
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/signature-withdrawals` (`MT-177`, item 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawSignaturesRequest {
+    /// The text of the file that the signing tool wrote (`SI-103`).
+    pub file: String,
+}
+
+/// What became of a rule whose signature was taken back (`MT-178`, item 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RuleWithdrawalOutcome {
+    /// It ran by that signature, and is stopped.
+    Stopped,
+    /// It was not enabled. If it had a signature here, that is gone.
+    Dropped,
+    /// It is enabled and had no signature here. It runs on, on the PCs that ask for none.
+    Unsigned,
+    /// It has a later signature, which stays.
+    Later,
+    /// This server knows no such rule.
+    Unknown,
+}
+
+/// A rule whose signature was taken back.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RuleWithdrawalInfo {
+    /// The rule.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub rule_id: Id,
+    /// Its name, if this server knows it.
+    pub name: Option<String>,
+    /// What became of it.
+    pub outcome: RuleWithdrawalOutcome,
+}
+
+/// What became of an upload of withdrawals (`MT-177`, item 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct WithdrawnSignatures {
+    /// How many are stored, those that were stored before included.
+    pub stored: u32,
+    /// How many take back what has ended already.
+    pub over: u32,
+    /// How many are for a PC that this tenant does not have, or whose agent is gone.
+    pub no_such_pc: u32,
+    /// How many jobs were cancelled with them.
+    pub cancelled_jobs: u32,
+    /// The rules.
+    pub rules: Vec<RuleWithdrawalInfo>,
+}
+
+/// A PC that does not have a withdrawal yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct WithdrawalPendingPc {
+    /// The PC.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Its name.
+    pub hostname: String,
+    /// Why it did not take it, in its own words, if it was sent one.
+    pub reason: Option<String>,
+}
+
+/// Something that was taken back (`MT-177`, item 5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SignatureWithdrawalInfo {
+    /// This entry.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// The PC of a run, or null for a rule.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub device_id: Option<Id>,
+    /// The job of a run, or null for a rule. This server may not know it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub job_id: Option<Id>,
+    /// The rule, or null for a run. This server may not know it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub rule_id: Option<Id>,
+    /// The name of the PC or of the rule, where this server knows it.
+    pub name: Option<String>,
+    /// When it was signed what is taken back. For a rule, the last moment that is covered.
+    pub withdrawn_signed_ms: u64,
+    /// Until when the withdrawal is of use.
+    pub ends_ms: u64,
+    /// When the withdrawal was signed.
+    pub signed_ms: u64,
+    /// Who signed it, by the tenant's list, or null when that key has left it. No PC would take it then.
+    pub signer: Option<String>,
+    /// The number of that key.
+    pub key_id: String,
+    /// When it was stored.
+    pub stored_ms: u64,
+    /// How many PCs say that they have it.
+    pub accepted: u32,
+    /// How many PCs in signed-script mode do not have it.
+    pub pending: u32,
+    /// How many PCs are not in the mode, and check nothing.
+    pub outside: u32,
+    /// Some of those that do not have it, by name.
+    pub pending_pcs: Vec<WithdrawalPendingPc>,
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/signature-withdrawals` (`MT-177`, item 5).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SignatureWithdrawalsPage {
+    /// At most 100, the last stored first.
+    pub items: Vec<SignatureWithdrawalInfo>,
+    /// The entry to ask for more with, or null at the end.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub next_cursor: Option<Id>,
+}
+
 /// `PUT /api/v1/tenants/{tenant_id}/signing` (`MT-163`, item 2).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -2878,6 +3009,8 @@ pub enum RuleStopCause {
     SignatureEnded,
     /// Its signature is no longer good: the signer's key was taken off the list, or the signed times do not fit any more.
     SignatureRefused,
+    /// An operator took its signature back (`MT-178`).
+    SignatureWithdrawn,
 }
 
 /// The signature that covers a rule (`MT-171`).
@@ -5070,6 +5203,14 @@ pub fn typescript() -> String {
         TrustChangeLeftOut::decl(&config),
         TrustChangeRemoval::decl(&config),
         StoredTrustChanges::decl(&config),
+        SignedStatementsDownload::decl(&config),
+        WithdrawSignaturesRequest::decl(&config),
+        RuleWithdrawalOutcome::decl(&config),
+        RuleWithdrawalInfo::decl(&config),
+        WithdrawnSignatures::decl(&config),
+        WithdrawalPendingPc::decl(&config),
+        SignatureWithdrawalInfo::decl(&config),
+        SignatureWithdrawalsPage::decl(&config),
         SigningRequestState::decl(&config),
         CreatedSigningRequest::decl(&config),
         SigningRequestInfo::decl(&config),

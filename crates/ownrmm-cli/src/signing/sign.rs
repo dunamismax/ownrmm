@@ -336,6 +336,12 @@ fn remembered(record: &Record, request: &SigningRequest, now_ms: u64) -> Vec<Str
              cannot tell whether it has run. Signing again lets it run a second time.",
             moment(end_ms)
         ));
+        if found.taken_back > 0 {
+            warnings.push(format!(
+                "You took that signature back for {} of them. This counts only on a PC that has got the withdrawal.",
+                found.taken_back
+            ));
+        }
     }
     warnings.extend(warn_of_other_pcs(found.other_pc));
     warnings

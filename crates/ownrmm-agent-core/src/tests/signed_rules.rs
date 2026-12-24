@@ -75,12 +75,27 @@ impl Rule {
     fn taken_back(&self, machine: &Machine) -> ServerFrame {
         let withdrawal = Withdrawal {
             tenant_id: Id::from_bytes(TENANT),
-            device_id: Id::from_bytes(DEVICE),
+            device_id: Some(Id::from_bytes(DEVICE)),
+            every_pc: None,
             signed_ms: machine.wall(),
             withdrawn: TakenBack::Rule(WithdrawnRule {
                 rule_id: self.statement.rule_id.clone(),
                 signed_ms: self.statement.signed_ms,
             }),
+        };
+        let withdrawal = withdrawal.sign(&operator(ALICE)).expect("a withdrawal");
+        ServerFrame::TrustWithdraw(Box::new(TrustWithdraw { withdrawal }))
+    }
+
+    /// As the signing tool takes a rule back: on every PC (`SI-100`).
+    fn taken_back_everywhere(&self, machine: &Machine, tenant: [u8; 16]) -> ServerFrame {
+        let (rule_id, signed_ms) = (self.statement.rule_id.clone(), self.statement.signed_ms);
+        let withdrawal = Withdrawal {
+            tenant_id: Id::from_bytes(tenant),
+            device_id: None,
+            every_pc: Some(true),
+            signed_ms: machine.wall(),
+            withdrawn: TakenBack::Rule(WithdrawnRule { rule_id, signed_ms }),
         };
         let withdrawal = withdrawal.sign(&operator(ALICE)).expect("a withdrawal");
         ServerFrame::TrustWithdraw(Box::new(TrustWithdraw { withdrawal }))
@@ -289,7 +304,7 @@ fn si_86_taking_a_rule_back_ends_what_runs_and_what_waits() {
     machine.driver.clock.advance_both_ms(DAY);
     machine.session(vec![rule.job(2, &machine), older.job(3, &machine)]);
     assert_eq!(machine.acks(2), [refused(2, "withdrawn", None)]);
-    assert_eq!(machine.acks(3), [refused(3, "superseded", None)]);
+    assert_eq!(machine.acks(3), [refused(3, "withdrawn", None)], "every older one is taken back too");
 
     let (mut machine, rule) = waiting();
     machine.core.lock().expect("the server").auto_answer_start_requests = false;
@@ -297,6 +312,37 @@ fn si_86_taking_a_rule_back_ends_what_runs_and_what_waits() {
     machine.session(Vec::new());
     assert_eq!(machine.ended(1), Some((AgentJobState::Cancelled, Some("withdrawn".to_owned()))));
     assert_eq!(machine.spawned(), 0);
+}
+
+#[test]
+fn si_100_si_106_a_rule_is_taken_back_on_every_pc_also_before_it_was_ever_seen() {
+    let taken_back = || {
+        let machine = Machine::in_mode();
+        let record = Trust::read(machine.driver.storage(), &TrustText::Absent, 0);
+        assert_eq!(record.record().map(crate::trust::TrustRecord::taken_back), Some((0, Vec::new())));
+        machine
+    };
+    let mut machine = taken_back();
+    let rule = Rule::new(&machine, daily(&machine, 10));
+    // One of another tenant says nothing here.
+    machine.session(vec![rule.taken_back_everywhere(&machine, [0x99; 16])]);
+    machine.session(vec![rule.taken_back_everywhere(&machine, TENANT)]);
+    let mut machine = machine.restarted();
+    machine.session(vec![rule.job(1, &machine)]);
+    assert_eq!((machine.acks(1), machine.spawned()), (vec![refused(1, "withdrawn", None)], 0));
+    let record = Trust::read(machine.driver.storage(), &TrustText::Absent, 0);
+    let known = vec![(rule.statement.rule_id.clone(), rule.statement.signed_ms)];
+    assert_eq!(record.record().map(crate::trust::TrustRecord::taken_back), Some((0, known)));
+    // What is signed anew is good, and the old withdrawal does nothing to it.
+    let anew = Rule::of(RuleStatement { signed_ms: rule.statement.signed_ms + 1, ..rule.statement.clone() });
+    machine.session(vec![rule.taken_back_everywhere(&machine, TENANT), anew.job(2, &machine)]);
+    machine.session(vec![rule.taken_back_everywhere(&machine, TENANT)]);
+    assert_eq!((machine.ended(2), machine.spawned()), (FINISHED, 1));
+
+    let mut machine = taken_back();
+    let rule = Rule::new(&machine, daily(&machine, 10));
+    machine.session(vec![rule.taken_back_everywhere(&machine, [0x99; 16]), rule.job(1, &machine)]);
+    assert_eq!((machine.ended(1), machine.spawned()), (FINISHED, 1), "another tenant's stops nothing");
 }
 
 #[test]

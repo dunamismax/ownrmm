@@ -7,7 +7,7 @@ import type {
 	SessionInfo,
 	TenantSummary
 } from '../src/lib/api/types.ts';
-import { NEVER_SAID, NO_CHANGES, NO_PCS } from './lib/signed-mode.ts';
+import { NEVER_SAID, NO_CHANGES, NOTHING_TAKEN_BACK, NO_PCS } from './lib/signed-mode.ts';
 
 // P1.13: an address that names a tenant opens in that tenant, whichever one the console had selected
 // (MT-44). The console learns its tenants in ways a link must not depend on: a member's come with the
@@ -181,6 +181,7 @@ async function mount(page: Page, fixture: Fixture): Promise<string[]> {
 		if (rest === `/devices/${own.id}/signed-mode`) return json(route, NEVER_SAID);
 		if (rest === '/signed-mode') return json(route, NO_PCS);
 		if (rest === '/trust-changes') return json(route, NO_CHANGES);
+		if (rest === '/signature-withdrawals') return json(route, NOTHING_TAKEN_BACK);
 		if (rest === `/jobs/${WILLOW_JOB}` && tenantId === WILLOW) return json(route, JOB);
 		if (rest === '/alerts') {
 			return json(route, {

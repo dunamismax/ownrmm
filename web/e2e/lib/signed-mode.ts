@@ -1,6 +1,7 @@
 import type { Page } from '@playwright/test';
 import type {
 	DeviceSignedModeInfo,
+	SignatureWithdrawalsPage,
 	TenantSignedModeInfo,
 	TenantSigningInfo,
 	TrustChangesPage
@@ -39,6 +40,8 @@ export const NO_CHANGES: TrustChangesPage = {
 	next_cursor: null
 };
 
+export const NOTHING_TAKEN_BACK: SignatureWithdrawalsPage = { items: [], next_cursor: null };
+
 /** Answers how a tenant signs (MT-163, MT-165) on pages that are about something else. A later route wins over it. */
 export async function seedSignedMode(page: Page) {
 	const answer = (body: unknown) => ({
@@ -52,6 +55,9 @@ export async function seedSignedMode(page: Page) {
 	await page.route('**/api/v1/tenants/*/signed-mode', (route) => route.fulfill(answer(NO_PCS)));
 	await page.route('**/api/v1/tenants/*/trust-changes', (route) =>
 		route.fulfill(answer(NO_CHANGES))
+	);
+	await page.route('**/api/v1/tenants/*/signature-withdrawals', (route) =>
+		route.fulfill(answer(NOTHING_TAKEN_BACK))
 	);
 	await page.route('**/api/v1/tenants/*/devices/*/signed-mode', (route) =>
 		route.fulfill(answer(NEVER_SAID))

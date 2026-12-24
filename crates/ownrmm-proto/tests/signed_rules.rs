@@ -621,7 +621,7 @@ fn si_86_a_rule_that_is_taken_back_and_a_run_that_never_was() {
     pc.ledger.take_back(&taken_back(NOW - 5 * DAY)).expect("room");
     pc.at(NOW + 2 * DAY);
     assert_eq!(pc.run(&rule).unwrap_err(), Refusal::Withdrawn);
-    assert_eq!(pc.run(&rule.with(|statement| statement.signed_ms -= 1)).unwrap_err(), Refusal::Superseded);
+    assert_eq!(pc.run(&rule.with(|statement| statement.signed_ms -= 1)).unwrap_err(), Refusal::Withdrawn);
     pc.restart();
     assert_eq!(pc.run(&rule).unwrap_err(), Refusal::Withdrawn);
     pc.run(&rule.with(|statement| statement.signed_ms = NOW)).expect("signed again");

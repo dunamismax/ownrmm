@@ -388,6 +388,20 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
             device_id.as_str()
         );
         must(&mut admin, &waiting_change).await;
+        // MT-176, item 5: a rule that is signed and enabled, as the backup has it, beside one that nobody signed.
+        let signed_rule = format!(
+            "INSERT INTO app.rules
+                 (id, tenant_id, name, global_script_version_id, trigger, alert_kind, level, cooldown_s, cutoff_runs,
+                  late_limit_s, job_life_s, enabled, created_by, created_at, author_operator_id, updated_at, signed_at,
+                  signed_until, signed_key_id, signed_by, signed_high_at)
+             SELECT gen_random_uuid(), '{0}', n.name, (SELECT id FROM app.global_script_versions LIMIT 1), 'alert',
+                    'disk_space', 'tenant', 3600, 5, 3600, 86400, true, '{ADMIN}', now(), '{ADMIN}', now(), n.at,
+                    n.at + interval '9 days', CASE WHEN n.at IS NOT NULL THEN repeat('a', 16) END,
+                    CASE WHEN n.at IS NOT NULL THEN '{ADMIN}'::uuid END, n.at
+             FROM (VALUES ('signed', now()), ('not signed', NULL::timestamptz)) AS n (name, at)",
+            tenant.as_str(),
+        );
+        must(&mut admin, &signed_rule).await;
 
         // Attempt to release quarantine BEFORE sanitizing DB: must be BLOCKED (active session + open ceremony
         // + unfinished jobs + sealed job secret).
@@ -407,6 +421,7 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         assert_eq!(readiness.unfinished_jobs, 2);
         assert_eq!(readiness.sealed_job_secrets, 1);
         assert_eq!(readiness.waiting_trust_changes, 1);
+        assert_eq!(readiness.enabled_signed_rules, 1);
 
         // Run restore_quarantine_db: voids sessions and ceremonies, ends jobs as lost, erases secret_env_sealed,
         // and preserves cancel_resolved_at IS NULL on the pre-backup cancelled job (PR-156).
@@ -416,6 +431,17 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         assert_eq!(sanitized.ceremonies_voided, 1);
         assert_eq!(sanitized.jobs_lost, 2);
         assert_eq!(sanitized.trust_changes_dropped, 1);
+        assert_eq!(sanitized.signed_rules_disabled, 1);
+        assert_eq!(
+            count(
+                &mut admin,
+                "SELECT count(*) FROM app.rules WHERE name = 'signed' AND NOT enabled AND signed_at IS NOT NULL"
+            )
+            .await,
+            1,
+            "it keeps its signature"
+        );
+        assert_eq!(count(&mut admin, "SELECT count(*) FROM app.rules WHERE name = 'not signed' AND enabled").await, 1);
         assert_eq!(count(&mut admin, "SELECT count(*) FROM app.device_trust_changes").await, 0);
         assert_eq!(sanitized.tenants_with_lost_jobs, 1);
         assert_eq!(count(&mut admin, "SELECT count(*) FROM app.sessions WHERE revoked_at IS NULL").await, 0);
@@ -489,6 +515,19 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         .expect("a waiting change");
         assert!(matches!(blocked_change, RestoreReleaseResult::Blocked(r) if r.waiting_trust_changes == 1));
         must(&mut admin, "DELETE FROM app.device_trust_changes").await;
+
+        // And so does a signed rule that is enabled.
+        must(&mut admin, "UPDATE app.rules SET enabled = true WHERE name = 'signed'").await;
+        let blocked_rule = maintenance::release_restore_quarantine_with(
+            database.migration_options(),
+            &good_keys,
+            Some(&anchor),
+            T0 + 56,
+        )
+        .await
+        .expect("an enabled rule");
+        assert!(matches!(blocked_rule, RestoreReleaseResult::Blocked(r) if r.enabled_signed_rules == 1));
+        must(&mut admin, "UPDATE app.rules SET enabled = false WHERE name = 'signed'").await;
 
         // Release with GOOD sealing keys and anchor (prefix-extension!) SUCCEEDS and returns the new platform head!
         let released = maintenance::release_restore_quarantine_with(

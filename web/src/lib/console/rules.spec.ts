@@ -191,7 +191,8 @@ describe('what a rule says about itself', () => {
 			'refused_by_server',
 			'not_signed',
 			'signature_ended',
-			'signature_refused'
+			'signature_refused',
+			'signature_withdrawn'
 		];
 		const said = causes.map((cause) => describeStop(cause));
 		expect(new Set(said.map((text) => text.why)).size).toBe(causes.length);

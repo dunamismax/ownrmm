@@ -20,6 +20,11 @@ import type {
 	ComplianceStatus,
 	ConfirmTotpRequest,
 	CreateAlertRouteRequest,
+	CreatedEnrollmentToken,
+	CreatedJobs,
+	CreatedOperator,
+	CreatedScript,
+	CreatedSigningRequest,
 	CreateEnrollmentTokenRequest,
 	CreateOperatorRequest,
 	CreatePolicyRequest,
@@ -28,11 +33,6 @@ import type {
 	CreateSiteRequest,
 	CreateTagRequest,
 	CreateTenantRequest,
-	CreatedEnrollmentToken,
-	CreatedJobs,
-	CreatedOperator,
-	CreatedScript,
-	CreatedSigningRequest,
 	DefenderComplianceMatrixResponse,
 	DeviceDefenderComplianceDetail,
 	DeviceEffectivePolicy,
@@ -53,8 +53,8 @@ import type {
 	GlobalPolicyUpdateResponse,
 	InventoryHistoryEntry,
 	InventorySection,
-	IssueSetupTokenRequest,
 	IssuedSetupToken,
+	IssueSetupTokenRequest,
 	JobInfo,
 	JobOutputPage,
 	JobSummary,
@@ -96,15 +96,17 @@ import type {
 	SetupPasswordRequest,
 	SetupRequest,
 	SignAdHocScriptRequest,
+	SignatureWithdrawalsPage,
+	SignedStatementsDownload,
+	SigningRequestInfo,
 	SignInRequest,
 	SignRuleRequest,
-	SigningRequestInfo,
 	SiteInfo,
 	SiteOfflineMembersPage,
 	SoftwareSearchHit,
 	StepUpRequest,
-	StoreTrustChangesRequest,
 	StoredTrustChanges,
+	StoreTrustChangesRequest,
 	TagInfo,
 	TagUpdateResponse,
 	TenantInfo,
@@ -113,8 +115,8 @@ import type {
 	TenantSigningInfo,
 	TenantSummary,
 	TestAlertRouteResponse,
-	TrustChangeState,
 	TrustChangesPage,
+	TrustChangeState,
 	TrustPcsDownload,
 	UninstallSource,
 	UpdateAlertRouteRequest,
@@ -123,7 +125,9 @@ import type {
 	UpdatePolicyRequest,
 	UpdateTagRequest,
 	UpdateTenantRemoteAccessPolicyRequest,
-	UpdateTenantSigningRequest
+	UpdateTenantSigningRequest,
+	WithdrawnSignatures,
+	WithdrawSignaturesRequest
 } from '#lib/api/types.ts';
 
 /**
@@ -2134,6 +2138,41 @@ export class ApiClient {
 			allowStepUp: true,
 			actionLabel: 'take a signed change off this server',
 			submissionKey: `cancel-trust-change:${tenantId}:${deviceId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** What is signed and still stored here, for the signing tool (MT-177). */
+	getSignedStatements(tenantId: string): Promise<SignedStatementsDownload> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signature-withdrawals/statements`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** What was taken back, and which PCs say that they have it (MT-177). */
+	listSignatureWithdrawals(
+		tenantId: string,
+		after: string | null = null
+	): Promise<SignatureWithdrawalsPage> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signature-withdrawals${after === null ? '' : `?after=${encodeURIComponent(after)}`}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** Stores what an operator took back, and stops here what it can (MT-177, MT-178). */
+	withdrawSignatures(tenantId: string, file: string): Promise<WithdrawnSignatures> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signature-withdrawals`,
+			body: { file } satisfies WithdrawSignaturesRequest,
+			authenticated: true,
+			submissionKey: `withdraw-signatures:${tenantId}`,
 			tenantScoped: true
 		});
 	}

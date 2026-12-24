@@ -158,6 +158,12 @@ pub enum SigningProblem {
     NewRootFirst,
     /// `trust_changes_too_many`: the PCs do not fit in one file.
     TooManyPcs,
+    /// `withdrawals_file`: the file holds no withdrawals for this tenant (`MT-177`).
+    WithdrawalsFile,
+    /// `withdrawals_time`: they were signed by a clock that is ahead.
+    WithdrawalsTime,
+    /// `withdrawals_full`: the tenant has as many as the server keeps.
+    WithdrawalsFull,
     /// `signature_required`: the tenant requires a signature, and this run has none (`MT-166`, item 4).
     Required,
 }
@@ -171,7 +177,9 @@ impl SigningProblem {
             | Self::Secret
             | Self::ListFile
             | Self::ChangesFile
-            | Self::ChangesTime => StatusCode::BAD_REQUEST,
+            | Self::ChangesTime
+            | Self::WithdrawalsFile
+            | Self::WithdrawalsTime => StatusCode::BAD_REQUEST,
             Self::NoKeyList
             | Self::Stale
             | Self::NotSigned
@@ -179,6 +187,7 @@ impl SigningProblem {
             | Self::RootDiffers
             | Self::NewRootFirst
             | Self::TooManyPcs
+            | Self::WithdrawalsFull
             | Self::Required => StatusCode::CONFLICT,
         }
     }
@@ -199,6 +208,9 @@ impl SigningProblem {
             Self::ChangesTime => "trust_changes_time",
             Self::NewRootFirst => "trust_changes_root_first",
             Self::TooManyPcs => "trust_changes_too_many",
+            Self::WithdrawalsFile => "withdrawals_file",
+            Self::WithdrawalsTime => "withdrawals_time",
+            Self::WithdrawalsFull => "withdrawals_full",
             Self::Required => "signature_required",
         }
     }
@@ -221,6 +233,9 @@ impl SigningProblem {
                 "Upload the new root key's list of signing keys first. Without it these PCs would run nothing."
             }
             Self::TooManyPcs => "This tenant has too many PCs in signed-script mode for one file.",
+            Self::WithdrawalsFile => "This file takes back no signature of this tenant.",
+            Self::WithdrawalsTime => "The clock of the PC that signed this file is ahead of the server's.",
+            Self::WithdrawalsFull => "The server keeps no more withdrawals for this tenant until some of them end.",
             Self::Required => "This tenant requires an operator's signature on every script.",
         }
     }

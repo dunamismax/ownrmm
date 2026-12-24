@@ -1,7 +1,9 @@
 import type {
 	Containment,
 	RuleSignatureInfo,
+	RuleWithdrawalInfo,
 	ScriptParameter,
+	SignatureWithdrawalInfo,
 	SigningKeyListInfo,
 	SigningRequestState,
 	TenantSignedModeInfo,
@@ -9,7 +11,8 @@ import type {
 	TrustChangeInfo,
 	TrustChangeKind,
 	TrustChangeLeftOutReason,
-	TrustChangeState
+	TrustChangeState,
+	WithdrawalPendingPc
 } from '#lib/api/types.ts';
 
 /**
@@ -30,6 +33,9 @@ export const KEY_LIST_FILE_BYTES = 256 * 1024;
 
 /** The largest file of signed trust changes that is read (SI-96). */
 export const TRUST_CHANGES_FILE_BYTES = 480 * 1024;
+
+/** The largest file of withdrawals (SI-103). */
+export const WITHDRAWALS_FILE_BYTES = 480 * 1024;
 
 /** How long a rule's signature may be good, and what is proposed (MT-169, Q-160). */
 export const RULE_SIGNATURE_DAYS = { min: 7, max: 365 };
@@ -344,5 +350,79 @@ export function describeLeftOut(reason: TrustChangeLeftOutReason): string {
 			return 'The PC has taken this change or a later one, or a later one is stored. If neither is so, the clock of the PC that signed was behind.';
 		case 'wrong_hostname':
 			return 'The PC has another name now. Make a new file of PCs and sign again.';
+	}
+}
+
+/** `1 PC` or `3 PCs`. */
+const pcs = (count: number) => (count === 1 ? '1 PC' : `${count} PCs`);
+
+/** What was taken back (MT-177, item 5). The names are what this server knows. */
+export function describeWithdrawn(
+	withdrawal: Pick<SignatureWithdrawalInfo, 'rule_id' | 'name'>
+): string {
+	if (withdrawal.rule_id !== null)
+		return withdrawal.name === null
+			? 'A rule that this server does not know'
+			: `The rule ${withdrawal.name}`;
+	return withdrawal.name === null
+		? 'A script on a PC without a name'
+		: `A script on ${withdrawal.name}`;
+}
+
+/** Which PCs have a withdrawal, by their own word (MT-177, item 5; SI-105). */
+export function describeWithdrawalReach(
+	withdrawal: Pick<SignatureWithdrawalInfo, 'accepted' | 'pending' | 'outside' | 'signer'>
+): { label: string; tone: ContainmentText['tone']; more: string } {
+	const { accepted, pending, outside, signer } = withdrawal;
+	const more =
+		outside === 0
+			? ''
+			: `${pcs(outside)} ${outside === 1 ? 'is' : 'are'} not in signed-script mode and ${outside === 1 ? 'checks' : 'check'} no signature. Only this server keeps it from running there.`;
+	if (pending > 0 && signer === null)
+		return {
+			label: 'Not sent',
+			tone: 'critical',
+			more: `The key that signed this has left the list, so ${pcs(pending)} would refuse it. Take it back once more with another key. ${more}`.trim()
+		};
+	if (pending > 0)
+		return { label: `${accepted} of ${pcs(accepted + pending)} have it`, tone: 'warn', more };
+	if (accepted > 0)
+		return { label: accepted === 1 ? '1 PC has it' : `${accepted} PCs have it`, tone: 'ok', more };
+	return { label: 'No PC checks it', tone: 'neutral', more };
+}
+
+/** Why a PC does not have a withdrawal yet (PR-208). */
+export function describePending(pc: Pick<WithdrawalPendingPc, 'reason'>): string {
+	switch (pc.reason) {
+		case null:
+			return 'gets it as soon as it is connected';
+		case 'unknown_signer':
+		case 'bad_signature':
+			return 'does not know the key that signed it';
+		case 'no_key_list':
+			return 'has no list of signing keys yet';
+		case 'malformed':
+			return 'has an agent that is too old for this';
+		case 'no_room':
+			return 'remembers too many rules already';
+		default:
+			return describeTrustRefusal(pc.reason, null).replace(/\.$/, '');
+	}
+}
+
+/** What became of a rule whose signature was taken back (MT-178, item 2). */
+export function describeRuleWithdrawal(rule: RuleWithdrawalInfo): string {
+	const name = rule.name ?? 'The rule';
+	switch (rule.outcome) {
+		case 'stopped':
+			return `${name} is stopped. It needs a new signature to run again.`;
+		case 'dropped':
+			return `${name} was not running, and has no signature now.`;
+		case 'unsigned':
+			return `${name} runs on: it had no signature here. Disable it in Rules to stop it.`;
+		case 'later':
+			return `${name} runs on. It was signed again after this was taken back. To stop it, take it back once more.`;
+		case 'unknown':
+			return 'This server does not know the rule. Its PCs are told all the same.';
 	}
 }

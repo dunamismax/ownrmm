@@ -4717,6 +4717,28 @@
 		},
 		{
 			"check": "withdrawal",
+			"name": "of a statement that was signed 10 minutes later",
+			"expect": "ok",
+			"envelope": {
+				"purpose": "ownrmm.v1.withdrawal",
+				"key_id": "26ce089dbd6ba3a4",
+				"payload": "eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJmb3JtYXQiOjEsInNpZ25lZF9tcyI6MTgwMDAwMDAwMDAwMCwidGVuYW50X2lkIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIiwid2l0aGRyYXduIjp7ImV4cGlyZXNfbXMiOjE4MDAwODcwMDAwMDAsInNpZ25lZF9tcyI6MTgwMDAwMDYwMDAwMCwic3RhdGVtZW50X2lkIjoiNTU1NTU1NTUtNTU1NS00NTU1LTg1NTUtNTU1NTU1NTU1NTU1In19",
+				"signature": "H2a7c1SEKVj2gDWkgjfkN99mBeLdbLBM0_MXSiZgC7ESWHWGaVwfNFElHMpCgZK6o-VX6vMjISYqIsRMa3JpBA"
+			}
+		},
+		{
+			"check": "withdrawal",
+			"name": "of a statement from the future",
+			"expect": "malformed",
+			"envelope": {
+				"purpose": "ownrmm.v1.withdrawal",
+				"key_id": "26ce089dbd6ba3a4",
+				"payload": "eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJmb3JtYXQiOjEsInNpZ25lZF9tcyI6MTgwMDAwMDAwMDAwMCwidGVuYW50X2lkIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIiwid2l0aGRyYXduIjp7ImV4cGlyZXNfbXMiOjE4MDAwODcwMDAwMDEsInNpZ25lZF9tcyI6MTgwMDAwMDYwMDAwMSwic3RhdGVtZW50X2lkIjoiNTU1NTU1NTUtNTU1NS00NTU1LTg1NTUtNTU1NTU1NTU1NTU1In19",
+				"signature": "SXhZ9nWd4Y-p8oZOg6iG9NshyIE996IzHloINRxMhSLfQHgjHJcaW-SBOQ9qJHPgPSwdjxrqX0RKEXorYcZtCg"
+			}
+		},
+		{
+			"check": "withdrawal",
 			"name": "of a rule",
 			"expect": "ok",
 			"envelope": {
@@ -4746,6 +4768,94 @@
 				"key_id": "26ce089dbd6ba3a4",
 				"payload": "eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJmb3JtYXQiOjEsInNpZ25lZF9tcyI6MTgwMDAwMDAwMDAwMCwidGVuYW50X2lkIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIiwid2l0aGRyYXduIjp7InJ1bGVfaWQiOiI2NjY2NjY2Ni02NjY2LTQ2NjYtODY2Ni02NjY2NjY2NjY2NjYiLCJzaWduZWRfbXMiOjE4MDAwMDA2MDAwMDF9fQ",
 				"signature": "ziaQ1IyHYHzmOSiuwTwPWt8fKT8jImVXFh65aF2wBRPCH19JocYsZW7qe6ZYw9CT4Qf7tUUUt_7tB8pWuKN8Cw"
+			}
+		},
+		{
+			"check": "withdrawal",
+			"name": "of a rule on every PC",
+			"expect": "ok",
+			"envelope": {
+				"purpose": "ownrmm.v1.withdrawal",
+				"key_id": "26ce089dbd6ba3a4",
+				"payload": "eyJldmVyeV9wYyI6dHJ1ZSwiZm9ybWF0IjoxLCJzaWduZWRfbXMiOjE4MDAwMDAwMDAwMDAsInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSIsIndpdGhkcmF3biI6eyJydWxlX2lkIjoiNjY2NjY2NjYtNjY2Ni00NjY2LTg2NjYtNjY2NjY2NjY2NjY2Iiwic2lnbmVkX21zIjoxNzk5NTY4MDAwMDAwfX0",
+				"signature": "GaFAXa1dmcc2FFkf92q46eb-eeBpOQGpp97L7ig-_gmhuy07QaXBPPnx9EtqxlsYvsDm5Iy2DCYJRR0-U5KZDA"
+			}
+		},
+		{
+			"check": "withdrawal",
+			"name": "of a rule on every PC, for another tenant",
+			"expect": "wrong_tenant",
+			"envelope": {
+				"purpose": "ownrmm.v1.withdrawal",
+				"key_id": "26ce089dbd6ba3a4",
+				"payload": "eyJldmVyeV9wYyI6dHJ1ZSwiZm9ybWF0IjoxLCJzaWduZWRfbXMiOjE4MDAwMDAwMDAwMDAsInRlbmFudF9pZCI6IjIyMjIyMjIyLTIyMjItNDIyMi04MjIyLTIyMjIyMjIyMjIyMiIsIndpdGhkcmF3biI6eyJydWxlX2lkIjoiNjY2NjY2NjYtNjY2Ni00NjY2LTg2NjYtNjY2NjY2NjY2NjY2Iiwic2lnbmVkX21zIjoxNzk5NTY4MDAwMDAwfX0",
+				"signature": "dkb-i_mhEPE2P1l7WX6Jk-f9LDVWC1dwsFqLI7clMQFjEhUuSCkJIPDZV4VEz_4YClukdbixOleyLSnRX-Z9Aw"
+			}
+		},
+		{
+			"check": "withdrawal",
+			"name": "of a rule on every PC, signed in the future",
+			"expect": "signed_in_future",
+			"envelope": {
+				"purpose": "ownrmm.v1.withdrawal",
+				"key_id": "26ce089dbd6ba3a4",
+				"payload": "eyJldmVyeV9wYyI6dHJ1ZSwiZm9ybWF0IjoxLCJzaWduZWRfbXMiOjE4MDAwMDA2NjAwMDAsInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSIsIndpdGhkcmF3biI6eyJydWxlX2lkIjoiNjY2NjY2NjYtNjY2Ni00NjY2LTg2NjYtNjY2NjY2NjY2NjY2Iiwic2lnbmVkX21zIjoxNzk5NTY4MDAwMDAwfX0",
+				"signature": "z_5muIaaV0xY-gGjqOpCP6nFMVHx-6kHyxi2yGnSd0nABnsBGzY6d9f4ZgjWKPHnCVTfOPI6jdIcqIyguEXpCA"
+			}
+		},
+		{
+			"check": "withdrawal",
+			"name": "of a rule on every PC, by nobody on the list",
+			"expect": "unknown_signer",
+			"envelope": {
+				"purpose": "ownrmm.v1.withdrawal",
+				"key_id": "fb8faa42fe93cd74",
+				"payload": "eyJldmVyeV9wYyI6dHJ1ZSwiZm9ybWF0IjoxLCJzaWduZWRfbXMiOjE4MDAwMDAwMDAwMDAsInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSIsIndpdGhkcmF3biI6eyJydWxlX2lkIjoiNjY2NjY2NjYtNjY2Ni00NjY2LTg2NjYtNjY2NjY2NjY2NjY2Iiwic2lnbmVkX21zIjoxNzk5NTY4MDAwMDAwfX0",
+				"signature": "xvCQ2KIkA-kbwDQzHQzbsNt5LgmfGa8pL0OYGhChbHnprHAMvZzDWEkkZ4ntd8PbMwm-1e3MdgLszSA9yvu4Dw"
+			}
+		},
+		{
+			"check": "withdrawal",
+			"name": "of a rule on no PC",
+			"expect": "malformed",
+			"envelope": {
+				"purpose": "ownrmm.v1.withdrawal",
+				"key_id": "26ce089dbd6ba3a4",
+				"payload": "eyJmb3JtYXQiOjEsInNpZ25lZF9tcyI6MTgwMDAwMDAwMDAwMCwidGVuYW50X2lkIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIiwid2l0aGRyYXduIjp7InJ1bGVfaWQiOiI2NjY2NjY2Ni02NjY2LTQ2NjYtODY2Ni02NjY2NjY2NjY2NjYiLCJzaWduZWRfbXMiOjE3OTk1NjgwMDAwMDB9fQ",
+				"signature": "-TP5jcuFTtdFkj20C3rTQ6HpGJaNlgsY1lUyrl6v7U3IuykcbUpmdOhcnVjTS2AzISUhdovMpRQKEK9zP1TVBQ"
+			}
+		},
+		{
+			"check": "withdrawal",
+			"name": "of a rule on every PC and on one",
+			"expect": "malformed",
+			"envelope": {
+				"purpose": "ownrmm.v1.withdrawal",
+				"key_id": "26ce089dbd6ba3a4",
+				"payload": "eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJldmVyeV9wYyI6dHJ1ZSwiZm9ybWF0IjoxLCJzaWduZWRfbXMiOjE4MDAwMDAwMDAwMDAsInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSIsIndpdGhkcmF3biI6eyJydWxlX2lkIjoiNjY2NjY2NjYtNjY2Ni00NjY2LTg2NjYtNjY2NjY2NjY2NjY2Iiwic2lnbmVkX21zIjoxNzk5NTY4MDAwMDAwfX0",
+				"signature": "LgTCOIlCyoxl-tZGcCzp3CWPdORrzqHaBEHi4R6D5Zn-IABFUrKBgXUuF6lHziqetikYj3PVnDJhtLBPlus-AQ"
+			}
+		},
+		{
+			"check": "withdrawal",
+			"name": "of a rule on not every PC",
+			"expect": "malformed",
+			"envelope": {
+				"purpose": "ownrmm.v1.withdrawal",
+				"key_id": "26ce089dbd6ba3a4",
+				"payload": "eyJldmVyeV9wYyI6ZmFsc2UsImZvcm1hdCI6MSwic2lnbmVkX21zIjoxODAwMDAwMDAwMDAwLCJ0ZW5hbnRfaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEiLCJ3aXRoZHJhd24iOnsicnVsZV9pZCI6IjY2NjY2NjY2LTY2NjYtNDY2Ni04NjY2LTY2NjY2NjY2NjY2NiIsInNpZ25lZF9tcyI6MTc5OTU2ODAwMDAwMH19",
+				"signature": "rpWd1onDypNxhd_c0OCxb35uW6UaS2p-YTyOJHq2djp_bFDUulDHeuvKvw07UYSnVrwqF_ZD0vRRkccMBPjoBQ"
+			}
+		},
+		{
+			"check": "withdrawal",
+			"name": "of a statement on every PC",
+			"expect": "malformed",
+			"envelope": {
+				"purpose": "ownrmm.v1.withdrawal",
+				"key_id": "26ce089dbd6ba3a4",
+				"payload": "eyJldmVyeV9wYyI6dHJ1ZSwiZm9ybWF0IjoxLCJzaWduZWRfbXMiOjE4MDAwMDAwMDAwMDAsInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSIsIndpdGhkcmF3biI6eyJleHBpcmVzX21zIjoxODAwMDg2NDAwMDAwLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSJ9fQ",
+				"signature": "-p_H-dY17Ike0pzUlTOfViytGz6_WMkJmOQiiJtGeVXd7psqSkBunjLPeiEXEAunXm6Eur1Y0TvN86JTFZ8_CA"
 			}
 		},
 		{

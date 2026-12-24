@@ -293,6 +293,82 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 				});
 			}).toPass({ timeout: 45_000, intervals: [500] });
 
+			// Taking back (P4.6s2; SI-101, SI-103, MT-177, MT-178): the one-off script, which the PC has not answered yet,
+			// from the statements that the console offers, and then the rule from the tool's own record.
+			await nav.getByRole('link', { name: 'Scripts' }).click();
+			const takenBack = page.getByTestId('taken-back');
+			const own = join(folder, 'home', 'ownrmm', 'signing');
+			const upload = async (known: string[]) => {
+				const wrote = readdirSync(own).filter((name) => name.startsWith('taken-back-'));
+				const name = wrote.find((one) => !known.includes(one)) ?? 'nothing was written';
+				await takenBack.getByLabel(/Upload what was taken back/).setInputFiles(join(own, name));
+				return wrote;
+			};
+			const statements = join(folder, 'signed-statements.json');
+			const offers = page.waitForEvent('download');
+			await takenBack.getByRole('button', { name: 'Download what is signed' }).click();
+			await (await offers).saveAs(statements);
+			const runBack = await tool.run(
+				['signing', 'take-back', statements],
+				[
+					['Type yes or no: ', 'yes'],
+					['Enter alone: stop): ', '2'],
+					['-- Enter: go on.', ''],
+					['take this back (Enter alone: stop): ', PASSPHRASE]
+				]
+			);
+			expect(runBack.code, runBack.shown).toBe(0);
+			expect(runBack.shown).toContain('server calls it a one-off script');
+			expect(runBack.shown).toContain('a script for 1 PC: RECEPTION-1');
+			const wrote = await upload([]);
+			const done = takenBack.getByTestId('stored-withdrawals');
+			await expect(done).toContainText('1 job was cancelled here.');
+
+			const rootOf = (trustLine: string) => trustLine.split('.')[2] ?? '';
+			await agent.connect({ features: ['job.start-grant', 'signed-mode.v1'] });
+			// It is sent the list before it has said anything, and answers: one thing is on its way at a time.
+			const firstList = await agent.waitForFrame((frame) => frame.t === 'trust.keys', 30_000);
+			agent.sendTrustAck(firstList.seq);
+			agent.sendTrustReport(tenantId, rootOf(trust), 0, {
+				list_serial: Number(trust.split('.')[3]),
+				list_expires_ms: Date.now() + 86_400_000
+			});
+			const first = await agent.waitForFrame((frame) => frame.t === 'trust.withdraw', 30_000);
+			agent.sendTrustAck(first.seq);
+			const ruleBack = await tool.run(
+				['signing', 'take-back'],
+				[
+					['Type yes or no: ', 'yes'],
+					['Enter alone: stop): ', '1'],
+					['-- Enter: go on.', ''],
+					['take this back (Enter alone: stop): ', PASSPHRASE]
+				]
+			);
+			expect(ruleBack.code, ruleBack.shown).toBe(0);
+			for (const part of [
+				'Nightly tidy',
+				'TAKE BACK A RULE, ON EVERY PC OF THE TENANT',
+				'It counts on a PC only once that PC has it.',
+				'Nothing is stopped yet: upload this file'
+			]) {
+				expect(ruleBack.shown).toContain(part);
+			}
+			const reaches = agent.waitForFrame(
+				(frame) => frame.t === 'trust.withdraw' && frame.seq !== first.seq,
+				30_000
+			);
+			await upload(wrote);
+			await expect(done).toContainText('Nightly tidy is stopped.');
+			const withdraw = (await reaches) as { seq: number; withdrawal: { purpose: string } };
+			expect(withdraw.withdrawal.purpose).toBe('ownrmm.v1.withdrawal');
+			const row = takenBack.locator('[data-withdrawal]').filter({ hasText: 'Nightly tidy' });
+			await expect(row).toContainText('0 of 1 PC have it');
+			agent.sendTrustAck(withdraw.seq);
+			await expect(async () => {
+				await takenBack.getByRole('button', { name: 'Refresh what was taken back' }).click();
+				await expect(row).toContainText('1 PC has it', { timeout: 1_000 });
+			}).toPass({ timeout: 20_000, intervals: [500] });
+
 			// Another root key from far away (P4.6b2; SI-97, MT-174, MT-175): the PCs' file from the console, the
 			// signature from the tool, and the change on its way to the PC.
 			const newRoot = join(folder, 'new stick');
@@ -311,16 +387,6 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			);
 			expect(relisted.code, relisted.shown).toBe(0);
 			const newTrust = readFileSync(join(newRoot, 'trust-line.txt'), 'utf8').trim();
-			const rootOf = (trustLine: string) => trustLine.split('.')[2] ?? '';
-			await agent.connect({ features: ['job.start-grant', 'signed-mode.v1'] });
-			// It is sent the list before it has said anything, and answers: one thing is on its way at a time.
-			const firstList = await agent.waitForFrame((frame) => frame.t === 'trust.keys', 30_000);
-			agent.sendTrustAck(firstList.seq);
-			agent.sendTrustReport(tenantId, rootOf(trust), 0, {
-				list_serial: Number(trust.split('.')[3]),
-				list_expires_ms: Date.now() + 86_400_000
-			});
-			await nav.getByRole('link', { name: 'Scripts' }).click();
 			await keys.getByLabel(/Upload a new list/).setInputFiles(join(newRoot, 'key-list.json'));
 			await keys.getByRole('button', { name: 'Replace the root key' }).click();
 			await expect(keys.getByText('Stored the list of signing keys.')).toBeVisible();

@@ -1086,6 +1086,8 @@ pub struct RestoreDatabaseReport {
     pub jobs_lost: u64,
     /// Trust changes that waited for a PC, deleted (`MT-173`, item 3).
     pub trust_changes_dropped: u64,
+    /// Signed rules that were enabled, disabled with their signatures kept (`MT-176`, item 5).
+    pub signed_rules_disabled: u64,
     /// Partitions created or dropped by retention reconciliation.
     pub partitions_changed: u32,
     /// Expired `job_output` rows purged by retention reconciliation.
@@ -1175,11 +1177,25 @@ pub(crate) async fn restore_quarantine_db_with(
         sqlx::query!("DELETE FROM app.device_trust_changes WHERE statement IS NOT NULL").execute(&mut *tx).await?;
     let trust_changes_dropped = trust_changes_dropped.rows_affected();
 
+    // MT-176, item 5: somebody may have taken a rule's signature back since. Nobody can say so before the server is open,
+    // and a PC outside the mode would run the rule.
+    let signed_rules_disabled = sqlx::query!(
+        "UPDATE app.rules
+         SET enabled = false, next_due_at = NULL, lease_until = NULL, revision = revision + 1,
+             updated_at = 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'
+         WHERE enabled AND signed_at IS NOT NULL",
+        now,
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
     if sessions_voided > 0
         || ceremonies_voided > 0
         || setup_tokens_voided > 0
         || jobs.jobs_lost > 0
         || trust_changes_dropped > 0
+        || signed_rules_disabled > 0
     {
         let record = AuditRecord {
             time_ms: now_ms,
@@ -1191,6 +1207,7 @@ pub(crate) async fn restore_quarantine_db_with(
                 ("jobs_lost".to_owned(), Value::Int(convert::ms(jobs.jobs_lost)?)),
                 ("sessions_voided".to_owned(), Value::Int(convert::ms(sessions_voided)?)),
                 ("setup_tokens_voided".to_owned(), Value::Int(convert::ms(setup_tokens_voided)?)),
+                ("signed_rules_disabled".to_owned(), Value::Int(convert::ms(signed_rules_disabled)?)),
                 ("tenants_with_lost_jobs".to_owned(), Value::Int(convert::ms(jobs.tenants_affected)?)),
                 ("trust_changes_dropped".to_owned(), Value::Int(convert::ms(trust_changes_dropped)?)),
             ]),
@@ -1210,6 +1227,7 @@ pub(crate) async fn restore_quarantine_db_with(
         tenants_with_lost_jobs: jobs.tenants_affected,
         jobs_lost: jobs.jobs_lost,
         trust_changes_dropped,
+        signed_rules_disabled,
         partitions_changed: retention.partitions_changed,
         expired_output_rows_deleted: retention.rows_deleted,
     })
@@ -1543,6 +1561,8 @@ pub struct RestoreReadinessReport {
     pub sealed_job_secrets: u64,
     /// Trust changes that still wait for a PC (must be 0; `MT-173`, item 3).
     pub waiting_trust_changes: u64,
+    /// Signed rules that are still enabled (must be 0; `MT-176`, item 5).
+    pub enabled_signed_rules: u64,
 }
 
 impl RestoreReadinessReport {
@@ -1556,6 +1576,7 @@ impl RestoreReadinessReport {
             && self.unfinished_jobs == 0
             && self.sealed_job_secrets == 0
             && self.waiting_trust_changes == 0
+            && self.enabled_signed_rules == 0
     }
 }
 
@@ -1574,7 +1595,7 @@ pub enum RestoreReleaseResult {
 }
 
 /// The rows that keep a restored server closed, in the order of [`RestoreReadinessReport`].
-async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 5], Error> {
+async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 6], Error> {
     let active_sessions =
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.sessions WHERE revoked_at IS NULL"#)
             .fetch_one(&mut *tx)
@@ -1598,12 +1619,17 @@ async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 5], Er
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.device_trust_changes WHERE statement IS NOT NULL"#)
             .fetch_one(&mut *tx)
             .await?;
+    let enabled_signed_rules =
+        sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.rules WHERE enabled AND signed_at IS NOT NULL"#)
+            .fetch_one(&mut *tx)
+            .await?;
     Ok([
         convert::unsigned(active_sessions)?,
         convert::unsigned(open_ceremonies)?,
         convert::unsigned(unfinished_jobs)?,
         convert::unsigned(sealed_job_secrets)?,
         convert::unsigned(waiting_trust_changes)?,
+        convert::unsigned(enabled_signed_rules)?,
     ])
 }
 
@@ -1649,8 +1675,14 @@ pub(crate) async fn release_restore_quarantine_with(
         }
     };
     let sealed = verify_sealed_columns_in_tx(&mut read_tx, keys).await?;
-    let [active_sessions, open_ceremonies, unfinished_jobs, sealed_job_secrets, waiting_trust_changes] =
-        count_quarantine_blockers(&mut read_tx).await?;
+    let [
+        active_sessions,
+        open_ceremonies,
+        unfinished_jobs,
+        sealed_job_secrets,
+        waiting_trust_changes,
+        enabled_signed_rules,
+    ] = count_quarantine_blockers(&mut read_tx).await?;
     read_tx.rollback().await?;
 
     let mut readiness = RestoreReadinessReport {
@@ -1661,6 +1693,7 @@ pub(crate) async fn release_restore_quarantine_with(
         unfinished_jobs,
         sealed_job_secrets,
         waiting_trust_changes,
+        enabled_signed_rules,
     };
     if !readiness.is_ready() {
         connection.close().await?;
@@ -1674,7 +1707,7 @@ pub(crate) async fn release_restore_quarantine_with(
         .await?;
     let counts = count_quarantine_blockers(&mut write_tx).await?;
     if counts.iter().any(|count| *count > 0) {
-        let [active_now, ceremonies_now, unfinished_now, secrets_now, changes_now] = counts;
+        let [active_now, ceremonies_now, unfinished_now, secrets_now, changes_now, rules_now] = counts;
         write_tx.rollback().await?;
         connection.close().await?;
         readiness.active_sessions = active_now;
@@ -1682,6 +1715,7 @@ pub(crate) async fn release_restore_quarantine_with(
         readiness.unfinished_jobs = unfinished_now;
         readiness.sealed_job_secrets = secrets_now;
         readiness.waiting_trust_changes = changes_now;
+        readiness.enabled_signed_rules = rules_now;
         return Ok(RestoreReleaseResult::Blocked(readiness));
     }
 

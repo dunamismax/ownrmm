@@ -24,7 +24,7 @@ use ownrmm_db::{
     DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold,
     JobAckOutcome, JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, RecordHelloPolicyOutcome,
     RecordPolicyAckOutcome, RecordRemoteAccessObservationInput, RecordRemoteAccessObservationOutcome, SectionCheck,
-    StartGrantOutcome, TenantScope,
+    StartGrantOutcome, TenantScope, WithdrawalAnswer,
 };
 use ownrmm_policy::DeviceProfile;
 use ownrmm_proto::api::{JobOutputPiece, TrustChangeState};
@@ -37,7 +37,8 @@ use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex, b64_encode};
 use ownrmm_proto::enroll::ErrorBody;
 use ownrmm_proto::event_log::{EventLogReport, EventLogReportAck, EventLogReportAckStatus, EventLogReportRejectReason};
 use ownrmm_proto::intent::{
-    SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustReportFrame, stored_trust_change,
+    SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustReportFrame, TrustWithdraw, stored_trust_change,
+    stored_withdrawal,
 };
 use ownrmm_proto::inventory::{
     AssemblyOutcome, CompletedSection, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk,
@@ -2052,6 +2053,9 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                     // PR-204, item 2: what it could not judge before it may judge now, if it says
                                     // something else than before.
                                     let changed = ctx.trust_reported.as_ref() != Some(&*report);
+                                    if changed {
+                                        trust.says_something_else();
+                                    }
                                     ctx.trust_reported = Some(*report);
                                     if changed && std::mem::take(&mut ctx.waits_to_judge) {
                                         state.channels.clear_busy_for_session(&ctx.device_id, &ctx.session_id);
@@ -2089,24 +2093,33 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         AgentFrame::TrustAck(ack) => {
                             // An answer to nothing that was sent says nothing, and is not worth a line in the log.
                             let answered = trust.answered(framed.re, &ack, state.bounds.trust_list_retry);
-                            if let (Some(carried), Some(reason)) = (answered, &ack.reason) {
+                            if let (Some(carried), Some(reason)) = (&answered, &ack.reason) {
                                 let what = match carried {
-                                    Carried::List => "key_list_refused",
+                                    Carried::List(_) => "key_list_refused",
                                     Carried::Change(_) => "trust_change_refused",
+                                    Carried::Withdrawal(_) => "signature_withdrawal_refused",
                                 };
                                 state.log.warn(what, &[("reason", Logged::Text(reason))]);
                             }
-                            if let Some(Carried::Change(serial)) = answered {
-                                if matches!(
-                                    store_change_refusal(state, &ctx, serial, &ack).await,
-                                    JobStep::CloseGoingAway
-                                ) {
-                                    close_with(ws, close::GOING_AWAY, "going away").await;
-                                    return;
+                            let stored = match &answered {
+                                Some(Carried::Change(serial)) => {
+                                    store_change_refusal(state, &ctx, *serial, &ack).await
                                 }
-                                // The list was not looked for while a change was on its way.
-                                ctx.trust_wake.notify_one();
-                            } else if answered.is_some() && trust.look_again {
+                                Some(Carried::Withdrawal(id)) => store_withdrawal_answer(state, &ctx, id, &ack).await,
+                                Some(Carried::List(_)) | None => JobStep::Continue,
+                            };
+                            if matches!(stored, JobStep::CloseGoingAway) {
+                                close_with(ws, close::GOING_AWAY, "going away").await;
+                                return;
+                            }
+                            // Nothing else was looked for while it was on its way. A list that was taken is followed by a
+                            // report, and only that says that the PC holds it.
+                            let look = match &answered {
+                                Some(Carried::List(_)) => !ack.accepted || trust.look_again,
+                                Some(Carried::Change(_) | Carried::Withdrawal(_)) => true,
+                                None => false,
+                            };
+                            if look {
                                 ctx.trust_wake.notify_one();
                             }
                         }
@@ -2879,8 +2892,8 @@ async fn handle_hello(
     JobStep::Continue
 }
 
-/// What this connection carries to its PC of what root holders signed (`PR-201`, `PR-207`): the key list and a trust change,
-/// one of them at a time.
+/// What this connection carries to its PC of what root holders and operators signed (`PR-201`, `PR-207`, `PR-208`): the key
+/// list, a trust change and withdrawals, one of them at a time.
 #[derive(Debug, Default)]
 struct TrustOnItsWay {
     /// The `seq` of the frame that is not answered yet, and what it was. No second one is sent meanwhile.
@@ -2889,56 +2902,96 @@ struct TrustOnItsWay {
     taken: Option<u64>,
     /// There was a reason to look again while one was on its way.
     look_again: bool,
+    /// The PC refused the list with this serial. It is left alone until the PC reports again or its time comes, so that
+    /// the withdrawals behind it are not held up.
+    list_left_alone: Option<u64>,
     /// When to look again for a list: after a refusal that can pass, or when no answer has come by then.
     list_retry_at: Option<Instant>,
     /// The same for the trust change with this serial. Until then that one is left alone, and any other is not.
     change_retry_at: Option<(Instant, u64)>,
+    /// The withdrawals that the PC did not take: when to send each again, or `None` until it reports something else.
+    withdrawals_left_alone: Vec<(Id, Option<Instant>)>,
     /// Whether the PC has reported on this connection. Only that says whether an earlier sending was carried out.
     reported: bool,
 }
 
 /// What is on its way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Carried {
-    /// The tenant's list.
-    List,
+    /// The tenant's list with this serial.
+    List(u64),
     /// The trust change with this serial.
     Change(u64),
+    /// The withdrawal in this row.
+    Withdrawal(Id),
 }
 
 impl TrustOnItsWay {
     /// The reasons that can pass by themselves.
     const PASSING: [&str; 5] = ["no_time", "not_stored", "no_record", "signed_in_future", "expired"];
+    /// Those that can pass for a withdrawal alone (`PR-208`, item 4).
+    const PASSING_FOR_WITHDRAWALS: [&str; 3] = ["no_key_list", "on_probation", "no_room"];
 
     /// When there is something to do that nobody will wake this connection for.
     fn next_retry(&self) -> Option<Instant> {
-        [self.list_retry_at, self.change_retry_at.map(|(at, _)| at)].into_iter().flatten().min()
+        let withdrawals = self.withdrawals_left_alone.iter().filter_map(|(_, at)| *at);
+        [self.list_retry_at, self.change_retry_at.map(|(at, _)| at)].into_iter().flatten().chain(withdrawals).min()
     }
 
     /// Goes on after a time that has come. Whether there is something to look for.
     fn retry(&mut self, now: Instant) -> bool {
         let list = self.list_retry_at.take_if(|at| now >= *at).is_some();
+        if list {
+            self.list_left_alone = None;
+        }
         let change = self.change_retry_at.take_if(|(at, _)| now >= *at).is_some();
-        match self.unanswered {
-            Some((_, Carried::List)) if list => self.unanswered = None,
-            Some((_, Carried::Change(_))) if change => self.unanswered = None,
-            _ => {}
+        let before = self.withdrawals_left_alone.len();
+        self.withdrawals_left_alone.retain(|(_, at)| at.is_none_or(|at| now < at));
+        let withdrawal = self.withdrawals_left_alone.len() < before;
+        let over = match &self.unanswered {
+            Some((_, Carried::List(_))) => list,
+            Some((_, Carried::Change(_))) => change,
+            Some((_, Carried::Withdrawal(id))) => !self.withdrawals_left_alone.iter().any(|(left, _)| left == id),
+            None => false,
+        };
+        if over {
+            self.unanswered = None;
         }
         if change {
             self.taken = None;
         }
-        list || change
+        list || change || withdrawal
+    }
+
+    /// Leaves a withdrawal alone until then, or until the PC reports something else.
+    fn leave_alone(&mut self, id: &Id, until: Option<Instant>) {
+        self.withdrawals_left_alone.retain(|(left, _)| left != id);
+        self.withdrawals_left_alone.push((id.clone(), until));
+    }
+
+    /// The PC reports something else than before: a newer list may let it take what it refused (`PR-208`, item 4).
+    fn says_something_else(&mut self) {
+        self.withdrawals_left_alone.retain(|(_, at)| at.is_some());
     }
 
     /// Takes the PC's answer to the frame with this `seq`: what it was about, or `None` when nothing waited for it.
     fn answered(&mut self, re: Option<u64>, ack: &TrustAck, retry: Duration) -> Option<Carried> {
         let (_, carried) = self.unanswered.take_if(|(seq, _)| Some(*seq) == re)?;
         let again = Self::passes(ack).then(|| Instant::now() + retry);
-        match carried {
-            Carried::List => self.list_retry_at = again,
+        match &carried {
+            Carried::List(serial) => {
+                self.list_retry_at = again;
+                self.list_left_alone = (!ack.accepted).then_some(*serial);
+            }
+            Carried::Withdrawal(id) if ack.accepted => self.withdrawals_left_alone.retain(|(left, _)| left != id),
+            Carried::Withdrawal(id) => {
+                let reason = ack.reason.as_deref().unwrap_or_default();
+                let passes = again.is_some() || Self::PASSING_FOR_WITHDRAWALS.contains(&reason);
+                self.leave_alone(id, passes.then(|| Instant::now() + retry));
+            }
             // The PC says what it trusts now right behind its answer. If that never comes, the time of the sending counts.
-            Carried::Change(serial) if ack.accepted => self.taken = Some(serial),
-            Carried::Change(serial) => self.change_retry_at = again.map(|at| (at, serial)),
+            Carried::Change(serial) if ack.accepted => self.taken = Some(*serial),
+            Carried::Change(serial) => self.change_retry_at = again.map(|at| (at, *serial)),
         }
         Some(carried)
     }
@@ -2950,14 +3003,15 @@ impl TrustOnItsWay {
     /// The PC has said what it trusts.
     fn heard(&mut self) {
         self.reported = true;
+        self.list_left_alone = None;
         if self.taken.take().is_some() {
             self.change_retry_at = None;
         }
     }
 }
 
-/// Sends the PC what there is for it of what root holders signed: first its trust change (`PR-207`), and otherwise the
-/// tenant's newest key list (`PR-201`, `MT-165`).
+/// Sends the PC what there is for it of what others signed: first its trust change (`PR-207`), then the tenant's newest key
+/// list (`PR-201`, `MT-165`), and then what operators took back (`PR-208`).
 async fn deliver_trust_if_due(
     state: &Shared,
     ctx: &AuthenticatedCtx,
@@ -2979,7 +3033,11 @@ async fn deliver_trust_if_due(
                 return Ok(change);
             }
         }
-        list_due(state, ctx, now_ms).await
+        let list = list_due(state, ctx, trust.list_left_alone, now_ms).await?;
+        if list.is_some() || !trust.reported {
+            return Ok(list);
+        }
+        withdrawal_due(state, ctx, &trust.withdrawals_left_alone, now_ms).await
     };
     let (carried, frame) = match due.await {
         Ok(Some(due)) => due,
@@ -2995,19 +3053,21 @@ async fn deliver_trust_if_due(
     if sent.is_err() {
         return JobStep::Closed;
     }
-    trust.unanswered = Some((seq, carried));
     let retry_at = Some(Instant::now() + state.bounds.trust_list_retry);
-    match carried {
-        Carried::List => trust.list_retry_at = retry_at,
-        Carried::Change(serial) => trust.change_retry_at = retry_at.map(|at| (at, serial)),
+    match &carried {
+        Carried::List(_) => trust.list_retry_at = retry_at,
+        Carried::Change(serial) => trust.change_retry_at = retry_at.map(|at| (at, *serial)),
+        Carried::Withdrawal(id) => trust.leave_alone(id, retry_at),
     }
+    trust.unanswered = Some((seq, carried));
     JobStep::Continue
 }
 
-/// The tenant's newest list, unless the PC's last report shows that it is not for it.
+/// The tenant's newest list, unless the PC's last report shows that it is not for it or it is the one that is left alone.
 async fn list_due(
     state: &Shared,
     ctx: &AuthenticatedCtx,
+    left_alone: Option<u64>,
     now_ms: u64,
 ) -> Result<Option<(Carried, ServerFrame)>, ownrmm_db::Error> {
     let mut tx = ctx.scope.begin_read(&state.db).await?;
@@ -3015,9 +3075,10 @@ async fn list_due(
     let stored = if signing.is_some() { tx.device_trust_report(&ctx.device_id).await? } else { None };
     let _ = tx.rollback().await;
     let tenant = ctx.scope.tenant();
-    let list = signing.filter(|signing| wants_list(tenant, signing, stored.as_ref()));
-    let list = list.and_then(|signing| list_to_send(tenant, &signing, now_ms));
-    Ok(list.map(|key_list| (Carried::List, ServerFrame::TrustKeys(Box::new(TrustKeys { key_list })))))
+    let list =
+        signing.filter(|signing| Some(signing.serial) != left_alone && wants_list(tenant, signing, stored.as_ref()));
+    let list = list.and_then(|signing| Some((signing.serial, list_to_send(tenant, &signing, now_ms)?)));
+    Ok(list.map(|(serial, key_list)| (Carried::List(serial), ServerFrame::TrustKeys(Box::new(TrustKeys { key_list })))))
 }
 
 /// The PC's trust change, if it waits (`PR-207`, item 2) and is not the one that is left alone, once it is noted that it is
@@ -3060,6 +3121,54 @@ async fn change_to_send(
     tx.commit().await?;
     let frame = ServerFrame::TrustChange(Box::new(TrustChangeFrame { change: envelope }));
     Ok(Some((Carried::Change(serial), frame)))
+}
+
+/// The first withdrawal that waits for the PC and is not left alone (`PR-208`, item 2).
+async fn withdrawal_due(
+    state: &Shared,
+    ctx: &AuthenticatedCtx,
+    left_alone: &[(Id, Option<Instant>)],
+    now_ms: u64,
+) -> Result<Option<(Carried, ServerFrame)>, ownrmm_db::Error> {
+    let mut left_alone: Vec<Id> = left_alone.iter().map(|(id, _)| id.clone()).collect();
+    let mut tx = ctx.scope.begin_read(&state.db).await?;
+    let due = loop {
+        let Some(waits) = tx.withdrawal_to_send(&ctx.device_id, &left_alone, now_ms).await? else { break None };
+        if let Ok(withdrawal) = stored_withdrawal(&waits.statement) {
+            break Some((waits.id, withdrawal));
+        }
+        // What cannot be read holds up nothing behind it.
+        left_alone.push(waits.id);
+    };
+    let _ = tx.rollback().await;
+    Ok(due.map(|(id, withdrawal)| {
+        (Carried::Withdrawal(id), ServerFrame::TrustWithdraw(Box::new(TrustWithdraw { withdrawal })))
+    }))
+}
+
+/// Writes what the PC said about a withdrawal (`MT-176`, item 2).
+async fn store_withdrawal_answer(state: &Shared, ctx: &AuthenticatedCtx, withdrawal: &Id, ack: &TrustAck) -> JobStep {
+    let Ok(row_id) = new_id() else { return JobStep::CloseGoingAway };
+    let answer = match ack.reason.as_deref() {
+        None => WithdrawalAnswer::Accepted,
+        Some(reason) => WithdrawalAnswer::Refused(reason, ack.detail.as_deref()),
+    };
+    let store = async {
+        let mut tx = ctx.scope.begin(&state.db).await?;
+        if tx.lock_tenant(Hold::Shared).await? != Some(false) {
+            return Ok(());
+        }
+        tx.lock_devices_for_trust_changes(std::slice::from_ref(&ctx.device_id)).await?;
+        tx.note_withdrawal_answer(&row_id, &ctx.device_id, withdrawal, answer, state.wall.now_ms()).await?;
+        tx.commit().await
+    };
+    match store.await {
+        Ok(()) => JobStep::Continue,
+        Err(err) => {
+            state.log.error("trust_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            JobStep::CloseGoingAway
+        }
+    }
 }
 
 /// Writes why the PC did not take its trust change (`MT-175`, item 4).
@@ -5192,5 +5301,32 @@ mod tests {
         assert!(none.is_empty());
         let both = intersect_features(server, &["job.start-grant".to_owned(), "inventory.v1".to_owned()]);
         assert_eq!(both, BTreeSet::from(["job.start-grant".to_owned()]));
+    }
+
+    #[test]
+    fn pr_208_what_can_pass_for_a_withdrawal_comes_again_and_the_rest_waits_for_a_report() {
+        let id = Id::from_bytes([1; 16]);
+        let retry = Duration::from_secs(60);
+        for (reason, passes) in [
+            ("no_key_list", true),
+            ("on_probation", true),
+            ("no_room", true),
+            ("no_time", true),
+            ("signed_in_future", true),
+            ("unknown_signer", false),
+            ("malformed", false),
+        ] {
+            let mut trust =
+                TrustOnItsWay { unanswered: Some((4, Carried::Withdrawal(id.clone()))), ..Default::default() };
+            let ack = TrustAck { accepted: false, reason: Some(reason.to_owned()), detail: None };
+            assert_eq!(trust.answered(Some(3), &ack, retry), None, "an answer to something else");
+            assert_eq!(trust.answered(Some(4), &ack, retry), Some(Carried::Withdrawal(id.clone())));
+            assert_eq!(trust.next_retry().is_some(), passes, "{reason}");
+            let later = Instant::now() + retry + retry;
+            assert_eq!(trust.retry(later), passes, "{reason}");
+            assert_eq!(trust.withdrawals_left_alone.is_empty(), passes, "{reason}");
+            trust.says_something_else();
+            assert!(trust.withdrawals_left_alone.is_empty(), "{reason}");
+        }
     }
 }

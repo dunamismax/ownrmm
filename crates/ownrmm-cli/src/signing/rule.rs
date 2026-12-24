@@ -76,10 +76,15 @@ pub fn remembered(record: &Record, request: &RuleSigningRequest, now_ms: u64) ->
     for rule in found.beside.iter().take(BESIDE_SHOWN) {
         warnings.push(format!(
             "On {} you signed the rule \"{}\", with the same script or the same name. That signature is good until {}, \
-             and this one does not replace it: both can run.",
+             and this one does not replace it: both can run.{}",
             date(rule.signed_ms),
             one_line(&rule.name),
-            date(rule.ends_ms)
+            date(rule.ends_ms),
+            if rule.taken_back_ms.is_some() {
+                " You took it back, which counts only on a PC that has got the withdrawal."
+            } else {
+                ""
+            }
         ));
     }
     if let Some(more) = found.beside.len().checked_sub(BESIDE_SHOWN).filter(|more| *more > 0) {

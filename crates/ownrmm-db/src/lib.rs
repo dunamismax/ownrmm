@@ -39,6 +39,7 @@ mod remote_access;
 mod roles;
 mod rules;
 mod scope;
+mod signature_withdrawals;
 mod signing;
 mod tenants;
 mod trust;
@@ -134,9 +135,13 @@ pub use rules::{
     RULE_CUTOFF_DEFAULT_RUNS, RULE_LATE_LIMIT_DEFAULT_S, RULE_LATE_LIMIT_ENROLLMENT_DEFAULT_S, RULE_RUNS_PAGE,
     RULE_RUNS_PAGE_MAX, RULES_PAGE, RULES_PER_TENANT, RuleDefinition, RuleNames, RuleOffer, RuleRecord, RuleRefusal,
     RuleRunCause, RuleRunOutcome, RuleRunRecord, RuleRunStatus, RuleRunStep, RuleSchedule, RuleScript, RuleSignature,
-    RuleStatements, RuleStopReason, RuleTrigger, SaveRuleOutcome,
+    RuleStatements, RuleStopReason, RuleTrigger, RuleWithdrawal, SaveRuleOutcome,
 };
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
+pub use signature_withdrawals::{
+    CancelledStatement, ListedWithdrawal, NewSignatureWithdrawal, PendingDevice, SIGNATURE_WITHDRAWALS_PER_TENANT,
+    StoredStatement, WaitingWithdrawal, WithdrawalAnswer, withdrawal_ends_ms,
+};
 pub use signing::{
     JobSignatures, SealedSignature, SigningDevice, TenantSigning, TenantSigningSettings, seal_statement_salt,
 };

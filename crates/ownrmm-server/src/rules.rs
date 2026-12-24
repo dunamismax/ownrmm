@@ -143,6 +143,7 @@ const fn stop_cause(reason: RuleStopReason) -> RuleStopCause {
         RuleStopReason::NotSigned => RuleStopCause::NotSigned,
         RuleStopReason::SignatureEnded => RuleStopCause::SignatureEnded,
         RuleStopReason::SignatureRefused => RuleStopCause::SignatureRefused,
+        RuleStopReason::SignatureWithdrawn => RuleStopCause::SignatureWithdrawn,
     }
 }
 

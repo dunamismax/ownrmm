@@ -7,7 +7,8 @@
 //! - [`text`] makes text safe to look at, [`screen`] shows and asks, [`https`] talks to the server.
 //! - [`here`] says whether a private key may be used on this PC at all.
 //! - [`home`] is what is kept on this PC. [`sign`] is the daily act, and [`rule`] what it shows of a
-//!   rule. [`root`] is what the root key does, and [`change`] how it changes what a PC trusts.
+//!   rule. [`take_back`] takes back what was signed. [`root`] is what the root key does, and [`change`] how it changes
+//!   what a PC trusts.
 
 mod change;
 mod here;
@@ -17,6 +18,7 @@ mod root;
 mod rule;
 mod screen;
 mod sign;
+mod take_back;
 mod text;
 mod time;
 
@@ -91,6 +93,8 @@ pub enum Command {
     Sign,
     /// `signing new-key`
     NewKey,
+    /// `signing take-back [<file of statements>]`
+    TakeBack(Option<PathBuf>),
     /// `signing show-key`
     ShowKey,
     /// `signing add-tenant [--ca <file>]`
@@ -116,6 +120,8 @@ impl Command {
         Some(match arguments {
             ["sign"] => Self::Sign,
             ["signing", "new-key"] => Self::NewKey,
+            ["signing", "take-back"] => Self::TakeBack(None),
+            ["signing", "take-back", file] => Self::TakeBack(Some(folder(file))),
             ["signing", "show-key"] => Self::ShowKey,
             ["signing", "add-tenant"] => Self::AddTenant(None),
             ["signing", "add-tenant", "--ca", file] => Self::AddTenant(Some(folder(file))),
@@ -132,7 +138,7 @@ impl Command {
     /// The private key that it makes or uses, if it does.
     const fn key_use(&self) -> Option<KeyUse> {
         match self {
-            Self::Sign | Self::NewKey => Some(KeyUse::Operator),
+            Self::Sign | Self::NewKey | Self::TakeBack(_) => Some(KeyUse::Operator),
             Self::NewRoot(_) | Self::Keys(_) | Self::Leave(_) | Self::ReplaceRoot(..) => Some(KeyUse::Root),
             Self::ShowKey | Self::AddTenant(_) | Self::Tenants | Self::Trust(_) => None,
         }
@@ -181,6 +187,7 @@ fn carry_out(screen: &mut dyn Screen, around: &Surroundings, home: &Home, comman
     match command {
         Command::Sign => sign::sign(screen, around, home),
         Command::NewKey => new_key(screen, around, home, KEY_FILE_PARAMS),
+        Command::TakeBack(file) => take_back::take_back(screen, around, home, file.as_deref()),
         Command::ShowKey => show_key(screen, home),
         Command::AddTenant(ca) => add_tenant(screen, home, ca.as_deref()),
         Command::Tenants => show_tenants(screen, home),

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH answers AS (\n                     UPDATE app.signature_withdrawal_devices SET withdrawal_id = $3\n                     WHERE tenant_id = $1 AND withdrawal_id = $2\n                 )\n                 UPDATE app.signature_withdrawals SET id = $3 WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d2ad12dc54cc38120da4daa5141bf060e8d910145af8bdcbed98dfafc684f0bc"
+}

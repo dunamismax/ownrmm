@@ -4,6 +4,8 @@ How an operator signs a script, so that a PC can tell that a person wanted it to
 
 > **Where this stands (2026-12-24).** In **signed-script mode** a PC runs only what an operator has signed. The PC checks each script itself, right before it starts it: who signed, for which PC, exactly which script and parameters, until when, and that the signature was not used before. **This is not yet protection against a server that was taken over.** Whoever holds the server can still weaken the PC's protection with a policy, for example, and no test with a hostile server has passed yet. That follows, step by step. A rule, which runs a script by itself, is [signed once for many runs](#sign-a-rule). There is no release to download yet either: the tool and the agent are built from this repository.
 
+**Your first time?** Do these three parts in order: [set up a tenant](#set-up-a-tenant), steps 1 to 5; put one PC into signed-script mode ([a new one](../installer/windows/msi/README.md), or [one that has the agent](#bring-pcs-that-are-enrolled-already-into-signed-script-mode)); and [sign a script](#sign-a-script). Allow half an hour. If you follow this guide as a test of it, use the [record of the walkthrough](lab-walkthrough.md#step-8--sign-a-script-and-time-it-r-17), and write the times down as you go.
+
 ## What you need
 
 - **Your own PC with Windows 10 or 11** (macOS and Linux work too), and the one program `ownrmm-cli.exe`. Nothing else has to be installed.
@@ -104,6 +106,7 @@ If the PC leaves the mode while you are reading, the tool stops before it asks f
 | Two or more PCs have the same name | Compare their sites. The server says which PC is which |
 | A name was another PC when you last signed | Was it reinstalled or replaced? If nobody knows, stop |
 | You signed this same script before, and that signature is still good | The tool does not know whether it has run, so it says this after a finished run too. Look in the console. If it has finished and you want it again, go on. If it still waits, let it, or cancel it there first |
+| You took that signature back | You did, but it counts only on a PC that has got the withdrawal. The console says which have it |
 | Characters that cannot be seen, written as `<U+202E>` | An honest script seldom needs them. Look at that line closely |
 | Characters outside plain ASCII | Normal in a comment or a name in another language. In a command or an address, a letter may imitate another |
 | Some lines end in CR LF and some in LF | Usually a script that was put together from two files. The screen cannot show the difference |
@@ -156,6 +159,60 @@ A PC that is not in the mode checks nothing. And as said at the top, a signature
 | When you signed this rule before, something else set it off | Make sure that this is the rule you mean |
 | The tenant's list of keys ends before this signature | Nothing now. The rule runs nowhere after the list has ended, until the root holder signs a new one |
 
+## Take back a signature
+
+**First stop it in the console.** Cancel the job, or disable the rule. With a server that you trust, that is enough: a cancelled job never runs, and a disabled rule makes no more jobs.
+
+But what you signed is good until its end, for anybody who has a copy: a backup of the server has one, and so has whoever took the server over. **Take the signature back** when that worries you: you signed the wrong thing, a rule is good for months more, or you do not trust the server's past.
+
+1. On your own PC run
+
+   ```text
+   ownrmm-cli signing take-back
+   ```
+
+   It asks whether your PC's clock is right. Then it lists what you signed that is still good, the newest first. Type the number. For a script on several PCs, type `all`, or the names one at a time.
+2. Read what it shows, and type your passphrase. The tool writes a file, `taken-back-….json`, and prints its whole path. **Nothing is stopped yet.**
+3. In the console, open **Scripts**, go to **Take back a signature** under **Signing keys**, and upload that file. In the dialog that opens you can paste the path that the tool printed.
+4. The server cancels the job, or stops the rule, and sends the withdrawal to the PCs. The list there says which PCs have it. A PC that is off gets it when it comes back.
+5. Keep the file until the date that the tool names. If the server is ever restored from a backup, upload it again.
+
+For a **rule** you take back everything that anybody signed for it until now, on every PC, also those that join later. To run it again, sign it again.
+
+**For a signature that somebody else made,** or when your tool has lost its record: press **Download what is signed** in the same place, and give the tool that file:
+
+```text
+ownrmm-cli signing take-back C:\Users\you\Downloads\signed-statements.json
+```
+
+The tool checks who signed each entry. What a script or a rule is called there is the server's word, and the server can leave something out. Any operator on the list can take back what another one signed. A technician gets, and takes back, only runs that they could have started, and no rules.
+
+> **What taking back cannot do.**
+>
+> - **It works on a PC only once that PC has it.** A server that was taken over can keep it back until the signature ends, and can tell the console that it arrived. On the PC, `ownrmm-agent trust show` says what was taken back there.
+> - It undoes nothing that the script has done.
+> - A PC that is not in signed-script mode checks nothing. There only the server keeps the script from running.
+> - A PC that was put back to an earlier state has forgotten it, and nobody can see that.
+
+**If you do not trust the server at all,** go to the PCs that matter:
+
+1. For a rule, first [take its signer's key off the list](#remove-an-operator-or-replace-a-lost-key), and get the new trust line: `ownrmm-cli signing trust E:\clinic` prints it. (If you are that signer, make a new key and put it on the list.)
+2. On each PC, as an administrator, run `trust new-record` with that line. The PC then refuses every script that was signed up to about 20 minutes from now. It also drops the old list, so it runs nothing by the old signer's rules, and nothing at all until it has the new list.
+
+| It says | What to do |
+| --- | --- |
+| Nothing that was signed with this tool is still good | It ran out, or another tool signed it. For the second, use the download |
+| Left out, because nobody on the tenant's list signed them | The PCs refuse those already, once they have the newest list. If you did not expect any, find out who made them |
+| This was signed on a day that has not come yet | Your clock was wrong then, or is wrong now. Look at another one |
+
+| The console says | What to do |
+| --- | --- |
+| 1 of 3 PCs have it | The others are off, or name a reason below. Look again later |
+| Not sent | Whoever signed the withdrawal is not on the list any more. Somebody who is takes it back once more |
+| No PC checks it | No PC of the tenant is in signed-script mode |
+| The rule runs on: it was signed again | Somebody signed it after your withdrawal. If that should stop too, take it back again |
+| The rule runs on: it had no signature here | Your organization does not ask for signatures. Disable the rule |
+
 ## Look after the keys
 
 ### Back up a key
@@ -180,6 +237,7 @@ The trust line's last two parts change with each list. Operators who have entere
 Sign a new list with `ownrmm-cli signing keys`, and answer `remove` for the key. Upload it at once. For a lost key, the operator moves the old file away, makes a new key, and hands over the new line.
 
 - **A PC goes by the newest list it was given.** A server that was taken over can hold a new list back, and the old key then works until the old list ends. That is why a list has an end. A shorter one is safer and means more visits to the USB stick.
+- **What the removed key signed is worth nothing** on a PC that has the new list. To stop one script or rule and keep the key, [take the signature back](#take-back-a-signature).
 - **If somebody else may have the key and its passphrase,** remove it first and ask questions later. On a PC where a script they signed has run, a new list is not enough: rebuild that PC.
 - **If you only forgot the passphrase,** the key is lost all the same. Nobody can reset it.
 
@@ -292,7 +350,7 @@ The console says what each PC reported last: on the PC's own page, and counted u
 
 | Command on the PC | What it does |
 | --- | --- |
-| `trust show` | Says whether the PC is in the mode, whom it trusts and what its identifier is. Changes nothing |
+| `trust show` | Says whether the PC is in the mode, whom it trusts, what was taken back there and what its identifier is. Changes nothing |
 | `trust join <trust line>` | Puts the PC in the mode |
 | `trust new-record <trust line>` | Replaces what the PC trusts: after a lost or stolen root key, when it cannot read its record any more, or when its clock was far ahead as it joined |
 | `trust leave` | Takes the PC out of the mode. Whoever controls the server can then run anything on it |

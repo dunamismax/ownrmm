@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.signature_withdrawals\n                   (id, tenant_id, device_id, statement_id, rule_id, withdrawn_signed_at, ends_at, statement, key_id,\n                    signed_at, stored_at, stored_by)\n               VALUES ($1, $2, $3, $4, $5, 'epoch'::timestamptz + $6::bigint * interval '1 millisecond',\n                       'epoch'::timestamptz + $7::bigint * interval '1 millisecond', $8, $9,\n                       'epoch'::timestamptz + $10::bigint * interval '1 millisecond',\n                       'epoch'::timestamptz + $11::bigint * interval '1 millisecond', $12)\n               ON CONFLICT (id) DO UPDATE\n               SET withdrawn_signed_at = EXCLUDED.withdrawn_signed_at, ends_at = EXCLUDED.ends_at,\n                   statement = EXCLUDED.statement, key_id = EXCLUDED.key_id, signed_at = EXCLUDED.signed_at,\n                   stored_at = EXCLUDED.stored_at, stored_by = EXCLUDED.stored_by",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d8a09ac80e57620a1a17a6a6d4faa3f6b0fe6179390ea7c8da5fd107988c705b"
+}

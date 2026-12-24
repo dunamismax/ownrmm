@@ -43,6 +43,7 @@
 	import {
 		canEditGlobalLibrary,
 		canEditTenantLibrary,
+		canCancelJob,
 		canManageSigningKeys,
 		canReadGlobalScriptLibrary,
 		canReadScriptLibrary,
@@ -1728,6 +1729,7 @@
 					tenantName={selectedTenant?.name ?? 'this tenant'}
 					{signing}
 					canManage={canManageSigningKeys(session, selectedTenantId, isTenantArchived)}
+					canTakeBack={canCancelJob(session, selectedTenantId, isTenantArchived)}
 					onchanged={setSigning}
 				/>
 			{/if}
