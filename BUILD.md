@@ -15,7 +15,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | **In progress** | Nothing. No lab machine is reserved. |
 | **Background run** | CI on the commit that closes `P4.6b1` has not been looked at. It runs the 62 installer cases on Windows Server and on ARM64. The last run that passed is `51478111060`, on `fe1f2d5`. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
-| **Waiting on the owner** | Nothing that stops the next steps. `Q-159` is new and has a default in use. The owner answered Q-149, Q-150 and Q-154 to Q-158 on 2026-12-23; four of the answers change a later step (`P4.6c`, `P4.7b`, `P4.7`, `P3.2d`), and each has a note. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design). |
+| **Waiting on the owner** | Nothing that stops the next steps. The owner answered Q-149, Q-150 and Q-154 to Q-159 on 2026-12-23; four of the answers change a later step (`P4.6c`, `P4.7b`, `P4.7`, `P3.2d`), and each has a note. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design). |
 | **Live site** | `ownrmm-server` `6a775dd`, deployed 2026-12-22 with migration `0019`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `56a93f2`, deployed 2026-12-23. It leads with containment as a goal, says the checks are not built yet (D-29), and shows Defender compliance. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
 | **Host follow-up** | Nothing for OwnRMM. The host's daily backup covers the server and leaves out its sealing keys (Q-48, `deploy/check-backup-separation.sh`). `host-alert` checks every unit, site and the disk each minute, alerts the owner through ntfy, and pings an off-host check; it last reported `vane-nightly.service` (not OwnRMM) as failed. Any host address or DNS change remains an owner gate (Q-7). |
 | **`main`** | Ahead of the live server by `P3.1b`, `P3.1c` and `P3.1`: the `patch.v1` feature, new names in the patch report, and migration `0020`, which is additive and not deployed. `P4.6s1` adds migration `0021`, also additive and not deployed, the routes for signing and the console's signing panels. `P4.4b1` changes the agent and its installer only. `P4.6b1` adds migration `0022`, also additive and not deployed, the `signed-mode.v1` feature and two routes. |
@@ -137,11 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-A new one takes the next free number (`Q-160`; `Q-145` and `Q-151` to `Q-153` were never used).
-
-| ID | Question | Answer | Needed by |
-| --- | --- | --- | --- |
-| Q-159 | **May the installer package put a PC into signed-script mode without comparing the PC's clock with the server's?** `trust join` compares them and stops at a difference of 10 minutes. The package cannot, because it talks to no server. A PC whose clock is far ahead then refuses every signature until that time. | **Default:** yes. The console shows such a PC as "needs somebody at the PC" when its clock was more than an hour ahead, and `trust new-record` on the PC cures it. The guide says to set the clocks right first. **A no costs** a waiting state in the agent: the package would leave the trust line, and the service would join after its first contact with the server. Until then the PC would run whatever the server sends, which is why it is not the default. | P4.6 |
+**None is open.** A new one takes the next free number (`Q-160`; `Q-145` and `Q-151` to `Q-153` were never used), in a table with the columns ID, Question, Answer and Needed by.
 
 ## Phase overview
 
@@ -665,7 +661,7 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The server carries what the root key signed and decides nothing: it sends the newest key list before any job, and shows what each PC reported. The PC already judges signed trust changes and withdrawals. Nothing sends them yet (`P4.6b2`, `P4.6s2`).
 - The first independent reader found 1 critical and 6 major faults in the rules, the second 2 major ones in the code. All are corrected and tested. The worst: an installation that Windows undoes late would have taken a PC out of the mode again.
 - 62 of 62 installer cases passed on Windows 10, 11 and Server 2019, in an ordinary administrator's prompt with Defender on. Joining, leaving, a new record, a new list and the refusals ran on all three against a lab server, also as `SYSTEM` ([lab matrix, section 14](docs/windows-lab-matrix.md#14-trust-on-the-pc-p46b1)).
-- Raised `Q-159`, with a default in use. Not deployed (`Deploy: N/A`). **Next:** `P4.6c`.
+- Raised `Q-159`. The owner kept the default the same day. Not deployed (`Deploy: N/A`). **Next:** `P4.6c`.
 
 **2026-12-23 · Track O · Reviewed CI and removed macOS from it (owner's decision).**
 
