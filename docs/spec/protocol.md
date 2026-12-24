@@ -76,7 +76,7 @@ Why JSON: it carries its own structure, so an old agent can skip what a newer se
   | `ownrmm.v1.release-manifest` | a release key | the agent | [PR-97](#13-updates-and-the-release-manifest) |
   | `ownrmm.v1.script` | an operator's signing key | the agent | [SI-15](signed-intent.md#5-what-an-operator-signs): one run of one script |
   | `ownrmm.v1.withdrawal` | an operator's signing key | the agent | [SI-21](signed-intent.md#5-what-an-operator-signs): takes such a statement back |
-  | `ownrmm.v1.protection` | an operator's signing key | the agent | [PF-13, PF-14, PF-23, PF-24](protection-floor.md#5-signed-exceptions): allows less protection, a removal of the agent or a restart |
+  | `ownrmm.v1.protection` | an operator's signing key | the agent | [PF-13, PF-14, PF-23, PF-24](protection-floor.md#5-signed-exceptions): allows less protection or a removal of the agent. The restart of PF-24 is withdrawn (Q-156) |
   | `ownrmm.v1.operator-keys` | a tenant root key | the agent | [SI-11](signed-intent.md#4-the-key-list): the operator keys a tenant trusts |
   | `ownrmm.v1.trust-change` | a tenant root key | the agent | [SI-7](signed-intent.md#3-trust-on-the-pc): a PC leaves signed-script mode or gets another root key |
 
