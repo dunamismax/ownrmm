@@ -4,6 +4,7 @@
 #   scripts/trim-target.pl                  trims when target/ is over the limit
 #   scripts/trim-target.pl --dry-run        says what it would delete, and deletes nothing
 #   scripts/trim-target.pl --limit-gb 20    another limit (default 30, or OWNRMM_TARGET_LIMIT_GB)
+#   scripts/trim-target.pl --wait-min 25    waits up to 25 minutes for a moment without a build
 #   scripts/trim-target.pl --target DIR     another folder than this repository's target/
 #
 # Cargo never deletes an old build. Each selection of packages and features, each profile and each changed
@@ -11,7 +12,7 @@
 # that were compiled longest ago, until target/ is at two thirds of it. Other people's crates stay, because they
 # are small and slow to build, unless they are over 30 days old. What a later build needs, Cargo compiles again.
 #
-# It holds Cargo's own locks while it deletes, and does nothing while a build or one of its programs runs.
+# It holds Cargo's own locks while it deletes, and does nothing while a build or one of its tests runs.
 
 use strict;
 use warnings;
@@ -28,9 +29,10 @@ use constant OTHERS_S => 30 * 24 * 60 * 60;  # age at which other people's crate
 
 my $limit_gb = $ENV{OWNRMM_TARGET_LIMIT_GB} // 30;
 my $target   = dirname(abs_path($0)) . '/../target';
+my $wait_min = 0;
 my $dry_run  = 0;
-GetOptions('limit-gb=f' => \$limit_gb, 'target=s' => \$target, 'dry-run' => \$dry_run) && !@ARGV
-    or die "usage: $0 [--dry-run] [--limit-gb N] [--target DIR]\n";
+GetOptions('limit-gb=f' => \$limit_gb, 'wait-min=f' => \$wait_min, 'target=s' => \$target, 'dry-run' => \$dry_run) && !@ARGV
+    or die "usage: $0 [--dry-run] [--limit-gb N] [--wait-min N] [--target DIR]\n";
 $limit_gb > 0 or die "the limit must be more than 0\n";
 
 if (!-d $target) { say_line('there is no target folder'); exit 0; }
@@ -71,23 +73,32 @@ if ($before <= $limit_gb * GB) {
 # The folders that Cargo builds into: target/<profile> and target/<platform>/<profile>.
 my @profiles = grep { -d "$_/deps" && -d "$_/.fingerprint" } glob "'$target'/* '$target'/*/*";
 
-# Cargo holds these for as long as it compiles. While this has them, a new build waits.
+# What runs now, or nothing once this holds Cargo's own locks. While it has them, a new build waits.
 my @locks;
-for my $file ($dry_run ? () : map { glob "'$_'/.cargo*lock" } @profiles) {
-    open my $lock, '+<', $file or die "cannot open $file: $!\n";
-    if (!flock $lock, LOCK_EX | LOCK_NB) {
-        say_line(sprintf 'target/ has %.1f GB. A build is running, so nothing was deleted', $before / GB);
-        exit 0;
+sub busy {
+    @locks = ();
+    for my $file (map { glob "'$_'/.cargo*lock" } @profiles) {
+        open my $lock, '+<', $file or die "cannot open $file: $!\n";
+        return 'A build' if !flock $lock, LOCK_EX | LOCK_NB;
+        push @locks, $lock;
     }
-    push @locks, $lock;
+    # `cargo test` gives the locks back before it starts the programs in deps/ that it built, one after the other.
+    # A program directly in target/<profile>/ can go on: this never deletes one of those.
+    open my $ps, '-|', 'ps', '-axo', 'comm=' or die "cannot run ps: $!\n";
+    my @running = grep { m{(?:^|/)(?:cargo|rustc)$|^\Q$target\E/.+/deps/} } map { s/\s+$//r } <$ps>;
+    close $ps or die "ps failed\n";
+    return $running[0];
 }
-# `cargo test` gives the locks back before it starts the programs that it built, one after the other.
-open my $ps, '-|', 'ps', '-axo', 'comm=' or die "cannot run ps: $!\n";
-my @running = grep { m{(?:^|/)(?:cargo|rustc)$} || index($_, "$target/") == 0 } map { s/\s+$//r } <$ps>;
-close $ps or die "ps failed\n";
-if (@running && !$dry_run) {
-    say_line(sprintf 'target/ has %.1f GB. %s is running, so nothing was deleted', $before / GB, $running[0]);
-    exit 0;
+if (!$dry_run) {
+    my $until = time + $wait_min * 60;
+    while (my $what = busy()) {
+        @locks = ();
+        if (time >= $until) {
+            say_line(sprintf 'target/ has %.1f GB. %s is running, so nothing was deleted', $before / GB, $what);
+            exit 0;
+        }
+        sleep 3;
+    }
 }
 
 # One entry for each compiled copy of a crate: all its paths carry the same 16 digits.

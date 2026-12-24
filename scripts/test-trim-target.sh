@@ -84,7 +84,7 @@ ln "$D/deps/ours_a-aaaaaaaaaaaaaaaa.one.rcgu.o" "$D/incremental/ours_a-2abcdefgh
 trim 1 | grep -q 'had 0.0 GB' || fail "no report"
 gone incremental/ours_a-2abcdefghijkl deps/ours_a-aaaaaaaaaaaaaaaa.one.rcgu.o
 
-# While Cargo runs, or a program that it built, nothing is deleted.
+# While Cargo runs, or a test that it built, nothing is deleted.
 for running in cargo /somewhere/bin/rustc "$(cd "$T" && pwd -P)/debug/deps/ours_a-bbbbbbbbbbbbbbbb"; do
   fill
   echo "$running" >> "$WORK/running"
@@ -92,7 +92,18 @@ for running in cargo /somewhere/bin/rustc "$(cd "$T" && pwd -P)/debug/deps/ours_
   [[ "$(count)" == 11 ]] || fail "something was deleted while $running ran"
 done
 
-# Nor while somebody holds Cargo's lock.
+# A server started from target/debug/ stops nothing, because that file always stays.
+fill
+echo "$(cd "$T" && pwd -P)/debug/ownrmm-server" >> "$WORK/running"
+trim 10 | grep -q 'deleted 2 old builds' || fail "a running server stops it"
+
+# It can wait for the end of a build.
+fill
+echo cargo >> "$WORK/running"
+(sleep 1; echo /bin/zsh > "$WORK/running") &
+trim 10 --wait-min 1 | grep -q 'deleted 2 old builds' || fail "it does not wait for the build"
+
+# While somebody holds Cargo's lock, nothing is deleted.
 fill
 perl -MFcntl=:flock -e 'open my $f, "+<", $ARGV[0] or die; flock $f, LOCK_EX or die; open my $r, ">", $ARGV[1]; close $r; sleep 60' \
   "$D/.cargo-lock" "$WORK/held" &
