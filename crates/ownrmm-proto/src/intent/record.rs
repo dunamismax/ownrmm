@@ -8,7 +8,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::script::{SecretSalt, Withdrawn};
+use super::ledger::Over;
+use super::script::SecretSalt;
 use super::trust::TrustAnchor;
 use super::{Ledger, SIGNED_OFFER_BYTES};
 use crate::error::{DecodeError, EncodeError};
@@ -35,9 +36,10 @@ pub struct KeptStatement {
     pub secret_env: Vec<String>,
     /// The output limit, before the agent lowered it.
     pub output_cap_bytes: u64,
-    /// What a withdrawal of this statement would say, once the check has passed (`SI-22`).
+    /// What the job uses up should it end without a process, once the check has passed (`SI-22`, `SI-71`). For a rule it
+    /// is also the run that was fixed for this job (`SI-79`, item 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub takes_back: Option<Withdrawn>,
+    pub takes_back: Option<Over>,
 }
 
 impl fmt::Debug for KeptStatement {
@@ -52,8 +54,10 @@ impl fmt::Debug for KeptStatement {
     }
 }
 
-/// The one format of this version. A later one holds members that this version must not lose.
+/// The format of a record that knows no rule. An agent from before `P4.6d1` reads it.
 const FORMAT: u32 = 1;
+/// The format of one that does (`SI-82`, item 4). A later one holds members that this version must not lose.
+const FORMAT_WITH_RULES: u32 = 2;
 
 /// What a PC keeps of its trust. It is in signed-script mode exactly when it holds an anchor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,7 +113,8 @@ impl StoredTrust {
             (State::Left, None) => None,
             _ => return Err(DecodeError::Invalid),
         };
-        if wire.format != FORMAT || wire.change_serial > MAX_INT.unsigned_abs() {
+        let format = if wire.ledger.rules().is_empty() { FORMAT } else { FORMAT_WITH_RULES };
+        if wire.format != format || wire.change_serial > MAX_INT.unsigned_abs() {
             return Err(DecodeError::Invalid);
         }
         Ok(Self {
@@ -128,7 +133,7 @@ impl StoredTrust {
     /// [`EncodeError`] when it could not be read back.
     pub fn to_bytes(&self) -> Result<Vec<u8>, EncodeError> {
         let wire = Wire {
-            format: FORMAT,
+            format: if self.ledger.rules().is_empty() { FORMAT } else { FORMAT_WITH_RULES },
             state: if self.anchor.is_some() { State::InMode } else { State::Left },
             anchor: self.anchor.as_ref().map(ToString::to_string),
             key_list: self.key_list.clone(),

@@ -18,7 +18,7 @@ use std::fmt;
 
 use ownrmm_proto::channel::{AgentFrame, ErrorFrame};
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, Sha256Hex};
-use ownrmm_proto::intent::{Refusal, Started, TrustRefusal, WALL_CLOCK_MS, Withdrawn};
+use ownrmm_proto::intent::{Over, Refusal, Started, TrustRefusal, WALL_CLOCK_MS, Withdrawn, WithdrawnRule};
 use ownrmm_proto::job::{
     AckReason, AgentJobState, CheckRefusal, FullOffer, JobAck, JobOutput, JobResult, JobStatus, StartGrant, StartNonce,
     StartRefusal, StartRefusalReason, StartRequest, expired_at, start_answer_in_time,
@@ -83,6 +83,8 @@ impl fmt::Debug for StartAttempt {
 /// Live contained child process tracked by [`JobEngine`] (`PR-77`, `PR-79`, `PR-85` to `PR-89`, `PR-129`).
 struct RunningProcess {
     handle: ProcessHandle,
+    /// What takes it back, when it is the script of a signed rule (`SI-86`).
+    rule: Option<WithdrawnRule>,
     started_ms: u64,
     started_mono_ms: u64,
     timeout_ms: u64,
@@ -117,6 +119,7 @@ impl fmt::Debug for RunningProcess {
 impl RunningProcess {
     fn new(
         handle: ProcessHandle,
+        rule: Option<WithdrawnRule>,
         started_ms: u64,
         started_mono_ms: u64,
         timeout_s: u32,
@@ -124,6 +127,7 @@ impl RunningProcess {
     ) -> Self {
         Self {
             handle,
+            rule,
             started_ms,
             started_mono_ms,
             timeout_ms: u64::from(timeout_s).saturating_mul(1_000),
@@ -196,6 +200,9 @@ const PLACE_KEPT_OFFLINE_MS: u64 = 15 * 60_000;
 /// How long an end that could not be written into the ledger waits until it is tried again (`SI-71`, item 2).
 const END_AGAIN_MS: u64 = 30_000;
 
+/// How long a job waits after a refusal that can pass until it is judged again.
+const JUDGE_AGAIN_MS: u64 = 5_000;
+
 /// Core job engine combining the durable journal, parameter custody, live output spooling, and the
 /// `PR-153`/`PR-154` start-grant state machine.
 #[derive(Debug, Default)]
@@ -218,6 +225,9 @@ pub struct JobEngine {
     ending: BTreeMap<Id, (AgentJobState, Option<CheckRefusal>)>,
     /// When those that are `ending` are tried again (`SI-71`, item 2).
     end_again_mono_ms: u64,
+    /// Until when a job that met a refusal that can pass is not judged again (`SI-68`): its files and its signature are read
+    /// anew each time. A change of the PC's trust ends the wait.
+    judge_again: BTreeMap<Id, u64>,
 }
 
 impl JobEngine {
@@ -433,6 +443,8 @@ impl JobEngine {
         refusal: TrustRefusal,
     ) -> Result<(), TransportError> {
         let Some(state) = refusal.outcome() else {
+            let again_ms = ctx.driver.mono_clock().now_ms().saturating_add(JUDGE_AGAIN_MS);
+            self.judge_again.insert(job_id.clone(), again_ms);
             if let Some(attempt) = self.attempts.get_mut(job_id) {
                 attempt.binding = None;
                 attempt.parked = true;
@@ -456,20 +468,23 @@ impl JobEngine {
     ) -> Option<JobResult> {
         let storage = driver.storage();
         let rng = driver.rng();
-        let _ = self.attempts.remove(job_id);
+        let _ = self.judge_again.remove(job_id);
+        let attempt = self.attempts.remove(job_id);
+        // `SI-86`: a start that has recorded its run of a rule is not counted twice.
+        let counted = attempt.and_then(|attempt| attempt.started).is_some_and(|started| started.is_of_rule());
         // Whatever the outcome: what was kept may be unreadable only now, or say nothing because the PC joined later.
         let takes_back = read_takes_back(storage, job_id).or_else(|| {
             let entry = store.journal().get(job_id)?;
             // No signature that a PC accepts is dated later (`SI-25`).
             let latest_ms = driver.wall_clock().unix_ms().saturating_add(WALL_CLOCK_MS);
-            Some(Withdrawn {
+            Some(Over::Statement(Withdrawn {
                 statement_id: job_id.clone(),
                 signed_ms: latest_ms.min(entry.expires_ms.saturating_sub(1)),
                 expires_ms: entry.expires_ms,
-            })
+            }))
         });
-        if let Some(withdrawn) = takes_back
-            && trust.over(&withdrawn, driver).is_err()
+        if let Some(over) = takes_back.filter(|_| !counted)
+            && trust.over(&over, driver).is_err()
         {
             self.ending.insert(job_id.clone(), (final_state, check));
             self.end_again_mono_ms = driver.mono_clock().now_ms().saturating_add(END_AGAIN_MS);
@@ -867,6 +882,10 @@ impl JobEngine {
     /// Whether a start may be asked for this waiting job (`PR-144`, item 4; `SI-68`): its files are there, and in
     /// signed-script mode it is judged. A job that never can start ends here.
     fn may_ask(&mut self, ctx: &mut JobSessionCtx<'_>, entry: &JournalEntry) -> Result<bool, TransportError> {
+        if self.judge_again.get(&entry.job_id).is_some_and(|again_ms| ctx.driver.mono_clock().now_ms() < *again_ms) {
+            return Ok(false);
+        }
+        let _ = self.judge_again.remove(&entry.job_id);
         let Ok(job) = read_and_verify_job_inputs(ctx.driver.storage(), entry) else {
             self.finish_unstarted_online(ctx, &entry.job_id, AgentJobState::FailedToStart, None)?;
             return Ok(false);
@@ -1221,6 +1240,7 @@ impl JobOfferHandler for JobEngine {
         }
 
         let timeout_s = job.offer.timeout_s;
+        let rule = leave.rule();
         match Self::create_process(ctx.driver, leave, job.offer, entry_snapshot.output_cap_bytes) {
             Ok(handle) => {
                 let started_ms = ctx.driver.wall_clock().unix_ms().min(MAX_JSON_U64);
@@ -1232,6 +1252,7 @@ impl JobOfferHandler for JobEngine {
 
                 let proc = RunningProcess::new(
                     handle,
+                    rule,
                     started_ms,
                     started_mono_ms,
                     timeout_s,
@@ -1247,10 +1268,8 @@ impl JobOfferHandler for JobEngine {
                 }
                 Ok(())
             }
-            Err(_) => {
-                let _ = self.attempts.remove(&grant.job_id);
-                self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart, None)
-            }
+            // The attempt goes with the end, which asks it whether its run is counted already (`SI-86`).
+            Err(_) => self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart, None),
         }
     }
 
@@ -1505,8 +1524,15 @@ impl JobOfferHandler for JobEngine {
         self.held = held;
     }
 
+    fn running_of_rule(&self, withdrawn: &WithdrawnRule) -> Vec<Id> {
+        let is_of = |rule: &WithdrawnRule| rule.rule_id == withdrawn.rule_id && rule.signed_ms <= withdrawn.signed_ms;
+        let of_rule = self.running.iter().filter(|(_, proc)| proc.rule.as_ref().is_some_and(is_of));
+        of_rule.map(|(job_id, _)| job_id.clone()).collect()
+    }
+
     fn on_trust_changed(&mut self, driver: &dyn AgentDriver, store: &mut AgentStore, trust: &mut TrustKeeper) -> usize {
         self.end_again_mono_ms = 0;
+        self.judge_again.clear();
         // `SI-72`: while the record cannot be read, the PC may have left the mode.
         if !matches!(trust.trust(), Trust::In(_)) {
             return 0;

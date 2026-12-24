@@ -1579,3 +1579,12 @@ Paired with [signed-intent.md](signed-intent.md#19-the-check-as-it-is-built) (SI
   1. The agent uses the two reasons only on a connection with the feature. On any other it answers `unsupported` for `unauthorized` and `busy` for `not_ready`, which mean the same to a server for what it does next.
   2. *The server* ends a `sent` job as `refused` on `unauthorized`, and keeps `check` and `detail` with it. On `not_ready` it puts the job back to `queued` as after `busy` (PR-155), erases nothing and keeps no reason, and offers it again after 5 minutes, or as soon as the PC sends a `trust.report` that says something else than its last one on this connection. A wait that `busy` began goes on. Neither acknowledges the job (PR-75).
 - **PR-205.** *Ended by the check, later.* A `job.result` of a job that the check ended after it was accepted (SI-41) has the member `check`: `{"reason", "detail"}`, in the same form. Its `state` is that of SI-41, and `started_ms` is `null`. A receiver that does not know the member ignores it (PR-12), so it needs no feature. A `check` beside a `started_ms` makes the frame invalid. If the server has seen the job start by another frame, it stores the result and leaves the `check` out.
+
+## Signed rules · 2026-12-24 (`P4.6d`)
+
+Paired with [signed-intent.md](signed-intent.md#21-a-rule-signed-once) (SI-76 to SI-89). There is no new frame, no new member and no feature.
+
+- **PR-206.** *A rule's job.* A job that a signed rule made carries the rule's statement in `statement` (PR-203), and never a `salt`.
+  1. An agent that does not know the `kind` answers `unauthorized` with `unsupported` when its PC is in the mode. Outside the mode it judges nothing and runs the job, as any other. The console says that such an agent is too old.
+  2. `check` (PR-204, PR-205) gains the names `superseded`, `no_room` and `outside_times`, which are final, and `clocks_differ`, `not_yet`, `too_often` and `on_probation`, which can pass and so come with `not_ready`. A later name needs no feature (PR-204).
+  3. `withdrawal` in `trust.withdraw` (PR-201) has two forms (SI-86). An older agent answers `malformed` to the one about a rule.

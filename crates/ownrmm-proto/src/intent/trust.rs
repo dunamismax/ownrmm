@@ -437,14 +437,16 @@ impl TrustChange {
         if !valid {
             return Err(Refusal::Malformed);
         }
-        Ok(Self {
+        let change = Self {
             tenant_id: wire.tenant_id,
             target: wire.target,
             serial: wire.serial,
             signed_ms: wire.signed_ms,
             expires_ms: wire.expires_ms,
             new_root,
-        })
+        };
+        super::in_one_form(bytes, change.to_payload())?;
+        Ok(change)
     }
 
     /// The anchor in force after it, or `None` when the PC leaves the mode.

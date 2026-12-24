@@ -20,6 +20,7 @@ mod pki;
 mod real_server;
 mod remote_access_delivery;
 mod signed_jobs;
+mod signed_rules;
 mod transport;
 mod trust;
 mod uninstall;

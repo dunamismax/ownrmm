@@ -155,7 +155,11 @@ impl TenantExceptions {
             return Err(Refusal::Mismatch(Field::Kind));
         }
         let list: Self = body(members)?;
-        if list.is_valid() { Ok(list) } else { Err(Refusal::Malformed) }
+        if !list.is_valid() {
+            return Err(Refusal::Malformed);
+        }
+        super::in_one_form(bytes, list.to_payload())?;
+        Ok(list)
     }
 }
 
@@ -287,7 +291,11 @@ impl PcStatement {
             expires_ms: wire.expires_ms,
             act,
         };
-        if statement.is_valid() { Ok(statement) } else { Err(Refusal::Malformed) }
+        if !statement.is_valid() {
+            return Err(Refusal::Malformed);
+        }
+        super::in_one_form(bytes, statement.to_payload())?;
+        Ok(statement)
     }
 }
 

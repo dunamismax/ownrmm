@@ -94,6 +94,7 @@ impl Machine {
             device_id: &self.device_id,
             device_key: &self.device_key,
             hostname: self.hostname.as_deref(),
+            on_probation: false,
         }
     }
 }
@@ -161,7 +162,7 @@ impl Run {
     }
 
     fn asked(&self) -> Asked<'_> {
-        Asked { offer: &self.offer, statement: Some(&self.envelope), salt: Some(&self.salt) }
+        Asked { offer: &self.offer, statement: Some(&self.envelope), salt: Some(&self.salt), accepted: None }
     }
 
     fn check(&self) -> Result<Authorized, Refusal> {
@@ -185,7 +186,7 @@ fn si_30_every_vector_gets_the_answer_that_the_other_implementation_wrote() {
             "script" => {
                 let offer = offer(case.get("offer").unwrap_or(&vectors["offer"]));
                 let salt: Option<SecretSalt> = from(case.get("salt").unwrap_or(&vectors["salt"]));
-                let asked = Asked { offer: &offer, statement: envelope.as_ref(), salt: salt.as_ref() };
+                let asked = Asked { offer: &offer, statement: envelope.as_ref(), salt: salt.as_ref(), accepted: None };
                 check_script(&asked, &machine.pc()).map(|_| "ok")
             }
             "key_list" => {
@@ -229,7 +230,7 @@ fn si_30_every_vector_gets_the_answer_that_the_other_implementation_wrote() {
         assert_eq!(got, case["expect"].as_str().expect("text"), "{name}");
         *answers.entry(got).or_default() += 1;
     }
-    assert_eq!(answers.values().sum::<usize>(), 213);
+    assert_eq!(answers.values().sum::<usize>(), 293);
     // Every reason that does not need a used statement, and every bound member, is among them.
     let reasons: BTreeSet<&str> = answers.keys().map(|answer| answer.split(':').next().unwrap_or(answer)).collect();
     for reason in [
@@ -249,6 +250,9 @@ fn si_30_every_vector_gets_the_answer_that_the_other_implementation_wrote() {
         "too_old",
         "mismatch",
         "stale_serial",
+        "outside_times",
+        "not_yet",
+        "clocks_differ",
     ] {
         assert!(reasons.contains(reason), "no vector is refused as {reason}");
     }
@@ -286,7 +290,7 @@ fn si_20_this_crate_writes_and_signs_the_same_bytes_as_the_other_implementation(
         tenant_id: from(&vectors["withdrawal"]["tenant_id"]),
         device_id: from(&vectors["withdrawal"]["device_id"]),
         signed_ms: from(&vectors["withdrawal"]["signed_ms"]),
-        withdrawn: Withdrawn::from(&statement(&vectors)),
+        withdrawn: TakenBack::Once(Withdrawn::from(&statement(&vectors))),
     };
     assert_eq!(taken_back.sign(&alice).expect("signs"), case("withdrawal", "a withdrawal"));
 
@@ -438,7 +442,7 @@ fn si_26_a_used_statement_never_starts_anything_again() {
     let mut run = Run::new();
     let authorized = run.check().expect("the first time");
     assert_eq!(authorized.signer(), "Alice");
-    assert_eq!(authorized.statement(), &statement(&vectors()));
+    assert_eq!(authorized.allowed(), &Allowed::Once(statement(&vectors())));
     let started = run.machine.ledger.use_once(authorized).expect("written");
     assert_eq!(run.check(), Err(Refusal::AlreadyUsed));
 
@@ -494,8 +498,8 @@ fn si_32_one_jobs_start_gives_no_leave_to_another() {
     first.machine.ledger = second.machine.ledger.clone();
     assert_eq!(second.check_again(&started), Err(Refusal::AlreadyUsed));
     assert_eq!(first.check_again(&second_started), Err(Refusal::AlreadyUsed));
-    assert_eq!(second.check_again(&second_started).expect("its own").statement(), &other);
-    assert_eq!(first.check_again(&started).expect("its own").statement(), &statement(&vectors));
+    assert_eq!(second.check_again(&second_started).expect("its own").allowed(), &Allowed::Once(other));
+    assert_eq!(first.check_again(&started).expect("its own").allowed(), &Allowed::Once(statement(&vectors)));
 }
 
 #[test]

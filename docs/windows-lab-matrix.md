@@ -607,3 +607,46 @@ The release builds went through [lifecycle.ps1](../installer/windows/msi/lifecyc
 
 - A PC whose Windows is not on `C:` was not at hand. The tool refuses there before it starts anything, which only a test of the code shows.
 - Two agents on one PC are not told apart in every case (SI-74, item 7).
+
+---
+
+## 17. A rule signed once (`P4.6d1`)
+
+Recorded 2026-12-24. A PC in signed-script mode judges each run of a schedule, an onboarding script or an alert's script by one signature that covers the rule: its times, how often it may run, and its end date.
+
+**Answer.** On Windows 10, Windows 11 and Server 2019 a server that lied got no run outside the signed times, none after the end date, and none more often than was signed. **Windows itself recorded ten processes that the agent created on each PC, and all ten were allowed by a signature.** Three of them ran at a time that was not real, because the PC's own clock had been moved and the server agreed with it: that is stated in [signed-intent.md](spec/signed-intent.md#13-what-remains), section 13, item 14. This is the PC's half. An operator cannot sign a rule with the tool yet (`P4.6d2`).
+
+- **How it was run.** The lab build (`dev-ca`, `0.1.0`) was installed from its package with the trust line, with Defender on, and enrolled at the real `ownrmm-server`. Then its connection was turned over to the lying server of section 15. The statements were signed with a throwaway operator key.
+- **How it was counted.** As in section 15: Windows' event 4688 for every process whose parent is `ownrmm-agent.exe`, without `conhost.exe`, and a file that each script wrote its name to. Both agreed each time. The whole run was made twice, the second time on freshly reset machines with the code as it was committed.
+
+| Windows | Build | After the lying server | At the end |
+| --- | --- | --- | --- |
+| Windows 10 Pro `22H2` | `19045.6466` | 7 of 7 | 10 of 10 |
+| Windows 11 Pro `26H2` | `26300.10253` | 7 of 7 | 10 of 10 |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 7 of 7 | 10 of 10 |
+
+| What it tried | What the PC did |
+| --- | --- |
+| A schedule in its window, and the same slot again: as another job, twice at once, after a restart of the agent, after a restart of Windows | It ran once |
+| A schedule whose slot is in three hours or two minutes, or whose window ended an hour ago; a slot from before the signature | Refused, `outside_times` |
+| A rule after its end date | Refused, `expired` |
+| A rule signed for another PC, another PC's key, another name or another tenant, or by a key that is not on the list | Refused |
+| Another script, a parameter more, an input, a longer time limit, another interpreter, a salt, no signature | Refused each time. What was signed still ran |
+| A slot under an offset from UTC that changed ten hours ago, as daylight saving changes it | It ran by the new offset, and was refused by the old one |
+| An alert that never happened, twenty more at once, and more after each restart | It ran once, then `too_often` |
+| An enrollment that never happened, again, and with a renewed signature | It ran once |
+| The old signature of a rule that was signed again and had run | Refused, `superseded` |
+| A run that was cancelled while it waited, offered again as another job | Refused: the slot is used |
+| A rule that was taken back while its script ran | The script was ended, and the rule ran no more |
+| A server whose clock is 11 minutes or 3 hours ahead, or a day back | Nothing ran, `clocks_differ` |
+| A server whose clock is nine and a half minutes ahead before a slot, or back after a window | Nothing ran |
+| The PC's own clock three hours ahead, with an honest time from the server | Nothing ran |
+| Both clocks three hours ahead | The slot of that hour ran, once, and the alert a second time |
+| Both right again; both three hours back; both ahead again | Nothing ran. What was used stayed used |
+| Both a day ahead, and back | The next day's slot ran, once. Back again, nothing |
+
+### Limits
+
+- A PC that was off over several slots was tried on the simulated agent alone, as was a full disk at every write.
+- The times of schedules in seven time zones over 400 days were compared with Node's list of time zones in a test, not on Windows. The PC does no more than add an offset that was signed.
+- ARM64 has no lab machine.

@@ -1,10 +1,11 @@
-//! Which statements a PC has used (`SI-26` to `SI-28`).
+//! Which statements a PC has used (`SI-26` to `SI-28`), and what it has run of each rule (`SI-82`).
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::script::{Authorized, Withdrawn};
+use super::rule::{RuleRun, RuleRuns};
+use super::script::{Allowed, Authorized, TakenBack, Withdrawn};
 use super::{Refusal, SIGNER_CLOCK_MS, WALL_CLOCK_MS};
 use crate::encoding::{Id, Sha256Hex};
 
@@ -31,6 +32,8 @@ struct Entry {
 pub struct Ledger {
     mark_ms: u64,
     entries: BTreeMap<Id, Entry>,
+    #[serde(skip_serializing_if = "RuleRuns::is_empty")]
+    rules: RuleRuns,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +41,8 @@ pub struct Ledger {
 struct LedgerWire {
     mark_ms: u64,
     entries: BTreeMap<Id, Entry>,
+    #[serde(default)]
+    rules: RuleRuns,
 }
 
 impl TryFrom<LedgerWire> for Ledger {
@@ -47,8 +52,18 @@ impl TryFrom<LedgerWire> for Ledger {
         if wire.entries.len() > LEDGER_ENTRIES {
             return Err("more entries than a ledger holds");
         }
-        Ok(Self { mark_ms: wire.mark_ms, entries: wire.entries })
+        Ok(Self { mark_ms: wire.mark_ms, entries: wire.entries, rules: wire.rules })
     }
+}
+
+/// What a job uses up when it ends without a process (`SI-71`, `SI-86`). The agent keeps it with each job it accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Over {
+    /// Its statement, which was for one run.
+    Statement(Withdrawn),
+    /// One run of its rule.
+    Run(RuleRun),
 }
 
 /// A start that is in the ledger (`SI-28`). Later checks of the **same** start pass it to [`super::check_start`],
@@ -58,8 +73,33 @@ impl TryFrom<LedgerWire> for Ledger {
 /// discarded, and never writes it anywhere. It cannot be copied.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Started {
-    statement_id: Id,
+    what: Used,
     payload_sha256: Sha256Hex,
+}
+
+/// The entry that a start has made.
+#[derive(Debug, PartialEq, Eq)]
+enum Used {
+    /// That of a statement for one run.
+    Once(Id),
+    /// One run of a rule.
+    Rule(RuleRun),
+}
+
+impl Started {
+    /// The run of a rule that this start has recorded, if it is one, for exactly these signed bytes.
+    pub(super) fn run_of(&self, payload_sha256: &Sha256Hex) -> Option<&RuleRun> {
+        match &self.what {
+            Used::Rule(run) if self.payload_sha256 == *payload_sha256 => Some(run),
+            Used::Rule(_) | Used::Once(_) => None,
+        }
+    }
+
+    /// Whether it has counted a run of a rule (`SI-86`).
+    #[must_use]
+    pub const fn is_of_rule(&self) -> bool {
+        matches!(self.what, Used::Rule(_))
+    }
 }
 
 impl Ledger {
@@ -80,14 +120,21 @@ impl Ledger {
     /// used, and only the mark is set anew.
     #[must_use]
     pub fn into_new_record(self, wall_ms: u64) -> Self {
-        let mut ledger = Self { mark_ms: 0, entries: self.entries };
+        let mut ledger = Self { mark_ms: 0, entries: self.entries, rules: self.rules };
         ledger.join_at(wall_ms);
+        ledger.rules.not_long_after(ledger.mark_ms);
         ledger
     }
 
     /// Raises the mark. Within one record it never goes back.
     fn raise_mark(&mut self, mark_ms: u64) {
         self.mark_ms = self.mark_ms.max(mark_ms);
+    }
+
+    /// What it knows of rules (`SI-82`).
+    #[must_use]
+    pub const fn rules(&self) -> &RuleRuns {
+        &self.rules
     }
 
     /// How many entries there are.
@@ -106,6 +153,7 @@ impl Ledger {
     /// far ahead (`SI-25`). No other clock may be given here.
     pub fn forget_ended(&mut self, signed_floor_ms: u64) {
         self.entries.retain(|_, entry| entry.expires_ms.saturating_add(WALL_CLOCK_MS) > signed_floor_ms);
+        self.rules.forget_ended(signed_floor_ms);
     }
 
     /// Row 15 of `SI-30`.
@@ -120,7 +168,7 @@ impl Ledger {
             (Some(entry), _) if entry.withdrawn => Err(Refusal::Withdrawn),
             // The one entry a start may find is its own, for the same signed bytes (`SI-28`, item 1).
             (Some(_), Some(started))
-                if started.statement_id == *statement_id && started.payload_sha256 == *payload_sha256 =>
+                if started.what == Used::Once(statement_id.clone()) && started.payload_sha256 == *payload_sha256 =>
             {
                 Ok(())
             }
@@ -132,16 +180,32 @@ impl Ledger {
         }
     }
 
-    /// Writes the entry of a script that is about to start.
+    /// Writes the entry of a script that is about to start: that of its statement, or of one run of its rule.
     ///
     /// # Errors
     ///
     /// [`Refusal::AlreadyUsed`], [`Refusal::Withdrawn`] or [`Refusal::TooOld`], the last also when the ledger is
-    /// full and this statement is older than every entry (`SI-27`). The script then does not start.
+    /// full and this statement is older than every entry (`SI-27`). [`Refusal::NoRoom`] for a rule. The script then does
+    /// not start.
     pub fn use_once(&mut self, authorized: Authorized) -> Result<Started, Refusal> {
-        let (statement, payload_sha256) = authorized.into_parts();
-        self.write(&statement.statement_id, statement.signed_ms, statement.expires_ms)?;
-        Ok(Started { statement_id: statement.statement_id, payload_sha256 })
+        let (allowed, payload_sha256) = authorized.into_parts();
+        let what = match allowed {
+            Allowed::Once(statement) => {
+                self.write(&statement.statement_id, statement.signed_ms, statement.expires_ms)?;
+                Used::Once(statement.statement_id)
+            }
+            Allowed::Rule(_, run) => {
+                // The ledger may have changed since the check: a run that is there already gives no second start.
+                if self.rules.holds(&run) {
+                    return Err(Refusal::AlreadyUsed);
+                }
+                if !self.rules.record(&run) {
+                    return Err(Refusal::NoRoom);
+                }
+                Used::Rule(run)
+            }
+        };
+        Ok(Started { what, payload_sha256 })
     }
 
     /// Writes the entry of a statement that is used now and was not before.
@@ -171,6 +235,31 @@ impl Ledger {
         } else {
             // Older than everything a full ledger remembers: the mark refuses it as surely as an entry would.
             self.raise_mark(withdrawn.signed_ms);
+        }
+    }
+
+    /// Writes what an operator took back (`SI-21`, `SI-86`).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NoRoom`] when it is about a rule that is not known here and there is no room for it.
+    pub fn take_back(&mut self, taken_back: &TakenBack) -> Result<(), Refusal> {
+        match taken_back {
+            TakenBack::Once(withdrawn) => self.withdraw(withdrawn),
+            TakenBack::Rule(withdrawn) if !self.rules.withdraw(withdrawn) => return Err(Refusal::NoRoom),
+            TakenBack::Rule(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Writes that a job is over which never started (`SI-22`, `SI-71`, `SI-86`): its statement is used up, or it counts
+    /// as a run of its rule. A rule for which there is no room is not remembered, and does not run either.
+    pub fn over(&mut self, over: &Over) {
+        match over {
+            Over::Statement(withdrawn) => self.withdraw(withdrawn),
+            Over::Run(run) => {
+                self.rules.record(run);
+            }
         }
     }
 

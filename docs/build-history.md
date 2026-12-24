@@ -15,6 +15,29 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.6d1` closed on 2026-12-24
+
+`P4.6d` was split. Its three criteria stand word for word in `P4.6d1` and `P4.6d2`: what the PC does is here, and what the tool, the server and the console do is in [BUILD.md](../BUILD.md).
+
+- [x] **P4.6d1 · Judge a signed rule on the PC** · Track P, A · Depends on: P4.6c1 (closed), P2.7 (closed)
+  - Spec: [signed-intent.md](spec/signed-intent.md#21-a-rule-signed-once) (SI-76 to SI-86), PR-206; TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-149, PR-152; MT-89, MT-146 to MT-156. Verified on Windows lab machines. Touches: `ownrmm_proto::intent`, agent dispatcher.
+  - [x] One signature covers one version of one script, its parameters, its targets, its times or its trigger, how often it may run, and an end date (Q-135). The agent checks each run against it. A run outside those times, after the end date or more often than allowed is refused, whatever the server says.
+    - Evidence: the commit that closes this step. `RuleStatement` in `ownrmm_proto::intent::rule`; 80 new vectors by a second implementation; `crates/ownrmm-proto/tests/signed_rules.rs` and `crates/ownrmm-agent-core/src/tests/signed_rules.rs`. On Windows 10 Pro, Windows 11 Pro and Server 2019 a lying server got 10 processes on each PC, and all 10 were signed ([lab matrix, section 17](windows-lab-matrix.md#17-a-rule-signed-once-p46d1)).
+  - [x] The spec says what the agent can know by itself about a trigger. An alert or an enrollment is the server's word, so the signature's own limit on how often a script may run is what bounds a server that invents one.
+    - Evidence: SI-80, and section 13, item 12. `si_80_…` in both crates invents an alert every ten minutes for days, and an enrollment again after each renewal.
+  - [x] Tests cover daylight saving, a clock the agent does not trust, a PC that was off.
+    - Evidence: 7,000 slots in seven time zones against Node's own list, with the fold, the gap and the day that Samoa skipped (`si_78_…`). `si_81_…` and the lab move the PC's clock, the server's and both. `si_79_…` has a PC that was off for a day and for three weeks.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.6d1`)
+
+**2026-12-23 · Tracks P, D, S, A, W · Closed `P4.6b1 · Provision trust on the PC`, and split `P4.6b`.**
+
+- A PC joins signed-script mode by the tenant's trust line: in the installer's protected input, or with `ownrmm-agent trust join` on the PC. A new PC has to be told either that line or that it goes without. One record holds what it trusts, and only `SYSTEM` and Administrators can write it. **Until `P4.6c` a PC in the mode runs no script at all** (SI-42), and the guide, the console, the installer and the command all say so.
+- The server carries what the root key signed and decides nothing: it sends the newest key list before any job, and shows what each PC reported. The PC already judges signed trust changes and withdrawals. Nothing sends them yet (`P4.6b2`, `P4.6s2`).
+- The first independent reader found 1 critical and 6 major faults in the rules, the second 2 major ones in the code. All are corrected and tested. The worst: an installation that Windows undoes late would have taken a PC out of the mode again.
+- 62 of 62 installer cases passed on Windows 10, 11 and Server 2019, in an ordinary administrator's prompt with Defender on. Joining, leaving, a new record, a new list and the refusals ran on all three against a lab server, also as `SYSTEM` ([lab matrix, section 14](windows-lab-matrix.md#14-trust-on-the-pc-p46b1)).
+- Raised `Q-159`. The owner kept the default the same day. Not deployed (`Deploy: N/A`). **Next:** `P4.6c`.
+
 ## `P4.6c2` closed on 2026-12-24
 
 - [x] **P4.6c2 · Sign on a managed PC, and sign a one-off script** · Track P, S, A, W · Depends on: P4.6c1 (closed)

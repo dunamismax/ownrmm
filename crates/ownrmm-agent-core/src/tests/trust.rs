@@ -8,8 +8,8 @@ use ownrmm_proto::channel::{
 };
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, Sha256Hex, Version};
 use ownrmm_proto::intent::{
-    KeyEntry, KeyListDraft, NewRoot, SIGNED_MODE_FEATURE, StoredTrust, Target, TrustAck, TrustAnchor, TrustChange,
-    TrustChangeFrame, TrustKeys, TrustReportFrame, TrustState, TrustWithdraw, Withdrawal, Withdrawn,
+    KeyEntry, KeyListDraft, NewRoot, SIGNED_MODE_FEATURE, StoredTrust, TakenBack, Target, TrustAck, TrustAnchor,
+    TrustChange, TrustChangeFrame, TrustKeys, TrustReportFrame, TrustState, TrustWithdraw, Withdrawal, Withdrawn,
 };
 use ownrmm_proto::job::{AgentJobState, JobAck, JobOffer, JobRef, StartGrant, StartNonce};
 use ownrmm_proto::limits::{EffectiveLimits, Limits};
@@ -78,11 +78,11 @@ fn withdrawal(signer: u8, job_id: &Id, signed_ms: u64) -> Envelope {
         tenant_id: Id::from_bytes(TENANT),
         device_id: Id::from_bytes(DEVICE),
         signed_ms,
-        withdrawn: Withdrawn {
+        withdrawn: TakenBack::Once(Withdrawn {
             statement_id: job_id.clone(),
             signed_ms: signed_ms - MINUTE,
             expires_ms: signed_ms + DAY,
-        },
+        }),
     }
     .sign(&operator(signer))
     .expect("a withdrawal")

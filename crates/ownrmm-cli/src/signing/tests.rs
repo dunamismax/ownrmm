@@ -134,8 +134,9 @@ fn pc_says(byte: u8, name: &str, offer: &FullOffer, signed: &AcceptedStatement) 
         device_id: &device_id,
         device_key: &device_key,
         hostname: Some(name),
+        on_probation: false,
     };
-    let asked = Asked { offer, statement: Some(&signed.envelope), salt: signed.salt.as_ref() };
+    let asked = Asked { offer, statement: Some(&signed.envelope), salt: signed.salt.as_ref(), accepted: None };
     check_script(&asked, &pc).map(|_| ())
 }
 

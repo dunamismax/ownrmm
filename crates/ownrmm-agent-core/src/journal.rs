@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use ownrmm_proto::encoding::{Bytes, Id, OsFamily, Sha256Hex, b64_decode, b64_encode};
-use ownrmm_proto::intent::{Asked, KEPT_STATEMENT_BYTES, KeptStatement, Withdrawn};
+use ownrmm_proto::intent::{Asked, KEPT_STATEMENT_BYTES, KeptStatement, Over};
 use ownrmm_proto::job::{AgentJobState, FullOffer, Interpreter, JobResult, JobSignature, Script, expired_at};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::{JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
@@ -116,9 +116,9 @@ pub struct JobParams {
 pub struct KeptSignature {
     /// The statement and its salt, as they came.
     pub signature: JobSignature,
-    /// What a withdrawal of the statement would say, once the check has passed (`SI-22`). `None` on a PC outside
-    /// signed-script mode, which judges nothing.
-    pub takes_back: Option<Withdrawn>,
+    /// What the job uses up should it end without a process, once the check has passed (`SI-22`, `SI-86`). `None` on a PC
+    /// outside signed-script mode, which judges nothing.
+    pub takes_back: Option<Over>,
 }
 
 /// A job as it was offered, put together again from what the agent keeps of it (`SI-65`, `SI-66`). `Debug` shows no value.
@@ -140,6 +140,10 @@ impl KeptJob {
             offer: &self.offer,
             statement: signature.map(|signature| &signature.statement),
             salt: signature.and_then(|signature| signature.salt.as_ref()),
+            accepted: match self.signed.as_ref().and_then(|signed| signed.takes_back.as_ref()) {
+                Some(Over::Run(run)) => Some(run),
+                Some(Over::Statement(_)) | None => None,
+            },
         }
     }
 }
@@ -619,17 +623,17 @@ pub fn read_and_verify_job_inputs(storage: &dyn Storage, entry: &JournalEntry) -
     Ok(KeptJob { offer, signed })
 }
 
-/// What a withdrawal of a waiting job's statement would say (`SI-71`). `None` when that was not kept, or cannot be read.
+/// What a waiting job uses up when it ends without a process (`SI-71`). `None` when that was not kept, or cannot be read.
 #[must_use]
-pub fn read_takes_back(storage: &dyn Storage, job_id: &Id) -> Option<Withdrawn> {
+pub fn read_takes_back(storage: &dyn Storage, job_id: &Id) -> Option<Over> {
     let raw = storage.read_file(&job_params_path(job_id), MAX_JOB_PARAMS_RECORD_BYTES).ok()?;
     decode_job_params(job_id, &raw).ok()?.signed?.takes_back
 }
 
-/// What the withdrawals say that were kept with jobs of which the journal knows nothing. That is every job that waited
+/// What the jobs use up of which the journal knows nothing. That is every job that waited
 /// when the journal was lost (`PR-137`, `SI-71`).
 #[must_use]
-pub fn orphaned_statements(storage: &dyn Storage, journal: &JobJournal) -> Vec<Withdrawn> {
+pub fn orphaned_statements(storage: &dyn Storage, journal: &JobJournal) -> Vec<Over> {
     let dirs = storage.list_dir("jobs").unwrap_or_default();
     let unknown = dirs.iter().filter_map(|name| Id::parse(name).ok()).filter(|job_id| journal.get(job_id).is_none());
     unknown.filter_map(|job_id| read_takes_back(storage, &job_id)).collect()

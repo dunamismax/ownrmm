@@ -241,6 +241,177 @@ moved('timeout_s', 'more time', { ...offer, timeout_s: 86_400 });
 moved('output_cap_bytes', 'another output cap', { ...offer, output_cap_bytes: 0 });
 ask('another created_ms, on which nothing depends', 'ok', { offer: { ...offer, created_ms: NOW } });
 
+// --- A rule (SI-76 to SI-84). NOW is a Friday, 08:00 UTC. The clocks of `pc` are 3 minutes apart. ---
+const plain = { ...offer, script: { ...without(offer.script, 'stdin'), env: { WHO: 'the front desk' }, secret_env: [] } };
+const QUARTER_TO_NINE = 8 * 60 + 45;
+const times = {
+	type: 'schedule',
+	weekdays: 0b0011111,
+	local_minute: QUARTER_TO_NINE,
+	// One hour east of UTC, so that Friday's slot is 07:45 UTC, 15 minutes ago.
+	offsets: [{ from_ms: NOW - 60 * DAY, utc_offset_min: 60 }],
+	start_within_s: 3600
+};
+const rule = {
+	format: 1,
+	kind: 'rule',
+	tenant_id: TENANT,
+	rule_id: OTHER_JOB,
+	target: statement.target,
+	signed_ms: NOW - 5 * DAY,
+	expires_ms: NOW + 175 * DAY,
+	trigger: times,
+	action: { ...without(statement.action, 'stdin_sha256'), secret_env: {} }
+};
+const everyPc = { ...without(rule, 'target'), every_pc: true };
+const setOff = (name, expect, payload, change = {}) =>
+	add('script', name, expect, { envelope: signed(payload), offer: plain, salt: null, ...change });
+const at = (minutes, seconds = 0) => {
+	const ms = NOW + minutes * MINUTE + seconds * 1000;
+	return { pc: { server_ms: ms, wall_ms: ms } };
+};
+const when = (change) => ({ ...rule, trigger: { ...times, ...change } });
+const alert = { type: 'alert', alert_kind: 'disk_low', gap_s: 3600, runs_per_day: 5 };
+setOff('a rule in its time', 'ok', rule);
+setOff('a rule for every PC', 'ok', everyPc);
+setOff('a rule for every PC, on a PC of another name', 'ok', everyPc, { pc: { hostname: 'LAB-PC' } });
+setOff('a rule after a reinstall', 'wrong_device', rule, { pc: { device_key: b64(reinstalled.raw) } });
+setOff('a rule for another PC', 'wrong_device', { ...rule, target: { ...rule.target, device_id: OTHER_DEVICE } });
+setOff('a rule on a PC that was renamed', 'wrong_hostname', rule, { pc: { hostname: 'LAB-PC' } });
+setOff('a rule for every PC of another tenant', 'wrong_tenant', { ...everyPc, tenant_id: OTHER_TENANT });
+setOff('a rule for nobody', 'malformed', without(rule, 'target'));
+setOff('a rule for one PC and for every PC', 'malformed', { ...rule, every_pc: true });
+setOff('a rule that is not for every PC', 'malformed', { ...everyPc, every_pc: false });
+setOff('a rule by a key that is not on the list', 'unknown_signer', rule, { envelope: signed(rule, mallory) });
+setOff('a rule that was changed', 'bad_signature', rule, {
+	envelope: { ...signed(rule), payload: signed(everyPc).payload }
+});
+setOff('a rule as a single run', 'malformed', { ...rule, kind: 'once' });
+setOff('a single run as a rule', 'malformed', { ...statement, kind: 'rule' });
+setOff('a rule with a member nobody knows', 'malformed', { ...rule, note: 'x' });
+setOff('a rule under another job and with another end', 'ok', rule, {
+	offer: { ...plain, job_id: DEVICE, expires_ms: NOW + 2 * DAY }
+});
+setOff('a rule with another script', 'mismatch:body', rule, { offer: { ...plain, script: { ...plain.script, body: 'calc' } } });
+setOff('a rule with another parameter', 'mismatch:env', rule, {
+	offer: { ...plain, script: { ...plain.script, env: { WHO: 'everyone' } } }
+});
+setOff('a rule with an input', 'mismatch:stdin', rule, { offer: { ...plain, script: { ...plain.script, stdin: b64('x') } } });
+setOff('a rule with more time', 'mismatch:timeout_s', rule, { offer: { ...plain, timeout_s: 601 } });
+setOff('a rule with a secret', 'mismatch:secret_env', rule, { offer });
+setOff('a rule with a salt', 'mismatch:secret_env', rule, { salt: b64(salt) });
+setOff('a rule that signs a secret', 'malformed', { ...rule, action: { ...rule.action, secret_env: { TOKEN: hex('1') } } });
+setOff('a rule for 400 days', 'ok', { ...rule, expires_ms: rule.signed_ms + 400 * DAY + 10 * MINUTE });
+setOff('a rule for longer', 'malformed', { ...rule, expires_ms: rule.signed_ms + 400 * DAY + 10 * MINUTE + 1 });
+for (const [clock, name] of [['signed_floor_ms', 'signed_floor'], ['server_ms', 'server'], ['wall_ms', 'wall']]) {
+	const short = { ...rule, expires_ms: NOW + DAY };
+	setOff(`a rule that has ended by ${clock}`, `expired:${name}`, short, { pc: { [clock]: short.expires_ms } });
+}
+setOff('a rule signed ahead of the server', 'signed_in_future', { ...rule, signed_ms: NOW + 11 * MINUTE });
+setOff('no time from the server for a rule', 'no_time', rule, { pc: { server_ms: null } });
+// The window: from the slot to an hour later (SI-79, SI-81).
+setOff('61 seconds early by both clocks', 'outside_times', rule, at(-16, -1));
+setOff('60 seconds early', 'ok', rule, at(-16));
+setOff('the last minute of the window', 'ok', rule, at(44));
+setOff('the end of the window', 'outside_times', rule, at(45));
+setOff('the end of the window by the wall clock alone', 'outside_times', rule, { pc: { wall_ms: NOW + 45 * MINUTE, server_ms: NOW + 40 * MINUTE } });
+setOff('the end of the window by the server alone', 'outside_times', rule, { pc: { server_ms: NOW + 45 * MINUTE, wall_ms: NOW + 40 * MINUTE } });
+setOff('a slot that only the server has reached', 'not_yet', rule, { pc: { server_ms: NOW - 15 * MINUTE, wall_ms: NOW - 20 * MINUTE } });
+setOff('a slot that only the wall clock has reached', 'not_yet', rule, { pc: { server_ms: NOW - 20 * MINUTE, wall_ms: NOW - 15 * MINUTE } });
+setOff('two clocks 10 minutes apart', 'ok', rule, { pc: { wall_ms: NOW + 10 * MINUTE } });
+setOff('two clocks further apart', 'clocks_differ', rule, { pc: { wall_ms: NOW + 10 * MINUTE + 1 } });
+setOff('the same the other way', 'clocks_differ', rule, { pc: { wall_ms: NOW - 10 * MINUTE - 1 } });
+setOff('a server that says it is tomorrow', 'clocks_differ', rule, { pc: { server_ms: NOW + DAY } });
+setOff('a floor that is a day ahead of the window', 'ok', rule, { pc: { signed_floor_ms: NOW + DAY } });
+setOff('a floor that is further ahead', 'outside_times', rule, { pc: { signed_floor_ms: NOW + DAY + 45 * MINUTE } });
+setOff('another day of the week', 'outside_times', when({ weekdays: 0b1101111 }));
+setOff('another hour', 'outside_times', when({ local_minute: 12 * 60 }));
+setOff('the last slot, for a PC that was off for a day', 'ok', when({ weekdays: 0b0001000, start_within_s: 2 * 86_400 }));
+setOff('a slot 10 minutes before the signature', 'ok', { ...rule, signed_ms: NOW - 5 * MINUTE });
+setOff('a slot further before it', 'outside_times', { ...rule, signed_ms: NOW - 5 * MINUTE + 1 });
+setOff('a slot at the mark', 'too_old', rule, { pc: { mark_ms: NOW - 15 * MINUTE } });
+setOff('a slot after the mark, signed long before it', 'ok', rule, { pc: { mark_ms: NOW - 16 * MINUTE } });
+setOff('no day at all', 'malformed', when({ weekdays: 0 }));
+setOff('an eighth day', 'malformed', when({ weekdays: 128 }));
+setOff('a minute that no day has', 'malformed', when({ local_minute: 1440 }));
+setOff('a window that is too short', 'malformed', when({ start_within_s: 1199 }));
+setOff('a window that is too long', 'malformed', when({ start_within_s: 2_678_401 }));
+setOff('no offset', 'malformed', when({ offsets: [] }));
+setOff('offsets that begin 2 days before the signature', 'ok', when({ offsets: [{ from_ms: NOW - 7 * DAY, utc_offset_min: 60 }] }));
+setOff('offsets that begin later', 'malformed', when({ offsets: [{ from_ms: NOW - 7 * DAY + MINUTE, utc_offset_min: 60 }] }));
+setOff('an offset from the middle of a minute', 'malformed', when({ offsets: [{ from_ms: NOW - 60 * DAY + 1, utc_offset_min: 60 }] }));
+setOff('offsets out of order', 'malformed', when({
+	offsets: [{ from_ms: NOW - 60 * DAY, utc_offset_min: 60 }, { from_ms: NOW - 60 * DAY, utc_offset_min: 0 }]
+}));
+setOff('an offset that no place has', 'malformed', when({ offsets: [{ from_ms: NOW - 60 * DAY, utc_offset_min: 841 }] }));
+setOff('17 offsets', 'malformed', when({
+	offsets: Array.from({ length: 17 }, (_, n) => ({ from_ms: NOW - (60 - n) * DAY, utc_offset_min: 60 }))
+}));
+setOff('a trigger with a member of another', 'malformed', { ...rule, trigger: { ...times, gap_s: 300 } });
+setOff('a trigger nobody knows', 'malformed', { ...rule, trigger: { type: 'login' } });
+// What the server alone knows (SI-80).
+setOff('an alert', 'ok', { ...rule, trigger: alert });
+setOff('an alert at the mark', 'not_yet', { ...rule, trigger: alert }, { pc: { mark_ms: NOW + 3 * MINUTE } });
+setOff('an alert after the mark', 'ok', { ...rule, trigger: alert }, { pc: { mark_ms: NOW + 3 * MINUTE - 1 } });
+setOff('an alert while the clocks differ', 'clocks_differ', { ...rule, trigger: alert }, { pc: { wall_ms: NOW + DAY } });
+setOff('an alert without a gap', 'malformed', { ...rule, trigger: { ...alert, gap_s: 299 } });
+setOff('an alert without a limit', 'malformed', { ...rule, trigger: { ...alert, runs_per_day: 101 } });
+setOff('an alert that may never run', 'malformed', { ...rule, trigger: { ...alert, runs_per_day: 0 } });
+setOff('an alert of no kind', 'malformed', { ...rule, trigger: { ...alert, alert_kind: '' } });
+setOff('an onboarding script', 'ok', { ...everyPc, trigger: { type: 'enrollment' } });
+setOff('one on a PC that joined after it was signed', 'too_old', { ...everyPc, trigger: { type: 'enrollment' } }, { pc: { mark_ms: rule.signed_ms } });
+setOff('one with a member nobody knows', 'malformed', { ...everyPc, trigger: { type: 'enrollment', gap_s: 300 } });
+
+// --- Slots (SI-78, MT-147): what a time zone's own rules give, worked out from Node's list of time zones and not from
+// the offsets that are signed. ---
+const HOUR = 60 * MINUTE;
+const utcOffset = (zone) => {
+	const format = new Intl.DateTimeFormat('en-US', {
+		timeZone: zone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric'
+	});
+	return (ms) => {
+		const part = Object.fromEntries(format.formatToParts(ms).map(({ type, value }) => [type, Number(value)]));
+		return (Date.UTC(part.year, part.month - 1, part.day, part.hour, part.minute) - ms) / MINUTE;
+	};
+};
+const slotsOf = (zone, weekdays, minute, from, to) => {
+	const offset = utcOffset(zone);
+	const offsets = [{ from_ms: from, utc_offset_min: offset(from) }];
+	for (let ms = from; ms < to; ms += HOUR) {
+		if (offset(ms) === offset(ms + HOUR)) continue;
+		let change = ms;
+		while (offset(change) === offset(ms)) change += MINUTE;
+		offsets.push({ from_ms: change, utc_offset_min: offset(change) });
+	}
+	const slots = new Set();
+	for (let day = from + 2 * DAY; day < to - 2 * DAY; day += DAY) {
+		if (((weekdays >> ((new Date(day).getUTCDay() + 6) % 7)) & 1) === 0) continue;
+		const local = day + minute * MINUTE;
+		const [before, after] = [offset(local - 26 * HOUR), offset(local + 26 * HOUR)].map((min) => local - min * MINUTE);
+		const real = [before, after].filter((ms) => ms + offset(ms) * MINUTE === local);
+		slots.add(real.length > 0 ? Math.max(...real) : before);
+	}
+	// In minutes, on one line: a year has many.
+	const sorted = [...slots].sort((a, b) => a - b).map((ms) => ms / MINUTE);
+	return { zone, weekdays, local_minute: minute, offsets, slots: sorted.join(' ') };
+};
+const FIRST = Date.UTC(2025, 11, 20);
+const slots = [];
+for (const [zone, minutes] of [
+	['America/New_York', [90, 120, 150, 180]],
+	['Europe/Berlin', [119, 120, 150, 180]],
+	['Australia/Lord_Howe', [90, 105, 120, 135]],
+	['Africa/Casablanca', [120, 150, 180]],
+	['America/St_Johns', [0, 150]],
+	['Asia/Kathmandu', [1439]],
+	['UTC', [0]]
+]) {
+	for (const minute of minutes) slots.push(slotsOf(zone, 127, minute, FIRST, FIRST + 400 * DAY));
+}
+slots.push(slotsOf('America/New_York', 0b1000000, 150, FIRST, FIRST + 400 * DAY));
+// Samoa had no 30 December 2011.
+slots.push(slotsOf('Pacific/Apia', 127, 120, Date.UTC(2011, 11, 20), Date.UTC(2012, 0, 12)));
+
 // --- A key list (SI-11 to SI-13). `held` is the one the PC has. ---
 const lists = (name, expect, payload, change = {}) =>
 	add('key_list', name, expect, { envelope: seal(root, 'operator-keys', payload), held: null, ...change });
@@ -309,6 +480,11 @@ back('for another tenant', 'wrong_tenant', { ...withdrawal, tenant_id: OTHER_TEN
 back('made up by the server', 'unknown_signer', withdrawal, { envelope: seal(mallory, 'withdrawal', withdrawal) });
 back('signed in the future', 'signed_in_future', { ...withdrawal, signed_ms: NOW + 11 * MINUTE });
 back('a script used as one', 'malformed', withdrawal, { envelope: signed(statement) });
+const ruleBack = { ...withdrawal, withdrawn: { rule_id: OTHER_JOB, signed_ms: NOW - 5 * DAY } };
+back('of a rule', 'ok', ruleBack);
+back('of a rule that was signed 10 minutes later', 'ok', { ...ruleBack, withdrawn: { rule_id: OTHER_JOB, signed_ms: NOW + 10 * MINUTE } });
+back('of a rule from the future', 'malformed', { ...ruleBack, withdrawn: { rule_id: OTHER_JOB, signed_ms: NOW + 10 * MINUTE + 1 } });
+back('of a rule and a statement', 'malformed', { ...ruleBack, withdrawn: { ...withdrawal.withdrawn, rule_id: OTHER_JOB } });
 
 // --- A trust change (SI-7, SI-8). `highest_serial` is that of the last one the PC accepted. ---
 const trust = (name, expect, payload, change = {}) =>
@@ -475,6 +651,7 @@ const vectors = {
 	offer,
 	salt: b64(salt),
 	statement,
+	rule,
 	list,
 	withdrawal,
 	leave,
@@ -483,6 +660,7 @@ const vectors = {
 	pc_exceptions: pcExceptions,
 	removal,
 	restart,
+	slots,
 	cases
 };
 

@@ -22,7 +22,9 @@ use ownrmm_proto::event_log::{
     DEFAULT_EVENT_LOG_POLL_INTERVAL_MS, DEFAULT_EVENT_LOG_SCAN_CAP, EVENT_LOG_FEATURE, EventLogWatchSpec,
     default_event_log_watch_specs, event_log_negotiated,
 };
-use ownrmm_proto::intent::{Asked, Refusal, SIGNED_MODE_FEATURE, TrustAck, TrustRefusal, signed_mode_negotiated};
+use ownrmm_proto::intent::{
+    Asked, Refusal, SIGNED_MODE_FEATURE, TakenBack, TrustAck, TrustRefusal, WithdrawnRule, signed_mode_negotiated,
+};
 use ownrmm_proto::inventory::{INVENTORY_FEATURE, inventory_negotiated};
 use ownrmm_proto::job::{
     AckReason, AgentJobState, FullOffer, JobAck, JobOffer, JobOutput, SIGNED_JOB_FEATURE, START_GRANT_FEATURE,
@@ -619,6 +621,12 @@ pub trait JobOfferHandler: fmt::Debug {
     /// keeps its expiry.
     fn hold_starts(&mut self, _held: bool) {}
 
+    /// The scripts that run now under this rule's statement or an older one of the rule (`SI-86`). Those that wait are judged
+    /// again before they start.
+    fn running_of_rule(&self, _withdrawn: &WithdrawnRule) -> Vec<Id> {
+        Vec::new()
+    }
+
     /// Called when the agent has read what the PC trusts, and when that has changed. In signed-script mode every waiting job
     /// that came without a statement ends without a process (`SI-60`, `SI-72`). Answers how many did.
     fn on_trust_changed(
@@ -863,7 +871,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         if report.policy_corrupt {
             driver.log().record(LogEvent::PolicyCacheCorrupt);
         }
-        let mut trust = TrustKeeper::open(driver);
+        let mut trust = TrustKeeper::open(driver, config.probation_mode);
         if report.journal_id_regenerated {
             // The server hears that these are lost. What they kept is about to be deleted, so it is used now (`SI-71`).
             for withdrawn in orphaned_statements(driver.storage(), store.journal()) {
@@ -1013,8 +1021,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
     }
 
-    /// Judges one of the three frames of `PR-201`, and answers what the PC did with it.
-    fn take_trust_frame(&mut self, driver: &mut dyn AgentDriver, frame: ServerFrame) -> (TrustAck, Option<Id>) {
+    /// Judges one of the three frames of `PR-201`.
+    /// Gives the answer, and the jobs that a withdrawal ends (`SI-63`, `SI-86`).
+    fn take_trust_frame(&mut self, driver: &mut dyn AgentDriver, frame: ServerFrame) -> (TrustAck, Vec<Id>) {
         let (time, trust) = (&self.time_estimator, &mut self.trust);
         let (what, outcome) = match frame {
             ServerFrame::TrustKeys(keys) => ("trust.keys", trust.take_keys(keys.key_list, driver, time).map(|()| None)),
@@ -1030,15 +1039,21 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 with_own_identity(&self.store, driver, |own, driver| {
                     trust.take_withdrawal(&withdraw.withdrawal, own, driver, time)
                 })
-                .map(|withdrawal| Some(withdrawal.withdrawn.statement_id)),
+                .map(|withdrawal| Some(withdrawal.withdrawn)),
             ),
-            _ => return (TrustAck::of(Ok(())), None),
+            _ => return (TrustAck::of(Ok(())), Vec::new()),
         };
         self.follow_trust(driver);
         if let Err(refusal) = &outcome {
             driver.log().record(LogEvent::TrustRefused { what, reason: refusal.reason() });
         }
-        (TrustAck::of(outcome.as_ref().map(|_| ()).map_err(|refusal| *refusal)), outcome.ok().flatten())
+        let ack = TrustAck::of(outcome.as_ref().map(|_| ()).map_err(|refusal| *refusal));
+        let ended = match outcome.ok().flatten() {
+            Some(TakenBack::Once(withdrawn)) => vec![withdrawn.statement_id],
+            Some(TakenBack::Rule(withdrawn)) => self.job_handler.running_of_rule(&withdrawn),
+            None => Vec::new(),
+        };
+        (ack, ended)
     }
 
     /// Lets the update scanner work, if this agent is enrolled (`WU-26`). Never waits.
@@ -2934,7 +2949,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 ) {
                     return Some(err.to_connection_ending());
                 }
-                if let Some(job_id) = withdrawn {
+                for job_id in withdrawn {
                     let mut ctx = JobSessionCtx {
                         driver,
                         store: &mut self.store,
@@ -3033,6 +3048,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             offer: &full,
             statement: signature.as_ref().map(|signature| &signature.statement),
             salt: signature.as_ref().and_then(|signature| signature.salt.as_ref()),
+            accepted: None,
         };
         let judged = with_own_identity(&self.store, driver, |own, driver| {
             self.trust.judge(&asked, None, own, driver, &self.time_estimator)

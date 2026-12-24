@@ -1,4 +1,5 @@
-//! The statement for one run of one script, its withdrawal, and the check (`SI-15` to `SI-31`).
+//! The statement for one run of one script, its withdrawal, and the check of every statement about a script (`SI-15` to
+//! `SI-31`, `SI-84`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -6,11 +7,12 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::ledger::{Ledger, Started};
+use super::ledger::{Ledger, Over, Started};
+use super::rule::{KIND_RULE, RuleRun, RuleStatement, WithdrawnRule};
 use super::trust::{KeyList, TrustAnchor};
 use super::{
-    Clocks, Field, Refusal, SMALL_STATEMENT_BYTES, STATEMENT_BYTES, STATEMENT_LIFE_MS, body, check_envelope,
-    life_is_valid, open_with, read_payload, take_kind, write_payload,
+    Clocks, Field, Refusal, SIGNER_CLOCK_MS, SMALL_STATEMENT_BYTES, STATEMENT_BYTES, STATEMENT_LIFE_MS, body,
+    check_envelope, life_is_valid, open_with, read_payload, take_kind, write_payload,
 };
 use crate::encoding::{Bytes, FixedBytes, Id, Sha256Hex, require};
 use crate::error::{DecodeError, EncodeError};
@@ -18,7 +20,7 @@ use crate::job::{FullOffer, Interpreter, Script, is_valid_env_name};
 use crate::limits::OUTPUT_CAP_BYTES;
 use crate::sign::{Envelope, PublicKey, Purpose, SigningKey};
 
-/// The one `kind` of this version (`SI-15`).
+/// The `kind` of a statement for one run (`SI-15`).
 const KIND_ONCE: &str = "once";
 
 /// The PC a statement is for (`SI-15`, `SI-31`). The server chooses the identifier, the PC made the key, and the
@@ -164,13 +166,18 @@ impl Action {
         Ok(action)
     }
 
-    fn is_valid(&self) -> bool {
+    pub(super) fn is_valid(&self) -> bool {
         self.args.len() <= 64
             && self.env.len() + self.secret_env.len() <= 64
             && self.env.keys().chain(self.secret_env.keys()).all(|name| is_valid_env_name(name))
             && self.env.keys().all(|name| !self.secret_env.contains_key(name))
             && (1..=86_400).contains(&self.timeout_s)
             && self.output_cap_bytes <= OUTPUT_CAP_BYTES
+    }
+
+    /// Whether what is offered is what was signed.
+    pub(super) fn covers(&self, offered: &Self) -> Result<(), Refusal> {
+        self.first_difference(offered).map_or(Ok(()), |field| Err(Refusal::Mismatch(field)))
     }
 
     /// The first member in which `offered` is not what was signed.
@@ -216,9 +223,7 @@ impl ScriptStatement {
     ///
     /// [`EncodeError`] when the key is not an operator's or the statement breaks a rule of `SI-15` to `SI-17`.
     pub fn sign(&self, key: &SigningKey) -> Result<Envelope, EncodeError> {
-        require(self.is_valid())?;
-        Envelope::seal(key, Purpose::Script, &key.public_key().key_id(), self.to_payload()?)
-            .map_err(|_| EncodeError(DecodeError::Invalid))
+        seal(key, self.is_valid(), || self.to_payload())
     }
 
     /// This statement with a signature that was made somewhere else, as the server puts the two together again
@@ -229,17 +234,7 @@ impl ScriptStatement {
     /// [`Refusal::Malformed`] when no such statement can be signed, and [`Refusal::BadSignature`] when the signature
     /// is not `key`'s over exactly this statement.
     pub fn with_signature(&self, key: &PublicKey, signature: &FixedBytes<64>) -> Result<Envelope, Refusal> {
-        if !self.is_valid() {
-            return Err(Refusal::Malformed);
-        }
-        let envelope = Envelope {
-            purpose: Purpose::Script.as_str().to_owned(),
-            key_id: key.key_id(),
-            payload: Bytes(self.to_payload().map_err(|_| Refusal::Malformed)?),
-            signature: *signature,
-        };
-        envelope.open(Purpose::Script, key).map_err(|_| Refusal::BadSignature)?;
-        Ok(envelope)
+        attach(key, signature, self.is_valid(), || self.to_payload())
     }
 
     /// Row 16 of `SI-30`: whether an offer is what was signed.
@@ -266,7 +261,7 @@ impl ScriptStatement {
     ///
     /// [`Refusal::Mismatch`] with the first member that differs.
     pub fn covers_action(&self, offered: &Action) -> Result<(), Refusal> {
-        self.action.first_difference(offered).map_or(Ok(()), |field| Err(Refusal::Mismatch(field)))
+        self.action.covers(offered)
     }
 
     pub(crate) fn to_payload(&self) -> Result<Vec<u8>, EncodeError> {
@@ -278,13 +273,70 @@ impl ScriptStatement {
             && life_is_valid(self.signed_ms, self.expires_ms, STATEMENT_LIFE_MS)
             && self.action.is_valid()
     }
+}
+
+/// Signs the payload of a statement about a script.
+pub(super) fn seal(
+    key: &SigningKey,
+    is_valid: bool,
+    payload: impl FnOnce() -> Result<Vec<u8>, EncodeError>,
+) -> Result<Envelope, EncodeError> {
+    require(is_valid)?;
+    Envelope::seal(key, Purpose::Script, &key.public_key().key_id(), payload()?)
+        .map_err(|_| EncodeError(DecodeError::Invalid))
+}
+
+/// Puts the payload of a statement about a script together with a signature that was made somewhere else.
+pub(super) fn attach(
+    key: &PublicKey,
+    signature: &FixedBytes<64>,
+    is_valid: bool,
+    payload: impl FnOnce() -> Result<Vec<u8>, EncodeError>,
+) -> Result<Envelope, Refusal> {
+    if !is_valid {
+        return Err(Refusal::Malformed);
+    }
+    let envelope = Envelope {
+        purpose: Purpose::Script.as_str().to_owned(),
+        key_id: key.key_id(),
+        payload: Bytes(payload().map_err(|_| Refusal::Malformed)?),
+        signature: *signature,
+    };
+    envelope.open(Purpose::Script, key).map_err(|_| Refusal::BadSignature)?;
+    Ok(envelope)
+}
+
+/// A statement about a script: for one run, or for a rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignedStatement {
+    /// `kind` `once` (`SI-15`).
+    Once(ScriptStatement),
+    /// `kind` `rule` (`SI-76`).
+    Rule(RuleStatement),
+}
+
+impl SignedStatement {
+    pub(crate) fn to_payload(&self) -> Result<Vec<u8>, EncodeError> {
+        match self {
+            Self::Once(statement) => statement.to_payload(),
+            Self::Rule(statement) => statement.to_payload(),
+        }
+    }
 
     /// Reads a payload whose signature was verified.
     pub(crate) fn from_payload(bytes: &[u8]) -> Result<Self, Refusal> {
-        let mut members = read_payload(bytes, STATEMENT_BYTES, &[KIND_ONCE])?;
-        take_kind(&mut members)?;
-        let statement: Self = body(members)?;
-        if statement.is_valid() { Ok(statement) } else { Err(Refusal::Malformed) }
+        let mut members = read_payload(bytes, STATEMENT_BYTES, &[KIND_ONCE, KIND_RULE])?;
+        let statement =
+            if take_kind(&mut members)? == KIND_RULE { Self::Rule(body(members)?) } else { Self::Once(body(members)?) };
+        let is_valid = match &statement {
+            Self::Once(statement) => statement.is_valid(),
+            Self::Rule(statement) => statement.is_valid(),
+        };
+        if !is_valid {
+            return Err(Refusal::Malformed);
+        }
+        super::in_one_form(bytes, statement.to_payload())?;
+        Ok(statement)
     }
 }
 
@@ -311,6 +363,16 @@ impl From<&ScriptStatement> for Withdrawn {
     }
 }
 
+/// What a withdrawal takes back: a statement for one run (`SI-21`), or a rule's (`SI-86`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TakenBack {
+    /// One statement.
+    Once(Withdrawn),
+    /// A rule's statement and every older one.
+    Rule(WithdrawnRule),
+}
+
 /// An operator takes a statement back (`SI-21`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -322,7 +384,7 @@ pub struct Withdrawal {
     /// When the withdrawal was signed, by the signer's clock.
     pub signed_ms: u64,
     /// What it takes back.
-    pub withdrawn: Withdrawn,
+    pub withdrawn: TakenBack,
 }
 
 impl Withdrawal {
@@ -342,13 +404,21 @@ impl Withdrawal {
     }
 
     fn is_valid(&self) -> bool {
-        life_is_valid(self.withdrawn.signed_ms, self.withdrawn.expires_ms, STATEMENT_LIFE_MS)
+        match &self.withdrawn {
+            TakenBack::Once(once) => life_is_valid(once.signed_ms, once.expires_ms, STATEMENT_LIFE_MS),
+            // Two operators' clocks may differ. A time far ahead would bar the rule for good.
+            TakenBack::Rule(rule) => rule.signed_ms <= self.signed_ms.saturating_add(SIGNER_CLOCK_MS),
+        }
     }
 
     /// Reads a payload whose signature was verified.
     pub(crate) fn from_payload(bytes: &[u8]) -> Result<Self, Refusal> {
         let withdrawal: Self = body(read_payload(bytes, SMALL_STATEMENT_BYTES, &[])?)?;
-        if withdrawal.is_valid() { Ok(withdrawal) } else { Err(Refusal::Malformed) }
+        if !withdrawal.is_valid() {
+            return Err(Refusal::Malformed);
+        }
+        super::in_one_form(bytes, withdrawal.to_payload())?;
+        Ok(withdrawal)
     }
 }
 
@@ -360,7 +430,7 @@ pub struct Pc<'a> {
     pub anchor: &'a TrustAnchor,
     /// The key list it holds, if it holds one.
     pub keys: Option<&'a KeyList>,
-    /// The statements it has used.
+    /// The statements it has used, and what it has run of each rule.
     pub ledger: &'a Ledger,
     /// The three clocks, now.
     pub clocks: Clocks,
@@ -370,6 +440,8 @@ pub struct Pc<'a> {
     pub device_key: &'a PublicKey,
     /// Its name now, byte for byte as it reports it in `hello`, or `None` when it cannot read it.
     pub hostname: Option<&'a str>,
+    /// An update of the agent is on probation: no rule runs meanwhile (`SI-82`, item 4).
+    pub on_probation: bool,
 }
 
 impl<'a> Pc<'a> {
@@ -407,6 +479,8 @@ pub struct Asked<'a> {
     pub statement: Option<&'a Envelope>,
     /// The salt of its secret parameters, if one came.
     pub salt: Option<&'a SecretSalt>,
+    /// The run of a rule that was fixed when the PC accepted the job (`SI-79`, item 1). `None` at the offer.
+    pub accepted: Option<&'a RuleRun>,
 }
 
 /// A script that an operator signed for this PC, and that was never used (`SI-32`). **It is not leave to create a
@@ -414,7 +488,7 @@ pub struct Asked<'a> {
 /// one, and it cannot be copied.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Authorized {
-    statement: ScriptStatement,
+    allowed: Allowed,
     payload_sha256: Sha256Hex,
     signer: String,
 }
@@ -422,8 +496,8 @@ pub struct Authorized {
 impl Authorized {
     /// What was signed.
     #[must_use]
-    pub const fn statement(&self) -> &ScriptStatement {
-        &self.statement
+    pub const fn allowed(&self) -> &Allowed {
+        &self.allowed
     }
 
     /// The signer's name on the key list, for a report.
@@ -432,8 +506,37 @@ impl Authorized {
         &self.signer
     }
 
-    pub(super) fn into_parts(self) -> (ScriptStatement, Sha256Hex) {
-        (self.statement, self.payload_sha256)
+    pub(super) fn into_parts(self) -> (Allowed, Sha256Hex) {
+        (self.allowed, self.payload_sha256)
+    }
+}
+
+/// What a check allows: the one run of a statement, or one run of a rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Allowed {
+    /// The run of this statement (`SI-15`).
+    Once(ScriptStatement),
+    /// This run of a rule, under this statement (`SI-76`).
+    Rule(RuleStatement, RuleRun),
+}
+
+impl Allowed {
+    /// When its statement was signed, by the signer's clock.
+    #[must_use]
+    pub const fn signed_ms(&self) -> u64 {
+        match self {
+            Self::Once(statement) => statement.signed_ms,
+            Self::Rule(statement, _) => statement.signed_ms,
+        }
+    }
+
+    /// What is used up should the job end without a process (`SI-71`, `SI-86`).
+    #[must_use]
+    pub fn over(&self) -> Over {
+        match self {
+            Self::Once(statement) => Over::Statement(Withdrawn::from(statement)),
+            Self::Rule(_, run) => Over::Run(run.clone()),
+        }
     }
 }
 
@@ -442,12 +545,12 @@ impl Authorized {
 /// process (`SI-29`), which the type cannot enforce.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "it is good only for the process that is created next"]
-pub struct MayStart(ScriptStatement);
+pub struct MayStart(Allowed);
 
 impl MayStart {
     /// What may start.
     #[must_use]
-    pub const fn statement(&self) -> &ScriptStatement {
+    pub const fn allowed(&self) -> &Allowed {
         &self.0
     }
 }
@@ -472,7 +575,7 @@ pub fn check_script(asked: &Asked<'_>, pc: &Pc<'_>) -> Result<Authorized, Refusa
 ///
 /// As [`check_script`].
 pub fn check_start(asked: &Asked<'_>, pc: &Pc<'_>, started: &Started) -> Result<MayStart, Refusal> {
-    check(asked, pc, Some(started)).map(|authorized| MayStart(authorized.statement))
+    check(asked, pc, Some(started)).map(|authorized| MayStart(authorized.allowed))
 }
 
 fn check(asked: &Asked<'_>, pc: &Pc<'_>, started: Option<&Started>) -> Result<Authorized, Refusal> {
@@ -483,20 +586,39 @@ fn check(asked: &Asked<'_>, pc: &Pc<'_>, started: Option<&Started>) -> Result<Au
     check_envelope(envelope, Purpose::Script, STATEMENT_BYTES)?;
     let opened = open_with(envelope, Purpose::Script, keys.script_keys())?;
     // Rows 8 and 9.
-    let statement = ScriptStatement::from_payload(opened.bytes)?;
+    let statement = SignedStatement::from_payload(opened.bytes)?;
+    let (tenant_id, target, signed_ms, expires_ms) = match &statement {
+        SignedStatement::Once(once) => (&once.tenant_id, Some(&once.target), once.signed_ms, once.expires_ms),
+        SignedStatement::Rule(rule) => (&rule.tenant_id, rule.target.as_ref(), rule.signed_ms, rule.expires_ms),
+    };
     // Rows 10 to 12.
-    if statement.tenant_id != *pc.anchor.tenant_id() {
+    if tenant_id != pc.anchor.tenant_id() {
         return Err(Refusal::WrongTenant);
     }
-    statement.target.check(pc)?;
+    // A rule without one says in so many words that it is for every PC (`SI-76`).
+    if let Some(target) = target {
+        target.check(pc)?;
+    }
     // Rows 13 and 14.
-    pc.clocks.check_times(statement.signed_ms, statement.expires_ms)?;
-    // Row 15.
-    pc.ledger.check(&statement.statement_id, statement.signed_ms, &opened.sha256, started)?;
-    // Row 16.
-    statement.covers(asked.offer, asked.salt)?;
+    pc.clocks.check_times(signed_ms, expires_ms)?;
+    let allowed = match statement {
+        SignedStatement::Once(once) => {
+            // Rows 15 and 16.
+            pc.ledger.check(&once.statement_id, once.signed_ms, &opened.sha256, started)?;
+            once.covers(asked.offer, asked.salt)?;
+            Allowed::Once(once)
+        }
+        SignedStatement::Rule(rule) => {
+            // Rows 15 to 18 of `SI-84`.
+            rule.covers(asked)?;
+            let recorded =
+                started.map(|started| started.run_of(&opened.sha256).ok_or(Refusal::AlreadyUsed)).transpose()?;
+            let run = rule.run_now(pc, asked.accepted, recorded)?;
+            Allowed::Rule(rule, run)
+        }
+    };
     let signer = keys.name_of(&envelope.key_id).to_owned();
-    Ok(Authorized { statement, payload_sha256: opened.sha256, signer })
+    Ok(Authorized { allowed, payload_sha256: opened.sha256, signer })
 }
 
 /// Checks a withdrawal (`SI-21`). The caller hands what it returns to [`Ledger::withdraw`], and ends the script if

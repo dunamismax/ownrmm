@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use ownrmm_proto::channel::{AgentFrame, ServerFrame, Welcome};
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, Version};
 use ownrmm_proto::intent::{
-    Action, KeyEntry, KeyListDraft, ScriptStatement, SecretSalt, Target, TrustAnchor, TrustKeys, TrustWithdraw,
-    Withdrawal, Withdrawn,
+    Action, KeyEntry, KeyListDraft, ScriptStatement, SecretSalt, TakenBack, Target, TrustAnchor, TrustKeys,
+    TrustWithdraw, Withdrawal, Withdrawn,
 };
 use ownrmm_proto::job::{
     AckReason, AgentJobState, CheckRefusal, FullOffer, Interpreter, JobAck, JobOffer, JobRef, JobSignature,
@@ -29,33 +29,33 @@ use crate::trust::{
     LocalTrustAction, LocalTrustOutcome, LocalTrustRequest, TRUST_RECORD_PATH, Trust, TrustRecord, TrustText,
 };
 
-const MINUTE: u64 = 60_000;
-const HOUR: u64 = 60 * MINUTE;
-const DAY: u64 = 24 * HOUR;
-const DEVICE: [u8; 16] = [0x11; 16];
-const TENANT: [u8; 16] = [0x22; 16];
+pub(super) const MINUTE: u64 = 60_000;
+pub(super) const HOUR: u64 = 60 * MINUTE;
+pub(super) const DAY: u64 = 24 * HOUR;
+pub(super) const DEVICE: [u8; 16] = [0x11; 16];
+pub(super) const TENANT: [u8; 16] = [0x22; 16];
 const DEVICE_SEED: u8 = 0x33;
-const ALICE: u8 = 0x65;
-const BOB: u8 = 0x66;
+pub(super) const ALICE: u8 = 0x65;
+pub(super) const BOB: u8 = 0x66;
 const SECRET: &str = "marker-secret-value";
 
 fn root(seed: u8) -> SigningKey {
     SigningKey::from_seed(KeyFamily::TenantRoot, &[seed; 32])
 }
 
-fn operator(seed: u8) -> SigningKey {
+pub(super) fn operator(seed: u8) -> SigningKey {
     SigningKey::from_seed(KeyFamily::Operator, &[seed; 32])
 }
 
-fn anchor(seed: u8) -> TrustAnchor {
+pub(super) fn anchor(seed: u8) -> TrustAnchor {
     TrustAnchor::new(Id::from_bytes(TENANT), root(seed).public_key(), 1).expect("an anchor")
 }
 
-fn job(byte: u8) -> Id {
+pub(super) fn job(byte: u8) -> Id {
     Id::from_bytes([byte; 16])
 }
 
-fn list(root_seed: u8, serial: u64, signed_ms: u64, life_ms: u64, signers: &[u8]) -> ServerFrame {
+pub(super) fn list(root_seed: u8, serial: u64, signed_ms: u64, life_ms: u64, signers: &[u8]) -> ServerFrame {
     let keys = signers.iter().map(|seed| KeyEntry::for_scripts(&operator(*seed).public_key(), "Alice")).collect();
     let draft =
         KeyListDraft { tenant_id: Id::from_bytes(TENANT), serial, signed_ms, expires_ms: signed_ms + life_ms, keys };
@@ -99,28 +99,28 @@ impl Draft {
     }
 }
 
-fn signed(offer: FullOffer, signature: JobSignature) -> ServerFrame {
+pub(super) fn signed(offer: FullOffer, signature: JobSignature) -> ServerFrame {
     ServerFrame::JobOffer(JobOffer::Signed(Box::new(SignedOffer { offer, signature })))
 }
 
-fn unsigned(offer: FullOffer) -> ServerFrame {
+pub(super) fn unsigned(offer: FullOffer) -> ServerFrame {
     ServerFrame::JobOffer(JobOffer::Full(Box::new(offer)))
 }
 
 /// One PC, and everything its server keeps from one connection to the next.
-struct Machine {
-    driver: SimulatedDriver,
-    agent: AgentLoop,
-    core: Arc<Mutex<MockServerCore>>,
+pub(super) struct Machine {
+    pub(super) driver: SimulatedDriver,
+    pub(super) agent: AgentLoop,
+    pub(super) core: Arc<Mutex<MockServerCore>>,
     /// How far the server's clock is from the wall clock, in the server's own words.
-    lie_ms: i64,
-    features: Vec<&'static str>,
+    pub(super) lie_ms: i64,
+    pub(super) features: Vec<&'static str>,
     output_cap: Option<u64>,
     on_request: Option<StartRequestHook>,
 }
 
 impl Machine {
-    fn outside() -> Self {
+    pub(super) fn outside() -> Self {
         let mut driver = SimulatedDriver::new(7);
         for _ in 0..8 {
             driver.processes.push_plan(SimulatedProcessPlan::Run {
@@ -133,7 +133,7 @@ impl Machine {
         Self::start(driver, MockServerCore::new())
     }
 
-    fn start(driver: SimulatedDriver, core: Arc<Mutex<MockServerCore>>) -> Self {
+    pub(super) fn start(driver: SimulatedDriver, core: Arc<Mutex<MockServerCore>>) -> Self {
         let config = AgentLoopConfig::new("agent.test.invalid", Version::new(0, 1, 0));
         let agent = AgentLoop::open(config, &driver).expect("an agent");
         let features = vec![START_GRANT_FEATURE, "signed-mode.v1", SIGNED_JOB_FEATURE];
@@ -141,7 +141,7 @@ impl Machine {
     }
 
     /// In the mode since it enrolled, with Alice on its list.
-    fn in_mode() -> Self {
+    pub(super) fn in_mode() -> Self {
         let machine = Self::outside();
         let driver = machine.driver;
         driver.set_trust_text(&TrustText::Line(anchor(1).to_string())).expect("a configuration");
@@ -152,12 +152,12 @@ impl Machine {
         machine
     }
 
-    fn restarted(self) -> Self {
+    pub(super) fn restarted(self) -> Self {
         let Self { driver, core, lie_ms, features, .. } = self;
         Self { lie_ms, features, ..Self::start(driver, core) }
     }
 
-    fn wall(&self) -> u64 {
+    pub(super) fn wall(&self) -> u64 {
         self.driver.clock.unix_ms()
     }
 
@@ -183,11 +183,11 @@ impl Machine {
     }
 
     /// One connection with these frames, which grants every start that is asked for.
-    fn session(&mut self, frames: Vec<ServerFrame>) {
+    pub(super) fn session(&mut self, frames: Vec<ServerFrame>) {
         self.session_then(frames, Vec::new());
     }
 
-    fn session_then(&mut self, frames: Vec<ServerFrame>, idle: Vec<IdleAction>) {
+    pub(super) fn session_then(&mut self, frames: Vec<ServerFrame>, idle: Vec<IdleAction>) {
         let server_ms = self.wall().checked_add_signed(self.lie_ms).expect("a time");
         let clock = Arc::clone(&self.driver.clock);
         let open = Arc::new(AtomicBool::new(true));
@@ -225,40 +225,50 @@ impl Machine {
         assert!(matches!(step, LoopStep::SessionEnded { .. }), "{step:?}");
     }
 
-    fn spawned(&self) -> u64 {
+    pub(super) fn spawned(&self) -> u64 {
         self.driver.processes.launch_counts.values().sum()
     }
 
-    fn acks(&self, byte: u8) -> Vec<JobAck> {
+    pub(super) fn acks(&self, byte: u8) -> Vec<JobAck> {
         self.core.lock().expect("the server").jobs.get(&job(byte)).map(|job| job.acks.clone()).unwrap_or_default()
     }
 
     /// How the job ended by the PC's account, and why.
-    fn ended(&self, byte: u8) -> Option<(AgentJobState, Option<String>)> {
+    pub(super) fn ended(&self, byte: u8) -> Option<(AgentJobState, Option<String>)> {
         let core = self.core.lock().expect("the server");
         let result = core.jobs.get(&job(byte))?.results.first()?;
         Some((result.state, result.check.as_ref().map(|check| check.reason.clone())))
     }
 
-    fn asked_to_start(&self, byte: u8) -> usize {
+    pub(super) fn asked_to_start(&self, byte: u8) -> usize {
         self.core.lock().expect("the server").jobs.get(&job(byte)).map_or(0, |job| job.start_requests.len())
     }
 
-    fn ask(&mut self, action: LocalTrustAction) -> LocalTrustOutcome {
+    pub(super) fn ask(&mut self, action: LocalTrustAction) -> LocalTrustOutcome {
         let request = LocalTrustRequest { request_id: job(0x73), action, clock_confirmed: true };
         self.driver.trust_requests.push_back(request);
         self.session(Vec::new());
         self.driver.trust_answers.pop().expect("an answer")
     }
 
-    fn state(&self, byte: u8) -> Option<AgentJobState> {
+    pub(super) fn state(&self, byte: u8) -> Option<AgentJobState> {
         self.agent.store().journal().get(&job(byte)).map(|entry| entry.state)
     }
 }
 
-fn refused(byte: u8, reason: &str, detail: Option<&str>) -> JobAck {
+pub(super) fn refused(byte: u8, reason: &str, detail: Option<&str>) -> JobAck {
     let check = CheckRefusal { reason: reason.to_owned(), detail: detail.map(str::to_owned) };
-    let passes = matches!(reason, "no_key_list" | "no_time" | "key_list_expired" | "no_record");
+    let passes = matches!(
+        reason,
+        "no_key_list"
+            | "no_time"
+            | "key_list_expired"
+            | "no_record"
+            | "clocks_differ"
+            | "not_yet"
+            | "too_often"
+            | "on_probation"
+    );
     JobAck::Unauthorized { job_id: job(byte), passes, check }
 }
 
@@ -389,7 +399,7 @@ fn si_30_what_nobody_signed_for_this_pc_now_starts_nothing() {
     let mut forged = draft(&machine).sign();
     forged.statement.signature.0[5] ^= 1;
     cases.push(("bad_signature", None, signed(rich_offer(1, now), forged)));
-    // A schedule or an alert has no signature of its own kind yet (`SI-33`).
+    // A kind that a later version may bring.
     let later = br#"{"format":1,"kind":"schedule"}"#.to_vec();
     let purpose = ownrmm_proto::sign::Purpose::Script;
     let later =
@@ -513,7 +523,7 @@ fn si_14_si_29_a_job_that_waited_is_judged_by_what_holds_now() {
                 tenant_id: Id::from_bytes(TENANT),
                 device_id: Id::from_bytes(DEVICE),
                 signed_ms: now,
-                withdrawn: Withdrawn { statement_id: job(1), signed_ms: now, expires_ms: now + HOUR },
+                withdrawn: TakenBack::Once(Withdrawn { statement_id: job(1), signed_ms: now, expires_ms: now + HOUR }),
             };
             let withdrawal = withdrawal.sign(&operator(ALICE)).expect("a withdrawal");
             vec![ServerFrame::TrustWithdraw(Box::new(TrustWithdraw { withdrawal }))]

@@ -366,6 +366,9 @@ pub fn describe(trust: &Trust, config: &TrustText, wall_ms: u64) -> String {
             if record.mark_ms() > 0 {
                 line(format_args!("Refuses      everything signed until {}", shown_time(record.mark_ms())));
             }
+            if record.rules() > 0 {
+                line(format_args!("Rules        it remembers the runs of {} rules", record.rules()));
+            }
             // `SI-73`. What it does not check is said here as well, or somebody takes the mode for more than it is.
             line(format_args!("Checks       each {} before it starts", ENFORCES.join(", ")));
             line(format_args!(

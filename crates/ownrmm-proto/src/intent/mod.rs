@@ -8,7 +8,8 @@
 //!
 //! - [`trust`]: the anchor a PC is given, the list of operator keys, a change of trust, and what a PC reports.
 //! - [`script`]: the statement for one run of one script, its withdrawal, and the check.
-//! - [`ledger`]: which statements were used.
+//! - [`rule`]: the statement for a rule, which runs many times, and the times of a schedule.
+//! - [`ledger`]: which statements were used, and what ran of each rule.
 //! - [`protection`]: what lets a PC accept less protection, a removal of its agent or a restart (`PF-n`).
 //! - [`record`]: the form in which a PC keeps all of it.
 //! - [`frames`]: what the channel carries about a PC's trust.
@@ -33,6 +34,7 @@ pub mod ledger;
 pub mod protection;
 pub mod record;
 pub mod request;
+pub mod rule;
 pub mod script;
 pub mod trust;
 
@@ -41,7 +43,7 @@ pub use frames::{
     SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustRefusal, TrustReportFrame, TrustState,
     TrustWithdraw, signed_mode_negotiated,
 };
-pub use ledger::{Ledger, Started};
+pub use ledger::{Ledger, Over, Started};
 pub use protection::{
     AwaySessions, ENFORCES_PROTECTION, Exception, MayAct, NewestList, PcAct, PcStatement, RestartAsked,
     TenantExceptions, Unused, check_pc_exceptions, check_removal, check_restart, check_tenant_exceptions,
@@ -52,9 +54,10 @@ pub use request::{
     SIGNED_REQUEST_BYTES, SIGNING_REQUEST_BYTES, SIGNING_TARGETS, SecretAsked, SignedRequest, SigningCode,
     SigningRequest, SigningTarget, TargetSignature,
 };
+pub use rule::{RULE_LIFE_MS, Ran, RuleRun, RuleStatement, RuleTimes, SignedTrigger, UtcOffset, WithdrawnRule};
 pub use script::{
-    Action, Asked, Authorized, MayStart, Pc, ScriptStatement, SecretSalt, Target, Withdrawal, Withdrawn, check_script,
-    check_start, check_withdrawal,
+    Action, Allowed, Asked, Authorized, MayStart, Pc, ScriptStatement, SecretSalt, SignedStatement, TakenBack, Target,
+    Withdrawal, Withdrawn, check_script, check_start, check_withdrawal,
 };
 pub use trust::{
     Containment, KeyEntry, KeyList, KeyListDraft, NewRoot, Reported, TrustAnchor, TrustChange, TrustReport,
@@ -260,6 +263,20 @@ pub enum Refusal {
     TooOld,
     /// The offer is not what was signed.
     Mismatch(Field),
+    /// The PC knows a newer statement for this rule (`SI-82`).
+    Superseded,
+    /// An update of the agent is on probation, and the older one could not read what a rule's run writes (`SI-82`).
+    OnProbation,
+    /// The server's time and the PC's own clock are too far apart to say when a rule may run (`SI-81`).
+    ClocksDiffer,
+    /// The PC remembers as many rules as it can (`SI-82`).
+    NoRoom,
+    /// The rule may not run at this time (`SI-79`).
+    OutsideTimes,
+    /// Not yet, but soon: one of the two clocks has not reached the time (`SI-81`), or the mark is ahead (`SI-83`).
+    NotYet,
+    /// It has run as often as it may for now (`SI-80`).
+    TooOften,
     /// A key list or a trust change whose serial is not the next one (`SI-7`, `SI-13`), or an exceptions list that is
     /// not later than the last one (`PF-13`).
     StaleSerial,
@@ -287,6 +304,13 @@ impl Refusal {
             Self::Withdrawn => "withdrawn",
             Self::TooOld => "too_old",
             Self::Mismatch(_) => "mismatch",
+            Self::Superseded => "superseded",
+            Self::OnProbation => "on_probation",
+            Self::ClocksDiffer => "clocks_differ",
+            Self::NoRoom => "no_room",
+            Self::OutsideTimes => "outside_times",
+            Self::NotYet => "not_yet",
+            Self::TooOften => "too_often",
             Self::StaleSerial => "stale_serial",
         }
     }
@@ -306,8 +330,14 @@ impl Refusal {
     #[must_use]
     pub const fn outcome(self) -> Option<AgentJobState> {
         match self {
-            Self::NoKeyList | Self::NoTime | Self::KeyListExpired(_) => None,
-            Self::Expired(_) => Some(AgentJobState::Expired),
+            Self::NoKeyList
+            | Self::NoTime
+            | Self::KeyListExpired(_)
+            | Self::OnProbation
+            | Self::ClocksDiffer
+            | Self::NotYet
+            | Self::TooOften => None,
+            Self::Expired(_) | Self::OutsideTimes => Some(AgentJobState::Expired),
             Self::Withdrawn => Some(AgentJobState::Cancelled),
             Self::AlreadyUsed => Some(AgentJobState::Interrupted),
             Self::Unsigned
@@ -321,6 +351,8 @@ impl Refusal {
             | Self::SignedInFuture
             | Self::TooOld
             | Self::Mismatch(_)
+            | Self::Superseded
+            | Self::NoRoom
             | Self::StaleSerial => Some(AgentJobState::FailedToStart),
         }
     }
@@ -417,6 +449,12 @@ fn write_payload<T: Serialize>(body: &T, kind: Option<&str>, max_bytes: usize) -
     Ok(bytes)
 }
 
+/// `SI-20`: what was read, written again, gives the same bytes. `read_payload` has seen to the canonical form. This sees to
+/// what a type can be read from in two ways, as a struct can be read from an array.
+fn in_one_form(bytes: &[u8], written: Result<Vec<u8>, EncodeError>) -> Result<(), Refusal> {
+    if written.is_ok_and(|written| written == bytes) { Ok(()) } else { Err(Refusal::Malformed) }
+}
+
 /// `expires_ms` is after `signed_ms` and at most `longest_ms` after it.
 fn life_is_valid(signed_ms: u64, expires_ms: u64, longest_ms: u64) -> bool {
     expires_ms.checked_sub(signed_ms).is_some_and(|life| (1..=longest_ms).contains(&life))
@@ -433,7 +471,7 @@ fn line_check(text: &str) -> String {
 /// the two lines a person copies. What a reader accepts has one form (`SI-20`), so writing it again gives `data`.
 pub(crate) fn fuzz(data: &[u8]) {
     let root = PublicKey::from_bytes(KeyFamily::TenantRoot, &FUZZ_ROOT);
-    if let Ok(statement) = ScriptStatement::from_payload(data) {
+    if let Ok(statement) = SignedStatement::from_payload(data) {
         assert_eq!(statement.to_payload().as_deref(), Ok(data), "a statement has one form");
     }
     if let Ok(withdrawal) = Withdrawal::from_payload(data) {

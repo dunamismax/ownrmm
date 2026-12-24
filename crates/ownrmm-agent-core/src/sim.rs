@@ -799,6 +799,11 @@ impl SimulatedProcessRunner {
         Self { clock: Some(clock), ..Self::default() }
     }
 
+    /// Forgets the plans that were pushed.
+    pub fn clear_plans(&mut self) {
+        self.plans.clear();
+    }
+
     /// Queues a scripted behavior for the next `spawn` call.
     pub fn push_plan(&mut self, plan: SimulatedProcessPlan) {
         self.plans.push_back(plan);

@@ -11,9 +11,9 @@ use ownrmm_proto::encoding::{FixedBytes, Id};
 use ownrmm_proto::intent::ledger::MARK_AHEAD_MS;
 use ownrmm_proto::intent::trust::USE_SCRIPT;
 use ownrmm_proto::intent::{
-    Asked, Clocks, KeyList, Ledger, MayStart, Pc, Refusal, SIGNER_CLOCK_MS, SignedFloor, Started, StoredTrust,
-    TRUST_RECORD_BYTES, TrustAnchor, TrustRefusal, TrustReport, TrustReportFrame, TrustState, Withdrawal, Withdrawn,
-    check_script, check_start, check_trust_change, check_withdrawal,
+    Allowed, Asked, Clocks, KeyList, Ledger, MayStart, Over, Pc, Refusal, SIGNER_CLOCK_MS, SignedFloor, Started,
+    StoredTrust, TRUST_RECORD_BYTES, TakenBack, TrustAnchor, TrustRefusal, TrustReport, TrustReportFrame, TrustState,
+    Withdrawal, WithdrawnRule, check_script, check_start, check_trust_change, check_withdrawal,
 };
 use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::sign::{Envelope, PublicKey};
@@ -128,6 +128,22 @@ impl TrustRecord {
         self.ledger.len()
     }
 
+    /// How many rules it remembers (`SI-82`).
+    #[must_use]
+    pub fn rules(&self) -> usize {
+        self.ledger.rules().len()
+    }
+
+    /// Fills the record with rules that ran at `run_ms`, for a test.
+    #[cfg(test)]
+    pub(crate) fn fill_with_rules(&mut self, run_ms: u64) {
+        use ownrmm_proto::intent::{Ran, RuleRun, rule::RULE_ENTRIES};
+        for rule in 0..RULE_ENTRIES as u128 {
+            let rule_id = Id::from_bytes((0xee_u128 << 120 | rule).to_be_bytes());
+            self.ledger.over(&Over::Run(RuleRun { rule_id, signed_ms: run_ms, ran: Ran::Slot(run_ms) }));
+        }
+    }
+
     /// The key list, verified again (`SI-9`, item 1). One that the root in force did not sign counts as none.
     #[must_use]
     pub fn keys(&self) -> Option<KeyList> {
@@ -236,14 +252,30 @@ pub struct OwnIdentity<'a> {
 /// whoever creates the process uses it up. It is good for this moment alone: nothing is awaited between the two.
 #[derive(Debug)]
 #[must_use = "it is good only for the process that is created next"]
-pub struct Leave(#[expect(dead_code, reason = "that it is there is what it says")] Because);
+pub struct Leave(Because);
+
+impl Leave {
+    /// The rule whose script it is, if it is one's, and when its statement was signed.
+    #[must_use]
+    pub fn rule(&self) -> Option<WithdrawnRule> {
+        match &self.0 {
+            Because::Signed(leave) => match leave.allowed() {
+                Allowed::Rule(rule, _) => {
+                    Some(WithdrawnRule { rule_id: rule.rule_id.clone(), signed_ms: rule.signed_ms })
+                }
+                Allowed::Once(_) => None,
+            },
+            Because::OutOfMode => None,
+        }
+    }
+}
 
 #[derive(Debug)]
 enum Because {
     /// The PC is not in the mode.
     OutOfMode,
     /// An operator signed it, and the ledger has it.
-    Signed(#[expect(dead_code, reason = "that it is there is what it says")] Box<MayStart>),
+    Signed(Box<MayStart>),
 }
 
 /// What an administrator asks for on the PC (`SI-58`).
@@ -303,12 +335,14 @@ pub struct TrustKeeper {
     next_save_ms: u64,
     /// Whether this process has given its word on this PC (`SI-74`), so that it has one to take back.
     said: bool,
+    /// An update of the agent is on probation: no rule runs, and none is taken back (`SI-82`, item 4).
+    on_probation: bool,
 }
 
 impl TrustKeeper {
     /// Reads the PC's trust when the agent starts, and finishes a leave that was cut off (`SI-9`, item 4).
     #[must_use]
-    pub fn open(driver: &dyn AgentDriver) -> Self {
+    pub fn open(driver: &dyn AgentDriver, on_probation: bool) -> Self {
         let mono_ms = driver.mono_clock().now_ms();
         let text = driver.trust_text();
         let trust = Trust::read(driver.storage(), &text, mono_ms);
@@ -318,8 +352,14 @@ impl TrustKeeper {
             Trust::Out(_) | Trust::In(_) => {}
         }
         let wait_ms = if matches!(trust, Trust::Unreadable(_)) { READ_AGAIN_MS } else { SAVE_FLOOR_MS };
-        let mut keeper =
-            Self { trust, keys: None, changes: 0, next_save_ms: mono_ms.saturating_add(wait_ms), said: false };
+        let mut keeper = Self {
+            trust,
+            keys: None,
+            changes: 0,
+            next_save_ms: mono_ms.saturating_add(wait_ms),
+            said: false,
+            on_probation,
+        };
         keeper.keys = keeper.read_keys();
         keeper.say(driver);
         keeper
@@ -512,9 +552,14 @@ impl TrustKeeper {
         let record = self.in_mode()?;
         let pc = Self::pc(record, self.keys.as_ref(), own, Self::clocks(record, driver, time))?;
         let withdrawal = check_withdrawal(envelope, &pc).map_err(TrustRefusal::Check)?;
+        if self.on_probation && matches!(withdrawal.withdrawn, TakenBack::Rule(_)) {
+            return Err(TrustRefusal::Check(Refusal::OnProbation));
+        }
         let mut next = record.clone();
-        next.floor.accept(withdrawal.signed_ms, driver.mono_clock().now_ms());
-        next.ledger.withdraw(&withdrawal.withdrawn);
+        let mono_ms = driver.mono_clock().now_ms();
+        next.floor.accept(withdrawal.signed_ms, mono_ms);
+        next.ledger.forget_ended(next.floor.at(mono_ms));
+        next.ledger.take_back(&withdrawal.withdrawn).map_err(TrustRefusal::Check)?;
         if next.ledger == record.ledger {
             // It is known already. A server that repeats it makes the PC write nothing.
             return Ok(withdrawal);
@@ -542,7 +587,7 @@ impl TrustKeeper {
     /// Judges a job before its start is granted (`SI-29`, `SI-67`, `SI-68`): at the offer, and before a start is asked for.
     /// `started` is the entry that this attempt has in the ledger already, if it has one.
     ///
-    /// Gives what a withdrawal of the statement would say, and `None` outside the mode, where nothing is judged.
+    /// Gives what the job uses up should it end without a process, and `None` outside the mode, where nothing is judged.
     ///
     /// # Errors
     ///
@@ -554,17 +599,17 @@ impl TrustKeeper {
         own: OwnIdentity<'_>,
         driver: &dyn AgentDriver,
         time: &ServerTimeEstimator,
-    ) -> Result<Option<Withdrawn>, TrustRefusal> {
+    ) -> Result<Option<Over>, TrustRefusal> {
         let Some(pc) = self.judging(own, driver, time)? else { return Ok(None) };
         // `SI-67`: no list and no time could help it.
         if asked.statement.is_none() {
             return Err(TrustRefusal::Check(Refusal::Unsigned));
         }
-        let statement = match started {
-            None => check_script(asked, &pc).map(|authorized| Withdrawn::from(authorized.statement())),
-            Some(started) => check_start(asked, &pc, started).map(|leave| Withdrawn::from(leave.statement())),
+        let over = match started {
+            None => check_script(asked, &pc).map(|authorized| authorized.allowed().over()),
+            Some(started) => check_start(asked, &pc, started).map(|leave| leave.allowed().over()),
         };
-        statement.map(Some).map_err(TrustRefusal::Check)
+        over.map(Some).map_err(TrustRefusal::Check)
     }
 
     /// Uses a statement up (`SI-28`; `SI-69`, items 2 and 3): judges the job once more, and gives the entry that is now in
@@ -584,7 +629,7 @@ impl TrustKeeper {
         let authorized = check_script(asked, &pc).map_err(TrustRefusal::Check)?;
         let mut next = self.in_mode()?.clone();
         let mono_ms = driver.mono_clock().now_ms();
-        next.floor.accept(authorized.statement().signed_ms, mono_ms);
+        next.floor.accept(authorized.allowed().signed_ms(), mono_ms);
         next.ledger.forget_ended(next.floor.at(mono_ms));
         let started = next.ledger.use_once(authorized).map_err(TrustRefusal::Check)?;
         self.store(driver, next)?;
@@ -612,20 +657,20 @@ impl TrustKeeper {
             .map_err(TrustRefusal::Check)
     }
 
-    /// Writes to the ledger that a job is over which never started (`SI-22`, `SI-71`). Outside the mode there is nothing to
+    /// Writes to the ledger that a job is over which never started (`SI-22`, `SI-71`, `SI-86`). Outside the mode there is nothing to
     /// write.
     ///
     /// # Errors
     ///
     /// The [`TrustRefusal`] when the record cannot be written or read now. The job must not be reported as over.
-    pub fn over(&mut self, withdrawn: &Withdrawn, driver: &dyn AgentDriver) -> Result<(), TrustRefusal> {
+    pub fn over(&mut self, over: &Over, driver: &dyn AgentDriver) -> Result<(), TrustRefusal> {
         let record = match &self.trust {
             Trust::Out(_) => return Ok(()),
             Trust::Unreadable(_) => return Err(TrustRefusal::NoRecord),
             Trust::In(record) => record,
         };
         let mut next = record.as_ref().clone();
-        next.ledger.withdraw(withdrawn);
+        next.ledger.over(over);
         if next.ledger == record.ledger { Ok(()) } else { self.store(driver, next) }
     }
 
@@ -639,9 +684,8 @@ impl TrustKeeper {
         match &self.trust {
             Trust::Out(_) => Ok(None),
             Trust::Unreadable(_) => Err(TrustRefusal::NoRecord),
-            Trust::In(record) => {
-                Self::pc(record, self.keys.as_ref(), own, Self::clocks(record, driver, time)).map(Some)
-            }
+            Trust::In(record) => Self::pc(record, self.keys.as_ref(), own, Self::clocks(record, driver, time))
+                .map(|pc| Some(Pc { on_probation: self.on_probation, ..pc })),
         }
     }
 
@@ -659,6 +703,7 @@ impl TrustKeeper {
             device_id: own.device_id,
             device_key: own.device_key,
             hostname: own.hostname,
+            on_probation: false,
         })
     }
 
@@ -776,11 +821,13 @@ impl TrustKeeper {
             return;
         }
         self.read_again(driver);
-        let Trust::In(record) = &self.trust else {
+        let Trust::In(record) = &mut self.trust else {
             let unreadable = matches!(self.trust, Trust::Unreadable(_));
             self.next_save_ms = mono_ms.saturating_add(if unreadable { READ_AGAIN_MS } else { SAVE_FLOOR_MS });
             return;
         };
+        // `SI-27`, `SI-82`: a full record makes room by itself. What is forgotten here and not written is forgotten again.
+        record.ledger.forget_ended(record.floor.at(mono_ms));
         self.next_save_ms = match record.write(driver.storage(), driver.rng(), mono_ms) {
             Ok(()) => mono_ms.saturating_add(SAVE_FLOOR_MS),
             Err(error) => {
