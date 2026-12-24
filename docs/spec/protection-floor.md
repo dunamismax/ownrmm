@@ -202,4 +202,4 @@ The few settings that are not named here are in section 3. One signature covers 
 - *Minor, corrected:* an ended value was forgotten while another exception still ran (PF-16); a signed plan could hold a value nobody knows (PF-4); limits of an item that only the code had (PF-13); when the ledger is written for a restart (PF-24); what an ended plan means for WU-16; stale references. *Left to `P4.7b`, as section 9 says:* the types do not make the caller use up a statement.
 - *Tests:* 22 of the 55 changes were not noticed, among them every start value of the update family. Those that matter have a test now.
 - *Sound:* what is enforced never fell without an exception that covers it; the signed payloads; and the threat model claims nothing that is not built.
-- **These last corrections were read by nobody but the author.** `P4.7a` stays open until somebody else has read them.
+- *The last corrections* (PF-6, PF-14, PF-16, PF-18, PF-23, PF-26 and `judge_one`) were read the same day by the coordinating session, which had written none of this. It found no fault in them.
