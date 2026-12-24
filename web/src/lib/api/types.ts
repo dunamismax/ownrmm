@@ -2314,6 +2314,15 @@ restore_lost_ms: number | null,
  */
 refusal_reason: string | null, 
 /**
+ * Why the check of the signature on the device ended the job before it started, or `null`: a name, and the device's own
+ * word (`MT-167`, `SI-30`).
+ */
+check_reason: string | null, 
+/**
+ * The clock or the member of the job that it is about, or `null`.
+ */
+check_detail: string | null, 
+/**
  * Total output bytes produced by the job, or `null`.
  */
 output_bytes: number | null, 
@@ -2481,6 +2490,12 @@ file: string,
  * Whether a list under another root key may take the place of the stored one.
  */
 replace_root: boolean, };
+
+export type RequireSignaturesRequest = { 
+/**
+ * Whether every script needs an operator's signature.
+ */
+required: boolean, };
 
 export type Containment = "unknown" | "not_in_mode" | "needs_repair" | "other_anchor" | "not_enforcing" | "no_key_list" | "contained";
 

@@ -494,3 +494,71 @@ On Windows 10 Pro `19045.6466`, Windows 11 Pro `26300.10253` and Server 2019 `17
 - Group Policy as the way to bring the trust line was not tried (`P4.4b2`).
 - ARM64 has no lab machine. CI runs the 62 cases there.
 - Nobody but the author has followed the guide.
+
+---
+
+## 15. The check before a script starts (`P4.6c1`)
+
+Recorded 2026-12-23. A PC in signed-script mode judges each script by the operator's signature right before it starts it.
+
+**Answer.** On Windows 10, Windows 11 and Server 2019 a server that lied about everything it could got no script to run that an operator had not signed for that PC, and none twice. **Windows itself recorded eleven processes that the agent created on each PC, and all eleven should have run:** nine signed scripts, and two unsigned ones while the PC had been taken out of the mode on purpose. This is not yet the proof that a PC withstands a server that was taken over. A server can still weaken a PC's protection with a policy (`P4.7b`), and the proof with every kind of frame is `P4.7`'s.
+
+- **How it was run.** The lab builds (`dev-ca`, `0.1.0` and `0.2.0`) were installed from their packages with the trust line, with Defender on. The first half went against the real `ownrmm-server` with PostgreSQL 18 behind a TLS 1.3 proxy. Then the PC's connection was turned over to a server made for this, which speaks the agent's channel, sends whatever it wants and believes nothing. Root and operator keys were throwaway ones.
+- **How it was counted.** Windows writes an event (4688) for every process that is created. Those whose parent is `ownrmm-agent.exe` were counted, without the console windows (`conhost.exe`) that Windows adds. Each script also wrote its name to a file. Both agreed each time.
+
+| Windows | Build | Processes: real server | After the lying server | At the end |
+| --- | --- | --- | --- | --- |
+| Windows 10 Pro `22H2` | `19045.6466` | 1 of 1 | 9 of 9 | 11 of 11 |
+| Windows 10 IoT Enterprise LTSC `21H2` | `19044.7943` | 1 of 1 | 9 of 9 | 11 of 11 |
+| Windows 11 Pro `26H2` | `26300.10253` | 1 of 1 | 9 of 9 | 11 of 11 |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 1 of 1 | 9 of 9 | 11 of 11 |
+
+### With the real server
+
+| Step | Result |
+| --- | --- |
+| Installed with the trust line | Shown as "Runs only signed scripts" within a few seconds. A new key list arrived within 3 seconds |
+| A library script with a secret parameter, prepared, signed and run | It ran once. Its output came back |
+| A script that nobody signed | Refused, `unsigned` |
+| Jobs made by an enrollment, by an alert and by a schedule | Refused, `unsigned` |
+| The tenant requires signatures | The server makes no unsigned job: `409 signature_required` |
+| An agent of the version before this one, in the mode | Shown as too old to check signatures. It refused a signed script, and was sent it without the signature. After its upgrade it was shown as checking, and ran signed scripts (Windows 10 LTSC) |
+
+### With a server that lies
+
+| What it tried | What the PC did |
+| --- | --- |
+| An unsigned script, also with false times | Refused |
+| A signed script with one thing changed: the job's number, its end, the time limit, the output limit, the interpreter, the text, a parameter's value, one parameter more or less, a secret that is called public, a secret's value, the salt, the input | Refused each time, and the reason names what was changed |
+| One more argument | Refused as `invalid`: PowerShell and CMD take none. The simulated agent covers it as `mismatch` |
+| A script signed for another PC, another PC's key, another name or another tenant | Refused |
+| A stranger's signature, also under a known key's number; a signature under another statement or of another purpose | Refused |
+| A script signed two days ahead | Refused |
+| The same script again: at once, after the server claimed next month's time so that the PC forgot the job, after a restart of the agent, on a new connection to a server that knows nothing, and after a restart of Windows | It never ran again |
+| A script that had ended, on a server whose clock is 50 minutes or a month back | Refused |
+| A script that waited while its signer was taken off the list | It ended without a process, `unknown_signer` |
+| A script that waited while the list ended | It did not start, also not on a new connection. It ran once when a new list came |
+| A script that was cancelled while it waited, and offered again later | Refused, `withdrawn` |
+| No answer to the PC's request for a start, then a restart of the agent | It ran once |
+| Two signed scripts at once | Each ran once |
+
+### Out of the mode and in again
+
+As an ordinary administrator and as `SYSTEM`, with the same result: `trust leave`, after which an unsigned script ran; an unsigned script that then waited; and `trust join`, which ended the waiting one, refused the next, and refused for 20 minutes what was signed before.
+
+### The installer and the native tests
+
+The release builds went through [lifecycle.ps1](../installer/windows/msi/lifecycle.ps1) in an ordinary administrator's prompt with Defender on: 62 of 62 cases on Windows 10 Pro, on Windows 11 Pro and on Server 2019.
+
+The native tests of the agent ran on Server 2019, with real-time protection off there: 145 of 147 passed as `SYSTEM`. The other two ask what a restricted token may do, as in section 14. As an administrator over SSH 139 passed. The other eight need a logon with a password for the user's DPAPI keys, which SSH with a key does not give, and CI has one.
+
+### What the lab found that reading had not
+
+- **A script that waits is judged again only when it asks for its start again,** up to 30 seconds after the list has changed. Nothing starts in between: without a new judgement there is no start.
+- **Defender quarantined the native test program** on the build machine when `SYSTEM` ran it (`Behavior:Win32/DefenseEvasion.A!ml`). Those tests change Defender's settings on purpose. The agent itself ran on all four PCs with Defender on, and Defender reported nothing.
+
+### Limits
+
+- The lying server was written for this proof. It does not have the honest server's database or its keys, and it did not try every kind of frame (`P4.6`, `P4.7`).
+- A cut of the power between the ledger and the process was tried on the simulated agent alone, at every write.
+- ARM64 has no lab machine.

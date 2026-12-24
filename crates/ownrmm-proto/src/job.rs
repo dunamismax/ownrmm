@@ -7,11 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::{Bytes, FixedBytes, Id, OsFamily, Sha256Hex, is_name, require};
 use crate::error::DecodeError;
+use crate::intent::{Refusal, SecretSalt, TrustRefusal};
 use crate::json::{self, Value};
 use crate::limits::{
     JOB_LIFE_LAG_MS, JOB_LIFE_MS, OUTPUT_CAP_BYTES, OUTPUT_PIECE_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES,
     START_ANSWER_MS,
 };
+use crate::sign::Envelope;
 
 /// Whether a job that expires at `expires_ms` is expired at `now_ms` (PR-146). At `expires_ms` itself it is,
 /// on both sides: the last instant of a job's life is the millisecond before.
@@ -282,11 +284,40 @@ pub struct Reminder {
     pub received: u64,
 }
 
+/// What an operator signed for one job, as it travels beside the job (`PR-203`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct JobSignature {
+    /// The statement (`SI-15`). Nothing in it is believed before `intent::check_script` has judged it.
+    pub statement: Envelope,
+    /// The salt of its secret parameters, when it has any (`SI-18`).
+    pub salt: Option<SecretSalt>,
+}
+
+impl fmt::Debug for JobSignature {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobSignature")
+            .field("statement_bytes", &self.statement.payload.0.len())
+            .field("has_salt", &self.salt.is_some())
+            .finish()
+    }
+}
+
+/// A job to run that an operator signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedOffer {
+    /// The job.
+    pub offer: FullOffer,
+    /// What was signed.
+    pub signature: JobSignature,
+}
+
 /// `job.offer`: a job to run, or a reminder of one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JobOffer {
     /// The whole job. Sent only until the job is acknowledged (PR-75).
     Full(Box<FullOffer>),
+    /// The whole job with its statement, of the feature [`SIGNED_JOB_FEATURE`] (`PR-203`).
+    Signed(Box<SignedOffer>),
     /// A reminder. The agent never starts a job from one.
     Reminder(Reminder),
 }
@@ -371,12 +402,34 @@ impl FullOffer {
     }
 }
 
+/// What a signed offer has beside the members of [`FullOfferWire`].
+#[derive(Deserialize)]
+struct SignatureWire {
+    statement: Envelope,
+    #[serde(default)]
+    salt: Option<SecretSalt>,
+}
+
+fn full_offer_to_json(offer: &FullOffer) -> Result<serde_json::Value, DecodeError> {
+    serde_json::to_value(FullOfferWire {
+        job_id: offer.job_id.clone(),
+        kind: KIND_SCRIPT.to_owned(),
+        created_ms: offer.created_ms,
+        expires_ms: offer.expires_ms,
+        timeout_s: offer.timeout_s,
+        output_cap_bytes: offer.output_cap_bytes,
+        script: offer.script.clone(),
+    })
+    .map_err(|_| DecodeError::Invalid)
+}
+
 impl JobOffer {
     /// The job the offer is for.
     #[must_use]
     pub fn job_id(&self) -> &Id {
         match self {
             Self::Full(offer) => &offer.job_id,
+            Self::Signed(signed) => &signed.offer.job_id,
             Self::Reminder(reminder) => &reminder.job_id,
         }
     }
@@ -384,24 +437,28 @@ impl JobOffer {
     pub(crate) fn validate(&self) -> Result<(), DecodeError> {
         match self {
             Self::Full(offer) => offer.validate(),
+            Self::Signed(signed) => signed.offer.validate(),
             Self::Reminder(_) => Ok(()),
         }
     }
 
     pub(crate) fn to_json(&self) -> Result<serde_json::Value, DecodeError> {
         match self {
-            Self::Full(offer) => serde_json::to_value(FullOfferWire {
-                job_id: offer.job_id.clone(),
-                kind: KIND_SCRIPT.to_owned(),
-                created_ms: offer.created_ms,
-                expires_ms: offer.expires_ms,
-                timeout_s: offer.timeout_s,
-                output_cap_bytes: offer.output_cap_bytes,
-                script: offer.script.clone(),
-            }),
-            Self::Reminder(reminder) => serde_json::to_value(ReminderWire { reminder, flag: true }),
+            Self::Full(offer) => full_offer_to_json(offer),
+            Self::Signed(signed) => {
+                let member = |value: serde_json::Result<serde_json::Value>| value.map_err(|_| DecodeError::Invalid);
+                let mut value = full_offer_to_json(&signed.offer)?;
+                let members = value.as_object_mut().ok_or(DecodeError::Invalid)?;
+                members.insert("statement".to_owned(), member(serde_json::to_value(&signed.signature.statement))?);
+                if let Some(salt) = &signed.signature.salt {
+                    members.insert("salt".to_owned(), member(serde_json::to_value(salt))?);
+                }
+                Ok(value)
+            }
+            Self::Reminder(reminder) => {
+                serde_json::to_value(ReminderWire { reminder, flag: true }).map_err(|_| DecodeError::Invalid)
+            }
         }
-        .map_err(|_| DecodeError::Invalid)
     }
 
     /// Reads an offer from a frame's members.
@@ -423,8 +480,8 @@ impl JobOffer {
         match members.get("reminder") {
             None | Some(Value::Bool(false)) => {}
             Some(Value::Bool(true)) => {
-                // A reminder carries no script (PR-136).
-                if members.contains_key("script") {
+                // A reminder carries no script (PR-136), and nothing that was signed (PR-203).
+                if ["script", "statement", "salt"].iter().any(|name| members.contains_key(*name)) {
                     return Err(problem(AckReason::Invalid));
                 }
                 return json::from_value(value).map(Self::Reminder).map_err(|_| problem(AckReason::Invalid));
@@ -442,6 +499,16 @@ impl JobOffer {
         {
             return Err(problem(AckReason::Unsupported));
         }
+        // PR-203, item 4: serde would read a `null` as absent, and a salt alone as nothing.
+        let member = |name: &str| members.get(name).map(|value| *value != Value::Null);
+        let signature = match (member("statement"), member("salt")) {
+            (None, None) => None,
+            (Some(true), None | Some(true)) => {
+                let wire: SignatureWire = json::from_value(value.clone()).map_err(|_| problem(AckReason::Invalid))?;
+                Some(JobSignature { statement: wire.statement, salt: wire.salt })
+            }
+            _ => return Err(problem(AckReason::Invalid)),
+        };
         let wire: FullOfferWire = json::from_value(value).map_err(|_| problem(AckReason::Invalid))?;
         let offer = FullOffer {
             job_id: wire.job_id,
@@ -452,11 +519,14 @@ impl JobOffer {
             script: wire.script,
         };
         offer.validate().map_err(|_| problem(AckReason::Invalid))?;
-        Ok(Self::Full(Box::new(offer)))
+        Ok(match signature {
+            None => Self::Full(Box::new(offer)),
+            Some(signature) => Self::Signed(Box::new(SignedOffer { offer, signature })),
+        })
     }
 }
 
-/// Why an agent refused an offer (PR-74).
+/// Why an agent refused an offer (PR-74). What the check of a signature refused is a [`JobAck::Unauthorized`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AckReason {
@@ -507,6 +577,40 @@ impl AgentJobState {
     }
 }
 
+/// Why the check of a signature refused a job, by name (`PR-204`, `PR-205`): a reason of `SI-30`, or one of
+/// [`TrustRefusal`]. The reader takes any name of the form, so a later reason needs no feature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRefusal {
+    /// The reason.
+    pub reason: String,
+    /// The clock or the member that it is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl From<TrustRefusal> for CheckRefusal {
+    fn from(refusal: TrustRefusal) -> Self {
+        let detail = match refusal {
+            TrustRefusal::Check(refusal) => refusal.detail(),
+            TrustRefusal::NotInMode | TrustRefusal::NoRecord | TrustRefusal::NotStored => None,
+        };
+        Self { reason: refusal.reason().to_owned(), detail: detail.map(str::to_owned) }
+    }
+}
+
+impl From<Refusal> for CheckRefusal {
+    fn from(refusal: Refusal) -> Self {
+        TrustRefusal::Check(refusal).into()
+    }
+}
+
+impl CheckRefusal {
+    fn is_valid(&self) -> bool {
+        let named = |text: &str| is_name(text, 32, |byte| byte.is_ascii_lowercase() || byte == b'_');
+        named(&self.reason) && self.detail.as_deref().is_none_or(named)
+    }
+}
+
 /// `job.ack`: the agent's one answer to an offer (PR-74).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "JobAckWire", into = "JobAckWire")]
@@ -530,6 +634,31 @@ pub enum JobAck {
         /// Why.
         reason: AckReason,
     },
+    /// Not taken, because the check of its signature said no (`PR-204`). Only a PC in signed-script mode answers so, and
+    /// only on a connection with [`SIGNED_JOB_FEATURE`].
+    Unauthorized {
+        /// The job.
+        job_id: Id,
+        /// Whether the reason can pass by itself: the job then stays queued on the server.
+        passes: bool,
+        /// Why.
+        check: CheckRefusal,
+    },
+}
+
+/// The `reason` of a `job.ack`: one of PR-74, or one of PR-204, which has a `check` beside it.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum WireReason {
+    Plain(AckReason),
+    Checked(CheckedReason),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CheckedReason {
+    Unauthorized,
+    NotReady,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -541,32 +670,85 @@ struct JobAckWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state: Option<AgentJobState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    reason: Option<AckReason>,
+    reason: Option<WireReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
 }
 
 impl TryFrom<JobAckWire> for JobAck {
     type Error = &'static str;
 
     fn try_from(wire: JobAckWire) -> Result<Self, Self::Error> {
-        match (wire.accepted, wire.duplicate.unwrap_or(false), wire.state, wire.reason) {
-            (true, false, None, None) => Ok(Self::Accepted { job_id: wire.job_id }),
-            (true, true, Some(state), None) => Ok(Self::Duplicate { job_id: wire.job_id, state }),
-            (false, false, None, Some(reason)) => Ok(Self::Refused { job_id: wire.job_id, reason }),
-            _ => Err("not a job.ack of PR-74"),
+        let refused = "not a job.ack of PR-74";
+        let check = match (wire.check, wire.detail) {
+            (None, None) => None,
+            (Some(reason), detail) => Some(CheckRefusal { reason, detail }),
+            (None, Some(_)) => return Err(refused),
+        };
+        match (wire.accepted, wire.duplicate.unwrap_or(false), wire.state, wire.reason, check) {
+            (true, false, None, None, None) => Ok(Self::Accepted { job_id: wire.job_id }),
+            (true, true, Some(state), None, None) => Ok(Self::Duplicate { job_id: wire.job_id, state }),
+            (false, false, None, Some(WireReason::Plain(reason)), None) => {
+                Ok(Self::Refused { job_id: wire.job_id, reason })
+            }
+            (false, false, None, Some(WireReason::Checked(reason)), Some(check)) => {
+                Ok(Self::Unauthorized { job_id: wire.job_id, passes: reason == CheckedReason::NotReady, check })
+            }
+            _ => Err(refused),
         }
     }
 }
 
 impl From<JobAck> for JobAckWire {
     fn from(ack: JobAck) -> Self {
+        let wire = |job_id, accepted| Self {
+            job_id,
+            accepted,
+            duplicate: None,
+            state: None,
+            reason: None,
+            check: None,
+            detail: None,
+        };
         match ack {
-            JobAck::Accepted { job_id } => Self { job_id, accepted: true, duplicate: None, state: None, reason: None },
+            JobAck::Accepted { job_id } => wire(job_id, true),
             JobAck::Duplicate { job_id, state } => {
-                Self { job_id, accepted: true, duplicate: Some(true), state: Some(state), reason: None }
+                Self { duplicate: Some(true), state: Some(state), ..wire(job_id, true) }
             }
             JobAck::Refused { job_id, reason } => {
-                Self { job_id, accepted: false, duplicate: None, state: None, reason: Some(reason) }
+                Self { reason: Some(WireReason::Plain(reason)), ..wire(job_id, false) }
             }
+            JobAck::Unauthorized { job_id, passes, check } => {
+                let reason = if passes { CheckedReason::NotReady } else { CheckedReason::Unauthorized };
+                Self {
+                    reason: Some(WireReason::Checked(reason)),
+                    check: Some(check.reason),
+                    detail: check.detail,
+                    ..wire(job_id, false)
+                }
+            }
+        }
+    }
+}
+
+impl JobAck {
+    /// The job it is about.
+    #[must_use]
+    pub const fn job_id(&self) -> &Id {
+        match self {
+            Self::Accepted { job_id }
+            | Self::Duplicate { job_id, .. }
+            | Self::Refused { job_id, .. }
+            | Self::Unauthorized { job_id, .. } => job_id,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), DecodeError> {
+        match self {
+            Self::Unauthorized { check, .. } => require(check.is_valid()),
+            Self::Accepted { .. } | Self::Duplicate { .. } | Self::Refused { .. } => Ok(()),
         }
     }
 }
@@ -648,11 +830,15 @@ pub struct JobResult {
     pub output_kept_bytes: u64,
     /// SHA-256 of the kept bytes.
     pub output_sha256: Sha256Hex,
+    /// Why the check of the signature ended the job before it started, if that did (`PR-205`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckRefusal>,
 }
 
 impl JobResult {
     pub(crate) fn validate(&self) -> Result<(), DecodeError> {
         require(self.state.is_final())?;
+        require(self.check.as_ref().is_none_or(|check| check.is_valid() && self.started_ms.is_none()))?;
         require(self.exit_code.is_none_or(|code| (-2_147_483_648..=4_294_967_295).contains(&code)))?;
         require(self.output_kept_bytes <= self.output_bytes && self.output_kept_bytes <= OUTPUT_CAP_BYTES)
     }
@@ -678,6 +864,17 @@ pub const START_GRANT_FEATURE: &str = "job.start-grant";
 #[must_use]
 pub fn start_grant_negotiated(agent_features: &[String], server_features: &[String]) -> bool {
     let listed = |features: &[String]| features.iter().any(|name| name == START_GRANT_FEATURE);
+    listed(agent_features) && listed(server_features)
+}
+
+/// The feature by which a signed job travels with its statement (`PR-203`). An agent announces it whether or not its PC
+/// is in signed-script mode: it reads the statement, and checks it if the PC is.
+pub const SIGNED_JOB_FEATURE: &str = "signed-job.v1";
+
+/// Whether both sides announced [`SIGNED_JOB_FEATURE`].
+#[must_use]
+pub fn signed_job_negotiated(agent_features: &[String], server_features: &[String]) -> bool {
+    let listed = |features: &[String]| features.iter().any(|name| name == SIGNED_JOB_FEATURE);
     listed(agent_features) && listed(server_features)
 }
 

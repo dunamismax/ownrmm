@@ -494,6 +494,12 @@ pub fn operator_routes() -> Vec<Route> {
         // What each PC says about signed-script mode (MT-165).
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/signed-mode", action(Action::SeeDevices), signed_mode::tenant),
         route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/signed-mode",
+            action(Action::ChangeTenantSettings),
+            signing::require,
+        ),
+        route(
             Verb::Get,
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode",
             action(Action::SeeDevices),

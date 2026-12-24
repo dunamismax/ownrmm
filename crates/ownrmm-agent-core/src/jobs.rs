@@ -8,6 +8,8 @@
 //!   sequence number (`PR-147`, `PR-153`).
 //! - `journal.cache` durably records `running` before process creation, and every start-grant condition is
 //!   rechecked immediately after that durable write with nothing awaited before `spawn` (`PR-141`, `PR-153`).
+//! - In signed-script mode no process is created without a [`Leave`], which only the keeper of the PC's trust gives, for a
+//!   script that an operator signed and that is in the ledger (`SI-28`, `SI-69`, `SI-70`).
 //! - Parameter files (`jobs/<job_id>/params.bin`) are durable before `accepted` is acknowledged and deleted
 //!   immediately upon process creation or finalization without starting (`PR-144` item 4).
 
@@ -16,9 +18,10 @@ use std::fmt;
 
 use ownrmm_proto::channel::{AgentFrame, ErrorFrame};
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, Sha256Hex};
+use ownrmm_proto::intent::{Refusal, Started, TrustRefusal, WALL_CLOCK_MS, Withdrawn};
 use ownrmm_proto::job::{
-    AckReason, AgentJobState, FullOffer, JobAck, JobOutput, JobResult, JobStatus, StartGrant, StartNonce, StartRefusal,
-    StartRefusalReason, StartRequest, expired_at, start_answer_in_time,
+    AckReason, AgentJobState, CheckRefusal, FullOffer, JobAck, JobOutput, JobResult, JobStatus, StartGrant, StartNonce,
+    StartRefusal, StartRefusalReason, StartRequest, expired_at, start_answer_in_time,
 };
 use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::limits::{EffectiveLimits, JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, START_ANSWER_MS};
@@ -26,14 +29,16 @@ use sha2::{Digest, Sha256};
 
 use crate::agent::{JobFlushState, JobOfferHandler, JobSessionCtx};
 use crate::journal::{
-    delete_params_file, delete_script_file, job_script_path, read_and_verify_job_inputs, sweep_orphan_job_files,
+    JournalEntry, KeptJob, KeptSignature, came_unsigned, delete_params_file, delete_script_file, job_script_path,
+    read_and_verify_job_inputs, read_takes_back, sweep_orphan_job_files,
 };
-use crate::os::{AgentDriver, LogEvent, ProcessExit, ProcessHandle, ProcessSpec};
+use crate::os::{AgentDriver, LogEvent, ProcessError, ProcessExit, ProcessHandle, ProcessSpec};
 use crate::store::{
     AgentStore, MIN_RESULT_RESERVATION_BYTES, SpooledOutputChunk, StoreError, read_raw_output_spool,
     write_live_output_spool,
 };
 use crate::transport::TransportError;
+use crate::trust::{Leave, Trust, TrustKeeper};
 
 /// Maximum JSON integer representable as `u64` (`PR-11`, `PR-15`).
 const MAX_JSON_U64: u64 = MAX_INT as u64;
@@ -56,6 +61,10 @@ struct StartAttempt {
     /// `(connection_id, sent_mono_ms)` of the most recent `job.start_request`, enforcing `PR-153` item 5's
     /// "at most one request for one job in 30 seconds on one connection".
     last_request: Option<(u64, u64)>,
+    /// The entry that this attempt has made in the ledger (`SI-28`, item 1). It lives and dies with the attempt.
+    started: Option<Started>,
+    /// It met a refusal that can pass, and has no running place until it asks again (`SI-68`).
+    parked: bool,
 }
 
 impl fmt::Debug for StartAttempt {
@@ -65,6 +74,8 @@ impl fmt::Debug for StartAttempt {
             .field("spent", &self.spent)
             .field("binding", &self.binding)
             .field("last_request", &self.last_request)
+            .field("started", &self.started.is_some())
+            .field("parked", &self.parked)
             .finish()
     }
 }
@@ -170,6 +181,7 @@ impl RunningProcess {
             output_bytes: self.output_bytes,
             output_kept_bytes: self.output_kept_bytes,
             output_sha256: Sha256Hex(digest),
+            check: None,
         }
     }
 
@@ -180,6 +192,9 @@ impl RunningProcess {
 
 /// How long a job that has asked for its start keeps its place without a connection (`WU-39`). Most breaks are shorter.
 const PLACE_KEPT_OFFLINE_MS: u64 = 15 * 60_000;
+
+/// How long an end that could not be written into the ledger waits until it is tried again (`SI-71`, item 2).
+const END_AGAIN_MS: u64 = 30_000;
 
 /// Core job engine combining the durable journal, parameter custody, live output spooling, and the
 /// `PR-153`/`PR-154` start-grant state machine.
@@ -198,9 +213,11 @@ pub struct JobEngine {
     /// give its place up to an update (`WU-39`).
     offline_since_ms: Option<u64>,
     cut_off: bool,
-    /// Whether a script may start that nobody signed (`SI-60`). It is `false` until the loop has read what the PC trusts:
-    /// forgetting to say it stops scripts and lets none through.
-    unsigned_allowed: bool,
+    /// Jobs that are over, but for the ledger, which could not be written or read (`SI-71`, item 2). They start nothing, and
+    /// their end is tried again. At most as many as the agent holds (`PR-76`).
+    ending: BTreeMap<Id, (AgentJobState, Option<CheckRefusal>)>,
+    /// When those that are `ending` are tried again (`SI-71`, item 2).
+    end_again_mono_ms: u64,
 }
 
 impl JobEngine {
@@ -220,7 +237,7 @@ impl JobEngine {
     /// Number of unspent in-memory start attempts currently holding a running place (`PR-76`, `PR-153`).
     #[must_use]
     pub fn active_attempt_count(&self) -> usize {
-        self.attempts.values().filter(|a| !a.spent).count()
+        self.attempts.values().filter(|a| !a.spent && !a.parked).count()
     }
 
     /// Returns `true` if `job_id` currently has an unspent start attempt in memory.
@@ -328,6 +345,7 @@ impl JobEngine {
                 output_bytes,
                 output_kept_bytes,
                 output_sha256,
+                check: None,
             };
 
             match store.journal_mut().mark_final(storage, result.clone(), rng) {
@@ -393,9 +411,9 @@ impl JobEngine {
         ctx: &mut JobSessionCtx<'_>,
         job_id: &Id,
         final_state: AgentJobState,
+        check: Option<CheckRefusal>,
     ) -> Result<(), TransportError> {
-        let _ = self.attempts.remove(job_id);
-        let result = self.record_unstarted_final(ctx.driver, ctx.store, job_id, final_state);
+        let result = self.record_unstarted_final(ctx.driver, ctx.store, ctx.trust, job_id, final_state, check);
         if let Some(res) = result
             && ctx.store.spooled_result(job_id).is_none()
             && !self.unspooled_sent.contains(job_id)
@@ -406,15 +424,58 @@ impl JobEngine {
         Ok(())
     }
 
+    /// Does with a waiting job what the check of its signature decided (`SI-41`): it ends, or it goes on waiting, and an
+    /// attempt that it has gives its place up meanwhile (`SI-68`).
+    fn refuse(
+        &mut self,
+        ctx: &mut JobSessionCtx<'_>,
+        job_id: &Id,
+        refusal: TrustRefusal,
+    ) -> Result<(), TransportError> {
+        let Some(state) = refusal.outcome() else {
+            if let Some(attempt) = self.attempts.get_mut(job_id) {
+                attempt.binding = None;
+                attempt.parked = true;
+            }
+            return Ok(());
+        };
+        ctx.driver.log().record(LogEvent::TrustRefused { what: "script", reason: refusal.reason() });
+        self.finish_unstarted_online(ctx, job_id, state, Some(refusal.into()))
+    }
+
+    /// Ends a job that has no process. In signed-script mode its statement is over first, durably (`SI-71`): `None` when that
+    /// could not be written, and the job then only waits for its end.
     fn record_unstarted_final(
-        &self,
+        &mut self,
         driver: &dyn AgentDriver,
         store: &mut AgentStore,
+        trust: &mut TrustKeeper,
         job_id: &Id,
         final_state: AgentJobState,
+        check: Option<CheckRefusal>,
     ) -> Option<JobResult> {
         let storage = driver.storage();
         let rng = driver.rng();
+        let _ = self.attempts.remove(job_id);
+        // Whatever the outcome: what was kept may be unreadable only now, or say nothing because the PC joined later.
+        let takes_back = read_takes_back(storage, job_id).or_else(|| {
+            let entry = store.journal().get(job_id)?;
+            // No signature that a PC accepts is dated later (`SI-25`).
+            let latest_ms = driver.wall_clock().unix_ms().saturating_add(WALL_CLOCK_MS);
+            Some(Withdrawn {
+                statement_id: job_id.clone(),
+                signed_ms: latest_ms.min(entry.expires_ms.saturating_sub(1)),
+                expires_ms: entry.expires_ms,
+            })
+        });
+        if let Some(withdrawn) = takes_back
+            && trust.over(&withdrawn, driver).is_err()
+        {
+            self.ending.insert(job_id.clone(), (final_state, check));
+            self.end_again_mono_ms = driver.mono_clock().now_ms().saturating_add(END_AGAIN_MS);
+            return None;
+        }
+        self.ending.remove(job_id);
         delete_params_file(storage, job_id);
         delete_script_file(storage, job_id);
 
@@ -428,6 +489,7 @@ impl JobEngine {
             output_bytes: 0,
             output_kept_bytes: 0,
             output_sha256: Sha256Hex::of(b""),
+            check,
         };
 
         if let Err(StoreError::Storage(se)) = store.journal_mut().mark_final(storage, result.clone(), rng) {
@@ -638,13 +700,16 @@ impl JobEngine {
             .entries()
             .values()
             .filter(|e| {
-                !e.state.is_final() && !self.running.contains_key(&e.job_id) && expired_at(e.expires_ms, server_now_ms)
+                !e.state.is_final()
+                    && !self.running.contains_key(&e.job_id)
+                    && !self.ending.contains_key(&e.job_id)
+                    && expired_at(e.expires_ms, server_now_ms)
             })
             .map(|e| e.job_id.clone())
             .collect();
 
         for job_id in expired_ids {
-            self.finish_unstarted_online(ctx, &job_id, AgentJobState::Expired)?;
+            self.finish_unstarted_online(ctx, &job_id, AgentJobState::Expired, None)?;
         }
         Ok(())
     }
@@ -660,12 +725,19 @@ impl JobEngine {
             return Ok(());
         };
 
+        // 0. End what could not be ended before (`SI-71`, item 2).
+        if mono_now >= self.end_again_mono_ms {
+            for (job_id, (state, check)) in self.ending.clone() {
+                self.finish_unstarted_online(ctx, &job_id, state, check)?;
+            }
+        }
+
         // 1. Expire any unstarted jobs that have reached `expires_ms` (`PR-78`, `PR-153` item 6), even on a
         //    connection without `job.start-grant`.
         self.expire_unstarted_jobs(ctx, server_now_ms)?;
 
         // `WU-39`: no script starts while an update is being installed. The jobs wait and may expire.
-        if !ctx.has_start_grant || self.held || !self.unsigned_allowed {
+        if !ctx.has_start_grant || self.held {
             return Ok(());
         }
 
@@ -676,6 +748,14 @@ impl JobEngine {
             {
                 attempt.binding = None;
             }
+        }
+
+        // `SI-68`: with no list, no time or no record nothing can be judged, and nothing is asked for. The jobs wait.
+        if ctx.with_own(|trust, own, driver, time| trust.can_judge(own, driver, time)).is_err() {
+            for attempt in self.attempts.values_mut().filter(|attempt| attempt.binding.is_none()) {
+                attempt.parked = true;
+            }
+            return Ok(());
         }
 
         // PR-76, PR-140: respect effective `jobs_running` ceiling for both resumed attempts and new attempts.
@@ -696,7 +776,7 @@ impl JobEngine {
                 continue;
             }
             if expired_at(entry.expires_ms, server_now_ms) {
-                self.finish_unstarted_online(ctx, &job_id, AgentJobState::Expired)?;
+                self.finish_unstarted_online(ctx, &job_id, AgentJobState::Expired, None)?;
                 continue;
             }
 
@@ -718,9 +798,7 @@ impl JobEngine {
                 continue;
             }
 
-            // PR-144 item 4: verify parameter and script files exist before asking for a start grant.
-            if read_and_verify_job_inputs(ctx.driver.storage(), &entry).is_err() {
-                self.finish_unstarted_online(ctx, &job_id, AgentJobState::FailedToStart)?;
+            if !self.may_ask(ctx, &entry)? {
                 continue;
             }
 
@@ -733,6 +811,7 @@ impl JobEngine {
                 attempt.binding =
                     Some(RequestBinding { connection_id: ctx.connection_id, request_seq: seq, sent_mono_ms: mono_now });
                 attempt.last_request = Some((ctx.connection_id, mono_now));
+                attempt.parked = false;
             }
         }
 
@@ -744,16 +823,17 @@ impl JobEngine {
                 break;
             }
             let job_id = entry.job_id.clone();
-            if self.attempts.contains_key(&job_id) || self.running.contains_key(&job_id) {
+            if self.attempts.contains_key(&job_id)
+                || self.running.contains_key(&job_id)
+                || self.ending.contains_key(&job_id)
+            {
                 continue;
             }
             if expired_at(entry.expires_ms, server_now_ms) {
-                self.finish_unstarted_online(ctx, &job_id, AgentJobState::Expired)?;
+                self.finish_unstarted_online(ctx, &job_id, AgentJobState::Expired, None)?;
                 continue;
             }
-            // PR-144 item 4: an `accepted` job whose parameter/script file is missing or corrupt never starts.
-            if read_and_verify_job_inputs(ctx.driver.storage(), &entry).is_err() {
-                self.finish_unstarted_online(ctx, &job_id, AgentJobState::FailedToStart)?;
+            if !self.may_ask(ctx, &entry)? {
                 continue;
             }
 
@@ -775,11 +855,70 @@ impl JobEngine {
                         sent_mono_ms: mono_now,
                     }),
                     last_request: Some((ctx.connection_id, mono_now)),
+                    started: None,
+                    parked: false,
                 },
             );
         }
 
         Ok(())
+    }
+
+    /// Whether a start may be asked for this waiting job (`PR-144`, item 4; `SI-68`): its files are there, and in
+    /// signed-script mode it is judged. A job that never can start ends here.
+    fn may_ask(&mut self, ctx: &mut JobSessionCtx<'_>, entry: &JournalEntry) -> Result<bool, TransportError> {
+        let Ok(job) = read_and_verify_job_inputs(ctx.driver.storage(), entry) else {
+            self.finish_unstarted_online(ctx, &entry.job_id, AgentJobState::FailedToStart, None)?;
+            return Ok(false);
+        };
+        let started = self.attempts.get(&entry.job_id).and_then(|attempt| attempt.started.as_ref());
+        match ctx.with_own(|trust, own, driver, time| trust.judge(&job.asked(), started, own, driver, time)) {
+            Ok(_) => Ok(true),
+            Err(refusal) => {
+                self.refuse(ctx, &entry.job_id, refusal)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Lets an attempt live on without its binding: it asks again later with the same nonce (`PR-153`, item 5).
+    fn unbind(&mut self, job_id: &Id) {
+        if let Some(attempt) = self.attempts.get_mut(job_id) {
+            attempt.binding = None;
+        }
+    }
+
+    /// Uses up the statement of a job that is about to start, or judges it again if this attempt has done that already
+    /// (`SI-28`; `SI-69`, items 2 and 3).
+    fn use_statement(&mut self, ctx: &mut JobSessionCtx<'_>, job_id: &Id, job: &KeptJob) -> Result<(), TrustRefusal> {
+        let Some(attempt) = self.attempts.get_mut(job_id) else { return Err(TrustRefusal::NotStored) };
+        if attempt.started.is_some() {
+            let started = attempt.started.as_ref();
+            ctx.with_own(|trust, own, driver, time| trust.judge(&job.asked(), started, own, driver, time)).map(|_| ())
+        } else {
+            attempt.started = ctx.with_own(|trust, own, driver, time| trust.use_up(&job.asked(), own, driver, time))?;
+            Ok(())
+        }
+    }
+
+    /// Creates the process of a job, and nothing else does (`SI-70`). It is made of the value that was judged (`SI-65`).
+    fn create_process(
+        driver: &mut dyn AgentDriver,
+        _used_up: Leave,
+        job: FullOffer,
+        output_cap_bytes: u64,
+    ) -> Result<ProcessHandle, ProcessError> {
+        driver.processes().spawn(ProcessSpec {
+            script_rel_path: job_script_path(&job.job_id),
+            body: job.script.body,
+            job_id: job.job_id,
+            interpreter: job.script.interpreter,
+            args: job.script.args,
+            env: job.script.env,
+            stdin: job.script.stdin.map(|stdin| stdin.0),
+            timeout_s: job.timeout_s,
+            output_cap_bytes,
+        })
     }
 
     /// Sends any unacknowledged final journal result that is not held in `results.spool` (fallback if spool
@@ -812,7 +951,7 @@ impl JobEngine {
         if !self.has_unspent_attempt(job_id) {
             return Ok(());
         }
-        self.finish_unstarted_online(ctx, job_id, reason.outcome())
+        self.finish_unstarted_online(ctx, job_id, reason.outcome(), None)
     }
 }
 
@@ -840,16 +979,12 @@ impl JobOfferHandler for JobEngine {
     fn on_offer_checked(
         &mut self,
         offer: FullOffer,
+        signed: Option<KeptSignature>,
         server_now_ms: u64,
         limits: &EffectiveLimits,
         driver: &mut dyn AgentDriver,
         store: &mut AgentStore,
     ) -> JobAck {
-        // `SI-61`: in signed-script mode nothing runs that nobody signed, and there is no check of a signature yet.
-        if !self.unsigned_allowed {
-            return JobAck::Refused { job_id: offer.job_id, reason: AckReason::Unsupported };
-        }
-
         // PR-81: prune any already-acked expired entries before checking journal capacity.
         let _ = store.journal_mut().prune_expired(driver.storage(), server_now_ms, driver.rng());
 
@@ -879,12 +1014,15 @@ impl JobOfferHandler for JobEngine {
 
         // PR-74 rule 4, PR-135, PR-138, PR-144 item 4: durably write script -> params.bin -> journal.cache.
         let os_family = driver.os_info().family;
-        match store.journal_mut().accept_offer(driver.storage(), &offer, os_family, effective_cap, driver.rng()) {
+        let journal = store.journal_mut();
+        match journal.accept_offer(driver.storage(), &offer, signed.as_ref(), os_family, effective_cap, driver.rng()) {
             Ok(()) => JobAck::Accepted { job_id: offer.job_id },
             Err(StoreError::Storage(se)) => {
                 driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
                 JobAck::Refused { job_id: offer.job_id, reason: AckReason::JournalFull }
             }
+            // It fits no file of this agent, and never will: a statement larger than any that a check would take.
+            Err(StoreError::EncodeFailed) => JobAck::Refused { job_id: offer.job_id, reason: AckReason::Invalid },
             Err(_) => JobAck::Refused { job_id: offer.job_id, reason: AckReason::JournalFull },
         }
     }
@@ -1016,25 +1154,22 @@ impl JobOfferHandler for JobEngine {
             // PR-153 item 5 & 7: a frame failing the first check changes nothing (does not unbind!).
             return Ok(());
         }
-        if !self.unsigned_allowed {
-            // `SI-60`: the PC joined the mode after this job was accepted.
-            return self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart);
-        }
         if self.held {
             // `WU-39`: an update is being installed. The attempt keeps its nonce and asks again afterwards.
-            if let Some(attempt) = self.attempts.get_mut(&grant.job_id) {
-                attempt.binding = None;
-            }
+            self.unbind(&grant.job_id);
             return Ok(());
         }
 
-        // PR-144 item 4: verify parameter file & script file integrity before committing `running`.
-        let params = match read_and_verify_job_inputs(ctx.driver.storage(), &entry_snapshot) {
-            Ok(p) => p,
-            Err(_) => {
-                return self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart);
-            }
+        // PR-144 item 4: verify parameter file & script file integrity before committing `running`. They are read once:
+        // what is judged below is what runs (`SI-65`).
+        let Ok(job) = read_and_verify_job_inputs(ctx.driver.storage(), &entry_snapshot) else {
+            return self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart, None);
         };
+
+        // `SI-69`, items 2 and 3: the statement is used up, durably, before the journal says `running`.
+        if let Err(refusal) = self.use_statement(ctx, &grant.job_id, &job) {
+            return self.refuse(ctx, &grant.job_id, refusal);
+        }
 
         // PR-141, PR-153 item 4: durably write `running` to `journal.cache` BEFORE creating the process
         // (unless the journal already says `running`).
@@ -1042,9 +1177,7 @@ impl JobOfferHandler for JobEngine {
             if let StoreError::Storage(se) = err {
                 ctx.driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
             }
-            if let Some(attempt) = self.attempts.get_mut(&grant.job_id) {
-                attempt.binding = None;
-            }
+            self.unbind(&grant.job_id);
             return Ok(());
         }
 
@@ -1067,13 +1200,19 @@ impl JobOfferHandler for JobEngine {
         if !ok_2 {
             // Do NOT create a process!
             if server_now_2.is_some_and(|now| expired_at(entry_snapshot.expires_ms, now)) {
-                return self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::Expired);
+                return self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::Expired, None);
             }
-            if let Some(attempt) = self.attempts.get_mut(&grant.job_id) {
-                attempt.binding = None;
-            }
+            self.unbind(&grant.job_id);
             return Ok(());
         }
+
+        // `SI-69`, item 5: the last judgement, by the clocks, the name, the list and the ledger of this moment.
+        let started = self.attempts.get(&grant.job_id).and_then(|attempt| attempt.started.as_ref());
+        let leave = match ctx.with_own(|trust, own, driver, time| trust.leave(&job.asked(), started, own, driver, time))
+        {
+            Ok(leave) => leave,
+            Err(refusal) => return self.refuse(ctx, &grant.job_id, refusal),
+        };
 
         // Consume (spend) the nonce atomically BEFORE spawning (`PR-147`, `PR-153` item 4).
         if let Some(attempt) = self.attempts.get_mut(&grant.job_id) {
@@ -1081,18 +1220,8 @@ impl JobOfferHandler for JobEngine {
             attempt.binding = None;
         }
 
-        let spec = ProcessSpec {
-            job_id: grant.job_id.clone(),
-            interpreter: entry_snapshot.interpreter,
-            script_rel_path: job_script_path(&grant.job_id),
-            args: params.args,
-            env: params.env,
-            stdin: params.stdin,
-            timeout_s: entry_snapshot.timeout_s,
-            output_cap_bytes: entry_snapshot.output_cap_bytes,
-        };
-
-        match ctx.driver.processes().spawn(spec) {
+        let timeout_s = job.offer.timeout_s;
+        match Self::create_process(ctx.driver, leave, job.offer, entry_snapshot.output_cap_bytes) {
             Ok(handle) => {
                 let started_ms = ctx.driver.wall_clock().unix_ms().min(MAX_JSON_U64);
                 let started_mono_ms = ctx.driver.mono_clock().now_ms();
@@ -1105,7 +1234,7 @@ impl JobOfferHandler for JobEngine {
                     handle,
                     started_ms,
                     started_mono_ms,
-                    entry_snapshot.timeout_s,
+                    timeout_s,
                     entry_snapshot.output_cap_bytes,
                 );
                 self.running.insert(grant.job_id.clone(), proc);
@@ -1120,7 +1249,7 @@ impl JobOfferHandler for JobEngine {
             }
             Err(_) => {
                 let _ = self.attempts.remove(&grant.job_id);
-                self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart)
+                self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart, None)
             }
         }
     }
@@ -1190,7 +1319,7 @@ impl JobOfferHandler for JobEngine {
         if let Some(entry) = ctx.store.journal().get(job_id)
             && !entry.state.is_final()
         {
-            return self.finish_unstarted_online(ctx, job_id, AgentJobState::Cancelled);
+            return self.finish_unstarted_online(ctx, job_id, AgentJobState::Cancelled, None);
         }
 
         // Case 3: final or unknown job -> no-op (`PR-82`, `PR-156` item 5).
@@ -1285,7 +1414,7 @@ impl JobOfferHandler for JobEngine {
         }
     }
 
-    fn on_device_revoked(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore) {
+    fn on_device_revoked(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore, trust: &mut TrustKeeper) {
         // PR-112: `AgentLoop::handle_revoked` has already killed all running process trees; discard all
         // attempts and mark every running & accepted job `cancelled` so none ever starts.
         self.attempts.clear();
@@ -1299,13 +1428,14 @@ impl JobOfferHandler for JobEngine {
         let unstarted_ids: Vec<Id> =
             store.journal().entries().values().filter(|e| !e.state.is_final()).map(|e| e.job_id.clone()).collect();
         for job_id in unstarted_ids {
-            let _ = self.record_unstarted_final(driver, store, &job_id, AgentJobState::Cancelled);
+            let _ = self.record_unstarted_final(driver, store, trust, &job_id, AgentJobState::Cancelled, None);
         }
     }
 
     fn on_new_device_reset(&mut self) {
         self.attempts.clear();
         self.running.clear();
+        self.ending.clear();
         self.unspooled_sent.clear();
     }
 
@@ -1375,9 +1505,10 @@ impl JobOfferHandler for JobEngine {
         self.held = held;
     }
 
-    fn allow_unsigned(&mut self, allowed: bool, driver: &dyn AgentDriver, store: &mut AgentStore) -> usize {
-        self.unsigned_allowed = allowed;
-        if allowed {
+    fn on_trust_changed(&mut self, driver: &dyn AgentDriver, store: &mut AgentStore, trust: &mut TrustKeeper) -> usize {
+        self.end_again_mono_ms = 0;
+        // `SI-72`: while the record cannot be read, the PC may have left the mode.
+        if !matches!(trust.trust(), Trust::In(_)) {
             return 0;
         }
         // An entry that says `running` without a process is one whose start was cut off.
@@ -1387,10 +1518,11 @@ impl JobOfferHandler for JobEngine {
             .values()
             .filter(|entry| !entry.state.is_final() && !self.running.contains_key(&entry.job_id))
             .map(|entry| entry.job_id.clone())
+            .filter(|job_id| came_unsigned(driver.storage(), job_id))
             .collect();
         for job_id in &waiting {
-            self.attempts.remove(job_id);
-            let _ = self.record_unstarted_final(driver, store, job_id, AgentJobState::FailedToStart);
+            let check = Some(Refusal::Unsigned.into());
+            let _ = self.record_unstarted_final(driver, store, trust, job_id, AgentJobState::FailedToStart, check);
         }
         waiting.len()
     }

@@ -21,8 +21,8 @@ use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::{
-    AuditRecord, CancelJobOutcome, EnqueueRequestOutcome, ErrorKind, Hold, JobOutputChunk, JobRecord, JobSignature,
-    JobSignatures, JobState as DbJobState, LockedRunDevice, NewJob, Role, ScriptVersionRecord, TenantTx,
+    AuditRecord, CancelJobOutcome, EnqueueRequestOutcome, ErrorKind, Hold, JobOutputChunk, JobRecord, JobSignatures,
+    JobState as DbJobState, LockedRunDevice, NewJob, Role, ScriptVersionRecord, SealedSignature, TenantTx,
     seal_job_secret_env, seal_statement_salt, secret_env_fits_sealed_bound, worst_case_result_audit_bytes,
 };
 use ownrmm_proto::api::{
@@ -34,7 +34,7 @@ use ownrmm_proto::api::{
 use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::channel::{Framed, ServerFrame};
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, b64_decode, b64_encode, hex_encode, sha256};
-use ownrmm_proto::intent::{AcceptedStatement, Action as SignedAction};
+use ownrmm_proto::intent::{AcceptedStatement, Action as SignedAction, SIGNED_OFFER_BYTES};
 use ownrmm_proto::job::{FullOffer, JobOffer, JobRef, Reminder, Script};
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, JOB_LIFE_MS, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
@@ -139,6 +139,8 @@ fn job_info(rec: JobRecord) -> JobInfo {
         result_received_ms: rec.result_received_ms,
         restore_lost_ms: rec.restore_lost_ms,
         refusal_reason: rec.refusal_reason,
+        check_reason: rec.check.as_ref().map(|check| check.reason.clone()),
+        check_detail: rec.check.and_then(|check| check.detail),
         output_bytes: rec.output_bytes,
         agent_output_sha256: rec.agent_output_sha256.as_ref().map(|h| hex_encode(h)),
     }
@@ -514,6 +516,9 @@ pub(crate) async fn plan_library_run(
     if !secret_env_fits_sealed_bound(&resolved.secret_values) {
         return Err(Refusal::BadRequest);
     }
+    let will_be_signed = secrets == RunSecrets::Later || signed_end_ms.is_some();
+    // `PR-203`, item 5: the statement and its salt travel in the same frame.
+    let for_signature = if will_be_signed { SIGNED_OFFER_BYTES } else { 0 };
     verify_offer_wire_bounds(
         now_ms,
         expires_ms,
@@ -526,7 +531,7 @@ pub(crate) async fn plan_library_run(
         &resolved.secret_values,
         &resolved.secret_env,
         None,
-        state.bounds.channel_frame_bytes_to_agent,
+        state.bounds.channel_frame_bytes_to_agent.saturating_sub(for_signature),
     )?;
     let plan = LibraryPlan {
         change,
@@ -540,7 +545,6 @@ pub(crate) async fn plan_library_run(
         output_cap_bytes,
         expires_ms,
     };
-    let will_be_signed = secrets == RunSecrets::Later || signed_end_ms.is_some();
     let signed_by = will_be_signed.then_some("0000000000000000");
     let sample_audit = plan.audit(request, Id::from_bytes([0; 16]), &plan.devices[0].id, signed_by)?;
     verify_job_audit_bounds(
@@ -631,7 +635,9 @@ pub(crate) async fn queue_library_run(
     let job_ids = match existing {
         Some(EnqueueRequestOutcome::Conflict) => return Err(Refusal::Conflict),
         Some(EnqueueRequestOutcome::Duplicate(ids)) => ids,
-        Some(EnqueueRequestOutcome::Created(_)) => return Err(Refusal::Internal),
+        Some(EnqueueRequestOutcome::Created(_) | EnqueueRequestOutcome::SignatureRequired) => {
+            return Err(Refusal::Internal);
+        }
         None => {
             let mut new_jobs = Vec::with_capacity(plan.devices.len());
             let mut audit_records = Vec::with_capacity(plan.devices.len());
@@ -717,6 +723,9 @@ pub(crate) async fn queue_library_run(
             };
             match outcome {
                 EnqueueRequestOutcome::Conflict => return Err(Refusal::Conflict),
+                EnqueueRequestOutcome::SignatureRequired => {
+                    return Err(Refusal::Signing(SigningProblem::Required));
+                }
                 EnqueueRequestOutcome::Duplicate(ids) => ids,
                 EnqueueRequestOutcome::Created(ids) => {
                     for record in audit_records {
@@ -734,7 +743,7 @@ pub(crate) async fn queue_library_run(
 }
 
 /// What is stored beside a signed job: the statement's envelope, and its salt, sealed (`SI-51`, item 3).
-fn job_signature(state: &Shared, job_id: &Id, accepted: &AcceptedStatement) -> Result<JobSignature, Refusal> {
+fn job_signature(state: &Shared, job_id: &Id, accepted: &AcceptedStatement) -> Result<SealedSignature, Refusal> {
     let salt_sealed = match &accepted.salt {
         None => None,
         Some(salt) => {
@@ -743,7 +752,7 @@ fn job_signature(state: &Shared, job_id: &Id, accepted: &AcceptedStatement) -> R
         }
     };
     let statement = serde_json::to_string(&accepted.envelope).map_err(|_| Refusal::Internal)?;
-    Ok(JobSignature { statement, salt_sealed })
+    Ok(SealedSignature { statement, salt_sealed })
 }
 
 /// `POST /api/v1/tenants/{tenant_id}/jobs/ad-hoc`: runs an ad-hoc script on one or more devices of this
@@ -908,7 +917,9 @@ async fn try_run_ad_hoc(state: &Shared, granted: Granted, request_body: Body) ->
     let job_ids = match existing {
         Some(EnqueueRequestOutcome::Conflict) => return Err(Refusal::Conflict),
         Some(EnqueueRequestOutcome::Duplicate(ids)) => ids,
-        Some(EnqueueRequestOutcome::Created(_)) => return Err(Refusal::Internal),
+        Some(EnqueueRequestOutcome::Created(_) | EnqueueRequestOutcome::SignatureRequired) => {
+            return Err(Refusal::Internal);
+        }
         None => {
             let mut new_jobs = Vec::with_capacity(locked_devices.len());
             let mut audit_records = Vec::with_capacity(locked_devices.len());
@@ -956,6 +967,9 @@ async fn try_run_ad_hoc(state: &Shared, granted: Granted, request_body: Body) ->
             };
             match outcome {
                 EnqueueRequestOutcome::Conflict => return Err(Refusal::Conflict),
+                EnqueueRequestOutcome::SignatureRequired => {
+                    return Err(Refusal::Signing(SigningProblem::Required));
+                }
                 EnqueueRequestOutcome::Duplicate(ids) => ids,
                 EnqueueRequestOutcome::Created(ids) => {
                     for record in audit_records {

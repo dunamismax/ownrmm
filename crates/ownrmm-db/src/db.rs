@@ -289,7 +289,7 @@ impl Db {
                     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
                     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
                     WHERE n.nspname = 'app' AND c.relname = 'jobs'
-                      AND a.attname = 'statement_salt_sealed' AND NOT a.attisdropped
+                      AND a.attname = 'check_reason' AND NOT a.attisdropped
                 )
             ) AS "ready!""#
         )

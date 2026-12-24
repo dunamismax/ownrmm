@@ -22,18 +22,18 @@ use super::*;
 
 const RETRY: Duration = Duration::from_secs(2);
 
-fn bounds() -> Bounds {
+pub(super) fn bounds() -> Bounds {
     Bounds { trust_list_retry: RETRY, channel_errors_per_minute: 1_000, ..super::signing::bounds() }
 }
 
 /// One PC of the shop, by its place in the list.
-struct Pc {
+pub(super) struct Pc {
     ws: TestWsClient,
-    seq: u64,
+    pub(super) seq: u64,
 }
 
 impl Pc {
-    async fn connect(world: &World, shop: &Shop, which: usize, features: &[&str]) -> Self {
+    pub(super) async fn connect(world: &World, shop: &Shop, which: usize, features: &[&str]) -> Self {
         let mut ws = TestWsClient::connect(world.server.address(Listener::Agent), CLIENT, SUBPROTOCOL_V1).await;
         let own = key(KeyFamily::Device, u8::try_from(which + 1).expect("small"));
         let welcome = ws.authenticate(&shop.devices[which], &own, world.now_ms()).await;
@@ -42,12 +42,12 @@ impl Pc {
         Self { ws, seq: 1 }
     }
 
-    async fn send(&mut self, re: Option<u64>, frame: AgentFrame) {
+    pub(super) async fn send(&mut self, re: Option<u64>, frame: AgentFrame) {
         self.seq += 1;
         self.ws.send_agent_frame(self.seq, re, frame).await;
     }
 
-    async fn next(&mut self) -> Framed<ServerFrame> {
+    pub(super) async fn next(&mut self) -> Framed<ServerFrame> {
         loop {
             let framed = tokio::time::timeout(Duration::from_secs(20), self.ws.recv_server_frame()).await;
             let framed = framed.expect("a frame in time");
@@ -66,19 +66,19 @@ impl Pc {
         (KeyList::read(&keys.key_list, &anchor).expect("the list as it was signed").serial(), framed.seq)
     }
 
-    async fn expect_list(&mut self, shop: &Shop) {
+    pub(super) async fn expect_list(&mut self, shop: &Shop) {
         assert_eq!(self.list(shop).await.0, 5);
     }
 
     /// That nothing else is on its way: the next thing that comes is the answer to a frame that this PC may not send.
-    async fn silent(&mut self) {
+    pub(super) async fn silent(&mut self) {
         self.send(None, AgentFrame::PatchReport(Box::new(super::patch_reports::report(1, 1, 1_000)))).await;
         let framed = self.next().await;
         assert!(is_not_allowed(&framed.frame), "{:?}", framed.frame);
         assert_eq!(framed.re, Some(self.seq));
     }
 
-    async fn report(&mut self, report: TrustReportFrame) {
+    pub(super) async fn report(&mut self, report: TrustReportFrame) {
         self.send(None, AgentFrame::TrustReport(Box::new(report))).await;
     }
 
@@ -97,7 +97,7 @@ fn plain(state: TrustState) -> TrustReportFrame {
 }
 
 /// A PC that trusts root key `root` for `tenant` and holds the list `serial`.
-fn holds(tenant: &Id, root: u8, serial: Option<u64>, ends_ms: u64) -> TrustReportFrame {
+pub(super) fn holds(tenant: &Id, root: u8, serial: Option<u64>, ends_ms: u64) -> TrustReportFrame {
     TrustReportFrame {
         state: TrustState::Anchor,
         anchor: Some(TrustReport {

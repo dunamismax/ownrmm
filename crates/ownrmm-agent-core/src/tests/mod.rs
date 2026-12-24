@@ -19,6 +19,7 @@ mod patch_work;
 mod pki;
 mod real_server;
 mod remote_access_delivery;
+mod signed_jobs;
 mod transport;
 mod trust;
 mod uninstall;

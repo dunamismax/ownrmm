@@ -1,18 +1,56 @@
-//! The form in which a PC keeps what it trusts (`docs/spec/signed-intent.md`, `SI-9`, `SI-56`).
+//! The form in which a PC keeps what it trusts (`docs/spec/signed-intent.md`, `SI-9`, `SI-56`), and what was signed for a
+//! job that waits (`SI-66`).
 //!
 //! The agent does the reading, the writing and the judging. This is only the text, so that nothing in it can be read in
 //! two ways and a later member is never dropped in silence.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 
-use super::Ledger;
+use super::script::{SecretSalt, Withdrawn};
 use super::trust::TrustAnchor;
+use super::{Ledger, SIGNED_OFFER_BYTES};
 use crate::error::{DecodeError, EncodeError};
 use crate::json::{self, MAX_INT, Value};
 use crate::sign::Envelope;
 
 /// The largest record, with room for what `P4.7b` adds to it (`SI-56`, item 2).
 pub const TRUST_RECORD_BYTES: usize = 2 * 1024 * 1024;
+
+/// The largest [`KeptStatement`]: a statement with its salt, and 64 names of 128 characters.
+pub const KEPT_STATEMENT_BYTES: usize = SIGNED_OFFER_BYTES + 16 * 1024;
+
+/// What an agent keeps with a job that it accepted with a statement (`SI-66`): what was signed, and what its journal does
+/// not keep as it was offered. It is as secret as the parameters beside it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeptStatement {
+    /// The statement, as it came.
+    pub statement: Envelope,
+    /// Its salt, if one came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salt: Option<SecretSalt>,
+    /// The names of the secret parameters.
+    pub secret_env: Vec<String>,
+    /// The output limit, before the agent lowered it.
+    pub output_cap_bytes: u64,
+    /// What a withdrawal of this statement would say, once the check has passed (`SI-22`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takes_back: Option<Withdrawn>,
+}
+
+impl fmt::Debug for KeptStatement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeptStatement")
+            .field("statement_bytes", &self.statement.payload.0.len())
+            .field("has_salt", &self.salt.is_some())
+            .field("secret_env", &self.secret_env)
+            .field("output_cap_bytes", &self.output_cap_bytes)
+            .field("takes_back", &self.takes_back)
+            .finish()
+    }
+}
 
 /// The one format of this version. A later one holds members that this version must not lose.
 const FORMAT: u32 = 1;

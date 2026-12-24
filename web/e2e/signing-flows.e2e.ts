@@ -80,6 +80,8 @@ const keyList = (expiresMs: number, serial = 5): SigningKeyListInfo => ({
 type Fake = {
 	/** The server does not say how this tenant runs scripts. */
 	unreadable: boolean;
+	/** The server does not let the tenant require signatures. */
+	refuses: boolean;
 	/** The jobs of the request are being made. */
 	running: boolean;
 	signing: TenantSigningInfo;
@@ -100,6 +102,7 @@ async function mount(
 		state: 'waiting',
 		sent: [],
 		unreadable: false,
+		refuses: false,
 		running: false
 	};
 	const session: SessionInfo = {
@@ -128,9 +131,16 @@ async function mount(
 	await page.route(`${BASE}/scripts/${SCRIPT}/versions`, (route) =>
 		json(route, listOf([VERSION_INFO]))
 	);
-	await page.route(`${BASE}/signed-mode`, (route) =>
-		fake.counts === null ? refused(route, 503, 'unavailable') : json(route, fake.counts)
-	);
+	await page.route(`${BASE}/signed-mode`, (route) => {
+		if (route.request().method() === 'PUT') {
+			const body = route.request().postDataJSON() as { required: boolean };
+			fake.sent.push({ path: 'signed-mode', method: 'PUT', body });
+			if (fake.refuses) return refused(route, 409, 'signing_no_key_list', 'No list is good now.');
+			fake.signing = { ...fake.signing, signed_script_mode: body.required };
+			return json(route, fake.signing);
+		}
+		return fake.counts === null ? refused(route, 503, 'unavailable') : json(route, fake.counts);
+	});
 	await page.route(`${BASE}/signing`, (route) => {
 		if (route.request().method() === 'GET') {
 			return fake.unreadable ? refused(route, 503, 'unavailable') : json(route, fake.signing);
@@ -352,6 +362,57 @@ test('MT-163: a technician sees who may sign and cannot change it', async ({ pag
 	const keys = page.getByTestId('signing-keys');
 	await expect(keys).toContainText('Ada');
 	await expect(keys.getByLabel(/Upload a new list/)).toHaveCount(0);
+	await expect(page.getByTestId('require-signatures').getByRole('button')).toHaveCount(0);
+});
+
+test('MT-166: requires signatures, and allows unsigned scripts again, only after saying what that does', async ({
+	page
+}) => {
+	const seen = watch(page);
+	const fake = await mount(page, signing(null));
+	await page.goto('/scripts', { waitUntil: 'networkidle' });
+	const panel = page.getByTestId('require-signatures');
+	const dialog = page.getByRole('dialog');
+	const turnOn = panel.getByRole('button', { name: 'Require a signature on every script' });
+	// Without a list nobody could sign anything.
+	await expect(turnOn).toBeDisabled();
+	await expect(panel).toContainText('changes nothing on a PC');
+
+	fake.signing = signing(keyList(Date.now() + 180 * DAY));
+	await page.reload({ waitUntil: 'networkidle' });
+	await turnOn.click();
+	await expect(dialog).toContainText('Every rule stops');
+	await expect(dialog).toContainText('are not sent');
+	await expect(dialog).toContainText('Nothing changes on a PC');
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `requiring signatures, ${scheme}`);
+	}
+	await dialog.getByRole('button', { name: 'Cancel' }).click();
+	expect(fake.sent).toEqual([]);
+
+	fake.refuses = true;
+	await turnOn.click();
+	await dialog.getByRole('button', { name: 'Require signatures' }).click();
+	await expect(panel.getByRole('alert')).toContainText('No list is good now.');
+	await expect(panel).toContainText('Every script, signed or not.');
+
+	fake.refuses = false;
+	await turnOn.click();
+	await dialog.getByRole('button', { name: 'Require signatures' }).click();
+	await expect(panel.getByRole('status')).toContainText('now sends only signed scripts');
+	await expect(panel).toContainText('none of them runs');
+
+	await panel.getByRole('button', { name: 'Allow scripts without a signature' }).click();
+	await expect(dialog).toContainText('every script that still waits');
+	await dialog.getByRole('button', { name: 'Allow them' }).click();
+	await expect(panel.getByRole('status')).toContainText('without a signature again');
+	expect(fake.sent.map((one) => one.body)).toEqual([
+		{ required: true },
+		{ required: true },
+		{ required: false }
+	]);
+	expect(seen.errors.filter((error) => !error.includes('409'))).toEqual([]);
 });
 
 test('MT-165, SI-38: counts what the PCs say, and calls none of them protected', async ({
@@ -365,11 +426,10 @@ test('MT-165, SI-38: counts what the PCs say, and calls none of them protected',
 	// Those that need somebody come first, and a state that no PC is in is left out.
 	await expect(counts.getByRole('listitem')).toHaveText([
 		'1 Needs somebody at the PC',
-		'3 Cannot check signatures yet',
+		'3 Agent too old to check signatures',
 		'7 Not in signed-script mode',
 		'2 of them with an older list of signing keys'
 	]);
-	await expect(page.getByTestId('signing-keys')).toContainText('No PC checks signatures yet');
 	for (const scheme of ['light', 'dark'] as const) {
 		await page.emulateMedia({ colorScheme: scheme });
 		await expectAccessible(page, `the counts, ${scheme}`);
@@ -444,7 +504,7 @@ test('MT-165, SI-38: a device page says what the PC said last, and shows no key'
 		[{ ...NEVER_SAID, state: 'not_in_mode', reported_ms: 1 }, 'Not in', 'signed or not'],
 		[{ ...anchored, state: 'needs_repair' }, 'Needs somebody', 'starts a new record on the PC'],
 		[{ ...anchored, state: 'other_anchor', newest_list: null }, 'another root key', 'no script'],
-		[{ ...anchored, state: 'not_enforcing' }, 'Cannot check', 'refuses every script'],
+		[{ ...anchored, state: 'not_enforcing' }, 'too old', 'refuses every script'],
 		[{ ...anchored, state: 'no_key_list', newest_list: false }, 'No list', 'an older list'],
 		[{ ...anchored, state: 'contained' }, 'Runs only signed scripts', 'The PC says']
 	];

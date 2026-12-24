@@ -22,7 +22,8 @@ use ownrmm_proto::event_log::EVENT_LOG_FEATURE;
 use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
 use ownrmm_proto::inventory::{INVENTORY_FEATURE, InventoryChunk, InventorySection, InventoryTimeSource};
 use ownrmm_proto::job::{
-    FullOffer, Interpreter, JobOffer, JobRef, START_GRANT_FEATURE, Script, StartGrant, StartNonce, StartRequest,
+    FullOffer, Interpreter, JobOffer, JobRef, SIGNED_JOB_FEATURE, START_GRANT_FEATURE, Script, StartGrant, StartNonce,
+    StartRequest,
 };
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::patch::PATCH_FEATURE;
@@ -571,6 +572,7 @@ fn pr_42_to_pr_50_pr_127_pr_161_channel_handshake_wrong_signatures_revoked_archi
                 REMOTE_ACCESS_FEATURE.to_owned(),
                 PATCH_FEATURE.to_owned(),
                 SIGNED_MODE_FEATURE.to_owned(),
+                SIGNED_JOB_FEATURE.to_owned(),
             ]
         );
         until("upgrade stage released after welcome", || {
@@ -1289,6 +1291,7 @@ fn pr_149_pr_122_version_pairs_feature_negotiation_and_180_day_reconnect() {
                 REMOTE_ACCESS_FEATURE.to_owned(),
                 PATCH_FEATURE.to_owned(),
                 SIGNED_MODE_FEATURE.to_owned(),
+                SIGNED_JOB_FEATURE.to_owned(),
             ]
         );
 

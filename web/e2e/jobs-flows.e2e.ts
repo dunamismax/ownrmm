@@ -229,6 +229,8 @@ function makeJobInfo(overrides: Partial<JobInfo> = {}): JobInfo {
 		result_received_ms: null,
 		restore_lost_ms: null,
 		refusal_reason: null,
+		check_reason: null,
+		check_detail: null,
 		output_bytes: null,
 		agent_output_sha256: null,
 		...overrides
@@ -625,7 +627,7 @@ test.describe('P1.8d deterministic script library, live output streaming, cancel
 					JSON.stringify({
 						type: 'end',
 						job_id: JOB_LOST,
-						state: 'lost',
+						state: lostJob.state,
 						exit_code: null,
 						output_bytes: null,
 						output_kept_bytes: 0,
@@ -665,6 +667,19 @@ test.describe('P1.8d deterministic script library, live output streaming, cancel
 		await page.goto(`/jobs/${TENANT_A}/${JOB_LOST}`, { waitUntil: 'networkidle' });
 		await expect(page.getByTestId('job-state-badge')).toHaveText('Lost');
 		await expect(page.getByTestId('job-state-description')).toContainText('PR-139');
+		await expectAccessible(page);
+
+		// MT-167: the check on the PC ended it, and the page says why instead of what the state's name suggests.
+		Object.assign(lostJob, {
+			state: 'failed_to_start',
+			started_ms: null,
+			check_reason: 'mismatch',
+			check_detail: 'body'
+		});
+		await page.goto(`/jobs/${TENANT_A}/${JOB_LOST}`, { waitUntil: 'networkidle' });
+		await expect(page.getByTestId('job-state-description')).toContainText('did not run it');
+		await expect(page.getByTestId('job-check')).toContainText('not what the operator signed');
+		await expect(page.getByTestId('job-check')).toContainText('mismatch: body');
 		await expectAccessible(page);
 
 		expect(seen.errors).toEqual([]);

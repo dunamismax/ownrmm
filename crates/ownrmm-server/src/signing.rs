@@ -24,14 +24,16 @@ use ownrmm_db::{
 };
 use ownrmm_proto::api::{
     CREDENTIAL_REQUEST_BYTES, CreatedJobs, CreatedSigningRequest, EmptyRequest, JOB_REQUEST_BYTES,
-    RunLibraryScriptRequest, SMALL_REQUEST_BYTES, ScriptParameter, SigningKeyInfo, SigningKeyListInfo,
-    SigningRequestInfo, SigningRequestState, TenantSigningInfo, UpdateTenantSigningRequest, resolve_library_parameters,
+    RequireSignaturesRequest, RunLibraryScriptRequest, SMALL_REQUEST_BYTES, ScriptParameter, SigningKeyInfo,
+    SigningKeyListInfo, SigningRequestInfo, SigningRequestState, TenantSigningInfo, UpdateTenantSigningRequest,
+    resolve_library_parameters,
 };
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{FixedBytes, Id, OsFamily, Sha256Hex};
 use ownrmm_proto::intent::{
-    AcceptedStatement, KeyList, KeyListFile, OpenSigningRequest, RequestProblem, SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS,
-    SecretAsked, SignedRequest, SigningCode, SigningRequest, SigningTarget, Target, TrustAnchor,
+    AcceptedStatement, KeyList, KeyListFile, OpenSigningRequest, RequestProblem, SIGNED_OFFER_BYTES,
+    SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS, SecretAsked, SignedRequest, SigningCode, SigningRequest, SigningTarget,
+    Target, TrustAnchor,
 };
 use ownrmm_proto::job::interpreter_supports_os;
 use ownrmm_proto::json::{self, Value};
@@ -461,6 +463,46 @@ async fn try_store_keys(
     Ok(respond::body(StatusCode::OK, &signing_info(&tenant, Some(settings))))
 }
 
+/// `PUT /api/v1/tenants/{tenant_id}/signed-mode`: whether the tenant requires a signature on every script (`MT-166`). It
+/// is what the server goes by, and changes nothing on a PC.
+pub async fn require(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request: Request,
+) -> Response {
+    let query = request.uri().query().map(str::to_owned);
+    answer(try_require(&state.0, granted, query.as_deref(), request.into_body()).await)
+}
+
+async fn try_require(state: &Shared, granted: Granted, query: Option<&str>, body: Body) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none().holds(Condition::LoosensTenantSetting))?;
+    no_query(query)?;
+    let RequireSignaturesRequest { required } = respond::read_json(body, SMALL_REQUEST_BYTES).await?;
+    let tenant = cleared.scope()?.tenant().clone();
+    let actor = cleared.operator().id.clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+
+    let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
+    let now_ms = change.now_ms;
+    let settings = change.tx.tenant_signing().await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    if settings.signed_script_mode != required {
+        if required {
+            list_in_force(&tenant, Some(settings.clone()), now_ms)?;
+        }
+        change.tx.require_signatures(required, now_ms).await.map_err(failed)?;
+        change.tx.audit(AuditRecord {
+            time_ms: now_ms,
+            actor: AuditActor::Operator(actor),
+            action: "tenant.signed_mode_update".to_owned(),
+            target: Some(("tenant".to_owned(), Some(tenant.clone()))),
+            detail: BTreeMap::from([("required".to_owned(), Value::Bool(required))]),
+        });
+    }
+    change.commit(state).await?;
+    let settings = TenantSigningSettings { signed_script_mode: required, ..settings };
+    Ok(respond::body(StatusCode::OK, &signing_info(&tenant, Some(settings))))
+}
+
 // ------------------------------------------------------------------------------------- the console's half (MT-164)
 
 /// `POST /api/v1/tenants/{tenant_id}/signing-requests`: prepares a library run for signing (`MT-164`, item 2).
@@ -784,7 +826,7 @@ fn check_secrets(
         &resolved.secret_values,
         &resolved.secret_env,
         None,
-        state.bounds.channel_frame_bytes_to_agent,
+        state.bounds.channel_frame_bytes_to_agent.saturating_sub(SIGNED_OFFER_BYTES),
     )
     .map_err(|_| refused)
 }

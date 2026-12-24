@@ -4,6 +4,7 @@ import {
 	canSignRuns,
 	CONTAINMENT_STATES,
 	containmentCounts,
+	describeCheck,
 	describeContainment,
 	describeSigningState,
 	listStatus,
@@ -57,6 +58,35 @@ describe('a signing request (SI-48, MT-164)', () => {
 		for (const state of ['waiting', 'opened', 'signed', 'ran'] as const) {
 			expect(describeSigningState(state)).toMatch(/\.$|…$/);
 		}
+	});
+});
+
+describe('why a PC did not run a script (SI-30, MT-167)', () => {
+	const FINAL = [
+		'unsigned',
+		'malformed',
+		'unknown_signer',
+		'bad_signature',
+		'unsupported',
+		'wrong_tenant',
+		'wrong_device',
+		'wrong_hostname',
+		'signed_in_future',
+		'expired',
+		'already_used',
+		'withdrawn',
+		'too_old',
+		'mismatch'
+	];
+
+	it('has a sentence for each reason that ends a job', () => {
+		for (const reason of FINAL) expect(describeCheck(reason, null), reason).toMatch(/\.$/);
+		expect(describeCheck('expired', 'wall')).toContain('clock');
+		expect(describeCheck('expired', 'server')).not.toContain('clock');
+	});
+
+	it('makes up no sentence for a word it does not know: the PC chose it', () => {
+		expect(describeCheck('<b>anything</b>', null)).toBeNull();
 	});
 });
 

@@ -81,6 +81,7 @@ import type {
 	RuleRunInfo,
 	RuleSummary,
 	RunAdHocScriptRequest,
+	RequireSignaturesRequest,
 	RunLibraryScriptRequest,
 	SaveRuleRequest,
 	ScriptInfo,
@@ -2047,6 +2048,22 @@ export class ApiClient {
 			method: 'GET',
 			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signed-mode`,
 			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** Whether the tenant requires a signature on every script (MT-166). It changes nothing on a PC. */
+	requireSignatures(tenantId: string, required: boolean): Promise<TenantSigningInfo> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signed-mode`,
+			body: { required } satisfies RequireSignaturesRequest,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: required
+				? 'require a signature on every script'
+				: 'allow scripts without a signature',
+			submissionKey: `require-signatures:${tenantId}`,
 			tenantScoped: true
 		});
 	}

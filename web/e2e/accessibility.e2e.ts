@@ -665,6 +665,8 @@ async function mountConsoleFixtures(page: Page) {
 		result_received_ms: COLLECTED_MS + 3000,
 		restore_lost_ms: null,
 		refusal_reason: null,
+		check_reason: null,
+		check_detail: null,
 		output_bytes: 42,
 		agent_output_sha256: '9'.repeat(64)
 	};

@@ -22,11 +22,11 @@ use ownrmm_proto::event_log::{
     DEFAULT_EVENT_LOG_POLL_INTERVAL_MS, DEFAULT_EVENT_LOG_SCAN_CAP, EVENT_LOG_FEATURE, EventLogWatchSpec,
     default_event_log_watch_specs, event_log_negotiated,
 };
-use ownrmm_proto::intent::{Refusal, SIGNED_MODE_FEATURE, TrustAck, TrustRefusal, signed_mode_negotiated};
+use ownrmm_proto::intent::{Asked, Refusal, SIGNED_MODE_FEATURE, TrustAck, TrustRefusal, signed_mode_negotiated};
 use ownrmm_proto::inventory::{INVENTORY_FEATURE, inventory_negotiated};
 use ownrmm_proto::job::{
-    AckReason, AgentJobState, FullOffer, JobAck, JobOffer, JobOutput, START_GRANT_FEATURE, StartGrant, StartRefusal,
-    start_grant_negotiated,
+    AckReason, AgentJobState, FullOffer, JobAck, JobOffer, JobOutput, SIGNED_JOB_FEATURE, START_GRANT_FEATURE,
+    StartGrant, StartRefusal, signed_job_negotiated, start_grant_negotiated,
 };
 use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::limits::EffectiveLimits;
@@ -50,6 +50,7 @@ use crate::inventory::{
     DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS, InventoryDeliveryEngine, InventorySessionCtx,
 };
 use crate::jobs::JobEngine;
+use crate::journal::{KeptSignature, orphaned_statements};
 use crate::os::{AgentDriver, KeySlot, LogEvent};
 use crate::patch::{PatchEngine, PatchInputs, PatchPermission, PatchSessionCtx, PatchTiming};
 use crate::policy_engine::{
@@ -347,6 +348,8 @@ pub struct JobSessionCtx<'a> {
     pub last_server_frame_mono_ms: u64,
     /// Silence timeout (`2 * heartbeat_interval_s` in ms, `PR-62`).
     pub silence_limit_ms: u64,
+    /// What the PC trusts: it judges every start (`SI-70`).
+    pub trust: &'a mut TrustKeeper,
 }
 
 impl JobSessionCtx<'_> {
@@ -354,6 +357,23 @@ impl JobSessionCtx<'_> {
     #[must_use]
     pub fn is_connection_alive(&self, mono_now_ms: u64) -> bool {
         self.session.is_open() && mono_now_ms.saturating_sub(self.last_server_frame_mono_ms) < self.silence_limit_ms
+    }
+
+    /// Asks the keeper of the PC's trust, with what the PC knows about itself at this moment (`SI-30`, rows 11 and 12).
+    ///
+    /// # Errors
+    ///
+    /// The [`TrustRefusal`] of `ask`.
+    pub fn with_own<T>(
+        &mut self,
+        ask: impl FnOnce(
+            &mut TrustKeeper,
+            OwnIdentity<'_>,
+            &dyn AgentDriver,
+            &ServerTimeEstimator,
+        ) -> Result<T, TrustRefusal>,
+    ) -> Result<T, TrustRefusal> {
+        with_own_identity(self.store, self.driver, |own, driver| ask(self.trust, own, driver, self.time_estimator))
     }
 
     /// Current `PR-53` server-time estimate at `mono_now_ms`, if valid.
@@ -416,10 +436,12 @@ pub trait JobOfferHandler: fmt::Debug {
     /// Handles a validated full job offer when the spool has room (simple fallback for test stubs).
     fn on_valid_offer(&mut self, offer: FullOffer, server_now_ms: u64) -> JobAck;
 
-    /// Handles a validated full job offer with access to effective limits, driver, and durable store.
+    /// Handles a validated full job offer with access to effective limits, driver, and durable store. In signed-script mode
+    /// it has been judged (`SI-67`), and `signed` is what the agent keeps of its signature.
     fn on_offer_checked(
         &mut self,
         offer: FullOffer,
+        _signed: Option<KeptSignature>,
         server_now_ms: u64,
         _limits: &EffectiveLimits,
         _driver: &mut dyn AgentDriver,
@@ -564,7 +586,7 @@ pub trait JobOfferHandler: fmt::Debug {
     fn on_revoked(&mut self) {}
 
     /// Called when the server revokes the device (`4403`, `PR-112`) with driver and durable store access.
-    fn on_device_revoked(&mut self, _driver: &mut dyn AgentDriver, _store: &mut AgentStore) {
+    fn on_device_revoked(&mut self, _driver: &mut dyn AgentDriver, _store: &mut AgentStore, _trust: &mut TrustKeeper) {
         self.on_revoked();
     }
 
@@ -597,10 +619,41 @@ pub trait JobOfferHandler: fmt::Debug {
     /// keeps its expiry.
     fn hold_starts(&mut self, _held: bool) {}
 
-    /// Whether a script may start that nobody signed (`SI-60`). A handler starts none until it was told `true`. With
-    /// `false`, every job that waits ends without a process. Answers how many did.
-    fn allow_unsigned(&mut self, _allowed: bool, _driver: &dyn AgentDriver, _store: &mut AgentStore) -> usize {
+    /// Called when the agent has read what the PC trusts, and when that has changed. In signed-script mode every waiting job
+    /// that came without a statement ends without a process (`SI-60`, `SI-72`). Answers how many did.
+    fn on_trust_changed(
+        &mut self,
+        _driver: &dyn AgentDriver,
+        _store: &mut AgentStore,
+        _trust: &mut TrustKeeper,
+    ) -> usize {
         0
+    }
+}
+
+/// Hands `ask` what the PC knows about itself: its identifier, its key and its name at this moment (`SI-30`, rows 11 and 12;
+/// `SI-64`).
+fn with_own_identity<T>(
+    store: &AgentStore,
+    driver: &dyn AgentDriver,
+    ask: impl FnOnce(OwnIdentity<'_>, &dyn AgentDriver) -> Result<T, TrustRefusal>,
+) -> Result<T, TrustRefusal> {
+    let IdentityState::Enrolled { device_id, public_key, .. } = store.identity() else {
+        return Err(TrustRefusal::Check(Refusal::WrongDevice));
+    };
+    let device_key =
+        PublicKey::from_bytes(KeyFamily::Device, public_key).map_err(|_| TrustRefusal::Check(Refusal::WrongDevice))?;
+    let name = driver.own_name();
+    ask(OwnIdentity { device_id, device_key: &device_key, hostname: name.as_deref() }, driver)
+}
+
+/// The same answer for a server that does not know the reasons of the check (`PR-204`, item 1).
+fn without_the_feature(ack: JobAck) -> JobAck {
+    match ack {
+        JobAck::Unauthorized { job_id, passes, .. } => {
+            JobAck::Refused { job_id, reason: if passes { AckReason::Busy } else { AckReason::Unsupported } }
+        }
+        other => other,
     }
 }
 
@@ -697,6 +750,7 @@ impl AgentLoopConfig {
                 REMOTE_ACCESS_FEATURE.to_owned(),
                 PATCH_FEATURE.to_owned(),
                 SIGNED_MODE_FEATURE.to_owned(),
+                SIGNED_JOB_FEATURE.to_owned(),
             ],
             probation_mode: false,
         }
@@ -809,10 +863,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         if report.policy_corrupt {
             driver.log().record(LogEvent::PolicyCacheCorrupt);
         }
+        let mut trust = TrustKeeper::open(driver);
+        if report.journal_id_regenerated {
+            // The server hears that these are lost. What they kept is about to be deleted, so it is used now (`SI-71`).
+            for withdrawn in orphaned_statements(driver.storage(), store.journal()) {
+                let _ = trust.over(&withdrawn, driver);
+            }
+        }
         job_handler.on_startup(driver, &mut store);
-        // Nothing may start before this has been read (`SI-60`).
-        let trust = TrustKeeper::open(driver);
-        if job_handler.allow_unsigned(trust.allows_unsigned(), driver, &mut store) > 0 {
+        if job_handler.on_trust_changed(driver, &mut store, &mut trust) > 0 {
             driver.log().record(LogEvent::UnsignedRefused { what: "waiting_scripts" });
         }
         let mono_now = driver.mono_clock().now_ms();
@@ -946,7 +1005,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     /// Lets the rest of the agent go by what the PC trusts now (`SI-60`, `SI-62`).
     fn follow_trust(&mut self, driver: &dyn AgentDriver) {
         let allowed = self.trust.allows_unsigned();
-        if self.job_handler.allow_unsigned(allowed, driver, &mut self.store) > 0 {
+        if self.job_handler.on_trust_changed(driver, &mut self.store, &mut self.trust) > 0 {
             driver.log().record(LogEvent::UnsignedRefused { what: "waiting_scripts" });
         }
         if !allowed && self.pending_remote_uninstall.take_if(|pending| !pending.report_sent).is_some() {
@@ -956,30 +1015,22 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
     /// Judges one of the three frames of `PR-201`, and answers what the PC did with it.
     fn take_trust_frame(&mut self, driver: &mut dyn AgentDriver, frame: ServerFrame) -> (TrustAck, Option<Id>) {
-        let identity = match self.store.identity() {
-            IdentityState::Enrolled { device_id, public_key, .. } => {
-                PublicKey::from_bytes(KeyFamily::Device, public_key).ok().map(|key| (device_id.clone(), key))
-            }
-            IdentityState::Unenrolled | IdentityState::PendingEnrollment(_) => None,
-        };
-        let Some((device_id, device_key)) = identity else {
-            return (TrustAck::of(Err(TrustRefusal::Check(Refusal::WrongDevice))), None);
-        };
-        let name = driver.own_name();
-        let own = OwnIdentity { device_id: &device_id, device_key: &device_key, hostname: name.as_deref() };
-        let time = &self.time_estimator;
+        let (time, trust) = (&self.time_estimator, &mut self.trust);
         let (what, outcome) = match frame {
-            ServerFrame::TrustKeys(keys) => {
-                ("trust.keys", self.trust.take_keys(keys.key_list, driver, time).map(|()| None))
-            }
-            ServerFrame::TrustChange(change) => {
-                ("trust.change", self.trust.take_change(&change.change, own, driver, time).map(|()| None))
-            }
+            ServerFrame::TrustKeys(keys) => ("trust.keys", trust.take_keys(keys.key_list, driver, time).map(|()| None)),
+            ServerFrame::TrustChange(change) => (
+                "trust.change",
+                with_own_identity(&self.store, driver, |own, driver| {
+                    trust.take_change(&change.change, own, driver, time)
+                })
+                .map(|()| None),
+            ),
             ServerFrame::TrustWithdraw(withdraw) => (
                 "trust.withdraw",
-                self.trust
-                    .take_withdrawal(&withdraw.withdrawal, own, driver, time)
-                    .map(|withdrawal| Some(withdrawal.withdrawn.statement_id)),
+                with_own_identity(&self.store, driver, |own, driver| {
+                    trust.take_withdrawal(&withdraw.withdrawal, own, driver, time)
+                })
+                .map(|withdrawal| Some(withdrawal.withdrawn.statement_id)),
             ),
             _ => return (TrustAck::of(Ok(())), None),
         };
@@ -1625,7 +1676,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     fn handle_revoked(&mut self, driver: &mut dyn AgentDriver) {
         // PR-112: kill running processes, notify job handler, mark revoked, KEEP last verified policy!
         driver.processes().kill_all();
-        self.job_handler.on_device_revoked(driver, &mut self.store);
+        self.job_handler.on_device_revoked(driver, &mut self.store, &mut self.trust);
         if let IdentityState::Enrolled { device_id, public_key, revoked: false, .. } = self.store.identity().clone() {
             let _ = self.store.save_identity(
                 driver.storage(),
@@ -1661,6 +1712,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             .cloned()
             .collect();
         let has_start_grant = start_grant_negotiated(&self.config.features, &opened.welcome.features);
+        let has_signed_job = signed_job_negotiated(&self.config.features, &opened.welcome.features);
         let has_inventory = inventory_negotiated(&self.config.features, &opened.welcome.features);
         let has_policy_report = policy_report_negotiated(&self.config.features, &opened.welcome.features);
         let has_event_log = event_log_negotiated(&self.config.features, &opened.welcome.features);
@@ -1773,6 +1825,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 has_start_grant,
                 last_server_frame_mono_ms,
                 silence_limit_ms,
+                trust: &mut self.trust,
             };
             if let Err(err) = self.job_handler.on_session_started(&mut ctx) {
                 return SessionOutcome::Ended(err.to_connection_ending());
@@ -1910,6 +1963,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     has_start_grant,
                     last_server_frame_mono_ms,
                     silence_limit_ms,
+                    trust: &mut self.trust,
                 };
                 if let Err(err) = self.job_handler.on_session_tick(&mut ctx) {
                     return SessionOutcome::Ended(err.to_connection_ending());
@@ -2264,6 +2318,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                     has_start_grant,
                                     last_server_frame_mono_ms,
                                     silence_limit_ms,
+                                    trust: &mut self.trust,
                                 };
                                 if let Err(err) = self.job_handler.on_known_offer(&job_id, None, &mut ctx) {
                                     return SessionOutcome::Ended(err.to_connection_ending());
@@ -2375,6 +2430,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 &mut flush_states,
                                 connection_id,
                                 has_start_grant,
+                                has_signed_job,
                                 has_inventory,
                                 has_policy_report,
                                 last_server_frame_mono_ms,
@@ -2486,6 +2542,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         flush_states: &mut BTreeMap<Id, JobFlushState>,
         connection_id: u64,
         has_start_grant: bool,
+        has_signed_job: bool,
         has_inventory: bool,
         has_policy_report: bool,
         last_server_frame_mono_ms: u64,
@@ -2588,10 +2645,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             ServerFrame::JobOffer(offer) => {
                 let reminder_received = match &offer {
                     JobOffer::Reminder(rem) => Some(rem.received),
-                    JobOffer::Full(_) => None,
+                    JobOffer::Full(_) | JobOffer::Signed(_) => None,
                 };
                 let (ack, is_known_dup) =
                     self.evaluate_job_offer(driver, offer, limits, has_start_grant, frame_mono_ms, flush_states);
+                let ack = if has_signed_job { ack } else { without_the_feature(ack) };
                 let job_id_for_known = match &ack {
                     JobAck::Duplicate { job_id, .. } if is_known_dup => Some(job_id.clone()),
                     _ => None,
@@ -2614,6 +2672,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         has_start_grant,
                         last_server_frame_mono_ms,
                         silence_limit_ms,
+                        trust: &mut self.trust,
                     };
                     if let Err(err) = self.job_handler.on_known_offer(&known_id, reminder_received, &mut ctx) {
                         return Some(err.to_connection_ending());
@@ -2637,6 +2696,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         has_start_grant,
                         last_server_frame_mono_ms,
                         silence_limit_ms,
+                        trust: &mut self.trust,
                     };
                     if let Err(err) =
                         self.job_handler.on_job_output_ack(&output_ack.job_id, output_ack.received, &mut ctx)
@@ -2700,6 +2760,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         has_start_grant,
                         last_server_frame_mono_ms,
                         silence_limit_ms,
+                        trust: &mut self.trust,
                     };
                     if let Err(err) = self.job_handler.on_job_cancel(&job_ref.job_id, &mut ctx) {
                         return Some(err.to_connection_ending());
@@ -2723,6 +2784,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         has_start_grant,
                         last_server_frame_mono_ms,
                         silence_limit_ms,
+                        trust: &mut self.trust,
                     };
                     if let Err(err) = self.job_handler.on_job_start_grant(grant, framed.re, &mut ctx) {
                         return Some(err.to_connection_ending());
@@ -2746,6 +2808,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         has_start_grant,
                         last_server_frame_mono_ms,
                         silence_limit_ms,
+                        trust: &mut self.trust,
                     };
                     if let Err(err) = self.job_handler.on_job_start_refusal(refusal, framed.re, &mut ctx) {
                         return Some(err.to_connection_ending());
@@ -2803,6 +2866,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         has_start_grant,
                         last_server_frame_mono_ms,
                         silence_limit_ms,
+                        trust: &mut self.trust,
                     };
                     if let Err(err) = self.job_handler.on_server_error(&code, framed.re, &mut ctx) {
                         return Some(err.to_connection_ending());
@@ -2883,6 +2947,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         has_start_grant,
                         last_server_frame_mono_ms,
                         silence_limit_ms,
+                        trust: &mut self.trust,
                     };
                     // `SI-63`: whatever has that identifier ends as a cancelled job does.
                     if let Err(err) = self.job_handler.on_job_cancel(&job_id, &mut ctx) {
@@ -2907,12 +2972,13 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         frame_mono_ms: u64,
         flush_states: &mut BTreeMap<Id, JobFlushState>,
     ) -> (JobAck, bool) {
-        match offer {
+        let (full, signature) = match offer {
+            JobOffer::Full(full) => (*full, None),
+            JobOffer::Signed(signed) => (signed.offer, Some(signed.signature)),
             JobOffer::Reminder(rem) => {
-                if let Some(state) = self.job_handler.lookup_known_job(&self.store, &rem.job_id) {
-                    return (JobAck::Duplicate { job_id: rem.job_id, state }, true);
-                }
-                if let Some(entry) = self.store.spooled_result(&rem.job_id) {
+                return if let Some(state) = self.job_handler.lookup_known_job(&self.store, &rem.job_id) {
+                    (JobAck::Duplicate { job_id: rem.job_id, state }, true)
+                } else if let Some(entry) = self.store.spooled_result(&rem.job_id) {
                     let kept = entry.result.output_kept_bytes;
                     let acked = rem.received.min(kept);
                     flush_states.insert(
@@ -2927,73 +2993,86 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     (JobAck::Duplicate { job_id: rem.job_id, state: entry.result.state }, false)
                 } else {
                     (JobAck::Refused { job_id: rem.job_id, reason: AckReason::Unknown }, false)
-                }
-            }
-            JobOffer::Full(full) => {
-                // PR-74, rule 1: known job in journal or spool returns duplicate and triggers result resend.
-                if let Some(state) = self.job_handler.lookup_known_job(&self.store, &full.job_id) {
-                    return (JobAck::Duplicate { job_id: full.job_id, state }, true);
-                }
-                if let Some(entry) = self.store.spooled_result(&full.job_id) {
-                    flush_states.entry(full.job_id.clone()).or_default().result_sent = false;
-                    return (JobAck::Duplicate { job_id: full.job_id, state: entry.result.state }, false);
-                }
-
-                // PR-74, rule 3: ending reasons (`expired`, `unsupported`, `invalid`) ALWAYS precede queueing
-                // reasons (`busy`, `journal_full`). Check clock-free ending reasons before checking clock
-                // availability (`Busy`).
-                // `SI-61`: nobody signed it, or there is no check of what they signed yet.
-                if !self.trust.allows_unsigned() {
-                    driver.log().record(LogEvent::UnsignedRefused { what: "script" });
-                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported }, false);
-                }
-                // PR-149: no full offer accepted unless `job.start-grant` is negotiated.
-                if !has_start_grant {
-                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported }, false);
-                }
-                let os_family = driver.os_info().family;
-                if let Err(reason) = full.script.check_for(os_family) {
-                    return (JobAck::Refused { job_id: full.job_id, reason }, false);
-                }
-                if has_reserved_env(&full.script.env, driver.reserved_env_names(), os_family == OsFamily::Windows) {
-                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Invalid }, false);
-                }
-                if !driver.supports_interpreter(full.script.interpreter) {
-                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported }, false);
-                }
-                // PR-53, PR-146: without a valid server-time estimate, refuse to start or accept work.
-                let Some(server_now_ms) = self.time_estimator.estimate_ms(frame_mono_ms) else {
-                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Busy }, false);
                 };
-                if let Err(reason) = full.check_times(server_now_ms) {
-                    return (JobAck::Refused { job_id: full.job_id, reason }, false);
-                }
-
-                // PR-76, PR-140: enforce maximum held unfinished jobs (`Busy`) before spool-capacity checks
-                // (`JournalFull`), so a full held-job window is retried on next result instead of waiting 5 min.
-                let active_count = self.job_handler.active_job_count(&self.store);
-                let max_held = usize::try_from(limits.jobs_held).unwrap_or(4).min(4);
-                if active_count >= max_held {
-                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Busy }, false);
-                }
-
-                // P1.5c backpressure: reserve worst-case metadata + capped output bytes so the agent rejects
-                // new work BEFORE it could ever need to discard any unacknowledged result!
-                let output_cap =
-                    usize::try_from(full.output_cap_bytes.min(limits.output_cap_bytes)).unwrap_or(usize::MAX);
-                let required_bytes = MIN_RESULT_RESERVATION_BYTES.saturating_add(output_cap);
-                let active_bytes = self.job_handler.active_reserved_bytes(&self.store);
-                if !self.store.can_accept_new_work_with_reserved(active_count, active_bytes, required_bytes) {
-                    driver.log().record(LogEvent::SpoolFull {
-                        entries: self.store.spool_len(),
-                        bytes: self.store.spool_bytes(),
-                    });
-                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::JournalFull }, false);
-                }
-
-                (self.job_handler.on_offer_checked(*full, server_now_ms, limits, driver, &mut self.store), false)
             }
+        };
+        // PR-74, rule 1: known job in journal or spool returns duplicate and triggers result resend.
+        if let Some(state) = self.job_handler.lookup_known_job(&self.store, &full.job_id) {
+            return (JobAck::Duplicate { job_id: full.job_id, state }, true);
         }
+        if let Some(entry) = self.store.spooled_result(&full.job_id) {
+            flush_states.entry(full.job_id.clone()).or_default().result_sent = false;
+            return (JobAck::Duplicate { job_id: full.job_id, state: entry.result.state }, false);
+        }
+
+        // PR-74, rule 3: ending reasons (`expired`, `unsupported`, `invalid`) ALWAYS precede queueing reasons (`busy`,
+        // `journal_full`). Check clock-free ending reasons before checking clock availability.
+        // PR-149: no full offer accepted unless `job.start-grant` is negotiated.
+        if !has_start_grant {
+            return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported }, false);
+        }
+        let os_family = driver.os_info().family;
+        if let Err(reason) = full.script.check_for(os_family) {
+            return (JobAck::Refused { job_id: full.job_id, reason }, false);
+        }
+        if has_reserved_env(&full.script.env, driver.reserved_env_names(), os_family == OsFamily::Windows) {
+            return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Invalid }, false);
+        }
+        if !driver.supports_interpreter(full.script.interpreter) {
+            return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported }, false);
+        }
+        let server_now_ms = self.time_estimator.estimate_ms(frame_mono_ms);
+        if let Some(server_now_ms) = server_now_ms
+            && let Err(reason) = full.check_times(server_now_ms)
+        {
+            return (JobAck::Refused { job_id: full.job_id, reason }, false);
+        }
+
+        // `SI-29`, `SI-67`: in signed-script mode an operator signed exactly this, or it goes no further.
+        let asked = Asked {
+            offer: &full,
+            statement: signature.as_ref().map(|signature| &signature.statement),
+            salt: signature.as_ref().and_then(|signature| signature.salt.as_ref()),
+        };
+        let judged = with_own_identity(&self.store, driver, |own, driver| {
+            self.trust.judge(&asked, None, own, driver, &self.time_estimator)
+        });
+        let takes_back = match judged {
+            Ok(takes_back) => takes_back,
+            Err(refusal) => {
+                driver.log().record(LogEvent::TrustRefused { what: "script", reason: refusal.reason() });
+                let passes = refusal.outcome().is_none();
+                return (JobAck::Unauthorized { job_id: full.job_id, passes, check: refusal.into() }, false);
+            }
+        };
+        let signed = signature.map(|signature| KeptSignature { signature, takes_back });
+
+        // PR-53, PR-146: without a valid server-time estimate, refuse to start or accept work.
+        let Some(server_now_ms) = server_now_ms else {
+            return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Busy }, false);
+        };
+
+        // PR-76, PR-140: enforce maximum held unfinished jobs (`Busy`) before spool-capacity checks (`JournalFull`), so a
+        // full held-job window is retried on next result instead of waiting 5 min.
+        let active_count = self.job_handler.active_job_count(&self.store);
+        let max_held = usize::try_from(limits.jobs_held).unwrap_or(4).min(4);
+        if active_count >= max_held {
+            return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Busy }, false);
+        }
+
+        // P1.5c backpressure: reserve worst-case metadata + capped output bytes so the agent rejects new work BEFORE it
+        // could ever need to discard any unacknowledged result!
+        let output_cap = usize::try_from(full.output_cap_bytes.min(limits.output_cap_bytes)).unwrap_or(usize::MAX);
+        let required_bytes = MIN_RESULT_RESERVATION_BYTES.saturating_add(output_cap);
+        let active_bytes = self.job_handler.active_reserved_bytes(&self.store);
+        if !self.store.can_accept_new_work_with_reserved(active_count, active_bytes, required_bytes) {
+            driver
+                .log()
+                .record(LogEvent::SpoolFull { entries: self.store.spool_len(), bytes: self.store.spool_bytes() });
+            return (JobAck::Refused { job_id: full.job_id, reason: AckReason::JournalFull }, false);
+        }
+
+        (self.job_handler.on_offer_checked(full, signed, server_now_ms, limits, driver, &mut self.store), false)
     }
 
     fn flush_spooled_results(

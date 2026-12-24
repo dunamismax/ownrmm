@@ -7,6 +7,7 @@
 	} from '#lib/console/api.ts';
 	import { formatDateTime } from '#lib/console/format.ts';
 	import { KEY_LIST_FILE_BYTES, listStatus } from '#lib/console/signing.ts';
+	import RequireSignatures from '#lib/console/signing/RequireSignatures.svelte';
 	import SignedModeCounts from '#lib/console/signing/SignedModeCounts.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -92,8 +93,8 @@
 <section class="panel" aria-labelledby="signing-keys-heading" data-testid="signing-keys">
 	<h2 id="signing-keys-heading">Signing keys</h2>
 	<p class="text-muted">
-		Who may sign scripts for {tenantName}. The list is signed offline with the tenant's root key. No
-		PC checks signatures yet: this version of OwnRMM stores them with each job.
+		Who may sign scripts for {tenantName}. The list is signed offline with the tenant's root key. A
+		PC in signed-script mode checks each script against it before it runs.
 	</p>
 	<dl class="kv-grid">
 		<div class="kv-item">
@@ -136,6 +137,7 @@
 		</ul>
 	{/if}
 	<SignedModeCounts {tenantId} listSerial={list?.serial ?? null} />
+	<RequireSignatures {tenantId} {tenantName} {signing} {canManage} {onchanged} />
 	{#if notice}
 		<div class="notice notice-ok" role="status">{notice}</div>
 	{/if}

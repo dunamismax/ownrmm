@@ -8,6 +8,7 @@ use super::Refusal;
 use super::trust::{Reported, TrustReport};
 use crate::encoding::{is_name, require};
 use crate::error::DecodeError;
+use crate::job::AgentJobState;
 use crate::json::{self, MAX_INT, Value};
 use crate::sign::Envelope;
 
@@ -66,6 +67,16 @@ impl TrustRefusal {
             Self::NoRecord => "no_record",
             Self::NotStored => "not_stored",
             Self::Check(refusal) => refusal.reason(),
+        }
+    }
+
+    /// What becomes of a job that is refused for this reason before it has a process (`SI-41`). `None` when the reason can
+    /// pass.
+    #[must_use]
+    pub const fn outcome(self) -> Option<AgentJobState> {
+        match self {
+            Self::NotInMode | Self::NoRecord | Self::NotStored => None,
+            Self::Check(refusal) => refusal.outcome(),
         }
     }
 }

@@ -15,6 +15,35 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.6c1` closed on 2026-12-24
+
+`P4.6c` was split. Its three criteria are here as they were, and hold. The two additions that the owner made on 2026-12-23 (Q-149, Q-150) are the criteria of `P4.6c2` in [BUILD.md](../BUILD.md).
+
+- [x] **P4.6c1 · Verify before spawn** · Track A, S · Depends on: P4.6b1 (closed), P4.6s1 (closed)
+  - Spec: [signed-intent.md](spec/signed-intent.md) (section 11 names each step's rules); TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-149, PR-152; MT-89, MT-95. Verified on Windows lab machines and in CI. Touches: agent dispatcher, CLI signer, scheduler.
+  - [x] A tenant can require that every script carry an operator's Ed25519 signature. The agent verifies it against keys it trusts independently of the server (Q-10) and refuses anything else, an ad-hoc script included.
+    - Evidence: the commit that closes this step. `PUT .../signed-mode` sets it for a tenant, and the server then answers `409 signature_required` and sends nothing unsigned (`mt_166_a_tenant_that_requires_signatures`). The agent's half is `TrustKeeper` and `JobEngine::create_process`, with 25 tests in `ownrmm-agent-core/src/tests/signed_jobs.rs`. `si_29_si_34_mt_166_pr_203_…` goes from the signature to the result with the real server and the real agent loop.
+  - [x] With the mode on, a test server that tries to run an unsigned or altered script on an endpoint fails.
+    - Evidence: on Windows 10 Pro and LTSC, Windows 11 Pro and Server 2019 a lying server tried it in about 40 ways. Windows recorded 11 created processes on each PC, 9 signed and 2 while the PC was out of the mode on purpose ([lab matrix, section 15](windows-lab-matrix.md#15-the-check-before-a-script-starts-p46c1)).
+  - [x] Alter each bound field on its own, one at a time. Test a repeat after a restart of the agent and after a restart of the server, stale trust, and automatic jobs.
+    - Evidence: the same section, and `si_16_si_30_each_bound_field_changed_on_its_own_starts_nothing`. A script was repeated after a restart of the agent, of Windows and of the server, and never ran again. A removed signer, an ended list and false times started nothing. Jobs made by an enrollment, an alert and a schedule were refused.
+  - Note (from `P4.6a`): `ownrmm_proto::intent::check_script` is the check, `Ledger::use_once` uses it up and is written durably before `running`, and only `check_start` gives leave to create the process (SI-28, SI-29, SI-32). How a statement travels with `job.offer` is this step's, and so are the reasons in `job.ack`: `AckReason`, `AgentFrame` and `ServerFrame` are matched without a default arm, so the new values need Tracks P, S and A in one commit. The journal keeps the output cap after it was lowered and does not keep which names are secret; both are needed as offered. The server's size check of PR-71 has to count the statement, at most 48 KiB in the frame.
+  - Note (from `P4.6s1`): each signed job has its statement in `jobs.statement` (the envelope as text) and its salt in `jobs.statement_salt_sealed` (`SealedPlace::JobStatementSalt`). `claim_queued_jobs` and `device_reconnect_work` do not read them yet. The trigger `jobs_erase_statement` erases both. `SI-54` may be relaxed for an agent that enforces `script` (Q-149).
+  - Note (owner, 2026-12-23, Q-149): **build that here.** The signing tool asks the agent on the same PC whether it enforces `script`, and goes on only then. The answer has to come from the agent itself, by a way that a standard user's program cannot stand in for.
+  - Note (owner, 2026-12-23, Q-150): **a one-off script can be signed too.** This step adds its text to signing requests and a page in the console for it. MT-164 says today that it cannot be, and changes with this step.
+  - Note (from `P4.6s1`): `POST /jobs` and `/jobs/ad-hoc` still make unsigned jobs in a tenant in the mode. SI-34 is this step's. An ad-hoc script has no signing request yet.
+  - Note (from `P4.6b1`): the PC's trust is `TrustKeeper` in `ownrmm-agent-core/src/trust.rs`, with the ledger, the keys, the floor and the three clocks. `JobEngine::allow_unsigned` refuses every offer in the mode (SI-42): the check goes in its place. `ENFORCES` in the same file is empty; adding `script` to it is what makes a PC count as `contained` (SI-38), and it changes what `trust show`, `trust join` and the console say. Then take out the warnings that a PC in the mode runs no script at all: `docs/signing.md`, both installer READMEs, and `describeContainment` in `web/src/lib/console/signing.ts`.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.6c1`)
+
+**2026-12-23 · Track P · Closed `P4.7a · Specify the protection floor`.**
+
+- In signed-script mode a PC will remember the weakest policy it may be given, and refuse a weaker one unless an operator signed for it. Raising protection, adding a PC, moving it between the built-in rings and approving updates need no signature. What does is one short table ([protection-floor.md](spec/protection-floor.md), section 1). **No PC keeps a floor yet.**
+- One signed list covers a whole tenant, later PCs included, and a statement covers one PC once. An exception ends at its own date, also offline, or when a stronger policy arrives, and never because a key or a list ended. An operator's signature may remove an agent, and the PC never leaves the mode for it (Q-143).
+- Built and tested as pure code: the class of every policy value, the comparison, the payloads and 91 new vectors. The threat model says what a hostile server can still do.
+- Two independent readers. The first found 5 critical and 14 major faults in the rules, all corrected before the code. The second found one critical fault left in the rules, where a statement for one PC would have been used up before its policy arrived (PF-26), and one major fault each in the code (PF-6) and the rules (PF-23). They are corrected and tested, and the coordinating session read the corrections.
+- Raised `Q-155` to `Q-158`, each with a default in use. Not deployed (`Deploy: N/A`). **Next:** `P4.6b`, once the owner resumes runs.
+
 ## `P4.6b1` closed on 2026-12-23
 
 `P4.6b` was split on that day. Its three criteria are here as they were, and hold for the PC. What the root holder's tool and the server do for a trust change from far away is `P4.6b2` in [BUILD.md](../BUILD.md).

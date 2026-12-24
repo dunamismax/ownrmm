@@ -134,13 +134,17 @@ pub enum SigningProblem {
     ListOld,
     /// `signing_root_differs`: the list is under another root key.
     RootDiffers,
+    /// `signature_required`: the tenant requires a signature, and this run has none (`MT-166`, item 4).
+    Required,
 }
 
 impl SigningProblem {
     fn status(self) -> StatusCode {
         match self {
             Self::KeyUnknown | Self::Mismatch | Self::Clock | Self::Secret | Self::ListFile => StatusCode::BAD_REQUEST,
-            Self::NoKeyList | Self::Stale | Self::NotSigned | Self::ListOld | Self::RootDiffers => StatusCode::CONFLICT,
+            Self::NoKeyList | Self::Stale | Self::NotSigned | Self::ListOld | Self::RootDiffers | Self::Required => {
+                StatusCode::CONFLICT
+            }
         }
     }
 
@@ -156,6 +160,7 @@ impl SigningProblem {
             Self::ListFile => "signing_list_file",
             Self::ListOld => "signing_list_old",
             Self::RootDiffers => "signing_root_differs",
+            Self::Required => "signature_required",
         }
     }
 
@@ -171,6 +176,7 @@ impl SigningProblem {
             Self::ListFile => "This file is not a list of signing keys for this tenant, or the list has ended.",
             Self::ListOld => "The server already has this list or a newer one.",
             Self::RootDiffers => "This list was signed by another root key than the one stored for this tenant.",
+            Self::Required => "This tenant requires an operator's signature on every script.",
         }
     }
 }

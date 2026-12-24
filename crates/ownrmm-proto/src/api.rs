@@ -2192,6 +2192,11 @@ pub struct JobInfo {
     pub restore_lost_ms: Option<u64>,
     /// Agent refusal reason when `state == "refused"`, or `null`.
     pub refusal_reason: Option<String>,
+    /// Why the check of the signature on the device ended the job before it started, or `null`: a name, and the device's own
+    /// word (`MT-167`, `SI-30`).
+    pub check_reason: Option<String>,
+    /// The clock or the member of the job that it is about, or `null`.
+    pub check_detail: Option<String>,
     /// Total output bytes produced by the job, or `null`.
     pub output_bytes: Option<u64>,
     /// Agent-reported lowercase hex SHA-256 of kept output bytes, or `null`.
@@ -2357,6 +2362,16 @@ pub struct TenantSigningInfo {
     pub signed_script_mode: bool,
     /// The list, or `null` when the tenant has none.
     pub key_list: Option<SigningKeyListInfo>,
+}
+
+/// `PUT /api/v1/tenants/{tenant_id}/signed-mode` (`MT-166`): whether this server makes and sends unsigned jobs for the
+/// tenant. It changes nothing on a PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RequireSignaturesRequest {
+    /// Whether every script needs an operator's signature.
+    pub required: bool,
 }
 
 /// `GET /api/v1/tenants/{tenant_id}/signed-mode` (`MT-165`, item 4): how many of the tenant's PCs are in each state of
@@ -4742,6 +4757,7 @@ pub fn typescript() -> String {
         SigningKeyListInfo::decl(&config),
         TenantSigningInfo::decl(&config),
         UpdateTenantSigningRequest::decl(&config),
+        RequireSignaturesRequest::decl(&config),
         Containment::decl(&config),
         TenantSignedModeInfo::decl(&config),
         DeviceSignedModeInfo::decl(&config),

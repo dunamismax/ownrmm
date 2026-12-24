@@ -28,7 +28,7 @@ msiexec /i ownrmm-agent-x64.msi /qn SERVERHOST=agent.example.com
 - `-TrustLine` puts it in **signed-script mode**: it runs only what an operator has signed. The line comes from whoever holds the tenant's root key ([docs/signing.md](../../../docs/signing.md)), and **never from the server**. Whoever gives you that line decides who can run code on the PC.
 - `-AllowUnsignedScripts` goes without. Whoever controls the server can then run anything on the PC.
 
-> **The agent cannot check a signature yet** (`P4.6c`). A PC in signed-script mode therefore runs **no script at all** for now. Use `-TrustLine` only to try it on a lab machine.
+> **A PC in signed-script mode is not yet safe from a server that was taken over.** It runs only signed scripts, but other ways in are still open ([where this stands](../../../docs/signing.md)). Use this package on lab machines only.
 
 **Never put the token on the command line or in a property.** Windows Installer writes properties to its files ([the proof](../provisioning-proof/README.md)).
 

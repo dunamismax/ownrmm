@@ -610,7 +610,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                             if stale
                                 && (row.step_up == StepUp::Always
                                     || (*method == "POST" && path.ends_with("/enrollment-tokens"))
-                                    || (*method == "PUT" && path.ends_with("/signing"))
+                                    || (*method == "PUT"
+                                        && (path.ends_with("/signing") || path.ends_with("/signed-mode")))
                                     || (*action == Action::EditGlobalLibraryAndPolicy
                                         && (path == "/api/v1/scripts" || path.starts_with("/api/v1/scripts/")))) =>
                         {
@@ -2053,7 +2054,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 121] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 122] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2171,6 +2172,7 @@ mod integration {
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}/cancel"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signing"),
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/signing"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
@@ -8369,6 +8371,7 @@ mod integration {
         let all_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey];
         let tenant = &cast.tenant_a;
         let keys = format!("/api/v1/tenants/{tenant}/signing");
+        let mode = format!("/api/v1/tenants/{tenant}/signed-mode");
         let requests = format!("/api/v1/tenants/{tenant}/signing-requests");
         let nobodys = format!("{requests}/00000000-0000-4000-8000-000000000000");
         let (one, run, cancel) = (
@@ -8388,6 +8391,7 @@ mod integration {
         for (method, path) in [
             ("GET", keys.clone()),
             ("PUT", keys.clone()),
+            ("PUT", mode.clone()),
             ("POST", requests.clone()),
             ("GET", nobodys.clone()),
             ("POST", format!("{nobodys}/run")),
@@ -8437,6 +8441,34 @@ mod integration {
             }
         }
         assert!(serial > 1, "somebody stored a list");
+
+        // PUT .../signed-mode (MT-166). It asks for a fresh proof in both directions.
+        let put = access_of(Verb::Put, "/api/v1/tenants/{tenant_id}/signed-mode");
+        let mut required = false;
+        for m in members.iter_mut() {
+            for proof in all_proofs {
+                let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                let who = format!("signed-mode {} {proof:?}", m.account.email);
+                let fresh = matches!(proof, Proof::FreshTotp | Proof::FreshPasskey);
+                let expect = match gate_expect(put, m, proof) {
+                    GateExpect::Allow if !fresh => GateExpect::StepUpRequired,
+                    other => other,
+                };
+                let body = json!({ "required": !required }).to_string();
+                let r = world.call("PUT", &mode, Some(&s), Some(&body)).await;
+                let (p, t) = audit.delta(world, tenant, admin_account).await;
+                assert!(p.is_empty(), "{who}");
+                if expect == GateExpect::Allow {
+                    assert_eq!(r.status, 200, "{who}: {}", r.text());
+                    assert_eq!(actions(&t), ["tenant.signed_mode_update"], "{who}");
+                    required = !required;
+                } else {
+                    assert_gate_refusal(&r, expect, &who);
+                    assert!(t.is_empty(), "{who}");
+                }
+            }
+        }
+        assert!(!required, "the tenant is as it was for the rest of the walk");
 
         // What the PCs say (MT-165): two reads behind one row of the table, and never an entry.
         let one_mode = format!("/api/v1/tenants/{tenant}/devices/{device}/signed-mode");

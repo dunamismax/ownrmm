@@ -1,7 +1,7 @@
 //! Signed-script mode: what an operator signs, and how a PC checks it (`docs/spec/signed-intent.md`, `SI-n`).
 //!
-//! The agent keeps its trust with this module (`P4.6b1`), and the signing tool and the server use [`request`]. **No
-//! agent checks a script yet:** `P4.6c` creates a process only with what [`check_start`] returns.
+//! The agent keeps its trust with this module, and creates a process in the mode only with what [`check_start`] returns
+//! (`SI-70`). The signing tool and the server use [`request`].
 //!
 //! Everything here is judged against an attacker who holds the server (`SI-1`). So nothing takes the server's
 //! word for a fact it could lie about: the caller passes in what the PC knows by itself, as a [`Pc`].
@@ -43,7 +43,7 @@ pub use protection::{
     AwaySessions, ENFORCES_PROTECTION, Exception, MayAct, NewestList, PcAct, PcStatement, RestartAsked,
     TenantExceptions, Unused, check_pc_exceptions, check_removal, check_restart, check_tenant_exceptions,
 };
-pub use record::{StoredTrust, TRUST_RECORD_BYTES};
+pub use record::{KEPT_STATEMENT_BYTES, KeptStatement, StoredTrust, TRUST_RECORD_BYTES};
 pub use request::{
     AcceptedStatement, CodeText, KEY_LIST_FILE_BYTES, KeyListFile, OpenSigningRequest, RequestProblem,
     SIGNED_REQUEST_BYTES, SIGNING_REQUEST_BYTES, SIGNING_TARGETS, SecretAsked, SignedRequest, SigningCode,
@@ -60,6 +60,8 @@ pub use trust::{
 
 /// The payload of a statement about a script (`SI-15`).
 pub const STATEMENT_BYTES: usize = 32 * KIB;
+/// What a job's statement and its salt take in a `job.offer` at most (`PR-203`, item 5).
+pub const SIGNED_OFFER_BYTES: usize = 48 * KIB + 128;
 /// The payload of a withdrawal (`SI-21`) or a trust change (`SI-7`).
 pub const SMALL_STATEMENT_BYTES: usize = 4 * KIB;
 /// The payload of a key list (`SI-11`).

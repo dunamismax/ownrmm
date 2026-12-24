@@ -39,7 +39,7 @@ use ownrmm_agent_core::os::{
 };
 use ownrmm_agent_core::store::SpooledOutputChunk;
 use ownrmm_proto::job::{Interpreter, Stream};
-use ownrmm_proto::limits::{OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES};
+use ownrmm_proto::limits::OUTPUT_CAP_BYTES;
 use windows_sys::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
     INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
@@ -77,9 +77,6 @@ use crate::os::process_env::{
     build_unicode_environment_block, build_windows_base_env, fixed_interpreter_path, format_cmd_command_line,
     format_powershell_command_line, prepare_staged_script_bytes, validate_windows_process_params,
 };
-
-/// Maximum script file size read from `WindowsStorage` (`256 KiB` + 3-byte UTF-8 BOM).
-const MAX_SCRIPT_FILE_BYTES: usize = SCRIPT_BODY_BYTES + 3;
 
 /// Pipe buffer size hint (64 KiB) for anonymous stdout/stderr/stdin pipes.
 const PIPE_BUFFER_BYTES: u32 = 65_536;
@@ -790,13 +787,9 @@ impl ProcessRunner for WindowsProcessRunner {
         let interp_str = interp_path.to_str().ok_or(ProcessError::InterpreterUnavailable)?;
         let sys_dir = windows_system_directory().map_err(|_| ProcessError::InterpreterUnavailable)?;
 
-        // 2. Read and custody-verify the journaled script file via `WindowsStorage` (`TM-40`).
-        let raw_script = self
-            .storage
-            .read_file(&spec.script_rel_path, MAX_SCRIPT_FILE_BYTES)
+        // 2. The text that was judged, and not a file that could have changed since (`SI-65`).
+        let staged_bytes = prepare_staged_script_bytes(spec.interpreter, spec.body.as_bytes())
             .map_err(|_| ProcessError::MissingInputFile)?;
-        let staged_bytes =
-            prepare_staged_script_bytes(spec.interpreter, &raw_script).map_err(|_| ProcessError::MissingInputFile)?;
 
         // 3. Prepare job working dir, protected `tmp/` dir, and staged `.ps1`/`.cmd` script file (`PR-135`, `PR-138`).
         let (job_dir, staged_script_path, job_temp_dir) = self.resolve_job_dir_and_stage_paths(&spec)?;
@@ -1243,6 +1236,7 @@ fn run_script_to_completion(
         job_id: ownrmm_proto::encoding::Id::from_bytes([1u8; 16]),
         interpreter: input.interpreter,
         script_rel_path: rel_script.clone(),
+        body: input.body.to_owned(),
         args: Vec::new(),
         env: input.env,
         stdin: input.stdin,
@@ -1565,6 +1559,7 @@ exit /b 37\n";
             job_id: ownrmm_proto::encoding::Id::from_bytes([2u8; 16]),
             interpreter: Interpreter::Powershell,
             script_rel_path: rel_script.to_owned(),
+            body: "Write-Output hi\n".to_owned(),
             args: vec!["--forbid".to_owned()],
             env: BTreeMap::new(),
             stdin: None,
@@ -1580,6 +1575,7 @@ exit /b 37\n";
             job_id: ownrmm_proto::encoding::Id::from_bytes([3u8; 16]),
             interpreter: Interpreter::Cmd,
             script_rel_path: rel_script.to_owned(),
+            body: "Write-Output hi\n".to_owned(),
             args: Vec::new(),
             env: bad_env,
             stdin: None,
@@ -1745,6 +1741,7 @@ Start-Sleep -Seconds 60
             job_id: ownrmm_proto::encoding::Id::from_bytes([7u8; 16]),
             interpreter: Interpreter::Powershell,
             script_rel_path: rel_script.to_owned(),
+            body: kill_body.to_owned(),
             args: Vec::new(),
             env: BTreeMap::new(),
             stdin: None,

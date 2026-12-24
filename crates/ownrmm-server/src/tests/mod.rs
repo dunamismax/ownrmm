@@ -51,6 +51,7 @@ mod rule_routes;
 mod rules;
 mod secure_boot_alerts;
 mod service_alerts;
+mod signed_jobs;
 mod signed_mode;
 mod signin;
 mod signing;

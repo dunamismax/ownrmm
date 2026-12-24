@@ -9,7 +9,7 @@ use ownrmm_proto::intent::{
     KeyEntry, KeyListDraft, NewRoot, SIGNED_MODE_FEATURE, StoredTrust, Target, TrustAck, TrustAnchor, TrustChange,
     TrustChangeFrame, TrustKeys, TrustReportFrame, TrustState, TrustWithdraw, Withdrawal, Withdrawn,
 };
-use ownrmm_proto::job::{AckReason, AgentJobState, JobAck, JobOffer, JobRef, StartGrant, StartNonce};
+use ownrmm_proto::job::{AgentJobState, JobAck, JobOffer, JobRef, StartGrant, StartNonce};
 use ownrmm_proto::limits::{EffectiveLimits, Limits};
 use ownrmm_proto::sign::{Envelope, KeyFamily, Purpose, SigningKey};
 use ownrmm_proto::uninstall::AgentUninstall;
@@ -316,7 +316,10 @@ fn si_7_si_42_si_62_a_hostile_server_leaves_the_pc_in_the_mode_and_starts_nothin
     let offers: Vec<_> = sent.iter().filter(|sent| matches!(sent.frame, AgentFrame::JobAck(_))).collect();
     assert_eq!(offers.len(), 2);
     for ack in offers {
-        assert!(matches!(ack.frame, AgentFrame::JobAck(JobAck::Refused { reason: AckReason::Unsupported, .. })));
+        let AgentFrame::JobAck(JobAck::Unauthorized { passes: false, check, .. }) = &ack.frame else {
+            panic!("{ack:?}")
+        };
+        assert_eq!(check.reason, "unsigned");
     }
     let uninstall = sent.iter().find(|sent| sent.re == Some(3)).expect("SI-62: an answer to agent.uninstall");
     assert!(matches!(&uninstall.frame, AgentFrame::Error(error) if error.code == ErrorFrame::NOT_ALLOWED));
@@ -512,7 +515,7 @@ fn si_8_a_replaced_root_drops_the_list_and_only_the_new_one_counts() {
     let anchor = report.anchor.expect("it is in the mode");
     assert_eq!(anchor.root.0, root(2).public_key().to_bytes());
     assert_eq!((anchor.list_serial, report.change_serial), (Some(1), Some(1)));
-    assert!(anchor.enforces.is_empty(), "SI-61: it does not say that it checks scripts");
+    assert_eq!(anchor.enforces, ["script"], "SI-73");
 }
 
 #[test]

@@ -808,6 +808,9 @@
 				runError = jobAgentRemovedMessage(error.code) ?? error.message;
 				if (error.code === 'device_agent_removed') {
 					void loadTenantDevices(tenantId);
+				} else if (error.code === 'signature_required') {
+					// Somebody has turned it on since this page was read (MT-166).
+					void loadSigning(tenantId);
 				}
 			} else {
 				runError =

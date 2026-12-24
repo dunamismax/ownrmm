@@ -80,7 +80,7 @@ pub(super) fn make_offer(job_id: Id, created_ms: u64, expires_ms: u64) -> FullOf
     }
 }
 
-fn enroll_driver(driver: &SimulatedDriver, device_id: &Id, seed_byte: u8) {
+pub(super) fn enroll_driver(driver: &SimulatedDriver, device_id: &Id, seed_byte: u8) {
     let seed = [seed_byte; 32];
     driver.keys.store_seed(KeySlot::Active, &seed).expect("store active seed");
     let pk = SigningKey::from_seed(KeyFamily::Device, &seed).public_key().to_bytes();
@@ -106,7 +106,7 @@ fn encode_server_frame(seq: u64, re: Option<u64>, frame: ServerFrame) -> Vec<u8>
 
 /// Server-side job record judged by `ownrmm_proto::job::judge_start`.
 #[derive(Debug, Clone)]
-struct ServerJobState {
+pub(super) struct ServerJobState {
     expires_ms: u64,
     granted_under: Option<Sha256Hex>,
     start_seen: bool,
@@ -114,13 +114,13 @@ struct ServerJobState {
     expired_recorded: bool,
     ended: bool,
     output_bytes: Vec<u8>,
-    results: Vec<JobResult>,
-    acks: Vec<JobAck>,
-    start_requests: Vec<(u64, StartNonce)>,
+    pub(super) results: Vec<JobResult>,
+    pub(super) acks: Vec<JobAck>,
+    pub(super) start_requests: Vec<(u64, StartNonce)>,
 }
 
 impl ServerJobState {
-    fn new(expires_ms: u64) -> Self {
+    pub(super) fn new(expires_ms: u64) -> Self {
         Self {
             expires_ms,
             granted_under: None,
@@ -150,12 +150,12 @@ impl ServerJobState {
 /// Interactive server state shared across reconnects and agent restarts so tests can faithfully exercise
 /// `ownrmm_proto::job::judge_start`, grant persistence, output acks, and result acks.
 #[derive(Debug, Default)]
-struct MockServerCore {
-    jobs: BTreeMap<Id, ServerJobState>,
+pub(super) struct MockServerCore {
+    pub(super) jobs: BTreeMap<Id, ServerJobState>,
     hellos: Vec<Id>, // journal_ids seen
-    all_agent_frames: Vec<Framed<AgentFrame>>,
+    pub(super) all_agent_frames: Vec<Framed<AgentFrame>>,
     /// If `true`, `job.start_request` is answered with `job.start_grant` / `job.start_refusal` automatically.
-    auto_answer_start_requests: bool,
+    pub(super) auto_answer_start_requests: bool,
     /// If `true`, `job.result` is automatically answered with `job.result_ack`.
     auto_ack_results: bool,
     /// If `true`, `job.output` is automatically answered with `job.output_ack`.
@@ -169,17 +169,17 @@ struct MockServerCore {
     /// If set, answers the next `job.start_request` with `error` of this code instead of granting.
     error_next_start_request: Option<String>,
     /// If set, sends `job.cancel` BEFORE granting on the next `job.start_request`.
-    cancel_before_grant_job: Option<Id>,
+    pub(super) cancel_before_grant_job: Option<Id>,
     /// If set, sends `job.cancel` IMMEDIATELY AFTER granting on the next `job.start_request`.
     cancel_after_grant_job: Option<Id>,
     /// If set, closes the connection immediately after recording a grant WITHOUT sending `job.start_grant`.
-    drop_conn_after_recording_grant: bool,
+    pub(super) drop_conn_after_recording_grant: bool,
     /// Optional recorded `(re, nonce)` of the first grant so tests can replay a delayed original grant later.
     recorded_first_grants: BTreeMap<Id, (u64, StartNonce)>,
 }
 
 impl MockServerCore {
-    fn new() -> Arc<Mutex<Self>> {
+    pub(super) fn new() -> Arc<Mutex<Self>> {
         Arc::new(Mutex::new(Self {
             auto_answer_start_requests: true,
             auto_ack_results: true,
@@ -189,10 +189,10 @@ impl MockServerCore {
     }
 }
 
-type StartRequestHook = Box<dyn FnMut(u64, &StartRequest) + Send>;
+pub(super) type StartRequestHook = Box<dyn FnMut(u64, &StartRequest) + Send>;
 
 /// Interactive [`ChannelSession`] backed by [`MockServerCore`] and [`SimulatedClock`].
-struct MockJobSession {
+pub(super) struct MockJobSession {
     core: Arc<Mutex<MockServerCore>>,
     clock: Arc<SimulatedClock>,
     server_base_ms: u64,
@@ -200,18 +200,18 @@ struct MockJobSession {
     next_server_seq: u64,
     outbound_to_agent: VecDeque<ChannelEvent>,
     /// Extra scripted actions delivered when `outbound_to_agent` is empty.
-    scripted_idle: VecDeque<IdleAction>,
+    pub(super) scripted_idle: VecDeque<IdleAction>,
     open: Arc<AtomicBool>,
     /// Stop session automatically once all listed jobs have received a `job.result` (and `result_ack` if auto).
     close_when_results_for: Vec<Id>,
-    max_idle_ticks: u32,
+    pub(super) max_idle_ticks: u32,
     idle_ticks: u32,
     /// Optional hook triggered when the agent sends `job.start_request`.
-    on_start_request_sent: Option<StartRequestHook>,
+    pub(super) on_start_request_sent: Option<StartRequestHook>,
 }
 
 #[derive(Debug)]
-enum IdleAction {
+pub(super) enum IdleAction {
     Recv(ScriptedRecv),
     SendFrame(Option<u64>, ServerFrame),
 }
@@ -223,7 +223,7 @@ impl std::fmt::Debug for MockJobSession {
 }
 
 impl MockJobSession {
-    fn new(
+    pub(super) fn new(
         core: Arc<Mutex<MockServerCore>>,
         clock: Arc<SimulatedClock>,
         server_base_ms: u64,
@@ -251,7 +251,7 @@ impl MockJobSession {
         self.server_base_ms.saturating_add(elapsed)
     }
 
-    fn enqueue_frame(&mut self, re: Option<u64>, frame: ServerFrame) {
+    pub(super) fn enqueue_frame(&mut self, re: Option<u64>, frame: ServerFrame) {
         let seq = self.next_server_seq;
         self.next_server_seq += 1;
         let bytes = encode_server_frame(seq, re, frame);
@@ -297,12 +297,7 @@ impl ChannelSession for MockJobSession {
                     to_enqueue.push((Some(seq), ServerFrame::HeartbeatAck(HeartbeatAck { server_time_ms: now_ms })));
                 }
                 AgentFrame::JobAck(ack) => {
-                    let id = match ack {
-                        JobAck::Accepted { job_id }
-                        | JobAck::Duplicate { job_id, .. }
-                        | JobAck::Refused { job_id, .. } => job_id.clone(),
-                    };
-                    if let Some(job) = core.jobs.get_mut(&id) {
+                    if let Some(job) = core.jobs.get_mut(ack.job_id()) {
                         job.acks.push(ack.clone());
                     }
                 }
@@ -707,7 +702,7 @@ fn tm_15_pr_137_empty_and_corrupt_journal_regenerate_id_and_never_start_without_
     agent
         .store_mut()
         .journal_mut()
-        .accept_offer(&driver.storage, &offer, driver.os_info.family, offer.output_cap_bytes, &*driver.rng)
+        .accept_offer(&driver.storage, &offer, None, driver.os_info.family, offer.output_cap_bytes, &*driver.rng)
         .expect("accept job");
     assert!(driver.storage.raw_file(&job_params_path(&known_job)).is_some());
     let valid_journal_bytes = driver.storage.raw_file(JOURNAL_PATH).expect("valid journal");
@@ -1216,7 +1211,7 @@ fn tm_15_pr_144_missing_and_corrupt_parameter_and_script_files_end_failed_to_sta
         agent
             .store_mut()
             .journal_mut()
-            .accept_offer(&driver.storage, &offer, driver.os_info.family, offer.output_cap_bytes, &*driver.rng)
+            .accept_offer(&driver.storage, &offer, None, driver.os_info.family, offer.output_cap_bytes, &*driver.rng)
             .expect("accept");
 
         match tamper {
@@ -2370,7 +2365,7 @@ fn tm_52_pr_53_pr_62_pr_140_pr_153_uncertain_resume_silence_deadline_and_lowered
         agent
             .store_mut()
             .journal_mut()
-            .accept_offer(&driver.storage, &offer, driver.os_info.family, offer.output_cap_bytes, &*driver.rng)
+            .accept_offer(&driver.storage, &offer, None, driver.os_info.family, offer.output_cap_bytes, &*driver.rng)
             .expect("accept");
 
         let core = MockServerCore::new();
@@ -2556,7 +2551,7 @@ fn pr_81_journal_full_at_4096_entries_refuses_without_evicting() {
     // 4,097th entry MUST be refused with SpoolFull(MaxEntries) and evict NOTHING!
     let extra_offer = make_offer(test_id(0xf9), base, base + 600_000);
     let err = full_journal
-        .accept_offer(&driver.storage, &extra_offer, driver.os_info.family, 0, &*driver.rng)
+        .accept_offer(&driver.storage, &extra_offer, None, driver.os_info.family, 0, &*driver.rng)
         .expect_err("4097th entry must fail");
     assert!(matches!(err, crate::store::StoreError::SpoolFull(_)));
     assert_eq!(full_journal.len(), JOURNAL_ENTRIES);
@@ -2572,7 +2567,7 @@ fn pr_81_journal_full_at_4096_entries_refuses_without_evicting() {
 
     // Now the 4,097th offer succeeds!
     full_journal
-        .accept_offer(&driver.storage, &extra_offer, driver.os_info.family, 0, &*driver.rng)
+        .accept_offer(&driver.storage, &extra_offer, None, driver.os_info.family, 0, &*driver.rng)
         .expect("accept now");
     assert_eq!(full_journal.len(), 1);
     let _ = journal;

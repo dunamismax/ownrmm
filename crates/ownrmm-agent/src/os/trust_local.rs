@@ -215,7 +215,7 @@ pub trait Surroundings {
 pub fn carry_out(command: &LocalTrustCommand, pc: &mut dyn Surroundings) -> Result<(), String> {
     match &command.action {
         LocalTrustAction::Join(_) | LocalTrustAction::NewRecord(_) => {
-            pc.say("This PC will run only what an operator of this tenant has signed:");
+            pc.say("This PC will run only scripts that an operator of this tenant has signed:");
         }
         LocalTrustAction::Leave => {
             pc.say("This PC will leave signed-script mode. Whoever controls the server can then run anything on it.");
@@ -224,9 +224,7 @@ pub fn carry_out(command: &LocalTrustCommand, pc: &mut dyn Surroundings) -> Resu
     if let LocalTrustAction::Join(anchor) | LocalTrustAction::NewRecord(anchor) = &command.action {
         pc.say(&format!("  {anchor}"));
         pc.say("The trust line comes from whoever holds the root key, and never from the server.");
-        if ENFORCES.is_empty() {
-            pc.say("This version of the agent cannot check signatures yet, so the PC then runs NO script at all.");
-        }
+        pc.say("A script that waits here without a signature ends. Until the tenant's key list arrives, none runs.");
     }
     if let LocalTrustAction::NewRecord(_) = &command.action {
         pc.say("What this PC has trusted until now is replaced.");
@@ -351,7 +349,7 @@ pub fn describe(trust: &Trust, config: &TrustText, wall_ms: u64) -> String {
                 line(format_args!("Trust line   {anchor}"));
             }
             match record.keys() {
-                None => line(format_args!("Key list     none yet. Without one nothing can be signed for this PC.")),
+                None => line(format_args!("Key list     none yet. It runs no script until the server sends one.")),
                 Some(keys) => {
                     let over = if keys.expires_ms() <= wall_ms { ", which is over" } else { "" };
                     line(format_args!(
@@ -368,11 +366,11 @@ pub fn describe(trust: &Trust, config: &TrustText, wall_ms: u64) -> String {
             if record.mark_ms() > 0 {
                 line(format_args!("Refuses      everything signed until {}", shown_time(record.mark_ms())));
             }
-            if ENFORCES.is_empty() {
-                line(format_args!(
-                    "This version of the agent cannot check signatures yet, so it runs no script at all."
-                ));
-            }
+            // `SI-73`. What it does not check is said here as well, or somebody takes the mode for more than it is.
+            line(format_args!("Checks       each {} before it starts", ENFORCES.join(", ")));
+            line(format_args!(
+                "Does not     refuse a policy that weakens this PC's protection. That comes in a later version."
+            ));
         }
     }
     line(format_args!("Clock        this PC says it is {}", shown_time(wall_ms)));
@@ -495,7 +493,8 @@ mod tests {
             "is in signed-script mode.",
             &anchor().to_string(),
             "none yet",
-            "runs no script at all",
+            "each script before it starts",
+            "refuse a policy that weakens",
             "until 2025-12-24 00:20 UTC",
             "2025-12-24 00:00 UTC",
         ] {
@@ -553,7 +552,11 @@ mod tests {
         }
         let (result, desk) = run(false, &[LocalTrustOutcome::Done], &["Yes"]);
         assert!(result.is_ok() && desk.sent == [false]);
-        assert!(desk.said.contains("NO script at all") && desk.said.contains("1970-01-01 00:20 UTC"), "{}", desk.said);
+        assert!(
+            desk.said.contains("without a signature ends") && desk.said.contains("1970-01-01 00:20 UTC"),
+            "{}",
+            desk.said
+        );
         let (result, desk) = run(false, &[differs, LocalTrustOutcome::Done], &["yes", "yes"]);
         assert!(result.is_ok() && desk.sent == [false, true]);
         assert!(run(false, &[differs], &["yes", "no"]).0.is_err());

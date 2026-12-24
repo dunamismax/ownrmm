@@ -3,6 +3,8 @@
 //!
 //! What each role and each age of a proof may do is walked in `permissions`; the worker is `rules`' subject.
 
+use std::collections::BTreeMap;
+
 use ownrmm_db::{Role, RuleStopReason};
 use ownrmm_proto::api::{CreatedScript, Page, RuleInfo, RuleRunInfo, RuleRunState, RuleRunTrigger, RuleSummary};
 use ownrmm_proto::audit::{AuditActor, StoredEntry};
@@ -11,7 +13,7 @@ use ownrmm_proto::json::Value as Audited;
 use serde_json::{Value, json};
 
 use super::channel::enroll_device;
-use super::rules::{Bench, author, by_hand};
+use super::rules::{Bench, SMALL_FRAME, author, by_hand, too_much};
 use super::world::{actions, detail_of};
 use super::*;
 
@@ -173,7 +175,7 @@ fn mt_155_mt_72_a_rule_is_made_read_saved_disabled_enabled_and_deleted() {
 #[test]
 fn mt_155_mt_151_each_refusal_has_its_own_code_and_writes_nothing() {
     ownrmm_db::testing::run(async {
-        let bounds = Bounds { channel_frame_bytes_to_agent: 24_576, ..by_hand() };
+        let bounds = Bounds { channel_frame_bytes_to_agent: SMALL_FRAME, ..by_hand() };
         let Some(bench) = Bench::new(bounds).await else { return };
         let world = &bench.world;
         let script = bench.script(&bench.tenant, "tidy", "Get-Date").await;
@@ -192,7 +194,7 @@ fn mt_155_mt_151_each_refusal_has_its_own_code_and_writes_nothing() {
         bench.approve(&bench.tenant, &unapproved, false).await;
         let archived = bench.script(&bench.tenant, "archived", "Get-Date").await;
         bench.admin("POST", &format!("{scripts}/{}/archive", archived.script.id), &json!({}), 200).await;
-        let large = bench.script(&bench.tenant, "large", &"#".repeat(21_000)).await;
+        let large = bench.script(&bench.tenant, "large", "Get-Date").await;
 
         // Another tenant's things, and a device that is gone.
         let beta = world.tenant(&bench.admin_s, "Beta").await;
@@ -240,7 +242,7 @@ fn mt_155_mt_151_each_refusal_has_its_own_code_and_writes_nothing() {
                 with(
                     &with(&good, "script_version_id", version(&large)),
                     "parameters",
-                    json!({ "NOTE": "x".repeat(4_000) }),
+                    json!(BTreeMap::from(too_much())),
                 ),
                 400,
                 "rule_offer_too_large",

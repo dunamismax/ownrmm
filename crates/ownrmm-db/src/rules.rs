@@ -986,9 +986,9 @@ impl TenantTx {
         }
     }
 
-    /// Whether the tenant is in signed-script mode (`MT-156`). Its row is held, and whoever writes the setting
+    /// Whether the tenant requires signatures (`MT-156`, `MT-166`). Its row is held, and whoever writes the setting
     /// holds it exclusively.
-    async fn signed_script_mode(&mut self) -> Result<bool, Error> {
+    pub(crate) async fn signed_script_mode(&mut self) -> Result<bool, Error> {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
         let mode =
             sqlx::query_scalar!("SELECT signed_script_mode FROM app.tenant_settings WHERE tenant_id = $1", self.tenant)

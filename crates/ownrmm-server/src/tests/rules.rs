@@ -58,6 +58,15 @@ pub(super) struct Bench {
     pub(super) author_s: String,
 }
 
+/// Room for a small script with its signature (`PR-203`, item 5), and not for one with the values of [`too_much`].
+pub(super) const SMALL_FRAME: usize = ownrmm_proto::intent::SIGNED_OFFER_BYTES + 2_048;
+
+/// Values that take six bytes for each character on their way, and fit the audit log.
+pub(super) fn too_much() -> [(String, String); 3] {
+    let odd = "\u{1}".repeat(4_096);
+    [("NOTE".to_owned(), odd.clone()), ("MORE".to_owned(), odd), ("REST".to_owned(), "x".repeat(2_500))]
+}
+
 impl Bench {
     pub(super) async fn new(bounds: Bounds) -> Option<Self> {
         let world = World::start(bounds).await?;
@@ -84,9 +93,11 @@ impl Bench {
 
     /// A script of the tenant's library whose first version is approved for technicians.
     pub(super) async fn script(&self, tenant: &Id, name: &str, body: &str) -> CreatedScript {
+        let parameters = ["MORE", "NOTE", "REST"]
+            .map(|name| json!({ "name": name, "type": "string", "required": false, "secret": false }));
         let request = json!({
             "name": name, "description": "", "interpreter": "powershell", "body": body,
-            "parameters": [{ "name": "NOTE", "type": "string", "required": false, "secret": false }],
+            "parameters": parameters,
             "os_families": ["windows"], "timeout_s": 60, "output_cap_bytes": 4_096,
         });
         let reply = self.admin("POST", &format!("/api/v1/tenants/{tenant}/scripts"), &request, 201).await;
@@ -472,7 +483,7 @@ fn mt_152_an_alert_that_a_device_opens_sets_off_its_rule() {
 #[test]
 fn pr_70_mt_148_an_offer_that_does_not_fit_and_a_run_that_cannot_work_stop_the_rule() {
     ownrmm_db::testing::run(async {
-        let bounds = Bounds { channel_frame_bytes_to_agent: 8_192, ..by_hand() };
+        let bounds = Bounds { channel_frame_bytes_to_agent: SMALL_FRAME, ..by_hand() };
         let Some(bench) = Bench::new(bounds).await else { return };
         let world = &bench.world;
         enroll_device(world, &bench.admin_s, &bench.tenant, "Main", 0x25).await;
@@ -484,14 +495,14 @@ fn pr_70_mt_148_an_offer_that_does_not_fit_and_a_run_that_cannot_work_stop_the_r
         let reply = world.call("POST", &routes, Some(&bench.admin_s), Some(&route.to_string())).await;
         assert_eq!(reply.status, 201, "{}", reply.text());
 
-        let large = bench.script(&bench.tenant, "large", &"#".repeat(7_000)).await;
+        let large = bench.script(&bench.tenant, "large", "Get-Date").await;
         let broken = bench.script(&bench.tenant, "broken", "Get-Date").await;
         for (name, script) in [("large", &large), ("broken", &broken)] {
             let now = world.now_ms();
             let mut made = definition(name, script, due_at(now));
             if name == "large" {
                 // The script was stored because it fits by itself. With this value it does not.
-                made.parameters.insert("NOTE".to_owned(), "x".repeat(2_000));
+                made.parameters.extend(too_much());
             }
             let rule = bench.rule(&bench.tenant, (&bench.author, &bench.author_s), &made, now - HOUR_MS).await;
             if name == "broken" {

@@ -96,6 +96,7 @@ fn mt_42_competing_workers_respect_four_slot_cap_take_every_job_once_and_lose_no
                                         output_bytes: 0,
                                         output_kept_bytes: 0,
                                         output_sha256: ownrmm_proto::encoding::Sha256Hex::of(&[]),
+                                        check: None,
                                     },
                                     T0 + 1_000_002,
                                 )
@@ -259,6 +260,8 @@ fn mt_34_the_policy_does_not_hide_the_tenant_leading_indexes() {
                 "INSERT INTO app.tenants (id, name, created_at)
                      SELECT ('0000000' || t || '-0000-4000-9000-000000000001')::uuid, 'big ' || t, now()
                      FROM generate_series(4, 7) AS t;
+                 INSERT INTO app.tenant_settings (id, tenant_id, updated_at)
+                     SELECT id, id, now() FROM app.tenants WHERE name LIKE 'big %';
                  INSERT INTO app.sites (id, tenant_id, name, created_at)
                      SELECT ('0000000' || t || '-0000-4000-9000-000000000002')::uuid,
                             ('0000000' || t || '-0000-4000-9000-000000000001')::uuid, 'hq', now()

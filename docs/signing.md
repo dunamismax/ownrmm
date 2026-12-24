@@ -2,7 +2,7 @@
 
 How an operator signs a script, so that a PC can tell that a person wanted it to run and not only the server. The rules behind this guide are in [spec/signed-intent.md](spec/signed-intent.md).
 
-> **Where this stands (2026-12-23).** In **signed-script mode** a PC runs only what an operator has signed. This guide is about the signing half of it. The signing tool works, and the server stores each signature with its job. A PC can be told which root key to trust, and can hold the tenant's list. **But no agent can check a signature yet.** So a PC in the mode runs **no script at all**, and on every other PC a signed script runs like any other. Signing protects nothing until the next step. There is no release to download yet either: the tool is built from this repository.
+> **Where this stands (2026-12-23).** In **signed-script mode** a PC runs only what an operator has signed. The PC checks each script itself, right before it starts it: who signed, for which PC, exactly which script and parameters, until when, and that the signature was not used before. **This is not yet protection against a server that was taken over.** Whoever holds the server can still weaken the PC's protection with a policy, for example, and no test with a hostile server has passed yet. That follows, step by step. **Scripts that a schedule or an alert starts do not run on a PC in the mode:** nobody signs them yet. There is no release to download yet either: the tool and the agent are built from this repository.
 
 ## What you need
 
@@ -58,7 +58,7 @@ It asks for the trust line, for a name of your own choice, and for the address o
 .\write-input.ps1 -TrustLine ownrmm-trust-v1.<the rest of the line>
 ```
 
-For PCs that have the agent already, see [below](#bring-pcs-that-are-enrolled-already-into-signed-script-mode). **For now do this on lab machines only:** until the agent can check signatures, such a PC runs no script.
+For PCs that have the agent already, see [below](#bring-pcs-that-are-enrolled-already-into-signed-script-mode). **For now do this on lab machines only,** like everything else before the first release.
 
 ## Sign a script
 
@@ -147,7 +147,7 @@ If the root key was **stolen**, do the same at once. Whoever has it can put thei
 
 ## Bring PCs that are enrolled already into signed-script mode
 
-> **Not for real PCs yet.** The agent cannot check a signature, so a PC that joins runs **no script at all** until an update can. The console cannot remove the agent from such a PC either: that takes an administrator at the PC.
+> **Not for real PCs yet,** like everything else before the first release. Two things to know before you join one: a PC whose agent is older than this guide refuses **every** script until the agent is updated, and the console cannot remove the agent from a PC in the mode. That takes an administrator at the PC.
 
 **On the PC itself,** in a prompt that was started as an administrator:
 

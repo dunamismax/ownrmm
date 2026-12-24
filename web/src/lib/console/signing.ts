@@ -59,6 +59,43 @@ export function describeSigningState(state: SigningRequestState): string {
 	}
 }
 
+/** What the check on the PC refused a script for, in words (SI-30, MT-167). `null` for a word this console does not know. */
+export function describeCheck(reason: string, detail: string | null): string | null {
+	switch (reason) {
+		case 'unsigned':
+			return 'No operator had signed it.';
+		case 'malformed':
+		case 'bad_signature':
+			return 'Its signature is not valid.';
+		case 'unknown_signer':
+			return "Whoever signed it is not on the PC's list of signing keys.";
+		case 'unsupported':
+			return 'It was signed for a newer version of the agent.';
+		case 'wrong_tenant':
+			return 'It was signed for another tenant.';
+		case 'wrong_device':
+			return 'It was signed for another PC.';
+		case 'wrong_hostname':
+			return 'The PC has another name now than the one the signer saw. Sign it again.';
+		case 'signed_in_future':
+			return 'It was signed on a PC whose clock is ahead.';
+		case 'expired':
+			return detail === 'wall'
+				? "The signature had ended by the PC's own clock. Check that clock."
+				: 'The signature had ended.';
+		case 'already_used':
+			return 'This signature was used before. A signature starts a script once.';
+		case 'withdrawn':
+			return 'The signature was taken back.';
+		case 'too_old':
+			return 'It was signed before the time from which this PC accepts signatures. Sign it again.';
+		case 'mismatch':
+			return 'What the server sent is not what the operator signed.';
+		default:
+			return null;
+	}
+}
+
 /** Every state of SI-38, the ones that need somebody first. Only the last is a PC that checks signatures. */
 export const CONTAINMENT_STATES = [
 	'needs_repair',
@@ -108,9 +145,9 @@ export function describeContainment(state: Containment): ContainmentText {
 			};
 		case 'not_enforcing':
 			return {
-				label: 'Cannot check signatures yet',
+				label: 'Agent too old to check signatures',
 				detail:
-					"The PC holds this tenant's root key, but this version of its agent cannot check a signature. It refuses every script.",
+					"The PC holds this tenant's root key, but this version of its agent cannot check a signature. It refuses every script until the agent is updated.",
 				tone: 'warn'
 			};
 		case 'no_key_list':

@@ -761,7 +761,8 @@ impl AgentFrame {
         match self {
             Self::Hello(hello) => hello.validate(),
             Self::Heartbeat(heartbeat) => heartbeat.validate(),
-            Self::JobAck(_) | Self::JobStartRequest(_) => Ok(()),
+            Self::JobAck(ack) => ack.validate(),
+            Self::JobStartRequest(_) => Ok(()),
             Self::JobStatus(status) => status.validate(),
             Self::JobOutput(output) => output.validate(),
             Self::JobResult(result) => result.validate(),

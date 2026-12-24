@@ -13,8 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use ownrmm_proto::encoding::{Id, OsFamily, Sha256Hex, b64_decode, b64_encode};
-use ownrmm_proto::job::{AgentJobState, FullOffer, Interpreter, JobResult, expired_at};
+use ownrmm_proto::encoding::{Bytes, Id, OsFamily, Sha256Hex, b64_decode, b64_encode};
+use ownrmm_proto::intent::{Asked, KEPT_STATEMENT_BYTES, KeptStatement, Withdrawn};
+use ownrmm_proto::job::{AgentJobState, FullOffer, Interpreter, JobResult, JobSignature, Script, expired_at};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::{JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
 
@@ -106,6 +107,41 @@ pub struct JobParams {
     pub env: BTreeMap<String, String>,
     /// Optional standard input bytes.
     pub stdin: Option<Vec<u8>>,
+    /// What was signed, and what the journal does not keep as it was offered (`SI-66`). Only when there was a statement.
+    signed: Option<KeptStatement>,
+}
+
+/// What an operator signed for a job that the agent accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptSignature {
+    /// The statement and its salt, as they came.
+    pub signature: JobSignature,
+    /// What a withdrawal of the statement would say, once the check has passed (`SI-22`). `None` on a PC outside
+    /// signed-script mode, which judges nothing.
+    pub takes_back: Option<Withdrawn>,
+}
+
+/// A job as it was offered, put together again from what the agent keeps of it (`SI-65`, `SI-66`). `Debug` shows no value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeptJob {
+    /// The offer, with every member as it came. For a job without a statement the output limit is the lowered one, and no
+    /// parameter is marked as secret: nothing is judged by them there.
+    pub offer: FullOffer,
+    /// What was signed for it.
+    pub signed: Option<KeptSignature>,
+}
+
+impl KeptJob {
+    /// What the check of its signature is asked.
+    #[must_use]
+    pub fn asked(&self) -> Asked<'_> {
+        let signature = self.signed.as_ref().map(|signed| &signed.signature);
+        Asked {
+            offer: &self.offer,
+            statement: signature.map(|signature| &signature.statement),
+            salt: signature.and_then(|signature| signature.salt.as_ref()),
+        }
+    }
 }
 
 impl fmt::Debug for JobParams {
@@ -115,6 +151,7 @@ impl fmt::Debug for JobParams {
             .field("args_count", &self.args.len())
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))
+            .field("signed", &self.signed.is_some())
             .finish()
     }
 }
@@ -255,6 +292,7 @@ impl JobJournal {
         &mut self,
         storage: &dyn Storage,
         offer: &FullOffer,
+        signed: Option<&KeptSignature>,
         os_family: OsFamily,
         effective_output_cap: u64,
         rng: &dyn RandomSource,
@@ -281,26 +319,23 @@ impl JobJournal {
             offer.script.body.as_bytes().to_vec()
         };
 
-        // Step 1: durably write script file.
-        write_atomic(storage, &script_path, &script_bytes, rng)?;
-
-        // Step 2: durably write sealed parameter file (`PR-144` item 4) before the journal write.
+        // What does not fit leaves nothing behind: the parameters are encoded before the first write.
         let params = JobParams {
             job_id: job_id.clone(),
             args: offer.script.args.clone(),
             env: offer.script.env.clone(),
             stdin: offer.script.stdin.as_ref().map(|b| b.0.clone()),
+            signed: signed.map(|kept| KeptStatement {
+                statement: kept.signature.statement.clone(),
+                salt: kept.signature.salt.clone(),
+                secret_env: offer.script.secret_env.clone(),
+                output_cap_bytes: offer.output_cap_bytes,
+                takes_back: kept.takes_back.clone(),
+            }),
         };
         let encoded_params = encode_job_params(&params)?;
-        if let Err(err) = write_atomic(storage, &params_path, &encoded_params, rng) {
-            let _ = storage.remove_file(&script_path);
-            let _ = storage.remove_dir(&job_dir_path(job_id));
-            return Err(err);
-        }
-
-        // Step 3: durably write journal entry (`Accepted`).
         let accepted_seq = self.next_accepted_seq;
-        let next_seq = accepted_seq.checked_add(1).ok_or(StoreError::EncodeFailed)?;
+        let next_seq = accepted_seq.checked_add(1).ok_or(StoreError::Corrupt)?;
         let entry = JournalEntry {
             job_id: job_id.clone(),
             state: AgentJobState::Accepted,
@@ -315,11 +350,22 @@ impl JobJournal {
             result_acked: false,
             accepted_seq,
         };
-
         let mut next_entries = self.entries.clone();
         next_entries.insert(job_id.clone(), entry);
-        let encoded_journal = encode_journal(&self.journal_id, next_seq, &next_entries)?;
+        let encoded_journal = encode_journal(&self.journal_id, next_seq, &next_entries)
+            .map_err(|_| StoreError::SpoolFull(crate::store::SpoolFullReason::MaxEntries))?;
 
+        // Step 1: durably write script file.
+        write_atomic(storage, &script_path, &script_bytes, rng)?;
+
+        // Step 2: durably write sealed parameter file (`PR-144` item 4) before the journal write.
+        if let Err(err) = write_atomic(storage, &params_path, &encoded_params, rng) {
+            let _ = storage.remove_file(&script_path);
+            let _ = storage.remove_dir(&job_dir_path(job_id));
+            return Err(err);
+        }
+
+        // Step 3: durably write journal entry (`Accepted`).
         if let Err((stage, err)) = write_atomic_staged(storage, JOURNAL_PATH, &encoded_journal, rng) {
             // Only remove script/params if `journal.cache` was NOT yet replaced; if replace succeeded and
             // only sync_dir failed, leaving them avoids orphaning a committed Accepted entry on reboot.
@@ -517,6 +563,8 @@ impl JobJournal {
 /// Reads and verifies both `jobs/<job_id>/params.bin` and `jobs/<job_id>/script` before process creation
 /// (`PR-144` item 4, `PR-135`, `TM-40`).
 ///
+/// Gives the job as it was offered: what is judged, and what the process is made of, is this one value (`SI-65`).
+///
 /// Verifies:
 /// 1. `params.bin` exists, passes its `seal_record` integrity tag, belongs to `entry.job_id`, and obeys `PR-71`
 ///    limits;
@@ -526,7 +574,7 @@ impl JobJournal {
 /// # Errors
 ///
 /// Returns [`StoreError`] if either file is missing, unreadable, tampered, or fails integrity checks.
-pub fn read_and_verify_job_inputs(storage: &dyn Storage, entry: &JournalEntry) -> Result<JobParams, StoreError> {
+pub fn read_and_verify_job_inputs(storage: &dyn Storage, entry: &JournalEntry) -> Result<KeptJob, StoreError> {
     let params_raw = storage.read_file(&job_params_path(&entry.job_id), MAX_JOB_PARAMS_RECORD_BYTES)?;
     let params = decode_job_params(&entry.job_id, &params_raw)?;
 
@@ -542,8 +590,60 @@ pub fn read_and_verify_job_inputs(storage: &dyn Storage, entry: &JournalEntry) -
     if Sha256Hex::of(body_bytes) != entry.body_sha256 {
         return Err(StoreError::IntegrityMismatch);
     }
+    let body = String::from_utf8(body_bytes.to_vec()).map_err(|_| StoreError::Corrupt)?;
 
-    Ok(params)
+    let JobParams { job_id, args, env, stdin, signed } = params;
+    let (secret_env, output_cap_bytes) = signed
+        .as_ref()
+        .map_or((Vec::new(), entry.output_cap_bytes), |part| (part.secret_env.clone(), part.output_cap_bytes));
+    let offer = FullOffer {
+        job_id,
+        created_ms: entry.created_ms,
+        expires_ms: entry.expires_ms,
+        timeout_s: entry.timeout_s,
+        output_cap_bytes,
+        script: Script {
+            interpreter: entry.interpreter,
+            body,
+            body_sha256: entry.body_sha256,
+            args,
+            env,
+            stdin: stdin.map(Bytes),
+            secret_env,
+        },
+    };
+    let signed = signed.map(|part| KeptSignature {
+        signature: JobSignature { statement: part.statement, salt: part.salt },
+        takes_back: part.takes_back,
+    });
+    Ok(KeptJob { offer, signed })
+}
+
+/// What a withdrawal of a waiting job's statement would say (`SI-71`). `None` when that was not kept, or cannot be read.
+#[must_use]
+pub fn read_takes_back(storage: &dyn Storage, job_id: &Id) -> Option<Withdrawn> {
+    let raw = storage.read_file(&job_params_path(job_id), MAX_JOB_PARAMS_RECORD_BYTES).ok()?;
+    decode_job_params(job_id, &raw).ok()?.signed?.takes_back
+}
+
+/// What the withdrawals say that were kept with jobs of which the journal knows nothing. That is every job that waited
+/// when the journal was lost (`PR-137`, `SI-71`).
+#[must_use]
+pub fn orphaned_statements(storage: &dyn Storage, journal: &JobJournal) -> Vec<Withdrawn> {
+    let dirs = storage.list_dir("jobs").unwrap_or_default();
+    let unknown = dirs.iter().filter_map(|name| Id::parse(name).ok()).filter(|job_id| journal.get(job_id).is_none());
+    unknown.filter_map(|job_id| read_takes_back(storage, &job_id)).collect()
+}
+
+/// Whether a waiting job is known to have been offered without a statement (`SI-72`). A file that cannot be read says
+/// nothing about it: that job ends when it would start.
+#[must_use]
+pub fn came_unsigned(storage: &dyn Storage, job_id: &Id) -> bool {
+    storage
+        .read_file(&job_params_path(job_id), MAX_JOB_PARAMS_RECORD_BYTES)
+        .ok()
+        .and_then(|raw| decode_job_params(job_id, &raw).ok())
+        .is_some_and(|params| params.signed.is_none())
 }
 
 /// Best-effort deletion of `jobs/<job_id>/params.bin` (`PR-144` item 4).
@@ -859,6 +959,11 @@ fn encode_job_params(params: &JobParams) -> Result<Vec<u8>, StoreError> {
     if let Some(stdin) = &params.stdin {
         obj.insert("stdin".to_owned(), Value::Str(b64_encode(stdin)));
     }
+    if let Some(signed) = &params.signed {
+        let bytes = json::encode(signed, KEPT_STATEMENT_BYTES).map_err(|_| StoreError::EncodeFailed)?;
+        let value = json::parse(&bytes, KEPT_STATEMENT_BYTES).map_err(|_| StoreError::EncodeFailed)?;
+        obj.insert("signed".to_owned(), value);
+    }
     let inner = json::to_canonical(&Value::Object(obj));
     seal_record(KIND_JOB_PARAMS, &inner, MAX_JOB_PARAMS_RECORD_BYTES)
 }
@@ -922,9 +1027,16 @@ fn decode_job_params(expected_job_id: &Id, raw: &[u8]) -> Result<JobParams, Stor
         Some(Value::Str(b64)) => Some(b64_decode(&b64, SCRIPT_STDIN_BYTES).map_err(|_| StoreError::Corrupt)?),
         Some(_) => return Err(StoreError::Corrupt),
     };
+    let signed: Option<KeptStatement> = match members.remove("signed") {
+        None => None,
+        Some(value) => Some(json::from_value(value).map_err(|_| StoreError::Corrupt)?),
+    };
+    if signed.as_ref().is_some_and(|part| part.output_cap_bytes > OUTPUT_CAP_BYTES) {
+        return Err(StoreError::Corrupt);
+    }
     if !members.is_empty() {
         return Err(StoreError::Corrupt);
     }
 
-    Ok(JobParams { job_id, args, env, stdin })
+    Ok(JobParams { job_id, args, env, stdin, signed })
 }

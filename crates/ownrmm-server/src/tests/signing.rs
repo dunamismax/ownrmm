@@ -109,25 +109,25 @@ impl Shop {
         .to_string()
     }
 
-    async fn prepare(&self, world: &World, cookie: &str) -> CreatedSigningRequest {
+    pub(super) async fn prepare(&self, world: &World, cookie: &str) -> CreatedSigningRequest {
         let body = self.body(&self.version, json!({ "SERVICE": "Spooler" }));
         let reply = world.call("POST", &self.path("signing-requests"), Some(cookie), Some(&body)).await;
         assert_eq!(reply.status, 201, "{}", reply.text());
         serde_json::from_slice(&reply.body).expect("a signing request")
     }
 
-    async fn state(&self, world: &World, cookie: &str, id: &Id) -> Option<SigningRequestState> {
+    pub(super) async fn state(&self, world: &World, cookie: &str, id: &Id) -> Option<SigningRequestState> {
         let reply = world.call("GET", &self.path(&format!("signing-requests/{id}")), Some(cookie), None).await;
         (reply.status == 200)
             .then(|| serde_json::from_slice::<SigningRequestInfo>(&reply.body).expect("a request").state)
     }
 
-    async fn cancel(&self, world: &World, cookie: &str, id: &Id) -> u16 {
+    pub(super) async fn cancel(&self, world: &World, cookie: &str, id: &Id) -> u16 {
         let path = self.path(&format!("signing-requests/{id}/cancel"));
         world.call("POST", &path, Some(cookie), Some("{}")).await.status
     }
 
-    async fn run(&self, world: &World, cookie: &str, id: &Id) -> Reply {
+    pub(super) async fn run(&self, world: &World, cookie: &str, id: &Id) -> Reply {
         world.call("POST", &self.path(&format!("signing-requests/{id}/run")), Some(cookie), Some("{}")).await
     }
 }
@@ -207,27 +207,33 @@ async fn approve(world: &World, admin: &Account, tenant: &Id, version: &Id, appr
     tx.commit().await.expect("commit");
 }
 
-async fn open(world: &World, code: &str) -> Reply {
+pub(super) async fn open(world: &World, code: &str) -> Reply {
     world.call("POST", "/api/v1/signing/open", None, Some(&json!({ "code": code }).to_string())).await
 }
 
-async fn opened(world: &World, code: &str) -> SigningRequest {
+pub(super) async fn opened(world: &World, code: &str) -> SigningRequest {
     let reply = open(world, code).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
     serde_json::from_slice(&reply.body).expect("a request")
 }
 
-fn secrets() -> BTreeMap<String, String> {
+pub(super) fn secrets() -> BTreeMap<String, String> {
     BTreeMap::from([("PASSWORD".to_owned(), "hunter22-secret".to_owned())])
 }
 
-fn sign(view: &SigningRequest, code: &str, by: u8, at_ms: u64, secrets: BTreeMap<String, String>) -> SignedRequest {
+pub(super) fn sign(
+    view: &SigningRequest,
+    code: &str,
+    by: u8,
+    at_ms: u64,
+    secrets: BTreeMap<String, String>,
+) -> SignedRequest {
     let salts: Vec<_> = (0..view.targets.len()).map(|n| SecretSalt(FixedBytes([n as u8 + 1; 32]))).collect();
     let code = SigningCode::parse(code).expect("a code");
     view.sign(&key(KeyFamily::Operator, by), &code, at_ms, secrets, &salts).expect("signed")
 }
 
-async fn submit(world: &World, signed: &SignedRequest) -> (u16, String) {
+pub(super) async fn submit(world: &World, signed: &SignedRequest) -> (u16, String) {
     let body = serde_json::to_string(signed).expect("json");
     let reply = world.call("POST", "/api/v1/signing/submit", None, Some(&body)).await;
     (reply.status, if reply.status >= 400 { error_code(&reply) } else { String::new() })

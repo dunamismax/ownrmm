@@ -18,7 +18,7 @@ use axum::http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use ownrmm_db::{
-    CommitInventoryInput, CommitInventoryOutcome, CommitPatchReportInput, CommitPatchReportOutcome,
+    ClaimedOffer, CommitInventoryInput, CommitInventoryOutcome, CommitPatchReportInput, CommitPatchReportOutcome,
     CommitPolicyReportInput, CommitPolicyReportOutcome, CommitTrustReportOutcome, ConfirmUninstallInput,
     ConfirmUninstallOutcome, DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState, DuplicateIdentityEvent,
     DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold,
@@ -42,8 +42,8 @@ use ownrmm_proto::inventory::{
     InventoryRejectReason, InventorySection, InventorySectionData, SectionAssembler,
 };
 use ownrmm_proto::job::{
-    AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, START_GRANT_FEATURE,
-    StartRequest,
+    AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, SIGNED_JOB_FEATURE,
+    START_GRANT_FEATURE, SignedOffer, StartRequest,
 };
 use ownrmm_proto::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES};
 use ownrmm_proto::patch::{PatchAckStatus, PatchRejectReason, PatchReport, PatchReportAck};
@@ -377,6 +377,10 @@ struct AuthenticatedCtx {
     job_wake: Arc<Notify>,
     policy_wake: Arc<Notify>,
     trust_wake: Arc<Notify>,
+    /// What the device said last on this connection about signed-script mode.
+    trust_reported: Option<TrustReportFrame>,
+    /// Whether the device is left alone because it could not judge a job yet (`PR-204`, item 2), and not because it was busy.
+    waits_to_judge: bool,
     effective_limits: EffectiveLimits,
     _registration: RegistrationGuard,
 }
@@ -774,6 +778,8 @@ async fn run_handshake(
         job_wake,
         policy_wake: registered.policy_wake,
         trust_wake: registered.trust_wake,
+        trust_reported: None,
+        waits_to_judge: false,
         effective_limits,
         _registration: registration,
     })
@@ -1190,7 +1196,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                 }
             }
             () = ctx.job_wake.notified(), if !ctx.agent_removed && hello_received && negotiated_features.contains(START_GRANT_FEATURE) && !state.scheduler.is_quarantined() => {
-                match dispatch_device_jobs(state, &ctx, ws, pending, &mut send_seq).await {
+                match dispatch_device_jobs(state, &ctx, ws, pending, &mut send_seq, &negotiated_features).await {
                     JobStep::Continue => {}
                     JobStep::CloseRevoked => {
                         close_with(ws, close::REVOKED, "revoked").await;
@@ -1693,7 +1699,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         AgentFrame::JobAck(ack) => {
                             match handle_job_ack(
                                 state,
-                                &ctx,
+                                &mut ctx,
                                 ws,
                                 &mut send_seq,
                                 &mut errors_sent,
@@ -2038,7 +2044,17 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         AgentFrame::TrustReport(report) => {
                             match handle_trust_report(state, &mut ctx, &report).await {
                                 // Not answered (PR-202). It may show that the PC needs the list.
-                                TrustReportStep::Stored => ctx.trust_wake.notify_one(),
+                                TrustReportStep::Stored => {
+                                    ctx.trust_wake.notify_one();
+                                    // PR-204, item 2: what it could not judge before it may judge now, if it says
+                                    // something else than before.
+                                    let changed = ctx.trust_reported.as_ref() != Some(&*report);
+                                    ctx.trust_reported = Some(*report);
+                                    if changed && std::mem::take(&mut ctx.waits_to_judge) {
+                                        state.channels.clear_busy_for_session(&ctx.device_id, &ctx.session_id);
+                                        ctx.job_wake.notify_one();
+                                    }
+                                }
                                 TrustReportStep::ErrorNotAllowed => {
                                     if !send_error_bounded(
                                         ws,
@@ -3925,6 +3941,16 @@ async fn await_startup_expiry(state: &Arc<Shared>, ctx: &AuthenticatedCtx, pendi
     }
 }
 
+/// A claimed job as this connection's agent may read it (`PR-203`, item 1): with what was signed only where both sides
+/// speak the feature, so that no agent is given a signature that it would not look at.
+fn full_offer(claimed: ClaimedOffer, features: &BTreeSet<String>) -> ServerFrame {
+    let ClaimedOffer { job_id: _, offer, signature } = claimed;
+    ServerFrame::JobOffer(match signature.filter(|_| features.contains(SIGNED_JOB_FEATURE)) {
+        Some(signature) => JobOffer::Signed(Box::new(SignedOffer { offer, signature })),
+        None => JobOffer::Full(Box::new(offer)),
+    })
+}
+
 /// Reads and writes reconnect work in `PR-156` item 4 order: owed cancels, then reminders, then full offers
 /// (only when `job.start-grant` is negotiated and the server is not quarantined, `PR-145`, `PR-149`).
 async fn replay_after_hello(
@@ -4021,7 +4047,7 @@ async fn replay_after_hello(
                 &ctx.effective_limits,
                 send_seq,
                 None,
-                ServerFrame::JobOffer(JobOffer::Full(Box::new(claimed.offer))),
+                full_offer(claimed, negotiated_features),
                 state.bounds.channel_write_timeout,
             )
             .await
@@ -4044,6 +4070,7 @@ async fn replay_sent_offers_only(
     ws: &mut ServerWs<Stream>,
     pending: &Pending,
     send_seq: &mut u64,
+    features: &BTreeSet<String>,
 ) -> JobStep {
     let mut tx = match ctx.scope.begin_read(&state.db).await {
         Ok(tx) => tx,
@@ -4068,21 +4095,17 @@ async fn replay_sent_offers_only(
     if !work.unreadable_sent.is_empty() {
         scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &work.unreadable_sent).await;
     }
-    for claimed in work.sent_offers {
+    // MT-166, item 5: the reminders too, or a job that is not offered any more would keep its place on the device.
+    let reminders = work.reminders.into_iter().map(|one| ServerFrame::JobOffer(JobOffer::Reminder(one)));
+    let offers = work.sent_offers.into_iter().map(|claimed| full_offer(claimed, features));
+    for frame in reminders.chain(offers) {
         if ctx.signal.current().is_some() || pending.is_closing() {
             state.channels.request_sent_replay(&ctx.device_id);
             return JobStep::Continue;
         }
-        if send_server_frame(
-            ws,
-            &ctx.effective_limits,
-            send_seq,
-            None,
-            ServerFrame::JobOffer(JobOffer::Full(Box::new(claimed.offer))),
-            state.bounds.channel_write_timeout,
-        )
-        .await
-        .is_err()
+        if send_server_frame(ws, &ctx.effective_limits, send_seq, None, frame, state.bounds.channel_write_timeout)
+            .await
+            .is_err()
         {
             state.channels.request_sent_replay(&ctx.device_id);
             return JobStep::Closed;
@@ -4099,6 +4122,7 @@ async fn dispatch_device_jobs(
     ws: &mut ServerWs<Stream>,
     pending: &Pending,
     send_seq: &mut u64,
+    features: &BTreeSet<String>,
 ) -> JobStep {
     if state.scheduler.is_quarantined() {
         return JobStep::Continue;
@@ -4107,7 +4131,7 @@ async fn dispatch_device_jobs(
         return JobStep::Continue;
     }
     if state.channels.take_sent_replay(&ctx.device_id, &ctx.session_id) {
-        let step = replay_sent_offers_only(state, ctx, ws, pending, send_seq).await;
+        let step = replay_sent_offers_only(state, ctx, ws, pending, send_seq, features).await;
         if !matches!(step, JobStep::Continue) || ctx.signal.current().is_some() || pending.is_closing() {
             return step;
         }
@@ -4213,7 +4237,7 @@ async fn dispatch_device_jobs(
             &ctx.effective_limits,
             send_seq,
             None,
-            ServerFrame::JobOffer(JobOffer::Full(Box::new(item.offer))),
+            full_offer(item, features),
             state.bounds.channel_write_timeout,
         )
         .await
@@ -4230,7 +4254,7 @@ async fn dispatch_device_jobs(
 #[expect(clippy::too_many_arguments, reason = "keeps per-connection job.ack handler state explicit")]
 async fn handle_job_ack(
     state: &Arc<Shared>,
-    ctx: &AuthenticatedCtx,
+    ctx: &mut AuthenticatedCtx,
     ws: &mut ServerWs<Stream>,
     send_seq: &mut u64,
     errors_sent: &mut VecDeque<u64>,
@@ -4321,7 +4345,8 @@ async fn handle_job_ack(
                 state.delivery.request_fanout();
             }
             match ack {
-                JobAck::Refused { reason: AckReason::Busy, .. } => {
+                JobAck::Refused { reason: AckReason::Busy, .. } | JobAck::Unauthorized { passes: true, .. } => {
+                    ctx.waits_to_judge = matches!(ack, JobAck::Unauthorized { .. });
                     state.channels.set_busy_until(
                         &ctx.device_id,
                         &ctx.session_id,
@@ -4348,18 +4373,14 @@ async fn handle_job_ack(
         }
         JobAckOutcome::Expired
         | JobAckOutcome::Refused { .. }
+        | JobAckOutcome::Unauthorized
         | JobAckOutcome::Lost
         | JobAckOutcome::Finalized { .. } => {
             if let Err(err) = tx.commit().await {
                 state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                 return JobStep::CloseGoingAway;
             }
-            let ack_job_id = match ack {
-                JobAck::Accepted { job_id, .. } | JobAck::Duplicate { job_id, .. } | JobAck::Refused { job_id, .. } => {
-                    job_id
-                }
-            };
-            state.output_hub.notify_job_ended(ctx.scope.tenant(), ack_job_id);
+            state.output_hub.notify_job_ended(ctx.scope.tenant(), ack.job_id());
             // Slot freed: wake dispatch only if neither `busy` nor `journal_full` backoff is active
             // (`PR-76` clears `busy` on `job.result` or after 5 minutes; `PR-145` clears `journal_full` after 5 minutes).
             let _ = state.channels.wake_device(&ctx.device_id);

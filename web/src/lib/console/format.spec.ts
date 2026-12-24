@@ -151,6 +151,10 @@ describe('console formatters (P1.8c)', () => {
 		expect(jobStateDescription('refused', { refusal_reason: 'unsupported' })).toContain(
 			'unsupported'
 		);
+		// MT-167: an end that the check on the PC decided is not the end that the state's name suggests.
+		expect(jobStateDescription('interrupted', { check_reason: 'already_used' })).toContain(
+			'did not run it'
+		);
 		expect(jobStateDescription('lost', { restore_lost_ms: 1 })).toContain('restore quarantine');
 		expect(jobStateDescription('lost')).toContain('PR-139');
 

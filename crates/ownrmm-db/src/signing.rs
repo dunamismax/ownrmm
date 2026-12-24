@@ -36,16 +36,16 @@ pub struct TenantSigningSettings {
 
 /// What a job was signed with, stored beside it (`SI-51`, item 3).
 #[derive(Clone, PartialEq, Eq)]
-pub struct JobSignature {
+pub struct SealedSignature {
     /// The statement's envelope, as text.
     pub statement: String,
     /// The sealed salt of its secret parameters, when it has any ([`seal_statement_salt`]).
     pub salt_sealed: Option<Sealed>,
 }
 
-impl fmt::Debug for JobSignature {
+impl fmt::Debug for SealedSignature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("JobSignature")
+        f.debug_struct("SealedSignature")
             .field("statement_bytes", &self.statement.len())
             .field("has_salt", &self.salt_sealed.is_some())
             .finish()
@@ -53,7 +53,7 @@ impl fmt::Debug for JobSignature {
 }
 
 /// The signature of each job of one request, by the job's identifier.
-pub type JobSignatures = BTreeMap<Id, JobSignature>;
+pub type JobSignatures = BTreeMap<Id, SealedSignature>;
 
 /// Seals a statement's salt for its job (`SI-18`, `PR-144`).
 ///
@@ -150,9 +150,32 @@ impl TenantTx {
         Ok(())
     }
 
+    /// Writes whether the tenant requires signatures (`MT-166`). The caller holds the tenant's row exclusively, has read
+    /// [`TenantTx::tenant_signing`] under it, and writes the audit entry.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] without the tenant's row, or a database error.
+    pub async fn require_signatures(&mut self, required: bool, now_ms: u64) -> Result<(), Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        self.held.take(Place::TenantSettings, self.tenant, Hold::Exclusive)?;
+        sqlx::query!(
+            r#"UPDATE app.tenant_settings
+               SET signed_script_mode = $2,
+                   updated_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+               WHERE tenant_id = $1 AND id = $1"#,
+            self.tenant,
+            required,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
     /// Puts a signature beside a job that this transaction has just inserted. No lock is noted: nobody can wait for a
     /// row that is not committed (`MT-95`, "Rows of one kind").
-    pub(crate) async fn store_job_signature(&mut self, job: &Id, signature: &JobSignature) -> Result<(), Error> {
+    pub(crate) async fn store_job_signature(&mut self, job: &Id, signature: &SealedSignature) -> Result<(), Error> {
         let version = signature
             .salt_sealed
             .as_ref()

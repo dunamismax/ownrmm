@@ -378,6 +378,16 @@ impl<'a> Pc<'a> {
         self.keys.filter(|keys| keys.is_under(self.anchor)).ok_or(Refusal::NoKeyList)
     }
 
+    /// Rows 1 to 3 of `SI-30` alone: whether anything can be judged now. What they refuse can pass (`SI-41`), and none of
+    /// them looks at the job, so a job that waits need not be read (`SI-68`).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NoKeyList`], [`Refusal::NoTime`] or [`Refusal::KeyListExpired`].
+    pub fn can_judge(&self) -> Result<(), Refusal> {
+        self.keys_in_force().map(|_| ())
+    }
+
     /// Rows 1 to 3 of `SI-30`: a key list, a time, and that the list has not ended.
     pub(super) fn keys_in_force(&self) -> Result<&'a KeyList, Refusal> {
         let keys = self.list_in_force()?;

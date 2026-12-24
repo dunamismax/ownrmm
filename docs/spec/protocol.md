@@ -309,6 +309,7 @@ A job is one thing the server asks one device to do. In v1 the only kind is `scr
   | `script` | see PR-71 |
   | `reminder` | `true` in a reminder (PR-136), which carries no `script` |
   | `received` | in a reminder only: how many output bytes the server has stored for this job |
+  | `statement`, `salt` | with a signed job only, and never in a reminder: PR-203 |
 
 - **PR-71.** The `script` object:
 
@@ -338,9 +339,9 @@ A job is one thing the server asks one device to do. In v1 the only kind is `scr
 - **PR-74.** On `job.offer` the agent answers with one `job.ack`, by the first rule that applies:
   1. *Known.* The `job_id` is in the journal: `{"job_id", "accepted": true, "duplicate": true, "state": ...}`. The agent does not start it again, whatever its state.
   2. *Reminder.* The offer is a reminder (PR-136) and the `job_id` is not in the journal: `{"job_id", "accepted": false, "reason": "unknown"}`. The agent never starts a job from a reminder.
-  3. *Refused.* `{"job_id", "accepted": false, "reason": ...}` with `reason` one of: `expired` (the PR-53 estimate is at or past `expires_ms`), `unsupported` (the kind or interpreter is not available on this machine, or the connection does not carry the start grant, PR-149), `invalid` (a limit of PR-70, PR-71 or PR-135 is broken, an `env` name is one that PR-150 reserves, `secret_env` breaks PR-144, `body_sha256` is not the hash of `body`, `expires_ms` is not after `created_ms` or is more than 30 days after it, or `expires_ms` is more than 30 days and 60 seconds after the server's time, PR-146), `busy` (PR-76), or `journal_full`. Where more than one applies, a reason that ends the job (`expired`, `unsupported`, `invalid`) is given before one that leaves it queued (`busy`, `journal_full`); among the three that end it, the agent gives whichever it finds first, and the job ends either way. A refused job is not written to the journal.
+  3. *Refused.* `{"job_id", "accepted": false, "reason": ...}` with `reason` one of: `expired` (the PR-53 estimate is at or past `expires_ms`), `unsupported` (the kind or interpreter is not available on this machine, or the connection does not carry the start grant, PR-149), `invalid` (a limit of PR-70, PR-71 or PR-135 is broken, an `env` name is one that PR-150 reserves, `secret_env` breaks PR-144, `body_sha256` is not the hash of `body`, `expires_ms` is not after `created_ms` or is more than 30 days after it, or `expires_ms` is more than 30 days and 60 seconds after the server's time, PR-146), `busy` (PR-76), or `journal_full`. Where more than one applies, a reason that ends the job (`expired`, `unsupported`, `invalid`) is given before one that leaves it queued (`busy`, `journal_full`); among the three that end it, the agent gives whichever it finds first, and the job ends either way. A refused job is not written to the journal. In signed-script mode two more reasons say that the check of the signature refused it, `unauthorized` and `not_ready`: PR-204.
   4. *Accepted.* The agent writes the job to the journal as `accepted`, and only after that write is durable sends `{"job_id", "accepted": true}`. PR-147 must also allow the start.
-- **PR-75.** A job is *acknowledged* when the server has recorded a `job.ack` for it with `accepted: true`, or accepted its first status, output or result (PR-144) or its request for a start grant (PR-147); a refusal with `busy` or `journal_full` does not acknowledge it. The server sends a full offer only for an eligible unacknowledged job (PR-145 to PR-148), and sends it again after every reconnect until the job is acknowledged or a result for it is stored. Because of rule 1 of PR-74, an offer that is repeated because the first `job.ack` was lost cannot start the job twice.
+- **PR-75.** A job is *acknowledged* when the server has recorded a `job.ack` for it with `accepted: true`, or accepted its first status, output or result (PR-144) or its request for a start grant (PR-147); a refusal with `busy`, `journal_full` or `not_ready` does not acknowledge it. The server sends a full offer only for an eligible unacknowledged job (PR-145 to PR-148), and sends it again after every reconnect until the job is acknowledged or a result for it is stored. Because of rule 1 of PR-74, an offer that is repeated because the first `job.ack` was lost cannot start the job twice.
 - **PR-136.** *Reminders.* For a job that the agent has acknowledged and that has no final state (PR-77, PR-139), and for a job that PR-148 still has to resolve (one cancelled after it was sent, or one ended by a restore), the server sends after each `hello` a **reminder**: a `job.offer` with `job_id`, `expires_ms`, `reminder: true` and `received`, and no `script`. The agent answers from its journal (PR-74, rule 1) and continues the job's output and result; if its journal entry is already final it sends the `job.result` again (PR-148). If the job is not in its journal it answers `unknown` (rule 2) and the server makes the job `lost`, or leaves it as it is if it already has a final state. A full script is thus sent only for a job nobody has acknowledged, and a reminder never authorizes a start.
 - **PR-76.** The agent holds at most 4 jobs that are accepted and not final, runs at most 2 of them at once and queues the rest; a job whose start it has asked for holds one of those two places until its attempt is spent (PR-153); it answers `busy` to an offer beyond that, whatever the server believes. The server offers no more than 4 to one device, and after a `busy` it offers the job again when a result arrives from that device or after 5 minutes.
 - **PR-77.** A job's states on the agent: `accepted` → `running` → one final state:
@@ -367,6 +368,7 @@ A job is one thing the server asks one device to do. In v1 the only kind is `scr
   | `output_bytes` | how many bytes of output the job produced in all |
   | `output_kept_bytes` | how many of them the agent kept, up to the cap |
   | `output_sha256` | SHA-256 of the kept bytes, in the order of [section 11](#11-output) |
+  | `check` | in signed-script mode only: why the check of the signature ended the job (PR-205) |
 
 - **PR-80.** The server stores the result, writes the audit entry in the same transaction, and answers `job.result_ack` `{"job_id"}`. The agent keeps the result in its offline cache until it has that answer, and sends it again after every reconnect until then. A `job.result` for a job that is not this device's, whether the job exists or not, and one for a job that already holds a result from the agent, gets the same `job.result_ack` and changes nothing; the first of these also counts against the `error` limit of section 16. An agent can thus always clear its cache, and learns nothing about any job but its own.
 - **PR-81.** The agent removes a journal entry only when both are true: its result has been acknowledged, and the server's time has reached its `expires_ms` (PR-146). Until then a repeated offer finds it (PR-74, rule 1), even one from a server that was restored from an older backup. A journal that is full refuses new jobs with `journal_full`; it never forgets an entry to make room. The server therefore gives a job no longer a life than it needs (a scheduled job's expiry is its next run at most, `P2.7`), and raises an alert on `journal_full`.
@@ -438,8 +440,8 @@ Written on 2026-12-13 (`P1.4a`) from PR-145 to PR-149, which say what these rule
 
   | State | What it means | What moves it on |
   | --- | --- | --- |
-  | `queued` | the job exists, and the device does not hold it: no full offer of it has been written to a connection, or the last one was answered `busy` or `journal_full` | the claim that marks it `sent` commits (MT-42), and only then is the full offer written |
-  | `sent` | a claim has committed and a full offer was written to a connection of its device, or was about to be, and nothing has acknowledged it. The agent may hold it | `job.ack` with `accepted: true`: `acknowledged`. `busy` or `journal_full`: back to `queued`. `expired`: `expired`. `unsupported` or `invalid`: `refused`. A `job.start_request` that is granted: `granted` |
+  | `queued` | the job exists, and the device does not hold it: no full offer of it has been written to a connection, or the last one was answered `busy`, `journal_full` or `not_ready` (PR-204) | the claim that marks it `sent` commits (MT-42), and only then is the full offer written |
+  | `sent` | a claim has committed and a full offer was written to a connection of its device, or was about to be, and nothing has acknowledged it. The agent may hold it | `job.ack` with `accepted: true`: `acknowledged`. `busy`, `journal_full` or `not_ready`: back to `queued`. `expired`: `expired`. `unsupported`, `invalid` or `unauthorized`: `refused`. A `job.start_request` that is granted: `granted` |
   | `acknowledged` | PR-75, with no grant recorded. The agent holds it and has not started it | a `job.start_request` that is granted: `granted` |
   | `granted` | a start grant is recorded (PR-153). Whether a process exists is the agent's to say | an accepted `job.status` or `job.output`: `running`. A `job.ack` marked `duplicate` with the state `running` does not move it (PR-83) |
   | `running` | the agent said the process started | a result |
@@ -663,7 +665,7 @@ These are named here so that v1 leaves room for them. Each is specified, as a fe
 | Compliance and drift reports | `P2.1`, `P2.4a` | compiled and source policy document format in `P2.1a` (PR-168 to PR-172); feature `policy.report.v1` (`policy.report`, `policy.report_ack`) and policy delivery/ack state machine in `P2.4a` (PR-173 to PR-177) |
 | Metrics beyond the heartbeat | `P2.6` | bounded Windows Event Log checkpoints specified in `P2.6c` as feature `event-log.v1` (`event_log.report`, `event_log.report_ack`; PR-178 to PR-181 and [alerting.md](alerting.md), `AL-12`) |
 | Interactive terminal | `P4.3` | specified in `P4.3a` as feature `terminal.v1` (PR-196 to PR-199 and [terminal.md](terminal.md)); no transcript is kept (Q-11) |
-| Signed-script mode | `P4.6` | the payloads and the check, specified in `P4.6a` ([signed-intent.md](signed-intent.md), `SI-n`). Their frames come with `P4.6b1` and `P4.6c` |
+| Signed-script mode | `P4.6` | the payloads and the check, specified in `P4.6a` ([signed-intent.md](signed-intent.md), `SI-n`). Their frames are PR-200 to PR-202, and the members of a signed job PR-203 to PR-205 |
 | Update rollout and rollback | `P4.5` | the manifest and its checks (section 13) |
 
 - **PR-143.** Two requirements bind signed-script mode before `P4.6` specifies the rest, because without them the mode protects nothing (D-13):
@@ -1555,3 +1557,25 @@ Paired with [signed-intent.md](signed-intent.md) (SI-4 to SI-14, SI-21, SI-38, S
   | `change_serial` | the highest serial of a trust change that the PC has accepted, 0 to 2^53 − 1. Absent with `unreadable` |
 
   A report is the PC's word about itself, as `hello` is (PR-66). The server uses it to decide what to show and what to send, and never to decide what a PC may be sent to run.
+
+## Signed jobs · 2026-12-23 (`P4.6c`)
+
+Paired with [signed-intent.md](signed-intent.md#19-the-check-as-it-is-built) (SI-15 to SI-34, SI-41, SI-65 to SI-73), which says what is judged and when. There is no new frame. `job.offer`, `job.ack` and `job.result` each gain members, and without them each has the bytes it had.
+
+- **PR-203.** *Feature `signed-job.v1`, and what a signed job carries.* An agent announces it whether or not its PC is in the mode. It means: this agent reads the two members below, and checks them if its PC is in the mode.
+
+  | Member of a full `job.offer` | Value |
+  | --- | --- |
+  | `statement` | the operator's statement (SI-15), an envelope (PR-23) |
+  | `salt` | the salt of its secret parameters (SI-18), base64url: exactly 32 bytes. There is none without a `statement` |
+
+  1. The server sends the two only where both sides announced the feature. To any other agent it sends the job without them, which is the frame that agent has always read. **So an older agent is never given a signature that it would not look at.** It is not counted as contained (SI-38). If its PC is in the mode, it refuses (SI-61).
+  2. An agent outside the mode keeps them with the job (SI-66) and judges nothing.
+  3. **What a PC in the mode enforces does not depend on the feature** (as PR-200, item 3). It judges the members if they are there, whoever announced what, and an offer without a `statement` is `unsigned`.
+  4. A member that is `null` or of the wrong form, a `salt` without a `statement`, and either of them in a reminder make the offer `invalid`. A statement that has the form of an envelope and is no good is for the check to refuse.
+  5. An offer with both is still at most 1 MiB. The server counts 49,280 bytes for them, which is a statement of the largest size (SI-15) and its salt, before it stores a script, prepares a signing request or makes a signed job (PR-71). A script that would fit only without a signature is refused there.
+  6. `salt` is a secret as the values are (PR-144). `Debug` shows neither its bytes nor the statement's.
+- **PR-204.** *Refused by the check, at the offer.* `{"job_id", "accepted": false, "reason", "check", "detail"}`. `reason` is `unauthorized` when the refusal is final, and `not_ready` when it can pass (SI-41, SI-67). `check` is a reason of SI-30 or `no_record` (SI-67), and `detail` the clock or the member it is about, if there is one. Both are names in the form of PR-201, so a later one needs no feature. With any other `reason` neither is there. They name no value.
+  1. The agent uses the two reasons only on a connection with the feature. On any other it answers `unsupported` for `unauthorized` and `busy` for `not_ready`, which mean the same to a server for what it does next.
+  2. *The server* ends a `sent` job as `refused` on `unauthorized`, and keeps `check` and `detail` with it. On `not_ready` it puts the job back to `queued` as after `busy` (PR-155), erases nothing and keeps no reason, and offers it again after 5 minutes, or as soon as the PC sends a `trust.report` that says something else than its last one on this connection. A wait that `busy` began goes on. Neither acknowledges the job (PR-75).
+- **PR-205.** *Ended by the check, later.* A `job.result` of a job that the check ended after it was accepted (SI-41) has the member `check`: `{"reason", "detail"}`, in the same form. Its `state` is that of SI-41, and `started_ms` is `null`. A receiver that does not know the member ignores it (PR-12), so it needs no feature. A `check` beside a `started_ms` makes the frame invalid. If the server has seen the job start by another frame, it stores the result and leaves the `check` out.

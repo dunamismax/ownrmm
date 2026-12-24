@@ -86,6 +86,8 @@ const JOB: JobInfo = {
 	result_received_ms: null,
 	restore_lost_ms: null,
 	refusal_reason: null,
+	check_reason: null,
+	check_detail: null,
 	output_bytes: null,
 	agent_output_sha256: null
 };

@@ -474,8 +474,11 @@ pub struct ProcessSpec {
     pub job_id: Id,
     /// Interpreter to invoke from its fixed absolute path (`PR-138`).
     pub interpreter: Interpreter,
-    /// Relative path to the script file written inside the agent's protected job directory (`PR-72`).
+    /// Relative path to the script file inside the agent's protected job directory (`PR-72`). It names the directory: the
+    /// text that runs is [`Self::body`].
     pub script_rel_path: String,
+    /// The script's text, as it was judged (`SI-65`). The file that the interpreter reads is written from it.
+    pub body: String,
     /// Positional arguments (empty for `powershell`/`cmd` on Windows, `PR-135`).
     pub args: Vec<String>,
     /// Environment variables to overlay onto the backend's fixed base environment (`PR-138`, `PR-150`).
@@ -494,6 +497,7 @@ impl fmt::Debug for ProcessSpec {
             .field("job_id", &self.job_id)
             .field("interpreter", &self.interpreter)
             .field("script_rel_path", &self.script_rel_path)
+            .field("body_bytes", &self.body.len())
             .field("args_count", &self.args.len())
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("stdin_bytes", &self.stdin.as_ref().map(Vec::len))

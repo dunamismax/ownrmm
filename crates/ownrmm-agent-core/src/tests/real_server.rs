@@ -1309,6 +1309,12 @@ impl AgentDriver for RealFsSimDriver {
     fn processes(&mut self) -> &mut dyn ProcessRunner {
         self.inner.processes()
     }
+    fn trust_text(&self) -> crate::trust::TrustText {
+        self.inner.trust_text()
+    }
+    fn set_trust_text(&self, text: &crate::trust::TrustText) -> Result<(), crate::os::StorageError> {
+        self.inner.set_trust_text(text)
+    }
     fn hostname(&self) -> String {
         self.inner.hostname()
     }
@@ -3703,4 +3709,164 @@ fn pr_191_to_pr_193_a_real_server_confirms_what_a_scan_found_and_a_restarted_age
         next.sequence,
         sent.sequence
     );
+}
+
+/// Runs `agent` against the harness's server until `done`, and gives it back with its driver.
+fn run_agent_until(
+    harness: &RealServerHarness,
+    mut agent: AgentLoop,
+    mut driver: RealFsSimDriver,
+    what: &str,
+    done: &dyn Fn() -> bool,
+) -> (AgentLoop, RealFsSimDriver) {
+    let stop = Arc::clone(&driver.inner.shutdown_requested);
+    let mut transport = harness.agent_transport();
+    let running = thread::spawn(move || {
+        agent.run(&mut driver, &mut transport);
+        (agent, driver)
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // Slowly enough for the server's limit on an operator's requests.
+    while !done() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(250));
+    }
+    let reached = done();
+    stop.store(true, Ordering::SeqCst);
+    let (agent, driver) = running.join().expect("the agent's thread");
+    driver.inner.shutdown_requested.store(false, Ordering::SeqCst);
+    assert!(reached, "{what}: {:?}", driver.inner.log.events());
+    (agent, driver)
+}
+
+/// `P4.6c1`: from the operator's signature to the result, with the real server, its database and the real agent loop.
+#[test]
+fn si_29_si_34_mt_166_pr_203_a_real_server_delivers_what_was_signed_and_makes_nothing_unsigned() {
+    use ownrmm_proto::api::{CreatedScript, CreatedSigningRequest, DeviceSignedModeInfo};
+    use ownrmm_proto::intent::{
+        Containment, KeyEntry, KeyListDraft, KeyListFile, SecretSalt, SigningCode, SigningRequest, TrustAnchor,
+    };
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+    let call = |method: &str, path: &str, cookie: Option<&str>, body: &str| {
+        let body = (method != "GET").then_some(body.as_bytes());
+        operator_request(harness.operator_addr, method, path, cookie, body)
+    };
+    let cookie = Some(harness.session_cookie.as_str());
+    let tenant = harness.create_tenant("P46c Signed Scripts").id;
+    let site = harness.create_site(&tenant, "Lab Site");
+    let token = harness.create_enrollment_token(&tenant, &site.id, 1);
+
+    // The root key, the operator's key, and a list that names it.
+    let root = SigningKey::from_seed(KeyFamily::TenantRoot, &[1; 32]);
+    let operator = SigningKey::from_seed(KeyFamily::Operator, &[2; 32]);
+    let anchor = TrustAnchor::new(tenant.clone(), root.public_key(), 1).expect("an anchor");
+    let now_ms = SystemWallClock.unix_ms();
+    let draft = KeyListDraft {
+        tenant_id: tenant.clone(),
+        serial: 1,
+        signed_ms: now_ms,
+        expires_ms: now_ms + 90 * 86_400_000,
+        keys: vec![KeyEntry::for_scripts(&operator.public_key(), "Ada")],
+    };
+    let file = KeyListFile::new(anchor.clone(), draft.sign(&root).expect("a list")).expect("a file");
+    let file = BTreeMap::from([("file", file.to_text().expect("text"))]);
+    let file = String::from_utf8(json::encode(&file, 65_536).expect("json")).expect("text");
+    let body = file.replacen('{', r#"{"replace_root":false,"#, 1);
+    let stored = call("PUT", &format!("/api/v1/tenants/{tenant}/signing"), cookie, &body);
+    assert_eq!(stored.status, 200, "{}", String::from_utf8_lossy(&stored.body));
+
+    // A PC that joined with its installation.
+    let state_dir = TempDir::new("ownrmm-p46c-real");
+    let open_driver = || {
+        let driver = RealFsSimDriver::new(state_dir.path.clone(), "RECEPTION-1");
+        driver.set_trust_text(&crate::trust::TrustText::Line(anchor.to_string())).expect("a configuration");
+        driver
+    };
+    let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg.poll_slice_ms = 20;
+    let mut driver = open_driver();
+    crate::trust::TrustRecord::joining(anchor.clone(), None, None, 0)
+        .write(driver.storage(), driver.rng(), 0)
+        .expect("a record");
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&token.token).expect("a token"));
+    let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("an agent");
+    let mut transport = harness.agent_transport();
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::Enrolled(_)));
+    let IdentityState::Enrolled { device_id: device, .. } = agent.store().identity().clone() else {
+        panic!("not enrolled");
+    };
+    let state = || {
+        let reply = call("GET", &format!("/api/v1/tenants/{tenant}/devices/{device}/signed-mode"), cookie, "");
+        json::decode::<DeviceSignedModeInfo>(&reply.body, 4096).expect("a state").state
+    };
+
+    // Outside the setting the server sends what nobody signed, and the PC refuses it.
+    let unsigned = harness.run_adhoc_job(&tenant, &device, "Write-Output unsigned").jobs[0].id.clone();
+    let (agent, driver) = run_agent_until(&harness, agent, driver, "it is contained and has refused", &|| {
+        state() == Containment::Contained && harness.get_job(&tenant, &unsigned).summary.state == JobState::Refused
+    });
+    let refused = harness.get_job(&tenant, &unsigned);
+    assert_eq!(refused.check_reason.as_deref(), Some("unsigned"), "MT-167");
+    assert_eq!(driver.inner.processes.launch_counts.values().sum::<u64>(), 0);
+
+    // With it, the server makes no such job at all (SI-34).
+    let mode = format!("/api/v1/tenants/{tenant}/signed-mode");
+    assert_eq!(call("PUT", &mode, cookie, r#"{"required":true}"#).status, 200);
+    let ad_hoc = format!(
+        r#"{{"request_id":"{}","device_ids":["{device}"],"interpreter":"powershell","body":"whoami","args":[],"env":{{}},"secret_env":[],"stdin":null,"timeout_s":30,"output_cap_bytes":1000,"expires_in_s":3600}}"#,
+        random_uuid()
+    );
+    let reply = call("POST", &format!("/api/v1/tenants/{tenant}/jobs/ad-hoc"), cookie, &ad_hoc);
+    assert_eq!(reply.status, 409, "{}", String::from_utf8_lossy(&reply.body));
+    assert!(contains_subslice(&reply.body, b"signature_required"));
+
+    // The operator signs a library script with a secret, and the console starts it.
+    let script = r#"{"name":"Restart","description":"","interpreter":"powershell","body":"Restart-Service $env:SERVICE","parameters":[{"name":"SERVICE","type":"string","required":true,"secret":false},{"name":"PASSWORD","type":"string","required":true,"secret":true}],"os_families":["windows"],"timeout_s":60,"output_cap_bytes":65536}"#;
+    let reply = call("POST", &format!("/api/v1/tenants/{tenant}/scripts"), cookie, script);
+    assert_eq!(reply.status, 201, "{}", String::from_utf8_lossy(&reply.body));
+    let version = json::decode::<CreatedScript>(&reply.body, 65_536).expect("a script").version.id;
+    let requests = format!("/api/v1/tenants/{tenant}/signing-requests");
+    let sign = || {
+        let run = format!(
+            r#"{{"request_id":"{}","library":"tenant","script_version_id":"{version}","device_ids":["{device}"],"parameters":{{"SERVICE":"Spooler"}},"timeout_s":null,"output_cap_bytes":null,"expires_in_s":86400}}"#,
+            random_uuid()
+        );
+        let reply = call("POST", &requests, cookie, &run);
+        assert_eq!(reply.status, 201, "{}", String::from_utf8_lossy(&reply.body));
+        let made: CreatedSigningRequest = json::decode(&reply.body, 4096).expect("a request");
+        let reply = call("POST", "/api/v1/signing/open", None, &format!(r#"{{"code":"{}"}}"#, made.code));
+        let shown: SigningRequest = json::decode(&reply.body, 4 << 20).expect("what is shown");
+        let secrets = BTreeMap::from([("PASSWORD".to_owned(), "marker-secret".to_owned())]);
+        let code = SigningCode::parse(&made.code).expect("a code");
+        let salts = [SecretSalt(ownrmm_proto::encoding::FixedBytes([7; 32]))];
+        let signed = shown.sign(&operator, &code, SystemWallClock.unix_ms(), secrets, &salts).expect("signed");
+        let signed = String::from_utf8(json::encode(&signed, 4 << 20).expect("json")).expect("text");
+        assert!(call("POST", "/api/v1/signing/submit", None, &signed).status < 300);
+        let reply = call("POST", &format!("{requests}/{}/run", made.id), cookie, "{}");
+        assert_eq!(reply.status, 201, "{}", String::from_utf8_lossy(&reply.body));
+        json::decode::<CreatedJobs>(&reply.body, 65_536).expect("jobs").jobs[0].id.clone()
+    };
+    let job = sign();
+    let (_, mut driver) = (agent, driver);
+    driver.inner.processes.push_plan(SimulatedProcessPlan::Run {
+        output: vec![SpooledOutputChunk { stream: Stream::Stdout, data: b"done".to_vec() }],
+        exit_after_ms: Some(0),
+        exit: ProcessExit::Exited(0),
+    });
+    let seen = Arc::new(Mutex::new(None));
+    let sees = Arc::clone(&seen);
+    driver.inner.processes.on_spawn_once(move |spec| *sees.lock().expect("seen") = Some(spec.env.clone()));
+    // A new process of the agent, which reads its record and its list from the disk.
+    let agent = AgentLoop::open(cfg, &driver).expect("open again");
+    let (_agent, driver) = run_agent_until(&harness, agent, driver, "the signed script has run", &|| {
+        harness.get_job(&tenant, &job).summary.state == JobState::Finished
+    });
+    let done = harness.get_job(&tenant, &job);
+    assert_eq!((done.summary.exit_code, done.output_bytes, done.check_reason), (Some(0), Some(4), None));
+    let env = seen.lock().expect("seen").take().expect("a process");
+    assert_eq!(env.get("PASSWORD").map(String::as_str), Some("marker-secret"));
+    assert_eq!(driver.inner.processes.launch_counts.values().sum::<u64>(), 1);
+    assert!(!harness.server_log_snapshot().contains("marker-secret"), "PR-144");
 }

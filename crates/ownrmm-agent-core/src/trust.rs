@@ -4,13 +4,16 @@
 //! it changes, and what a PC does with a record that it cannot read. It never takes the server's word for anything, and
 //! every doubt ends in "in the mode, and runs nothing".
 //!
-//! **There is no check of a script yet (`SI-42`).** A PC that holds an anchor starts none.
+//! It is also the only place that gives a [`Leave`] to create a script's process (`SI-70`): for a script that an operator
+//! signed and that is in the ledger, or on a PC that is not in the mode.
 
 use ownrmm_proto::encoding::{FixedBytes, Id};
 use ownrmm_proto::intent::ledger::MARK_AHEAD_MS;
+use ownrmm_proto::intent::trust::USE_SCRIPT;
 use ownrmm_proto::intent::{
-    Clocks, KeyList, Ledger, Pc, Refusal, SIGNER_CLOCK_MS, SignedFloor, StoredTrust, TRUST_RECORD_BYTES, TrustAnchor,
-    TrustRefusal, TrustReport, TrustReportFrame, TrustState, Withdrawal, check_trust_change, check_withdrawal,
+    Asked, Clocks, KeyList, Ledger, MayStart, Pc, Refusal, SIGNER_CLOCK_MS, SignedFloor, Started, StoredTrust,
+    TRUST_RECORD_BYTES, TrustAnchor, TrustRefusal, TrustReport, TrustReportFrame, TrustState, Withdrawal, Withdrawn,
+    check_script, check_start, check_trust_change, check_withdrawal,
 };
 use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::sign::{Envelope, PublicKey};
@@ -31,8 +34,8 @@ const SAVE_AGAIN_MS: u64 = 5 * 60 * 1000;
 /// How often a record that could not be read is looked at again. Another program may only have held it open.
 const READ_AGAIN_MS: u64 = 60 * 1000;
 
-/// What this version enforces in the mode (`SI-38`). Empty until `P4.6c` checks scripts.
-pub const ENFORCES: &[&str] = &[];
+/// What this version enforces in the mode (`SI-38`, `SI-73`), in ascending order.
+pub const ENFORCES: &[&str] = &[USE_SCRIPT];
 
 /// What the configuration says about the mode (`SI-9`, `SI-59`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -117,6 +120,12 @@ impl TrustRecord {
     #[must_use]
     pub const fn change_serial(&self) -> u64 {
         self.change_serial
+    }
+
+    /// How many statements were used or taken back, as far as this PC remembers (`SI-26`).
+    #[must_use]
+    pub fn used(&self) -> usize {
+        self.ledger.len()
     }
 
     /// The key list, verified again (`SI-9`, item 1). One that the root in force did not sign counts as none.
@@ -221,6 +230,20 @@ pub struct OwnIdentity<'a> {
     pub device_key: &'a PublicKey,
     /// Its name, or `None` when it cannot read it (`SI-64`).
     pub hostname: Option<&'a str>,
+}
+
+/// Leave to create the process of one script now (`SI-70`). Only [`TrustKeeper::leave`] gives one. It cannot be copied, and
+/// whoever creates the process uses it up. It is good for this moment alone: nothing is awaited between the two.
+#[derive(Debug)]
+#[must_use = "it is good only for the process that is created next"]
+pub struct Leave(#[expect(dead_code, reason = "that it is there is what it says")] Because);
+
+#[derive(Debug)]
+enum Because {
+    /// The PC is not in the mode.
+    OutOfMode,
+    /// An operator signed it, and the ledger has it.
+    Signed(#[expect(dead_code, reason = "that it is there is what it says")] Box<MayStart>),
 }
 
 /// What an administrator asks for on the PC (`SI-58`).
@@ -362,8 +385,16 @@ impl TrustKeeper {
         }
     }
 
-    /// Writes a record and only then goes by it (`SI-57`).
+    /// Writes a record and only then goes by it (`SI-57`). For a change that a report shows.
     fn keep(&mut self, driver: &dyn AgentDriver, record: TrustRecord) -> Result<(), TrustRefusal> {
+        self.store(driver, record)?;
+        self.keys = self.read_keys();
+        self.changes = self.changes.saturating_add(1);
+        Ok(())
+    }
+
+    /// [`Self::keep`] for a change of the ledger and the floor alone: the anchor and the list stay what they are.
+    fn store(&mut self, driver: &dyn AgentDriver, record: TrustRecord) -> Result<(), TrustRefusal> {
         let mono_ms = driver.mono_clock().now_ms();
         if let Err(error) = record.write(driver.storage(), driver.rng(), mono_ms) {
             log_failure(driver, error);
@@ -373,8 +404,6 @@ impl TrustKeeper {
         let in_mode = record.anchor.is_some();
         let record = Box::new(record);
         self.trust = if in_mode { Trust::In(record) } else { Trust::Out(Some(record)) };
-        self.keys = self.read_keys();
-        self.changes = self.changes.saturating_add(1);
         Ok(())
     }
 
@@ -466,6 +495,127 @@ impl TrustKeeper {
         self.keep(driver, next)?;
         driver.log().record(LogEvent::TrustChanged { what: "withdrawal" });
         Ok(withdrawal)
+    }
+
+    /// Whether a job can be judged now at all (`SI-68`): always outside the mode, and in it once rows 1 to 3 of `SI-30` pass.
+    ///
+    /// # Errors
+    ///
+    /// The [`TrustRefusal`], which can pass.
+    pub fn can_judge(
+        &self,
+        own: OwnIdentity<'_>,
+        driver: &dyn AgentDriver,
+        time: &ServerTimeEstimator,
+    ) -> Result<(), TrustRefusal> {
+        let Some(pc) = self.judging(own, driver, time)? else { return Ok(()) };
+        pc.can_judge().map_err(TrustRefusal::Check)
+    }
+
+    /// Judges a job before its start is granted (`SI-29`, `SI-67`, `SI-68`): at the offer, and before a start is asked for.
+    /// `started` is the entry that this attempt has in the ledger already, if it has one.
+    ///
+    /// Gives what a withdrawal of the statement would say, and `None` outside the mode, where nothing is judged.
+    ///
+    /// # Errors
+    ///
+    /// The [`TrustRefusal`]. [`TrustRefusal::outcome`] says whether it can pass.
+    pub fn judge(
+        &self,
+        asked: &Asked<'_>,
+        started: Option<&Started>,
+        own: OwnIdentity<'_>,
+        driver: &dyn AgentDriver,
+        time: &ServerTimeEstimator,
+    ) -> Result<Option<Withdrawn>, TrustRefusal> {
+        let Some(pc) = self.judging(own, driver, time)? else { return Ok(None) };
+        // `SI-67`: no list and no time could help it.
+        if asked.statement.is_none() {
+            return Err(TrustRefusal::Check(Refusal::Unsigned));
+        }
+        let statement = match started {
+            None => check_script(asked, &pc).map(|authorized| Withdrawn::from(authorized.statement())),
+            Some(started) => check_start(asked, &pc, started).map(|leave| Withdrawn::from(leave.statement())),
+        };
+        statement.map(Some).map_err(TrustRefusal::Check)
+    }
+
+    /// Uses a statement up (`SI-28`; `SI-69`, items 2 and 3): judges the job once more, and gives the entry that is now in
+    /// the ledger and on the disk. `None` outside the mode.
+    ///
+    /// # Errors
+    ///
+    /// The [`TrustRefusal`]. Nothing may start.
+    pub fn use_up(
+        &mut self,
+        asked: &Asked<'_>,
+        own: OwnIdentity<'_>,
+        driver: &dyn AgentDriver,
+        time: &ServerTimeEstimator,
+    ) -> Result<Option<Started>, TrustRefusal> {
+        let Some(pc) = self.judging(own, driver, time)? else { return Ok(None) };
+        let authorized = check_script(asked, &pc).map_err(TrustRefusal::Check)?;
+        let mut next = self.in_mode()?.clone();
+        let mono_ms = driver.mono_clock().now_ms();
+        next.floor.accept(authorized.statement().signed_ms, mono_ms);
+        next.ledger.forget_ended(next.floor.at(mono_ms));
+        let started = next.ledger.use_once(authorized).map_err(TrustRefusal::Check)?;
+        self.store(driver, next)?;
+        Ok(Some(started))
+    }
+
+    /// The last judgement of a start (`SI-69`, item 5). The caller has waited for the ledger and the journal, and awaits
+    /// nothing between this and the process.
+    ///
+    /// # Errors
+    ///
+    /// The [`TrustRefusal`]. In the mode a start without its entry in the ledger gets no leave.
+    pub fn leave(
+        &self,
+        asked: &Asked<'_>,
+        started: Option<&Started>,
+        own: OwnIdentity<'_>,
+        driver: &dyn AgentDriver,
+        time: &ServerTimeEstimator,
+    ) -> Result<Leave, TrustRefusal> {
+        let Some(pc) = self.judging(own, driver, time)? else { return Ok(Leave(Because::OutOfMode)) };
+        let started = started.ok_or(TrustRefusal::NotStored)?;
+        check_start(asked, &pc, started)
+            .map(|leave| Leave(Because::Signed(Box::new(leave))))
+            .map_err(TrustRefusal::Check)
+    }
+
+    /// Writes to the ledger that a job is over which never started (`SI-22`, `SI-71`). Outside the mode there is nothing to
+    /// write.
+    ///
+    /// # Errors
+    ///
+    /// The [`TrustRefusal`] when the record cannot be written or read now. The job must not be reported as over.
+    pub fn over(&mut self, withdrawn: &Withdrawn, driver: &dyn AgentDriver) -> Result<(), TrustRefusal> {
+        let record = match &self.trust {
+            Trust::Out(_) => return Ok(()),
+            Trust::Unreadable(_) => return Err(TrustRefusal::NoRecord),
+            Trust::In(record) => record,
+        };
+        let mut next = record.as_ref().clone();
+        next.ledger.withdraw(withdrawn);
+        if next.ledger == record.ledger { Ok(()) } else { self.store(driver, next) }
+    }
+
+    /// What a check goes by at this moment, or `None` when the PC is not in the mode.
+    fn judging<'a>(
+        &'a self,
+        own: OwnIdentity<'a>,
+        driver: &dyn AgentDriver,
+        time: &ServerTimeEstimator,
+    ) -> Result<Option<Pc<'a>>, TrustRefusal> {
+        match &self.trust {
+            Trust::Out(_) => Ok(None),
+            Trust::Unreadable(_) => Err(TrustRefusal::NoRecord),
+            Trust::In(record) => {
+                Self::pc(record, self.keys.as_ref(), own, Self::clocks(record, driver, time)).map(Some)
+            }
+        }
     }
 
     fn pc<'a>(

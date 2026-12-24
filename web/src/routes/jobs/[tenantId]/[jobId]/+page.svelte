@@ -28,6 +28,7 @@
 		type StreamPhase
 	} from '#lib/console/job-stream.ts';
 	import { canCancelJob, canReadJobOutput, canReadTenantAudit } from '#lib/console/permissions.ts';
+	import { describeCheck } from '#lib/console/signing.ts';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -327,6 +328,7 @@
 			{const explanation = $derived(
 				jobStateDescription(effectiveState, {
 					refusal_reason: job.refusal_reason,
+					check_reason: job.check_reason,
 					restore_lost_ms: job.restore_lost_ms,
 					cancelled_ms: job.cancelled_ms,
 					cancel_resolved_ms: job.cancel_resolved_ms
@@ -499,6 +501,15 @@
 						<div class="kv-item">
 							<dt class="kv-label">Refusal reason</dt>
 							<dd class="kv-value"><code>{job.refusal_reason}</code></dd>
+						</div>
+					{/if}
+					{#if job.check_reason}
+						<div class="kv-item" data-testid="job-check">
+							<dt class="kv-label">What the PC says about the signature</dt>
+							<dd class="kv-value">
+								{describeCheck(job.check_reason, job.check_detail) ?? 'It refused the script.'}
+								<code>{job.check_reason}{job.check_detail ? `: ${job.check_detail}` : ''}</code>
+							</dd>
 						</div>
 					{/if}
 					{#if job.cancelled_ms !== null}

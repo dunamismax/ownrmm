@@ -34,6 +34,7 @@ use ownrmm_proto::api::{
 use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::channel::{Framed, ServerFrame};
 use ownrmm_proto::encoding::{Id, b64_decode, b64_encode, hex_encode};
+use ownrmm_proto::intent::SIGNED_OFFER_BYTES;
 use ownrmm_proto::job::{FullOffer, JobOffer, JobRef, Reminder, Script};
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, JOB_LIFE_MS, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES};
@@ -207,6 +208,8 @@ pub(crate) fn validate_version_input(
         output_cap_bytes: u64::from(output_cap_bytes),
         script,
     };
+    // `PR-203`, item 5: whoever runs it may have to sign it, and the statement travels in the same frame.
+    let frame_limit_bytes = frame_limit_bytes.saturating_sub(SIGNED_OFFER_BYTES);
     let limits = EffectiveLimits {
         frame_bytes_to_agent: u64::try_from(frame_limit_bytes).unwrap_or(u64::MAX),
         ..EffectiveLimits::BUILT_IN

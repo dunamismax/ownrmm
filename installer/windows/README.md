@@ -16,7 +16,7 @@ PowerShell 5.1-compatible install and uninstall scripts for `ownrmm-agent.exe` (
   2. **PowerShell `SecureString` (`-EnrollmentToken`)** from an in-memory secret.
   3. **Protected local file (`-TokenFile <path> [-DeleteTokenFile]`)** whose DACL is protected (`SE_DACL_PROTECTED`) and readable only by `SYSTEM` and `Administrators` (reparse points and user-readable files are refused).
   4. **Interactive prompt** (`Read-Host -AsSecureString`) when no token switch is given.
-- **Signed-script mode (`PK-24`, `SI-59`).** `-TrustLine <the trust line of the tenant>` makes the PC run only what an operator has signed, and `-AllowUnsignedScripts` goes without. One of the two has to be there. Until `P4.6c` the agent cannot check a signature, so a PC in the mode runs no script at all.
+- **Signed-script mode (`PK-24`, `SI-59`).** `-TrustLine <the trust line of the tenant>` makes the PC run only what an operator has signed, and `-AllowUnsignedScripts` goes without. One of the two has to be there. How to sign: [docs/signing.md](../../docs/signing.md).
 - **Custody (`TM-39`, `TM-40`, `D-11`).** Installs into `C:\Program Files\OwnRMM` with a protected DACL (`SYSTEM` + `Administrators` full control, `Users` read+execute only), delegates protected `C:\ProgramData\OwnRMM` (`SYSTEM` + `Administrators`), `keys\` (`SYSTEM`-only DPAPI), `config.json`, `enroll.token`, and quoted SCM registration with crash recovery to `ownrmm-agent.exe install --enroll-token-stdin`, then starts the service and runs `ownrmm-agent.exe verify-custody`.
 - **TLS (`D-10`, `PR-1`, `PR-3`).** Release builds of `ownrmm-agent.exe` trust only compiled-in Mozilla roots on port 443 and refuse `-Port`, `-DevCaPath`, and `-ConnectAddr`.
 

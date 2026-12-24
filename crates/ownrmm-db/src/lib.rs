@@ -136,7 +136,7 @@ pub use rules::{
 };
 pub use scope::{Role, SuperAdminView, TenantScope, TenantTx};
 pub use signing::{
-    JobSignature, JobSignatures, SigningDevice, TenantSigning, TenantSigningSettings, seal_statement_salt,
+    JobSignatures, SealedSignature, SigningDevice, TenantSigning, TenantSigningSettings, seal_statement_salt,
 };
 pub use tenants::{
     ArchiveOutcome, ArchivedTenantCounts, CreatedSite, DeletedSite, RenamedSite, SITES_PAGE, SITES_PER_TENANT, Site,
