@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.rule_statements (id, tenant_id, rule_id, device_id, hostname, statement)\n             SELECT s.id, $1, $2, s.device_id, s.hostname, s.statement\n             FROM unnest($3::uuid[], $4::uuid[], $5::text[], $6::text[]) AS s (id, device_id, hostname, statement)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "UuidArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fbf5b823c694a1f048761d14b978f1ab28b89a5219869db4d3c46de00355f106"
+}

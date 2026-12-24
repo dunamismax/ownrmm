@@ -917,7 +917,9 @@ pub(crate) struct Shared {
     /// Requests of the signing tool, by client address (MT-164).
     pub(crate) signing_tool: Limiter,
     /// The runs that wait for their signatures (MT-164). They live here and nowhere else.
-    pub(crate) signing: Arc<crate::signing::Registry>,
+    pub(crate) signing: Arc<crate::signing::Runs>,
+    /// Rules that wait for their signature (MT-169).
+    pub(crate) signing_rules: Arc<crate::signing_rules::Rules>,
     /// Requests without the proxy's mark since the last log line about them, for each listener.
     pub(crate) unmarked: [AtomicU64; 2],
     /// When the last log line about unmarked requests was written, on the monotonic clock.
@@ -1135,6 +1137,7 @@ impl AppState {
             setup_requests: Limiter::new(bounds.setup_requests, bounds.limiter_keys),
             signing_tool: Limiter::new(bounds.signing_tool, bounds.limiter_keys),
             signing: Arc::default(),
+            signing_rules: Arc::default(),
             unmarked: [AtomicU64::new(0), AtomicU64::new(0)],
             unmarked_logged_ms: AtomicU64::new(0),
             watermark_notify: (mode == ServerMode::Active && config.state_dir.is_some())

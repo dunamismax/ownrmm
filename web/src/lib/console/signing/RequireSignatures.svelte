@@ -63,7 +63,8 @@
 	<h3>What this server sends</h3>
 	<p>
 		{#if required}
-			Only scripts that an operator has signed. Rules cannot sign, so none of them runs.
+			Only scripts that an operator has signed. A rule runs once somebody has signed it, on the
+			Rules page.
 		{:else}
 			Every script, signed or not.
 		{/if}
@@ -101,14 +102,17 @@
 			<h2 id="require-signatures-title">Allow scripts without a signature?</h2>
 			<p>
 				For {tenantName}, this server then sends <strong>every script that still waits</strong>
-				without a signature, however old it is, and the rules run again. A PC in signed-script mode goes
-				on refusing them.
+				without a signature, however old it is, and rules can be enabled without one. A PC in signed-script
+				mode goes on refusing them.
 			</p>
 		{:else}
 			<h2 id="require-signatures-title">Require a signature on every script?</h2>
 			<p>For {tenantName}, from now on:</p>
 			<ul>
-				<li><strong>Every rule stops</strong> at its next run, because no operator signs it.</li>
+				<li>
+					<strong>Every rule that is not signed stops</strong> within about a minute, and raises an alert.
+					Sign it on the Rules page to switch it on again.
+				</li>
 				<li>
 					Scripts that wait without a signature are not sent. One that a PC has already accepted
 					still runs there.

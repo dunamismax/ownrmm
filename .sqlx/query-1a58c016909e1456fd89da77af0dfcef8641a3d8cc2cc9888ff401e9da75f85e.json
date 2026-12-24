@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.rules\n             SET signed_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                 signed_high_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',\n                 signed_until = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',\n                 signed_key_id = $5, signed_by = $6\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1a58c016909e1456fd89da77af0dfcef8641a3d8cc2cc9888ff401e9da75f85e"
+}

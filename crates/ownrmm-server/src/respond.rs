@@ -45,8 +45,12 @@ pub enum RuleProblem {
     LimitReached,
     /// `rule_changed`.
     Changed,
-    /// `rule_signed_scripts`.
-    SignedScripts,
+    /// `rule_needs_signature`: the tenant requires one, and none that is good covers the rule (`MT-170`, item 1).
+    NeedsSignature,
+    /// `rule_signed_later`: an earlier signature has a later time, so every PC would refuse this one (`MT-169`, item 4).
+    SignedLater,
+    /// `rule_signing_targets`: no device can be named, or more than one signature names (`MT-169`, item 1).
+    SigningTargets,
 }
 
 impl RuleProblem {
@@ -66,7 +70,9 @@ impl RuleProblem {
             | Self::NameTaken
             | Self::LimitReached
             | Self::Changed
-            | Self::SignedScripts => StatusCode::CONFLICT,
+            | Self::NeedsSignature
+            | Self::SignedLater
+            | Self::SigningTargets => StatusCode::CONFLICT,
         }
     }
 
@@ -86,7 +92,9 @@ impl RuleProblem {
             Self::NameTaken => "rule_name_taken",
             Self::LimitReached => "rule_limit_reached",
             Self::Changed => "rule_changed",
-            Self::SignedScripts => "rule_signed_scripts",
+            Self::NeedsSignature => "rule_needs_signature",
+            Self::SignedLater => "rule_signed_later",
+            Self::SigningTargets => "rule_signing_targets",
         }
     }
 
@@ -106,7 +114,15 @@ impl RuleProblem {
             Self::NameTaken => "Another rule has this name.",
             Self::LimitReached => "This tenant has as many rules as it may have.",
             Self::Changed => "This rule was changed since you opened it.",
-            Self::SignedScripts => "This tenant runs signed scripts only, and rules cannot be used with those yet.",
+            Self::NeedsSignature => {
+                "This tenant runs signed scripts only. Save the rule switched off, and then sign it."
+            }
+            Self::SignedLater => {
+                "This rule has a signature with a later time. Compare the clocks of the PCs that signed it, and sign again."
+            }
+            Self::SigningTargets => {
+                "A rule is signed for 1 to 1,000 PCs that have connected before, or for the whole tenant."
+            }
         }
     }
 }
@@ -390,7 +406,7 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 39] = [
+    const ALL: [Refusal; 41] = [
         Refusal::Forbidden,
         Refusal::BadRequest,
         Refusal::RateLimited { retry_after_s: 17 },
@@ -427,7 +443,9 @@ mod tests {
         Refusal::Rule(RuleProblem::NameTaken),
         Refusal::Rule(RuleProblem::LimitReached),
         Refusal::Rule(RuleProblem::Changed),
-        Refusal::Rule(RuleProblem::SignedScripts),
+        Refusal::Rule(RuleProblem::NeedsSignature),
+        Refusal::Rule(RuleProblem::SignedLater),
+        Refusal::Rule(RuleProblem::SigningTargets),
         Refusal::Unavailable,
         Refusal::Internal,
     ];

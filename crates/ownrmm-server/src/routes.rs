@@ -20,8 +20,8 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    inventory, jobs, library, operators, policy_api, remote_access, rules, setup, signed_mode, signin, signing, sites,
-    stream, tenants,
+    inventory, jobs, library, operators, policy_api, remote_access, rules, setup, signed_mode, signin, signing,
+    signing_rules, sites, stream, tenants,
 };
 
 /// The methods a route may take.
@@ -168,6 +168,7 @@ pub fn operator_routes() -> Vec<Route> {
         // The signing tool on an operator's own PC. The code it carries is these routes' authentication (MT-164).
         route(Verb::Post, "/api/v1/signing/open", Open, signing::open),
         route(Verb::Post, "/api/v1/signing/submit", Open, signing::submit),
+        route(Verb::Post, "/api/v1/signing/submit-rule", Open, signing_rules::submit),
         // Tenants, sites, enrollment tokens and who may open them (MT-100).
         route(Verb::Get, "/api/v1/tenants", action(Action::ReadAcrossTenants), tenants::list),
         route(Verb::Post, "/api/v1/tenants", action(Action::CreateTenant), tenants::create),
@@ -453,6 +454,18 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::EditSchedule),
             rules::disable,
         ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/rules/{rule_id}/signing-requests",
+            action(Action::EditSchedule),
+            signing_rules::prepare,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/rules/{rule_id}/sign",
+            action(Action::EditSchedule),
+            signing_rules::sign,
+        ),
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/rules/{rule_id}/runs", action(Action::SeeJobs), rules::runs),
         // Tenant jobs (MT-70, MT-71, MT-91, MT-99, PR-69 to PR-90, PR-135, PR-144, PR-150, PR-153 to PR-158).
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/jobs", action(Action::SeeJobs), jobs::list),
@@ -657,7 +670,7 @@ mod tests {
         use crate::authz::Section;
 
         /// Every open route of the operator API, and nothing else is open (OA-70, OA-87, MT-164).
-        const OPEN: [(Verb, &str); 11] = [
+        const OPEN: [(Verb, &str); 12] = [
             (Verb::Get, "/healthz"),
             (Verb::Post, "/api/v1/session"),
             (Verb::Post, "/api/v1/session/passkey/options"),
@@ -669,6 +682,7 @@ mod tests {
             (Verb::Post, "/api/v1/setup/password/confirm"),
             (Verb::Post, "/api/v1/signing/open"),
             (Verb::Post, "/api/v1/signing/submit"),
+            (Verb::Post, "/api/v1/signing/submit-rule"),
         ];
         let open: Vec<_> = operator_routes()
             .iter()
@@ -689,7 +703,7 @@ mod tests {
             let names_a_tenant = route.path.contains(&tenant_segment);
             match route.access {
                 // The only routes that need no session: the health check, the sign-in itself, the five a setup
-                // token authenticates (OA-70, MT-98), and the two of the signing tool (MT-164). The list is exact.
+                // token authenticates (OA-70, MT-98), and the three of the signing tool (MT-164, MT-169). The list is exact.
                 Access::Open => assert!(OPEN.contains(&(route.verb, route.path)), "{route:?} is open"),
                 Access::Session => assert!(
                     route.path.starts_with("/api/v1/session")

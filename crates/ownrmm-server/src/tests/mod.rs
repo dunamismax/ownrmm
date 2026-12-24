@@ -53,6 +53,7 @@ mod secure_boot_alerts;
 mod service_alerts;
 mod signed_jobs;
 mod signed_mode;
+mod signed_rules;
 mod signin;
 mod signing;
 mod sites_tokens;

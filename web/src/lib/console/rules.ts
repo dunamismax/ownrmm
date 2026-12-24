@@ -275,8 +275,25 @@ const STOP_TEXT: Record<RuleStopCause, { why: string; what: string }> = {
 	refused_by_server: {
 		why: 'The server could not make its jobs, and trying again would have failed the same way.',
 		what: 'Try to enable the rule: if something about it is refused, the answer says what. If it stops again, the server’s log has the reason.'
+	},
+	not_signed: {
+		why: 'This tenant runs signed scripts only, and nobody has signed this rule as it is now.',
+		what: 'Sign the rule. That switches it on.'
+	},
+	signature_ended: {
+		why: 'Its signature has ended.',
+		what: 'Check that the rule is still needed, then sign it again. That switches it on.'
+	},
+	signature_refused: {
+		why: 'Its signature is no longer good for what the rule would run: the key was taken off this tenant’s list, or the time zone has new rules.',
+		what: 'Check what the rule does and who signed it, then sign it again. That switches it on.'
 	}
 };
+
+/** Whether a signature of this rule is for every device of the tenant, and not for those it has now (SI-87, Q-161). */
+export function coversEveryDevice(rule: Pick<RuleSummary, 'trigger' | 'target'>): boolean {
+	return rule.target.level === 'tenant' || rule.trigger.kind === 'enrollment';
+}
 
 /** Why a rule was stopped and what to do. A cause this console does not know is not hidden. */
 export function describeStop(cause: RuleStopCause): { why: string; what: string } {
@@ -323,6 +340,7 @@ export function describeRunResult(run: RuleRunInfo): string {
 	const parts = [`${run.jobs_made} ${run.jobs_made === 1 ? 'job' : 'jobs'} made`];
 	if (run.skipped_cooldown > 0) parts.push(`${run.skipped_cooldown} in the cooldown`);
 	if (run.skipped_ineligible > 0) parts.push(`${run.skipped_ineligible} could not run it`);
+	if (run.skipped_unsigned > 0) parts.push(`${run.skipped_unsigned} not signed for`);
 	return parts.join(', ');
 }
 

@@ -35,6 +35,7 @@ use crate::library::ScriptVersionRecord;
 use crate::platform::Operator;
 use crate::policy::{PolicyTarget, parse_ring, ring_str};
 use crate::scope::{Role, TenantTx};
+use crate::signing::SealedSignature;
 
 /// Rules one tenant may have, deleted ones not counted (`MT-146`).
 pub const RULES_PER_TENANT: u32 = 200;
@@ -71,6 +72,9 @@ const INVALID_PARAMETER: &str = "22023";
 
 /// Domain separation prefix of the identifier of an occurrence that an event set off (`MT-152`).
 const OCCURRENCE_ID_TAG: &[u8] = b"ownrmm.v1.rule_occurrence\0";
+
+/// What the identifier of a statement's row is hashed with.
+const STATEMENT_ID_TAG: &[u8] = b"ownrmm.v1.rule_statement\0";
 
 /// The largest text `rules.parameters` may hold; the column's own constraint has the same number.
 const PARAMETERS_BYTES: usize = 131_072;
@@ -178,6 +182,12 @@ pub enum RuleStopReason {
     ParametersRefused,
     /// The server's own judgement of section 10 or of the offer refused it.
     RefusedByServer,
+    /// The tenant requires signatures, and nobody has signed it (`MT-170`).
+    NotSigned,
+    /// Its signature has reached its end date.
+    SignatureEnded,
+    /// Its signature is no longer good: the signer's key is not on the tenant's list, or it does not fit the rule any more.
+    SignatureRefused,
 }
 
 impl RuleStopReason {
@@ -193,6 +203,9 @@ impl RuleStopReason {
             Self::TimeZoneUnknown => "time_zone_unknown",
             Self::ParametersRefused => "parameters_refused",
             Self::RefusedByServer => "refused_by_server",
+            Self::NotSigned => "not_signed",
+            Self::SignatureEnded => "signature_ended",
+            Self::SignatureRefused => "signature_refused",
         }
     }
 
@@ -206,6 +219,9 @@ impl RuleStopReason {
             Self::TimeZoneUnknown,
             Self::ParametersRefused,
             Self::RefusedByServer,
+            Self::NotSigned,
+            Self::SignatureEnded,
+            Self::SignatureRefused,
         ]
         .into_iter()
         .find(|reason| reason.as_str() == text)
@@ -236,6 +252,43 @@ pub struct RuleRecord {
     pub author: Id,
     /// When it last changed.
     pub updated_ms: u64,
+    /// The signature that covers it (`MT-169`). It is of the definition above: a change of that takes it away.
+    pub signature: Option<RuleSignature>,
+}
+
+/// What is known of a rule's signature without its statements (`MT-169`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSignature {
+    /// When it was signed, by the signer's clock.
+    pub signed_ms: u64,
+    /// Its end date.
+    pub until_ms: u64,
+    /// The signing key's short name.
+    pub key_id: String,
+    /// The operator who had it signed.
+    pub by: Id,
+}
+
+/// The signature of a rule, to be stored (`MT-169`). The caller has verified every statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRuleSignature {
+    /// When it was signed, by the signer's clock.
+    pub signed_ms: u64,
+    /// Its end date.
+    pub until_ms: u64,
+    /// The signing key's short name.
+    pub key_id: String,
+    /// The statements.
+    pub statements: RuleStatements,
+}
+
+/// The statements of a rule's signature, each an envelope as text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleStatements {
+    /// One for every device of the tenant.
+    EveryDevice(String),
+    /// One for each of these devices, with the name that was signed.
+    Devices(Vec<(Id, String, String)>),
 }
 
 /// Why a rule was not saved (`MT-151`).
@@ -261,8 +314,10 @@ pub enum RuleRefusal {
     Limit,
     /// The name is empty, too long, padded or holds a control character.
     Name,
-    /// The tenant is in signed-script mode, for which rules are not built yet (`MT-156`).
-    SignedScripts,
+    /// The tenant requires signatures, and none that is good covers this rule (`MT-170`, item 1).
+    NeedsSignature,
+    /// An earlier signature of this rule has a later time, so a PC would refuse this one (`MT-169`, item 4).
+    SignedLater,
 }
 
 /// What every job of a rule that was saved would offer, for the server to measure the frame with (`MT-155`,
@@ -375,6 +430,8 @@ pub struct RuleRunRecord {
     pub skipped_cooldown: u32,
     /// How many devices could not run the script, or had left the target (`MT-148`, item 5).
     pub skipped_ineligible: u32,
+    /// Devices that the rule's signature does not cover (`MT-170`, item 4).
+    pub skipped_unsigned: u32,
 }
 
 /// What came of creating or saving a rule.
@@ -469,19 +526,37 @@ pub struct LockedRuleRun {
     rule_uuid: Uuid,
     /// When the schedule's next slot comes, which its jobs do not outlive (`PR-81`).
     superseded: Option<i64>,
+    scheduled: Option<i64>,
     rule: RuleRecord,
     author: Operator,
     role: Option<Role>,
     version: ScriptVersionRecord,
-    /// Whether the tenant is in signed-script mode, read under its row (`MT-156`).
+    /// Whether the tenant requires signatures, read under its row (`MT-170`).
     signed_scripts: bool,
+    /// When the run is judged.
+    now: i64,
     /// The devices of the batch, and whether each may have a job for all but `MT-150`.
-    devices: Vec<(LockedRunDevice, bool)>,
+    devices: Vec<(LockedRunDevice, Standing)>,
+    /// The statement for every device, when the rule is signed so.
+    for_every_device: Option<String>,
+    /// The statement for one device of the batch each, when it is signed for some.
+    for_devices: BTreeMap<Id, String>,
     /// How many devices this batch considers, and the last that was picked.
     considered: usize,
     last: Option<Uuid>,
     /// Whether these are the last devices of the occurrence.
     ends: bool,
+}
+
+/// Whether a device of a batch may have a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// It may, but for `MT-150`.
+    Eligible,
+    /// Not this one (`MT-148`, item 5).
+    Ineligible,
+    /// The rule's signature does not cover it, or covers it under another name (`MT-170`, item 4).
+    Unsigned,
 }
 
 impl LockedRuleRun {
@@ -513,10 +588,23 @@ impl LockedRuleRun {
     /// How many job identifiers [`TenantTx::make_rule_jobs`] may need.
     #[must_use]
     pub fn devices(&self) -> usize {
-        self.devices.iter().filter(|(_, eligible)| *eligible).count()
+        self.devices.iter().filter(|(_, standing)| *standing == Standing::Eligible).count()
     }
 
-    /// The reason of `MT-148`, item 4, or of `MT-156`, for which this rule must stop, if there is one. No job is made while
+    /// One statement of the rule's signature, for the server to compare with the rule. `None` when it is not signed, or for
+    /// no device of this batch.
+    #[must_use]
+    pub fn statement(&self) -> Option<&str> {
+        self.for_every_device.as_deref().or_else(|| self.for_devices.values().next().map(String::as_str))
+    }
+
+    /// The slot that the occurrence is for, when a schedule made it.
+    #[must_use]
+    pub fn scheduled_ms(&self) -> Option<u64> {
+        self.scheduled.and_then(|slot| u64::try_from(slot).ok())
+    }
+
+    /// The reason of `MT-148`, item 4, or of `MT-170`, for which this rule must stop, if there is one. No job is made while
     /// this is not `None`, whatever the caller decides.
     #[must_use]
     pub fn must_stop(&self) -> Option<RuleStopReason> {
@@ -530,10 +618,8 @@ impl LockedRuleRun {
             Some(RuleStopReason::VersionNotApproved)
         } else if self.version.script_archived_ms.is_some() {
             Some(RuleStopReason::ScriptArchived)
-        } else if self.signed_scripts {
-            Some(RuleStopReason::RefusedByServer)
         } else {
-            None
+            signature_stops(&self.rule, self.signed_scripts, self.now)
         }
     }
 }
@@ -587,6 +673,21 @@ struct RuleRow {
     created_ms: i64,
     author_operator_id: Uuid,
     updated_ms: i64,
+    signed_ms: Option<i64>,
+    signed_until_ms: Option<i64>,
+    signed_key_id: Option<String>,
+    signed_by: Option<Uuid>,
+}
+
+/// Why a rule's signature, or the lack of one, stops it (`MT-170`).
+fn signature_stops(rule: &RuleRecord, required: bool, now: i64) -> Option<RuleStopReason> {
+    match &rule.signature {
+        None => required.then_some(RuleStopReason::NotSigned),
+        Some(signature) => {
+            let ended = i64::try_from(signature.until_ms).is_ok_and(|until| until <= now);
+            ended.then_some(RuleStopReason::SignatureEnded)
+        }
+    }
 }
 
 fn stored(context: &'static str) -> Error {
@@ -662,6 +763,16 @@ impl RuleRow {
             created_ms: convert::unsigned(self.created_ms)?,
             author: convert::id(self.author_operator_id),
             updated_ms: convert::unsigned(self.updated_ms)?,
+            signature: match (self.signed_ms, self.signed_until_ms, self.signed_key_id, self.signed_by) {
+                (Some(signed), Some(until), Some(key_id), Some(by)) => Some(RuleSignature {
+                    signed_ms: convert::unsigned(signed)?,
+                    until_ms: convert::unsigned(until)?,
+                    key_id,
+                    by: convert::id(by),
+                }),
+                (None, None, None, None) => None,
+                _ => return Err(stored("a rule's signature has some of its columns")),
+            },
         })
     }
 }
@@ -681,7 +792,10 @@ macro_rules! read_rules {
                       revision, created_by,
                       (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
                       author_operator_id,
-                      (extract(epoch FROM updated_at) * 1000)::bigint AS "updated_ms!"
+                      (extract(epoch FROM updated_at) * 1000)::bigint AS "updated_ms!",
+                      round(extract(epoch FROM signed_at) * 1000)::bigint AS "signed_ms?",
+                      round(extract(epoch FROM signed_until) * 1000)::bigint AS "signed_until_ms?",
+                      signed_key_id, signed_by
                FROM app.rules
                WHERE tenant_id = $1 AND deleted_at IS NULL "#
                 + $tail,
@@ -1000,9 +1114,6 @@ impl TenantTx {
 
     /// `MT-151`, with the version's row locked: what speaks against the rule, or else what its jobs will offer.
     async fn judge_rule(&mut self, definition: &RuleDefinition) -> Result<Result<RuleOffer, RuleRefusal>, Error> {
-        if self.signed_script_mode().await? {
-            return Ok(Err(RuleRefusal::SignedScripts));
-        }
         if let Some(refusal) = refuse_shape(definition) {
             return Ok(Err(refusal));
         }
@@ -1085,6 +1196,9 @@ impl TenantTx {
             Ok(offer) => offer,
             Err(refusal) => return Ok(SaveRuleOutcome::Refused(refusal)),
         };
+        if enabled && self.signed_script_mode().await? {
+            return Ok(SaveRuleOutcome::Refused(RuleRefusal::NeedsSignature));
+        }
         let rules = sqlx::query_scalar!(
             r#"SELECT count(*) AS "rules!" FROM app.rules WHERE tenant_id = $1 AND deleted_at IS NULL"#,
             self.tenant
@@ -1160,6 +1274,38 @@ impl TenantTx {
         author: &Id,
         now_ms: u64,
     ) -> Result<SaveRuleOutcome, Error> {
+        self.write_rule(id, revision, definition, enabled, None, author, now_ms).await
+    }
+
+    /// Stores the signature of a rule in the place of any it had, and enables the rule (`MT-169`, item 3). `definition` is
+    /// the one that was signed: it is stored at `revision`, or the outcome is [`SaveRuleOutcome::Changed`].
+    ///
+    /// # Errors
+    ///
+    /// As [`TenantTx::save_rule`].
+    pub async fn sign_rule(
+        &mut self,
+        id: &Id,
+        revision: u64,
+        definition: &RuleDefinition,
+        signature: &NewRuleSignature,
+        author: &Id,
+        now_ms: u64,
+    ) -> Result<SaveRuleOutcome, Error> {
+        self.write_rule(id, revision, definition, true, Some(signature), author, now_ms).await
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the two public ways to save a rule are one statement here")]
+    async fn write_rule(
+        &mut self,
+        id: &Id,
+        revision: u64,
+        definition: &RuleDefinition,
+        enabled: bool,
+        signature: Option<&NewRuleSignature>,
+        author: &Id,
+        now_ms: u64,
+    ) -> Result<SaveRuleOutcome, Error> {
         let (rule, author) = (convert::uuid(id)?, convert::uuid(author)?);
         self.held.require_exclusive(Place::Operator, author)?;
         self.held.require_exclusive(Place::Tenant, self.tenant)?;
@@ -1176,8 +1322,29 @@ impl TenantTx {
             Ok(offer) => offer,
             Err(refusal) => return Ok(SaveRuleOutcome::Refused(refusal)),
         };
+        // `MT-169`, item 5: the signature is of everything but the name. One that has ended covers nothing, nor does one
+        // whose key is off the list, or for which the rule was stopped.
+        let unchanged = RuleDefinition { name: definition.name.clone(), ..before.definition.clone() } == *definition;
+        let refused = matches!(before.stopped, Some((RuleStopReason::SignatureRefused, _)));
+        let covered = unchanged
+            && !refused
+            && match &before.signature {
+                Some(kept) => kept.until_ms > now_ms && self.signer_is_listed(&kept.key_id).await?,
+                None => false,
+            };
+        if signature.is_none() && enabled && !covered && self.signed_script_mode().await? {
+            return Ok(SaveRuleOutcome::Refused(RuleRefusal::NeedsSignature));
+        }
+        if let Some(signature) = signature
+            && self.signed_high(rule).await?.is_some_and(|high| high >= signature.signed_ms)
+        {
+            return Ok(SaveRuleOutcome::Refused(RuleRefusal::SignedLater));
+        }
         if self.rule_name_taken(&definition.name, rule).await? {
             return Ok(SaveRuleOutcome::DuplicateName);
+        }
+        if signature.is_some() || (before.signature.is_some() && !covered) {
+            self.drop_signature(rule).await?;
         }
         let next_due = self.first_due(&definition.trigger, enabled, now).await?;
         let target = TargetColumns::of(&definition.target)?;
@@ -1221,10 +1388,282 @@ impl TenantTx {
         )
         .execute(&mut *self.tx)
         .await?;
+        if let Some(signature) = signature {
+            self.store_signature(rule, signature, author).await?;
+        }
         if before.stopped.is_some() {
             self.resolve_direct_alert(&stopped_alert_key(id), now_ms).await?;
         }
         self.saved_rule(id, offer).await
+    }
+
+    /// The latest time at which any signature of this rule was made. The rule's row is held.
+    async fn signed_high(&mut self, rule: Uuid) -> Result<Option<u64>, Error> {
+        self.held.require_exclusive(Place::Rule, rule)?;
+        let high = sqlx::query_scalar!(
+            r#"SELECT round(extract(epoch FROM signed_high_at) * 1000)::bigint AS "high_ms?"
+               FROM app.rules WHERE tenant_id = $1 AND id = $2"#,
+            self.tenant,
+            rule,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        high.map(convert::unsigned).transpose()
+    }
+
+    /// Whether a key may sign scripts by the tenant's stored list. A list that was stored before its keys were kept says
+    /// nothing, and the next run finds out (`MT-170`, item 3).
+    async fn signer_is_listed(&mut self, key_id: &str) -> Result<bool, Error> {
+        let key_ids =
+            sqlx::query_scalar!("SELECT signing_key_ids FROM app.tenant_settings WHERE tenant_id = $1", self.tenant)
+                .fetch_optional(&mut *self.tx)
+                .await?
+                .flatten();
+        Ok(key_ids.is_none_or(|key_ids| key_ids.iter().any(|listed| listed == key_id)))
+    }
+
+    /// Erases a rule's signature. Whoever steals the database later finds one less that is good (`SI-88`).
+    async fn drop_signature(&mut self, rule: Uuid) -> Result<(), Error> {
+        self.held.require_exclusive(Place::Rule, rule)?;
+        sqlx::query!("DELETE FROM app.rule_statements WHERE tenant_id = $1 AND rule_id = $2", self.tenant, rule)
+            .execute(&mut *self.tx)
+            .await?;
+        sqlx::query!(
+            "UPDATE app.rules SET signed_at = NULL, signed_until = NULL, signed_key_id = NULL, signed_by = NULL
+             WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            rule,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// Writes a signature that was verified. The rule's row is held, and has none.
+    async fn store_signature(&mut self, rule: Uuid, signature: &NewRuleSignature, by: Uuid) -> Result<(), Error> {
+        self.held.require_exclusive(Place::Rule, rule)?;
+        let (mut ids, mut devices, mut names, mut statements) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        match &signature.statements {
+            RuleStatements::EveryDevice(statement) => {
+                ids.push(statement_row_id(rule, None));
+                devices.push(None);
+                names.push(None);
+                statements.push(statement.clone());
+            }
+            RuleStatements::Devices(covered) => {
+                for (device, name, statement) in covered {
+                    let device = convert::uuid(device)?;
+                    ids.push(statement_row_id(rule, Some(device)));
+                    devices.push(Some(device));
+                    names.push(Some(name.clone()));
+                    statements.push(statement.clone());
+                }
+            }
+        }
+        sqlx::query!(
+            "INSERT INTO app.rule_statements (id, tenant_id, rule_id, device_id, hostname, statement)
+             SELECT s.id, $1, $2, s.device_id, s.hostname, s.statement
+             FROM unnest($3::uuid[], $4::uuid[], $5::text[], $6::text[]) AS s (id, device_id, hostname, statement)",
+            self.tenant,
+            rule,
+            &ids,
+            &devices as &[Option<Uuid>],
+            &names as &[Option<String>],
+            &statements,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        sqlx::query!(
+            "UPDATE app.rules
+             SET signed_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                 signed_high_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                 signed_until = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                 signed_key_id = $5, signed_by = $6
+             WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            rule,
+            convert::ms(signature.signed_ms)?,
+            convert::ms(signature.until_ms)?,
+            signature.key_id,
+            by,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    /// The devices that a rule's target has now, in ascending order, at most `most` and one more (`MT-169`, item 1).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn rule_target_devices(&mut self, rule: &Id, most: usize) -> Result<Vec<Id>, Error> {
+        let rule = convert::uuid(rule)?;
+        let (mut found, mut after) = (Vec::new(), None);
+        while found.len() <= most {
+            let batch = self.rule_devices(rule, after, None, &[]).await?;
+            let Some(last) = batch.last() else { break };
+            after = Some(*last);
+            found.extend(batch.into_iter().map(convert::id));
+        }
+        Ok(found)
+    }
+
+    /// How many devices of a signed rule's target its signature leaves out: they came later, or have another name now
+    /// (`MT-171`). 0 for a rule that is signed for every device, and for one that is not signed.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn rule_left_out(&mut self, rule: &RuleRecord) -> Result<u32, Error> {
+        if rule.signature.is_none() {
+            return Ok(0);
+        }
+        let left_out = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "left_out!"
+               FROM app.rules AS r
+               JOIN app.devices AS d ON d.tenant_id = r.tenant_id
+               WHERE r.tenant_id = $1 AND r.id = $2 AND d.tenant_id = $1
+                 AND d.revoked_at IS NULL AND d.agent_removed_at IS NULL
+                 AND CASE r.level
+                         WHEN 'tenant' THEN true
+                         WHEN 'site' THEN d.site_id = r.site_id
+                         WHEN 'ring' THEN d.ring = r.ring
+                         WHEN 'tag' THEN EXISTS (
+                             SELECT 1 FROM app.device_tags AS g
+                             WHERE g.tenant_id = d.tenant_id AND g.device_id = d.id AND g.tag_id = r.tag_id
+                         )
+                         WHEN 'device' THEN d.id = r.device_id
+                         ELSE false
+                     END
+                 AND NOT EXISTS (
+                     SELECT 1 FROM app.rule_statements AS s
+                     WHERE s.tenant_id = r.tenant_id AND s.rule_id = r.id
+                       AND (s.device_id IS NULL OR (s.device_id = d.id AND s.hostname = d.hostname))
+                 )"#,
+            self.tenant,
+            convert::uuid(&rule.id)?,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        u32::try_from(left_out).map_err(|_| stored("a count of devices is out of range"))
+    }
+
+    /// The offsets from UTC of a time zone between two moments, as `(from when, minutes)`, the first at `from_ms`
+    /// (`SI-78`). `None` for a zone that PostgreSQL does not know, or one with an offset that is no whole minute.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn zone_offsets(
+        &mut self,
+        zone: &str,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Option<Vec<(u64, i16)>>, Error> {
+        if !self.knows_time_zone(zone).await? {
+            return Ok(None);
+        }
+        // An hour at a time, and then each hour in which the offset changed a minute at a time.
+        let rows = sqlx::query!(
+            r#"WITH hours AS (
+                   SELECT t.at, extract(epoch FROM (t.at AT TIME ZONE $3::text) - (t.at AT TIME ZONE 'UTC')) AS seconds
+                   FROM generate_series('epoch'::timestamptz + $1::bigint * interval '1 millisecond',
+                                        'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
+                                        interval '1 hour') AS t (at)
+               ),
+               changed AS (
+                   SELECT h.at, h.seconds, lag(h.at) OVER (ORDER BY h.at) AS before_at,
+                          lag(h.seconds) OVER (ORDER BY h.at) AS before_seconds
+                   FROM hours AS h
+               )
+               SELECT (extract(epoch FROM coalesce(m.at, c.at)) * 1000)::bigint AS "from_ms!",
+                      c.seconds::bigint AS "seconds!"
+               FROM changed AS c
+               LEFT JOIN LATERAL (
+                   SELECT min(s.at) AS at
+                   FROM generate_series(c.before_at, c.at, interval '1 minute') AS s (at)
+                   WHERE extract(epoch FROM (s.at AT TIME ZONE $3::text) - (s.at AT TIME ZONE 'UTC')) = c.seconds
+               ) AS m ON c.before_at IS NOT NULL
+               WHERE c.before_seconds IS DISTINCT FROM c.seconds
+               ORDER BY 1"#,
+            convert::ms(from_ms)?,
+            convert::ms(to_ms)?,
+            zone,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let mut offsets = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.seconds % 60 != 0 {
+                return Ok(None);
+            }
+            let minutes = i16::try_from(row.seconds / 60).map_err(|_| stored("an offset from UTC is out of range"))?;
+            offsets.push((convert::unsigned(row.from_ms)?, minutes));
+        }
+        Ok(Some(offsets))
+    }
+
+    /// Every slot of a schedule after one moment and before another, in ascending order, as PostgreSQL gives them
+    /// (`MT-147`): what the offsets of a signature are compared with.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn schedule_slots(
+        &mut self,
+        schedule: &RuleSchedule,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<Vec<u64>, Error> {
+        let rows = sqlx::query_scalar!(
+            r#"WITH slots AS (
+                   SELECT DISTINCT (d.day + $5::integer * interval '1 minute') AT TIME ZONE $3::text AS slot
+                   FROM (
+                       SELECT (('epoch'::timestamptz + $1::bigint * interval '1 millisecond')
+                                   AT TIME ZONE $3::text)::date + n AS day
+                       FROM generate_series(-2, (($2::bigint - $1::bigint) / 86400000)::integer + 2) AS n
+                   ) AS d
+                   WHERE ($4::integer >> (extract(isodow FROM d.day)::integer - 1)) & 1 = 1
+               )
+               SELECT (extract(epoch FROM slot) * 1000)::bigint AS "slot!"
+               FROM slots
+               WHERE slot > 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'
+                 AND slot < 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+               ORDER BY slot"#,
+            convert::ms(from_ms)?,
+            convert::ms(to_ms)?,
+            schedule.time_zone,
+            i32::from(schedule.weekdays),
+            i32::from(schedule.local_minute),
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter().map(convert::unsigned).collect()
+    }
+
+    /// Handles one pair of `app.x_due_rule_signatures` (`MT-170`, item 3): stops a rule whose signature has ended, is
+    /// missing in a tenant that requires one, or was made with a key that is no longer on the tenant's list. The tenant's
+    /// row is held shared. `None` when there is nothing to stop by this caller's clock.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], or a database error.
+    pub async fn stop_unsigned_rule(&mut self, rule: &Id, now_ms: u64) -> Result<Option<RuleStopReason>, Error> {
+        let required = self.signed_script_mode().await?;
+        let Some(found) = self.lock_rule(convert::uuid(rule)?).await?.filter(|found| found.enabled) else {
+            return Ok(None);
+        };
+        let removed = match &found.signature {
+            Some(signature) => !self.signer_is_listed(&signature.key_id).await?,
+            None => false,
+        };
+        let reason = signature_stops(&found, required, convert::ms(now_ms)?)
+            .or_else(|| removed.then_some(RuleStopReason::SignatureRefused));
+        if let Some(reason) = reason {
+            self.stop_locked_rule(&found, reason, None, None, now_ms).await?;
+        }
+        Ok(reason)
     }
 
     async fn saved_rule(&mut self, id: &Id, offer: RuleOffer) -> Result<SaveRuleOutcome, Error> {
@@ -1272,6 +1711,7 @@ impl TenantTx {
         let Some(before) = self.lock_rule(rule).await? else {
             return Ok(None);
         };
+        self.drop_signature(rule).await?;
         sqlx::query!(
             "UPDATE app.rules
              SET enabled = false, next_due_at = NULL, lease_until = NULL, revision = revision + 1,
@@ -1398,7 +1838,7 @@ impl TenantTx {
                       device_id, alert_id,
                       (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
                       (extract(epoch FROM closed_at) * 1000)::bigint AS "closed_ms?",
-                      devices_considered, jobs_made, skipped_cooldown, skipped_ineligible
+                      devices_considered, jobs_made, skipped_cooldown, skipped_ineligible, skipped_unsigned
                FROM app.rule_occurrences
                WHERE tenant_id = $1 AND rule_id = $2
                  AND ($3::bigint IS NULL
@@ -1442,6 +1882,7 @@ impl TenantTx {
                     jobs_made: number(row.jobs_made)?,
                     skipped_cooldown: number(row.skipped_cooldown)?,
                     skipped_ineligible: number(row.skipped_ineligible)?,
+                    skipped_unsigned: number(row.skipped_unsigned)?,
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -1826,6 +2267,11 @@ impl TenantTx {
         }
 
         let batch = usize::try_from(RULE_BATCH_DEVICES).unwrap_or(usize::MAX);
+        let (for_every_device, for_devices) = if rule.signature.is_some() {
+            self.statements_for(seen.rule, &picked).await?
+        } else {
+            (None, BTreeMap::new())
+        };
         let devices = locked
             .into_iter()
             .map(|device| {
@@ -1835,19 +2281,30 @@ impl TenantTx {
                     && device.os_family.is_some_and(|os| {
                         version.os_families.contains(&os) && interpreter_supports_os(version.interpreter, os)
                     });
-                (device, eligible)
+                let signed =
+                    rule.signature.is_none() || for_every_device.is_some() || for_devices.contains_key(&device.id);
+                let standing = match (eligible, signed) {
+                    (false, _) => Standing::Ineligible,
+                    (true, false) => Standing::Unsigned,
+                    (true, true) => Standing::Eligible,
+                };
+                (device, standing)
             })
             .collect();
         let run = LockedRuleRun {
             occurrence,
             rule_uuid: seen.rule,
             superseded: current.superseded,
+            scheduled: current.scheduled,
             rule,
             author,
             role,
             version,
             signed_scripts,
+            now,
             devices,
+            for_every_device,
+            for_devices,
             // The one device of an enrollment or an alert is considered also when it has left the target.
             considered: if seen.device.is_some() { 1 } else { picked.len() },
             last: picked.last().copied(),
@@ -1862,6 +2319,38 @@ impl TenantTx {
         Ok(RuleRunStep::Ready(Box::new(run)))
     }
 
+    /// The statements of a signed rule for these devices: the one for every device, and those for one device whose name is
+    /// still the one that was signed. The rule's row is held, and whoever changes a signature holds it too.
+    async fn statements_for(
+        &mut self,
+        rule: Uuid,
+        devices: &[Uuid],
+    ) -> Result<(Option<String>, BTreeMap<Id, String>), Error> {
+        self.held.require_exclusive(Place::Rule, rule)?;
+        let rows = sqlx::query!(
+            "SELECT s.device_id, s.statement
+             FROM app.rule_statements AS s
+             LEFT JOIN app.devices AS d ON d.tenant_id = s.tenant_id AND d.id = s.device_id
+             WHERE s.tenant_id = $1 AND s.rule_id = $2
+               AND (s.device_id IS NULL OR (s.device_id = ANY($3) AND d.hostname = s.hostname))",
+            self.tenant,
+            rule,
+            devices,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let (mut every, mut some) = (None, BTreeMap::new());
+        for row in rows {
+            match row.device_id {
+                None => every = Some(row.statement),
+                Some(device) => {
+                    some.insert(convert::id(device), row.statement);
+                }
+            }
+        }
+        Ok((every, some))
+    }
+
     /// An occurrence that still waits, read without a lock.
     async fn waiting_occurrence(&mut self, occurrence: Uuid) -> Result<Option<WaitingOccurrence>, Error> {
         Ok(sqlx::query_as!(
@@ -1870,6 +2359,7 @@ impl TenantTx {
                       o.after_device_id AS after,
                       (extract(epoch FROM o.deadline_at) * 1000)::bigint AS "deadline!",
                       (extract(epoch FROM o.superseded_at) * 1000)::bigint AS "superseded?",
+                      (extract(epoch FROM o.scheduled_for) * 1000)::bigint AS "scheduled?",
                       coalesce(a.state = 'resolved', false) AS "recovered!"
                FROM app.rule_occurrences AS o
                LEFT JOIN app.alerts AS a ON a.tenant_id = o.tenant_id AND a.id = o.alert_id
@@ -1894,7 +2384,8 @@ impl TenantTx {
                        (extract(epoch FROM first_missed_for) * 1000)::bigint AS "first_missed?",
                        device_id AS device, alert_id AS alert, alert_event_id AS alert_event,
                        devices_considered AS considered, jobs_made AS made,
-                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible"#,
+                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible,
+                       skipped_unsigned AS unsigned"#,
             self.tenant,
             occurrence,
             status,
@@ -2155,8 +2646,12 @@ impl TenantTx {
             return Ok(RuleRunOutcome::MustStop { reason: RuleStopReason::ParametersRefused, device: None });
         };
 
-        let eligible: Vec<&Id> =
-            run.devices.iter().filter(|(_, eligible)| *eligible).map(|(device, _)| &device.id).collect();
+        let eligible: Vec<&Id> = run
+            .devices
+            .iter()
+            .filter(|(_, standing)| *standing == Standing::Eligible)
+            .map(|(device, _)| &device.id)
+            .collect();
         let uuids: Vec<Uuid> = eligible.iter().map(|id| convert::uuid(id)).collect::<Result<_, _>>()?;
         let cooling_from = now.saturating_sub(i64::from(definition.cooldown_s) * 1_000);
         let counted_from = now.saturating_sub(CUTOFF_WINDOW_MS);
@@ -2205,7 +2700,11 @@ impl TenantTx {
         }
 
         let life_ends = now.saturating_add(i64::from(definition.job_life_s) * 1_000);
-        let expires_ms = convert::unsigned(run.superseded.map_or(life_ends, |next| life_ends.min(next)))?;
+        let mut expires_ms = convert::unsigned(run.superseded.map_or(life_ends, |next| life_ends.min(next)))?;
+        if let Some(signature) = &run.rule.signature {
+            // `MT-170`, item 4: a PC starts nothing after the end date.
+            expires_ms = expires_ms.min(signature.until_ms);
+        }
         let (tenant_script_version, global_script_version) = match &definition.script {
             RuleScript::Tenant(version) => (Some(version.clone()), None),
             RuleScript::Global(version) => (None, Some(version.clone())),
@@ -2237,7 +2736,14 @@ impl TenantTx {
                 request_fingerprint: None,
             };
             self.insert_job(&job, Some(origin), body_sha256).await?;
-            let detail = job_detail(&named, &run.rule.id, &run.version, &definition.script, &env, &job.device, expires);
+            let mut detail =
+                job_detail(&named, &run.rule.id, &run.version, &definition.script, &env, &job.device, expires);
+            if let Some(signature) = &run.rule.signature {
+                let statement = run.for_devices.get(&job.device).or(run.for_every_device.as_ref());
+                let statement = statement.ok_or_else(|| stored("a device of a signed run has no statement"))?.clone();
+                self.store_job_signature(&job.id, &SealedSignature { statement, salt_sealed: None }).await?;
+                detail.insert("signed_by".to_owned(), Value::Str(signature.key_id.clone()));
+            }
             self.audit(AuditRecord {
                 time_ms: now_ms,
                 actor: AuditActor::Rule(run.rule.id.clone()),
@@ -2250,6 +2756,7 @@ impl TenantTx {
 
         let considered = count(run.considered)?;
         let (made, cooling) = (count(jobs.len())?, count(eligible.len() - due.len())?);
+        let unsigned = count(run.devices.iter().filter(|(_, standing)| *standing == Standing::Unsigned).count())?;
         self.held.take(Place::RuleOccurrence, run.occurrence, Hold::Exclusive)?;
         let moved = sqlx::query_as!(
             EndedOccurrence,
@@ -2257,6 +2764,7 @@ impl TenantTx {
              SET after_device_id = coalesce($3, after_device_id),
                  devices_considered = devices_considered + $4, jobs_made = jobs_made + $5,
                  skipped_cooldown = skipped_cooldown + $6, skipped_ineligible = skipped_ineligible + $7,
+                 skipped_unsigned = skipped_unsigned + $10,
                  lease_until = NULL, status = CASE WHEN $8 THEN 'dispatched' ELSE status END,
                  closed_at = CASE WHEN $8 THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' END,
                  waiting_since = 'epoch'::timestamptz + $9::bigint * interval '1 millisecond'
@@ -2265,16 +2773,18 @@ impl TenantTx {
                        (extract(epoch FROM first_missed_for) * 1000)::bigint AS "first_missed?",
                        device_id AS device, alert_id AS alert, alert_event_id AS alert_event,
                        devices_considered AS considered, jobs_made AS made,
-                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible"#,
+                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible,
+                       skipped_unsigned AS unsigned"#,
             self.tenant,
             run.occurrence,
             run.last,
             considered,
             made,
             cooling,
-            considered - made - cooling,
+            considered - made - cooling - unsigned,
             run.ends,
             now,
+            unsigned,
         )
         .fetch_optional(&mut *self.tx)
         .await?
@@ -2342,6 +2852,7 @@ struct EndedOccurrence {
     made: i32,
     cooling: i32,
     ineligible: i32,
+    unsigned: i32,
 }
 
 impl EndedOccurrence {
@@ -2362,6 +2873,7 @@ impl EndedOccurrence {
             ("jobs_made", self.made),
             ("skipped_cooldown", self.cooling),
             ("skipped_ineligible", self.ineligible),
+            ("skipped_unsigned", self.unsigned),
         ] {
             detail.insert(name.to_owned(), Value::Int(i64::from(number)));
         }
@@ -2424,6 +2936,17 @@ fn occurrence_id(tenant: &Id, rule: Uuid, event: &RuleEvent) -> Id {
     Id::from_bytes(id)
 }
 
+/// The identifier of a statement's row: `ownrmm-db` makes no random one, and there is one for a rule and a device.
+fn statement_row_id(rule: Uuid, device: Option<Uuid>) -> Uuid {
+    let mut bytes = STATEMENT_ID_TAG.to_vec();
+    bytes.extend_from_slice(rule.as_bytes());
+    bytes.extend_from_slice(device.unwrap_or_default().as_bytes());
+    let digest = sha256(&bytes);
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest[..16]);
+    Uuid::from_bytes(id)
+}
+
 fn text(id: &Id) -> Value {
     Value::Str(id.as_str().to_owned())
 }
@@ -2437,6 +2960,7 @@ struct WaitingOccurrence {
     after: Option<Uuid>,
     deadline: i64,
     superseded: Option<i64>,
+    scheduled: Option<i64>,
     recovered: bool,
 }
 

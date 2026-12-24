@@ -1238,7 +1238,7 @@ mod integration {
     fn oa_70_oa_87_mt_98_open_routes_allowlist_and_authentication_protocols() {
         ownrmm_db::testing::run(async {
             // 1. Exact open-route allowlist (MT-98, OA-70, OA-87, MT-164).
-            const EXPECTED_OPEN: [(Verb, &str); 11] = [
+            const EXPECTED_OPEN: [(Verb, &str); 12] = [
                 (Verb::Get, "/healthz"),
                 (Verb::Post, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/passkey/options"),
@@ -1248,9 +1248,11 @@ mod integration {
                 (Verb::Post, "/api/v1/setup/passkey/confirm"),
                 (Verb::Post, "/api/v1/setup/password"),
                 (Verb::Post, "/api/v1/setup/password/confirm"),
-                // The signing tool's two, which its code authenticates (MT-164). `tests/signing.rs` tests them.
+                // The signing tool's three, which its code authenticates (MT-164). `tests/signing.rs` and
+                // `tests/signed_rules.rs` test them.
                 (Verb::Post, "/api/v1/signing/open"),
                 (Verb::Post, "/api/v1/signing/submit"),
+                (Verb::Post, "/api/v1/signing/submit-rule"),
             ];
             let all_routes = operator_routes();
             let actual_open: Vec<(Verb, &str)> =
@@ -2054,7 +2056,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 123] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 125] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2140,6 +2142,8 @@ mod integration {
                 (Verb::Delete, "/api/v1/tenants/{tenant_id}/rules/{rule_id}"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/rules/{rule_id}/enable"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/rules/{rule_id}/disable"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/rules/{rule_id}/signing-requests"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/rules/{rule_id}/sign"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/rules/{rule_id}/runs"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/jobs"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/jobs"),
@@ -8557,6 +8561,59 @@ mod integration {
                             assert_gate_refusal(&r, other, &who);
                         }
                         assert_gate_refusal(&r, other, &who);
+                    }
+                }
+                let (p, t) = audit.delta(world, tenant, admin_account).await;
+                assert!(p.is_empty() && t.is_empty(), "{who}");
+            }
+        }
+
+        // A rule is signed by whoever may change it (MT-169). Nothing is signed here, so none of it writes an entry.
+        let change = access_of(Verb::Put, "/api/v1/tenants/{tenant_id}/rules/{rule_id}");
+        for path in ["signing-requests", "sign"] {
+            let template = match path {
+                "sign" => "/api/v1/tenants/{tenant_id}/rules/{rule_id}/sign",
+                _ => "/api/v1/tenants/{tenant_id}/rules/{rule_id}/signing-requests",
+            };
+            assert_eq!(access_of(Verb::Post, template), change, "{path}");
+        }
+        let body = json!({
+            "name": "Walk Signed Rule", "library": "tenant", "script_version_id": version.as_str(), "parameters": {},
+            "trigger": { "kind": "enrollment" }, "target": { "level": "tenant" }, "cooldown_s": 3_600,
+            "cutoff_runs": 5, "late_limit_s": 86_400, "job_life_s": 86_400, "enabled": false,
+        });
+        let admin_s = world.session(admin_account).await;
+        let all = format!("/api/v1/tenants/{tenant}/rules");
+        let r = world.call("POST", &all, Some(&admin_s), Some(&body.to_string())).await;
+        let rule: ownrmm_proto::api::RuleInfo = serde_json::from_slice(&r.body).expect("a rule");
+        let base = format!("{all}/{}", rule.summary.id);
+        let ask = json!({ "revision": rule.summary.revision, "days": 180 }).to_string();
+        for (path, body) in [("signing-requests", ask.as_str()), ("sign", "{}")] {
+            let r = world.call("POST", &format!("{base}/{path}"), None, Some(body)).await;
+            assert_eq!((r.status, error_code(&r).as_str()), (401, "unauthenticated"), "{path}");
+        }
+        audit.sync(world, tenant, admin_account).await;
+        for m in members.iter_mut() {
+            for proof in all_proofs {
+                let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                let who = format!("signing a rule {} {proof:?}", m.account.email);
+                let r = world.call("POST", &format!("{base}/signing-requests"), Some(&s), Some(&ask)).await;
+                let nobodys = json!({ "request_id": "00000000-0000-4000-8000-000000000000" }).to_string();
+                let sign = async |body: &str| world.call("POST", &format!("{base}/sign"), Some(&s), Some(body)).await;
+                match gate_expect(change, m, proof) {
+                    GateExpect::Allow => {
+                        assert_eq!(r.status, 201, "{who}: {}", r.text());
+                        let made: ownrmm_proto::api::CreatedSigningRequest =
+                            serde_json::from_slice(&r.body).expect("a signing request");
+                        let r = sign(&json!({ "request_id": made.id.as_str() }).to_string()).await;
+                        assert_eq!((r.status, error_code(&r).as_str()), (409, "signing_not_signed"), "{who}");
+                        assert_eq!(sign(&nobodys).await.status, 404, "{who}");
+                        let cancel = format!("{requests}/{}/cancel", made.id);
+                        assert_eq!(world.call("POST", &cancel, Some(&s), Some("{}")).await.status, 204, "{who}");
+                    }
+                    other => {
+                        assert_gate_refusal(&r, other, &who);
+                        assert_gate_refusal(&sign(&nobodys).await, other, &who);
                     }
                 }
                 let (p, t) = audit.delta(world, tenant, admin_account).await;

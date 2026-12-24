@@ -97,7 +97,7 @@ fn pr_204_mt_167_a_refusal_that_can_pass_is_offered_again_and_a_final_one_is_kep
         };
         pc.send(None, told(true, "no_key_list", None)).await;
         let back = becomes(world, &shop, &cookie, &jobs[0], JobState::Queued).await;
-        assert_eq!(back.check_reason, None, "MT-167: the job may still run");
+        assert_eq!(back.check_reason.as_deref(), Some("no_key_list"), "MT-172: why it waits");
         pc.silent().await;
         // It comes again as soon as the PC says that something about its trust has changed.
         let held = |mark_ms| holds(&shop.tenant, 1, Some(5), mark_ms);

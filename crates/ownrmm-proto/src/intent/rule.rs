@@ -8,14 +8,16 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::script::{Action, Asked, Pc, Target, attach, seal};
+use super::script::{Action, Asked, Pc, SignedStatement, Target, attach, seal};
+use super::trust::KeyList;
 use super::{
-    Field, KEY_LIST_LIFE_MS, Refusal, SIGNER_CLOCK_MS, STATEMENT_BYTES, WALL_CLOCK_MS, life_is_valid, write_payload,
+    Field, KEY_LIST_LIFE_MS, Refusal, SIGNER_CLOCK_MS, STATEMENT_BYTES, WALL_CLOCK_MS, check_envelope, life_is_valid,
+    open_with, write_payload,
 };
 use crate::alert::is_valid_alert_kind;
 use crate::encoding::{FixedBytes, Id};
 use crate::error::EncodeError;
-use crate::sign::{Envelope, PublicKey, SigningKey};
+use crate::sign::{Envelope, PublicKey, Purpose, SigningKey};
 
 /// The `kind` of a rule's statement (`SI-76`).
 pub(super) const KIND_RULE: &str = "rule";
@@ -214,6 +216,21 @@ impl RuleStatement {
     /// is not `key`'s over exactly this statement.
     pub fn with_signature(&self, key: &PublicKey, signature: &FixedBytes<64>) -> Result<Envelope, Refusal> {
         attach(key, signature, self.is_valid(), || self.to_payload())
+    }
+
+    /// Reads a rule's statement as the honest server does before a run (`MT-170`): signed by a key that the list names for
+    /// scripts now. **It judges nothing else**: a PC does, with [`super::check_script`].
+    ///
+    /// # Errors
+    ///
+    /// The [`Refusal`] of the first of rows 5 to 9 of `SI-30` that fails.
+    pub fn read(envelope: &Envelope, keys: &KeyList) -> Result<Self, Refusal> {
+        check_envelope(envelope, Purpose::Script, STATEMENT_BYTES)?;
+        let opened = open_with(envelope, Purpose::Script, keys.script_keys())?;
+        match SignedStatement::from_payload(opened.bytes)? {
+            SignedStatement::Rule(rule) => Ok(rule),
+            SignedStatement::Once(_) => Err(Refusal::Unsupported),
+        }
     }
 
     pub(super) fn to_payload(&self) -> Result<Vec<u8>, EncodeError> {

@@ -65,6 +65,7 @@
 	let {
 		tenantId,
 		rule,
+		signedOnly = false,
 		onsaved,
 		oncancel,
 		onreload
@@ -72,6 +73,8 @@
 		tenantId: string;
 		/** The rule to edit as it was read, or `null` for a new one. */
 		rule: RuleInfo | null;
+		/** The tenant runs signed scripts only (MT-166): what is saved runs after it was signed. */
+		signedOnly?: boolean;
 		onsaved: (saved: RuleInfo) => void;
 		oncancel: () => void;
 		onreload: () => void;
@@ -80,6 +83,9 @@
 	// The parent makes a new editor for another rule, so what it opens with is read once.
 	const opened = untrack(() => rule);
 	let draft = $state(opened ? draftFromRule(opened) : emptyRuleDraft(browserTimeZone()));
+	untrack(() => {
+		if (signedOnly && opened === null) draft.enabled = false;
+	});
 	const zones = timeZoneNames(opened?.trigger.kind === 'schedule' ? opened.trigger.time_zone : '');
 
 	let scripts = $state<ScriptInfo[]>([]);
@@ -96,6 +102,7 @@
 	let errors = $state<RuleFieldErrors>({});
 	let formError = $state<string | null>(null);
 	let changedMeanwhile = $state(false);
+	let needsSignature = $state(false);
 	let saving = $state(false);
 	let headingEl: HTMLHeadingElement | undefined = $state();
 
@@ -245,12 +252,23 @@
 		if (first) document.getElementById(FIELD_IDS[first])?.focus();
 	}
 
+	/** What was changed is not signed yet, so it is saved without running (MT-170). */
+	async function saveOff() {
+		draft.enabled = false;
+		await save();
+	}
+
 	async function submit(event: SubmitEvent) {
 		event.preventDefault();
+		await save();
+	}
+
+	async function save() {
 		if (saving) return;
 		errors = {};
 		formError = null;
 		changedMeanwhile = false;
+		needsSignature = false;
 		const built = buildRuleInput($state.snapshot(draft), version);
 		if (!built.ok) {
 			formError = 'The rule is not saved. Check the marked fields.';
@@ -276,6 +294,7 @@
 				if (error.status === 401) return;
 				formError = error.message;
 				changedMeanwhile = error.code === 'rule_changed';
+				needsSignature = error.code === 'rule_needs_signature';
 				const field = refusedField(error.code);
 				saving = false;
 				if (field) await showErrors({ [field]: error.message });
@@ -658,13 +677,30 @@
 		</div>
 
 		<label class="check">
-			<input type="checkbox" disabled={saving} bind:checked={draft.enabled} />
+			<input
+				type="checkbox"
+				disabled={saving || (signedOnly && opened === null)}
+				bind:checked={draft.enabled}
+			/>
 			Enabled
 		</label>
-		<p class="field-hint">
-			The rule runs with your authority from the moment you save it. It stops if you are disabled or
-			may no longer run scripts here.
-		</p>
+		{#if signedOnly && opened === null}
+			<p class="field-hint">
+				This tenant runs signed scripts only. The rule is saved switched off. Sign it next, and that
+				switches it on.
+			</p>
+		{:else}
+			<p class="field-hint">
+				The rule runs with your authority from the moment you save it. It stops if you are disabled
+				or may no longer run scripts here.
+			</p>
+		{/if}
+		{#if opened?.signature}
+			<p class="field-hint" data-testid="rule-editor-signed">
+				This rule is signed as it is now. If you change anything but its name, that signature is
+				dropped and the rule has to be signed again.
+			</p>
+		{/if}
 
 		{#if formError}
 			<div class="notice notice-critical" role="alert" data-testid="rule-editor-error">
@@ -673,6 +709,13 @@
 					<p>
 						Reload it to see what it is now. What you entered here is then lost.
 						<button type="button" class="button" onclick={onreload}>Reload rule</button>
+					</p>
+				{/if}
+				{#if needsSignature}
+					<p>
+						<button type="button" class="button" disabled={saving} onclick={() => void saveOff()}>
+							Save it switched off
+						</button>
 					</p>
 				{/if}
 			</div>

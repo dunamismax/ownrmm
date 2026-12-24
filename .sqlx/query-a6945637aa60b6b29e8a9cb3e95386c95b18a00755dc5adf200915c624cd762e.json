@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH slots AS (\n                   SELECT DISTINCT (d.day + $5::integer * interval '1 minute') AT TIME ZONE $3::text AS slot\n                   FROM (\n                       SELECT (('epoch'::timestamptz + $1::bigint * interval '1 millisecond')\n                                   AT TIME ZONE $3::text)::date + n AS day\n                       FROM generate_series(-2, (($2::bigint - $1::bigint) / 86400000)::integer + 2) AS n\n                   ) AS d\n                   WHERE ($4::integer >> (extract(isodow FROM d.day)::integer - 1)) & 1 = 1\n               )\n               SELECT (extract(epoch FROM slot) * 1000)::bigint AS \"slot!\"\n               FROM slots\n               WHERE slot > 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'\n                 AND slot < 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'\n               ORDER BY slot",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "slot!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a6945637aa60b6b29e8a9cb3e95386c95b18a00755dc5adf200915c624cd762e"
+}

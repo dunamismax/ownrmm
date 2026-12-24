@@ -614,7 +614,7 @@ The release builds went through [lifecycle.ps1](../installer/windows/msi/lifecyc
 
 Recorded 2026-12-24. A PC in signed-script mode judges each run of a schedule, an onboarding script or an alert's script by one signature that covers the rule: its times, how often it may run, and its end date.
 
-**Answer.** On Windows 10, Windows 11 and Server 2019 a server that lied got no run outside the signed times, none after the end date, and none more often than was signed. **Windows itself recorded ten processes that the agent created on each PC, and all ten were allowed by a signature.** Three of them ran at a time that was not real, because the PC's own clock had been moved and the server agreed with it: that is stated in [signed-intent.md](spec/signed-intent.md#13-what-remains), section 13, item 14. This is the PC's half. An operator cannot sign a rule with the tool yet (`P4.6d2`).
+**Answer.** On Windows 10, Windows 11 and Server 2019 a server that lied got no run outside the signed times, none after the end date, and none more often than was signed. **Windows itself recorded ten processes that the agent created on each PC, and all ten were allowed by a signature.** Three of them ran at a time that was not real, because the PC's own clock had been moved and the server agreed with it: that is stated in [signed-intent.md](spec/signed-intent.md#13-what-remains), section 13, item 14. This is the PC's half. [Section 18](#18-a-rule-from-the-console-to-the-pc-p46d2) has the operator's.
 
 - **How it was run.** The lab build (`dev-ca`, `0.1.0`) was installed from its package with the trust line, with Defender on, and enrolled at the real `ownrmm-server`. Then its connection was turned over to the lying server of section 15. The statements were signed with a throwaway operator key.
 - **How it was counted.** As in section 15: Windows' event 4688 for every process whose parent is `ownrmm-agent.exe`, without `conhost.exe`, and a file that each script wrote its name to. Both agreed each time. The whole run was made twice, the second time on freshly reset machines with the code as it was committed.
@@ -649,4 +649,37 @@ Recorded 2026-12-24. A PC in signed-script mode judges each run of a schedule, a
 
 - A PC that was off over several slots was tried on the simulated agent alone, as was a full disk at every write.
 - The times of schedules in seven time zones over 400 days were compared with Node's list of time zones in a test, not on Windows. The PC does no more than add an offset that was signed.
+- ARM64 has no lab machine.
+
+## 18. A rule from the console to the PC (`P4.6d2`)
+
+Recorded 2026-12-24. An operator signs a rule once with the real tool, the real server keeps the signature with the rule, and a PC in signed-script mode runs it.
+
+**Answer.** On Windows 10, Windows 11 and Server 2019 an onboarding script, an alert's script and two schedules ran as signed, each as often as it should, without anybody signing again. A rule that nobody had signed stayed off. **Windows itself recorded five processes that the agent created on each PC, and all five were signed.** The audit log has five entries `rule.sign` and five `rule.stop` for each tenant. The server here was honest: what a lying one gets is [section 17](#17-a-rule-signed-once-p46d1).
+
+- **How it was run.** The lab build (`dev-ca`, `0.2.0`) was installed from its package with the trust line, with Defender on, on freshly reset machines. The server, its migration `0024` and the tool were the code as it was committed. `ownrmm-cli.exe` ran on the PC itself, in a real console, first without the agent there and then beside it. The calls of the console were made as the console makes them; `web/e2e/signing-server.e2e.ts` drives the console itself.
+- **How it was counted.** As in section 15: Windows' event 4688 for every process whose parent is `ownrmm-agent.exe`, without `conhost.exe`, and a file that each script wrote its name to. Both agreed.
+
+| Windows | Build | Processes, and signed runs |
+| --- | --- | --- |
+| Windows 10 Pro `22H2` | `19045.6466` | 5 of 5 |
+| Windows 11 Pro `26H2` | `26300.10253` | 5 of 5 |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 5 of 5 |
+
+| What was done | What happened |
+| --- | --- |
+| The tenant requires signatures, and has an unsigned rule that is on | The rule stopped within about a minute, `not_signed`, with an alert. It could not be switched on, nor could another be made on |
+| The tool, on the PC before the agent was there, signs an onboarding script, an alert's script and a daily schedule for every PC of the tenant | It showed each with its trigger, its limits and `EVERY PC OF`, and the server switched each on |
+| The PC enrolls with the trust line, and a remote-access program runs on it | The onboarding script ran once. The alert opened, and its script ran once |
+| The schedule's time comes | It ran once |
+| The tool, beside the agent in the mode, signs a schedule for this PC alone | It ran once at its time |
+| Its script is changed | The rule could not stay on. Saved switched off, it had no signature. Signed again, the tool said what it replaces |
+| The PC's clock is 20 minutes ahead when the time comes | Nothing ran. The job waited in the console with the reason `clocks_differ`. Five minutes later, with the clock right, it ran once |
+| The end of the signature comes (moved there in the database) | The rule stopped with `signature_ended` and an alert |
+| A new list of keys without the signer | The other three rules stopped with `signature_refused` and an alert each |
+
+### Limits
+
+- Nobody waited for a real signature's end: the shortest that the console gives is seven days. The PC's own refusal after the end is in section 17.
+- A PC whose agent is older than `P4.6d1` does not know the `kind` of a rule's statement and refuses the job as `unsupported`. That rests on the test vectors: no older agent was tried.
 - ARM64 has no lab machine.

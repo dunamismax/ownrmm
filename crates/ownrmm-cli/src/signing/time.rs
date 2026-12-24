@@ -27,6 +27,34 @@ pub fn moment(ms: u64) -> String {
     format!("{} {:02}:{:02} UTC", date(ms), minutes / 60, minutes % 60)
 }
 
+/// `Thursday 2026-12-24 02:00`: a time as the clocks show it where the offset from UTC is this one.
+pub fn local(ms: u64, utc_offset_min: i16) -> String {
+    let shown = ms.saturating_add_signed(i64::from(utc_offset_min) * 60_000);
+    let minutes = shown / 60_000 % (24 * 60);
+    // 1970-01-01 was a Thursday.
+    let day = usize::try_from((shown / DAY_MS + 3) % 7).ok().and_then(|day| WEEKDAYS.get(day)).unwrap_or(&"");
+    format!("{day} {} {:02}:{:02}", date(shown), minutes / 60, minutes % 60)
+}
+
+/// `UTC+05:30`.
+pub fn offset(utc_offset_min: i16) -> String {
+    let sign = if utc_offset_min < 0 { '-' } else { '+' };
+    let minutes = utc_offset_min.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// The days of a week, from Monday.
+pub const WEEKDAYS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+
+/// `25 hours`: a length in the largest unit that gives it exactly.
+pub fn length(seconds: u32) -> String {
+    let (count, unit) = [(86_400, "day"), (3_600, "hour"), (60, "minute")]
+        .into_iter()
+        .find(|(each, _)| seconds != 0 && seconds.is_multiple_of(*each))
+        .map_or((seconds, "second"), |(each, unit)| (seconds / each, unit));
+    format!("{count} {unit}{}", if count == 1 { "" } else { "s" })
+}
+
 /// `in 3 days`, `in 5 hours` or `in 12 minutes`, to the nearest. The exact time always stands beside it.
 pub fn span(ms: u64) -> String {
     let minutes = (ms + 30_000) / 60_000;
@@ -62,6 +90,19 @@ mod tests {
             (DAY_MS, "in 24 hours"),
         ] {
             assert_eq!(span(ms), written);
+        }
+        for (ms, minutes, written, zone) in [
+            (1_798_034_700_000, 60, "Wednesday 2026-12-23 15:05", "UTC+01:00"),
+            (1_798_034_700_000, -600, "Wednesday 2026-12-23 04:05", "UTC-10:00"),
+            (1_798_034_700_000, 840, "Thursday 2026-12-24 04:05", "UTC+14:00"),
+            (1_798_034_700_000, -210, "Wednesday 2026-12-23 10:35", "UTC-03:30"),
+        ] {
+            assert_eq!((local(ms, minutes).as_str(), offset(minutes).as_str()), (written, zone));
+        }
+        for (seconds, written) in
+            [(90_000, "25 hours"), (86_400, "1 day"), (300, "5 minutes"), (61, "61 seconds"), (0, "0 seconds")]
+        {
+            assert_eq!(length(seconds), written);
         }
     }
 }

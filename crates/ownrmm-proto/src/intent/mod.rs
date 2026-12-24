@@ -15,6 +15,7 @@
 //! - [`frames`]: what the channel carries about a PC's trust.
 //! - [`agent_state`]: what the agent says on its own PC, for the signing tool there.
 //! - [`request`]: a run that waits for its signatures, between the server and the signing tool.
+//! - [`rule_request`]: a rule that does.
 
 use std::collections::BTreeMap;
 
@@ -35,6 +36,7 @@ pub mod protection;
 pub mod record;
 pub mod request;
 pub mod rule;
+pub mod rule_request;
 pub mod script;
 pub mod trust;
 
@@ -55,6 +57,9 @@ pub use request::{
     SigningRequest, SigningTarget, TargetSignature,
 };
 pub use rule::{RULE_LIFE_MS, Ran, RuleRun, RuleStatement, RuleTimes, SignedTrigger, UtcOffset, WithdrawnRule};
+pub use rule_request::{
+    AcceptedRuleStatement, OpenedRequest, RULE_SIGNING_TARGETS, RulePc, RuleSigningRequest, SignedRuleRequest,
+};
 pub use script::{
     Action, Allowed, Asked, Authorized, MayStart, Pc, ScriptStatement, SecretSalt, SignedStatement, TakenBack, Target,
     Withdrawal, Withdrawn, check_script, check_start, check_withdrawal,
@@ -504,12 +509,17 @@ pub(crate) fn fuzz(data: &[u8]) {
         }
         let _ = KeyListFile::parse(text);
     }
-    if let Ok(request) = json::decode::<SigningRequest>(data, SIGNING_REQUEST_BYTES)
-        && request.check(request.server_ms).is_ok()
-    {
-        assert!((1..=SIGNING_TARGETS).contains(&request.targets.len()));
+    match OpenedRequest::read(data, SIGNING_REQUEST_BYTES) {
+        Ok(OpenedRequest::Run(request)) if request.check(request.server_ms).is_ok() => {
+            assert!((1..=SIGNING_TARGETS).contains(&request.targets.len()));
+        }
+        Ok(OpenedRequest::Rule(request)) if request.check(request.server_ms).is_ok() => {
+            assert!(request.pcs.is_none_or(|pcs| (1..=RULE_SIGNING_TARGETS).contains(&pcs.len())));
+        }
+        _ => {}
     }
     let _ = json::decode::<SignedRequest>(data, SIGNED_REQUEST_BYTES);
+    let _ = json::decode::<SignedRuleRequest>(data, SIGNED_REQUEST_BYTES);
     if let Ok(stored) = StoredTrust::from_bytes(data) {
         let again = stored.to_bytes().and_then(|bytes| StoredTrust::from_bytes(&bytes).map_err(EncodeError));
         assert_eq!(again, Ok(stored), "a record reads as it was written");

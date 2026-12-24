@@ -120,14 +120,20 @@ impl TenantTx {
         .transpose()
     }
 
-    /// Stores a tenant's root key and key list (`MT-163`, item 2). The caller holds the tenant's row exclusively, has
+    /// Stores a tenant's root key and key list, with the short names of the keys that may sign scripts, for the sweep of
+    /// `MT-170` (`MT-163`, item 2). The caller holds the tenant's row exclusively, has
     /// read [`TenantTx::tenant_signing`] under it, has judged the new list, and writes the audit entry.
     ///
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`] without the tenant's row, [`ErrorKind::Check`] for a value the table refuses, or a
     /// database error.
-    pub async fn store_tenant_signing(&mut self, signing: &TenantSigning, now_ms: u64) -> Result<(), Error> {
+    pub async fn store_tenant_signing(
+        &mut self,
+        signing: &TenantSigning,
+        key_ids: &[String],
+        now_ms: u64,
+    ) -> Result<(), Error> {
         self.held.require_exclusive(Place::Tenant, self.tenant)?;
         self.held.take(Place::TenantSettings, self.tenant, Hold::Exclusive)?;
         sqlx::query!(
@@ -136,6 +142,7 @@ impl TenantTx {
                    signing_key_list = $3,
                    signing_list_serial = $4,
                    signing_list_expires_at = 'epoch'::timestamptz + $5::bigint * interval '1 millisecond',
+                   signing_key_ids = $7,
                    updated_at = 'epoch'::timestamptz + $6::bigint * interval '1 millisecond'
                WHERE tenant_id = $1 AND id = $1"#,
             self.tenant,
@@ -144,6 +151,7 @@ impl TenantTx {
             convert::ms(signing.serial)?,
             convert::ms(signing.expires_ms)?,
             convert::ms(now_ms)?,
+            key_ids,
         )
         .execute(&mut *self.tx)
         .await?;

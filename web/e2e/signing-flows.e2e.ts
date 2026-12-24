@@ -490,7 +490,7 @@ test('MT-166: requires signatures, and allows unsigned scripts again, only after
 	fake.signing = signing(keyList(Date.now() + 180 * DAY));
 	await page.reload({ waitUntil: 'networkidle' });
 	await turnOn.click();
-	await expect(dialog).toContainText('Every rule stops');
+	await expect(dialog).toContainText('Every rule that is not signed stops');
 	await expect(dialog).toContainText('are not sent');
 	await expect(dialog).toContainText('Nothing changes on a PC');
 	for (const scheme of ['light', 'dark'] as const) {
@@ -510,7 +510,7 @@ test('MT-166: requires signatures, and allows unsigned scripts again, only after
 	await turnOn.click();
 	await dialog.getByRole('button', { name: 'Require signatures' }).click();
 	await expect(panel.getByRole('status')).toContainText('now sends only signed scripts');
-	await expect(panel).toContainText('none of them runs');
+	await expect(panel).toContainText('A rule runs once somebody has signed it');
 
 	await panel.getByRole('button', { name: 'Allow scripts without a signature' }).click();
 	await expect(dialog).toContainText('every script that still waits');

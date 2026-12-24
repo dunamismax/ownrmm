@@ -25,6 +25,7 @@ mod queue;
 mod recovery;
 mod remote_access;
 mod rules;
+mod signed_rules;
 mod signing;
 mod trust;
 mod uninstall;
@@ -72,6 +73,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "policies",
     "policy_assignments",
     "rule_occurrences",
+    "rule_statements",
     "rules",
     "site_offline_members",
     "sites",
@@ -115,6 +117,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_due_offline_sites",
     "x_due_recompile",
     "x_due_rule_occurrences",
+    "x_due_rule_signatures",
     "x_due_schedules",
     "x_due_stale_monitors",
     "x_enrollment_token_tenant",
@@ -417,6 +420,8 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                   updated_at)
              VALUES ('{rule_device}', '{tenant}', 'one device', '{version}', 'alert', 'disk_space', 'device',
                      '{device}', 3600, 5, 3600, 86400, false, '{ADMIN}', now(), '{ADMIN}', now());
+         INSERT INTO app.rule_statements (id, tenant_id, rule_id, device_id, hostname, statement)
+             VALUES ('{statement}', '{tenant}', '{rule_device}', '{device}', 'LAB-PC', '{{}}');
          INSERT INTO app.rule_occurrences
                  (id, tenant_id, rule_id, rule_revision, trigger, device_id, alert_id, alert_event_id, created_at,
                   waiting_since, deadline_at, status, devices_considered, jobs_made, closed_at)
@@ -468,6 +473,7 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         rule_tag = t(0x27),
         rule_device = t(0x28),
         occurrence = t(0x29),
+        statement = t(0x31),
         patch_report = t(0x2a),
         patch_report_id = t(0x2b),
         patch_outcome = t(0x2c),

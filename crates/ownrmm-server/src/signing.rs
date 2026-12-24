@@ -122,7 +122,7 @@ impl Asked {
 }
 
 /// What was fixed when a request was prepared (`MT-164`, item 2).
-struct Prepared {
+pub(crate) struct Prepared {
     asked: Asked,
     /// The parameters that a library's version declares.
     declared: Vec<ScriptParameter>,
@@ -131,10 +131,8 @@ struct Prepared {
 }
 
 /// The signatures that were handed in, and the secrets that came with them. The secrets are wiped with it.
-struct Signed {
+pub(crate) struct Signed {
     signer: PublicKey,
-    /// The signatures as they came, to know the same ones again.
-    came_as: Sha256Hex,
     statements: Vec<AcceptedStatement>,
     secrets: BTreeMap<String, String>,
 }
@@ -148,14 +146,16 @@ impl Drop for Signed {
     }
 }
 
-enum Phase {
+enum Phase<S> {
     Waiting,
     Opened,
-    Signed(Arc<Signed>),
+    /// What was signed, and the signatures as they came, to know the same ones again.
+    Signed(Arc<S>, Sha256Hex),
     Ran,
 }
 
-struct Entry {
+/// One request: `P` is what was prepared, and `S` what was signed.
+pub(crate) struct Entry<P, S> {
     id: Id,
     operator: Id,
     tenant: Id,
@@ -164,44 +164,60 @@ struct Entry {
     ends_mono_ms: u64,
     /// On the wall clock, to be shown.
     ends_ms: u64,
-    prepared: Arc<Prepared>,
-    phase: Phase,
+    /// How many devices it is for, to be shown.
+    devices: u32,
+    prepared: Arc<P>,
+    phase: Phase<S>,
     /// The runs of it that are being made at this moment.
     running: usize,
 }
 
-/// Every signing request of this server (`MT-164`): bounded, in memory, gone with the process.
-#[derive(Default)]
-pub struct Registry(Mutex<Vec<Entry>>);
+/// Every signing request for a run (`MT-164`).
+pub(crate) type Runs = Registry<Prepared, Signed>;
 
-impl fmt::Debug for Registry {
+/// Signing requests of one kind: bounded, in memory, gone with the process (`MT-164`).
+pub struct Registry<P, S>(Mutex<Vec<Entry<P, S>>>);
+
+impl<P, S> Default for Registry<P, S> {
+    fn default() -> Self {
+        Self(Mutex::default())
+    }
+}
+
+impl<P, S> fmt::Debug for Registry<P, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Registry").field("requests", &self.entries().len()).finish()
     }
 }
 
 /// What a code or an operator finds.
-struct Found {
-    id: Id,
-    operator: Id,
-    tenant: Id,
-    prepared: Arc<Prepared>,
+pub(crate) struct Found<P> {
+    pub(crate) id: Id,
+    pub(crate) operator: Id,
+    pub(crate) tenant: Id,
+    pub(crate) prepared: Arc<P>,
 }
 
-impl Registry {
+impl<P, S> Registry<P, S> {
     // Every change under the lock is one assignment or one call of `Vec`, so a panic elsewhere leaves nothing half done.
-    fn entries(&self) -> MutexGuard<'_, Vec<Entry>> {
+    fn entries(&self) -> MutexGuard<'_, Vec<Entry<P, S>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn living(&self, now_mono_ms: u64) -> MutexGuard<'_, Vec<Entry>> {
+    fn living(&self, now_mono_ms: u64) -> MutexGuard<'_, Vec<Entry<P, S>>> {
         let mut entries = self.entries();
         entries.retain(|entry| entry.ends_mono_ms > now_mono_ms);
         entries
     }
 
     /// Adds a request. The operator's oldest gives way when they have as many as they may; a full server refuses.
-    fn insert(&self, entry: Entry, now_mono_ms: u64, per_operator: usize, most: usize) -> Result<(), Refusal> {
+    pub(crate) fn insert(
+        &self,
+        entry: Entry<P, S>,
+        now_mono_ms: u64,
+        per_operator: usize,
+        most: usize,
+    ) -> Result<(), Refusal> {
         let mut entries = self.living(now_mono_ms);
         let own = entries.iter().filter(|other| other.operator == entry.operator).count();
         if own >= per_operator {
@@ -218,7 +234,7 @@ impl Registry {
     }
 
     /// The request that waits for this code. One that has run is found by no code any more.
-    fn by_code(&self, code_sha256: &Sha256Hex, now_mono_ms: u64) -> Option<Found> {
+    pub(crate) fn by_code(&self, code_sha256: &Sha256Hex, now_mono_ms: u64) -> Option<Found<P>> {
         self.living(now_mono_ms)
             .iter()
             .find(|entry| entry.code_sha256 == *code_sha256 && !matches!(entry.phase, Phase::Ran))
@@ -226,13 +242,13 @@ impl Registry {
     }
 
     /// An operator's own request, under the tenant they made it in.
-    fn of_operator<T>(
+    pub(crate) fn of_operator<T>(
         &self,
         operator: &Id,
         tenant: &Id,
         id: &Id,
         now_mono_ms: u64,
-        read: impl FnOnce(&Entry) -> T,
+        read: impl FnOnce(&Entry<P, S>) -> T,
     ) -> Option<T> {
         self.living(now_mono_ms)
             .iter()
@@ -240,7 +256,7 @@ impl Registry {
             .map(read)
     }
 
-    fn opened(&self, id: &Id) {
+    pub(crate) fn opened(&self, id: &Id) {
         if let Some(entry) = self.entries().iter_mut().find(|entry| entry.id == *id)
             && matches!(entry.phase, Phase::Waiting)
         {
@@ -249,20 +265,20 @@ impl Registry {
     }
 
     /// Keeps signatures. `false` when others were kept already, or the request is gone.
-    fn signed(&self, id: &Id, signed: Signed) -> bool {
+    pub(crate) fn signed(&self, id: &Id, signed: S, came_as: Sha256Hex) -> bool {
         let mut entries = self.entries();
         let Some(entry) = entries.iter_mut().find(|entry| entry.id == *id) else { return false };
         match &entry.phase {
             Phase::Waiting | Phase::Opened => {
-                entry.phase = Phase::Signed(Arc::new(signed));
+                entry.phase = Phase::Signed(Arc::new(signed), came_as);
                 true
             }
-            Phase::Signed(kept) => kept.came_as == signed.came_as,
+            Phase::Signed(_, kept) => *kept == came_as,
             Phase::Ran => false,
         }
     }
 
-    fn ran(&self, id: &Id) {
+    pub(crate) fn ran(&self, id: &Id) {
         if let Some(entry) = self.entries().iter_mut().find(|entry| entry.id == *id) {
             entry.phase = Phase::Ran;
         }
@@ -274,7 +290,7 @@ impl Registry {
 
     /// Forgets a request that nobody is running and that has not run. `false` otherwise: `cancelled` would be a lie,
     /// because the jobs are there, or may be on their way into the database.
-    fn cancel(&self, id: &Id) -> bool {
+    pub(crate) fn cancel(&self, id: &Id) -> bool {
         let mut entries = self.entries();
         let too_late =
             entries.iter().any(|entry| entry.id == *id && (entry.running > 0 || matches!(entry.phase, Phase::Ran)));
@@ -285,7 +301,7 @@ impl Registry {
     }
 
     /// Finds an operator's own request and counts the run, under one lock: a cancel comes before both or after both.
-    fn begin(self: &Arc<Self>, operator: &Id, tenant: &Id, id: &Id, now_mono_ms: u64) -> Begun {
+    pub(crate) fn begin(self: &Arc<Self>, operator: &Id, tenant: &Id, id: &Id, now_mono_ms: u64) -> Begun<P, S> {
         let mut entries = self.living(now_mono_ms);
         let Some(entry) =
             entries.iter_mut().find(|entry| entry.id == *id && entry.operator == *operator && entry.tenant == *tenant)
@@ -295,7 +311,7 @@ impl Registry {
         match &entry.phase {
             Phase::Ran => Begun::Gone,
             Phase::Waiting | Phase::Opened => Begun::NotSigned,
-            Phase::Signed(signed) => {
+            Phase::Signed(signed, _) => {
                 entry.running += 1;
                 Begun::Run {
                     prepared: Arc::clone(&entry.prepared),
@@ -314,29 +330,69 @@ impl Registry {
 }
 
 /// What a run finds.
-enum Begun {
+pub(crate) enum Begun<P, S> {
     /// It ran, or this server does not know it any more.
     Gone,
     /// Its signatures have not come.
     NotSigned,
     /// It can run, and is counted as running.
-    Run { prepared: Arc<Prepared>, signed: Arc<Signed>, running: Running },
+    Run { prepared: Arc<P>, signed: Arc<S>, running: Running<P, S> },
 }
 
 /// A run in progress, counted until it is over, however it ends.
-struct Running {
-    registry: Arc<Registry>,
+pub(crate) struct Running<P, S> {
+    registry: Arc<Registry<P, S>>,
     id: Id,
 }
 
-impl Drop for Running {
+impl<P, S> Drop for Running<P, S> {
     fn drop(&mut self) {
         self.registry.run_is_over(&self.id);
     }
 }
 
-impl Entry {
-    fn found(&self) -> Found {
+/// What a new request is made of.
+pub(crate) struct NewEntry<P> {
+    pub(crate) id: Id,
+    pub(crate) operator: Id,
+    pub(crate) tenant: Id,
+    pub(crate) code: SigningCode,
+    pub(crate) devices: u32,
+    pub(crate) prepared: P,
+}
+
+/// Keeps a request until its end, and answers with its code (`MT-164`, items 1 and 6).
+pub(crate) fn keep<P: Send + Sync + 'static, S: Send + Sync + 'static>(
+    state: &Shared,
+    registry: &Arc<Registry<P, S>>,
+    new: NewEntry<P>,
+    now_ms: u64,
+) -> Result<Response, Refusal> {
+    let NewEntry { id, operator, tenant, code, devices, prepared } = new;
+    let life = state.bounds.signing_request_life;
+    let life_ms = u64::try_from(life.as_millis()).unwrap_or(u64::MAX);
+    let now_mono_ms = state.clock.monotonic_ms();
+    let ends_ms = now_ms.saturating_add(life_ms);
+    let entry = Entry {
+        id: id.clone(),
+        operator,
+        tenant,
+        code_sha256: code.sha256(),
+        ends_mono_ms: now_mono_ms.saturating_add(life_ms),
+        ends_ms,
+        devices,
+        prepared: Arc::new(prepared),
+        phase: Phase::Waiting,
+        running: 0,
+    };
+    let bounds = &state.bounds;
+    registry.insert(entry, now_mono_ms, bounds.signing_requests_per_operator, bounds.signing_requests)?;
+    wipe_at_end(Arc::downgrade(registry), id.clone(), life);
+    Ok(respond::body(StatusCode::CREATED, &CreatedSigningRequest { id, code: code.shown(), ends_ms, devices }))
+}
+
+impl<P, S> Entry<P, S> {
+    fn found(&self) -> Found<P> {
         Found {
             id: self.id.clone(),
             operator: self.operator.clone(),
@@ -345,23 +401,31 @@ impl Entry {
         }
     }
 
-    fn info(&self) -> SigningRequestInfo {
+    pub(crate) fn prepared(&self) -> &P {
+        &self.prepared
+    }
+
+    pub(crate) fn info(&self) -> SigningRequestInfo {
         SigningRequestInfo {
             id: self.id.clone(),
             state: match self.phase {
                 Phase::Waiting => SigningRequestState::Waiting,
                 Phase::Opened => SigningRequestState::Opened,
-                Phase::Signed(_) => SigningRequestState::Signed,
+                Phase::Signed(..) => SigningRequestState::Signed,
                 Phase::Ran => SigningRequestState::Ran,
             },
             ends_ms: self.ends_ms,
-            devices: u32::try_from(self.prepared.view.targets.len()).unwrap_or(u32::MAX),
+            devices: self.devices,
         }
     }
 }
 
 /// Wipes a request when it ends, whether or not anybody asks for it again (`MT-164`, item 6).
-fn wipe_at_end(registry: Weak<Registry>, id: Id, life: Duration) {
+fn wipe_at_end<P: Send + Sync + 'static, S: Send + Sync + 'static>(
+    registry: Weak<Registry<P, S>>,
+    id: Id,
+    life: Duration,
+) {
     tokio::spawn(async move {
         tokio::time::sleep(life).await;
         if let Some(registry) = registry.upgrade() {
@@ -373,7 +437,7 @@ fn wipe_at_end(registry: Weak<Registry>, id: Id, life: Duration) {
 // ----------------------------------------------------------------------------------------- who may sign (MT-163)
 
 /// The stored list, verified under the stored root key. `None` when the tenant has none, or what is stored is none.
-fn stored_list(tenant: &Id, signing: &TenantSigning) -> Option<(KeyList, Envelope)> {
+pub(crate) fn stored_list(tenant: &Id, signing: &TenantSigning) -> Option<(KeyList, Envelope)> {
     let root = PublicKey::from_bytes(KeyFamily::TenantRoot, &signing.root_key).ok()?;
     let anchor = TrustAnchor::new(tenant.clone(), root, signing.serial).ok()?;
     let envelope: Envelope = json::decode(signing.key_list.as_bytes(), JOB_REQUEST_BYTES).ok()?;
@@ -387,7 +451,7 @@ pub(crate) fn list_to_send(tenant: &Id, signing: &TenantSigning, now_ms: u64) ->
 }
 
 /// The list that is in force at `now_ms`.
-fn list_in_force(
+pub(crate) fn list_in_force(
     tenant: &Id,
     settings: Option<TenantSigningSettings>,
     now_ms: u64,
@@ -494,7 +558,8 @@ async fn try_store_keys(
             return Err(Refusal::Signing(SigningProblem::ListOld));
         }
     }
-    change.tx.store_tenant_signing(&new, now_ms).await.map_err(failed)?;
+    let key_ids: Vec<String> = file.list.signers().map(|(key, _)| key.key_id()).collect();
+    change.tx.store_tenant_signing(&new, &key_ids, now_ms).await.map_err(failed)?;
     let number = |value: u64| Value::Int(i64::try_from(value).unwrap_or(i64::MAX));
     change.tx.audit(AuditRecord {
         time_ms: now_ms,
@@ -640,26 +705,9 @@ async fn prepare_asked(state: &Shared, cleared: &Cleared, id: Id, asked: Asked) 
     plan.change.tx.rolled_back().await;
     view.check(now_ms).map_err(|_| Refusal::BadRequest)?;
 
-    let life = state.bounds.signing_request_life;
-    let life_ms = u64::try_from(life.as_millis()).unwrap_or(u64::MAX);
-    let now_mono_ms = state.clock.monotonic_ms();
     let devices = u32::try_from(view.targets.len()).unwrap_or(u32::MAX);
-    let entry = Entry {
-        id: id.clone(),
-        operator,
-        tenant,
-        code_sha256: code.sha256(),
-        ends_mono_ms: now_mono_ms.saturating_add(life_ms),
-        ends_ms: now_ms.saturating_add(life_ms),
-        prepared: Arc::new(Prepared { asked, declared, view }),
-        phase: Phase::Waiting,
-        running: 0,
-    };
-    let ends_ms = entry.ends_ms;
-    let bounds = &state.bounds;
-    state.signing.insert(entry, now_mono_ms, bounds.signing_requests_per_operator, bounds.signing_requests)?;
-    wipe_at_end(Arc::downgrade(&state.signing), id.clone(), life);
-    Ok(respond::body(StatusCode::CREATED, &CreatedSigningRequest { id, code: code.shown(), ends_ms, devices }))
+    let new = NewEntry { id, operator, tenant, code, devices, prepared: Prepared { asked, declared, view } };
+    keep(state, &state.signing, new, now_ms)
 }
 
 /// `GET /api/v1/tenants/{tenant_id}/signing-requests/{request_id}`: what became of an operator's own request. The
@@ -676,9 +724,11 @@ fn try_show_request(state: &Shared, granted: Granted, parameters: &RawPathParams
     let cleared = granted.confirm(Facts::none())?;
     let id = named(parameters)?;
     let tenant = cleared.scope()?.tenant();
+    let (operator, now_mono_ms) = (&cleared.operator().id, state.clock.monotonic_ms());
     let info = state
         .signing
-        .of_operator(&cleared.operator().id, tenant, &id, state.clock.monotonic_ms(), Entry::info)
+        .of_operator(operator, tenant, &id, now_mono_ms, Entry::info)
+        .or_else(|| state.signing_rules.of_operator(operator, tenant, &id, now_mono_ms, Entry::info))
         .ok_or(Refusal::NotFound)?;
     Ok(respond::body(StatusCode::OK, &info))
 }
@@ -704,8 +754,14 @@ async fn try_cancel(
     let _: EmptyRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
     let tenant = cleared.scope()?.tenant();
     let now_mono_ms = state.clock.monotonic_ms();
-    state.signing.of_operator(&cleared.operator().id, tenant, &id, now_mono_ms, |_| ()).ok_or(Refusal::NotFound)?;
-    if !state.signing.cancel(&id) {
+    let operator = &cleared.operator().id;
+    let cancelled = if state.signing.of_operator(operator, tenant, &id, now_mono_ms, |_| ()).is_some() {
+        state.signing.cancel(&id)
+    } else {
+        state.signing_rules.of_operator(operator, tenant, &id, now_mono_ms, |_| ()).ok_or(Refusal::NotFound)?;
+        state.signing_rules.cancel(&id)
+    };
+    if !cancelled {
         return Err(Refusal::Conflict);
     }
     Ok(respond::no_content())
@@ -783,29 +839,30 @@ async fn try_run(
 // ---------------------------------------------------------------------------------------- the tool's half (MT-164)
 
 /// The limit on the tool's requests, spent before a body is read.
-fn limited(state: &Shared, client: ClientKey) -> Result<(), Refusal> {
+pub(crate) fn limited(state: &Shared, client: ClientKey) -> Result<(), Refusal> {
     match state.signing_tool.check(client, state.clock.monotonic_ms()) {
         Decision::Allowed => Ok(()),
         Decision::Limited { retry_after_s } => Err(Refusal::RateLimited { retry_after_s }),
     }
 }
 
-/// What a code opens now: the request, and the tenant's list, if its operator may still run a script there. Every way
-/// to fail that is about the code or the operator is one answer (`MT-164`, item 3).
-async fn found_by_code(state: &Shared, code: &str) -> Result<(Found, KeyList, Envelope), Refusal> {
-    let code = SigningCode::parse(code).map_err(|_| Refusal::NotFound)?;
-    let found = state.signing.by_code(&code.sha256(), state.clock.monotonic_ms()).ok_or(Refusal::NotFound)?;
+/// The tenant's list, if the operator of a request that a code found may still do `allowed` there. Every way to fail that is
+/// about the code or the operator is one answer (`MT-164`, item 3).
+pub(crate) async fn list_for<P>(
+    state: &Shared,
+    found: &Found<P>,
+    allowed: impl Fn(Role) -> bool,
+) -> Result<(KeyList, Envelope), Refusal> {
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let scope = TenantScope::for_operator(&state.db, &found.operator, &found.tenant)
         .await
         .map_err(failed)?
-        .filter(|scope| !scope.is_read_only() && scope.role().is_some_and(|role| found.prepared.asked.is_for(role)))
+        .filter(|scope| !scope.is_read_only() && scope.role().is_some_and(&allowed))
         .ok_or(Refusal::NotFound)?;
     let mut tx = scope.begin_read(&state.db).await.map_err(failed)?;
     let settings = tx.tenant_signing().await.map_err(failed)?;
     tx.rollback().await;
-    let (list, envelope) = list_in_force(&found.tenant, settings, state.wall.now_ms())?;
-    Ok((found, list, envelope))
+    list_in_force(&found.tenant, settings, state.wall.now_ms())
 }
 
 /// `POST /api/v1/signing/open`: the request that a code stands for, as the signing tool shows it.
@@ -820,7 +877,12 @@ pub async fn open(
 async fn try_open(state: &Shared, client: ClientKey, request_body: Body) -> Result<Response, Refusal> {
     limited(state, client)?;
     let request: OpenSigningRequest = respond::read_json(request_body, CREDENTIAL_REQUEST_BYTES).await?;
-    let (found, _, key_list) = found_by_code(state, &request.code.0).await?;
+    let code = SigningCode::parse(&request.code.0).map_err(|_| Refusal::NotFound)?.sha256();
+    let now_mono_ms = state.clock.monotonic_ms();
+    let Some(found) = state.signing.by_code(&code, now_mono_ms) else {
+        return crate::signing_rules::open(state, &code, now_mono_ms).await;
+    };
+    let (_, key_list) = list_for(state, &found, |role| found.prepared.asked.is_for(role)).await?;
     let mut view = found.prepared.view.clone();
     view.server_ms = state.wall.now_ms();
     view.key_list = key_list;
@@ -840,7 +902,9 @@ pub async fn submit(
 async fn try_submit(state: &Shared, client: ClientKey, request_body: Body) -> Result<Response, Refusal> {
     limited(state, client)?;
     let mut request: SignedRequest = respond::read_json(request_body, SIGNED_REQUEST_BYTES).await?;
-    let (found, list, _) = found_by_code(state, &request.code.0).await?;
+    let code = SigningCode::parse(&request.code.0).map_err(|_| Refusal::NotFound)?.sha256();
+    let found = state.signing.by_code(&code, state.clock.monotonic_ms()).ok_or(Refusal::NotFound)?;
+    let (list, _) = list_for(state, &found, |role| found.prepared.asked.is_for(role)).await?;
     let now_ms = state.wall.now_ms();
     if request.signed_ms > now_ms.saturating_add(SIGNER_CLOCK_MS) {
         return Err(Refusal::Signing(SigningProblem::Clock));
@@ -857,8 +921,8 @@ async fn try_submit(state: &Shared, client: ClientKey, request_body: Body) -> Re
     })?;
     let signer = *list.script_key(&request.key_id).ok_or(Refusal::Signing(SigningProblem::KeyUnknown))?;
     let came_as = Sha256Hex::of(&serde_json::to_vec(&request.signatures).map_err(|_| Refusal::Internal)?);
-    let signed = Signed { signer, came_as, statements, secrets: std::mem::take(&mut request.secrets) };
-    if state.signing.signed(&found.id, signed) { Ok(respond::no_content()) } else { Err(Refusal::NotFound) }
+    let signed = Signed { signer, statements, secrets: std::mem::take(&mut request.secrets) };
+    if state.signing.signed(&found.id, signed, came_as) { Ok(respond::no_content()) } else { Err(Refusal::NotFound) }
 }
 
 /// Whether the script takes these secrets, and an agent's frame and the sealed column hold them.
@@ -916,7 +980,7 @@ mod tests {
 
     #[test]
     fn mt_164_a_request_that_is_being_run_is_not_cancelled_and_a_run_that_ends_is_not_counted() {
-        let registry = Arc::new(Registry::default());
+        let registry: Arc<Runs> = Arc::default();
         let id = Id::from_bytes([1; 16]);
         assert!(registry.cancel(&id), "nothing is there to run");
         let view = SigningRequest {
@@ -957,6 +1021,7 @@ mod tests {
             code_sha256: Sha256Hex::of(b"code"),
             ends_mono_ms: 10,
             ends_ms: 10,
+            devices: 0,
             prepared: Arc::new(Prepared { asked: Asked::Library(run), declared: Vec::new(), view }),
             phase: Phase::Opened,
             running: 0,
@@ -965,8 +1030,8 @@ mod tests {
         assert!(matches!(registry.begin(&id, &id, &id, 0), Begun::NotSigned));
         let signer = ownrmm_proto::sign::SigningKey::from_seed(KeyFamily::Operator, &[7; 32]).public_key();
         let came_as = Sha256Hex::of(b"signatures");
-        let signed = Signed { signer, came_as, statements: Vec::new(), secrets: BTreeMap::new() };
-        assert!(registry.signed(&id, signed));
+        let signed = Signed { signer, statements: Vec::new(), secrets: BTreeMap::new() };
+        assert!(registry.signed(&id, signed, came_as));
         let other = Id::from_bytes([2; 16]);
         for (operator, tenant, request) in [(&other, &id, &id), (&id, &other, &id), (&id, &id, &other)] {
             assert!(matches!(registry.begin(operator, tenant, request, 0), Begun::Gone));

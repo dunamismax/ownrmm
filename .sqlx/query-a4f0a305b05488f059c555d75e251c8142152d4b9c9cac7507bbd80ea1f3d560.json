@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, rule_revision, status,\n                      (extract(epoch FROM scheduled_for) * 1000)::bigint AS \"scheduled_ms?\",\n                      (extract(epoch FROM first_missed_for) * 1000)::bigint AS \"first_missed_ms?\",\n                      device_id, alert_id,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      (extract(epoch FROM closed_at) * 1000)::bigint AS \"closed_ms?\",\n                      devices_considered, jobs_made, skipped_cooldown, skipped_ineligible\n               FROM app.rule_occurrences\n               WHERE tenant_id = $1 AND rule_id = $2\n                 AND ($3::bigint IS NULL\n                      OR (created_at, id) < ('epoch'::timestamptz + $3::bigint * interval '1 millisecond', $4::uuid))\n               ORDER BY created_at DESC, id DESC\n               LIMIT $5",
+  "query": "SELECT id, rule_revision, status,\n                      (extract(epoch FROM scheduled_for) * 1000)::bigint AS \"scheduled_ms?\",\n                      (extract(epoch FROM first_missed_for) * 1000)::bigint AS \"first_missed_ms?\",\n                      device_id, alert_id,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      (extract(epoch FROM closed_at) * 1000)::bigint AS \"closed_ms?\",\n                      devices_considered, jobs_made, skipped_cooldown, skipped_ineligible, skipped_unsigned\n               FROM app.rule_occurrences\n               WHERE tenant_id = $1 AND rule_id = $2\n                 AND ($3::bigint IS NULL\n                      OR (created_at, id) < ('epoch'::timestamptz + $3::bigint * interval '1 millisecond', $4::uuid))\n               ORDER BY created_at DESC, id DESC\n               LIMIT $5",
   "describe": {
     "columns": [
       {
@@ -125,6 +125,17 @@
             "name": "skipped_ineligible"
           }
         }
+      },
+      {
+        "ordinal": 13,
+        "name": "skipped_unsigned",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "skipped_unsigned"
+          }
+        }
       }
     ],
     "parameters": {
@@ -149,8 +160,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "5c8d2255f107ad8c9eb8c751a3bc4f3db855b670e820f83fb1e26211cbe2ffe2"
+  "hash": "a4f0a305b05488f059c555d75e251c8142152d4b9c9cac7507bbd80ea1f3d560"
 }

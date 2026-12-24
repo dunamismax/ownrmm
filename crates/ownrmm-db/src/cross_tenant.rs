@@ -328,6 +328,22 @@ pub async fn due_rule_occurrences(db: &Db, limit: u32) -> Result<Vec<Claimed>, E
     Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
 }
 
+/// MT-170: claims up to `limit` enabled rules whose signature has ended, is missing where one is required, or was made
+/// with a key that is no longer on the tenant's list.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn due_rule_signatures(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT tenant_id AS "tenant_id!", id AS "id!" FROM app.x_due_rule_signatures($1)"#,
+        sweep_limit(limit)
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
+}
+
 /// MT-41, MT-86: claims up to `limit` devices whose compiled policy is missing, or older than the global
 /// policy or the built-in defaults (`P2.1` builds the compiler).
 ///

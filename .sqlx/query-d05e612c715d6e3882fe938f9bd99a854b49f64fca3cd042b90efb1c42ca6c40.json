@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.jobs\n                             SET state = 'refused',\n                                 check_reason = NULL,\n                                 check_detail = NULL,\n                                 refusal_reason = $3,\n                                 finished_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',\n                                 secret_env_sealed = NULL,\n                                 secret_key_version = NULL,\n                                 lease_until = NULL,\n                                 cancel_resolved_at = CASE\n                                     WHEN cancelled_at IS NOT NULL THEN coalesce(cancel_resolved_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond')\n                                     ELSE NULL\n                                 END\n                             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d05e612c715d6e3882fe938f9bd99a854b49f64fca3cd042b90efb1c42ca6c40"
+}

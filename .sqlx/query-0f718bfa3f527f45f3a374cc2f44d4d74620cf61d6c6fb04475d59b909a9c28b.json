@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE app.rule_occurrences\n             SET after_device_id = coalesce($3, after_device_id),\n                 devices_considered = devices_considered + $4, jobs_made = jobs_made + $5,\n                 skipped_cooldown = skipped_cooldown + $6, skipped_ineligible = skipped_ineligible + $7,\n                 lease_until = NULL, status = CASE WHEN $8 THEN 'dispatched' ELSE status END,\n                 closed_at = CASE WHEN $8 THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' END,\n                 waiting_since = 'epoch'::timestamptz + $9::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2 AND status = 'pending'\n             RETURNING (extract(epoch FROM scheduled_for) * 1000)::bigint AS \"scheduled?\",\n                       (extract(epoch FROM first_missed_for) * 1000)::bigint AS \"first_missed?\",\n                       device_id AS device, alert_id AS alert, alert_event_id AS alert_event,\n                       devices_considered AS considered, jobs_made AS made,\n                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible",
+  "query": "UPDATE app.rule_occurrences\n             SET after_device_id = coalesce($3, after_device_id),\n                 devices_considered = devices_considered + $4, jobs_made = jobs_made + $5,\n                 skipped_cooldown = skipped_cooldown + $6, skipped_ineligible = skipped_ineligible + $7,\n                 skipped_unsigned = skipped_unsigned + $10,\n                 lease_until = NULL, status = CASE WHEN $8 THEN 'dispatched' ELSE status END,\n                 closed_at = CASE WHEN $8 THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' END,\n                 waiting_since = 'epoch'::timestamptz + $9::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2 AND status = 'pending'\n             RETURNING (extract(epoch FROM scheduled_for) * 1000)::bigint AS \"scheduled?\",\n                       (extract(epoch FROM first_missed_for) * 1000)::bigint AS \"first_missed?\",\n                       device_id AS device, alert_id AS alert, alert_event_id AS alert_event,\n                       devices_considered AS considered, jobs_made AS made,\n                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible,\n                       skipped_unsigned AS unsigned",
   "describe": {
     "columns": [
       {
@@ -91,6 +91,17 @@
             "name": "skipped_ineligible"
           }
         }
+      },
+      {
+        "ordinal": 9,
+        "name": "unsigned",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "skipped_unsigned"
+          }
+        }
       }
     ],
     "parameters": {
@@ -103,7 +114,8 @@
         "Int4",
         "Int4",
         "Bool",
-        "Int8"
+        "Int8",
+        "Int4"
       ]
     },
     "nullable": [
@@ -115,8 +127,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "ea75fb4c7b54aaa556d1f523de40996391c8c4db9d3cf1e830b3f48191cd24ad"
+  "hash": "0f718bfa3f527f45f3a374cc2f44d4d74620cf61d6c6fb04475d59b909a9c28b"
 }

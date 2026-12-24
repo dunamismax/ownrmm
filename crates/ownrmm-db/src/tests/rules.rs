@@ -28,25 +28,25 @@ use crate::{
     RuleScript, RuleStopReason, RuleTrigger, SaveRuleOutcome, TenantScope, TenantTx, cross_tenant,
 };
 
-const MINUTE: u64 = 60_000;
-const HOUR: u64 = 60 * MINUTE;
-const DAY: u64 = 24 * HOUR;
+pub(super) const MINUTE: u64 = 60_000;
+pub(super) const HOUR: u64 = 60 * MINUTE;
+pub(super) const DAY: u64 = 24 * HOUR;
 
 /// 2026-06-01T00:00:00Z, a Monday.
-const MONDAY: u64 = 1_780_272_000_000;
+pub(super) const MONDAY: u64 = 1_780_272_000_000;
 
 /// Two fixture tenants, with tenant 1 ready to run rules: its version approved and for Windows, its device a
 /// Windows one.
-struct Bench {
-    database: TestDatabase,
-    admin: PgConnection,
-    db: Db,
-    tenant: Id,
-    device: Id,
+pub(super) struct Bench {
+    pub(super) database: TestDatabase,
+    pub(super) admin: PgConnection,
+    pub(super) db: Db,
+    pub(super) tenant: Id,
+    pub(super) device: Id,
 }
 
 impl Bench {
-    async fn new() -> Option<Self> {
+    pub(super) async fn new() -> Option<Self> {
         let (database, mut admin) = two_tenants().await?;
         must(
             &mut admin,
@@ -67,18 +67,18 @@ impl Bench {
         Some(Self { database, admin, db, tenant: id(&fixture_id(1, 1)), device: id(&fixture_id(1, 6)) })
     }
 
-    async fn end(self) {
+    pub(super) async fn end(self) {
         self.admin.close().await.expect("the superuser's connection closes");
         self.db.close().await;
         self.database.destroy().await;
     }
 
-    async fn tx(&self) -> TenantTx {
+    pub(super) async fn tx(&self) -> TenantTx {
         begin(&self.db, &self.tenant).await
     }
 
     /// A transaction that may change rules, as `author`.
-    async fn change(&self, author: &Id) -> TenantTx {
+    pub(super) async fn change(&self, author: &Id) -> TenantTx {
         let mut tx = self.tx().await;
         let uuid = crate::convert::uuid(author).expect("a uuid");
         authority::lock_operator(&mut tx.tx, &mut tx.held, uuid).await.expect("the author's row").expect("an author");
@@ -86,18 +86,18 @@ impl Bench {
         tx
     }
 
-    async fn try_create(&self, n: u32, definition: &RuleDefinition, now_ms: u64) -> SaveRuleOutcome {
+    pub(super) async fn try_create(&self, n: u32, definition: &RuleDefinition, now_ms: u64) -> SaveRuleOutcome {
         let mut tx = self.change(&id(ADMIN)).await;
         let made = tx.create_rule(&new_id(n), definition, true, &id(ADMIN), now_ms).await.expect("a rule is judged");
         tx.commit().await.expect("commit");
         made
     }
 
-    async fn create(&self, n: u32, definition: &RuleDefinition, now_ms: u64) -> RuleRecord {
+    pub(super) async fn create(&self, n: u32, definition: &RuleDefinition, now_ms: u64) -> RuleRecord {
         saved(self.try_create(n, definition, now_ms).await)
     }
 
-    async fn save(&self, rule: &RuleRecord, enabled: bool, author: &Id, now_ms: u64) -> RuleRecord {
+    pub(super) async fn save(&self, rule: &RuleRecord, enabled: bool, author: &Id, now_ms: u64) -> RuleRecord {
         let mut tx = self.change(author).await;
         let current = tx.rule(&rule.id).await.expect("read").expect("the rule");
         let done = tx
@@ -108,12 +108,12 @@ impl Bench {
         saved(done)
     }
 
-    async fn rule(&self, rule: &Id) -> RuleRecord {
+    pub(super) async fn rule(&self, rule: &Id) -> RuleRecord {
         self.tx().await.rule(rule).await.expect("read").expect("the rule")
     }
 
     /// Adds `more` devices of the fixture's site, Windows ones.
-    async fn devices(&mut self, more: u32) {
+    pub(super) async fn devices(&mut self, more: u32) {
         must(
             &mut self.admin,
             &format!(
@@ -130,12 +130,12 @@ impl Bench {
         .await;
     }
 
-    async fn record(&self, rule: &Id, occurrence: u32, now_ms: u64) -> DueScheduleOutcome {
+    pub(super) async fn record(&self, rule: &Id, occurrence: u32, now_ms: u64) -> DueScheduleOutcome {
         record(&self.db, &self.tenant, rule, &new_id(occurrence), now_ms).await
     }
 
     /// Records an occurrence of an enrollment or an alert.
-    async fn event(&self, rule: &Id, event: &RuleEvent, occurrence: u32, now_ms: u64) -> RuleEventOutcome {
+    pub(super) async fn event(&self, rule: &Id, event: &RuleEvent, occurrence: u32, now_ms: u64) -> RuleEventOutcome {
         let mut tx = self.tx().await;
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("the tenant's row"), Some(false));
         let done = tx.record_rule_event(rule, event, &new_id(occurrence), now_ms).await.expect("recorded");
@@ -143,12 +143,12 @@ impl Bench {
         done
     }
 
-    async fn dispatch(&self, occurrence: u32, first_job: u32, now_ms: u64) -> Dispatched {
+    pub(super) async fn dispatch(&self, occurrence: u32, first_job: u32, now_ms: u64) -> Dispatched {
         dispatch(&self.db, &self.tenant, &new_id(occurrence), first_job, now_ms).await
     }
 
     /// Opens an alert about tenant 1's device: an alert row and its `opened` event.
-    async fn alert(&mut self, n: u32, kind: AlertKind) -> RuleEvent {
+    pub(super) async fn alert(&mut self, n: u32, kind: AlertKind) -> RuleEvent {
         let (alert, event) = (new_id(n), new_id(n + 1));
         must(
             &mut self.admin,
@@ -173,7 +173,7 @@ impl Bench {
         RuleEvent::Alert { kind, device: self.device.clone(), alert, event }
     }
 
-    async fn jobs_of(&mut self, rule: &Id) -> i64 {
+    pub(super) async fn jobs_of(&mut self, rule: &Id) -> i64 {
         count(&mut self.admin, &format!("SELECT count(*) FROM app.jobs WHERE rule_id = '{}'", rule.as_str())).await
     }
 
@@ -185,7 +185,7 @@ impl Bench {
         .await
     }
 
-    async fn status(&mut self, occurrence: u32) -> String {
+    pub(super) async fn status(&mut self, occurrence: u32) -> String {
         text(
             &mut self.admin,
             &format!("SELECT status FROM app.rule_occurrences WHERE id = '{}'", new_id(occurrence).as_str()),
@@ -194,7 +194,7 @@ impl Bench {
     }
 
     /// `considered/made/cooling/ineligible` of an occurrence.
-    async fn counts(&mut self, occurrence: u32) -> String {
+    pub(super) async fn counts(&mut self, occurrence: u32) -> String {
         text(
             &mut self.admin,
             &format!(
@@ -207,14 +207,14 @@ impl Bench {
     }
 }
 
-fn saved(outcome: SaveRuleOutcome) -> RuleRecord {
+pub(super) fn saved(outcome: SaveRuleOutcome) -> RuleRecord {
     match outcome {
         SaveRuleOutcome::Saved(rule, _) => *rule,
         other => panic!("the rule was not saved: {other:?}"),
     }
 }
 
-async fn begin(db: &Db, tenant: &Id) -> TenantTx {
+pub(super) async fn begin(db: &Db, tenant: &Id) -> TenantTx {
     let claimed = cross_tenant::Claimed { tenant: tenant.clone(), id: tenant.clone() };
     TenantScope::for_claimed(&claimed).expect("a scope").begin(db).await.expect("a transaction")
 }
@@ -228,7 +228,7 @@ async fn record(db: &Db, tenant: &Id, rule: &Id, occurrence: &Id, now_ms: u64) -
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Dispatched {
+pub(super) enum Dispatched {
     Made { jobs: usize, closed: bool },
     Stopped(RuleStopReason),
     Nothing,
@@ -271,11 +271,11 @@ async fn dispatch(db: &Db, tenant: &Id, occurrence: &Id, first_job: u32, now_ms:
     done
 }
 
-fn schedule(weekdays: u8, local_minute: u16, time_zone: &str) -> RuleTrigger {
+pub(super) fn schedule(weekdays: u8, local_minute: u16, time_zone: &str) -> RuleTrigger {
     RuleTrigger::Schedule(RuleSchedule { weekdays, local_minute, time_zone: time_zone.to_owned() })
 }
 
-fn definition(name: &str, trigger: RuleTrigger) -> RuleDefinition {
+pub(super) fn definition(name: &str, trigger: RuleTrigger) -> RuleDefinition {
     RuleDefinition {
         name: name.to_owned(),
         script: RuleScript::Tenant(id(&fixture_id(1, 0x0a))),
@@ -290,7 +290,7 @@ fn definition(name: &str, trigger: RuleTrigger) -> RuleDefinition {
 }
 
 /// Every day at 02:00 UTC.
-fn nightly() -> RuleDefinition {
+pub(super) fn nightly() -> RuleDefinition {
     definition("every night", schedule(127, 120, "UTC"))
 }
 
@@ -1745,46 +1745,6 @@ fn mt_153_a_cancelled_run_names_no_author_and_a_device_that_left_is_counted() {
         let empty = find("dispatched");
         assert_eq!(string(empty, "devices_considered").as_deref(), Some("1"));
         assert_eq!(string(empty, "skipped_ineligible").as_deref(), Some("1"));
-        bench.end().await;
-    });
-}
-
-/// Whoever writes the setting holds the tenant's row alone, so a run reads it under its own hold (MT-156).
-#[test]
-fn mt_156_signed_script_mode_refuses_a_rule_and_stops_one_that_is_due() {
-    run(async {
-        let Some(mut bench) = Bench::new().await else { return };
-        let rule = bench.create(1, &nightly(), MONDAY).await;
-        bench.record(&rule.id, 100, MONDAY + 2 * HOUR).await;
-        // A tenant without settings is one that nothing can be said about: it is treated as the stricter one.
-        let settings = [
-            "UPDATE app.tenant_settings SET signed_script_mode = true",
-            "UPDATE app.tenant_settings SET signed_script_mode = false",
-            "DELETE FROM app.tenant_settings",
-        ];
-        for (n, statement) in (2..).zip(settings) {
-            must(&mut bench.admin, statement).await;
-            let mut other = nightly();
-            other.name = format!("rule {n}");
-            let outcome = bench.try_create(n, &other, MONDAY).await;
-            if statement.contains("false") {
-                assert!(matches!(outcome, SaveRuleOutcome::Saved(..)), "{outcome:?}");
-            } else {
-                assert_eq!(outcome, SaveRuleOutcome::Refused(RuleRefusal::SignedScripts), "{statement}");
-            }
-        }
-        let dispatched = bench.dispatch(100, 1_000, MONDAY + 2 * HOUR).await;
-        assert_eq!(dispatched, Dispatched::Stopped(RuleStopReason::RefusedByServer));
-        assert_eq!(bench.jobs_of(&rule.id).await, 0);
-        let mut tx = bench.change(&id(ADMIN)).await;
-        let stopped = tx.rule(&rule.id).await.expect("read").expect("the rule");
-        let again = tx
-            .save_rule(&rule.id, stopped.revision, &rule.definition, true, &id(ADMIN), MONDAY + 3 * HOUR)
-            .await
-            .expect("judged");
-        assert_eq!(again, SaveRuleOutcome::Refused(RuleRefusal::SignedScripts));
-        assert!(tx.delete_rule(&rule.id, MONDAY + 3 * HOUR).await.expect("deleted").is_some());
-        tx.commit().await.expect("commit");
         bench.end().await;
     });
 }

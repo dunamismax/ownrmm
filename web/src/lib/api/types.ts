@@ -2617,7 +2617,7 @@ code: string,
  */
 ends_ms: number, 
 /**
- * How many devices it is for.
+ * How many devices it is for. 0 for a rule that is signed for every device of the tenant.
  */
 devices: number, };
 
@@ -2635,7 +2635,7 @@ state: SigningRequestState,
  */
 ends_ms: number, 
 /**
- * How many devices it is for.
+ * How many devices it is for. 0 for a rule that is signed for every device of the tenant.
  */
 devices: number, };
 
@@ -2823,7 +2823,7 @@ export type EnableRuleRequest = {
  */
 revision: number, };
 
-export type RuleStopCause = "author_disabled" | "author_not_permitted" | "version_not_approved" | "script_archived" | "loop_cutoff" | "time_zone_unknown" | "parameters_refused" | "refused_by_server";
+export type RuleStopCause = "author_disabled" | "author_not_permitted" | "version_not_approved" | "script_archived" | "loop_cutoff" | "time_zone_unknown" | "parameters_refused" | "refused_by_server" | "not_signed" | "signature_ended" | "signature_refused";
 
 export type RuleStop = { 
 /**
@@ -2834,6 +2834,48 @@ reason: RuleStopCause,
  * When.
  */
 stopped_ms: number, };
+
+export type RuleSignatureInfo = { 
+/**
+ * When it was signed, by the signer's clock.
+ */
+signed_ms: number, 
+/**
+ * Its end date. The rule stops then.
+ */
+ends_ms: number, 
+/**
+ * The short name of the signing key.
+ */
+key_id: string, 
+/**
+ * Whose key that is, by the tenant's list. `null` when the key is not on it.
+ */
+signer: string | null, 
+/**
+ * Whether it is for every device of the tenant, also for later ones.
+ */
+every_device: boolean, 
+/**
+ * How many devices of the rule's target it leaves out: they came later, or have another name now. `null` in a list.
+ */
+left_out: number | null, };
+
+export type PrepareRuleSigningRequest = { 
+/**
+ * The revision that was read. Another one by now is answered `409 rule_changed`.
+ */
+revision: number, 
+/**
+ * How many days the signature is good for: 7 to 365.
+ */
+days: number, };
+
+export type SignRuleRequest = { 
+/**
+ * The signing request, which the tool has signed.
+ */
+request_id: string, };
 
 export type RuleSummary = { 
 /**
@@ -2905,6 +2947,10 @@ enabled: boolean,
  * Why the server stopped it, or `null`.
  */
 stop: RuleStop | null, 
+/**
+ * The signature that covers it, or `null`.
+ */
+signature: RuleSignatureInfo | null, 
 /**
  * When a schedule is due next, or `null`: it is no schedule, or is not enabled.
  */
@@ -3005,6 +3051,10 @@ enabled: boolean,
  */
 stop: RuleStop | null, 
 /**
+ * The signature that covers it, or `null`.
+ */
+signature: RuleSignatureInfo | null, 
+/**
  * When a schedule is due next, or `null`: it is no schedule, or is not enabled.
  */
 next_due_ms: number | null, 
@@ -3093,7 +3143,11 @@ skipped_cooldown: number,
 /**
  * How many devices could not run the script, or had left the target (`MT-148`).
  */
-skipped_ineligible: number, };
+skipped_ineligible: number, 
+/**
+ * How many devices the rule's signature does not cover (`MT-170`).
+ */
+skipped_unsigned: number, };
 
 export type PolicyWeakeningPass = "effective" | "locks_ignored" | "global_document";
 

@@ -498,14 +498,17 @@ export function jobStateDescription(
 	state: JobState,
 	details: {
 		refusal_reason?: string | null;
-		/** Set when the check of the signature on the PC ended the job before it started (MT-167). */
+		/** Set when the check of the signature on the PC ended the job, or has it wait (MT-167, MT-172). */
 		check_reason?: string | null;
 		restore_lost_ms?: number | null;
 		cancelled_ms?: number | null;
 		cancel_resolved_ms?: number | null;
 	} = {}
 ): string {
-	if (details.check_reason) {
+	if (details.check_reason && state === 'queued') {
+		return 'The PC cannot run this now, by its check of the signature. It is asked again until the job ends.';
+	}
+	if (details.check_reason && isFinalJobState(state)) {
 		return 'The PC checked who had signed this script, and did not run it.';
 	}
 	switch (state) {

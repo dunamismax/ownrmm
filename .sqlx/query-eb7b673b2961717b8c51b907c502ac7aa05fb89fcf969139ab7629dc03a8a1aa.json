@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.tenant_settings\n               SET signing_root_key = $2,\n                   signing_key_list = $3,\n                   signing_list_serial = $4,\n                   signing_list_expires_at = 'epoch'::timestamptz + $5::bigint * interval '1 millisecond',\n                   signing_key_ids = $7,\n                   updated_at = 'epoch'::timestamptz + $6::bigint * interval '1 millisecond'\n               WHERE tenant_id = $1 AND id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eb7b673b2961717b8c51b907c502ac7aa05fb89fcf969139ab7629dc03a8a1aa"
+}

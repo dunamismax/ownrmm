@@ -1,14 +1,16 @@
 //! What the tool keeps on the operator's PC: the key, the tenants it knows, and what it signed (`SI-43`, `SI-44`,
 //! `SI-49`, item 5).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use ownrmm_db::credentials::{KeyFile, KeyFileKind};
 use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex};
-use ownrmm_proto::intent::{SigningRequest, SigningTarget, TrustAnchor};
+use ownrmm_proto::intent::{
+    OpenedRequest, RuleSigningRequest, SignedTrigger, SigningRequest, SigningTarget, Target, TrustAnchor,
+};
 use ownrmm_proto::json;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +20,8 @@ const FILE_BYTES: usize = 64 * 1024 * 1024;
 const NAMES: usize = 10_000;
 /// The PCs of the acts that are remembered, all together. The oldest acts go first.
 const SIGNED_PCS: usize = 10_000;
+/// The rules that are remembered. The oldest go first. A tenant has at most 200.
+const RULES: usize = 5_000;
 
 /// Something about the tool's own files that stops it, in words for whoever sits there.
 pub type Problem = String;
@@ -83,6 +87,24 @@ struct SeenName {
     signed_ms: u64,
 }
 
+/// A rule, as it was signed the last time (`SI-87`, item 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedRule {
+    tenant_id: Id,
+    rule_id: Id,
+    /// The name that the server gave it.
+    pub name: String,
+    /// The hash of the script's text.
+    script: Sha256Hex,
+    /// `schedule`, `enrollment` or `alert`.
+    trigger: String,
+    /// When it was signed.
+    pub signed_ms: u64,
+    /// The end of the signature.
+    pub ends_ms: u64,
+}
+
 /// What the tool remembers of what it signed. It holds no script and no secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +112,9 @@ pub struct Record {
     format: u32,
     acts: Vec<SignedAct>,
     names: Vec<SeenName>,
+    /// Not in a record that was written before rules could be signed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rules: Vec<SignedRule>,
 }
 
 /// What the record says about a request that is about to be shown.
@@ -101,9 +126,23 @@ pub struct Remembered {
     pub other_pc: Vec<(String, u64)>,
 }
 
+/// What the record says about a rule that is about to be shown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RememberedRule {
+    /// The rule under the same identifier, as it was signed the last time.
+    pub before: Option<SignedRule>,
+    /// Whether something else set it off then.
+    pub other_trigger: bool,
+    /// The signatures that are still good for the same script, or under the same name, with another identifier. This one
+    /// does not replace them.
+    pub beside: Vec<SignedRule>,
+    /// As in [`Remembered`].
+    pub other_pc: Vec<(String, u64)>,
+}
+
 impl Default for Record {
     fn default() -> Self {
-        Self { format: 1, acts: Vec::new(), names: Vec::new() }
+        Self { format: 1, acts: Vec::new(), names: Vec::new(), rules: Vec::new() }
     }
 }
 
@@ -115,11 +154,90 @@ fn runs(request: &SigningRequest) -> Sha256Hex {
     Sha256Hex::of(&serde_json::to_vec(&all).unwrap_or_default())
 }
 
+/// The kind of a trigger, as the record holds it.
+const fn trigger_kind(trigger: &SignedTrigger) -> &'static str {
+    match trigger {
+        SignedTrigger::Schedule(_) => "schedule",
+        SignedTrigger::Enrollment {} => "enrollment",
+        SignedTrigger::Alert { .. } => "alert",
+    }
+}
+
 impl Record {
+    /// What there is to say of a rule (`SI-87`, item 2).
+    pub fn about_rule(&self, request: &RuleSigningRequest, now_ms: u64) -> RememberedRule {
+        let here = || self.rules.iter().filter(|rule| rule.tenant_id == request.tenant_id);
+        let script = Sha256Hex::of(request.body.as_bytes());
+        let before = here().find(|rule| rule.rule_id == request.rule_id).cloned();
+        let beside = here().filter(|rule| {
+            rule.rule_id != request.rule_id
+                && rule.ends_ms > now_ms
+                && (rule.script == script || same_name(&rule.name, &request.rule_name))
+        });
+        let pcs = request.pcs.iter().flatten().map(|pc| &pc.target);
+        RememberedRule {
+            other_trigger: before.as_ref().is_some_and(|rule| rule.trigger != trigger_kind(&request.trigger)),
+            beside: beside.cloned().collect(),
+            other_pc: self.other_pcs(&request.tenant_id, pcs),
+            before,
+        }
+    }
+
+    /// Adds a rule in the place of what was signed for it before.
+    pub fn add_rule(&mut self, request: &RuleSigningRequest, signed_ms: u64) {
+        let targets: Vec<&Target> = request.pcs.iter().flatten().map(|pc| &pc.target).collect();
+        self.see(&request.tenant_id, &targets, signed_ms);
+        self.rules.retain(|rule| rule.tenant_id != request.tenant_id || rule.rule_id != request.rule_id);
+        self.rules.push(SignedRule {
+            tenant_id: request.tenant_id.clone(),
+            rule_id: request.rule_id.clone(),
+            name: request.rule_name.clone(),
+            script: Sha256Hex::of(request.body.as_bytes()),
+            trigger: trigger_kind(&request.trigger).to_owned(),
+            signed_ms,
+            ends_ms: request.signature_ends_ms,
+        });
+        let over = self.rules.len().saturating_sub(RULES);
+        self.rules.drain(..over);
+    }
+
+    /// The names among these PCs that were another PC the last time.
+    fn other_pcs<'a>(&self, tenant_id: &Id, targets: impl Iterator<Item = &'a Target>) -> Vec<(String, u64)> {
+        let mut seen: BTreeMap<String, Vec<&SeenName>> = BTreeMap::new();
+        for name in self.names.iter().filter(|name| name.tenant_id == *tenant_id) {
+            seen.entry(name.hostname.to_lowercase()).or_default().push(name);
+        }
+        let mut other = Vec::new();
+        for target in targets {
+            // One request can hold two PCs with one name: each of them is known by it afterwards.
+            if let Some(known) = seen.get(&target.hostname.to_lowercase())
+                && let Some(first) = known.first()
+                && !known.iter().any(|name| name.device_key == target.device_key)
+            {
+                other.push((target.hostname.clone(), first.signed_ms));
+            }
+        }
+        other
+    }
+
+    /// Remembers which PC each of these names is now.
+    fn see(&mut self, tenant_id: &Id, targets: &[&Target], signed_ms: u64) {
+        let again: BTreeSet<String> = targets.iter().map(|target| target.hostname.to_lowercase()).collect();
+        self.names.retain(|seen| seen.tenant_id != *tenant_id || !again.contains(&seen.hostname.to_lowercase()));
+        self.names.extend(targets.iter().map(|target| SeenName {
+            tenant_id: tenant_id.clone(),
+            hostname: target.hostname.clone(),
+            device_key: target.device_key,
+            signed_ms,
+        }));
+        let over = self.names.len().saturating_sub(NAMES);
+        self.names.drain(..over);
+    }
+
     /// What there is to warn of (`SI-49`, item 5).
     pub fn about(&self, request: &SigningRequest, now_ms: u64) -> Remembered {
         let runs = runs(request);
-        let mut good = std::collections::BTreeSet::new();
+        let mut good = BTreeSet::new();
         let mut last_end = 0;
         for act in &self.acts {
             if act.tenant_id == request.tenant_id && act.runs == runs && act.expires_ms > now_ms {
@@ -139,18 +257,7 @@ impl Record {
                 }
             }
         }
-        let mut other_pc = Vec::new();
-        for target in &request.targets {
-            // One request can hold two PCs with one name: each of them is known by it afterwards.
-            let mut known = self.names.iter().filter(|seen| {
-                seen.tenant_id == request.tenant_id && same_name(&seen.hostname, &target.target.hostname)
-            });
-            if let Some(first) = known.clone().next()
-                && !known.any(|seen| seen.device_key == target.target.device_key)
-            {
-                other_pc.push((target.target.hostname.clone(), first.signed_ms));
-            }
-        }
+        let other_pc = self.other_pcs(&request.tenant_id, request.targets.iter().map(|one| &one.target));
         Remembered { still_good: (!good.is_empty()).then_some((good.len(), last_end)), other_pc }
     }
 
@@ -163,27 +270,15 @@ impl Record {
     /// Adds an act, and forgets what is over.
     pub fn add(&mut self, request: &SigningRequest, signed_ms: u64) {
         self.acts.retain(|act| act.expires_ms > signed_ms);
-        let again: std::collections::BTreeSet<String> =
-            request.targets.iter().map(|one| one.target.hostname.to_lowercase()).collect();
-        self.names.retain(|seen| seen.tenant_id != request.tenant_id || !again.contains(&seen.hostname.to_lowercase()));
-        let mut pcs = Vec::with_capacity(request.targets.len());
-        for one in &request.targets {
-            let target = &one.target;
-            self.names.push(SeenName {
-                tenant_id: request.tenant_id.clone(),
-                hostname: target.hostname.clone(),
-                device_key: target.device_key,
-                signed_ms,
-            });
-            pcs.push(SignedPc {
-                job_id: one.job_id.clone(),
-                device_id: target.device_id.clone(),
-                device_key: target.device_key,
-                hostname: target.hostname.clone(),
-            });
-        }
-        let over = self.names.len().saturating_sub(NAMES);
-        self.names.drain(..over);
+        let targets: Vec<&Target> = request.targets.iter().map(|one| &one.target).collect();
+        self.see(&request.tenant_id, &targets, signed_ms);
+        let pcs = request.targets.iter().map(|one| SignedPc {
+            job_id: one.job_id.clone(),
+            device_id: one.target.device_id.clone(),
+            device_key: one.target.device_key,
+            hostname: one.target.hostname.clone(),
+        });
+        let pcs = pcs.collect();
         self.acts.push(SignedAct {
             tenant_id: request.tenant_id.clone(),
             signed_ms,
@@ -303,9 +398,9 @@ impl Home {
             .ok_or_else(|| format!("{} cannot be read.", path.display()))
     }
 
-    /// Adds a request to what was signed. A record that cannot be read is put aside and never written over: it may
+    /// Adds what is signed to the record. A record that cannot be read is put aside and never written over: it may
     /// hold what somebody needs to take a statement back (`SI-53`).
-    pub fn remember(&self, request: &SigningRequest, signed_ms: u64) -> Result<(), Problem> {
+    pub fn remember(&self, request: &OpenedRequest, signed_ms: u64) -> Result<(), Problem> {
         self.make()?;
         let path = self.record_path();
         let mut record = match self.record() {
@@ -317,7 +412,10 @@ impl Home {
                 Record::default()
             }
         };
-        record.add(request, signed_ms);
+        match request {
+            OpenedRequest::Run(run) => record.add(run, signed_ms),
+            OpenedRequest::Rule(rule) => record.add_rule(rule, signed_ms),
+        }
         self.store_record(&record)
     }
 }
@@ -383,12 +481,12 @@ pub fn replace(path: &Path, text: &str) -> Result<(), Problem> {
     fs::rename(&beside, path).map_err(|error| format!("{} cannot be written: {}.", path.display(), error.kind()))
 }
 
-/// Groups the PCs of a request by name, to find the names that occur more than once.
-pub fn repeated_names(request: &SigningRequest) -> Vec<String> {
+/// Groups PCs by name, to find the names that occur more than once.
+pub fn repeated_names<'a>(targets: impl Iterator<Item = &'a Target>) -> Vec<String> {
     let mut count = BTreeMap::new();
-    for target in &request.targets {
+    for target in targets {
         // Windows compares names without regard to case, and so does a person.
-        *count.entry(target.target.hostname.to_lowercase()).or_insert(0_usize) += 1;
+        *count.entry(target.hostname.to_lowercase()).or_insert(0_usize) += 1;
     }
     count.into_iter().filter(|(_, count)| *count > 1).map(|(name, _)| name).collect()
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, tenant_script_version_id, global_script_version_id,\n                      parameters::text AS \"parameters_json!\", trigger, weekdays, local_minute, time_zone, alert_kind,\n                      level, site_id, ring, tag_id, device_id, cooldown_s, cutoff_runs, late_limit_s, job_life_s,\n                      enabled, stop_reason,\n                      (extract(epoch FROM stopped_at) * 1000)::bigint AS \"stopped_ms?\",\n                      (extract(epoch FROM next_due_at) * 1000)::bigint AS \"next_due_ms?\",\n                      revision, created_by,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      author_operator_id,\n                      (extract(epoch FROM updated_at) * 1000)::bigint AS \"updated_ms!\"\n               FROM app.rules\n               WHERE tenant_id = $1 AND deleted_at IS NULL AND ($2::text IS NULL OR name > $2) ORDER BY name LIMIT $3",
+  "query": "SELECT id, name, tenant_script_version_id, global_script_version_id,\n                      parameters::text AS \"parameters_json!\", trigger, weekdays, local_minute, time_zone, alert_kind,\n                      level, site_id, ring, tag_id, device_id, cooldown_s, cutoff_runs, late_limit_s, job_life_s,\n                      enabled, stop_reason,\n                      (extract(epoch FROM stopped_at) * 1000)::bigint AS \"stopped_ms?\",\n                      (extract(epoch FROM next_due_at) * 1000)::bigint AS \"next_due_ms?\",\n                      revision, created_by,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      author_operator_id,\n                      (extract(epoch FROM updated_at) * 1000)::bigint AS \"updated_ms!\",\n                      round(extract(epoch FROM signed_at) * 1000)::bigint AS \"signed_ms?\",\n                      round(extract(epoch FROM signed_until) * 1000)::bigint AS \"signed_until_ms?\",\n                      signed_key_id, signed_by\n               FROM app.rules\n               WHERE tenant_id = $1 AND deleted_at IS NULL AND ($2::text IS NULL OR name > $2) ORDER BY name LIMIT $3",
   "describe": {
     "columns": [
       {
@@ -285,6 +285,40 @@
         "name": "updated_ms!",
         "type_info": "Int8",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 28,
+        "name": "signed_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 29,
+        "name": "signed_until_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 30,
+        "name": "signed_key_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "rules",
+            "name": "signed_key_id"
+          }
+        }
+      },
+      {
+        "ordinal": 31,
+        "name": "signed_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "rules",
+            "name": "signed_by"
+          }
+        }
       }
     ],
     "parameters": {
@@ -322,8 +356,12 @@
       false,
       null,
       false,
-      null
+      null,
+      null,
+      null,
+      true,
+      true
     ]
   },
-  "hash": "1b303be678336095fb05f097255a86303683d80b880e49c533086a9fc69e3b6a"
+  "hash": "7023262936131103b5849f0594c726bee2931290074e1858b94102844456a6b6"
 }

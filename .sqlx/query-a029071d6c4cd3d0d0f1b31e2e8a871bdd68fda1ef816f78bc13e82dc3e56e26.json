@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH hours AS (\n                   SELECT t.at, extract(epoch FROM (t.at AT TIME ZONE $3::text) - (t.at AT TIME ZONE 'UTC')) AS seconds\n                   FROM generate_series('epoch'::timestamptz + $1::bigint * interval '1 millisecond',\n                                        'epoch'::timestamptz + $2::bigint * interval '1 millisecond',\n                                        interval '1 hour') AS t (at)\n               ),\n               changed AS (\n                   SELECT h.at, h.seconds, lag(h.at) OVER (ORDER BY h.at) AS before_at,\n                          lag(h.seconds) OVER (ORDER BY h.at) AS before_seconds\n                   FROM hours AS h\n               )\n               SELECT (extract(epoch FROM coalesce(m.at, c.at)) * 1000)::bigint AS \"from_ms!\",\n                      c.seconds::bigint AS \"seconds!\"\n               FROM changed AS c\n               LEFT JOIN LATERAL (\n                   SELECT min(s.at) AS at\n                   FROM generate_series(c.before_at, c.at, interval '1 minute') AS s (at)\n                   WHERE extract(epoch FROM (s.at AT TIME ZONE $3::text) - (s.at AT TIME ZONE 'UTC')) = c.seconds\n               ) AS m ON c.before_at IS NOT NULL\n               WHERE c.before_seconds IS DISTINCT FROM c.seconds\n               ORDER BY 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "from_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "seconds!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "a029071d6c4cd3d0d0f1b31e2e8a871bdd68fda1ef816f78bc13e82dc3e56e26"
+}

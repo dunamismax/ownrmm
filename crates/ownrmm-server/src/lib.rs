@@ -94,6 +94,7 @@ pub mod setup;
 pub mod signed_mode;
 pub mod signin;
 pub mod signing;
+pub mod signing_rules;
 pub mod sites;
 pub mod slack;
 pub mod smtp;

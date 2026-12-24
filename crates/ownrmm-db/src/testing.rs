@@ -510,6 +510,66 @@ impl TestDatabase {
         self.change_one_row(format!("UPDATE app.devices SET os_family = '{os_family}' WHERE id = '{device}'")).await;
     }
 
+    /// Gives a device another name, as its next `hello` would.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn set_device_name(&self, device: &ownrmm_proto::encoding::Id, name: &str) {
+        assert!(name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'), "{name}");
+        self.change_one_row(format!("UPDATE app.devices SET hostname = '{name}' WHERE id = '{device}'")).await;
+    }
+
+    /// Changes a rule under its signature, as nothing in the program does. `set` is SQL of the test's own.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn change_signed_rule(&self, rule: &ownrmm_proto::encoding::Id, set: &str) {
+        self.change_one_row(format!("UPDATE app.rules SET {set} WHERE id = '{rule}'")).await;
+    }
+
+    /// Changes the text of a version, as nothing in the program does (MT-70).
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn append_to_script(&self, version: &ownrmm_proto::encoding::Id, more: &str) {
+        assert!(!more.contains('\''), "{more}");
+        self.change_one_row(format!(
+            "UPDATE app.tenant_script_versions
+             SET body = body || '{more}', body_sha256 = sha256(convert_to(body || '{more}', 'UTF8'))
+             WHERE id = '{version}'"
+        ))
+        .await;
+    }
+
+    /// Gives one rule the statement of another, each signed for every device.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn swap_rule_statement(&self, to: &ownrmm_proto::encoding::Id, from: &ownrmm_proto::encoding::Id) {
+        self.change_one_row(format!(
+            "UPDATE app.rule_statements SET statement = (SELECT statement FROM app.rule_statements WHERE rule_id = '{from}')
+             WHERE rule_id = '{to}'"
+        ))
+        .await;
+    }
+
+    /// Gives a device another key, as an enrollment under the same identifier never does.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or changes no row.
+    pub async fn set_device_key(&self, device: &ownrmm_proto::encoding::Id, key: &[u8; 32]) {
+        let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+        self.change_one_row(format!(
+            "UPDATE app.device_keys SET public_key = decode('{hex}', 'hex') WHERE device_id = '{device}'"
+        ))
+        .await;
+    }
+
     /// Puts a tenant in signed-script mode, which nothing in the program does before `P4.6` (MT-156).
     ///
     /// # Panics

@@ -601,6 +601,14 @@ async function mountConsoleFixtures(page: Page) {
 		job_life_s: 86_400,
 		enabled: false,
 		stop: { reason: 'version_not_approved', stopped_ms: RECEIVED_MS },
+		signature: {
+			signed_ms: Date.now() - 170 * 24 * 60 * 60 * 1000,
+			ends_ms: Date.now() + 10 * 24 * 60 * 60 * 1000,
+			key_id: '0123456789abcdef',
+			signer: 'Ada',
+			every_device: false,
+			left_out: 1
+		},
 		next_due_ms: null,
 		revision: 2,
 		created_by: ADMIN_SESSION.operator.id,
@@ -618,7 +626,8 @@ async function mountConsoleFixtures(page: Page) {
 		devices_considered: 2,
 		jobs_made: 1,
 		skipped_cooldown: 1,
-		skipped_ineligible: 0
+		skipped_ineligible: 0,
+		skipped_unsigned: 0
 	};
 	for (const [path, body] of [
 		['rules', { items: [stoppedRule], next_cursor: null }],

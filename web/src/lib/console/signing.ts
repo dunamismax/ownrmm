@@ -1,5 +1,6 @@
 import type {
 	Containment,
+	RuleSignatureInfo,
 	ScriptParameter,
 	SigningKeyListInfo,
 	SigningRequestState,
@@ -22,6 +23,26 @@ export const SIGNED_EXPIRES_IN_S = 259_200;
 
 /** The largest key list file that is read (SI-52). */
 export const KEY_LIST_FILE_BYTES = 256 * 1024;
+
+/** How long a rule's signature may be good, and what is proposed (MT-169, Q-160). */
+export const RULE_SIGNATURE_DAYS = { min: 7, max: 365 };
+export const RULE_SIGNATURE_DAYS_DEFAULT = 180;
+
+/** The shortest life of a job that a signed rule for an alert may have (MT-169, item 1). */
+export const SIGNED_ALERT_JOB_LIFE_S = 600;
+
+export type SignatureStatus = 'none' | 'ended' | 'ending' | 'good';
+
+/** SI-89: called out with 30 days left, or a third of its life when that is shorter. */
+export function ruleSignatureStatus(
+	signature: Pick<RuleSignatureInfo, 'signed_ms' | 'ends_ms'> | null,
+	nowMs: number
+): SignatureStatus {
+	if (signature === null) return 'none';
+	if (signature.ends_ms <= nowMs) return 'ended';
+	const warning = Math.min(LIST_WARNING_MS, (signature.ends_ms - signature.signed_ms) / 3);
+	return signature.ends_ms - nowMs <= warning ? 'ending' : 'good';
+}
 
 export type ListStatus = 'none' | 'ended' | 'ending' | 'good';
 
@@ -46,16 +67,45 @@ export function withoutSecrets(
 	return Object.fromEntries(Object.entries(values).filter(([name]) => !secret.has(name)));
 }
 
-export function describeSigningState(state: SigningRequestState): string {
+/** What waits for a signature: a run of a script, once on each device, or a rule. */
+export type SigningSubject = 'run' | 'rule';
+
+export const SIGNING_WORDS = {
+	run: {
+		heading: 'Sign this run on your own PC',
+		use: 'Start the script',
+		nothing: 'Nothing was started.',
+		failed: 'The script could not be started. Try again.',
+		tooLate: 'It was too late to cancel: the script is being started, or was.',
+		notUsed: 'It is signed. You asked to cancel it, so it is not started from here.',
+		using: 'Signed. Starting the script…',
+		used: 'The script was started.'
+	},
+	rule: {
+		heading: 'Sign this rule on your own PC',
+		use: 'Switch the rule on',
+		nothing: 'The rule was not changed.',
+		failed: 'The rule could not be switched on. Try again.',
+		tooLate: 'It was too late to cancel: the rule is being switched on, or was.',
+		notUsed: 'It is signed. You asked to cancel it, so the rule is not switched on from here.',
+		using: 'Signed. Switching the rule on…',
+		used: 'The rule was switched on.'
+	}
+} as const satisfies Record<SigningSubject, Record<string, string>>;
+
+export function describeSigningState(
+	state: SigningRequestState,
+	subject: SigningSubject = 'run'
+): string {
 	switch (state) {
 		case 'waiting':
 			return 'Waiting for the signing tool.';
 		case 'opened':
 			return 'The signing tool has it. Read it there and sign. If you left the tool, type the same code again.';
 		case 'signed':
-			return 'Signed. Starting the script…';
+			return SIGNING_WORDS[subject].using;
 		case 'ran':
-			return 'The script was started.';
+			return SIGNING_WORDS[subject].used;
 	}
 }
 
@@ -70,7 +120,7 @@ export function describeCheck(reason: string, detail: string | null): string | n
 		case 'unknown_signer':
 			return "Whoever signed it is not on the PC's list of signing keys.";
 		case 'unsupported':
-			return 'It was signed for a newer version of the agent.';
+			return 'This version of the agent cannot check what was signed. Update the agent.';
 		case 'wrong_tenant':
 			return 'It was signed for another tenant.';
 		case 'wrong_device':
@@ -84,13 +134,33 @@ export function describeCheck(reason: string, detail: string | null): string | n
 				? "The signature had ended by the PC's own clock. Check that clock."
 				: 'The signature had ended.';
 		case 'already_used':
-			return 'This signature was used before. A signature starts a script once.';
+			return 'This signature was used before. It starts a script once, and a rule once for each time or device.';
 		case 'withdrawn':
 			return 'The signature was taken back.';
 		case 'too_old':
 			return 'It was signed before the time from which this PC accepts signatures. Sign it again.';
 		case 'mismatch':
 			return 'What the server sent is not what the operator signed.';
+		case 'superseded':
+			return 'The PC has already run this rule under a newer signature.';
+		case 'outside_times':
+			return 'It was not one of the times that were signed for this rule, or the PC came back too late for it.';
+		case 'clocks_differ':
+			return "The PC's clock and the server's differ by more than 10 minutes. The PC runs no rule until they agree. Check the PC's clock.";
+		case 'not_yet':
+			return 'Its time has not come yet by both clocks.';
+		case 'too_often':
+			return 'It ran as often as its signature allows. It waits until it may run again.';
+		case 'no_room':
+			return 'The PC remembers as many rules as it can. It runs no further one until an old one has ended.';
+		case 'on_probation':
+			return 'The agent was just updated and is still being checked. It runs rules after that.';
+		case 'no_key_list':
+			return 'The PC has no list of signing keys yet. The server sends it by itself.';
+		case 'no_time':
+			return 'The PC does not know the time from the server yet.';
+		case 'key_list_expired':
+			return "The PC's list of signing keys has ended. The root holder has to sign a new one.";
 		default:
 			return null;
 	}

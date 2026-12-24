@@ -15,6 +15,25 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.6d2` closed on 2026-12-24
+
+- [x] **P4.6d2 · Sign a rule, and warn before its end** · Track P, D, S, W · Depends on: P4.6d1 (closed), P4.6c2 (closed)
+  - Spec: [signed-intent.md](spec/signed-intent.md) (SI-87 to SI-89, and section 21 as a whole); MT-89, MT-146 to MT-156, MT-164, MT-169 to MT-172; AL-45; TM-17, TM-50. Verified on Windows lab machines and in CI. Touches: migration `0024`, rules, signing requests, `ownrmm-cli signing`, console.
+  - [x] One signature covers one version of one script, its parameters, its targets, its times or its trigger, how often it may run, and an end date (Q-135): an operator signs a rule with the tool, the server stores the signature with the rule, and the rule runs on a PC in the mode. A rule without a valid signature stays stopped in a tenant that requires them.
+    - Evidence: the commit that closes this step. On Windows 10 Pro, Windows 11 Pro and Server 2019 the real tool signed an onboarding script, an alert's script and two schedules for the real server, and each ran: five processes on each PC by Windows' own log, all signed ([lab matrix, section 18](windows-lab-matrix.md#18-a-rule-from-the-console-to-the-pc-p46d2)). `crates/ownrmm-server/src/tests/signed_rules.rs`, `crates/ownrmm-db/src/tests/signed_rules.rs`, `crates/ownrmm-cli/src/signing/tests/rules.rs`, and `web/e2e/signing-server.e2e.ts` in five browser projects.
+  - [x] The console warns before a signature ends, and a rule whose signature has ended stops and raises an alert. Tests cover a rule changed after it was signed.
+    - Evidence: `web/e2e/rules-flows.e2e.ts` (`MT-169`, `MT-170`), `mt_170_the_sweep_stops_a_rule_at_its_end_…` and `mt_169_a_rule_is_enabled_by_its_signature_and_loses_it_when_it_changes`. In the lab the end was moved in the database: the rule stopped with `signature_ended` and one alert on each PC's tenant.
+  - Note (from `P4.6d1`): the PC's half is built. `RuleStatement`, `RuleTimes` and `SignedTrigger` in `ownrmm_proto::intent::rule` are what the tool signs and the server compares. An offer of a rule's job is an ordinary signed offer with the rule's statement and no salt. The rules for this step (SI-87 to SI-89, MT-169 to MT-172) are written and were read by somebody else.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.6d2`)
+
+**2026-12-24 · Tracks P, D, S, A, W · Closed `P4.6c1 · Verify before spawn`, and split `P4.6c`.**
+
+- A PC in signed-script mode judges each script by the operator's signature, the PC, the exact job, three clocks and its own ledger, up to the moment before the process. One function creates a process, and it needs a leave that only that judgement gives. The ledger is on the disk first, so a signature works once whatever fails. A tenant can require signatures: the server then makes and sends no unsigned job, and its rules stop.
+- A server made to lie tried about 40 things on Windows 10, 11 and Server 2019, with Defender on. Windows' own log counted 11 processes that the agent created on each PC, and all 11 should have run ([lab matrix, section 15](windows-lab-matrix.md#15-the-check-before-a-script-starts-p46c1)). An older agent gets no signature to look at and is shown as too old.
+- The first independent reader found 7 major faults in the rules before the code. The second found 1 in the code: a job whose file could not be read ended without using its signature up. All are corrected, and each change that the second reader made to the code is now noticed by a test.
+- **Nobody may say yet that a PC is protected against a hacked server.** `P4.6d`, `P4.6`, `P4.7b` and `P4.7` are still to come. No question was raised. Not deployed (`Deploy: N/A`). **Next:** `P4.6c2`, whose rules are written.
+
 ## `P4.6d1` closed on 2026-12-24
 
 `P4.6d` was split. Its three criteria stand word for word in `P4.6d1` and `P4.6d2`: what the PC does is here, and what the tool, the server and the console do is in [BUILD.md](../BUILD.md).

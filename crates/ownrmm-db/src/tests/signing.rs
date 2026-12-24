@@ -208,13 +208,13 @@ fn mt_163_the_root_key_and_the_list_are_stored_together_under_the_tenants_row() 
         // Shared is not enough: a run that reads the list under the tenant's row must see one that stays.
         let mut tx = scope.begin(&db).await.expect("tx");
         tx.lock_tenant(Hold::Shared).await.expect("lock");
-        let refused = tx.store_tenant_signing(&signing, T0).await.err().map(|error| error.kind());
+        let refused = tx.store_tenant_signing(&signing, &[], T0).await.err().map(|error| error.kind());
         assert_eq!(refused, Some(ErrorKind::LockOrder));
         tx.rollback().await;
         let mut tx = scope.begin(&db).await.expect("tx");
         tx.lock_tenant(Hold::Exclusive).await.expect("lock");
         assert_eq!(tx.tenant_signing().await.expect("read").and_then(|found| found.signing), None);
-        tx.store_tenant_signing(&signing, T0).await.expect("stored");
+        tx.store_tenant_signing(&signing, &[], T0).await.expect("stored");
         assert_eq!(tx.tenant_signing().await.expect("read").and_then(|found| found.signing), Some(signing));
         tx.commit().await.expect("commit");
         assert_eq!(
@@ -358,8 +358,53 @@ fn mt_167_what_the_check_said_is_kept_when_it_is_final_and_only_then() {
         let later = told(1, true, check("no_key_list", None));
         assert_eq!(tx.record_job_ack(&device, &later, T0 + 2).await.expect("an ack"), JobAckOutcome::Requeued);
         let back = tx.job_record(&new_id(1)).await.expect("read").expect("a job");
-        assert_eq!((back.state, back.check, back.has_sealed_secret), (JobState::Queued, None, true));
+        // MT-172: it waits, and says why, until something else is true.
+        assert_eq!(
+            (back.state, back.check, back.has_sealed_secret),
+            (JobState::Queued, Some(check("no_key_list", None)), true)
+        );
         tx.commit().await.expect("commit");
+        let busy = JobAck::Refused { job_id: new_id(1), reason: AckReason::Busy };
+        let accepted = JobAck::Accepted { job_id: new_id(1) };
+        for (n, ack, outcome, kept) in [
+            (
+                0,
+                told(1, true, check("clocks_differ", None)),
+                JobAckOutcome::Requeued,
+                Some(check("clocks_differ", None)),
+            ),
+            (1, busy, JobAckOutcome::Requeued, None),
+            (2, told(1, true, check("no_time", None)), JobAckOutcome::Requeued, Some(check("no_time", None))),
+            (3, accepted, JobAckOutcome::Acknowledged, None),
+        ] {
+            exec(&mut admin, "UPDATE app.jobs SET lease_until = NULL").await.expect("a lease that ran out");
+            let mut tx = begun!();
+            let offered = tx.claim_queued_jobs(&device, 4, T0 + 3 + n, &keys()).await.expect("a claim").claimed.len();
+            assert_eq!(offered, 1, "{n}");
+            tx.commit().await.expect("commit");
+            let mut tx = begun!();
+            assert_eq!(tx.record_job_ack(&device, &ack, T0 + 3 + n).await.expect("an ack"), outcome, "{n}");
+            assert_eq!(tx.job_record(&new_id(1)).await.expect("read").expect("a job").check, kept, "{n}");
+            tx.commit().await.expect("commit");
+        }
+        // Whatever else the PC answers later is why the job ended, or that it holds it (MT-172).
+        exec(&mut admin, "UPDATE app.jobs SET check_reason = 'clocks_differ' WHERE state = 'sent'")
+            .await
+            .expect("reasons");
+        for (state, ack) in [
+            (JobState::Refused, JobAck::Refused { job_id: new_id(2), reason: AckReason::Unsupported }),
+            (JobState::Expired, JobAck::Refused { job_id: new_id(2), reason: AckReason::Expired }),
+            (JobState::Lost, JobAck::Refused { job_id: new_id(2), reason: AckReason::Unknown }),
+            (JobState::Finished, JobAck::Duplicate { job_id: new_id(2), state: AgentJobState::Finished }),
+            (JobState::Acknowledged, JobAck::Duplicate { job_id: new_id(2), state: AgentJobState::Accepted }),
+        ] {
+            // Rolled back each time: one job stands for five.
+            let mut tx = begun!();
+            tx.record_job_ack(&device, &ack, T0 + 2).await.expect("an ack");
+            let job = tx.job_record(&new_id(2)).await.expect("read").expect("a job");
+            assert_eq!((job.state, job.check), (state, None));
+            tx.rollback().await;
+        }
         let mut tx = begun!();
 
         let never = told(2, false, check("mismatch", Some("body")));
@@ -383,6 +428,10 @@ fn mt_167_what_the_check_said_is_kept_when_it_is_final_and_only_then() {
             check: Some(check("unknown_signer", None)),
         };
         let status = JobStatus { job_id: new_id(4), state: AgentJobState::Running, started_ms: T0 + 3 };
+        // An answer that was lost: what the PC says next takes the reason of the wait away as well (MT-172).
+        exec(&mut admin, &format!("UPDATE app.jobs SET check_reason = 'not_yet' WHERE id = '{}'", new_id(4)))
+            .await
+            .expect("an old reason");
         let mut tx = begun!();
         tx.record_job_status(&device, &status, T0 + 3).await.expect("a status");
         tx.commit().await.expect("commit");

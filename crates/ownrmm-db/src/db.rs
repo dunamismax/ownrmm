@@ -291,6 +291,7 @@ impl Db {
                     WHERE n.nspname = 'app' AND c.relname = 'jobs'
                       AND a.attname = 'check_reason' AND NOT a.attisdropped
                 )
+                AND to_regclass('app.rule_statements') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

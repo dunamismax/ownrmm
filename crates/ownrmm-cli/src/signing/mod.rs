@@ -6,12 +6,14 @@
 //!
 //! - [`text`] makes text safe to look at, [`screen`] shows and asks, [`https`] talks to the server.
 //! - [`here`] says whether a private key may be used on this PC at all.
-//! - [`home`] is what is kept on this PC. [`sign`] is the daily act. [`root`] is what the root key does.
+//! - [`home`] is what is kept on this PC. [`sign`] is the daily act, and [`rule`] what it shows of a
+//!   rule. [`root`] is what the root key does.
 
 mod here;
 mod home;
 mod https;
 mod root;
+mod rule;
 mod screen;
 mod sign;
 mod text;

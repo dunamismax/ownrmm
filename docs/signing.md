@@ -2,7 +2,7 @@
 
 How an operator signs a script, so that a PC can tell that a person wanted it to run and not only the server. The rules behind this guide are in [spec/signed-intent.md](spec/signed-intent.md).
 
-> **Where this stands (2026-12-23).** In **signed-script mode** a PC runs only what an operator has signed. The PC checks each script itself, right before it starts it: who signed, for which PC, exactly which script and parameters, until when, and that the signature was not used before. **This is not yet protection against a server that was taken over.** Whoever holds the server can still weaken the PC's protection with a policy, for example, and no test with a hostile server has passed yet. That follows, step by step. **Scripts that a schedule or an alert starts do not run on a PC in the mode:** nobody signs them yet. There is no release to download yet either: the tool and the agent are built from this repository.
+> **Where this stands (2026-12-24).** In **signed-script mode** a PC runs only what an operator has signed. The PC checks each script itself, right before it starts it: who signed, for which PC, exactly which script and parameters, until when, and that the signature was not used before. **This is not yet protection against a server that was taken over.** Whoever holds the server can still weaken the PC's protection with a policy, for example, and no test with a hostile server has passed yet. That follows, step by step. A rule, which runs a script by itself, is [signed once for many runs](#sign-a-rule). There is no release to download yet either: the tool and the agent are built from this repository.
 
 ## What you need
 
@@ -116,6 +116,45 @@ If the PC leaves the mode while you are reading, the tool stops before it asks f
 For something that you need once, open **Jobs**, press **Run ad-hoc script**, type the script, choose the PCs, and press **Sign and run**. From there it goes as above: the console shows a code, and the tool shows the whole script. Nothing is saved in the library. The audit log records the run and who signed it, as for any script.
 
 Only an administrator can do this, and the console asks for a proof that it is you when the last one is more than five minutes old: once when you press the button, and perhaps once more when the script starts. Mark a password or a token as **Secret** and leave its value out: the tool asks for it.
+
+## Sign a rule
+
+A **rule** runs a script by itself: at set times, when a PC enrolls, or when an alert opens. Nobody is there to sign then. So you sign the rule once, and that covers every run until the signature ends. If the tenant requires signatures, a rule without one is switched off.
+
+1. In the console, open **Rules** and make the rule. In a tenant that requires signatures it is saved switched off.
+2. Press **Sign rule**. Choose for how many days, 180 unless you change it, and press **Get a code for the signing tool**.
+3. On your own PC run `ownrmm-cli sign` and type the code.
+4. Read what the tool shows. Beside the script and its parameters that is:
+   - when the rule runs, with its first times and its last one, worked out by the tool itself. Compare them with what you meant;
+   - for whom it is. A rule for the whole tenant, and every onboarding script, says `EVERY PC OF` and the tenant: also PCs that join later. Any other rule names the PCs that it has today;
+   - whether the rule is new to this tool, or replaces what you signed before.
+5. Type your passphrase. The console then stores the signature and switches the rule on.
+
+**What you sign, you sign for the worst day.** If the server is taken over, it still has the signature until its end. This is what it can make of it on a PC in signed-script mode:
+
+- a **schedule** runs at its times, once for each. The PC compares its own clock with the server's, and runs no rule while they differ by more than 10 minutes. The server can hold a run back or let it start late;
+- a script for an **alert** can run as often as its limits allow, whether or not there is an alert. The PC cannot know. So sign only what may safely run that often, and choose the cooldown and the cutoff with care;
+- an **onboarding** script can run once on every PC that has not run it yet.
+
+A PC that is not in the mode checks nothing. And as said at the top, a signature is not yet protection against everything that such a server can do.
+
+**When you change a rule,** anything but its name, its signature is gone and you sign again. The old signature is still valid on paper: a server that was taken over could go on running the old rule until its end, on each PC that has not yet run the new one. A short life limits that.
+
+**Before the signature ends,** the console says so, 30 days ahead or for the last third of a short one. Open the rule and press **Sign it again**. If nobody does, the rule stops on that day and raises an alert.
+
+**A PC that comes later** to a site, a ring or a tag is not covered until you sign again. The rule's page says how many are left out. The same goes for one that was renamed.
+
+| The console says | What to do |
+| --- | --- |
+| This rule has a signature with a later time | Two signers' clocks differ. If yours is behind, set it right and sign again. If the other one was ahead, wait ten minutes |
+| The PC's clock and the server's differ by more than 10 minutes | Shown on a job that waits. The PC runs no rule until its clock is right |
+| A rule is signed for 1 to 1,000 PCs | The site, ring or tag has none, or too many. Aim the rule at the whole tenant, or split it |
+
+| The tool warns | What to do |
+| --- | --- |
+| You signed a rule with the same script or the same name before, and this one does not replace it | Did somebody make the rule anew? Delete the old one. If nobody did, stop: a server that was taken over could have made up a second one |
+| When you signed this rule before, something else set it off | Make sure that this is the rule you mean |
+| The tenant's list of keys ends before this signature | Nothing now. The rule runs nowhere after the list has ended, until the root holder signs a new one |
 
 ## Look after the keys
 

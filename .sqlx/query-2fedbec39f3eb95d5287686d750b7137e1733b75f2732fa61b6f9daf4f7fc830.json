@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"left_out!\"\n               FROM app.rules AS r\n               JOIN app.devices AS d ON d.tenant_id = r.tenant_id\n               WHERE r.tenant_id = $1 AND r.id = $2 AND d.tenant_id = $1\n                 AND d.revoked_at IS NULL AND d.agent_removed_at IS NULL\n                 AND CASE r.level\n                         WHEN 'tenant' THEN true\n                         WHEN 'site' THEN d.site_id = r.site_id\n                         WHEN 'ring' THEN d.ring = r.ring\n                         WHEN 'tag' THEN EXISTS (\n                             SELECT 1 FROM app.device_tags AS g\n                             WHERE g.tenant_id = d.tenant_id AND g.device_id = d.id AND g.tag_id = r.tag_id\n                         )\n                         WHEN 'device' THEN d.id = r.device_id\n                         ELSE false\n                     END\n                 AND NOT EXISTS (\n                     SELECT 1 FROM app.rule_statements AS s\n                     WHERE s.tenant_id = r.tenant_id AND s.rule_id = r.id\n                       AND (s.device_id IS NULL OR (s.device_id = d.id AND s.hostname = d.hostname))\n                 )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "left_out!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2fedbec39f3eb95d5287686d750b7137e1733b75f2732fa61b6f9daf4f7fc830"
+}

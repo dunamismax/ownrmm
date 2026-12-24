@@ -4,12 +4,16 @@ import type {
 	RuleInfo,
 	RuleInput,
 	RuleRunInfo,
+	RuleSignatureInfo,
 	SaveRuleRequest,
 	ScriptInfo,
 	ScriptVersionInfo,
 	SessionInfo,
-	TenantInfo
+	SigningRequestState,
+	TenantInfo,
+	TenantSigningInfo
 } from '../src/lib/api/types.ts';
+import { seedSignedMode } from './lib/signed-mode.ts';
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
 // The rules page (P2.7, MT-146 to MT-156) against made-up answers: the form and its errors, what is
@@ -28,8 +32,11 @@ const RULE_STOPPED = '99999999-9999-4999-8999-999999999991';
 const RULE_NEW = '99999999-9999-4999-8999-999999999992';
 const OPERATOR = '00000000-0000-4000-8000-000000000001';
 const BASE = `**/api/v1/tenants/${TENANT}`;
+const REQUEST = '77777777-7777-4777-8777-777777777771';
+const DAY = 24 * 60 * 60 * 1000;
 const HOSTILE = '<img src=x onerror=window.__xss=1>';
 
+type Sent = { method: string; path: string; body: unknown };
 type Role = 'tenant_admin' | 'technician' | 'auditor';
 
 const json = (route: Route, body: unknown, status = 200) =>
@@ -110,6 +117,7 @@ const STOPPED: RuleInfo = {
 	job_life_s: 86_400,
 	enabled: false,
 	stop: { reason: 'loop_cutoff', stopped_ms: Date.UTC(2026, 11, 20, 9, 0) },
+	signature: null,
 	next_due_ms: null,
 	revision: 3,
 	created_by: OPERATOR,
@@ -133,7 +141,8 @@ const RUNS: RuleRunInfo[] = [
 		devices_considered: 0,
 		jobs_made: 0,
 		skipped_cooldown: 0,
-		skipped_ineligible: 0
+		skipped_ineligible: 0,
+		skipped_unsigned: 0
 	},
 	{
 		id: '12121212-1212-4212-8212-121212121212',
@@ -149,7 +158,8 @@ const RUNS: RuleRunInfo[] = [
 		devices_considered: 1,
 		jobs_made: 0,
 		skipped_cooldown: 1,
-		skipped_ineligible: 0
+		skipped_ineligible: 0,
+		skipped_unsigned: 0
 	}
 ];
 
@@ -182,7 +192,8 @@ async function mount(page: Page, role: Role, rules: RuleInfo[]) {
 		step_up_until_ms: Date.now() + 5 * 60 * 1000
 	};
 	const tenant: TenantInfo = { id: TENANT, name: 'Harbour Clinic', archived: false, role };
-	const sent: { method: string; path: string; body: unknown }[] = [];
+	const sent: Sent[] = [];
+	await seedSignedMode(page);
 	await page.addInitScript(() => localStorage.setItem('ownrmm.session', '1'));
 	await page.route('**/api/v1/session', (route) => json(route, session));
 	await page.route('**/api/v1/tenants', (route) =>
@@ -236,6 +247,56 @@ async function mount(page: Page, role: Role, rules: RuleInfo[]) {
 		return json(route, rule);
 	});
 	return sent;
+}
+
+const signatureOf = (days: number): RuleSignatureInfo => ({
+	signed_ms: Date.now(),
+	ends_ms: Date.now() + days * DAY,
+	key_id: '0123456789abcdef',
+	signer: `Ada ${HOSTILE}`,
+	every_device: false,
+	left_out: 0
+});
+
+/** The tenant runs signed scripts only, and the signing tool of the tests does what `state` says. */
+async function signedTenant(page: Page, rules: RuleInfo[], sent: Sent[]) {
+	const fake: { state: SigningRequestState | 'gone' } = { state: 'waiting' };
+	const signing: TenantSigningInfo = {
+		signed_script_mode: true,
+		key_list: {
+			serial: 5,
+			signed_ms: Date.now() - DAY,
+			expires_ms: Date.now() + 200 * DAY,
+			keys: [{ key_id: '0123456789abcdef', name: `Ada ${HOSTILE}` }],
+			envelope: '{}'
+		}
+	};
+	const waits = { id: REQUEST, ends_ms: Date.now() + 30 * 60_000, devices: 2 };
+	await page.route(`${BASE}/signing`, (route) => json(route, signing));
+	await page.route(`${BASE}/signing-requests/**`, (route) => {
+		if (route.request().method() === 'POST') return route.fulfill({ status: 204 });
+		return fake.state === 'gone'
+			? json(route, { error: 'not_found', message: 'Not found.' }, 404)
+			: json(route, { ...waits, state: fake.state });
+	});
+	await page.route(`${BASE}/rules/${RULE_STOPPED}/signing-requests`, async (route) => {
+		sent.push({
+			method: 'POST',
+			path: `${RULE_STOPPED}/signing-requests`,
+			body: route.request().postDataJSON()
+		});
+		return json(route, { ...waits, code: 'K7QF-2MXD' }, 201);
+	});
+	await page.route(`${BASE}/rules/${RULE_STOPPED}/sign`, (route) => {
+		sent.push({
+			method: 'POST',
+			path: `${RULE_STOPPED}/sign`,
+			body: route.request().postDataJSON()
+		});
+		rules[0] = { ...rules[0]!, enabled: true, stop: null, signature: signatureOf(90), revision: 4 };
+		return json(route, rules[0]);
+	});
+	return fake;
 }
 
 async function expectAccessible(page: Page, label: string) {
@@ -447,6 +508,155 @@ test.describe('P2.7 rules page', () => {
 		await expect(page.getByText('Saved “Renamed by a colleague”.')).toBeVisible();
 	});
 
+	test('MT-169: signs a rule with a code, switches it on, and says when the signature ends', async ({
+		page,
+		baseURL
+	}) => {
+		const seen = watch(page);
+		const rules: RuleInfo[] = [{ ...structuredClone(STOPPED), stop: null }];
+		const sent = await mount(page, 'tenant_admin', rules);
+		const fake = await signedTenant(page, rules, sent);
+		await page.goto(`/rules?rule=${RULE_STOPPED}`, { waitUntil: 'networkidle' });
+
+		// Without a signature it cannot be enabled, and the list says so too.
+		await expect(page.getByTestId('rule-must-sign')).toContainText(
+			'Signing the rule switches it on'
+		);
+		await expect(page.locator(`[data-rule-row="${RULE_STOPPED}"]`)).toContainText('Not signed');
+		await expect(page.getByTestId('rule-signature')).toHaveText('Not signed');
+		await expect(page.getByRole('button', { name: 'Enable rule' })).toHaveCount(0);
+		await page.getByRole('button', { name: 'Sign rule' }).click();
+		const form = page.getByTestId('prepare-rule');
+		await expect(form).toContainText('the devices that the rule has now');
+		await expect(form.getByLabel(/Days until/)).toHaveValue('180');
+		await form.getByLabel(/Days until/).fill('366');
+		await form.getByRole('button', { name: 'Get a code' }).click();
+		await expect(page.locator('#sign-rule-days-error')).toHaveText('Enter from 7 to 365 days.');
+		await expect(form.getByLabel(/Days until/)).toBeFocused();
+		for (const scheme of ['light', 'dark'] as const) {
+			await page.emulateMedia({ colorScheme: scheme });
+			await expectAccessible(page, `asking for a signature (${scheme})`);
+		}
+		await form.getByLabel(/Days until/).fill('90');
+		await form.getByRole('button', { name: 'Get a code' }).click();
+
+		const panel = page.getByTestId('sign-rule');
+		await expect(panel.getByTestId('signing-code')).toHaveText('K7QF-2MXD');
+		await expect(panel).toContainText('Trust what it shows, not this page.');
+		await expect(panel).toContainText('for 2 devices');
+		await expect(panel.getByTestId('signing-state')).toContainText('Waiting for the signing tool');
+		await expectAccessible(page, 'the code for a rule');
+		fake.state = 'signed';
+		await expect(page.getByTestId('rule-status')).toHaveText('Enabled');
+		await expect(page.getByText(/^Signed “.*switched it on/)).toBeVisible();
+		await expect(panel).toHaveCount(0);
+		await expect(page.getByTestId('rule-signature')).toContainText(`Ada ${HOSTILE}`);
+		await expect(page.getByTestId('rule-signature')).toContainText('the devices it had then');
+		await expect(page.getByTestId('rule-signature-warning')).toHaveCount(0);
+		expect(sent).toEqual([
+			{ method: 'POST', path: `${RULE_STOPPED}/signing-requests`, body: { revision: 3, days: 90 } },
+			{ method: 'POST', path: `${RULE_STOPPED}/sign`, body: { request_id: REQUEST } }
+		]);
+
+		// Near its end, and with devices that came later, it says so. The list too.
+		rules[0] = {
+			...rules[0]!,
+			signature: {
+				...rules[0]!.signature!,
+				signed_ms: Date.now() - 85 * DAY,
+				ends_ms: Date.now() + 5 * DAY,
+				left_out: 2
+			}
+		};
+		await page.reload({ waitUntil: 'networkidle' });
+		await expect(page.getByTestId('rule-signature-warning')).toContainText(
+			'unless it is signed again'
+		);
+		await expect(page.getByTestId('rule-left-out')).toContainText('2 devices are not covered');
+		await expect(page.locator(`[data-rule-row="${RULE_STOPPED}"]`)).toContainText(
+			'Signature ends soon'
+		);
+		await expect(page.getByRole('button', { name: 'Sign it again' })).toBeVisible();
+		await expectAccessible(page, 'a signature that ends soon');
+
+		// And at the end it is stopped, with what to do.
+		rules[0] = {
+			...rules[0]!,
+			enabled: false,
+			signature: { ...rules[0]!.signature!, ends_ms: Date.now() - DAY },
+			stop: { reason: 'signature_ended', stopped_ms: Date.now() - DAY }
+		};
+		await page.reload({ waitUntil: 'networkidle' });
+		await expect(page.getByTestId('rule-stop')).toContainText('Its signature has ended.');
+		await expect(page.getByTestId('rule-stop')).toContainText('sign it again');
+		await expect(page.getByRole('button', { name: 'Enable rule' })).toHaveCount(0);
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+
+	test('MT-169: a request that ended or was cancelled changes no rule, and an alert’s rule needs time', async ({
+		page
+	}) => {
+		const rules = [{ ...structuredClone(STOPPED), stop: null, job_life_s: 300 }];
+		const sent = await mount(page, 'tenant_admin', rules);
+		const fake = await signedTenant(page, rules, sent);
+		await page.goto(`/rules?rule=${RULE_STOPPED}`, { waitUntil: 'networkidle' });
+		await page.getByRole('button', { name: 'Sign rule' }).click();
+		await expect(page.getByTestId('prepare-rule')).toContainText('wait 10 minutes or more');
+		await expect(page.getByRole('button', { name: 'Get a code' })).toBeDisabled();
+		await page.getByRole('button', { name: 'Do not sign now' }).click();
+		await expect(page.getByTestId('prepare-rule')).toHaveCount(0);
+
+		rules[0] = { ...rules[0]!, job_life_s: 600, target: { level: 'tenant' }, target_name: null };
+		await page.reload({ waitUntil: 'networkidle' });
+		await page.getByRole('button', { name: 'Sign rule' }).click();
+		await expect(page.getByTestId('prepare-rule')).toContainText('every device of the tenant');
+		fake.state = 'gone';
+		await page.getByRole('button', { name: 'Get a code' }).click();
+		await expect(page.getByTestId('sign-rule')).toContainText('The rule was not changed.');
+		await page.getByTestId('sign-rule').getByRole('button', { name: 'Close' }).click();
+
+		fake.state = 'waiting';
+		await page.getByRole('button', { name: 'Sign rule' }).click();
+		await page.getByRole('button', { name: 'Get a code' }).click();
+		await page.getByRole('button', { name: 'Cancel this request' }).click();
+		await expect(page.getByTestId('sign-rule')).toHaveCount(0);
+		await expect(page.getByTestId('rule-status')).toHaveText('Disabled');
+		expect(sent.filter((one) => one.path.endsWith('/sign'))).toEqual([]);
+	});
+
+	test('MT-170: a rule of a tenant that signs is saved switched off, and a change drops the signature', async ({
+		page
+	}) => {
+		const rules: RuleInfo[] = [{ ...structuredClone(STOPPED), stop: null, enabled: true }];
+		rules[0]!.signature = signatureOf(180);
+		const sent = await mount(page, 'tenant_admin', rules);
+		await signedTenant(page, rules, sent);
+		const message = 'Save the rule switched off, and then sign it.';
+		await page.route(`${BASE}/rules/${RULE_STOPPED}`, (route) => {
+			const request = route.request();
+			if (request.method() !== 'PUT') return route.fallback();
+			const { rule } = request.postDataJSON() as SaveRuleRequest;
+			if (rule.enabled) return json(route, { error: 'rule_needs_signature', message }, 409);
+			rules[0] = { ...saved(RULE_STOPPED, rule, 4), signature: null };
+			return json(route, rules[0]);
+		});
+		await page.goto(`/rules?rule=${RULE_STOPPED}`, { waitUntil: 'networkidle' });
+		await page.getByRole('button', { name: 'Edit rule' }).click();
+		await expect(page.getByTestId('rule-editor-signed')).toContainText('has to be signed again');
+		await page.getByLabel('SVC').fill('Themes');
+		await page.getByRole('button', { name: 'Save rule' }).click();
+		await expect(page.getByTestId('rule-editor-error')).toContainText(message);
+		await page.getByRole('button', { name: 'Save it switched off' }).click();
+		await expect(page.getByText(/It is switched off until somebody signs it/)).toBeVisible();
+		await expect(page.getByTestId('rule-signature')).toHaveText('Not signed');
+
+		await page.getByRole('button', { name: 'New rule' }).click();
+		await expect(page.getByRole('checkbox', { name: 'Enabled' })).toBeDisabled();
+		await expect(page.getByRole('checkbox', { name: 'Enabled' })).not.toBeChecked();
+		await expect(page.getByText('The rule is saved switched off.')).toBeVisible();
+	});
+
 	for (const role of ['technician', 'auditor'] as const) {
 		test(`shows the rules to the role ${role}, and no way to change them`, async ({
 			page,
@@ -462,7 +672,7 @@ test.describe('P2.7 rules page', () => {
 			await expect(page.getByTestId('rule-parameters')).toContainText(
 				role === 'auditor' ? 'your role sees the names only' : 'Spooler'
 			);
-			for (const label of ['New rule', 'Edit rule', 'Enable rule', 'Delete rule']) {
+			for (const label of ['New rule', 'Edit rule', 'Enable rule', 'Sign rule', 'Delete rule']) {
 				await expect(page.getByRole('button', { name: label })).toHaveCount(0);
 			}
 			await expectAccessible(page, role);

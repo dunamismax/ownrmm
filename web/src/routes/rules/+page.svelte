@@ -2,7 +2,7 @@
 	import { onMount, tick } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import type { RuleInfo, RuleRunInfo, RuleSummary } from '#lib/api/types.ts';
+	import type { RuleInfo, RuleRunInfo, RuleSummary, TenantSigningInfo } from '#lib/api/types.ts';
 	import {
 		ConsoleApiError,
 		DuplicateSubmissionError,
@@ -23,6 +23,8 @@
 		runState
 	} from '#lib/console/rules.ts';
 	import RuleEditor from '#lib/console/rules/RuleEditor.svelte';
+	import { canSignRuns, ruleSignatureStatus } from '#lib/console/signing.ts';
+	import SignRulePanel from '#lib/console/signing/SignRulePanel.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -48,9 +50,15 @@
 	let selectedHeading: HTMLHeadingElement | undefined = $state();
 	let pageHeading: HTMLHeadingElement | undefined = $state();
 
+	/** Whether this tenant runs signed scripts only, and whether anybody can sign now. `null` until it is known. */
+	let signing = $state<TenantSigningInfo | null>(null);
+	/** The rule that is being signed, as it was when somebody asked for it. */
+	let signingRule = $state<RuleInfo | null>(null);
+
 	let listSeq = 0;
 	let ruleSeq = 0;
 	let runsSeq = 0;
+	let signingSeq = 0;
 	/** The rule that a link named: opened once, in the tenant that is selected first. */
 	let linkedRule: string | null = null;
 
@@ -59,6 +67,17 @@
 	const archived = $derived(consoleStore.selectedTenant?.archived ?? false);
 	const canSee = $derived(canSeeRules(session, tenantId));
 	const canManage = $derived(canManageRules(session, tenantId, archived));
+	const signedOnly = $derived(signing?.signed_script_mode ?? false);
+	const signable = $derived(canSignRuns(signing, Date.now()));
+	const signatureStatus = $derived(ruleSignatureStatus(selected?.signature ?? null, Date.now()));
+	/** Enabling it would be refused: the tenant wants a signature, and it has none that is good. */
+	const mustSign = $derived(
+		signedOnly &&
+			(signatureStatus === 'none' ||
+				signatureStatus === 'ended' ||
+				selected?.signature?.signer === null ||
+				selected?.stop?.reason === 'signature_refused')
+	);
 	const selectedZone = $derived(
 		selected?.trigger.kind === 'schedule' ? selected.trigger.time_zone : 'UTC'
 	);
@@ -84,8 +103,12 @@
 		runs = [];
 		notice = null;
 		actionError = null;
+		signing = null;
+		signingRule = null;
+		signingSeq += 1;
 		if (!allowed || tenant === null) return;
 		void loadRules(tenant);
+		void loadSigning(tenant);
 		if (linkedRule !== null) {
 			const linked = linkedRule;
 			linkedRule = null;
@@ -100,6 +123,18 @@
 		}
 		if (error instanceof ConsoleApiError) return error.status === 401 ? null : error.message;
 		return otherwise;
+	}
+
+	async function loadSigning(tenant: string) {
+		const seq = ++signingSeq;
+		try {
+			const found = await consoleStore.api.getTenantSigning(tenant);
+			if (seq === signingSeq) signing = found;
+		} catch (error) {
+			if (seq === signingSeq) {
+				actionError ??= explain(error, 'Could not load whether this tenant signs its rules.');
+			}
+		}
 	}
 
 	async function loadRules(tenant: string, after?: string) {
@@ -122,6 +157,7 @@
 	async function openRule(tenant: string, ruleId: string, focus = true) {
 		const seq = ++ruleSeq;
 		actionError = null;
+		signingRule = null;
 		try {
 			const rule = await consoleStore.api.getRule(tenant, ruleId);
 			if (seq !== ruleSeq) return;
@@ -171,6 +207,7 @@
 
 	function openEditor(rule: RuleInfo | null) {
 		notice = null;
+		signingRule = null;
 		actionError = null;
 		editorKey += 1;
 		editor = { rule, key: editorKey };
@@ -186,6 +223,9 @@
 		const tenant = tenantId;
 		if (tenant === null) return;
 		notice = editor?.rule ? `Saved “${rule.name}”.` : `Created “${rule.name}”.`;
+		if (signedOnly && !rule.enabled && rule.signature === null) {
+			notice += ' It is switched off until somebody signs it.';
+		}
 		actionError = null;
 		ruleSeq += 1;
 		show(rule);
@@ -201,6 +241,39 @@
 		editor = null;
 		await openRule(tenant, ruleId);
 		if (selected?.id === ruleId) openEditor(selected);
+	}
+
+	async function handleSigned(rule: RuleInfo) {
+		const tenant = tenantId;
+		signingRule = null;
+		if (tenant === null || selected?.id !== rule.id) return;
+		ruleSeq += 1;
+		show(rule);
+		notice = `Signed “${rule.name}”, and switched it on. It runs with your authority.`;
+		actionError = null;
+		void loadRuns(tenant, rule.id);
+		await tick();
+		selectedHeading?.focus();
+	}
+
+	async function closeSigning() {
+		signingRule = null;
+		await tick();
+		selectedHeading?.focus();
+	}
+
+	/** What the list says beside the status, when somebody has to do something about a signature. */
+	function signatureBadge(rule: RuleSummary): { label: string; tone: 'warn' | 'critical' } | null {
+		switch (ruleSignatureStatus(rule.signature, Date.now())) {
+			case 'none':
+				return signedOnly && !rule.stop ? { label: 'Not signed', tone: 'warn' } : null;
+			case 'ending':
+				return { label: 'Signature ends soon', tone: 'warn' };
+			case 'ended':
+				return rule.stop ? null : { label: 'Signature ended', tone: 'critical' };
+			case 'good':
+				return null;
+		}
 	}
 
 	async function toggleEnabled() {
@@ -307,6 +380,7 @@
 					<RuleEditor
 						{tenantId}
 						rule={editor.rule}
+						{signedOnly}
 						onsaved={(saved) => void handleSaved(saved)}
 						oncancel={() => void closeEditor()}
 						onreload={() => void reloadIntoEditor()}
@@ -346,9 +420,17 @@
 						<tbody>
 							{#each rules as rule (rule.id)}
 								{const status = $derived(ruleStatus(rule))}
+								{const signature = $derived(signatureBadge(rule))}
 								<tr aria-selected={selected?.id === rule.id} data-rule-row={rule.id}>
 									<th scope="row" class="wrap-cell">{rule.name}</th>
-									<td><span class={badgeClass(status.tone)}>{status.label}</span></td>
+									<td>
+										<div class="badges">
+											<span class={badgeClass(status.tone)}>{status.label}</span>
+											{#if signature}
+												<span class={badgeClass(signature.tone)}>{signature.label}</span>
+											{/if}
+										</div>
+									</td>
 									<td class="wrap-cell">{describeTrigger(rule.trigger)}</td>
 									<td class="wrap-cell">{nextRun(rule)}</td>
 									<td class="wrap-cell">{describeTarget(rule.target, rule.target_name)}</td>
@@ -412,14 +494,30 @@
 								>
 									Edit rule
 								</button>
-								<button
-									type="button"
-									class="button"
-									disabled={changing}
-									onclick={() => void toggleEnabled()}
-								>
-									{selected.enabled ? 'Disable rule' : 'Enable rule'}
-								</button>
+								{#if selected.enabled || !mustSign}
+									<button
+										type="button"
+										class="button"
+										disabled={changing}
+										onclick={() => void toggleEnabled()}
+									>
+										{selected.enabled ? 'Disable rule' : 'Enable rule'}
+									</button>
+								{/if}
+								{#if signable}
+									<button
+										type="button"
+										class={['button', mustSign && 'button-primary']}
+										disabled={changing || signingRule !== null}
+										onclick={() => {
+											notice = null;
+											actionError = null;
+											signingRule = selected;
+										}}
+									>
+										{selected.signature ? 'Sign it again' : 'Sign rule'}
+									</button>
+								{/if}
 								<button
 									type="button"
 									class="button button-danger"
@@ -445,7 +543,57 @@
 						</div>
 					{/if}
 
+					{#if signatureStatus === 'ending' && selected.signature && !selected.stop}
+						<div class="notice notice-warn" role="note" data-testid="rule-signature-warning">
+							The signature ends on {formatDateTime(selected.signature.ends_ms)}. The rule then
+							stops, and raises an alert, unless it is signed again before.
+						</div>
+					{/if}
+					{#if selected.signature?.left_out}
+						<div class="notice notice-warn" role="note" data-testid="rule-left-out">
+							{selected.signature.left_out}
+							{selected.signature.left_out === 1 ? 'device is' : 'devices are'} not covered by the signature:
+							added later, or known by another name now. The rule does not run there until it is signed
+							again.
+						</div>
+					{/if}
+					{#if mustSign && !selected.stop && !selected.enabled}
+						<div class="notice notice-info" role="note" data-testid="rule-must-sign">
+							This tenant runs signed scripts only.
+							{signable
+								? 'Signing the rule switches it on.'
+								: 'It has no list of signing keys that is good now, so the rule cannot be signed. See Signing keys on the Scripts page.'}
+						</div>
+					{/if}
+
+					{#if signingRule && canManage}
+						{#key signingRule.revision}
+							<SignRulePanel
+								{tenantId}
+								rule={signingRule}
+								onsigned={(rule) => void handleSigned(rule)}
+								onclosed={() => void closeSigning()}
+							/>
+						{/key}
+					{/if}
+
 					<dl class="kv-grid">
+						<div class="kv-item">
+							<dt class="kv-label">Signature</dt>
+							<dd class="kv-value" data-testid="rule-signature">
+								{#if selected.signature}
+									{selected.signature.signer ?? 'A key that is not on the list now'}
+									(key <code>{selected.signature.key_id}</code>),
+									{formatDateTime(selected.signature.signed_ms)} to {formatDateTime(
+										selected.signature.ends_ms
+									)}, for {selected.signature.every_device
+										? 'every device of the tenant'
+										: 'the devices it had then'}
+								{:else}
+									Not signed
+								{/if}
+							</dd>
+						</div>
 						<div class="kv-item">
 							<dt class="kv-label">Set off</dt>
 							<dd class="kv-value">{describeTrigger(selected.trigger)}</dd>
@@ -652,6 +800,12 @@
 		gap: 0.75rem;
 		min-width: 0;
 		max-width: 100%;
+	}
+
+	.badges {
+		display: flex;
+		flex-wrap: wrap;
+		gap: 0.375rem;
 	}
 
 	.stop {

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT signing_key_ids FROM app.tenant_settings WHERE tenant_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "signing_key_ids",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "signing_key_ids"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "f8ec9c7965875a5346238a61ce7621fa66247b517dda09931d65ef9e94e87bf9"
+}

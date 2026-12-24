@@ -7,8 +7,9 @@ use std::time::Duration;
 use ownrmm_db::credentials::KeyFile;
 use ownrmm_proto::encoding::{FixedBytes, Sha256Hex};
 use ownrmm_proto::intent::{
-    CodeText, KeyList, OpenSigningRequest, Refusal, RequestProblem, SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS,
-    SIGNING_REQUEST_BYTES, SecretSalt, SignedRequest, SigningCode, SigningRequest,
+    CodeText, KeyList, OpenSigningRequest, OpenedRequest, Refusal, RequestProblem, SIGNED_REQUEST_BYTES,
+    SIGNER_CLOCK_MS, SIGNING_REQUEST_BYTES, SecretSalt, SignedRequest, SignedRuleRequest, SigningCode, SigningRequest,
+    Target,
 };
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::json;
@@ -18,6 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::here::KeyUse;
 use super::home::{Home, KnownTenant, Record, repeated_names};
 use super::https::{Address, Failure, post};
+use super::rule::{self, Before};
 use super::screen::{Screen, Stop, ask, ask_hidden, go_on, show, show_and_wait};
 use super::text::{Oddities, Row, numbered, one_line};
 use super::time::{date, moment, span};
@@ -36,7 +38,7 @@ const TRIES: usize = 3;
 /// A request that was shown to its last line. Only [`Reviewed::by`] makes one, and only one can be signed (`SI-46`,
 /// item 3).
 struct Reviewed {
-    request: SigningRequest,
+    request: OpenedRequest,
     /// The warnings, to be said once more above the passphrase.
     warnings: Vec<String>,
 }
@@ -45,6 +47,22 @@ struct Reviewed {
 struct Checked {
     tenant: KnownTenant,
     warnings: Vec<String>,
+    /// Of a rule: whether the tool signed it before.
+    before: Before,
+}
+
+/// What was signed, to hand in.
+enum Signed {
+    Run(SignedRequest),
+    Rule(SignedRuleRequest),
+}
+
+/// Until when what is signed is good.
+const fn good_until(request: &OpenedRequest) -> u64 {
+    match request {
+        OpenedRequest::Run(run) => run.expires_ms,
+        OpenedRequest::Rule(rule) => rule.signature_ends_ms,
+    }
 }
 
 /// Runs `ownrmm-cli sign`.
@@ -68,7 +86,11 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, home: &Home) -> Resu
     // `SI-74`, item 4: somebody may have read for ten minutes, and the PC can have changed meanwhile.
     let still = || around.allow(home, KeyUse::Operator);
     still()?;
-    let secrets = ask_secrets(screen, &reviewed.request)?;
+    let secrets = match &reviewed.request {
+        OpenedRequest::Run(run) => ask_secrets(screen, run)?,
+        // A rule has no secret (`Q-39`): nobody is there to type it.
+        OpenedRequest::Rule(_) => BTreeMap::new(),
+    };
     let Some(key) = summary_and_passphrase(screen, around, &still, &checked.tenant, &key_file, &reviewed, &secrets)?
     else {
         return Err(End::Nothing);
@@ -79,10 +101,14 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, home: &Home) -> Resu
     go_on(screen)?;
 
     // The record is written before anything is sent: once it is sent, it is signed (`SI-49`, item 5; `SI-50`, item 4).
-    if let Err(problem) = home.remember(&reviewed.request, signed.signed_ms) {
+    let signed_ms = match &signed {
+        Signed::Run(run) => run.signed_ms,
+        Signed::Rule(rule) => rule.signed_ms,
+    };
+    if let Err(problem) = home.remember(&reviewed.request, signed_ms) {
         screen.print(&format!("Note: this tool could not remember what it signs. {problem}"))?;
     }
-    hand_in(screen, &address, ca.as_deref(), &reviewed.request, signed)
+    hand_in(screen, &address, ca.as_deref(), &checked.tenant, &reviewed.request, signed)
 }
 
 /// The server to ask. With one there is nothing to choose.
@@ -140,12 +166,12 @@ fn fetch(
     address: &Address,
     ca: Option<&str>,
     code: &SigningCode,
-) -> Result<SigningRequest, End> {
+) -> Result<OpenedRequest, End> {
     let body = serde_json::to_vec(&OpenSigningRequest { code: CodeText(code.shown()) })
         .map_err(|_| "The request cannot be written.")?;
     let answer = ask_server(screen, address, ca, "/api/v1/signing/open", body.into(), SIGNING_REQUEST_BYTES)?
         .map_err(|failure| words(&failure))?;
-    json::decode(&answer, SIGNING_REQUEST_BYTES)
+    OpenedRequest::read(&answer, SIGNING_REQUEST_BYTES)
         .map_err(|_| "The server gave no usable answer. It may be newer than this tool.".into())
 }
 
@@ -181,56 +207,57 @@ fn check(
     key_file: &KeyFile,
     tenants: &[KnownTenant],
     server: &str,
-    request: &SigningRequest,
+    request: &OpenedRequest,
 ) -> Result<Checked, End> {
     let now_ms = (around.now_ms)();
+    let (tenant_id, server_ms, key_list) = match request {
+        OpenedRequest::Run(run) => (&run.tenant_id, run.server_ms, &run.key_list),
+        OpenedRequest::Rule(rule) => (&rule.tenant_id, rule.server_ms, &rule.key_list),
+    };
     let tenant = tenants
         .iter()
-        .find(|known| {
-            known.server == server && known.anchor().is_some_and(|anchor| *anchor.tenant_id() == request.tenant_id)
-        })
+        .find(|known| known.server == server && known.anchor().is_some_and(|anchor| anchor.tenant_id() == tenant_id))
         .ok_or("The request is for a tenant that this tool does not know. Nothing is signed.")?;
     let anchor = tenant.anchor().ok_or("The tenant's trust line cannot be read.")?;
 
     let mut warnings = Vec::new();
-    if now_ms > request.server_ms.saturating_add(SIGNER_CLOCK_MS) {
+    if now_ms > server_ms.saturating_add(SIGNER_CLOCK_MS) {
         return Err(format!(
             "This PC's clock says {} and the server's says {}. One of them is wrong. No PC would run what is signed \
              now, so nothing is signed.",
             moment(now_ms),
-            moment(request.server_ms)
+            moment(server_ms)
         )
         .into());
     }
-    let apart = now_ms.abs_diff(request.server_ms);
+    let apart = now_ms.abs_diff(server_ms);
     if apart > CLOCK_WARNING_MS {
         warnings.push(format!(
             "The clocks differ. This PC says {}, the server says {}.",
             moment(now_ms),
-            moment(request.server_ms)
+            moment(server_ms)
         ));
     }
     if apart > DAY_MS {
         let today = date(now_ms);
-        screen.print(&format!(
-            "This PC's clock says {}. The server's says {}.",
-            moment(now_ms),
-            moment(request.server_ms)
-        ))?;
+        screen.print(&format!("This PC's clock says {}. The server's says {}.", moment(now_ms), moment(server_ms)))?;
         if ask(screen, "If this PC is right, type today's date, like 2026-01-31: ")? != today {
             return Err("The dates do not agree. Set the clock right and start again. Nothing is signed.".into());
         }
     }
 
-    request.check(now_ms).map_err(|problem| match problem {
-        RequestProblem::RepeatedTarget => "The request names a PC, a key or a job twice. Nothing is signed.",
-        RequestProblem::TargetCount => "The request names no PC, or more than 100. Nothing is signed.",
-        RequestProblem::Ended => "The request has ended. Prepare it again in the console.",
-        RequestProblem::TooLong => "The request would be good for more than 30 days. Nothing is signed.",
-        _ => "The request is not one that a PC would run. Nothing is signed.",
-    })?;
+    match request {
+        OpenedRequest::Run(run) => run.check(now_ms).map_err(|problem| match problem {
+            RequestProblem::RepeatedTarget => "The request names a PC, a key or a job twice. Nothing is signed.",
+            RequestProblem::TargetCount => "The request names no PC, or more than 100. Nothing is signed.",
+            RequestProblem::Ended => "The request has ended. Prepare it again in the console.",
+            RequestProblem::TooLong => "The request would be good for more than 30 days. Nothing is signed.",
+            _ => "The request is not one that a PC would run. Nothing is signed.",
+        })?,
+        OpenedRequest::Rule(rule) => rule.check(now_ms).map_err(|problem| rule::problem(&problem))?,
+    }
 
-    let list = KeyList::read(&request.key_list, &anchor).map_err(|refusal| match refusal {
+    let list = KeyList::read(key_list, &anchor).map_err(|refusal| match refusal {
         Refusal::StaleSerial => {
             "The server has an older list of keys than your trust line asks for. Nothing is signed."
         }
@@ -247,28 +274,50 @@ fn check(
         warnings.push(format!("The tenant's list of keys ends on {}. A new one is due.", date(list.expires_ms())));
     }
 
-    for name in repeated_names(request) {
+    let targets: Vec<&Target> = match request {
+        OpenedRequest::Run(run) => run.targets.iter().map(|one| &one.target).collect(),
+        OpenedRequest::Rule(rule) => rule.pcs.iter().flatten().map(|pc| &pc.target).collect(),
+    };
+    for name in repeated_names(targets.into_iter()) {
         warnings.push(format!("Two or more PCs here have the name {}. Compare their sites.", one_line(&name)));
     }
-    warnings.extend(about_values(request));
-    match home.record() {
-        Ok(Some(record)) => warnings.extend(remembered(&record, request, now_ms)),
-        Ok(None) => {}
-        Err(problem) => warnings.push(format!("What was signed before is not known: {problem}")),
+    warnings.extend(match request {
+        OpenedRequest::Run(run) => about_values(run),
+        OpenedRequest::Rule(rule) => rule::warnings(rule, list.expires_ms()),
+    });
+    let record = home.record();
+    if let Err(problem) = &record {
+        warnings.push(format!("What was signed before is not known: {problem}"));
     }
-    Ok(Checked { tenant: tenant.clone(), warnings })
+    let mut before = if record.is_err() { Before::Unknown } else { Before::New };
+    if let Ok(Some(record)) = &record {
+        warnings.extend(match request {
+            OpenedRequest::Run(run) => remembered(record, run, now_ms),
+            OpenedRequest::Rule(rule) => {
+                let (known, warnings) = rule::remembered(record, rule, now_ms);
+                before = known;
+                warnings
+            }
+        });
+    }
+    Ok(Checked { tenant: tenant.clone(), warnings, before })
 }
 
 /// What is odd in every one-line text that the server sent: names, sites, arguments and parameters (`SI-47`, item 2).
 fn about_values(request: &SigningRequest) -> Vec<String> {
-    let odd = |texts: &mut dyn Iterator<Item = &String>| texts.filter(|text| !Oddities::of(text).is_none()).count();
+    odd_values(&[
+        ("of the PCs' names", request.targets.iter().map(|one| &one.target.hostname).collect()),
+        ("of the sites' names", request.targets.iter().map(|one| &one.site).collect()),
+        ("of the arguments", request.args.iter().collect()),
+        ("of the parameters", request.env.values().collect()),
+    ])
+}
+
+/// One warning for each group with a text that is not what it seems.
+pub fn odd_values(groups: &[(&str, Vec<&String>)]) -> Vec<String> {
     let mut warnings = Vec::new();
-    for (what, count) in [
-        ("of the PCs' names", odd(&mut request.targets.iter().map(|one| &one.target.hostname))),
-        ("of the sites' names", odd(&mut request.targets.iter().map(|one| &one.site))),
-        ("of the arguments", odd(&mut request.args.iter())),
-        ("of the parameters", odd(&mut request.env.values())),
-    ] {
+    for (what, texts) in groups {
+        let count = texts.iter().filter(|text| !Oddities::of(text).is_none()).count();
         if count > 0 {
             warnings.push(format!(
                 "{count} {what} have characters that cannot be seen or are not plain ASCII. A letter can imitate another."
@@ -288,17 +337,32 @@ fn remembered(record: &Record, request: &SigningRequest, now_ms: u64) -> Vec<Str
             moment(end_ms)
         ));
     }
-    for (name, signed_ms) in found.other_pc {
-        warnings.push(format!(
-            "{} was another PC when you last signed for it on {}. It was reinstalled, or another PC uses its name.",
-            one_line(&name),
-            date(signed_ms)
-        ));
-    }
+    warnings.extend(warn_of_other_pcs(found.other_pc));
     warnings
 }
 
-const fn interpreter_words(interpreter: Interpreter) -> &'static str {
+/// The names that were another PC when something was last signed for them.
+pub fn warn_of_other_pcs(other_pc: Vec<(String, u64)>) -> impl Iterator<Item = String> {
+    other_pc.into_iter().map(|(name, signed_ms)| {
+        format!(
+            "{} was another PC when you last signed for it on {}. It was reinstalled, or another PC uses its name.",
+            one_line(&name),
+            date(signed_ms)
+        )
+    })
+}
+
+/// A dividing line.
+pub fn line() -> Row {
+    Row::own("-".repeat(LEAST_RULE))
+}
+
+/// A name and its value.
+pub fn field(name: &str, value: String) -> Row {
+    Row::after(format!("{name:<16}"), value)
+}
+
+pub const fn interpreter_words(interpreter: Interpreter) -> &'static str {
     match interpreter {
         Interpreter::Powershell => "PowerShell, as SYSTEM",
         Interpreter::Cmd => "cmd, as SYSTEM",
@@ -324,7 +388,7 @@ fn size(text: &str, lines: usize, found: &Oddities) -> String {
     }
 }
 
-fn pcs(count: usize) -> String {
+pub fn pcs(count: usize) -> String {
     if count == 1 { "1 PC".to_owned() } else { format!("{count} PCs") }
 }
 
@@ -352,12 +416,10 @@ fn document(
         targets,
         key_list: _,
     } = request;
-    let field = |name: &str, value: String| Row::after(format!("{name:<16}"), value);
-    let rule = || Row::own("-".repeat(LEAST_RULE));
     let mut rows = vec![
-        rule(),
+        line(),
         Row::own(format!("A SCRIPT FOR {}", pcs(targets.len()).to_uppercase())),
-        rule(),
+        line(),
         field("Tenant", tenant.name.clone()),
         field("Runs with", interpreter_words(*interpreter).to_owned()),
         field("Good until", format!("{} ({})", moment(*expires_ms), span(expires_ms.saturating_sub(now_ms)))),
@@ -391,19 +453,33 @@ fn document(
     rows.push(Row::own(""));
     rows.push(Row::own(format!("Runs on {}:", pcs(targets.len()))));
     for one in targets {
-        rows.push(Row::after("    PC   ", one.target.hostname.clone()));
-        rows.push(Row::after("         site ", one.site.clone()));
-        rows.push(Row::after("         id   ", one.target.device_id.as_str().to_owned()));
+        rows.extend(pc_rows(&one.target, &one.site));
     }
+    rows.extend(script_rows(body, warnings));
+    Ok(rows)
+}
 
+/// One PC that is signed for.
+pub fn pc_rows(target: &Target, site: &str) -> [Row; 3] {
+    [
+        Row::after("    PC   ", target.hostname.clone()),
+        Row::after("         site ", site),
+        Row::after("         id   ", target.device_id.as_str()),
+    ]
+}
+
+/// The script's text to its end. What is odd in it is added to `warnings`.
+pub fn script_rows(body: &str, warnings: &mut Vec<String>) -> Vec<Row> {
     let (lines, found) = numbered(body);
-    rows.push(Row::own(""));
-    rows.push(Row::own(format!("The script: {}", size(body, lines.len(), &found))));
-    rows.push(Row::own(format!("SHA-256 {}", Sha256Hex::of(body.as_bytes()))));
+    let mut rows = vec![
+        Row::own(""),
+        Row::own(format!("The script: {}", size(body, lines.len(), &found))),
+        Row::own(format!("SHA-256 {}", Sha256Hex::of(body.as_bytes()))),
+    ];
     rows.extend(lines);
     rows.push(Row::own("End of the script."));
     warnings.extend(about_text("The script", &found));
-    Ok(rows)
+    rows
 }
 
 /// The length of a dividing line: it fits the smallest window.
@@ -438,10 +514,14 @@ impl Reviewed {
         screen: &mut dyn Screen,
         around: &Surroundings,
         checked: &Checked,
-        request: SigningRequest,
+        request: OpenedRequest,
     ) -> Result<Self, End> {
         let mut warnings = checked.warnings.clone();
-        let rows = document(&request, &checked.tenant, (around.now_ms)(), &mut warnings)?;
+        let (tenant, now_ms) = (&checked.tenant, (around.now_ms)());
+        let rows = match &request {
+            OpenedRequest::Run(run) => document(run, tenant, now_ms, &mut warnings)?,
+            OpenedRequest::Rule(rule) => rule::document(rule, tenant, &checked.before, now_ms, &mut warnings),
+        };
         show_and_wait(screen, &rows)?;
         Ok(Self { request, warnings })
     }
@@ -491,16 +571,20 @@ fn summary_and_passphrase(
     reviewed: &Reviewed,
     secrets: &BTreeMap<String, String>,
 ) -> Result<Option<SigningKey>, End> {
-    let request = &reviewed.request;
-    let left_ms = request.expires_ms.saturating_sub((around.now_ms)());
-    let mut rows = vec![
-        Row::own(""),
-        Row::own("-".repeat(LEAST_RULE)),
-        Row::after("You sign for ", format!("{} of {}.", pcs(request.targets.len()), tenant.name)),
-        Row::after("Good until ", format!("{} ({}). It runs once on each.", moment(request.expires_ms), span(left_ms))),
-    ];
+    let now_ms = (around.now_ms)();
+    let mut rows = vec![Row::own(""), line()];
+    rows.extend(match &reviewed.request {
+        OpenedRequest::Run(run) => {
+            let left = span(run.expires_ms.saturating_sub(now_ms));
+            [
+                Row::after("You sign for ", format!("{} of {}.", pcs(run.targets.len()), tenant.name)),
+                Row::after("Good until ", format!("{} ({left}). It runs once on each.", moment(run.expires_ms))),
+            ]
+        }
+        OpenedRequest::Rule(rule) => rule::summary(rule, tenant, now_ms),
+    });
     rows.extend(reviewed.warnings.iter().map(|warning| Row::after("!! ", warning.clone())));
-    rows.push(Row::own("-".repeat(LEAST_RULE)));
+    rows.push(line());
     show(screen, &rows)?;
     for left in (0..TRIES).rev() {
         still()?;
@@ -531,13 +615,19 @@ fn sign_reviewed(
     key: &SigningKey,
     code: &SigningCode,
     secrets: BTreeMap<String, String>,
-) -> Result<SignedRequest, End> {
-    let request = &reviewed.request;
-    let mut salts = Vec::with_capacity(request.targets.len());
-    for _ in &request.targets {
-        salts.push(SecretSalt((around.random32)().map(FixedBytes).ok_or("The system gave no random bytes.")?));
-    }
-    request.sign(key, code, (around.now_ms)(), secrets, &salts).map_err(|problem| match problem {
+) -> Result<Signed, End> {
+    let now_ms = (around.now_ms)();
+    let signed = match &reviewed.request {
+        OpenedRequest::Run(run) => {
+            let mut salts = Vec::with_capacity(run.targets.len());
+            for _ in &run.targets {
+                salts.push(SecretSalt((around.random32)().map(FixedBytes).ok_or("The system gave no random bytes.")?));
+            }
+            run.sign(key, code, now_ms, secrets, &salts).map(Signed::Run)
+        }
+        OpenedRequest::Rule(rule) => rule.sign(key, code, now_ms).map(Signed::Rule),
+    };
+    signed.map_err(|problem| match problem {
         RequestProblem::Ended => "The request ended while it was read. Prepare it again in the console.".into(),
         _ => "The request cannot be signed. Nothing was sent.".into(),
     })
@@ -547,34 +637,47 @@ fn hand_in(
     screen: &mut dyn Screen,
     address: &Address,
     ca: Option<&str>,
-    request: &SigningRequest,
-    mut signed: SignedRequest,
+    tenant: &KnownTenant,
+    request: &OpenedRequest,
+    signed: Signed,
 ) -> Result<(), End> {
     // Said before they leave, and so also to somebody who then closes the window (`SI-50`, item 4).
-    let end = moment(request.expires_ms);
+    let end = moment(good_until(request));
     screen.print(&format!("Sending the signatures. Whatever happens now, they are good until {end}."))?;
-    let body = json::encode(&signed, SIGNED_REQUEST_BYTES).map(Zeroizing::new);
-    signed.secrets.values_mut().for_each(Zeroize::zeroize);
+    let (path, body) = match signed {
+        Signed::Run(mut run) => {
+            let body = json::encode(&run, SIGNED_REQUEST_BYTES).map(Zeroizing::new);
+            run.secrets.values_mut().for_each(Zeroize::zeroize);
+            ("/api/v1/signing/submit", body)
+        }
+        Signed::Rule(rule) => {
+            ("/api/v1/signing/submit-rule", json::encode(&rule, SIGNED_REQUEST_BYTES).map(Zeroizing::new))
+        }
+    };
     let body = body.map_err(|_| "The signatures are too large to send.")?;
     // Whoever leaves now is told the same as after an answer that never came: they may have arrived.
-    let answer = ask_server(screen, address, ca, "/api/v1/signing/submit", body, 1024);
-    match answer.unwrap_or(Err(Failure::NoAnswer)) {
-        Ok(_) => {
-            screen.print(&format!(
-                "Signed for {}. Go back to the console: it starts the script.",
-                pcs(request.targets.len())
-            ))?;
+    let answer = ask_server(screen, address, ca, path, body, 1024);
+    match (answer.unwrap_or(Err(Failure::NoAnswer)), request) {
+        (Ok(_), OpenedRequest::Run(run)) => {
+            let count = pcs(run.targets.len());
+            screen.print(&format!("Signed for {count}. Go back to the console: it starts the script."))?;
             Ok(())
         }
-        Err(failure) => {
+        (Ok(_), OpenedRequest::Rule(rule)) => rule::done(screen, rule, tenant),
+        (Err(failure), _) => {
             screen.print(&words(&failure))?;
             // `SI-50`, item 4. A server that could not be reached at all, or was not trusted, was sent nothing.
             if !matches!(failure, Failure::Unreachable | Failure::Tls | Failure::BadCa) {
-                screen.print(&format!(
-                    "The server may have your signatures all the same. They are good until {}.",
-                    moment(request.expires_ms)
-                ))?;
-                screen.print("Look in the console first. If you prepare this again and sign it, it can run twice.")?;
+                screen
+                    .print(&format!("The server may have your signatures all the same. They are good until {end}."))?;
+                screen.print(match request {
+                    OpenedRequest::Run(_) => {
+                        "Look in the console first. If you prepare this again and sign it, it can run twice."
+                    }
+                    OpenedRequest::Rule(_) => {
+                        "Look in the console. If the rule is not on, sign it again: the newer signature replaces this one."
+                    }
+                })?;
             }
             Err(End::Failed)
         }

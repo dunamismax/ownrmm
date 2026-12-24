@@ -2517,7 +2517,7 @@ pub struct CreatedSigningRequest {
     pub code: String,
     /// When the request and its code end.
     pub ends_ms: u64,
-    /// How many devices it is for.
+    /// How many devices it is for. 0 for a rule that is signed for every device of the tenant.
     pub devices: u32,
 }
 
@@ -2541,7 +2541,7 @@ pub struct SigningRequestInfo {
     pub state: SigningRequestState,
     /// When it ends.
     pub ends_ms: u64,
-    /// How many devices it is for.
+    /// How many devices it is for. 0 for a rule that is signed for every device of the tenant.
     pub devices: u32,
 }
 
@@ -2687,6 +2687,51 @@ pub enum RuleStopCause {
     ParametersRefused,
     /// The server refused to run it, or failed each time it tried.
     RefusedByServer,
+    /// The tenant requires signatures, and nobody has signed it (`MT-170`).
+    NotSigned,
+    /// Its signature has reached its end date.
+    SignatureEnded,
+    /// Its signature is no longer good: the signer's key was taken off the list, or the signed times do not fit any more.
+    SignatureRefused,
+}
+
+/// The signature that covers a rule (`MT-171`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RuleSignatureInfo {
+    /// When it was signed, by the signer's clock.
+    pub signed_ms: u64,
+    /// Its end date. The rule stops then.
+    pub ends_ms: u64,
+    /// The short name of the signing key.
+    pub key_id: String,
+    /// Whose key that is, by the tenant's list. `null` when the key is not on it.
+    pub signer: Option<String>,
+    /// Whether it is for every device of the tenant, also for later ones.
+    pub every_device: bool,
+    /// How many devices of the rule's target it leaves out: they came later, or have another name now. `null` in a list.
+    pub left_out: Option<u32>,
+}
+
+/// What `POST /api/v1/tenants/{tenant_id}/rules/{rule_id}/signing-requests` takes (`MT-169`, item 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PrepareRuleSigningRequest {
+    /// The revision that was read. Another one by now is answered `409 rule_changed`.
+    pub revision: u64,
+    /// How many days the signature is good for: 7 to 365.
+    pub days: u32,
+}
+
+/// What `POST /api/v1/tenants/{tenant_id}/rules/{rule_id}/sign` takes (`MT-169`, item 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct SignRuleRequest {
+    /// The signing request, which the tool has signed.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub request_id: Id,
 }
 
 /// That the server stopped a rule, why and when.
@@ -2741,6 +2786,8 @@ pub struct RuleSummary {
     pub enabled: bool,
     /// Why the server stopped it, or `null`.
     pub stop: Option<RuleStop>,
+    /// The signature that covers it, or `null`.
+    pub signature: Option<RuleSignatureInfo>,
     /// When a schedule is due next, or `null`: it is no schedule, or is not enabled.
     pub next_due_ms: Option<u64>,
     /// Grows with every change. A save and an enabling name it.
@@ -2845,6 +2892,8 @@ pub struct RuleRunInfo {
     pub skipped_cooldown: u32,
     /// How many devices could not run the script, or had left the target (`MT-148`).
     pub skipped_ineligible: u32,
+    /// How many devices the rule's signature does not cover (`MT-170`).
+    pub skipped_unsigned: u32,
 }
 
 // ------------------------------------------------ policy authoring, preview, tags & placement (MT-116..120)
@@ -4842,6 +4891,9 @@ pub fn typescript() -> String {
         EnableRuleRequest::decl(&config),
         RuleStopCause::decl(&config),
         RuleStop::decl(&config),
+        RuleSignatureInfo::decl(&config),
+        PrepareRuleSigningRequest::decl(&config),
+        SignRuleRequest::decl(&config),
         RuleSummary::decl(&config),
         RuleInfo::decl(&config),
         RuleRunTrigger::decl(&config),

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.rules SET signed_at = NULL, signed_until = NULL, signed_key_id = NULL, signed_by = NULL\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7af0debc418510c4d40f0c7ea3598431d8e233b6a2a54aecb9ec1b84d1c935d5"
+}

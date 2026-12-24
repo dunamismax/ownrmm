@@ -82,6 +82,7 @@ const RULE: RuleInfo = {
 	job_life_s: 86_400,
 	enabled: false,
 	stop: null,
+	signature: null,
 	next_due_ms: null,
 	revision: 4,
 	created_by: 'op',
@@ -187,7 +188,10 @@ describe('what a rule says about itself', () => {
 			'loop_cutoff',
 			'time_zone_unknown',
 			'parameters_refused',
-			'refused_by_server'
+			'refused_by_server',
+			'not_signed',
+			'signature_ended',
+			'signature_refused'
 		];
 		const said = causes.map((cause) => describeStop(cause));
 		expect(new Set(said.map((text) => text.why)).size).toBe(causes.length);
@@ -215,11 +219,20 @@ describe('what a rule says about itself', () => {
 			devices_considered: 4,
 			jobs_made: 1,
 			skipped_cooldown: 2,
-			skipped_ineligible: 1
+			skipped_ineligible: 1,
+			skipped_unsigned: 3
 		};
-		expect(describeRunResult(run)).toBe('1 job made, 2 in the cooldown, 1 could not run it');
+		expect(describeRunResult(run)).toBe(
+			'1 job made, 2 in the cooldown, 1 could not run it, 3 not signed for'
+		);
 		expect(
-			describeRunResult({ ...run, jobs_made: 0, skipped_cooldown: 0, skipped_ineligible: 0 })
+			describeRunResult({
+				...run,
+				jobs_made: 0,
+				skipped_cooldown: 0,
+				skipped_ineligible: 0,
+				skipped_unsigned: 0
+			})
 		).toBe('0 jobs made');
 		expect(describeRunTrigger(run.trigger, 'UTC', 'en-GB')).toMatch(/^Due .*00:00 \(UTC\)$/);
 		expect(

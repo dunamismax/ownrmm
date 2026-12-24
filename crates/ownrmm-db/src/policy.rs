@@ -51,7 +51,8 @@ impl PolicyTarget {
     }
 }
 
-pub(crate) fn ring_str(ring: DeviceRing) -> &'static str {
+#[must_use]
+pub fn ring_str(ring: DeviceRing) -> &'static str {
     match ring {
         DeviceRing::Canary => "canary",
         DeviceRing::Standard => "standard",

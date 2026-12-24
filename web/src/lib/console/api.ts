@@ -80,6 +80,8 @@ import type {
 	RuleInput,
 	RuleRunInfo,
 	RuleSummary,
+	PrepareRuleSigningRequest,
+	SignRuleRequest,
 	RunAdHocScriptRequest,
 	RequireSignaturesRequest,
 	SignAdHocScriptRequest,
@@ -2109,6 +2111,38 @@ export class ApiClient {
 			allowStepUp: true,
 			actionLabel: 'prepare this script for signing',
 			submissionKey: `create-ad-hoc-signing-request:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Prepares a rule for the signing tool (MT-169). It changes nothing. */
+	createRuleSigningRequest(
+		tenantId: string,
+		ruleId: string,
+		body: PrepareRuleSigningRequest
+	): Promise<CreatedSigningRequest> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/rules/${encodeURIComponent(ruleId)}/signing-requests`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'prepare this rule for signing',
+			submissionKey: `create-rule-signing-request:${tenantId}:${ruleId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Stores the signature with the rule and switches the rule on (MT-169). */
+	signRule(tenantId: string, ruleId: string, body: SignRuleRequest): Promise<RuleInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/rules/${encodeURIComponent(ruleId)}/sign`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'switch this signed rule on',
+			submissionKey: `change-rule:${tenantId}:${ruleId}`,
 			tenantScoped: true
 		});
 	}

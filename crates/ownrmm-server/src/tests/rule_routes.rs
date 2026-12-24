@@ -476,10 +476,10 @@ fn mt_155_mt_91_a_rule_whose_longest_entry_would_not_fit_is_refused_when_it_is_m
     });
 }
 
-/// A tenant in signed-script mode gets no job from any of the three triggers, and no rule that would make one
-/// (MT-156). Only disabling and deleting still work.
+/// A tenant that requires signatures gets no job from an unsigned rule, whichever of the three triggers sets it off, and
+/// no such rule can be enabled (MT-156, MT-170). Saving it switched off, disabling and deleting work.
 #[test]
-fn mt_156_a_tenant_in_signed_script_mode_gets_nothing_from_rules() {
+fn mt_156_a_tenant_in_signed_script_mode_gets_nothing_from_unsigned_rules() {
     ownrmm_db::testing::run(async {
         let Some(bench) = Bench::new(by_hand()).await else { return };
         let world = &bench.world;
@@ -507,13 +507,14 @@ fn mt_156_a_tenant_in_signed_script_mode_gets_nothing_from_rules() {
         world.database.make_schedule_due(&ids[0]).await;
         world.database.sign_scripts_only(&bench.tenant).await;
         let report = bench.pass().await;
-        assert_eq!((report.occurrences, report.jobs, report.stopped_rules), (3, 0, 3), "{report:?}");
+        // The sweep of MT-170 stops all three before anything else, and what waited is cancelled.
+        assert_eq!((report.signatures, report.jobs, report.stopped_rules), (3, 0, 3), "{report:?}");
         assert_eq!(bench.jobs(&bench.tenant).await, 0);
         for id in &ids {
             let one = bench.rules(&format!("/{id}"));
             let stopped: RuleInfo = read(&bench.ask("GET", &one, None).await);
             let stop = stopped.summary.stop.expect("a reason");
-            assert_eq!(serde_json::to_value(stop.reason).expect("json"), json!("refused_by_server"));
+            assert_eq!(serde_json::to_value(stop.reason).expect("json"), json!("not_signed"));
         }
 
         let one = bench.rules(&format!("/{}", idle.id));
@@ -523,7 +524,7 @@ fn mt_156_a_tenant_in_signed_script_mode_gets_nothing_from_rules() {
             ("POST", format!("{one}/enable"), json!({ "revision": 1 })),
         ] {
             let reply = bench.ask(method, &path, Some(&body)).await;
-            assert_eq!((reply.status, error_code(&reply).as_str()), (409, "rule_signed_scripts"), "{method} {path}");
+            assert_eq!((reply.status, error_code(&reply).as_str()), (409, "rule_needs_signature"), "{method} {path}");
         }
         assert_eq!(bench.ask("POST", &format!("{one}/disable"), Some(&json!({}))).await.status, 200);
         assert_eq!(bench.ask("DELETE", &one, None).await.status, 204);

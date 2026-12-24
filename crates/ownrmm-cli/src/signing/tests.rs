@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id};
 use ownrmm_proto::intent::{
-    AcceptedStatement, AgentState, Asked, Clocks, Field, KeyEntry, KeyList, KeyListDraft, KeyListFile, Ledger, Pc,
-    Refusal, SecretAsked, SignedRequest, SigningRequest, SigningTarget, Target, check_script,
+    AcceptedStatement, AgentState, Asked, Clocks, Field, KeyEntry, KeyList, KeyListDraft, KeyListFile, Ledger,
+    OpenedRequest, Pc, Refusal, SecretAsked, SignedRequest, SigningRequest, SigningTarget, Target, check_script,
 };
 use ownrmm_proto::job::{FullOffer, Interpreter, Script};
 use ownrmm_proto::json;
@@ -26,6 +26,8 @@ use super::home::Record;
 use super::screen::Turn;
 use super::screen::scripted::{Does, Scripted};
 use super::*;
+
+mod rules;
 
 /// 2026-12-23 14:05 UTC.
 const NOW: u64 = 1_798_034_700_000;
@@ -778,7 +780,7 @@ fn si_49_however_much_is_signed_the_record_stays_within_its_size_and_is_read_bac
     let folder = Folder::new();
     folder.home().put_record(&record).expect("written");
     assert!(folder.home().record().expect("it can be read").as_ref() == Some(&record));
-    folder.home().remember(&request(), NOW + 200).expect("remembered");
+    folder.home().remember(&OpenedRequest::Run(Box::new(request())), NOW + 200).expect("remembered");
     let (names, pcs) = folder.home().record().expect("still").expect("a record").counts();
     assert!(names == 10_000 && (9_902..=10_000).contains(&pcs), "{names} {pcs}");
 }

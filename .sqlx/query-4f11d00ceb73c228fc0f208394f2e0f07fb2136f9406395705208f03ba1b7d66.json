@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE app.rule_occurrences\n             SET status = $3, lease_until = NULL,\n                 closed_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2 AND status = 'pending'\n             RETURNING (extract(epoch FROM scheduled_for) * 1000)::bigint AS \"scheduled?\",\n                       (extract(epoch FROM first_missed_for) * 1000)::bigint AS \"first_missed?\",\n                       device_id AS device, alert_id AS alert, alert_event_id AS alert_event,\n                       devices_considered AS considered, jobs_made AS made,\n                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible",
+  "query": "UPDATE app.rule_occurrences\n             SET status = $3, lease_until = NULL,\n                 closed_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2 AND status = 'pending'\n             RETURNING (extract(epoch FROM scheduled_for) * 1000)::bigint AS \"scheduled?\",\n                       (extract(epoch FROM first_missed_for) * 1000)::bigint AS \"first_missed?\",\n                       device_id AS device, alert_id AS alert, alert_event_id AS alert_event,\n                       devices_considered AS considered, jobs_made AS made,\n                       skipped_cooldown AS cooling, skipped_ineligible AS ineligible,\n                       skipped_unsigned AS unsigned",
   "describe": {
     "columns": [
       {
@@ -91,6 +91,17 @@
             "name": "skipped_ineligible"
           }
         }
+      },
+      {
+        "ordinal": 9,
+        "name": "unsigned",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "rule_occurrences",
+            "name": "skipped_unsigned"
+          }
+        }
       }
     ],
     "parameters": {
@@ -110,8 +121,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "6fb611450727770740067772c58faa70c96def162047ead517cf8e6c2dbc4b53"
+  "hash": "4f11d00ceb73c228fc0f208394f2e0f07fb2136f9406395705208f03ba1b7d66"
 }

@@ -1955,6 +1955,8 @@ impl TenantTx {
                     sqlx::query!(
                         "UPDATE app.jobs
                          SET state = 'acknowledged',
+                             check_reason = NULL,
+                             check_detail = NULL,
                              acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'),
                              secret_env_sealed = NULL,
                              secret_key_version = NULL
@@ -1991,6 +1993,8 @@ impl TenantTx {
                         sqlx::query!(
                             "UPDATE app.jobs
                              SET state = 'acknowledged',
+                                 check_reason = NULL,
+                                 check_detail = NULL,
                                  acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'),
                                  secret_env_sealed = NULL,
                                  secret_key_version = NULL
@@ -2037,6 +2041,8 @@ impl TenantTx {
                     sqlx::query!(
                         "UPDATE app.jobs
                          SET state = $3,
+                             check_reason = NULL,
+                             check_detail = NULL,
                              acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
                              finished_at = coalesce(finished_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
                              secret_env_sealed = NULL,
@@ -2079,6 +2085,8 @@ impl TenantTx {
                         sqlx::query!(
                             "UPDATE app.jobs
                              SET state = 'lost',
+                                 check_reason = NULL,
+                                 check_detail = NULL,
                                  finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
                                  secret_env_sealed = NULL,
                                  secret_key_version = NULL,
@@ -2128,12 +2136,14 @@ impl TenantTx {
                         Ok(JobAckOutcome::Resolved)
                     }
                 }
-                AckReason::Busy | AckReason::JournalFull => self.put_job_back(&row, job_uuid).await,
+                AckReason::Busy | AckReason::JournalFull => self.put_job_back(&row, job_uuid, None).await,
                 AckReason::Expired => {
                     if row.state == JobState::Sent {
                         sqlx::query!(
                             "UPDATE app.jobs
                              SET state = 'expired',
+                                 check_reason = NULL,
+                                 check_detail = NULL,
                                  finished_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
                                  secret_env_sealed = NULL,
                                  secret_key_version = NULL,
@@ -2172,6 +2182,8 @@ impl TenantTx {
                         sqlx::query!(
                             "UPDATE app.jobs
                              SET state = 'refused',
+                                 check_reason = NULL,
+                                 check_detail = NULL,
                                  refusal_reason = $3,
                                  finished_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
                                  secret_env_sealed = NULL,
@@ -2205,8 +2217,8 @@ impl TenantTx {
                     }
                 }
             },
-            // PR-204, item 2: a reason that can pass is not kept, because the job may still run.
-            JobAck::Unauthorized { passes: true, .. } => self.put_job_back(&row, job_uuid).await,
+            // MT-172: a reason that can pass says why the job waits, until it is accepted.
+            JobAck::Unauthorized { passes: true, check, .. } => self.put_job_back(&row, job_uuid, Some(check)).await,
             JobAck::Unauthorized { passes: false, check, .. } => {
                 if row.state != JobState::Sent {
                     return Ok(JobAckOutcome::Unchanged);
@@ -2252,17 +2264,24 @@ impl TenantTx {
     }
 
     /// Puts a job back that its device did not take now: `sent` to `queued`, and erases nothing (PR-76, PR-139, PR-144,
-    /// PR-155, PR-204).
-    async fn put_job_back(&mut self, row: &LockedJobRow, job: Uuid) -> Result<JobAckOutcome, Error> {
+    /// PR-155, PR-204). `check` is why the check of its signature has to wait, if that is the reason (MT-172).
+    async fn put_job_back(
+        &mut self,
+        row: &LockedJobRow,
+        job: Uuid,
+        check: Option<&CheckRefusal>,
+    ) -> Result<JobAckOutcome, Error> {
         if row.state != JobState::Sent || row.cancelled_ms.is_some() {
             return Ok(JobAckOutcome::Unchanged);
         }
         sqlx::query!(
             "UPDATE app.jobs
-             SET state = 'queued', sent_at = NULL
+             SET state = 'queued', sent_at = NULL, check_reason = $3, check_detail = $4
              WHERE tenant_id = $1 AND id = $2",
             self.tenant,
             job,
+            check.map(|check| check.reason.as_str()),
+            check.and_then(|check| check.detail.as_deref()),
         )
         .execute(&mut *self.tx)
         .await?;
@@ -2313,6 +2332,8 @@ impl TenantTx {
                 sqlx::query!(
                     "UPDATE app.jobs
                      SET state = 'granted',
+                         check_reason = NULL,
+                         check_detail = NULL,
                          start_nonce_sha256 = $3,
                          granted_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
                          acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
@@ -2374,6 +2395,8 @@ impl TenantTx {
             sqlx::query!(
                 "UPDATE app.jobs
                  SET state = 'running',
+                     check_reason = NULL,
+                     check_detail = NULL,
                      acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'),
                      started_at = coalesce(started_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
                      secret_env_sealed = NULL,
@@ -2489,6 +2512,8 @@ impl TenantTx {
             "UPDATE app.jobs
              SET output_kept_bytes = $3,
                  state = CASE WHEN state IN ('sent', 'acknowledged', 'granted') THEN 'running' ELSE state END,
+                 check_reason = NULL,
+                 check_detail = NULL,
                  acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
                  secret_env_sealed = NULL,
                  secret_key_version = NULL,

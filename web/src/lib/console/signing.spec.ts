@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ScriptParameter, SigningKeyListInfo } from '#lib/api/types.ts';
 import {
 	canSignRuns,
+	ruleSignatureStatus,
 	CONTAINMENT_STATES,
 	containmentCounts,
 	describeCheck,
@@ -76,13 +77,32 @@ describe('why a PC did not run a script (SI-30, MT-167)', () => {
 		'already_used',
 		'withdrawn',
 		'too_old',
-		'mismatch'
+		'mismatch',
+		'superseded',
+		'outside_times'
+	];
+	const PASSES = [
+		'no_key_list',
+		'no_time',
+		'key_list_expired',
+		'on_probation',
+		'clocks_differ',
+		'not_yet',
+		'too_often',
+		'no_room'
 	];
 
 	it('has a sentence for each reason that ends a job', () => {
 		for (const reason of FINAL) expect(describeCheck(reason, null), reason).toMatch(/\.$/);
 		expect(describeCheck('expired', 'wall')).toContain('clock');
 		expect(describeCheck('expired', 'server')).not.toContain('clock');
+	});
+
+	it('has a sentence for each reason that can pass, while the job waits (MT-172)', () => {
+		for (const reason of PASSES) expect(describeCheck(reason, null), reason).toMatch(/\.$/);
+		const all = [...FINAL, ...PASSES].map((reason) => describeCheck(reason, null));
+		// Two words say one thing: the signature is not valid.
+		expect(new Set(all).size).toBe(all.length - 1);
 	});
 
 	it('makes up no sentence for a word it does not know: the PC chose it', () => {
@@ -117,5 +137,25 @@ describe('what the PCs say (SI-38, MT-165)', () => {
 			{ state: 'unknown', count: 2 },
 			{ state: 'contained', count: 4 }
 		]);
+	});
+});
+
+describe('the signature of a rule (SI-89, MT-169)', () => {
+	const DAY = 24 * 60 * 60 * 1000;
+	const lasts = (days: number) => ({ signed_ms: 0, ends_ms: days * DAY });
+
+	it('is called out with 30 days left, or a third of its life when that is shorter', () => {
+		expect(ruleSignatureStatus(null, 0)).toBe('none');
+		expect(ruleSignatureStatus(lasts(180), 150 * DAY - 1)).toBe('good');
+		expect(ruleSignatureStatus(lasts(180), 150 * DAY)).toBe('ending');
+		expect(ruleSignatureStatus(lasts(9), 6 * DAY - 1)).toBe('good');
+		expect(ruleSignatureStatus(lasts(9), 6 * DAY)).toBe('ending');
+		expect(ruleSignatureStatus(lasts(9), 9 * DAY)).toBe('ended');
+	});
+
+	it('speaks of the rule and not of a run', () => {
+		expect(describeSigningState('ran')).toBe('The script was started.');
+		expect(describeSigningState('ran', 'rule')).toBe('The rule was switched on.');
+		expect(describeSigningState('signed', 'rule')).not.toContain('script');
 	});
 });

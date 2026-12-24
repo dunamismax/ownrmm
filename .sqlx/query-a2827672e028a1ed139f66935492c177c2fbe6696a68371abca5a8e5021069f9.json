@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.jobs\n             SET state = 'queued', sent_at = NULL, check_reason = $3, check_detail = $4\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a2827672e028a1ed139f66935492c177c2fbe6696a68371abca5a8e5021069f9"
+}

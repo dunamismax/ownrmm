@@ -233,6 +233,64 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			await expect(page).toHaveURL(new RegExp(`/jobs/${tenantId}/${sent.job_id}$`));
 			await nav.getByRole('link', { name: 'Scripts' }).click();
 			await expect(page.getByRole('button', { name: 'Inspect & run' })).toHaveCount(1);
+
+			// A rule in a tenant that runs signed scripts only (MT-169, MT-170): saved switched off, signed once,
+			// and then run by the server without anybody.
+			await page.getByRole('button', { name: 'New script' }).click();
+			await page.getByLabel('Script name').fill('Tidy up');
+			await page.getByLabel('Script body').fill('Write-Output tidy');
+			await page.getByRole('button', { name: 'Save script' }).click();
+			await expect(page.getByText(/created with version 1/)).toBeVisible();
+			await page.getByRole('button', { name: 'Approve for technicians' }).click();
+			await expect(page.getByRole('button', { name: 'Withdraw approval' })).toBeVisible();
+			await page.getByRole('button', { name: 'Require a signature on every script' }).click();
+			await page.getByRole('dialog').getByRole('button', { name: 'Require signatures' }).click();
+			await expect(page.getByText('This server now sends only signed scripts.')).toBeVisible();
+
+			await nav.getByRole('link', { name: 'Rules' }).click();
+			await page.getByRole('button', { name: 'New rule' }).click();
+			await page.getByLabel('Name', { exact: true }).fill('Nightly tidy');
+			// Five minutes ago: a PC still takes a time of the last ten minutes, and so does the tool show it.
+			const due = new Date(Date.now() - 5 * 60_000).toISOString();
+			await page.getByLabel('Time of day').fill(due.slice(11, 16));
+			await page.getByLabel('Time zone').selectOption('UTC');
+			await page.locator('#rule-script').selectOption({ label: 'Tidy up' });
+			await expect(page.locator('#rule-version')).not.toHaveValue('');
+			await page.getByRole('button', { name: 'Create rule' }).click();
+			await expect(page.getByText(/It is switched off until somebody signs it/)).toBeVisible();
+			await page.getByRole('button', { name: 'Sign rule' }).click();
+			await page.getByRole('button', { name: 'Get a code for the signing tool' }).click();
+			const third = (await page.getByTestId('signing-code').textContent()) ?? '';
+			const ruled = await tool.run(
+				['sign'],
+				[
+					['console shows: ', third],
+					['-- Enter: go on.', ''],
+					['sign nothing): ', PASSPHRASE]
+				]
+			);
+			expect(ruled.code, ruled.shown).toBe(0);
+			for (const part of [
+				'A RULE FOR EVERY PC OF The harbour one',
+				'IT WILL RUN AGAIN AND AGAIN WITHOUT ANYBODY SIGNING.',
+				'A NEW RULE',
+				`every day at ${due.slice(11, 16)}`,
+				`${due.slice(0, 10)} ${due.slice(11, 16)} UTC`,
+				'     1 | Write-Output tidy'
+			]) {
+				expect(ruled.shown).toContain(part);
+			}
+			await expect(page.getByTestId('rule-status')).toHaveText('Enabled');
+			await expect(page.getByTestId('rule-signature')).toContainText('Ada');
+			const ruleId =
+				(await page.getByTestId('rule-detail').getAttribute('data-rule-id')) ?? 'no rule';
+			stack.makeScheduleDue(ruleId);
+			await expect(async () => {
+				await page.getByRole('button', { name: 'Refresh runs' }).click();
+				await expect(page.locator('[data-rule-run] td:last-child')).toHaveText(['1 job made'], {
+					timeout: 1_000
+				});
+			}).toPass({ timeout: 45_000, intervals: [500] });
 			expect(seen.errors).toEqual([]);
 		} finally {
 			await agent.disconnect();

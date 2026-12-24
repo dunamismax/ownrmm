@@ -15,13 +15,14 @@ use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::{
-    AuditRecord, Hold, Role, RuleDefinition, RuleNames, RuleRecord, RuleRefusal, RuleRunCause, RuleRunRecord,
-    RuleRunStatus, RuleSchedule, RuleScript, RuleStopReason, RuleTrigger, SaveRuleOutcome, TenantTx,
+    AuditRecord, Hold, NewRuleSignature, Role, RuleDefinition, RuleNames, RuleOffer, RuleRecord, RuleRefusal,
+    RuleRunCause, RuleRunRecord, RuleRunStatus, RuleSchedule, RuleScript, RuleStatements, RuleStopReason, RuleTrigger,
+    SaveRuleOutcome, TenantTx,
 };
 use ownrmm_proto::api::{
     EmptyRequest, EnableRuleRequest, Page, RULE_REQUEST_BYTES, RuleInfo, RuleInput, RuleRunInfo, RuleRunState,
-    RuleRunTrigger, RuleStop, RuleStopCause, RuleSummary, RuleTriggerInfo, RuleWeekday, SMALL_REQUEST_BYTES,
-    SaveRuleRequest, ScriptLibrary,
+    RuleRunTrigger, RuleSignatureInfo, RuleStop, RuleStopCause, RuleSummary, RuleTriggerInfo, RuleWeekday,
+    SMALL_REQUEST_BYTES, SaveRuleRequest, ScriptLibrary,
 };
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{Id, b64_encode};
@@ -38,6 +39,8 @@ use crate::library::check_tenant_audit_fits;
 use crate::policy_api::{audit_target_fields, from_api_target, to_api_target};
 use crate::respond::{self, Refusal, RuleProblem};
 use crate::session::database_refusal;
+use crate::signing::stored_list;
+use crate::signing_rules;
 use crate::state::{AppState, Listener, Shared};
 
 /// Path parameter naming a rule (`MT-155`).
@@ -48,7 +51,7 @@ fn answer(result: Result<Response, Refusal>) -> Response {
 }
 
 /// The rule named in the path. An identifier that is malformed names nothing (`MT-65`).
-fn named(parameters: &RawPathParams) -> Result<Id, Refusal> {
+pub(crate) fn named(parameters: &RawPathParams) -> Result<Id, Refusal> {
     parameters
         .iter()
         .find(|(name, _)| *name == RULE_PARAMETER)
@@ -122,7 +125,8 @@ const fn problem(refusal: RuleRefusal) -> RuleProblem {
         RuleRefusal::AlertKind => RuleProblem::AlertKind,
         RuleRefusal::Limit => RuleProblem::Limits,
         RuleRefusal::Name => RuleProblem::Name,
-        RuleRefusal::SignedScripts => RuleProblem::SignedScripts,
+        RuleRefusal::NeedsSignature => RuleProblem::NeedsSignature,
+        RuleRefusal::SignedLater => RuleProblem::SignedLater,
     }
 }
 
@@ -136,6 +140,9 @@ const fn stop_cause(reason: RuleStopReason) -> RuleStopCause {
         RuleStopReason::TimeZoneUnknown => RuleStopCause::TimeZoneUnknown,
         RuleStopReason::ParametersRefused => RuleStopCause::ParametersRefused,
         RuleStopReason::RefusedByServer => RuleStopCause::RefusedByServer,
+        RuleStopReason::NotSigned => RuleStopCause::NotSigned,
+        RuleStopReason::SignatureEnded => RuleStopCause::SignatureEnded,
+        RuleStopReason::SignatureRefused => RuleStopCause::SignatureRefused,
     }
 }
 
@@ -147,7 +154,12 @@ const fn library_of(script: &RuleScript) -> (ScriptLibrary, &Id) {
 }
 
 /// A rule and the values of its parameters. The caller decides who gets the second.
-fn rule_info(rule: RuleRecord, names: &mut BTreeMap<Id, RuleNames>) -> Result<RuleInfo, Refusal> {
+fn rule_info(
+    rule: RuleRecord,
+    names: &mut BTreeMap<Id, RuleNames>,
+    signers: &Signers,
+    left_out: Option<u32>,
+) -> Result<RuleInfo, Refusal> {
     let names = names.remove(&rule.id).ok_or(Refusal::Internal)?;
     let definition = rule.definition;
     let (library, version) = library_of(&definition.script);
@@ -169,6 +181,14 @@ fn rule_info(rule: RuleRecord, names: &mut BTreeMap<Id, RuleNames>) -> Result<Ru
         job_life_s: definition.job_life_s,
         enabled: rule.enabled,
         stop: rule.stopped.map(|(reason, stopped_ms)| RuleStop { reason: stop_cause(reason), stopped_ms }),
+        signature: rule.signature.map(|signature| RuleSignatureInfo {
+            signed_ms: signature.signed_ms,
+            ends_ms: signature.until_ms,
+            signer: signers.0.get(&signature.key_id).cloned(),
+            key_id: signature.key_id,
+            every_device: signing_rules::is_for_every_device(&definition.trigger, &definition.target),
+            left_out,
+        }),
         next_due_ms: rule.next_due_ms,
         revision: rule.revision,
         created_by: rule.created_by,
@@ -179,10 +199,26 @@ fn rule_info(rule: RuleRecord, names: &mut BTreeMap<Id, RuleNames>) -> Result<Ru
     Ok(RuleInfo { summary, parameters: Some(definition.parameters) })
 }
 
-async fn read_info(state: &Shared, tx: &mut TenantTx, rule: RuleRecord) -> Result<RuleInfo, Refusal> {
+/// The names of the keys on the tenant's list, by their short names.
+struct Signers(BTreeMap<String, String>);
+
+impl Signers {
+    async fn read(state: &Shared, tx: &mut TenantTx) -> Result<Self, Refusal> {
+        let settings = tx.tenant_signing().await.map_err(|error| database_refusal(state, &error))?;
+        let list =
+            settings.and_then(|settings| settings.signing).and_then(|signing| stored_list(tx.tenant_id(), &signing));
+        let names = list.map(|(list, _)| list.signers().map(|(key, name)| (key.key_id(), name.to_owned())).collect());
+        Ok(Self(names.unwrap_or_default()))
+    }
+}
+
+pub(crate) async fn read_info(state: &Shared, tx: &mut TenantTx, rule: RuleRecord) -> Result<RuleInfo, Refusal> {
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let ids = [rule.id.clone()];
-    let mut names = tx.rule_names(&ids).await.map_err(|error| database_refusal(state, &error))?;
-    rule_info(rule, &mut names)
+    let mut names = tx.rule_names(&ids).await.map_err(failed)?;
+    let signers = Signers::read(state, tx).await?;
+    let left_out = tx.rule_left_out(&rule).await.map_err(failed)?;
+    rule_info(rule, &mut names, &signers, Some(left_out))
 }
 
 /// Whether this role may see the values of a rule's parameters: whoever may read the audit log, which has
@@ -215,6 +251,7 @@ fn run_info(run: RuleRunRecord) -> RuleRunInfo {
         jobs_made: run.jobs_made,
         skipped_cooldown: run.skipped_cooldown,
         skipped_ineligible: run.skipped_ineligible,
+        skipped_unsigned: run.skipped_unsigned,
     }
 }
 
@@ -302,6 +339,14 @@ fn revision_value(revision: u64) -> Result<Value, Refusal> {
 fn largest_entry_fits(tenant: &Id, rule: &Id, by: &Id, definition: &RuleDefinition) -> bool {
     let mut detail = definition_detail(definition, false);
     change_detail(&mut detail, MAX_INT, Some(by), Some(RuleStopReason::AuthorNotPermitted));
+    // So that a rule that could be created can also be signed.
+    let signature = NewRuleSignature {
+        signed_ms: u64::MAX,
+        until_ms: u64::MAX,
+        key_id: "0".repeat(16),
+        statements: RuleStatements::Devices(Vec::new()),
+    };
+    signature_detail(&mut detail, &signature, Some(usize::MAX));
     check_tenant_audit_fits(tenant, &entry("rule.disable", by, 0, rule, detail)).is_ok()
 }
 
@@ -320,9 +365,12 @@ async fn try_list(state: &Shared, granted: Granted, query: Option<&str>) -> Resu
     let (rules, more) = reading.tx.list_rules(page.after.as_deref(), page.limit).await.map_err(failed)?;
     let ids: Vec<Id> = rules.iter().map(|rule| rule.id.clone()).collect();
     let mut names = reading.tx.rule_names(&ids).await.map_err(failed)?;
+    let signers = Signers::read(state, &mut reading.tx).await?;
     let next_cursor = if more { rules.last().map(|last| b64_encode(last.definition.name.as_bytes())) } else { None };
-    let items =
-        rules.into_iter().map(|rule| Ok(rule_info(rule, &mut names)?.summary)).collect::<Result<Vec<_>, Refusal>>()?;
+    let items = rules
+        .into_iter()
+        .map(|rule| Ok(rule_info(rule, &mut names, &signers, None)?.summary))
+        .collect::<Result<Vec<_>, Refusal>>()?;
     Ok(respond::body(StatusCode::OK, &Page { items, next_cursor }))
 }
 
@@ -413,30 +461,49 @@ async fn try_runs(
 // ------------------------------------------------------------------------------------------------ changing
 
 /// What a save replaced: `None` for a rule that is new.
-struct Before {
-    author: Id,
-    stopped: Option<RuleStopReason>,
+pub(crate) struct Before {
+    pub(crate) author: Id,
+    pub(crate) stopped: Option<RuleStopReason>,
+}
+
+/// What a save stored and what its jobs will offer, or why it was refused.
+pub(crate) fn saved(outcome: SaveRuleOutcome) -> Result<(RuleRecord, RuleOffer), Refusal> {
+    let refused = |problem| Err(Refusal::Rule(problem));
+    match outcome {
+        SaveRuleOutcome::Saved(rule, offer) => Ok((*rule, *offer)),
+        SaveRuleOutcome::Refused(refusal) => refused(problem(refusal)),
+        SaveRuleOutcome::DuplicateName => refused(RuleProblem::NameTaken),
+        SaveRuleOutcome::LimitReached => refused(RuleProblem::LimitReached),
+        SaveRuleOutcome::Changed => refused(RuleProblem::Changed),
+        SaveRuleOutcome::NotFound => Err(Refusal::NotFound),
+    }
+}
+
+/// What an entry says of a signature (`MT-169`, item 3). `covered` is the number of devices it names.
+fn signature_detail(detail: &mut BTreeMap<String, Value>, signature: &NewRuleSignature, covered: Option<usize>) {
+    let number = |value: u64| Value::Int(i64::try_from(value).unwrap_or(MAX_INT));
+    detail.insert("signed_by".to_owned(), text(&signature.key_id));
+    detail.insert("signed_ms".to_owned(), number(signature.signed_ms));
+    detail.insert("signature_ends_ms".to_owned(), number(signature.until_ms));
+    // `null` is every device of the tenant, also later ones.
+    detail.insert("signed_devices".to_owned(), covered.map_or(Value::Null, |count| number(count as u64)));
 }
 
 /// The rest of a creation, a save and an enabling: measures the offer and the entry, writes the entry and
 /// commits (`MT-155`, items 6 and 7). Nothing is stored when it refuses.
-async fn finish(
+#[expect(clippy::too_many_arguments, reason = "one end for four routes")]
+pub(crate) async fn finish(
     state: &Shared,
     cleared: &Cleared,
     mut change: Change<TenantTx>,
     action: &str,
     before: Option<Before>,
     outcome: SaveRuleOutcome,
+    signature: Option<(&NewRuleSignature, Option<usize>)>,
+    on_commit: impl FnOnce() + Send + 'static,
 ) -> Result<RuleInfo, Refusal> {
     let refused = |problem| Err(Refusal::Rule(problem));
-    let (rule, offer) = match outcome {
-        SaveRuleOutcome::Saved(rule, offer) => (*rule, *offer),
-        SaveRuleOutcome::Refused(refusal) => return refused(problem(refusal)),
-        SaveRuleOutcome::DuplicateName => return refused(RuleProblem::NameTaken),
-        SaveRuleOutcome::LimitReached => return refused(RuleProblem::LimitReached),
-        SaveRuleOutcome::Changed => return refused(RuleProblem::Changed),
-        SaveRuleOutcome::NotFound => return Err(Refusal::NotFound),
-    };
+    let (rule, offer) = saved(outcome)?;
     let life_s = rule.definition.job_life_s;
     let frame = state.bounds.channel_frame_bytes_to_agent;
     if !rule_offer_fits(&offer.version, &offer.env, change.now_ms, life_s, frame) {
@@ -450,10 +517,13 @@ async fn finish(
     let mut detail = definition_detail(&rule.definition, rule.enabled);
     let previous_author = before.as_ref().map(|before| &before.author).filter(|author| *author != by);
     change_detail(&mut detail, revision, previous_author, before.as_ref().and_then(|before| before.stopped));
+    if let Some((signature, covered)) = signature {
+        signature_detail(&mut detail, signature, covered);
+    }
     let record = entry(action, by, change.now_ms, &rule.id, detail);
     let info = read_info(state, &mut change.tx, rule).await?;
     change.tx.audit(record);
-    change.commit(state).await?;
+    change.commit_then(state, on_commit).await?;
     Ok(info)
 }
 
@@ -485,7 +555,7 @@ async fn try_create(
         .create_rule(&id, &definition, enabled, &cleared.operator().id, now_ms)
         .await
         .map_err(|error| database_refusal(state, &error))?;
-    let info = finish(state, &cleared, change, "rule.create", None, outcome).await?;
+    let info = finish(state, &cleared, change, "rule.create", None, outcome, None, || ()).await?;
     Ok(respond::body(StatusCode::CREATED, &info))
 }
 
@@ -561,7 +631,7 @@ async fn write(
     let (definition, enabled) = new.unwrap_or((stored.definition, true));
     let by = &cleared.operator().id;
     let outcome = change.tx.save_rule(id, revision, &definition, enabled, by, now_ms).await.map_err(failed)?;
-    let info = finish(state, cleared, change, action, Some(before), outcome).await?;
+    let info = finish(state, cleared, change, action, Some(before), outcome, None, || ()).await?;
     Ok(respond::body(StatusCode::OK, &info))
 }
 

@@ -23,9 +23,10 @@ use crate::sign::{Envelope, KeyFamily, PublicKey, SigningKey};
 
 /// The PCs of one request (`SI-49`).
 pub const SIGNING_TARGETS: usize = 100;
-/// A request as the tool reads it: a script of 256 KiB can grow sixfold in JSON.
-pub const SIGNING_REQUEST_BYTES: usize = 2 * 1024 * KIB;
-/// What the tool sends back: 100 signatures and salts, and the secrets.
+/// A request as the tool reads it: a script of 256 KiB can grow sixfold in JSON, and a rule can have 1,000 PCs whose names
+/// and sites do.
+pub const SIGNING_REQUEST_BYTES: usize = 4 * 1024 * KIB;
+/// What the tool sends back: 100 signatures and salts with the secrets, or 1,000 signatures of a rule.
 pub const SIGNED_REQUEST_BYTES: usize = 512 * KIB;
 /// The file in which a key list travels (`SI-52`).
 pub const KEY_LIST_FILE_BYTES: usize = 256 * KIB;
@@ -195,6 +196,8 @@ pub enum RequestProblem {
     TooLong,
     /// The script, a parameter or a limit is one that an agent refuses.
     Form,
+    /// A schedule has no time before the signature ends.
+    NoSlot,
     /// The secrets are not the ones that were asked for.
     Secrets,
     /// The signatures are not one for each PC of this request.

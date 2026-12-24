@@ -21,6 +21,7 @@ use crate::authz::{Action, Facts, Verdict, decide};
 use crate::entropy::new_id;
 use crate::jobs::rule_offer_fits;
 use crate::log::Value as Logged;
+use crate::signing_rules::still_signed;
 use crate::state::{AppState, Shared};
 
 /// What one [`run_rule_pass`] did (`MT-154`).
@@ -28,6 +29,8 @@ use crate::state::{AppState, Shared};
 pub struct RulePassReport {
     /// Due schedules that were claimed.
     pub schedules: u32,
+    /// Rules whose signature has ended, is missing or is no longer good, that were claimed.
+    pub signatures: u32,
     /// Waiting occurrences that were claimed, once for each batch.
     pub occurrences: u32,
     /// Jobs that were made.
@@ -93,7 +96,7 @@ pub async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool>) {
 pub(crate) async fn run_rule_pass(state: &Shared) -> RulePassReport {
     let mut report = RulePassReport::default();
     let limit = state.bounds.rule_pass_limit;
-    for kind in [Kind::Schedule, Kind::Occurrence] {
+    for kind in [Kind::Signature, Kind::Schedule, Kind::Occurrence] {
         let mut claimed_pairs = 0;
         loop {
             if state.scheduler.is_quarantined() {
@@ -104,6 +107,7 @@ pub(crate) async fn run_rule_pass(state: &Shared) -> RulePassReport {
                 break;
             }
             let claimed = match kind {
+                Kind::Signature => cross_tenant::due_rule_signatures(&state.db, 1).await,
                 Kind::Schedule => cross_tenant::due_schedules(&state.db, 1).await,
                 Kind::Occurrence => cross_tenant::due_rule_occurrences(&state.db, 1).await,
             };
@@ -118,6 +122,7 @@ pub(crate) async fn run_rule_pass(state: &Shared) -> RulePassReport {
             let Some(pair) = pair else { break };
             claimed_pairs += 1;
             let outcome = match kind {
+                Kind::Signature => handle_signature(state, &pair).await,
                 Kind::Schedule => handle_schedule(state, &pair).await,
                 Kind::Occurrence => handle_occurrence(state, &pair).await,
             };
@@ -131,6 +136,7 @@ pub(crate) async fn run_rule_pass(state: &Shared) -> RulePassReport {
             }
         }
         match kind {
+            Kind::Signature => report.signatures = claimed_pairs,
             Kind::Schedule => report.schedules = claimed_pairs,
             Kind::Occurrence => report.occurrences = claimed_pairs,
         }
@@ -140,8 +146,28 @@ pub(crate) async fn run_rule_pass(state: &Shared) -> RulePassReport {
 
 #[derive(Clone, Copy)]
 enum Kind {
+    Signature,
     Schedule,
     Occurrence,
+}
+
+/// Handles one claimed rule whose signature may be over: judges it again and stops it (`MT-170`, item 3).
+pub(crate) async fn handle_signature(state: &Shared, claimed: &Claimed) -> PairOutcome {
+    match stop_unsigned(state, claimed).await {
+        Ok(Some(reason)) => PairOutcome::Stopped(reason),
+        Ok(None) => PairOutcome::Done(0),
+        Err(error) => failed(state, claimed, Kind::Signature, &PairError::Db(error)).await,
+    }
+}
+
+async fn stop_unsigned(state: &Shared, claimed: &Claimed) -> Result<Option<RuleStopReason>, Error> {
+    let mut tx = TenantScope::for_claimed(claimed)?.begin(&state.db).await?;
+    if tx.lock_tenant(Hold::Shared).await? != Some(false) {
+        return Ok(None);
+    }
+    let stopped = tx.stop_unsigned_rule(&claimed.id, state.wall.now_ms()).await?;
+    tx.commit().await?;
+    Ok(stopped)
 }
 
 /// Handles one claimed schedule: records its occurrence and moves it on (`MT-147`).
@@ -186,7 +212,7 @@ async fn dispatch_occurrence(state: &Shared, claimed: &Claimed) -> Result<PairOu
             return Ok(PairOutcome::Done(0));
         }
     };
-    let (reason, device) = if let Some(reason) = refusal(state, &tx, &run, now_ms)? {
+    let (reason, device) = if let Some(reason) = refusal(state, &mut tx, &run, now_ms).await? {
         (reason, None)
     } else {
         let job_ids = (0..run.devices()).map(|_| new_id()).collect::<Result<Vec<_>, _>>();
@@ -207,7 +233,12 @@ async fn dispatch_occurrence(state: &Shared, claimed: &Claimed) -> Result<PairOu
 
 /// Why the rule may not run now, judged from the rows that `run` holds locked (`MT-148`, item 4): what the
 /// database layer found, then section 10's table for the rule's author, then whether the offer fits a frame.
-fn refusal(state: &Shared, tx: &TenantTx, run: &LockedRuleRun, now_ms: u64) -> Result<Option<RuleStopReason>, Error> {
+async fn refusal(
+    state: &Shared,
+    tx: &mut TenantTx,
+    run: &LockedRuleRun,
+    now_ms: u64,
+) -> Result<Option<RuleStopReason>, Error> {
     if let Some(reason) = run.must_stop() {
         return Ok(Some(reason));
     }
@@ -222,12 +253,17 @@ fn refusal(state: &Shared, tx: &TenantTx, run: &LockedRuleRun, now_ms: u64) -> R
     };
     let life_s = run.rule().definition.job_life_s;
     let fits = rule_offer_fits(run.version(), &env, now_ms, life_s, state.bounds.channel_frame_bytes_to_agent);
-    Ok((!fits).then_some(RuleStopReason::RefusedByServer))
+    if !fits {
+        return Ok(Some(RuleStopReason::RefusedByServer));
+    }
+    let signed = still_signed(state, tx, run, &env, now_ms).await?;
+    Ok((!signed).then_some(RuleStopReason::SignatureRefused))
 }
 
 /// Logs a pair that failed, and stops its rule when trying again cannot help (`MT-148`, item 6; `MT-154`).
 async fn failed(state: &Shared, claimed: &Claimed, kind: Kind, error: &PairError) -> PairOutcome {
     let what = match kind {
+        Kind::Signature => "signature",
         Kind::Schedule => "schedule",
         Kind::Occurrence => "occurrence",
     };
@@ -275,7 +311,7 @@ async fn stop_failing(state: &Shared, claimed: &Claimed, kind: Kind) -> Result<b
     }
     let now_ms = state.wall.now_ms();
     let stopped = match kind {
-        Kind::Schedule => tx.stop_failing_schedule(&claimed.id, now_ms).await?,
+        Kind::Signature | Kind::Schedule => tx.stop_failing_schedule(&claimed.id, now_ms).await?,
         Kind::Occurrence => tx.stop_failing_run(&claimed.id, now_ms).await?,
     };
     tx.commit().await?;
