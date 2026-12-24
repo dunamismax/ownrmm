@@ -32,7 +32,9 @@ use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
 use ownrmm_proto::job::{Interpreter, JobOffer, START_GRANT_FEATURE};
 use ownrmm_proto::limits::{EffectiveLimits, Limits};
 use ownrmm_proto::sign::SigningKey;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_SUCCESS, FILETIME, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+};
 use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
@@ -43,7 +45,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, OPEN_EXISTING, READ_CONTROL, SetFileInformationByHandle,
     WRITE_DAC, WRITE_OWNER,
 };
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+};
 use windows_sys::Win32::System::Services::{SERVICE_AUTO_START, SERVICE_WIN32_OWN_PROCESS};
+use windows_sys::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    TerminateProcess, WaitForSingleObject,
+};
 
 use super::acl::{
     AclPolicy, AclViolation, CustodyError, OwnedSecurityDescriptor, SDDL_PROGRAM_DIR, SDDL_STATE_DIR, SidBuf,
@@ -1009,9 +1018,77 @@ fn p1_6g_verify_scripts_proves_powershell_cmd_unicode_metacharacters_flood_desce
     );
 }
 
+/// A process of a script's tree. The open handle keeps its identifier from being given to another process.
+struct TreeProcess {
+    pid: u32,
+    name: String,
+    handle: OwnedHandle,
+}
+
+impl TreeProcess {
+    fn open(pid: u32, name: &str) -> Option<Self> {
+        let rights = PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE;
+        // SAFETY: takes no pointer; the handle cannot be inherited and is closed by `OwnedHandle`.
+        let raw = unsafe { OpenProcess(rights, 0, pid) };
+        Some(Self { pid, name: name.to_ascii_lowercase(), handle: OwnedHandle::new(raw)? })
+    }
+
+    fn has_ended(&self) -> bool {
+        // SAFETY: the handle is open and has the right to wait.
+        unsafe { WaitForSingleObject(self.handle.raw(), 0) == WAIT_OBJECT_0 }
+    }
+
+    /// For a test that failed, so that it leaves nothing behind.
+    fn end(&self) {
+        // SAFETY: the handle is open and has the right to end the process.
+        let _ = unsafe { TerminateProcess(self.handle.raw(), 1) };
+    }
+
+    fn started(&self) -> u64 {
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+        // SAFETY: the handle is open with the right to query, and the four places can be written.
+        let ok = unsafe { GetProcessTimes(self.handle.raw(), &mut created, &mut exited, &mut kernel, &mut user) };
+        assert_ne!(ok, 0, "the times of process {}", self.pid);
+        (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime)
+    }
+
+    /// The programs called `names` that this one started and that run now, as Windows itself lists them. Windows
+    /// gives an identifier again, so one that is older than its parent is somebody else's child.
+    fn children(&self, names: &[&str]) -> Vec<Self> {
+        // SAFETY: takes no pointer; the handle it returns is closed by `OwnedHandle`.
+        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        let snapshot = OwnedHandle::new(raw).expect("a snapshot of the processes");
+        // SAFETY: `PROCESSENTRY32W` is plain data, for which all zeroes is a valid value.
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).expect("a small structure");
+        let mut children = Vec::new();
+        // SAFETY: `snapshot` is an open Toolhelp snapshot and `entry.dwSize` is set.
+        let mut more = unsafe { Process32FirstW(snapshot.raw(), &mut entry) };
+        while more != 0 {
+            let name = String::from_utf16_lossy(entry.szExeFile.split(|unit| *unit == 0).next().unwrap_or_default());
+            if entry.th32ParentProcessID == self.pid
+                && names.iter().any(|wanted| name.eq_ignore_ascii_case(wanted))
+                && let Some(child) = Self::open(entry.th32ProcessID, &name)
+                && child.started() >= self.started()
+                && !child.has_ended()
+            {
+                children.push(child);
+            }
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snapshot.raw(), &mut entry) };
+        }
+        children
+    }
+}
+
+impl std::fmt::Debug for TreeProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} {}", self.name, self.pid)
+    }
+}
+
 #[test]
 fn p1_6g_pr_141_tm_16_drop_of_runner_kills_entire_process_tree_via_job_object_kill_on_close() {
-    use super::inspect::is_pid_alive;
     use super::process::WindowsProcessRunner;
 
     let _shared = handle_activity_shared();
@@ -1020,79 +1097,68 @@ fn p1_6g_pr_141_tm_16_drop_of_runner_kills_entire_process_tree_via_job_object_ki
     let state_dir = root.path().join("state");
     let storage = WindowsStorage::for_test_dir(state_dir).expect("open storage");
 
+    // `cmd.exe` and not PowerShell, and the tree is read from Windows and not from the script's output. With the first
+    // PowerShell of a CI runner this test took 18 to 62 seconds, and once PowerShell had written nothing after 75
+    // (`P1.16`). `verify_scripts` has the processes that a PowerShell script starts. The script here starts a second
+    // `cmd.exe` that it does not wait for, and that one starts `ping`. Nothing ends by itself for ten minutes.
     storage.ensure_dir("jobs/drop-tree").expect("ensure_dir");
-    let body = r#"
-$p = Start-Process -FilePath "$env:ComSpec" -ArgumentList '/d /c ping -n 90 127.0.0.1 >nul' -NoNewWindow -PassThru
-Write-Output "DROP_GPID=$($p.Id)"
-[Console]::Out.Flush()
-Start-Sleep -Seconds 90
-"#;
+    let body = "@start \"\" /b \"%ComSpec%\" /d /c \"ping -n 600 127.0.0.1 >nul\"\n@ping -n 600 127.0.0.1 >nul\n";
     write_atomic(&storage, "jobs/drop-tree/script", body.as_bytes(), &OsRandom).expect("write script");
 
     let mut runner = WindowsProcessRunner::for_dir(storage.clone(), false);
     let handle = runner
         .spawn(ProcessSpec {
             job_id: Id::parse("01960000-0000-7000-8000-0000000000c1").expect("id"),
-            interpreter: Interpreter::Powershell,
+            interpreter: Interpreter::Cmd,
             script_rel_path: "jobs/drop-tree/script".to_owned(),
             body: body.to_owned(),
             args: Vec::new(),
             env: BTreeMap::new(),
             stdin: None,
-            timeout_s: 90,
+            timeout_s: 600,
             output_cap_bytes: 65_536,
         })
         .expect("spawn");
-    let child_pid = runner.child_pid(handle).expect("child pid");
+    let script = TreeProcess::open(runner.child_pid(handle).expect("child pid"), "cmd.exe").expect("the script runs");
 
-    // Cold Windows PowerShell 5.1 startup on 4-core Windows Server CI runners can exceed 40s.
+    // The whole tree stands: the script, the two that it started, and the one that the first of those started. The
+    // console's own `conhost.exe` is left out: it is Windows' process, and ends when nobody uses the console.
     let deadline = Instant::now() + Duration::from_secs(75);
-    let mut gpid = None;
-    let mut out_bytes = Vec::new();
-    let mut early_exit = None;
-    while Instant::now() < deadline {
-        if let Ok(chunks) = runner.drain_output(handle) {
-            for c in chunks {
-                out_bytes.extend_from_slice(&c.data);
-            }
+    let mut tree = loop {
+        let mut children = script.children(&["cmd.exe", "ping.exe"]);
+        let grandchildren: Vec<_> = children.iter().flat_map(|child| child.children(&["ping.exe"])).collect();
+        if children.len() == 2 && grandchildren.len() == 1 {
+            children.extend(grandchildren);
+            break children;
         }
-        let text = String::from_utf8_lossy(&out_bytes);
-        if let Some(line) = text.lines().find(|l| l.starts_with("DROP_GPID="))
-            && let Ok(pid) = line["DROP_GPID=".len()..].trim().parse::<u32>()
-        {
-            gpid = Some(pid);
-            break;
-        }
-        if let Ok(Some(ex)) = runner.try_wait(handle) {
-            if let Ok(chunks) = runner.drain_output(handle) {
-                for c in chunks {
-                    out_bytes.extend_from_slice(&c.data);
-                }
-            }
-            early_exit = Some(ex);
-            break;
-        }
+        let early_exit = runner.try_wait(handle).expect("the script is known");
+        assert!(
+            early_exit.is_none() && Instant::now() < deadline,
+            "the script never had its tree (script={script:?}, children={children:?}, \
+             grandchildren={grandchildren:?}, early_exit={early_exit:?}, output={:?})",
+            runner.drain_output(handle)
+        );
         thread::sleep(Duration::from_millis(25));
+    };
+    tree.push(script);
+    for process in &tree {
+        assert!(!process.has_ended(), "{process:?} should be running before the drop");
     }
-    let grandchild_pid = gpid.unwrap_or_else(|| {
-        panic!(
-            "grandchild PID must be reported before drop (child_pid={child_pid}, alive={}, early_exit={early_exit:?}, output={:?})",
-            is_pid_alive(child_pid),
-            String::from_utf8_lossy(&out_bytes)
-        )
-    });
-    assert!(is_pid_alive(child_pid), "child should be running before drop");
-    assert!(is_pid_alive(grandchild_pid), "grandchild should be running before drop");
 
-    // Dropping the runner closes the Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and kills the tree.
-    drop(runner);
-
-    let kill_deadline = Instant::now() + Duration::from_secs(5);
-    while (is_pid_alive(child_pid) || is_pid_alive(grandchild_pid)) && Instant::now() < kill_deadline {
+    // Dropping the runner ends the Job Object, and with it every process in it. The drop is watched from outside: it
+    // also reads the script's output to its end, and would come back late, but come back, from a tree that nothing
+    // killed and that ended by itself (`P1.16`).
+    let dropping = thread::spawn(move || drop(runner));
+    let kill_deadline = Instant::now() + Duration::from_secs(10);
+    while !tree.iter().all(TreeProcess::has_ended) && Instant::now() < kill_deadline {
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(!is_pid_alive(child_pid), "child PID {child_pid} must not survive runner drop");
-    assert!(!is_pid_alive(grandchild_pid), "grandchild PID {grandchild_pid} must not survive runner drop");
+    let survivors: Vec<_> = tree.iter().filter(|process| !process.has_ended()).collect();
+    for process in &survivors {
+        process.end();
+    }
+    assert!(survivors.is_empty(), "of the tree {tree:?} these survived the drop: {survivors:?}");
+    dropping.join().expect("the drop comes back");
 }
 
 #[test]

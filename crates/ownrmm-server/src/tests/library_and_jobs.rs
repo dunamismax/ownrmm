@@ -22,7 +22,9 @@ use ownrmm_proto::job::{JobAck, JobOutput, JobResult, StartNonce, StartRequest, 
 use ownrmm_proto::json::{MAX_INT, Value};
 use serde_json::json;
 
-use super::authority::{flight, landed, operator_request, until, until_waiting};
+use super::authority::{
+    RUN_LOCKS_DEVICES, flight, landed, operator_request, until, until_waiting_at, until_waiting_behind,
+};
 use super::client::hold;
 use super::world::{Account, World, actions};
 use super::*;
@@ -839,7 +841,8 @@ fn p14d_mt_70_mt_71_mt_99_approval_pinning_global_library_and_race_against_withd
         })
         .to_string();
         let in_flight = flight(world, "POST", &jobs_url, &tech_s, Some(&race_body));
-        until_waiting(&world.db, 1).await;
+        // It waits for the device's row first: the withdrawal has that too, for the job it cancelled (MT-99, Q-88).
+        until_waiting_behind(&world.db, &mut withdraw_tx, RUN_LOCKS_DEVICES).await;
         withdraw_tx.commit().await.expect("commit withdrawal");
         let reply = landed(in_flight).await;
         assert_eq!((reply.status, error_code(&reply).as_str()), (403, "permission_denied"), "{}", reply.text());
@@ -857,7 +860,7 @@ fn p14d_mt_70_mt_71_mt_99_approval_pinning_global_library_and_race_against_withd
         );
         let g_race_body = unapp_global_body(&new_id().expect("id"));
         let g_flight = flight(world, "POST", &jobs_url, &tadmin_stale_s, Some(&g_race_body));
-        until_waiting(&world.db, 1).await;
+        until_waiting_behind(&world.db, &mut p_withdraw, RUN_LOCKS_DEVICES).await;
         p_withdraw.commit().await.expect("commit global withdrawal");
         let g_reply = landed(g_flight).await;
         assert_eq!((g_reply.status, error_code(&g_reply).as_str()), (403, "step_up_required"), "{}", g_reply.text());
@@ -884,7 +887,7 @@ fn p14d_mt_70_mt_71_mt_99_approval_pinning_global_library_and_race_against_withd
         })
         .to_string();
         let rev_flight = flight(world, "POST", &jobs_url, &tech_s, Some(&multi_body));
-        until_waiting(&world.db, 1).await;
+        until_waiting_behind(&world.db, &mut revoke_tx, RUN_LOCKS_DEVICES).await;
         revoke_tx.commit().await.expect("commit revoke");
         let rev_reply = landed(rev_flight).await;
         assert_eq!((rev_reply.status, error_code(&rev_reply).as_str()), (409, "conflict"), "{}", rev_reply.text());
@@ -1803,7 +1806,7 @@ fn p14d_review_regressions_cancel_race_versions_pagination_jsonb_roundtrip_and_s
                 .is_some()
         );
         let cancel_flight = flight(world, "POST", &format!("{jobs_url}/{target_job}/cancel"), &tech_s, Some("{}"));
-        until_waiting(&world.db, 1).await;
+        until_waiting_behind(&world.db, &mut withdraw_tx, "SELECT id FROM app.devices").await;
         withdraw_tx.commit().await.expect("commit withdrawal");
         let cancel_reply = landed(cancel_flight).await;
         assert_eq!(
@@ -1853,7 +1856,7 @@ fn p14d_review_regressions_cancel_race_versions_pagination_jsonb_roundtrip_and_s
         })
         .to_string();
         let commit_flight = flight(world, "POST", &jobs_url, &tadmin_fresh_s, Some(&stepup_body));
-        until_waiting(&world.db, 1).await;
+        until_waiting_at(&world.db, "app.audit_chain_heads").await;
         // Advance wall clock past the 5-minute step-up proof window before releasing Place 14!
         world.wall().advance_ms(300_000);
         drop(head_tx);
@@ -3054,7 +3057,7 @@ fn p14l_step_up_mt_95_authority_recheck_mt_99_http_race_and_audit_chains() {
         assert!(locked.approved_for_technicians);
         let withdraw_flight =
             flight(world, "PUT", &g_app_path, &admin_fresh, Some(r#"{"approved_for_technicians":false}"#));
-        until_waiting(&world.db, 1).await;
+        until_waiting_at(&world.db, "app.global_script_versions").await;
         hold_tx.commit().await.expect("release lock");
         let withdraw_reply = landed(withdraw_flight).await;
         assert_eq!(withdraw_reply.status, 200, "{}", withdraw_reply.text());
@@ -3092,7 +3095,7 @@ fn p14l_step_up_mt_95_authority_recheck_mt_99_http_race_and_audit_chains() {
         );
         let g_approve_race =
             flight(world, "PUT", &g_app_path, &admin_fresh, Some(r#"{"approved_for_technicians":true}"#));
-        until_waiting(&world.db, 1).await;
+        until_waiting_at(&world.db, "app.global_scripts").await;
         g_arch_tx.commit().await.expect("commit global archive");
         let g_approve_reply = landed(g_approve_race).await;
         assert_eq!(
@@ -3133,7 +3136,7 @@ fn p14l_step_up_mt_95_authority_recheck_mt_99_http_race_and_audit_chains() {
         );
         let t_approve_race =
             flight(world, "PUT", &t_app_path, &tadmin_fresh, Some(r#"{"approved_for_technicians":true}"#));
-        until_waiting(&world.db, 1).await;
+        until_waiting_at(&world.db, "app.tenant_scripts").await;
         t_arch_tx.commit().await.expect("commit tenant archive");
         let t_approve_reply = landed(t_approve_race).await;
         assert_eq!(

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use ownrmm_db::testing::{waiting_at, waiting_for_a_lock};
 use ownrmm_db::{Hold, NewDevice, NewEnrollmentToken, Role, TenantScope};
 use ownrmm_proto::api::{
     CreatedJobs, CreatedScript, CreatedSigningRequest, SigningRequestInfo, SigningRequestState, TenantSigningInfo,
@@ -17,7 +18,7 @@ use ownrmm_proto::json::Value;
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use serde_json::json;
 
-use super::authority::{flight, until, until_waiting};
+use super::authority::{RUN_LOCKS_DEVICES, flight, until, until_waiting_at};
 use super::client::Reply;
 use super::output_stream::step_up;
 use super::world::{Account, World, actions, detail_of};
@@ -353,7 +354,10 @@ fn mt_164_a_run_whose_commit_waits_is_not_cancelled_and_ends_though_its_browser_
         });
         head.lock_audit_chains().await.expect("the chain");
         let running = flight(world, "POST", &run_path, &cookie, Some("{}"));
-        until_waiting(&locks, 1).await;
+        // The run has done everything but commit. Before that it can wait for a moment at a device's row, which the
+        // server's own worker has while it compiles that device's first policy. A run that goes away there is taken
+        // back at once, and nobody sees it.
+        until_waiting_at(&locks, "app.audit_chain_heads").await;
         assert_eq!(shop.cancel(world, &cookie, &made.id).await, 409, "its jobs are being made");
         running.abort();
         until("the server has the abandoned transaction", || turns.ending() == 1).await;
@@ -387,6 +391,43 @@ fn mt_164_a_run_whose_commit_waits_is_not_cancelled_and_ends_though_its_browser_
         assert!(shop.run(world, &cookie, &made.id).await.status >= 400);
         assert_eq!(shop.cancel(world, &cookie, &made.id).await, 204);
         assert_eq!(shop.state(world, &cookie, &made.id).await, None);
+        locks.close().await;
+        owned.stop().await;
+    });
+}
+
+/// The worker that compiles policies has a new device's row for a moment, and a run waits for it there, long before the
+/// tenant's chain. The browser may go then too (`P1.16`).
+#[test]
+fn mt_164_a_run_that_waits_for_a_devices_row_is_taken_back_when_its_browser_has_gone() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(bounds()).await else { return };
+        let world = &owned;
+        let shop = Shop::open(world).await;
+        let cookie = world.session(&shop.tech).await;
+        let locks = world.database.connect(2).await;
+        let made = shop.prepare(world, &cookie).await;
+        let view = opened(world, &made.code).await;
+        assert_eq!(submit(world, &sign(&view, &made.code, 2, world.now_ms(), secrets())).await.0, 204);
+        let turns = &world.state().0.turns;
+
+        let row = world.database.hold_device(&shop.devices[1]).await;
+        let running =
+            flight(world, "POST", &shop.path(&format!("signing-requests/{}/run", made.id)), &cookie, Some("{}"));
+        until_waiting_at(&locks, RUN_LOCKS_DEVICES).await;
+        // It waits for a lock, and not where a commit does: a test that counts whoever waits cannot tell the two apart.
+        assert!(waiting_for_a_lock(&locks).await >= 1);
+        assert_eq!(waiting_at(&locks, "app.audit_chain_heads").await, 0);
+        assert_eq!(shop.cancel(world, &cookie, &made.id).await, 409, "its jobs are being made");
+        running.abort();
+        until("the server has the abandoned transaction", || turns.ending() == 1).await;
+        assert!(turns.is_held(&shop.tech.id), "its turn is held until it has ended");
+        row.give_back().await;
+        until("nothing is kept", || turns.ending() == 0 && !turns.is_held(&shop.tech.id)).await;
+        // No job was made, and the request is as it was: it runs, once.
+        assert_eq!(shop.state(world, &cookie, &made.id).await, Some(SigningRequestState::Signed));
+        let jobs: CreatedJobs = serde_json::from_slice(&shop.run(world, &cookie, &made.id).await.body).expect("jobs");
+        assert_eq!(jobs.jobs.len(), 2);
         locks.close().await;
         owned.stop().await;
     });

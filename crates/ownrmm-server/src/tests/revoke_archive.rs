@@ -27,7 +27,7 @@ use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use serde_json::json as sjson;
 use tokio::sync::Notify;
 
-use super::authority::{flight, landed, operator_request, until, until_waiting};
+use super::authority::{flight, landed, operator_request, until, until_waiting_at};
 use super::channel::{ClientWsEvent, TestWsClient, enroll_device, sample_heartbeat, sample_hello};
 use super::client::{PATIENCE, Payload, Reply, hold, request};
 use super::world::{World, actions, detail_of};
@@ -1104,7 +1104,7 @@ fn mt_95_mt_97_pr_35_pr_134_race_revoke_and_archive_against_enrollment_and_hands
             // Start archive: it MUST wait at Tenant(Exclusive) behind the in-flight enrollment!
             let arc_flight =
                 flight(world, "POST", &format!("/api/v1/tenants/{tenant_arc2}/archive"), &admin_cookie, Some("{}"));
-            until_waiting(&locks, 1).await;
+            until_waiting_at(&locks, "app.tenants WHERE id = $1 FOR NO KEY UPDATE").await;
 
             // Release enrollment -> admits new device (200) -> archive wakes up and revokes it too!
             release.notify_one();
@@ -1472,7 +1472,7 @@ fn mt_95_revoke_and_archive_rejudge_authority_when_body_or_lock_held_across_with
         let mut head = PlatformTx::begin(&locks).await.expect("head tx");
         head.lock_audit_chain().await.expect("lock platform head");
         let arc_flight = flight(world, "POST", &format!("/api/v1/tenants/{tenant_a}/archive"), &a1_cookie, Some("{}"));
-        until_waiting(&locks, 1).await;
+        until_waiting_at(&locks, "app.platform_audit_chain_head").await;
         world.wall().advance_ms(2_000);
         drop(head);
         let r = landed(arc_flight).await;

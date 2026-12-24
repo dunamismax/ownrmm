@@ -22,6 +22,8 @@ use sqlx::{AssertSqlSafe, Connection};
 use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
 
 use crate::db::Db;
+use crate::platform::PlatformTx;
+use crate::scope::TenantTx;
 
 /// The variable that names the database tests may work beside.
 pub const URL_VARIABLE: &str = "OWNRMM_TEST_DATABASE_URL";
@@ -1328,6 +1330,11 @@ pub async fn in_a_transaction(db: &Db) -> u64 {
 /// How many of the web role's connections to this database are waiting for a lock at this moment. A test that
 /// holds a lock asks this until the request it sent is waiting, and so never has to guess with a sleep.
 ///
+/// **It counts whoever waits, for whatever.** Beside a running server that has a device, use [`waiting_at`] or
+/// [`waiting_behind`]: the worker that compiles policies locks a new device's row, and a request that locks it
+/// too waits for the worker, or the worker for the request, before the request is where the test wants it
+/// (`P1.16`).
+///
 /// It asks the lock table who has yet to be granted a lock. `pg_stat_activity` does not serve: after a wait of
 /// `deadlock_timeout`, a second, a waiting connection looks for a deadlock and for that instant is not shown as
 /// waiting (measured on 18.7, `P1.12`), so a count at the wrong moment was one short.
@@ -1350,5 +1357,74 @@ pub async fn waiting_for_a_lock(db: &Db) -> u64 {
     match waiting {
         Ok(waiting) => u64::try_from(waiting).unwrap_or(0),
         Err(error) => panic!("asking who waits for a lock failed: {}", crate::Error::from(error)),
+    }
+}
+
+/// How many of the web role's connections are waiting for a lock with a statement that has `at` in its text: the
+/// table of the row that the request a test sent is to wait for, or more of the statement where another one may
+/// wait for a row of that table too. PostgreSQL shows the first 1,024 bytes of a statement
+/// (`track_activity_query_size`), so `at` has to be in those: a wait for text that comes later never ends well.
+///
+/// # Panics
+///
+/// If the database cannot be asked.
+pub async fn waiting_at(db: &Db, at: &str) -> u64 {
+    count_waiting(db, None, at).await
+}
+
+/// [`waiting_at`], and only the connections that get no further until the transaction `hold` ends: those that wait
+/// for it, and those that wait behind them, as a request does when a worker came to the same row first. One that
+/// waits for such a row because somebody else has it is not counted.
+///
+/// # Panics
+///
+/// If the database cannot be asked.
+pub async fn waiting_behind(db: &Db, hold: &mut impl Holder, at: &str) -> u64 {
+    let holder: Result<i32, sqlx::Error> =
+        sqlx::query_scalar("SELECT pg_catalog.pg_backend_pid()").fetch_one(hold.connection()).await;
+    match holder {
+        Ok(holder) => count_waiting(db, Some(holder), at).await,
+        Err(error) => panic!("asking a transaction for its backend failed: {}", crate::Error::from(error)),
+    }
+}
+
+/// A transaction in which a test holds rows that a request is to wait for.
+pub trait Holder {
+    /// The connection it runs on.
+    fn connection(&mut self) -> &mut PgConnection;
+}
+
+impl Holder for TenantTx {
+    fn connection(&mut self) -> &mut PgConnection {
+        &mut self.tx
+    }
+}
+
+impl Holder for PlatformTx {
+    fn connection(&mut self) -> &mut PgConnection {
+        &mut self.tx
+    }
+}
+
+async fn count_waiting(db: &Db, holder: Option<i32>, at: &str) -> u64 {
+    let waiting: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        "WITH RECURSIVE behind (pid) AS ( \
+             SELECT $1::int \
+             UNION \
+             SELECT w.pid FROM behind AS b JOIN pg_catalog.pg_locks AS w \
+               ON NOT w.granted AND b.pid = ANY(pg_catalog.pg_blocking_pids(w.pid)) \
+         ) \
+         SELECT count(DISTINCT a.pid) \
+         FROM pg_catalog.pg_locks AS l JOIN pg_catalog.pg_stat_activity AS a ON a.pid = l.pid \
+         WHERE NOT l.granted AND a.datname = current_database() AND a.usename = current_user \
+           AND strpos(a.query, $2) > 0 AND ($1::int IS NULL OR a.pid IN (SELECT pid FROM behind))",
+    )
+    .bind(holder)
+    .bind(at)
+    .fetch_one(&db.pool)
+    .await;
+    match waiting {
+        Ok(waiting) => u64::try_from(waiting).unwrap_or(0),
+        Err(error) => panic!("asking who waits at {at} failed: {}", crate::Error::from(error)),
     }
 }

@@ -8,7 +8,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ownrmm_db::testing::waiting_for_a_lock;
 use ownrmm_db::{Hold, Role, TenantScope};
 use ownrmm_policy::DefenderBuiltins;
 use ownrmm_policy::monitor::{PENDING_REBOOT_STALE_AFTER_MS, PENDING_REBOOT_THRESHOLD_MS_DEFAULT};
@@ -27,6 +26,7 @@ use ownrmm_proto::sign::SigningKey;
 use serde_json::json as sjson;
 use tokio::sync::Notify;
 
+use super::authority::{ACKNOWLEDGEMENT_LOCKS_ALERT, until_waiting_at};
 use super::channel::{TestWsClient, enroll_device, sample_hello};
 use super::client::PATIENCE;
 use super::world::World;
@@ -733,11 +733,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_15_p2_6c_pending_reboot_reopen_flap_stale_ack_rac
         .mark(OPERATOR_MARK)
         .from(CLIENT);
         let ack_task = tokio::spawn(async move { client::send(ack_addr, &ack_req).await });
-        let lock_deadline = Instant::now() + PATIENCE;
-        while waiting_for_a_lock(&world.db).await < 1 {
-            assert!(Instant::now() < lock_deadline, "ack never waited on Place::Alert lock");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        until_waiting_at(&world.db, ACKNOWLEDGEMENT_LOCKS_ALERT).await;
 
         // Disarm hook and release recovery commit -> recovery wins, ack sees Resolved -> `409 alert_already_resolved`!
         {

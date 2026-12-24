@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ownrmm_db::cross_tenant::{self, Presence};
-use ownrmm_db::testing::waiting_for_a_lock;
 use ownrmm_db::{AlertEventWrite, AlertTransitionWrite, Hold, Role, SiteOfflineMemberUpsert, TenantScope};
 use ownrmm_policy::DefenderBuiltins;
 use ownrmm_policy::monitor::{EvalOutcome, MonitorEval, MonitorObservation, MonitorPolicyConfig};
@@ -32,6 +31,7 @@ use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use serde_json::json as sjson;
 use tokio::sync::{Notify, oneshot};
 
+use super::authority::{ACKNOWLEDGEMENT_LOCKS_ALERT, until_waiting_at};
 use super::channel::{ClientWsEvent, TestWsClient, enroll_device, sample_heartbeat, sample_hello};
 use super::client::{PATIENCE, Payload};
 use super::world::{World, actions, detail_of};
@@ -809,11 +809,7 @@ fn al_9_mt_95_mt_131_real_socket_concurrent_acknowledge_vs_recovery_both_interle
             .await
         });
 
-        let deadline = Instant::now() + PATIENCE;
-        while waiting_for_a_lock(&world.db).await < 1 {
-            assert!(Instant::now() < deadline, "recovery never queued behind ack's app.alerts lock");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        until_waiting_at(&world.db, "app.alerts").await;
         *world.state().0.commit_hook.lock().expect("hook lock") = None;
         let _ = release_tx.send(());
 
@@ -936,11 +932,7 @@ fn al_9_mt_95_mt_131_real_socket_concurrent_acknowledge_vs_recovery_both_interle
         .from(CLIENT);
         let ack_b_task = tokio::spawn(async move { client::send(op_addr, &ack_b_req).await });
 
-        let deadline = Instant::now() + PATIENCE;
-        while waiting_for_a_lock(&world.db).await < 1 {
-            assert!(Instant::now() < deadline, "ack B never queued behind recovery B's app.alerts lock");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        until_waiting_at(&world.db, ACKNOWLEDGEMENT_LOCKS_ALERT).await;
         *world.state().0.monitor_commit_hook.lock().expect("mhook lock") = None;
         let _ = release_b_tx.send(());
 

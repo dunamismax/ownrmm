@@ -22,7 +22,7 @@ use std::time::Instant;
 
 use ownrmm_db::credentials::{PasswordHash, PasswordParams, SealedPlace, SealingKeys, TotpSeed};
 use ownrmm_db::platform::{self, NewSession, PlatformTx};
-use ownrmm_db::testing::{in_a_transaction, waiting_for_a_lock};
+use ownrmm_db::testing::{Holder, in_a_transaction, waiting_at, waiting_behind, waiting_for_a_lock};
 use ownrmm_db::{AuditRecord, Db, Role, TenantScope};
 use ownrmm_proto::api::SessionInfo;
 use ownrmm_proto::audit::AuditActor;
@@ -57,11 +57,40 @@ pub(super) async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     }
 }
 
-/// Waits until exactly `count` of the server's and the test's connections wait for a lock.
+/// Waits until exactly `count` of the server's and the test's connections wait for a lock, whoever they are. For a
+/// world without a device: in one that has any, the server's worker that compiles policies meets a request at the
+/// device's row, and one of the two waits there for a moment. Use [`until_waiting_at`] or [`until_waiting_behind`]
+/// there.
 pub(super) async fn until_waiting(db: &Db, count: u64) {
     let began = Instant::now();
     while waiting_for_a_lock(db).await != count {
         assert!(began.elapsed() < PATIENCE, "{count} connections never waited for a lock");
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+}
+
+/// What the statement has in it with which a run locks the devices it is for. No worker's has it.
+pub(super) const RUN_LOCKS_DEVICES: &str = "SELECT id, os_family,";
+
+/// The same for an acknowledgement and the alert it is for.
+pub(super) const ACKNOWLEDGEMENT_LOCKS_ALERT: &str = "t.name AS tenant_name,";
+
+/// Waits until one connection waits for a lock with a statement that has `at` in its text: the request a test sent
+/// is where the test wants it, whatever the server's workers wait for meanwhile.
+pub(super) async fn until_waiting_at(db: &Db, at: &str) {
+    let began = Instant::now();
+    while waiting_at(db, at).await != 1 {
+        assert!(began.elapsed() < PATIENCE, "no request waited at {at}");
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+}
+
+/// [`until_waiting_at`], for a row that somebody other than the test may hold as well: the request gets no further
+/// until the transaction `hold` ends.
+pub(super) async fn until_waiting_behind(db: &Db, hold: &mut impl Holder, at: &str) {
+    let began = Instant::now();
+    while waiting_behind(db, hold, at).await != 1 {
+        assert!(began.elapsed() < PATIENCE, "no request waited behind the test at {at}");
         tokio::time::sleep(Duration::from_millis(3)).await;
     }
 }
@@ -1176,8 +1205,7 @@ fn mt_95_a_withdrawal_waits_only_for_the_changes_that_asked_before_it() {
             async move {
                 let mut tx = PlatformTx::begin(&locks).await.expect("a transaction");
                 let disabled = tx.disable_operator(&operator, now_ms).await.expect("the statement");
-                tx.commit().await.expect("a commit");
-                disabled
+                (tx, disabled)
             }
         });
         // Two wait for a lock: the held change at the head, and the disabling at the operator's row. The
@@ -1186,15 +1214,28 @@ fn mt_95_a_withdrawal_waits_only_for_the_changes_that_asked_before_it() {
         assert_eq!((turns.held(), turns.waiting_for(&ada.id)), (1, 3));
         drop(head);
         assert_eq!(landed(held).await.status, 201);
-        assert!(disabling.await.expect("the task"), "the operator is disabled");
-        // Each of those that waited for a turn is given it after the held change, comes to the row behind
-        // the disabling, and finds it: also the three that had asked before it was made.
+        let (disabling, disabled) = disabling.await.expect("the task");
+        assert!(disabled, "the operator is disabled");
+        // The disabling has the row now and has not committed. A change that arrived in the instant the row changed
+        // hands may have passed it (MT-95, "The order of the wait"): then that one has committed already, for it gave
+        // the row back. Until the disabling commits, nobody else gets the row.
+        let made_before = chain_since(world, before).await;
+        disabling.commit().await.expect("a commit");
+        // Each of those that waited for a turn is given it after the held change and comes to the row. The ones that
+        // passed the disabling are the first of them, and were made while their operator stood. Every later one finds
+        // the disabling, also when it asked before that was made.
         let mut answers = Vec::new();
         for flight in later {
-            answers.push(landed(flight).await.status);
+            answers.push(landed(flight).await);
         }
-        assert_eq!(answers, [401, 401, 401], "a change committed ahead of a disabling that was waiting for the row");
-        assert_eq!(chain_since(world, before).await, ["tenant.create Held again"]);
+        let passed = answers.iter().take_while(|answer| answer.status == 201).count();
+        for answer in answers.iter().skip(passed) {
+            assert_eq!(refusal(answer), refused(401, "unauthenticated"));
+        }
+        let mut expected = vec!["tenant.create Held again".to_owned()];
+        expected.extend((0..passed).map(|sent| format!("tenant.create Too late {sent}")));
+        assert_eq!(made_before, expected, "what passed the disabling had committed before that had the row");
+        assert_eq!(chain_since(world, before).await, expected, "a change was made after the disabling had the row");
         assert_eq!(status_of(world, "GET", SESSION_PATH, &second).await, 401);
         locks.close().await;
         owned.stop().await;

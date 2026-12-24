@@ -46,6 +46,7 @@ use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use serde_json::json as sjson;
 use tokio::sync::Notify;
 
+use super::authority::until_waiting_behind;
 use super::channel::{ClientWsEvent, TestWsClient, enroll_device, sample_heartbeat, sample_hello};
 use super::world::{Account, World};
 use super::*;
@@ -3049,10 +3050,7 @@ fn p14_c4_revoke_device_and_archive_tenant_with_live_queued_jobs_and_open_stream
                 .from(CLIENT);
         let op_addr_copy = world.server.running.operator;
         let arch_handle = tokio::spawn(async move { client::send(op_addr_copy, &req_archive).await });
-        until_async("archive request waiting on tenant C lock", || async {
-            ownrmm_db::testing::waiting_for_a_lock(&world.db).await >= 1
-        })
-        .await;
+        until_waiting_behind(&world.db, &mut lock_tx, "app.tenants WHERE id = $1 FOR NO KEY UPDATE").await;
         // Release the lock so the archive commits, then immediately abort the HTTP client task mid-commit!
         lock_tx.rollback().await;
         until("archive entered commit", || {

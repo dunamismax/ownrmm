@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P1.16`)
+
+**2026-12-24 · Tracks P, D, S, A, W · Closed `P4.6b2 · Trust changes from far away`.** The `P4.6b` family is closed.
+
+- The holder of a root key signs, offline and for PCs that they name, that those trust another root key or leave signed-script mode. The console gives the tool a file of PCs, of which the tool believes nothing, and takes the signed file. The server sends each change to its PC as soon as that has said what it trusts, and goes by the PC's own number for whether it was carried out. A new root key's list has to be there first, so no PC waits for one. A restored backup sends no change that waited.
+- On Windows 10, 11 and Server 2019, with Defender on and the tool on a fourth Windows PC, a stopped PC took the new root key and its list when it came back, and later left the mode within about a second. A lying server altered the statements, sent others' and sent them again, and got nothing ([lab matrix, section 19](windows-lab-matrix.md#19-another-root-key-and-leaving-from-far-away-p46b2)).
+- The reader of the rules found 5 major faults before the code, the reader of the code 4 more, and neither a critical one. The worst: a lying file could have led the holder to sign a `leave` for another PC of the same name without a word, and **the server never stored a PC's new name after it was renamed**, so nothing could be signed for such a PC. All are corrected, and each change to the code that no test had noticed is noticed now.
+- **Nobody may say yet that a PC is protected against a hacked server.** `P4.6s2`, `P4.6`, `P4.7b` and `P4.7` are still to come. Raised `Q-162`. The owner kept its default the same day. Left as it was: a PC's Windows and agent versions are still those it enrolled with (`devices.os_version`, `agent_version`). Not deployed (`Deploy: N/A`). **Next:** `P4.6s2`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.6d2`)
 
 **2026-12-24 · Tracks P, D, S, W · Closed `P4.6d2 · Sign a rule, and warn before its end`.** The `P4.6d` family is closed.

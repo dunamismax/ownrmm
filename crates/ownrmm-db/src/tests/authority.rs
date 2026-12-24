@@ -15,7 +15,7 @@ use crate::credentials::{PasswordHash, PasswordParams};
 use crate::platform::{
     NewOperator, NewPasskey, NewSession, NewSetupToken, PlatformTx, StoredPasskey, passkey_of, setup_token_by_hash,
 };
-use crate::testing::{in_a_transaction, run, waiting_for_a_lock};
+use crate::testing::{in_a_transaction, run, waiting_at, waiting_behind, waiting_for_a_lock};
 use crate::{AuditRecord, Db, ErrorKind, Hold, LockedSession, Renewable, Role, RolledBack, TenantScope};
 
 const QUICK: PasswordParams = PasswordParams { memory_kib: 64, passes: 1, lanes: 1 };
@@ -576,6 +576,47 @@ fn mt_95_a_change_to_another_operator_takes_both_operators_rows_before_the_sessi
             assert!(changing.await.expect("the task"));
             assert!(asking.await.expect("the task"));
         }
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+/// The counts that the server's tests wait with (`P1.16`): who waits, with which statement, and for whom.
+#[test]
+fn mt_95_who_waits_for_a_tests_hold_is_told_from_who_waits_for_somebody_else() {
+    run(async {
+        let Some((database, _superuser)) = two_tenants().await else { return };
+        let db = database.connect(6).await;
+        let (ours, theirs) = (id(ADMIN), tech(1));
+        let mut hold = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(hold.lock_operator(&ours).await.expect("the lock").is_some());
+        let mut other = PlatformTx::begin(&db).await.expect("a transaction");
+        assert!(other.lock_operator(&theirs).await.expect("the lock").is_some());
+        let locking = |operator: &Id| {
+            let (db, operator) = (db.clone(), operator.clone());
+            tokio::spawn(async move {
+                let mut tx = PlatformTx::begin(&db).await.expect("a transaction");
+                tx.lock_operator(&operator).await.expect("the lock").is_some()
+            })
+        };
+        // One waits for each hold, with the same statement. Only one of them waits for ours.
+        let elsewhere = locking(&theirs);
+        until_waiting(&db, 1).await;
+        assert_eq!(waiting_behind(&db, &mut hold, "app.operators").await, 0);
+        let first = locking(&ours);
+        until_waiting(&db, 2).await;
+        assert_eq!(waiting_behind(&db, &mut hold, "app.operators").await, 1);
+        // Another comes to our row, and is in line behind the first: it gets no further than that one.
+        let second = locking(&ours);
+        until_waiting(&db, 3).await;
+        assert_eq!(waiting_behind(&db, &mut hold, "app.operators").await, 2);
+        assert_eq!(waiting_behind(&db, &mut other, "app.operators").await, 1);
+        assert_eq!(waiting_at(&db, "app.operators").await, 3);
+        assert_eq!(waiting_at(&db, "app.audit_chain_heads").await, 0, "nobody waits with that statement");
+        drop(hold);
+        assert!(first.await.expect("the task") && second.await.expect("the task"));
+        drop(other);
+        assert!(elsewhere.await.expect("the task"));
         db.close().await;
         database.destroy().await;
     });
