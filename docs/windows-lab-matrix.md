@@ -412,3 +412,27 @@ The package was installed with a named input, with the fixed place, with the ins
 - **Signing** used a throwaway certificate. The real one and SmartScreen are `P4.4c` and `P4.4`.
 - **Windows 10 22H2** was not used: another session had that VM.
 - The three disposable VMs were restored to their clean checkpoint and passed `check-clean`. The build VM kept its tools and cache.
+
+---
+
+## 13. Settled checkpoints, and the wait after a restore
+
+Recorded 2026-12-23. Right after a restore, Edge, Defender and Windows' own maintenance made installer tests fail. The four disposable VMs have a new clean checkpoint, taken when they had nothing left to do, and `scripts/lab-windows.sh reset` now waits until a VM is quiet. How both work is in the [agent manual](../crates/ownrmm-agent/AGENTS.md#settle-a-lab-vm-before-its-clean-checkpoint).
+
+Time from the first look over SSH until the VM went quiet and stayed so for 120 seconds. The restore itself and the 120 seconds come on top. The four VMs ran side by side.
+
+| Windows | Build before | Build after | Old checkpoint, 33 hours old | New checkpoint, just taken | New checkpoint, 75 minutes old | Whole `reset` with the new one |
+| --- | --- | --- | --- | --- | --- | --- |
+| Windows 10 Pro `22H2` | `19045.6456` | `19045.6466` | 628 s | 0 s | 0 s | 146 s |
+| Windows 10 IoT Enterprise LTSC `21H2` | `19044.7943` | `19044.7943` | 2,172 s | 0 s | 0 s | 140 s |
+| Windows 11 Pro `26H2` | `26300.10253` | `26300.10253` | 1,301 s | 0 s | 0 s | 148 s |
+| Windows Server 2019 Standard `1809` | `17763.9625` | `17763.9625` | 1,638 s | 0 s | 0 s | 137 s |
+
+- **What was done.** Windows Update offered one update, `KB5071959` on Windows 10 Pro, and no feature update on any VM. After two rounds of updates, maintenance and a restart, no update was on offer and no restart pending. Edge is `159.0.4402.78` on the three VMs that have it. Defender's platform is `4.18.26110.10` and its definitions `1.467.143.0`.
+- **Watched afterwards.** For 25 minutes after its restore no VM ran servicing, an updater, a Defender scan or a maintenance task.
+- **Proved.** Each new checkpoint was restored and passed `check-clean`. The VM was then restarted, answered over the tailnet after 16 to 30 seconds with nobody signed in, and passed `check-clean` again. Defender was on at every check. All four are restored to it, and the older checkpoints are kept.
+- **An update can still be put on offer.** On all four the .NET cumulative update was removed, the VM restarted, and Windows Update offered it again. `KB5071959` is no longer on offer on Windows 10 Pro. A test that needs it restores the older checkpoint.
+- **The wait sees Windows Installer.** While a product was removed with `msiexec`, the installer's mutex existed. Before and after, it did not.
+- **Tamper Protection** is on for the Windows 10 and 11 VMs and off on Server 2019, as in [defender-baseline.md](spec/defender-baseline.md#11-what-microsofts-documentation-does-not-settle), item 2, which records what it does to a script. Defender was not turned off for this record.
+
+**Limits.** The new checkpoints were at most 75 minutes old when measured. They will take longer as they age, and how much longer was not measured. Half an hour after they were taken Defender already had newer definitions on offer. Nobody is signed in to Windows in them. The build VM was not changed.

@@ -61,9 +61,33 @@ The owner designated the Windows 11 Enterprise LTSC 2024 x64 VM on 2026-12-15. I
 ```sh
 ./scripts/lab-windows.sh fetch [--run <id>] [--out artifacts/lab-builds]
 ./scripts/lab-windows.sh push <vm-ssh-alias> <local-exe> <remote-path>  # e.g. C:/Windows/Temp/ownrmm-agent.exe
-./scripts/lab-windows.sh reset <hyperv-alias> <vm-name> <checkpoint> <vm-ssh-alias>
+./scripts/lab-windows.sh reset [--no-wait] <hyperv-alias> <vm-name> <checkpoint> <vm-ssh-alias>
+./scripts/lab-windows.sh wait-quiet <vm-ssh-alias>                      # after a restart, or before a measurement
 ./scripts/lab-windows.sh check-clean <vm-ssh-alias>
 ```
+
+**`reset` waits until the VM is quiet.** After a restore the clock jumps and Windows catches up: Edge, Defender, servicing and maintenance were busy for up to 36 minutes on a checkpoint that was 33 hours old, and that made installer tests fail (2026-12-23). The wait ends when 120 seconds in a row show no Windows Installer run (its mutex), no servicing, updater, or Defender scan or update, no maintenance task, the right time, and a processor at 15% or less. It prints what is busy, and fails after an hour (`OWNRMM_LAB_QUIET_TIMEOUT_S`) with the names of what still is. Use `--no-wait` for a test that wants a busy PC, and say so in its results. Quiet means quiet now: on the old checkpoints Edge's installer started 7 and 23 minutes after a VM had first gone quiet. Run `wait-quiet` again right before a measurement.
+
+#### Settle a lab VM before its clean checkpoint
+
+A clean checkpoint is taken from a VM that has nothing left to do. Make a new one for each disposable VM **after each month's Windows updates**, because it ages: at every restore Windows catches up on everything since it was taken.
+
+1. Read free disk space on the host. A checkpoint of a running VM stores its memory too. Stop below 60 GB and ask the owner. Never delete a checkpoint to make room.
+2. `reset` to the newest clean checkpoint and note the build number.
+3. Install what Windows Update offers, through its COM interface as `SYSTEM` (a one-shot scheduled task). **Never take a feature update:** the versions in the [lab matrix](../../docs/windows-lab-matrix.md) stay what they are. Leave out previews, drivers and anything that asks for a licence.
+4. Run `Update-MpSignature`, and start the scheduled tasks of Edge's updater (and Google's, where there is one).
+5. Restart, then run `MSchedExe.exe Start`, which starts Windows' own maintenance, and `wait-quiet`.
+6. Repeat steps 3 to 5 until a round finds no update and no pending restart (`RebootPending`, `RebootRequired`, `PendingFileRenameOperations`). Restart once more and watch the VM for 15 minutes. Remove your own scripts and tasks.
+7. With Defender on and `check-clean` passing, take the checkpoint under a new name with the date in it. Restore it with `reset`, restart it with nobody signed in, run `check-clean` again, and restore it once more. Keep the older checkpoints.
+8. Check that a removed .NET update is offered again (see the pitfalls below), and restore. Record the builds and the times in the lab matrix.
+
+**Nobody is signed in to Windows in a settled checkpoint,** because it is taken after a restart. The checkpoints before 2026-12-23 hold a signed-in session. A test that needs one, such as an installer's dialog, restores one of those, or asks the owner to sign in.
+
+#### Defender on a disposable lab VM
+
+The owner's rule (2026-12-23): on a disposable lab VM an agent may turn Defender off whenever that helps a test, and says so in its results. Restoring the checkpoint turns it on again. The final proof of an installer or of the agent runs with Defender on. The build VM is not a disposable VM.
+
+**On Windows 10 and 11 a script cannot do it.** Tamper Protection is on there (Windows 10 Pro, Windows 10 LTSC and Windows 11 Pro), and Windows ignores `DisableRealtimeMonitoring` without an error, also from `SYSTEM` ([defender-baseline.md](../../docs/spec/defender-baseline.md#11-what-microsofts-documentation-does-not-settle), item 2). Only a person in the VM can turn it off, in the Windows Security app, so ask the owner. On Server 2019 it is off, and the policy value `DisableRealtimeMonitoring` = 1 took effect at once. Read `RealTimeProtectionEnabled` afterwards on every version, never the command's result.
 
 #### Keep a lab VM reachable after a reboot (Q-117)
 
@@ -74,7 +98,7 @@ To set up a new lab VM, over SSH as the Windows account that signed Tailscale in
 1. Call `C:\Program Files\Tailscale\tailscale.exe` by its full path and run `set --unattended=true`, then `get unattended`, which must print `true`.
 2. Ask the owner to check that key expiry is off for the VM in the Tailscale admin console. An expired key needs a person to sign in again, whatever this setting says.
 3. Prove it: restart the VM, let nobody sign in, connect by SSH to its tailnet address, and check that `quser` lists no user and that the boot time is new.
-4. For a disposable VM, restore the old clean checkpoint, repeat step 1, take a new clean checkpoint, restore that one and run `check-clean`. Keep the old checkpoint until this has passed. The checkpoint is taken while the VM runs, so it keeps whatever session was signed in. Read free disk space on the host first: a checkpoint of a running VM stores its memory too.
+4. For a disposable VM, make a new clean checkpoint as described above.
 
 Older checkpoints do not have the setting, and neither does the build VM's recovery checkpoint. Reset a disposable VM to its newest clean checkpoint. After restoring any older one, repeat step 1 before the next restart.
 
@@ -134,7 +158,7 @@ Without `window_minutes` it only downloads. A revision is tried once in each `sl
 - **Never combine `CREATE_NO_WINDOW` with `DETACHED_PROCESS` when launching `powershell.exe`:** Windows ignores `CREATE_NO_WINDOW` when `DETACHED_PROCESS` is set, and Windows PowerShell 5.1's ConsoleHost exits `0` immediately without executing `-File`. Use `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT` (`P2.6f`).
 - **Windows Update keeps the policy it last read.** A registry value written under `Policies\Microsoft\Windows\WindowsUpdate` changes nothing for the next search until Windows reads it again. A lab test that sets a WSUS policy restarts `wuauserv` first, or it tests the old source. The agent never does that (`P3.1b`, `WU-13`).
 - **`Microsoft.Update.SystemInfo` answers `E_ACCESSDENIED` over SSH,** whose logon is a network logon, also for an administrator. Run update probes as `SYSTEM` through a one-shot scheduled task, which is how the agent runs too (`P3.1b`).
-- **To have an update offered again in the lab, remove the .NET cumulative update and restart:** `dism /online /remove-package /packagename:Package_for_DotNetRollup~...`. It takes seconds and is installed again in under 20. Removing the cumulative update of Windows itself on Windows 10 21H2 and Server 2019 also left the OpenSSH server not running, and only a restored checkpoint brought the VM back. On Windows 11 it worked (`P3.1c`).
+- **To have an update offered again in the lab, remove the .NET cumulative update and restart:** `dism /online /remove-package /packagename:Package_for_DotNetRollup~...` (`Package_for_DotNetRollup_481~...` on Windows 10 22H2 and Windows 11 Pro). It takes seconds and is installed again in under 20. Removing the cumulative update of Windows itself on Windows 10 21H2 and Server 2019 also left the OpenSSH server not running, and only a restored checkpoint brought the VM back. On Windows 11 it worked (`P3.1c`).
 - **To make Windows take an update back by itself:** install the cumulative update of Windows, so that it waits for its restart, and delete one file that a `HardlinkFile` line of `C:\Windows\WinSxS\pending.xml` names as its `source` (`takeown` and `icacls` first). At the boot Windows fails with `0x80070002`, undoes the update and restarts once more. The .NET cumulative update writes no such list. The component store is damaged afterwards, so restore the checkpoint (`P3.1`).
 - **Just after a boot Windows can look settled when it is not** (`WU-34`; `patching.md`, section 16, item 17). A lab test that reads an outcome waits for the scan after `SETTLE_MS`, or shortens that number in its lab copy like the others (`P3.1`).
 - **An ordinary restart is not a power cut.** `shutdown /r` in the middle of a short install waits for its end. To interrupt one for certain, turn the VM off at the host (`P3.1`).

@@ -11,13 +11,16 @@ set -euo pipefail
 #   test <dev-vm-ssh-alias>
 #   fetch [--run <id>] [--out <dir>] [--artifact <name>]
 #   push <vm-ssh-alias> <local-exe> <remote-path>
-#   reset <hyperv-alias> <vm-name> <checkpoint> <vm-ssh-alias>
+#   reset [--no-wait] <hyperv-alias> <vm-name> <checkpoint> <vm-ssh-alias>
+#   wait-quiet <vm-ssh-alias>
 #   check-clean <vm-ssh-alias>
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DEFAULT_ARTIFACT="ownrmm-agent-x86_64-pc-windows-msvc-windows-latest"
 DEFAULT_OUT_DIR="$ROOT/artifacts/lab-builds"
 SSH_WAIT_TIMEOUT_S="${OWNRMM_LAB_SSH_TIMEOUT_S:-180}"
+QUIET_TIMEOUT_S="${OWNRMM_LAB_QUIET_TIMEOUT_S:-3600}"
+QUIET_HOLD_S="${OWNRMM_LAB_QUIET_HOLD_S:-120}"
 
 die() {
   echo "ERROR: $*" >&2
@@ -42,12 +45,21 @@ Subcommands:
       Copy <local-exe> to <vm-ssh-alias>:<remote-path> using legacy `scp -O`
       (compatible with Windows 10 Win32-OpenSSH as well as Windows 11 and Server 2019).
 
-  reset <hyperv-alias> <vm-name> <checkpoint> <vm-ssh-alias>
+  reset [--no-wait] <hyperv-alias> <vm-name> <checkpoint> <vm-ssh-alias>
       Restore the named Hyper-V checkpoint on <hyperv-alias> (`Restore-VMSnapshot`),
       ensure the VM is running (`Start-VM`), wait for non-interactive SSH
-      (`ssh -o BatchMode=yes`), and confirm no OwnRMM service or directories remain.
+      (`ssh -o BatchMode=yes`), confirm no OwnRMM service or directories remain,
+      and wait until the VM is quiet (see wait-quiet). --no-wait skips that last
+      wait, for a test that wants a busy PC.
       Missing positional args fall back to OWNRMM_LAB_HYPERV_HOST,
       OWNRMM_LAB_VM_NAME, OWNRMM_LAB_CHECKPOINT, and OWNRMM_LAB_VM_SSH.
+
+  wait-quiet <vm-ssh-alias>
+      Wait until Windows has finished its own work: no installation, servicing,
+      updater, Defender scan or update, or maintenance task, the clock right and
+      the processor idle, for OWNRMM_LAB_QUIET_HOLD_S seconds (120) without a
+      break. Prints what is busy when that changes. Exits non-zero after
+      OWNRMM_LAB_QUIET_TIMEOUT_S seconds (3600) and names what still is.
 
   check-clean <vm-ssh-alias>
       Print Windows Defender Real-Time Protection status and verify that no
@@ -301,9 +313,100 @@ PS1
     "powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}"
 }
 
+# One look at the VM, about ten seconds long. Prints "quiet ..." or "busy: ...".
+quiet_probe() {
+  local ssh_alias="$1" script encoded
+  script="$(cat << 'PS1'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$busy = @()
+# After a restore the guest shows the checkpoint's time until it is corrected.
+$off = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - CLIENT_TIME
+if ([Math]::Abs($off) -gt 120) { $busy += "clock ${off}s off" }
+function Look { Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter "Name='_Total'" }
+$a = Look
+Start-Sleep 10
+$b = Look
+# This raw counter is idle time. The other clock does not jump with the date.
+$idle = ($b.PercentProcessorTime - $a.PercentProcessorTime) / 1e7
+$time = ($b.Timestamp_PerfTime - $a.Timestamp_PerfTime) / $b.Frequency_PerfTime
+$cpu = [int][Math]::Max(0, 100 * (1 - $idle / $time))
+$m = $null
+try { if ([Threading.Mutex]::TryOpenExisting('Global\_MSIExecute', [ref]$m)) { $busy += 'Windows Installer' } }
+catch [UnauthorizedAccessException] { $busy += 'Windows Installer' }
+$names = '^(TiWorker|TrustedInstaller|DismHost|wuauclt|SetupHost|setup|MicrosoftEdgeUpdate|updater|OneDriveSetup|' +
+  'MpCmdRun|MpSigStub|mpam-.*|AM_.*|UpdatePlatform.*|MRT|CompatTelRunner|ngen|ngentask|mscorsvw|defrag)\.exe$'
+foreach ($p in Get-CimInstance Win32_Process) {
+  # Edge's updater leaves one idle process behind (/c) for hours.
+  if ($p.Name -match $names -and $p.CommandLine -notmatch 'MicrosoftEdgeUpdate\.exe"? /c$') { $busy += $p.Name }
+}
+$s = New-Object -ComObject Schedule.Service
+$s.Connect()
+foreach ($t in $s.GetRunningTasks(1)) {
+  $dir = $t.Path.Substring(0, [Math]::Max(1, $t.Path.LastIndexOf('\')))
+  try { $xml = $s.GetFolder($dir).GetTask($t.Name).Definition.XmlText } catch { continue }
+  if ($xml.Contains('<MaintenanceSettings>')) { $busy += "task $($t.Name)" }
+}
+if ($cpu -gt 15) { $busy += "processor $cpu%" }
+if ($busy) { 'busy: ' + (($busy | Sort-Object -Unique) -join ', ') } else { "quiet processor $cpu%" }
+PS1
+)"
+  encoded="$(printf '%s' "${script//CLIENT_TIME/$(date +%s)}" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
+  ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
+    -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -- "$ssh_alias" \
+    "powershell.exe -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encoded}" 2> /dev/null
+}
+
+cmd_wait_quiet() {
+  require_cmd ssh
+  [[ $# -eq 1 ]] || die "wait-quiet requires 1 argument: <vm-ssh-alias>"
+  local ssh_alias="$1"
+  validate_safe_arg "vm-ssh-alias" "$ssh_alias"
+  [[ "$QUIET_TIMEOUT_S" =~ ^[1-9][0-9]{0,4}$ ]] || die "invalid quiet timeout"
+  [[ "$QUIET_HOLD_S" =~ ^(0|[1-9][0-9]{0,3})$ ]] || die "invalid quiet hold time"
+
+  echo "Waiting up to ${QUIET_TIMEOUT_S}s until ${ssh_alias} has been quiet for ${QUIET_HOLD_S}s..."
+  local start=$SECONDS quiet_since="" look last="" began
+  while true; do
+    began=$SECONDS
+    # Only the exact word counts as quiet: a failed connection, an error or an
+    # empty answer is a VM that nobody has seen quiet.
+    look="$(quiet_probe "$ssh_alias" | tr -d '\r')" || look="busy: no answer over SSH"
+    case "$look" in
+      "quiet "*)
+        [[ -n "$quiet_since" ]] || quiet_since=$began
+        if (( SECONDS - quiet_since >= QUIET_HOLD_S )); then
+          echo "Quiet after $((quiet_since - start))s, and for $((SECONDS - quiet_since))s since (${look})."
+          return 0
+        fi
+        look=quiet
+        ;;
+      "busy: "*) quiet_since="" ;;
+      *)
+        quiet_since=""
+        look="busy: no usable answer from the VM"
+        ;;
+    esac
+    # The processor's number changes at every look, so it does not make a new line.
+    if [[ "${look//[0-9]/}" != "${last//[0-9]/}" ]]; then
+      echo "  $((SECONDS - start))s ${look}"
+      last="$look"
+    fi
+    if (( SECONDS - start >= QUIET_TIMEOUT_S )); then
+      die "${ssh_alias} was not quiet for ${QUIET_HOLD_S}s within ${QUIET_TIMEOUT_S}s; last seen: ${look}"
+    fi
+    sleep 1
+  done
+}
+
 cmd_reset() {
   require_cmd ssh
 
+  local wait_quiet=1
+  if [[ "${1:-}" == --no-wait ]]; then
+    wait_quiet=0
+    shift
+  fi
   [[ $# -le 4 ]] || die "reset takes at most four arguments"
   [[ "$SSH_WAIT_TIMEOUT_S" =~ ^[1-9][0-9]{0,3}$ ]] || die "invalid SSH wait timeout"
   local hyperv_alias="${1:-${OWNRMM_LAB_HYPERV_HOST:-}}"
@@ -355,6 +458,11 @@ PS1
 
   echo "SSH responded on ${vm_ssh_alias}; verifying clean state..."
   cmd_check_clean "$vm_ssh_alias"
+  if (( wait_quiet )); then
+    cmd_wait_quiet "$vm_ssh_alias"
+  else
+    echo "Not waiting: Windows may still be busy with its own work (--no-wait)."
+  fi
 }
 
 main() {
@@ -369,6 +477,7 @@ main() {
     fetch) cmd_fetch "$@" ;;
     push) cmd_push "$@" ;;
     reset) cmd_reset "$@" ;;
+    wait-quiet) cmd_wait_quiet "$@" ;;
     check-clean) cmd_check_clean "$@" ;;
     -h | --help) usage ;;
     *)
