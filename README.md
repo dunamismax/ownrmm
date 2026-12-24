@@ -283,7 +283,7 @@ ownrmm/
 ├── deploy/                          systemd units, Caddy configuration, deploy and backup scripts
 ├── docs/                            Specs, threat model, schema, security and design notes
 ├── scripts/                         Repository checks, such as the dependency walls between crates
-├── .github/                         Filtered push CI and the nightly or manual macOS Rust gate
+├── .github/                         CI for every push, filtered by what changed
 └── licenses/                        Every third-party crate and package, with its license
 ```
 

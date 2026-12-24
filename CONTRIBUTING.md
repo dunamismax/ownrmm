@@ -212,9 +212,10 @@ shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh
 actionlint                          # the workflows under .github/workflows/
 ./scripts/check-workflows.sh        # the workflows' own rules
 ./scripts/test-check-workflows.sh   # proves that check fails when it should
-./scripts/test-ci-filter.sh         # the path filter and desktop workflow parity
+./scripts/test-ci-filter.sh         # the path filter, and that the jobs share out every browser project
 ./scripts/test-lab-windows.sh       # offline checks with stubbed transports
 ./scripts/test-ci-postgres-version.sh
+./scripts/test-ci-install-browsers.sh   # with stand-ins for apt and Playwright
 ./scripts/test-pe-machine.sh        # the reader CI checks the Windows builds with
 ./scripts/test-pe-imports.sh        # the check that a Windows build imports no C runtime DLL
 ```
@@ -222,10 +223,10 @@ actionlint                          # the workflows under .github/workflows/
 Every push to `main` runs [.github/workflows/ci.yml](.github/workflows/ci.yml). Its first job, the path filter ([scripts/ci-filter.sh](scripts/ci-filter.sh)), looks at what changed since the last run that passed and starts only the jobs those files need:
 
 - **Rust** runs on Linux with PostgreSQL 18 and on Windows. Agent builds check x64 and ARM64 Windows releases, run them on compatible runners and inspect imports for C runtime DLLs.
-- **The web gate** checks the console and public site in five browser projects. Console or backend edits also run the real-server suite. Public-site-only edits skip that suite.
+- **The console and the public site** each have a gate, and both run in five browser projects. The console's projects are shared out between runners. Console or backend edits also run the real-server suite. An edit to the public site alone starts only the site's gate.
 - **Scripts and workflows:** the commands above.
 
-The [macOS Rust gate](.github/workflows/macos.yml) runs independently at 08:17 UTC daily and on manual dispatch. Both desktop jobs run the same workspace clippy and tests. Only successful runs of `ci.yml` can set the push comparison base.
+A push never cancels the run of the push before it. Only a run that passed moves the commit the filter compares with, so the changes of a run that failed, was cancelled or timed out are checked again by the next one.
 
 A push that changes only prose runs the filter and nothing else. To see what a change would start, and what CI made of the last pushes:
 

@@ -13,7 +13,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). |
 | **Next step** | **The owner has paused new runs (2026-12-23), so start none until they say so.** Then, in the owner's order and one at a time: `P4.6b` (trust on the PC, Tracks A and S). `P4.4b2` (Group Policy, Track A), `P4.4b3` (a removal on a busy PC, Track A), `P4.5a` (Track P), `P3.2a · Calculate eligibility` (Track P) and `P1.10` (the walkthrough, Track O, Q-115) come after it. `P3.2c`, `P4.1a`, `P4.2a` and `P4.3b` each need both Track P and Track A. |
 | **In progress** | Nothing. No lab machine is reserved. |
-| **Background run** | None. CI passed on `268986b` (run `51454451187`), which covers `P4.4b1`, its ARM64 package included. Run `51461208163` on `e749391` (`P4.7a`) failed one installer case on the x64 runner, `start-in-a-folder-of-others`: it looked at the service three seconds after the start, while Windows still said `StartPending`. The case is corrected with the next CI change. Everything else in that run passed. |
+| **Background run** | None. CI passed on `268986b` (run `51454451187`), which covers `P4.4b1`, its ARM64 package included. Run `51461208163` on `e749391` (`P4.7a`) failed one installer case on the x64 runner, `start-in-a-folder-of-others`: it looked at the service three seconds after the start, while Windows still said `StartPending`. The case is corrected in the commit beside the CI change, and the run of that push is the first proof of both. Everything else in that run passed. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). Later gates include `P4.4c` (signing account, cost and design). |
 | **Live site** | `ownrmm-server` `6a775dd`, deployed 2026-12-22 with migration `0019`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it. [ownrmm.com](https://ownrmm.com) serves `56a93f2`, deployed 2026-12-23. It leads with containment as a goal, says the checks are not built yet (D-29), and shows Defender compliance. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
@@ -661,6 +661,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-23 · Track O · Reviewed CI and removed macOS from it (owner's decision).**
+
+- The nightly macOS workflow is gone: nothing of OwnRMM runs there (Q-138). No other check, test, target or browser was dropped. A change to `site/` alone no longer starts the console's jobs, which read nothing of it.
+- The real-server suite set the pace: in 40 runs its job took 21 minutes in the middle and 27 at most. Each browser project now runs once on one of four runners, the console's other browser tests on three, and the site and the workspace rules have jobs of their own. The estimate for a whole run is 14 minutes, or 18 when the agent changes, against 21 in the middle and 28 at most.
+- Both cancelled runs had waited more than 20 minutes for Ubuntu packages from a slow mirror. `scripts/ci-install-browsers.sh` keeps those packages between runs and turns to another mirror after three minutes.
+- An independent reader found nothing that runs less, and three guards that the split had weakened. All three are repaired, and `test-ci-filter.sh` and a new web test fail if a browser project or a server test falls out of the split.
+- Two cases of `lifecycle.ps1` slept for a set time and then looked at the service. They now wait for what they are about, with a limit, and passed three times on Windows Server 2019. Not deployed (`Deploy: N/A`). **Next:** as in **Next step**, once the owner resumes runs.
+
 **2026-12-23 · Track P · Closed `P4.7a · Specify the protection floor`.**
 
 - In signed-script mode a PC will remember the weakest policy it may be given, and refuse a weaker one unless an operator signed for it. Raising protection, adding a PC, moving it between the built-in rings and approving updates need no signature. What does is one short table ([protection-floor.md](docs/spec/protection-floor.md), section 1). **No PC keeps a floor yet.**
@@ -676,11 +684,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Independent readers and the lab found, before any of it was in a commit, that a standard user could have had `LocalSystem` run or delete something at a removal, and that a folder which Administrators own can still be a user's. The state folder now carries a proof (PK-9). The scripts of `P1.6h` had the second fault from the start: a lab PC with an older agent has to be enrolled again.
 - The ARM64 package passed CI on its second run; the first found a fault in `uninstall.ps1` and wrong assumptions in tests. Open: Group Policy in a real domain (`P4.4b2`), and what a removal leaves behind on a very busy PC (`P4.4b3`). It is not signed (`P4.4c`).
 - Raised `Q-154`, with a default in use. The owner lifted the pause on new runs. Not deployed (`Deploy: N/A`). **Next:** `P4.7a`, then `P4.6b`, one at a time.
-
-**2026-12-23 · Tracks P, D, S, W · Closed `P4.6s1 · The signing tool, from the console to the job`.**
-
-- An operator prepares a run in the console, types a code of eight letters and digits into `ownrmm-cli sign` on their own PC, reads everything there and types a passphrase. One act signs for up to 100 PCs, and the console starts the jobs. **No PC checks a signature yet,** so nothing is protected by this.
-- The server never holds a key, never shows a secret, and gives no trust line away. Signing requests live in its memory for 30 minutes. Migration `0021` stores a tenant's key list, and each signed job's statement and sealed salt, which a trigger erases.
-- The reading of the rules found that an operator's own PC may be managed by the server it should not trust. The tool refuses to work beside the agent (SI-54, `Q-149`).
-- `P4.6s` is split: `P4.6s2` has the withdrawal (needs `P4.6b`), Windows 11, and a person timed with the guide (R-17).
-- Raised `Q-149` and `Q-150`, each with a default in use. New in the operator tool alone: `crossterm`. Not deployed. **Next:** `P4.6b` once `P4.4b` has landed, or `P4.7a`.

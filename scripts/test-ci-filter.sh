@@ -20,16 +20,16 @@ trap 'rm -rf "$SCRATCH"' EXIT
 cases=0
 failures=0
 
-# Turns true/false words (rust, server, agent, web, ops, installer) into the filter's output on one line. Few paths
-# start the installer job, so a list of five words means it does not start.
+# Turns true/false words (rust, server, agent, web, ops, installer, site) into the filter's output on one line. Few
+# paths start the installer job or name the site, so a list of five words means that neither is selected.
 as_output() {
-  local r s a w o i
-  read -r r s a w o i <<< "$1"
-  printf 'rust=%s server=%s agent=%s web=%s ops=%s installer=%s ' "$r" "$s" "$a" "$w" "$o" "${i:-false}"
+  local r s a w o i p
+  read -r r s a w o i p <<< "$1"
+  printf 'rust=%s server=%s agent=%s web=%s site=%s ops=%s installer=%s ' "$r" "$s" "$a" "$w" "${p:-false}" "$o" "${i:-false}"
 }
 
 # Expects the filter's answer for the given paths (the remaining arguments,
-# one path each) to be `rust server agent web ops installer`, written as true/false words.
+# one path each) to be `rust server agent web ops installer site`, written as true/false words.
 expect_jobs() {
   local label="$1" want="$2" got
   shift 2
@@ -47,7 +47,8 @@ expect_jobs() {
 }
 
 nothing="false false false false false"
-everything="true true true true true true"
+everything="true true true true true true true"
+site_only="false false false false false false true"
 
 # Prose: no job.
 expect_jobs "prose at the root" "$nothing" README.md BUILD.md AGENTS.md CONTRIBUTING.md LICENSE
@@ -82,10 +83,10 @@ expect_jobs "cargo's settings, where the Windows builds' static C runtime is" "t
 expect_jobs "a console source file" "false true false true false" web/src/routes/+page.svelte
 expect_jobs "the console's Node pin, which the workflow check reads too" "false true false true true" web/.node-version
 expect_jobs "the console's manifest, where the workflow check reads the pnpm pin" "false true false true true" web/package.json
-expect_jobs "the site's pins, which only the web gate reads" "false false false true false" site/.node-version site/package.json
+expect_jobs "the site's pins, which only the site's gate reads" "$site_only" site/.node-version site/package.json
 expect_jobs "the console's lockfile" "false true false true false" web/pnpm-lock.yaml
-expect_jobs "the public site" "false false false true false" site/src/routes/+page.svelte
-expect_jobs "a public site edit beside a console edit still starts server tests" "false true false true false" site/package.json web/src/app.css
+expect_jobs "the public site does not start the console's jobs" "$site_only" site/src/routes/+page.svelte
+expect_jobs "a public site edit beside a console edit still starts server tests" "false true false true false false true" site/package.json web/src/app.css
 expect_jobs "a repository script" "false false false false true" scripts/ci-filter.sh
 expect_jobs "the local Windows agent check and lab helper scripts" "false false false false true" scripts/check-windows-agent.sh scripts/lab-windows.sh
 expect_jobs "a deploy script" "false false false false true" deploy/update.sh
@@ -108,6 +109,8 @@ expect_jobs "the script the agent builds run" "false false true false true" scri
 expect_jobs "the PE import reader, which that build runs" "false false true false true" scripts/pe-imports.sh
 expect_jobs "the PE import reader's test, which only the ops job runs" "false false false false true" scripts/test-pe-imports.sh
 expect_jobs "the check of the test database's version, which each job with the service runs" "true true false false true" scripts/ci-postgres-version.sh
+expect_jobs "the installer of the browsers, which every job with browser tests runs" "false true false true true false true" scripts/ci-install-browsers.sh
+expect_jobs "that installer's test, which only the ops job runs" "false false false false true" scripts/test-ci-install-browsers.sh
 expect_jobs "that check's own test, which only the ops job runs" "false false false false true" scripts/test-ci-postgres-version.sh
 # Files outside crates/ that Rust code embeds: a test in the crate compares
 # each with the code, so the Rust gate answers for them too.
@@ -1081,26 +1084,87 @@ else
   echo "      got:    ${agent_condition//$'\n'/$'\n'              }"
 fi
 
-# A scheduled job must never establish the last passing push base. Keep
-# desktop coverage identical even though the triggers differ.
-ci="$ROOT/.github/workflows/ci.yml"
-mac="$ROOT/.github/workflows/macos.yml"
-desktop_steps() {
-  awk '/^  rust-desktop:/{job=1;next} job && /^  [^ ]/{exit} job && /^    steps:/{steps=1} steps && NF && $1 !~ /^#/' "$1"
-}
+# The filter compares a push with the last run of ci.yml that passed. A run on a
+# schedule would answer for commits no push run has judged, so the workflow has
+# none. No job runs on macOS: OwnRMM has nothing that runs there (Q-138).
 cases=$((cases + 1))
-if [[ -f "$mac" && "$(desktop_steps "$ci")" == "$(desktop_steps "$mac")" ]] && ! grep -Eq 'macos-latest|^  schedule:' "$ci" &&
-  grep -qx '    runs-on: windows-latest' "$ci" &&
-  grep -qx '    runs-on: macos-latest' "$mac" &&
-  grep -qx '  workflow_dispatch:' "$mac" && grep -qx '  schedule:' "$mac" &&
-  ! grep -Eq '^  push:|continue-on-error:' "$mac" &&
-  grep -Fq './scripts/ci-filter.sh --last-pass' "$ci" && grep -Fq 'actions/workflows/ci.yml/runs?' "$FILTER" &&
-  grep -Fq 'run: cargo test --workspace --locked' "$mac"; then
-  echo "ok    macOS runs separately from filtered push CI"
+if ! grep -REq '^[^#]*(macos-|schedule:)' "$ROOT/.github/workflows" &&
+  grep -Fq './scripts/ci-filter.sh --last-pass' "$ROOT/.github/workflows/ci.yml" &&
+  grep -Fq 'actions/workflows/ci.yml/runs?' "$FILTER"; then
+  echo "ok    push runs alone set the commit to compare with, and no job runs on macOS"
 else
   failures=$((failures + 1))
-  echo "FAIL  expected an independent nightly and manual macOS Rust gate"
+  echo "FAIL  push runs alone set the commit to compare with, and no job runs on macOS"
 fi
+
+# The site's gate compares the site's pins with the console's, so it starts for
+# either: a change to site/ alone names only `site`.
+cases=$((cases + 1))
+site_condition="$(awk '/^  site:/ { job = 1; next } job && /^  [^ ]/ { exit } job && sub(/^    if: /, "")' "$ROOT/.github/workflows/ci.yml")"
+if [[ "$site_condition" == "needs.filter.outputs.web == 'true' || needs.filter.outputs.site == 'true'" ]]; then
+  echo "ok    the site's gate starts for the console and for the site"
+else
+  failures=$((failures + 1))
+  echo "FAIL  the site's gate starts for the console and for the site; its condition is: $site_condition"
+fi
+
+# The Rust gate runs the same commands on Windows as on Linux, and no step of any
+# job may fail without failing its job.
+cases=$((cases + 1))
+windows_gate="$(awk '/^  rust-desktop:/ { job = 1; next } job && /^  [^ ]/ { exit } job && ($1 == "runs-on:" || $1 == "run:") { sub(/^ */, ""); print }' "$ROOT/.github/workflows/ci.yml")"
+want_windows_gate="runs-on: windows-latest
+run: ./scripts/ci-rust-toolchain.sh
+run: cargo clippy --workspace --all-targets --locked -- -D warnings
+run: cargo test --workspace --locked"
+if [[ "$windows_gate" == "$want_windows_gate" ]] && ! grep -REq '^[^#]*continue-on-error:' "$ROOT/.github/workflows"; then
+  echo "ok    the Rust gate on Windows runs clippy and the tests, and nothing may fail unseen"
+else
+  failures=$((failures + 1))
+  echo "FAIL  the Rust gate on Windows runs clippy and the tests, and nothing may fail unseen; it has:"
+  printf '      %s\n' "${windows_gate//$'\n'/$'\n'      }"
+fi
+
+# Two jobs share the console's browser projects out between runners. Each must
+# hold every project of web/playwright.config.ts exactly once, pass its share on,
+# and run the tests: a project no runner has would be tested nowhere.
+# Prints what is wrong with the job $1, which runs the command $2, in the workflow $3.
+project_gaps() {
+  local job="$1" command="$2" workflow="$3" body have want
+  body="$(awk -v job="  $job:" '$0 == job { inside = 1; next } inside && /^  [^ ]/ { exit } inside' "$workflow")"
+  want="$(perl -0ne 'print "$1\n" while /\bname:\s*["\x27]([^"\x27]*)/g' "$ROOT/web/playwright.config.ts" | sort)"
+  have="$(awk '/^        projects:$/ { list = 1; next } list && !/^          - / { exit } list { sub(/^ *- /, ""); gsub(/ /, "\n"); print }' <<< "$body" | sort)"
+  [[ -n "$want" ]] || echo "web/playwright.config.ts names no project"
+  [[ "$have" == "$want" ]] || echo "its runners have: ${have//$'\n'/ }; the projects are: ${want//$'\n'/ }"
+  # shellcheck disable=SC2016 # GitHub fills it in, not this shell.
+  grep -qxF '      OWNRMM_E2E_PROJECTS: ${{ matrix.projects }}' <<< "$body" || echo "it does not pass its projects on"
+  grep -qxF "        run: $command" <<< "$body" || echo "it does not run $command"
+  ! grep -Eq '^ *(exclude|include):' <<< "$body" || echo "it changes its list of projects"
+}
+for shared in "console-server:pnpm e2e:server" "web-browsers:pnpm e2e"; do
+  cases=$((cases + 1))
+  gaps="$(project_gaps "${shared%%:*}" "${shared#*:}" "$ROOT/.github/workflows/ci.yml")"
+  if [[ -z "$gaps" ]]; then
+    echo "ok    ${shared%%:*} runs every browser project once"
+  else
+    failures=$((failures + 1))
+    echo "FAIL  ${shared%%:*} runs every browser project once: $gaps"
+  fi
+  # The same job with one project taken away, and with one named twice.
+  for firefox in "" "          - firefox webkit"; do
+    cases=$((cases + 1))
+    awk -v job="  ${shared%%:*}:" -v firefox="$firefox" '
+      /^  [^ ]/ { inside = ($0 == job) }
+      inside && $0 == "          - firefox" { if (firefox != "") print firefox; next }
+      { print }
+    ' "$ROOT/.github/workflows/ci.yml" > "$SCRATCH/doctored.yml"
+    if [[ -n "$(project_gaps "${shared%%:*}" "${shared#*:}" "$SCRATCH/doctored.yml")" ]]; then
+      echo "ok    a wrong list of projects in ${shared%%:*} is seen"
+    else
+      failures=$((failures + 1))
+      echo "FAIL  a wrong list of projects in ${shared%%:*} is seen"
+    fi
+  done
+done
 
 # The workflow check, which the ops job runs, reads files outside scripts/:
 # the three pin files it compares the workflows with. Here it runs in a tree

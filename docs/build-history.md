@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P4.6s1`)
+
+**2026-12-23 · Tracks P, D, S, W · Closed `P4.6s1 · The signing tool, from the console to the job`.**
+
+- An operator prepares a run in the console, types a code of eight letters and digits into `ownrmm-cli sign` on their own PC, reads everything there and types a passphrase. One act signs for up to 100 PCs, and the console starts the jobs. **No PC checks a signature yet,** so nothing is protected by this.
+- The server never holds a key, never shows a secret, and gives no trust line away. Signing requests live in its memory for 30 minutes. Migration `0021` stores a tenant's key list, and each signed job's statement and sealed salt, which a trigger erases.
+- The reading of the rules found that an operator's own PC may be managed by the server it should not trust. The tool refuses to work beside the agent (SI-54, `Q-149`).
+- `P4.6s` is split: `P4.6s2` has the withdrawal (needs `P4.6b`), Windows 11, and a person timed with the guide (R-17).
+- Raised `Q-149` and `Q-150`, each with a default in use. New in the operator tool alone: `crossterm`. Not deployed. **Next:** `P4.6b` once `P4.4b` has landed, or `P4.7a`.
+
 ## Steps moved from `BUILD.md` on 2026-12-23 (`P4.7a`, `P4.4b1`)
 
 - [x] **P4.7a · Specify the protection floor** · Track P · Depends on: P4.6a (closed), P2.4 (closed)

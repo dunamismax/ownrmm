@@ -15,6 +15,10 @@ import { defineConfig, devices } from '@playwright/test';
 // it the origin serves files alone, and the tests that need a server are skipped and say so.
 // OWNRMM_E2E_STACK_REQUIRED=1 makes any such test that did not run and pass, in any project, a
 // failure: a skip is otherwise a pass. CI's job for these tests sets both.
+//
+// OWNRMM_E2E_PROJECTS names the browser projects of a run that has only some of them, separated by
+// spaces. CI shares the projects out between runners with it (.github/workflows/ci.yml), and each
+// runner's run is then judged by the projects it has (e2e/lib/server-reporter.ts).
 const port = Number(process.env.E2E_PORT ?? 4197);
 // `localhost` (not 127.0.0.1) so the server has a valid WebAuthn RP ID (`localhost`, OA-3)
 // and browsers allow passkey registration and sign-in over the local TLS origin.
@@ -35,6 +39,19 @@ const environment = Object.fromEntries(
 // The origin under test is the one this file describes, whatever a developer's shell exports.
 delete environment.OWNRMM_OPERATOR_UPSTREAM;
 delete environment.OWNRMM_OPERATOR_PROXY_SECRET;
+
+const allProjects = [
+	{ name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+	{ name: 'chromium-phone', use: { ...devices['Pixel 7'] } },
+	{ name: 'firefox', use: { ...devices['Desktop Firefox'] } },
+	{ name: 'webkit', use: { ...devices['Desktop Safari'] } },
+	{ name: 'webkit-phone', use: { ...devices['iPhone 14'] } }
+];
+const wanted = process.env.OWNRMM_E2E_PROJECTS?.split(' ');
+const unknown = wanted?.filter((name) => !allProjects.some((project) => project.name === name));
+if (unknown?.length) {
+	throw new Error(`OWNRMM_E2E_PROJECTS names no such browser project: '${unknown.join("', '")}'`);
+}
 
 export default defineConfig({
 	testDir: './e2e',
@@ -63,11 +80,5 @@ export default defineConfig({
 		gracefulShutdown: { signal: 'SIGTERM', timeout: stack ? 30_000 : 5_000 },
 		timeout: stack ? 900_000 : 60_000
 	},
-	projects: [
-		{ name: 'chromium', use: { ...devices['Desktop Chrome'] } },
-		{ name: 'chromium-phone', use: { ...devices['Pixel 7'] } },
-		{ name: 'firefox', use: { ...devices['Desktop Firefox'] } },
-		{ name: 'webkit', use: { ...devices['Desktop Safari'] } },
-		{ name: 'webkit-phone', use: { ...devices['iPhone 14'] } }
-	]
+	projects: allProjects.filter((project) => wanted?.includes(project.name) ?? true)
 });

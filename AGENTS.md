@@ -57,7 +57,7 @@ Use `D-n`, [docs/decisions.md](docs/decisions.md), and `Q-n` defaults rather tha
     - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked` (with a disposable `OWNRMM_TEST_DATABASE_URL`, `OWNRMM_TEST_DATABASE_REQUIRED=1` and `DATABASE_URL` unset); `./scripts/check-workspace.sh`; `./scripts/sqlx-prepare.sh --check` if SQL/migrations changed; `./scripts/check-windows-agent.sh` if `ownrmm-agent` or `ownrmm-agent-core` changed. Never mask exit codes with `| tail` without `pipefail`.
     - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy/test -p ownrmm-proto --all-targets --all-features --locked`, regenerate `web/src/lib/api/types.ts` ([§7](#7-commands)), run the web gate, fuzz changed decoders, and run the WebAuthn and signed-intent fixture `node` checks if fixtures/rules changed.
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`. If `web/scripts/`, Playwright config, or `@server` tests changed, run `pnpm e2e:server` in all five projects.
-    - **Deploy & CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, plus the test script for any check changed (`test-check-workspace.sh`, `test-check-workflows.sh`, `test-pe-machine.sh`, `test-pe-imports.sh`, `test-ci-postgres-version.sh`, `test-lab-windows.sh`). New root files, directories, embedded Rust inputs, CI scripts, or `check-workflows.sh` inputs must have rules in `scripts/ci-filter.sh`. For Caddy fragment edits, build `site/` and run `deploy/site/try-fragment.sh`.
+    - **Deploy & CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, plus the test script for any check changed (`test-check-workspace.sh`, `test-check-workflows.sh`, `test-pe-machine.sh`, `test-pe-imports.sh`, `test-ci-postgres-version.sh`, `test-ci-install-browsers.sh`, `test-lab-windows.sh`). New root files, directories, embedded Rust inputs, CI scripts, or `check-workflows.sh` inputs must have rules in `scripts/ci-filter.sh`. For Caddy fragment edits, build `site/` and run `deploy/site/try-fragment.sh`.
     - **Docs/prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/`, `licenses/`):** no suite required, except `docs/spec/multi-tenancy.md` (`cargo test -p ownrmm-server --locked`) and `docs/design.md` (`pnpm test` in `web/`).
   - **Windows code is judged on Windows:** run `./scripts/check-windows-agent.sh` locally first. For fast native feedback use the [Windows development VM](crates/ownrmm-agent/AGENTS.md#native-windows-tests). Prove via CI Windows jobs and Windows 10/11/Server lab VMs before ticking done.
 - **Stage explicit paths (`git commit -- <paths>`)** — never `git add -A`. Verify `git status` shows no stray files, build outputs, secrets, or `artifacts/`. Messages: imperative summary + concise body naming the `BUILD.md` step; **zero AI attribution**.
@@ -132,7 +132,7 @@ shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh
 actionlint
 ./scripts/check-workflows.sh && ./scripts/test-check-workflows.sh
 ./scripts/test-ci-filter.sh && ./scripts/test-lab-windows.sh
-./scripts/test-pe-machine.sh && ./scripts/test-pe-imports.sh && ./scripts/test-ci-postgres-version.sh
+./scripts/test-pe-machine.sh && ./scripts/test-pe-imports.sh && ./scripts/test-ci-postgres-version.sh && ./scripts/test-ci-install-browsers.sh
 git diff --name-only origin/main | ./scripts/ci-filter.sh
 gh run list --limit 3 && gh run view <run-id> --log-failed
 ```
@@ -143,15 +143,18 @@ gh run list --limit 3 && gh run view <run-id> --log-failed
 | --- | --- | --- |
 | Path filter | Always | `test-ci-filter.sh`, then `ci-filter.sh --last-pass` |
 | Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `check-workflows.sh`, script tests |
-| Rust gate (Linux) | `rust` | `fmt`, clippy, workspace tests on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), `ownrmm-proto --all-features`, `sqlx-prepare.sh --check`, `check-workspace.sh` + test |
+| Rust gate (Linux) | `rust` | `fmt`, clippy, workspace tests on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), `ownrmm-proto --all-features`, `sqlx-prepare.sh --check` |
+| Workspace rules | `rust` | `check-workspace.sh` and its test, beside the Linux gate because they compile nothing |
 | Rust gate (Windows) | `rust` | Workspace clippy and tests |
-| Rust gate (macOS) | Independent `macos.yml`, nightly 08:17 UTC or manual | Same steps as Windows. Check this workflow separately for failures. |
 | Agent build (3 Windows matrices) | `agent` (also `installer/windows/msi/`, `install.ps1`, `uninstall.ps1` and the proof) | `ci-agent-build.sh`: `+crt-static` release build, probe, PE header/import checks, artifact upload, dynamic-CRT negative test. On x64 and native ARM64 also: builds the installer package twice and compares, `check.ps1` (with Microsoft's rules on x64), `lifecycle.ps1` with a newer build, and on x64 the token's proof with the package. Uploads the unsigned MSI (`P4.4b1`) |
 | Installer input proof | `installer` (`installer/windows/provisioning-proof/`) | On a Windows runner of its own: `prove.ps1` installs packages that carry a random marker and searches the runner for it (`P4.4a`) |
-| Console against a real server | `server` (backend or console, excludes site-only) | Builds `ownrmm-server`, `ownrmm-cli`, `web/`; cached Playwright browsers; 5-browser `pnpm e2e:server` (`OWNRMM_E2E_STACK_REQUIRED=1`) |
-| Web gate | `web` | `check`, `lint`, `test`, `build`, cached 5-browser `pnpm e2e` for `web/` + `site/`, `site/` pin parity |
+| Console against a real server | `server` (backend or console, excludes site-only) | Builds `ownrmm-server`, `ownrmm-cli`, `web/`; cached Playwright browsers; 5-browser `pnpm e2e:server` (`OWNRMM_E2E_STACK_REQUIRED=1`), shared out between four runners |
+| Web gate | `web` | `check`, `lint`, `test`, `build` for `web/` |
+| Console in the browser | `web` | 5-browser `pnpm e2e` for `web/`, shared out between three runners |
+| Site gate | `web` or `site` (`site/` alone starts only this) | `site/` pin parity, `check`, `lint`, `test`, `build`, 5-browser `pnpm e2e` for `site/` |
 
 - **PostgreSQL digest bumps:** verify `postgres:18` via `docker buildx imagetools inspect` and `docker-library/official-images`, confirm `postgres --version` in container, and update both image lines in `.github/workflows/ci.yml` together (`scripts/ci-postgres-version.sh` enforces exact parity).
+- **Browser projects are shared out between runners** by `matrix.projects`, which reaches Playwright as `OWNRMM_E2E_PROJECTS`. A new project in `web/playwright.config.ts` must join both lists in `ci.yml` (`test-ci-filter.sh` fails until it does).
 - **New CI jobs:** pin actions by 40-char SHA (`# vX.Y.Z`) and images by digest (`# X.Y`), add rules to `scripts/ci-filter.sh`, and update the table above.
 
 ## 8. Conventions and invariants

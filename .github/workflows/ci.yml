@@ -1,5 +1,6 @@
-# The checks every push to main gets. AGENTS.md section 4 lists the same gates
-# for a developer's machine; macos.yml runs the macOS gate separately.
+# The checks every push to main gets, and the only workflow. AGENTS.md section 4
+# lists the same gates for a developer's machine. The server runs on Linux and
+# the agent on Windows, so those are the systems the jobs run on.
 #
 # The first job is the path filter (scripts/ci-filter.sh). It compares the push
 # with the commit of the last run that passed, so a failure is not forgotten by
@@ -23,8 +24,10 @@ on:
 permissions:
   contents: read
 
-# Runs are never cancelled: each one answers for the commits since the last run
-# that passed, and a cancelled run would leave that answer missing.
+# A push neither cancels nor replaces a run in progress, so every pushed commit
+# gets an answer of its own. If a run is cancelled or times out all the same,
+# nothing is lost: only a run that passed moves the commit the filter compares
+# with, so the next run answers for those changes too.
 
 defaults:
   run:
@@ -47,6 +50,7 @@ jobs:
       server: ${{ steps.decide.outputs.server }}
       agent: ${{ steps.decide.outputs.agent }}
       web: ${{ steps.decide.outputs.web }}
+      site: ${{ steps.decide.outputs.site }}
       ops: ${{ steps.decide.outputs.ops }}
       installer: ${{ steps.decide.outputs.installer }}
     steps:
@@ -113,6 +117,9 @@ jobs:
 
       - name: Test the check of the test database's version
         run: ./scripts/test-ci-postgres-version.sh
+
+      - name: Test the installer of the browsers offline
+        run: ./scripts/test-ci-install-browsers.sh
 
   rust-linux:
     name: Rust gate (Linux)
@@ -196,6 +203,27 @@ jobs:
           ./scripts/ci-install-sqlx-cli.sh
           ./scripts/sqlx-prepare.sh --check
 
+  # Part of the Rust gate, on a runner of its own: it compiles nothing, so it
+  # does not have to wait for the job that does.
+  rust-rules:
+    name: Workspace rules
+    needs: filter
+    if: needs.filter.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain that rust-toolchain.toml pins
+        run: ./scripts/ci-rust-toolchain.sh
+
+      # The check reads the manifests of every crate, and its test works offline.
+      - name: Fetch the crates that Cargo.lock names
+        run: cargo fetch --locked
+
       - name: The dependency walls and workspace rules
         run: ./scripts/check-workspace.sh
 
@@ -258,7 +286,7 @@ jobs:
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 40
     env:
       TARGET: ${{ matrix.target }}
       # Where this runner's processor can run what it built, the agent is also packed into its installer package, and the
@@ -404,12 +432,24 @@ jobs:
   # and `pnpm e2e:server` puts them behind one local origin over TLS
   # (web/scripts/serve-stack.js) in all five browser projects. It starts when
   # either side changed, since the tests are about the two together.
+  #
+  # The projects are shared out between runners, each with a server and a
+  # database of its own. scripts/test-ci-filter.sh fails unless the lists below
+  # hold every project of web/playwright.config.ts exactly once.
   console-server:
-    name: Console against a real server
+    name: Console against a real server (${{ matrix.projects }})
     needs: filter
     if: needs.filter.outputs.server == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        projects:
+          - chromium chromium-phone
+          - firefox
+          - webkit
+          - webkit-phone
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     services:
       postgres:
         # The Rust gate's image, and the same line: the comment there says where
@@ -434,6 +474,7 @@ jobs:
       # proved nothing, so a test that needs a server and did not run and pass,
       # in any project, is a failure in this job (web/e2e/lib/server-reporter.ts).
       OWNRMM_E2E_STACK_REQUIRED: "1"
+      OWNRMM_E2E_PROJECTS: ${{ matrix.projects }}
     steps:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -506,9 +547,25 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ hashFiles('web/pnpm-lock.yaml') }}
 
+      # The fonts and libraries the browsers need come from Ubuntu's mirrors, which are slow at times. The
+      # packages of an earlier run are kept, and saved again when one of them was new.
+      - name: Restore the system packages the browsers need
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ownrmm-apt
+          key: ${{ runner.os }}-browser-packages-${{ github.run_id }}
+          restore-keys: ${{ runner.os }}-browser-packages-
+
       - name: Install the browsers
-        working-directory: web
-        run: pnpm exec playwright install --with-deps
+        id: browsers
+        run: ./scripts/ci-install-browsers.sh web
+
+      - name: Keep the system packages the browsers need
+        if: steps.browsers.outputs.new-packages == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ownrmm-apt
+          key: ${{ runner.os }}-browser-packages-${{ github.run_id }}
 
       # The log ends with one line for each test that needs a server, in each
       # project, and the step fails if one of them did not run and pass.
@@ -528,12 +585,13 @@ jobs:
             tail -n 200 "$log"
           done
 
+  # The console: everything that needs no browser.
   web:
     name: Web gate
     needs: filter
     if: needs.filter.outputs.web == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     defaults:
       run:
         shell: bash
@@ -580,22 +638,133 @@ jobs:
       - name: pnpm build
         run: pnpm build
 
+  # The console's browser tests, against files alone: no server is behind them.
+  # The projects are shared out between runners, as above, and
+  # scripts/test-ci-filter.sh holds these lists to the same rule.
+  web-browsers:
+    name: Console in the browser (${{ matrix.projects }})
+    needs: filter
+    if: needs.filter.outputs.web == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        projects:
+          - chromium chromium-phone
+          - firefox
+          - webkit webkit-phone
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+        working-directory: web
+    env:
+      OWNRMM_E2E_PROJECTS: ${{ matrix.projects }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pnpm that packageManager pins
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: web/package.json
+
+      - name: Install the Node.js that .node-version pins
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: web/.node-version
+          cache: pnpm
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            site/pnpm-lock.yaml
+
+      - name: Check the installed versions are the pinned ones
+        run: |
+          node_want="v$(tr -d '[:space:]' < .node-version)"
+          pnpm_want="$(sed -n 's/.*"packageManager": *"pnpm@\([^"+]*\).*/\1/p' package.json)"
+          echo "node $(node --version) (pinned $node_want), pnpm $(pnpm --version) (pinned $pnpm_want)"
+          [[ -n "$pnpm_want" && "$(node --version)" == "$node_want" && "$(pnpm --version)" == "$pnpm_want" ]]
+
+      - name: pnpm install
+        run: pnpm install --frozen-lockfile
+
+      - name: pnpm build
+        run: pnpm build
+
       - name: Cache Playwright browsers
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-${{ hashFiles('web/pnpm-lock.yaml') }}
 
+      # The fonts and libraries the browsers need come from Ubuntu's mirrors, which are slow at times. The
+      # packages of an earlier run are kept, and saved again when one of them was new.
+      - name: Restore the system packages the browsers need
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ownrmm-apt
+          key: ${{ runner.os }}-browser-packages-${{ github.run_id }}
+          restore-keys: ${{ runner.os }}-browser-packages-
+
       - name: Install the browsers
-        run: pnpm exec playwright install --with-deps
+        id: browsers
+        working-directory: .
+        run: ./scripts/ci-install-browsers.sh web
+
+      - name: Keep the system packages the browsers need
+        if: steps.browsers.outputs.new-packages == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ownrmm-apt
+          key: ${{ runner.os }}-browser-packages-${{ github.run_id }}
 
       - name: pnpm e2e
         run: pnpm e2e
 
+  # The public site (site/). It shares nothing with the console but its pins, so
+  # a change to the site alone starts this job and none of the console's.
+  site:
+    name: Site gate
+    needs: filter
+    if: needs.filter.outputs.web == 'true' || needs.filter.outputs.site == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: site
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pnpm that packageManager pins
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: site/package.json
+
+      - name: Install the Node.js that .node-version pins
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: site/.node-version
+          cache: pnpm
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            site/pnpm-lock.yaml
+
+      - name: Check the installed versions are the pinned ones
+        run: |
+          node_want="v$(tr -d '[:space:]' < .node-version)"
+          pnpm_want="$(sed -n 's/.*"packageManager": *"pnpm@\([^"+]*\).*/\1/p' package.json)"
+          echo "node $(node --version) (pinned $node_want), pnpm $(pnpm --version) (pinned $pnpm_want)"
+          [[ -n "$pnpm_want" && "$(node --version)" == "$node_want" && "$(pnpm --version)" == "$pnpm_want" ]]
+
       # The public site (site/) pins the same Node, pnpm and packages as the console, in files of
       # its own, and passes the same gate.
       - name: The site pins what the console pins
-        working-directory: site
         run: |
           cmp .node-version ../web/.node-version
           cmp pnpm-workspace.yaml ../web/pnpm-workspace.yaml
@@ -604,26 +773,47 @@ jobs:
           deps() { awk '/"devDependencies"/ { inside = 1; next } inside && /}/ { exit } inside' "$1"; }
           diff <(deps package.json) <(deps ../web/package.json)
 
-      - name: pnpm install (site)
-        working-directory: site
+      - name: pnpm install
         run: pnpm install --frozen-lockfile
 
-      - name: pnpm check (site)
-        working-directory: site
+      - name: pnpm check
         run: pnpm check
 
-      - name: pnpm lint (site)
-        working-directory: site
+      - name: pnpm lint
         run: pnpm lint
 
-      - name: pnpm test (site)
-        working-directory: site
+      - name: pnpm test
         run: pnpm test
 
-      - name: pnpm build (site)
-        working-directory: site
+      - name: pnpm build
         run: pnpm build
 
-      - name: pnpm e2e (site)
-        working-directory: site
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('web/pnpm-lock.yaml') }}
+
+      # The fonts and libraries the browsers need come from Ubuntu's mirrors, which are slow at times. The
+      # packages of an earlier run are kept, and saved again when one of them was new.
+      - name: Restore the system packages the browsers need
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ownrmm-apt
+          key: ${{ runner.os }}-browser-packages-${{ github.run_id }}
+          restore-keys: ${{ runner.os }}-browser-packages-
+
+      - name: Install the browsers
+        id: browsers
+        working-directory: .
+        run: ./scripts/ci-install-browsers.sh site
+
+      - name: Keep the system packages the browsers need
+        if: steps.browsers.outputs.new-packages == 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ownrmm-apt
+          key: ${{ runner.os }}-browser-packages-${{ github.run_id }}
+
+      - name: pnpm e2e
         run: pnpm e2e
