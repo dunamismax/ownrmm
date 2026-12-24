@@ -214,6 +214,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for area-specific pitfa
 - **Timing tests under load:** record load average, but rule out real races before blaming flake.
 - **Clippy `expect`/`unwrap` exemption** covers `#[test]` and `#[cfg(test)]` only; helper functions in `tests/*.rs` need `#![expect(clippy::expect_used, reason = "...")]`.
 - **Limit tests must exceed the limit:** assert fixture size (`P0.5`).
+- **A file name in a test must be allowed on Windows** (`P4.6b2`): no control character below U+0020 and none of `< > : " / \ | ? *`. `check-windows-agent.sh` compiles for Windows and does not run the tests of the other crates.
 - **macOS `sed` != GNU `sed`:** avoid `0,/re/`, `\n` replacements, or one-line `c\` in cross-platform scripts; use `awk` or `perl -0pe`.
 - **Stand-in crates in `test-check-workspace.sh`** break once a crate becomes a real dependency (the test uses the real crate when pinned).
 - **A new request on an existing page breaks the older mocked browser tests** (`P4.6s1`): a mock that does not answer it gives a 502. Run the whole Chromium suite, not only the new file.

@@ -554,14 +554,16 @@ fn si_96_what_a_browser_has_put_into_the_folder_neither_stops_the_tool_nor_reach
         does.extend([Does::Types("all"), Does::Types("0"), Does::Types("1"), Does::Hides(PASSPHRASE)]);
         leave(&folder, &stick, does)
     };
-    fs::write(stick.join("trust-changes-\u{1b}[2Jx.json"), [0xff, 0xfe]).expect("written");
+    // Windows allows no Esc in a name. U+009B begins the same commands to a terminal, and U+202E turns the text around.
+    let hostile = stick.join("trust-changes-\u{9b}2J\u{202e}x.json");
+    fs::write(&hostile, [0xff, 0xfe]).expect("written");
     fs::create_dir(stick.join("trust-changes-folder.json")).expect("a folder");
     let (screen, end) = run();
     assert_eq!(end, Ok(()), "{}", screen.text());
-    assert!(screen.text().contains("trust-changes-<U+001B>[2Jx.json holds no changes"));
-    assert!(!screen.text().contains('\u{1b}'));
+    assert!(screen.text().contains("trust-changes-<U+009B>2J<U+202E>x.json holds no changes"));
+    assert!(!screen.text().contains(['\u{9b}', '\u{202e}']));
     // A file with the name that the next one would get is never written over.
-    fs::remove_file(stick.join("trust-changes-\u{1b}[2Jx.json")).expect("removed");
+    fs::remove_file(&hostile).expect("removed");
     fs::remove_file(stick.join(format!("trust-changes-{}.json", NOW / 1000))).expect("removed");
     fs::write(stick.join(format!("trust-changes-{}.json", NOW / 1000)), "mine").expect("written");
     let (_, end) = run();
