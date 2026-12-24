@@ -14,6 +14,7 @@ use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone, Welcome};
 use ownrmm_proto::encoding::{Arch, Id, OsFamily, Sha256Hex, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
 use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
+use ownrmm_proto::intent::TrustAnchor;
 use ownrmm_proto::inventory::{
     AccountSource, AccountsInventory, ActivationStatus, AdapterKind, AdapterStatus, BiosInfo,
     BitLockerConversionStatus, BitLockerLockStatus, BitLockerProtectionStatus, BitLockerVolume, CpuInfo, DirectoryJoin,
@@ -53,8 +54,9 @@ use crate::patch::{
     RawSearch, RawWork, ScanRequest, WorkOrder, WorkRequest,
 };
 use crate::retry::MeteredState;
-use crate::store::{SpooledOutputChunk, VerifiedPolicy};
+use crate::store::{SpooledOutputChunk, StoreError, VerifiedPolicy, write_atomic};
 use crate::transport::{EnrollResult, TransportError};
+use crate::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
 use crate::uninstall::{LocalUninstallAction, LocalUninstallRequest};
 use crate::ws::WsError;
 
@@ -968,6 +970,9 @@ impl EventLog for RecordingLog {
 // Simulated Driver (`AgentDriver`)
 // ---------------------------------------------------------------------------------------------------------
 
+/// Where [`SimulatedDriver`] keeps what a real agent has in its configuration about signed-script mode.
+pub const SIMULATED_TRUST_TEXT: &str = "trust.text";
+
 /// Unprivileged simulated [`AgentDriver`] for running [`crate::agent::AgentLoop`] on any operating system.
 pub struct SimulatedDriver {
     /// Fault-injecting in-memory storage.
@@ -1008,8 +1013,14 @@ pub struct SimulatedDriver {
     pub enrollment_token: Option<EnrollmentToken>,
     /// Something holds the token's file open: it is there and cannot be read.
     pub enrollment_token_unreadable: bool,
-    /// An installer's input that was left behind, gone after `erase_leftover_input` (`PK-14`).
+    /// An installer's input that was left behind, gone after `finish_installation` (`PK-14`).
     pub leftover_input: bool,
+    /// What an administrator asks for next (`SI-57`).
+    pub trust_requests: VecDeque<LocalTrustRequest>,
+    /// The answers, in the order they were given.
+    pub trust_answers: Vec<LocalTrustOutcome>,
+    /// The machine's name cannot be read (`SI-64`).
+    pub name_unreadable: bool,
     /// Every policy enforcement pass executed by the agent loop.
     pub enforced_policies: Vec<EnforcementReport>,
     /// Pending machine resume flag (`PR-53`, `PR-146`).
@@ -1135,6 +1146,9 @@ impl SimulatedDriver {
             enrollment_token: None,
             enrollment_token_unreadable: false,
             leftover_input: false,
+            trust_requests: VecDeque::new(),
+            trust_answers: Vec::new(),
+            name_unreadable: false,
             enforced_policies: Vec::new(),
             resume_pending: Arc::new(AtomicBool::new(false)),
             wsc_change_pending: Arc::new(AtomicBool::new(false)),
@@ -1497,6 +1511,44 @@ impl AgentDriver for SimulatedDriver {
         self.hostname.clone()
     }
 
+    fn own_name(&self) -> Option<String> {
+        (!self.name_unreadable).then(|| self.hostname.clone())
+    }
+
+    fn trust_text(&self) -> TrustText {
+        match self.storage.read_file(SIMULATED_TRUST_TEXT, 1024) {
+            Ok(text) if text == b"unsigned" => TrustText::Unsigned,
+            Ok(text) => TrustText::Line(String::from_utf8(text).unwrap_or_default()),
+            Err(StorageError::NotFound) => TrustText::Absent,
+            Err(_) => TrustText::Line(String::new()),
+        }
+    }
+
+    fn set_trust_text(&self, text: &TrustText) -> Result<(), StorageError> {
+        let bytes = match text {
+            TrustText::Absent => {
+                return match self.storage.remove_file(SIMULATED_TRUST_TEXT) {
+                    Err(StorageError::NotFound) => Ok(()),
+                    result => result,
+                };
+            }
+            TrustText::Unsigned => b"unsigned".as_slice(),
+            TrustText::Line(line) => line.as_bytes(),
+        };
+        write_atomic(&self.storage, SIMULATED_TRUST_TEXT, bytes, self.rng.as_ref()).map_err(|error| match error {
+            StoreError::Storage(error) => error,
+            _ => StorageError::Io(std::io::ErrorKind::Other),
+        })
+    }
+
+    fn take_local_trust_request(&mut self) -> Option<LocalTrustRequest> {
+        self.trust_requests.pop_front()
+    }
+
+    fn answer_local_trust_request(&mut self, _request_id: &Id, outcome: LocalTrustOutcome) {
+        self.trust_answers.push(outcome);
+    }
+
     fn os_info(&self) -> OsInfo {
         self.os_info.clone()
     }
@@ -1557,7 +1609,7 @@ impl AgentDriver for SimulatedDriver {
         self.enrollment_token = None;
     }
 
-    fn erase_leftover_input(&mut self) {
+    fn finish_installation(&mut self, _in_force: Option<&TrustAnchor>) {
         self.leftover_input = false;
     }
 

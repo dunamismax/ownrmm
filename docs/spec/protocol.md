@@ -649,7 +649,7 @@ An agent updates on its own schedule, and a laptop can be off for months. An old
 
 - **PR-120.** The protocol version is the number in the WebSocket subprotocol (PR-42). It changes only when a peer that follows this document could no longer talk to a peer that follows the new one.
 - **PR-121.** Within a version, a change is compatible when an older peer still works: a new optional member, a new frame type sent only to a peer that announced the feature, a new capability name, a new `error` code that an older peer may treat as `internal`, a limit that only the server lowers.
-- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines eight features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187), `patch.v1` (PR-191) and `terminal.v1` (PR-196).
+- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines nine features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187), `patch.v1` (PR-191), `terminal.v1` (PR-196) and `signed-mode.v1` (PR-200).
 - **PR-123.** The server speaks every protocol version that any enrolled, unrevoked device last connected with. Ending support for a version is the owner's decision, and the console shows which devices it would strand before it is made.
 - **PR-124.** Enrollment (`POST /v1/agent/enroll`) is versioned by its path and its purpose string. A change that an older agent could not follow gets a new path.
 
@@ -663,7 +663,7 @@ These are named here so that v1 leaves room for them. Each is specified, as a fe
 | Compliance and drift reports | `P2.1`, `P2.4a` | compiled and source policy document format in `P2.1a` (PR-168 to PR-172); feature `policy.report.v1` (`policy.report`, `policy.report_ack`) and policy delivery/ack state machine in `P2.4a` (PR-173 to PR-177) |
 | Metrics beyond the heartbeat | `P2.6` | bounded Windows Event Log checkpoints specified in `P2.6c` as feature `event-log.v1` (`event_log.report`, `event_log.report_ack`; PR-178 to PR-181 and [alerting.md](alerting.md), `AL-12`) |
 | Interactive terminal | `P4.3` | specified in `P4.3a` as feature `terminal.v1` (PR-196 to PR-199 and [terminal.md](terminal.md)); no transcript is kept (Q-11) |
-| Signed-script mode | `P4.6` | the payloads and the check, specified in `P4.6a` ([signed-intent.md](signed-intent.md), `SI-n`). Their frames come with `P4.6b` and `P4.6c` |
+| Signed-script mode | `P4.6` | the payloads and the check, specified in `P4.6a` ([signed-intent.md](signed-intent.md), `SI-n`). Their frames come with `P4.6b1` and `P4.6c` |
 | Update rollout and rollback | `P4.5` | the manifest and its checks (section 13) |
 
 - **PR-143.** Two requirements bind signed-script mode before `P4.6` specifies the rest, because without them the mode protects nothing (D-13):
@@ -1518,10 +1518,40 @@ Paired with [terminal.md](terminal.md) (`RT-1` to `RT-50`), which says what ever
 
 ## Signed intent · 2026-12-23 (`P4.6a`)
 
-[signed-intent.md](signed-intent.md) (`SI-1` to `SI-42`) says what an operator signs, what a PC in signed-script mode checks, and what is refused there. It adds two purposes to PR-22 and **no frame, no feature and no member of a frame**: `P4.6b` and `P4.6c` add those, each with a feature name (PR-122). The types and the checks are in `ownrmm_proto::intent`, and nothing calls them yet.
+[signed-intent.md](signed-intent.md) (`SI-1` to `SI-42`) says what an operator signs, what a PC in signed-script mode checks, and what is refused there. It adds two purposes to PR-22 and **no frame, no feature and no member of a frame**: `P4.6b1` and `P4.6c` add those, each with a feature name (PR-122). The types and the checks are in `ownrmm_proto::intent`.
 
 *What it changed here.* PR-12, PR-22, PR-26, PR-53, PR-143, PR-151, PR-152 and PR-157 each gained a sentence or a row, because a reader found that they said something else (Q-87). PR-143's second requirement is met by SI-15 and SI-16, and its question about secret values by a salted commitment (SI-18). What a statement does not bind is `created_ms`, on which no decision of the mode depends.
 
 ## The protection floor · 2026-12-23 (`P4.7a`)
 
 [protection-floor.md](protection-floor.md) (`PF-1` to `PF-27`) says which policy a PC in signed-script mode refuses, and what an operator signs to lower a PC's protection, remove its agent or restart it. It adds one purpose to PR-22 and **no frame, no feature, no member of a frame and no reason of `policy.ack`**: `P4.7b` adds those, with a feature name (PR-122). PR-93 to PR-95 each gained a clause for that mode. `agent.uninstall` (PR-183) and the restart job of WU-93 carry a statement there once `P4.7b` has built it. Outside the mode nothing changes.
+
+## Trust on the PC · 2026-12-23 (`P4.6b1`)
+
+Paired with [signed-intent.md](signed-intent.md) (SI-4 to SI-14, SI-21, SI-38, SI-56 to SI-64), which says what each value means and what a PC checks. No frame of version 1 changes. **Nothing here lets the server put a PC in the mode, take it out, or choose whom it trusts.** The server carries what a key it does not have has signed, and the PC judges it.
+
+- **PR-200.** *Feature `signed-mode.v1` (PR-122, PR-149).*
+  1. It depends on no other feature. An agent announces it whether or not its PC is in the mode.
+  2. Neither side sends a `trust.*` frame unless both announced it. A receiver that reads one when it is not in force, or before `hello` (PR-58), answers `error` with `not_allowed` and does nothing else with it.
+  3. **What a PC enforces does not depend on the feature.** A PC in the mode beside an old server gets no key list, and refuses what it would refuse anyway. An old agent beside a new server reports nothing, and is shown as `unknown` (SI-38).
+
+- **PR-201.** *What the server carries.* Each frame has one member, an envelope (PR-23), and the server reads nothing into it that the PC should believe:
+
+  | Frame, server → agent | Member | Judged by |
+  | --- | --- | --- |
+  | `trust.keys` | `key_list`: the tenant's key list | SI-13 |
+  | `trust.change` | `change`: a `leave` or a `replace_root` | SI-7 |
+  | `trust.withdraw` | `withdrawal`: a statement that is taken back | SI-21 |
+
+  The agent answers each with `trust.ack`, whose `re` is the frame's `seq`: `{"accepted", "reason", "detail"}`. `accepted` is a boolean. `reason` is there exactly when it is `false`, and `detail` only beside a reason. Both are 1 to 32 characters from `a-z` and `_`. The reasons are the names of SI-30, `stale_serial`, and three more: `not_in_mode`; `no_record`, for a record that cannot be read; and `not_stored`, when the record could not be written. A reader takes any name of that form, so a later reason needs no feature. The list that the PC holds already is accepted again. A trust change that was carried out cannot be told from a wrong one when it comes again, so the server goes by `change_serial` (PR-202). A refusal carries no byte of what was refused.
+  - *When.* The server sends the tenant's newest list right after `hello` and before any `job.offer`, **and looks again at every `trust.report`** and whenever a new list is stored. It sends it unless the PC's last report shows that it holds that list or a newer one, that it is not in the mode, or that it trusts another root key or tenant. One that has ended by the server's clock is not sent. While a list is on its way and not answered, it sends no second one. It tries again 10 minutes later when no answer has come, and after `no_time`, `not_stored`, `signed_in_future` or `expired`, which can pass. After any other refusal it waits for the next report or connection. `P4.6b2` says when it sends a trust change, and `P4.6s2` when it sends a withdrawal.
+
+- **PR-202.** *`trust.report` (agent → server, no `re`).* The agent sends it right after `hello` on each connection, and again when anything in it changes. It is not answered. If the server cannot store it, it closes with `1001`, and the next connection brings it again. Unknown members are ignored (PR-12), and `null` is refused for a known one.
+
+  | Member | Value |
+  | --- | --- |
+  | `state` | `none` (it holds no anchor), `unreadable` (SI-9, item 2) or `anchor` |
+  | `anchor` | with `anchor` only: `{"tenant_id", "root", "list_serial", "list_expires_ms", "mark_ms", "enforces"}`. `root` is the 32 bytes of the root public key. The two about the list are both there or both absent. `mark_ms` is the mark of SI-5, 0 when there is none, so that a clock that was wrong when the PC joined can be seen. `enforces` has at most 8 names, each 1 to 32 characters from `a-z`, `0-9`, `.` and `-`, in ascending order, none twice |
+  | `change_serial` | the highest serial of a trust change that the PC has accepted, 0 to 2^53 − 1. Absent with `unreadable` |
+
+  A report is the PC's word about itself, as `hello` is (PR-66). The server uses it to decide what to show and what to send, and never to decide what a PC may be sent to run.

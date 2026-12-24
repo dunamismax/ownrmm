@@ -15,6 +15,7 @@ use ownrmm_proto::channel::{
     decode_agent_frame,
 };
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, Sha256Hex, Version};
+use ownrmm_proto::intent::TrustAnchor;
 use ownrmm_proto::job::{
     AckReason, AgentJobState, FullOffer, Interpreter, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult,
     Reminder, START_GRANT_FEATURE, Script, StartFacts, StartGrant, StartNonce, StartRefusal, StartRefusalReason,
@@ -40,6 +41,7 @@ use crate::store::{AgentStore, IdentityState, SpoolLimits, SpooledOutputChunk, s
 use crate::tests::pki::TestCa;
 use crate::tls::TlsTrust;
 use crate::transport::{AgentOrigin, Resolver, TransportConfig, TransportError};
+use crate::trust::{LocalTrustAction, LocalTrustOutcome, LocalTrustRequest};
 use crate::ws::{WsError, compute_accept_key};
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1767,6 +1769,44 @@ fn p1_11_pr_195_pr_112_a_running_script_holds_the_agents_waits_to_a_minute() {
     assert_eq!(agent.store().journal().get(&job_id).map(|e| e.state), Some(AgentJobState::Finished));
     let after = offline_wait(&mut agent, &mut driver);
     assert!((450_000..=900_000).contains(&after), "the normal wait after the script: {after}");
+}
+
+#[test]
+fn si_60_a_script_that_runs_when_the_pc_joins_goes_on_to_its_end() {
+    let mut driver = SimulatedDriver::new(1113);
+    enroll_driver(&driver, &test_id(0x71), 0x71);
+    let mut agent =
+        AgentLoop::open(AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0)), &driver).expect("open");
+    let base = 1_760_600_000_000;
+    let job_id = test_id(0x72);
+    driver.processes.push_plan(SimulatedProcessPlan::Run {
+        output: Vec::new(),
+        exit_after_ms: Some(300_000),
+        exit: ProcessExit::Exited(0),
+    });
+    let mut online = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let mut sess =
+        MockJobSession::new(MockServerCore::new(), Arc::clone(&driver.clock), base, Arc::new(AtomicBool::new(true)));
+    sess.enqueue_offer(FullOffer { timeout_s: 3_600, ..make_offer(job_id.clone(), base - 1_000, base + 600_000) });
+    sess.scripted_idle.push_back(IdleAction::Recv(ScriptedRecv::Closed { code: Some(1006), reason: String::new() }));
+    online.push_custom_session(make_welcome(base, 60, true), Box::new(sess));
+    agent.step(&mut driver, &mut online);
+    assert_eq!((driver.processes.launch_count_for(&job_id), driver.processes.active_count()), (1, 1));
+
+    let root = SigningKey::from_seed(KeyFamily::TenantRoot, &[1; 32]).public_key();
+    driver.trust_requests.push_back(LocalTrustRequest {
+        request_id: test_id(0x73),
+        action: LocalTrustAction::Join(TrustAnchor::new(test_id(0x74), root, 1).expect("an anchor")),
+        clock_confirmed: true,
+    });
+    while driver.processes.active_count() > 0 {
+        online.push_channel_error(TransportError::DnsFailed);
+        agent.step(&mut driver, &mut online);
+    }
+    assert_eq!(driver.trust_answers, [LocalTrustOutcome::Done]);
+    assert!(!agent.trust().allows_unsigned());
+    assert_eq!((driver.processes.kill_tree_count, driver.processes.kill_all_count), (0, 0), "nobody ended it");
+    assert_eq!(agent.store().journal().get(&job_id).map(|e| e.state), Some(AgentJobState::Finished));
 }
 
 // ---------------------------------------------------------------------------------------------------------

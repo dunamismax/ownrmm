@@ -16,6 +16,7 @@ pub mod process_env;
 pub mod remote_access_parse;
 pub mod service_path;
 pub mod throttle;
+pub mod trust_local;
 pub mod uninstall_actor;
 
 #[cfg(unix)]
@@ -54,6 +55,8 @@ pub struct ServiceInstallArgs {
     pub state_dir: PathBuf,
     /// Optional service configuration written atomically to `<state_dir>\config.json`.
     pub config: Option<ServiceConfig>,
+    /// What was said about signed-script mode (`PK-24`, item 6).
+    pub trust: msi_setup::Asked,
     /// Read one enrollment token from standard input and stage it atomically inside `<state_dir>\enroll.token`
     /// (`PR-8`, `PR-133`, `TM-39`).
     pub enroll_token_stdin: bool,
@@ -151,6 +154,7 @@ pub fn self_check_portable() -> Result<(), String> {
         origin,
         pins: TlsPinSet::empty(),
         proxy: None,
+        trust: ownrmm_agent_core::trust::TrustText::Absent,
         #[cfg(feature = "dev-ca")]
         dev_ca_path: None,
         #[cfg(feature = "dev-ca")]
@@ -279,6 +283,7 @@ pub fn self_check_portable() -> Result<(), String> {
     })?;
     ownrmm_agent_core::defender::self_check_portable()?;
     msi_setup::self_check_portable()?;
+    trust_local::self_check_portable()?;
     let actor = uninstall_actor::build_windows_uninstall_actor(
         Some(uninstall_actor::LOCAL_SYSTEM_SID),
         Some("NT AUTHORITY"),
@@ -338,6 +343,7 @@ pub fn install_service(args: ServiceInstallArgs, enroll_token: Option<Enrollment
         exe_path,
         state_dir: args.state_dir,
         config: args.config,
+        trust: args.trust,
         enroll_token,
         check_ancestors_admin_only: true,
     };
@@ -490,6 +496,38 @@ pub fn report_uninstall_windows(
     _agent_version: Version,
 ) -> Result<StagedUninstallStatus, String> {
     Err("`report-uninstall` without `--simulated` is supported only on Windows as LocalSystem".to_owned())
+}
+
+/// What this PC trusts, for `ownrmm-agent trust show` (`SI-58`).
+#[cfg(windows)]
+pub fn show_trust(service_name: &str, state_dir: Option<&Path>) -> Result<String, String> {
+    windows::trust::show(service_name, state_dir)
+}
+
+/// What this PC trusts (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn show_trust(_service_name: &str, _state_dir: Option<&Path>) -> Result<String, String> {
+    Err("`trust` is supported only on Windows".to_owned())
+}
+
+/// Has the service change what this PC trusts, after asking whoever sits there (`SI-58`).
+#[cfg(windows)]
+pub fn change_trust(
+    service_name: &str,
+    state_dir: Option<&Path>,
+    command: &trust_local::LocalTrustCommand,
+) -> Result<(), String> {
+    windows::trust::change(service_name, state_dir, command)
+}
+
+/// Changes what this PC trusts (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn change_trust(
+    _service_name: &str,
+    _state_dir: Option<&Path>,
+    _command: &trust_local::LocalTrustCommand,
+) -> Result<(), String> {
+    Err("`trust` is supported only on Windows".to_owned())
 }
 
 /// Runs the agent under the Windows Service Control Manager (`StartServiceCtrlDispatcherW`).

@@ -7,6 +7,7 @@
 	} from '#lib/console/api.ts';
 	import { formatDateTime } from '#lib/console/format.ts';
 	import { KEY_LIST_FILE_BYTES, listStatus } from '#lib/console/signing.ts';
+	import SignedModeCounts from '#lib/console/signing/SignedModeCounts.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
 	// Who may sign scripts for a tenant (MT-163). The list is made and signed by the root holder's tool, offline.
@@ -134,6 +135,7 @@
 			{/each}
 		</ul>
 	{/if}
+	<SignedModeCounts {tenantId} listSerial={list?.serial ?? null} />
 	{#if notice}
 		<div class="notice notice-ok" role="status">{notice}</div>
 	{/if}

@@ -9,9 +9,9 @@ One package for each processor (x64, ARM64) installs, upgrades, repairs and remo
 As an administrator, in this order:
 
 ```powershell
-# 1. Put the enrollment token where only SYSTEM and Administrators can read it. It asks for the token,
-#    or takes it from standard input.
-.\write-input.ps1
+# 1. Put the enrollment token and the tenant's trust line where only SYSTEM and Administrators can read
+#    them. It asks for the token, or takes it from standard input.
+.\write-input.ps1 -TrustLine ownrmm-trust-v1.<the rest of the line>
 # 2. Install.
 msiexec /i ownrmm-agent-x64.msi /qn SERVERHOST=agent.example.com
 ```
@@ -23,9 +23,17 @@ msiexec /i ownrmm-agent-x64.msi /qn SERVERHOST=agent.example.com
 | `SERVERPROXY` | `host:port` of a proxy without a password |
 | `SERVERPINS` | Up to 4 SHA-256 pins of the server's key, separated by commas |
 
+**Say whether the PC runs only signed scripts.** A PC that is not enrolled yet needs one of the two:
+
+- `-TrustLine` puts it in **signed-script mode**: it runs only what an operator has signed. The line comes from whoever holds the tenant's root key ([docs/signing.md](../../../docs/signing.md)), and **never from the server**. Whoever gives you that line decides who can run code on the PC.
+- `-AllowUnsignedScripts` goes without. Whoever controls the server can then run anything on the PC.
+
+> **The agent cannot check a signature yet** (`P4.6c`). A PC in signed-script mode therefore runs **no script at all** for now. Use `-TrustLine` only to try it on a lab machine.
+
 **Never put the token on the command line or in a property.** Windows Installer writes properties to its files ([the proof](../provisioning-proof/README.md)).
 
 - **The same command works on every PC.** One that is enrolled already keeps its identity. Where the same package is installed, the command is a full repair: it takes no settings, and it uses or erases the input as always.
+- **It also brings enrolled PCs into signed-script mode.** Write the trust line with an empty token, and run the command. A PC that is in the mode stays in it, whatever the input says. If it trusts another root key, the command is refused (event 124).
 - **The input is used once** and erased when the install succeeds. After a failure it stays for the next try. A job that gives up has to delete it.
 - **Start it from an administrator's own prompt.** The settings are not passed on from a double-click or a prompt without administrator rights, because a standard user could then choose the server.
 
@@ -54,18 +62,19 @@ Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'OwnRMM
 
 | Event | Meaning |
 | --- | --- |
-| 100, 101 | Configured: the PC will enroll, or it kept its identity |
+| 100, 101 | Configured: the PC will enroll, or it kept its identity. Both say whether the PC is in signed-script mode |
 | 102, 103 | Removed: the server knows, or it could not be reached |
 | 110 | Options that setup does not take, for example a quotation mark in a property |
 | 111 | The program on the disk is not the one in the package, mostly because another program holds the file open |
 | 112 | `C:\ProgramData\OwnRMM` was not made by OwnRMM, or somebody else can change it. The service writes this too, when it does not start for that reason. Let `write-input.ps1` make the folder |
 | 113 | No token, and the PC is not enrolled |
 | 114, 115 | The input can be read by others or is in a wrong place, or it is not a token |
-| 116 | The input asks for signed-script mode, which this version cannot hold |
 | 117, 118 | No server, or a setting that is not valid |
 | 119 | The PC is enrolled with another server |
 | 120, 121 | The state folder could not be read, written or cleared, or the service is not registered as it has to be |
 | 122 | The new agent did not start. What was there before is back |
+| 123 | The input does not say whether the PC runs only signed scripts |
+| 124 | The PC is in signed-script mode under another root key, or cannot read what it trusts. `ownrmm-agent trust new-record` on the PC is the way |
 | 130, 131 | A warning: the input, or something in the state folder, could not be deleted |
 
 An older version, `REMOVE` together with `REINSTALL`, rollback that is turned off and a Windows before version 1809 are refused by Windows Installer itself. Those reasons are in the same log under `MsiInstaller`.
@@ -86,7 +95,7 @@ cargo build --release --locked -p ownrmm-agent
 
 ## Test
 
-`lifecycle.ps1` takes a package and a newer one through 55 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. **Run it only on a disposable machine.**
+`lifecycle.ps1` takes a package and a newer one through 62 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. **Run it only on a disposable machine.**
 
 ```powershell
 $env:OWNRMM_PROOF_MACHINE = '1'
@@ -101,7 +110,7 @@ CI builds the package for both processors and runs these cases on Windows Server
 | `build.ps1` | The package's tables, and the build |
 | `check.ps1` | The checks of a finished package |
 | `lifecycle.ps1` | The cases |
-| `write-input.ps1` | Puts a token in its protected place |
+| `write-input.ps1` | Puts a token, and the trust line or the choice to go without, in their protected place |
 | `Msi.cs` | Reads and writes packages with Windows' own `msi.dll` |
 
 The actions themselves are in the agent: `crates/ownrmm-agent/src/os/msi_setup.rs` decides, and `os/windows/msi.rs` does.

@@ -1,7 +1,9 @@
 import type {
+	Containment,
 	ScriptParameter,
 	SigningKeyListInfo,
 	SigningRequestState,
+	TenantSignedModeInfo,
 	TenantSigningInfo
 } from '#lib/api/types.ts';
 
@@ -55,4 +57,82 @@ export function describeSigningState(state: SigningRequestState): string {
 		case 'ran':
 			return 'The script was started.';
 	}
+}
+
+/** Every state of SI-38, the ones that need somebody first. Only the last is a PC that checks signatures. */
+export const CONTAINMENT_STATES = [
+	'needs_repair',
+	'other_anchor',
+	'no_key_list',
+	'not_enforcing',
+	'unknown',
+	'not_in_mode',
+	'contained'
+] as const satisfies readonly Containment[];
+
+export type ContainmentText = {
+	label: string;
+	detail: string;
+	tone: 'neutral' | 'ok' | 'warn' | 'critical';
+};
+
+/** What a PC's state means, in the words of somebody who runs scripts on it (SI-38, SI-42). */
+export function describeContainment(state: Containment): ContainmentText {
+	switch (state) {
+		case 'unknown':
+			return {
+				label: 'Has not said',
+				detail:
+					'The PC has not said whether it is in signed-script mode. Its agent may be an older version, or has not connected since the server was updated.',
+				tone: 'neutral'
+			};
+		case 'not_in_mode':
+			return {
+				label: 'Not in signed-script mode',
+				detail: 'The PC runs what this server sends, signed or not.',
+				tone: 'neutral'
+			};
+		case 'needs_repair':
+			return {
+				label: 'Needs somebody at the PC',
+				detail:
+					'The PC is in signed-script mode, but it cannot read what it trusts, or its clock was far ahead when it joined. It runs no script from this server. An administrator starts a new record on the PC.',
+				tone: 'critical'
+			};
+		case 'other_anchor':
+			return {
+				label: 'Trusts another root key',
+				detail:
+					"The PC trusts another root key than this tenant's. It runs no script that is signed with this tenant's keys.",
+				tone: 'critical'
+			};
+		case 'not_enforcing':
+			return {
+				label: 'Cannot check signatures yet',
+				detail:
+					"The PC holds this tenant's root key, but this version of its agent cannot check a signature. It refuses every script.",
+				tone: 'warn'
+			};
+		case 'no_key_list':
+			return {
+				label: 'No list of signing keys that is good now',
+				detail: 'The PC runs no script until it has one. The server sends the list by itself.',
+				tone: 'warn'
+			};
+		case 'contained':
+			return {
+				label: 'Runs only signed scripts',
+				detail: 'The PC says that it runs only what an operator of this tenant has signed.',
+				tone: 'ok'
+			};
+	}
+}
+
+/** The states that some PC is in, with how many there are. */
+export function containmentCounts(
+	info: TenantSignedModeInfo
+): { state: Containment; count: number }[] {
+	return CONTAINMENT_STATES.map((state) => ({ state, count: info[state] })).filter(
+		({ count }) => count > 0
+	);
 }

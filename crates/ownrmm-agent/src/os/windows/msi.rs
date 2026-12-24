@@ -12,7 +12,7 @@ use std::ptr;
 use std::thread;
 use std::time::Duration;
 
-use ownrmm_agent_core::clock::OsRandom;
+use ownrmm_agent_core::clock::{OsRandom, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{KeyCustody, KeySlot, PolicyCacheCustody, Storage};
 use ownrmm_agent_core::store::{read_identity_state, write_atomic};
 use ownrmm_proto::encoding::{Sha256Hex, Version};
@@ -43,7 +43,7 @@ use super::storage::WindowsStorage;
 use super::uninstall::{report_local_uninstall_as_system, windows_actor_from_sid};
 use crate::os::DEFAULT_SERVICE_NAME;
 use crate::os::msi_setup::{
-    self, Configured, ENROLL_INPUT_FILE_NAME, MAX_ENROLL_INPUT_BYTES, MsiStep, PROOF_FILE_NAME, REMOVAL_DIR,
+    self, ENROLL_INPUT_FILE_NAME, EnrollInput, MAX_ENROLL_INPUT_BYTES, MsiStep, PROOF_FILE_NAME, REMOVAL_DIR,
     REMOVAL_MARK, Refusal, SetupRequest,
 };
 
@@ -122,21 +122,20 @@ fn configure(request: &SetupRequest, image: Sha256Hex, package: &str, version: V
         None => None,
     };
     let clear = |keep: &[&str]| if clear_folder(root, keep) { Ok(()) } else { Err(Refusal::Storage) };
-    let done = msi_setup::configure(&storage, &OsRandom, request, input, &clear)?;
+    let done = msi_setup::configure(&storage, &OsRandom, request, input, SystemWallClock.unix_ms(), &clear)?;
 
     protect_program(&exe)?;
-    match done {
-        Configured::WillEnroll => {
-            log_event(
-                EVENTLOG_INFORMATION_TYPE,
-                EVENT_INSTALLED,
-                "Setup has configured the agent. It enrolls when it starts.",
-            );
-        }
-        Configured::KeptIdentity => {
-            log_event(EVENTLOG_INFORMATION_TYPE, EVENT_KEPT, "Setup has kept this PC's identity and configuration.");
-        }
-    }
+    let mode = if done.in_mode {
+        "This PC is in signed-script mode."
+    } else {
+        "This PC is not in signed-script mode: it runs whatever its server sends."
+    };
+    let (event, text) = if done.kept_identity {
+        (EVENT_KEPT, "Setup has kept this PC's identity.")
+    } else {
+        (EVENT_INSTALLED, "Setup has configured the agent. It enrolls when it starts.")
+    };
+    log_event(EVENTLOG_INFORMATION_TYPE, event, &format!("{text} {mode}"));
     Ok(())
 }
 
@@ -185,7 +184,7 @@ fn undo(stop: bool) -> Result<(), Refusal> {
 fn commit(input: &str) -> Result<(), Refusal> {
     // The record first: erasing may wait for somebody who has the input open. One does not stop the other.
     let dropped = existing_state().and_then(|storage| storage.map_or(Ok(()), |storage| msi_setup::drop_undo(&storage)));
-    erase_input(&input_path(input)?).and(dropped)
+    erase_input(&input_path(input)?, &|_| true).and(dropped)
 }
 
 /// Opens the state folder, or creates it. Never takes over one that somebody else made (`PK-9`).
@@ -303,8 +302,9 @@ fn allow_writing(path: &Path) {
     }
 }
 
-/// Overwrites and deletes the input through one handle (`PK-14`). Touches no file that is not an enrollment input.
-pub(super) fn erase_input(path: &Path) -> Result<(), Refusal> {
+/// Overwrites and deletes the input through one handle (`PK-14`). Touches no file that is not an enrollment input, and
+/// leaves one that `may_go` says no to.
+pub(super) fn erase_input(path: &Path, may_go: &dyn Fn(&EnrollInput) -> bool) -> Result<(), Refusal> {
     // A virus scanner or a backup may be reading it at this moment.
     let mut tries = 0;
     let (handle, mut raw) = loop {
@@ -318,10 +318,12 @@ pub(super) fn erase_input(path: &Path) -> Result<(), Refusal> {
             Err(_) => return Err(Refusal::InputNotErased),
         }
     };
-    let valid = msi_setup::parse_enroll_input(&raw).is_ok();
+    let input = msi_setup::parse_enroll_input(&raw);
     secure_zero(&mut raw);
-    if !valid {
-        return Err(Refusal::InputNotErased);
+    match input {
+        Ok(input) if may_go(&input) => {}
+        Ok(_) => return Ok(()),
+        Err(_) => return Err(Refusal::InputNotErased),
     }
     let length = u32::try_from(raw.len()).map_err(|_| Refusal::InputNotErased)?;
     let mut written: u32 = 0;

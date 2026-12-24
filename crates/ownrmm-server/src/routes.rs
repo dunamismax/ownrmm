@@ -20,8 +20,8 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    inventory, jobs, library, operators, policy_api, remote_access, rules, setup, signin, signing, sites, stream,
-    tenants,
+    inventory, jobs, library, operators, policy_api, remote_access, rules, setup, signed_mode, signin, signing, sites,
+    stream, tenants,
 };
 
 /// The methods a route may take.
@@ -490,6 +490,14 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/signing",
             action(Action::ChangeTenantSettings),
             signing::store_keys,
+        ),
+        // What each PC says about signed-script mode (MT-165).
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/signed-mode", action(Action::SeeDevices), signed_mode::tenant),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode",
+            action(Action::SeeDevices),
+            signed_mode::device,
         ),
         route(Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel", action(Action::CancelJob), jobs::cancel),
         route(

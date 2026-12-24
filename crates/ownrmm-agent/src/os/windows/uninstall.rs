@@ -297,7 +297,7 @@ pub fn run_local_uninstall(
     Ok(report_status)
 }
 
-fn resolve_state_dir(service_name: &str, explicit_state_dir: Option<&Path>) -> PathBuf {
+pub(super) fn resolve_state_dir(service_name: &str, explicit_state_dir: Option<&Path>) -> PathBuf {
     if let Some(dir) = explicit_state_dir {
         return dir.to_path_buf();
     }

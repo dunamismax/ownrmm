@@ -2482,6 +2482,68 @@ file: string,
  */
 replace_root: boolean, };
 
+export type Containment = "unknown" | "not_in_mode" | "needs_repair" | "other_anchor" | "not_enforcing" | "no_key_list" | "contained";
+
+export type TenantSignedModeInfo = { 
+/**
+ * They reported nothing about the mode.
+ */
+unknown: number, 
+/**
+ * They hold no root key.
+ */
+not_in_mode: number, 
+/**
+ * They are in the mode and need somebody at the PC. Nothing new runs there.
+ */
+needs_repair: number, 
+/**
+ * They trust another root key or another tenant.
+ */
+other_anchor: number, 
+/**
+ * They hold the root key and do not check scripts.
+ */
+not_enforcing: number, 
+/**
+ * They hold no key list that is good now. They run nothing.
+ */
+no_key_list: number, 
+/**
+ * They run only what an operator of this tenant signed.
+ */
+contained: number, 
+/**
+ * Those of them, in whatever state, that hold an older key list than the tenant's newest.
+ */
+older_list: number, };
+
+export type DeviceSignedModeInfo = { 
+/**
+ * The state it counts as now.
+ */
+state: Containment, 
+/**
+ * When the server heard it last, or `null` when it never did.
+ */
+reported_ms: number | null, 
+/**
+ * The number of the key list that it holds.
+ */
+list_serial: number | null, 
+/**
+ * When that list ends.
+ */
+list_expires_ms: number | null, 
+/**
+ * Whether that is the tenant's newest. `null` when it holds none of this tenant's.
+ */
+newest_list: boolean | null, 
+/**
+ * The time before which nothing that was signed counts on the PC (`SI-5`).
+ */
+mark_ms: number | null, };
+
 export type SigningRequestState = "waiting" | "opened" | "signed" | "ran";
 
 export type CreatedSigningRequest = { 

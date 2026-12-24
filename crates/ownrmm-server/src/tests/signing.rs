@@ -26,12 +26,12 @@ use crate::ratelimit::Rule;
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
-fn bounds() -> Bounds {
+pub(super) fn bounds() -> Bounds {
     let roomy = Rule { limit: 100_000, window_ms: 60_000 };
     Bounds { signing_tool: roomy, operator_requests: roomy, ..roomy_bounds() }
 }
 
-fn key(family: KeyFamily, byte: u8) -> SigningKey {
+pub(super) fn key(family: KeyFamily, byte: u8) -> SigningKey {
     SigningKey::from_seed(family, &[byte; 32])
 }
 
@@ -50,17 +50,19 @@ pub(super) fn list_file(tenant: &Id, root: u8, serial: u64, now_ms: u64, keys: &
 
 /// A tenant with two PCs, one approved script with a public, a secret and an optional secret parameter, and a list with
 /// the technician's key.
-struct Shop {
-    admin: Account,
-    tech: Account,
-    tenant: Id,
-    devices: Vec<Id>,
+pub(super) struct Shop {
+    pub(super) admin: Account,
+    pub(super) tech: Account,
+    pub(super) tenant: Id,
+    /// Their keys are `key(KeyFamily::Device, 1)` and `2`.
+    pub(super) devices: Vec<Id>,
     version: Id,
-    plain_version: Id,
+    pub(super) plain_version: Id,
 }
 
 impl Shop {
-    async fn open(world: &World) -> Self {
+    /// Its list has the serial 5 and is signed by the root key 1.
+    pub(super) async fn open(world: &World) -> Self {
         let admin = world.operator("admin", true).await;
         let tech = world.operator("tech", false).await;
         let cookie = world.session(&admin).await;
@@ -84,16 +86,16 @@ impl Shop {
         shop
     }
 
-    fn path(&self, rest: &str) -> String {
+    pub(super) fn path(&self, rest: &str) -> String {
         format!("/api/v1/tenants/{}/{rest}", self.tenant)
     }
 
-    async fn store(&self, world: &World, cookie: &str, file: &str, replace_root: bool) -> Reply {
+    pub(super) async fn store(&self, world: &World, cookie: &str, file: &str, replace_root: bool) -> Reply {
         let body = json!({ "file": file, "replace_root": replace_root }).to_string();
         world.call("PUT", &self.path("signing"), Some(cookie), Some(&body)).await
     }
 
-    fn body(&self, version: &Id, parameters: serde_json::Value) -> String {
+    pub(super) fn body(&self, version: &Id, parameters: serde_json::Value) -> String {
         json!({
             "request_id": new_id().expect("an id").as_str(),
             "library": "tenant",

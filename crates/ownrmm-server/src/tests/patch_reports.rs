@@ -23,7 +23,7 @@ fn at(at_ms: u64) -> Moment {
     Moment { at_ms, time_source: InventoryTimeSource::ServerEstimate }
 }
 
-fn report(byte: u8, sequence: u64, now: u64) -> PatchReport {
+pub(super) fn report(byte: u8, sequence: u64, now: u64) -> PatchReport {
     let source = PatchSource { kind: SourceKind::WindowsUpdate, service_id: Some(Id::from_bytes([7; 16])) };
     PatchReport {
         report_id: Id::from_bytes([byte; 16]),

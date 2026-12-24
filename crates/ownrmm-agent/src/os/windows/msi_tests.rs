@@ -79,10 +79,10 @@ fn pk_8_pk_14_a_protected_input_is_read_and_erased_through_one_handle() {
     assert_eq!(raw, token().as_bytes());
     assert!(fs::OpenOptions::new().write(true).open(&path).is_err(), "nobody writes while it is checked");
     drop(handle);
-    erase_input(&path).expect("erased");
+    erase_input(&path, &|_| true).expect("erased");
     assert!(!path.exists());
     assert!(open_input(&path, false).expect("no file is no error").is_none());
-    erase_input(&path).expect("nothing to erase");
+    erase_input(&path, &|_| true).expect("nothing to erase");
 }
 
 #[test]
@@ -97,7 +97,7 @@ fn pk_8_an_input_that_others_can_reach_is_refused() {
     ] {
         let path = folder.file(name, &token(), sddl);
         assert_eq!(open_input(&path, false).err(), Some(Refusal::InputNotProtected), "{name}");
-        assert_eq!(erase_input(&path), Err(Refusal::InputNotErased), "{name}");
+        assert_eq!(erase_input(&path, &|_| true), Err(Refusal::InputNotErased), "{name}");
         assert_eq!(fs::read_to_string(&path).expect("untouched"), token());
     }
     // Inherited rights, also when they are the right ones.
@@ -134,7 +134,7 @@ fn pk_7_pk_14_too_long_or_something_else_is_never_erased() {
     let long = folder.file("long", &"x".repeat(MAX_ENROLL_INPUT_BYTES + 1), SDDL_FILE);
     assert_eq!(open_input(&long, false).err(), Some(Refusal::InputInvalid));
     let other = folder.file("other", "important", SDDL_FILE);
-    assert_eq!(erase_input(&other), Err(Refusal::InputNotErased));
+    assert_eq!(erase_input(&other, &|_| true), Err(Refusal::InputNotErased));
     assert_eq!(fs::read_to_string(&other).expect("untouched"), "important");
 }
 

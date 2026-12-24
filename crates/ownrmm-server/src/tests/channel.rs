@@ -19,6 +19,7 @@ use ownrmm_proto::channel::{
 use ownrmm_proto::encoding::{Arch, Bytes, FixedBytes, Id, OsFamily, Sha256Hex, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollResponse, EnrollmentToken, ErrorBody, build_enroll_request};
 use ownrmm_proto::event_log::EVENT_LOG_FEATURE;
+use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
 use ownrmm_proto::inventory::{INVENTORY_FEATURE, InventoryChunk, InventorySection, InventoryTimeSource};
 use ownrmm_proto::job::{
     FullOffer, Interpreter, JobOffer, JobRef, START_GRANT_FEATURE, Script, StartGrant, StartNonce, StartRequest,
@@ -569,6 +570,7 @@ fn pr_42_to_pr_50_pr_127_pr_161_channel_handshake_wrong_signatures_revoked_archi
                 UNINSTALL_FEATURE.to_owned(),
                 REMOTE_ACCESS_FEATURE.to_owned(),
                 PATCH_FEATURE.to_owned(),
+                SIGNED_MODE_FEATURE.to_owned(),
             ]
         );
         until("upgrade stage released after welcome", || {
@@ -1286,6 +1288,7 @@ fn pr_149_pr_122_version_pairs_feature_negotiation_and_180_day_reconnect() {
                 UNINSTALL_FEATURE.to_owned(),
                 REMOTE_ACCESS_FEATURE.to_owned(),
                 PATCH_FEATURE.to_owned(),
+                SIGNED_MODE_FEATURE.to_owned(),
             ]
         );
 

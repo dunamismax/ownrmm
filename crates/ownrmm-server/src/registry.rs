@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ownrmm_db::TenantScope;
 use ownrmm_proto::channel::ServerFrame;
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
 use ownrmm_proto::job::{JobOffer, START_GRANT_FEATURE};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
@@ -153,6 +154,8 @@ pub struct RegisteredChannel {
     pub generation: u64,
     /// Coalescing wakeup handle fired when this device's compiled policy hash changes (`MT-115`).
     pub policy_wake: Arc<Notify>,
+    /// Fired when the tenant has a new list of operators' keys (`MT-165`, item 5).
+    pub trust_wake: Arc<Notify>,
     /// If a previous live connection was displaced, its `session_id` and replacement count in window.
     pub displaced: Option<DisplacedInfo>,
 }
@@ -228,6 +231,7 @@ struct LiveEntry {
     signal: Arc<ChannelSignal>,
     job_wake: Arc<Notify>,
     policy_wake: Arc<Notify>,
+    trust_wake: Arc<Notify>,
     busy_until: Option<Instant>,
     journal_full_until: Option<Instant>,
     replay_sent: bool,
@@ -443,6 +447,7 @@ impl ChannelRegistry {
         let signal = ChannelSignal::new();
         let job_wake = Arc::new(Notify::new());
         let policy_wake = Arc::new(Notify::new());
+        let trust_wake = Arc::new(Notify::new());
         let tenant_id = scope.tenant().clone();
 
         let entry = LiveEntry {
@@ -457,6 +462,7 @@ impl ChannelRegistry {
             signal: signal.clone(),
             job_wake: job_wake.clone(),
             policy_wake: policy_wake.clone(),
+            trust_wake: trust_wake.clone(),
             busy_until: None,
             journal_full_until: None,
             replay_sent: false,
@@ -486,7 +492,7 @@ impl ChannelRegistry {
         });
 
         drop(inner);
-        (outbound_rx, signal, job_wake, RegisteredChannel { generation, policy_wake, displaced })
+        (outbound_rx, signal, job_wake, RegisteredChannel { generation, policy_wake, trust_wake, displaced })
     }
 
     /// Marks `hello` as received and stores the negotiated feature intersection on the active connection
@@ -711,6 +717,23 @@ impl ChannelRegistry {
         }
     }
 
+    /// Wakes the connections of `tenant`'s PCs that speak the feature, to be sent its new key list (`MT-165`, item 5).
+    /// One that has not sent `hello` yet reads the list right after it.
+    pub fn wake_trust_of_tenant(&self, tenant: &Id) {
+        let wakes: Vec<_> = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let devices = inner.by_tenant.get(tenant).into_iter().flatten();
+            devices
+                .filter_map(|device| inner.active.get(device))
+                .filter(|entry| entry.hello_received && entry.negotiated_features.contains(SIGNED_MODE_FEATURE))
+                .map(|entry| entry.trust_wake.clone())
+                .collect()
+        };
+        for wake in wakes {
+            wake.notify_one();
+        }
+    }
+
     /// Checks whether `device_id` may be sent a `policy.set` frame right now under `PR-95`'s 1-per-minute
     /// rate limit (`PR-175` item 3).
     #[must_use]
@@ -902,6 +925,9 @@ const fn is_reply_frame(frame: &ServerFrame) -> bool {
         | ServerFrame::PolicySet(_)
         | ServerFrame::UpdateOffer(_)
         | ServerFrame::AgentUninstall(_)
+        | ServerFrame::TrustKeys(_)
+        | ServerFrame::TrustChange(_)
+        | ServerFrame::TrustWithdraw(_)
         | ServerFrame::Bye(_) => false,
     }
 }

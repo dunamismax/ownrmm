@@ -4,11 +4,16 @@ use std::collections::BTreeMap;
 
 use ownrmm_agent_core::sim::{FaultRule, SimulatedRandom, SimulatedStorage, WriteFault};
 use ownrmm_agent_core::store::{AgentStore, SpoolLimits};
+use ownrmm_agent_core::trust::mark_of;
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::sign::{KeyFamily, SigningKey};
 
 use super::*;
 
 const HOST: &str = "agent.example.test";
+const WILL_ENROLL: Configured = Configured { kept_identity: false, in_mode: false };
+const KEPT_IDENTITY: Configured = Configured { kept_identity: true, in_mode: false };
+const NOW: u64 = 1_760_000_000_000;
 
 struct Pc {
     storage: SimulatedStorage,
@@ -34,8 +39,22 @@ impl Pc {
     }
 
     fn configure(&self, request: &SetupRequest, token: Option<u8>) -> Result<Configured, Refusal> {
-        let input = token.map(|byte| parse_enroll_input(token_text(byte).as_bytes()).unwrap());
-        configure(&self.storage, &self.rng, request, input, &|keep| clear_simulated(&self.storage, keep))
+        self.configure_with(request, token.map(|byte| format!("{}\n{ALLOW_UNSIGNED}", token_text(byte))).as_deref())
+    }
+
+    fn configure_with(&self, request: &SetupRequest, input: Option<&str>) -> Result<Configured, Refusal> {
+        let input = input.map(|text| parse_enroll_input(text.as_bytes()).unwrap());
+        configure(&self.storage, &self.rng, request, input, NOW, &|keep| clear_simulated(&self.storage, keep))
+    }
+
+    /// What the agent finds when it starts.
+    fn trust(&self) -> Trust {
+        let text = self.get(CONFIG_FILE_NAME).map(|raw| ServiceConfig::parse_bytes(raw.as_bytes()).unwrap().trust);
+        Trust::read(&self.storage, &text.unwrap_or_default(), 0)
+    }
+
+    fn mark(&self) -> Option<u64> {
+        self.trust().record().filter(|record| record.anchor().is_some()).map(TrustRecord::mark_ms)
     }
 
     fn undo(&self) {
@@ -141,25 +160,238 @@ fn pk_11_a_repair_takes_no_value() {
     assert_eq!(parse_step(&args), Err(Refusal::Arguments));
 }
 
+/// A trust line of the root key made from `seed`.
+fn trust_line(seed: u8, lowest: u64) -> String {
+    let root = SigningKey::from_seed(KeyFamily::TenantRoot, &[seed; 32]).public_key();
+    TrustAnchor::new(Id::from_bytes([5; 16]), root, lowest).unwrap().to_string()
+}
+
 #[test]
-fn pk_7_input_holds_one_token_and_nothing_unknown() {
-    let token = token_text(1);
+fn pk_7_input_holds_a_token_and_a_word_about_trust_and_nothing_unknown() {
+    let (token, line) = (token_text(1), trust_line(1, 1));
     for good in [token.clone(), format!("{token}\r\n"), format!("\u{feff}\r\n  {token}  \n\n")] {
-        assert_eq!(parse_enroll_input(good.as_bytes()).unwrap().token.expose(), token);
+        let input = parse_enroll_input(good.as_bytes()).unwrap();
+        assert_eq!((input.token.unwrap().expose(), input.trust), (token.as_str(), Asked::Nothing));
     }
+    let both = parse_enroll_input(format!("{line}\r\n{token}\r\n").as_bytes()).unwrap();
+    assert!(both.token.is_some() && matches!(both.trust, Asked::Join(anchor) if anchor.to_string() == line));
+    assert!(parse_enroll_input(line.as_bytes()).unwrap().token.is_none(), "an enrolled PC needs no token to join");
+    assert_eq!(parse_enroll_input(format!("{token}\n{ALLOW_UNSIGNED}").as_bytes()).unwrap().trust, Asked::Unsigned);
     let long = format!("{token}\n{}", " ".repeat(MAX_ENROLL_INPUT_BYTES));
-    for bad in ["", "\n", "ownrmm-enroll-v1.short", &format!("{token}\n{token}"), &format!("{token}\nother"), &long] {
+    for bad in [
+        "",
+        "\n",
+        ALLOW_UNSIGNED,
+        "ownrmm-enroll-v1.short",
+        &format!("{token}\n{token}"),
+        &format!("{token}\nother"),
+        &long,
+        // Two answers to one question, and a trust line with a slip in it: neither is ever skipped.
+        &format!("{token}\n{line}\n{line}"),
+        &format!("{token}\n{line}\n{ALLOW_UNSIGNED}"),
+        &format!("{token}\n{}x", &line[..line.len() - 1]),
+        &format!("{token}\nownrmm-trust-v1."),
+        &format!("{token}\n{ALLOW_UNSIGNED}s"),
+    ] {
         assert_eq!(parse_enroll_input(bad.as_bytes()), Err(Refusal::InputInvalid), "{bad:?}");
     }
     assert_eq!(parse_enroll_input(&[0xff, 0xfe, 0x6f, 0x00]), Err(Refusal::InputInvalid));
 }
 
 #[test]
-fn pk_7_input_with_a_trust_text_is_refused_and_never_skipped() {
-    let token = token_text(1);
-    for text in [format!("{token}\nownrmm-trust-v1.a.b.1.c"), format!("ownrmm-trust-v1.\n{token}")] {
-        assert_eq!(parse_enroll_input(text.as_bytes()), Err(Refusal::TrustNotSupported));
+fn pk_24_a_first_install_says_one_or_the_other_or_changes_nothing() {
+    let pc = Pc::new();
+    assert_eq!(pc.configure_with(&server(HOST), Some(&token_text(1))), Err(Refusal::TrustMissing));
+    assert!(pc.names().is_empty(), "{:?}", pc.names());
+
+    // Without the mode: the choice is kept, so that a PC that has not enrolled yet is not asked again.
+    assert_eq!(pc.configure(&server(HOST), Some(1)), Ok(WILL_ENROLL));
+    drop_undo(&pc.storage).unwrap();
+    assert_eq!(pc.trust(), Trust::Out(None));
+    assert_eq!(pc.configure_with(&server(HOST), Some(&token_text(2))), Ok(WILL_ENROLL));
+    assert_eq!(pc.configure(&repair(), None), Ok(WILL_ENROLL));
+
+    // A trust line that comes later takes the place of the choice. The PC has no key yet, so there is no mark.
+    let input = format!("{}\n{}", token_text(1), trust_line(1, 4));
+    let joined = Configured { in_mode: true, ..WILL_ENROLL };
+    assert_eq!(pc.configure_with(&server(HOST), Some(&input)), Ok(joined));
+    assert_eq!(pc.mark(), Some(0));
+    drop_undo(&pc.storage).unwrap();
+    // From then on nothing that an installation says takes it out, another server's name included.
+    for request in [repair(), server(HOST), server("other.example.test")] {
+        assert_eq!(pc.configure(&request, Some(1)), Ok(joined), "{request:?}");
+        assert_eq!(pc.mark(), Some(0));
     }
+}
+
+#[test]
+fn pk_24_one_command_for_every_pc() {
+    let (line, other) = (trust_line(1, 1), trust_line(2, 1));
+    let input = |line: &str| format!("{}\n{line}", token_text(1));
+    let joined = Configured { kept_identity: true, in_mode: true };
+    let enrolled = || {
+        let pc = Pc::new();
+        pc.configure(&server(HOST), Some(1)).unwrap();
+        drop_undo(&pc.storage).unwrap();
+        pc.enroll(false);
+        pc
+    };
+    // Enrolled, outside the mode: it stays so until a trust line says otherwise, and then joins with the mark.
+    let pc = enrolled();
+    assert_eq!(pc.configure_with(&server(HOST), Some(&token_text(1))), Ok(KEPT_IDENTITY));
+    assert_eq!(pc.configure_with(&server(HOST), Some(&input(&line))), Ok(joined));
+    assert_eq!(pc.mark(), Some(mark_of(NOW)));
+    assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), None);
+    drop_undo(&pc.storage).unwrap();
+    // In the mode under the same root key: nothing changes, whatever the lowest serial.
+    let before = pc.storage.raw_file(TRUST_RECORD_PATH);
+    for text in [line.clone(), trust_line(1, 9), ALLOW_UNSIGNED.to_owned()] {
+        assert_eq!(pc.configure_with(&server(HOST), Some(&input(&text))), Ok(joined), "{text}");
+        assert_eq!(pc.storage.raw_file(TRUST_RECORD_PATH), before);
+    }
+    // Under another one, and beside a record that cannot be read: refused, and an installation that says nothing goes on.
+    assert_eq!(pc.configure_with(&server(HOST), Some(&input(&other))), Err(Refusal::OtherTrust));
+    pc.storage.overwrite_raw(TRUST_RECORD_PATH, b"damaged".to_vec());
+    assert_eq!(pc.configure_with(&server(HOST), Some(&input(&line))), Err(Refusal::OtherTrust));
+    assert_eq!(pc.configure(&repair(), None), Ok(joined));
+    assert_eq!(pc.storage.raw_file(TRUST_RECORD_PATH), Some(b"damaged".to_vec()));
+
+    // It left the mode and joins again: it remembers what it knew.
+    let pc = enrolled();
+    pc.configure_with(&server(HOST), Some(&input(&line))).unwrap();
+    drop_undo(&pc.storage).unwrap();
+    let record = TrustRecord::read(&pc.storage, 0).unwrap().unwrap().left();
+    record.write(&pc.storage, &pc.rng, 0).unwrap();
+    assert_eq!(pc.configure_with(&server(HOST), Some(&input(&other))), Ok(joined));
+    pc.undo();
+    assert!(matches!(pc.trust(), Trust::Out(Some(record)) if record.mark_ms() == mark_of(NOW)));
+
+    // A removal that was not finished takes the old trust with it.
+    let pc = enrolled();
+    pc.configure_with(&server(HOST), Some(&input(&line))).unwrap();
+    drop_undo(&pc.storage).unwrap();
+    write_atomic(&pc.storage, REMOVAL_MARK, b"", &pc.rng).unwrap();
+    assert_eq!(pc.configure_with(&server(HOST), Some(&token_text(2))), Err(Refusal::TrustMissing));
+    assert_eq!(pc.configure(&server(HOST), Some(2)), Ok(WILL_ENROLL));
+    assert_eq!(pc.trust(), Trust::Out(None));
+}
+
+#[test]
+fn pk_24_a_join_is_undone_with_its_installation_until_the_server_has_accepted_it() {
+    let input = format!("{}\n{}", token_text(1), trust_line(1, 1));
+    for (enrolled, accepted) in [(false, false), (true, false), (true, true)] {
+        let pc = Pc::new();
+        if enrolled {
+            pc.configure(&server(HOST), Some(1)).unwrap();
+            drop_undo(&pc.storage).unwrap();
+            pc.enroll(false);
+        }
+        let before = pc.names();
+        assert!(pc.configure_with(&server(HOST), Some(&input)).unwrap().in_mode);
+        if accepted {
+            keep_join(&pc.storage, &pc.rng).unwrap();
+        }
+        // The power went, and Windows takes the installation back much later.
+        pc.undo();
+        assert_eq!(matches!(pc.trust(), Trust::In(_)), accepted, "{enrolled} {accepted}");
+        if accepted {
+            assert!(pc.get(CONFIG_FILE_NAME).unwrap().contains("ownrmm-trust-v1."), "an older agent does not start");
+        } else {
+            assert_eq!(pc.names(), before);
+        }
+        keep_join(&pc.storage, &pc.rng).unwrap();
+        assert!(!pc.names().contains(&UNDO_DIR.to_owned()), "without an installation there is nothing to note");
+    }
+}
+
+#[test]
+fn pk_24_what_an_administrator_changed_since_survives_a_late_rollback() {
+    let anchor = TrustAnchor::parse(&trust_line(1, 1)).unwrap();
+    // What the service does for `trust join` (`SI-9`, item 4), with an installation that waits for its end.
+    let join_here = |pc: &Pc| {
+        settle_trust(&pc.storage, &pc.rng).unwrap();
+        let mut config = ServiceConfig::parse_bytes(pc.get(CONFIG_FILE_NAME).unwrap().as_bytes()).unwrap();
+        config.trust = TrustText::Line(anchor.to_string());
+        write_config(&pc.storage, &pc.rng, &config).unwrap();
+        TrustRecord::joining(anchor.clone(), None, Some(NOW), 0).write(&pc.storage, &pc.rng, 0).unwrap();
+    };
+    for enrolled in [true, false] {
+        // An installation that had nothing to do with the mode, and whose commit action never ran.
+        let pc = Pc::new();
+        pc.configure(&server(HOST), Some(1)).unwrap();
+        drop_undo(&pc.storage).unwrap();
+        if enrolled {
+            pc.enroll(false);
+        }
+        pc.configure(&repair(), None).unwrap();
+        let token = pc.get(ENROLL_TOKEN_FILE_NAME);
+        join_here(&pc);
+        pc.undo();
+        assert!(matches!(pc.trust(), Trust::In(_)), "enrolled {enrolled}");
+        assert!(pc.get(CONFIG_FILE_NAME).unwrap().contains("ownrmm-trust-v1."), "an older agent does not start");
+        assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), token, "a PC that has not enrolled yet keeps its token");
+    }
+
+    // A note that outlived its installation says nothing about the next one.
+    for word in [JOIN_NEW, JOIN_LEFT, JOIN_KEPT] {
+        let pc = Pc::new();
+        pc.configure(&server(HOST), Some(1)).unwrap();
+        drop_undo(&pc.storage).unwrap();
+        pc.enroll(false);
+        join_here(&pc);
+        pc.storage.ensure_dir(UNDO_DIR).unwrap();
+        write_atomic(&pc.storage, UNDO_JOIN, word.as_bytes(), &pc.rng).unwrap();
+        let proxied = SetupRequest { proxy: "proxy.example.test:1".to_owned(), ..server(HOST) };
+        pc.configure(&proxied, None).unwrap();
+        pc.undo();
+        assert!(matches!(pc.trust(), Trust::In(_)), "{word}");
+        assert!(!pc.get(CONFIG_FILE_NAME).unwrap().contains("proxy"), "{word}: the rest is undone");
+    }
+}
+
+#[test]
+fn pk_24_a_join_that_is_cut_at_any_write_can_be_undone_or_done_again() {
+    let input = format!("{}\n{}", token_text(1), trust_line(1, 1));
+    for enrolled in [false, true] {
+        for path in [UNDO_RECORD, UNDO_JOIN, CONFIG_FILE_NAME, TRUST_RECORD_PATH, ENROLL_TOKEN_FILE_NAME] {
+            if enrolled && path == ENROLL_TOKEN_FILE_NAME {
+                continue;
+            }
+            for undone in [false, true] {
+                let what = format!("{path}, enrolled {enrolled}, undone {undone}");
+                let pc = Pc::new();
+                if enrolled {
+                    pc.configure(&server(HOST), Some(1)).unwrap();
+                    drop_undo(&pc.storage).unwrap();
+                    pc.enroll(false);
+                }
+                let before = pc.names();
+                pc.storage.inject_fault(FaultRule::once(path, WriteFault::CreateTemp(StorageError::NoSpace)));
+                assert_eq!(pc.configure_with(&server(HOST), Some(&input)), Err(Refusal::Storage), "{what}");
+                // Either it is where it was, or it is in the mode. It never forgets that somebody meant to protect it.
+                let named = pc.get(CONFIG_FILE_NAME).is_some_and(|raw| raw.contains("ownrmm-trust-v1."));
+                assert_eq!(named, !matches!(pc.trust(), Trust::Out(_)), "{what}");
+                if undone {
+                    pc.undo();
+                    assert_eq!((pc.names(), pc.trust()), (before, Trust::Out(None)), "{what}");
+                }
+                let done = pc.configure_with(&server(HOST), Some(&input)).unwrap();
+                assert!(done.in_mode && matches!(pc.trust(), Trust::In(_)), "{what}");
+                assert!(!enrolled || pc.mark() == Some(mark_of(NOW)), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pk_14_an_input_that_an_installation_still_needs_is_not_left_over() {
+    let read = |text: String| parse_enroll_input(text.as_bytes()).unwrap();
+    let anchor = |seed| TrustAnchor::parse(&trust_line(seed, 1)).unwrap();
+    let plain = read(token_text(1));
+    let joins = read(format!("{}\n{}", token_text(1), trust_line(1, 7)));
+    assert!(is_left_over(&plain, None) && is_left_over(&plain, Some(&anchor(1))));
+    assert!(is_left_over(&joins, Some(&anchor(1))));
+    assert!(!is_left_over(&joins, None) && !is_left_over(&joins, Some(&anchor(2))));
 }
 
 #[cfg(not(feature = "dev-ca"))]
@@ -200,7 +432,7 @@ fn pk_13_first_install_needs_a_server_and_a_token() {
     }
     assert!(pc.names().is_empty(), "a refusal changes nothing: {:?}", pc.names());
 
-    assert_eq!(pc.configure(&server(HOST), Some(1)), Ok(Configured::WillEnroll));
+    assert_eq!(pc.configure(&server(HOST), Some(1)), Ok(WILL_ENROLL));
     drop_undo(&pc.storage).unwrap();
     assert_eq!(pc.names(), [CONFIG_FILE_NAME, ENROLL_TOKEN_FILE_NAME]);
     assert_eq!((pc.host().as_deref(), pc.get(ENROLL_TOKEN_FILE_NAME)), (Some(HOST), Some(token_text(1))));
@@ -216,7 +448,7 @@ fn pk_13_proxy_and_pins_are_read_strictly_and_kept_by_an_upgrade() {
     assert!(before.contains(&pin) && before.contains("proxy.example.test:3128"));
     drop_undo(&pc.storage).unwrap();
     pc.enroll(false);
-    assert_eq!(pc.configure(&server(""), None), Ok(Configured::KeptIdentity));
+    assert_eq!(pc.configure(&server(""), None), Ok(KEPT_IDENTITY));
     assert_eq!(pc.get(CONFIG_FILE_NAME), Some(before));
     for bad in ["proxy", "proxy:", "proxy:0", "user:pw@proxy:1", "proxy:99999"] {
         request.proxy = bad.to_owned();
@@ -238,7 +470,7 @@ fn pk_13_an_enrolled_pc_keeps_its_identity_and_uses_no_token() {
     pc.enroll(false);
     let identity = pc.get(IDENTITY_CACHE_PATH);
     // The same command that is sent to new PCs, with a new token.
-    assert_eq!(pc.configure(&server(HOST), Some(2)), Ok(Configured::KeptIdentity));
+    assert_eq!(pc.configure(&server(HOST), Some(2)), Ok(KEPT_IDENTITY));
     assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), None);
     assert_eq!(pc.configure(&server("other.example.test"), Some(2)), Err(Refusal::OtherServer));
     assert_eq!((pc.get(IDENTITY_CACHE_PATH), pc.host().as_deref()), (identity, Some(HOST)));
@@ -249,8 +481,8 @@ fn pk_13_a_revoked_pc_takes_a_new_token_for_the_same_server() {
     let pc = Pc::new();
     pc.configure(&server(HOST), Some(1)).unwrap();
     pc.enroll(true);
-    assert_eq!(pc.configure(&server(HOST), None), Ok(Configured::KeptIdentity));
-    assert_eq!(pc.configure(&server(HOST), Some(2)), Ok(Configured::KeptIdentity));
+    assert_eq!(pc.configure(&server(HOST), None), Ok(KEPT_IDENTITY));
+    assert_eq!(pc.configure(&server(HOST), Some(2)), Ok(KEPT_IDENTITY));
     assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), Some(token_text(2)));
 }
 
@@ -259,9 +491,9 @@ fn pk_13_a_waiting_token_is_never_used_for_another_server() {
     let pc = Pc::new();
     pc.configure(&server(HOST), Some(1)).unwrap();
     drop_undo(&pc.storage).unwrap();
-    assert_eq!(pc.configure(&repair(), None), Ok(Configured::WillEnroll), "the PC was offline until now");
+    assert_eq!(pc.configure(&repair(), None), Ok(WILL_ENROLL), "the PC was offline until now");
     assert_eq!(pc.configure(&server("other.example.test"), None), Err(Refusal::InputMissing));
-    assert_eq!(pc.configure(&server("other.example.test"), Some(2)), Ok(Configured::WillEnroll));
+    assert_eq!(pc.configure(&server("other.example.test"), Some(2)), Ok(WILL_ENROLL));
     assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), Some(token_text(2)));
 }
 
@@ -290,7 +522,7 @@ fn pk_15_undo_keeps_an_identity_that_came_in_between() {
     pc.enroll(false);
     pc.undo();
     assert_eq!(pc.host().as_deref(), Some(HOST));
-    assert_eq!(pc.configure(&server(HOST), Some(1)), Ok(Configured::KeptIdentity), "the next try goes on with it");
+    assert_eq!(pc.configure(&server(HOST), Some(1)), Ok(KEPT_IDENTITY), "the next try goes on with it");
 }
 
 #[test]
@@ -369,7 +601,7 @@ fn pk_19_a_removal_that_was_cut_off_leaves_no_identity_to_come_back() {
     write_atomic(&pc.storage, "keys/device.active", b"key", &pc.rng).unwrap();
     write_atomic(&pc.storage, ENROLL_INPUT_FILE_NAME, b"input", &pc.rng).unwrap();
     write_atomic(&pc.storage, REMOVAL_MARK, b"", &pc.rng).unwrap();
-    assert_eq!(pc.configure(&server(HOST), Some(2)), Ok(Configured::WillEnroll));
+    assert_eq!(pc.configure(&server(HOST), Some(2)), Ok(WILL_ENROLL));
     drop_undo(&pc.storage).unwrap();
     assert_eq!(pc.names(), [CONFIG_FILE_NAME, ENROLL_INPUT_FILE_NAME, ENROLL_TOKEN_FILE_NAME]);
 }
@@ -405,7 +637,7 @@ fn pk_13_pk_22_a_refusal_during_a_removal_changes_nothing() {
 fn pk_13_a_repair_during_a_removal_knows_its_server_and_a_named_server_starts_afresh() {
     let pc = half_removed();
     let before = pc.get(CONFIG_FILE_NAME);
-    assert_eq!(pc.configure(&repair(), Some(2)), Ok(Configured::WillEnroll));
+    assert_eq!(pc.configure(&repair(), Some(2)), Ok(WILL_ENROLL));
     assert_eq!((pc.get(CONFIG_FILE_NAME), pc.get(IDENTITY_CACHE_PATH)), (before, None));
     assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), Some(token_text(2)));
     assert!(!exists(&pc.storage, REMOVAL_MARK).unwrap());
@@ -413,7 +645,7 @@ fn pk_13_a_repair_during_a_removal_knows_its_server_and_a_named_server_starts_af
     // The identity is finished, so another server is no reason to refuse, and the old proxy is not taken along.
     for host in [HOST, "other.example.test"] {
         let pc = half_removed();
-        assert_eq!(pc.configure(&server(host), Some(2)), Ok(Configured::WillEnroll));
+        assert_eq!(pc.configure(&server(host), Some(2)), Ok(WILL_ENROLL));
         assert_eq!(pc.host().as_deref(), Some(host));
         assert!(!pc.get(CONFIG_FILE_NAME).unwrap().contains("proxy.example.test"));
     }
@@ -421,7 +653,7 @@ fn pk_13_a_repair_during_a_removal_knows_its_server_and_a_named_server_starts_af
     // Nobody needs the old configuration when a server is named, so a damaged one stops nothing.
     let pc = half_removed();
     write_atomic(&pc.storage, CONFIG_FILE_NAME, b"{", &pc.rng).unwrap();
-    assert_eq!(pc.configure(&server(HOST), Some(2)), Ok(Configured::WillEnroll));
+    assert_eq!(pc.configure(&server(HOST), Some(2)), Ok(WILL_ENROLL));
 }
 
 #[test]
@@ -439,7 +671,7 @@ fn pk_13_an_install_during_a_removal_can_be_cut_at_any_write() {
                 pc.storage.inject_fault(FaultRule::once(path, WriteFault::CreateTemp(StorageError::NoSpace)));
                 let first = pc.configure(&pins, Some(2));
                 let fine = path == "nothing";
-                assert_eq!(first, if fine { Ok(Configured::WillEnroll) } else { Err(Refusal::Storage) }, "{what}");
+                assert_eq!(first, if fine { Ok(WILL_ENROLL) } else { Err(Refusal::Storage) }, "{what}");
                 if rolled_back {
                     pc.undo();
                 }
@@ -447,10 +679,10 @@ fn pk_13_an_install_during_a_removal_can_be_cut_at_any_write() {
                 if damaged && path == CONFIG_FILE_NAME && next.server.is_empty() {
                     // Nothing says which server is meant, and the mark is still there.
                     assert_eq!(pc.configure(next, Some(3)), Err(Refusal::SettingsInvalid), "{what}");
-                    assert_eq!(pc.configure(&pins, Some(3)), Ok(Configured::WillEnroll), "{what}");
+                    assert_eq!(pc.configure(&pins, Some(3)), Ok(WILL_ENROLL), "{what}");
                     continue;
                 }
-                assert_eq!(pc.configure(next, Some(3)), Ok(Configured::WillEnroll), "{what}");
+                assert_eq!(pc.configure(next, Some(3)), Ok(WILL_ENROLL), "{what}");
                 assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), Some(token_text(3)), "{what}");
                 // The proxy and the pins of the finished device are gone, once a server has been named and written.
                 let old = pc.get(CONFIG_FILE_NAME).unwrap().contains("proxy.example.test");
@@ -464,18 +696,18 @@ fn pk_13_an_install_during_a_removal_can_be_cut_at_any_write() {
 fn pk_13_what_cannot_be_erased_leaves_the_mark_and_the_server() {
     let pc = half_removed();
     let held = |_: &[&str]| Err(Refusal::Storage);
-    let input = parse_enroll_input(token_text(2).as_bytes()).unwrap();
-    assert_eq!(configure(&pc.storage, &pc.rng, &repair(), Some(input), &held), Err(Refusal::Storage));
+    let input = parse_enroll_input(format!("{}\n{ALLOW_UNSIGNED}", token_text(2)).as_bytes()).unwrap();
+    assert_eq!(configure(&pc.storage, &pc.rng, &repair(), Some(input), NOW, &held), Err(Refusal::Storage));
     pc.undo();
     assert!(exists(&pc.storage, REMOVAL_MARK).unwrap());
     assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), None, "no token is written while the mark is there");
-    assert_eq!(pc.configure(&repair(), Some(2)), Ok(Configured::WillEnroll));
+    assert_eq!(pc.configure(&repair(), Some(2)), Ok(WILL_ENROLL));
 
     // The clean-up finished in the middle: the mark went, and not by our hand. So may the rest.
     let pc = half_removed();
     let gone = |_: &[&str]| remove(&pc.storage, REMOVAL_MARK);
-    let input = parse_enroll_input(token_text(2).as_bytes()).unwrap();
-    assert_eq!(configure(&pc.storage, &pc.rng, &repair(), Some(input), &gone), Err(Refusal::Storage));
+    let input = parse_enroll_input(format!("{}\n{ALLOW_UNSIGNED}", token_text(2)).as_bytes()).unwrap();
+    assert_eq!(configure(&pc.storage, &pc.rng, &repair(), Some(input), NOW, &gone), Err(Refusal::Storage));
     assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), None);
 }
 
@@ -485,6 +717,6 @@ fn pk_23_refusals_say_what_to_do_and_repeat_nothing() {
     self_check_portable().unwrap();
     assert_eq!(
         Refusal::ALL.map(Refusal::code),
-        [110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131]
+        [110, 111, 112, 113, 114, 115, 117, 118, 119, 120, 121, 122, 123, 124, 130, 131]
     );
 }

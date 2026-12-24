@@ -586,12 +586,14 @@ fn p1_6c_scm_service_install_query_quoted_path_failure_actions_and_uninstall() {
             origin: ownrmm_agent_core::transport::AgentOrigin::new("agent.example.test").expect("origin"),
             pins: ownrmm_agent_core::tls::TlsPinSet::empty(),
             proxy: None,
+            trust: ownrmm_agent_core::trust::TrustText::Absent,
             #[cfg(feature = "dev-ca")]
             dev_ca_path: None,
             #[cfg(feature = "dev-ca")]
             connect_addr: None,
         }),
         enroll_token: None,
+        trust: crate::os::msi_setup::Asked::Unsigned,
         check_ancestors_admin_only: false,
     };
 
@@ -1258,6 +1260,10 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
     let signing_key = SigningKey::from_seed(ownrmm_proto::sign::KeyFamily::Device, &seed);
     let device_id = Id::parse("01960000-0000-7000-8000-0000000000d1").expect("dev id");
     keys.store_seed(KeySlot::Active, &seed).expect("store seed");
+
+    // Without a configuration it could not tell whether it is in signed-script mode, and would run nothing (`SI-9`).
+    let config = br#"{"allow_unsigned_scripts":true,"format":1,"origin_host":"agent.example.test"}"#;
+    ownrmm_agent_core::store::write_atomic(&storage, "config.json", config, &OsRandom).expect("write config");
 
     let signal = Arc::new(ServiceSignal::new().expect("signal"));
     let mut driver = WindowsAgentDriver::new(

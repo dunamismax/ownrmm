@@ -10,11 +10,14 @@ use std::time::Duration;
 
 use ownrmm_agent_core::clock::RandomSource;
 use ownrmm_agent_core::os::{Storage, StorageError};
+use ownrmm_agent_core::sim::SimulatedStorage;
 use ownrmm_agent_core::store::{IDENTITY_CACHE_PATH, IdentityState, read_identity_state, write_atomic};
 use ownrmm_agent_core::tls::TlsPinSet;
 use ownrmm_agent_core::transport::{AgentOrigin, HttpProxy};
+use ownrmm_agent_core::trust::{TRUST_RECORD_PATH, Trust, TrustRecord, TrustText, same_trust};
 use ownrmm_proto::encoding::Sha256Hex;
 use ownrmm_proto::enroll::EnrollmentToken;
+use ownrmm_proto::intent::TrustAnchor;
 
 use super::config::{MAX_CONFIG_BYTES, ServiceConfig};
 use super::service_path::validate_windows_local_path;
@@ -40,10 +43,21 @@ const UNDO_CONFIG: &str = "setup-undo/config.json";
 const UNDO_TOKEN: &str = "setup-undo/enroll.token";
 /// Written last, so that a folder without it says that nothing has been changed yet.
 const UNDO_RECORD: &str = "setup-undo/record";
+/// How to take back that this installation put the PC in signed-script mode (`PK-24`, item 2). It holds one of the words
+/// below.
+const UNDO_JOIN: &str = "setup-undo/joined";
+/// There was no record before: this one goes.
+const JOIN_NEW: &str = "new";
+/// The record said that the PC had left the mode: it says so again.
+const JOIN_LEFT: &str = "left";
+/// The server has accepted the agent in the mode since. Nothing takes it out any more.
+const JOIN_KEPT: &str = "kept";
 const MAX_TOKEN_BYTES: usize = 1_024;
 
 const TOKEN_LINE: &str = "ownrmm-enroll-v1.";
 const TRUST_LINE: &str = "ownrmm-trust-v1.";
+/// Says that this PC may run scripts that nobody signed (`SI-59`).
+pub const ALLOW_UNSIGNED: &str = "ownrmm-allow-unsigned-scripts";
 
 /// Why an action of the package stopped, or what it has to warn about (`PK-23`).
 ///
@@ -62,8 +76,6 @@ pub enum Refusal {
     InputNotProtected = 114,
     /// The input is not what `PK-7` describes.
     InputInvalid = 115,
-    /// The input asks for signed-script mode, which this version cannot hold yet.
-    TrustNotSupported = 116,
     /// No server was named and none is configured.
     ServerMissing = 117,
     /// The server, the proxy or the pins are not well formed, or the configuration on the disk is not.
@@ -76,6 +88,10 @@ pub enum Refusal {
     Service = 121,
     /// The service was started and did not keep running.
     NotStarting = 122,
+    /// A first enrollment names neither a trust text nor the choice to go without (`SI-59`). 116 was used before.
+    TrustMissing = 123,
+    /// The input names another trust than the one in force, or the one in force cannot be read (`PK-24`).
+    OtherTrust = 124,
     /// The input was used and could not be erased.
     InputNotErased = 130,
     /// The agent was removed and something of it is left.
@@ -84,20 +100,21 @@ pub enum Refusal {
 
 impl Refusal {
     /// All of them.
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::Arguments,
         Self::WrongProgram,
         Self::FolderNotProtected,
         Self::InputMissing,
         Self::InputNotProtected,
         Self::InputInvalid,
-        Self::TrustNotSupported,
         Self::ServerMissing,
         Self::SettingsInvalid,
         Self::OtherServer,
         Self::Storage,
         Self::Service,
         Self::NotStarting,
+        Self::TrustMissing,
+        Self::OtherTrust,
         Self::InputNotErased,
         Self::RemovalIncomplete,
     ];
@@ -128,10 +145,7 @@ impl fmt::Display for Refusal {
                 "The enrollment input can be read or changed by others, or is not on the Windows drive. Only SYSTEM and Administrators may be on its access list, with nothing inherited. Treat its token as known: revoke it and write a new one."
             }
             Self::InputInvalid => {
-                "The enrollment input is not valid. It holds one line with the enrollment token and nothing else."
-            }
-            Self::TrustNotSupported => {
-                "The enrollment input asks for signed-script mode, which this version of the agent does not have. Nothing was installed."
+                "The enrollment input is not valid. It holds one line with the enrollment token, and one with the trust line of the tenant or the words ownrmm-allow-unsigned-scripts."
             }
             Self::ServerMissing => {
                 "No server was named and none is configured. Install with SERVERHOST set to the server's agent host name. If Windows lists the agent already, remove it first (msiexec /x), because a repair takes no settings."
@@ -150,6 +164,12 @@ impl fmt::Display for Refusal {
             }
             Self::NotStarting => {
                 r"The agent did not start, so setup has put back what was there before. Look in C:\ProgramData\OwnRMM\logs and in the System log."
+            }
+            Self::TrustMissing => {
+                "The enrollment input does not say whether this PC runs only signed scripts. Add the tenant's trust line, which comes from the signing tool and never from the server. Or add the words ownrmm-allow-unsigned-scripts: then whoever controls the server can run anything on this PC."
+            }
+            Self::OtherTrust => {
+                r"This PC is in signed-script mode already, and trusts another root key than the one in the enrollment input, or cannot read what it trusts. Setup does not change that. Run ownrmm-agent.exe trust show in C:\Program Files\OwnRMM, and trust new-record with the right trust line."
             }
             Self::InputNotErased => {
                 "The agent is installed, but its enrollment input could not be erased. Delete that file."
@@ -334,11 +354,25 @@ pub fn check_input_path(path: &str, system_drive: char) -> Result<(), Refusal> {
 /// What the input holds (`PK-7`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnrollInput {
-    /// The enrollment token.
-    pub token: EnrollmentToken,
+    /// The enrollment token. It can be missing only beside a trust line: an enrolled PC needs none to join.
+    pub token: Option<EnrollmentToken>,
+    /// What it says about signed-script mode.
+    pub trust: Asked,
     /// How a lab build reaches a lab server.
     #[cfg(feature = "dev-ca")]
     pub lab: LabRoute,
+}
+
+/// What an installation is told about signed-script mode (`PK-24`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Asked {
+    /// Nothing.
+    #[default]
+    Nothing,
+    /// To go without it.
+    Unsigned,
+    /// To trust this.
+    Join(Box<TrustAnchor>),
 }
 
 /// How a lab build reaches a lab server. A release build refuses these lines like any other it does not know.
@@ -368,20 +402,27 @@ impl LabRoute {
 ///
 /// # Errors
 ///
-/// [`Refusal::InputInvalid`], or [`Refusal::TrustNotSupported`] if it holds a trust text (`SI-6`): an agent that
-/// skipped that line would run unsigned scripts on a PC that somebody meant to protect.
+/// [`Refusal::InputInvalid`] for anything that is not exactly one of the lines it can hold. A trust line that is wrong is
+/// never skipped: the PC would run unsigned scripts although somebody meant to protect it.
 pub fn parse_enroll_input(raw: &[u8]) -> Result<EnrollInput, Refusal> {
+    let invalid = |_| Refusal::InputInvalid;
     if raw.len() > MAX_ENROLL_INPUT_BYTES {
         return Err(Refusal::InputInvalid);
     }
     let text = std::str::from_utf8(raw).map_err(|_| Refusal::InputInvalid)?;
     let mut token = None;
+    let mut trust = Asked::Nothing;
     #[cfg(feature = "dev-ca")]
     let mut lab = LabRoute::default();
     let lines = text.trim_start_matches('\u{feff}').lines().map(str::trim).filter(|line| !line.is_empty());
     for line in lines {
-        if line.starts_with(TRUST_LINE) {
-            return Err(Refusal::TrustNotSupported);
+        if line.starts_with(TRUST_LINE) && trust == Asked::Nothing {
+            trust = Asked::Join(Box::new(TrustAnchor::parse(line).map_err(invalid)?));
+            continue;
+        }
+        if line == ALLOW_UNSIGNED && trust == Asked::Nothing {
+            trust = Asked::Unsigned;
+            continue;
         }
         if line.starts_with(TOKEN_LINE) && token.is_none() {
             token = Some(EnrollmentToken::parse(line).map_err(|_| Refusal::InputInvalid)?);
@@ -393,20 +434,131 @@ pub fn parse_enroll_input(raw: &[u8]) -> Result<EnrollInput, Refusal> {
         }
         return Err(Refusal::InputInvalid);
     }
+    if token.is_none() && !matches!(trust, Asked::Join(_)) {
+        return Err(Refusal::InputInvalid);
+    }
     Ok(EnrollInput {
-        token: token.ok_or(Refusal::InputInvalid)?,
+        token,
+        trust,
         #[cfg(feature = "dev-ca")]
         lab,
     })
 }
 
+/// What an installation does about signed-script mode (`PK-24`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustPlan {
+    /// What the configuration says afterwards.
+    pub text: TrustText,
+    /// The record to write, when the PC joins.
+    join: Option<TrustRecord>,
+    /// What an undo does about that record.
+    undo: &'static str,
+    /// Whether the PC is in the mode afterwards.
+    pub in_mode: bool,
+}
+
+/// Decides it, from what is on the PC and what was asked. It changes nothing.
+///
+/// # Errors
+///
+/// [`Refusal::TrustMissing`] for a first enrollment that says neither, and [`Refusal::OtherTrust`] for a trust text that
+/// is not the one in force, or beside a record that cannot be read.
+pub fn plan_trust(
+    storage: &dyn Storage,
+    text: &TrustText,
+    enrolled: bool,
+    asked: &Asked,
+    wall_ms: u64,
+) -> Result<TrustPlan, Refusal> {
+    // Nothing here depends on the monotonic clock: the record is read and written in one moment.
+    let trust = Trust::read(storage, text, 0);
+    let nothing = |text: &TrustText, in_mode| TrustPlan { text: text.clone(), join: None, undo: JOIN_NEW, in_mode };
+    let in_mode = !matches!(trust, Trust::Out(_));
+    let Asked::Join(anchor) = asked else {
+        if in_mode || enrolled || matches!(trust, Trust::Out(Some(_))) || *text != TrustText::Absent {
+            return Ok(nothing(text, in_mode));
+        }
+        return match asked {
+            Asked::Unsigned => Ok(nothing(&TrustText::Unsigned, false)),
+            _ => Err(Refusal::TrustMissing),
+        };
+    };
+    let (before, mark, undo) = match trust {
+        Trust::In(record) if record.anchor().is_some_and(|held| same_trust(held, anchor)) => {
+            return Ok(nothing(text, true));
+        }
+        // A join that was cut off (`SI-9`, item 4). It is not known what ran in between.
+        Trust::Unreadable(Some(begun)) if same_trust(&begun, anchor) => (None, true, JOIN_NEW),
+        Trust::In(_) | Trust::Unreadable(_) => return Err(Refusal::OtherTrust),
+        // A PC that has neither makes its key now, and every statement names that key (`SI-5`).
+        Trust::Out(None) => (None, enrolled, JOIN_NEW),
+        Trust::Out(Some(record)) => (Some(*record), true, JOIN_LEFT),
+    };
+    Ok(TrustPlan {
+        text: TrustText::Line(anchor.to_string()),
+        join: Some(TrustRecord::joining(anchor.as_ref().clone(), before, mark.then_some(wall_ms), 0)),
+        undo,
+        in_mode: true,
+    })
+}
+
+impl TrustPlan {
+    /// Writes the record, after the configuration (`SI-9`, item 4). The service is stopped.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Storage`].
+    pub fn carry_out(&self, storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), Refusal> {
+        self.join.as_ref().map_or(Ok(()), |record| record.write(storage, rng, 0).map_err(|_| Refusal::Storage))
+    }
+}
+
+/// The server has accepted the agent in signed-script mode: a rollback that comes later does not take the PC out of it
+/// (`PK-24`, item 2). Does nothing when no installation that made the PC join waits for its end.
+///
+/// # Errors
+///
+/// [`Refusal::Storage`]. It is tried again at the next connection.
+pub fn keep_join(storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), Refusal> {
+    match read(storage, UNDO_JOIN, 16)? {
+        Some(word) if word != JOIN_KEPT.as_bytes() => {
+            write_atomic(storage, UNDO_JOIN, JOIN_KEPT.as_bytes(), rng).map_err(|_| Refusal::Storage)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// An administrator is about to change what this PC trusts, on the PC. An installation that waits for its end must not
+/// take that back when Windows undoes it later (`PK-24`, item 2). Does nothing when none waits.
+///
+/// # Errors
+///
+/// [`Refusal::Storage`]. Then nothing may be changed.
+pub fn settle_trust(storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), Refusal> {
+    if !exists(storage, UNDO_RECORD)? {
+        return Ok(());
+    }
+    write_atomic(storage, UNDO_JOIN, JOIN_KEPT.as_bytes(), rng).map_err(|_| Refusal::Storage)
+}
+
+/// Whether the agent may erase an input that was left over (`PK-14`). One with a trust line that is not in force may be
+/// there for an installation that is still to come.
+#[must_use]
+pub fn is_left_over(input: &EnrollInput, in_force: Option<&TrustAnchor>) -> bool {
+    match &input.trust {
+        Asked::Join(anchor) => in_force.is_some_and(|held| same_trust(held, anchor)),
+        Asked::Nothing | Asked::Unsigned => true,
+    }
+}
+
 /// What `Configure` did, for the event log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Configured {
-    /// The PC will enroll with the token it was given.
-    WillEnroll,
-    /// The PC was enrolled already and stays the same device.
-    KeptIdentity,
+pub struct Configured {
+    /// The PC was enrolled already and stays the same device. Otherwise it will enroll with the token it was given.
+    pub kept_identity: bool,
+    /// The PC is in signed-script mode.
+    pub in_mode: bool,
 }
 
 /// Decides and writes (`PK-12`, `PK-13`, `PK-15`). Until it has decided, it changes nothing.
@@ -421,6 +573,7 @@ pub fn configure(
     rng: &dyn RandomSource,
     request: &SetupRequest,
     input: Option<EnrollInput>,
+    wall_ms: u64,
     clear: &dyn Fn(&[&str]) -> Result<(), Refusal>,
 ) -> Result<Configured, Refusal> {
     // An undo record that a finished installation left leads back to before that installation. Nobody wants to go there.
@@ -437,17 +590,24 @@ pub fn configure(
     };
     let identity = if removed { IdentityState::Unenrolled } else { read_identity_state(storage)? };
     let enrolled = identity.device_id().is_some();
-    let new = settings(request, old.as_ref(), input.as_ref())?;
+    let mut new = settings(request, old.as_ref(), input.as_ref())?;
     let same_server = old.as_ref().is_some_and(|old| old.origin.host() == new.origin.host());
     if enrolled && !same_server {
         return Err(Refusal::OtherServer);
     }
+    let asked = input.as_ref().map(|input| input.trust.clone()).unwrap_or_default();
     // PR-133: a device that has not been told it is revoked does not use a token.
-    let token = if identity.is_active_enrolled() { None } else { input.map(|input| input.token) };
+    let token = if identity.is_active_enrolled() { None } else { input.and_then(|input| input.token) };
     let waiting = !removed && same_server && exists(storage, ENROLL_TOKEN_FILE_NAME)?;
     if !enrolled && token.is_none() && !waiting {
         return Err(Refusal::InputMissing);
     }
+    // What is left of a removed agent is erased below, its record with everything else (PK-24, item 3).
+    let nothing_there = SimulatedStorage::new();
+    let (place, text) =
+        if removed { (&nothing_there as &dyn Storage, &TrustText::Absent) } else { (storage, &new.trust) };
+    let plan = plan_trust(place, text, enrolled, &asked, wall_ms)?;
+    new.trust.clone_from(&plan.text);
 
     if removed {
         // The clean-up of a console's removal may still be at work, and deletes until the mark is gone. It also holds the
@@ -460,13 +620,17 @@ pub fn configure(
         take_away(storage, REMOVAL_MARK).map_err(|_| Refusal::Storage)?;
     }
     begin_undo(storage, rng, enrolled)?;
+    if plan.join.is_some() {
+        write_atomic(storage, UNDO_JOIN, plan.undo.as_bytes(), rng).map_err(|_| Refusal::Storage)?;
+    }
     if !removed && old.as_ref() != Some(&new) {
         write_config(storage, rng, &new)?;
     }
+    plan.carry_out(storage, rng)?;
     if let Some(token) = token {
         write_atomic(storage, ENROLL_TOKEN_FILE_NAME, token.expose().as_bytes(), rng).map_err(|_| Refusal::Storage)?;
     }
-    Ok(if enrolled { Configured::KeptIdentity } else { Configured::WillEnroll })
+    Ok(Configured { kept_identity: enrolled, in_mode: plan.in_mode })
 }
 
 fn write_config(storage: &dyn Storage, rng: &dyn RandomSource, config: &ServiceConfig) -> Result<(), Refusal> {
@@ -490,6 +654,8 @@ fn settings(
             origin: AgentOrigin::new(server).map_err(|_| Refusal::SettingsInvalid)?,
             pins: TlsPinSet::empty(),
             proxy: None,
+            // Whom the PC trusts has nothing to do with the server's name.
+            trust: old.map(|old| old.trust.clone()).unwrap_or_default(),
             #[cfg(feature = "dev-ca")]
             dev_ca_path: None,
             #[cfg(feature = "dev-ca")]
@@ -524,6 +690,8 @@ fn begin_undo(storage: &dyn Storage, rng: &dyn RandomSource, enrolled: bool) -> 
         return Ok(());
     }
     storage.ensure_dir(UNDO_DIR)?;
+    // Left by one that was cut off while it was being forgotten. It says nothing about this one.
+    remove(storage, UNDO_JOIN)?;
     let mut record = String::from("ownrmm-setup-undo-v1\n");
     for (name, copy, limit) in
         [(CONFIG_FILE_NAME, UNDO_CONFIG, MAX_CONFIG_BYTES), (ENROLL_TOKEN_FILE_NAME, UNDO_TOKEN, MAX_TOKEN_BYTES)]
@@ -551,13 +719,29 @@ pub fn undo(storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), Refusal
         let record = String::from_utf8(record).map_err(|_| Refusal::Storage)?;
         let had = |name: &str| record.lines().any(|line| line == name);
         // The new agent may have started and enrolled before the installation failed. Then the device is real on the
-        // server, and the configuration that belongs to it stays, so that the next try goes on with it.
-        let enrolled_since = !had(IDENTITY_CACHE_PATH) && read_identity_state(storage)?.device_id().is_some();
+        // server, and the configuration that belongs to it stays, so that the next try goes on with it. The same goes for
+        // a PC that the server has accepted in signed-script mode since (PK-24, item 2).
+        let joined = read(storage, UNDO_JOIN, 16)?;
+        let enrolled = read_identity_state(storage)?.device_id().is_some();
+        let settled = !had(IDENTITY_CACHE_PATH) && enrolled || joined.as_deref() == Some(JOIN_KEPT.as_bytes());
+        // The record goes before the configuration: a cut in between leaves a PC that runs nothing.
+        match joined.as_deref() {
+            _ if settled => {}
+            Some(word) if word == JOIN_NEW.as_bytes() => remove(storage, TRUST_RECORD_PATH)?,
+            Some(word) if word == JOIN_LEFT.as_bytes() => {
+                if let Ok(Some(record)) = TrustRecord::read(storage, 0) {
+                    record.left().write(storage, rng, 0).map_err(|_| Refusal::Storage)?;
+                }
+            }
+            Some(_) => return Err(Refusal::Storage),
+            None => {}
+        }
         for (name, copy, limit) in
             [(CONFIG_FILE_NAME, UNDO_CONFIG, MAX_CONFIG_BYTES), (ENROLL_TOKEN_FILE_NAME, UNDO_TOKEN, MAX_TOKEN_BYTES)]
         {
-            if enrolled_since {
-                if name == ENROLL_TOKEN_FILE_NAME {
+            if settled {
+                // A device has no use for a token. A PC that is not enrolled still needs the one it has.
+                if name == ENROLL_TOKEN_FILE_NAME && enrolled {
                     remove(storage, name)?;
                 }
             } else if had(name) {
@@ -578,7 +762,7 @@ pub fn undo(storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), Refusal
 /// [`Refusal::Storage`].
 pub fn drop_undo(storage: &dyn Storage) -> Result<(), Refusal> {
     // The record goes first. Without it, the copies beside it mean nothing.
-    for name in [UNDO_RECORD, UNDO_TOKEN, UNDO_CONFIG] {
+    for name in [UNDO_RECORD, UNDO_JOIN, UNDO_TOKEN, UNDO_CONFIG] {
         remove(storage, name)?;
     }
     match storage.remove_dir(UNDO_DIR) {
@@ -649,7 +833,7 @@ fn take_away(storage: &dyn Storage, name: &str) -> Result<(), StorageError> {
 ///
 /// What went wrong.
 pub fn self_check_portable() -> Result<(), String> {
-    use ownrmm_agent_core::sim::{SimulatedRandom, SimulatedStorage};
+    use ownrmm_agent_core::sim::SimulatedRandom;
 
     let storage = SimulatedStorage::new();
     let rng = SimulatedRandom::new(1);
@@ -680,14 +864,20 @@ pub fn self_check_portable() -> Result<(), String> {
     };
     let run = || -> Result<bool, Refusal> {
         check_input_path(r"C:\ProgramData\OwnRMM\enroll.input", 'C')?;
-        let input = parse_enroll_input(token.expose().as_bytes())?;
+        let input = parse_enroll_input(format!("{}\n{ALLOW_UNSIGNED}", token.expose()).as_bytes())?;
         let clear = |keep: &[&str]| clear_simulated(&storage, keep);
-        configure(&storage, &rng, &request, Some(input.clone()), &clear)?;
+        configure(&storage, &rng, &request, Some(input.clone()), 0, &clear)?;
         undo(&storage, &rng)?;
         let undone = !exists(&storage, ENROLL_TOKEN_FILE_NAME)? && !exists(&storage, CONFIG_FILE_NAME)?;
-        let done = configure(&storage, &rng, &request, Some(input), &clear)?;
+        let done = configure(&storage, &rng, &request, Some(input.clone()), 0, &clear)?;
+        settle_trust(&storage, &rng)?;
+        keep_join(&storage, &rng)?;
         drop_undo(&storage)?;
-        Ok(undone && done == Configured::WillEnroll && exists(&storage, ENROLL_TOKEN_FILE_NAME)?)
+        Ok(undone
+            && !done.kept_identity
+            && !done.in_mode
+            && is_left_over(&input, None)
+            && exists(&storage, ENROLL_TOKEN_FILE_NAME)?)
     };
     // Windows Installer gives these numbers and texts to the event log, one for each refusal.
     let codes: std::collections::BTreeSet<u8> = Refusal::ALL.iter().map(|refusal| refusal.code()).collect();

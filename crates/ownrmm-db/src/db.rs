@@ -282,6 +282,7 @@ impl Db {
                 AND to_regclass('app.device_remote_access_observations') IS NOT NULL
                 AND to_regclass('app.device_patch_reports') IS NOT NULL
                 AND to_regclass('app.device_patch_outcomes') IS NOT NULL
+                AND to_regclass('app.device_trust') IS NOT NULL
                 AND to_regprocedure('app.erase_job_statement()') IS NOT NULL
                 AND EXISTS (
                     SELECT 1 FROM pg_catalog.pg_attribute a

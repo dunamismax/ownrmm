@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import type { ScriptParameter, SigningKeyListInfo } from '#lib/api/types.ts';
-import { canSignRuns, describeSigningState, listStatus, withoutSecrets } from './signing.ts';
+import {
+	canSignRuns,
+	CONTAINMENT_STATES,
+	containmentCounts,
+	describeContainment,
+	describeSigningState,
+	listStatus,
+	withoutSecrets
+} from './signing.ts';
 
 const NOW = Date.UTC(2026, 11, 23);
 const DAY = 24 * 60 * 60 * 1000;
@@ -49,5 +57,35 @@ describe('a signing request (SI-48, MT-164)', () => {
 		for (const state of ['waiting', 'opened', 'signed', 'ran'] as const) {
 			expect(describeSigningState(state)).toMatch(/\.$|…$/);
 		}
+	});
+});
+
+describe('what the PCs say (SI-38, MT-165)', () => {
+	it('calls only a contained PC good, and says of the others what they do with a script', () => {
+		const texts = CONTAINMENT_STATES.map((state) => [state, describeContainment(state)] as const);
+		expect(new Set(texts.map(([, text]) => text.label)).size).toBe(7);
+		expect(texts.filter(([, text]) => text.tone === 'ok').map(([state]) => state)).toEqual([
+			'contained'
+		]);
+		// SI-42: a PC that holds the root key and cannot check a signature runs nothing.
+		expect(describeContainment('not_enforcing').detail).toContain('refuses every script');
+	});
+
+	it('counts each state that some PC is in, and leaves out the ones with an older list', () => {
+		const info = {
+			unknown: 2,
+			not_in_mode: 0,
+			needs_repair: 1,
+			other_anchor: 0,
+			not_enforcing: 0,
+			no_key_list: 0,
+			contained: 4,
+			older_list: 3
+		};
+		expect(containmentCounts(info)).toEqual([
+			{ state: 'needs_repair', count: 1 },
+			{ state: 'unknown', count: 2 },
+			{ state: 'contained', count: 4 }
+		]);
 	});
 });

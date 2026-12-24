@@ -22,6 +22,7 @@ use ownrmm_proto::event_log::{
     DEFAULT_EVENT_LOG_POLL_INTERVAL_MS, DEFAULT_EVENT_LOG_SCAN_CAP, EVENT_LOG_FEATURE, EventLogWatchSpec,
     default_event_log_watch_specs, event_log_negotiated,
 };
+use ownrmm_proto::intent::{Refusal, SIGNED_MODE_FEATURE, TrustAck, TrustRefusal, signed_mode_negotiated};
 use ownrmm_proto::inventory::{INVENTORY_FEATURE, inventory_negotiated};
 use ownrmm_proto::job::{
     AckReason, AgentJobState, FullOffer, JobAck, JobOffer, JobOutput, START_GRANT_FEATURE, StartGrant, StartRefusal,
@@ -35,7 +36,7 @@ use ownrmm_proto::policy_report::{POLICY_REPORT_FEATURE, policy_report_negotiate
 use ownrmm_proto::remote_access::{
     DEFAULT_REMOTE_ACCESS_POLL_INTERVAL_MS, REMOTE_ACCESS_FEATURE, remote_access_negotiated,
 };
-use ownrmm_proto::sign::{KeyFamily, SigningKey};
+use ownrmm_proto::sign::{KeyFamily, PublicKey, SigningKey};
 use ownrmm_proto::uninstall::{
     DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UNINSTALL_FEATURE, UninstallMechanism, UninstallSource, uninstall_negotiated,
 };
@@ -64,6 +65,7 @@ use crate::store::{
     StoreError, validate_policy_set,
 };
 use crate::transport::{EnrollResult, TlsStream, TransportConfig, TransportError, enroll, open_channel};
+use crate::trust::{OwnIdentity, TrustKeeper};
 use crate::uninstall::{
     LocalUninstallAction, LocalUninstallRequest, PendingRemoteUninstall, SendUninstallReportArgs,
     UninstallMissingReceiptReason, UninstallReportOutcome, generate_report_id, send_report_and_wait_ack,
@@ -594,6 +596,12 @@ pub trait JobOfferHandler: fmt::Debug {
     /// Whether to ask for no new start for now, because an update is being installed (`WU-39`). A job that waits
     /// keeps its expiry.
     fn hold_starts(&mut self, _held: bool) {}
+
+    /// Whether a script may start that nobody signed (`SI-60`). A handler starts none until it was told `true`. With
+    /// `false`, every job that waits ends without a process. Answers how many did.
+    fn allow_unsigned(&mut self, _allowed: bool, _driver: &dyn AgentDriver, _store: &mut AgentStore) -> usize {
+        0
+    }
 }
 
 /// Safe default job handler used before `P1.5d` attaches the durable journal and start-grant engine.
@@ -688,6 +696,7 @@ impl AgentLoopConfig {
                 UNINSTALL_FEATURE.to_owned(),
                 REMOTE_ACCESS_FEATURE.to_owned(),
                 PATCH_FEATURE.to_owned(),
+                SIGNED_MODE_FEATURE.to_owned(),
             ],
             probation_mode: false,
         }
@@ -747,6 +756,7 @@ pub struct AgentLoop<H = JobEngine> {
     remote_access_engine: RemoteAccessEngine,
     patch_engine: PatchEngine,
     pending_remote_uninstall: Option<PendingRemoteUninstall>,
+    trust: TrustKeeper,
     next_connection_id: u64,
 }
 
@@ -800,6 +810,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             driver.log().record(LogEvent::PolicyCacheCorrupt);
         }
         job_handler.on_startup(driver, &mut store);
+        // Nothing may start before this has been read (`SI-60`).
+        let trust = TrustKeeper::open(driver);
+        if job_handler.allow_unsigned(trust.allows_unsigned(), driver, &mut store) > 0 {
+            driver.log().record(LogEvent::UnsignedRefused { what: "waiting_scripts" });
+        }
         let mono_now = driver.mono_clock().now_ms();
         let inventory_engine = InventoryDeliveryEngine::new(
             mono_now,
@@ -827,6 +842,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             remote_access_engine: RemoteAccessEngine::new(),
             patch_engine,
             pending_remote_uninstall: None,
+            trust,
             next_connection_id: 1,
         })
     }
@@ -903,6 +919,75 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     #[must_use]
     pub const fn patch_engine(&self) -> &PatchEngine {
         &self.patch_engine
+    }
+
+    /// What this PC trusts (`SI-9`).
+    #[must_use]
+    pub const fn trust(&self) -> &TrustKeeper {
+        &self.trust
+    }
+
+    /// Does what an administrator has asked for on this PC, if they have (`SI-57`), and saves the signed floor when that
+    /// is due (`SI-24`).
+    fn tick_trust(&mut self, driver: &mut dyn AgentDriver) {
+        if let Some(request) = driver.take_local_trust_request() {
+            let outcome = self.trust.local(&request, self.config.probation_mode, driver, &self.time_estimator);
+            // The scripts first: whoever asked may be told only what is already so.
+            self.follow_trust(driver);
+            driver.answer_local_trust_request(&request.request_id, outcome);
+        }
+        let changes = self.trust.changes();
+        self.trust.tick(driver);
+        if self.trust.changes() != changes {
+            self.follow_trust(driver);
+        }
+    }
+
+    /// Lets the rest of the agent go by what the PC trusts now (`SI-60`, `SI-62`).
+    fn follow_trust(&mut self, driver: &dyn AgentDriver) {
+        let allowed = self.trust.allows_unsigned();
+        if self.job_handler.allow_unsigned(allowed, driver, &mut self.store) > 0 {
+            driver.log().record(LogEvent::UnsignedRefused { what: "waiting_scripts" });
+        }
+        if !allowed && self.pending_remote_uninstall.take_if(|pending| !pending.report_sent).is_some() {
+            driver.log().record(LogEvent::UnsignedRefused { what: "uninstall" });
+        }
+    }
+
+    /// Judges one of the three frames of `PR-201`, and answers what the PC did with it.
+    fn take_trust_frame(&mut self, driver: &mut dyn AgentDriver, frame: ServerFrame) -> (TrustAck, Option<Id>) {
+        let identity = match self.store.identity() {
+            IdentityState::Enrolled { device_id, public_key, .. } => {
+                PublicKey::from_bytes(KeyFamily::Device, public_key).ok().map(|key| (device_id.clone(), key))
+            }
+            IdentityState::Unenrolled | IdentityState::PendingEnrollment(_) => None,
+        };
+        let Some((device_id, device_key)) = identity else {
+            return (TrustAck::of(Err(TrustRefusal::Check(Refusal::WrongDevice))), None);
+        };
+        let name = driver.own_name();
+        let own = OwnIdentity { device_id: &device_id, device_key: &device_key, hostname: name.as_deref() };
+        let time = &self.time_estimator;
+        let (what, outcome) = match frame {
+            ServerFrame::TrustKeys(keys) => {
+                ("trust.keys", self.trust.take_keys(keys.key_list, driver, time).map(|()| None))
+            }
+            ServerFrame::TrustChange(change) => {
+                ("trust.change", self.trust.take_change(&change.change, own, driver, time).map(|()| None))
+            }
+            ServerFrame::TrustWithdraw(withdraw) => (
+                "trust.withdraw",
+                self.trust
+                    .take_withdrawal(&withdraw.withdrawal, own, driver, time)
+                    .map(|withdrawal| Some(withdrawal.withdrawn.statement_id)),
+            ),
+            _ => return (TrustAck::of(Ok(())), None),
+        };
+        self.follow_trust(driver);
+        if let Err(refusal) = &outcome {
+            driver.log().record(LogEvent::TrustRefused { what, reason: refusal.reason() });
+        }
+        (TrustAck::of(outcome.as_ref().map(|_| ()).map_err(|refusal| *refusal)), outcome.ok().flatten())
     }
 
     /// Lets the update scanner work, if this agent is enrolled (`WU-26`). Never waits.
@@ -1138,6 +1223,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         // offline inventory changes (`IN-9`, `P1.6f`), and run local enforcement of any verified cached policy
         // before dialing (`TM-19`).
         self.job_handler.on_offline_tick(driver, &mut self.store);
+        self.tick_trust(driver);
         self.poll_inventory_offline(driver);
         self.maybe_enforce_policy(driver, false);
 
@@ -1205,6 +1291,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.policy_engine.on_immediate_event(resume_mono);
             }
             self.job_handler.on_offline_tick(driver, &mut self.store);
+            self.tick_trust(driver);
             self.poll_inventory_offline(driver);
             self.maybe_enforce_policy(driver, false);
             self.tick_patch(driver);
@@ -1492,7 +1579,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             driver.erase_enrollment_token();
         }
         // Windows skips the installer's last step when the power goes, or when the clock is set back meanwhile.
-        driver.erase_leftover_input();
+        driver.finish_installation(self.trust.anchor());
 
         // PR-112: if a previously revoked device is welcomed again, return to normal service.
         if was_revoked
@@ -1584,6 +1671,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.remote_access_engine.on_session_start();
         let has_patch = patch_negotiated(&self.config.features, &opened.welcome.features);
         self.patch_engine.on_session_start();
+        let has_signed_mode = signed_mode_negotiated(&self.config.features, &opened.welcome.features);
+        // The state of the last `trust.report` on this connection (`PR-202`).
+        let mut reported_trust: Option<u64> = None;
 
         // PR-58: first frame after `welcome` MUST be `hello`.
         let mut last_hello = self.build_hello(driver);
@@ -1641,6 +1731,21 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         } else {
             schedule_first_heartbeat(auth_mono_ms, interval_s, false, driver.rng())
         };
+
+        if has_signed_mode {
+            reported_trust = Some(self.trust.changes());
+            let report = AgentFrame::TrustReport(Box::new(self.trust.report()));
+            if let Err(err) = send_agent_frame(
+                opened.session.as_mut(),
+                &opened.effective_limits,
+                &mut send_seq,
+                None,
+                report,
+                driver.rng(),
+            ) {
+                return SessionOutcome::Ended(err.to_connection_ending());
+            }
+        }
 
         // Flush any unacknowledged results from the offline spool (`PR-80`, `PR-129`).
         if let Err(err) = self.flush_spooled_results(
@@ -1772,6 +1877,23 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             if mono_now.saturating_sub(last_server_frame_mono_ms) >= silence_limit_ms {
                 let _ = opened.session.send_close(close::TIMEOUT, "timeout", driver.rng());
                 return SessionOutcome::Ended(ConnectionEnding::Timeout);
+            }
+
+            // What an administrator asks for here comes before the next script (`SI-57`), and the server hears of it.
+            self.tick_trust(driver);
+            if has_signed_mode && reported_trust != Some(self.trust.changes()) {
+                reported_trust = Some(self.trust.changes());
+                let report = AgentFrame::TrustReport(Box::new(self.trust.report()));
+                if let Err(err) = send_agent_frame(
+                    opened.session.as_mut(),
+                    &opened.effective_limits,
+                    &mut send_seq,
+                    None,
+                    report,
+                    driver.rng(),
+                ) {
+                    return SessionOutcome::Ended(err.to_connection_ending());
+                }
             }
 
             // Drive job polling, expiry, start-grant requests, and live output streaming (`PR-153`, `PR-85`).
@@ -2188,6 +2310,24 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                             // PR-183 to PR-185: remote operator-initiated uninstall command on a negotiated
                             // `uninstall.v1` channel.
                             if let ServerFrame::AgentUninstall(cmd) = framed.frame {
+                                // `SI-62`: in signed-script mode only somebody on the PC removes the agent.
+                                if !self.trust.allows_unsigned() {
+                                    driver.log().record(LogEvent::UnsignedRefused { what: "uninstall" });
+                                    if let Some(ending) = send_rate_checked_error(
+                                        opened.session.as_mut(),
+                                        &opened.effective_limits,
+                                        &mut send_seq,
+                                        &mut errors_sent,
+                                        frame_mono,
+                                        framed.seq,
+                                        ErrorFrame::NOT_ALLOWED,
+                                        "signed-script mode",
+                                        driver.rng(),
+                                    ) {
+                                        return SessionOutcome::Ended(ending);
+                                    }
+                                    continue;
+                                }
                                 let report_id = match &self.pending_remote_uninstall {
                                     Some(existing) if existing.request_id == cmd.request_id => {
                                         existing.report_id.clone()
@@ -2202,6 +2342,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 self.pending_remote_uninstall = Some(PendingRemoteUninstall {
                                     request_id: cmd.request_id.clone(),
                                     report_id: report_id.clone(),
+                                    report_sent: self
+                                        .pending_remote_uninstall
+                                        .as_ref()
+                                        .is_some_and(|old| old.report_sent && old.report_id == report_id),
                                 });
                                 if self.patch_engine.holds_machine() {
                                     uninstall_waits = true;
@@ -2278,6 +2422,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 stop_on_shutdown: true,
             },
         );
+        if let Some(pending) = &mut self.pending_remote_uninstall {
+            let left_nothing = UninstallReportOutcome::MissingReceipt {
+                report_id: report_id.clone(),
+                reason: UninstallMissingReceiptReason::SendFailed,
+            };
+            pending.report_sent |= outcome != left_nothing;
+        }
+        if !self.trust.allows_unsigned() && !matches!(outcome, UninstallReportOutcome::Confirmed { .. }) {
+            // `SI-62`: a removal from before the PC joined is told once more, and then it is over.
+            self.pending_remote_uninstall = None;
+        }
         match outcome {
             UninstallReportOutcome::Confirmed { report_id, .. } => {
                 self.pending_remote_uninstall = None;
@@ -2703,6 +2858,41 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.patch_engine.on_report_ack(driver, &self.time_estimator, &ack, frame_mono_ms);
                 None
             }
+            frame @ (ServerFrame::TrustKeys(_) | ServerFrame::TrustChange(_) | ServerFrame::TrustWithdraw(_)) => {
+                let (ack, withdrawn) = self.take_trust_frame(driver, frame);
+                if let Err(err) = send_agent_frame(
+                    session,
+                    limits,
+                    send_seq,
+                    Some(framed.seq),
+                    AgentFrame::TrustAck(ack),
+                    driver.rng(),
+                ) {
+                    return Some(err.to_connection_ending());
+                }
+                if let Some(job_id) = withdrawn {
+                    let mut ctx = JobSessionCtx {
+                        driver,
+                        store: &mut self.store,
+                        session,
+                        limits,
+                        send_seq,
+                        flush_states,
+                        time_estimator: &mut self.time_estimator,
+                        connection_id,
+                        has_start_grant,
+                        last_server_frame_mono_ms,
+                        silence_limit_ms,
+                    };
+                    // `SI-63`: whatever has that identifier ends as a cancelled job does.
+                    if let Err(err) = self.job_handler.on_job_cancel(&job_id, &mut ctx) {
+                        return Some(err.to_connection_ending());
+                    }
+                }
+                self.flush_spooled_results(driver, session, limits, send_seq, flush_states)
+                    .err()
+                    .map(|e| e.to_connection_ending())
+            }
             // `AgentUninstall` is handled directly in `run_authenticated_session` above.
             ServerFrame::AgentUninstall(_) | ServerFrame::AgentUninstallAck(_) => None,
         }
@@ -2752,6 +2942,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 // PR-74, rule 3: ending reasons (`expired`, `unsupported`, `invalid`) ALWAYS precede queueing
                 // reasons (`busy`, `journal_full`). Check clock-free ending reasons before checking clock
                 // availability (`Busy`).
+                // `SI-61`: nobody signed it, or there is no check of what they signed yet.
+                if !self.trust.allows_unsigned() {
+                    driver.log().record(LogEvent::UnsignedRefused { what: "script" });
+                    return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported }, false);
+                }
                 // PR-149: no full offer accepted unless `job.start-grant` is negotiated.
                 if !has_start_grant {
                     return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Unsupported }, false);

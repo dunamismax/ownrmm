@@ -667,6 +667,7 @@ fn si_38_only_a_pc_that_says_it_checks_scripts_under_this_tenants_key_counts_as_
         root: FixedBytes(machine.anchor.root().to_bytes()),
         list_serial: Some(7),
         list_expires_ms: Some(1_000),
+        mark_ms: 0,
         enforces: vec!["policy".to_owned(), "script".to_owned()],
     };
     let state = |report: &TrustReport, now_ms| containment(tenant, root, Reported::Anchor(report), now_ms);
@@ -674,6 +675,10 @@ fn si_38_only_a_pc_that_says_it_checks_scripts_under_this_tenants_key_counts_as_
     assert_eq!(state(&good, 1_000), Containment::NoKeyList, "the list has ended");
     assert_eq!(state(&TrustReport { list_serial: None, ..good.clone() }, 0), Containment::NoKeyList);
     assert_eq!(state(&TrustReport { list_expires_ms: None, ..good.clone() }, 0), Containment::NoKeyList);
+    // A mark is 20 minutes ahead after a join. An hour ahead, the PC's clock was wrong.
+    let hour = 60 * MINUTE;
+    assert_eq!(state(&TrustReport { mark_ms: hour, ..good.clone() }, 0), Containment::Contained);
+    assert_eq!(state(&TrustReport { mark_ms: hour + 1, ..good.clone() }, 0), Containment::NeedsRepair);
     let half = TrustReport { enforces: vec!["policy".to_owned()], ..good.clone() };
     assert_eq!(state(&half, 0), Containment::NotEnforcing);
     let other = TrustReport { root: FixedBytes([9; 32]), ..good.clone() };

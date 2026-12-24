@@ -1,0 +1,120 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state, anchor_tenant_id, root_key, list_serial, list_expires_ms, mark_ms, enforces, change_serial,\n                      round(extract(epoch FROM reported_at) * 1000)::bigint AS \"reported_ms!\"\n               FROM app.device_trust\n               WHERE tenant_id = $1 AND device_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "anchor_tenant_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "anchor_tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "root_key",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "root_key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "list_serial",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "list_serial"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "list_expires_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "list_expires_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "mark_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "mark_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "enforces",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "enforces"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "change_serial",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "change_serial"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "reported_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "0a3216f210fe20e23e7b3c2feb11889741b8ed8953f11a7546bdd378e5db383c"
+}

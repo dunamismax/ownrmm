@@ -24,6 +24,7 @@ use ownrmm_proto::api::{
     JOB_EXPIRY_MIN_S, TAGS_PER_DEVICE_MAX,
 };
 use ownrmm_proto::event_log::{DEFAULT_EVENT_LOG_WATCH_SPECS, EVENT_LOG_FEATURE, StaticEventLogWatchSpec};
+use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
 use ownrmm_proto::inventory::{INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_FEATURE};
 use ownrmm_proto::job::START_GRANT_FEATURE;
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYTES_TO_SERVER, KIB, Limits};
@@ -218,6 +219,8 @@ pub struct Bounds {
     pub policy_set_min_interval: Duration,
     /// Maximum devices remembered in the in-memory `policy.set` rate-limit tracker (`PR-175`, `MT-115`: 65,536).
     pub policy_set_tracker_entries: usize,
+    /// How long a key list waits that a PC refused for a reason that can pass (`PR-201`: 10 minutes).
+    pub trust_list_retry: Duration,
     /// Optional v1 features advertised by this server in `welcome.features` (PR-122, PR-149).
     pub channel_features: &'static [&'static str],
     /// The most upgraded connections on the agent listener that may be short of that at once. When one more
@@ -601,6 +604,7 @@ impl Default for Bounds {
             channel_frame_bytes_to_agent: FRAME_BYTES_TO_AGENT,
             policy_set_min_interval: Duration::from_secs(60),
             policy_set_tracker_entries: 65_536,
+            trust_list_retry: Duration::from_secs(600),
             channel_features: &[
                 START_GRANT_FEATURE,
                 INVENTORY_FEATURE,
@@ -609,6 +613,7 @@ impl Default for Bounds {
                 UNINSTALL_FEATURE,
                 REMOTE_ACCESS_FEATURE,
                 PATCH_FEATURE,
+                SIGNED_MODE_FEATURE,
             ],
             agent_upgrades: 4_096,
             operator_upgrades: 32,
@@ -1234,10 +1239,12 @@ mod tests {
                 UNINSTALL_FEATURE,
                 REMOTE_ACCESS_FEATURE,
                 PATCH_FEATURE,
+                SIGNED_MODE_FEATURE,
             ]
         );
         assert_eq!(bounds.policy_set_min_interval, Duration::from_secs(60));
         assert_eq!(bounds.policy_set_tracker_entries, 65_536);
+        assert_eq!(bounds.trust_list_retry, Duration::from_secs(600));
         assert_eq!(bounds.agent_body_bytes, 8 * 1024);
         assert_eq!(bounds.operator_body_bytes, 512 * 1024);
         assert_eq!(bounds.route_body_bytes, 64 * 1024);

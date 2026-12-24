@@ -1,7 +1,7 @@
 //! Signed-script mode: what an operator signs, and how a PC checks it (`docs/spec/signed-intent.md`, `SI-n`).
 //!
-//! **No agent calls this yet.** The signing tool and the server use [`request`]. `P4.6b` keeps the trust on the PC
-//! with this module, and `P4.6c` creates a process only with what [`check_start`] returns.
+//! The agent keeps its trust with this module (`P4.6b1`), and the signing tool and the server use [`request`]. **No
+//! agent checks a script yet:** `P4.6c` creates a process only with what [`check_start`] returns.
 //!
 //! Everything here is judged against an attacker who holds the server (`SI-1`). So nothing takes the server's
 //! word for a fact it could lie about: the caller passes in what the PC knows by itself, as a [`Pc`].
@@ -10,6 +10,8 @@
 //! - [`script`]: the statement for one run of one script, its withdrawal, and the check.
 //! - [`ledger`]: which statements were used.
 //! - [`protection`]: what lets a PC accept less protection, a removal of its agent or a restart (`PF-n`).
+//! - [`record`]: the form in which a PC keeps all of it.
+//! - [`frames`]: what the channel carries about a PC's trust.
 //! - [`request`]: a run that waits for its signatures, between the server and the signing tool.
 
 use std::collections::BTreeMap;
@@ -24,17 +26,24 @@ use crate::json::{self, Value};
 use crate::limits::{JOB_LIFE_MS, KIB};
 use crate::sign::{Envelope, KeyFamily, PublicKey, Purpose, SignatureError};
 
+pub mod frames;
 pub mod ledger;
 pub mod protection;
+pub mod record;
 pub mod request;
 pub mod script;
 pub mod trust;
 
+pub use frames::{
+    SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustRefusal, TrustReportFrame, TrustState,
+    TrustWithdraw, signed_mode_negotiated,
+};
 pub use ledger::{Ledger, Started};
 pub use protection::{
     AwaySessions, ENFORCES_PROTECTION, Exception, MayAct, NewestList, PcAct, PcStatement, RestartAsked,
     TenantExceptions, Unused, check_pc_exceptions, check_removal, check_restart, check_tenant_exceptions,
 };
+pub use record::{StoredTrust, TRUST_RECORD_BYTES};
 pub use request::{
     AcceptedStatement, CodeText, KEY_LIST_FILE_BYTES, KeyListFile, OpenSigningRequest, RequestProblem,
     SIGNED_REQUEST_BYTES, SIGNING_REQUEST_BYTES, SIGNING_TARGETS, SecretAsked, SignedRequest, SigningCode,
@@ -458,6 +467,10 @@ pub(crate) fn fuzz(data: &[u8]) {
         assert!((1..=SIGNING_TARGETS).contains(&request.targets.len()));
     }
     let _ = json::decode::<SignedRequest>(data, SIGNED_REQUEST_BYTES);
+    if let Ok(stored) = StoredTrust::from_bytes(data) {
+        let again = stored.to_bytes().and_then(|bytes| StoredTrust::from_bytes(&bytes).map_err(EncodeError));
+        assert_eq!(again, Ok(stored), "a record reads as it was written");
+    }
     if let Ok(ledger) = serde_json::from_slice::<Ledger>(data) {
         assert!(ledger.len() <= ledger::LEDGER_ENTRIES);
     }

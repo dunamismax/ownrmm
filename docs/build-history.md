@@ -15,6 +15,32 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.6b1` closed on 2026-12-23
+
+`P4.6b` was split on that day. Its three criteria are here as they were, and hold for the PC. What the root holder's tool and the server do for a trust change from far away is `P4.6b2` in [BUILD.md](../BUILD.md).
+
+- [x] **P4.6b1 · Provision trust on the PC** · Track A, S · Depends on: P4.6a (closed), P4.6s1 (closed), P4.4b1 (closed)
+  - Spec: [signed-intent.md](spec/signed-intent.md) (section 11 names each step's rules); TM-17, TM-18, TM-50, TM-52; PR-143, PR-144, PR-149, PR-152; MT-89, MT-95. Verified on Windows lab machines and in CI. Touches: CLI, installer, agent trust store.
+  - [x] The mode is a one-way ratchet from the server's side (PR-143). Leaving it, or replacing the tenant root key, takes one of two things. One is a statement signed by the tenant root key under a purpose of its own, bound to that device and to a sequence number so it cannot be replayed. The other is an administrator's action on the machine itself. The root key and the mode are kept in the agent's configuration, writable only by `SYSTEM` and Administrators, with inherited permissions removed. Tested: a test server that sends every frame and policy it can still leaves the agent in the mode.
+    - Evidence: the commit that closes this step. On the PC, `TrustKeeper` accepts a `leave` or a `replace_root` only from the root key in force, for this PC, once, and an administrator uses `ownrmm-agent trust`. `si_7_si_42_si_62_a_hostile_server_leaves_the_pc_in_the_mode_and_starts_nothing` sends every frame there is. On Windows 10, 11 and Server 2019 a script and a removal from the console were refused ([lab matrix, section 14](windows-lab-matrix.md#14-trust-on-the-pc-p46b1)).
+  - [x] Trust is provisioned on the machine itself before its first contact with the server. Test an expired, a reordered and a revoked key list, a loss of trustworthy time, a reinstall and a stale cache. The agent rejects any rollback to a weaker configuration.
+    - Evidence: the installer's package and `install.ps1` write the configuration and the record before the service starts. 18 tests in `ownrmm-agent-core/src/tests/trust.rs` and 5 in `msi_setup_tests.rs` (`pk_24_…`) cover the lists, the clocks, cuts at each write, full disks, late rollbacks and old records. 62 of 62 installer cases passed on each of the three Windows versions with one release build, with Defender on.
+  - [x] The signing tool, not the console, gives the operator the tenant root key's fingerprint for the install. An install that names neither a root key nor the choice to go without one stops and says so. A server that hands out an install command without the root key is caught.
+    - Evidence: the trust line comes from `ownrmm-cli signing` alone, and no route or page shows it. An install that says neither is refused with event 123 (case `refuse-no-choice`), and `install.ps1` stops as well (`join-by-the-script`), so a command that leaves the line out is stopped.
+  - Note (from `P4.6a`): the install takes the whole trust line of SI-6, which holds the whole root public key, instead of a short fingerprint. An enrolled PC that joins sets the mark (SI-5). One record holds what changes, and the configuration shows that it should be there (SI-9). This step adds the frames for the key list, a trust change, a withdrawal and the PC's report. An agent that can hold an anchor and has no check yet refuses every offer (SI-42).
+  - Note (from `P4.6s1`): the server has the tenant's key list: `TenantTx::tenant_signing`, and `KeyListFile` for the file. The trust line comes from `ownrmm-cli signing trust` and is also in `trust-line.txt` beside the root key. The console shows no trust line and must not start to (SI-6, MT-163). Trust changes (`leave`, `replace_root`) still have no command: add one to `ownrmm-cli signing`, for the root holder, with the frame. `docs/signing.md` has two places that wait for this step's commands.
+  - Note (from `P4.4b1`): the trust line in the enrollment input is recognised and refused (event 116) in `parse_enroll_input`, in `crates/ownrmm-agent/src/os/msi_setup.rs`. It lies in the same protected file as the token, so it has the same protection against changes (PK-7, PK-8). A repair takes an input in the fixed place too, so an enrolled PC could join by one: SI-5 has to decide that.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P4.6b1`)
+
+**2026-12-23 · Tracks A, O · Built the installer package (`P4.4b1`).**
+
+- One generic MSI for each processor installs, upgrades, repairs and removes the agent. It is written with Windows' own `msi.dll`, repeats byte for byte, and passes our own checks and Microsoft's 104 consistency rules, with five findings that are meant and explained in `check.ps1`. The rules are [installer.md](spec/installer.md), PK-1 to PK-23.
+- 55 lifecycle cases and the 35 of the token's proof passed with one release build on Windows 10 LTSC, Windows 11 and Windows Server 2019. With two lab servers, the same package enrolled with both, identity survived every upgrade, and four power cuts were finished by the same command.
+- Independent readers and the lab found, before any of it was in a commit, that a standard user could have had `LocalSystem` run or delete something at a removal, and that a folder which Administrators own can still be a user's. The state folder now carries a proof (PK-9). The scripts of `P1.6h` had the second fault from the start: a lab PC with an older agent has to be enrolled again.
+- The ARM64 package passed CI on its second run; the first found a fault in `uninstall.ps1` and wrong assumptions in tests. Open: Group Policy in a real domain (`P4.4b2`), and what a removal leaves behind on a very busy PC (`P4.4b3`). It is not signed (`P4.4c`).
+- Raised `Q-154`, with a default in use. The owner lifted the pause on new runs. Not deployed (`Deploy: N/A`). **Next:** `P4.7a`, then `P4.6b`, one at a time.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-23 (`P4.6s1`)
 
 **2026-12-23 · Tracks P, D, S, W · Closed `P4.6s1 · The signing tool, from the console to the job`.**

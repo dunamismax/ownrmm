@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use ownrmm_agent_core::tls::TlsPinSet;
 use ownrmm_agent_core::transport::{AgentOrigin, HttpProxy};
+use ownrmm_agent_core::trust::TrustText;
 use ownrmm_proto::encoding::Sha256Hex;
 use ownrmm_proto::json::{self, Value};
 
@@ -30,6 +31,9 @@ pub struct ServiceConfig {
     pub pins: TlsPinSet,
     /// Optional unauthenticated HTTP `CONNECT` proxy (`PR-3`).
     pub proxy: Option<HttpProxy>,
+    /// What was said about signed-script mode when the agent was installed (`SI-9`, `SI-59`). An agent that does not know
+    /// this member refuses the whole configuration, and so does not run unsigned scripts on a PC that is in the mode.
+    pub trust: TrustText,
     /// Optional development CA path (compiled only with `dev-ca`; never in release builds, `PR-3`).
     #[cfg(feature = "dev-ca")]
     pub dev_ca_path: Option<PathBuf>,
@@ -91,7 +95,7 @@ impl ServiceConfig {
         // Refuse unknown fields explicitly so typos or release-disallowed dev-ca keys fail closed.
         for key in members.keys() {
             let allowed = match key.as_str() {
-                "format" | "origin_host" | "pins" | "proxy" => true,
+                "format" | "origin_host" | "pins" | "proxy" | "trust" | "allow_unsigned_scripts" => true,
                 #[cfg(feature = "dev-ca")]
                 "origin_port" | "dev_ca_path" | "connect_addr" => true,
                 _ => false,
@@ -172,6 +176,15 @@ impl ServiceConfig {
             _ => return Err(ConfigError::InvalidField { field: "proxy", reason: "must be a string or null" }),
         };
 
+        // A trust text is never refused here: that one is there says that the PC is in the mode, and what it says is judged
+        // where it is used. With both, the stricter one counts.
+        let trust = match (members.get("trust"), members.get("allow_unsigned_scripts")) {
+            (Some(Value::Str(line)), _) => TrustText::Line(line.clone()),
+            (Some(_), _) => TrustText::Line(String::new()),
+            (None, Some(Value::Bool(true))) => TrustText::Unsigned,
+            (None, _) => TrustText::Absent,
+        };
+
         #[cfg(feature = "dev-ca")]
         let dev_ca_path = match members.get("dev_ca_path") {
             None | Some(Value::Null) => None,
@@ -202,6 +215,7 @@ impl ServiceConfig {
             origin,
             pins,
             proxy,
+            trust,
             #[cfg(feature = "dev-ca")]
             dev_ca_path,
             #[cfg(feature = "dev-ca")]
@@ -224,6 +238,15 @@ impl ServiceConfig {
         }
         if let Some(proxy) = &self.proxy {
             obj.insert("proxy".to_owned(), Value::Str(format!("{}:{}", proxy.host(), proxy.port())));
+        }
+        match &self.trust {
+            TrustText::Absent => {}
+            TrustText::Unsigned => {
+                obj.insert("allow_unsigned_scripts".to_owned(), Value::Bool(true));
+            }
+            TrustText::Line(line) => {
+                obj.insert("trust".to_owned(), Value::Str(line.clone()));
+            }
         }
         #[cfg(feature = "dev-ca")]
         {
@@ -259,6 +282,7 @@ mod tests {
             origin: AgentOrigin::new("agent.example.test").unwrap(),
             pins: TlsPinSet::new(vec![pin]).unwrap(),
             proxy: Some(HttpProxy::new("127.0.0.1", 8080).unwrap()),
+            trust: TrustText::Line("ownrmm-trust-v1.x".to_owned()),
             #[cfg(feature = "dev-ca")]
             dev_ca_path: None,
             #[cfg(feature = "dev-ca")]
@@ -267,6 +291,19 @@ mod tests {
         let raw = cfg.to_canonical_bytes().unwrap();
         let parsed = ServiceConfig::parse_bytes(&raw).unwrap();
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn si_9_a_doubt_about_the_trust_text_counts_as_one_that_is_there() {
+        let read = |members: &str| {
+            let raw = format!(r#"{{"format":1,"origin_host":"agent.example.test"{members}}}"#);
+            ServiceConfig::parse_bytes(raw.as_bytes()).unwrap().trust
+        };
+        assert_eq!(read(""), TrustText::Absent);
+        assert_eq!(read(r#","allow_unsigned_scripts":true"#), TrustText::Unsigned);
+        assert_eq!(read(r#","allow_unsigned_scripts":false"#), TrustText::Absent);
+        assert_eq!(read(r#","allow_unsigned_scripts":true,"trust":"x""#), TrustText::Line("x".to_owned()));
+        assert_eq!(read(r#","trust":null"#), TrustText::Line(String::new()));
     }
 
     #[test]

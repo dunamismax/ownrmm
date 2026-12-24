@@ -425,10 +425,12 @@ foreach ($case in $cases) {
         }
         $log = "$Work\logs\$name.log"
         if ($case.how -eq 'piped') {
-            $writer = $(if ($case.kind -eq 'product') { "-File ""$PSScriptRoot\..\msi\write-input.ps1""" } else { "-File ""$PSScriptRoot\write-input.ps1"" -Path ""$inputFile""" })
+            $writer = $(if ($case.kind -eq 'product') { "-File ""$PSScriptRoot\..\msi\write-input.ps1"" -AllowUnsignedScripts" } else { "-File ""$PSScriptRoot\write-input.ps1"" -Path ""$inputFile""" })
             $code = [OwnRMMProof.Run]::Pipe($name, $powershell, "-NoProfile -ExecutionPolicy Bypass $writer", $text)
             if ($code -ne 0) { throw "write-input.ps1 ended with $code." }
         } elseif ($case.kind -in 'reference', 'product' -or $case.removeFile -or $case.how -eq 'dialog') {
+            # The real agent also wants to know whether the PC runs only signed scripts (PK-24). The helper above says it itself.
+            if ($case.kind -eq 'product') { $text = "$text`r`nownrmm-allow-unsigned-scripts" }
             [OwnRMMProof.Run]::WriteInput($name, $inputFile, $(if ($case.loose) { 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;BU)' } else { $protectedFile }), $text)
         }
 

@@ -436,3 +436,61 @@ Time from the first look over SSH until the VM went quiet and stayed so for 120 
 - **Tamper Protection** is on for the Windows 10 and 11 VMs and off on Server 2019, as in [defender-baseline.md](spec/defender-baseline.md#11-what-microsofts-documentation-does-not-settle), item 2, which records what it does to a script. Defender was not turned off for this record.
 
 **Limits.** The new checkpoints were at most 75 minutes old when measured. They will take longer as they age, and how much longer was not measured. Half an hour after they were taken Defender already had newer definitions on offer. Nobody is signed in to Windows in them. The build VM was not changed.
+
+---
+
+## 14. Trust on the PC (`P4.6b1`)
+
+Recorded 2026-12-23. A PC is told which root key to trust, by the installer and by an administrator on the PC, and gets the tenant's list of signing keys from the server.
+
+**Answer.** It works on Windows 10, Windows 11 and Server 2019, as `SYSTEM` and in an ordinary administrator's prompt. A PC in the mode refused every script and the console's removal, and nothing an installation, a repair or an upgrade did took it out. **No PC checks a signature yet,** so a PC in the mode runs no script at all.
+
+- **How it was run.** Two builds of the agent from the same source, `0.1.0` and `0.2.0`, each in its package, with Defender on. The release builds went through [lifecycle.ps1](../installer/windows/msi/lifecycle.ps1), which now has 62 cases. The lab builds (`dev-ca`) went against an `ownrmm-server` with PostgreSQL 18 behind a TLS 1.3 proxy, all on the development machine, with throwaway root and operator keys. The server and the database are deleted.
+- **An ordinary administrator's prompt** was made by turning off every privilege that SSH turns on, and by letting new files belong to the user and not to Administrators.
+
+### Without a server
+
+| Windows | Build | Cases passed | Time |
+| --- | --- | --- | --- |
+| Windows 10 IoT Enterprise LTSC `21H2` | `19044.7943` | 62 of 62 | 392 s |
+| Windows 11 Pro `26H2` | `26300.10253` | 62 of 62 | 516 s |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 62 of 62 | 390 s |
+
+All three ran with an ordinary administrator's rights. As `SYSTEM` the whole script does not run, because `verify-custody` cannot make a token without administrator rights out of `SYSTEM`'s own. An installation by `SYSTEM` is one of the cases (`install-as-a-job`).
+
+Seven cases are new, and one says something else than before: an input with a damaged trust line, with both choices, with neither, and with a trust line but no token on a PC that is not enrolled; a first install in the mode, which then meets the choice to go without, another root key (refused, event 124), an upgrade and a removal; an upgrade that brings the trust line and is cancelled, which takes the PC out again; an install in the mode that is killed and done again; and the unsigned scripts.
+
+**The token's proof** of section 11 ran with the package on Windows 10 LTSC: 32 of its 35 cases passed, and three were not run, because nobody was signed in to Windows. Its inputs had to learn the new line.
+
+### With a server
+
+On Windows 10 Pro `19045.6466`, Windows 11 Pro `26300.10253` and Server 2019 `17763.9625`, with the same result on each:
+
+| Step | Result |
+| --- | --- |
+| `write-input.ps1` without a choice | It says that one of the two is needed, and writes nothing |
+| Install with `-AllowUnsignedScripts` | Enrolled. The event and the console say that the PC is not in the mode. A script ran |
+| Upgrade with the trust line and no token | The same device, in the mode, with the mark. It had the list a few seconds after it connected |
+| `trust show` | The tenant, the trust line, the list with the operator's name and its end, the mark, and that this version runs no script |
+| A script from the console | Refused by the PC. The file that it would have written was not there |
+| A new list is stored | On the PC within 3 seconds |
+| `trust join` with the same line, and with another root key | Nothing changed, and refused |
+| `trust leave` | Out of the mode, and a script ran again |
+| `trust join`, as `SYSTEM` | In the mode, with a new mark. The next script was refused |
+| `trust new-record` with the clock 20 minutes ahead | Stopped. It names both times, and nothing changed |
+| `trust new-record` under another root key | In force. The console showed "trusts another root key" until the tenant had a list under that key, which then arrived by itself |
+| Restart of the service | As before |
+| The console removes the agent | Refused by the PC. The agent went on. The console shows the request as pending |
+| Removal on the PC | Nothing left |
+
+**Native tests** of the agent on Windows 11 Enterprise: 145 of 147 passed as `SYSTEM`. The other two ask what a restricted token may do, which means something else for `SYSTEM`. One of them passed as an administrator. The other needs a logon with a password for its second half (DPAPI), and CI has one.
+
+### What the lab found that reading had not
+
+- **An agent without a configuration runs no script.** It cannot tell whether it should be in the mode, so it says "unreadable" (SI-9). A native test that had never written a configuration showed it.
+
+### Limits
+
+- Group Policy as the way to bring the trust line was not tried (`P4.4b2`).
+- ARM64 has no lab machine. CI runs the 62 cases there.
+- Nobody but the author has followed the guide.

@@ -109,6 +109,9 @@ pub(crate) enum Place {
     /// 13: a device's patch rows (`device_patch_reports`, `device_patch_outcomes`), always taken after
     /// `Device` at place 11 (MT-95, MT-158).
     DevicePatch,
+    /// 13: what a device says about signed-script mode (`device_trust`), always taken after `Device` at place 11
+    /// (MT-95, MT-165).
+    DeviceTrust,
     /// 13: a tenant policy (`policies`, MT-95, MT-114).
     Policy,
     /// 13: a tenant policy assignment (`policy_assignments`, MT-95, MT-114).
@@ -206,6 +209,7 @@ impl Held {
             | Place::DeviceInventory
             | Place::DeviceRemoteAccessObservation
             | Place::DevicePatch
+            | Place::DeviceTrust
             | Place::Policy
             | Place::PolicyAssignment
             | Place::CompiledPolicy
@@ -730,6 +734,7 @@ mod tests {
             Place::DeviceInventory,
             Place::DeviceRemoteAccessObservation,
             Place::DevicePatch,
+            Place::DeviceTrust,
             Place::Policy,
             Place::PolicyAssignment,
             Place::CompiledPolicy,
@@ -962,6 +967,7 @@ mod tests {
             Place::TenantSettings,
             Place::DeviceRemoteAccessObservation,
             Place::DevicePatch,
+            Place::DeviceTrust,
             Place::Alert,
             Place::TenantScript,
             Place::TenantScriptVersion,
@@ -985,6 +991,7 @@ mod tests {
             Place::TenantSettings,
             Place::DeviceRemoteAccessObservation,
             Place::DevicePatch,
+            Place::DeviceTrust,
             Place::Alert,
             Place::TenantScript,
             Place::TenantScriptVersion,

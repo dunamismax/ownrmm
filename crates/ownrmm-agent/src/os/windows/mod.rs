@@ -21,6 +21,7 @@ pub mod registry;
 pub mod remote_access;
 pub mod service;
 pub mod storage;
+pub mod trust;
 pub mod uninstall;
 pub mod verify_inventory;
 pub mod wmi;

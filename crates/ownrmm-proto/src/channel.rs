@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::encoding::{Arch, Bytes, FixedBytes, Id, OsFamily, Sha256Hex, Version, is_name, require, text_within};
 use crate::error::{DecodeError, EncodeError};
 use crate::event_log::{EVENT_LOG_FEATURE, EventLogReport, EventLogReportAck};
+use crate::intent::{SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustReportFrame, TrustWithdraw};
 use crate::inventory::{INVENTORY_FEATURE, InventoryAck, InventoryChunk};
 use crate::job::{
     AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, START_GRANT_FEATURE,
@@ -606,6 +607,10 @@ pub enum AgentFrame {
     RemoteAccessReport(Box<RemoteAccessReport>),
     /// `patch.report`, of the feature `patch.v1` (PR-192).
     PatchReport(Box<PatchReport>),
+    /// `trust.report`, of the feature `signed-mode.v1` (PR-202).
+    TrustReport(Box<TrustReportFrame>),
+    /// `trust.ack`, of the feature `signed-mode.v1` (PR-201).
+    TrustAck(TrustAck),
     /// `update.status`.
     UpdateStatus(UpdateStatus),
     /// `error`.
@@ -645,6 +650,12 @@ pub enum ServerFrame {
     RemoteAccessReportAck(RemoteAccessReportAck),
     /// `patch.report_ack`, of the feature `patch.v1` (PR-193).
     PatchReportAck(PatchReportAck),
+    /// `trust.keys`, of the feature `signed-mode.v1` (PR-201).
+    TrustKeys(Box<TrustKeys>),
+    /// `trust.change`, of the feature `signed-mode.v1` (PR-201).
+    TrustChange(Box<TrustChangeFrame>),
+    /// `trust.withdraw`, of the feature `signed-mode.v1` (PR-201).
+    TrustWithdraw(Box<TrustWithdraw>),
     /// `update.offer`.
     UpdateOffer(UpdateOffer),
     /// `bye`.
@@ -716,6 +727,8 @@ impl AgentFrame {
             Self::AgentUninstallReport(_) => "agent.uninstall_report",
             Self::RemoteAccessReport(_) => "remote_access.report",
             Self::PatchReport(_) => "patch.report",
+            Self::TrustReport(_) => "trust.report",
+            Self::TrustAck(_) => "trust.ack",
             Self::UpdateStatus(_) => "update.status",
             Self::Error(_) => "error",
         }
@@ -734,8 +747,14 @@ impl AgentFrame {
             Self::AgentUninstallReport(_) => Some(UNINSTALL_FEATURE),
             Self::RemoteAccessReport(_) => Some(REMOTE_ACCESS_FEATURE),
             Self::PatchReport(_) => Some(PATCH_FEATURE),
+            Self::TrustReport(_) | Self::TrustAck(_) => Some(SIGNED_MODE_FEATURE),
             _ => None,
         }
+    }
+
+    /// Whether this frame is a reply, which names the frame it answers in `re` (PR-116, PR-201).
+    const fn is_reply(&self) -> bool {
+        matches!(self, Self::Error(_) | Self::TrustAck(_))
     }
 
     fn validate(&self) -> Result<(), DecodeError> {
@@ -753,6 +772,8 @@ impl AgentFrame {
             Self::AgentUninstallReport(report) => report.validate(),
             Self::RemoteAccessReport(report) => report.validate(),
             Self::PatchReport(report) => report.validate(),
+            Self::TrustReport(report) => report.validate(),
+            Self::TrustAck(ack) => ack.validate(),
             Self::UpdateStatus(status) => text_within(status.reason.as_deref().unwrap_or_default(), 64),
             Self::Error(error) => error.validate(),
         }
@@ -774,6 +795,8 @@ impl AgentFrame {
             Self::AgentUninstallReport(report) => report.to_json(),
             Self::RemoteAccessReport(report) => report.to_json(),
             Self::PatchReport(report) => report.to_value().map(Into::into),
+            Self::TrustReport(report) => to_object(report),
+            Self::TrustAck(ack) => to_object(ack),
             Self::UpdateStatus(status) => to_object(status),
             Self::Error(error) => to_object(error),
         }
@@ -809,6 +832,8 @@ impl AgentFrame {
                 RemoteAccessReport::from_value(value).map(|r| Self::RemoteAccessReport(Box::new(r)))
             }
             "patch.report" => PatchReport::from_value(value).map(|r| Self::PatchReport(Box::new(r))),
+            "trust.report" => TrustReportFrame::from_value(value).map(|r| Self::TrustReport(Box::new(r))),
+            "trust.ack" => TrustAck::from_value(value).map(Self::TrustAck),
             "update.status" => json::from_value(value).map(Self::UpdateStatus),
             "error" => json::from_value(value).map(Self::Error),
             _ => return None,
@@ -836,6 +861,9 @@ impl ServerFrame {
             Self::AgentUninstallAck(_) => "agent.uninstall_ack",
             Self::RemoteAccessReportAck(_) => "remote_access.report_ack",
             Self::PatchReportAck(_) => "patch.report_ack",
+            Self::TrustKeys(_) => "trust.keys",
+            Self::TrustChange(_) => "trust.change",
+            Self::TrustWithdraw(_) => "trust.withdraw",
             Self::UpdateOffer(_) => "update.offer",
             Self::Bye(_) => "bye",
             Self::Error(_) => "error",
@@ -854,6 +882,7 @@ impl ServerFrame {
             Self::AgentUninstall(_) | Self::AgentUninstallAck(_) => Some(UNINSTALL_FEATURE),
             Self::RemoteAccessReportAck(_) => Some(REMOTE_ACCESS_FEATURE),
             Self::PatchReportAck(_) => Some(PATCH_FEATURE),
+            Self::TrustKeys(_) | Self::TrustChange(_) | Self::TrustWithdraw(_) => Some(SIGNED_MODE_FEATURE),
             _ => None,
         }
     }
@@ -895,6 +924,9 @@ impl ServerFrame {
             | Self::JobCancel(_)
             | Self::JobStartGrant(_)
             | Self::JobStartRefusal(_)
+            | Self::TrustKeys(_)
+            | Self::TrustChange(_)
+            | Self::TrustWithdraw(_)
             | Self::UpdateOffer(_) => Ok(()),
         }
     }
@@ -915,6 +947,9 @@ impl ServerFrame {
             Self::AgentUninstallAck(ack) => ack.to_json(),
             Self::RemoteAccessReportAck(ack) => ack.to_json(),
             Self::PatchReportAck(ack) => ack.to_value().map(Into::into),
+            Self::TrustKeys(keys) => to_object(keys),
+            Self::TrustChange(change) => to_object(change),
+            Self::TrustWithdraw(withdraw) => to_object(withdraw),
             Self::UpdateOffer(offer) => to_object(offer),
             Self::Bye(bye) => to_object(bye),
             Self::Error(error) => to_object(error),
@@ -971,7 +1006,7 @@ pub fn decode_agent_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fram
         .ok_or(FrameError::UnknownType { seq })?
         .map_err(|_| invalid.clone())?;
     frame.validate().map_err(|_| invalid.clone())?;
-    if matches!(frame, AgentFrame::Error(_)) && head.re.is_none() {
+    if frame.is_reply() && head.re.is_none() {
         return Err(invalid);
     }
     Ok(Framed { seq, re: head.re, frame })
@@ -1013,6 +1048,9 @@ pub fn decode_server_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fra
             RemoteAccessReportAck::from_value(head.value).map(ServerFrame::RemoteAccessReportAck)
         }
         "patch.report_ack" => PatchReportAck::from_value(head.value).map(ServerFrame::PatchReportAck),
+        "trust.keys" => json::from_value(head.value).map(|keys| ServerFrame::TrustKeys(Box::new(keys))),
+        "trust.change" => json::from_value(head.value).map(|change| ServerFrame::TrustChange(Box::new(change))),
+        "trust.withdraw" => json::from_value(head.value).map(|taken| ServerFrame::TrustWithdraw(Box::new(taken))),
         "update.offer" => json::from_value(head.value).map(ServerFrame::UpdateOffer),
         "bye" => json::from_value(head.value).map(ServerFrame::Bye),
         "error" => json::from_value(head.value).map(ServerFrame::Error),
@@ -1054,7 +1092,7 @@ impl Framed<AgentFrame> {
     /// [`EncodeError`].
     pub fn encode(&self, limits: &EffectiveLimits) -> Result<Vec<u8>, EncodeError> {
         self.frame.validate()?;
-        require(!matches!(self.frame, AgentFrame::Error(_)) || self.re.is_some())?;
+        require(!self.frame.is_reply() || self.re.is_some())?;
         let type_name = self.frame.type_name();
         encode_frame(type_name, self.seq, self.re, self.frame.to_json(), AgentFrame::type_limit(type_name, limits))
     }

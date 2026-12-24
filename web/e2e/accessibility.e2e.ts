@@ -47,6 +47,7 @@ import {
 	readTokens,
 	toHex
 } from '../src/lib/design/contrast.ts';
+import { seedSignedMode } from './lib/signed-mode.ts';
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
 // Comprehensive P1.8 WCAG 2.2 AA verification across every console route, both themes,
@@ -316,6 +317,7 @@ async function mountConsoleFixtures(page: Page) {
 		localStorage.setItem('ownrmm.session', '1');
 	});
 
+	await seedSignedMode(page);
 	await page.route('**/api/v1/session', async (route) => {
 		if (route.request().method() === 'GET') {
 			await route.fulfill({

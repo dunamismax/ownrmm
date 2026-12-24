@@ -91,6 +91,7 @@ pub mod scheduler;
 pub mod serve;
 pub mod session;
 pub mod setup;
+pub mod signed_mode;
 pub mod signin;
 pub mod signing;
 pub mod sites;

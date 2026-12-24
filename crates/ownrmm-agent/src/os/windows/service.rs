@@ -25,8 +25,9 @@ use std::time::{Duration, Instant};
 use ownrmm_agent_core::agent::{AgentLoop, AgentLoopConfig, LiveTransport};
 use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{AgentDriver, Storage, StorageError};
-use ownrmm_agent_core::store::write_atomic;
+use ownrmm_agent_core::store::{read_identity_state, write_atomic};
 use ownrmm_agent_core::transport::TransportConfig;
+use ownrmm_agent_core::trust::TrustText;
 use ownrmm_proto::encoding::Version;
 use ownrmm_proto::enroll::EnrollmentToken;
 use windows_sys::Win32::Foundation::{
@@ -45,8 +46,8 @@ use windows_sys::Win32::System::Services::{
     SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONS_FLAG, SERVICE_FAILURE_ACTIONSW,
     SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING, SERVICE_STATUS,
     SERVICE_STATUS_CURRENT_STATE, SERVICE_STATUS_HANDLE, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOP_PENDING,
-    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW,
-    StartServiceW,
+    SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_USER_DEFINED_CONTROL, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+    StartServiceCtrlDispatcherW, StartServiceW,
 };
 
 use super::acl::{
@@ -59,6 +60,7 @@ use super::handle::{OwnedScHandle, to_wide_null, wide_ptr_to_string};
 use super::own_folder;
 use super::storage::WindowsStorage;
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
+use crate::os::msi_setup::{Asked, plan_trust};
 use crate::os::service_path::{format_quoted_service_command, verify_quoted_service_command};
 use crate::os::throttle::{RestartThrottle, ThrottleConfig};
 
@@ -72,6 +74,10 @@ pub const DEFAULT_STATE_DIR: &str = r"C:\ProgramData\OwnRMM";
 pub const ENROLL_TOKEN_FILE_NAME: &str = crate::os::msi_setup::ENROLL_TOKEN_FILE_NAME;
 /// Relative filename inside `state_dir` signaling a deliberate local administrator identity reset (`PR-133`, `Q-55`).
 pub const RESET_IDENTITY_REQUEST_PATH: &str = "reset-identity.request";
+
+/// The control code that says "an administrator left a request in the state folder" (`SI-57`). Codes from 128 to 255 are a
+/// service's own. Windows lets every signed-in user send one, so it carries nothing and only makes the agent look.
+const LOCAL_REQUEST_CONTROL: u32 = 128;
 
 /// Win32 `WM_POWERBROADCAST` resume event codes (Microsoft Docs: `WM_POWERBROADCAST`).
 const PBT_APMRESUMESUSPEND: u32 = 0x0007;
@@ -120,6 +126,8 @@ pub struct InstallOptions {
     /// Optional enrollment token read from protected input (never CLI argv) to stage atomically into
     /// `<state_dir>\enroll.token` with `SE_DACL_PROTECTED` (`PR-8`, `PR-133`, `TM-39`).
     pub enroll_token: Option<EnrollmentToken>,
+    /// What was said about signed-script mode (`PK-24`, item 6).
+    pub trust: Asked,
     /// Whether to enforce admin-only ancestors on `exe_path` and `state_dir` (`true` in production; `false`
     /// only in `%TEMP%`-rooted tests).
     pub check_ancestors_admin_only: bool,
@@ -137,6 +145,12 @@ pub struct InstallOptions {
 pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, String> {
     let exe_str = opts.exe_path.to_str().ok_or_else(|| "executable path must be valid UTF-8".to_owned())?;
     let state_str = opts.state_dir.to_str().ok_or_else(|| "state directory path must be valid UTF-8".to_owned())?;
+    // Before the first write: a service that runs alone writes what the PC trusts (`SI-57`).
+    let there =
+        open_scm(SC_MANAGER_CONNECT).and_then(|scm| open_service(scm.raw(), &opts.service_name, SERVICE_QUERY_STATUS));
+    if there.is_ok() {
+        return Err(format!("service `{}` already exists; uninstall first before reinstalling", opts.service_name));
+    }
 
     // Validate executable custody before registering it to run as LocalSystem (`TM-39`).
     verify_path_custody(&opts.exe_path, AclPolicy::ProgramBinary, opts.check_ancestors_admin_only)
@@ -181,9 +195,19 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
     if opts.config.is_some() || opts.enroll_token.is_some() {
         let storage = open_install_storage(&opts.state_dir, opts.check_ancestors_admin_only)?;
         if let Some(cfg) = &opts.config {
+            // Decided before anything is written, as the package does it.
+            let text = match storage.read_file("config.json", MAX_CONFIG_BYTES) {
+                Err(StorageError::NotFound) => TrustText::Absent,
+                _ => super::trust::read_text(&storage),
+            };
+            let enrolled = read_identity_state(&storage).map_or(true, |identity| identity.device_id().is_some());
+            let plan = plan_trust(&storage, &text, enrolled, &opts.trust, SystemWallClock.unix_ms())
+                .map_err(|refusal| refusal.to_string())?;
+            let cfg = ServiceConfig { trust: plan.text.clone(), ..cfg.clone() };
             let bytes = cfg.to_canonical_bytes().map_err(|e| format!("failed to encode config.json: {e}"))?;
             write_atomic(&storage, "config.json", &bytes, &OsRandom)
                 .map_err(|e| format!("failed to write config.json atomically: {e}"))?;
+            plan.carry_out(&storage, &OsRandom).map_err(|refusal| refusal.to_string())?;
         }
         if let Some(token) = &opts.enroll_token {
             write_atomic(&storage, ENROLL_TOKEN_FILE_NAME, token.expose().as_bytes(), &OsRandom)
@@ -464,6 +488,24 @@ fn stop_service_handle(svc: windows_sys::Win32::System::Services::SC_HANDLE) -> 
         return Err(format!("ControlService(STOP) failed with Win32 error {code}"));
     }
     wait_for_service_state(svc, SERVICE_STOPPED, SCM_STATE_WAIT_TIMEOUT)
+}
+
+/// Tells the running service that a request waits for it in the state folder (`SI-57`).
+///
+/// # Errors
+///
+/// A text when the service could not be told.
+pub fn wake_service(service_name: &str) -> Result<(), String> {
+    let scm = open_scm(SC_MANAGER_CONNECT)?;
+    let svc = open_service(scm.raw(), service_name, SERVICE_USER_DEFINED_CONTROL)?;
+    // SAFETY: a plain structure of integers, which zero is valid for.
+    let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: `svc` is open with `SERVICE_USER_DEFINED_CONTROL` and `status` is valid.
+    if unsafe { ControlService(svc.raw(), LOCAL_REQUEST_CONTROL, &mut status) } == 0 {
+        // SAFETY: thread-local error code.
+        return Err(format!("ControlService failed with Win32 error {}", unsafe { GetLastError() }));
+    }
+    Ok(())
 }
 
 /// Stops the service (if running) and removes it from SCM via `DeleteService`.
@@ -796,6 +838,10 @@ unsafe extern "system" fn service_control_handler(
             NO_ERROR
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR,
+        LOCAL_REQUEST_CONTROL => {
+            state.signal.notify_local_request();
+            NO_ERROR
+        }
         SERVICE_CONTROL_POWEREVENT => {
             if event_type == PBT_APMRESUMEAUTOMATIC || event_type == PBT_APMRESUMESUSPEND {
                 state.signal.notify_resume();

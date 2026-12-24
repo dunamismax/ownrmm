@@ -1,6 +1,9 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type Route } from '@playwright/test';
 import type {
+	DeviceInfo,
+	DeviceInventory,
+	DeviceSignedModeInfo,
 	DeviceSummary,
 	RunLibraryScriptRequest,
 	ScriptInfo,
@@ -9,8 +12,10 @@ import type {
 	SigningKeyListInfo,
 	SigningRequestState,
 	TenantInfo,
+	TenantSignedModeInfo,
 	TenantSigningInfo
 } from '../src/lib/api/types.ts';
+import { NEVER_SAID, NO_PCS } from './lib/signed-mode.ts';
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
 // Signing on the scripts page (P4.6s, MT-163, MT-164) against made-up answers: who may sign, a list that
@@ -64,8 +69,8 @@ const VERSION_INFO: ScriptVersionInfo = {
 	created_ms: Date.UTC(2026, 11, 15)
 };
 
-const keyList = (expiresMs: number): SigningKeyListInfo => ({
-	serial: 5,
+const keyList = (expiresMs: number, serial = 5): SigningKeyListInfo => ({
+	serial,
 	signed_ms: Date.now() - DAY,
 	expires_ms: expiresMs,
 	keys: [{ key_id: '0123456789abcdef', name: `Ada ${HOSTILE}` }],
@@ -78,6 +83,8 @@ type Fake = {
 	/** The jobs of the request are being made. */
 	running: boolean;
 	signing: TenantSigningInfo;
+	/** What the PCs say, or `null` when the server cannot say it. */
+	counts: TenantSignedModeInfo | null;
 	state: SigningRequestState | 'gone';
 	sent: { path: string; method: string; body: unknown }[];
 };
@@ -87,7 +94,14 @@ async function mount(
 	signing: TenantSigningInfo,
 	role: 'tenant_admin' | 'technician' = 'tenant_admin'
 ): Promise<Fake> {
-	const fake: Fake = { signing, state: 'waiting', sent: [], unreadable: false, running: false };
+	const fake: Fake = {
+		signing,
+		counts: { ...NO_PCS, unknown: 1 },
+		state: 'waiting',
+		sent: [],
+		unreadable: false,
+		running: false
+	};
 	const session: SessionInfo = {
 		operator: {
 			id: OPERATOR,
@@ -114,6 +128,9 @@ async function mount(
 	await page.route(`${BASE}/scripts/${SCRIPT}/versions`, (route) =>
 		json(route, listOf([VERSION_INFO]))
 	);
+	await page.route(`${BASE}/signed-mode`, (route) =>
+		fake.counts === null ? refused(route, 503, 'unavailable') : json(route, fake.counts)
+	);
 	await page.route(`${BASE}/signing`, (route) => {
 		if (route.request().method() === 'GET') {
 			return fake.unreadable ? refused(route, 503, 'unavailable') : json(route, fake.signing);
@@ -126,7 +143,7 @@ async function mount(
 		if (body.file === 'not a list') {
 			return refused(route, 400, 'signing_list_file', 'This file is not a list of signing keys.');
 		}
-		fake.signing = { ...fake.signing, key_list: keyList(Date.now() + 180 * DAY) };
+		fake.signing = { ...fake.signing, key_list: keyList(Date.now() + 180 * DAY, 6) };
 		return json(route, fake.signing);
 	});
 	await page.route(`${BASE}/signing-requests**`, (route) => {
@@ -335,4 +352,114 @@ test('MT-163: a technician sees who may sign and cannot change it', async ({ pag
 	const keys = page.getByTestId('signing-keys');
 	await expect(keys).toContainText('Ada');
 	await expect(keys.getByLabel(/Upload a new list/)).toHaveCount(0);
+});
+
+test('MT-165, SI-38: counts what the PCs say, and calls none of them protected', async ({
+	page
+}) => {
+	const seen = watch(page);
+	const fake = await mount(page, signing(keyList(Date.now() + 180 * DAY)));
+	fake.counts = { ...NO_PCS, not_in_mode: 7, needs_repair: 1, not_enforcing: 3, older_list: 2 };
+	await page.goto('/scripts', { waitUntil: 'networkidle' });
+	const counts = page.getByTestId('signed-mode-counts');
+	// Those that need somebody come first, and a state that no PC is in is left out.
+	await expect(counts.getByRole('listitem')).toHaveText([
+		'1 Needs somebody at the PC',
+		'3 Cannot check signatures yet',
+		'7 Not in signed-script mode',
+		'2 of them with an older list of signing keys'
+	]);
+	await expect(page.getByTestId('signing-keys')).toContainText('No PC checks signatures yet');
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `the counts, ${scheme}`);
+	}
+	// A new list may change what they hold.
+	fake.counts = { ...NO_PCS };
+	await page.getByLabel('Upload a new list (key-list.json)').setInputFiles({
+		name: 'key-list.json',
+		mimeType: 'application/json',
+		buffer: Buffer.from('a list')
+	});
+	await expect(counts).toContainText('This tenant has no PCs.');
+	expect(seen.errors).toEqual([]);
+
+	fake.counts = null;
+	await page.reload({ waitUntil: 'networkidle' });
+	await expect(counts).toContainText('Could not read what the PCs say.');
+});
+
+test('MT-165, SI-38: a device page says what the PC said last, and shows no key', async ({
+	page
+}) => {
+	const seen = watch(page);
+	await mount(page, signing(null));
+	const device = {
+		id: DEVICE,
+		site_id: '22222222-2222-4222-8222-222222222222',
+		hostname: 'RECEPTION-1',
+		os_family: 'windows',
+		os_version: null,
+		arch: null,
+		agent_version: null,
+		connected: true,
+		last_seen_ms: Date.now(),
+		enrolled_ms: Date.now() - DAY,
+		revoked_ms: null,
+		enrollment_token_id: null,
+		capabilities: {},
+		reported_policy_sha256: null,
+		last_protocol_version: 1
+	} as unknown as DeviceInfo;
+	const inventory: DeviceInventory = {
+		device_id: DEVICE,
+		site_id: device.site_id,
+		connected: true,
+		last_seen_ms: null,
+		hardware: null,
+		os: null,
+		network: null,
+		software: null,
+		services: null,
+		accounts: null,
+		readiness: null
+	};
+	let info: DeviceSignedModeInfo | null = NEVER_SAID;
+	await page.route(`${BASE}/sites`, (route) => json(route, listOf([])));
+	await page.route(`${BASE}/devices/${DEVICE}`, (route) => json(route, device));
+	await page.route(`${BASE}/devices/${DEVICE}/inventory`, (route) => json(route, inventory));
+	await page.route(`${BASE}/devices/${DEVICE}/signed-mode`, (route) =>
+		info === null ? refused(route, 503, 'unavailable') : json(route, info)
+	);
+	const panel = page.getByTestId('device-signed-mode');
+	const anchored = {
+		reported_ms: Date.now() - 60_000,
+		list_serial: 5,
+		list_expires_ms: Date.now() + 90 * DAY,
+		newest_list: true,
+		mark_ms: 0
+	};
+	const cases: [DeviceSignedModeInfo, string, string][] = [
+		[NEVER_SAID, 'Has not said', 'older version'],
+		[{ ...NEVER_SAID, state: 'not_in_mode', reported_ms: 1 }, 'Not in', 'signed or not'],
+		[{ ...anchored, state: 'needs_repair' }, 'Needs somebody', 'starts a new record on the PC'],
+		[{ ...anchored, state: 'other_anchor', newest_list: null }, 'another root key', 'no script'],
+		[{ ...anchored, state: 'not_enforcing' }, 'Cannot check', 'refuses every script'],
+		[{ ...anchored, state: 'no_key_list', newest_list: false }, 'No list', 'an older list'],
+		[{ ...anchored, state: 'contained' }, 'Runs only signed scripts', 'The PC says']
+	];
+	for (const [answer, label, detail] of cases) {
+		info = answer;
+		await page.goto(`/devices/${TENANT}/${DEVICE}`, { waitUntil: 'networkidle' });
+		await expect(panel.locator('.badge')).toContainText(label);
+		await expect(panel).toContainText(detail);
+	}
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `a device, ${scheme}`);
+	}
+	expect(seen.errors).toEqual([]);
+	info = null;
+	await page.reload({ waitUntil: 'networkidle' });
+	await expect(panel).toContainText('Could not read what this PC says');
 });

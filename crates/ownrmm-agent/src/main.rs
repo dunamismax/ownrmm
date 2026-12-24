@@ -40,6 +40,7 @@ use ownrmm_agent_core::tls::{self, TlsPinSet};
 #[cfg(feature = "dev-ca")]
 use ownrmm_agent_core::transport::Resolver;
 use ownrmm_agent_core::transport::{AgentOrigin, HttpProxy, TransportConfig, TransportTimeouts};
+use ownrmm_agent_core::trust::{LocalTrustAction, TrustText};
 use ownrmm_agent_core::uninstall::{
     LocalUninstallAction, LocalUninstallRequest, MAX_UNINSTALL_RECEIPT_TIMEOUT_MS, MIN_UNINSTALL_RECEIPT_TIMEOUT_MS,
     generate_report_id,
@@ -47,6 +48,7 @@ use ownrmm_agent_core::uninstall::{
 use ownrmm_proto::channel::{Capability, OsInfo, Timezone};
 use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
 use ownrmm_proto::enroll::EnrollmentToken;
+use ownrmm_proto::intent::TrustAnchor;
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::uninstall::{DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UninstallActorReport, UninstallMechanism};
@@ -77,6 +79,8 @@ struct SimulatedOptions {
 }
 
 use crate::os::config::ServiceConfig;
+use crate::os::msi_setup::Asked;
+use crate::os::trust_local::LocalTrustCommand;
 use crate::os::{DEFAULT_SERVICE_NAME, DEFAULT_WINDOWS_STATE_DIR, ServiceInstallArgs, ServiceRunArgs};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -111,6 +115,12 @@ enum Command {
         skip_report: bool,
     },
     ReportUninstall(ReportUninstallOptions),
+    /// `trust show`, or a command that changes what this PC trusts (`SI-58`).
+    Trust {
+        service_name: String,
+        state_dir: Option<PathBuf>,
+        change: Option<LocalTrustCommand>,
+    },
     Start {
         service_name: String,
     },
@@ -308,6 +318,7 @@ where
         "reset-identity" => parse_reset_identity_args(iter),
         "uninstall" => parse_uninstall_args(iter),
         "report-uninstall" => parse_report_uninstall_args(iter),
+        "trust" => parse_trust_args(iter),
         "start" => parse_named_service_arg("start", iter).map(|service_name| Command::Start { service_name }),
         "stop" => parse_named_service_arg("stop", iter).map(|service_name| Command::Stop { service_name }),
         "service" => parse_service_run_args(iter),
@@ -373,6 +384,7 @@ where
     let mut pin_list: Vec<Sha256Hex> = Vec::new();
     let mut proxy: Option<HttpProxy> = None;
     let mut enroll_token_stdin = false;
+    let mut trust = Asked::Nothing;
     #[cfg(feature = "dev-ca")]
     let mut port_override: Option<u16> = None;
     #[cfg(feature = "dev-ca")]
@@ -382,6 +394,11 @@ where
 
     while let Some(flag) = iter.next() {
         match flag.as_str() {
+            "--trust" | "--allow-unsigned-scripts" if trust != Asked::Nothing => {
+                return Err("name one of --trust <trust line> and --allow-unsigned-scripts, once".to_owned());
+            }
+            "--trust" => trust = Asked::Join(Box::new(parse_trust_line(iter.next())?)),
+            "--allow-unsigned-scripts" => trust = Asked::Unsigned,
             "--service-name" => {
                 let val = iter.next().ok_or_else(|| "--service-name requires a service name".to_owned())?;
                 validate_service_name(&val)?;
@@ -466,6 +483,8 @@ where
                 origin,
                 pins,
                 proxy,
+                // What it says is decided with what is on the PC (`PK-24`).
+                trust: TrustText::Absent,
                 #[cfg(feature = "dev-ca")]
                 dev_ca_path,
                 #[cfg(feature = "dev-ca")]
@@ -477,14 +496,55 @@ where
             let has_dev = port_override.is_some() || dev_ca_path.is_some() || connect_addr.is_some();
             #[cfg(not(feature = "dev-ca"))]
             let has_dev = false;
-            if !pin_list.is_empty() || proxy.is_some() || has_dev {
-                return Err("`--pin`, `--proxy`, and lab transport options require `--origin <hostname>`".to_owned());
+            if !pin_list.is_empty() || proxy.is_some() || has_dev || trust != Asked::Nothing {
+                return Err(
+                    "`--pin`, `--proxy`, `--trust` and lab transport options require `--origin <hostname>`".to_owned()
+                );
             }
             None
         }
     };
 
-    Ok(Command::Install(ServiceInstallArgs { service_name, exe_path, state_dir, config, enroll_token_stdin }))
+    Ok(Command::Install(ServiceInstallArgs { service_name, exe_path, state_dir, config, trust, enroll_token_stdin }))
+}
+
+fn parse_trust_line(line: Option<String>) -> Result<TrustAnchor, String> {
+    let line = line.ok_or_else(|| "the trust line is missing. It begins with ownrmm-trust-v1.".to_owned())?;
+    TrustAnchor::parse(line.trim()).map_err(|_| {
+        "that is not a trust line, or a character of it is wrong. Take it from whoever holds the root key".to_owned()
+    })
+}
+
+fn parse_trust_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let action = match iter.next().as_deref() {
+        Some("show") => None,
+        Some("join") => Some(LocalTrustAction::Join(parse_trust_line(iter.next())?)),
+        Some("new-record") => Some(LocalTrustAction::NewRecord(parse_trust_line(iter.next())?)),
+        Some("leave") => Some(LocalTrustAction::Leave),
+        _ => return Err("`trust` takes show, join <trust line>, new-record <trust line> or leave".to_owned()),
+    };
+    let mut change = action.map(|action| LocalTrustCommand { action, yes: false, accept_clock: false });
+    let mut service_name = DEFAULT_SERVICE_NAME.to_owned();
+    let mut state_dir = None;
+    while let Some(flag) = iter.next() {
+        match (flag.as_str(), &mut change) {
+            ("--yes", Some(change)) => change.yes = true,
+            ("--accept-clock", Some(change)) => change.accept_clock = true,
+            ("--service-name", _) => {
+                service_name = iter.next().ok_or_else(|| "--service-name requires a service name".to_owned())?;
+                validate_service_name(&service_name)?;
+            }
+            ("--state-dir", _) => {
+                let dir = iter.next().filter(|dir| !dir.is_empty());
+                state_dir = Some(PathBuf::from(dir.ok_or_else(|| "--state-dir requires a directory path".to_owned())?));
+            }
+            (other, _) => return Err(format!("unknown `trust` option: {other}")),
+        }
+    }
+    Ok(Command::Trust { service_name, state_dir, change })
 }
 
 fn parse_stage_token_args<I>(mut iter: I) -> Result<Command, String>
@@ -1152,6 +1212,10 @@ impl EventLog for StderrEventLog {
             LogEvent::RevocationCleared => {
                 eprintln!("{{\"event\":\"revocation_cleared\"}}");
             }
+            LogEvent::TrustUnreadable => eprintln!("what this machine trusts cannot be read: it runs no script"),
+            LogEvent::TrustChanged { what } => eprintln!("trust changed: {what}"),
+            LogEvent::TrustRefused { what, reason } => eprintln!("refused {what}: {reason}"),
+            LogEvent::UnsignedRefused { what } => eprintln!("signed-script mode refused: {what}"),
             LogEvent::IdentityReset => {
                 eprintln!("{{\"event\":\"identity_reset\"}}");
             }
@@ -1761,9 +1825,13 @@ fn print_usage() {
          \townrmm-agent [probe]\n\
          \townrmm-agent self-check\n\
          \townrmm-agent simulated --origin <hostname> [--pin <sha256>] [--proxy <host:port>] [--state-dir <dir>] [--reset-identity] [--duration-s <seconds>]{dev_flags}\n\
-         \townrmm-agent install [--origin <hostname>] [--pin <sha256>] [--proxy <host:port>] [--state-dir <dir>] [--exe <path>] [--service-name <name>] [--enroll-token-stdin]{dev_flags}\n\
+         \townrmm-agent install [--origin <hostname>] [--pin <sha256>] [--proxy <host:port>] [--state-dir <dir>] [--exe <path>] [--service-name <name>] [--enroll-token-stdin] (--trust <trust line> | --allow-unsigned-scripts){dev_flags}\n\
          \townrmm-agent stage-token [--state-dir <dir>]  (reads enrollment token from stdin)\n\
          \townrmm-agent reset-identity [--state-dir <dir>] [--service-name <name>] [--enroll-token-stdin] [--restart]\n\
+         \townrmm-agent trust show\n\
+         \townrmm-agent trust join <trust line> [--yes] [--accept-clock]\n\
+         \townrmm-agent trust new-record <trust line> [--yes] [--accept-clock]\n\
+         \townrmm-agent trust leave [--yes]\n\
          \townrmm-agent start|stop [--service-name <name>]\n\
          \townrmm-agent uninstall [--service-name <name>] [--state-dir <dir>] [--mechanism cli|script|msi] [--receipt-timeout-ms <1000..=30000>] [--skip-report]\n\
          \townrmm-agent report-uninstall [--state-dir <dir>] [--mechanism cli|script|msi] [--receipt-timeout-ms <1000..=30000>] [--simulated --origin <hostname>{dev_flags}]\n\
@@ -1899,6 +1967,19 @@ fn main() -> ExitCode {
                 }
             },
         },
+        Ok(Command::Trust { service_name, state_dir, change }) => {
+            let result = match &change {
+                None => os::show_trust(&service_name, state_dir.as_deref()).map(|shown| print!("{shown}")),
+                Some(change) => os::change_trust(&service_name, state_dir.as_deref(), change),
+            };
+            result.map_or_else(
+                |message| {
+                    eprintln!("error: {message}");
+                    ExitCode::FAILURE
+                },
+                |()| ExitCode::SUCCESS,
+            )
+        }
         Ok(Command::Start { service_name }) => match os::start_service(&service_name) {
             Ok(()) => {
                 println!("service started");
@@ -2182,6 +2263,31 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn si_58_si_59_trust_is_named_once_and_never_guessed() {
+        let words = |text: &str| parse_args(text.split(' ').map(str::to_owned));
+        let line = "ownrmm-trust-v1.0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9.\
+                    11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo.1.";
+        let line = format!("{line}{}", &Sha256Hex::of(line.trim_end_matches('.').as_bytes()).to_string()[..8]);
+        let Ok(Command::Trust { change: Some(join), state_dir: None, .. }) =
+            words(&format!("trust join {line} --yes --accept-clock"))
+        else {
+            panic!("refused")
+        };
+        assert!(join.yes && join.accept_clock && matches!(join.action, LocalTrustAction::Join(_)));
+        assert!(matches!(words("trust show --state-dir x"), Ok(Command::Trust { change: None, .. })));
+        assert!(matches!(words("trust leave"), Ok(Command::Trust { change: Some(leave), .. }) if !leave.yes));
+        for bad in ["trust", "trust join", "trust new-record x", "trust show --yes", "trust leave --force", "trust x"] {
+            assert!(words(bad).is_err(), "{bad}");
+        }
+        let install = |rest: &str| words(&format!("install --origin agent.example.test {rest}"));
+        let Ok(Command::Install(args)) = install(&format!("--trust {line}")) else { panic!("refused") };
+        assert!(matches!(args.trust, Asked::Join(_)));
+        assert!(install(&format!("--trust {line} --allow-unsigned-scripts")).is_err());
+        assert!(install(&format!("--trust {}x", &line[..line.len() - 1])).is_err());
+        assert!(words("install --allow-unsigned-scripts").is_err(), "it goes with a server");
+    }
 
     #[test]
     fn no_args_runs_probe_for_ci_agent_build() {

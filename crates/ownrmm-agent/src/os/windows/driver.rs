@@ -21,16 +21,18 @@ use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, RandomSource, SystemWal
 use ownrmm_agent_core::defender::DefenderObservationSnapshot;
 use ownrmm_agent_core::os::{
     AgentDriver, DefenderBackend, EnforcementReport, EventLog, HostTelemetry, KeyCustody, LogEvent, PolicyCacheCustody,
-    ProcessRunner, Storage,
+    ProcessRunner, Storage, StorageError,
 };
 use ownrmm_agent_core::patch::PatchBackend;
 use ownrmm_agent_core::retry::MeteredState;
-use ownrmm_agent_core::store::VerifiedPolicy;
+use ownrmm_agent_core::store::{StoreError, VerifiedPolicy, write_atomic};
+use ownrmm_agent_core::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
 use ownrmm_agent_core::uninstall::{LocalUninstallAction, LocalUninstallRequest, UninstallReportOutcome};
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
+use ownrmm_proto::intent::TrustAnchor;
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::policy::DEFENDER_FAMILY;
@@ -59,19 +61,23 @@ use super::dpapi::WindowsDpapiKeyCustody;
 use super::handle::{OwnedHandle, path_to_wide_null, secure_zero, to_wide_null};
 use super::inventory::{
     OwnedVolumeFindHandle, collect_hardware_and_os, collect_hardware_inventory, collect_os_inventory,
-    collect_pending_reboot, probe_windows_capabilities, read_volume_mount_paths, read_windows_hello_os_info,
-    read_windows_hostname, read_windows_timezone_detailed,
+    collect_pending_reboot, probe_windows_capabilities, read_own_name, read_volume_mount_paths,
+    read_windows_hello_os_info, read_windows_hostname, read_windows_timezone_detailed,
 };
 use super::inventory_net_accounts::{collect_accounts_inventory, collect_network_inventory};
 use super::inventory_readiness::collect_readiness_inventory;
 use super::inventory_software_services::{collect_services_inventory, collect_software_inventory};
 use super::process::{WindowsProcessRunner, resolve_trusted_interpreter};
 use super::storage::WindowsStorage;
+use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
 use crate::os::metrics_parse::{
     CpuUsageSampler, RawCpuTimes, RawMemoryStatus, build_heartbeat_disk, finalize_heartbeat_disks, parse_memory_kib,
     select_canonical_volume_mount,
 };
-use crate::os::msi_setup::ENROLL_INPUT_FILE_NAME;
+use crate::os::msi_setup::{
+    CONFIG_FILE_NAME, ENROLL_INPUT_FILE_NAME, EnrollInput, is_left_over, keep_join, settle_trust,
+};
+use crate::os::trust_local;
 
 /// Maximum log file size before rotating `agent.log` -> `agent.log.1` (`4 MiB`).
 const MAX_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -114,6 +120,9 @@ pub struct ServiceSignal {
     shutdown_by_os: AtomicBool,
     resume_pending: AtomicBool,
     wsc_change_pending: AtomicBool,
+    /// Somebody says that a request about trust waits in the state folder (`SI-57`). It is `true` at the start, because one
+    /// may have been left while the service was starting.
+    local_request_pending: AtomicBool,
     stop_event: OwnedHandle,
     wake_event: OwnedHandle,
 }
@@ -139,6 +148,7 @@ impl ServiceSignal {
             shutdown_by_os: AtomicBool::new(false),
             resume_pending: AtomicBool::new(false),
             wsc_change_pending: AtomicBool::new(false),
+            local_request_pending: AtomicBool::new(true),
             stop_event,
             wake_event,
         })
@@ -203,6 +213,22 @@ impl ServiceSignal {
     #[must_use]
     pub fn take_wsc_change_event(&self) -> bool {
         self.wsc_change_pending.swap(false, Ordering::SeqCst)
+    }
+
+    /// Notes that a request about trust waits in the state folder (`SI-57`), and wakes any thread waiting in
+    /// [`Self::wait_ms`].
+    pub fn notify_local_request(&self) {
+        self.local_request_pending.store(true, Ordering::SeqCst);
+        // SAFETY: `self.wake_event` is a valid event handle owned by `self`.
+        unsafe {
+            let _ = SetEvent(self.wake_event.raw());
+        }
+    }
+
+    /// Consumes [`Self::notify_local_request`].
+    #[must_use]
+    pub fn take_local_request(&self) -> bool {
+        self.local_request_pending.swap(false, Ordering::SeqCst)
     }
 
     /// Waits up to `duration_ms` milliseconds, returning immediately if shutdown, power-resume, or a WSC
@@ -423,6 +449,16 @@ impl EventLog for ServiceFileEventLog {
             }
             LogEvent::DeviceRevoked => format!("{{\"ts_ms\":{ts},\"event\":\"device_revoked\"}}\n"),
             LogEvent::RevocationCleared => format!("{{\"ts_ms\":{ts},\"event\":\"revocation_cleared\"}}\n"),
+            LogEvent::TrustUnreadable => format!("{{\"ts_ms\":{ts},\"event\":\"trust_unreadable\"}}\n"),
+            LogEvent::TrustChanged { what } => {
+                format!("{{\"ts_ms\":{ts},\"event\":\"trust_changed\",\"what\":\"{what}\"}}\n")
+            }
+            LogEvent::TrustRefused { what, reason } => {
+                format!("{{\"ts_ms\":{ts},\"event\":\"trust_refused\",\"what\":\"{what}\",\"reason\":\"{reason}\"}}\n")
+            }
+            LogEvent::UnsignedRefused { what } => {
+                format!("{{\"ts_ms\":{ts},\"event\":\"unsigned_refused\",\"what\":\"{what}\"}}\n")
+            }
             LogEvent::IdentityReset => format!("{{\"ts_ms\":{ts},\"event\":\"identity_reset\"}}\n"),
             LogEvent::InventoryDelivered { section, generation, unchanged } => format!(
                 "{{\"ts_ms\":{ts},\"event\":\"inventory_delivered\",\"section\":\"{}\",\"generation\":{generation},\"unchanged\":{unchanged}}}\n",
@@ -657,6 +693,7 @@ impl WindowsAgentDriver {
         if let Some(raw_cpu) = read_windows_cpu_times() {
             cpu_sampler.seed(now_mono, raw_cpu);
         }
+        trust_local::forget_answers(&storage);
         let processes = Box::new(WindowsProcessRunner::for_service(storage.clone()));
         let wsc_watcher = WscChangeRegistration::try_register(Arc::clone(&signal));
         Self {
@@ -1024,11 +1061,58 @@ impl AgentDriver for WindowsAgentDriver {
         erase_protected_enroll_token(&self.enroll_token_path);
     }
 
-    fn erase_leftover_input(&mut self) {
+    fn finish_installation(&mut self, in_force: Option<&TrustAnchor>) {
         // Only the fixed place. What a job named elsewhere is the job's to delete.
         if let Some(folder) = self.enroll_token_path.parent() {
-            let _ = super::msi::erase_input(&folder.join(ENROLL_INPUT_FILE_NAME));
+            let left_over = |input: &EnrollInput| is_left_over(input, in_force);
+            let _ = super::msi::erase_input(&folder.join(ENROLL_INPUT_FILE_NAME), &left_over);
         }
+        if in_force.is_some() {
+            let _ = keep_join(&self.storage, &self.rng);
+        }
+    }
+
+    fn settle_trust(&self) -> Result<(), StorageError> {
+        settle_trust(&self.storage, &self.rng).map_err(|_| StorageError::Io(std::io::ErrorKind::Other))
+    }
+
+    fn own_name(&self) -> Option<String> {
+        read_own_name()
+    }
+
+    fn trust_text(&self) -> TrustText {
+        super::trust::read_text(&self.storage)
+    }
+
+    fn set_trust_text(&self, text: &TrustText) -> Result<(), StorageError> {
+        let damaged = StorageError::Io(std::io::ErrorKind::InvalidData);
+        let raw = self.storage.read_file(CONFIG_FILE_NAME, MAX_CONFIG_BYTES)?;
+        let mut config = ServiceConfig::parse_bytes(&raw).map_err(|_| damaged)?;
+        if config.trust == *text {
+            return Ok(());
+        }
+        config.trust.clone_from(text);
+        let raw = config.to_canonical_bytes().map_err(|_| damaged)?;
+        write_atomic(&self.storage, CONFIG_FILE_NAME, &raw, &self.rng).map_err(|error| match error {
+            StoreError::Storage(error) => error,
+            _ => StorageError::Io(std::io::ErrorKind::Other),
+        })
+    }
+
+    fn take_local_trust_request(&mut self) -> Option<LocalTrustRequest> {
+        if !self.signal.take_local_request() {
+            return None;
+        }
+        let request = trust_local::take_request(&self.storage, self.wall.unix_ms());
+        if request.is_some() {
+            // There may be another one. It is looked for at the next turn.
+            self.signal.notify_local_request();
+        }
+        request
+    }
+
+    fn answer_local_trust_request(&mut self, request_id: &Id, outcome: LocalTrustOutcome) {
+        trust_local::leave_answer(&self.storage, &self.rng, request_id, outcome);
     }
 
     fn take_resume_event(&mut self) -> bool {

@@ -22,6 +22,7 @@ import type {
 	TenantSummary
 } from '../src/lib/api/types.ts';
 import { ASR_RULES } from '../src/lib/console/policy.ts';
+import { seedSignedMode } from './lib/signed-mode.ts';
 import { settleBeforeNavigating, watch, WCAG_TAGS } from './lib/watch.ts';
 
 // P2.5b Playwright flow tests (fixture-backed, runs in `pnpm e2e` across all 5 browser projects).
@@ -179,6 +180,7 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 			drift_interval_minutes: { value: 20 }
 		};
 
+		await seedSignedMode(page);
 		await page.route('**/api/v1/session', (route) =>
 			route.fulfill({
 				status: 200,
@@ -494,6 +496,7 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 			localStorage.setItem('ownrmm.session', '1');
 		});
 
+		await seedSignedMode(page);
 		await page.route('**/api/v1/session', (route) =>
 			route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(session) })
 		);
@@ -689,6 +692,7 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 			localStorage.setItem('ownrmm.session', '1');
 		});
 
+		await seedSignedMode(page);
 		await page.route('**/api/v1/session', (route) =>
 			route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(session) })
 		);
@@ -911,6 +915,7 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 			localStorage.setItem('ownrmm.session', '1');
 		});
 
+		await seedSignedMode(page);
 		await page.route('**/api/v1/session', (route) =>
 			route.fulfill({
 				status: 200,
@@ -934,6 +939,7 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 		// 2. Super admin opens Global default tab and previews a global policy change.
 		const saSession = makeSession('super_admin');
 		await page.unroute('**/api/v1/session');
+		await seedSignedMode(page);
 		await page.route('**/api/v1/session', (route) =>
 			route.fulfill({
 				status: 200,

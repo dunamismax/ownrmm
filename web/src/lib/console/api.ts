@@ -41,6 +41,7 @@ import type {
 	DeviceInventorySection,
 	DevicePlacementInfo,
 	DevicePlacementResponse,
+	DeviceSignedModeInfo,
 	DeviceSummary,
 	DeviceUninstallHistoryResponse,
 	DeviceUninstallRequestResponse,
@@ -102,6 +103,7 @@ import type {
 	TagUpdateResponse,
 	TenantInfo,
 	TenantRemoteAccessPolicyResponse,
+	TenantSignedModeInfo,
 	TenantSigningInfo,
 	TenantSummary,
 	TestAlertRouteResponse,
@@ -2035,6 +2037,26 @@ export class ApiClient {
 			allowStepUp: true,
 			actionLabel: 'store the list of signing keys',
 			submissionKey: `update-signing:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** How many of a tenant's PCs are in each state of signed-script mode, by their own word (MT-165). */
+	getTenantSignedMode(tenantId: string): Promise<TenantSignedModeInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signed-mode`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** What one PC said last about signed-script mode (MT-165). */
+	getDeviceSignedMode(tenantId: string, deviceId: string): Promise<DeviceSignedModeInfo> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/signed-mode`,
+			authenticated: true,
 			tenantScoped: true
 		});
 	}

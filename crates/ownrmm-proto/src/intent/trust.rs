@@ -482,6 +482,9 @@ pub fn check_trust_change(envelope: &Envelope, pc: &Pc<'_>, highest_serial: u64)
     Ok(change)
 }
 
+/// How far ahead of the server's time a mark may be before it looks like a wrong clock (`SI-38`): an hour.
+const MARK_LOOKS_WRONG_MS: u64 = 60 * 60 * 1000;
+
 /// What a PC in the mode says about itself (`SI-38`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustReport {
@@ -495,6 +498,8 @@ pub struct TrustReport {
     /// When that list ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_expires_ms: Option<u64>,
+    /// What was signed at or before this time it refuses (`SI-5`), or 0.
+    pub mark_ms: u64,
     /// The names of what it enforces: [`USE_SCRIPT`] for the check of a script.
     pub enforces: Vec<String>,
 }
@@ -515,12 +520,14 @@ pub enum Reported<'a> {
 /// How a PC is counted and shown (`SI-38`). Only [`Self::Contained`] is ever counted as protected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub enum Containment {
     /// It reported nothing about the mode.
     Unknown,
     /// It holds no anchor.
     NotInMode,
-    /// It is in the mode and cannot read what it trusts. It runs nothing until somebody repairs it on the PC.
+    /// It is in the mode and cannot read what it trusts, or its mark is far ahead. Nothing new runs there until somebody
+    /// starts a new record on the PC.
     NeedsRepair,
     /// It trusts another root key or another tenant than this tenant has.
     OtherAnchor,
@@ -541,7 +548,10 @@ pub fn containment(tenant_id: &Id, root: Option<&PublicKey>, reported: Reported<
         Reported::NoRecord => return Containment::NeedsRepair,
         Reported::Anchor(report) => report,
     };
-    if report.tenant_id != *tenant_id || root.is_none_or(|root| root.to_bytes() != report.root.0) {
+    // Joining sets the mark 20 minutes ahead. Further ahead, a clock was wrong, and nothing that is signed counts there.
+    if report.mark_ms > now_ms.saturating_add(MARK_LOOKS_WRONG_MS) {
+        Containment::NeedsRepair
+    } else if report.tenant_id != *tenant_id || root.is_none_or(|root| root.to_bytes() != report.root.0) {
         Containment::OtherAnchor
     } else if !report.enforces.iter().any(|name| name == USE_SCRIPT) {
         Containment::NotEnforcing

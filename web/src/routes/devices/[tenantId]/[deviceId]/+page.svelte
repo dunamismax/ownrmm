@@ -91,6 +91,7 @@
 		type PolicyNameResolvers
 	} from '#lib/console/policy.ts';
 	import EffectivePolicyView from '#lib/console/policy/EffectivePolicyView.svelte';
+	import DeviceSignedModePanel from '#lib/console/signing/DeviceSignedModePanel.svelte';
 	import PolicyPreviewPanel from '#lib/console/policy/PolicyPreviewPanel.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
@@ -992,6 +993,12 @@
 					</div>
 				{/if}
 			</section>
+
+			<DeviceSignedModePanel
+				tenantId={routeTenantId}
+				deviceId={routeDeviceId}
+				refresh={lastUpdatedAt}
+			/>
 
 			<!-- Device remote-access & RustDesk observation summary (plain text) -->
 			<section

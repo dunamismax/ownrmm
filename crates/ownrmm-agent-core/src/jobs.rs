@@ -198,6 +198,9 @@ pub struct JobEngine {
     /// give its place up to an update (`WU-39`).
     offline_since_ms: Option<u64>,
     cut_off: bool,
+    /// Whether a script may start that nobody signed (`SI-60`). It is `false` until the loop has read what the PC trusts:
+    /// forgetting to say it stops scripts and lets none through.
+    unsigned_allowed: bool,
 }
 
 impl JobEngine {
@@ -662,7 +665,7 @@ impl JobEngine {
         self.expire_unstarted_jobs(ctx, server_now_ms)?;
 
         // `WU-39`: no script starts while an update is being installed. The jobs wait and may expire.
-        if !ctx.has_start_grant || self.held {
+        if !ctx.has_start_grant || self.held || !self.unsigned_allowed {
             return Ok(());
         }
 
@@ -842,6 +845,11 @@ impl JobOfferHandler for JobEngine {
         driver: &mut dyn AgentDriver,
         store: &mut AgentStore,
     ) -> JobAck {
+        // `SI-61`: in signed-script mode nothing runs that nobody signed, and there is no check of a signature yet.
+        if !self.unsigned_allowed {
+            return JobAck::Refused { job_id: offer.job_id, reason: AckReason::Unsupported };
+        }
+
         // PR-81: prune any already-acked expired entries before checking journal capacity.
         let _ = store.journal_mut().prune_expired(driver.storage(), server_now_ms, driver.rng());
 
@@ -1007,6 +1015,10 @@ impl JobOfferHandler for JobEngine {
         if !ok_1 {
             // PR-153 item 5 & 7: a frame failing the first check changes nothing (does not unbind!).
             return Ok(());
+        }
+        if !self.unsigned_allowed {
+            // `SI-60`: the PC joined the mode after this job was accepted.
+            return self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart);
         }
         if self.held {
             // `WU-39`: an update is being installed. The attempt keeps its nonce and asks again afterwards.
@@ -1361,6 +1373,26 @@ impl JobOfferHandler for JobEngine {
 
     fn hold_starts(&mut self, held: bool) {
         self.held = held;
+    }
+
+    fn allow_unsigned(&mut self, allowed: bool, driver: &dyn AgentDriver, store: &mut AgentStore) -> usize {
+        self.unsigned_allowed = allowed;
+        if allowed {
+            return 0;
+        }
+        // An entry that says `running` without a process is one whose start was cut off.
+        let waiting: Vec<Id> = store
+            .journal()
+            .entries()
+            .values()
+            .filter(|entry| !entry.state.is_final() && !self.running.contains_key(&entry.job_id))
+            .map(|entry| entry.job_id.clone())
+            .collect();
+        for job_id in &waiting {
+            self.attempts.remove(job_id);
+            let _ = self.record_unstarted_final(driver, store, job_id, AgentJobState::FailedToStart);
+        }
+        waiting.len()
     }
 }
 

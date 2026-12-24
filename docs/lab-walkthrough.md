@@ -256,7 +256,7 @@ Pipe the `0600` local token file directly over SSH stdin into `install.ps1 -Toke
 ```sh
 date -u +"install_start=%Y-%m-%dT%H:%M:%SZ"
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- <vm-ssh-alias> \
-  'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\Temp\ownrmm-lab\install.ps1 -Origin <agent-host> -TokenStdin' \
+  'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\Temp\ownrmm-lab\install.ps1 -Origin <agent-host> -TokenStdin -AllowUnsignedScripts' \
   < "$TOKEN_FILE"
 ```
 
@@ -266,7 +266,7 @@ In an elevated Windows PowerShell 5.1 prompt on the lab VM:
 
 ```powershell
 Set-Location C:\Temp\ownrmm-lab
-.\install.ps1 -Origin <agent-host>
+.\install.ps1 -Origin <agent-host> -AllowUnsignedScripts
 ```
 
 Paste the enrollment token at the masked `OwnRMM enrollment token:` prompt.

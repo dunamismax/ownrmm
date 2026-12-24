@@ -23,6 +23,7 @@ pub use crate::alert::{
 pub use crate::channel::{Capability, PolicyRefusal, Timezone};
 pub use crate::encoding::{Arch, OsFamily};
 use crate::encoding::{Id, Sha256Hex};
+use crate::intent::Containment;
 pub use crate::inventory::{
     AccountSource, AccountsInventory, ActivationStatus, AdapterKind, AdapterStatus, BiosInfo,
     BitLockerConversionStatus, BitLockerLockStatus, BitLockerProtectionStatus, BitLockerVolume, CpuInfo, DirectoryJoin,
@@ -2356,6 +2357,48 @@ pub struct TenantSigningInfo {
     pub signed_script_mode: bool,
     /// The list, or `null` when the tenant has none.
     pub key_list: Option<SigningKeyListInfo>,
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/signed-mode` (`MT-165`, item 4): how many of the tenant's PCs are in each state of
+/// `SI-38`, by what they said last. Only [`Self::contained`] counts as protected.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TenantSignedModeInfo {
+    /// They reported nothing about the mode.
+    pub unknown: u32,
+    /// They hold no root key.
+    pub not_in_mode: u32,
+    /// They are in the mode and need somebody at the PC. Nothing new runs there.
+    pub needs_repair: u32,
+    /// They trust another root key or another tenant.
+    pub other_anchor: u32,
+    /// They hold the root key and do not check scripts.
+    pub not_enforcing: u32,
+    /// They hold no key list that is good now. They run nothing.
+    pub no_key_list: u32,
+    /// They run only what an operator of this tenant signed.
+    pub contained: u32,
+    /// Those of them, in whatever state, that hold an older key list than the tenant's newest.
+    pub older_list: u32,
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode` (`MT-165`, item 4): what one PC said last. It names
+/// no key and holds no trust line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceSignedModeInfo {
+    /// The state it counts as now.
+    pub state: Containment,
+    /// When the server heard it last, or `null` when it never did.
+    pub reported_ms: Option<u64>,
+    /// The number of the key list that it holds.
+    pub list_serial: Option<u64>,
+    /// When that list ends.
+    pub list_expires_ms: Option<u64>,
+    /// Whether that is the tenant's newest. `null` when it holds none of this tenant's.
+    pub newest_list: Option<bool>,
+    /// The time before which nothing that was signed counts on the PC (`SI-5`).
+    pub mark_ms: Option<u64>,
 }
 
 /// `PUT /api/v1/tenants/{tenant_id}/signing` (`MT-163`, item 2).
@@ -4699,6 +4742,9 @@ pub fn typescript() -> String {
         SigningKeyListInfo::decl(&config),
         TenantSigningInfo::decl(&config),
         UpdateTenantSigningRequest::decl(&config),
+        Containment::decl(&config),
+        TenantSignedModeInfo::decl(&config),
+        DeviceSignedModeInfo::decl(&config),
         SigningRequestState::decl(&config),
         CreatedSigningRequest::decl(&config),
         SigningRequestInfo::decl(&config),

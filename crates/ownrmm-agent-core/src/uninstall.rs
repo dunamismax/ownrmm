@@ -131,6 +131,8 @@ pub enum UninstallReportOutcome {
 pub(crate) struct PendingRemoteUninstall {
     pub(crate) request_id: Id,
     pub(crate) report_id: Id,
+    /// Whether the report has left, so that the server may count the agent as removed already (`SI-62`).
+    pub(crate) report_sent: bool,
 }
 
 /// Generates a random RFC 4122 version-4 UUID `report_id` from `rng` (`PR-16`, `PR-184`).

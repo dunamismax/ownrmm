@@ -19,6 +19,7 @@ pub mod sim;
 pub mod store;
 pub mod tls;
 pub mod transport;
+pub mod trust;
 pub mod uninstall;
 pub mod ws;
 

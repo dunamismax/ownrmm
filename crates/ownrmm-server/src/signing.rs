@@ -326,6 +326,11 @@ fn stored_list(tenant: &Id, signing: &TenantSigning) -> Option<(KeyList, Envelop
     Some((list, envelope))
 }
 
+/// The tenant's list, to be sent to its PCs, unless it has ended.
+pub(crate) fn list_to_send(tenant: &Id, signing: &TenantSigning, now_ms: u64) -> Option<Envelope> {
+    stored_list(tenant, signing).filter(|(list, _)| list.expires_ms() > now_ms).map(|(_, envelope)| envelope)
+}
+
 /// The list that is in force at `now_ms`.
 fn list_in_force(
     tenant: &Id,
@@ -449,7 +454,9 @@ async fn try_store_keys(
             ("serial".to_owned(), number(new.serial)),
         ]),
     });
-    change.commit(state).await?;
+    // MT-165, item 5: every connected PC that needs the list is sent it now, whether or not this request is still there.
+    let (channels, woken) = (Arc::clone(&state.channels), tenant.clone());
+    change.commit_then(state, move || channels.wake_trust_of_tenant(&woken)).await?;
     let settings = TenantSigningSettings { signing: Some(new), ..settings };
     Ok(respond::body(StatusCode::OK, &signing_info(&tenant, Some(settings))))
 }

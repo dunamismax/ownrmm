@@ -41,6 +41,7 @@ mod rules;
 mod scope;
 mod signing;
 mod tenants;
+mod trust;
 mod uninstall;
 mod withdrawal;
 
@@ -141,6 +142,7 @@ pub use tenants::{
     ArchiveOutcome, ArchivedTenantCounts, CreatedSite, DeletedSite, RenamedSite, SITES_PAGE, SITES_PER_TENANT, Site,
     Tenant,
 };
+pub use trust::{CommitTrustReportOutcome, StoredTrustReport};
 pub use uninstall::{
     ConfirmUninstallInput, ConfirmUninstallOutcome, RequestUninstallOutcome, UNINSTALL_HISTORY_PAGE,
     UNINSTALL_HISTORY_PAGE_MAX, UninstallHistoryFilter,

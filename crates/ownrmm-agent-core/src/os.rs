@@ -16,6 +16,7 @@ use ownrmm_proto::channel::{Capability, Disk, OsInfo, PolicyRefusal, Timezone};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
+use ownrmm_proto::intent::TrustAnchor;
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData, ObservationStatus};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::policy_report::PolicyReportRejectReason;
@@ -30,6 +31,7 @@ use crate::patch::PatchBackend;
 use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::tls::TlsFailureCause;
+use crate::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
 use crate::uninstall::{LocalUninstallAction, LocalUninstallRequest, UninstallReportOutcome};
 use ownrmm_policy::ObservedAsrRuleMode;
 use ownrmm_proto::policy::{AsrRuleMode, CloudBlockLevel, ExclusionKind, ProtectionMode, SampleSubmission, Toggle};
@@ -697,6 +699,25 @@ pub enum LogEvent {
         /// Sequence number referenced by `re`, if present.
         re: Option<u64>,
     },
+    /// The PC is in signed-script mode and cannot read what it trusts (`SI-9`). It runs nothing.
+    TrustUnreadable,
+    /// What the PC trusts has changed, and is on the disk (`SI-57`).
+    TrustChanged {
+        /// `joined`, `new_record`, `left`, `root_replaced`, `key_list` or `withdrawal`.
+        what: &'static str,
+    },
+    /// The PC refused what the server sent about its trust (`PR-201`). Names no value.
+    TrustRefused {
+        /// The frame.
+        what: &'static str,
+        /// The reason's name.
+        reason: &'static str,
+    },
+    /// Signed-script mode refused something that nobody signed (`SI-61`, `SI-62`).
+    UnsignedRefused {
+        /// `script`, `waiting_scripts` or `uninstall`.
+        what: &'static str,
+    },
     /// Deliberate local administrator reset discarded device identity, keys, and prior state (`Q-55`, `PR-133`).
     IdentityReset,
     /// An inventory section was acknowledged by the server (`IN-9`, `P1.6f`; secret-free per `IN-13`).
@@ -877,6 +898,35 @@ pub trait AgentDriver: fmt::Debug {
     /// Current hostname reported in enrollment and `hello` (`PR-31`, `PR-65`).
     fn hostname(&self) -> String;
 
+    /// The machine's name if it can be read, byte for byte as [`Self::hostname`] reports it (`SI-64`). A platform that
+    /// reports a stand-in when it cannot read the name answers `None` here.
+    fn own_name(&self) -> Option<String> {
+        Some(self.hostname())
+    }
+
+    /// What the configuration says about signed-script mode (`SI-9`). A configuration that cannot be read counts as one
+    /// with a trust line: a doubt never takes a PC out of the mode.
+    fn trust_text(&self) -> TrustText {
+        TrustText::Absent
+    }
+
+    /// Writes [`Self::trust_text`] into the configuration, atomically, and leaves the rest of it as it is.
+    ///
+    /// # Errors
+    ///
+    /// A [`StorageError`] when it could not be written, which is also the answer of a platform that has none.
+    fn set_trust_text(&self, _text: &TrustText) -> Result<(), StorageError> {
+        Err(StorageError::Io(io::ErrorKind::Unsupported))
+    }
+
+    /// A request about trust that an administrator left for the service (`SI-57`). It is gone once it was taken.
+    fn take_local_trust_request(&mut self) -> Option<LocalTrustRequest> {
+        None
+    }
+
+    /// Leaves the answer where whoever asked looks for it.
+    fn answer_local_trust_request(&mut self, _request_id: &Id, _outcome: LocalTrustOutcome) {}
+
     /// Operating-system metadata reported in `hello` (`PR-65`).
     fn os_info(&self) -> OsInfo;
 
@@ -918,9 +968,22 @@ pub trait AgentDriver: fmt::Debug {
     /// Erases any stored enrollment token after `device_id` is durably saved or `403` is received (`PR-133`).
     fn erase_enrollment_token(&mut self);
 
-    /// Erases an installer's one-time input that is still there (`PK-14`). Called when the server has accepted this device,
-    /// which has no use for it any more.
-    fn erase_leftover_input(&mut self) {}
+    /// Finishes what an installation that was cut off left to the agent. Called when the server has accepted this device.
+    ///
+    /// It erases an installer's one-time input that is still there (`PK-14`), but not one with a trust text that is not
+    /// `in_force`: an installation may still be about to read it. And with an anchor in force, no later rollback takes the
+    /// PC out of the mode any more (`PK-24`, item 2).
+    fn finish_installation(&mut self, _in_force: Option<&TrustAnchor>) {}
+
+    /// An administrator is about to change what this PC trusts. A rollback of an earlier installation that comes later
+    /// must leave that alone (`PK-24`, item 2). Called before the first write.
+    ///
+    /// # Errors
+    ///
+    /// A [`StorageError`]. Then nothing may be changed.
+    fn settle_trust(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
 
     /// Erases the token that the server refused. An installer may have written another one while that was on its way
     /// (`PK-13`): that one stays. So does one that cannot be read at this moment. It is refused once more, and goes then.

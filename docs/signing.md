@@ -2,7 +2,7 @@
 
 How an operator signs a script, so that a PC can tell that a person wanted it to run and not only the server. The rules behind this guide are in [spec/signed-intent.md](spec/signed-intent.md).
 
-> **Where this stands (2026-12-23).** In **signed-script mode** a PC runs only what an operator has signed. This guide is about the signing half of it. The signing tool works, and the server stores each signature with its job. **No PC checks a signature yet, so no PC is in that mode.** Until the next steps build it, a signed script runs like any other, and signing protects nothing. There is no release to download yet either: the tool is built from this repository.
+> **Where this stands (2026-12-23).** In **signed-script mode** a PC runs only what an operator has signed. This guide is about the signing half of it. The signing tool works, and the server stores each signature with its job. A PC can be told which root key to trust, and can hold the tenant's list. **But no agent can check a signature yet.** So a PC in the mode runs **no script at all**, and on every other PC a signed script runs like any other. Signing protects nothing until the next step. There is no release to download yet either: the tool is built from this repository.
 
 ## What you need
 
@@ -51,6 +51,14 @@ ownrmm-cli signing add-tenant
 ```
 
 It asks for the trust line, for a name of your own choice, and for the address of the console. **Take the trust line from whoever holds the root key, never from the server.** Whoever gives you that line decides whose keys you believe in. The tool does not try the address yet: you find out with the first script whether it is right. If your server has a certificate from a maker of your own, add `--ca` and the maker's PEM file.
+
+**5. Tell each PC which root key to trust.** This is what puts a PC in signed-script mode. New PCs get the trust line when the agent is installed ([installer/windows/msi/README.md](../installer/windows/msi/README.md)):
+
+```powershell
+.\write-input.ps1 -TrustLine ownrmm-trust-v1.<the rest of the line>
+```
+
+For PCs that have the agent already, see [below](#bring-pcs-that-are-enrolled-already-into-signed-script-mode). **For now do this on lab machines only:** until the agent can check signatures, such a PC runs no script.
 
 ## Sign a script
 
@@ -127,13 +135,53 @@ If every copy of the root key is gone, or its passphrase is, then **for the tena
 - extend the list. When it ends, PCs in signed-script mode run no script at all;
 - take a PC out of signed-script mode from far away, or give it another root key from far away.
 
-What works until the list ends: the operators on it go on signing. Use that time. Make a new root key with `signing new-root`, upload its first list (the console asks whether you mean to replace the root key), hand out the new trust line, and give the new root key to **each PC, on that PC, as an administrator**. The commands for the PC are not built yet.
+What works until the list ends: the operators on it go on signing. Use that time. Make a new root key with `signing new-root`, upload its first list (the console asks whether you mean to replace the root key), hand out the new trust line, and give the new root key to **each PC, on that PC, as an administrator**:
+
+```powershell
+& 'C:\Program Files\OwnRMM\ownrmm-agent.exe' trust new-record ownrmm-trust-v1.<the rest of the new line>
+```
+
+What the PC trusted before is replaced. The PC then refuses everything that was signed up to about 20 minutes from now, so sign again after that.
 
 If the root key was **stolen**, do the same at once. Whoever has it can put their own key on a list, and together with the server run anything on every PC of the tenant.
 
 ## Bring PCs that are enrolled already into signed-script mode
 
-This is not built yet. One thing to know before you plan it: a PC can be told to join by a script that OwnRMM itself sends, which is the only practical way for a large fleet. That is a leap of faith. If the server was already taken over at that moment, it can give the PC its own root key, or pretend that the PC joined. It gains nothing it did not have, since such a PC runs whatever the server sends. But it proves nothing. For the PCs that matter most, join them on the PC itself or through Group Policy, or compare the trust line there.
+> **Not for real PCs yet.** The agent cannot check a signature, so a PC that joins runs **no script at all** until an update can. The console cannot remove the agent from such a PC either: that takes an administrator at the PC.
+
+**On the PC itself,** in a prompt that was started as an administrator:
+
+1. Set the PC's clock right.
+2. Join. The command shows what will change, and asks:
+
+   ```powershell
+   & 'C:\Program Files\OwnRMM\ownrmm-agent.exe' trust join ownrmm-trust-v1.<the rest of the line>
+   ```
+
+   If it says that the PC's clock and the server's differ, set the clock right and do it again.
+3. Look at the result:
+
+   ```powershell
+   & 'C:\Program Files\OwnRMM\ownrmm-agent.exe' trust show
+   ```
+
+   It shows the trust line, whose keys may sign, and until when that list is good. The list comes from the server by itself, a few seconds after the PC joined. Compare the trust line with the one you got from the root holder.
+4. For about 20 minutes the PC refuses everything that is signed, so that nothing from before it joined can count. `trust show` says until when.
+
+**On many PCs,** use whatever runs commands there today: Group Policy, another management tool, or the installer package, which joins a PC when its input has the trust line ([how](../installer/windows/msi/README.md#install)). In a script, `trust join` takes `--yes`: nobody is asked then, and it fails instead of going on with a clock that is wrong. **The package does not compare clocks.** On a PC whose clock is a year ahead, it would refuse every signature for that year, until somebody starts a new record there. So set the clocks right first.
+
+**With a script that OwnRMM itself sends** it works too, and for a large fleet it can be the only practical way. That is a leap of faith. If the server was already taken over at that moment, it can give the PC its own root key, or pretend that the PC joined. It gains nothing it did not have, since such a PC runs whatever the server sends. But it proves nothing. For the PCs that matter most, join them on the PC itself or through Group Policy, or compare the trust line there.
+
+The console says what each PC reported last: on the PC's own page, and counted under **Signing keys**. It is the PC's word, passed on by the server. `trust show` on the PC is the truth.
+
+| Command on the PC | What it does |
+| --- | --- |
+| `trust show` | Says whether the PC is in the mode and whom it trusts. Changes nothing |
+| `trust join <trust line>` | Puts the PC in the mode |
+| `trust new-record <trust line>` | Replaces what the PC trusts: after a lost or stolen root key, when it cannot read its record any more, or when its clock was far ahead as it joined |
+| `trust leave` | Takes the PC out of the mode. Whoever controls the server can then run anything on it |
+
+An installation, a repair and an upgrade never take a PC out of the mode. Only one that fails or is cancelled can take back that it put the PC into it. Removing the agent takes the PC out.
 
 ## What a signature does not do
 

@@ -26,6 +26,7 @@ mod recovery;
 mod remote_access;
 mod rules;
 mod signing;
+mod trust;
 mod uninstall;
 mod upgrade;
 mod withdrawal;
@@ -56,6 +57,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "device_policy_reports",
     "device_remote_access_observations",
     "device_tags",
+    "device_trust",
     "device_uninstall_history",
     "device_uninstall_requests",
     "devices",
@@ -390,6 +392,8 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                  (id, tenant_id, device_id, report_id, sequence, collected_at, time_source, received_at, report)
              VALUES ('{patch_report}', '{tenant}', '{device}', '{patch_report_id}', 1, now(), 'server_estimate',
                      now(), '{{}}');
+         INSERT INTO app.device_trust (id, tenant_id, device_id, state, change_serial, reported_at)
+             VALUES ('{trust}', '{tenant}', '{device}', 'none', 0, now());
          INSERT INTO app.device_patch_outcomes
                  (id, tenant_id, device_id, outcome_id, operation, update_id, revision, state, started_at,
                   started_source, changed_at, changed_source, licence_accepted, first_received_at, last_received_at)
@@ -469,6 +473,7 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         patch_outcome = t(0x2c),
         patch_outcome_id = t(0x2d),
         patch_update = t(0x2f),
+        trust = t(0x30),
     );
     must(admin, &sql).await;
 }

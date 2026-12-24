@@ -1028,20 +1028,24 @@ fn collect_os_inventory_inner(
     inv
 }
 
-/// Reads the machine's DNS hostname via `GetComputerNameExW(ComputerNameDnsHostname)`.
+/// The PC's DNS host name, or `None` when Windows does not give it (`SI-64`).
 #[must_use]
-pub fn read_windows_hostname() -> String {
+pub fn read_own_name() -> Option<String> {
     let mut len: u32 = 256;
     let mut buf = vec![0u16; len as usize];
     // SAFETY: `buf` has length `len`.
     let ok = unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut len) };
-    if ok != 0 && len > 0 {
-        let trimmed = sanitize_text(&String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]), 255);
-        if !trimmed.is_empty() {
-            return trimmed;
-        }
+    if ok == 0 || len == 0 {
+        return None;
     }
-    "windows-host".to_owned()
+    let name = sanitize_text(&String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]), 255);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The name reported in `hello` and at enrollment: [`read_own_name`], or a stand-in.
+#[must_use]
+pub fn read_windows_hostname() -> String {
+    read_own_name().unwrap_or_else(|| "windows-host".to_owned())
 }
 
 /// Reads detailed Windows OS identity (name, version, display_version, build, UBR, edition, arch).

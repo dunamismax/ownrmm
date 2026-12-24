@@ -29,6 +29,14 @@
 .PARAMETER DeleteTokenFile
     Overwrite with zeroes and remove -TokenFile after staging the token.
 
+.PARAMETER TrustLine
+    The tenant's trust line (ownrmm-trust-v1...), which puts the PC in signed-script mode: it runs only what an operator has
+    signed. Take it from whoever holds the root key, never from the server. It is no secret.
+
+.PARAMETER AllowUnsignedScripts
+    Go without signed-script mode. Whoever controls the server can then run anything on this PC.
+    One of the two has to be there (PK-24).
+
 .PARAMETER Proxy
     Optional unauthenticated HTTP CONNECT proxy formatted as <host>:<port> (no credentials, PR-6).
 
@@ -59,6 +67,8 @@ param(
     [switch]$TokenStdin,
     [string]$TokenFile,
     [switch]$DeleteTokenFile,
+    [string]$TrustLine,
+    [switch]$AllowUnsignedScripts,
     [string]$Proxy,
     [string[]]$Pin,
     [string]$AgentExe,
@@ -82,6 +92,9 @@ if ($args.Count -gt 0) {
 }
 if ([string]::IsNullOrWhiteSpace($Origin)) {
     throw 'Missing required -Origin <hostname> parameter.'
+}
+if ([string]::IsNullOrWhiteSpace($TrustLine) -ne $AllowUnsignedScripts.IsPresent) {
+    throw 'Say one of the two: -TrustLine <the trust line of the tenant>, or -AllowUnsignedScripts.'
 }
 
 $ProgramDirSddl  = 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)'
@@ -355,6 +368,12 @@ try {
     $installArgs.Add('--exe')
     $installArgs.Add($dstFull)
     $installArgs.Add('--enroll-token-stdin')
+    if ($AllowUnsignedScripts.IsPresent) {
+        $installArgs.Add('--allow-unsigned-scripts')
+    } else {
+        $installArgs.Add('--trust')
+        $installArgs.Add($TrustLine.Trim())
+    }
 
     if (-not [string]::IsNullOrWhiteSpace($Proxy)) {
         $installArgs.Add('--proxy')

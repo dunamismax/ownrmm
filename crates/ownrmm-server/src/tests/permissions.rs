@@ -2053,7 +2053,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 119] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 121] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2171,6 +2171,8 @@ mod integration {
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}/cancel"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signing"),
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/signing"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/signed-mode"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/audit"),
                 (Verb::Get, "/api/v1/audit"),
             ];
@@ -8435,6 +8437,29 @@ mod integration {
             }
         }
         assert!(serial > 1, "somebody stored a list");
+
+        // What the PCs say (MT-165): two reads behind one row of the table, and never an entry.
+        let one_mode = format!("/api/v1/tenants/{tenant}/devices/{device}/signed-mode");
+        for (path, route) in [
+            (format!("/api/v1/tenants/{tenant}/signed-mode"), "/api/v1/tenants/{tenant_id}/signed-mode"),
+            (one_mode, "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode"),
+        ] {
+            let access = access_of(Verb::Get, route);
+            assert_eq!(world.call("GET", &path, None, None).await.status, 401, "{path}");
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                    let who = format!("{path} {} {proof:?}", m.account.email);
+                    let r = world.call("GET", &path, Some(&s), None).await;
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => assert_eq!(r.status, 200, "{who}: {}", r.text()),
+                        other => assert_gate_refusal(&r, other, &who),
+                    }
+                    let (p, t) = audit.delta(world, tenant, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty(), "{who}");
+                }
+            }
+        }
 
         // Preparing, looking, running and cancelling. None of them writes an entry, as nothing here is signed.
         let prepare = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests");

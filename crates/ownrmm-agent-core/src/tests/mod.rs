@@ -20,4 +20,5 @@ mod pki;
 mod real_server;
 mod remote_access_delivery;
 mod transport;
+mod trust;
 mod uninstall;

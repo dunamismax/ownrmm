@@ -16,6 +16,7 @@ import type {
 	TenantInfo,
 	TenantSigningInfo
 } from '../src/lib/api/types.ts';
+import { seedSignedMode } from './lib/signed-mode.ts';
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
 // Deterministic browser tests for P1.8d: script library, technician approval, Q-29 warnings,
@@ -58,6 +59,7 @@ async function seedSignedIn(page: Page, session: SessionInfo) {
 	await page.addInitScript(() => {
 		localStorage.setItem('ownrmm.session', '1');
 	});
+	await seedSignedMode(page);
 	await page.route('**/api/v1/session', async (route) => {
 		if (route.request().method() === 'GET') {
 			await route.fulfill({

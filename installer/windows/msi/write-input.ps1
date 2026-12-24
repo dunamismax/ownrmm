@@ -2,7 +2,8 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Puts an enrollment token where the agent's package looks for it, so that only SYSTEM and Administrators can read it.
+    Puts an enrollment token, and whether this PC runs only signed scripts, where the agent's package looks for them, so
+    that only SYSTEM and Administrators can read and change them.
 
 .DESCRIPTION
     Reads one token from standard input, or asks for it at the keyboard. It writes C:\ProgramData\OwnRMM\enroll.input and
@@ -13,14 +14,33 @@
     access list do not show who made a folder: a user can move one there that Administrators own. So a folder of ours has
     a random value in it, and the registry, where only administrators can write, has the hash of that value.
 
+.PARAMETER TrustLine
+    The tenant's trust line, which starts with ownrmm-trust-v1. It puts the PC in signed-script mode: it runs only what an
+    operator has signed. Take the line from whoever holds the root key, never from the server. It is no secret. A PC that is
+    enrolled already needs no token to join: press Enter instead, or give an empty line.
+
+.PARAMETER AllowUnsignedScripts
+    The PC goes without signed-script mode. Whoever controls the server can then run anything on it. This changes nothing on
+    a PC that is in the mode already.
+
 .EXAMPLE
-    .\write-input.ps1
+    .\write-input.ps1 -TrustLine ownrmm-trust-v1.<the rest of the line>
     msiexec /i ownrmm-agent.msi /qn SERVERHOST=agent.example.com
 #>
+param([string]$TrustLine, [switch]$AllowUnsignedScripts)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $folder = [Environment]::GetFolderPath('CommonApplicationData') + '\OwnRMM'
 $folderList = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
+
+if ([string]::IsNullOrWhiteSpace($TrustLine) -ne $AllowUnsignedScripts.IsPresent) {
+    throw 'Say one of the two: -TrustLine <the tenant''s trust line>, or -AllowUnsignedScripts. Nothing was written.'
+}
+if (-not $AllowUnsignedScripts) {
+    $TrustLine = $TrustLine.Trim()
+    # Setup checks it in full. This finds a line that was cut off or mixed up with a token.
+    if (-not [regex]::IsMatch($TrustLine, '\Aownrmm-trust-v1\.[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}\.[0-9]{1,16}\.[0-9a-f]{8}\z')) { throw 'That is not a trust line. Nothing was written.' }
+}
 
 $line = $null
 if ([Console]::IsInputRedirected) { $line = [Console]::In.ReadLine() } else {
@@ -30,7 +50,8 @@ if ([Console]::IsInputRedirected) { $line = [Console]::In.ReadLine() } else {
 }
 if ($null -eq $line) { throw 'There was no token on standard input.' }
 $line = $line.Trim([char]0xFEFF, ' ', "`t", "`r")
-if (-not [regex]::IsMatch($line, '\Aownrmm-enroll-v1\.[A-Za-z0-9_-]{43}\z')) { throw 'That is not an enrollment token. Nothing was written.' }
+$none = $line.Length -eq 0 -and -not $AllowUnsignedScripts
+if (-not $none -and -not [regex]::IsMatch($line, '\Aownrmm-enroll-v1\.[A-Za-z0-9_-]{43}\z')) { throw 'That is not an enrollment token. Nothing was written.' }
 
 # The same place for 32-bit PowerShell, which other management tools use.
 $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
@@ -91,7 +112,10 @@ if (($there.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $owne
 
 $list = [System.Security.AccessControl.FileSecurity]::new()
 $list.SetSecurityDescriptorSddlForm('O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)')
-$bytes = [System.Text.Encoding]::ASCII.GetBytes($line)
+$choice = if ($AllowUnsignedScripts) { 'ownrmm-allow-unsigned-scripts' } else { $TrustLine }
+$bytes = [System.Text.Encoding]::ASCII.GetBytes($(if ($none) { $choice } else { "$line`r`n$choice" }))
 $file = [System.IO.FileStream]::new("$folder\enroll.input", 'CreateNew', 'Write', 'None', 4096, 'WriteThrough', $list)
 try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose(); [Array]::Clear($bytes, 0, $bytes.Length) }
-'The enrollment token is in its protected place.'
+if ($none) { 'The trust line is in its protected place. There is no token, so only a PC that is enrolled already can use it.' }
+elseif ($AllowUnsignedScripts) { 'The enrollment token is in its protected place. This PC will run whatever its server sends.' }
+else { 'The enrollment token and the trust line are in their protected place.' }
