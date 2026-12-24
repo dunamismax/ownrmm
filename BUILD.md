@@ -137,12 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-A new one takes the next free number (`Q-162`; `Q-145` and `Q-151` to `Q-153` were never used).
-
-| ID | Question | Answer | Needed by |
-| --- | --- | --- | --- |
-| Q-160 | **How long is a rule's signature good for?** Until its end date a server that was taken over can go on running the rule as it was signed, also after somebody has changed it (SI-88). At the end somebody has to sign again, or the rule stops. | **Default:** the console proposes 180 days, like the list of keys (Q-141), and takes 7 to 365. A PC accepts 400 at most. Shorter is safer and more work. A "no" costs a changed number. | P4.6d2 |
-| Q-161 | **Whom does a signature cover when a rule is for a site, a ring or a tag?** Which PC is where is the server's word, and a PC cannot check it. | **Default:** the PCs that are there when it is signed, by name. One that comes later is shown as left out until somebody signs again. A rule for the whole tenant and an onboarding script are signed for every PC of the tenant, also for later ones. The other way is to sign a site's rule for every PC of the tenant and let the server choose: less signing, and a server that was taken over can then run it anywhere. A change costs about half a day. | P4.6d2 |
+**None is open.** A new one takes the next free number (`Q-162`; `Q-145` and `Q-151` to `Q-153` were never used), in a table with the columns ID, Question, Answer and Needed by.
 
 ## Phase overview
 
@@ -650,14 +645,14 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - In a tenant that requires signatures, a rule without a good one does not run. A rule stops within about a minute of its end, of its signer leaving the list, or of the setting being turned on, and raises an alert. The console warns 30 days ahead, or in the last third of a short signature. A job that waits because a PC's clock is wrong now says so (MT-172).
 - On Windows 10, 11 and Server 2019, with Defender on, the real server and the real tool signed an onboarding script, an alert's script and two schedules. Each ran on the PC as often as it should: Windows logged five processes on each, and all five were signed ([lab matrix, section 18](docs/windows-lab-matrix.md#18-a-rule-from-the-console-to-the-pc-p46d2)).
 - The independent reader found nothing critical and 1 major fault in the code: a rule that was stopped because its signer had left could be switched on again for about a minute, though no job went out. It is corrected with eight minor ones. Of 28 changes to the code that no test had noticed, 23 are noticed now, and the others cannot be reached or seen.
-- **Nobody may say yet that a PC is protected against a hacked server.** `P4.6b2`, `P4.6s2`, `P4.6`, `P4.7b` and `P4.7` are still to come. No question was raised, and `Q-160` and `Q-161` keep their defaults. Not deployed (`Deploy: N/A`). **Next:** `P4.6b2`.
+- **Nobody may say yet that a PC is protected against a hacked server.** `P4.6b2`, `P4.6s2`, `P4.6`, `P4.7b` and `P4.7` are still to come. No question was raised. The owner kept the defaults of `Q-160` and `Q-161` the same day. Not deployed (`Deploy: N/A`). **Next:** `P4.6b2`.
 
 **2026-12-24 · Tracks P, A · Closed `P4.6d1 · Judge a signed rule on the PC`, and split `P4.6d`.**
 
 - One signature can now cover a schedule, an onboarding script or an alert's script until an end date. The PC checks each run by itself: the script and its parameters, the PC, the times, how often, and the end. It needs no list of time zones, because the signature carries the offsets from UTC. A server that invents an alert or an enrollment gets no more runs than were signed.
 - A run needs the server's clock and the PC's own to agree within 10 minutes, and what was used stays used however a clock is moved. A lying server and moved clocks got no other run on Windows 10, 11 and Server 2019, with Defender on: Windows logged 10 processes on each PC, and a signature allowed all 10 ([lab matrix, section 17](docs/windows-lab-matrix.md#17-a-rule-signed-once-p46d1)).
 - The first independent reader found 1 critical and 9 major faults in the rules, before the code. The worst: an onboarding script that is signed again every half year could have run twice on every PC. The second read the code and found no way for a hostile server alone, and 1 major fault: a new record that is started while the PC's clock is behind gave a used slot back. All are corrected, and each of the 11 changes to the code that no test had noticed is noticed now.
-- **Nobody can sign a rule yet,** so a tenant in the mode still gets nothing from its schedules: `P4.6d2` builds the tool's, the server's and the console's half, and its rules are written. Raised `Q-160` and `Q-161`, each with a default. Not deployed (`Deploy: N/A`). **Next:** `P4.6d2`.
+- **Nobody can sign a rule yet,** so a tenant in the mode still gets nothing from its schedules: `P4.6d2` builds the tool's, the server's and the console's half, and its rules are written. Raised `Q-160` and `Q-161`. The owner kept both defaults the same day. Not deployed (`Deploy: N/A`). **Next:** `P4.6d2`.
 
 **2026-12-24 · Tracks P, S, A, W · Closed `P4.6c2 · Sign on a managed PC, and sign a one-off script`.** The `P4.6c` family is closed.
 
