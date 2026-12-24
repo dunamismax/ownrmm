@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.6d2`)
+
+**2026-12-24 · Tracks P, D, S, W · Closed `P4.6d2 · Sign a rule, and warn before its end`.** The `P4.6d` family is closed.
+
+- An operator signs a rule once in the tool, and the rule then runs by itself until the signature ends. The tool works out the first runs and the last one from what it signs, says in capitals when a rule is for every PC, and warns when the same script or name was signed under another identifier. The server stores the signature with the rule and sends each PC its statement. Anything but a new name drops it.
+- In a tenant that requires signatures, a rule without a good one does not run. A rule stops within about a minute of its end, of its signer leaving the list, or of the setting being turned on, and raises an alert. The console warns 30 days ahead, or in the last third of a short signature. A job that waits because a PC's clock is wrong now says so (MT-172).
+- On Windows 10, 11 and Server 2019, with Defender on, the real server and the real tool signed an onboarding script, an alert's script and two schedules. Each ran on the PC as often as it should: Windows logged five processes on each, and all five were signed ([lab matrix, section 18](docs/windows-lab-matrix.md#18-a-rule-from-the-console-to-the-pc-p46d2)).
+- The independent reader found nothing critical and 1 major fault in the code: a rule that was stopped because its signer had left could be switched on again for about a minute, though no job went out. It is corrected with eight minor ones. Of 28 changes to the code that no test had noticed, 23 are noticed now, and the others cannot be reached or seen.
+- **Nobody may say yet that a PC is protected against a hacked server.** `P4.6b2`, `P4.6s2`, `P4.6`, `P4.7b` and `P4.7` are still to come. No question was raised. The owner kept the defaults of `Q-160` and `Q-161` the same day. Not deployed (`Deploy: N/A`). **Next:** `P4.6b2`.
+
 ## `P4.6s2` closed on 2026-12-24
 
 - [x] **P4.6s2 · Finish the signing tool** · Track P, S, W · Depends on: P4.6s1 (closed), P4.6b1 (closed)
