@@ -216,6 +216,7 @@ fn mt_62_pr_92_pr_95_compile_on_assignment_changed_hash_rate_limit_and_deferred_
 
         let set2 = recv_policy_set(&mut ws).await;
         assert_ne!(set2.sha256, set1.sha256, "changed effective policy must change sha256");
+        assert_eq!(set2.version, set1.version + 1);
         // Deferred retry must not have fired immediately (must wait out the 350ms min interval minus setup time).
         assert!(
             assign_start.elapsed() >= Duration::from_millis(150),
@@ -238,7 +239,7 @@ fn mt_62_pr_92_pr_95_compile_on_assignment_changed_hash_rate_limit_and_deferred_
         assert_no_pending_server_frame(&mut ws).await;
 
         // 3. Updating an unassigned policy recompiles the tenant's active devices, produces identical canonical
-        // bytes and hash for this device, keeps `version == 2`, and pushes no `policy.set`.
+        // bytes and hash for this device, keeps `version`, and pushes no `policy.set`.
         let unassigned_id =
             create_tenant_policy(&world, &scope, &admin.id, "Unassigned", &DefenderPolicyDocument::default()).await;
         let same_summary = update_policy_and_compile(&world.state().0, &scope, &unassigned_id, &doc2, &admin.id)
@@ -252,11 +253,11 @@ fn mt_62_pr_92_pr_95_compile_on_assignment_changed_hash_rate_limit_and_deferred_
         {
             let mut tx = scope.begin_read(&world.db).await.expect("read");
             let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
-            assert_eq!(state.compiled.expect("compiled").version, 2);
+            assert_eq!(state.compiled.expect("compiled").version, set2.version);
             let _ = tx.rollback().await;
         }
 
-        // 4. Wait past the 350ms rate limit, update policy to change `network_protection` -> Block -> `v3` live.
+        // 4. Wait past the 350ms rate limit, update policy to change `network_protection` -> Block -> the next version live.
         tokio::time::sleep(Duration::from_millis(400)).await;
         let mut doc3 = doc2;
         doc3.network_protection = Some(ScalarOverride::unlocked(ProtectionMode::Block));
@@ -268,6 +269,7 @@ fn mt_62_pr_92_pr_95_compile_on_assignment_changed_hash_rate_limit_and_deferred_
 
         let set3 = recv_policy_set(&mut ws).await;
         assert_ne!(set3.sha256, set2.sha256);
+        assert_eq!(set3.version, set2.version + 1);
         ws.send_agent_frame(
             seq,
             None,
@@ -279,7 +281,7 @@ fn mt_62_pr_92_pr_95_compile_on_assignment_changed_hash_rate_limit_and_deferred_
         {
             let mut tx = scope.begin_read(&world.db).await.expect("read");
             let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
-            assert_eq!(state.compiled.expect("compiled").version, 3);
+            assert_eq!(state.compiled.expect("compiled").version, set3.version);
             assert_eq!(state.reported_policy_sha256, Some(set3.sha256.0));
             let _ = tx.rollback().await;
         }

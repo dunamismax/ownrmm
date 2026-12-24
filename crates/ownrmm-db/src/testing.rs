@@ -156,12 +156,12 @@ pub struct AlertStateRow {
     pub has_lease: bool,
 }
 
-/// See [`TestDatabase::hold_audit_entries`].
+/// A lock that a test holds: see [`TestDatabase::hold_audit_entries`] and [`TestDatabase::hold_device`].
 #[derive(Debug)]
-pub struct HeldEntries(PgConnection);
+pub struct HeldLock(PgConnection);
 
-impl HeldEntries {
-    /// Lets the entries be written again.
+impl HeldLock {
+    /// Gives the lock back.
     pub async fn give_back(self) {
         let _ = self.0.close().await;
     }
@@ -895,14 +895,34 @@ impl TestDatabase {
     /// # Panics
     ///
     /// If the table cannot be locked.
-    pub async fn hold_audit_entries(&self) -> HeldEntries {
+    pub async fn hold_audit_entries(&self) -> HeldLock {
         let mut connection = self.connect_as_superuser(true).await;
         for statement in ["BEGIN", "LOCK TABLE app.audit_events IN SHARE MODE"] {
             if let Err(error) = sqlx::query(statement).execute(&mut connection).await {
                 panic!("holding the audit entries failed: {}", crate::Error::from(error));
             }
         }
-        HeldEntries(connection)
+        HeldLock(connection)
+    }
+
+    /// Holds a device's row until the hold is given back, as the presence flush or an acknowledgement does for a
+    /// moment (`MT-122`, item 4).
+    ///
+    /// # Panics
+    ///
+    /// If the row cannot be locked, or does not exist.
+    pub async fn hold_device(&self, device: &ownrmm_proto::encoding::Id) -> HeldLock {
+        let mut connection = self.connect_as_superuser(true).await;
+        let begun = sqlx::query("BEGIN").execute(&mut connection).await;
+        let held = sqlx::query("SELECT id FROM app.devices WHERE id = $1::text::uuid FOR NO KEY UPDATE")
+            .bind(device.as_str())
+            .execute(&mut connection)
+            .await;
+        match begun.and(held) {
+            Ok(done) => assert_eq!(done.rows_affected(), 1, "the device exists"),
+            Err(error) => panic!("holding a device failed: {}", crate::Error::from(error)),
+        }
+        HeldLock(connection)
     }
 
     /// Moves a job's `expires_at` backward in PostgreSQL so `app.x_due_job_expiry` sees it immediately

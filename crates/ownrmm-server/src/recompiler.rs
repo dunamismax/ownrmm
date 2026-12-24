@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use ownrmm_db::{Hold, RecompileDeviceCheck, SaveCompiledPolicyInput, TenantScope, cross_tenant};
 use ownrmm_proto::policy::DEFENDER_FAMILY;
@@ -467,12 +468,40 @@ pub(crate) async fn run_recompile_sweep_once(
     Ok(report)
 }
 
+/// How long the worker waits between passes (`MT-122`, item 7). A pass cannot tell that `SKIP LOCKED` left a device
+/// out, so after each request it looks again soon, and then after waits that double up to the periodic one.
+#[derive(Debug, Clone, Copy)]
+struct Waits {
+    first: Duration,
+    most: Duration,
+    next: Duration,
+}
+
+impl Waits {
+    fn new(first: Duration, most: Duration) -> Self {
+        Self { first, most, next: first }
+    }
+
+    /// The series starts again: a pass was asked for.
+    fn restart(&mut self) {
+        self.next = self.first;
+    }
+
+    /// The wait after the pass that has just ended.
+    fn take(&mut self) -> Duration {
+        let wait = self.next.min(self.most);
+        self.next = wait.saturating_mul(2);
+        wait
+    }
+}
+
 /// Runs the server's single sequential cross-tenant policy recompilation loop (`MT-121`, `MT-122`).
 pub async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool>) {
     let shared = &state.0;
     let sweep_interval = shared.bounds.policy_recompile_sweep_interval;
     let mut backoff = shared.bounds.job_listen_reconnect_initial;
     let max_backoff = shared.bounds.job_listen_reconnect_max.max(backoff);
+    let mut waits = Waits::new(shared.bounds.policy_recompile_first_wait, sweep_interval);
     let mut run_now = true;
     let mut next_sweep = Instant::now() + sweep_interval;
 
@@ -508,7 +537,7 @@ pub async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool>) {
                     }
                     continue;
                 }
-                () = shared.recompiler.sweep_notify.notified() => {}
+                () = shared.recompiler.sweep_notify.notified() => waits.restart(),
                 () = &mut sleep => {}
             }
         }
@@ -545,7 +574,9 @@ pub async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool>) {
                     run_now = true;
                     tokio::task::yield_now().await;
                 } else {
-                    next_sweep = Instant::now() + sweep_interval;
+                    // MT-121.3: a built-in version ahead of this binary's does not pass soon.
+                    let wait = if report.builtin_behind { sweep_interval } else { waits.take() };
+                    next_sweep = Instant::now() + wait;
                 }
             }
             Err(error) => {
@@ -553,7 +584,7 @@ pub async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool>) {
                     .log
                     .warn("policy_recompile_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
                 let delay = if shared.recompiler.is_builtin_synced() {
-                    sweep_interval
+                    waits.take()
                 } else {
                     let d = backoff;
                     backoff = backoff.saturating_mul(2).min(max_backoff);
@@ -562,5 +593,23 @@ pub async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool>) {
                 next_sweep = Instant::now() + delay;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt_122_the_waits_double_from_the_first_to_the_periodic_one_and_start_again_at_a_request() {
+        let ms = Duration::from_millis;
+        let mut waits = Waits::new(ms(250), ms(60_000));
+        let taken: Vec<_> = (0..10).map(|_| waits.take().as_millis()).collect();
+        assert_eq!(taken, [250, 500, 1_000, 2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000]);
+        waits.restart();
+        assert_eq!((waits.take(), waits.take()), (ms(250), ms(500)));
+        // An interval below the first wait is never exceeded.
+        let mut short = Waits::new(ms(250), ms(50));
+        assert_eq!((short.take(), short.take()), (ms(50), ms(50)));
     }
 }

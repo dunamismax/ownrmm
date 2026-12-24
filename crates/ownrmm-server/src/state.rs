@@ -408,6 +408,9 @@ pub struct Bounds {
     pub policy_preview_sample_devices_max: usize,
     /// Maximum target-baseline previews returned in one preview response (`MT-118`: 10).
     pub policy_preview_targets_max: usize,
+    /// The first wait after a requested pass of cross-tenant policy recompilation. Each later one is twice as long, up to
+    /// the sweep cadence (`MT-122`, item 7: 250 milliseconds).
+    pub policy_recompile_first_wait: Duration,
     /// Periodic fallback sweep cadence for cross-tenant policy recompilation (`MT-86`, `MT-122`: 60 seconds).
     pub policy_recompile_sweep_interval: Duration,
     /// Maximum devices claimed per `app.x_due_recompile` batch (`MT-93`, `MT-122`: 100, clamped to `1..=500`).
@@ -705,6 +708,7 @@ impl Default for Bounds {
             policy_preview_findings_max: 200,
             policy_preview_sample_devices_max: 10,
             policy_preview_targets_max: 10,
+            policy_recompile_first_wait: Duration::from_millis(250),
             policy_recompile_sweep_interval: Duration::from_secs(60),
             policy_recompile_batch_limit: 100,
             policy_recompile_max_batches_per_pass: 25,
@@ -1293,6 +1297,11 @@ mod tests {
             (100, 100, 100, 100, 100)
         );
         assert_eq!(bounds.fleet_max_tenants, 50);
+        // MT-122, items 6 and 7.
+        assert_eq!(
+            (bounds.policy_recompile_first_wait, bounds.policy_recompile_sweep_interval),
+            (Duration::from_millis(250), Duration::from_secs(60))
+        );
         assert_eq!(
             (bounds.presence_flush_interval, bounds.presence_batch_interval, bounds.presence_batch_max),
             (Duration::from_secs(60), Duration::from_secs(1), 5_000)

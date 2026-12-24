@@ -16,6 +16,7 @@
 //!    deduplicated high-severity `policy_compile_limit` alert (with zero exclusion values leaked), resists
 //!    false resolution from a crafted `policy_schemas = {}` `hello`, keeps the agent channel open on `hello`
 //!    overflow, and resolves the alert on tenant recovery.
+//! 5. A device whose row was held during a pass gets the policy soon after, not a minute later (`MT-122.7`).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,6 +37,7 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 use super::channel::{ClientWsEvent, TestWsClient, enroll_device, sample_hello};
+use super::client::PATIENCE;
 use super::world::{World, actions};
 use super::*;
 use crate::serve::{StartError, start_candidate_with_builtins};
@@ -84,6 +86,10 @@ async fn recv_policy_set(ws: &mut TestWsClient) -> PolicySet {
     }
 }
 
+/// Acknowledges a policy, and returns once the server has handled that: it reads a connection's frames in order, so
+/// its pong comes after. If an acknowledgement is still on its way when the next policy is compiled, the server sends that
+/// one for the acknowledgement and again for the wakeup. Its limit of one a minute (`PR-95`) hides that, but these tests
+/// set the limit to a millisecond.
 async fn ack_policy_set(ws: &mut TestWsClient, seq: &mut u64, set: &PolicySet) {
     let sent_seq = *seq;
     *seq += 1;
@@ -93,6 +99,7 @@ async fn ack_policy_set(ws: &mut TestWsClient, seq: &mut u64, set: &PolicySet) {
         AgentFrame::PolicyAck(PolicyAck { sha256: set.sha256, accepted: true, reason: None }),
     )
     .await;
+    assert_no_pending_server_frame(ws).await;
 }
 
 async fn assert_no_pending_server_frame(ws: &mut TestWsClient) {
@@ -140,7 +147,6 @@ async fn connect_existing(
     seq += 1;
     let current_set = recv_policy_set(&mut ws).await;
     ack_policy_set(&mut ws, &mut seq, &current_set).await;
-    assert_no_pending_server_frame(&mut ws).await;
     ConnectedAgent { device_id, key, ws, seq, current_set }
 }
 
@@ -314,9 +320,9 @@ fn mt_86_mt_122_global_policy_change_sweeps_two_tenants_and_weakening_requires_s
             dev.current_set = set;
         }
 
-        // Archived tenant C's device was NOT recompiled (`compiled_version` stayed 1).
+        // Archived tenant C's device was NOT recompiled: its version is the one that it was sent.
         let eff_c = effective_policy(world, &admin_stale, &tenant_c, &dev_c1.device_id).await;
-        assert_eq!(eff_c.compiled_version, Some(1));
+        assert_eq!(eff_c.compiled_version, Some(dev_c1.current_set.version));
 
         // Audit check: +1 platform audit, 0 tenant audits (`MT-120`, `MT-122.5`).
         assert_eq!(world.platform_audit().await.len(), p_audit_before + 1);
@@ -376,6 +382,63 @@ fn mt_86_mt_122_global_policy_change_sweeps_two_tenants_and_weakening_requires_s
 
         let reports = verify_audit_chains(&world.database.migration_url()).await.expect("verify chains");
         assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
+        owned.stop().await;
+    });
+}
+
+/// `MT-122`, items 4 and 7: a pass leaves out a device whose row something else holds, and says nothing. That device
+/// gets the global policy soon after the row is free, and not at the next periodic pass a minute later.
+#[test]
+fn mt_122_a_device_whose_row_was_held_during_the_pass_does_not_wait_for_the_next_minute() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds {
+            policy_set_min_interval: Duration::from_millis(1),
+            policy_recompile_first_wait: Duration::from_millis(1),
+            ..roomy_bounds()
+        };
+        assert!(
+            bounds.policy_recompile_sweep_interval > 2 * PATIENCE,
+            "the periodic pass must not be what delivers it"
+        );
+        let Some(owned) = World::start(bounds).await else { return };
+        let world = &owned;
+        let admin = world.operator("held-admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Held Clinic").await;
+        let mut held = enroll_and_connect(world, &cookie, &tenant, "Held", 1).await;
+        let mut free = enroll_and_connect(world, &cookie, &tenant, "Free", 2).await;
+
+        // By now the waits after startup are half a second and more. The change has to begin them again: without that,
+        // the seven passes below would take longer than a test waits.
+        let recompiler = &world.state().0.recompiler;
+        assert!(poll_until(PATIENCE, || async { recompiler.sweeps_completed() >= 10 }).await, "ten passes");
+
+        let row = world.database.hold_device(&held.device_id).await;
+        let changed = world
+            .call(
+                "PUT",
+                "/api/v1/policies/global/defender",
+                Some(&cookie),
+                Some(r#"{"base_version":0,"document":{"pua_protection":{"value":"block","locked":true}}}"#),
+            )
+            .await;
+        assert_eq!(changed.status, 200, "{}", changed.text());
+
+        // The device whose row is free has its policy, so a pass has run. The other one was left out of it.
+        let set = recv_policy_set(&mut free.ws).await;
+        assert_ne!(set.sha256, free.current_set.sha256);
+        assert_no_pending_server_frame(&mut held.ws).await;
+        let left_out = effective_policy(world, &cookie, &tenant, &held.device_id).await;
+        assert_eq!(left_out.compiled_sha256, Some(held.current_set.sha256.to_string()));
+        // Several later passes find the row held, and the worker goes on looking.
+        let passes = recompiler.sweeps_completed();
+        assert!(poll_until(PATIENCE, || async { recompiler.sweeps_completed() >= passes + 7 }).await, "seven more");
+
+        row.give_back().await;
+        let set = recv_policy_set(&mut held.ws).await;
+        assert_ne!(set.sha256, held.current_set.sha256);
+        let now = effective_policy(world, &cookie, &tenant, &held.device_id).await;
+        assert_eq!(now.compiled_sha256, Some(set.sha256.to_string()));
         owned.stop().await;
     });
 }
@@ -510,8 +573,11 @@ fn mt_86_mt_121_df_61_builtin_defaults_change_sweeps_two_tenants_and_guards_down
         drop(dev_a1_v2.ws);
         drop(dev_b1_v2.ws);
 
+        let bounds = Bounds { policy_recompile_first_wait: Duration::from_millis(1), ..bounds };
         let owned = owned.restart_with_builtins(bounds, DefenderBuiltins::v1()).await;
         assert_eq!(ownrmm_db::cross_tenant::builtin_policy_version(&owned.db).await.expect("still 2"), 2);
+        let looked = poll_until(PATIENCE, || async { owned.state().0.recompiler.sweeps_completed() == 1 }).await;
+        assert!(looked, "one pass at startup");
 
         let admin_v1 = owned.session(&admin).await;
         for (method, path, body) in [
@@ -552,6 +618,8 @@ fn mt_86_mt_121_df_61_builtin_defaults_change_sweeps_two_tenants_and_guards_down
         let _ = rtx.rollback().await;
         assert_eq!(delivery.compiled.as_ref().map(|c| c.sha256), Some(hash_b_v2.0));
         assert_eq!(delivery.compiled.as_ref().map(|c| c.builtin_policy_version), Some(2));
+        // Defaults that are ahead do not pass soon, so the worker has not looked again (`MT-121.3`, `MT-122.7`).
+        assert_eq!(owned.state().0.recompiler.sweeps_completed(), 1);
 
         drop(ws);
         owned.stop().await;
