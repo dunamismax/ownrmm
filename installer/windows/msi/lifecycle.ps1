@@ -465,7 +465,8 @@ $cases = [ordered]@{
         icacls $program /inheritance:e | Out-Null
         Want (Invoke-Msi "/fomus ""$first"" /qn") 0 'the repair'
         Test-Agent $one 'repaired'; Want (Get-Settings) $before 'the settings'
-        sc.exe delete OwnRMMAgent | Out-Null; Stop-Process -Name ownrmm-agent -Force -ErrorAction SilentlyContinue; Start-Sleep 1
+        sc.exe delete OwnRMMAgent | Out-Null; Stop-Process -Name ownrmm-agent -Force -ErrorAction SilentlyContinue
+        Wait-Until { -not (Get-Service OwnRMMAgent -ErrorAction SilentlyContinue) -and -not (Get-Process ownrmm-agent -ErrorAction SilentlyContinue) } 30 'the service to go'
         Want (Invoke-Msi "/fomus $($one.Code) /qn SERVERHOST=other.invalid ENROLLFILE=C:\x") 0 'a repair without the package, with properties'
         Test-Agent $one 'repaired again'; Want (Get-Settings) $before 'the settings, again'
     }
@@ -686,9 +687,19 @@ $cases = [ordered]@{
         takeown.exe /F $state /A /R /D Y 2>&1 | Out-Null; icacls.exe $state /reset /T /C /Q 2>&1 | Out-Null; Remove-Item $state -Recurse -Force
         Want ([AsUser]::Run('ownrmm-lifecycle', $password, "$env:SystemRoot\System32\cmd.exe /c md $state\theirs")) 0 'the user made it'
         $before = (Get-Acl -LiteralPath $state).Sddl
-        Start-Service OwnRMMAgent -ErrorAction SilentlyContinue; Start-Sleep 3
-        Want (Get-Service OwnRMMAgent).Status 'Stopped' 'the service'; Want (Get-Acl -LiteralPath $state).Sddl $before 'the folder of somebody else'
-        Want (Invoke-Msi "/x ""$first"" /qn") 0 'the removal'; Want (Test-Path "$state\theirs") $true 'what is in it'
+        # It has to say why (event 112) and stop. A start takes as long as the machine needs, and the restart rules start
+        # it again after a refusal, so one look at a set time proves nothing. An agent that took the folder would go on running.
+        $states = New-Object System.Collections.Generic.List[string]
+        Start-Service OwnRMMAgent -ErrorAction SilentlyContinue
+        Wait-Until {
+            $states.Add((Get-Service OwnRMMAgent).Status)
+            $states[-1] -eq 'Running' -or ($states[-1] -eq 'Stopped' -and (Get-Events) -contains 112)
+        } 60 'the service to refuse the folder'
+        Want $states[-1] 'Stopped' 'the service'; Want (Get-Acl -LiteralPath $state).Sddl $before 'the folder of somebody else'
+        Want ((Get-ChildItem -LiteralPath $state -Force).Name -join ' ') 'theirs' 'what is in it'
+        Want (Invoke-Msi "/x ""$first"" /qn") 0 'the removal'
+        Want (Get-Acl -LiteralPath $state).Sddl $before 'the folder, after the removal'
+        Want ((Get-ChildItem -LiteralPath $state -Force).Name -join ' ') 'theirs' 'what is in it, after the removal'
     }
     'remove-without-a-mark' = {
         # The mark cannot be written, as on a full disk. The removal goes on without it (PK-19).
