@@ -539,7 +539,7 @@ pub(crate) fn restore_quarantine_db() -> ExitCode {
             println!(
                 "Restored database sanitized: sessions_voided={} ceremonies_voided={} setup_tokens_voided={} \
                  jobs_lost={} tenants_with_lost_jobs={} trust_changes_dropped={} \
-                 signed_rules_disabled={} partitions_changed={} expired_output_rows_deleted={}",
+                 signed_rules_disabled={} rollouts_paused={} partitions_changed={} expired_output_rows_deleted={}",
                 report.sessions_voided,
                 report.ceremonies_voided,
                 report.setup_tokens_voided,
@@ -547,6 +547,7 @@ pub(crate) fn restore_quarantine_db() -> ExitCode {
                 report.tenants_with_lost_jobs,
                 report.trust_changes_dropped,
                 report.signed_rules_disabled,
+                report.rollouts_paused,
                 report.partitions_changed,
                 report.expired_output_rows_deleted,
             );

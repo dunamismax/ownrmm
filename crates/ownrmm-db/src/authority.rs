@@ -70,6 +70,8 @@ pub(crate) enum Place {
     /// 7: the decisions on Windows updates at the `global` level (`global_update_decisions`, MT-95, MT-182). The platform's
     /// one row guards them all, so they are one lock.
     GlobalUpdateDecision,
+    /// 7: a rollout of the agent (`agent_rollouts`, MT-95, MT-192). An offer and an outcome hold it shared.
+    AgentRollout,
     /// 8: the tenant's row.
     Tenant,
     /// 9: a role's row.
@@ -121,6 +123,9 @@ pub(crate) enum Place {
     /// 13: what became of a device's last update (`device_updates`), always taken after `Device` at place 11, whose row
     /// guards it (MT-95, MT-179).
     DeviceUpdate,
+    /// 13: a device's place in a rollout (`agent_rollout_targets`), always taken after `Device` at place 11, whose row guards
+    /// those of every rollout (MT-95, MT-192). It is noted by its device.
+    AgentRolloutTarget,
     /// 13: a tenant policy (`policies`, MT-95, MT-114).
     Policy,
     /// 13: a tenant policy assignment (`policy_assignments`, MT-95, MT-114).
@@ -202,6 +207,7 @@ impl Held {
             Place::Operator
             | Place::SaViewUse
             | Place::GlobalPolicy
+            | Place::AgentRollout
             | Place::Tenant
             | Place::Device
             | Place::GlobalScript
@@ -231,6 +237,7 @@ impl Held {
             | Place::DeviceTrust
             | Place::DeviceTrustChange
             | Place::DeviceUpdate
+            | Place::AgentRolloutTarget
             | Place::Policy
             | Place::PolicyAssignment
             | Place::CompiledPolicy

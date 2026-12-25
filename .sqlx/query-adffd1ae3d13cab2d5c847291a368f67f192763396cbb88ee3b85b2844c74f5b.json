@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.agent_rollouts\n             SET state = $2, changed_by = $3, changed_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "adffd1ae3d13cab2d5c847291a368f67f192763396cbb88ee3b85b2844c74f5b"
+}

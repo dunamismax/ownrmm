@@ -8,7 +8,7 @@ use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::Value;
 use sqlx::types::Uuid;
 
-use super::{ADMIN, ADMIN_SESSION, T0, count, fixture_id, id, must, new_id, seed_platform, seed_tenant};
+use super::{ADMIN, ADMIN_SESSION, ROLLOUT, T0, count, fixture_id, id, must, new_id, seed_platform, seed_tenant};
 use crate::credentials::{SealedPlace, SealingKeys, TotpSeed};
 use crate::maintenance::{
     self, AnchorCheckMode, AnchorMismatch, HostDeviceRevoke, HostOperatorDisable, RestoreReleaseResult,
@@ -402,6 +402,7 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
             tenant.as_str(),
         );
         must(&mut admin, &signed_rule).await;
+        must(&mut admin, &format!("UPDATE app.agent_rollouts SET state = 'running' WHERE id = '{ROLLOUT}'")).await;
 
         // Attempt to release quarantine BEFORE sanitizing DB: must be BLOCKED (active session + open ceremony
         // + unfinished jobs + sealed job secret).
@@ -432,6 +433,10 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         assert_eq!(sanitized.jobs_lost, 2);
         assert_eq!(sanitized.trust_changes_dropped, 1);
         assert_eq!(sanitized.signed_rules_disabled, 1);
+        // UP-41: a person goes on with it, or ends it.
+        assert_eq!(sanitized.rollouts_paused, 1);
+        let paused = "SELECT count(*) FROM app.agent_rollouts WHERE state = 'paused' AND changed_by IS NULL";
+        assert_eq!(count(&mut admin, paused).await, 1);
         assert_eq!(
             count(
                 &mut admin,

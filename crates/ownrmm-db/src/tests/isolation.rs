@@ -24,6 +24,7 @@ const NO_UPDATE: &[&str] = &[
     "update_exceptions",
 ];
 const NO_DELETE: &[&str] = &[
+    "agent_rollout_targets",
     "alert_events",
     "audit_chain_heads",
     "audit_events",

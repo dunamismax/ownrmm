@@ -113,6 +113,23 @@ impl World {
         Some(Self { database, server, db })
     }
 
+    /// Stops the server and starts another one on the same database and release store. Its clock goes on where this one was.
+    pub(crate) async fn restart_with_releases(
+        self,
+        bounds: Bounds,
+        store: std::path::PathBuf,
+        keys: Vec<ownrmm_proto::sign::PublicKey>,
+    ) -> Self {
+        let Self { database, server, db } = self;
+        let before_ms = server.running.state.0.wall.now_ms();
+        assert!(server.stop().await);
+        let config = Config { release_dir: Some(store), release_keys: keys, ..config(&database.web_url(), POOL) };
+        let server = TestServer::start_configured(&config, bounds, Vec::new(), Vec::new()).await;
+        let wall = &server.running.state.0.wall;
+        wall.advance_ms(before_ms.saturating_sub(wall.now_ms()));
+        Self { database, server, db }
+    }
+
     pub(crate) fn state(&self) -> &AppState {
         &self.server.running.state
     }

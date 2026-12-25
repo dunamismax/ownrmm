@@ -39,6 +39,8 @@ pub mod recovery;
 pub mod releases;
 mod remote_access;
 mod roles;
+mod rollout;
+mod rollouts;
 mod rules;
 mod scope;
 mod signature_withdrawals;
@@ -135,6 +137,15 @@ pub use policy_inputs::{DevicePolicyCascade, GlobalPolicies, POLICY_FAMILIES, Te
 pub use remote_access::{
     ACTIVE_DEVICES_REEVAL_PAGE_MAX, DeviceRemoteAccessObservation, RecordRemoteAccessObservationInput,
     RecordRemoteAccessObservationOutcome, TenantRemoteAccessPolicy, UpdatedTenantRemoteAccessPolicy,
+};
+pub use rollout::{
+    Answer, Moment, PassedOver, Pc, ROLLOUT_OFFERS, ROLLOUT_WAITING_MAX_MS, RolloutProgram, RolloutTimes, Step, Target,
+    TargetState,
+};
+pub use rollouts::{
+    AsidePc, Candidate, ListedTarget, NewRollout, Offer, Offering, ROLLOUT_ASIDE_MAX, ROLLOUTS_PAGE, Rollout,
+    RolloutReach, RolloutState, SetAside, StartedRollout, Tallied, Tally, TargetFilter, open_rollout, rollout_places,
+    rollout_tally,
 };
 pub use rules::{
     DueScheduleOutcome, LockedRuleRun, NewRuleSignature, RULE_BATCH_DEVICES, RULE_COOLDOWN_DEFAULT_S,

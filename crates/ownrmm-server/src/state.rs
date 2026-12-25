@@ -13,8 +13,8 @@ use ownrmm_db::{
     COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, DEVICES_PAGE, DEVICES_PER_TENANT, Db,
     ENROLLMENT_TOKENS_PAGE, ENROLLMENT_TOKENS_PER_TENANT, INVENTORY_HISTORY_PAGE, INVENTORY_HISTORY_PER_SECTION,
     JOB_OUTPUT_PAGE, JOBS_PAGE, POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, RULE_RUNS_PAGE,
-    RULE_RUNS_PAGE_MAX, RULES_PAGE, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX, SITES_PAGE,
-    SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE, TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE,
+    RULE_RUNS_PAGE_MAX, RULES_PAGE, RolloutTimes, SCRIPT_VERSIONS_PAGE, SCRIPTS_PAGE, SITE_OFFLINE_MEMBERS_PAGE_MAX,
+    SITES_PAGE, SITES_PER_TENANT, SOFTWARE_SEARCH_PAGE, TAGS_PAGE, TAGS_PER_TENANT, UNINSTALL_HISTORY_PAGE,
     UNINSTALL_HISTORY_PAGE_MAX,
 };
 use ownrmm_policy::DefenderBuiltins;
@@ -146,6 +146,15 @@ pub struct Bounds {
     pub release_reads: usize,
     /// How often the server looks into the release store (`PR-210`: 60 seconds).
     pub release_look_interval: Duration,
+    /// Devices between an update offer and its outcome at once, over all rollouts (UP-29: 50).
+    pub rollout_places: u64,
+    /// How long the server offers nothing after its start (UP-29: 5 minutes).
+    pub rollout_quiet: Duration,
+    /// Time between two looks at the open rollout (UP-37: 10 seconds).
+    pub rollout_interval: Duration,
+    /// The times of a target: how long an offer lives, when the next one comes, and how old a sign of life may be (UP-28, UP-29,
+    /// UP-33, UP-34, UP-38).
+    pub rollout_times: RolloutTimes,
     /// Failed handshakes from one client address: 30 in 1 minute, slowing that address for 1 full minute
     /// without refusing honest machines with `429` (protocol section 16).
     pub handshake_failures: LockoutRule,
@@ -616,6 +625,10 @@ impl Default for Bounds {
             release_idle: Duration::from_secs(5 * 60),
             release_reads: 8,
             release_look_interval: Duration::from_secs(60),
+            rollout_places: 50,
+            rollout_quiet: Duration::from_secs(5 * 60),
+            rollout_interval: Duration::from_secs(10),
+            rollout_times: RolloutTimes::default(),
             handshake_failures: LockoutRule::HANDSHAKE_FAILURES,
             handshake_failure_slow_concurrency: 2,
             agent_db_concurrency: 4,
@@ -1007,7 +1020,7 @@ pub(crate) struct Shared {
 
 impl Shared {
     /// The features that `welcome` lists (`PR-122`): those of the bounds, and `update.v1` if this server can serve releases
-    /// (`PR-209`). **Listing it offers nothing:** no code of this server sends an `update.offer` before `P4.5d`.
+    /// (`PR-209`). Listing it offers nothing: that takes a rollout which a person has started (`UP-32`).
     pub(crate) fn channel_features(&self) -> Vec<&'static str> {
         let mut features = self.bounds.channel_features.to_vec();
         if self.releases.can_serve() {
@@ -1307,6 +1320,14 @@ mod tests {
         assert_eq!(bounds.release_time, Duration::from_secs(3_600));
         assert_eq!(bounds.release_idle, Duration::from_secs(300));
         assert_eq!(bounds.release_look_interval, Duration::from_secs(60));
+        assert_eq!(bounds.rollout_places, 50);
+        assert_eq!(
+            (bounds.rollout_quiet, bounds.rollout_interval),
+            (Duration::from_secs(300), Duration::from_secs(10))
+        );
+        assert_eq!(bounds.rollout_times, RolloutTimes::default());
+        // UP-29: everybody who has an offer finds a place for its download, also behind one address.
+        assert!(bounds.rollout_places <= bounds.release_downloads_of_one_address as u64);
         assert_eq!(bounds.handshake_failures, LockoutRule { limit: 30, window_ms: 60_000, lockout_ms: 60_000 });
         assert_eq!(bounds.handshake_failure_slow_concurrency, 2);
         assert_eq!((bounds.agent_db_concurrency, bounds.agent_db_wait), (4, Duration::from_secs(10)));

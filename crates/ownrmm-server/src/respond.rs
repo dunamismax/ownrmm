@@ -258,6 +258,46 @@ pub enum UpdateProblem {
     ExceptionsFull,
 }
 
+/// What is wrong with a request about a rollout of the agent (`MT-193`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RolloutProblem {
+    /// `rollout_reason`: the reason is not one.
+    Reason,
+    /// `rollout_open`: another one runs or is paused (`UP-32`, item 1).
+    Open,
+    /// `rollout_no_release`: the store has no such version, or this server can serve none.
+    NoRelease,
+    /// `rollout_no_canary`: no PC of the ring `canary` could prove the version (`UP-32`, item 5).
+    NoCanary,
+}
+
+impl RolloutProblem {
+    fn status(self) -> StatusCode {
+        match self {
+            Self::Reason => StatusCode::BAD_REQUEST,
+            Self::Open | Self::NoRelease | Self::NoCanary => StatusCode::CONFLICT,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Reason => "rollout_reason",
+            Self::Open => "rollout_open",
+            Self::NoRelease => "rollout_no_release",
+            Self::NoCanary => "rollout_no_canary",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Reason => "Give a reason of 1 to 500 characters on one line.",
+            Self::Open => "Another rollout is open. End it first.",
+            Self::NoRelease => "This server does not hold that version of the agent.",
+            Self::NoCanary => "No PC in the canary ring can prove this version. Put one there first.",
+        }
+    }
+}
+
 impl UpdateProblem {
     fn status(self) -> StatusCode {
         match self {
@@ -345,6 +385,8 @@ pub enum Refusal {
     Signing(SigningProblem),
     /// `400` or `409`: a decision on a Windows update or an exception that the server does not take, with its own code.
     Update(UpdateProblem),
+    /// A request about a rollout of the agent (`MT-193`).
+    Rollout(RolloutProblem),
     /// Something the server depends on did not answer.
     Unavailable,
     /// The server failed. The log says how; the answer does not.
@@ -372,6 +414,7 @@ impl Refusal {
             Self::Rule(problem) => problem.status(),
             Self::Signing(problem) => problem.status(),
             Self::Update(problem) => problem.status(),
+            Self::Rollout(problem) => problem.status(),
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::BadRequest | Self::PasskeyRefused => StatusCode::BAD_REQUEST,
@@ -412,6 +455,7 @@ impl Refusal {
             Self::Rule(problem) => problem.code(),
             Self::Signing(problem) => problem.code(),
             Self::Update(problem) => problem.code(),
+            Self::Rollout(problem) => problem.code(),
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
@@ -444,6 +488,7 @@ impl Refusal {
             Self::Rule(problem) => problem.message(),
             Self::Signing(problem) => problem.message(),
             Self::Update(problem) => problem.message(),
+            Self::Rollout(problem) => problem.message(),
             Self::Unavailable => "The server cannot do this right now. Try again shortly.",
             Self::Internal => "The server failed to do this.",
         }
@@ -503,13 +548,17 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 47] = [
+    const ALL: [Refusal; 51] = [
         Refusal::Update(UpdateProblem::Reason),
         Refusal::Update(UpdateProblem::Limit),
         Refusal::Update(UpdateProblem::NotReported),
         Refusal::Update(UpdateProblem::Full),
         Refusal::Update(UpdateProblem::NoRoom),
         Refusal::Update(UpdateProblem::ExceptionsFull),
+        Refusal::Rollout(RolloutProblem::Reason),
+        Refusal::Rollout(RolloutProblem::Open),
+        Refusal::Rollout(RolloutProblem::NoRelease),
+        Refusal::Rollout(RolloutProblem::NoCanary),
         Refusal::Forbidden,
         Refusal::BadRequest,
         Refusal::RateLimited { retry_after_s: 17 },

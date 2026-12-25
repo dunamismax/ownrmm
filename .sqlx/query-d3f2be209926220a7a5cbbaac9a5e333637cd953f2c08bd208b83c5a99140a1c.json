@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.agent_rollout_targets\n                 (id, tenant_id, rollout_id, device_id, ring, state, reason, offers, installed_at)\n             SELECT n.id, $1, $2, n.device_id, n.ring, n.state, n.reason, 0,\n                    'epoch'::timestamptz + n.installed_ms * interval '1 millisecond'\n             FROM unnest($3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::bigint[])\n                 AS n (id, device_id, ring, state, reason, installed_ms)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray",
+        "UuidArray",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int8Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d3f2be209926220a7a5cbbaac9a5e333637cd953f2c08bd208b83c5a99140a1c"
+}

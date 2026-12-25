@@ -36,11 +36,14 @@ pub enum Condition {
     GlobalScriptOrWeakerPolicy,
     /// The change is to how operators sign in (MT-71).
     ChangesSignIn,
+    /// The request starts a rollout, goes on with one, or sets a PC aside. Reading, pausing and ending need no step-up
+    /// (MT-193, UP-40).
+    MovesRolloutOn,
 }
 
 impl Condition {
     /// Every condition.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::JobATechnicianCouldStart,
         Self::ScriptApprovedForTechnicians,
         Self::TenantAllowsTechnicianTerminals,
@@ -50,6 +53,7 @@ impl Condition {
         Self::LoosensTenantSetting,
         Self::GlobalScriptOrWeakerPolicy,
         Self::ChangesSignIn,
+        Self::MovesRolloutOn,
     ];
 
     /// The cell's text in the document, exactly.
@@ -71,6 +75,7 @@ impl Condition {
                 "for a script (MT-71); for a policy when it weakens Defender (MT-63) or changes patching (WU-127)"
             }
             Self::ChangesSignIn => "for how operators sign in (MT-71)",
+            Self::MovesRolloutOn => "to start one, to go on with one, or to set a PC aside (UP-35)",
         }
     }
 
@@ -233,6 +238,8 @@ pub enum Action {
     EditGlobalLibraryAndPolicy,
     /// Change server settings.
     ChangeServerSettings,
+    /// Roll out a release of the agent (UP-32).
+    RollOutAgent,
     /// Read the platform audit log, and views across tenants.
     ReadAcrossTenants,
     /// Add or remove one's own passkey, change one's password or TOTP.
@@ -290,7 +297,7 @@ const ADMINS: [Grant; 4] = [YES, YES, NO, NO];
 const PLATFORM: [Grant; 4] = [YES, NO, NO, NO];
 
 /// The table, in the document's order.
-pub static TABLE: [Row; 34] = {
+pub static TABLE: [Row; 35] = {
     use Action as A;
     use Condition as C;
     use Section::{OwnAccount, Platform, Tenant};
@@ -400,6 +407,7 @@ pub static TABLE: [Row; 34] = {
             When(C::GlobalScriptOrWeakerPolicy),
         ),
         row(A::ChangeServerSettings, Platform, "Change server settings", PLATFORM, When(C::ChangesSignIn)),
+        row(A::RollOutAgent, Platform, "Roll out a release of the agent (UP-32)", PLATFORM, When(C::MovesRolloutOn)),
         row(
             A::ReadAcrossTenants,
             Platform,

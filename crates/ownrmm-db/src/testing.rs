@@ -167,6 +167,20 @@ impl HeldLock {
     pub async fn give_back(self) {
         let _ = self.0.close().await;
     }
+
+    /// Runs a statement in the transaction that holds the lock, and commits it.
+    ///
+    /// # Panics
+    ///
+    /// If either fails.
+    pub async fn commit_with(mut self, statement: &str) {
+        for sql in [statement, "COMMIT"] {
+            if let Err(error) = sqlx::query(AssertSqlSafe(sql.to_owned())).execute(&mut self.0).await {
+                panic!("a held transaction failed: {}", crate::Error::from(error));
+            }
+        }
+        self.give_back().await;
+    }
 }
 
 impl TestDatabase {
@@ -1019,6 +1033,23 @@ impl TestDatabase {
             }
         }
         HeldLock(connection)
+    }
+
+    /// Changes a device's row, such as `ring = 'canary'` or `last_seen_at = ...` (`P4.5d`). Test-only helper.
+    ///
+    /// # Panics
+    ///
+    /// If the update fails or matches no row.
+    pub async fn change_device(&self, device: &ownrmm_proto::encoding::Id, set: &str) {
+        let mut connection = self.connect_as_superuser(true).await;
+        let changed = sqlx::query(AssertSqlSafe(format!("UPDATE app.devices SET {set} WHERE id = $1::text::uuid")))
+            .bind(device.as_str())
+            .execute(&mut connection)
+            .await;
+        match changed {
+            Ok(done) => assert_eq!(done.rows_affected(), 1, "the device exists"),
+            Err(error) => panic!("changing a device failed: {}", crate::Error::from(error)),
+        }
     }
 
     /// Holds a device's row until the hold is given back, as the presence flush or an acknowledgement does for a

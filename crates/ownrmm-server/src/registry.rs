@@ -11,15 +11,17 @@
 //! lower-priority signal (`Displaced` or `QueueOverflow`) without ever blocking on a connection's outbound
 //! frame queue.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ownrmm_db::TenantScope;
-use ownrmm_proto::channel::ServerFrame;
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::channel::{ServerFrame, UpdateOffer};
+use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
 use ownrmm_proto::job::{JobOffer, START_GRANT_FEATURE};
+use ownrmm_proto::sign::Envelope;
+use ownrmm_proto::update::UPDATE_FEATURE;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
@@ -179,6 +181,8 @@ pub struct QueuedFrame {
     pub re: Option<u64>,
     /// The server frame payload.
     pub frame: ServerFrame,
+    /// The rollout and the version that an `update.offer` is for: its answer names neither (`PR-226`).
+    pub offer: Option<(Id, Version)>,
 }
 
 /// Failure returned by [`ChannelRegistry::send_frame`] or [`ChannelRegistry::send_reply`].
@@ -225,6 +229,8 @@ struct LiveEntry {
     tenant_id: Id,
     protocol_version: u32,
     hello_received: bool,
+    /// When the first `hello` came.
+    hello_ms: Option<u64>,
     negotiated_features: BTreeSet<String>,
     last_seen_ms: u64,
     outbound: mpsc::Sender<QueuedFrame>,
@@ -456,6 +462,7 @@ impl ChannelRegistry {
             tenant_id: tenant_id.clone(),
             protocol_version,
             hello_received: false,
+            hello_ms: None,
             negotiated_features: BTreeSet::new(),
             last_seen_ms: now_wall_ms,
             outbound: outbound_tx,
@@ -503,6 +510,7 @@ impl ChannelRegistry {
             && entry.session_id == *session_id
         {
             entry.hello_received = true;
+            let _ = entry.hello_ms.get_or_insert(now_wall_ms);
             entry.negotiated_features = negotiated_features;
             entry.last_seen_ms = now_wall_ms;
         }
@@ -617,7 +625,7 @@ impl ChannelRegistry {
     ///
     /// Returns [`ChannelSendError`] without blocking the caller or disturbing any other connection.
     pub fn send_frame(&self, device_id: &Id, frame: ServerFrame) -> Result<(), ChannelSendError> {
-        self.enqueue(device_id, None, frame)
+        self.enqueue(device_id, None, frame, None)
     }
 
     /// Enqueues a reply [`ServerFrame`] (`re: Some(re_seq)`) onto a connected device's bounded outbound queue
@@ -627,10 +635,63 @@ impl ChannelRegistry {
     ///
     /// Returns [`ChannelSendError`] without blocking the caller or disturbing any other connection.
     pub fn send_reply(&self, device_id: &Id, re_seq: u64, frame: ServerFrame) -> Result<(), ChannelSendError> {
-        self.enqueue(device_id, Some(re_seq), frame)
+        self.enqueue(device_id, Some(re_seq), frame, None)
     }
 
-    fn enqueue(&self, device_id: &Id, re: Option<u64>, frame: ServerFrame) -> Result<(), ChannelSendError> {
+    /// Enqueues the `update.offer` of a rollout (`UP-37`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_frame`].
+    pub fn send_offer(
+        &self,
+        device_id: &Id,
+        session_id: &Id,
+        rollout: &Id,
+        version: Version,
+        manifest: Envelope,
+    ) -> Result<(), ChannelSendError> {
+        // A newer connection has its own last outcome to tell first (`UP-37`, item 2).
+        if self.hello_of(device_id).is_none_or(|(session, _)| session != *session_id) {
+            return Err(ChannelSendError::NotConnected);
+        }
+        let frame = ServerFrame::UpdateOffer(UpdateOffer { manifest });
+        self.enqueue(device_id, None, frame, Some((rollout.clone(), version)))
+    }
+
+    /// The session of a device's connection that speaks `update.v1`, and when its first `hello` came.
+    #[must_use]
+    pub fn hello_of(&self, device_id: &Id) -> Option<(Id, u64)> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = inner.active.get(device_id)?;
+        let hello_ms = entry.hello_ms.filter(|_| entry.negotiated_features.contains(UPDATE_FEATURE))?;
+        Some((entry.session_id.clone(), hello_ms))
+    }
+
+    /// The connected devices that speak `update.v1`, by tenant.
+    #[must_use]
+    pub fn who_takes_updates(&self) -> Vec<(TenantScope, Vec<Id>)> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut by_tenant: BTreeMap<Id, (TenantScope, Vec<Id>)> = BTreeMap::new();
+        for (device_id, entry) in &inner.active {
+            if entry.hello_ms.is_some() && entry.negotiated_features.contains(UPDATE_FEATURE) {
+                by_tenant
+                    .entry(entry.tenant_id.clone())
+                    .or_insert_with(|| (entry.scope.clone(), Vec::new()))
+                    .1
+                    .push(device_id.clone());
+            }
+        }
+        by_tenant.into_values().collect()
+    }
+
+    fn enqueue(
+        &self,
+        device_id: &Id,
+        re: Option<u64>,
+        frame: ServerFrame,
+        offer: Option<(Id, Version)>,
+    ) -> Result<(), ChannelSendError> {
         if is_reply_frame(&frame) != re.is_some() {
             return Err(ChannelSendError::InvalidFrame);
         }
@@ -656,7 +717,7 @@ impl ChannelRegistry {
             (entry.outbound.clone(), entry.signal.clone())
         };
 
-        match outbound.try_send(QueuedFrame { re, frame }) {
+        match outbound.try_send(QueuedFrame { re, frame, offer }) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(_)) => {
                 signal.trigger(ControlSignal::QueueOverflow);

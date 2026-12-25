@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.agent_rollouts\n             SET standard_opened_at = CASE WHEN $2 = 'standard'\n                     THEN 'epoch'::timestamptz + $3::bigint * interval '1 millisecond' ELSE standard_opened_at END,\n                 critical_opened_at = CASE WHEN $2 = 'critical'\n                     THEN 'epoch'::timestamptz + $3::bigint * interval '1 millisecond' ELSE critical_opened_at END\n             WHERE id = $1",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "466b5b820d94da4921177219920fdc25424c496227d7d193edd56099c2a11e4d"
+}

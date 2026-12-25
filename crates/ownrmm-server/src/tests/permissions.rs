@@ -518,7 +518,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .replace(&alert_route, fixture_alert_route.as_str())
                     .replace(&rule, fixture_rule.as_str())
                     .replace(&signing, "00000000-0000-4000-8000-000000000000")
-                    .replace(&decision, "00000000-0000-4000-8000-000000000000");
+                    .replace(&decision, "00000000-0000-4000-8000-000000000000")
+                    .replace("{rollout_id}", "00000000-0000-4000-8000-000000000000");
                 (method_of(route.verb), path, route.access)
             })
             .collect();
@@ -615,6 +616,11 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                                     || (*method == "PUT"
                                         && (path.ends_with("/signing") || path.ends_with("/signed-mode")))
                                     || (*method == "POST" && path.contains("/trust-changes"))
+                                    || (*method == "POST"
+                                        && path.starts_with("/api/v1/agent-rollouts")
+                                        && !["/preview", "/pause", "/end"]
+                                            .iter()
+                                            .any(|held| path.ends_with(held)))
                                     || (*action == Action::EditGlobalLibraryAndPolicy
                                         && (path == "/api/v1/scripts" || path.starts_with("/api/v1/scripts/")))) =>
                         {
@@ -2065,7 +2071,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 144] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 155] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2136,6 +2142,17 @@ mod integration {
                 (Verb::Post, "/api/v1/update-decisions/global/preview"),
                 (Verb::Post, "/api/v1/update-decisions/global"),
                 (Verb::Post, "/api/v1/update-decisions/global/{decision_id}/withdraw"),
+                (Verb::Get, "/api/v1/agent-releases"),
+                (Verb::Get, "/api/v1/agent-rollouts"),
+                (Verb::Post, "/api/v1/agent-rollouts/preview"),
+                (Verb::Post, "/api/v1/agent-rollouts"),
+                (Verb::Get, "/api/v1/agent-rollouts/{rollout_id}"),
+                (Verb::Get, "/api/v1/agent-rollouts/{rollout_id}/targets"),
+                (Verb::Post, "/api/v1/agent-rollouts/{rollout_id}/pause"),
+                (Verb::Post, "/api/v1/agent-rollouts/{rollout_id}/resume"),
+                (Verb::Post, "/api/v1/agent-rollouts/{rollout_id}/end"),
+                (Verb::Post, "/api/v1/agent-rollouts/{rollout_id}/set-aside"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/agent-update"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}/history"),
@@ -2229,7 +2246,13 @@ mod integration {
                     .access
             };
 
-            let Some(owned) = World::start(walk_bounds()).await else { return };
+            // With a release in its store, so that a rollout can be started (`MT-193`).
+            let store = super::super::releases::Store::new();
+            let version = super::super::releases::v(1, 5);
+            store.add(version, super::super::releases::v(0, 0), b"the agent, version 1.5");
+            let keys = super::super::releases::release_keys();
+            let Some(owned) = World::start_with_releases(walk_bounds(), store.path(), keys).await else { return };
+            super::super::releases::until("the look", || owned.state().0.releases.count() == 1).await;
             let world = &owned;
             let cast = Cast::assemble(world).await;
 
@@ -5045,6 +5068,20 @@ mod integration {
             ))
             .await;
 
+            // 7c. The rollouts of the agent (`P4.5d`: 11 routes).
+            Box::pin(walk_rollout_routes(
+                world,
+                &cast,
+                &admin_account,
+                &mut members,
+                &primary_site,
+                &primary_token_id,
+                &mut audit,
+                &routes,
+                &mut walked_seen,
+            ))
+            .await;
+
             // =========================================================================
             // 8. Alert routes CRUD, test-send & alert deliveries inspection (P2.6e Session 1: 7 routes)
             // =========================================================================
@@ -6710,6 +6747,155 @@ mod integration {
                                 assert!(p.is_empty());
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// MT-80, MT-98, MT-193, MT-194: every route of the rollouts with a request that changes something, for each member and
+    /// each proof. Starting one, going on and setting aside ask for a fresh proof, and pausing and ending do not.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn walk_rollout_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        primary_site: &SiteInfo,
+        primary_token_id: &Id,
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        const ONE: &str = "/api/v1/agent-rollouts/{rollout_id}";
+        let route = |verb: Verb, path: &str| {
+            routes.iter().find(|r| r.verb == verb && r.path == path).unwrap_or_else(|| panic!("missing {path}"))
+        };
+        let device = new_id().expect("a device");
+        {
+            let scope = TenantScope::for_operator(&world.db, &admin_account.id, &cast.tenant_a).await.expect("lookup");
+            let mut tx = scope.expect("scope").begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("the tenant");
+            let new = NewDevice {
+                id: device.clone(),
+                site: primary_site.id.clone(),
+                public_key: [0xA7; 32],
+                enrollment_token: Some(primary_token_id.clone()),
+                enrolled_ms: world.now_ms(),
+                hostname: Some("walk-rollouts".to_owned()),
+                os_family: Some(OsFamily::Windows),
+                os_version: None,
+                arch: None,
+                agent_version: None,
+            };
+            assert!(tx.insert_device(&new).await.expect("a device"));
+            tx.commit().await.expect("commit");
+            world.database.change_device(&device, "ring = 'canary'").await;
+        }
+        let start = json!({ "version": "1.5.0", "waiting_hours": 24, "reason": "A walk" }).to_string();
+        let aside = json!({
+            "pcs": [{ "tenant_id": cast.tenant_a, "device_id": device, "state": "waiting", "state_reason": null }],
+            "reason": "A walk",
+        });
+        let started = |reply: &Reply| -> String {
+            assert_eq!(reply.status, 201, "{}", reply.text());
+            let made: serde_json::Value = serde_json::from_slice(&reply.body).expect("an answer");
+            made["rollout"]["id"].as_str().expect("an identifier").to_owned()
+        };
+        for m in members.iter_mut() {
+            for proof in [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp] {
+                let who = format!("{} {proof:?}", m.account.email);
+                let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                let admin = world.session(admin_account).await;
+                let rollout = started(&world.call("POST", "/api/v1/agent-rollouts", Some(&admin), Some(&start)).await);
+                let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                let mut views = 0;
+                let steps = [
+                    (Verb::Get, "/api/v1/agent-releases".to_owned(), None, false, None),
+                    (Verb::Get, "/api/v1/agent-rollouts".to_owned(), None, false, None),
+                    (Verb::Get, ONE.to_owned(), None, false, None),
+                    (Verb::Get, format!("{ONE}/targets"), None, false, None),
+                    (
+                        Verb::Get,
+                        "/api/v1/tenants/{tenant_id}/devices/{device_id}/agent-update".to_owned(),
+                        None,
+                        false,
+                        None,
+                    ),
+                    (
+                        Verb::Post,
+                        "/api/v1/agent-rollouts/preview".to_owned(),
+                        Some(json!({ "version": "1.5.0" })),
+                        false,
+                        None,
+                    ),
+                    (Verb::Post, format!("{ONE}/pause"), Some(json!({})), false, Some("agent_rollout.pause")),
+                    (Verb::Post, format!("{ONE}/resume"), Some(json!({})), true, Some("agent_rollout.resume")),
+                    (
+                        Verb::Post,
+                        format!("{ONE}/set-aside"),
+                        Some(aside.clone()),
+                        true,
+                        Some("agent_rollout.set_aside"),
+                    ),
+                    (Verb::Post, format!("{ONE}/end"), Some(json!({})), false, Some("agent_rollout.end")),
+                ];
+                for (verb, path, body, needs_proof, wrote) in steps {
+                    let route = route(verb, &path);
+                    walked_seen.insert((verb, route.path));
+                    let filled = path
+                        .replace("{rollout_id}", &rollout)
+                        .replace("{tenant_id}", cast.tenant_a.as_str())
+                        .replace("{device_id}", device.as_str());
+                    let (method, body) = (if verb == Verb::Get { "GET" } else { "POST" }, body.map(|b| b.to_string()));
+                    assert_eq!(world.call(method, &filled, None, body.as_deref()).await.status, 401, "{path}");
+                    let expected = match gate_expect(route.access, m, proof) {
+                        GateExpect::Allow if needs_proof && !proof.is_fresh() => GateExpect::StepUpRequired,
+                        other => other,
+                    };
+                    let reply = world.call(method, &filled, Some(&s), body.as_deref()).await;
+                    let (mut p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    // MT-94: a look across tenants is one entry for a session and an hour.
+                    let before = p.len();
+                    p.retain(|entry| entry.entry.action != "super_admin.view");
+                    views += before - p.len();
+                    let (mut platform, mut tenant) = (Vec::new(), Vec::new());
+                    match expected {
+                        GateExpect::Allow => {
+                            assert_eq!(reply.status, 200, "{path} {who}: {}", reply.text());
+                            platform.extend(wrote);
+                            tenant.extend(wrote.filter(|wrote| *wrote == "agent_rollout.set_aside"));
+                        }
+                        other => assert_gate_refusal(&reply, other, &format!("{path} {who}")),
+                    }
+                    // A pause that was refused leaves nothing to go on with, and saying so writes nothing.
+                    assert_eq!((actions(&p), actions(&t)), (platform, tenant), "{path} {who}");
+                }
+                let looks = if m.is_super_admin { 1..=2 } else { 0..=0 };
+                assert!(looks.contains(&views), "{who}: {views}");
+                // The next one can start only when this one is over.
+                let end = format!("{}/end", ONE.replace("{rollout_id}", &rollout));
+                assert_eq!(world.call("POST", &end, Some(&admin), Some("{}")).await.status, 200);
+                let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+
+                let path = "/api/v1/agent-rollouts";
+                let route = route(Verb::Post, path);
+                walked_seen.insert((Verb::Post, route.path));
+                assert_eq!(world.call("POST", path, None, Some(&start)).await.status, 401);
+                let reply = world.call("POST", path, Some(&s), Some(&start)).await;
+                let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                assert!(t.is_empty());
+                match gate_expect(route.access, m, proof) {
+                    GateExpect::Allow if proof.is_fresh() => {
+                        assert_eq!(actions(&p), ["agent_rollout.start"], "{who}");
+                        let end = format!("{path}/{}/end", started(&reply));
+                        assert_eq!(world.call("POST", &end, Some(&admin), Some("{}")).await.status, 200);
+                        let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    }
+                    other => {
+                        let other = if matches!(other, GateExpect::Allow) { GateExpect::StepUpRequired } else { other };
+                        assert_gate_refusal(&reply, other, &format!("start {who}"));
+                        assert!(p.is_empty(), "{who}");
                     }
                 }
             }

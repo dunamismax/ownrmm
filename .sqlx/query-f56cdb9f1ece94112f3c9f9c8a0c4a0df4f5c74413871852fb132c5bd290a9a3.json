@@ -1,0 +1,123 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT ring, state, reason, offers, answer, aside_for, aside_cause,\n                      round(extract(epoch FROM offered_at) * 1000)::bigint AS offered_ms,\n                      round(extract(epoch FROM asked_at) * 1000)::bigint AS asked_ms,\n                      round(extract(epoch FROM installed_at) * 1000)::bigint AS installed_ms\n               FROM app.agent_rollout_targets\n               WHERE tenant_id = $1 AND rollout_id = $2 AND device_id = $3 FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ring",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_rollout_targets",
+            "name": "ring"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_rollout_targets",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_rollout_targets",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "offers",
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "agent_rollout_targets",
+            "name": "offers"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "answer",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_rollout_targets",
+            "name": "answer"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "aside_for",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_rollout_targets",
+            "name": "aside_for"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "aside_cause",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_rollout_targets",
+            "name": "aside_cause"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "offered_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "asked_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "installed_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      true,
+      true,
+      true,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "f56cdb9f1ece94112f3c9f9c8a0c4a0df4f5c74413871852fb132c5bd290a9a3"
+}

@@ -4,10 +4,12 @@
 use ownrmm_proto::channel::{UpdateState, UpdateStatus};
 use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::update::UpdateRefusal;
+use sqlx::types::Uuid;
 
 use crate::authority::{Hold, Place};
 use crate::convert;
 use crate::error::{Error, ErrorKind};
+use crate::rollout::RolloutTimes;
 use crate::scope::TenantTx;
 
 /// How an update ended, as the device said it (`UP-30`).
@@ -89,11 +91,11 @@ fn invalid(what: &'static str) -> Error {
     Error::new(ErrorKind::Invalid, what)
 }
 
-fn numbers(version: Version) -> Vec<i32> {
+pub(crate) fn numbers(version: Version) -> Vec<i32> {
     vec![version.major.into(), version.minor.into(), version.patch.into()]
 }
 
-fn read_version(numbers: &[i32]) -> Result<Version, Error> {
+pub(crate) fn read_version(numbers: &[i32]) -> Result<Version, Error> {
     let number = |value: i32| u16::try_from(value).map_err(|_| invalid("a stored version is out of range"));
     match *numbers {
         [major, minor, patch] => Ok(Version::new(number(major)?, number(minor)?, number(patch)?)),
@@ -103,7 +105,8 @@ fn read_version(numbers: &[i32]) -> Result<Version, Error> {
 
 impl TenantTx {
     /// Stores what an `update.status` says (`MT-179`). The caller holds the tenant's row, shared, and has found the tenant
-    /// not archived. `row_id` is used if the device has no row yet.
+    /// not archived, and before that the open rollout's (`MT-192`). `row_id` is used if the device has no row yet. `answers` is
+    /// the rollout whose offer it is the answer to (`PR-226`).
     ///
     /// # Errors
     ///
@@ -113,10 +116,12 @@ impl TenantTx {
         row_id: &Id,
         device_id: &Id,
         status: &UpdateStatus,
+        answers: Option<&Id>,
+        times: &RolloutTimes,
         received_at_ms: u64,
     ) -> Result<CommitUpdateStatusOutcome, Error> {
         let news = UpdateNews::of(status).ok_or_else(|| invalid("the reason of an update.status"))?;
-        if news == UpdateNews::Nothing {
+        if news == UpdateNews::Nothing && answers.is_none() {
             return Ok(CommitUpdateStatusOutcome::Unchanged);
         }
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
@@ -145,15 +150,27 @@ impl TenantTx {
         self.held.take(Place::DeviceUpdate, device, Hold::Exclusive)?;
         let before = self.device_update(device_id).await?;
         let mut after = before.clone();
-        if news != UpdateNews::Outcome {
+        if matches!(news, UpdateNews::RolledBack | UpdateNews::Barred) {
             after.barred = after.barred.max(Some(status.version));
         }
-        if news != UpdateNews::Barred && before.outcome.as_ref().map(|outcome| &outcome.status) != Some(status) {
+        if matches!(news, UpdateNews::Outcome | UpdateNews::RolledBack)
+            && before.outcome.as_ref().map(|outcome| &outcome.status) != Some(status)
+        {
             after.outcome = Some(UpdateOutcome { status: status.clone(), reported_at_ms: received_at_ms });
         }
-        if after == before {
-            return Ok(CommitUpdateStatusOutcome::Unchanged);
+        if after != before {
+            self.store_device_update(row_id, device, &after).await?;
         }
+        // A repeated outcome can still be news to a rollout (`UP-34`, item 1).
+        let is_news = self.rollouts_heard_status(device, status, answers, times, received_at_ms).await?;
+        Ok(if after != before || is_news {
+            CommitUpdateStatusOutcome::Stored
+        } else {
+            CommitUpdateStatusOutcome::Unchanged
+        })
+    }
+
+    async fn store_device_update(&mut self, row_id: &Id, device: Uuid, after: &DeviceUpdate) -> Result<(), Error> {
         let outcome = after.outcome.as_ref();
         let version = outcome.map(|outcome| numbers(outcome.status.version));
         let barred = after.barred.map(numbers);
@@ -178,7 +195,7 @@ impl TenantTx {
         )
         .execute(&mut *self.tx)
         .await?;
-        Ok(CommitUpdateStatusOutcome::Stored)
+        Ok(())
     }
 
     /// What the server knows about the updates of a device. One that never said anything has neither an outcome nor a bar.

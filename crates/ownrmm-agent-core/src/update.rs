@@ -431,10 +431,13 @@ impl UpdateEngine {
         if self.is_working() { Some(poll_ms) } else { self.has_leftovers.then_some(CLEAN_AGAIN_MS) }
     }
 
-    /// Begins a connection: the last outcome is said once more, and what was not said on the last one is old (`UP-30`).
+    /// Begins a connection: the last outcome is said once more, and what was not said on the last one is old. Not while an
+    /// update is under way: the server would take it for the outcome of that one, which comes when it is over (`UP-30`).
     pub fn on_session_start(&mut self) {
         self.reports.clear();
-        self.reports.extend(self.last_outcome());
+        if !self.is_working() {
+            self.reports.extend(self.last_outcome());
+        }
     }
 
     fn last_outcome(&self) -> Option<UpdateStatus> {

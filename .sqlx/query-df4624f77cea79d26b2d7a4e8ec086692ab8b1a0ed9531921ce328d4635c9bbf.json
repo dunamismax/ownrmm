@@ -1,0 +1,53 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.id, r.version, r.state\n             FROM app.agent_rollout_targets AS x\n             JOIN app.agent_rollouts AS r ON r.id = x.rollout_id\n             WHERE x.tenant_id = $1 AND x.device_id = $2\n             ORDER BY r.started_at DESC, r.id DESC\n             LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_rollouts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "agent_rollouts",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_rollouts",
+            "name": "state"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "df4624f77cea79d26b2d7a4e8ec086692ab8b1a0ed9531921ce328d4635c9bbf"
+}

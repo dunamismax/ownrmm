@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.agent_rollout_targets\n         SET state = $4, reason = $5, offers = $6, answer = $7,\n             offered_at = 'epoch'::timestamptz + $8::bigint * interval '1 millisecond',\n             asked_at = 'epoch'::timestamptz + $9::bigint * interval '1 millisecond',\n             installed_at = 'epoch'::timestamptz + $10::bigint * interval '1 millisecond',\n             aside_for = CASE WHEN $11 THEN aside_for END, aside_cause = $12,\n             aside_by = CASE WHEN $11 THEN aside_by END, aside_at = CASE WHEN $11 THEN aside_at END,\n             aside_reason = CASE WHEN $11 THEN aside_reason END\n         WHERE tenant_id = $1 AND rollout_id = $2 AND device_id = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Int2",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b167ff8c5db68dcde37baa06b3e9cfdaca38fc77751e0df5e38c47178473ece3"
+}

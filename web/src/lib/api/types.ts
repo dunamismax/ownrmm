@@ -6470,3 +6470,371 @@ rustdesk_client_id: string | null,
  * Optional RustDesk service version (`1..=64` B, reserved for `P4.1a`).
  */
 rustdesk_service_version: string | null, };
+
+export type AgentReleaseInfo = { 
+/**
+ * The version.
+ */
+version: string, 
+/**
+ * The target triples that it has a program for.
+ */
+targets: Array<string>, 
+/**
+ * The lowest version that can take it. A PC below it needs a release in between.
+ */
+min_version: string, };
+
+export type AgentReleasesResponse = { 
+/**
+ * Whether this server can hand releases out at all: it has a store and holds a release key.
+ */
+can_serve: boolean, 
+/**
+ * The highest version first.
+ */
+releases: Array<AgentReleaseInfo>, };
+
+export type AgentRolloutState = "running" | "paused" | "finished" | "ended";
+
+export type RolloutTargetState = "waiting" | "offered" | "installed" | "failed" | "refused" | "missing" | "rolled_back" | "went_back" | "passed_over";
+
+export type RolloutPassedOver = "newer" | "too_old" | "no_program" | "by_hand";
+
+export type PreviewAgentRolloutRequest = { 
+/**
+ * The version.
+ */
+version: string, };
+
+export type AgentRolloutReachRing = { 
+/**
+ * The ring.
+ */
+ring: DeviceRing, 
+/**
+ * Those that will be offered the version.
+ */
+waiting: number, 
+/**
+ * Those that run it already.
+ */
+installed: number, 
+/**
+ * Those that rolled back from it before. They stop the rollout until somebody sets them aside.
+ */
+rolled_back: number, };
+
+export type AgentRolloutPassedOver = { 
+/**
+ * The reason.
+ */
+reason: RolloutPassedOver, 
+/**
+ * How many.
+ */
+pcs: number, };
+
+export type AgentRolloutPreviewResponse = { 
+/**
+ * `canary`, `standard` and `critical`.
+ */
+rings: Array<AgentRolloutReachRing>, 
+/**
+ * Those passed over. A reason without a PC is left out.
+ */
+passed_over: Array<AgentRolloutPassedOver>, 
+/**
+ * Whether there is a PC in `canary` that could prove the version. Without one it does not start.
+ */
+has_canary: boolean, };
+
+export type StartAgentRolloutRequest = { 
+/**
+ * The version.
+ */
+version: string, 
+/**
+ * How many hours a PC has to be seen on the version before it has passed: 0 to 168.
+ */
+waiting_hours: number, 
+/**
+ * Why: 1 to 500 characters on one line.
+ */
+reason: string, };
+
+export type AgentRolloutInfo = { 
+/**
+ * Its identifier.
+ */
+id: string, 
+/**
+ * The version.
+ */
+version: string, 
+/**
+ * Its state.
+ */
+state: AgentRolloutState, 
+/**
+ * How many hours a PC has to be seen on the version.
+ */
+waiting_hours: number, 
+/**
+ * Why it was started.
+ */
+reason: string, 
+/**
+ * Who started it.
+ */
+started_by: string, 
+/**
+ * When.
+ */
+started_ms: number, 
+/**
+ * Who changed its state last, or `null` for the server itself, and if nobody has.
+ */
+changed_by: string | null, 
+/**
+ * When that was, or when it started.
+ */
+changed_ms: number, };
+
+export type AgentRolloutStartedResponse = { 
+/**
+ * The rollout.
+ */
+rollout: AgentRolloutInfo, 
+/**
+ * The PCs that were written down.
+ */
+reach: AgentRolloutPreviewResponse, };
+
+export type AgentRolloutCount = { 
+/**
+ * Their state.
+ */
+state: RolloutTargetState, 
+/**
+ * Whether they have passed (`UP-33`). An `installed` PC that has not was not seen for long enough.
+ */
+has_passed: boolean, 
+/**
+ * Whether somebody set them aside.
+ */
+is_set_aside: boolean, 
+/**
+ * How many.
+ */
+pcs: number, };
+
+export type AgentRolloutRing = { 
+/**
+ * The ring.
+ */
+ring: DeviceRing, 
+/**
+ * When it opened, or `null` while it is closed.
+ */
+opened_ms: number | null, 
+/**
+ * Its PCs, those passed over among them.
+ */
+counts: Array<AgentRolloutCount>, 
+/**
+ * How many of them hold the next ring up.
+ */
+blocking: number, };
+
+export type AgentRolloutResponse = { 
+/**
+ * The rollout.
+ */
+rollout: AgentRolloutInfo, 
+/**
+ * `canary`, `standard` and `critical`.
+ */
+rings: Array<AgentRolloutRing>, 
+/**
+ * Whether a PC that went back stops every offer until it is set aside (`UP-36`).
+ */
+is_stopped: boolean, 
+/**
+ * Whether a PC of `canary` has passed. Until then no other ring opens.
+ */
+is_proven: boolean, 
+/**
+ * Whether the store lacks a program of this rollout at the moment, so that some PCs are offered nothing.
+ */
+is_program_missing: boolean, };
+
+export type AgentRolloutTargetInfo = { 
+/**
+ * Its tenant.
+ */
+tenant_id: string, 
+/**
+ * The tenant's name.
+ */
+tenant_name: string, 
+/**
+ * The PC.
+ */
+device_id: string, 
+/**
+ * Its name.
+ */
+hostname: string | null, 
+/**
+ * The version that runs there.
+ */
+agent_version: string | null, 
+/**
+ * When it was seen last.
+ */
+last_seen_ms: number | null, 
+/**
+ * Its ring when the rollout started.
+ */
+ring: DeviceRing, 
+/**
+ * Its state.
+ */
+state: RolloutTargetState, 
+/**
+ * The reason of that state.
+ */
+reason: string | null, 
+/**
+ * How many offers it had, of three.
+ */
+offers: number, 
+/**
+ * When its last try began.
+ */
+offered_ms: number | null, 
+/**
+ * Since when it runs the version.
+ */
+installed_ms: number | null, 
+/**
+ * Whether it has passed.
+ */
+has_passed: boolean, 
+/**
+ * Whether it was revoked, lost its agent, or belongs to an archived tenant.
+ */
+is_gone: boolean, 
+/**
+ * Whether it holds the next ring up.
+ */
+is_blocking: boolean, 
+/**
+ * Who set it aside, or `null`.
+ */
+aside_by: string | null, 
+/**
+ * When.
+ */
+aside_ms: number | null, 
+/**
+ * Why.
+ */
+aside_reason: string | null, };
+
+export type AgentRolloutAsidePc = { 
+/**
+ * Its tenant.
+ */
+tenant_id: string, 
+/**
+ * The PC.
+ */
+device_id: string, 
+/**
+ * The state that the operator saw.
+ */
+state: RolloutTargetState, 
+/**
+ * And its reason, or `null`. The member must be there.
+ */
+state_reason: string | null, };
+
+export type SetAgentRolloutAsideRequest = { 
+/**
+ * 1 to 100 PCs, each once. All of them are set aside, or none.
+ */
+pcs: Array<AgentRolloutAsidePc>, 
+/**
+ * Why: 1 to 500 characters on one line.
+ */
+reason: string, };
+
+export type AgentUpdateOutcomeInfo = { 
+/**
+ * `installed`, `failed` or `rolled_back`.
+ */
+state: "installed" | "failed" | "rolled_back", 
+/**
+ * The version that it was about.
+ */
+version: string, 
+/**
+ * The reason.
+ */
+reason: string | null, 
+/**
+ * When the server first heard of it.
+ */
+reported_ms: number, };
+
+export type DeviceRolloutInfo = { 
+/**
+ * The version.
+ */
+version: string, 
+/**
+ * The state of the rollout.
+ */
+rollout_state: AgentRolloutState, 
+/**
+ * The PC's ring when it started.
+ */
+ring: DeviceRing, 
+/**
+ * The PC's state.
+ */
+state: RolloutTargetState, 
+/**
+ * The reason of that state.
+ */
+reason: string | null, 
+/**
+ * How many offers it had, of three.
+ */
+offers: number, };
+
+export type DeviceAgentUpdateResponse = { 
+/**
+ * The version that runs.
+ */
+agent_version: string | null, 
+/**
+ * Whether the agent cannot update itself, so that its package has to be installed by hand (`PR-209`). `null` until it
+ * has connected to a server that asks.
+ */
+needs_package: boolean | null, 
+/**
+ * How its last update ended.
+ */
+outcome: AgentUpdateOutcomeInfo | null, 
+/**
+ * The highest version that it rolled back from. Nothing up to this one is offered to it again: the cure is a higher
+ * release (`UP-27`).
+ */
+barred_version: string | null, 
+/**
+ * Its place in the last rollout that has it.
+ */
+rollout: DeviceRolloutInfo | null, };

@@ -1088,6 +1088,8 @@ pub struct RestoreDatabaseReport {
     pub trust_changes_dropped: u64,
     /// Signed rules that were enabled, disabled with their signatures kept (`MT-176`, item 5).
     pub signed_rules_disabled: u64,
+    /// Rollouts of the agent paused (`UP-41`).
+    pub rollouts_paused: u64,
     /// Partitions created or dropped by retention reconciliation.
     pub partitions_changed: u32,
     /// Expired `job_output` rows purged by retention reconciliation.
@@ -1190,12 +1192,25 @@ pub(crate) async fn restore_quarantine_db_with(
     .await?
     .rows_affected();
 
+    // UP-41: somebody may have ended it since, and PCs may have gone back from its version.
+    let rollouts_paused = sqlx::query!(
+        "UPDATE app.agent_rollouts
+         SET state = 'paused', changed_by = NULL,
+             changed_at = 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'
+         WHERE state = 'running'",
+        now,
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+
     if sessions_voided > 0
         || ceremonies_voided > 0
         || setup_tokens_voided > 0
         || jobs.jobs_lost > 0
         || trust_changes_dropped > 0
         || signed_rules_disabled > 0
+        || rollouts_paused > 0
     {
         let record = AuditRecord {
             time_ms: now_ms,
@@ -1205,6 +1220,7 @@ pub(crate) async fn restore_quarantine_db_with(
             detail: BTreeMap::from([
                 ("ceremonies_voided".to_owned(), Value::Int(convert::ms(ceremonies_voided)?)),
                 ("jobs_lost".to_owned(), Value::Int(convert::ms(jobs.jobs_lost)?)),
+                ("rollouts_paused".to_owned(), Value::Int(convert::ms(rollouts_paused)?)),
                 ("sessions_voided".to_owned(), Value::Int(convert::ms(sessions_voided)?)),
                 ("setup_tokens_voided".to_owned(), Value::Int(convert::ms(setup_tokens_voided)?)),
                 ("signed_rules_disabled".to_owned(), Value::Int(convert::ms(signed_rules_disabled)?)),
@@ -1228,6 +1244,7 @@ pub(crate) async fn restore_quarantine_db_with(
         jobs_lost: jobs.jobs_lost,
         trust_changes_dropped,
         signed_rules_disabled,
+        rollouts_paused,
         partitions_changed: retention.partitions_changed,
         expired_output_rows_deleted: retention.rows_deleted,
     })

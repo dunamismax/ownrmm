@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.agent_rollouts\n         SET state = 'paused', changed_by = NULL,\n             changed_at = 'epoch'::timestamptz + $1::bigint * interval '1 millisecond'\n         WHERE state = 'running'",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2261e4106d275fdba40bfbe6c50fdaeff815dff082dad95c55ce9f44b63c2ad6"
+}

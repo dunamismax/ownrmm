@@ -15,6 +15,43 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.5d1`)
+
+**2026-12-25 · Track A · Closed `P4.3b1 · Keep the agent's loop free`,** the first of three parts of `P4.3b`. No PC in use runs it yet.
+
+- **The agent no longer stands still while Windows does not answer** (`RT-51`). A policy cycle, the machine's capabilities and the event log are asked on threads. Before, each question could stop heartbeats, jobs and policies for up to 30 seconds, and a terminal cannot live with that.
+- A stop, an uninstall, a new enrollment, a reset of the identity and a new policy tell a running cycle to begin no more writes, and take in what it did. So the agent still knows which exclusions it added to Defender.
+- `P4.3b` is split without a lowered criterion: `P4.3b2` is the terminal inside the agent, and `P4.3b` joins it to the server.
+- **Not proven:** Windows 10 and Server 2019; a real connection to a server while Windows hangs; an event log service that hangs on a real Windows; the 25 seconds that a stop waits at most. Two readings found 10 major faults, all corrected; the corrections of the second were tested and read by the coordinating session, not by an independent reader.
+- Gate on a Mac, on a copy with only this commit's files: 1,985 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows check and the workspace rules pass. `Deploy: N/A`. **Next:** `P4.3b2`.
+
+## `P4.5d1` closed on 2026-12-25, and `P4.5d` split
+
+`P4.5d` became three steps, and no word of its criteria was lost. `P4.5d1` is the server's rollout: the first sentence of the first criterion on simulated PCs, and the second criterion. `P4.5d2` proves the rest on Windows. `P4.5d3` shows it in the console, which had no track in the old step.
+
+- [x] **P4.5d1 · Roll out ring by ring** · Track P, D, S, A · Depends on: P4.5c1 (closed), P4.5c2 (closed), P4.5s (closed)
+  - Evidence for *Updates roll out by ring (Q-16)*: `q_16_up_33_up_41_the_rings_follow_each_other_and_a_restart_forgets_nothing`, five simulated PCs of two tenants on real sockets against PostgreSQL 18.
+  - Evidence for the second criterion: `up_32_mt_190_*` (every PC is written down with its ring), `up_33_*` (each state that is not good holds the next ring up, and so does a stale one), `up_35_*`, `up_36_up_37_*`, and the restart in the test above: the PC that went back gets nothing from the new server either. The races are in `mt_192_a_report_a_ring_and_a_pause_wait_for_each_other`.
+  - Evidence: gate, together with `P4.5d2`: on a Mac with PostgreSQL 18, on `0492cbe`: 2,054 Rust tests passed, 0 failed, 13 ignored; 327 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries and the generated types pass; `web/`: check, lint, test and build, 99 browser tests in Chromium, and 114 with a real server behind them.
+  - **Not proven:** waits of hours or days between rings, and more PCs than the 50 places, ran with simulated PCs only. A fresh reader read the rules (3 critical, 11 major) and the code (0 critical, 4 major), and once more the corrections. The last corrections were tested, and read by the coordinating session, not by an independent reader.
+
+The step as it stood:
+
+- [ ] **P4.5d · Gate each ring** · Track P, D, S, A · Depends on: P4.5c1 (closed), P4.5c2 (closed), P4.5s (closed)
+  - Spec: [self-update.md](spec/self-update.md) (section 13 names each step's rules); TM-14, TM-40, TM-42, TM-46, TM-55; PR-97 to PR-103, PR-130, PR-142, PR-149, PR-151; MT-95. Verified on Windows lab machines and in CI. Touches: rollout storage, server and lab.
+  - [ ] Updates roll out by ring (Q-16). The new version must check in healthy before the old one is removed; if it does not, the agent goes back to the old version by itself. A test ships a build that cannot connect, and every test agent recovers (R-5).
+  - [ ] The server freezes which devices belong to each wave and records every target. A single stale, failing, missing or rolled-back observation blocks promotion to the next ring. After a restart, the rollout resumes without sending a failed version out again.
+  - Note (from `P4.5a`): UP-27 to UP-30 are the server's: no "try again", 50 devices at once, a place held for at most 8 hours, 5 minutes of quiet after a start, and an outcome that comes after every `hello`.
+  - Note (from `P4.5c1`): an agent asks a full server (`503`, `429`) again within its hour, as part of the same try (UP-7).
+  - Note (from `P4.5c1`): **an agent that restarts while a download runs or waits says nothing afterwards.** The server has seen `downloading`, holds its place for 8 hours (UP-29), and the ring stands still. Free the place when a new `hello` comes from that device with the old version.
+  - Note (from `P4.5c1`): **a refused download counts towards the limit of 120 in 10 minutes for one address,** because `crates/ownrmm-server/src/releases.rs` counts before it looks for a place. From about 14 waiting PCs behind one address on, they get `429` for the rest of the window although places are free. Count only what gets a place, or raise the limit. Caddy has a limit of its own (150).
+  - Note (from `P4.5s`): `StoredRelease::may_be_offered` says whether a release fits a device's version, target and bar (UP-27). `TenantTx::device_update` has the last outcome and the bar, and `Releases` in the server has what is in the store. The version that runs is `devices.agent_version`, which each `hello` stores now (MT-180). The target is only in the `hello`. Take the test `pr_209_no_code_of_this_server_makes_an_offer` away.
+  - Note (from `P4.5s`): `update.status` names no offer. A second failure of one version looks like the first one said again (UP-30), so count offers and not outcomes (UP-28). And a release that is signed with a key which a PC has retired is refused as `retired_key` under version `0.0.0`, which the server does not store: a rule has to end those offers.
+  - Note (from `P4.5s`): UP-27 and PR-209, item 3, want words in the console: the barred version, the reason and the cure, and "install the package by hand" for an old agent. **This step has no Track W,** and the API shows none of it yet.
+  - Note (from `P4.5s`): a deploy of the server ends downloads after 10 seconds, and each costs its PC a try. Do not deploy while a ring updates.
+  - Note (from `P4.5s`): the host is ready for a ring since the deploy of 2026-12-25: a limit of its own in Caddy for release downloads (150 in 10 minutes for one address), 16,384 open files, and the folder that `OWNRMM_RELEASE_DIR` names. The live server announces nothing yet, because the build holds no release key.
+  - Note (from `P4.4`): **Smart App Control and App Control policies can block the agent's next program.** An update replaces the program without Windows Installer, and nobody has signed the new one. The recovery service then goes back and bars the version (UP-18). Try an update on a PC with Smart App Control on, and let the outcome say that the program was not allowed to start.
+
 ## `P3.2b4` closed on 2026-12-25
 
 - [x] **P3.2b4 · Decide in the console** · Track W · Depends on: P3.2b3 (closed)

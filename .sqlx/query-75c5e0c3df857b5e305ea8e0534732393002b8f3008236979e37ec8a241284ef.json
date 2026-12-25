@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.agent_rollouts\n                 (id, version, programs, state, waiting_ms, reason, started_by, started_at, changed_at)\n             VALUES ($1, $2, $3::text::jsonb, 'running', $4, $5, $6,\n                     'epoch'::timestamptz + $7::bigint * interval '1 millisecond',\n                     'epoch'::timestamptz + $7::bigint * interval '1 millisecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4Array",
+        "Text",
+        "Int8",
+        "Text",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "75c5e0c3df857b5e305ea8e0534732393002b8f3008236979e37ec8a241284ef"
+}

@@ -1,0 +1,135 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, version, programs::text AS \"programs!\", state, waiting_ms, reason, started_by, changed_by,\n                      round(extract(epoch FROM started_at) * 1000)::bigint AS \"started_ms!\",\n                      round(extract(epoch FROM standard_opened_at) * 1000)::bigint AS standard_opened_ms,\n                      round(extract(epoch FROM critical_opened_at) * 1000)::bigint AS critical_opened_ms,\n                      round(extract(epoch FROM changed_at) * 1000)::bigint AS \"changed_ms!\"\n               FROM app.agent_rollouts WHERE id = $1 FOR SHARE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_rollouts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "agent_rollouts",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "programs!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_rollouts",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "waiting_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "agent_rollouts",
+            "name": "waiting_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "agent_rollouts",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "started_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_rollouts",
+            "name": "started_by"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "changed_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_rollouts",
+            "name": "changed_by"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "started_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "standard_opened_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "critical_opened_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "changed_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "84569206c4e32eab3a33a75c130cfc07f617b96d58c1aa1af456bd26f83ded10"
+}

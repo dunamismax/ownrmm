@@ -296,6 +296,8 @@ impl Db {
                 AND to_regclass('app.signature_withdrawals') IS NOT NULL
                 AND to_regclass('app.device_updates') IS NOT NULL
                 AND to_regclass('app.update_decisions') IS NOT NULL
+                AND to_regclass('app.agent_rollout_targets') IS NOT NULL
+                AND to_regprocedure('app.x_agent_rollout_places(bigint,bigint)') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

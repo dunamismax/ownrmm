@@ -1,5 +1,5 @@
 //! `update.v1` on the channel (`docs/spec/protocol.md`, `PR-209`, `PR-212`; `docs/spec/multi-tenancy.md`, `MT-179`, `MT-180`):
-//! who announces it, what is kept of an outcome, and that nobody is offered anything.
+//! who announces it, what is kept of an outcome, and that nobody is offered anything without a rollout.
 
 use ownrmm_db::{ArchiveOutcome, DeviceUpdate, Hold, TenantScope};
 use ownrmm_proto::channel::{
@@ -15,9 +15,9 @@ use super::world::{Account, World};
 use super::*;
 
 /// One agent's connection.
-struct Agent {
-    ws: TestWsClient,
-    seq: u64,
+pub(super) struct Agent {
+    pub(super) ws: TestWsClient,
+    pub(super) seq: u64,
 }
 
 fn hello(version: Version, features: &[&str]) -> Hello {
@@ -26,7 +26,7 @@ fn hello(version: Version, features: &[&str]) -> Hello {
 
 impl Agent {
     /// Connects, checks whether the server announces the feature, and says `hello`.
-    async fn connect(
+    pub(super) async fn connect(
         world: &World,
         pc: &(Id, SigningKey),
         version: Version,
@@ -40,18 +40,18 @@ impl Agent {
         Self { ws, seq: 1 }
     }
 
-    async fn send(&mut self, frame: AgentFrame) {
+    pub(super) async fn send(&mut self, frame: AgentFrame) {
         self.seq += 1;
         self.ws.send_agent_frame(self.seq, None, frame).await;
     }
 
-    async fn say(&mut self, status: &UpdateStatus) {
+    pub(super) async fn say(&mut self, status: &UpdateStatus) {
         self.send(AgentFrame::UpdateStatus(status.clone())).await;
     }
 
     /// Everything that the server sends up to its answer to a heartbeat, or to a repeated `hello`, which it refuses. So
     /// whatever it had to say to what came before is in it.
-    async fn hears(&mut self) -> Vec<ServerFrame> {
+    pub(super) async fn hears(&mut self) -> Vec<ServerFrame> {
         self.send(AgentFrame::Hello(Box::new(hello(v(1, 0), &[])))).await;
         let mut heard = Vec::new();
         loop {
@@ -66,7 +66,7 @@ impl Agent {
     }
 }
 
-fn status(version: Version, state: UpdateState, reason: Option<&str>) -> UpdateStatus {
+pub(super) fn status(version: Version, state: UpdateState, reason: Option<&str>) -> UpdateStatus {
     UpdateStatus { version, state, reason: reason.map(str::to_owned) }
 }
 
@@ -120,7 +120,7 @@ impl Scene {
 }
 
 #[test]
-fn pr_209_a_server_that_announces_the_feature_offers_nothing() {
+fn pr_209_up_32_a_server_that_announces_the_feature_offers_nothing_without_a_rollout() {
     ownrmm_db::testing::run(async {
         let Some(scene) = Scene::start().await else { return };
         let pc = scene.pc("Site", 211).await;

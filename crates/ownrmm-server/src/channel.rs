@@ -30,10 +30,10 @@ use ownrmm_policy::DeviceProfile;
 use ownrmm_proto::api::{JobOutputPiece, TrustChangeState};
 use ownrmm_proto::channel::{
     AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
-    HeartbeatAck, Hello, PROTOCOL_V1, PolicyAck, SUBPROTOCOL_V1, SeqCheck, ServerFrame, UpdateStatus, Welcome, close,
-    decode_agent_frame,
+    HeartbeatAck, Hello, PROTOCOL_V1, PolicyAck, SUBPROTOCOL_V1, SeqCheck, ServerFrame, UpdateState, UpdateStatus,
+    Welcome, close, decode_agent_frame,
 };
-use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex, b64_encode};
+use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex, Version, b64_encode};
 use ownrmm_proto::enroll::ErrorBody;
 use ownrmm_proto::event_log::{EventLogReport, EventLogReportAck, EventLogReportAckStatus, EventLogReportRejectReason};
 use ownrmm_proto::intent::{
@@ -62,6 +62,7 @@ use ownrmm_proto::uninstall::{
     AgentUninstall, AgentUninstallAck, AgentUninstallReport, UNINSTALL_FEATURE, UninstallAckStatus,
     UninstallRejectReason,
 };
+use ownrmm_proto::update::UPDATE_FEATURE;
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::time::Instant;
 
@@ -385,6 +386,8 @@ struct AuthenticatedCtx {
     trust_reported: Option<TrustReportFrame>,
     /// The last `update.status` of this connection that was stored. The same one again asks the database nothing.
     update_stored: Option<UpdateStatus>,
+    /// The offer of a rollout that this connection has carried and that is not answered yet (`PR-226`).
+    offered: Option<(Id, Version)>,
     /// Whether the device is left alone because it could not judge a job yet (`PR-204`, item 2), and not because it was busy.
     waits_to_judge: bool,
     effective_limits: EffectiveLimits,
@@ -786,6 +789,7 @@ async fn run_handshake(
         trust_wake: registered.trust_wake,
         trust_reported: None,
         update_stored: None,
+        offered: None,
         waits_to_judge: false,
         effective_limits,
         _registration: registration,
@@ -1189,6 +1193,11 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         .is_err()
                         {
                             return;
+                        }
+                        if queued.offer.is_some() {
+                            // The same words as before are news now (`UP-34`, item 3).
+                            ctx.update_stored = None;
+                            ctx.offered = queued.offer;
                         }
                         if let Some(req_id) = uninstall_req_id {
                             mark_uninstall_request_dispatched_best_effort(
@@ -2693,8 +2702,9 @@ async fn handle_hello(
         RecordHelloPolicyOutcome::Updated { needs_compile, .. } => needs_compile,
     };
     // PR-66, SI-31: an operator signs for the name that the PC has now. A PC that was renamed says so here. So does one that
-    // has another version of the agent (MT-180).
-    if let Err(err) = tx.record_hello_name(&ctx.device_id, &hello.hostname, hello.agent.version).await {
+    // has another version of the agent (MT-180), and what it announced counts whether or not this server does (MT-191).
+    let speaks_updates = hello.features.iter().any(|feature| feature == UPDATE_FEATURE);
+    if let Err(err) = tx.record_hello_name(&ctx.device_id, &hello.hostname, &hello.agent, speaks_updates).await {
         let _ = tx.rollback().await;
         state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
         return JobStep::CloseGoingAway;
@@ -2731,6 +2741,12 @@ async fn handle_hello(
     {
         let _ = tx.rollback().await;
         state.log.error("trust_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+        return JobStep::CloseGoingAway;
+    }
+
+    if let Err(err) = tx.rollout_heard_hello(&ctx.device_id, hello.agent.version, speaks_updates).await {
+        let _ = tx.rollback().await;
+        state.log.error("rollout_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
         return JobStep::CloseGoingAway;
     }
 
@@ -3269,25 +3285,36 @@ enum UpdateStatusStep {
 }
 
 async fn handle_update_status(state: &Shared, ctx: &mut AuthenticatedCtx, status: &UpdateStatus) -> UpdateStatusStep {
-    match UpdateNews::of(status) {
-        None => return UpdateStatusStep::ErrorInvalid,
-        Some(UpdateNews::Nothing) => return UpdateStatusStep::Taken,
-        Some(UpdateNews::Outcome | UpdateNews::RolledBack | UpdateNews::Barred) => {}
+    let Some(news) = UpdateNews::of(status) else { return UpdateStatusStep::ErrorInvalid };
+    let ends_offer = ctx.offered.as_ref().is_some_and(|(_, version)| match status.state {
+        UpdateState::Downloading | UpdateState::Refused => true,
+        UpdateState::Installed | UpdateState::Failed | UpdateState::RolledBack => *version == status.version,
+        UpdateState::Verified => false,
+    });
+    // It is the answer to the offer that this connection carried last, and to no other (PR-226).
+    let answered = if ends_offer { ctx.offered.take().map(|(rollout, _)| rollout) } else { None };
+    if news == UpdateNews::Nothing && answered.is_none() {
+        return UpdateStatusStep::Taken;
     }
     if ctx.scope.is_read_only() {
         return UpdateStatusStep::CloseRevoked;
     }
-    if ctx.update_stored.as_ref() == Some(status) {
+    if answered.is_none() && ctx.update_stored.as_ref() == Some(status) {
         return UpdateStatusStep::Taken;
     }
     let Ok(row_id) = new_id() else { return UpdateStatusStep::CloseGoingAway };
     let store = async {
         let mut tx = ctx.scope.begin(&state.db).await?;
+        // MT-192, item 3: no ring opens until this is stored, or it was open before.
+        tx.hold_open_rollout().await?;
         if tx.lock_tenant(Hold::Shared).await? != Some(false) {
             let _ = tx.rollback().await;
             return Ok(CommitUpdateStatusOutcome::DeviceRevoked);
         }
-        let outcome = tx.commit_update_status(&row_id, &ctx.device_id, status, state.wall.now_ms()).await?;
+        let times = &state.bounds.rollout_times;
+        let now_ms = state.wall.now_ms();
+        let outcome =
+            tx.commit_update_status(&row_id, &ctx.device_id, status, answered.as_ref(), times, now_ms).await?;
         if outcome == CommitUpdateStatusOutcome::Stored {
             tx.commit().await?;
         } else {

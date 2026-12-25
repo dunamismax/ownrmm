@@ -2,7 +2,7 @@
 //! `PR-210`, `PR-211`).
 //!
 //! The server hands out what the owner has signed and can make nothing of its own (D-12). It hands it out to anybody who
-//! names its SHA-256, because a release is public (`PR-130`). **It offers a release to no device:** that is `P4.5d`'s.
+//! names its SHA-256, because a release is public (`PR-130`). Which device hears of one, and when, is `rollout_worker.rs`'s.
 //!
 //! Every read of the disk runs off the runtime. A download holds one piece in memory at a time.
 
@@ -147,8 +147,14 @@ impl Releases {
         self.store.is_some() && !self.trusted.is_empty()
     }
 
-    fn find(&self, sha256: &Sha256Hex) -> Option<Arc<StoredRelease>> {
+    /// The release with this program, if it counts at this moment.
+    pub(crate) fn find(&self, sha256: &Sha256Hex) -> Option<Arc<StoredRelease>> {
         self.held().found.releases.get(sha256).cloned()
+    }
+
+    /// Every release that counts at this moment.
+    pub(crate) fn all(&self) -> Vec<Arc<StoredRelease>> {
+        self.held().found.releases.values().cloned().collect()
     }
 
     /// This release's file is not what was signed any more. It counts again when a look has read it and found it good, and
@@ -435,13 +441,21 @@ async fn try_download(
     name: Option<&str>,
 ) -> Result<Response, Refusal> {
     let shared = &state.0;
-    if let Decision::Limited { retry_after_s } = shared.release_downloads.check(client, shared.clock.monotonic_ms()) {
-        return Err(Refusal::RateLimited { retry_after_s });
-    }
+    let now_ms = shared.clock.monotonic_ms();
+    let limited = |decision| match decision {
+        Decision::Limited { retry_after_s } => Err(Refusal::RateLimited { retry_after_s }),
+        Decision::Allowed => Ok(()),
+    };
+    limited(shared.release_downloads.peek(client, now_ms))?;
     // What was asked for is a key of a map from here on, and never a piece of a path.
-    let sha256 = name.and_then(|name| Sha256Hex::parse(name).ok()).ok_or(Refusal::NotFound)?;
-    let release = shared.releases.find(&sha256).ok_or(Refusal::NotFound)?;
+    let asked = name.and_then(|name| Sha256Hex::parse(name).ok());
+    let Some((sha256, release)) = asked.and_then(|sha256| Some((sha256, shared.releases.find(&sha256)?))) else {
+        limited(shared.release_downloads.check(client, now_ms))?;
+        return Err(Refusal::NotFound);
+    };
+    // Whoever finds every place taken is asked to come back, and that costs nothing of the limit (`PR-225`).
     let place = shared.releases.downloads.take(client).ok_or(Refusal::Unavailable)?;
+    limited(shared.release_downloads.check(client, now_ms))?;
     let size = release.manifest().size_bytes;
 
     let permit = shared.releases.reads.clone().acquire_owned().await.map_err(|_| Refusal::Unavailable)?;

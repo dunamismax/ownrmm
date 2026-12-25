@@ -20,8 +20,9 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    inventory, jobs, library, operators, policy_api, releases, remote_access, rules, setup, signature_withdrawals,
-    signed_mode, signin, signing, signing_rules, sites, stream, tenants, trust_changes, update_decisions, update_views,
+    inventory, jobs, library, operators, policy_api, releases, remote_access, rollouts, rules, setup,
+    signature_withdrawals, signed_mode, signin, signing, signing_rules, sites, stream, tenants, trust_changes,
+    update_decisions, update_views,
 };
 
 /// The methods a route may take.
@@ -413,6 +414,33 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/update-decisions/global/{decision_id}/withdraw",
             action(Action::EditGlobalLibraryAndPolicy),
             update_decisions::withdraw_global,
+        ),
+        // The rollouts of the agent's releases (MT-193, MT-194, UP-32 to UP-41).
+        route(Verb::Get, "/api/v1/agent-releases", action(Action::RollOutAgent), rollouts::releases),
+        route(Verb::Get, "/api/v1/agent-rollouts", action(Action::RollOutAgent), rollouts::list),
+        route(Verb::Post, "/api/v1/agent-rollouts/preview", action(Action::RollOutAgent), rollouts::preview),
+        route(Verb::Post, "/api/v1/agent-rollouts", action(Action::RollOutAgent), rollouts::start),
+        route(Verb::Get, "/api/v1/agent-rollouts/{rollout_id}", action(Action::RollOutAgent), rollouts::detail),
+        route(
+            Verb::Get,
+            "/api/v1/agent-rollouts/{rollout_id}/targets",
+            action(Action::RollOutAgent),
+            rollouts::targets,
+        ),
+        route(Verb::Post, "/api/v1/agent-rollouts/{rollout_id}/pause", action(Action::RollOutAgent), rollouts::pause),
+        route(Verb::Post, "/api/v1/agent-rollouts/{rollout_id}/resume", action(Action::RollOutAgent), rollouts::resume),
+        route(Verb::Post, "/api/v1/agent-rollouts/{rollout_id}/end", action(Action::RollOutAgent), rollouts::end),
+        route(
+            Verb::Post,
+            "/api/v1/agent-rollouts/{rollout_id}/set-aside",
+            action(Action::RollOutAgent),
+            rollouts::set_aside,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/agent-update",
+            action(Action::SeeDevices),
+            rollouts::of_device,
         ),
         // Endpoint inventory and tenant-scoped software search (MT-107 to MT-110, IN-1 to IN-15).
         route(

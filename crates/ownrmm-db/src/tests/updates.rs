@@ -1,6 +1,6 @@
 //! What the server keeps of an `update.status` (`MT-179`), and the version that runs (`MT-180`).
 
-use ownrmm_proto::channel::{UpdateState, UpdateStatus};
+use ownrmm_proto::channel::{AgentInfo, UpdateState, UpdateStatus};
 use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::update::{RollbackReason, UpdateFailure, UpdateRefusal};
 use sqlx::PgConnection;
@@ -8,7 +8,9 @@ use sqlx::PgConnection;
 use super::{T0, fixture_id, id, must, new_id, sqlstate, two_tenants};
 use crate::cross_tenant::Claimed;
 use crate::testing::{TestDatabase, run};
-use crate::{CommitUpdateStatusOutcome, Db, DeviceUpdate, ErrorKind, Hold, TenantScope, UpdateNews, UpdateOutcome};
+use crate::{
+    CommitUpdateStatusOutcome, Db, DeviceUpdate, ErrorKind, Hold, RolloutTimes, TenantScope, UpdateNews, UpdateOutcome,
+};
 
 struct World {
     database: TestDatabase,
@@ -36,7 +38,7 @@ impl World {
         let mut tx = self.scope.begin(&self.db).await.expect("begin");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         let row = new_id(900 + u32::try_from(at_ms - T0).expect("small"));
-        let outcome = tx.commit_update_status(&row, &self.device, status, at_ms).await.expect("no error");
+        let outcome = tx.commit_update_status(&row, &self.device, status, None, &TIMES, at_ms).await.expect("no error");
         if outcome == CommitUpdateStatusOutcome::Stored {
             tx.commit().await.expect("commit");
         }
@@ -54,6 +56,16 @@ impl World {
         self.database.destroy().await;
     }
 }
+
+const TIMES: RolloutTimes = RolloutTimes {
+    offer_life_ms: 0,
+    next_offer_ms: 0,
+    ask_again_ms: 0,
+    busy_again_ms: 0,
+    settle_ms: 0,
+    steady_ms: 0,
+    fresh_ms: 0,
+};
 
 const fn v(major: u16, minor: u16) -> Version {
     Version::new(major, minor, 0)
@@ -168,10 +180,11 @@ fn mt_179_a_device_that_is_gone_stores_nothing_and_the_locks_have_their_order() 
     run(async {
         let Some(mut world) = World::start().await else { return };
         let mut tx = world.scope.begin(&world.db).await.expect("begin");
-        let refused = tx.commit_update_status(&new_id(901), &world.device, &rolled_back(v(1, 5)), T0).await;
+        let refused =
+            tx.commit_update_status(&new_id(901), &world.device, &rolled_back(v(1, 5)), None, &TIMES, T0).await;
         assert_eq!(refused.expect_err("without the tenant's row").kind(), ErrorKind::LockOrder);
         let bad = status(v(1, 5), UpdateState::Failed, Some("A sentence."));
-        let refused = tx.commit_update_status(&new_id(901), &world.device, &bad, T0).await;
+        let refused = tx.commit_update_status(&new_id(901), &world.device, &bad, None, &TIMES, T0).await;
         assert_eq!(refused.expect_err("another form").kind(), ErrorKind::Invalid);
         drop(tx);
 
@@ -188,7 +201,7 @@ fn mt_179_a_device_that_is_gone_stores_nothing_and_the_locks_have_their_order() 
         let mut tx = world.scope.begin(&world.db).await.expect("begin");
         tx.lock_tenant(Hold::Shared).await.expect("tenant");
         let theirs = id(&fixture_id(2, 6));
-        let outcome = tx.commit_update_status(&new_id(950), &theirs, &rolled_back(v(1, 5)), T0).await;
+        let outcome = tx.commit_update_status(&new_id(950), &theirs, &rolled_back(v(1, 5)), None, &TIMES, T0).await;
         assert_eq!(outcome.expect("no error"), CommitUpdateStatusOutcome::DeviceRevoked);
         drop(tx);
         world.end().await;
@@ -252,13 +265,14 @@ fn mt_180_a_hello_stores_the_version_that_runs() {
             [("pc-1", v(1, 5)), ("pc-1", v(1, 5)), ("pc-1", v(1, 6)), ("pc-2", v(1, 6)), ("pc-2", v(1, 5))]
         {
             let mut tx = world.scope.begin(&world.db).await.expect("begin");
-            let refused = tx.record_hello_name(&world.device, name, version).await;
+            let agent = AgentInfo { version, target: "x86_64-pc-windows-msvc".to_owned() };
+            let refused = tx.record_hello_name(&world.device, name, &agent, true).await;
             assert_eq!(refused.expect_err("without the device's row").kind(), ErrorKind::LockOrder);
             tx.lock_tenant(Hold::Shared).await.expect("tenant");
             tx.record_hello_policy(&world.device, &std::collections::BTreeMap::new(), None, [0; 32])
                 .await
                 .expect("held");
-            tx.record_hello_name(&world.device, name, version).await.expect("stored");
+            tx.record_hello_name(&world.device, name, &agent, true).await.expect("stored");
             tx.commit().await.expect("commit");
             let now: String = sqlx::query_scalar(sqlx::AssertSqlSafe(read.clone()))
                 .fetch_one(&mut world.admin)

@@ -26,6 +26,7 @@ mod queue;
 mod recovery;
 mod releases;
 mod remote_access;
+mod rollouts;
 mod rules;
 mod signature_withdrawals;
 mod signed_rules;
@@ -47,6 +48,7 @@ use crate::testing::TestDatabase;
 /// Every tenant-owned table of the schema (MT-9). `catalog::mt_74` fails if a relation of schema `app` is in
 /// neither this list nor [`PLATFORM_TABLES`], so a table added later is covered or the tests fail.
 pub(crate) const TENANT_TABLES: &[&str] = &[
+    "agent_rollout_targets",
     "alert_deliveries",
     "alert_events",
     "alert_routes",
@@ -103,6 +105,7 @@ pub(crate) const PARTITIONED_TABLES: &[&str] = &["job_output", "metric_rollups",
 /// Every platform table (MT-10), and the migration tool's own.
 pub(crate) const PLATFORM_TABLES: &[&str] = &[
     "_sqlx_migrations",
+    "agent_rollouts",
     "ceremonies",
     "global_policies",
     "global_script_versions",
@@ -125,6 +128,8 @@ pub(crate) const PLATFORM_TABLES: &[&str] = &[
 
 /// The functions of the spec's section 7: the complete list of `SECURITY DEFINER` functions (MT-35).
 pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
+    "x_agent_rollout_places",
+    "x_agent_rollout_tally",
     "x_device_tenant",
     "x_drop_signature_withdrawals",
     "x_due_alert_delivery",
@@ -144,6 +149,8 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_purge_expired_job_output",
     "x_roll_partitions",
     "x_rollup_metrics",
+    "x_sa_agent_rollout_tally",
+    "x_sa_agent_rollout_targets",
     "x_sa_alert_totals",
     "x_sa_alerts",
     "x_sa_defender_compliance_devices",
@@ -161,6 +168,8 @@ pub(crate) const T0: u64 = 1_800_000_000_000;
 /// The super_admin of the fixtures, and one operator for each fixture tenant.
 pub(crate) const ADMIN: &str = "00000000-0000-4000-8000-0000000000a1";
 pub(crate) const ADMIN_SESSION: &str = "00000000-0000-4000-8000-0000000000a2";
+/// A rollout that ended long ago, for a version that no other fixture has.
+pub(crate) const ROLLOUT: &str = "00000000-0000-4000-8000-0000000000a7";
 
 /// The identifier of fixture row `row` of tenant `tenant` (1 to 9). Row 1 is the tenant itself.
 pub(crate) fn fixture_id(tenant: u8, row: u8) -> String {
@@ -271,7 +280,11 @@ pub(crate) async fn seed_platform(admin: &mut PgConnection) {
                      (id, script_id, version, interpreter, body, body_sha256, timeout_s, output_cap_bytes,
                       created_by, created_at)
                  VALUES ('00000000-0000-4000-8000-0000000000a4', '00000000-0000-4000-8000-0000000000a3', 1, 'sh',
-                         'uptime', decode(repeat('a4', 32), 'hex'), 60, 1024, '{ADMIN}', now());"
+                         'uptime', decode(repeat('a4', 32), 'hex'), 60, 1024, '{ADMIN}', now());
+             INSERT INTO app.agent_rollouts
+                     (id, version, programs, state, waiting_ms, reason, started_by, started_at, changed_at)
+                 VALUES ('{ROLLOUT}', '{{0,0,1}}', '{{\"x\":{{}}}}', 'ended', 0, 'the first', '{ADMIN}',
+                         'epoch'::timestamptz, 'epoch'::timestamptz);"
         ),
     )
     .await;
@@ -416,6 +429,8 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
              VALUES ('{trust}', '{tenant}', '{device}', 'none', 0, now());
          INSERT INTO app.device_updates (id, tenant_id, device_id, state, version, reported_at)
              VALUES ('{update}', '{tenant}', '{device}', 'installed', '{{1,0,0}}', now());
+         INSERT INTO app.agent_rollout_targets (id, tenant_id, rollout_id, device_id, ring, state, offers)
+             VALUES ('{rollout_target}', '{tenant}', '{ROLLOUT}', '{device}', 'canary', 'waiting', 0);
          INSERT INTO app.device_trust_changes
                  (id, tenant_id, device_id, kind, serial, signed_at, expires_at, root_key, statement, stored_at, stored_by)
              VALUES ('{trust_change}', '{tenant}', '{device}', 'leave', 1, now(), now() + interval '1 day', sha256(''),
@@ -530,6 +545,7 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         trust = t(0x30),
         trust_change = t(0x32),
         update = t(0x35),
+        rollout_target = t(0x36),
         withdrawal = t(0x33),
         withdrawal_device = t(0x34),
     );

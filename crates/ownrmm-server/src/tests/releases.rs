@@ -1,5 +1,5 @@
-//! `GET /v1/agent/releases/{sha256}` on real sockets (`docs/spec/protocol.md`, `PR-210`, `PR-211`), and that a server which
-//! can serve releases offers none. Every key here is a throwaway one (D-12).
+//! `GET /v1/agent/releases/{sha256}` on real sockets (`docs/spec/protocol.md`, `PR-210`, `PR-211`), and what bounds it.
+//! Every key here is a throwaway one (D-12).
 //!
 //! That the agent takes nothing from a server or a proxy that lies about a file is proved in `ownrmm-agent-core`,
 //! `tests/update_hostile.rs`.
@@ -450,7 +450,7 @@ impl Slow {
 }
 
 #[test]
-fn pr_211_downloads_are_bounded_and_one_that_runs_is_left_alone() {
+fn pr_211_pr_225_downloads_are_bounded_and_a_full_server_costs_nothing_of_the_limit() {
     ownrmm_db::testing::run(async {
         let store = Store::new();
         let large = program(5, 12 * 1024 * 1024);
@@ -458,7 +458,7 @@ fn pr_211_downloads_are_bounded_and_one_that_runs_is_left_alone() {
         let at = path_of(&large);
         let bounds = Bounds {
             release_downloads_at_once: 2,
-            release_downloads: Rule { limit: 6, window_ms: 600_000 },
+            release_downloads: Rule { limit: 3, window_ms: 600_000 },
             ..quick_bounds()
         };
         let server = store.serve(bounds, 1).await;
@@ -467,7 +467,7 @@ fn pr_211_downloads_are_bounded_and_one_that_runs_is_left_alone() {
             let refused = server.via_proxy(Listener::Agent, get(&at)).await;
             assert_eq!((refused.status, refused.text().as_str()), (503, r#"{"error":"unavailable"}"#));
         }
-        // An unknown one counts as well. The seventh request of one address in the window is too many.
+        // Being turned away counted nothing (`PR-225`). An unknown one does, and is the third: a fourth is too many.
         assert_eq!(server.via_proxy(Listener::Agent, get(&path_of(b"unknown"))).await.status, 404);
         let limited = server.via_proxy(Listener::Agent, get(&at)).await;
         assert_eq!(limited.status, 429);
@@ -583,34 +583,4 @@ fn pr_100_pr_151_a_pc_that_is_too_old_comes_to_the_newest_by_the_one_in_between(
         assert_eq!(judge(installed, &offers[0]).expect_err("never back").reason, "not_newer");
         assert!(server.stop().await);
     });
-}
-
-/// `P4.5d` builds the rollout and takes this test away. Until then no code of the server may make an offer, whatever it
-/// announces.
-#[test]
-fn pr_209_no_code_of_this_server_makes_an_offer() {
-    fn sources(folder: &std::path::Path, found: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(folder).expect("a folder") {
-            let path = entry.expect("an entry").path();
-            if path.is_dir() {
-                sources(&path, found);
-            } else {
-                found.push(path);
-            }
-        }
-    }
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    sources(&root, &mut files);
-    let naming: Vec<_> = files
-        .iter()
-        .filter(|path| !path.starts_with(root.join("tests")))
-        .filter(|path| fs::read_to_string(path).expect("a source").contains("UpdateOffer"))
-        .map(|path| path.file_name().and_then(|name| name.to_str()).expect("a name"))
-        .collect();
-    // It names the frame once, to say that it is no reply.
-    assert_eq!(naming, ["registry.rs"]);
-    let registry = fs::read_to_string(root.join("registry.rs")).expect("a source");
-    assert_eq!(registry.matches("UpdateOffer").count(), 1);
-    assert!(registry.contains("| ServerFrame::UpdateOffer(_)\n"));
 }

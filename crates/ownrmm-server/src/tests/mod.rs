@@ -48,6 +48,7 @@ mod policy_recompile;
 mod releases;
 mod remote_access_alerts;
 mod revoke_archive;
+mod rollouts;
 mod rule_routes;
 mod rules;
 mod secure_boot_alerts;

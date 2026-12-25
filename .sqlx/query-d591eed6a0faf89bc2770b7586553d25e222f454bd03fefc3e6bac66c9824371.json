@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT app.x_agent_rollout_places($1, $2) AS \"places!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "places!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d591eed6a0faf89bc2770b7586553d25e222f454bd03fefc3e6bac66c9824371"
+}

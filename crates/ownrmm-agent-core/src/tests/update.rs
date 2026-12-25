@@ -1074,6 +1074,34 @@ fn up_30_the_outcome_is_said_when_the_update_is_over_and_on_every_connection_aft
 }
 
 #[test]
+fn up_30_while_an_update_is_under_way_nothing_is_said_of_the_last_one() {
+    let mut pc = Pc::new();
+    pc.remember(|record| {
+        record.end(&a_transaction(1), Version::new(1, 6, 0), Outcome::Failed(UpdateFailure::Interrupted));
+    });
+    let mut pc = pc.restarted();
+    let failed = status(6, UpdateState::Failed, Some("interrupted"));
+    assert_eq!(pc.session(Vec::new()), std::slice::from_ref(&failed));
+    // A second try of the same version, and its connection comes and goes while the agent waits for a quiet moment.
+    let mut tries = vec![Next::Sends(offer(1, &release(6, FILE)))];
+    tries.extend((0..10).map(|_| Next::Waits(1_000)));
+    let said = pc.session(tries);
+    assert_eq!(said.first(), Some(&failed));
+    assert_eq!(said.last(), Some(&status(6, UpdateState::Verified, None)));
+    assert_eq!(pc.session(vec![Next::Waits(1)]), [], "the server would take it for the end of this one");
+
+    // The candidate on probation, and its predecessor beside an update that is not over.
+    for phase in [Phase::Probation, Phase::Beside] {
+        pc.set_phase(phase);
+        pc = pc.restarted();
+        assert_eq!(pc.session(vec![Next::Waits(1)]), [], "{phase:?}");
+    }
+    pc.set_phase(Phase::NoUpdate);
+    let mut pc = pc.restarted();
+    assert_eq!(pc.session(Vec::new()), [failed]);
+}
+
+#[test]
 fn up_19_a_candidate_on_probation_takes_no_work_and_stores_nothing() {
     let pc = Pc::new();
     pc.set_phase(Phase::Probation);
