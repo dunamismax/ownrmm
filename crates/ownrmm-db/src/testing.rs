@@ -672,6 +672,46 @@ impl TestDatabase {
         let _ = connection.close().await;
     }
 
+    /// Adds `count` active devices to a site, in the three rings by turns, whose agents take `schemas` (a JSON object).
+    ///
+    /// # Panics
+    ///
+    /// If the insert fails.
+    pub async fn fill_devices(&self, site: &ownrmm_proto::encoding::Id, count: u32, schemas: &str) {
+        let mut connection = self.connect_as_superuser(true).await;
+        let statement = format!(
+            "INSERT INTO app.devices (id, tenant_id, site_id, ring, enrolled_at, policy_schemas)
+             SELECT gen_random_uuid(), s.tenant_id, s.id, (ARRAY['canary', 'standard', 'critical'])[1 + n % 3], now(),
+                    '{schemas}'::jsonb
+             FROM app.sites AS s, generate_series(1, {count}) AS n
+             WHERE s.id = '{site}'",
+        );
+        match sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut connection).await {
+            Ok(done) => assert_eq!(done.rows_affected(), u64::from(count), "the site is there"),
+            Err(error) => panic!("adding devices failed: {}", crate::Error::from(error)),
+        }
+        let _ = connection.close().await;
+    }
+
+    /// Lets the sweep try a device again now, and not only after the five minutes that follow a try (`MT-122`).
+    ///
+    /// # Panics
+    ///
+    /// If there is no such device.
+    pub async fn make_policy_retry_due(&self, device: &ownrmm_proto::encoding::Id) {
+        self.change_one_row(format!("UPDATE app.devices SET policy_lease_until = NULL WHERE id = '{device}'")).await;
+    }
+
+    /// Replaces the stored document of a policy, a tenant's or a global one, with a text that no route would store.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such policy.
+    pub async fn set_policy_document(&self, policy: &ownrmm_proto::encoding::Id, is_global: bool, document: &str) {
+        let table = if is_global { "global_policies" } else { "policies" };
+        self.change_one_row(format!("UPDATE app.{table} SET document = '{document}' WHERE id = '{policy}'")).await;
+    }
+
     async fn change_one_row(&self, statement: String) {
         let mut connection = self.connect_as_superuser(true).await;
         match sqlx::raw_sql(AssertSqlSafe(statement)).execute(&mut connection).await {

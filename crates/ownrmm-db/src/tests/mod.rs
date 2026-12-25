@@ -21,6 +21,7 @@ mod patch;
 mod paths;
 mod platform;
 mod policy;
+mod policy_inputs;
 mod queue;
 mod recovery;
 mod releases;

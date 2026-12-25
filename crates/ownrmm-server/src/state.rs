@@ -424,6 +424,8 @@ pub struct Bounds {
     pub policy_preview_sample_devices_max: usize,
     /// Maximum target-baseline previews returned in one preview response (`MT-118`: 10).
     pub policy_preview_targets_max: usize,
+    /// Changes and previews of policies that are judged at the same time (`MT-186`, item 9: 4). The others wait.
+    pub policy_judges: usize,
     /// The first wait after a requested pass of cross-tenant policy recompilation. Each later one is twice as long, up to
     /// the sweep cadence (`MT-122`, item 7: 250 milliseconds).
     pub policy_recompile_first_wait: Duration,
@@ -731,6 +733,7 @@ impl Default for Bounds {
             policy_preview_findings_max: 200,
             policy_preview_sample_devices_max: 10,
             policy_preview_targets_max: 10,
+            policy_judges: 4,
             policy_recompile_first_wait: Duration::from_millis(250),
             policy_recompile_sweep_interval: Duration::from_secs(60),
             policy_recompile_batch_limit: 100,
@@ -867,6 +870,8 @@ pub(crate) struct Shared {
     pub(crate) scheduler: Arc<JobScheduler>,
     /// Immutable compiled-in Defender baseline defaults used across compilation and weakening checks (`MT-121`).
     pub(crate) builtins: DefenderBuiltins,
+    /// The places for judging a change of policies (`MT-186`, item 9).
+    pub(crate) policy_judges: Arc<tokio::sync::Semaphore>,
     /// Cross-tenant policy recompilation sweep coordinator (`MT-86`, `MT-121`, `MT-122`).
     pub(crate) recompiler: Arc<PolicyRecompiler>,
     /// Metric partition rolling and hourly rollup maintenance coordinator (`MT-84`, `MT-125`, `MT-126`).
@@ -1134,6 +1139,7 @@ impl AppState {
             presence: PresenceTracker::new(bounds.presence_flush_interval, bounds.presence_batch_max),
             scheduler: JobScheduler::new(),
             builtins,
+            policy_judges: Arc::new(tokio::sync::Semaphore::new(bounds.policy_judges.max(1))),
             recompiler: PolicyRecompiler::new(),
             metrics_maintenance: MetricsMaintenance::new(),
             metrics_ingest: MetricIngester::new(bounds.metric_ingest_queue_max, bounds.metric_sample_batch_max),
@@ -1413,6 +1419,7 @@ mod tests {
             ),
             (200, 10, 10)
         );
+        assert_eq!(bounds.policy_judges, 4);
         // `docs/spec/multi-tenancy.md`, MT-126; `docs/security.md`, section 6.
         assert_eq!(bounds.partition_roll_interval, Duration::from_secs(24 * 60 * 60));
         assert_eq!(bounds.metric_rollup_interval, Duration::from_secs(15 * 60));

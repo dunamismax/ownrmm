@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, policy_id, family, level, site_id, ring, tag_id, device_id,\n                      assigned_by, (extract(epoch FROM assigned_at) * 1000)::bigint AS \"assigned_ms!\"\n               FROM app.policy_assignments\n               WHERE tenant_id = $1 AND family = 'defender'\n               ORDER BY id ASC",
+  "query": "SELECT id, policy_id, family, level, site_id, ring, tag_id, device_id, assigned_by,\n                      (extract(epoch FROM assigned_at) * 1000)::bigint AS \"assigned_ms!\"\n               FROM app.policy_assignments\n               WHERE tenant_id = $1\n               ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -127,5 +127,5 @@
       null
     ]
   },
-  "hash": "c1ba82483e4e04c0037326e91e30d512b814ec993739da833ec66cab0c4fd56f"
+  "hash": "e040305e4a6b60ff02918c67da615e62d36dcbbacee3de65737964fa67806e4c"
 }

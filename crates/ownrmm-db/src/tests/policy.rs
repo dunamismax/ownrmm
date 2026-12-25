@@ -420,8 +420,9 @@ fn mt_62_pr_175_save_compiled_policy_preserves_version_on_same_hash_and_clears_l
             .await
             .expect("assign policy");
         let cascade = tx.load_device_policy_cascade(&device_id).await.expect("cascade").expect("device");
-        assert_eq!(cascade.tenant_defender.as_ref().map(|r| &r.policy_id), Some(&policy_id));
-        assert!(cascade.builtin_policy_version >= 1);
+        let at_the_tenant = cascade.tenant.assignments.iter().filter(|a| a.target == PolicyTarget::Tenant);
+        assert_eq!(at_the_tenant.map(|a| &a.policy_id).collect::<Vec<_>>(), [&policy_id]);
+        assert!(cascade.global.builtin_policy_version >= 1);
         tx.commit().await.expect("commit 4");
         db.close().await;
         database.destroy().await;

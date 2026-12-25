@@ -46,7 +46,7 @@ async fn recv_policy_set(ws: &mut TestWsClient) -> PolicySet {
     }
 }
 
-async fn create_site(world: &World, cookie: &str, tenant_id: &Id, name: &str) -> SiteInfo {
+pub(super) async fn create_site(world: &World, cookie: &str, tenant_id: &Id, name: &str) -> SiteInfo {
     let r = world
         .call(
             "POST",
@@ -72,14 +72,14 @@ async fn create_policy(
     serde_json::from_slice(&r.body).expect("PolicyInfo")
 }
 
-async fn create_tag(world: &World, cookie: &str, tenant_id: &Id, name: &str, priority: i32) -> TagInfo {
+pub(super) async fn create_tag(world: &World, cookie: &str, tenant_id: &Id, name: &str, priority: i32) -> TagInfo {
     let body = json!({ "name": name, "priority": priority }).to_string();
     let r = world.call("POST", &format!("/api/v1/tenants/{tenant_id}/tags"), Some(cookie), Some(&body)).await;
     assert_eq!(r.status, 201, "create tag {name}: {}", r.text());
     serde_json::from_slice(&r.body).expect("TagInfo")
 }
 
-async fn enroll_via_api(
+pub(super) async fn enroll_via_api(
     world: &World,
     cookie: &str,
     tenant_id: &Id,

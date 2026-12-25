@@ -3453,6 +3453,8 @@ export type PolicyWeakeningPass = "effective" | "locks_ignored" | "global_docume
 
 export type PolicyWeakeningKind = "value_weakened" | "builtin_floor_to_explicit" | "enforcement_scope_relaxed" | "choice_changed" | "set_gained_members" | "lock_removed" | "lock_weakened" | "lock_scope_narrowed" | "unknown_setting_changed";
 
+export type WindowsUpdateWarning = "no_window" | "no_restart_in_window" | "one_install_per_window" | "never_restarts";
+
 export type PolicyCompileErrorKind = "set_limit_exceeded" | "document_too_large";
 
 export type PolicySummary = { 
@@ -3487,7 +3489,7 @@ export type PolicyInfo = {
  */
 id: string, 
 /**
- * Policy family (`"defender"`).
+ * Policy family (`"defender"` or `"windows_update"`).
  */
 family: string, 
 /**
@@ -3513,11 +3515,15 @@ updated_ms: number,
 /**
  * Tenant's `policy_revision` as of this response (`MT-117`).
  */
-tenant_revision: number, };
+tenant_revision: number, 
+/**
+ * What to know about a policy for Windows updates that says only this (`WU-119`). A device can have it differently.
+ */
+warnings: Array<WindowsUpdateWarning>, };
 
 export type CreatePolicyRequest = { 
 /**
- * Policy family (`"defender"` in 1.0).
+ * Policy family (`"defender"` or `"windows_update"`).
  */
 family: string, 
 /**
@@ -3561,9 +3567,22 @@ policy: PolicyInfo,
  */
 weakened: boolean, 
 /**
+ * Whether this change begins or stops patching for some device or target (`WU-58`, `WU-127`).
+ */
+changes_patching: boolean, 
+/**
+ * What to know about the policies for Windows updates that the change reaches (`WU-119`).
+ */
+warnings: Array<WindowsUpdateWarning>, 
+/**
  * Active devices recompiled by this commit.
  */
 compiled_devices: number, 
+/**
+ * Active devices that miss this change for now: more is set for them than a limit allows, already before it. Each is
+ * compiled as soon as that is possible again (`MT-186`, item 8).
+ */
+kept_devices: number, 
 /**
  * Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
  */
@@ -3579,7 +3598,7 @@ id: string,
  */
 policy_id: string, 
 /**
- * Policy family (`"defender"`).
+ * Policy family (`"defender"` or `"windows_update"`).
  */
 family: string, 
 /**
@@ -3631,9 +3650,22 @@ tenant_revision: number,
  */
 weakened: boolean, 
 /**
+ * Whether this change begins or stops patching for some device or target (`WU-58`, `WU-127`).
+ */
+changes_patching: boolean, 
+/**
+ * What to know about the policies for Windows updates that the change reaches (`WU-119`).
+ */
+warnings: Array<WindowsUpdateWarning>, 
+/**
  * Active devices recompiled by this commit.
  */
 compiled_devices: number, 
+/**
+ * Active devices that miss this change for now: more is set for them than a limit allows, already before it. Each is
+ * compiled as soon as that is possible again (`MT-186`, item 8).
+ */
+kept_devices: number, 
 /**
  * Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
  */
@@ -3699,9 +3731,22 @@ tenant_revision: number,
  */
 weakened: boolean, 
 /**
+ * Whether this change begins or stops patching for some device or target (`WU-58`, `WU-127`).
+ */
+changes_patching: boolean, 
+/**
+ * What to know about the policies for Windows updates that the change reaches (`WU-119`).
+ */
+warnings: Array<WindowsUpdateWarning>, 
+/**
  * Active devices recompiled by this commit.
  */
 compiled_devices: number, 
+/**
+ * Active devices that miss this change for now: more is set for them than a limit allows, already before it. Each is
+ * compiled as soon as that is possible again (`MT-186`, item 8).
+ */
+kept_devices: number, 
 /**
  * Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
  */
@@ -3761,6 +3806,14 @@ placement: DevicePlacementInfo,
  */
 weakened: boolean, 
 /**
+ * Whether this change begins or stops patching for some device or target (`WU-58`, `WU-127`).
+ */
+changes_patching: boolean, 
+/**
+ * What to know about the policies for Windows updates that the change reaches (`WU-119`).
+ */
+warnings: Array<WindowsUpdateWarning>, 
+/**
  * Whether the device's persisted `compiled_policies.sha256` changed (`MT-115`).
  */
 hash_changed: boolean, 
@@ -3779,7 +3832,7 @@ export type DeviceEffectivePolicy = {
  */
 device_id: string, 
 /**
- * Full Defender effective policy document with provenance compiled on this snapshot (`null` if `MT-55`/`PR-92` overflowed).
+ * Full effective policy document with provenance, Defender and every other family that the agent takes, compiled on this snapshot (`null` if `MT-55`/`PR-92` overflowed).
  */
 effective_document: Record<string, unknown> | null, 
 /**
@@ -3913,15 +3966,15 @@ export type DevicePolicyPreview = {
  */
 device_id: string, 
 /**
- * Compiled Defender effective hash before the change (`null` if `before` overflowed `MT-55`/`PR-92`).
+ * Effective policy hash before the change, in every family (`null` if `before` overflowed `MT-55`/`PR-92`).
  */
 before_sha256: string | null, 
 /**
- * Compiled Defender effective hash after the change.
+ * Effective policy hash after the change.
  */
 after_sha256: string, 
 /**
- * Whether the Defender effective hash changed (`true` if `before_sha256 != Some(after_sha256)`).
+ * Whether that hash changed (`true` if `before_sha256 != Some(after_sha256)`).
  */
 hash_changed: boolean, 
 /**
@@ -3929,7 +3982,11 @@ hash_changed: boolean,
  */
 weakens: boolean, 
 /**
- * Complete compiled Defender document with provenance after the change (`PR-168`).
+ * Whether patching begins or stops for this device.
+ */
+changes_patching: boolean, 
+/**
+ * Complete compiled document with provenance after the change (`PR-168`).
  */
 after_document: Record<string, unknown>, };
 
@@ -3959,7 +4016,11 @@ hash_changed: boolean,
  */
 weakens: boolean, 
 /**
- * Complete compiled Defender document with provenance for the imagined target device.
+ * Whether patching begins or stops at this target, alone or combined with a site or a ring.
+ */
+changes_patching: boolean, 
+/**
+ * Complete compiled document with provenance for the imagined target device.
  */
 after_document: Record<string, unknown>, };
 
@@ -3985,21 +4046,37 @@ policy_version: number | null,
  */
 weakens_defender: boolean, 
 /**
- * `true` iff committing this change requires a fresh step-up proof (equals `weakens_defender`).
+ * Whether it begins or stops patching for some affected device or target (`WU-58`, `WU-127`).
+ */
+changes_patching: boolean, 
+/**
+ * `true` iff committing this change requires a fresh step-up proof: it weakens Defender or changes patching.
  */
 requires_step_up: boolean, 
+/**
+ * What to know about the policies for Windows updates that the change reaches (`WU-119`).
+ */
+warnings: Array<WindowsUpdateWarning>, 
 /**
  * Total active devices affected by this change.
  */
 affected_device_count: number, 
 /**
- * Active devices whose `compile_defender` effective hash changes.
+ * Active devices whose effective policy changes: Defender, and every other family that their agents take.
  */
 changed_device_count: number, 
 /**
  * Active devices that weaken.
  */
 weakened_device_count: number, 
+/**
+ * Active devices for which patching begins or stops.
+ */
+patching_device_count: number, 
+/**
+ * Active devices that go on with the policy they have: more is set for them than a limit allows, already before the change.
+ */
+kept_device_count: number, 
 /**
  * `true` when at least one affected target currently reaches zero active devices.
  */
@@ -4039,7 +4116,7 @@ export type GlobalPolicyInfo = {
  */
 id: string | null, 
 /**
- * Policy family (`"defender"`).
+ * Policy family (`"defender"` or `"windows_update"`).
  */
 family: string, 
 /**
@@ -4065,7 +4142,11 @@ updated_by: string | null,
 /**
  * Timestamp of last modification (`null` before first save).
  */
-updated_ms: number | null, };
+updated_ms: number | null, 
+/**
+ * What to know about a policy for Windows updates that says only this (`WU-119`).
+ */
+warnings: Array<WindowsUpdateWarning>, };
 
 export type PreviewGlobalPolicyRequest = { 
 /**
@@ -4089,7 +4170,7 @@ kind: PolicyWeakeningKind, };
 
 export type GlobalPolicyPreviewResponse = { 
 /**
- * Policy family (`"defender"`).
+ * Policy family (`"defender"` or `"windows_update"`).
  */
 family: string, 
 /**
@@ -4108,6 +4189,14 @@ builtin_policy_version: number,
  * Whether this edit weakens Defender setting-by-setting (`MT-63`).
  */
 weakens_defender: boolean, 
+/**
+ * Whether it changes `enforcement_mode` of the family `windows_update`, its lock included (`WU-127`).
+ */
+changes_patching: boolean, 
+/**
+ * What to know about a policy for Windows updates that says only this (`WU-119`).
+ */
+warnings: Array<WindowsUpdateWarning>, 
 /**
  * Whether committing requires a fresh `super_admin` step-up proof.
  */
@@ -4135,7 +4224,11 @@ policy: GlobalPolicyInfo,
 /**
  * Whether this change weakened Defender (`MT-63`).
  */
-weakened: boolean, };
+weakened: boolean, 
+/**
+ * Whether it changes `enforcement_mode` of the family `windows_update`, its lock included (`WU-127`).
+ */
+changes_patching: boolean, };
 
 export type ExclusionKind = "exclusion_paths" | "exclusion_extensions" | "exclusion_processes" | "exclusion_ip_addresses" | "asr_exclusions";
 

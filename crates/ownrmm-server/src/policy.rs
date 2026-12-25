@@ -6,10 +6,7 @@ use ownrmm_db::{
     DevicePolicyCascade, DevicePolicyDeliveryState, Error as DbError, Hold, PolicyCompileLimitDetail, PolicyTarget,
     SaveCompiledPolicyInput, SaveCompiledPolicyOutcome, TenantScope, TenantTx,
 };
-use ownrmm_policy::{
-    CompileError, CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer,
-    compile_for_device_with_builtins,
-};
+use ownrmm_policy::{CompileError, CompiledPolicy, DefenderBuiltins};
 use ownrmm_proto::channel::PolicySet;
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex};
 use ownrmm_proto::json::{self, Value};
@@ -18,6 +15,7 @@ use ownrmm_proto::policy::{DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, DefenderPolicy
 use ownrmm_proto::policy_report::{PolicyReport, PolicyReportRejectReason, is_valid_defender_v1_0_setting_key};
 
 use crate::entropy::{EntropyError, new_id};
+use crate::policy_input::{Unreadable, compile_for_delivery, input_of};
 use crate::state::Shared;
 
 /// Errors returned by server policy compilation and persistence helpers.
@@ -139,7 +137,7 @@ pub fn compile_from_cascade(
 ///
 /// # Errors
 ///
-/// [`PolicyServiceError::BuiltinVersionMismatch`] if `cascade.builtin_policy_version != builtins.version`,
+/// [`PolicyServiceError::BuiltinVersionMismatch`] if `cascade.global.builtin_policy_version != builtins.version`,
 /// [`PolicyServiceError::InvalidStoredDocument`] if a stored source policy document fails `PR-170`, or
 /// [`PolicyServiceError::Compile`] if folding hits a set/document limit or cascade invariant error.
 pub fn compile_from_cascade_with_builtins(
@@ -147,63 +145,18 @@ pub fn compile_from_cascade_with_builtins(
     tenant_id: &Id,
     builtins: &DefenderBuiltins,
 ) -> Result<CompiledDeviceOutput, PolicyServiceError> {
-    if cascade.builtin_policy_version != builtins.version {
+    if cascade.global.builtin_policy_version != builtins.version {
         return Err(PolicyServiceError::BuiltinVersionMismatch {
-            db_version: cascade.builtin_policy_version,
+            db_version: cascade.global.builtin_policy_version,
             server_version: builtins.version,
         });
     }
-    let mut layers = Vec::new();
-    if let Some(layer) = &cascade.global_defender {
-        let doc = DefenderPolicyDocument::decode(layer.document_json.as_bytes())
-            .map_err(|_| PolicyServiceError::InvalidStoredDocument)?;
-        layers.push(DefenderLayer::global(layer.policy_id.clone(), layer.policy_version, doc));
-    }
-    if let Some(layer) = &cascade.tenant_defender {
-        let doc = DefenderPolicyDocument::decode(layer.document_json.as_bytes())
-            .map_err(|_| PolicyServiceError::InvalidStoredDocument)?;
-        layers.push(DefenderLayer::tenant(tenant_id, layer.policy_id.clone(), layer.policy_version, doc));
-    }
-    if let Some(layer) = &cascade.site_defender {
-        let doc = DefenderPolicyDocument::decode(layer.document_json.as_bytes())
-            .map_err(|_| PolicyServiceError::InvalidStoredDocument)?;
-        layers.push(DefenderLayer::site(&cascade.site_id, layer.policy_id.clone(), layer.policy_version, doc));
-    }
-    if let Some(layer) = &cascade.ring_defender {
-        let doc = DefenderPolicyDocument::decode(layer.document_json.as_bytes())
-            .map_err(|_| PolicyServiceError::InvalidStoredDocument)?;
-        layers.push(DefenderLayer::ring(cascade.ring, layer.policy_id.clone(), layer.policy_version, doc));
-    }
-    for tag_layer in &cascade.tag_defenders {
-        let doc = DefenderPolicyDocument::decode(tag_layer.document_json.as_bytes())
-            .map_err(|_| PolicyServiceError::InvalidStoredDocument)?;
-        layers.push(DefenderLayer::tag(
-            &tag_layer.tag_id,
-            tag_layer.tag_priority,
-            tag_layer.policy_id.clone(),
-            tag_layer.policy_version,
-            doc,
-        ));
-    }
-    if let Some(layer) = &cascade.device_defender {
-        let doc = DefenderPolicyDocument::decode(layer.document_json.as_bytes())
-            .map_err(|_| PolicyServiceError::InvalidStoredDocument)?;
-        layers.push(DefenderLayer::device(&cascade.device_id, layer.policy_id.clone(), layer.policy_version, doc));
-    }
-
-    let input =
-        DefenderCompileInput { device_id: cascade.device_id.clone(), builtin_version: builtins.version, layers };
-    let compiled = compile_for_device_with_builtins(&input, &cascade.policy_schemas, builtins)?;
-
-    let mut unsupported_families = Vec::new();
-    if !compiled.document.families.contains_key(DEFENDER_FAMILY) {
-        unsupported_families.push(DEFENDER_FAMILY.to_owned());
-    }
-
+    let input = input_of(cascade, tenant_id).map_err(|Unreadable| PolicyServiceError::InvalidStoredDocument)?;
+    let (compiled, unsupported_families) = compile_for_delivery(&input, &cascade.policy_schemas, builtins)?;
     Ok(CompiledDeviceOutput {
         compiled,
         unsupported_families,
-        global_policy_version: cascade.global_policy_version,
+        global_policy_version: cascade.global.global_policy_version,
         builtin_policy_version: builtins.version,
     })
 }

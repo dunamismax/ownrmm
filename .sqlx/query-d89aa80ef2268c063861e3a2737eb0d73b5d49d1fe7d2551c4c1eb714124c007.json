@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, family, name, version, document::text AS \"document_json!\",\n                      updated_by, (extract(epoch FROM updated_at) * 1000)::bigint AS \"updated_ms!\"\n               FROM app.policies\n               WHERE tenant_id = $1 AND family = 'defender'\n               ORDER BY id ASC",
+  "query": "SELECT id, family, name, version, document::text AS \"document_json!\", updated_by,\n                      (extract(epoch FROM updated_at) * 1000)::bigint AS \"updated_ms!\"\n               FROM app.policies\n               WHERE tenant_id = $1\n               ORDER BY id",
   "describe": {
     "columns": [
       {
@@ -86,5 +86,5 @@
       null
     ]
   },
-  "hash": "8f7c230ff363781391d0c69ba5fa8f14a7ad557da965edef466aa8eb2dbd23a8"
+  "hash": "d89aa80ef2268c063861e3a2737eb0d73b5d49d1fe7d2551c4c1eb714124c007"
 }

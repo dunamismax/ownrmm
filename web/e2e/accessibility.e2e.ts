@@ -862,7 +862,8 @@ async function mountConsoleFixtures(page: Page) {
 					document: { network_protection: { value: 'block' } },
 					updated_by: ADMIN_SESSION.operator.id,
 					updated_ms: RECEIVED_MS,
-					tenant_revision: 1
+					tenant_revision: 1,
+					warnings: []
 				} satisfies PolicyInfo)
 			});
 		}
@@ -960,7 +961,8 @@ async function mountConsoleFixtures(page: Page) {
 				builtin_policy_version: 1,
 				document: {},
 				updated_by: null,
-				updated_ms: null
+				updated_ms: null,
+				warnings: []
 			} satisfies GlobalPolicyInfo)
 		})
 	);

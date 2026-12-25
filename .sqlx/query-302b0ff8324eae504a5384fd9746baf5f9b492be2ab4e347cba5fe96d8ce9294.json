@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.site_id, d.ring, d.policy_schemas::text AS \"policy_schemas_json!\"\n               FROM app.devices AS d\n               WHERE d.tenant_id = $1 AND d.id = $2",
+  "query": "SELECT site_id, ring, policy_schemas::text AS \"policy_schemas_json!\"\n               FROM app.devices\n               WHERE tenant_id = $1 AND id = $2",
   "describe": {
     "columns": [
       {
@@ -44,5 +44,5 @@
       null
     ]
   },
-  "hash": "a76c7e64b62abbf15b89fdc06b18509be0fa7ab98e28bc18dbc07730f27feaf9"
+  "hash": "302b0ff8324eae504a5384fd9746baf5f9b492be2ab4e347cba5fe96d8ce9294"
 }

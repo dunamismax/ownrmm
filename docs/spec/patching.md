@@ -560,7 +560,7 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
 
   The server judges every active device that the change reaches, and an imagined one for each combination of a site and a ring in which either has a decision, because a device may enroll there tomorrow.
 
-  *Only what makes it worse is refused.* Each bound is judged for itself: a change is refused with `409` if the value after it is over the bound and higher than before. A withdrawal is never refused. A device that cannot be compiled even so keeps its document and its alert (MT-123).
+  *Only what makes it worse is refused.* Each bound is judged for itself: a change is refused with `409` if the value after it is over the bound and higher than before. A document that is past a limit and cannot be compiled is measured all the same, before and after, so that what repairs it is seen to make it smaller. A withdrawal is never refused. A device that cannot be compiled even so keeps its document and its alert (MT-123).
 
   *What remains:* a change of a Defender policy is judged by PR-92 alone for a device whose agent does not list this family, and by the 196,608 for one that does. A *global* change of another family can use up the room, and then the alert of MT-123 says so.
 - **WU-123.** *A locked decision binds other levels.* So whoever makes one, and whoever replaces or withdraws one that is locked, must also be allowed by the row "Create, edit or assign a policy". A technician is refused with `403` (*Q-189*), and the preview refuses it in the same way.
@@ -875,3 +875,12 @@ The corrections of the ninth reading were read by nobody but their author.
 - *Minor, corrected:* what "worse" means, a site and a ring that were imagined apart (WU-126, WU-127), one more contradiction about tags and placements (MT-186), dates of a WSUS server among release dates (WU-121), a new lock (WU-124), and a table that accepted a KB number and characters that the types refuse.
 
 The correction of the critical one was checked with the size test, which fails without it. The other corrections were read by nobody but their author.
+
+**Twelfth reading, of the code of `P3.2b2`, the same day.** A fresh reader compared the code with the rules and tried to begin patching without a fresh proof. They found no way to, no foreign or wrong document, and 3 major and 7 minor problems.
+- *Major, corrected:* one stored policy of this family that cannot be read stopped every Defender change of its tenant, or of all tenants, and could not be replaced (MT-186, item 1). A change that repaired a Defender policy past its limit could be refused as if it made the document larger, because it was measured without Defender before and with it after (WU-126). A preview answered `200` where the commit answered `409`, for a device that was past a limit already (MT-186, item 8).
+- *Minor, corrected:* places that several targets imagine were judged again for each, documents of devices with settings of their own were held twice in memory, a tag without a Defender policy was stuck behind a device past a Defender limit, a preview did not say which devices keep their policy, and the generated types.
+- *What no test would have noticed:* ten changes to the code, two of which would have let somebody stop patching by deleting a policy or an assignment without a proof. Each that changes what the server does has a test now.
+
+The same reader read the corrections and found one more major problem and 4 minor ones. A device that was left out of a change stayed without it for good, once nothing kept it any more: it is now marked as due (MT-186, item 8). Replacing an unreadable policy could be refused for the size of the document, and a preview held its connection to the database while it waited to be judged. These last corrections were tested, and nobody but their author has read them.
+
+*Not taken:* the view of a device's policy answers `500` while its agent takes a policy that cannot be read, as it does for an unreadable Defender policy.

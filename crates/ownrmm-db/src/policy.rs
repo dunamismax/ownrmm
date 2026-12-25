@@ -148,61 +148,6 @@ fn extract_drift_interval_minutes(document: &[u8]) -> i32 {
     }
 }
 
-/// One raw source policy layer loaded from PostgreSQL for compilation (`MT-50`, `MT-62`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CascadeLayerRow {
-    /// Policy row identifier.
-    pub policy_id: Id,
-    /// Policy version (`>= 1`).
-    pub policy_version: u64,
-    /// Source policy document JSON text.
-    pub document_json: String,
-}
-
-/// One tag-level source policy layer ordered by `tag_priority ASC` (`MT-52`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TagCascadeLayerRow {
-    /// Tag identifier.
-    pub tag_id: Id,
-    /// Unique tag priority in this tenant.
-    pub tag_priority: i32,
-    /// Policy row identifier.
-    pub policy_id: Id,
-    /// Policy version (`>= 1`).
-    pub policy_version: u64,
-    /// Source policy document JSON text.
-    pub document_json: String,
-}
-
-/// Complete inputs for compiling one device's Defender policy (`MT-50` to `MT-62`, `MT-114`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DevicePolicyCascade {
-    /// Target device identifier.
-    pub device_id: Id,
-    /// Device's current site identifier.
-    pub site_id: Id,
-    /// Device's current ring.
-    pub ring: DeviceRing,
-    /// Agent's announced `hello.policy_schemas`.
-    pub policy_schemas: BTreeMap<String, u16>,
-    /// `platform_state.global_policy_version` read in the same snapshot as `global_defender`.
-    pub global_policy_version: u64,
-    /// `platform_state.builtin_policy_version` read in the same snapshot as `global_defender` (`MT-121.2`).
-    pub builtin_policy_version: u64,
-    /// Global Defender policy layer, if any.
-    pub global_defender: Option<CascadeLayerRow>,
-    /// Tenant-level Defender policy layer, if any.
-    pub tenant_defender: Option<CascadeLayerRow>,
-    /// Site-level Defender policy layer, if any.
-    pub site_defender: Option<CascadeLayerRow>,
-    /// Ring-level Defender policy layer, if any.
-    pub ring_defender: Option<CascadeLayerRow>,
-    /// Tag-level Defender policy layers, ordered strictly by `tag_priority ASC`.
-    pub tag_defenders: Vec<TagCascadeLayerRow>,
-    /// Device-level Defender policy layer, if any.
-    pub device_defender: Option<CascadeLayerRow>,
-}
-
 /// Stored row from `app.compiled_policies` (`MT-60` to `MT-62`, `PR-92`, `PR-95`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledPolicyRow {
@@ -708,150 +653,6 @@ impl TenantTx {
         Ok(rows.into_iter().map(convert::id).collect())
     }
 
-    /// Loads every cascade input needed to compile one device's Defender policy (`MT-50` to `MT-62`, `MT-114`).
-    /// Reads `app.platform_state` and `app.global_policies` in one SQL statement (`LEFT JOIN`) so both share
-    /// a single MVCC snapshot under `READ COMMITTED`.
-    ///
-    /// # Errors
-    ///
-    /// A database or stored-data decoding error.
-    pub async fn load_device_policy_cascade(&mut self, device_id: &Id) -> Result<Option<DevicePolicyCascade>, Error> {
-        let device_uuid = convert::uuid(device_id)?;
-        let Some(dev) = sqlx::query!(
-            r#"SELECT d.site_id, d.ring, d.policy_schemas::text AS "policy_schemas_json!"
-               FROM app.devices AS d
-               WHERE d.tenant_id = $1 AND d.id = $2"#,
-            self.tenant,
-            device_uuid,
-        )
-        .fetch_optional(&mut *self.tx)
-        .await?
-        else {
-            return Ok(None);
-        };
-
-        let site_id = convert::id(dev.site_id);
-        let ring = parse_ring(&dev.ring)?;
-        let policy_schemas = parse_policy_schemas_json(&dev.policy_schemas_json)?;
-
-        // Single SQL statement so `platform_state` and `global_policies` share one MVCC snapshot (MT-114).
-        let global_row = sqlx::query!(
-            r#"SELECT s.global_policy_version,
-                      s.builtin_policy_version,
-                      g.id AS "global_policy_id?",
-                      g.version AS "global_doc_version?",
-                      g.document::text AS "global_document_json?"
-               FROM app.platform_state AS s
-               LEFT JOIN app.global_policies AS g ON g.family = $1
-               WHERE s.singleton"#,
-            DEFENDER_FAMILY,
-        )
-        .fetch_one(&mut *self.tx)
-        .await?;
-
-        let global_policy_version = convert::unsigned(global_row.global_policy_version)?;
-        let builtin_policy_version = convert::unsigned(global_row.builtin_policy_version)?;
-        let global_defender =
-            match (global_row.global_policy_id, global_row.global_doc_version, global_row.global_document_json) {
-                (Some(pid), Some(ver), Some(doc)) => Some(CascadeLayerRow {
-                    policy_id: convert::id(pid),
-                    policy_version: convert::unsigned(ver)?,
-                    document_json: doc,
-                }),
-                _ => None,
-            };
-
-        // Non-tag assignments applying to this device (tenant, site, ring, device).
-        let assigned_rows = sqlx::query!(
-            r#"SELECT pa.level, p.id AS policy_id, p.version AS policy_version, p.document::text AS "document_json!"
-               FROM app.policy_assignments AS pa
-               JOIN app.policies AS p
-                 ON p.tenant_id = pa.tenant_id AND p.id = pa.policy_id AND p.family = pa.family
-               WHERE pa.tenant_id = $1
-                 AND pa.family = $2
-                 AND (
-                     pa.level = 'tenant'
-                     OR (pa.level = 'site' AND pa.site_id = $3)
-                     OR (pa.level = 'ring' AND pa.ring = $4)
-                     OR (pa.level = 'device' AND pa.device_id = $5)
-                 )"#,
-            self.tenant,
-            DEFENDER_FAMILY,
-            dev.site_id,
-            dev.ring,
-            device_uuid,
-        )
-        .fetch_all(&mut *self.tx)
-        .await?;
-
-        let mut tenant_defender = None;
-        let mut site_defender = None;
-        let mut ring_defender = None;
-        let mut device_defender = None;
-        for row in assigned_rows {
-            let layer = CascadeLayerRow {
-                policy_id: convert::id(row.policy_id),
-                policy_version: convert::unsigned(row.policy_version)?,
-                document_json: row.document_json,
-            };
-            match row.level.as_str() {
-                "tenant" => tenant_defender = Some(layer),
-                "site" => site_defender = Some(layer),
-                "ring" => ring_defender = Some(layer),
-                "device" => device_defender = Some(layer),
-                _ => return Err(Error::new(ErrorKind::Invalid, "unexpected policy assignment level")),
-            }
-        }
-
-        // Tag-level assignments applying to this device, ordered strictly by `tags.priority ASC` (MT-52).
-        let tag_rows = sqlx::query!(
-            r#"SELECT t.id AS tag_id,
-                      t.priority AS tag_priority,
-                      p.id AS policy_id,
-                      p.version AS policy_version,
-                      p.document::text AS "document_json!"
-               FROM app.device_tags AS dt
-               JOIN app.tags AS t ON t.tenant_id = dt.tenant_id AND t.id = dt.tag_id
-               JOIN app.policy_assignments AS pa
-                 ON pa.tenant_id = dt.tenant_id AND pa.level = 'tag' AND pa.tag_id = dt.tag_id AND pa.family = $3
-               JOIN app.policies AS p
-                 ON p.tenant_id = pa.tenant_id AND p.id = pa.policy_id AND p.family = pa.family
-               WHERE dt.tenant_id = $1 AND dt.device_id = $2
-               ORDER BY t.priority ASC"#,
-            self.tenant,
-            device_uuid,
-            DEFENDER_FAMILY,
-        )
-        .fetch_all(&mut *self.tx)
-        .await?;
-
-        let mut tag_defenders = Vec::with_capacity(tag_rows.len());
-        for row in tag_rows {
-            tag_defenders.push(TagCascadeLayerRow {
-                tag_id: convert::id(row.tag_id),
-                tag_priority: row.tag_priority,
-                policy_id: convert::id(row.policy_id),
-                policy_version: convert::unsigned(row.policy_version)?,
-                document_json: row.document_json,
-            });
-        }
-
-        Ok(Some(DevicePolicyCascade {
-            device_id: device_id.clone(),
-            site_id,
-            ring,
-            policy_schemas,
-            global_policy_version,
-            builtin_policy_version,
-            global_defender,
-            tenant_defender,
-            site_defender,
-            ring_defender,
-            tag_defenders,
-            device_defender,
-        }))
-    }
-
     /// Persists one device's compiled effective policy (`MT-62`, `PR-95`, `PR-175` item 2, `MT-114`).
     /// Preserves `version` when `sha256` is unchanged while still refreshing `global_policy_version`,
     /// `builtin_policy_version`, `unsupported_families`, `compiled_at`, and clearing `devices.policy_lease_until`.
@@ -979,6 +780,27 @@ impl TenantTx {
         .await?;
 
         Ok(outcome)
+    }
+
+    /// Says that a device's stored policy is not the one that it should have, although nothing newer could be compiled: the
+    /// sweep and the next `hello` then try again, as after a change of the built-in values (`MT-122`, `MT-186`, item 8). The
+    /// document stays, and the device keeps it. The caller holds the device's row exclusively.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] or a database error.
+    pub async fn mark_policy_due(&mut self, device_id: &Id) -> Result<(), Error> {
+        let device_uuid = convert::uuid(device_id)?;
+        self.held.take(Place::CompiledPolicy, device_uuid, Hold::Exclusive)?;
+        // The platform's version begins at 1.
+        sqlx::query!(
+            "UPDATE app.compiled_policies SET builtin_policy_version = 0 WHERE tenant_id = $1 AND device_id = $2",
+            self.tenant,
+            device_uuid,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
     }
 
     /// Stores the name and the version of the agent that a device gave in its `hello`, when either is another one than before

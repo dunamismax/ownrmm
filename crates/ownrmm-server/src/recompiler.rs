@@ -247,11 +247,11 @@ async fn recompile_one_device(state: &Shared, claimed: &ownrmm_db::cross_tenant:
         }
     };
 
-    if cascade.builtin_policy_version > state.builtins.version {
+    if cascade.global.builtin_policy_version > state.builtins.version {
         let _ = tx.rollback().await;
-        return DeviceStep::BuiltinBehind(cascade.builtin_policy_version);
+        return DeviceStep::BuiltinBehind(cascade.global.builtin_policy_version);
     }
-    if cascade.builtin_policy_version < state.builtins.version {
+    if cascade.global.builtin_policy_version < state.builtins.version {
         let _ = tx.rollback().await;
         return DeviceStep::BuiltinUnsynced;
     }
@@ -303,12 +303,18 @@ async fn recompile_one_device(state: &Shared, claimed: &ownrmm_db::cross_tenant:
             DeviceStep::Compiled { hash_changed: saved.hash_changed }
         }
         Err(PolicyServiceError::Compile(ref err))
-            if limit_detail_from_compile_error(err, cascade.global_policy_version, cascade.builtin_policy_version)
-                .is_some() =>
+            if limit_detail_from_compile_error(
+                err,
+                cascade.global.global_policy_version,
+                cascade.global.builtin_policy_version,
+            )
+            .is_some() =>
         {
-            let Some(detail) =
-                limit_detail_from_compile_error(err, cascade.global_policy_version, cascade.builtin_policy_version)
-            else {
+            let Some(detail) = limit_detail_from_compile_error(
+                err,
+                cascade.global.global_policy_version,
+                cascade.global.builtin_policy_version,
+            ) else {
                 let _ = tx.rollback().await;
                 return DeviceStep::Error;
             };

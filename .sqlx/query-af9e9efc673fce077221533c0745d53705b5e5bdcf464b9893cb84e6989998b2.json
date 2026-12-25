@@ -1,0 +1,125 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.global_policy_version, s.builtin_policy_version,\n                      l.id AS \"id?\", l.family, l.version AS \"version?\", l.document, l.by_whom AS \"by_whom?\",\n                      l.at_ms AS \"at_ms?\", l.update_key, l.decision, l.through_revision, l.released_through_ms, l.locked,\n                      l.reason\n               FROM app.platform_state AS s\n               LEFT JOIN (\n                   SELECT g.id, g.family, g.version, g.document::text AS document, g.updated_by AS by_whom,\n                          (extract(epoch FROM g.updated_at) * 1000)::bigint AS at_ms, NULL::text AS update_key,\n                          NULL::text AS decision, NULL::integer AS through_revision, NULL::bigint AS released_through_ms,\n                          NULL::boolean AS locked, NULL::text AS reason\n                   FROM app.global_policies AS g\n                   WHERE g.family = ANY($1::text[])\n                   UNION ALL\n                   SELECT d.id, NULL, d.version, NULL, d.decided_by,\n                          round(extract(epoch FROM d.decided_at) * 1000)::bigint, d.update_key, d.decision,\n                          d.through_revision, d.released_through_ms, d.locked, d.reason\n                   FROM app.global_update_decisions AS d\n                   WHERE $2 = ANY($1::text[])\n               ) AS l ON true\n               WHERE s.singleton\n               ORDER BY l.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "global_policy_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "global_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "builtin_policy_version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "builtin_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "id?",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "family",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "version?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "document",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "by_whom?",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "at_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "update_key",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "decision",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 10,
+        "name": "through_revision",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "released_through_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "locked",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "af9e9efc673fce077221533c0745d53705b5e5bdcf464b9893cb84e6989998b2"
+}

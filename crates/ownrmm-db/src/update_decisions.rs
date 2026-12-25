@@ -181,21 +181,21 @@ fn invalid(what: &'static str) -> Error {
 }
 
 /// The columns that say what a decision is.
-struct DecisionRow {
-    id: Uuid,
-    update_key: String,
-    decision: String,
-    through_revision: Option<i32>,
-    released_through_ms: Option<i64>,
-    locked: bool,
-    reason: String,
-    version: i64,
-    decided_by: Uuid,
-    decided_ms: i64,
+pub(crate) struct DecisionRow {
+    pub(crate) id: Uuid,
+    pub(crate) update_key: String,
+    pub(crate) decision: String,
+    pub(crate) through_revision: Option<i32>,
+    pub(crate) released_through_ms: Option<i64>,
+    pub(crate) locked: bool,
+    pub(crate) reason: String,
+    pub(crate) version: i64,
+    pub(crate) decided_by: Uuid,
+    pub(crate) decided_ms: i64,
 }
 
 impl DecisionRow {
-    fn read(self) -> Result<StoredDecision, Error> {
+    pub(crate) fn read(self) -> Result<StoredDecision, Error> {
         let key = read_key(&self.update_key)?;
         let decision = match (self.decision.as_str(), self.through_revision, self.released_through_ms) {
             ("approve", Some(revision), None) => UpdateDecision::Approve(ApprovalLimit::ThroughRevision(
@@ -221,6 +221,44 @@ impl DecisionRow {
             decided_by: convert::id(self.decided_by),
             decided_ms: convert::unsigned(self.decided_ms)?,
         })
+    }
+}
+
+/// A decision and the devices it is for.
+struct TargetedRow {
+    id: Uuid,
+    level: String,
+    site_id: Option<Uuid>,
+    ring: Option<String>,
+    tag_id: Option<Uuid>,
+    device_id: Option<Uuid>,
+    update_key: String,
+    decision: String,
+    through_revision: Option<i32>,
+    released_through_ms: Option<i64>,
+    locked: bool,
+    reason: String,
+    version: i64,
+    decided_by: Uuid,
+    decided_ms: i64,
+}
+
+impl TargetedRow {
+    fn read(self) -> Result<TargetedDecision, Error> {
+        let target = parse_policy_target(&self.level, self.site_id, self.ring.as_deref(), self.tag_id, self.device_id)?;
+        let decision = DecisionRow {
+            id: self.id,
+            update_key: self.update_key,
+            decision: self.decision,
+            through_revision: self.through_revision,
+            released_through_ms: self.released_through_ms,
+            locked: self.locked,
+            reason: self.reason,
+            version: self.version,
+            decided_by: self.decided_by,
+            decided_ms: self.decided_ms,
+        };
+        Ok(TargetedDecision { target, decision: decision.read()? })
     }
 }
 
@@ -287,7 +325,8 @@ impl TenantTx {
     ///
     /// A database error, or [`ErrorKind::Invalid`] for a stored value that is not one.
     pub async fn update_decisions(&mut self) -> Result<Vec<TargetedDecision>, Error> {
-        let rows = sqlx::query!(
+        let rows = sqlx::query_as!(
+            TargetedRow,
             r#"SELECT id, level, site_id, ring, tag_id, device_id, update_key, decision, through_revision,
                       released_through_ms, locked, reason, version, decided_by,
                       round(extract(epoch FROM decided_at) * 1000)::bigint AS "decided_ms!"
@@ -298,25 +337,39 @@ impl TenantTx {
         )
         .fetch_all(&mut *self.tx)
         .await?;
-        rows.into_iter()
-            .map(|row| {
-                let target =
-                    parse_policy_target(&row.level, row.site_id, row.ring.as_deref(), row.tag_id, row.device_id)?;
-                let decision = DecisionRow {
-                    id: row.id,
-                    update_key: row.update_key,
-                    decision: row.decision,
-                    through_revision: row.through_revision,
-                    released_through_ms: row.released_through_ms,
-                    locked: row.locked,
-                    reason: row.reason,
-                    version: row.version,
-                    decided_by: row.decided_by,
-                    decided_ms: row.decided_ms,
-                };
-                Ok(TargetedDecision { target, decision: decision.read()? })
-            })
-            .collect()
+        rows.into_iter().map(TargetedRow::read).collect()
+    }
+
+    /// The decisions of this tenant that apply to a device with this place, by identifier.
+    pub(crate) async fn update_decisions_for(
+        &mut self,
+        site: Uuid,
+        ring: &str,
+        tags: &[Uuid],
+        device: Uuid,
+    ) -> Result<Vec<TargetedDecision>, Error> {
+        let rows = sqlx::query_as!(
+            TargetedRow,
+            r#"SELECT id, level, site_id, ring, tag_id, device_id, update_key, decision, through_revision,
+                      released_through_ms, locked, reason, version, decided_by,
+                      round(extract(epoch FROM decided_at) * 1000)::bigint AS "decided_ms!"
+               FROM app.update_decisions
+               WHERE tenant_id = $1
+                 AND (level = 'tenant'
+                      OR (level = 'site' AND site_id = $2)
+                      OR (level = 'ring' AND ring = $3)
+                      OR (level = 'tag' AND tag_id = ANY($4::uuid[]))
+                      OR (level = 'device' AND device_id = $5))
+               ORDER BY id"#,
+            self.tenant,
+            site,
+            ring,
+            tags,
+            device,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter().map(TargetedRow::read).collect()
     }
 
     /// Puts a decision into force at `target`, and the one it replaces into the history (`WU-124`). `most` is the bound of

@@ -3253,6 +3253,21 @@ pub enum ApiPolicyTarget {
     },
 }
 
+/// What an operator should know about a policy for Windows updates (`WU-119`). None of these stops a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsUpdateWarning {
+    /// It enforces and has no window, so nothing installs.
+    NoWindow,
+    /// It restarts only in a window, and no window has room for the notice.
+    NoRestartInWindow,
+    /// After a restart in a window, nothing more installs in that window.
+    OneInstallPerWindow,
+    /// It installs and never restarts by policy.
+    NeverRestarts,
+}
+
 /// Which weakening comparison pass produced a finding (`MT-63`, `MT-96`, `MT-117`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -3330,7 +3345,7 @@ pub struct PolicyInfo {
     /// Policy identifier.
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
     pub id: Id,
-    /// Policy family (`"defender"`).
+    /// Policy family (`"defender"` or `"windows_update"`).
     pub family: String,
     /// Unique policy name within `(tenant, family)`.
     pub name: String,
@@ -3346,6 +3361,8 @@ pub struct PolicyInfo {
     pub updated_ms: u64,
     /// Tenant's `policy_revision` as of this response (`MT-117`).
     pub tenant_revision: u64,
+    /// What to know about a policy for Windows updates that says only this (`WU-119`). A device can have it differently.
+    pub warnings: Vec<WindowsUpdateWarning>,
 }
 
 /// Request body for `POST /api/v1/tenants/{tenant_id}/policies` (`MT-118`).
@@ -3353,7 +3370,7 @@ pub struct PolicyInfo {
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct CreatePolicyRequest {
-    /// Policy family (`"defender"` in 1.0).
+    /// Policy family (`"defender"` or `"windows_update"`).
     pub family: String,
     /// Policy name (1–128 UTF-8 bytes, trimmed, no control characters).
     pub name: String,
@@ -3390,8 +3407,15 @@ pub struct PolicyUpdateResponse {
     pub policy: PolicyInfo,
     /// Whether this change weakened Defender (`MT-63`, `MT-96`).
     pub weakened: bool,
+    /// Whether this change begins or stops patching for some device or target (`WU-58`, `WU-127`).
+    pub changes_patching: bool,
+    /// What to know about the policies for Windows updates that the change reaches (`WU-119`).
+    pub warnings: Vec<WindowsUpdateWarning>,
     /// Active devices recompiled by this commit.
     pub compiled_devices: u64,
+    /// Active devices that miss this change for now: more is set for them than a limit allows, already before it. Each is
+    /// compiled as soon as that is possible again (`MT-186`, item 8).
+    pub kept_devices: u64,
     /// Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
     pub changed_devices: u64,
 }
@@ -3406,7 +3430,7 @@ pub struct PolicyAssignmentInfo {
     /// Assigned policy identifier.
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
     pub policy_id: Id,
-    /// Policy family (`"defender"`).
+    /// Policy family (`"defender"` or `"windows_update"`).
     pub family: String,
     /// Cascade target slot.
     pub target: ApiPolicyTarget,
@@ -3447,8 +3471,15 @@ pub struct PolicyAssignmentResponse {
     pub tenant_revision: u64,
     /// Whether this assignment weakened Defender (`MT-63`, `MT-96`).
     pub weakened: bool,
+    /// Whether this change begins or stops patching for some device or target (`WU-58`, `WU-127`).
+    pub changes_patching: bool,
+    /// What to know about the policies for Windows updates that the change reaches (`WU-119`).
+    pub warnings: Vec<WindowsUpdateWarning>,
     /// Active devices recompiled by this commit.
     pub compiled_devices: u64,
+    /// Active devices that miss this change for now: more is set for them than a limit allows, already before it. Each is
+    /// compiled as soon as that is possible again (`MT-186`, item 8).
+    pub kept_devices: u64,
     /// Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
     pub changed_devices: u64,
 }
@@ -3506,8 +3537,15 @@ pub struct TagUpdateResponse {
     pub tenant_revision: u64,
     /// Whether this change weakened Defender (`MT-63`, `MT-96`).
     pub weakened: bool,
+    /// Whether this change begins or stops patching for some device or target (`WU-58`, `WU-127`).
+    pub changes_patching: bool,
+    /// What to know about the policies for Windows updates that the change reaches (`WU-119`).
+    pub warnings: Vec<WindowsUpdateWarning>,
     /// Active devices recompiled by this commit.
     pub compiled_devices: u64,
+    /// Active devices that miss this change for now: more is set for them than a limit allows, already before it. Each is
+    /// compiled as soon as that is possible again (`MT-186`, item 8).
+    pub kept_devices: u64,
     /// Active devices whose persisted `compiled_policies.sha256` changed (`MT-115`).
     pub changed_devices: u64,
 }
@@ -3559,6 +3597,10 @@ pub struct DevicePlacementResponse {
     pub placement: DevicePlacementInfo,
     /// Whether this move weakened Defender (`MT-63`, `MT-96`).
     pub weakened: bool,
+    /// Whether this change begins or stops patching for some device or target (`WU-58`, `WU-127`).
+    pub changes_patching: bool,
+    /// What to know about the policies for Windows updates that the change reaches (`WU-119`).
+    pub warnings: Vec<WindowsUpdateWarning>,
     /// Whether the device's persisted `compiled_policies.sha256` changed (`MT-115`).
     pub hash_changed: bool,
     /// Persisted `compiled_policies.version` after compilation (or existing version on no-op).
@@ -3574,7 +3616,7 @@ pub struct DeviceEffectivePolicy {
     /// Device identifier.
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
     pub device_id: Id,
-    /// Full Defender effective policy document with provenance compiled on this snapshot (`null` if `MT-55`/`PR-92` overflowed).
+    /// Full effective policy document with provenance, Defender and every other family that the agent takes, compiled on this snapshot (`null` if `MT-55`/`PR-92` overflowed).
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown> | null"))]
     pub effective_document: Option<serde_json::Value>,
     /// Lowercase hex SHA-256 of canonical `effective_document` (`null` if `MT-55`/`PR-92` overflowed).
@@ -3690,15 +3732,17 @@ pub struct DevicePolicyPreview {
     /// Device identifier.
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
     pub device_id: Id,
-    /// Compiled Defender effective hash before the change (`null` if `before` overflowed `MT-55`/`PR-92`).
+    /// Effective policy hash before the change, in every family (`null` if `before` overflowed `MT-55`/`PR-92`).
     pub before_sha256: Option<String>,
-    /// Compiled Defender effective hash after the change.
+    /// Effective policy hash after the change.
     pub after_sha256: String,
-    /// Whether the Defender effective hash changed (`true` if `before_sha256 != Some(after_sha256)`).
+    /// Whether that hash changed (`true` if `before_sha256 != Some(after_sha256)`).
     pub hash_changed: bool,
     /// Whether this device weakened in either pass.
     pub weakens: bool,
-    /// Complete compiled Defender document with provenance after the change (`PR-168`).
+    /// Whether patching begins or stops for this device.
+    pub changes_patching: bool,
+    /// Complete compiled document with provenance after the change (`PR-168`).
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
     pub after_document: serde_json::Value,
 }
@@ -3719,7 +3763,9 @@ pub struct TargetPolicyPreview {
     pub hash_changed: bool,
     /// Whether this target baseline weakened in either pass.
     pub weakens: bool,
-    /// Complete compiled Defender document with provenance for the imagined target device.
+    /// Whether patching begins or stops at this target, alone or combined with a site or a ring.
+    pub changes_patching: bool,
+    /// Complete compiled document with provenance for the imagined target device.
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
     pub after_document: serde_json::Value,
 }
@@ -3738,14 +3784,22 @@ pub struct PolicyPreviewResponse {
     pub policy_version: Option<u64>,
     /// `true` iff any affected active device or evaluated target baseline weakened.
     pub weakens_defender: bool,
-    /// `true` iff committing this change requires a fresh step-up proof (equals `weakens_defender`).
+    /// Whether it begins or stops patching for some affected device or target (`WU-58`, `WU-127`).
+    pub changes_patching: bool,
+    /// `true` iff committing this change requires a fresh step-up proof: it weakens Defender or changes patching.
     pub requires_step_up: bool,
+    /// What to know about the policies for Windows updates that the change reaches (`WU-119`).
+    pub warnings: Vec<WindowsUpdateWarning>,
     /// Total active devices affected by this change.
     pub affected_device_count: u64,
-    /// Active devices whose `compile_defender` effective hash changes.
+    /// Active devices whose effective policy changes: Defender, and every other family that their agents take.
     pub changed_device_count: u64,
     /// Active devices that weaken.
     pub weakened_device_count: u64,
+    /// Active devices for which patching begins or stops.
+    pub patching_device_count: u64,
+    /// Active devices that go on with the policy they have: more is set for them than a limit allows, already before the change.
+    pub kept_device_count: u64,
     /// `true` when at least one affected target currently reaches zero active devices.
     pub empty_target_evaluated: bool,
     /// `true` when at least one empty target weakened.
@@ -3771,7 +3825,7 @@ pub struct GlobalPolicyInfo {
     /// Global policy row identifier (`null` before first save).
     #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
     pub id: Option<Id>,
-    /// Policy family (`"defender"`).
+    /// Policy family (`"defender"` or `"windows_update"`).
     pub family: String,
     /// Document version (`0` before first save, `>= 1` once persisted).
     pub version: u64,
@@ -3787,6 +3841,8 @@ pub struct GlobalPolicyInfo {
     pub updated_by: Option<Id>,
     /// Timestamp of last modification (`null` before first save).
     pub updated_ms: Option<u64>,
+    /// What to know about a policy for Windows updates that says only this (`WU-119`).
+    pub warnings: Vec<WindowsUpdateWarning>,
 }
 
 /// Request body for `POST /api/v1/policies/global/{family}/preview` (`MT-118`).
@@ -3815,7 +3871,7 @@ pub struct GlobalPolicyPreviewFinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct GlobalPolicyPreviewResponse {
-    /// Policy family (`"defender"`).
+    /// Policy family (`"defender"` or `"windows_update"`).
     pub family: String,
     /// Current `global_policies.version` (`0` before first save), to send back as `base_version`.
     pub current_version: u64,
@@ -3825,6 +3881,10 @@ pub struct GlobalPolicyPreviewResponse {
     pub builtin_policy_version: u64,
     /// Whether this edit weakens Defender setting-by-setting (`MT-63`).
     pub weakens_defender: bool,
+    /// Whether it changes `enforcement_mode` of the family `windows_update`, its lock included (`WU-127`).
+    pub changes_patching: bool,
+    /// What to know about a policy for Windows updates that says only this (`WU-119`).
+    pub warnings: Vec<WindowsUpdateWarning>,
     /// Whether committing requires a fresh `super_admin` step-up proof.
     pub requires_step_up: bool,
     /// Setting-level weakening findings.
@@ -3851,6 +3911,8 @@ pub struct GlobalPolicyUpdateResponse {
     pub policy: GlobalPolicyInfo,
     /// Whether this change weakened Defender (`MT-63`).
     pub weakened: bool,
+    /// Whether it changes `enforcement_mode` of the family `windows_update`, its lock included (`WU-127`).
+    pub changes_patching: bool,
 }
 
 /// Six-bucket device compliance rollup status (`DF-65`, `MT-127`, `MT-128`, `P2.5`).
@@ -5242,6 +5304,7 @@ pub fn typescript() -> String {
         RuleRunInfo::decl(&config),
         PolicyWeakeningPass::decl(&config),
         PolicyWeakeningKind::decl(&config),
+        WindowsUpdateWarning::decl(&config),
         PolicyCompileErrorKind::decl(&config),
         PolicySummary::decl(&config),
         PolicyInfo::decl(&config),

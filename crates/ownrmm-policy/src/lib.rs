@@ -12,6 +12,7 @@ pub mod applicability;
 pub mod compliance;
 pub mod decisions;
 pub mod defender;
+pub mod device;
 pub mod diff;
 pub mod floor;
 pub mod fold;
@@ -38,10 +39,11 @@ pub use decisions::{
     global_changes_patching,
 };
 pub use defender::{
-    CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, PolicyLayer, SourceDocument,
+    CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, PolicyLayer, SharedPolicy, SourceDocument,
     compile_defender, compile_defender_unblocked, compile_defender_unblocked_with_builtins,
     compile_defender_with_builtins, compile_families, compile_for_device, compile_for_device_with_builtins,
 };
+pub use device::{DeviceInput, Room, SAVED_POLICY_BYTES, TENANT_KEYS_PER_DEVICE};
 pub use diff::{
     ASR_WARN_MIN_ENGINE, ASR_WARN_MIN_PLATFORM, AgentAddedExclusion, ComplianceDetail, ComplianceState,
     DefenderActualState, DefenderDiff, DefenderRunningMode, ExclusionsByKind, HIDDEN_EXCLUSIONS_SENTINEL,

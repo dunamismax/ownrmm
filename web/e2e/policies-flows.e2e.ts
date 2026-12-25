@@ -334,7 +334,8 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 						document: policyDoc,
 						updated_by: session.operator.id,
 						updated_ms: NOW_MS,
-						tenant_revision: currentRevision
+						tenant_revision: currentRevision,
+						warnings: []
 					} satisfies PolicyInfo)
 				});
 				return;
@@ -392,7 +393,10 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 							tenant_revision: currentRevision
 						},
 						weakened: true,
+						changes_patching: false,
+						warnings: [],
 						compiled_devices: 0,
+						kept_devices: 0,
 						changed_devices: 0
 					})
 				});
@@ -405,10 +409,14 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 				builtin_policy_version: 1,
 				policy_version: currentVersion,
 				weakens_defender: true,
+				changes_patching: false,
+				warnings: [],
 				requires_step_up: true,
 				affected_device_count: 0,
 				changed_device_count: 0,
 				weakened_device_count: 0,
+				patching_device_count: 0,
+				kept_device_count: 0,
 				empty_target_evaluated: true,
 				empty_target_weakened: true,
 				findings: [
@@ -431,6 +439,7 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 						after_sha256: '2'.repeat(64),
 						hash_changed: true,
 						weakens: true,
+						changes_patching: false,
 						after_document: buildCompiledDocument({ enforcementMode: 'observe' })
 					}
 				],
@@ -619,7 +628,8 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 					},
 					updated_by: session.operator.id,
 					updated_ms: NOW_MS,
-					tenant_revision: 3
+					tenant_revision: 3,
+					warnings: []
 				} satisfies PolicyInfo)
 			})
 		);
@@ -633,10 +643,14 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 					builtin_policy_version: 1,
 					policy_version: 1,
 					weakens_defender: true,
+					changes_patching: false,
+					warnings: [],
 					requires_step_up: true,
 					affected_device_count: 0,
 					changed_device_count: 0,
 					weakened_device_count: 0,
+					patching_device_count: 0,
+					kept_device_count: 0,
 					empty_target_evaluated: true,
 					empty_target_weakened: true,
 					findings: [
@@ -659,6 +673,7 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 							after_sha256: '2'.repeat(64),
 							hash_changed: true,
 							weakens: true,
+							changes_patching: false,
 							after_document: buildCompiledDocument({ enforcementMode: 'observe' })
 						}
 					],
@@ -969,7 +984,8 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 					builtin_policy_version: 1,
 					document: {},
 					updated_by: null,
-					updated_ms: null
+					updated_ms: null,
+					warnings: []
 				} satisfies GlobalPolicyInfo)
 			})
 		);
@@ -983,6 +999,8 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 					global_policy_version: 0,
 					builtin_policy_version: 1,
 					weakens_defender: false,
+					changes_patching: false,
+					warnings: [],
 					requires_step_up: false,
 					findings: []
 				} satisfies GlobalPolicyPreviewResponse)

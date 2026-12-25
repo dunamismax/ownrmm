@@ -76,6 +76,8 @@ pub mod outbound;
 pub mod password;
 pub mod policy;
 pub mod policy_api;
+mod policy_change;
+mod policy_input;
 pub mod presence;
 pub mod pushover;
 pub mod ratelimit;

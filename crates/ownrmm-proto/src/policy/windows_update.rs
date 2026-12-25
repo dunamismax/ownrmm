@@ -891,6 +891,15 @@ impl WindowsUpdatePolicyDocument {
         Self::from_json_value(&json::parse(bytes, POLICY_BYTES)?)
     }
 
+    /// Reads a policy from a `serde_json::Value` that [`crate::json::decode`] has already read.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] for a number that is no integer, too deep a value, or a name or a value that `WU-53` does not have.
+    pub fn from_serde_value(value: &serde_json::Value) -> Result<Self, DecodeError> {
+        Self::from_json_value(&json::from_serde(value)?)
+    }
+
     /// Checks a policy that was made in memory: it is what its own bytes say.
     ///
     /// # Errors

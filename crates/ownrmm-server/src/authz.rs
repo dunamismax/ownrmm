@@ -22,16 +22,17 @@ pub enum Condition {
     ScriptApprovedForTechnicians,
     /// A technician opens a terminal only in a tenant whose settings allow it (MT-68).
     TenantAllowsTechnicianTerminals,
-    /// The change weakens a Defender policy for some device (MT-63).
+    /// The change weakens a Defender policy for some device (MT-63), or begins or stops patching for one (WU-58, WU-127).
     WeakensDefender,
     /// The request creates an enrollment token; revoking one needs no step-up.
     CreatesToken,
-    /// The change is to a tag and weakens a Defender policy (MT-63).
+    /// The change is to a tag, and weakens a Defender policy (MT-63) or begins or stops patching (WU-127).
     TagChangeWeakensDefender,
     /// The change turns signed-script mode off or technician terminals on, or changes the root key or the list of
     /// keys that may sign (MT-71, MT-163).
     LoosensTenantSetting,
-    /// The change is to a global script, or to a global policy in a way that weakens Defender.
+    /// The change is to a global script, or to a global policy in a way that weakens Defender or
+    /// can begin or stop patching (WU-127).
     GlobalScriptOrWeakerPolicy,
     /// The change is to how operators sign in (MT-71).
     ChangesSignIn,
@@ -58,13 +59,17 @@ impl Condition {
             Self::JobATechnicianCouldStart => "for a job a technician could have started",
             Self::ScriptApprovedForTechnicians => "where it is approved for technicians",
             Self::TenantAllowsTechnicianTerminals => "where the tenant allows it (MT-68)",
-            Self::WeakensDefender => "when it weakens Defender (MT-63)",
+            Self::WeakensDefender => "when it weakens Defender (MT-63) or changes patching (WU-127)",
             Self::CreatesToken => "to create",
-            Self::TagChangeWeakensDefender => "for a tag, when it weakens Defender (MT-63)",
+            Self::TagChangeWeakensDefender => {
+                "for a tag, when it weakens Defender (MT-63) or changes patching (WU-127)"
+            }
             Self::LoosensTenantSetting => {
                 "when it turns signed-script mode off or technician terminals on, or changes who may sign (MT-71)"
             }
-            Self::GlobalScriptOrWeakerPolicy => "for a script (MT-71); for a policy when it weakens Defender (MT-63)",
+            Self::GlobalScriptOrWeakerPolicy => {
+                "for a script (MT-71); for a policy when it weakens Defender (MT-63) or changes patching (WU-127)"
+            }
             Self::ChangesSignIn => "for how operators sign in (MT-71)",
         }
     }

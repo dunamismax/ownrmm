@@ -22,7 +22,7 @@ use ownrmm_proto::policy::{
 
 use crate::CompileError;
 use crate::fold::{FoldMode, SetGrowth, fold_choice, fold_graded, fold_map_graded, fold_map_set, fold_set};
-use crate::updates::{WindowsUpdateInput, compile_windows_update};
+use crate::updates::{WindowsUpdateInput, fold_windows_update};
 
 /// Compiled-in Defender built-in defaults for one baseline version (`MT-86`, `MT-121`, `DF-61`).
 ///
@@ -245,6 +245,39 @@ impl CompiledPolicy {
     }
 }
 
+/// A compiled policy for every device that has the same input but for its identifier. Such devices get the same document but
+/// for its member `device_id`, so nothing has to be folded again for each of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedPolicy {
+    bytes: Vec<u8>,
+    /// Where the identifier stands.
+    at: usize,
+}
+
+impl SharedPolicy {
+    /// `None` if the device's identifier stands anywhere else in the document too, as it does with a policy or a decision
+    /// for that one device.
+    #[must_use]
+    pub fn of(policy: &CompiledPolicy) -> Option<Self> {
+        let own = policy.document.device_id.as_str().as_bytes();
+        let mut found = policy.canonical_bytes.windows(own.len()).enumerate().filter(|(_, text)| *text == own);
+        let (Some((at, _)), None) = (found.next(), found.next()) else { return None };
+        Some(Self { bytes: policy.canonical_bytes.clone(), at })
+    }
+
+    /// The canonical bytes for a device, and their hash.
+    #[must_use]
+    pub fn for_device(&self, device_id: &Id) -> (Vec<u8>, Sha256Hex) {
+        let mut bytes = self.bytes.clone();
+        // Every identifier has the same length.
+        for (byte, own) in bytes.iter_mut().skip(self.at).zip(device_id.as_str().bytes()) {
+            *byte = own;
+        }
+        let sha256 = Sha256Hex::of(&bytes);
+        (bytes, sha256)
+    }
+}
+
 /// Compiles the Defender family (`schema 1.0`) for one device using [`DefenderBuiltins::v1`] defaults
 /// (`PR-168` to `PR-172`, `MT-85`).
 ///
@@ -306,8 +339,9 @@ pub fn compile_for_device_with_builtins(
     compile_families(input, None, supported_schemas, builtins)
 }
 
-/// Compiles every family of one device's policy (`PR-95`, `PR-168`, `PR-194`). A family that the agent did not list is
-/// left out, and its input is still checked.
+/// Compiles every family of one device's policy (`PR-95`, `PR-168`, `PR-194`). A family that the agent did not list is left
+/// out. The input of `windows_update` is then not looked at, so nothing in it can keep such a device from its Defender policy
+/// (`MT-186`, item 1).
 ///
 /// # Errors
 ///
@@ -318,48 +352,57 @@ pub fn compile_families(
     supported_schemas: &BTreeMap<String, u16>,
     builtins: &DefenderBuiltins,
 ) -> Result<CompiledPolicy, CompileError> {
+    let document = assemble(input, updates, supported_schemas, builtins, Sets::Bounded)?;
+    let canonical_bytes =
+        document.encode_canonical().map_err(|_| CompileError::DocumentTooLarge { limit: POLICY_BYTES })?;
+    let sha256 = Sha256Hex::of(&canonical_bytes);
+    Ok(CompiledPolicy { document, canonical_bytes, sha256 })
+}
+
+/// Whether a set past its limit is an error (`MT-55`, `WU-97`), or is only measured (`WU-126`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sets {
+    Bounded,
+    Unbounded,
+}
+
+/// The document of [`compile_families`], however long it is.
+pub(crate) fn assemble(
+    input: &DefenderCompileInput,
+    updates: Option<&WindowsUpdateInput>,
+    supported_schemas: &BTreeMap<String, u16>,
+    builtins: &DefenderBuiltins,
+    sets: Sets,
+) -> Result<CompiledPolicyDocument, CompileError> {
+    let lists = |family: &str, major: u16| supported_schemas.get(family).is_some_and(|listed| *listed >= major);
     let (builtin_source, ordered) = validate_and_order_layers(input, builtins)?;
-
-    let include_defender = supported_schemas.get(DEFENDER_FAMILY).copied().unwrap_or(0) >= DEFENDER_SCHEMA_V1_0.major;
-
     let mut sources = Vec::new();
     let mut families = BTreeMap::new();
-
-    if include_defender {
+    if lists(DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0.major) {
         sources.push(PolicySource { family: DEFENDER_FAMILY.to_owned(), provenance: builtin_source.clone() });
         for layer in &ordered {
             sources.push(PolicySource { family: DEFENDER_FAMILY.to_owned(), provenance: layer.source.clone() });
         }
-        let settings = fold_defender_settings(&builtin_source, builtins, &ordered, FoldMode::EnforceLocks)?;
+        let settings = fold_defender_settings(&builtin_source, builtins, &ordered, FoldMode::EnforceLocks, sets)?;
         families.insert(
             DEFENDER_FAMILY.to_owned(),
             CompiledFamily::Defender { schema_version: DEFENDER_SCHEMA_V1_0, settings },
         );
     }
-
-    if let Some(updates) = updates {
-        let (settings, provenance) = compile_windows_update(&input.device_id, updates, FoldMode::EnforceLocks)?;
-        let wanted = WINDOWS_UPDATE_SCHEMA_V1_0;
-        if supported_schemas.get(WINDOWS_UPDATE_FAMILY).is_some_and(|major| *major >= wanted.major) {
-            let family = WINDOWS_UPDATE_FAMILY.to_owned();
-            sources
-                .extend(provenance.into_iter().map(|provenance| PolicySource { family: family.clone(), provenance }));
-            families.insert(family, CompiledFamily::WindowsUpdate { schema_version: wanted, settings });
-        }
+    if let Some(updates) = updates
+        && lists(WINDOWS_UPDATE_FAMILY, WINDOWS_UPDATE_SCHEMA_V1_0.major)
+    {
+        let (settings, provenance) = fold_windows_update(&input.device_id, updates, FoldMode::EnforceLocks, sets)?;
+        let family = WINDOWS_UPDATE_FAMILY.to_owned();
+        sources.extend(provenance.into_iter().map(|provenance| PolicySource { family: family.clone(), provenance }));
+        families.insert(family, CompiledFamily::WindowsUpdate { schema_version: WINDOWS_UPDATE_SCHEMA_V1_0, settings });
     }
-
-    let document = CompiledPolicyDocument {
+    Ok(CompiledPolicyDocument {
         format_version: POLICY_DOCUMENT_FORMAT_V1,
         device_id: input.device_id.clone(),
         sources,
         families,
-    };
-
-    let canonical_bytes =
-        document.encode_canonical().map_err(|_| CompileError::DocumentTooLarge { limit: POLICY_BYTES })?;
-    let sha256 = Sha256Hex::of(&canonical_bytes);
-
-    Ok(CompiledPolicy { document, canonical_bytes, sha256 })
+    })
 }
 
 /// Folds the exact same validated Defender cascade with locks ignored (`MT-63`, `MT-96`, `PR-169` item 4).
@@ -386,7 +429,7 @@ pub fn compile_defender_unblocked_with_builtins(
     builtins: &DefenderBuiltins,
 ) -> Result<Box<CompiledDefenderSettings>, CompileError> {
     let (builtin_source, ordered) = validate_and_order_layers(input, builtins)?;
-    fold_defender_settings(&builtin_source, builtins, &ordered, FoldMode::IgnoreLocks)
+    fold_defender_settings(&builtin_source, builtins, &ordered, FoldMode::IgnoreLocks, Sets::Bounded)
 }
 
 fn validate_and_order_layers<'a>(
@@ -473,7 +516,9 @@ fn fold_defender_settings(
     builtins: &DefenderBuiltins,
     ordered: &[&DefenderLayer],
     mode: FoldMode,
+    sets: Sets,
 ) -> Result<Box<CompiledDefenderSettings>, CompileError> {
+    let most_exclusions = if sets == Sets::Bounded { MAX_EFFECTIVE_EXCLUSIONS } else { usize::MAX };
     let asc = |a: &u64, b: &u64| a.cmp(b);
     let desc = |a: &u64, b: &u64| b.cmp(a);
 
@@ -566,7 +611,7 @@ fn fold_defender_settings(
             SetGrowth::LargerIsWeaker,
             DEFENDER_FAMILY,
             "asr_exclusions",
-            MAX_EFFECTIVE_EXCLUSIONS,
+            most_exclusions,
             mode,
         )?,
         asr_rule_exclusions: fold_map_set(
@@ -574,7 +619,7 @@ fn fold_defender_settings(
             SetGrowth::LargerIsWeaker,
             DEFENDER_FAMILY,
             "asr_rule_exclusions",
-            MAX_EFFECTIVE_EXCLUSIONS,
+            most_exclusions,
             mode,
         )?,
         exclusion_paths: fold_set(
@@ -582,7 +627,7 @@ fn fold_defender_settings(
             SetGrowth::LargerIsWeaker,
             DEFENDER_FAMILY,
             "exclusion_paths",
-            MAX_EFFECTIVE_EXCLUSIONS,
+            most_exclusions,
             mode,
         )?,
         exclusion_extensions: fold_set(
@@ -590,7 +635,7 @@ fn fold_defender_settings(
             SetGrowth::LargerIsWeaker,
             DEFENDER_FAMILY,
             "exclusion_extensions",
-            MAX_EFFECTIVE_EXCLUSIONS,
+            most_exclusions,
             mode,
         )?,
         exclusion_processes: fold_set(
@@ -598,7 +643,7 @@ fn fold_defender_settings(
             SetGrowth::LargerIsWeaker,
             DEFENDER_FAMILY,
             "exclusion_processes",
-            MAX_EFFECTIVE_EXCLUSIONS,
+            most_exclusions,
             mode,
         )?,
         exclusion_ip_addresses: fold_set(
@@ -606,7 +651,7 @@ fn fold_defender_settings(
             SetGrowth::LargerIsWeaker,
             DEFENDER_FAMILY,
             "exclusion_ip_addresses",
-            MAX_EFFECTIVE_EXCLUSIONS,
+            most_exclusions,
             mode,
         )?,
         remove_unlisted_exclusions: fold_graded(

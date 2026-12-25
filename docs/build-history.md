@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P3.2b2` closed on 2026-12-25
+
+- [x] **P3.2b2 · Compile and deliver both families** · Track P, D, S · Depends on: P3.2b1 (closed)
+  - Spec: WU-58, WU-119, WU-126, WU-127 in `spec/patching.md`; PR-95, PR-194; MT-63, MT-96, MT-114 to MT-122, MT-186. Touches: policy API, recompiler, channel, authorization.
+  - [x] The policy, assignment, placement, tag and global routes take `windows_update`. The intended device gets the effective version, a foreign device gets none, and a device that does not list the family gets the bytes it gets today. *Evidence:* `crates/ownrmm-server/src/tests/update_policies.rs`: three connected agents in two tenants (`mt_186_the_intended_device_gets_the_family_and_neither_a_foreign_nor_an_old_one_does`), and the bytes for an old agent against a hash taken from the server before this step (`mt_186_an_old_agent_gets_the_bytes_that_it_got_before_the_family_existed`).
+  - [x] A change that alters `enforcement_mode` for any device, or for an empty target, needs step-up in either direction, and saving a policy returns the warnings of `WU-119`. *Evidence:* four tests `wu_127_*` (12 kinds of change are refused with an old proof and taken with a fresh one, and the global document too) and `wu_119_*`.
+  - [x] A change of a tag compiles its devices also when only a decision is set there. A test fails if the global decisions are read before the global version. *Evidence:* `mt_186_a_change_of_a_tag_with_only_a_decision_compiles_its_devices`, and `mt_186_the_global_version_is_never_newer_than_what_is_read_with_it` in `ownrmm-db`. Each was seen to fail with its correction taken out.
+  - Note (from `P3.2b1`): measure how long a commit holds the tenant's row at 2,500 PCs. Change the cells of the permission table and `authz.rs` in one commit (MT-186, item 5). `compile_families` still compiles the family before it asks whether the agent lists it (MT-186, item 1).
+  - Evidence: gate on a Mac with PostgreSQL 18.7, on a copy of `623347d` with only this step's 50 files: 1,869 workspace tests passed, 0 failed, 11 ignored; 324 of `ownrmm-proto` with all features; 194 web tests and 88 in Chromium; 102 in Chromium against the real server; clippy, the Windows clippy check, the workspace rules, the fixtures and the stored queries pass. `main` then moved only in `BUILD.md` and `installer/windows/msi/lifecycle.ps1`, and by their dates none of the 50 files was written after the gate began, so the results stand. Format, workspace rules, stored queries and `types.ts` were checked again before the commit. No decoder of an agent's bytes changed, so nothing was fuzzed.
+  - Evidence: the time a commit holds the tenant's row at 2,500 PCs (release build on the Mac, load average 3 to 5): 0.39 to 0.44 s for a change of either family, and 1.9 to 2.1 s where each PC has the 384 decisions that `WU-126` allows. With `lz4` for the stored documents that worst case is 1.2 to 1.5 s, which `P3.2b3` brings.
+  - Read by an independent reader (Q-87), and the corrections by the same one: 0 critical, 4 major and 11 minor problems (`spec/patching.md`, section 20). **The last corrections were tested and not read again**; the reader of `P3.2b3` gets them too.
+  - **Nothing ran on Windows.** The Windows check only compiles. No migration. `Deploy: N/A`.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P3.2b2`)
+
+**2026-12-25 · Tracks O, S · Deployed `ownrmm-server` `6c0b2d5` with migrations `0020` to `0027`.** It replaced `6a775dd`.
+
+- Live now: the server's side of signed scripts (what is built of `P4.6`), of the Windows Update reports (`P3.1b`) and of the agent's releases (`P4.5s`). A deploy installs the unit as well, and the release downloads have their own limit in Caddy. [The runbook](../deploy/README.md#upgrade-candidate-and-fencing-flow) has the record.
+- Checked: the health page, 27 migrations, 3 audit chains without a break, the console and the new routes through the proxy, 40 release requests in a row, and a first frame on the agent channel. No error in the log and no restart. All other sites on the host answer as before, and the backup's coverage check finds no gap.
+- **Not seen live:** an agent that reconnects, because the four lab PCs have been offline since 2026-12-16, and an operator who signs in. Tests prove both.
+- Raised no question. **Next:** `P4.5c`, then `P4.5d`.
+
 ## `P4.5c1` closed on 2026-12-25
 
 `P4.5c` was split in two, and no word of its criteria was lost: both belong to this part. `P4.5c2` has what the package does beside an update (PK-25 to PK-27).

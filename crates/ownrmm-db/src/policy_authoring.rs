@@ -136,19 +136,6 @@ pub struct DeletedTag {
     pub decisions_ended: u64,
 }
 
-/// Complete tenant Defender cascade state loaded once under an exclusive tenant lock or read snapshot (`MT-117`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TenantDefenderState {
-    /// `tenants.policy_revision`.
-    pub policy_revision: u64,
-    /// All Defender policies in this tenant keyed by `policy_id`.
-    pub policies: BTreeMap<Id, PolicyRow>,
-    /// All Defender assignments in this tenant ordered by `id ASC`.
-    pub assignments: Vec<PolicyAssignmentRow>,
-    /// All tags in this tenant keyed by `tag_id`.
-    pub tags: BTreeMap<Id, TagRow>,
-}
-
 /// Active device metadata needed to compile Defender cascades and persist `compiled_policies` (`MT-117`, `MT-119`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveDevicePolicyInput {
@@ -342,136 +329,6 @@ impl TenantTx {
         .fetch_one(&mut *self.tx)
         .await?;
         convert::unsigned(rev)
-    }
-
-    /// Reads `app.platform_state` and `app.global_policies` for `family` in a **single** SQL statement so both
-    /// share one MVCC snapshot under `READ COMMITTED` (`MT-95`, `MT-117`, `P1.2s`).
-    ///
-    /// # Errors
-    ///
-    /// A database or conversion error.
-    pub async fn load_global_policy_snapshot(&mut self, family: &str) -> Result<GlobalPolicySnapshot, Error> {
-        let row = sqlx::query!(
-            r#"SELECT s.global_policy_version,
-                      s.builtin_policy_version,
-                      g.id AS "policy_id?",
-                      g.family AS "policy_family?",
-                      g.version AS "policy_version?",
-                      g.document::text AS "document_json?",
-                      g.updated_by AS "updated_by?",
-                      (extract(epoch FROM g.updated_at) * 1000)::bigint AS "updated_ms?"
-               FROM app.platform_state AS s
-               LEFT JOIN app.global_policies AS g ON g.family = $1
-               WHERE s.singleton"#,
-            family,
-        )
-        .fetch_one(&mut *self.tx)
-        .await?;
-
-        let global_policy_version = convert::unsigned(row.global_policy_version)?;
-        let builtin_policy_version = convert::unsigned(row.builtin_policy_version)?;
-        let policy = match (
-            row.policy_id,
-            row.policy_family,
-            row.policy_version,
-            row.document_json,
-            row.updated_by,
-            row.updated_ms,
-        ) {
-            (Some(id), Some(fam), Some(ver), Some(doc), Some(by), Some(ms)) => Some(GlobalPolicyRow {
-                id: convert::id(id),
-                family: fam,
-                version: convert::unsigned(ver)?,
-                document_json: doc,
-                updated_by: convert::id(by),
-                updated_ms: convert::unsigned(ms)?,
-            }),
-            _ => None,
-        };
-        Ok(GlobalPolicySnapshot { global_policy_version, builtin_policy_version, policy })
-    }
-
-    /// Loads this tenant's complete Defender policy state (`policy_revision`, policies, assignments, and tags)
-    /// inside the current transaction (`MT-117`).
-    ///
-    /// # Errors
-    ///
-    /// A database or stored-data decoding error.
-    pub async fn load_tenant_defender_state(&mut self) -> Result<TenantDefenderState, Error> {
-        let policy_revision = self.tenant_policy_revision().await?;
-
-        let policy_rows = sqlx::query!(
-            r#"SELECT id, family, name, version, document::text AS "document_json!",
-                      updated_by, (extract(epoch FROM updated_at) * 1000)::bigint AS "updated_ms!"
-               FROM app.policies
-               WHERE tenant_id = $1 AND family = 'defender'
-               ORDER BY id ASC"#,
-            self.tenant,
-        )
-        .fetch_all(&mut *self.tx)
-        .await?;
-
-        let mut policies = BTreeMap::new();
-        for row in policy_rows {
-            let id = convert::id(row.id);
-            policies.insert(
-                id.clone(),
-                PolicyRow {
-                    id,
-                    family: row.family,
-                    name: row.name,
-                    version: convert::unsigned(row.version)?,
-                    document_json: row.document_json,
-                    updated_by: convert::id(row.updated_by),
-                    updated_ms: convert::unsigned(row.updated_ms)?,
-                },
-            );
-        }
-
-        let assign_rows = sqlx::query!(
-            r#"SELECT id, policy_id, family, level, site_id, ring, tag_id, device_id,
-                      assigned_by, (extract(epoch FROM assigned_at) * 1000)::bigint AS "assigned_ms!"
-               FROM app.policy_assignments
-               WHERE tenant_id = $1 AND family = 'defender'
-               ORDER BY id ASC"#,
-            self.tenant,
-        )
-        .fetch_all(&mut *self.tx)
-        .await?;
-
-        let mut assignments = Vec::with_capacity(assign_rows.len());
-        for row in assign_rows {
-            let target = parse_policy_target(&row.level, row.site_id, row.ring.as_deref(), row.tag_id, row.device_id)?;
-            assignments.push(PolicyAssignmentRow {
-                id: convert::id(row.id),
-                policy_id: convert::id(row.policy_id),
-                family: row.family,
-                target,
-                assigned_by: convert::id(row.assigned_by),
-                assigned_ms: convert::unsigned(row.assigned_ms)?,
-            });
-        }
-
-        let tag_rows = sqlx::query!(
-            r#"SELECT id, name, priority, (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!"
-               FROM app.tags
-               WHERE tenant_id = $1
-               ORDER BY priority ASC"#,
-            self.tenant,
-        )
-        .fetch_all(&mut *self.tx)
-        .await?;
-
-        let mut tags = BTreeMap::new();
-        for row in tag_rows {
-            let id = convert::id(row.id);
-            tags.insert(
-                id.clone(),
-                TagRow { id, name: row.name, priority: row.priority, created_ms: convert::unsigned(row.created_ms)? },
-            );
-        }
-
-        Ok(TenantDefenderState { policy_revision, policies, assignments, tags })
     }
 
     /// Paginated list of tenant policies ordered `(family ASC, name ASC)` (`MT-118`).
@@ -1442,7 +1299,7 @@ impl TenantTx {
         }))
     }
 
-    async fn read_tags_of_device(&mut self, device_uuid: Uuid) -> Result<Vec<TagRow>, Error> {
+    pub(crate) async fn read_tags_of_device(&mut self, device_uuid: Uuid) -> Result<Vec<TagRow>, Error> {
         let rows = sqlx::query!(
             r#"SELECT t.id, t.name, t.priority, (extract(epoch FROM t.created_at) * 1000)::bigint AS "created_ms!"
                FROM app.device_tags AS dt

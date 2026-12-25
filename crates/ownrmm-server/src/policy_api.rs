@@ -11,35 +11,33 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::{
     ActiveDevicePolicyInput, AuditRecord, CreatedPolicy, CreatedTag, ErrorKind, GlobalPolicySnapshot, Hold,
-    PolicyAssignmentRow, PolicyRow, PolicyTarget, SaveCompiledPolicyInput, TagRow, TenantDefenderState, UpdatedPolicy,
-    UpdatedTag,
+    POLICY_FAMILIES, PolicyAssignmentRow, PolicyRow, PolicyTarget, SaveCompiledPolicyInput, TagRow, TenantPolicies,
+    UpdatedPolicy, UpdatedTag,
 };
 use ownrmm_policy::{
-    CompileError, CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, IMAGINED_DEVICE_ID_BYTES,
-    WeakeningKind, WeakeningPass, compare_defender_device_with_builtins, compare_defender_global_policy_with_builtins,
-    compare_defender_target_with_builtins, compile_defender_with_builtins, compile_for_device_with_builtins,
+    CompileError, WeakeningReport, compare_defender_global_policy_with_builtins, global_changes_patching,
 };
 use ownrmm_proto::api::{
     ApiPolicyTarget, AssignPolicyRequest, CreatePolicyRequest, CreateTagRequest, DeviceEffectivePolicy,
-    DevicePlacementInfo, DevicePlacementResponse, DevicePolicyPreview, DeviceRing, GlobalPolicyInfo,
-    GlobalPolicyPreviewFinding, GlobalPolicyPreviewResponse, GlobalPolicyUpdateResponse, POLICY_REQUEST_BYTES, Page,
-    PolicyAssignmentInfo, PolicyAssignmentResponse, PolicyCompileErrorKind, PolicyInfo, PolicyPreviewFinding,
-    PolicyPreviewRequest, PolicyPreviewResponse, PolicySummary, PolicyUpdateResponse, PolicyWeakeningKind,
-    PolicyWeakeningPass, PreviewGlobalPolicyRequest, SMALL_REQUEST_BYTES, TagInfo, TagUpdateResponse,
-    TargetPolicyPreview, UpdateDevicePlacementRequest, UpdateGlobalPolicyRequest, UpdatePolicyRequest,
-    UpdateTagRequest,
+    DevicePlacementInfo, DevicePlacementResponse, DeviceRing, GlobalPolicyInfo, GlobalPolicyPreviewFinding,
+    GlobalPolicyPreviewResponse, GlobalPolicyUpdateResponse, POLICY_REQUEST_BYTES, Page, PolicyAssignmentInfo,
+    PolicyAssignmentResponse, PolicyCompileErrorKind, PolicyInfo, PolicyPreviewRequest, PolicyPreviewResponse,
+    PolicySummary, PolicyUpdateResponse, PreviewGlobalPolicyRequest, SMALL_REQUEST_BYTES, TagInfo, TagUpdateResponse,
+    UpdateDevicePlacementRequest, UpdateGlobalPolicyRequest, UpdatePolicyRequest, UpdateTagRequest,
 };
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{Id, b64_decode, b64_encode, hex_encode};
 use ownrmm_proto::json::{MAX_INT, Value};
-use ownrmm_proto::policy::{DEFENDER_FAMILY, DefenderPolicyDocument};
+use ownrmm_proto::policy::DEFENDER_FAMILY;
 
 use crate::access::Granted;
 use crate::authz::{Action, Condition, Facts};
 use crate::entropy::new_id;
+use crate::policy_change::{Change, DeliveryCompile, Judged, Kind, Moved, findings_of, map_compile_err, takes_updates};
+use crate::policy_input::{GlobalLevel, PolicyDocument, Spot, TenantLevels, Unreadable, family_named};
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
-use crate::state::{AppState, Bounds, Listener, Shared};
+use crate::state::{AppState, Listener, Shared};
 use crate::tenants::is_entity_name;
 
 /// Path parameter naming a policy.
@@ -63,8 +61,8 @@ fn named_id(parameters: &RawPathParams, key: &str) -> Result<Id, Refusal> {
 
 fn named_global_family(parameters: &RawPathParams) -> Result<&'static str, Refusal> {
     match parameters.iter().find(|(name, _)| *name == FAMILY_PARAMETER).map(|(_, v)| v) {
-        Some(DEFENDER_FAMILY) => Ok(DEFENDER_FAMILY),
-        _ => Err(Refusal::NotFound),
+        Some(family) => family_named(family).ok_or(Refusal::NotFound),
+        None => Err(Refusal::NotFound),
     }
 }
 
@@ -165,39 +163,21 @@ pub(crate) fn audit_target_fields(target: &PolicyTarget) -> (&'static str, Value
     }
 }
 
-fn map_pass(pass: WeakeningPass) -> PolicyWeakeningPass {
-    match pass {
-        WeakeningPass::Effective => PolicyWeakeningPass::Effective,
-        WeakeningPass::LocksIgnored => PolicyWeakeningPass::LocksIgnored,
-        WeakeningPass::GlobalDocument => PolicyWeakeningPass::GlobalDocument,
-    }
+fn canonical_text(document: &PolicyDocument) -> Result<String, Refusal> {
+    document.canonical().ok_or(Refusal::BadRequest)
 }
 
-fn map_kind(kind: WeakeningKind) -> PolicyWeakeningKind {
-    match kind {
-        WeakeningKind::ValueWeakened => PolicyWeakeningKind::ValueWeakened,
-        WeakeningKind::BuiltinFloorToExplicit => PolicyWeakeningKind::BuiltinFloorToExplicit,
-        WeakeningKind::EnforcementScopeRelaxed => PolicyWeakeningKind::EnforcementScopeRelaxed,
-        WeakeningKind::ChoiceChanged => PolicyWeakeningKind::ChoiceChanged,
-        WeakeningKind::SetGainedMembers => PolicyWeakeningKind::SetGainedMembers,
-        WeakeningKind::LockRemoved => PolicyWeakeningKind::LockRemoved,
-        WeakeningKind::LockWeakened => PolicyWeakeningKind::LockWeakened,
-        WeakeningKind::LockScopeNarrowed => PolicyWeakeningKind::LockScopeNarrowed,
-        WeakeningKind::UnknownSettingChanged => PolicyWeakeningKind::UnknownSettingChanged,
-    }
+fn stored_document(family: &str, json: &str) -> Result<PolicyDocument, Refusal> {
+    PolicyDocument::from_stored(family, json).map_err(|Unreadable| Refusal::Internal)
 }
 
-fn doc_to_serde(doc: &DefenderPolicyDocument) -> serde_json::Value {
-    doc.to_json_value().into()
+fn requested_document(family: &str, value: &serde_json::Value) -> Result<PolicyDocument, Refusal> {
+    PolicyDocument::from_request(family, value).ok_or(Refusal::BadRequest)
 }
 
-fn doc_to_canonical_string(doc: &DefenderPolicyDocument) -> Result<String, Refusal> {
-    let bytes = doc.encode_canonical().map_err(|_| Refusal::BadRequest)?;
-    String::from_utf8(bytes).map_err(|_| Refusal::Internal)
-}
-
-fn parse_stored_defender(json_text: &str) -> Result<DefenderPolicyDocument, Refusal> {
-    DefenderPolicyDocument::decode(json_text.as_bytes()).map_err(|_| Refusal::Internal)
+/// Whether a document could be one of some family, before anything is locked to learn of which.
+fn is_a_document(value: &serde_json::Value) -> bool {
+    POLICY_FAMILIES.iter().any(|family| PolicyDocument::from_request(family, value).is_some())
 }
 
 fn tag_info(row: TagRow) -> TagInfo {
@@ -205,16 +185,17 @@ fn tag_info(row: TagRow) -> TagInfo {
 }
 
 fn policy_info(row: PolicyRow, tenant_revision: u64) -> Result<PolicyInfo, Refusal> {
-    let doc = parse_stored_defender(&row.document_json)?;
+    let doc = stored_document(&row.family, &row.document_json)?;
     Ok(PolicyInfo {
         id: row.id,
         family: row.family,
         name: row.name,
         version: row.version,
-        document: doc_to_serde(&doc),
+        document: doc.to_serde(),
         updated_by: row.updated_by,
         updated_ms: row.updated_ms,
         tenant_revision,
+        warnings: doc.warnings_alone(),
     })
 }
 
@@ -232,16 +213,17 @@ fn assignment_info(row: PolicyAssignmentRow) -> PolicyAssignmentInfo {
 fn global_policy_info(family: &str, snap: &GlobalPolicySnapshot) -> Result<GlobalPolicyInfo, Refusal> {
     match &snap.policy {
         Some(row) => {
-            let doc = parse_stored_defender(&row.document_json)?;
+            let doc = stored_document(&row.family, &row.document_json)?;
             Ok(GlobalPolicyInfo {
                 id: Some(row.id.clone()),
                 family: row.family.clone(),
                 version: row.version,
                 global_policy_version: snap.global_policy_version,
                 builtin_policy_version: snap.builtin_policy_version,
-                document: doc_to_serde(&doc),
+                document: doc.to_serde(),
                 updated_by: Some(row.updated_by.clone()),
                 updated_ms: Some(row.updated_ms),
+                warnings: doc.warnings_alone(),
             })
         }
         None => Ok(GlobalPolicyInfo {
@@ -253,6 +235,7 @@ fn global_policy_info(family: &str, snap: &GlobalPolicySnapshot) -> Result<Globa
             document: serde_json::Value::Object(serde_json::Map::new()),
             updated_by: None,
             updated_ms: None,
+            warnings: Vec::new(),
         }),
     }
 }
@@ -305,344 +288,55 @@ fn check_builtin_version(state: &Shared, db_builtin_version: u64) -> Result<(), 
     Err(Refusal::Unavailable)
 }
 
-#[derive(Clone)]
-struct ParsedGlobalSnapshot {
-    global_policy_version: u64,
-    builtin_policy_version: u64,
-    builtins: DefenderBuiltins,
-    defender: Option<(Id, u64, DefenderPolicyDocument)>,
+/// Reads the `global` level of every family (`MT-117`, item 3).
+async fn load_global(tx: &mut ownrmm_db::TenantTx, state: &Shared) -> Result<GlobalLevel, Refusal> {
+    let rows = tx.load_global_policies(&POLICY_FAMILIES).await.map_err(|error| database_refusal(state, &error))?;
+    check_builtin_version(state, rows.builtin_policy_version)?;
+    GlobalLevel::read(&rows).map_err(|Unreadable| Refusal::Internal)
 }
 
-impl ParsedGlobalSnapshot {
-    fn from_raw(state: &Shared, raw: &GlobalPolicySnapshot) -> Result<Self, Refusal> {
-        check_builtin_version(state, raw.builtin_policy_version)?;
-        let defender = match &raw.policy {
-            Some(row) => Some((row.id.clone(), row.version, parse_stored_defender(&row.document_json)?)),
-            None => None,
-        };
-        Ok(Self {
-            global_policy_version: raw.global_policy_version,
-            builtin_policy_version: raw.builtin_policy_version,
-            builtins: state.builtins.clone(),
-            defender,
-        })
-    }
+/// The target of a change of a tag, if anything of any family is set at that tag (`MT-186`, item 4).
+fn targets_of_tag(levels: &TenantLevels, tag_id: &Id) -> Vec<PolicyTarget> {
+    let target = PolicyTarget::Tag(tag_id.clone());
+    if levels.has_any_at(&target) { vec![target] } else { Vec::new() }
 }
 
-#[derive(Clone)]
-struct ParsedTenantState {
-    policies: BTreeMap<Id, (u64, DefenderPolicyDocument)>,
-    assignments: Vec<(PolicyTarget, Id)>,
-    tags: BTreeMap<Id, i32>,
+fn read_levels(tenant_id: &Id, rows: &TenantPolicies) -> Result<TenantLevels, Refusal> {
+    TenantLevels::read(tenant_id, rows).map_err(|Unreadable| Refusal::Internal)
 }
 
-impl ParsedTenantState {
-    fn from_raw(raw: &TenantDefenderState) -> Result<Self, Refusal> {
-        let mut policies = BTreeMap::new();
-        for (id, row) in &raw.policies {
-            policies.insert(id.clone(), (row.version, parse_stored_defender(&row.document_json)?));
-        }
-        let assignments = raw.assignments.iter().map(|a| (a.target.clone(), a.policy_id.clone())).collect();
-        let tags = raw.tags.iter().map(|(id, row)| (id.clone(), row.priority)).collect();
-        Ok(Self { policies, assignments, tags })
-    }
-
-    fn policy_for(&self, target: &PolicyTarget) -> Option<(&Id, u64, &DefenderPolicyDocument)> {
-        let (_, policy_id) = self.assignments.iter().find(|(t, _)| t == target)?;
-        let (ver, doc) = self.policies.get(policy_id)?;
-        Some((policy_id, *ver, doc))
-    }
-
-    fn build_device_input(
-        &self,
-        tenant_id: &Id,
-        global: &ParsedGlobalSnapshot,
-        device_id: &Id,
-        site_id: &Id,
-        ring: DeviceRing,
-        tag_ids: &[Id],
-    ) -> DefenderCompileInput {
-        let mut layers = Vec::new();
-        if let Some((pid, ver, doc)) = &global.defender {
-            layers.push(DefenderLayer::global(pid.clone(), *ver, doc.clone()));
-        }
-        if let Some((pid, ver, doc)) = self.policy_for(&PolicyTarget::Tenant) {
-            layers.push(DefenderLayer::tenant(tenant_id, pid.clone(), ver, doc.clone()));
-        }
-        if let Some((pid, ver, doc)) = self.policy_for(&PolicyTarget::Site(site_id.clone())) {
-            layers.push(DefenderLayer::site(site_id, pid.clone(), ver, doc.clone()));
-        }
-        if let Some((pid, ver, doc)) = self.policy_for(&PolicyTarget::Ring(ring)) {
-            layers.push(DefenderLayer::ring(ring, pid.clone(), ver, doc.clone()));
-        }
-        for tag_id in tag_ids {
-            if let Some(&priority) = self.tags.get(tag_id)
-                && let Some((pid, ver, doc)) = self.policy_for(&PolicyTarget::Tag(tag_id.clone()))
-            {
-                layers.push(DefenderLayer::tag(tag_id, priority, pid.clone(), ver, doc.clone()));
-            }
-        }
-        if let Some((pid, ver, doc)) = self.policy_for(&PolicyTarget::Device(device_id.clone())) {
-            layers.push(DefenderLayer::device(device_id, pid.clone(), ver, doc.clone()));
-        }
-        DefenderCompileInput { device_id: device_id.clone(), builtin_version: global.builtin_policy_version, layers }
-    }
-
-    fn build_target_layers(
-        &self,
-        tenant_id: &Id,
-        global: &ParsedGlobalSnapshot,
-        target: &PolicyTarget,
-    ) -> (Id, Vec<DefenderLayer>) {
-        let mut layers = Vec::new();
-        if let Some((pid, ver, doc)) = &global.defender {
-            layers.push(DefenderLayer::global(pid.clone(), *ver, doc.clone()));
-        }
-        if let Some((pid, ver, doc)) = self.policy_for(&PolicyTarget::Tenant) {
-            layers.push(DefenderLayer::tenant(tenant_id, pid.clone(), ver, doc.clone()));
-        }
-        let dev_id = match target {
-            PolicyTarget::Tenant => Id::from_bytes(IMAGINED_DEVICE_ID_BYTES),
-            PolicyTarget::Site(site_id) => {
-                if let Some((pid, ver, doc)) = self.policy_for(target) {
-                    layers.push(DefenderLayer::site(site_id, pid.clone(), ver, doc.clone()));
-                }
-                Id::from_bytes(IMAGINED_DEVICE_ID_BYTES)
-            }
-            PolicyTarget::Ring(ring) => {
-                if let Some((pid, ver, doc)) = self.policy_for(target) {
-                    layers.push(DefenderLayer::ring(*ring, pid.clone(), ver, doc.clone()));
-                }
-                Id::from_bytes(IMAGINED_DEVICE_ID_BYTES)
-            }
-            PolicyTarget::Tag(tag_id) => {
-                if let Some(&priority) = self.tags.get(tag_id)
-                    && let Some((pid, ver, doc)) = self.policy_for(target)
-                {
-                    layers.push(DefenderLayer::tag(tag_id, priority, pid.clone(), ver, doc.clone()));
-                }
-                Id::from_bytes(IMAGINED_DEVICE_ID_BYTES)
-            }
-            PolicyTarget::Device(device_id) => {
-                if let Some((pid, ver, doc)) = self.policy_for(target) {
-                    layers.push(DefenderLayer::device(device_id, pid.clone(), ver, doc.clone()));
-                }
-                device_id.clone()
-            }
-        };
-        (dev_id, layers)
-    }
+/// The targets of a policy's assignments.
+fn targets_of(rows: &TenantPolicies, policy_id: &Id) -> Vec<PolicyTarget> {
+    rows.assignments.iter().filter(|a| a.policy_id == *policy_id).map(|a| a.target.clone()).collect()
 }
 
-fn device_matches_target(dev: &ActiveDevicePolicyInput, tags: &[Id], target: &PolicyTarget) -> bool {
-    match target {
-        PolicyTarget::Tenant => true,
-        PolicyTarget::Site(site_id) => &dev.site_id == site_id,
-        PolicyTarget::Ring(ring) => dev.ring == *ring,
-        PolicyTarget::Tag(tag_id) => tags.contains(tag_id),
-        PolicyTarget::Device(device_id) => &dev.device_id == device_id,
-    }
+/// The active devices at `targets`, with the tags of each. A commit locks them (`MT-119`), and a preview only reads.
+async fn reached(
+    tx: &mut ownrmm_db::TenantTx,
+    targets: &[PolicyTarget],
+    is_preview: bool,
+    state: &Shared,
+) -> Result<(Vec<ActiveDevicePolicyInput>, BTreeMap<Id, Vec<Id>>), Refusal> {
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let devices = if is_preview {
+        tx.read_active_devices_for_targets(targets).await.map_err(failed)?
+    } else {
+        tx.lock_active_devices_for_targets(targets).await.map_err(failed)?
+    };
+    let ids: Vec<Id> = devices.iter().map(|device| device.device_id.clone()).collect();
+    let tags = tx.device_tags_for_devices(&ids).await.map_err(failed)?;
+    Ok((devices, tags))
 }
 
-struct DeliveryCompile {
-    device_id: Id,
-    compiled: CompiledPolicy,
-    unsupported_families: Vec<String>,
-}
-
-struct EvaluatedChange {
-    weakens_defender: bool,
-    affected_device_count: u64,
-    changed_device_count: u64,
-    weakened_device_count: u64,
-    empty_target_evaluated: bool,
-    empty_target_weakened: bool,
-    findings: Vec<PolicyPreviewFinding>,
-    findings_truncated: bool,
-    sample_devices: Vec<DevicePolicyPreview>,
-    sample_devices_truncated: bool,
-    target_previews: Vec<TargetPolicyPreview>,
-    target_previews_truncated: bool,
-    delivery_compiles: Vec<DeliveryCompile>,
-}
-
-fn map_compile_err(err: CompileError) -> Refusal {
-    match err {
-        CompileError::SetLimitExceeded { .. } | CompileError::DocumentTooLarge { .. } => Refusal::Conflict,
-        _ => Refusal::Internal,
-    }
-}
-
-#[expect(clippy::too_many_arguments, reason = "pure evaluation helper shared between preview and commit")]
-fn evaluate_tenant_change(
-    tenant_id: &Id,
-    global: &ParsedGlobalSnapshot,
-    before_state: &ParsedTenantState,
-    after_state: &ParsedTenantState,
-    affected_devices: &[ActiveDevicePolicyInput],
-    before_device_tags: &BTreeMap<Id, Vec<Id>>,
-    placement_override: Option<(&Id, &Id, DeviceRing, &[Id])>,
-    affected_targets: &[PolicyTarget],
-    build_preview: bool,
-    bounds: &Bounds,
-) -> Result<EvaluatedChange, Refusal> {
-    let mut findings_map: BTreeMap<(String, PolicyWeakeningPass, PolicyWeakeningKind), (u64, bool)> = BTreeMap::new();
-    let mut changed_device_count: u64 = 0;
-    let mut weakened_device_count: u64 = 0;
-    let mut sample_devices = Vec::new();
-    let mut sample_devices_truncated = false;
-    let mut delivery_compiles = Vec::with_capacity(if build_preview { 0 } else { affected_devices.len() });
-
-    for dev in affected_devices {
-        let before_tags = before_device_tags.get(&dev.device_id).map_or(&[][..], Vec::as_slice);
-        let (after_site, after_ring, after_tags) = match placement_override {
-            Some((ov_dev, ov_site, ov_ring, ov_tags)) if ov_dev == &dev.device_id => (ov_site, ov_ring, ov_tags),
-            _ => (&dev.site_id, dev.ring, before_tags),
-        };
-
-        let before_input =
-            before_state.build_device_input(tenant_id, global, &dev.device_id, &dev.site_id, dev.ring, before_tags);
-        let after_input =
-            after_state.build_device_input(tenant_id, global, &dev.device_id, after_site, after_ring, after_tags);
-
-        let cmp = compare_defender_device_with_builtins(&before_input, &after_input, &global.builtins)
-            .map_err(map_compile_err)?;
-        let hash_changed = cmp.before_sha256.as_ref() != Some(&cmp.after.sha256);
-        let weakens = cmp.report.is_weakening();
-        if hash_changed {
-            changed_device_count += 1;
-        }
-        if weakens {
-            weakened_device_count += 1;
-            let mut seen_this_device = BTreeSet::new();
-            for f in &cmp.report.findings {
-                let key = (f.setting.clone(), map_pass(f.pass), map_kind(f.kind));
-                if seen_this_device.insert(key.clone()) {
-                    findings_map.entry(key).or_insert((0, false)).0 += 1;
-                }
-            }
-        }
-
-        if build_preview {
-            if sample_devices.len() < bounds.policy_preview_sample_devices_max {
-                sample_devices.push(DevicePolicyPreview {
-                    device_id: dev.device_id.clone(),
-                    before_sha256: cmp.before_sha256.map(|h| h.to_string()),
-                    after_sha256: cmp.after.sha256.to_string(),
-                    hash_changed,
-                    weakens,
-                    after_document: cmp.after.document.to_json_value().into(),
-                });
-            } else {
-                sample_devices_truncated = true;
-            }
-        } else {
-            let compiled = compile_for_device_with_builtins(&after_input, &dev.policy_schemas, &global.builtins)
-                .map_err(map_compile_err)?;
-            let mut unsupported_families = Vec::new();
-            if !compiled.document.families.contains_key(DEFENDER_FAMILY) {
-                unsupported_families.push(DEFENDER_FAMILY.to_owned());
-            }
-            delivery_compiles.push(DeliveryCompile {
-                device_id: dev.device_id.clone(),
-                compiled,
-                unsupported_families,
-            });
-        }
-    }
-
-    // Deduplicate and deterministically sort affected targets for target-baseline evaluation (`MT-117.3`).
-    let mut unique_targets: BTreeMap<ApiPolicyTarget, PolicyTarget> = BTreeMap::new();
-    for t in affected_targets {
-        unique_targets.insert(to_api_target(t), t.clone());
-    }
-
-    let mut empty_target_evaluated = false;
-    let mut empty_target_weakened = false;
-    let mut any_target_weakened = false;
-    let mut target_previews = Vec::new();
-    let mut target_previews_truncated = false;
-
-    for (api_target, target) in unique_targets {
-        let matched_any = affected_devices.iter().any(|dev| {
-            let tags = before_device_tags.get(&dev.device_id).map_or(&[][..], Vec::as_slice);
-            device_matches_target(dev, tags, &target)
-        });
-        let empty_scope = !matched_any;
-        // Skip synthetic target baseline ONLY for active `Device` targets (already evaluated in full above).
-        if matches!(target, PolicyTarget::Device(_)) && !empty_scope {
-            continue;
-        }
-        let (before_dev_id, before_layers) = before_state.build_target_layers(tenant_id, global, &target);
-        let (_after_dev_id, after_layers) = after_state.build_target_layers(tenant_id, global, &target);
-        let cmp = compare_defender_target_with_builtins(before_dev_id, before_layers, after_layers, &global.builtins)
-            .map_err(map_compile_err)?;
-        let hash_changed = cmp.before_sha256.as_ref() != Some(&cmp.after.sha256);
-        let weakens = cmp.report.is_weakening();
-        if empty_scope {
-            empty_target_evaluated = true;
-            if weakens {
-                empty_target_weakened = true;
-            }
-        }
-        if weakens {
-            any_target_weakened = true;
-            for f in &cmp.report.findings {
-                let key = (f.setting.clone(), map_pass(f.pass), map_kind(f.kind));
-                findings_map.entry(key).or_insert((0, false)).1 = true;
-            }
-        }
-        if build_preview {
-            if target_previews.len() < bounds.policy_preview_targets_max {
-                target_previews.push(TargetPolicyPreview {
-                    target: api_target,
-                    empty_scope,
-                    before_sha256: cmp.before_sha256.map(|h| h.to_string()),
-                    after_sha256: cmp.after.sha256.to_string(),
-                    hash_changed,
-                    weakens,
-                    after_document: cmp.after.document.to_json_value().into(),
-                });
-            } else {
-                target_previews_truncated = true;
-            }
-        }
-    }
-
-    let findings_truncated = findings_map.len() > bounds.policy_preview_findings_max;
-    let findings = findings_map
-        .into_iter()
-        .take(bounds.policy_preview_findings_max)
-        .map(|((setting, pass, kind), (device_count, includes_target_baseline))| PolicyPreviewFinding {
-            setting,
-            pass,
-            kind,
-            device_count,
-            includes_target_baseline,
-        })
-        .collect();
-
-    Ok(EvaluatedChange {
-        weakens_defender: weakened_device_count > 0 || any_target_weakened,
-        affected_device_count: u64::try_from(affected_devices.len()).unwrap_or(u64::MAX),
-        changed_device_count,
-        weakened_device_count,
-        empty_target_evaluated,
-        empty_target_weakened,
-        findings,
-        findings_truncated,
-        sample_devices,
-        sample_devices_truncated,
-        target_previews,
-        target_previews_truncated,
-        delivery_compiles,
-    })
+/// What the table is told about a judged change (`MT-63`, `WU-58`).
+fn facts_of(condition: Condition, holds: bool) -> Facts {
+    if holds { Facts::none().holds(condition) } else { Facts::none().rules_out(condition) }
 }
 
 async fn persist_delivery_compiles(
     tx: &mut ownrmm_db::TenantTx,
-    compiles: &[DeliveryCompile],
-    global: &ParsedGlobalSnapshot,
+    compiles: Vec<DeliveryCompile>,
+    global: &GlobalLevel,
     now_ms: u64,
     state: &Shared,
 ) -> Result<(u64, Vec<Id>, Option<(u64, String)>), Refusal> {
@@ -650,15 +344,24 @@ async fn persist_delivery_compiles(
     let mut changed_devices = Vec::new();
     let mut defender_compiled_devices = Vec::new();
     let mut last_saved = None;
+    let mut compiled_count: u64 = 0;
     for item in compiles {
+        let device_id = item.device_id.clone();
+        let unsupported_families = item.unsupported_families.clone();
+        let Some((document, sha256)) = item.into_document() else {
+            // It misses this change. Once it can be compiled again, it has to be (`MT-186`, item 8).
+            tx.mark_policy_due(&device_id).await.map_err(failed)?;
+            continue;
+        };
+        compiled_count += 1;
         let row_id = new_id().map_err(|_| Refusal::Internal)?;
         let saved = tx
             .save_compiled_policy(&SaveCompiledPolicyInput {
                 row_id,
-                device_id: item.device_id.clone(),
-                sha256: item.compiled.sha256.0,
-                document: &item.compiled.canonical_bytes,
-                unsupported_families: &item.unsupported_families,
+                device_id: device_id.clone(),
+                sha256: sha256.0,
+                document: &document,
+                unsupported_families: &unsupported_families,
                 global_policy_version: global.global_policy_version,
                 builtin_policy_version: global.builtin_policy_version,
                 compiled_ms: now_ms,
@@ -666,17 +369,16 @@ async fn persist_delivery_compiles(
             .await
             .map_err(failed)?;
         if saved.hash_changed {
-            changed_devices.push(item.device_id.clone());
+            changed_devices.push(device_id.clone());
         }
-        if !item.unsupported_families.iter().any(|f| f == DEFENDER_FAMILY) {
-            defender_compiled_devices.push(item.device_id.clone());
+        if !unsupported_families.iter().any(|f| f == DEFENDER_FAMILY) {
+            defender_compiled_devices.push(device_id);
         }
-        last_saved = Some((saved.version, item.compiled.sha256.to_string()));
+        last_saved = Some((saved.version, sha256.to_string()));
     }
     // MT-119, MT-123.2: single ascending-ID batch resolution at Place::Alert strictly AFTER all
     // Place::CompiledPolicy upserts complete and before TenantHead (place 14).
     tx.resolve_policy_compile_limit_alerts(&defender_compiled_devices, now_ms).await.map_err(failed)?;
-    let compiled_count = u64::try_from(compiles.len()).unwrap_or(u64::MAX);
     Ok((compiled_count, changed_devices, last_saved))
 }
 
@@ -768,11 +470,10 @@ pub async fn create_policy(
 async fn try_create_policy(state: &Shared, granted: Granted, request_body: Body) -> Result<Response, Refusal> {
     let cleared = granted.confirm(Facts::none().rules_out(Condition::WeakensDefender))?;
     let req: CreatePolicyRequest = respond::read_json(request_body, POLICY_REQUEST_BYTES).await?;
-    if req.family != DEFENDER_FAMILY || !is_entity_name(&req.name) {
+    if !is_entity_name(&req.name) {
         return Err(Refusal::BadRequest);
     }
-    let doc = DefenderPolicyDocument::from_serde_value(&req.document).map_err(|_| Refusal::BadRequest)?;
-    let canonical_json = doc_to_canonical_string(&doc)?;
+    let canonical_json = canonical_text(&requested_document(&req.family, &req.document)?)?;
     let policy_id = new_id().map_err(|_| Refusal::Internal)?;
     let actor = cleared.operator().id.clone();
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
@@ -853,38 +554,48 @@ async fn try_update_policy(
     if !is_entity_name(&req.name) || req.base_version == 0 {
         return Err(Refusal::BadRequest);
     }
-    let after_doc = DefenderPolicyDocument::from_serde_value(&req.document).map_err(|_| Refusal::BadRequest)?;
-    let after_canonical = doc_to_canonical_string(&after_doc)?;
+    if !is_a_document(&req.document) {
+        return Err(Refusal::BadRequest);
+    }
     let actor = cleared.operator().id.clone();
     let tenant_id = cleared.scope()?.tenant().clone();
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
 
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
-    let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
-    let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
-    let existing = raw_tenant.policies.get(&policy_id).cloned().ok_or(Refusal::NotFound)?;
+    let global = load_global(&mut change.tx, state).await?;
+    let (revision, rows) = change.tx.load_tenant_policies().await.map_err(failed)?;
+    let existing = rows.policies.get(&policy_id).cloned().ok_or(Refusal::NotFound)?;
+    let after_doc = requested_document(&existing.family, &req.document)?;
+    let after_canonical = canonical_text(&after_doc)?;
 
     if existing.version != req.base_version {
         return Err(Refusal::Conflict);
     }
     check_optional_revisions(
         req.base_tenant_revision,
-        raw_tenant.policy_revision,
+        revision,
         req.base_global_version,
         global.global_policy_version,
     )?;
 
-    let before_doc = parse_stored_defender(&existing.document_json)?;
-    let doc_changed = before_doc != after_doc;
+    // A stored document that cannot be read is replaced like any other (`MT-186`, item 1).
+    let doc_changed = stored_document(&existing.family, &existing.document_json).ok().as_ref() != Some(&after_doc);
     let name_changed = existing.name != req.name;
     if !doc_changed && !name_changed {
-        let info = policy_info(existing, raw_tenant.policy_revision)?;
+        let info = policy_info(existing, revision)?;
         change.commit(state).await?;
         return Ok(respond::body(
             StatusCode::OK,
-            &PolicyUpdateResponse { policy: info, weakened: false, compiled_devices: 0, changed_devices: 0 },
+            &PolicyUpdateResponse {
+                policy: info,
+                weakened: false,
+                changes_patching: false,
+                warnings: Vec::new(),
+                compiled_devices: 0,
+                kept_devices: 0,
+                changed_devices: 0,
+            },
         ));
     }
 
@@ -913,44 +624,47 @@ async fn try_update_policy(
                 ("previous_version".to_owned(), Value::Int(i64::try_from(existing.version).unwrap_or(i64::MAX))),
                 ("version".to_owned(), Value::Int(i64::try_from(updated.version).unwrap_or(i64::MAX))),
                 ("weakened".to_owned(), Value::Bool(false)),
+                ("changes_patching".to_owned(), Value::Bool(false)),
             ]),
         });
-        let info = policy_info(updated, raw_tenant.policy_revision)?;
+        let info = policy_info(updated, revision)?;
         change.commit(state).await?;
         return Ok(respond::body(
             StatusCode::OK,
-            &PolicyUpdateResponse { policy: info, weakened: false, compiled_devices: 0, changed_devices: 0 },
+            &PolicyUpdateResponse {
+                policy: info,
+                weakened: false,
+                changes_patching: false,
+                warnings: Vec::new(),
+                compiled_devices: 0,
+                kept_devices: 0,
+                changed_devices: 0,
+            },
         ));
     }
 
-    let targets: Vec<PolicyTarget> =
-        raw_tenant.assignments.iter().filter(|a| a.policy_id == policy_id).map(|a| a.target.clone()).collect();
-    let affected_devices = change.tx.lock_active_devices_for_targets(&targets).await.map_err(failed)?;
-    let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-    let device_tags = change.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
+    let targets = targets_of(&rows, &policy_id);
+    let (devices, tags) = reached(&mut change.tx, &targets, false, state).await?;
 
-    let before_state = ParsedTenantState::from_raw(&raw_tenant)?;
-    let mut after_state = before_state.clone();
-    after_state.policies.insert(policy_id.clone(), (existing.version + 1, after_doc));
+    let before = read_levels(&tenant_id, &rows)?;
+    let mut after = before.clone();
+    after.put_policy(&policy_id, existing.version + 1, after_doc);
 
-    let eval = evaluate_tenant_change(
-        &tenant_id,
-        &global,
-        &before_state,
-        &after_state,
-        &affected_devices,
-        &device_tags,
-        None,
-        &targets,
-        false,
-        &state.bounds,
-    )?;
+    let mut eval = Change {
+        kind: Kind::of_family(&existing.family),
+        global: global.clone(),
+        before,
+        after,
+        devices,
+        tags,
+        moved: None,
+        targets,
+        is_preview: false,
+    }
+    .judge(state)
+    .await?;
 
-    let facts = if eval.weakens_defender {
-        Facts::none().holds(Condition::WeakensDefender)
-    } else {
-        Facts::none().rules_out(Condition::WeakensDefender)
-    };
+    let facts = facts_of(Condition::WeakensDefender, eval.requires_step_up());
     change.rejudge(Action::EditPolicy, facts, state)?;
 
     let updated = match change
@@ -964,7 +678,8 @@ async fn try_update_policy(
     };
     let new_rev = change.tx.bump_tenant_policy_revision().await.map_err(failed)?;
     let (compiled_devices, changed_ids, _) =
-        persist_delivery_compiles(&mut change.tx, &eval.delivery_compiles, &global, now_ms, state).await?;
+        persist_delivery_compiles(&mut change.tx, std::mem::take(&mut eval.delivery_compiles), &global, now_ms, state)
+            .await?;
     let changed_devices = u64::try_from(changed_ids.len()).unwrap_or(u64::MAX);
 
     change.tx.audit(AuditRecord {
@@ -975,12 +690,14 @@ async fn try_update_policy(
         detail: BTreeMap::from([
             ("changed_devices".to_owned(), Value::Int(i64::try_from(changed_devices).unwrap_or(i64::MAX))),
             ("compiled_devices".to_owned(), Value::Int(i64::try_from(compiled_devices).unwrap_or(i64::MAX))),
+            ("kept_devices".to_owned(), Value::Int(i64::try_from(eval.kept_device_count).unwrap_or(i64::MAX))),
             ("family".to_owned(), Value::Str(updated.family.clone())),
             ("name".to_owned(), Value::Str(updated.name.clone())),
             ("previous_name".to_owned(), Value::Str(existing.name)),
             ("previous_version".to_owned(), Value::Int(i64::try_from(existing.version).unwrap_or(i64::MAX))),
             ("version".to_owned(), Value::Int(i64::try_from(updated.version).unwrap_or(i64::MAX))),
             ("weakened".to_owned(), Value::Bool(eval.weakens_defender)),
+            ("changes_patching".to_owned(), Value::Bool(eval.changes_patching)),
         ]),
     });
 
@@ -993,7 +710,15 @@ async fn try_update_policy(
         .await?;
     Ok(respond::body(
         StatusCode::OK,
-        &PolicyUpdateResponse { policy: info, weakened: eval.weakens_defender, compiled_devices, changed_devices },
+        &PolicyUpdateResponse {
+            policy: info,
+            weakened: eval.weakens_defender,
+            changes_patching: eval.changes_patching,
+            warnings: eval.warnings,
+            compiled_devices,
+            kept_devices: eval.kept_device_count,
+            changed_devices,
+        },
     ))
 }
 
@@ -1065,57 +790,50 @@ async fn try_delete_policy(
 
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
-    let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
-    let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
-    let existing = raw_tenant.policies.get(&policy_id).cloned().ok_or(Refusal::NotFound)?;
+    let global = load_global(&mut change.tx, state).await?;
+    let (revision, rows) = change.tx.load_tenant_policies().await.map_err(failed)?;
+    let existing = rows.policies.get(&policy_id).cloned().ok_or(Refusal::NotFound)?;
 
     if existing.version != expected_version {
         return Err(Refusal::Conflict);
     }
     check_optional_revisions(
         query.base_tenant_revision,
-        raw_tenant.policy_revision,
+        revision,
         query.base_global_version,
         global.global_policy_version,
     )?;
 
-    let targets: Vec<PolicyTarget> =
-        raw_tenant.assignments.iter().filter(|a| a.policy_id == policy_id).map(|a| a.target.clone()).collect();
-    let affected_devices = change.tx.lock_active_devices_for_targets(&targets).await.map_err(failed)?;
-    let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-    let device_tags = change.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
+    let targets = targets_of(&rows, &policy_id);
+    let (devices, tags) = reached(&mut change.tx, &targets, false, state).await?;
 
-    let before_state = ParsedTenantState::from_raw(&raw_tenant)?;
-    let mut after_state = before_state.clone();
-    after_state.policies.remove(&policy_id);
-    after_state.assignments.retain(|(_, pid)| pid != &policy_id);
+    let before = read_levels(&tenant_id, &rows)?;
+    let mut after = before.clone();
+    after.remove_policy(&policy_id);
 
-    let eval = evaluate_tenant_change(
-        &tenant_id,
-        &global,
-        &before_state,
-        &after_state,
-        &affected_devices,
-        &device_tags,
-        None,
-        &targets,
-        false,
-        &state.bounds,
-    )?;
+    let mut eval = Change {
+        kind: Kind::of_family(&existing.family),
+        global: global.clone(),
+        before,
+        after,
+        devices,
+        tags,
+        moved: None,
+        targets,
+        is_preview: false,
+    }
+    .judge(state)
+    .await?;
 
-    let facts = if eval.weakens_defender {
-        Facts::none().holds(Condition::WeakensDefender)
-    } else {
-        Facts::none().rules_out(Condition::WeakensDefender)
-    };
+    let facts = facts_of(Condition::WeakensDefender, eval.requires_step_up());
     change.rejudge(Action::EditPolicy, facts, state)?;
 
     let (deleted, assignments_removed) =
         change.tx.delete_policy_with_assignments(&policy_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
     let _ = change.tx.bump_tenant_policy_revision().await.map_err(failed)?;
     let (compiled_devices, changed_ids, _) =
-        persist_delivery_compiles(&mut change.tx, &eval.delivery_compiles, &global, now_ms, state).await?;
+        persist_delivery_compiles(&mut change.tx, std::mem::take(&mut eval.delivery_compiles), &global, now_ms, state)
+            .await?;
     let changed_devices = u64::try_from(changed_ids.len()).unwrap_or(u64::MAX);
 
     change.tx.audit(AuditRecord {
@@ -1127,10 +845,12 @@ async fn try_delete_policy(
             ("assignments_removed".to_owned(), Value::Int(i64::try_from(assignments_removed).unwrap_or(i64::MAX))),
             ("changed_devices".to_owned(), Value::Int(i64::try_from(changed_devices).unwrap_or(i64::MAX))),
             ("compiled_devices".to_owned(), Value::Int(i64::try_from(compiled_devices).unwrap_or(i64::MAX))),
+            ("kept_devices".to_owned(), Value::Int(i64::try_from(eval.kept_device_count).unwrap_or(i64::MAX))),
             ("family".to_owned(), Value::Str(deleted.family)),
             ("name".to_owned(), Value::Str(deleted.name)),
             ("version".to_owned(), Value::Int(i64::try_from(deleted.version).unwrap_or(i64::MAX))),
             ("weakened".to_owned(), Value::Bool(eval.weakens_defender)),
+            ("changes_patching".to_owned(), Value::Bool(eval.changes_patching)),
         ]),
     });
 
@@ -1276,11 +996,10 @@ async fn try_assign_policy(state: &Shared, granted: Granted, request_body: Body)
 
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
-    let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
-    let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
+    let global = load_global(&mut change.tx, state).await?;
+    let (revision, rows) = change.tx.load_tenant_policies().await.map_err(failed)?;
 
-    let policy = raw_tenant.policies.get(&req.policy_id).cloned().ok_or(Refusal::NotFound)?;
+    let policy = rows.policies.get(&req.policy_id).cloned().ok_or(Refusal::NotFound)?;
     validate_assignment_target(&mut change.tx, &target, state).await?;
 
     if policy.version != req.base_policy_version {
@@ -1288,54 +1007,51 @@ async fn try_assign_policy(state: &Shared, granted: Granted, request_body: Body)
     }
     check_optional_revisions(
         req.base_tenant_revision,
-        raw_tenant.policy_revision,
+        revision,
         req.base_global_version,
         global.global_policy_version,
     )?;
 
-    if let Some(existing) = raw_tenant.assignments.iter().find(|a| a.target == target && a.policy_id == req.policy_id) {
+    if let Some(existing) = rows.assignments.iter().find(|a| a.target == target && a.policy_id == req.policy_id) {
         let info = assignment_info(existing.clone());
         change.commit(state).await?;
         return Ok(respond::body(
             StatusCode::OK,
             &PolicyAssignmentResponse {
                 assignment: info,
-                tenant_revision: raw_tenant.policy_revision,
+                tenant_revision: revision,
                 weakened: false,
+                changes_patching: false,
+                warnings: Vec::new(),
                 compiled_devices: 0,
+                kept_devices: 0,
                 changed_devices: 0,
             },
         ));
     }
 
-    let targets = [target.clone()];
-    let affected_devices = change.tx.lock_active_devices_for_targets(&targets).await.map_err(failed)?;
-    let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-    let device_tags = change.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
+    let targets = vec![target.clone()];
+    let (devices, tags) = reached(&mut change.tx, &targets, false, state).await?;
 
-    let before_state = ParsedTenantState::from_raw(&raw_tenant)?;
-    let mut after_state = before_state.clone();
-    after_state.assignments.retain(|(t, _)| t != &target);
-    after_state.assignments.push((target.clone(), req.policy_id.clone()));
+    let before = read_levels(&tenant_id, &rows)?;
+    let mut after = before.clone();
+    after.assign(&policy.family, &target, &req.policy_id);
 
-    let eval = evaluate_tenant_change(
-        &tenant_id,
-        &global,
-        &before_state,
-        &after_state,
-        &affected_devices,
-        &device_tags,
-        None,
-        &targets,
-        false,
-        &state.bounds,
-    )?;
+    let mut eval = Change {
+        kind: Kind::of_family(&policy.family),
+        global: global.clone(),
+        before,
+        after,
+        devices,
+        tags,
+        moved: None,
+        targets,
+        is_preview: false,
+    }
+    .judge(state)
+    .await?;
 
-    let facts = if eval.weakens_defender {
-        Facts::none().holds(Condition::WeakensDefender)
-    } else {
-        Facts::none().rules_out(Condition::WeakensDefender)
-    };
+    let facts = facts_of(Condition::WeakensDefender, eval.requires_step_up());
     change.rejudge(Action::EditPolicy, facts, state)?;
 
     let assign_id = new_id().map_err(|_| Refusal::Internal)?;
@@ -1346,7 +1062,8 @@ async fn try_assign_policy(state: &Shared, granted: Granted, request_body: Body)
         .map_err(failed)?;
     let new_rev = change.tx.bump_tenant_policy_revision().await.map_err(failed)?;
     let (compiled_devices, changed_ids, _) =
-        persist_delivery_compiles(&mut change.tx, &eval.delivery_compiles, &global, now_ms, state).await?;
+        persist_delivery_compiles(&mut change.tx, std::mem::take(&mut eval.delivery_compiles), &global, now_ms, state)
+            .await?;
     let changed_devices = u64::try_from(changed_ids.len()).unwrap_or(u64::MAX);
 
     let (level_str, target_val) = audit_target_fields(&target);
@@ -1359,6 +1076,7 @@ async fn try_assign_policy(state: &Shared, granted: Granted, request_body: Body)
         detail: BTreeMap::from([
             ("changed_devices".to_owned(), Value::Int(i64::try_from(changed_devices).unwrap_or(i64::MAX))),
             ("compiled_devices".to_owned(), Value::Int(i64::try_from(compiled_devices).unwrap_or(i64::MAX))),
+            ("kept_devices".to_owned(), Value::Int(i64::try_from(eval.kept_device_count).unwrap_or(i64::MAX))),
             ("family".to_owned(), Value::Str(created.family.clone())),
             ("level".to_owned(), Value::Str(level_str.to_owned())),
             ("policy_id".to_owned(), Value::Str(created.policy_id.as_str().to_owned())),
@@ -1366,6 +1084,7 @@ async fn try_assign_policy(state: &Shared, granted: Granted, request_body: Body)
             ("replaced_policy_id".to_owned(), replaced_val),
             ("target".to_owned(), target_val),
             ("weakened".to_owned(), Value::Bool(eval.weakens_defender)),
+            ("changes_patching".to_owned(), Value::Bool(eval.changes_patching)),
         ]),
     });
 
@@ -1382,7 +1101,10 @@ async fn try_assign_policy(state: &Shared, granted: Granted, request_body: Body)
             assignment: info,
             tenant_revision: new_rev,
             weakened: eval.weakens_defender,
+            changes_patching: eval.changes_patching,
+            warnings: eval.warnings,
             compiled_devices,
+            kept_devices: eval.kept_device_count,
             changed_devices,
         },
     ))
@@ -1445,51 +1167,46 @@ async fn try_delete_assignment(
 
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
-    let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
-    let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
-    let existing = raw_tenant.assignments.iter().find(|a| a.id == assignment_id).cloned().ok_or(Refusal::NotFound)?;
+    let global = load_global(&mut change.tx, state).await?;
+    let (revision, rows) = change.tx.load_tenant_policies().await.map_err(failed)?;
+    let existing = rows.assignments.iter().find(|a| a.id == assignment_id).cloned().ok_or(Refusal::NotFound)?;
 
     check_optional_revisions(
         query.base_tenant_revision,
-        raw_tenant.policy_revision,
+        revision,
         query.base_global_version,
         global.global_policy_version,
     )?;
 
-    let targets = [existing.target.clone()];
-    let affected_devices = change.tx.lock_active_devices_for_targets(&targets).await.map_err(failed)?;
-    let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-    let device_tags = change.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
+    let targets = vec![existing.target.clone()];
+    let (devices, tags) = reached(&mut change.tx, &targets, false, state).await?;
 
-    let before_state = ParsedTenantState::from_raw(&raw_tenant)?;
-    let mut after_state = before_state.clone();
-    after_state.assignments.retain(|(t, _)| t != &existing.target);
+    let before = read_levels(&tenant_id, &rows)?;
+    let mut after = before.clone();
+    after.unassign(&existing.family, &existing.target);
 
-    let eval = evaluate_tenant_change(
-        &tenant_id,
-        &global,
-        &before_state,
-        &after_state,
-        &affected_devices,
-        &device_tags,
-        None,
-        &targets,
-        false,
-        &state.bounds,
-    )?;
+    let mut eval = Change {
+        kind: Kind::of_family(&existing.family),
+        global: global.clone(),
+        before,
+        after,
+        devices,
+        tags,
+        moved: None,
+        targets,
+        is_preview: false,
+    }
+    .judge(state)
+    .await?;
 
-    let facts = if eval.weakens_defender {
-        Facts::none().holds(Condition::WeakensDefender)
-    } else {
-        Facts::none().rules_out(Condition::WeakensDefender)
-    };
+    let facts = facts_of(Condition::WeakensDefender, eval.requires_step_up());
     change.rejudge(Action::EditPolicy, facts, state)?;
 
     let deleted = change.tx.delete_policy_assignment(&assignment_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
     let _ = change.tx.bump_tenant_policy_revision().await.map_err(failed)?;
     let (compiled_devices, changed_ids, _) =
-        persist_delivery_compiles(&mut change.tx, &eval.delivery_compiles, &global, now_ms, state).await?;
+        persist_delivery_compiles(&mut change.tx, std::mem::take(&mut eval.delivery_compiles), &global, now_ms, state)
+            .await?;
     let changed_devices = u64::try_from(changed_ids.len()).unwrap_or(u64::MAX);
 
     let (level_str, target_val) = audit_target_fields(&deleted.target);
@@ -1501,11 +1218,13 @@ async fn try_delete_assignment(
         detail: BTreeMap::from([
             ("changed_devices".to_owned(), Value::Int(i64::try_from(changed_devices).unwrap_or(i64::MAX))),
             ("compiled_devices".to_owned(), Value::Int(i64::try_from(compiled_devices).unwrap_or(i64::MAX))),
+            ("kept_devices".to_owned(), Value::Int(i64::try_from(eval.kept_device_count).unwrap_or(i64::MAX))),
             ("family".to_owned(), Value::Str(deleted.family)),
             ("level".to_owned(), Value::Str(level_str.to_owned())),
             ("policy_id".to_owned(), Value::Str(deleted.policy_id.as_str().to_owned())),
             ("target".to_owned(), target_val),
             ("weakened".to_owned(), Value::Bool(eval.weakens_defender)),
+            ("changes_patching".to_owned(), Value::Bool(eval.changes_patching)),
         ]),
     });
 
@@ -1536,131 +1255,60 @@ async fn try_preview_policy_change(state: &Shared, granted: Granted, request_bod
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
 
     // Pre-validate body shapes before touching DB.
-    let parsed_update_doc = match &req {
-        PolicyPreviewRequest::UpdatePolicy { document, .. } => {
-            Some(DefenderPolicyDocument::from_serde_value(document).map_err(|_| Refusal::BadRequest)?)
+    match &req {
+        PolicyPreviewRequest::UpdatePolicy { document, .. } if !is_a_document(document) => {
+            return Err(Refusal::BadRequest);
         }
         PolicyPreviewRequest::PlaceDevice { tag_ids, .. } => {
-            if tag_ids.len() > state.bounds.tags_per_device {
-                return Err(Refusal::BadRequest);
-            }
             let unique: BTreeSet<&Id> = tag_ids.iter().collect();
-            if unique.len() != tag_ids.len() {
+            if tag_ids.len() > state.bounds.tags_per_device || unique.len() != tag_ids.len() {
                 return Err(Refusal::BadRequest);
             }
-            None
         }
-        _ => None,
-    };
+        _ => {}
+    }
 
     let mut reading = cleared.tenant_read(state).await?;
     if reading.tenant_archived {
         return Err(Refusal::Conflict);
     }
 
-    let raw_global = reading.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
-    let raw_tenant = reading.tx.load_tenant_defender_state().await.map_err(failed)?;
-    let before_state = ParsedTenantState::from_raw(&raw_tenant)?;
+    let global = load_global(&mut reading.tx, state).await?;
+    let (revision, rows) = reading.tx.load_tenant_policies().await.map_err(failed)?;
+    let (global_policy_version, builtin_policy_version) = (global.global_policy_version, global.builtin_policy_version);
+    let before = read_levels(&tenant_id, &rows)?;
+    let mut after = before.clone();
+    let mut policy_version = None;
+    let mut moved = None;
+    let mut placed = None;
 
-    let (policy_version, eval) = match req {
-        PolicyPreviewRequest::UpdatePolicy { policy_id, .. } => {
-            let existing = raw_tenant.policies.get(&policy_id).ok_or(Refusal::NotFound)?;
-            let after_doc = parsed_update_doc.ok_or(Refusal::Internal)?;
-            let targets: Vec<PolicyTarget> =
-                raw_tenant.assignments.iter().filter(|a| a.policy_id == policy_id).map(|a| a.target.clone()).collect();
-            let affected_devices = reading.tx.read_active_devices_for_targets(&targets).await.map_err(failed)?;
-            let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-            let device_tags = reading.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
-            let mut after_state = before_state.clone();
-            let before_doc = parse_stored_defender(&existing.document_json)?;
-            let next_ver = if before_doc == after_doc { existing.version } else { existing.version + 1 };
-            after_state.policies.insert(policy_id, (next_ver, after_doc));
-            let eval = evaluate_tenant_change(
-                &tenant_id,
-                &global,
-                &before_state,
-                &after_state,
-                &affected_devices,
-                &device_tags,
-                None,
-                &targets,
-                true,
-                &state.bounds,
-            )?;
-            (Some(existing.version), eval)
+    let (kind, targets) = match req {
+        PolicyPreviewRequest::UpdatePolicy { policy_id, document } => {
+            let existing = rows.policies.get(&policy_id).ok_or(Refusal::NotFound)?;
+            let document = requested_document(&existing.family, &document)?;
+            let is_same = stored_document(&existing.family, &existing.document_json).ok().as_ref() == Some(&document);
+            after.put_policy(&policy_id, existing.version + u64::from(!is_same), document);
+            policy_version = Some(existing.version);
+            (Kind::of_family(&existing.family), targets_of(&rows, &policy_id))
         }
         PolicyPreviewRequest::DeletePolicy { policy_id } => {
-            let existing = raw_tenant.policies.get(&policy_id).ok_or(Refusal::NotFound)?;
-            let targets: Vec<PolicyTarget> =
-                raw_tenant.assignments.iter().filter(|a| a.policy_id == policy_id).map(|a| a.target.clone()).collect();
-            let affected_devices = reading.tx.read_active_devices_for_targets(&targets).await.map_err(failed)?;
-            let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-            let device_tags = reading.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
-            let mut after_state = before_state.clone();
-            after_state.policies.remove(&policy_id);
-            after_state.assignments.retain(|(_, pid)| pid != &policy_id);
-            let eval = evaluate_tenant_change(
-                &tenant_id,
-                &global,
-                &before_state,
-                &after_state,
-                &affected_devices,
-                &device_tags,
-                None,
-                &targets,
-                true,
-                &state.bounds,
-            )?;
-            (Some(existing.version), eval)
+            let existing = rows.policies.get(&policy_id).ok_or(Refusal::NotFound)?;
+            after.remove_policy(&policy_id);
+            policy_version = Some(existing.version);
+            (Kind::of_family(&existing.family), targets_of(&rows, &policy_id))
         }
         PolicyPreviewRequest::AssignPolicy { policy_id, target } => {
-            let existing = raw_tenant.policies.get(&policy_id).ok_or(Refusal::NotFound)?;
+            let existing = rows.policies.get(&policy_id).ok_or(Refusal::NotFound)?;
             let target = from_api_target(&target);
             validate_assignment_target(&mut reading.tx, &target, state).await?;
-            let targets = [target.clone()];
-            let affected_devices = reading.tx.read_active_devices_for_targets(&targets).await.map_err(failed)?;
-            let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-            let device_tags = reading.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
-            let mut after_state = before_state.clone();
-            after_state.assignments.retain(|(t, _)| t != &target);
-            after_state.assignments.push((target, policy_id));
-            let eval = evaluate_tenant_change(
-                &tenant_id,
-                &global,
-                &before_state,
-                &after_state,
-                &affected_devices,
-                &device_tags,
-                None,
-                &targets,
-                true,
-                &state.bounds,
-            )?;
-            (Some(existing.version), eval)
+            after.assign(&existing.family, &target, &policy_id);
+            policy_version = Some(existing.version);
+            (Kind::of_family(&existing.family), vec![target])
         }
         PolicyPreviewRequest::UnassignPolicy { assignment_id } => {
-            let existing =
-                raw_tenant.assignments.iter().find(|a| a.id == assignment_id).cloned().ok_or(Refusal::NotFound)?;
-            let targets = [existing.target.clone()];
-            let affected_devices = reading.tx.read_active_devices_for_targets(&targets).await.map_err(failed)?;
-            let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-            let device_tags = reading.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
-            let mut after_state = before_state.clone();
-            after_state.assignments.retain(|(t, _)| t != &existing.target);
-            let eval = evaluate_tenant_change(
-                &tenant_id,
-                &global,
-                &before_state,
-                &after_state,
-                &affected_devices,
-                &device_tags,
-                None,
-                &targets,
-                true,
-                &state.bounds,
-            )?;
-            (None, eval)
+            let existing = rows.assignments.iter().find(|a| a.id == assignment_id).ok_or(Refusal::NotFound)?;
+            after.unassign(&existing.family, &existing.target);
+            (Kind::of_family(&existing.family), vec![existing.target.clone()])
         }
         PolicyPreviewRequest::PlaceDevice { device_id, site_id, ring, tag_ids } => {
             let placement =
@@ -1674,94 +1322,56 @@ async fn try_preview_policy_change(state: &Shared, granted: Granted, request_bod
             if !reading.tx.tags_exist_all(&tag_ids).await.map_err(failed)? {
                 return Err(Refusal::NotFound);
             }
-            let affected_devices = [ActiveDevicePolicyInput {
-                device_id: placement.device_id.clone(),
+            let tags = placement.tags.iter().map(|tag| tag.id.clone()).collect();
+            let device = ActiveDevicePolicyInput {
+                device_id: placement.device_id,
                 site_id: placement.site_id,
                 ring: placement.ring,
                 policy_schemas: placement.policy_schemas,
-            }];
-            let before_tag_ids: Vec<Id> = placement.tags.into_iter().map(|t| t.id).collect();
-            let device_tags = BTreeMap::from([(device_id.clone(), before_tag_ids)]);
-            let eval = evaluate_tenant_change(
-                &tenant_id,
-                &global,
-                &before_state,
-                &before_state,
-                &affected_devices,
-                &device_tags,
-                Some((&device_id, &site_id, ring, &tag_ids)),
-                &[],
-                true,
-                &state.bounds,
-            )?;
-            (None, eval)
+            };
+            placed = Some((vec![device], BTreeMap::from([(device_id, tags)])));
+            moved = Some(Moved { site: site_id, ring, tags: tag_ids });
+            (Kind::Place, Vec::new())
         }
         PolicyPreviewRequest::UpdateTag { tag_id, priority } => {
-            let _existing = raw_tenant.tags.get(&tag_id).ok_or(Refusal::NotFound)?;
-            if raw_tenant.tags.values().any(|t| t.id != tag_id && t.priority == priority) {
+            let _existing = rows.tags.get(&tag_id).ok_or(Refusal::NotFound)?;
+            if rows.tags.values().any(|t| t.id != tag_id && t.priority == priority) {
                 return Err(Refusal::Conflict);
             }
-            let target = PolicyTarget::Tag(tag_id.clone());
-            let has_assignment = raw_tenant.assignments.iter().any(|a| a.target == target);
-            let targets = if has_assignment { vec![target] } else { Vec::new() };
-            let affected_devices = reading.tx.read_active_devices_for_targets(&targets).await.map_err(failed)?;
-            let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-            let device_tags = reading.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
-            let mut after_state = before_state.clone();
-            after_state.tags.insert(tag_id, priority);
-            let eval = evaluate_tenant_change(
-                &tenant_id,
-                &global,
-                &before_state,
-                &after_state,
-                &affected_devices,
-                &device_tags,
-                None,
-                &targets,
-                true,
-                &state.bounds,
-            )?;
-            (None, eval)
+            after.set_tag_priority(&tag_id, priority);
+            (Kind::Place, targets_of_tag(&before, &tag_id))
         }
         PolicyPreviewRequest::DeleteTag { tag_id } => {
-            let _existing = raw_tenant.tags.get(&tag_id).ok_or(Refusal::NotFound)?;
-            let target = PolicyTarget::Tag(tag_id.clone());
-            let has_assignment = raw_tenant.assignments.iter().any(|a| a.target == target);
-            let targets = if has_assignment { vec![target.clone()] } else { Vec::new() };
-            let affected_devices = reading.tx.read_active_devices_for_targets(&targets).await.map_err(failed)?;
-            let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-            let device_tags = reading.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
-            let mut after_state = before_state.clone();
-            after_state.tags.remove(&tag_id);
-            after_state.assignments.retain(|(t, _)| t != &target);
-            let eval = evaluate_tenant_change(
-                &tenant_id,
-                &global,
-                &before_state,
-                &after_state,
-                &affected_devices,
-                &device_tags,
-                None,
-                &targets,
-                true,
-                &state.bounds,
-            )?;
-            (None, eval)
+            let _existing = rows.tags.get(&tag_id).ok_or(Refusal::NotFound)?;
+            after.remove_tag(&tag_id);
+            (Kind::Place, targets_of_tag(&before, &tag_id))
         }
     };
+    let (devices, tags) = match placed {
+        Some(placed) => placed,
+        None => reached(&mut reading.tx, &targets, true, state).await?,
+    };
+    // Nothing more is read, and the connection need not wait for the judging.
+    drop(reading);
+    let eval =
+        Change { kind, global, before, after, devices, tags, moved, targets, is_preview: true }.judge(state).await?;
 
     Ok(respond::body(
         StatusCode::OK,
         &PolicyPreviewResponse {
-            tenant_revision: raw_tenant.policy_revision,
-            global_policy_version: global.global_policy_version,
-            builtin_policy_version: global.builtin_policy_version,
+            tenant_revision: revision,
+            global_policy_version,
+            builtin_policy_version,
             policy_version,
             weakens_defender: eval.weakens_defender,
-            requires_step_up: eval.weakens_defender,
+            changes_patching: eval.changes_patching,
+            requires_step_up: eval.requires_step_up(),
+            warnings: eval.warnings,
             affected_device_count: eval.affected_device_count,
             changed_device_count: eval.changed_device_count,
             weakened_device_count: eval.weakened_device_count,
+            patching_device_count: eval.patching_device_count,
+            kept_device_count: eval.kept_device_count,
             empty_target_evaluated: eval.empty_target_evaluated,
             empty_target_weakened: eval.empty_target_weakened,
             findings: eval.findings,
@@ -1797,16 +1407,21 @@ async fn try_show_device_policy(
     let placement = reading.tx.read_device_placement(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
     let delivery =
         reading.tx.device_policy_delivery_state(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
-    let raw_global = reading.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
-    let raw_tenant = reading.tx.load_tenant_defender_state().await.map_err(failed)?;
-    let tenant_state = ParsedTenantState::from_raw(&raw_tenant)?;
-    let tag_ids: Vec<Id> = placement.tags.iter().map(|t| t.id.clone()).collect();
-    let input =
-        tenant_state.build_device_input(&tenant_id, &global, &device_id, &placement.site_id, placement.ring, &tag_ids);
+    let global = load_global(&mut reading.tx, state).await?;
+    let (revision, rows) = reading.tx.load_tenant_policies().await.map_err(failed)?;
+    let spot = Spot {
+        device: device_id.clone(),
+        site: Some(placement.site_id),
+        ring: Some(placement.ring),
+        tags: placement.tags.iter().map(|tag| tag.id.clone()).collect(),
+    };
+    let input = read_levels(&tenant_id, &rows)?.input(&global, &spot);
+    if !input.unreadable.is_empty() && takes_updates(&placement.policy_schemas) {
+        return Err(Refusal::Internal);
+    }
 
     let (effective_document, effective_sha256, compile_error) =
-        match compile_defender_with_builtins(&input, &global.builtins) {
+        match input.input.compile_to_show(&placement.policy_schemas, &state.builtins) {
             Ok(compiled) => (Some(compiled.document.to_json_value().into()), Some(compiled.sha256.to_string()), None),
             Err(CompileError::SetLimitExceeded { .. }) => (None, None, Some(PolicyCompileErrorKind::SetLimitExceeded)),
             Err(CompileError::DocumentTooLarge { .. }) => (None, None, Some(PolicyCompileErrorKind::DocumentTooLarge)),
@@ -1831,7 +1446,7 @@ async fn try_show_device_policy(
             unsupported_families,
             global_policy_version: global.global_policy_version,
             builtin_policy_version: global.builtin_policy_version,
-            tenant_revision: raw_tenant.policy_revision,
+            tenant_revision: revision,
             reported_policy_sha256: delivery.reported_policy_sha256.map(|b| hex_encode(&b)),
             policy_refused_sha256: delivery.policy_refused_sha256.map(|b| hex_encode(&b)),
             policy_refused_reason: delivery.policy_refused_reason,
@@ -1883,6 +1498,17 @@ pub async fn update_device_placement(
     answer(try_update_device_placement(&state.0, granted, &parameters, request_body).await)
 }
 
+/// The version and the hash of the policy that is stored for a device.
+async fn compiled_now(
+    tx: &mut ownrmm_db::TenantTx,
+    device_id: &Id,
+    state: &Shared,
+) -> Result<(Option<u64>, Option<String>), Refusal> {
+    let delivery = tx.device_policy_delivery_state(device_id).await.map_err(|error| database_refusal(state, &error))?;
+    let compiled = delivery.and_then(|delivery| delivery.compiled);
+    Ok(compiled.map_or((None, None), |policy| (Some(policy.version), Some(hex_encode(&policy.sha256)))))
+}
+
 async fn try_update_device_placement(
     state: &Shared,
     granted: Granted,
@@ -1906,9 +1532,8 @@ async fn try_update_device_placement(
 
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
-    let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
-    let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
+    let global = load_global(&mut change.tx, state).await?;
+    let (revision, rows) = change.tx.load_tenant_policies().await.map_err(failed)?;
 
     let placement = change.tx.lock_device_for_placement(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
     if placement.revoked {
@@ -1923,7 +1548,7 @@ async fn try_update_device_placement(
 
     check_optional_revisions(
         req.base_tenant_revision,
-        raw_tenant.policy_revision,
+        revision,
         req.base_global_version,
         global.global_policy_version,
     )?;
@@ -1931,18 +1556,18 @@ async fn try_update_device_placement(
     let before_tag_set: BTreeSet<Id> = placement.tags.iter().map(|t| t.id.clone()).collect();
     let after_tag_set: BTreeSet<Id> = req.tag_ids.iter().cloned().collect();
     if placement.site_id == req.site_id && placement.ring == req.ring && before_tag_set == after_tag_set {
-        let delivery = change.tx.device_policy_delivery_state(&device_id).await.map_err(failed)?;
-        let (compiled_version, compiled_sha256) =
-            delivery.and_then(|d| d.compiled).map_or((None, None), |c| (Some(c.version), Some(hex_encode(&c.sha256))));
+        let (compiled_version, compiled_sha256) = compiled_now(&mut change.tx, &device_id, state).await?;
         let resp = DevicePlacementResponse {
             placement: DevicePlacementInfo {
                 device_id: placement.device_id,
                 site_id: placement.site_id,
                 ring: placement.ring,
                 tags: placement.tags.into_iter().map(tag_info).collect(),
-                tenant_revision: raw_tenant.policy_revision,
+                tenant_revision: revision,
             },
             weakened: false,
+            changes_patching: false,
+            warnings: Vec::new(),
             hash_changed: false,
             compiled_version,
             compiled_sha256,
@@ -1951,34 +1576,30 @@ async fn try_update_device_placement(
         return Ok(respond::body(StatusCode::OK, &resp));
     }
 
-    let before_tag_ids: Vec<Id> = placement.tags.iter().map(|t| t.id.clone()).collect();
-    let affected_devices = [ActiveDevicePolicyInput {
+    let devices = vec![ActiveDevicePolicyInput {
         device_id: placement.device_id.clone(),
         site_id: placement.site_id.clone(),
         ring: placement.ring,
         policy_schemas: placement.policy_schemas.clone(),
     }];
-    let device_tags = BTreeMap::from([(device_id.clone(), before_tag_ids)]);
-    let tenant_state = ParsedTenantState::from_raw(&raw_tenant)?;
+    let tags = BTreeMap::from([(device_id.clone(), placement.tags.iter().map(|t| t.id.clone()).collect())]);
+    let before = read_levels(&tenant_id, &rows)?;
 
-    let eval = evaluate_tenant_change(
-        &tenant_id,
-        &global,
-        &tenant_state,
-        &tenant_state,
-        &affected_devices,
-        &device_tags,
-        Some((&device_id, &req.site_id, req.ring, &req.tag_ids)),
-        &[],
-        false,
-        &state.bounds,
-    )?;
+    let mut eval = Change {
+        kind: Kind::Place,
+        global: global.clone(),
+        after: before.clone(),
+        before,
+        devices,
+        tags,
+        moved: Some(Moved { site: req.site_id.clone(), ring: req.ring, tags: req.tag_ids.clone() }),
+        targets: Vec::new(),
+        is_preview: false,
+    }
+    .judge(state)
+    .await?;
 
-    let facts = if eval.weakens_defender {
-        Facts::none().holds(Condition::WeakensDefender)
-    } else {
-        Facts::none().rules_out(Condition::WeakensDefender)
-    };
+    let facts = facts_of(Condition::WeakensDefender, eval.requires_step_up());
     change.rejudge(Action::PlaceDevice, facts, state)?;
 
     let mut new_tag_rows = Vec::with_capacity(req.tag_ids.len());
@@ -1988,8 +1609,14 @@ async fn try_update_device_placement(
     change.tx.update_device_placement(&device_id, &req.site_id, req.ring, &new_tag_rows).await.map_err(failed)?;
     let new_rev = change.tx.bump_tenant_policy_revision().await.map_err(failed)?;
     let (_compiled_count, changed_ids, last_saved) =
-        persist_delivery_compiles(&mut change.tx, &eval.delivery_compiles, &global, now_ms, state).await?;
+        persist_delivery_compiles(&mut change.tx, std::mem::take(&mut eval.delivery_compiles), &global, now_ms, state)
+            .await?;
     let hash_changed = !changed_ids.is_empty();
+    // A device that a limit leaves with the policy it has still has one (`MT-186`, item 8).
+    let kept = match last_saved {
+        Some(_) => (None, None),
+        None => compiled_now(&mut change.tx, &device_id, state).await?,
+    };
 
     change.tx.audit(AuditRecord {
         time_ms: now_ms,
@@ -2005,16 +1632,14 @@ async fn try_update_device_placement(
             ("site_id".to_owned(), Value::Str(req.site_id.as_str().to_owned())),
             ("tag_count".to_owned(), Value::Int(i64::try_from(req.tag_ids.len()).unwrap_or(i64::MAX))),
             ("weakened".to_owned(), Value::Bool(eval.weakens_defender)),
+            ("changes_patching".to_owned(), Value::Bool(eval.changes_patching)),
         ]),
     });
 
     let mut ordered_tags: Vec<TagInfo> =
-        req.tag_ids.iter().filter_map(|id| raw_tenant.tags.get(id).cloned().map(tag_info)).collect();
+        req.tag_ids.iter().filter_map(|id| rows.tags.get(id).cloned().map(tag_info)).collect();
     ordered_tags.sort_by_key(|t| t.priority);
-    let (compiled_version, compiled_sha256) = match last_saved {
-        Some((v, h)) => (Some(v), Some(h)),
-        None => (None, None),
-    };
+    let (compiled_version, compiled_sha256) = last_saved.map_or(kept, |(v, h)| (Some(v), Some(h)));
 
     let site_changed = placement.site_id != req.site_id;
     let channels = state.channels.clone();
@@ -2038,6 +1663,8 @@ async fn try_update_device_placement(
                 tenant_revision: new_rev,
             },
             weakened: eval.weakens_defender,
+            changes_patching: eval.changes_patching,
+            warnings: eval.warnings,
             hash_changed,
             compiled_version,
             compiled_sha256,
@@ -2172,34 +1799,36 @@ async fn try_update_tag(
 
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
-    let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
-    let existing = raw_tenant.tags.get(&tag_id).cloned().ok_or(Refusal::NotFound)?;
+    let (revision, rows) = change.tx.load_tenant_policies().await.map_err(failed)?;
+    let existing = rows.tags.get(&tag_id).cloned().ok_or(Refusal::NotFound)?;
 
     let priority_changed = existing.priority != req.priority;
     let name_changed = existing.name != req.name;
 
     // Unconditionally check base_tenant_revision and base_global_version before no-op (`MT-117.2`, `MT-119.7`).
     let global_opt = if priority_changed || req.base_global_version.is_some() {
-        let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-        let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
+        let global = load_global(&mut change.tx, state).await?;
         check_optional_revisions(
             req.base_tenant_revision,
-            raw_tenant.policy_revision,
+            revision,
             req.base_global_version,
             global.global_policy_version,
         )?;
         Some(global)
     } else {
-        check_optional_revisions(req.base_tenant_revision, raw_tenant.policy_revision, None, 0)?;
+        check_optional_revisions(req.base_tenant_revision, revision, None, 0)?;
         None
     };
 
     if !priority_changed && !name_changed {
         let resp = TagUpdateResponse {
             tag: tag_info(existing),
-            tenant_revision: raw_tenant.policy_revision,
+            tenant_revision: revision,
             weakened: false,
+            changes_patching: false,
+            warnings: Vec::new(),
             compiled_devices: 0,
+            kept_devices: 0,
             changed_devices: 0,
         };
         change.commit(state).await?;
@@ -2207,62 +1836,47 @@ async fn try_update_tag(
     }
 
     // Check duplicate name / duplicate priority early before locking devices or evaluating cascade (`MT-118`).
-    if raw_tenant.tags.values().any(|t| t.id != tag_id && t.name == req.name)
-        || raw_tenant.tags.values().any(|t| t.id != tag_id && t.priority == req.priority)
+    if rows.tags.values().any(|t| t.id != tag_id && t.name == req.name)
+        || rows.tags.values().any(|t| t.id != tag_id && t.priority == req.priority)
     {
         return Err(Refusal::Conflict);
     }
 
-    let target = PolicyTarget::Tag(tag_id.clone());
-    let has_assignment = raw_tenant.assignments.iter().any(|a| a.target == target);
-
-    let (weakened, delivery_compiles) = if priority_changed && has_assignment {
-        let global = global_opt.as_ref().ok_or(Refusal::Internal)?;
-        let targets = [target];
-        let affected_devices = change.tx.lock_active_devices_for_targets(&targets).await.map_err(failed)?;
-        let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-        let device_tags = change.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
-
-        let before_state = ParsedTenantState::from_raw(&raw_tenant)?;
-        let mut after_state = before_state.clone();
-        after_state.tags.insert(tag_id.clone(), req.priority);
-
-        let eval = evaluate_tenant_change(
-            &tenant_id,
-            global,
-            &before_state,
-            &after_state,
-            &affected_devices,
-            &device_tags,
-            None,
-            &targets,
-            false,
-            &state.bounds,
-        )?;
-        let facts = if eval.weakens_defender {
-            Facts::none().holds(Condition::TagChangeWeakensDefender)
-        } else {
-            Facts::none().rules_out(Condition::TagChangeWeakensDefender)
-        };
-        change.rejudge(Action::ManageTenantObjects, facts, state)?;
-        (eval.weakens_defender, eval.delivery_compiles)
+    let before = read_levels(&tenant_id, &rows)?;
+    let targets = if priority_changed { targets_of_tag(&before, &tag_id) } else { Vec::new() };
+    let mut eval = if targets.is_empty() {
+        Judged::default()
     } else {
-        (false, Vec::new())
+        let global = global_opt.clone().ok_or(Refusal::Internal)?;
+        let (devices, tags) = reached(&mut change.tx, &targets, false, state).await?;
+        let mut after = before.clone();
+        after.set_tag_priority(&tag_id, req.priority);
+        let eval =
+            Change { kind: Kind::Place, global, before, after, devices, tags, moved: None, targets, is_preview: false }
+                .judge(state)
+                .await?;
+        let facts = facts_of(Condition::TagChangeWeakensDefender, eval.requires_step_up());
+        change.rejudge(Action::ManageTenantObjects, facts, state)?;
+        eval
     };
 
     let updated = match change.tx.update_tag(&tag_id, &req.name, req.priority).await.map_err(failed)? {
         UpdatedTag::Updated(row) => row,
         UpdatedTag::DuplicateName | UpdatedTag::DuplicatePriority => return Err(Refusal::Conflict),
     };
-    let new_rev = if priority_changed {
-        change.tx.bump_tenant_policy_revision().await.map_err(failed)?
-    } else {
-        raw_tenant.policy_revision
-    };
+    let new_rev =
+        if priority_changed { change.tx.bump_tenant_policy_revision().await.map_err(failed)? } else { revision };
     let (compiled_devices, changed_ids) = if let Some(global) = &global_opt
-        && !delivery_compiles.is_empty()
+        && !eval.delivery_compiles.is_empty()
     {
-        let (c, ids, _) = persist_delivery_compiles(&mut change.tx, &delivery_compiles, global, now_ms, state).await?;
+        let (c, ids, _) = persist_delivery_compiles(
+            &mut change.tx,
+            std::mem::take(&mut eval.delivery_compiles),
+            global,
+            now_ms,
+            state,
+        )
+        .await?;
         (c, ids)
     } else {
         (0, Vec::new())
@@ -2277,11 +1891,13 @@ async fn try_update_tag(
         detail: BTreeMap::from([
             ("changed_devices".to_owned(), Value::Int(i64::try_from(changed_devices).unwrap_or(i64::MAX))),
             ("compiled_devices".to_owned(), Value::Int(i64::try_from(compiled_devices).unwrap_or(i64::MAX))),
+            ("kept_devices".to_owned(), Value::Int(i64::try_from(eval.kept_device_count).unwrap_or(i64::MAX))),
             ("name".to_owned(), Value::Str(updated.name.clone())),
             ("previous_name".to_owned(), Value::Str(existing.name)),
             ("previous_priority".to_owned(), Value::Int(i64::from(existing.priority))),
             ("priority".to_owned(), Value::Int(i64::from(updated.priority))),
-            ("weakened".to_owned(), Value::Bool(weakened)),
+            ("weakened".to_owned(), Value::Bool(eval.weakens_defender)),
+            ("changes_patching".to_owned(), Value::Bool(eval.changes_patching)),
         ]),
     });
 
@@ -2296,8 +1912,11 @@ async fn try_update_tag(
         &TagUpdateResponse {
             tag: tag_info(updated),
             tenant_revision: new_rev,
-            weakened,
+            weakened: eval.weakens_defender,
+            changes_patching: eval.changes_patching,
+            warnings: eval.warnings,
             compiled_devices,
+            kept_devices: eval.kept_device_count,
             changed_devices,
         },
     ))
@@ -2328,49 +1947,38 @@ async fn try_delete_tag(
 
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
-    let raw_global = change.tx.load_global_policy_snapshot(DEFENDER_FAMILY).await.map_err(failed)?;
-    let global = ParsedGlobalSnapshot::from_raw(state, &raw_global)?;
-    let raw_tenant = change.tx.load_tenant_defender_state().await.map_err(failed)?;
-    let _existing = raw_tenant.tags.get(&tag_id).ok_or(Refusal::NotFound)?;
+    let global = load_global(&mut change.tx, state).await?;
+    let (revision, rows) = change.tx.load_tenant_policies().await.map_err(failed)?;
+    let _existing = rows.tags.get(&tag_id).ok_or(Refusal::NotFound)?;
 
     check_optional_revisions(
         query.base_tenant_revision,
-        raw_tenant.policy_revision,
+        revision,
         query.base_global_version,
         global.global_policy_version,
     )?;
 
-    let target = PolicyTarget::Tag(tag_id.clone());
-    let has_assignment = raw_tenant.assignments.iter().any(|a| a.target == target);
-    let targets = if has_assignment { vec![target.clone()] } else { Vec::new() };
+    let before = read_levels(&tenant_id, &rows)?;
+    let targets = targets_of_tag(&before, &tag_id);
+    let (devices, tags) = reached(&mut change.tx, &targets, false, state).await?;
+    let mut after = before.clone();
+    after.remove_tag(&tag_id);
 
-    let affected_devices = change.tx.lock_active_devices_for_targets(&targets).await.map_err(failed)?;
-    let device_ids: Vec<Id> = affected_devices.iter().map(|d| d.device_id.clone()).collect();
-    let device_tags = change.tx.device_tags_for_devices(&device_ids).await.map_err(failed)?;
+    let mut eval = Change {
+        kind: Kind::Place,
+        global: global.clone(),
+        before,
+        after,
+        devices,
+        tags,
+        moved: None,
+        targets,
+        is_preview: false,
+    }
+    .judge(state)
+    .await?;
 
-    let before_state = ParsedTenantState::from_raw(&raw_tenant)?;
-    let mut after_state = before_state.clone();
-    after_state.tags.remove(&tag_id);
-    after_state.assignments.retain(|(t, _)| t != &target);
-
-    let eval = evaluate_tenant_change(
-        &tenant_id,
-        &global,
-        &before_state,
-        &after_state,
-        &affected_devices,
-        &device_tags,
-        None,
-        &targets,
-        false,
-        &state.bounds,
-    )?;
-
-    let facts = if eval.weakens_defender {
-        Facts::none().holds(Condition::TagChangeWeakensDefender)
-    } else {
-        Facts::none().rules_out(Condition::TagChangeWeakensDefender)
-    };
+    let facts = facts_of(Condition::TagChangeWeakensDefender, eval.requires_step_up());
     change.rejudge(Action::ManageTenantObjects, facts, state)?;
 
     let deleted = match change.tx.delete_tag_cascade(&tag_id, &actor, now_ms).await {
@@ -2381,7 +1989,8 @@ async fn try_delete_tag(
     };
     let _ = change.tx.bump_tenant_policy_revision().await.map_err(failed)?;
     let (compiled_devices, changed_ids, _) =
-        persist_delivery_compiles(&mut change.tx, &eval.delivery_compiles, &global, now_ms, state).await?;
+        persist_delivery_compiles(&mut change.tx, std::mem::take(&mut eval.delivery_compiles), &global, now_ms, state)
+            .await?;
     let changed_devices = u64::try_from(changed_ids.len()).unwrap_or(u64::MAX);
 
     change.tx.audit(AuditRecord {
@@ -2396,11 +2005,13 @@ async fn try_delete_tag(
             ),
             ("changed_devices".to_owned(), Value::Int(i64::try_from(changed_devices).unwrap_or(i64::MAX))),
             ("compiled_devices".to_owned(), Value::Int(i64::try_from(compiled_devices).unwrap_or(i64::MAX))),
+            ("kept_devices".to_owned(), Value::Int(i64::try_from(eval.kept_device_count).unwrap_or(i64::MAX))),
             ("decisions_ended".to_owned(), Value::Int(i64::try_from(deleted.decisions_ended).unwrap_or(i64::MAX))),
             ("devices_untagged".to_owned(), Value::Int(i64::try_from(deleted.devices_untagged).unwrap_or(i64::MAX))),
             ("name".to_owned(), Value::Str(deleted.tag.name)),
             ("priority".to_owned(), Value::Int(i64::from(deleted.tag.priority))),
             ("weakened".to_owned(), Value::Bool(eval.weakens_defender)),
+            ("changes_patching".to_owned(), Value::Bool(eval.changes_patching)),
         ]),
     });
 
@@ -2447,6 +2058,33 @@ pub async fn preview_global_policy(
     answer(try_preview_global_policy(&state.0, granted, &parameters, request_body).await)
 }
 
+/// What a change of a global policy does: to Defender (`MT-63`), and to patching (`WU-127`). No tenant is compiled for it.
+fn judge_global(
+    before: Option<&Result<PolicyDocument, Refusal>>,
+    after: &PolicyDocument,
+    state: &Shared,
+) -> Result<(WeakeningReport, bool), Refusal> {
+    let before = match (before, after) {
+        (None, _) => None,
+        (Some(Ok(before)), _) => Some(before),
+        // What cannot be read could have said anything, and has to be replaceable (`MT-186`, item 1).
+        (Some(Err(_)), PolicyDocument::WindowsUpdate(_)) => return Ok((WeakeningReport::default(), true)),
+        (Some(Err(_)), PolicyDocument::Defender(_)) => return Err(Refusal::Internal),
+    };
+    match (before, after) {
+        (Some(PolicyDocument::Defender(_)) | None, PolicyDocument::Defender(after)) => {
+            let before = before.and_then(PolicyDocument::as_defender);
+            let report = compare_defender_global_policy_with_builtins(before, Some(after), &state.builtins);
+            Ok((report.map_err(map_compile_err)?, false))
+        }
+        (Some(PolicyDocument::WindowsUpdate(_)) | None, PolicyDocument::WindowsUpdate(after)) => {
+            let before = before.and_then(PolicyDocument::as_windows_update);
+            Ok((WeakeningReport::default(), global_changes_patching(before, Some(after))))
+        }
+        _ => Err(Refusal::Internal),
+    }
+}
+
 async fn try_preview_global_policy(
     state: &Shared,
     granted: Granted,
@@ -2456,21 +2094,17 @@ async fn try_preview_global_policy(
     let cleared = granted.confirm(Facts::none().rules_out(Condition::GlobalScriptOrWeakerPolicy))?;
     let family = named_global_family(parameters)?;
     let req: PreviewGlobalPolicyRequest = respond::read_json(request_body, POLICY_REQUEST_BYTES).await?;
-    let after_doc = DefenderPolicyDocument::from_serde_value(&req.document).map_err(|_| Refusal::BadRequest)?;
+    let after_doc = requested_document(family, &req.document)?;
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
 
     let mut reading = cleared.platform_read(state).await?;
     let snap = reading.tx.read_global_policy(family).await.map_err(failed)?;
     check_builtin_version(state, snap.builtin_policy_version)?;
-    let before_doc = snap.policy.as_ref().map(|p| parse_stored_defender(&p.document_json)).transpose()?;
-    let report = compare_defender_global_policy_with_builtins(before_doc.as_ref(), Some(&after_doc), &state.builtins)
-        .map_err(map_compile_err)?;
+    let before_doc = snap.policy.as_ref().map(|p| stored_document(family, &p.document_json));
+    let (report, changes_patching) = judge_global(before_doc.as_ref(), &after_doc, state)?;
     let weakens_defender = report.is_weakening();
-    let findings = report
-        .findings
-        .into_iter()
-        .map(|f| GlobalPolicyPreviewFinding { setting: f.setting, pass: map_pass(f.pass), kind: map_kind(f.kind) })
-        .collect();
+    let findings =
+        findings_of(&report).map(|(setting, pass, kind)| GlobalPolicyPreviewFinding { setting, pass, kind }).collect();
 
     Ok(respond::body(
         StatusCode::OK,
@@ -2480,7 +2114,9 @@ async fn try_preview_global_policy(
             global_policy_version: snap.global_policy_version,
             builtin_policy_version: snap.builtin_policy_version,
             weakens_defender,
-            requires_step_up: weakens_defender,
+            changes_patching,
+            warnings: after_doc.warnings_alone(),
+            requires_step_up: weakens_defender || changes_patching,
             findings,
         },
     ))
@@ -2505,8 +2141,8 @@ async fn try_update_global_policy(
     let cleared = granted.confirm(Facts::none().rules_out(Condition::GlobalScriptOrWeakerPolicy))?;
     let family = named_global_family(parameters)?;
     let req: UpdateGlobalPolicyRequest = respond::read_json(request_body, POLICY_REQUEST_BYTES).await?;
-    let after_doc = DefenderPolicyDocument::from_serde_value(&req.document).map_err(|_| Refusal::BadRequest)?;
-    let after_canonical = doc_to_canonical_string(&after_doc)?;
+    let after_doc = requested_document(family, &req.document)?;
+    let after_canonical = canonical_text(&after_doc)?;
     let actor = cleared.operator().id.clone();
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
 
@@ -2520,25 +2156,23 @@ async fn try_update_global_policy(
         return Err(Refusal::Conflict);
     }
 
-    let before_doc = snap.policy.as_ref().map(|p| parse_stored_defender(&p.document_json)).transpose()?;
+    let before_doc = snap.policy.as_ref().map(|p| stored_document(family, &p.document_json));
     let unchanged = match &before_doc {
-        Some(b) => b == &after_doc,
-        None => after_doc == DefenderPolicyDocument::default(),
+        Some(before) => before.as_ref().ok() == Some(&after_doc),
+        None => after_doc.is_empty(),
     };
     if unchanged {
         let info = global_policy_info(family, &snap)?;
         change.commit(state).await?;
-        return Ok(respond::body(StatusCode::OK, &GlobalPolicyUpdateResponse { policy: info, weakened: false }));
+        return Ok(respond::body(
+            StatusCode::OK,
+            &GlobalPolicyUpdateResponse { policy: info, weakened: false, changes_patching: false },
+        ));
     }
 
-    let report = compare_defender_global_policy_with_builtins(before_doc.as_ref(), Some(&after_doc), &state.builtins)
-        .map_err(map_compile_err)?;
+    let (report, changes_patching) = judge_global(before_doc.as_ref(), &after_doc, state)?;
     let weakened = report.is_weakening();
-    let facts = if weakened {
-        Facts::none().holds(Condition::GlobalScriptOrWeakerPolicy)
-    } else {
-        Facts::none().rules_out(Condition::GlobalScriptOrWeakerPolicy)
-    };
+    let facts = facts_of(Condition::GlobalScriptOrWeakerPolicy, weakened || changes_patching);
     change.rejudge(Action::EditGlobalLibraryAndPolicy, facts, state)?;
 
     let new_row_id = new_id().map_err(|_| Refusal::Internal)?;
@@ -2556,6 +2190,7 @@ async fn try_update_global_policy(
             ("previous_version".to_owned(), Value::Int(i64::try_from(current_version).unwrap_or(i64::MAX))),
             ("version".to_owned(), Value::Int(i64::try_from(updated.version).unwrap_or(i64::MAX))),
             ("weakened".to_owned(), Value::Bool(weakened)),
+            ("changes_patching".to_owned(), Value::Bool(changes_patching)),
         ]),
     });
 
@@ -2571,7 +2206,7 @@ async fn try_update_global_policy(
             recompiler.request_sweep();
         })
         .await?;
-    Ok(respond::body(StatusCode::OK, &GlobalPolicyUpdateResponse { policy: info, weakened }))
+    Ok(respond::body(StatusCode::OK, &GlobalPolicyUpdateResponse { policy: info, weakened, changes_patching }))
 }
 
 #[cfg(test)]

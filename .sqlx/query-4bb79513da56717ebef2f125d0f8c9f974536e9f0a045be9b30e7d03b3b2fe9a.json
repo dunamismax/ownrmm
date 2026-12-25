@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, name, priority, (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\"\n               FROM app.tags\n               WHERE tenant_id = $1\n               ORDER BY priority ASC",
+  "query": "SELECT id, name, priority, (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\"\n               FROM app.tags\n               WHERE tenant_id = $1",
   "describe": {
     "columns": [
       {
@@ -55,5 +55,5 @@
       null
     ]
   },
-  "hash": "e147d8ba9561dde2950e4d2b8ddca768254d686b53e230a60f801311aaa7c140"
+  "hash": "4bb79513da56717ebef2f125d0f8c9f974536e9f0a045be9b30e7d03b3b2fe9a"
 }

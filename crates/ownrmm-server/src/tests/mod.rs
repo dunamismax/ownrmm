@@ -62,6 +62,7 @@ mod sites_tokens;
 mod trust_changes;
 mod turns;
 mod uninstall;
+mod update_policies;
 mod update_status;
 mod upgrade;
 pub(crate) mod world;

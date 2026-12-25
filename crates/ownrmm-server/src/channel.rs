@@ -2786,8 +2786,8 @@ async fn handle_hello(
                 Err(policy::PolicyServiceError::Compile(ref err))
                     if policy::limit_detail_from_compile_error(
                         err,
-                        cascade.global_policy_version,
-                        cascade.builtin_policy_version,
+                        cascade.global.global_policy_version,
+                        cascade.global.builtin_policy_version,
                     )
                     .is_some() =>
                 {
@@ -2795,8 +2795,8 @@ async fn handle_hello(
                     // agent channel, set the 5-minute backoff lease, and upsert one deduplicated alert.
                     if let Some(detail) = policy::limit_detail_from_compile_error(
                         err,
-                        cascade.global_policy_version,
-                        cascade.builtin_policy_version,
+                        cascade.global.global_policy_version,
+                        cascade.global.builtin_policy_version,
                     ) {
                         let Ok(alert_id) = new_id() else {
                             let _ = tx.rollback().await;

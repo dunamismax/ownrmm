@@ -26,7 +26,7 @@ use ownrmm_proto::policy::{
 };
 
 use crate::CompileError;
-use crate::defender::{PolicyLayer, SourceDocument, collect_scalar, order_layers};
+use crate::defender::{PolicyLayer, Sets, SourceDocument, collect_scalar, order_layers};
 use crate::fold::{FoldMode, fold_choice};
 use crate::windows::longest_period_minutes;
 
@@ -127,6 +127,15 @@ pub fn compile_windows_update(
     input: &WindowsUpdateInput,
     mode: FoldMode,
 ) -> Result<(Box<CompiledWindowsUpdateSettings>, Vec<ProvenanceSource>), CompileError> {
+    fold_windows_update(device_id, input, mode, Sets::Bounded)
+}
+
+pub(crate) fn fold_windows_update(
+    device_id: &Id,
+    input: &WindowsUpdateInput,
+    mode: FoldMode,
+    sets: Sets,
+) -> Result<(Box<CompiledWindowsUpdateSettings>, Vec<ProvenanceSource>), CompileError> {
     let built_in = &ProvenanceSource::builtin(WINDOWS_UPDATE_BUILTIN_VERSION);
     let layers = order_layers(&input.layers, device_id)?;
     let ring = ring_name(input.ring);
@@ -173,7 +182,7 @@ pub fn compile_windows_update(
             .iter()
             .map(|r| (ring_name(*r).to_owned(), choice_of!(ring_approval, *r, RingApproval::Automatic)))
             .collect(),
-        update_decisions: fold_decisions(device_id, ring, &layers, &input.decisions, mode)?,
+        update_decisions: fold_decisions(device_id, ring, &layers, &input.decisions, mode, sets)?,
         unknown_settings: BTreeMap::new(),
     };
     let sources = std::iter::once(built_in.clone()).chain(layers.iter().map(|layer| layer.source.clone()));
@@ -187,6 +196,7 @@ fn fold_decisions(
     policies: &[&WindowsUpdateLayer],
     decisions: &[DecisionLayer],
     mode: FoldMode,
+    sets: Sets,
 ) -> Result<BTreeMap<String, MergedDecision>, CompileError> {
     let mut by_key: BTreeMap<String, Vec<(DecisionSource, ScalarOverride<UpdateDecision>)>> = BTreeMap::new();
     // The device is in one place, and its policies and its decisions agree on it. The agent checks the same.
@@ -218,7 +228,7 @@ fn fold_decisions(
         folded.insert(key, MergedDecision { merged, otherwise });
     }
     let (count, limit) = (folded.len(), MAX_UPDATE_DECISIONS);
-    if mode == FoldMode::EnforceLocks && count > limit {
+    if mode == FoldMode::EnforceLocks && sets == Sets::Bounded && count > limit {
         let (family, setting) = (WINDOWS_UPDATE_FAMILY, "update_decisions");
         return Err(CompileError::SetLimitExceeded { family, setting, count, limit });
     }

@@ -766,10 +766,11 @@ fn pr_194_both_families_travel_in_one_document_and_an_old_agent_gets_the_one_it_
     assert_eq!(compile(Some(&updates), &old).expect("compiles").canonical_bytes, today);
     assert_eq!(compile(None, &both).expect("compiles").canonical_bytes, today);
     assert!(CompiledPolicyDocument::decode_policy_set(&set, &device(), &old).is_err());
-    // Its input is checked all the same.
+    // Nothing in the family keeps such an agent from its Defender policy (`MT-186`, item 1).
     let mut broken = updates;
     broken.decisions.push(made(1, UpdateKey::Kb(KB), UpdateDecision::Hold, false));
-    assert!(compile(Some(&broken), &old).is_err());
+    assert!(compile(Some(&broken), &both).is_err());
+    assert_eq!(compile(Some(&broken), &old).expect("compiles").canonical_bytes, today);
 }
 
 // ---------------------------------------------------------------------------------------------------------

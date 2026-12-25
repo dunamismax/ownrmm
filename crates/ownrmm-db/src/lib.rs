@@ -34,6 +34,7 @@ mod patch;
 pub mod platform;
 mod policy;
 mod policy_authoring;
+mod policy_inputs;
 pub mod recovery;
 pub mod releases;
 mod remote_access;
@@ -119,16 +120,17 @@ pub use patch::{
 };
 pub use platform::PlatformTx;
 pub use policy::{
-    CascadeLayerRow, CommitPolicyReportInput, CommitPolicyReportOutcome, CompiledPolicyRow, DevicePolicyCascade,
-    DevicePolicyDeliveryState, PolicyCompileLimitDetail, PolicyTarget, RecompileDeviceCheck, RecordHelloPolicyOutcome,
-    RecordPolicyAckOutcome, SaveCompiledPolicyInput, SaveCompiledPolicyOutcome, StoredComplianceSetting,
-    StoredPolicyReport, TagCascadeLayerRow, ring_str as ring_name,
+    CommitPolicyReportInput, CommitPolicyReportOutcome, CompiledPolicyRow, DevicePolicyDeliveryState,
+    PolicyCompileLimitDetail, PolicyTarget, RecompileDeviceCheck, RecordHelloPolicyOutcome, RecordPolicyAckOutcome,
+    SaveCompiledPolicyInput, SaveCompiledPolicyOutcome, StoredComplianceSetting, StoredPolicyReport,
+    ring_str as ring_name,
 };
 pub use policy_authoring::{
     ActiveDevicePolicyInput, CreatedPolicy, CreatedTag, DeletedTag, DevicePlacementRow, GlobalPolicyRow,
     GlobalPolicySnapshot, POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, PolicyAssignmentRow, PolicyRow,
-    PolicySummaryRow, TAGS_PAGE, TAGS_PER_TENANT, TagRow, TenantDefenderState, UpdatedPolicy, UpdatedTag,
+    PolicySummaryRow, TAGS_PAGE, TAGS_PER_TENANT, TagRow, UpdatedPolicy, UpdatedTag,
 };
+pub use policy_inputs::{DevicePolicyCascade, GlobalPolicies, POLICY_FAMILIES, TenantPolicies};
 pub use remote_access::{
     ACTIVE_DEVICES_REEVAL_PAGE_MAX, DeviceRemoteAccessObservation, RecordRemoteAccessObservationInput,
     RecordRemoteAccessObservationOutcome, TenantRemoteAccessPolicy, UpdatedTenantRemoteAccessPolicy,

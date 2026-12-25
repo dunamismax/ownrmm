@@ -1,0 +1,186 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.id, a.family, a.level, a.site_id, a.ring, a.tag_id, a.device_id, a.assigned_by,\n                      (extract(epoch FROM a.assigned_at) * 1000)::bigint AS \"assigned_ms!\",\n                      p.id AS policy_id, p.name, p.version, p.document::text AS \"document_json!\", p.updated_by,\n                      (extract(epoch FROM p.updated_at) * 1000)::bigint AS \"updated_ms!\"\n               FROM app.policy_assignments AS a\n               JOIN app.policies AS p ON p.tenant_id = a.tenant_id AND p.id = a.policy_id AND p.family = a.family\n               WHERE a.tenant_id = $1\n                 AND a.family = ANY($2::text[])\n                 AND (a.level = 'tenant'\n                      OR (a.level = 'site' AND a.site_id = $3)\n                      OR (a.level = 'ring' AND a.ring = $4)\n                      OR (a.level = 'tag' AND a.tag_id = ANY($5::uuid[]))\n                      OR (a.level = 'device' AND a.device_id = $6))\n               ORDER BY a.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "family",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "family"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "level",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "level"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "site_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "site_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "ring",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "ring"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "tag_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "tag_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "assigned_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policy_assignments",
+            "name": "assigned_by"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "assigned_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "policy_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policies",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "policies",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "policies",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "document_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "updated_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "policies",
+            "name": "updated_by"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "updated_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "Uuid",
+        "Text",
+        "UuidArray",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+      null,
+      false,
+      false,
+      false,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "28dda4fad976ab62dd368c9a6943a77621834975252d004e75be9b0e9aea1fcd"
+}
