@@ -57,11 +57,22 @@ const EVENT_INSTALLED: u32 = 100;
 const EVENT_KEPT: u32 = 101;
 const EVENT_REMOVED: u32 = 102;
 const EVENT_REMOVED_OFFLINE: u32 = 103;
+const EVENT_WAITS_FOR_RESTART: u32 = 104;
 /// What `ownrmm-agent.exe` is called while it waits for its deletion. The clean-up script knows the name too.
 const REMOVED_EXTENSION: &str = "exe.removed";
+/// What the program of a failed upgrade or repair is called until the last rollback action deletes it.
+const UNDONE_EXTENSION: &str = "exe.undone";
+/// Says between two rollback actions that the program in place is the old one. The last one deletes it.
+const STAYS_EXTENSION: &str = "exe.stays";
+/// Holds the name of the file that is the way back after a failed installation (`PK-18`), as long as there is one.
+const WAY_BACK_EXTENSION: &str = "exe.back";
 
 /// The copy of the program that finishes a removal, in [`REMOVAL_DIR`]. The package's last action deletes it by this name.
 const REMOVAL_PROGRAM: &str = "ownrmm-agent.exe";
+
+/// Where Windows keeps what it renames and deletes at its next restart.
+const SESSION_MANAGER: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
+const SCHEDULED: &str = "PendingFileRenameOperations";
 
 /// Protects the program itself. Every user may run it.
 const SDDL_PROGRAM_FILE: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)";
@@ -104,8 +115,12 @@ pub fn run(step: Result<MsiStep, Refusal>, version: Version) -> Result<(), u8> {
         }
         match step {
             MsiStep::Configure { request, image, version: package } => configure(&request, image, &package, version),
-            MsiStep::Undo { stop } => undo(stop),
-            MsiStep::Start => start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting.into()),
+            MsiStep::Undo { stop, alone, image } => undo(stop, alone, image),
+            MsiStep::MakeRoom { image } => {
+                make_room(image);
+                Ok(())
+            }
+            MsiStep::Start => start(),
             MsiStep::Commit { input } => commit(&input),
             MsiStep::PrepareRemoval => prepare_removal(),
             MsiStep::UndoRemoval => undo_removal(),
@@ -168,7 +183,8 @@ fn configure(request: &SetupRequest, image: Sha256Hex, package: &str, version: V
     .map_err(|stuck| Stopped::by(Refusal::Storage, stuck))?
     .map_err(|refusal| Stopped { refusal, stuck: stuck.get() })?;
 
-    protect_program(&exe)?;
+    // The way back of an earlier installation stays until this one has started its program.
+    protect_program(&exe, &spared(&exe, image))?;
     let mode = if done.in_mode {
         "This PC is in signed-script mode."
     } else {
@@ -183,33 +199,154 @@ fn configure(request: &SetupRequest, image: Sha256Hex, package: &str, version: V
     Ok(())
 }
 
-/// Protects the installed program and its folder, sets the service's restart rules, and forgets what an earlier
-/// installation left for the next restart (`PK-12`, `PK-18`).
-fn protect_program(exe: &Path) -> Result<(), Refusal> {
+fn protect_files(exe: &Path) -> Result<(), Refusal> {
     let dir = exe.parent().ok_or(Refusal::WrongProgram)?;
     apply_protected_dacl(dir, SDDL_PROGRAM_DIR).map_err(|_| Refusal::Service)?;
     apply_protected_dacl(exe, SDDL_PROGRAM_FILE).map_err(|_| Refusal::Service)?;
-    verify_path_custody(exe, AclPolicy::ProgramBinary, true).map_err(|_| Refusal::Service)?;
-    forget_scheduled(dir)?;
-    // What is held open all the while stays. Nothing runs it.
-    if let Some(name) = exe.file_name().and_then(|name| name.to_str()) {
-        let _ = Patience::new().repeat(Stuck::in_use, || clear_folder(dir, &[name]));
+    verify_path_custody(exe, AclPolicy::ProgramBinary, true).map_err(|_| Refusal::Service)
+}
+
+/// Protects the installed program and its folder, sets the service's restart rules, and forgets what an earlier
+/// installation left for the next restart (`PK-12`, `PK-18`). The programs `keep` stay, protected like this one.
+fn protect_program(exe: &Path, keep: &[PathBuf]) -> Result<(), Refusal> {
+    protect_files(exe)?;
+    for program in keep {
+        let _ = apply_protected_dacl(program, SDDL_PROGRAM_FILE);
     }
+    settle(exe, keep)?;
     tune_registered_service(DEFAULT_SERVICE_NAME, exe).map_err(|_| Refusal::Service)
 }
 
-pub(super) fn forget_scheduled(dir: &Path) -> Result<(), Refusal> {
+/// Forgets what is scheduled for the program's folder, and deletes everything in it but the program. Both spare `keep`.
+fn settle(exe: &Path, keep: &[PathBuf]) -> Result<(), Refusal> {
+    let dir = exe.parent().ok_or(Refusal::WrongProgram)?;
+    forget_scheduled(dir, keep)?;
+    let record = exe.with_extension(WAY_BACK_EXTENSION);
+    let recorded = recorded(exe).filter(|file| keep.contains(file)).map(|_| record.as_path());
+    let names: Vec<&str> = keep
+        .iter()
+        .map(PathBuf::as_path)
+        .chain([exe])
+        .chain(recorded)
+        .filter_map(|path| path.file_name()?.to_str())
+        .collect();
+    // What is held open all the while stays. Nothing runs it.
+    let _ = Patience::new().repeat(Stuck::in_use, || clear_folder(dir, &names));
+    Ok(())
+}
+
+pub(super) fn forget_scheduled(dir: &Path, keep: &[PathBuf]) -> Result<(), Refusal> {
     let dir = dir.to_str().ok_or(Refusal::Service)?;
-    for name in ["PendingFileRenameOperations", "PendingFileRenameOperations2"] {
-        rewrite_hklm_multi_sz(r"SYSTEM\CurrentControlSet\Control\Session Manager", name, |raw| {
-            msi_setup::drop_scheduled(raw, dir)
-        })
-        .map_err(|_| Refusal::Service)?;
+    let keep: Vec<String> = keep.iter().filter_map(|path| path.to_str().map(str::to_owned)).collect();
+    for name in [SCHEDULED, "PendingFileRenameOperations2"] {
+        rewrite_hklm_multi_sz(SESSION_MANAGER, name, |raw| msi_setup::drop_scheduled(raw, dir, &keep))
+            .map_err(|_| Refusal::Service)?;
     }
     Ok(())
 }
 
-fn undo(stop: bool) -> Result<(), Stopped> {
+/// Starts the service. After that nothing needs the way back of an earlier installation any more, and the next restart
+/// must not go it.
+fn start() -> Result<(), Stopped> {
+    start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
+    Ok(settle(&std::env::current_exe().map_err(|_| Refusal::Service)?, &[])?)
+}
+
+/// The programs that Windows has left beside this one to take its place at the next restart, in its order.
+fn waiting(exe: &Path) -> Vec<PathBuf> {
+    let found = Cell::new(Vec::new());
+    let Some(program) = exe.to_str() else { return Vec::new() };
+    let _ = rewrite_hklm_multi_sz(SESSION_MANAGER, SCHEDULED, |raw| {
+        found.set(msi_setup::scheduled_for(raw, program));
+        None
+    });
+    found.take().into_iter().map(PathBuf::from).collect()
+}
+
+/// The way back that the last rollback action has recorded. Only an administrator can write there.
+fn recorded(exe: &Path) -> Option<PathBuf> {
+    let name = fs::read_to_string(exe.with_extension(WAY_BACK_EXTENSION)).ok()?;
+    Some(exe.with_file_name(name))
+}
+
+/// What waits for the restart: the package's own program, which Windows could not put in place, and the way back of an
+/// earlier installation, which is any other program. That can be the package's program too, when somebody repairs the old
+/// version after a failed upgrade. So a recorded one is the way back whatever it is.
+fn waiting_for(exe: &Path, image: Sha256Hex) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let recorded = recorded(exe);
+    waiting(exe)
+        .into_iter()
+        .filter(|file| file.is_file())
+        .partition(|file| recorded.as_ref() != Some(file) && is_program(file, image) == Some(true))
+}
+
+/// What the configure action leaves alone of what waits for the restart (`PK-18`): the way back of an earlier installation,
+/// which is any program but the package's. The package's own too, if the program in place is the same: that is how the
+/// rollback sees that Windows has never replaced it. One that cannot be read may be the only good program.
+fn spared(exe: &Path, image: Sha256Hex) -> Vec<PathBuf> {
+    let (package, mut files) = waiting_for(exe, image);
+    if is_program(exe, image) == Some(true) {
+        files.extend(package);
+    }
+    files
+}
+
+/// Whether this file is the program with that SHA-256. `None` if it cannot be read.
+fn is_program(path: &Path, image: Sha256Hex) -> Option<bool> {
+    read_program(path).map(|bytes| Sha256Hex::of(&bytes) == image)
+}
+
+/// Reads a program that something may have open for itself alone for a moment.
+fn read_program(path: &Path) -> Option<Vec<u8>> {
+    let in_use = |err: &std::io::Error| error_code(err) == ERROR_SHARING_VIOLATION;
+    Patience::new().repeat(in_use, || fs::read(path)).ok()
+}
+
+/// Runs in a rollback before Windows Installer puts the old program back, and moves the new one out of its way (`PK-18`).
+///
+/// Where something has the new program open and lets nobody delete it, Windows tries for a moment only. It then leaves the
+/// old one beside it until the next restart, and starts the service with the new one. Under another name the new program
+/// is in nobody's way. The last rollback action deletes it.
+fn make_room(image: Sha256Hex) {
+    // A repair may have started it. Windows starts the service again if it ran before.
+    let _ = stop_service(DEFAULT_SERVICE_NAME);
+    let Ok(exe) = std::env::current_exe() else { return };
+    let Some(dir) = exe.parent() else { return };
+    let (package, earlier) = waiting_for(&exe, image);
+    // The package's exchange is for the installation that is taken back. The way back of an earlier one stays.
+    let _ = forget_scheduled(dir, &earlier);
+    // If the package's program still waits beside this one, Windows has never replaced this one. Then nothing would come
+    // back in its place. An upgrade runs this twice, and the second time that program is gone.
+    let stays = exe.with_extension(STAYS_EXTENSION);
+    if !package.is_empty() {
+        let _ = fs::write(&stays, b"");
+    }
+    if !package.is_empty() || stays.exists() || is_program(&exe, image) != Some(true) {
+        return;
+    }
+    if set_aside(&exe, &exe.with_extension(UNDONE_EXTENSION)).is_ok() {
+        // The restart rules may have started it again meanwhile.
+        let _ = stop_service(DEFAULT_SERVICE_NAME);
+    } else {
+        // Then Windows starts the service with this one. If the configure action never ran, nobody has protected it yet,
+        // and the agent refuses to run from a program that others may change.
+        let _ = protect_files(&exe);
+    }
+}
+
+/// Gives a program, which may be running, another name. Nothing keeps that name for it.
+pub(super) fn set_aside(exe: &Path, aside: &Path) -> Result<(), Stuck> {
+    Patience::new().repeat(Stuck::in_use, || {
+        fs::rename(exe, aside).map_err(|err| match error_code(&err) {
+            // The program may run, so only this error says that somebody else has it open.
+            ERROR_SHARING_VIOLATION => Stuck::InUse,
+            code if aside.exists() => why(aside, code),
+            code => Stuck::Refused(code),
+        })
+    })
+}
+
+fn undo(stop: bool, alone: bool, image: Sha256Hex) -> Result<(), Stopped> {
     if stop {
         // Its program could not be taken away while it runs. It may not be there, or not be running.
         let _ = stop_service(DEFAULT_SERVICE_NAME);
@@ -221,10 +358,15 @@ fn undo(stop: bool) -> Result<(), Stopped> {
         let _ = Patience::new().repeat(Stuck::in_use, || own_folder::delete(storage.root()));
         Ok(())
     });
+    if !alone {
+        // `make_room` comes next.
+        return Ok(state?);
+    }
     // Nothing else does it when there was no older package. It has nothing to do with the state folder, so it is done
     // whatever became of that (PK-18).
     let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
-    Ok(state.and(forget_scheduled(exe.parent().ok_or(Refusal::Service)?))?)
+    let (_, earlier) = waiting_for(&exe, image);
+    Ok(state.and(forget_scheduled(exe.parent().ok_or(Refusal::Service)?, &earlier))?)
 }
 
 /// Forgets the undo record, in the folder that is checked and held meanwhile (`PK-9`, `PK-15`).
@@ -422,7 +564,26 @@ fn prepare_removal() -> Result<(), Stopped> {
 fn undo_removal() -> Result<(), Stopped> {
     // Windows Installer puts the program, its folder and the service back, without their protection and restart rules.
     // The copy that `prepare_removal` made goes with everything else in the folder that is not the program.
-    Ok(protect_program(&std::env::current_exe().map_err(|_| Refusal::Service)?)?)
+    let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
+    // Windows could not put the old program back, and will at the next restart. Without that file and that entry the
+    // program of the failed installation would stay for good, also one that does not start (PK-18).
+    let here = read_program(&exe);
+    let mut old = waiting(&exe);
+    // One that cannot be read counts: leaving it costs a restart, deleting it could cost the only good program. Of two the
+    // first is what was there before the first failure.
+    old.retain(|file| file.is_file() && read_program(file).is_none_or(|bytes| here.as_ref() != Some(&bytes)));
+    old.truncate(1);
+    protect_program(&exe, &old)?;
+    if let Some(name) = old.first().and_then(|old| old.file_name()?.to_str()) {
+        let _ = fs::write(exe.with_extension(WAY_BACK_EXTENSION), name);
+        log_event(
+            EVENTLOG_WARNING_TYPE,
+            EVENT_WAITS_FOR_RESTART,
+            "The installation was taken back, but another program kept the agent's new program open. Windows puts the old \
+             one back at the next restart. Restart this PC, or install again.",
+        );
+    }
+    Ok(())
 }
 
 /// Runs from the copy, after the service and the installed program are gone for good (`PK-19`).
@@ -530,16 +691,7 @@ pub(super) fn finish_console_removal(root: &Path, exe: &Path) -> Result<(), Stop
         .repeat(Stuck::in_use, || clear_state(root, &[REMOVAL_MARK, PROOF_FILE_NAME]))
         .map_err(incomplete)?;
     // Once the mark is gone the scripts may install again, under the program's own name.
-    let aside = exe.with_extension(REMOVED_EXTENSION);
-    let renamed = || {
-        fs::rename(exe, &aside).map_err(|err| match error_code(&err) {
-            // This program always runs, so only this error says that somebody else has it open.
-            ERROR_SHARING_VIOLATION => Stuck::InUse,
-            code if aside.exists() => why(&aside, code),
-            code => Stuck::Refused(code),
-        })
-    };
-    Patience::new().repeat(Stuck::in_use, renamed).map_err(incomplete)?;
+    set_aside(exe, &exe.with_extension(REMOVED_EXTENSION)).map_err(incomplete)?;
     delete_by_handle(&mark).map_err(incomplete)?;
     drop(mark);
     // An installation that has begun by now has put something into the folder. Then it stays, and stays ours. The mark is

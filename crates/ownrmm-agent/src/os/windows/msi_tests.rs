@@ -516,6 +516,27 @@ fn pk_21_what_a_scanner_has_open_is_deleted_a_moment_later() {
     }
 }
 
+/// A program that runs and that a scanner has open makes room a moment later, also where an older one was moved aside.
+#[test]
+fn pk_18_a_program_that_runs_makes_room_for_the_old_one() {
+    let _shared = handle_activity_shared();
+    let folder = Folder::new();
+    let (exe, aside) = (folder.0.join("ping.exe"), folder.0.join("ping.exe.undone"));
+    fs::copy(Path::new(&windows_system_directory().expect("system")).join("ping.exe"), &exe).expect("a program");
+    fs::write(&aside, "left over").expect("write");
+    let mut runs = Command::new(&exe).args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().expect("it runs");
+    let started = Instant::now();
+    let scanner = scan(exe.clone(), 1, 1_000);
+    let done = set_aside(&exe, &aside);
+    let waited = started.elapsed();
+    fs::write(&exe, "the old one").expect("the place is free");
+    let _ = runs.kill();
+    let _ = runs.wait();
+    scanner.join().expect("ended");
+    assert_eq!(done, Ok(()));
+    assert!(waited >= Duration::from_secs(1), "nobody could rename it before");
+}
+
 #[test]
 fn pk_21_what_is_refused_for_another_reason_is_not_tried_again() {
     let _shared = handle_activity_shared();

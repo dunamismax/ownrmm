@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.4b3`)
+
+**2026-12-24 · Track A · Closed `P4.4b3 · Remove cleanly on a busy PC`.**
+
+- Setup tries again for up to 20 seconds what another program has open, and nothing else (PK-28 in [installer.md](spec/installer.md)). Any other refusal ends at once, and events 120 and 131 say which of the two it was.
+- The fix as it had been drafted was not enough. The copy of the program that ends a removal had another name first, and a scanner could prevent the renaming: then nothing erased the identity. And a longer loop that works by path could have been led to a user's folder, so each try checks and holds the state folder.
+- 64 of 64 cases on Windows 10, Windows 11 and Server 2019 with Defender on. The agent before this step fails `busy-pc` on all three.
+- **The scanner of `busy-pc` also reads files that are not the agent's** (Q-169, decided by the owner). One that reads nothing else and lets nobody delete can keep the program's copy, without an identity, until the next installation or removal.
+- Gate on a Mac: 1,602 Rust tests passed, 0 failed, 10 ignored; clippy, the Windows check, the workspace rules and the workflow checks pass. `Deploy: N/A`. **Next:** `P4.5b`.
+
 ## `P4.4b2` closed on 2026-12-24
 
 - [x] **P4.4b2 · Prove Group Policy delivery** · Track A · Depends on: P4.4b1 (closed)
@@ -74,6 +84,7 @@ the move together with the change to `BUILD.md`.
     - Evidence: 2026-12-24, the commit that closes this step. `lifecycle.ps1` passed 64 of 64 cases with one release build on Windows 10 LTSC, Windows 11 and Windows Server 2019, with Defender on ([the lab matrix, section 21](windows-lab-matrix.md)). The agent before it fails `busy-pc` on all three. `busy-refused-while-held` passes with that agent too, because PK-18 had it covered, and fails when that is turned off.
     - **The load differs from the one in the note below** ([Q-169](decisions.md)): the scanner also reads seven files that are not the agent's. With the note's load the program's copy in `removal` can stay on Windows 10 and 11, protected and without an identity.
     - CI: run `51696866664` on `b1c03d3` passed on 2026-12-24. Both new cases ran there with the others, on x64 and on ARM64.
+    - Corrected on 2026-12-25: in CI run `51718425527` a failed upgrade under this load kept its own program. What the criterion says (nothing left behind, no `setup-undo`) held there, and what Q-169 says did too. The package's last rollback action had deleted the old program that Windows was keeping for the restart. Now setup makes room for the old one, and leaves Windows' plan alone if it cannot (PK-18, items 2 to 5). 69 of 69 cases on Windows 10 LTSC, Windows 11 and Server 2019 with Defender on ([the lab matrix, section 21](windows-lab-matrix.md)). CI: not seen yet.
   - Note (from `P4.4b1`): on such a PC, installing, repairing and upgrading worked in the lab. A removal left protected leftovers in `C:\ProgramData\OwnRMM` on all three versions, and the empty folder `C:\Program Files\OwnRMM\removal` on Windows 11. `setup-undo` stayed for a while on Server 2019.
   - Note (after `P4.6c2`): Windows Installer and the agent's own `stop_service` go on when the service counts as stopped. Its process was there for up to 0.24 s more on a Windows 11 PC with no processor time left, and its program could not be deleted meanwhile. PK-18 and PK-21 cover a program that is still in use, and no case has shown harm. `busy-pc` should try it.
   - Note (from `P4.4b1`): the fix is to try again, for up to 20 seconds. It was written and never tested, so it is not in the code. In `crates/ownrmm-agent/src/os/windows/msi.rs`, put the calls of `clear_folder` in the configure and removal actions, and of `own_folder::delete`, into `for_a_while`. In `os/msi_setup.rs`, repeat the `remove_dir` of `UNDO_DIR`. In `build.ps1`, `DeleteRemovalProgram` repeats its three fixed deletions once a second, and `check.ps1` expects that command. For the test, four threads open each file of both folders for 200 ms, once with and once without sharing for deletion, and two threads for each processor compute, with a 1 ms sleep every 40 ms: without that sleep Windows gives other programs nothing for minutes.

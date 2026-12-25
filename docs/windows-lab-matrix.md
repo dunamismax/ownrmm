@@ -784,10 +784,33 @@ Recorded 2026-12-24. The package's life while a scanner opens every file of the 
 | Windows Server 2019 Standard `1809` | `17763.9625` | 63 of 63 | passed, 227 s | failed: the same, also with the scanner that lets others delete |
 
 - **`busy-refused-while-held` passes without this step too,** on all three. What Windows had scheduled was already forgotten (PK-18). With that turned off in a test build the case fails: the next restart would have deleted the installed agent.
-- **A failed upgrade under a scanner that lets nobody delete,** again and again, because there Windows itself has to put the old program back: 15 of 15 on Windows 11 and 15 of 15 on Server 2019 ended with the old agent running and no `setup-undo`.
+- **A failed upgrade under a scanner that lets nobody delete,** again and again, because there Windows itself has to put the old program back: 15 of 15 on Windows 11 and 15 of 15 on Server 2019 ended with the old agent running and no `setup-undo`. That was too few to see what CI found a day later (below).
 - **The agent's process after its service has stopped,** 12 stops without processor time on Windows 11: the process was there for up to 150 ms more, and its program could not be opened for writing in 4 of them. The repairs, upgrades and removals of `busy-pc` all begin with such a stop, and none was harmed.
 - **The load is not the one that the step had described** (Q-169). There the scanner read only the agent's files. Once one file is left, four threads practically always have it open, and Windows deletes no such file. With earlier builds of this correction and that load, the state folder with identity, keys and token was gone on Windows 10 and 11, and the copy of the program in `C:\Program Files\OwnRMM\removal` stayed, when the scanner let nobody delete. So the scanner of the case reads seven files of others as well.
 - **Native tests** of the installer's rules (`pk_`): 49 of 49 as `SYSTEM` on Windows 10 Pro, with Defender on.
+
+### A failed upgrade that kept its own program (2026-12-25)
+
+In CI run `51718425527`, on Windows Server 2025, `busy-pc` found the new program in place after an upgrade that had failed. The rules are PK-18, items 2 to 5.
+
+**Answer.** It was a fault of the package, and it is corrected. Where something has the new program open and lets nobody delete it, Windows Installer leaves the old one beside it and plans the exchange for the next restart. The package's own last rollback action then deleted the old program and the plan. An agent ran, but the failed upgrade's, under the old version in Windows' list, and no restart changed that.
+
+- **With the program held open from the end of the upgrade until the rollback was over,** it happened every time, on Windows 10, 11 and Server 2019. After a real restart the PCs still had the new program. An upgrade that was stopped before the agent was configured left a service that refused to start, on Windows 10 Pro.
+- **With the load of `busy-pc`,** a failed upgrade again and again, each from a clean installation:
+
+| Windows | Scanner | Wrong program before | Wrong program after |
+| --- | --- | --- | --- |
+| Windows 11 Pro `26300.10253` | also reads other files | 1 of 30 | 0 of 30 |
+| | reads only the agent's files | 6 of 15 | 0 of 15 |
+| Windows 10 IoT Enterprise LTSC `19044.7943` | also reads other files | 0 of 30 | 0 of 30 |
+| | reads only the agent's files | 0 of 15 | 0 of 15 |
+| Windows Server 2019 `17763.9625` | also reads other files | 0 of 16 | 0 of 16 |
+| | reads only the agent's files | 1 of 8 | 0 of 8 |
+
+- **When nothing helps:** held for more than the 20 seconds that setup tries, the new program stays and event 104 says so. After a real restart the old one was back and running, with its protection, on Windows 10 LTSC, Windows 11 and Server 2019, although a second try had been refused in between.
+- **Four new cases** hold the files at set moments: `busy-taken-back-while-held`, `busy-repair-taken-back-while-held`, `busy-over-the-scripts-taken-back` and `busy-old-program-held-for-a-while`. All 69 cases pass on the three VMs with Defender on, `busy-pc` in 136 s on Windows 10, 107 s on Windows 11 and 239 s on Server 2019. The loop and the restarts ran with one more build, which differs only in the program's self-check. The agent before it fails the first two on Windows 10 Pro; the third was not tried with it, and of the fourth only the repair fails, over a file that is left.
+- **Native tests** (`pk_`) on Windows 10 Pro: 52 of 52 as `SYSTEM`.
+- **A loop on a VM that has just been restored measures something else.** The clock jumped by 29 hours during an installation, and Windows went on with both products on its list. Those rounds were thrown away.
 
 ### Limits
 

@@ -246,6 +246,15 @@ pub enum MsiStep {
     Undo {
         /// Stop the service first: `Start` may have started the program that is taken away now.
         stop: bool,
+        /// No older package is there, so no other rollback action looks after what Windows has scheduled (`PK-18`).
+        alone: bool,
+        /// The SHA-256 of the program in the package.
+        image: Sha256Hex,
+    },
+    /// Move the program that is taken away out of the place where the old one comes back.
+    MakeRoom {
+        /// The SHA-256 of the program in the package.
+        image: Sha256Hex,
     },
     /// Start the service and see that it keeps running.
     Start,
@@ -314,10 +323,19 @@ pub fn parse_step(args: &[String]) -> Result<MsiStep, Refusal> {
                 version,
             })
         }
-        "undo" => match options(rest, ["--stop"])?.map(|value| value.parse::<u8>()) {
-            [Ok(stop @ 0..=1)] => Ok(MsiStep::Undo { stop: stop == 1 }),
-            _ => Err(Refusal::Arguments),
-        },
+        "undo" => {
+            let [stop, older, image] = options(rest, ["--stop", "--older", "--image"])?;
+            let image = Sha256Hex::parse(&image).map_err(|_| Refusal::Arguments)?;
+            match stop.as_str() {
+                "0" if older.is_empty() => Ok(MsiStep::Undo { stop: false, alone: false, image }),
+                "1" => Ok(MsiStep::Undo { stop: true, alone: older.is_empty(), image }),
+                _ => Err(Refusal::Arguments),
+            }
+        }
+        "make-room" => {
+            let [image] = options(rest, ["--image"])?;
+            Ok(MsiStep::MakeRoom { image: Sha256Hex::parse(&image).map_err(|_| Refusal::Arguments)? })
+        }
         "start" => options(rest, []).map(|[]| MsiStep::Start),
         "commit" => options(rest, ["--input"]).map(|[input]| MsiStep::Commit { input }),
         "prepare-removal" => options(rest, []).map(|[]| MsiStep::PrepareRemoval),
@@ -344,40 +362,73 @@ fn options<const N: usize>(args: &[String], names: [&str; N]) -> Result<[String;
     Ok(values)
 }
 
+/// The path in a name of `PendingFileRenameOperations`: `\??\C:\x`, with `!` or `*1` before it when it replaces a file.
+fn plain(name: &[u16]) -> Option<String> {
+    String::from_utf16_lossy(name).split_once(r"\??\").map(|(_, path)| path.to_owned())
+}
+
 /// Takes the renames and deletions inside `folder` out of what Windows does at its next restart (`PK-18`).
 ///
 /// When another program holds a file open, Windows Installer leaves its replacement for the restart, and does not take
 /// that back when a later installation succeeds. The restart would then put an old program in the place of the new one.
 /// `raw` is the registry value `PendingFileRenameOperations`: pairs of strings, each ended by a zero, where an empty
 /// second string means a deletion. Gives the new value, empty if nothing is left, or `None` if there is nothing to do.
+///
+/// An exchange that puts one of the files `keep` in another file's place stays, with the deletion of that other file right
+/// before it: Windows renames over nothing that is still there. Whatever else is said about the folder would undo it.
 #[must_use]
-pub fn drop_scheduled(raw: &[u16], folder: &str) -> Option<Vec<u16>> {
+pub fn drop_scheduled(raw: &[u16], folder: &str, keep: &[String]) -> Option<Vec<u16>> {
     let folder = format!("{}\\", folder.trim_end_matches('\\')).to_lowercase();
-    // `\??\C:\x`, with `!` or `*1` before it when it replaces a file.
-    let inside = |name: &[u16]| {
-        let name = String::from_utf16_lossy(name);
-        name.split_once(r"\??\").is_some_and(|(_, path)| path.to_lowercase().starts_with(&folder))
-    };
+    let inside = |name: &[u16]| plain(name).is_some_and(|path| path.to_lowercase().starts_with(&folder));
     let mut names = raw.split(|unit| *unit == 0);
-    let mut kept = Vec::new();
-    let mut dropped = false;
+    let mut kept: Vec<[&[u16]; 2]> = Vec::new();
+    let mut found: Vec<[&[u16]; 2]> = Vec::new();
     while let (Some(from), Some(to)) = (names.next(), names.next()) {
         if from.is_empty() {
             break;
         }
-        if inside(from) || inside(to) {
-            dropped = true;
-            continue;
+        found.push([from, to]);
+        let is_kept =
+            !to.is_empty() && plain(from).is_some_and(|from| keep.iter().any(|path| path.eq_ignore_ascii_case(&from)));
+        if is_kept {
+            kept.push([to, &[]]);
         }
-        for name in [from, to] {
-            kept.extend_from_slice(name);
-            kept.push(0);
+        if is_kept || !(inside(from) || inside(to)) {
+            kept.push([from, to]);
         }
     }
-    if !kept.is_empty() {
-        kept.push(0);
+    if kept == found {
+        return None;
     }
-    dropped.then_some(kept)
+    let mut new: Vec<u16> = Vec::new();
+    for name in kept.into_iter().flatten() {
+        new.extend_from_slice(name);
+        new.push(0);
+    }
+    if !new.is_empty() {
+        new.push(0);
+    }
+    Some(new)
+}
+
+/// The files that Windows puts in the place of `program` at its next restart, in its order (`PK-18`). Only those beside the
+/// program count.
+#[must_use]
+pub fn scheduled_for(raw: &[u16], program: &str) -> Vec<String> {
+    let Some((folder, _)) = program.rsplit_once('\\') else { return Vec::new() };
+    let mut names = raw.split(|unit| *unit == 0);
+    let mut files = Vec::new();
+    while let (Some(from), Some(to)) = (names.next(), names.next()) {
+        if from.is_empty() {
+            break;
+        }
+        let (Some(from), Some(to)) = (plain(from), plain(to)) else { continue };
+        let beside = from.rsplit_once('\\').is_some_and(|(beside, _)| beside.eq_ignore_ascii_case(folder));
+        if beside && to.eq_ignore_ascii_case(program) {
+            files.push(from);
+        }
+    }
+    files
 }
 
 /// Checks the text of `ENROLLFILE` before anything opens it (`PK-8`): a full path on the drive Windows is on.
@@ -961,7 +1012,15 @@ pub fn self_check_portable() -> Result<(), String> {
         return Err("setup refusals self-check failed".to_owned());
     }
     let removal: Vec<u16> = format!(r"\??\C:\OwnRMM\{REMOVAL_DIR}").encode_utf16().chain([0, 0, 0]).collect();
-    if drop_scheduled(&removal, r"C:\OwnRMM") != Some(Vec::new()) {
+    let way_back: Vec<u16> = "C:\\OwnRMM\\a.exe\0\0C:\\OwnRMM\\b.tmp\0C:\\OwnRMM\\a.exe\0\0"
+        .replace("C:", r"\??\C:")
+        .encode_utf16()
+        .collect();
+    let old = scheduled_for(&way_back, r"C:\OwnRMM\a.exe");
+    if drop_scheduled(&removal, r"C:\OwnRMM", &[]) != Some(Vec::new())
+        || old != [r"C:\OwnRMM\b.tmp"]
+        || drop_scheduled(&way_back, r"C:\OwnRMM", &old).is_some()
+    {
         return Err("setup scheduled-renames self-check failed".to_owned());
     }
     match run() {

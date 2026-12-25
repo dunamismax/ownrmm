@@ -259,6 +259,22 @@ function Stop-Agent {
 function Wait-Hold($Setup) { Wait-Until { (Test-Path "$Work\waiting") -or $Setup.Ended } 120 'the hold'; if (-not (Test-Path "$Work\waiting")) { throw "It ended with $($Setup.Wait()) before the hold." } }
 function Continue-Setup { $null = New-Item -ItemType File -Path "$Work\go" -Force }
 
+# Takes an installation back that waits at its hold, while the program in place is held open so that nobody may delete it.
+function Undo-Held($Run, [int]$Seconds) {
+    Wait-Hold $Run; $held = $(if ($Seconds) { [System.IO.File]::Open($exe, 'Open', 'Read', 'Read') })
+    try {
+        $Run.Cancel(); Continue-Setup; $until = [DateTime]::UtcNow.AddSeconds($Seconds)
+        while (-not $Run.Ended -and [DateTime]::UtcNow -lt $until) { Start-Sleep -Milliseconds 100 }
+    } finally { if ($held) { $held.Dispose() } }
+    Want $Run.Wait() 1602 "held for $Seconds s, the end"
+}
+# The first package, which waits at one place when it repairs.
+function New-Repair([int]$At) {
+    $repair = New-Variant $first $At 'wait'; $db = New-Object OwnRMMSetup.Database $repair, 1
+    $db.Run('UPDATE `InstallExecuteSequence` SET `Condition` = ''REINSTALL'' WHERE `Action` = ''Test''', @()); $db.Commit(); $db.Dispose()
+    return $repair
+}
+
 $folderList = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 $fileList = 'O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)'
 function New-Folder([string]$Path, [string]$List = $folderList) {
@@ -344,6 +360,26 @@ function Test-Agent($Which, [string]$When) {
     Want ([BitConverter]::ToString($actions)) '80-51-01-00-00-00-00-00-00-00-00-00-03-00-00-00-14-00-00-00-01-00-00-00-88-13-00-00-01-00-00-00-30-75-00-00-01-00-00-00-C0-D4-01-00' "$When, restart rules"
     Want ((Get-Acl -LiteralPath $program).Sddl -replace 'G:.*?D:', 'D:') 'O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;BU)(A;OICIIO;GXGR;;;BU)' "$When, program folder's list"
     foreach ($left in "$state\setup-undo", "$program\removal", "$state\removal.pending") { Want (Test-Path -LiteralPath $left) $false "$When, $left" }
+}
+# An agent, and nothing else in its folder or left for the restart.
+function Test-Clean($Which, [string]$When) {
+    Test-Agent $Which $When; Want (Get-Scheduled) '' "$When, nothing is scheduled"
+    Want ((Get-ChildItem -LiteralPath $program -Force).Name -join ' ') 'ownrmm-agent.exe' "$When, what is in the folder"
+}
+# The program of a failed installation is still there and runs. The other one takes its place at the next restart.
+function Test-Waiting($Here, $Waiting, [string]$When) {
+    $plain = { param($Name) $Name -replace '^[^\\]*\\\?\?\\' }
+    Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $Here.Image "$When, the program"; Want (Get-Service OwnRMMAgent).Status 'Running' "$When, an agent runs"
+    $code = $(if ($Here.Code -eq $two.Code) { $Waiting.Code } else { $Here.Code }); Want ((Get-Products) -join ' ') $code "$When, products"
+    $null = & $exe verify-custody 2>&1; Want $LASTEXITCODE 0 "$When, verify-custody"; Want (Test-Path "$state\setup-undo") $false "$When, the undo record"
+    Want (Get-Events)[0] 104 "$When, the last event"
+    $p = (Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager').PSObject.Properties['PendingFileRenameOperations']; $ours = @()
+    if ($p) { $names = @($p.Value); for ($i = 0; $i + 1 -lt $names.Count; $i += 2) { if ("$($names[$i])$($names[$i + 1])" -like "*$program\*") { $ours += , @((& $plain $names[$i]), (& $plain $names[$i + 1])) } } }
+    # Windows renames over nothing that is there, so the deletion has to come first.
+    Want $ours.Count 2 "$When, what is scheduled"; if ($ours.Count -ne 2) { return }
+    Want ($ours[0] -join '|') "$exe|" "$When, what goes first"; Want $ours[1][1] $exe "$When, what it replaces"; Want (Test-Path -LiteralPath $ours[1][0]) $true "$When, the file"
+    if (Test-Path -LiteralPath $ours[1][0]) { Want (Get-FileHash -LiteralPath $ours[1][0]).Hash.ToLowerInvariant() $Waiting.Image "$When, what comes" }
+    Want ((Get-ChildItem -LiteralPath $program -Force).Name -join ' ') "ownrmm-agent.exe ownrmm-agent.exe.back $(Split-Path $ours[1][0] -Leaf)" "$When, what is in the folder"
 }
 function Test-Refused([string]$Line, [int]$Event, [string]$When = 'refused') {
     Want (Invoke-Msi "/i ""$first"" /qn $Line") 1603 $When
@@ -790,6 +826,87 @@ $cases = [ordered]@{
             Test-Agent $two "$share, afterwards"; Want (Get-Scheduled) '' "$share, nothing is scheduled"
             Want ((Get-ChildItem -LiteralPath $program -Force).Name -join ' ') 'ownrmm-agent.exe' "$share, what is in the folder"
             Want (Invoke-Msi "/x ""$second"" /qn") 0 "$share, the removal"; Test-Gone "$share, removed"
+        }
+    }
+    'busy-taken-back-while-held' = {
+        # A scanner has the new program open while an upgrade is taken back, and lets nobody delete it. A moment is no reason
+        # to keep the new one. Windows alone leaves the old one for the restart then (PK-18). The second is stopped so early
+        # that only the files were written.
+        Install-First; $before = Get-Settings
+        foreach ($at in 6505, 4002) {
+            Undo-Held (Start-Setup (New-Variant $second $at 'wait') '' $false) 8
+            Test-Clean $one "an upgrade taken back at $at"; Want (Get-Settings) $before "the settings, $at"
+        }
+        # Held longer than setup tries. The new program runs on, and Windows has what puts the old one back at its next
+        # restart. Without that a new program that does not start would stay for good.
+        foreach ($at in 6505, 4002) {
+            Undo-Held (Start-Setup (New-Variant $second $at 'wait') '' $false) 300; Test-Waiting $two $one "held for good, $at"; Want (Get-Settings) $before "its settings, $at"
+        }
+        # Another try that fails must not lose it, whether it is refused, taken back, or its program does not start.
+        Write-Fixed 'hello'; Want (Invoke-Msi "/i ""$second"" /qn") 1603 'a try that is refused'; Remove-Item $fixed -Force; Test-Waiting $two $one 'refused'
+        # A repair of the old version carries the very program that waits.
+        Write-Fixed 'hello'; Want (Invoke-Msi "/fomus ""$first"" /qn") 1603 'a repair that is refused'; Remove-Item $fixed -Force; Test-Waiting $two $one 'the repair refused'
+        $bad = New-Variant $second 6450 'fail'; $db = New-Object OwnRMMSetup.Database $bad, 1
+        $db.Run('UPDATE `CustomAction` SET `Target` = ? WHERE `Action` = ''Test''', @('[System64Folder]cmd.exe /c echo x> [CommonAppDataFolder]OwnRMM\config.json')); $db.Commit(); $db.Dispose()
+        Want (Invoke-Msi "/i ""$bad"" /qn") 1603 'a try that does not start'; Test-Waiting $two $one 'did not start'; Want (Get-Settings) $before 'the settings after that'
+        Want (Invoke-Msi "/i ""$second"" /qn") 0 'the next try'; Test-Clean $two 'the next try'; Want (Get-Settings) $before 'the settings afterwards'
+    }
+    'busy-repair-taken-back-while-held' = {
+        # A repair with a package older than the program, as after the agent's own update. The newer program has to come back.
+        $repair = New-Repair 6450; Write-Fixed; Want (Invoke-Msi "/i ""$repair"" /qn SERVERHOST=$serverHost") 0 'the installation'; $before = Get-Settings; $this = @{ Image = $two.Image; Code = (Read-Package $repair).Code }
+        New-Folder "$Work\newer"; $newer = Expand-Program $second "$Work\newer"; Stop-Agent; Copy-Item -LiteralPath $newer -Destination $exe -Force; Start-Service OwnRMMAgent; Remove-Item "$Work\newer" -Recurse -Force
+        Undo-Held (Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false) 8
+        Test-Clean $this 'a repair taken back'; Want (Get-Settings) $before 'the settings'
+        # Any user may have the program open, and may ask for a repair. Twice must not do what once does not.
+        Undo-Held (Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false) 300; Test-Waiting @{ Image = $one.Image; Code = $this.Code } $two 'held for good'
+        Undo-Held (Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false) 0; Test-Waiting @{ Image = $one.Image; Code = $this.Code } $two 'once more'
+        Want (Get-Settings) $before 'the settings afterwards'
+    }
+    'busy-over-the-scripts-taken-back' = {
+        # The first package over an agent of the unsigned scripts. No old package makes room, so Windows leaves the old
+        # program for the restart. A second try that is taken back must leave that alone.
+        $where = $(if (Test-Path "$PSScriptRoot\..\install.ps1") { "$PSScriptRoot\.." } else { $PSScriptRoot }); $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+        $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
+        New-Token | & $shell -NoProfile -ExecutionPolicy Bypass -File "$where\install.ps1" -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
+        Want $LASTEXITCODE 0 'the script'; $before = Get-Settings
+        foreach ($seconds in 300, 0) {
+            Undo-Held (Start-Setup (New-Variant $second 6450 'wait') '' $false) $seconds
+            $names = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager').PSObject.Properties['PendingFileRenameOperations'].Value | ForEach-Object { $_ -replace '^[^\\]*\\\?\?\\' })
+            $at = [array]::LastIndexOf($names, $exe); $waiting = $(if ($at -gt 0) { $names[$at - 1] })
+            Want ($waiting -and (Test-Path -LiteralPath $waiting) -and (Get-FileHash -LiteralPath $waiting).Hash -eq $one.Image) $true "held for $seconds s, the old program comes back at the restart"
+            Want (Get-FileHash $exe).Hash.ToLowerInvariant() $two.Image "held for $seconds s, the program until then"; Want ((Get-Products) -join ' ') '' "held for $seconds s, products"; Want (Get-Settings) $before "held for $seconds s, the settings"
+        }
+        Want (Invoke-Msi "/i ""$second"" /qn") 0 'the next try'; Test-Clean $two 'the next try'; Want (Get-Settings) $before 'the settings afterwards'
+        Remove-Item $old -Recurse -Force
+    }
+    'busy-old-program-held-for-a-while' = {
+        # Something has the old program open from before the start and lets go in the middle. Windows has replaced nothing then,
+        # or only later, so nothing may be moved away that does not come back.
+        Install-First; $before = Get-Settings; $codes = @()
+        # The second package, then another one with the same program, which cannot be told from the old one.
+        foreach ($next in $second, $first) { foreach ($at in 3900, 4002, 4500, 6450) {
+            if ($at -eq 6450 -and $next -eq $second) { continue }
+            foreach ($how in 'goes on', 'is cancelled') {
+                $package = New-Variant $next $at 'wait'
+                $db = New-Object OwnRMMSetup.Database $package, 1
+                $db.Run('INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (?, ?, ?, ?)', @('Fail', (34 + 1024 + 2048), 'TARGETDIR', '[System64Folder]cmd.exe /c exit 9'))
+                $db.Run('INSERT INTO `InstallExecuteSequence` (`Action`, `Sequence`) VALUES (?, ?)', @('Fail', 6505)); $db.Commit(); $db.Dispose()
+                $held = [System.IO.File]::Open($exe, 'Open', 'Read', 'Read')
+                try { $run = Start-Setup $package '' $false; Wait-Hold $run } finally { $held.Dispose() }
+                if ($how -ne 'goes on') { $run.Cancel() }
+                Continue-Setup; $code = $run.Wait(); $codes += "$at $code"; Want ($code -in 1602, 1603) $true "let go at $at, it $how, the end ($code)"
+                Test-Clean $one "let go at $at, it $how"; Want (Get-Settings) $before "the settings, $at, it $how"
+            }
+        } }
+        $script:note = $codes -join ', '
+        foreach ($code in Get-Products) { Want (Invoke-Msi "/x $code /qn") 0 'the removal' }
+        # A repair with the program that is there already.
+        foreach ($at in 4002, 4500, 6505) {
+            $repair = New-Repair $at; Write-Fixed; Want (Invoke-Msi "/i ""$repair"" /qn SERVERHOST=$serverHost") 0 'the installation'; $this = Read-Package $repair
+            $held = [System.IO.File]::Open($exe, 'Open', 'Read', 'Read')
+            try { $run = Start-Setup $repair 'REINSTALL=ALL REINSTALLMODE=amus' $false; Wait-Hold $run } finally { $held.Dispose() }
+            $run.Cancel(); Continue-Setup; Want $run.Wait() 1602 "a repair, $at"; Test-Clean $this "a repair, $at"
+            Continue-Setup; Want (Invoke-Msi "/x $($this.Code) /qn") 0 "the removal, $at"; Test-Gone "removed, $at"
         }
     }
     'busy-pc' = {

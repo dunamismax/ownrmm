@@ -168,8 +168,13 @@ $actions = @(
     , @('UndoRemoval', $rollback, 'agent', 'msi undo-removal', 'Installed', 1850)
     # 64: a package whose program is gone can still be removed (PK-19).
     , @('PrepareRemoval', ($inPlace + 64), 'agent', 'msi prepare-removal', $removal, 1860)
-    , @('UndoConfigure', $rollback, 'agent', 'msi undo --stop 1', $first, 5810)
-    , @('UndoRepair', $rollback, 'agent', 'msi undo --stop 0', $repair, 5815)
+    # Before Windows puts the old program back: something may have the new one open. Without an old package nothing would
+    # delete what this moves aside. An upgrade also has it before its files, for one that is stopped while it writes them.
+    # The old package puts its program back after both. A repair does that together with its files (PK-18).
+    , @('MakeRoomEarly', $rollback, 'agent', "msi make-room --image $image", 'OLDERFOUND', 3990)
+    , @('MakeRoom', $rollback, 'agent', "msi make-room --image $image", "OLDERFOUND OR ($repair)", 4005)
+    , @('UndoConfigure', $rollback, 'agent', "msi undo --stop 1 --older ""[OLDERFOUND]"" --image $image", $first, 5810)
+    , @('UndoRepair', $rollback, 'agent', "msi undo --stop 0 --older """" --image $image", $repair, 5815)
     # Every option, always, in this order (PK-10). A repair takes nothing from its command line (PK-11).
     , @('Configure', $inPlace, 'agent', "msi configure --repair 0 --older ""[OLDERFOUND]"" --server ""[SERVERHOST]"" --proxy ""[SERVERPROXY]"" --pins ""[SERVERPINS]"" --input ""[ENROLLFILE]"" $identity", $first, 5820)
     , @('ConfigureRepair', $inPlace, 'agent', "msi configure --repair 1 --older """" --server """" --proxy """" --pins """" --input """" $identity", $repair, 5830)

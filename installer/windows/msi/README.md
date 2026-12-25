@@ -110,7 +110,7 @@ msiexec /x ownrmm-agent-x64.msi /qn          # remove, and tell the server
 ```
 
 - An older version is refused. To go back, remove the agent first.
-- An upgrade that fails or is cancelled ends with the old agent running.
+- An upgrade that fails or is cancelled ends with the old agent running. There is one exception, which event 104 reports: something kept the new program open, as a rule for more than 20 seconds, and let nobody delete it. Then the new one stays in place until the PC restarts, and Windows puts the old one back at that restart. An upgrade that succeeds puts it right too. After a first install over an agent of the unsigned scripts there is no event.
 - After a power cut in the middle, the agent may not run until the same command has run again. That one command is enough.
 - A removal deletes the program, the service and all of `C:\ProgramData\OwnRMM`: identity, keys, settings and logs. It works offline too. The server then shows the PC as offline instead of removed.
 - If the PC's clock is set back by a few seconds during a removal, Windows skips the last steps and still answers 0. Then `C:\ProgramData\OwnRMM` is left, with its protection, and the server is not told. Look for event 102 or 103. If there is none, delete the folder and the registry key `HKLM\SOFTWARE\OwnRMM Folders`.
@@ -130,6 +130,7 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM'
 | --- | --- |
 | 100, 101 | Configured: the PC will enroll, or it kept its identity. Both say whether the PC is in signed-script mode |
 | 102, 103 | Removed: the server knows, or it could not be reached |
+| 104 | A warning: a failed upgrade or repair was taken back, but its program stays in place until the next restart, because another program kept it open. Restart the PC, or install again |
 | 110 | Options that setup does not take, for example a quotation mark in a property |
 | 111 | The program on the disk is not the one in the package, mostly because another program holds the file open |
 | 112 | `C:\ProgramData\OwnRMM` was not made by OwnRMM, or somebody else can change it. The service writes this too, when it does not start for that reason. Let `write-input.ps1` make the folder |
@@ -138,7 +139,7 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM'
 | 117, 118 | No server, or a setting that is not valid |
 | 119 | The PC is enrolled with another server |
 | 120, 121 | The state folder could not be read, written or cleared, or the service is not registered as it has to be |
-| 122 | The new agent did not start. What was there before is back |
+| 122 | The new agent did not start. What was there before is back, unless event 104 follows |
 | 123 | The input does not say whether the PC runs only signed scripts |
 | 124 | The PC is in signed-script mode under another root key, or cannot read what it trusts. `ownrmm-agent trust new-record` on the PC is the way |
 | 130, 131 | A warning: the input, or something in the state folder, could not be deleted. Where something could not be deleted, 120 and 131 also say whether another program had it open or Windows refused for another reason |
@@ -161,7 +162,7 @@ cargo build --release --locked -p ownrmm-agent
 
 ## Test
 
-`lifecycle.ps1` takes a package and a newer one through 65 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
+`lifecycle.ps1` takes a package and a newer one through 69 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
 
 ```powershell
 $env:OWNRMM_PROOF_MACHINE = '1'

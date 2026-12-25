@@ -52,8 +52,10 @@ $actions = @(
     "SetCommandProgram|51|CommandProgram|[System64Folder]cmd.exe|$removing"
     'UndoRemoval|3346|agent|msi undo-removal|Installed'
     "PrepareRemoval|3154|agent|msi prepare-removal|$removing"
-    'UndoConfigure|3346|agent|msi undo --stop 1|NOT Installed'
-    "UndoRepair|3346|agent|msi undo --stop 0|$repairing"
+    "MakeRoomEarly|3346|agent|msi make-room --image $image|OLDERFOUND"
+    "MakeRoom|3346|agent|msi make-room --image $image|OLDERFOUND OR ($repairing)"
+    "UndoConfigure|3346|agent|msi undo --stop 1 --older ""[OLDERFOUND]"" --image $image|NOT Installed"
+    "UndoRepair|3346|agent|msi undo --stop 0 --older """" --image $image|$repairing"
     'Start|3090|agent|msi start|REMOVE<>"ALL"'
     "Configure|3090|agent|msi configure --repair 0 --older ""[OLDERFOUND]"" --server ""[SERVERHOST]"" --proxy ""[SERVERPROXY]"" --pins ""[SERVERPINS]"" --input ""[ENROLLFILE]"" $ours|NOT Installed"
     "ConfigureRepair|3090|agent|msi configure --repair 1 --older """" --server """" --proxy """" --pins """" --input """" $ours|$repairing"
@@ -63,7 +65,7 @@ $actions = @(
     ('DeleteRemovalProgram|3698|CommandProgram|/d /e:on /c cd /d "[ProgramFiles64Folder]" && for /l %i in (1,1,15) do @(for /l %j in (1,1,60) do @if exist OwnRMM\removal del /f /q OwnRMM\removal\ownrmm-agent.exe & rd OwnRMM\removal) & rd OwnRMM & if exist OwnRMM [System64Folder]ping.exe -n 2 127.0.0.1|' + $removing)
 )
 # Each has to come before the next.
-$order = 'NeverRestart KeepRollback ForgetOlder ForgetNewer AlwaysReplace AllAgain StopBoth CostInitialize CostFinalize InstallValidate StopNoRollback SetRemovalProgram SetCommandProgram InstallInitialize FindRelatedProducts StopNewer RemoveExistingProducts UndoRemoval PrepareRemoval StopServices DeleteServices RemoveFiles InstallFiles InstallServices UndoConfigure UndoRepair Configure ConfigureRepair PublishProduct Start Commit CommitRepair FinishRemoval DeleteRemovalProgram InstallFinalize'
+$order = 'NeverRestart KeepRollback ForgetOlder ForgetNewer AlwaysReplace AllAgain StopBoth CostInitialize CostFinalize InstallValidate StopNoRollback SetRemovalProgram SetCommandProgram InstallInitialize FindRelatedProducts StopNewer RemoveExistingProducts UndoRemoval PrepareRemoval StopServices DeleteServices RemoveFiles MakeRoomEarly InstallFiles MakeRoom InstallServices UndoConfigure UndoRepair Configure ConfigureRepair PublishProduct Start Commit CommitRepair FinishRemoval DeleteRemovalProgram InstallFinalize'
 
 function Find-Faults([string]$Path) {
     $faults = New-Object System.Collections.Generic.List[string]
@@ -171,6 +173,7 @@ try {
             'a commit action that can fail' = 'UPDATE `CustomAction` SET `Type` = 3602 WHERE `Action` = ''Commit'''
             'one more action' = 'INSERT INTO `CustomAction` (`Action`, `Type`, `Source`, `Target`) VALUES (''More'', 3090, ''agent'', ''probe'')'
             'a rollback that comes too late' = 'UPDATE `InstallExecuteSequence` SET `Sequence` = 5825 WHERE `Action` = ''UndoConfigure'''
+            'a way back that is not made free' = 'UPDATE `InstallExecuteSequence` SET `Sequence` = 3995 WHERE `Action` = ''MakeRoom'''
             'a start that comes too early' = 'UPDATE `InstallExecuteSequence` SET `Sequence` = 5900 WHERE `Action` = ''Start'''
             'a removal that also runs in an upgrade' = 'UPDATE `InstallExecuteSequence` SET `Condition` = ''REMOVE="ALL"'' WHERE `Action` = ''FinishRemoval'''
             'a service that an upgrade deletes' = 'UPDATE `InstallExecuteSequence` SET `Condition` = '''' WHERE `Action` = ''DeleteServices'''

@@ -583,13 +583,70 @@ fn pk_18_only_our_own_scheduled_renames_are_dropped() {
         other,
         "",
     ]);
-    assert_eq!(drop_scheduled(&mixed, folder), Some(raw(&[other, target, near, "", other, ""])));
-    assert_eq!(drop_scheduled(&raw(&[exe, ""]), folder), Some(Vec::new()));
-    assert_eq!(drop_scheduled(&raw(&[other, target, near, ""]), folder), None);
+    assert_eq!(drop_scheduled(&mixed, folder, &[]), Some(raw(&[other, target, near, "", other, ""])));
+    assert_eq!(drop_scheduled(&raw(&[exe, ""]), folder, &[]), Some(Vec::new()));
+    assert_eq!(drop_scheduled(&raw(&[other, target, near, ""]), folder, &[]), None);
     // Cut short or empty: nothing is lost and nothing is made up.
-    assert_eq!(drop_scheduled(&[], folder), None);
-    assert_eq!(drop_scheduled(&[0], folder), None);
-    assert_eq!(drop_scheduled(&"no end".encode_utf16().collect::<Vec<_>>(), folder), None);
+    assert_eq!(drop_scheduled(&[], folder, &[]), None);
+    assert_eq!(drop_scheduled(&[0], folder, &[]), None);
+    assert_eq!(drop_scheduled(&"no end".encode_utf16().collect::<Vec<_>>(), folder, &[]), None);
+}
+
+#[test]
+fn pk_18_the_way_back_is_found_and_kept() {
+    let folder = r"C:\Program Files\OwnRMM";
+    let exe = r"C:\Program Files\OwnRMM\ownrmm-agent.exe";
+    let raw = |names: &[&str]| -> Vec<u16> {
+        names.iter().flat_map(|name| name.encode_utf16().chain([0])).chain([0]).collect()
+    };
+    let place = r"*1\??\C:\PROGRAM FILES\OwnRMM\ownrmm-agent.exe";
+    let delete = r"\??\C:\Program Files\OwnRMM\ownrmm-agent.exe";
+    let (first, second) = (r"\??\C:\Program Files\OwnRMM\TBM1.tmp", r"\??\C:\Program Files\OwnRMM\TBM2.tmp");
+    let path = |name: &str| name.replace(r"\??\", "");
+    let other = r"\??\C:\Windows\Temp\a.tmp";
+    // As Windows Installer leaves it: the new program goes twice, then the old one comes. It renames over nothing, so the
+    // deletion before it has to stay.
+    let left = raw(&[delete, "", delete, "", first, place]);
+    let way_back = raw(&[place, "", first, place]);
+    assert_eq!(scheduled_for(&left, exe), [path(first)]);
+    assert_eq!(drop_scheduled(&left, folder, &[path(first)]), Some(way_back.clone()));
+    assert_eq!(drop_scheduled(&way_back, folder, &[path(first)]), None, "nothing is added twice");
+    // A second installation that fails adds more. What it adds would undo the first way back.
+    let twice = raw(&[place, "", first, place, other, "", delete, "", second, place]);
+    assert_eq!(scheduled_for(&twice, exe), [path(first), path(second)]);
+    let expected = raw(&[place, "", first, place, other, ""]);
+    assert_eq!(drop_scheduled(&twice, folder, &[path(first).to_lowercase()]), Some(expected));
+    let both = raw(&[place, "", first, place, other, "", place, "", second, place]);
+    assert_eq!(drop_scheduled(&twice, folder, &[path(first), path(second)]), Some(both));
+    // A deletion of that file is no way back, and what is somewhere else is not ours.
+    assert_eq!(drop_scheduled(&raw(&[first, ""]), folder, &[path(first)]), Some(Vec::new()));
+    let elsewhere = [r"\??\C:\Users\Public\x.exe", place, r"\??\C:\Program Files\OwnRMM\sub\x.exe", place, first, ""];
+    assert!(scheduled_for(&raw(&elsewhere), exe).is_empty());
+    assert!(scheduled_for(&[], exe).is_empty());
+    assert!(scheduled_for(&"no end".encode_utf16().collect::<Vec<_>>(), exe).is_empty());
+}
+
+#[test]
+fn pk_10_the_rollback_actions_take_their_options_and_nothing_else() {
+    let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    let image = Sha256Hex::of(b"program");
+    let digest = image.to_string();
+    assert_eq!(parse_step(&words(&format!("make-room --image {digest}"))), Ok(MsiStep::MakeRoom { image }));
+    let undo = |stop: &str, older: &str| {
+        parse_step(&["undo", "--stop", stop, "--older", older, "--image", &digest].map(str::to_owned))
+    };
+    assert_eq!(undo("0", ""), Ok(MsiStep::Undo { stop: false, alone: false, image }));
+    assert_eq!(undo("1", ""), Ok(MsiStep::Undo { stop: true, alone: true, image }));
+    assert_eq!(
+        undo("1", "{11111111-2222-3333-4444-555555555555}"),
+        Ok(MsiStep::Undo { stop: true, alone: false, image })
+    );
+    for (stop, older) in [("0", "x"), ("2", ""), ("", ""), ("1", "a\" --stop \"0")] {
+        assert_eq!(undo(stop, older), Err(Refusal::Arguments), "{stop} {older}");
+    }
+    for bad in ["make-room", "make-room --image x", "undo --stop 1"] {
+        assert_eq!(parse_step(&words(bad)), Err(Refusal::Arguments), "{bad}");
+    }
 }
 
 #[test]

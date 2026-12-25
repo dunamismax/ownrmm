@@ -167,7 +167,10 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
     // A folder that somebody else made is refused and not taken over: what is inside it could be theirs too (`PK-9`).
     if opts.check_ancestors_admin_only {
         // What Windows Installer may have scheduled for a program that was held open would hit the new one (`PK-18`).
-        opts.exe_path.parent().map_or(Ok(()), super::msi::forget_scheduled).map_err(|e| e.to_string())?;
+        opts.exe_path
+            .parent()
+            .map_or(Ok(()), |dir| super::msi::forget_scheduled(dir, &[]))
+            .map_err(|e| e.to_string())?;
         own_folder::claim(&opts.state_dir)
     } else {
         ensure_protected_dir(&opts.state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false)
