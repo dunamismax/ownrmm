@@ -5,6 +5,10 @@
     Installs and configures the OwnRMM Windows agent service with protected enrollment token input.
 
 .DESCRIPTION
+    KEPT FOR TESTS ONLY. It installed and removed the agent until the package took over (P4.4). lifecycle.ps1 uses it to
+    make a PC that has such an agent, because the package has to take one over. It refuses to run without
+    OWNRMM_PROOF_MACHINE=1. Install with the package: ../README.md.
+
     Installs ownrmm-agent.exe into a protected program directory (SE_DACL_PROTECTED, SYSTEM and
     Administrators writable only), writes service configuration, stages the enrollment token strictly
     through standard input (never command-line arguments, environment variables, registry values, or
@@ -85,6 +89,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if ($env:OWNRMM_PROOF_MACHINE -ne '1') { throw 'This script is kept for tests only. Install, repair and remove the agent with its package (msiexec).' }
 
 # Reject any unrecognized positional or named arguments without echoing them (PR-8: never echo secrets).
 if ($args.Count -gt 0) {

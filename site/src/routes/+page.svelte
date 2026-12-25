@@ -116,7 +116,7 @@
 	const questions = [
 		{
 			name: 'Can I use it now?',
-			text: 'Not on machines you care about. There is no release, and the development builds are unsigned and meant for disposable lab machines.'
+			text: 'Not on machines you care about. There is no release, and the development builds are meant for disposable lab machines. Windows builds carry no code signature, now or in version 1.0, so Windows names no publisher and can warn or block.'
 		},
 		{
 			name: 'Which Windows versions?',
@@ -395,7 +395,10 @@
 						Windows updates in staged rings, with approvals, maintenance windows, reboot notices and
 						patch timing reports.
 					</li>
-					<li>Signed scripts, on by default, and a signed Windows installer and agent updates.</li>
+					<li>
+						Signed scripts, on by default, and agent updates that need a signature from an offline
+						key.
+					</li>
 					<li>Machines that refuse weaker security policy unless a person signed it.</li>
 					<li>An interactive shell, RustDesk launch and backup job monitoring.</li>
 					<li>A Docker Compose kit and documentation for self-hosters.</li>

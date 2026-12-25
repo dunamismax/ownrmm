@@ -128,8 +128,7 @@ machines.
   one-click connect on every device.
 - **Watch the backups.** Duplicati job health is read on the machine, so no
   backup passphrase is ever sent to the server.
-- **Ship it.** A signed Windows installer, a Docker Compose kit and
-  documentation for self-hosters.
+- **Ship it.** A Docker Compose kit and documentation for self-hosters.
 
 ## Platforms
 
@@ -178,8 +177,8 @@ Around that:
 - **The console loads nothing from anywhere else.** A strict
   Content-Security-Policy with no inline script or style, no CDN, no web fonts
   from a third party and no analytics.
-- **Windows signing is planned before broad deployment.** Each Windows target
-  will have a signed agent and installer that any self-hosted instance can use.
+- **Windows builds are not code-signed.** One agent and one installer package
+  for each Windows target work with every self-hosted instance.
   The operator supplies the server address and enrollment token at install time.
   Self-hosters can use the project build without a signing subscription or
   build and sign their own.
@@ -238,7 +237,7 @@ why containment, Windows hardening and patch evidence come first.
 | 1 | The core slice: server, Windows agent, console, inventory, scripts with live output, audit log | Built and running in the lab. Three checks are left, and they need a physical Windows machine, Windows Hello and somebody who did not write the guide to follow it. See [Phase 1](BUILD.md#phase-1--the-core-slice) |
 | 2 | Microsoft Defender as policy, the compliance matrix, metrics, monitors and alerts | Done: Defender policy, compliance, metrics, monitors, incidents, alert delivery, uninstall reporting, remote-access detection, and scheduled and triggered scripts |
 | 3 | Windows Update: rings, approvals, maintenance windows, reboot control, compliance exports | Started: the agent scans and reports, and nothing installs yet |
-| 4 | Containment: the installer, updates signed offline, signed scripts and the protection floor. Beside it, the interactive shell, RustDesk and backup monitoring | Started, beside Phase 3: the rules for signed scripts and for the shell are written, operators sign a script, or a rule once for all its runs, with a tool on their own PC, and can take the signature back, and a machine that was told whose signatures to trust runs only what they signed. This is not yet protection against a hacked server: other ways in are still open, and the tests with a hostile server come at the end of the phase. The installer package is built and tested in the lab. Windows builds are not code-signed, and there is no plan to change that before 1.0 |
+| 4 | Containment: the installer, updates signed offline, signed scripts and the protection floor. Beside it, the interactive shell, RustDesk and backup monitoring | Started, beside Phase 3: the rules for signed scripts and for the shell are written, operators sign a script, or a rule once for all its runs, with a tool on their own PC, and can take the signature back, and a machine that was told whose signatures to trust runs only what they signed. This is not yet protection against a hacked server: other ways in are still open, and the tests with a hostile server come at the end of the phase. The installer package is built and tested in the lab: on single machines, through Group Policy, and as the job of a stand-in for another management tool. Windows builds are not code-signed, and there is no plan to change that before 1.0 |
 | 5 | The public kit: the Docker Compose kit and the documentation site | Not started. It is built during the run of Phase 6 |
 | 6 | Proof: a hostile server, 500 simulated agents, a security audit, and a 30 to 60 day run beside the tools it replaces, then `v1.0.0` | Not started |
 | After 1.0 | [The road to 2.0](#after-10-the-road-to-20), six `1.x` releases | After `v1.0.0` |
@@ -279,7 +278,7 @@ ownrmm/
 │   └── ownrmm-cli/                  Host tool: first operator, account recovery, audit checks, restores; signs scripts and releases
 ├── web/                             The operator console
 ├── site/                            The public site, ownrmm.com
-├── installer/                       Lab install scripts for Windows, and the unsigned installer package (MSI)
+├── installer/                       The agent's Windows Installer package (MSI), not code-signed, and its scripts
 ├── deploy/                          systemd units, Caddy configuration, deploy and backup scripts
 ├── docs/                            Specs, threat model, schema, security and design notes
 ├── scripts/                         Repository checks, such as the dependency walls between crates

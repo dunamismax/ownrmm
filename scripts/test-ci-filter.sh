@@ -93,8 +93,7 @@ expect_jobs "a deploy script" "false false false false true" deploy/update.sh
 expect_jobs "an installer file" "false false false false true" installer/windows/README.md
 expect_jobs "the installer proof, which its own job and the agent builds run" "false false true false false true" installer/windows/provisioning-proof/prove.ps1
 expect_jobs "the installer package, which the agent builds make" "false false true false false" installer/windows/msi/build.ps1
-expect_jobs "the script that a package takes over from" "false false true false true" installer/windows/install.ps1
-expect_jobs "the script that removes what it installed" "false false true false true" installer/windows/uninstall.ps1
+expect_jobs "the old scripts, which only the package's tests use" "false false true false false" installer/windows/msi/old-scripts/install.ps1
 
 # More than one area.
 expect_jobs "the wire types reach rust, server, agent and web" "true true true true false" crates/ownrmm-proto/src/lib.rs
@@ -103,11 +102,12 @@ expect_jobs "the workspace check's own test" "true false false false true" scrip
 expect_jobs "the sqlx metadata check is run by the Rust gate and console-server" "true true false false true" scripts/sqlx-prepare.sh
 expect_jobs "the installer of sqlx-cli is run by the Rust gate and console-server" "true true false false true" scripts/ci-install-sqlx-cli.sh
 expect_jobs "the toolchain installer every Rust, server and agent job runs" "true true true false true" scripts/ci-rust-toolchain.sh
-expect_jobs "the PE header reader the agent builds run" "false false true false true" scripts/pe-machine.sh
+expect_jobs "the PE header reader, which the agent builds and the build of the operator's tool run" "true false true false true" scripts/pe-machine.sh
 expect_jobs "the PE header reader's test, which only the ops job runs" "false false false false true" scripts/test-pe-machine.sh
 expect_jobs "the script the agent builds run" "false false true false true" scripts/ci-agent-build.sh
+expect_jobs "the script that builds the operator's tool" "true false false false true" scripts/ci-cli-build.sh
 expect_jobs "the check for the development release key" "true false true false true" scripts/agent-trusts-no-dev-key.sh
-expect_jobs "the PE import reader, which that build runs" "false false true false true" scripts/pe-imports.sh
+expect_jobs "the PE import reader, which those builds run" "true false true false true" scripts/pe-imports.sh
 expect_jobs "the PE import reader's test, which only the ops job runs" "false false false false true" scripts/test-pe-imports.sh
 expect_jobs "the check of the test database's version, which each job with the service runs" "true true false false true" scripts/ci-postgres-version.sh
 expect_jobs "the installer of the browsers, which every job with browser tests runs" "false true false true true false true" scripts/ci-install-browsers.sh

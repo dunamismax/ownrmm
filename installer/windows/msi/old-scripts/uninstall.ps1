@@ -5,6 +5,10 @@
     Stops and cleanly removes the OwnRMM Windows agent service, program files, and state directory.
 
 .DESCRIPTION
+    KEPT FOR TESTS ONLY. It installed and removed the agent until the package took over (P4.4). lifecycle.ps1 uses it to
+    make a PC that has such an agent, because the package has to take one over. It refuses to run without
+    OWNRMM_PROOF_MACHINE=1. Install with the package: ../README.md.
+
     Captures the invoking Windows user account, reports the authenticated pre-removal frame to the
     OwnRMM server with a bounded receipt wait (handling offline or missing-receipt cases cleanly
     without hanging removal), stops and deletes the OwnRMMAgent Windows service, waits for the
@@ -39,6 +43,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+if ($env:OWNRMM_PROOF_MACHINE -ne '1') { throw 'This script is kept for tests only. Install, repair and remove the agent with its package (msiexec).' }
 
 if ($ServiceName -notmatch '^[A-Za-z0-9_-]{1,64}$') {
     throw 'ServiceName must be 1..64 ASCII letters, digits, underscore, or hyphen.'

@@ -59,6 +59,34 @@ const TRUST_LINE: &str = "ownrmm-trust-v1.";
 /// Says that this PC may run scripts that nobody signed (`SI-59`).
 pub const ALLOW_UNSIGNED: &str = "ownrmm-allow-unsigned-scripts";
 
+/// Where Windows keeps which products share the package's upgrade code. It writes the code there with each part turned
+/// round: `{870CF0AA-9599-4626-90F3-B62EA66927A6}`.
+pub const RELATED_PRODUCTS: &str = r"SOFTWARE\Classes\Installer\UpgradeCodes\AA0FC07899596264093F6BE26A96726A";
+
+/// Two keys of a product (`PK-38`): the one that says where Windows got its package from, and the one that is there only
+/// if the product is installed and not merely announced. `None` if `product` is not a code as Windows writes it there: 32
+/// upper-case hexadecimal digits.
+#[must_use]
+pub fn product_keys(product: &str) -> Option<(String, String)> {
+    let is_code = product.len() == 32 && product.bytes().all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b));
+    is_code.then(|| {
+        (
+            format!(r"SOFTWARE\Classes\Installer\Products\{product}\SourceList"),
+            format!(
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Products\{product}\InstallProperties"
+            ),
+        )
+    })
+}
+
+/// What the source list says when it names `folder` alone: the only network source, and the source that was used last,
+/// which is number 1 of the network sources (`n;1;`).
+#[must_use]
+pub fn only_source(folder: &str) -> (String, String) {
+    let folder = format!("{}\\", folder.trim_end_matches('\\'));
+    (format!("n;1;{folder}"), folder)
+}
+
 /// Why an action of the package stopped, or what it has to warn about (`PK-23`).
 ///
 /// The number is the event's in the Application log and the program's exit code.
@@ -1047,6 +1075,10 @@ pub fn self_check_portable() -> Result<(), String> {
     let codes: std::collections::BTreeSet<u8> = Refusal::ALL.iter().map(|refusal| refusal.code()).collect();
     if codes.len() != Refusal::ALL.len() || Refusal::ALL.iter().any(|refusal| !refusal.to_string().ends_with('.')) {
         return Err("setup refusals self-check failed".to_owned());
+    }
+    let code = RELATED_PRODUCTS.rsplit('\\').next().unwrap_or_default();
+    if product_keys(code).is_none() || only_source(r"C:\OwnRMM").0 != r"n;1;C:\OwnRMM\" {
+        return Err("setup sources self-check failed".to_owned());
     }
     let removal: Vec<u16> = format!(r"\??\C:\OwnRMM\{REMOVAL_DIR}").encode_utf16().chain([0, 0, 0]).collect();
     let way_back: Vec<u16> = "C:\\OwnRMM\\a.exe\0\0C:\\OwnRMM\\b.tmp\0C:\\OwnRMM\\a.exe\0\0"

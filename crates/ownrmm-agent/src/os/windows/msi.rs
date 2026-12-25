@@ -23,7 +23,8 @@ use ownrmm_agent_core::update::transaction::{NOTE_FILE, PackageNote};
 use ownrmm_proto::encoding::{Sha256Hex, Version};
 use ownrmm_proto::uninstall::{DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UninstallMechanism};
 use windows_sys::Win32::Foundation::{
-    ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
+    ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, GetLastError,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_BASIC_INFO, FILE_BEGIN, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -34,6 +35,8 @@ use windows_sys::Win32::System::EventLog::{
     DeregisterEventSource, EVENTLOG_ERROR_TYPE, EVENTLOG_INFORMATION_TYPE, EVENTLOG_WARNING_TYPE, REPORT_EVENT_TYPE,
     RegisterEventSourceW, ReportEventW,
 };
+
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, RegDeleteKeyValueW, RegSetKeyValueW};
 
 use super::acl::{
     AclPolicy, CustodyError, SDDL_PROGRAM_DIR, apply_protected_dacl, handle_is_directory,
@@ -46,7 +49,7 @@ use super::handle::{OwnedHandle, path_to_wide_null, secure_zero, to_wide_null};
 use super::own_folder;
 use super::process::windows_system_directory;
 use super::recovery::{WindowsPlace, is_registered};
-use super::registry::rewrite_hklm_multi_sz;
+use super::registry::{enum_hklm_value_names, hklm_key_exists, rewrite_hklm_multi_sz};
 use super::service::{DEFAULT_STATE_DIR, start_and_watch, stop_service, tune_registered_service};
 use super::storage::WindowsStorage;
 use super::uninstall::{report_local_uninstall_as_system, windows_actor_from_sid};
@@ -331,9 +334,68 @@ pub(super) fn forget_scheduled(dir: &Path, keep: &[PathBuf]) -> Result<(), Refus
     Ok(())
 }
 
+/// Makes Windows forget the folder that the package came from (`PK-38`).
+///
+/// A repair by product code takes the package from there again, runs its program as `LocalSystem`, and compares nothing but
+/// codes that anybody can copy. Whoever can make that folder again would choose the program. So the list names the
+/// program's own folder alone, where only administrators can write and where no package is. Such a repair then ends without
+/// having changed anything. One that names a package takes that one.
+///
+/// Discs go too: Windows looks on every one that is in the PC, and any user can mount an image. A package that is only
+/// announced keeps its folder, because it is still to be installed from there.
+///
+/// # Errors
+///
+/// [`Refusal::Service`] if Windows does not let us change the list. No product on record is no error.
+pub(super) fn forget_source() -> Result<(), Refusal> {
+    /// Far more than there can be: one, or two for a moment.
+    const MANY: usize = 64;
+    let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
+    let folder = exe.parent().and_then(Path::to_str).ok_or(Refusal::Service)?;
+    let (last, only) = msi_setup::only_source(folder);
+    let products = enum_hklm_value_names(msi_setup::RELATED_PRODUCTS, MANY).map_err(|_| Refusal::Service)?;
+    for (list, installed) in products.unwrap_or_default().iter().filter_map(|code| msi_setup::product_keys(code)) {
+        let is_there = |key: &str| hklm_key_exists(key).map_err(|_| Refusal::Service);
+        if !is_there(&list)? || !is_there(&installed)? {
+            continue;
+        }
+        let [net, media, url] = ["Net", "Media", "URL"].map(|kind| format!(r"{list}\{kind}"));
+        write_source(&net, "1", &only)?;
+        write_source(&list, "LastUsedSource", &last)?;
+        for (key, keep) in [(&net, Some("1")), (&media, None), (&url, None)] {
+            for name in enum_hklm_value_names(key, MANY).map_err(|_| Refusal::Service)?.unwrap_or_default() {
+                if Some(name.as_str()) != keep {
+                    delete_source(key, &name)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_source(key: &str, name: &str, text: &str) -> Result<(), Refusal> {
+    let wide = |text: &str| to_wide_null(text).map_err(|_| Refusal::Service);
+    let (key, name, text) = (wide(key)?, wide(name)?, wide(text)?);
+    let size = u32::try_from(text.len() * 2).map_err(|_| Refusal::Service)?;
+    // SAFETY: all three texts are NUL-terminated and `text` is valid for `size` bytes. A key that is missing is made.
+    let code = unsafe {
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), REG_EXPAND_SZ, text.as_ptr().cast(), size)
+    };
+    if code == ERROR_SUCCESS { Ok(()) } else { Err(Refusal::Service) }
+}
+
+fn delete_source(key: &str, name: &str) -> Result<(), Refusal> {
+    let wide = |text: &str| to_wide_null(text).map_err(|_| Refusal::Service);
+    let (key, name) = (wide(key)?, wide(name)?);
+    // SAFETY: both texts are NUL-terminated.
+    let code = unsafe { RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr()) };
+    if code == ERROR_SUCCESS || code == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(Refusal::Service) }
+}
+
 /// Starts the service. After that nothing needs the way back of an earlier installation any more, and the next restart
 /// must not go it.
 fn start() -> Result<(), Stopped> {
+    forget_source()?;
     start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
     let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
     settle(&exe, &[])?;

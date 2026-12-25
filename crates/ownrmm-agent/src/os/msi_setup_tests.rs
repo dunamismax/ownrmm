@@ -936,3 +936,29 @@ fn pk_21_patience_ends_by_the_clock() {
     assert_eq!(patience.repeat(|()| true, &mut act), Err(()));
     assert_eq!(tries, 1);
 }
+
+/// The upgrade code that `build.ps1` writes, turned round as Windows Installer does it: the first three parts as a whole, the
+/// rest in pairs.
+#[test]
+fn pk_38_the_products_are_looked_up_under_the_package_s_upgrade_code() {
+    let parts: Vec<&str> = "870CF0AA-9599-4626-90F3-B62EA66927A6".split('-').collect();
+    let whole = |part: &str| part.chars().rev().collect::<String>();
+    let pairs = |part: &str| part.as_bytes().chunks(2).flat_map(|p| [p[1] as char, p[0] as char]).collect::<String>();
+    let turned = [whole(parts[0]), whole(parts[1]), whole(parts[2]), pairs(parts[3]), pairs(parts[4])].concat();
+    assert_eq!(RELATED_PRODUCTS.rsplit('\\').next(), Some(turned.as_str()));
+}
+
+#[test]
+fn pk_38_only_the_programs_own_folder_is_a_source() {
+    let folder = r"C:\Program Files\OwnRMM";
+    let want = (r"n;1;C:\Program Files\OwnRMM\".to_owned(), r"C:\Program Files\OwnRMM\".to_owned());
+    assert_eq!(only_source(folder), want);
+    assert_eq!(only_source(&format!(r"{folder}\")), want);
+    let code = "CD54715C2C9CE6383B0CBD820529A994";
+    let (list, installed) = product_keys(code).expect("the keys of a product");
+    assert_eq!(list, r"SOFTWARE\Classes\Installer\Products\CD54715C2C9CE6383B0CBD820529A994\SourceList");
+    assert!(installed.ends_with(r"\S-1-5-18\Products\CD54715C2C9CE6383B0CBD820529A994\InstallProperties"));
+    for bad in ["", "CD54", r"..\..\..\..\..\..\..\..\..\..\..\", &code.to_lowercase(), &format!("{code}0")] {
+        assert_eq!(product_keys(bad), None, "{bad}");
+    }
+}

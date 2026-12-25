@@ -264,6 +264,46 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --locked
 
+  # The operator's tool for a Windows PC (docs/signing.md), built and checked like the agent. x64 only: Windows 11 on ARM
+  # runs it too. This build is for the lab. It handles signing keys, so whoever has real ones builds it from source.
+  cli-windows:
+    name: Operator tool build (Windows)
+    needs: filter
+    if: needs.filter.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain that rust-toolchain.toml pins
+        run: ./scripts/ci-rust-toolchain.sh "$TARGET"
+
+      - name: Cache crates and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '.cargo/config.toml') }}
+
+      - name: Build ownrmm-cli, run it, and check its header and imports
+        run: ./scripts/ci-cli-build.sh "$TARGET"
+
+      - name: Upload built ownrmm-cli executable
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ownrmm-cli-x86_64-pc-windows-msvc
+          path: target/x86_64-pc-windows-msvc/release/ownrmm-cli.exe
+          if-no-files-found: error
+          retention-days: 7
+
   # The Windows agent, for both processors (D-26). scripts/ci-agent-build.sh
   # builds it, runs it where this runner's processor can, and checks the
   # executable's own header and import table: the right processor, and no C
@@ -354,13 +394,20 @@ jobs:
           if ((Get-FileHash "packages\ownrmm-agent-$env:PACKAGE.msi").Hash -ne (Get-FileHash "packages\again\ownrmm-agent-$env:PACKAGE.msi").Hash) { throw 'Two builds of the package differ.' }
           .\installer\windows\msi\check.ps1 -Package "packages\ownrmm-agent-$env:PACKAGE.msi" -Exe $exe -Architecture $env:PACKAGE -Version $version -SelfTest -Microsoft:($env:PACKAGE -eq 'x64')
           if ($LASTEXITCODE) { exit 1 }
+          # What an administrator needs beside it (docs/deploying.md). The sums are printed here because a list beside the
+          # files proves nothing about them.
+          Copy-Item installer\windows\msi\install-agent.ps1, installer\windows\msi\write-input.ps1, installer\windows\msi\make-transform.ps1, installer\windows\msi\Msi.cs packages
+          Get-ChildItem packages -File | ForEach-Object { "SHA-256 $((Get-FileHash $_.FullName).Hash.ToLowerInvariant())  $($_.Name)" }
 
       - name: Upload the installer package
         if: env.PACKAGE != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ownrmm-agent-msi-${{ matrix.target }}
-          path: packages/*.msi
+          path: |
+            packages/*.msi
+            packages/*.ps1
+            packages/*.cs
           if-no-files-found: error
           retention-days: 7
 

@@ -13,7 +13,7 @@ set -euo pipefail
 # It prints seven lines, `rust=`, `server=`, `agent=`, `web=`, `site=`, `ops=`
 # and `installer=`, each `true` or `false`:
 #
-#   rust    the Rust gate on Linux and Windows
+#   rust    the Rust gate on Linux and Windows, and the operator's tool for Windows
 #   server  the real-server suite for server/CLI/DB or console changes
 #   agent   agent/agent-core/shared-agent changes: starts the three Windows agent builds, with the installer package
 #   web     the console's gate and its browser tests, and the public site's gate
@@ -88,7 +88,10 @@ classify() {
     scripts/ci-rust-toolchain.sh) echo "rust server agent ops" ;;
     scripts/check-workspace.sh | scripts/test-check-workspace.sh) echo "rust ops" ;;
     scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh | scripts/ci-postgres-version.sh) echo "rust server ops" ;;
-    scripts/ci-agent-build.sh | scripts/pe-machine.sh | scripts/pe-imports.sh | scripts/agent-cannot-install.sh) echo "agent ops" ;;
+    scripts/ci-agent-build.sh | scripts/agent-cannot-install.sh) echo "agent ops" ;;
+    # The operator's tool is built whenever the Rust gate runs.
+    scripts/ci-cli-build.sh) echo "rust ops" ;;
+    scripts/pe-machine.sh | scripts/pe-imports.sh) echo "rust agent ops" ;;
     # A Rust test reads it as well.
     scripts/agent-trusts-no-dev-key.sh) echo "rust agent ops" ;;
     # Installs the browsers for each job that runs browser tests.
@@ -98,9 +101,8 @@ classify() {
     site/*) echo site ;;
     # Only Windows can run these. The proof has a job of its own, and the agent's builds run it again with the package.
     installer/windows/provisioning-proof/*) echo "agent installer" ;;
-    # The agent's builds make the package and take it through its life. Some cases use the unsigned scripts.
+    # The agent's builds make the package and take it through its life.
     installer/windows/msi/*) echo agent ;;
-    installer/windows/install.ps1 | installer/windows/uninstall.ps1) echo "agent ops" ;;
     scripts/* | deploy/* | installer/*) echo ops ;;
     # Prose at the repository root: README.md, BUILD.md, CONTRIBUTING.md.
     */*) echo unknown ;;

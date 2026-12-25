@@ -2,11 +2,13 @@
 
 One package for each processor (x64, ARM64) installs, upgrades, repairs and removes the agent (`P4.4b1`). It works with any OwnRMM server, because the server's address is given at install time. The rules it keeps are in `docs/spec/installer.md` (`PK-n`).
 
+**[How to deploy it](../../../docs/deploying.md)** is a guide of its own: on one PC, with another management tool, how to check the package first, and what to do when Windows blocks it. This page has the package itself, and Group Policy.
+
 **Packages are not code-signed** (D-22), so Windows names no publisher, and SmartScreen or Smart App Control can warn or block. Use them on lab machines only.
 
 ## Install
 
-As an administrator, in this order:
+`install-agent.ps1` does it all in one line and says whether the server has accepted the PC ([the guide](../../../docs/deploying.md#one-pc)). By hand, as an administrator, in this order:
 
 ```powershell
 # 1. Put the enrollment token and the tenant's trust line where only SYSTEM and Administrators can read
@@ -34,7 +36,7 @@ msiexec /i ownrmm-agent-x64.msi /qn SERVERHOST=agent.example.com
 
 - **The same command works on every PC.** One that is enrolled already keeps its identity. Where the same package is installed, the command is a full repair: it takes no settings, and it uses or erases the input as always.
 - **It also brings enrolled PCs into signed-script mode.** Write the trust line with an empty token, and run the command. A PC that is in the mode stays in it, whatever the input says. If it trusts another root key, the command is refused (event 124).
-- **The input is used once** and erased when the install succeeds. After a failure it stays for the next try. A job that gives up has to delete it.
+- **The input is used once** and erased when the install succeeds. After a failure it stays for the next try. A job that gives up has to delete it (`write-input.ps1 -Remove`; `install-agent.ps1` does so by itself).
 - **Start it from an administrator's own prompt.** The settings are not passed on from a double-click or a prompt without administrator rights, because a standard user could then choose the server.
 
 ## Group Policy
@@ -43,7 +45,7 @@ Group Policy can install the package on the PCs of a domain. It has no command l
 
 **Who can read the token.** Until it expires, everything that uses the computer's account on one of the PCs meant can read it from the share: an administrator, `SYSTEM`, and also services that run as `NetworkService` or under a virtual account, such as an IIS application pool. So give the token a use count of the number of PCs and a site of its own, and leave out servers that run such services. **Never put it in the policy, in a transform or in a script:** every user of the domain can read those.
 
-**How long it has to live.** Until every PC meant has been restarted twice. A PC whose token runs out between the two starts installs the agent and cannot enroll, and Group Policy does not repair that. The cure is on the PC: a new token with `write-input.ps1`, then `msiexec /fomus` with the package.
+**How long it has to live.** Until every PC meant has been restarted twice. A PC whose token runs out between the two starts installs the agent and cannot enroll, and Group Policy does not repair that. The cure is on the PC: [`install-agent.ps1`](../../../docs/deploying.md#one-pc) with a new token and a copy of the package under its old name.
 
 **1. Two shares.** Set the rights on the shares and on their folders, without inheritance, before anything is in them. Use the server's full name in every path. The domain's name leads only to DFS folders.
 
@@ -99,16 +101,19 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='Applica
 - **Group Policy does not bring an agent back** that was removed on the PC or from the console. Neither `gpupdate /force` nor **Redeploy application** changes that. Install it by hand. Meanwhile the script puts the token on that PC at each start, as long as `token.txt` is there.
 - **The script brings no PC into signed-script mode that has the agent already.** It does nothing there.
 - If a policy lets only signed scripts run, `write-input.ps1` does not run, because it is not signed (D-22).
-- This was tried in a domain of two lab machines ([the lab matrix](../../../docs/windows-lab-matrix.md#22-group-policy-p44b2)). A newer package through the policy's **Upgrades** list was not tried. Never replace the package's file on the share: Windows does not notice.
+- This was tried in a domain of two lab machines ([the lab matrix](../../../docs/windows-lab-matrix.md#22-group-policy-p44b2)), later with a real enrollment, an upgrade and a token that ran out between the two starts ([section 26](../../../docs/windows-lab-matrix.md#26-mass-deployment-p44)). Never replace the package's file on the share: Windows does not notice.
+
+**A newer version.** Put its package beside the old one, under a name of its own. In the same policy: **New, Package**, its network path, **Advanced**, and the same transform under **Modifications**. The editor finds the old one by itself and enters it under **Upgrades** as a required upgrade: check that before OK. Leave the old entry in the policy. Each PC is upgraded at its next restart, stays the same device, and needs no token. The agent's own updates (`P4.5`) will make this rare.
 
 ## Upgrade, repair, remove
 
 ```powershell
 msiexec /i ownrmm-agent-x64.msi /qn          # a newer version: settings and identity stay
-msiexec /fomus ownrmm-agent-x64.msi /qn      # repair
+msiexec /fvomus ownrmm-agent-x64.msi /qn     # repair
 msiexec /x ownrmm-agent-x64.msi /qn          # remove, and tell the server
 ```
 
+- **A repair needs the package, and the `v` in `/fvomus`.** Windows would otherwise look for the package in a folder from its records, where somebody could have put another one. The agent has taken that folder out of the records (`PK-38`), so `msiexec /f` with a product code and `/fomus` end with error 1706 and change nothing. If Windows asks you in a window where the package is, name only a place where nobody else can write. The file needs its old name.
 - An older version is refused. To go back, remove the agent first. **What counts is the version that has worked here,** and not the one in Windows' list of programs: the agent can have replaced its own program since (event 125).
 - A package that is installed while the agent replaces its own program wins. One that is refused or cancelled then leaves the old agent, because it has interrupted the new one.
 - **When the agent's service is disabled and event 140 speaks of its damaged program,** install a package again, also the one that was there before.
@@ -162,16 +167,16 @@ cargo build --release --locked -p ownrmm-agent
 ```
 
 - **It repeats.** The same program, version and processor give the same file, byte for byte.
-- **To sign:** sign the program, build, then sign the package. Both signatures were tried with a throwaway certificate in the lab.
+- **To sign with a certificate of your own:** sign the program, build, then sign the package. Both signatures were tried with a throwaway certificate in the lab. The project does not sign (D-22).
 - `check.ps1` reads the finished package and names everything that may run as `LocalSystem`. It shares no list with `build.ps1`, so a change to what runs has to be made in both. `-SelfTest` breaks copies of the package and fails unless each fault is found. `-Microsoft` runs the 104 consistency rules (ICE) of the Windows SDK, if one is installed. Five findings are meant, and the script says why.
 
 ## Test
 
-`lifecycle.ps1` takes a package and a newer one through 87 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. The `update-*` cases replace the installed agent the way it replaces itself, and take a bad one back ([self-update.md](../../../docs/spec/self-update.md)). The `*-of-an-update` cases bring a package, a removal or the scripts into the middle of that. `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
+`lifecycle.ps1` takes a package and a newer one through 92 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. The `update-*` cases replace the installed agent the way it replaces itself, and take a bad one back ([self-update.md](../../../docs/spec/self-update.md)). The `*-of-an-update` cases bring a package, a removal or the scripts into the middle of that. `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
 
 ```powershell
 $env:OWNRMM_PROOF_MACHINE = '1'
-.\lifecycle.ps1 -Package ownrmm-agent-x64.msi -Newer newer.msi          # all, about 10 minutes
+.\lifecycle.ps1 -Package ownrmm-agent-x64.msi -Newer newer.msi          # all, about 15 minutes
 .\lifecycle.ps1 -Package ownrmm-agent-x64.msi -Newer newer.msi -Only 'upgrade*'
 ```
 
@@ -182,8 +187,10 @@ CI builds the package for both processors and runs these cases on Windows Server
 | `build.ps1` | The package's tables, and the build |
 | `check.ps1` | The checks of a finished package |
 | `lifecycle.ps1` | The cases |
+| `install-agent.ps1` | Checks the package's SHA-256, writes the input, installs, and says whether the server has accepted the PC. For one PC, and as a job of another management tool |
 | `write-input.ps1` | Puts a token, and the trust line or the choice to go without, in their protected place. By hand, from a job, or as a startup script |
 | `make-transform.ps1` | Writes the transform that gives the package its settings under Group Policy |
+| `old-scripts/` | The unsigned scripts that installed the agent before the package. For tests only: `lifecycle.ps1` makes PCs with such an agent, and the package takes them over |
 | `Msi.cs` | Reads and writes packages with Windows' own `msi.dll` |
 
 The actions themselves are in the agent: `crates/ownrmm-agent/src/os/msi_setup.rs` decides, and `os/windows/msi.rs` does.

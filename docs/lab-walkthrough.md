@@ -9,13 +9,13 @@ This guide walks a fresh evaluator (`P1.10`) or fresh cold session (`P1.10b`) fr
 1. Fetching and verifying the CI static-CRT Windows agent binary (`+crt-static`, `R-2`).
 2. Creating a synthetic tenant, site, and short-lived enrollment token in the console.
 3. Reproducing and diagnosing a deliberately mismatched TLS 1.3 hostname (`TM-8`, `PR-3`, `PR-109`).
-4. Installing and enrolling the Windows agent via protected input (`install.ps1 -TokenStdin`) and verifying all 7 inventory sections plus capabilities in the console.
+4. Installing and enrolling the Windows agent from its installer package (`install-agent.ps1`) and verifying all 7 inventory sections plus capabilities in the console.
 5. Running a harmless, read-only PowerShell diagnostic script in Session 0 as `NT AUTHORITY\SYSTEM`, watching live output stream in the browser, and verifying the result after reopening the console.
 6. Verifying the hash-chained audit records in the console and (optionally) with `ownrmm-cli audit verify`.
-7. Cleanly uninstalling the agent (`uninstall.ps1`), checking for zero leftovers and zero Microsoft Defender detections (`R-3`), and resetting every lab VM back to its clean checkpoint.
+7. Cleanly removing the agent (`msiexec /x`), checking for zero leftovers and zero Microsoft Defender detections (`R-3`), and resetting every lab VM back to its clean checkpoint.
 8. For somebody who did not build the signing tool: making a tenant's keys, signing a script and seeing its result with the [signing guide](signing.md), with a clock (`R-17`).
 
-Every command, flag, console route, UI label, and error code below matches the current repository sources (`scripts/lab-windows.sh`, `scripts/pe-imports.sh`, `installer/windows/install.ps1`, `installer/windows/uninstall.ps1`, `crates/ownrmm-agent/`, `crates/ownrmm-agent-core/src/tls.rs`, `crates/ownrmm-cli/src/main.rs`, and `web/src/routes/`).
+Every command, flag, console route, UI label, and error code below matches the current repository sources (`scripts/lab-windows.sh`, `scripts/pe-imports.sh`, `installer/windows/msi/`, `crates/ownrmm-agent/`, `crates/ownrmm-agent-core/src/tls.rs`, `crates/ownrmm-cli/src/main.rs`, and `web/src/routes/`).
 
 ---
 
@@ -102,17 +102,28 @@ shasum -a 256 "$AGENT_EXE"
 
 `pe-imports.sh --no-c-runtime` must exit `0` and print only Windows OS DLLs (such as `advapi32.dll`, `api-ms-win-core-synch-l1-2-0.dll`, `bcryptprimitives.dll`, `crypt32.dll`, `iphlpapi.dll`, `kernel32.dll`, `netapi32.dll`, `ntdll.dll`, `ole32.dll`, `oleaut32.dll`, `tbs.dll`, `ws2_32.dll`, `wtsapi32.dll`; non-CRT Windows core API sets `api-ms-win-core-*.dll` are allowed, while `api-ms-win-crt-*.dll` is rejected).
 
-### 1.4 Stage the agent and installer scripts on the clean VM
+### 1.4 Fetch the installer package, and stage everything on the clean VM
 
-Create a clean staging directory on the VM and copy `ownrmm-agent.exe`, `install.ps1`, and `uninstall.ps1` using `./scripts/lab-windows.sh push` (which uses legacy `scp -O` for Windows 10/11/Server 2019 Win32-OpenSSH compatibility and requires forward slashes with no spaces in `<remote-path>`):
+The package comes from the same CI run, with the two scripts it needs:
+
+```sh
+./scripts/lab-windows.sh fetch --run <run-id> --artifact ownrmm-agent-msi-x86_64-pc-windows-msvc
+PACKAGE_DIR="artifacts/lab-builds/run-<run-id>/ownrmm-agent-msi-x86_64-pc-windows-msvc"
+PACKAGE_SHA256="$(shasum -a 256 "$PACKAGE_DIR/ownrmm-agent-x64.msi" | cut -c1-64)"
+```
+
+Compare the printed sums with the lines `SHA-256 …` in the log of that CI run, step **Build the installer package and check it** ([why](deploying.md#check-the-package-first)).
+
+Create a clean staging directory on the VM and copy `ownrmm-agent.exe` (for Step 3), the package and its scripts using `./scripts/lab-windows.sh push` (which uses legacy `scp -O` for Windows 10/11/Server 2019 Win32-OpenSSH compatibility and requires forward slashes with no spaces in `<remote-path>`):
 
 ```sh
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- <vm-ssh-alias> \
   'powershell.exe -NoProfile -NonInteractive -Command "New-Item -ItemType Directory -Force -Path C:\Temp\ownrmm-lab | Out-Null"'
 
 ./scripts/lab-windows.sh push <vm-ssh-alias> "$AGENT_EXE" C:/Temp/ownrmm-lab/ownrmm-agent.exe
-./scripts/lab-windows.sh push <vm-ssh-alias> installer/windows/install.ps1 C:/Temp/ownrmm-lab/install.ps1
-./scripts/lab-windows.sh push <vm-ssh-alias> installer/windows/uninstall.ps1 C:/Temp/ownrmm-lab/uninstall.ps1
+for FILE in ownrmm-agent-x64.msi install-agent.ps1 write-input.ps1; do
+  ./scripts/lab-windows.sh push <vm-ssh-alias> "$PACKAGE_DIR/$FILE" "C:/Temp/ownrmm-lab/$FILE"
+done
 ```
 
 Confirm the binary runs on the clean VM without any VC++ redistributable installed (`probe` builds a TLS 1.3 ClientHello in memory and sends no network traffic):
@@ -154,7 +165,7 @@ aws-lc-rs: made a TLS 1.3 ClientHello of <bytes> bytes
 5. **Handle the one-time token securely (`PR-8`, `PR-27`, `TM-39`):**
    - The **Enrollment token (shown once — never stored in plaintext by OwnRMM)** panel (with banner `Enrollment token issued. Copy it now — it will not be shown again.`) displays the 60-character token (`ownrmm-enroll-v1.<43 base64url chars>`) **once**.
    - Click **Copy token** directly in the browser. (Automated in-app browser sessions cannot read the host clipboard; when running headless/automated verification, stage the token directly from the browser session into a `0600` file without printing it, or have the owner click **Copy token** and stage the file directly.)
-   - **If installing over SSH (`-TokenStdin`, Step 4A):** stage the token into a private `0600` local file without ever echoing it to terminal output or shell history:
+   - **If installing over SSH (Step 4A):** stage the token into a private `0600` local file without ever echoing it to terminal output or shell history:
      ```sh
      TOKEN_FILE="$(mktemp "${TMPDIR:-/tmp}/ownrmm-lab-token.XXXXXX")"
      chmod 0600 "$TOKEN_FILE"
@@ -164,7 +175,7 @@ aws-lc-rs: made a TLS 1.3 ClientHello of <bytes> bytes
      # Verify length is exactly 60 bytes without printing contents:
      wc -c < "$TOKEN_FILE"
      ```
-   - **If installing directly on the VM in an interactive elevated PowerShell window (Step 4B):** skip creating `$TOKEN_FILE` and paste the token at `install.ps1`'s masked prompt (`Read-Host -AsSecureString`).
+   - **If installing directly on the VM in an interactive elevated PowerShell window (Step 4B):** skip creating `$TOKEN_FILE` and paste the token at `install-agent.ps1`'s masked prompt.
    - Click **Dismiss** on the one-time token box in the console once staged.
 
 ---
@@ -241,45 +252,50 @@ Within ~1 second (and exiting cleanly after `--duration-s 5`), `ownrmm-agent.exe
 - **Exact remediation for `tls_name_mismatch`:**
   1. Verify the exact lowercase agent hostname in `C:\ProgramData\OwnRMM\config.json` (`origin`) matches the server's public DNS name and certificate SAN (`<agent-host>`).
   2. Check DNS resolution and `C:\Windows\System32\drivers\etc\hosts` on the endpoint to confirm `<agent-host>` resolves to the OwnRMM reverse proxy, not a different host or captive portal.
-  3. Never disable certificate verification or add local root CAs to bypass a mismatch (`D-10`, `R-7`). Reinstall with the corrected `-Origin <agent-host>` (after `uninstall.ps1`).
+  3. Never disable certificate verification or add local root CAs to bypass a mismatch (`D-10`, `R-7`). Remove the agent (Step 7.1), then install it again with the right `-ServerHost <agent-host>` and a new token.
 
 ---
 
-## Step 4 — Scripted Install, Enrollment & First Inventory
+## Step 4 — Install the Package, Enrollment & First Inventory
 
 > [!TIP]
 > **Record start time now** (UTC timestamp or stopwatch) so you can measure **elapsed time to first inventory** for the walkthrough findings template below.
 
-### 4A. Automated install over SSH (`-TokenStdin`, recommended for `P1.10b`)
+### 4A. Automated install over SSH (recommended for `P1.10b`)
 
-Pipe the `0600` local token file directly over SSH stdin into `install.ps1 -TokenStdin`. The token never appears in any command-line argument, environment variable, registry key, or log file (`PR-8`, `PR-133`, `TM-39`):
+Pipe the `0600` local token file over SSH into `install-agent.ps1`, which takes one line from standard input. The token never appears in any command-line argument, environment variable, registry key, or log file (`PR-8`, `PR-133`, `TM-39`, `PK-33`):
 
 ```sh
 date -u +"install_start=%Y-%m-%dT%H:%M:%SZ"
 ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- <vm-ssh-alias> \
-  'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\Temp\ownrmm-lab\install.ps1 -Origin <agent-host> -TokenStdin -AllowUnsignedScripts' \
+  "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\Temp\\ownrmm-lab\\install-agent.ps1 -Package C:\\Temp\\ownrmm-lab\\ownrmm-agent-x64.msi -Sha256 $PACKAGE_SHA256 -ServerHost <agent-host> -AllowUnsignedScripts" \
   < "$TOKEN_FILE"
 ```
 
 ### 4B. Interactive install directly on the VM (optional alternative for `P1.10`)
 
-In an elevated Windows PowerShell 5.1 prompt on the lab VM:
+In an elevated Windows PowerShell 5.1 prompt on the lab VM, with the sum from Step 1.4:
 
 ```powershell
 Set-Location C:\Temp\ownrmm-lab
-.\install.ps1 -Origin <agent-host> -AllowUnsignedScripts
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-agent.ps1 -Package .\ownrmm-agent-x64.msi -Sha256 <the package's SHA-256> -ServerHost <agent-host> -AllowUnsignedScripts
 ```
 
-Paste the enrollment token at the masked `OwnRMM enrollment token:` prompt.
+Paste the enrollment token at the masked `Enrollment token:` prompt.
 
 ### 4.1 Verify install output, custody, token erasure, and zero leaks
 
-`install.ps1` installs `ownrmm-agent.exe` into `C:\Program Files\OwnRMM` (`SE_DACL_PROTECTED`), writes protected `C:\ProgramData\OwnRMM\config.json` and `enroll.token`, registers and starts the `OwnRMMAgent` `LocalSystem` service with crash recovery (`5 s -> 30 s -> 120 s`), and runs `ownrmm-agent.exe verify-custody`. Expected output:
+The script checks the package's SHA-256, writes the protected input and runs Windows Installer. The package installs `ownrmm-agent.exe` into `C:\Program Files\OwnRMM`, writes the protected state folder, and registers and starts the `OwnRMMAgent` `LocalSystem` service. Expected output, with exit code `0`:
 
 ```text
-OwnRMM agent installed successfully (service=OwnRMMAgent, exe=C:\Program Files\OwnRMM\ownrmm-agent.exe, state=C:\ProgramData\OwnRMM).
-{"service_name":"OwnRMMAgent","service_account":"LocalSystem","failure_recovery_ok":true,"listening_tcp_ports":0,"bound_udp_ports":0,"process_handle_count":<n>}
+The package has the SHA-256 that was named.
+The enrollment token is in its protected place. This PC will run whatever its server sends.
+Windows Installer answered 0.
+  OwnRMM, event 100: Setup has configured the agent. It enrolls when it starts. This PC is not in signed-script mode: it runs whatever its server sends.
+INSTALLED: the server has accepted this PC.
 ```
+
+Any other ending says what is wrong ([the guide](deploying.md#what-the-script-answers)).
 
 Wait ~5–10 seconds for initial enrollment and inventory upload, then inspect the VM's service log and verify that `enroll.token` has been overwritten and deleted (`False`) and `agent.log` shows `enrolled`, `channel_authenticated`, and `inventory_delivered` events:
 
@@ -341,7 +357,7 @@ file_hits=0 proc_hits=0 event_hits=0
    - **Services** (`services`, default open tab) — observed Windows services (confirm `OwnRMMAgent` appears as `Running`).
    - **Accounts** (`accounts`) — local administrators and signed-in users.
    - **Capabilities** — reported endpoint capabilities (`conpty`, `defender_modern`, `security_center2`, `wua_com`, `ps_version`, `bitlocker`, `tpm`).
-4. **Stop the timer** once all 7 inventory sections are populated and record the elapsed time from `install.ps1` start to full first inventory.
+4. **Stop the timer** once all 7 inventory sections are populated and record the elapsed time from `install-agent.ps1` start to full first inventory.
 5. *(Optional verification)* On **Sites & tokens** (`/sites`), confirm the token's **Uses** column incremented (`1 / 1` **Exhausted**, or `2 / 2` **Exhausted** if testing two VMs).
 
 ---
@@ -436,15 +452,16 @@ Expected output (exit `0`): one `ok` line for `platform` and one `ok` line for e
 
 ## Step 7 — Clean Uninstall, Defender Check & Checkpoint Restore
 
-### 7.1 Run `uninstall.ps1` and verify zero leftovers & zero Defender detections (`R-3`)
+### 7.1 Remove the package and verify zero leftovers & zero Defender detections (`R-3`)
 
-Run the uninstaller on each lab VM and verify zero remaining `ownrmm-agent` processes, zero `OwnRMMAgent` service, zero program/state directories (including `SYSTEM`-only `keys\`), zero listening sockets, and zero Microsoft Defender detections:
+Remove the agent on each lab VM and verify zero remaining `ownrmm-agent` processes, zero `OwnRMMAgent` service, zero program/state directories (including `SYSTEM`-only `keys\`), zero listening sockets, and zero Microsoft Defender detections:
 
 ```sh
 PS_SCRIPT=$(cat <<'PS1'
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'Stop'
-& C:\Temp\ownrmm-lab\uninstall.ps1
+$code = (Start-Process msiexec.exe '/x C:\Temp\ownrmm-lab\ownrmm-agent-x64.msi /qn' -Wait -PassThru).ExitCode
+Write-Output "msiexec=$code"
 Remove-Item -LiteralPath C:\Temp\ownrmm-lab -Recurse -Force -ErrorAction SilentlyContinue
 $svc = (Get-Service -Name OwnRMMAgent -ErrorAction SilentlyContinue) -ne $null
 $procs = @(Get-Process -Name ownrmm-agent -ErrorAction SilentlyContinue).Count
@@ -463,7 +480,7 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -- <vm-ssh-alias> \
 Expected output:
 
 ```text
-OwnRMM agent uninstalled cleanly (service=OwnRMMAgent).
+msiexec=0
 svc=False procs=0 prog=False state=False defender_rtp=True defender_threats=0
 ```
 
@@ -495,7 +512,7 @@ rm -f "${TOKEN_FILE:-}"
 
 **Who:** a person who did not build OwnRMM (`P1.10`). A cold session or a script says nothing about how long a person needs. **When:** before Step 7 removes the agent, or on any lab PC that has it.
 
-**What they get:** [the guide](signing.md), the signing tool `ownrmm-cli.exe` for their own PC (built from the server's revision: `cargo build -p ownrmm-cli --release --locked`), a console account that is `tenant_admin` of a synthetic tenant, and a lab PC they may be an administrator on. Their own PC has Windows 10 or 11 and no OwnRMM agent. Nobody explains anything. Whoever watches writes down the times, every question, and every place where they stop or go back.
+**What they get:** [the guide](signing.md), the signing tool `ownrmm-cli.exe` for their own PC (for the lab, the artifact `ownrmm-cli-x86_64-pc-windows-msvc` of the CI run of the server's revision; whoever has real keys builds it: `cargo build -p ownrmm-cli --release --locked`), a console account that is `tenant_admin` of a synthetic tenant, and a lab PC they may be an administrator on. Their own PC has Windows 10 or 11 and no OwnRMM agent. Nobody explains anything. Whoever watches writes down the times, every question, and every place where they stop or go back.
 
 | | From | To | Time |
 | --- | --- | --- | --- |
@@ -519,7 +536,7 @@ Record the following after completing (or stopping during) a walkthrough. For `P
 - **Evaluator type:** Cold session (`P1.10b`) | Fresh session working through the screen (`P1.10`, `Q-115`) | Owner (`P1.10`) | Approved outside evaluator (`P1.10`, `Q-43`)
 - **Lab VM OS(es) tested:** e.g. Windows 10 Pro 22H2 (x64), Windows 11 Pro 26H2 (x64)
 - **Completed end-to-end?** Yes / No (if No, exact step where stopped)
-- **Elapsed time to first inventory:** `<mm:ss>` (from `install.ps1` start to all 7 sections visible in console)
+- **Elapsed time to first inventory:** `<mm:ss>` (from `install-agent.ps1` start to all 7 sections visible in console)
 - **TLS hostname mismatch check (`Step 3`):** Observed `{"event":"tls_failure","cause":"tls_name_mismatch"}`? Yes / No
 - **Post-reopen job visibility (`Step 5.3`):** Found completed diagnostic output & `output_sha256` after reopening console? Yes / No
 - **Audit verification (`Step 6`):** Console tenant chain matched? Yes / No · `ownrmm-cli audit verify`: `<N> chains, 0 broken` (or N/A)

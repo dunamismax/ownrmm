@@ -469,7 +469,9 @@ foreach ($case in $cases) {
             if ($case.kind -in 'reference', 'product' -and ((Test-Path -LiteralPath $inputFile) -or -not (Test-Path -LiteralPath $staged))) { $wrong += 'the retry did not use the input' }
         }
         if ($case.end -in '', 'kill') {
-            $code = Invoke-Msiexec $name "/fomus $productCode /qn /norestart /l*vx ""$Work\logs\$name-repair.log"""
+            # The agent's package can be repaired only with a package at hand (PK-38).
+            $what = $(if ($case.kind -eq 'product') { "/fvomus ""$signal\proof.msi""" } else { "/fomus $productCode" })
+            $code = Invoke-Msiexec $name "$what /qn /norestart /l*vx ""$Work\logs\$name-repair.log"""
             if ($code -ne 0) { $wrong += "the repair ended with $code" }
             Search-Machine $name 'repaired' $position $since
             $code = Invoke-Msiexec $name "/x $productCode /qn /norestart /l*vx ""$Work\logs\$name-remove.log"""

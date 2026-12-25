@@ -36,6 +36,8 @@ $fixed = "$state\enroll.input"
 $source = 'HKLM:\SYSTEM\CurrentControlSet\Services\EventLog\Application\OwnRMM'
 $upgrade = '{870CF0AA-9599-4626-90F3-B62EA66927A6}'
 $serverHost = 'agent.lifecycle.invalid'
+# The unsigned scripts that installed the agent before there was a package. PCs that have such an agent are taken over.
+$oldScripts = $(if (Test-Path "$PSScriptRoot\old-scripts") { "$PSScriptRoot\old-scripts" } else { $PSScriptRoot })
 foreach ($path in $program, $state, $Work) { if (Test-Path -LiteralPath $path) { throw "$path is there already. Start from a clean machine." } }
 if (Get-Service OwnRMMAgent -ErrorAction SilentlyContinue) { throw 'The service is there already.' }
 
@@ -352,6 +354,20 @@ function Test-Nothing([string]$When) {
 }
 function Test-Gone([string]$When) { Test-Nothing $When; Want (Test-Path -LiteralPath $state) $false "$When, state folder"; Want (Test-Path -LiteralPath $folders) $false "$When, the folder's record" }
 function Get-Settings { return "$((Get-FileHash -LiteralPath "$state\config.json").Hash) $(if (Test-Path "$state\enroll.token") { (Get-FileHash -LiteralPath "$state\enroll.token").Hash })" }
+# Windows knows no place that the package came from but the program's own folder, and looks on no disc either (PK-38).
+function Test-Source([string]$When) {
+    $lists = @(Get-ChildItem 'HKLM:\SOFTWARE\Classes\Installer\Products' | Where-Object { $_.GetValue('ProductName') -eq 'OwnRMM Agent' } | ForEach-Object { Get-Item "$($_.PSPath)\SourceList" })
+    Want $lists.Count 1 "$When, source lists"
+    foreach ($list in $lists) {
+        Want $list.GetValue('LastUsedSource') "n;1;$program\" "$When, the last source"
+        $all = @(foreach ($kind in 'Net', 'Media', 'URL') { $key = Get-Item "$($list.PSPath)\$kind" -ErrorAction SilentlyContinue; if ($key) { foreach ($n in $key.GetValueNames()) { $key.GetValue($n) } } })
+        Want ($all -join ' ') "$program\" "$When, all sources"
+    }
+}
+function Get-PackageCode([string]$Path) {
+    $i = New-Object -ComObject WindowsInstaller.Installer; $sum = $i.GetType().InvokeMember('SummaryInformation', 'GetProperty', $null, $i, @($Path, 0))
+    try { return $sum.GetType().InvokeMember('Property', 'GetProperty', $null, $sum, @(9)) } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($sum); [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($i) }
+}
 # A running agent of one package, with everything around it as it should be.
 function Test-Agent($Which, [string]$When) {
     $s = Get-Service OwnRMMAgent -ErrorAction SilentlyContinue
@@ -673,10 +689,82 @@ $cases = [ordered]@{
         Want (Invoke-Msi "/i ""$first"" /qn SERVERHOST=$serverHost") 0 'the installation'; Test-Agent $one 'installed'
         Want (Invoke-StartupScript $file) 0 'after the installation'; Want (Test-Path $fixed) $false 'no token for a PC that has the agent'
     }
+    'install-as-a-job-of-another-tool' = {
+        # The tool runs as LocalSystem, may be 32-bit, has no console, gives the token as a variable and keeps the output (PK-33 to PK-36).
+        $token = New-Token; $job = { param($More, $Value = $token, $Sum = (Get-FileHash $first).Hash, $HostName = $serverHost) Invoke-ToolJob "-Package ""$first"" -Sha256 $Sum -ServerHost $HostName -AllowUnsignedScripts -WaitSeconds 1 $More" $Value }
+        $named = '-TokenVariable OWNRMM_LIFECYCLE_TOKEN'
+        Want (& $job $named -Sum ('0' * 64)) 1 'another SHA-256'; Test-Gone 'another SHA-256'
+        Want (& $job $named -Value '') 1 'an empty variable'; Want (& $job '-TokenVariable NOT_THERE') 1 'a variable that is not there'; Test-Gone 'no token'
+        foreach ($wrong in "-TokenVariable $token", "-Token $token", $token) { Want (& $job $wrong) 1 'a token on the command line'; Want ($script:said -match 'revoke') $true 'it says what to do'; Test-Gone 'a token on the command line' }
+        Want (& $job "$named -Pins $('a' * 64)") 1 'an argument that there is not'; Test-Gone 'an argument that there is not'
+        Want (& $job $named -Value 'something else') 1 'something that is no token'; Test-Gone 'no token either'
+        # A job that was cut off left its input. This one fails too, after setup has configured the agent, and leaves none.
+        Write-Fixed; $bad = New-Variant $first 5825 'fail'
+        Want (Invoke-ToolJob "-Package ""$bad"" -Sha256 $((Get-FileHash $bad).Hash) -ServerHost $serverHost -AllowUnsignedScripts $named" $token) 1 'a package that fails'
+        Test-Nothing 'a package that fails'; Want (Test-Path $fixed) $false 'and leaves no input'; Want (Test-Path "$state\enroll.token") $false 'nor the service''s copy'
+        Want ($script:said -match 'MsiInstaller, event 11722') $true 'the reason is in the output'; Want ($script:said -match 'event 100:') $false 'and no word of success'
+        Want (& $job $named) 3 'installed, and there is no server'; Test-Agent $one 'installed'
+        Want (Test-Path $fixed) $false 'the input is gone'; Want ([System.IO.File]::ReadAllText("$state\enroll.token")) $token 'the token waits for the server'
+        # The same command with a new token is the cure for one that has run out.
+        [System.IO.File]::Delete("$state\enroll.token"); $token = New-Token
+        Want (& $job $named) 3 'the same command again'; Test-Agent $one 'repaired'; Want ([System.IO.File]::ReadAllText("$state\enroll.token")) $token 'the new token'
+        # Setup would not take the other name, and the token would go to the first server.
+        $before = Get-Settings; Want (& $job $named -HostName 'other.lifecycle.invalid') 1 'another server'; Test-Agent $one 'another server'; Want (Get-Settings) $before 'another server, settings'; Want (Test-Path $fixed) $false 'no input for another server'
+    }
+    'install-as-a-job-while-something-is-in-the-way' = {
+        # Another installation is running. The job waits for it, and meanwhile nobody can change what it has compared (PK-34, PK-35).
+        $copy = "$Work\job.msi"; Copy-Item $second $copy; Write-Fixed; $run = Start-Setup (New-Variant $first 5825 'wait') "SERVERHOST=$serverHost" $false; Wait-Hold $run
+        Start-ToolJob "-Package ""$copy"" -Sha256 $((Get-FileHash $copy).Hash) -ServerHost $serverHost -AllowUnsignedScripts -WaitSeconds 1 -TokenVariable OWNRMM_LIFECYCLE_TOKEN" (New-Token)
+        Start-Sleep -Seconds 14; Want (Get-ScheduledTask 'OwnRMM lifecycle').State 'Running' 'the job waits'
+        foreach ($try in @{ write = { [System.IO.File]::Open($copy, 'Open', 'Write', 'ReadWrite, Delete').Dispose() }; rename = { [System.IO.File]::Move($copy, "$copy.x") }; delete = { [System.IO.File]::Delete($copy) } }.GetEnumerator()) {
+            $refused = $false; try { & $try.Value } catch { $refused = $true }; Want $refused $true "$($try.Key) while the job holds the package"
+        }
+        Continue-Setup; Want $run.Wait() 0 'the other installation'; Want (Wait-ToolJob) 3 'the job'; Test-Agent $two 'the job''s package'; Want (Test-Path $fixed) $false 'no input'
+        # The variable is gone from the process that reads it, before anything else starts from there.
+        [Environment]::SetEnvironmentVariable('OWNRMM_LIFECYCLE_TOKEN', (New-Token)); & "$PSScriptRoot\write-input.ps1" -AllowUnsignedScripts -TokenVariable OWNRMM_LIFECYCLE_TOKEN | Out-Null
+        Want ([Environment]::GetEnvironmentVariable('OWNRMM_LIFECYCLE_TOKEN')) '' 'the variable'; & "$PSScriptRoot\write-input.ps1" -Remove | Out-Null; Want (Test-Path $fixed) $false 'removed'
+    }
+    'repair-with-a-planted-package' = {
+        # Somebody makes the folder of the installation again and puts a package there with the same codes and another
+        # program. A repair by the product's code would run that as LocalSystem (PK-38).
+        New-Folder "$Work\from"; New-Folder "$Work\copy"; $name = [System.IO.Path]::GetFileName($first); Copy-Item $first "$Work\from\$name"; Copy-Item $first "$Work\copy\$name"
+        $planted = "$Work\planted.exe"; $b = [System.IO.File]::ReadAllBytes((Expand-Program $first $Work)); $at = [System.Text.Encoding]::ASCII.GetString($b, 0, 512).IndexOf('DOS mode'); Want ($at -gt 0) $true 'a place to change'
+        $b[$at] = 0x64; [System.IO.File]::WriteAllBytes($planted, $b); $image = (Get-FileHash $planted).Hash
+        & "$PSScriptRoot\build.ps1" -Exe $planted -Architecture $(if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'x64' }) -Version $one.Version -Out "$Work\planted.msi" | Out-Null
+        $db = New-Object OwnRMMSetup.Database "$Work\planted.msi", 1; $db.Run('UPDATE `Property` SET `Value` = ? WHERE `Property` = ''ProductCode''', @($one.Code)); $db.SetSummary(@{ 9 = (Get-PackageCode $first) }); $db.Commit(); $db.Dispose()
+        Write-Fixed; Want (Invoke-Msi "/i ""$Work\from\$name"" /qn SERVERHOST=$serverHost") 0 'the installation'; Test-Source 'installed'; $before = Get-Settings
+        Copy-Item "$Work\planted.msi" "$Work\from\$name" -Force
+        foreach ($try in "/fomus $($one.Code)", "/i $($one.Code) REINSTALL=ALL REINSTALLMODE=amus", "/fomus ""$Work\copy\$name""") {
+            Want ((Invoke-Msi "$try /qn") -eq 0) $false $try; Want ([bool](Select-String -LiteralPath "$Work\$($script:case)-$($script:log).log" -SimpleMatch 'Failed to resolve source' -Quiet)) $true "$try, Windows finds no package"; Want ((Get-FileHash $exe).Hash -eq $image) $false "$try, the planted program"
+            Test-Agent $one $try; Want (Get-Settings) $before "$try, settings"; Test-Source $try
+        }
+        Want (Invoke-Msi "/fvomus ""$Work\copy\$name"" /qn") 0 'a repair with the package'; Test-Agent $one 'repaired'; Test-Source 'repaired'
+        Want (Invoke-Msi "/i ""$second"" /qn") 0 'the upgrade'; Test-Agent $two 'upgraded'; Test-Source 'upgraded'
+    }
+    'repair-sources-after-other-events' = {
+        # The service sees to it as well (PK-38), for an installation that was taken back or cut off.
+        New-Folder "$Work\from"; $name = [System.IO.Path]::GetFileName($first); Copy-Item $first "$Work\from\$name"; Write-Fixed
+        Want (Invoke-Msi "/i ""$Work\from\$name"" /qn SERVERHOST=$serverHost") 0 'the installation'
+        $run = Start-Setup (New-Variant $second 5825 'wait') '' $false; Wait-Hold $run; $run.Cancel(); Continue-Setup; Want $run.Wait() 1602 'an upgrade that is cancelled'
+        Test-Agent $one 'cancelled'; Test-Source 'cancelled'
+        $list = (Get-ChildItem 'HKLM:\SOFTWARE\Classes\Installer\Products' | Where-Object { $_.GetValue('ProductName') -eq 'OwnRMM Agent' }).PSPath + '\SourceList'
+        Set-ItemProperty -LiteralPath $list -Name LastUsedSource -Value "n;1;$Work\from\"; Set-ItemProperty -LiteralPath "$list\Net" -Name 1 -Value "$Work\from\"; Set-ItemProperty -LiteralPath "$list\Net" -Name 2 -Value "$Work\copy\"; Set-ItemProperty -LiteralPath "$list\Media" -Name 1 -Value ';'
+        Restart-Service OwnRMMAgent; Start-Sleep -Seconds 2; Test-Source 'after a start of the service'
+        # A package that is only announced is still to come from its folder.
+        Want (Invoke-Msi "/jm ""$second"" /qn") 0 'the announcement'; Restart-Service OwnRMMAgent; Start-Sleep -Seconds 2
+        Want (Invoke-Msi "/i $($two.Code) /qn") 0 'the announced package, by its code'; Test-Agent $two 'announced'; Test-Source 'announced'
+    }
+    'repair-from-another-folder' = {
+        # Group Policy installed it from a share, and an administrator repairs it with a copy (Q-175). Without v Windows looks at the share only.
+        New-Folder "$Work\from"; New-Folder "$Work\copy"; $name = [System.IO.Path]::GetFileName($first); Copy-Item $first "$Work\from\$name"; Copy-Item $first "$Work\copy\$name"
+        Write-Fixed; Want (Invoke-Msi "/i ""$Work\from\$name"" /qn SERVERHOST=$serverHost") 0 'the installation'; Remove-Item "$Work\from" -Recurse -Force
+        [System.IO.File]::Delete("$state\enroll.token"); $token = New-Token; Write-Fixed (New-Input $token)
+        Want (Invoke-Msi "/fvomus ""$Work\copy\$name"" /qn") 0 'the repair'; Test-Agent $one 'repaired'
+        Want ([System.IO.File]::ReadAllText("$state\enroll.token")) $token 'the new token'; Want (Test-Path $fixed) $false 'the input is gone'
+    }
     'install-over-script' = {
         # The unsigned scripts of P1.6h installed this PC. The package takes it over, and it stays the same device.
-        $scripts = "$PSScriptRoot\..\install.ps1"
-        if (-not (Test-Path $scripts)) { $scripts = "$PSScriptRoot\install.ps1" }
+        $scripts = "$oldScripts\install.ps1"
         $token = New-Token
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
         $token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
@@ -686,8 +774,7 @@ $cases = [ordered]@{
     }
     'install-script-during-a-removal' = {
         # The console removed the agent and the clean-up is not finished. The unsigned scripts have to wait for it (PK-22).
-        $scripts = "$PSScriptRoot\..\install.ps1"
-        if (-not (Test-Path $scripts)) { $scripts = "$PSScriptRoot\install.ps1" }
+        $scripts = "$oldScripts\install.ps1"
         New-State; Write-File "$state\removal.pending" ''
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
         $ErrorActionPreference = 'Continue'
@@ -765,8 +852,7 @@ $cases = [ordered]@{
         Want ((Get-Trust)[0]) 'This PC is in signed-script mode.' 'the PC'
     }
     'join-by-the-script' = {
-        $scripts = "$PSScriptRoot\..\install.ps1"
-        if (-not (Test-Path $scripts)) { $scripts = "$PSScriptRoot\install.ps1" }
+        $scripts = "$oldScripts\install.ps1"
         $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; $ErrorActionPreference = 'Continue'
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
         New-Token | & $shell -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AgentExe "$old\ownrmm-agent.exe" 2>&1 | Out-Null
@@ -782,18 +868,18 @@ $cases = [ordered]@{
         Install-First; $before = Get-Settings
         Stop-Agent; Remove-Item -LiteralPath $exe -Force; sc.exe failure OwnRMMAgent reset= 0 actions= '""' | Out-Null
         icacls $program /inheritance:e | Out-Null
-        Want (Invoke-Msi "/fomus ""$first"" /qn") 0 'the repair'
+        Want (Invoke-Msi "/fvomus ""$first"" /qn") 0 'the repair'
         Test-Agent $one 'repaired'; Want (Get-Settings) $before 'the settings'
         sc.exe delete OwnRMMAgent | Out-Null; Stop-Process -Name ownrmm-agent -Force -ErrorAction SilentlyContinue
         Wait-Until { -not (Get-Service OwnRMMAgent -ErrorAction SilentlyContinue) -and -not (Get-Process ownrmm-agent -ErrorAction SilentlyContinue) } 30 'the service to go'
-        Want (Invoke-Msi "/fomus $($one.Code) /qn SERVERHOST=other.invalid ENROLLFILE=C:\x") 0 'a repair without the package, with properties'
+        Want (Invoke-Msi "/fvomus ""$first"" /qn SERVERHOST=other.invalid ENROLLFILE=C:\x") 0 'a repair with properties'
         Test-Agent $one 'repaired again'; Want (Get-Settings) $before 'the settings, again'
     }
     'repair-damaged' = {
         # The same size and place, other bytes.
         Install-First; Stop-Agent
         $f = [System.IO.File]::Open($exe, 'Open', 'ReadWrite'); $f.Position = 100000; $f.WriteByte(1); $f.WriteByte(2); $f.Dispose()
-        Want (Invoke-Msi "/fomus ""$first"" /qn") 0 'the repair'; Test-Agent $one 'repaired'
+        Want (Invoke-Msi "/fvomus ""$first"" /qn") 0 'the repair'; Test-Agent $one 'repaired'
     }
     'upgrade-over-other-program' = {
         # The program on the disk is not the one that the old package installed, as after the agent's own update.
@@ -802,14 +888,14 @@ $cases = [ordered]@{
         Want (Invoke-Msi "/i ""$second"" /qn") 0 'the upgrade'; Test-Agent $two 'upgraded'; Want (Get-Settings) $before 'the settings'
     }
     'repair-by-a-user' = {
-        # Windows lets any user start a repair, which runs elevated. A property they add must reach nothing.
+        # Some versions of Windows let any user start a repair, which runs elevated. It finds no package (PK-38), and a property
+        # that they add must reach nothing.
         Install-First; $before = Get-Settings
         sc.exe failure OwnRMMAgent reset= 0 actions= '""' | Out-Null
         $code = Invoke-AsUser "/fomus $($one.Code) /qn SERVERHOST=evil.invalid ENROLLFILE=C:\evil"
         $script:note = "a user got $code"
-        Want (Get-Settings) $before 'the settings'
-        # A Windows that lets the user repair has set the rules again. One that does not has changed nothing.
-        if ($code -eq 0) { Test-Agent $one 'afterwards' } else { Want (Get-Service OwnRMMAgent).Status 'Running' 'afterwards, service' }
+        Want ($code -eq 0) $false 'the repair'; Want (Get-Settings) $before 'the settings'
+        Wait-Until { (Get-Service OwnRMMAgent).Status -eq 'Running' } 20 'the service'; Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $one.Image 'the program'
     }
     'repair-by-a-user-without-a-start' = {
         # A user asks to remove a feature that there is not. What starts the agent must not be skipped for that.
@@ -834,7 +920,7 @@ $cases = [ordered]@{
         Write-File "$state\setup-undo\config.json" "{""format"":1,""origin_host"":""old.lifecycle.invalid""}"
         Write-File "$state\setup-undo\record" "ownrmm-setup-undo-v1`nconfig.json`n"
         Write-Fixed 'hello'
-        Want (Invoke-Msi "/fomus ""$first"" /qn") 1603 'the repair'; Want ((Get-Events) -contains 115) $true 'event 115'
+        Want (Invoke-Msi "/fvomus ""$first"" /qn") 1603 'the repair'; Want ((Get-Events) -contains 115) $true 'event 115'
         Want (Get-Settings) $before 'the settings'; Remove-Item $fixed -Force; Test-Agent $one 'refused'
     }
     'repair-during-a-removal' = {
@@ -950,7 +1036,7 @@ $cases = [ordered]@{
         # Another try that fails must not lose it, whether it is refused, taken back, or its program does not start.
         Write-Fixed 'hello'; Want (Invoke-Msi "/i ""$second"" /qn") 1603 'a try that is refused'; Remove-Item $fixed -Force; Test-Waiting $two $one 'refused'
         # A repair of the old version carries the very program that waits.
-        Write-Fixed 'hello'; Want (Invoke-Msi "/fomus ""$first"" /qn") 1603 'a repair that is refused'; Remove-Item $fixed -Force; Test-Waiting $two $one 'the repair refused'
+        Write-Fixed 'hello'; Want (Invoke-Msi "/fvomus ""$first"" /qn") 1603 'a repair that is refused'; Remove-Item $fixed -Force; Test-Waiting $two $one 'the repair refused'
         $bad = New-Variant $second 6450 'fail'; $db = New-Object OwnRMMSetup.Database $bad, 1
         $db.Run('UPDATE `CustomAction` SET `Target` = ? WHERE `Action` = ''Test''', @('[System64Folder]cmd.exe /c echo x> [CommonAppDataFolder]OwnRMM\config.json')); $db.Commit(); $db.Dispose()
         Want (Invoke-Msi "/i ""$bad"" /qn") 1603 'a try that does not start'; Test-Waiting $two $one 'did not start'; Want (Get-Settings) $before 'the settings after that'
@@ -970,7 +1056,7 @@ $cases = [ordered]@{
     'busy-over-the-scripts-taken-back' = {
         # The first package over an agent of the unsigned scripts. No old package makes room, so Windows leaves the old
         # program for the restart. A second try that is taken back must leave that alone.
-        $where = $(if (Test-Path "$PSScriptRoot\..\install.ps1") { "$PSScriptRoot\.." } else { $PSScriptRoot }); $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+        $where = $oldScripts; $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
         New-Token | & $shell -NoProfile -ExecutionPolicy Bypass -File "$where\install.ps1" -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'the script'; $before = Get-Settings
@@ -1089,7 +1175,7 @@ $cases = [ordered]@{
     'package-older-than-the-agent' = {
         # Windows has the first package on record and would take both (PK-25).
         Install-First; Set-OtherProgram $two $second; $before = Get-Settings
-        foreach ($try in "/fomus ""$first""", "/i ""$(New-Variant $first 6590 'fail')""") {
+        foreach ($try in "/fvomus ""$first""", "/i ""$(New-Variant $first 6590 'fail')""") {
             $script:began = Get-LastEvent; Want (Invoke-Msi "$try /qn") 1603 $try; Test-Event 125
             Test-Clean @{ Image = $two.Image; Code = $one.Code } $try; Want (Get-Settings) $before "$try, settings"
         }
@@ -1097,7 +1183,7 @@ $cases = [ordered]@{
         Want (Invoke-Msi "/i ""$second"" /qn") 0 'the same version'; Test-Clean $two 'the same version'
     }
     'package-older-than-the-agent-of-the-scripts' = {
-        $scripts = "$PSScriptRoot\..\install.ps1"; if (-not (Test-Path $scripts)) { $scripts = "$PSScriptRoot\install.ps1" }
+        $scripts = "$oldScripts\install.ps1"
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $second $old) "$old\ownrmm-agent.exe" -Force
         New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'the script'; Write-Kept $two.Version; $before = Get-Settings
@@ -1118,7 +1204,7 @@ $cases = [ordered]@{
     }
     'package-refused-in-the-middle-of-an-update' = {
         # The candidate's version counts, although nothing is proven yet. Some versions of Windows let any user start this repair.
-        Start-Probation; Want (Invoke-Msi "/fomus $($one.Code) /qn") 1603 'the older package'; Test-Event 125
+        Start-Probation; Want (Invoke-Msi "/fvomus ""$first"" /qn") 1603 'the older package'; Test-Event 125
         Test-Updated $one 'rolled back' '(exited|program_changed|timeout_connect)' 120; Test-Clean $one 'the old agent'
     }
     'package-taken-back-in-the-middle-of-an-update' = {
@@ -1146,7 +1232,7 @@ $cases = [ordered]@{
         $run.Cancel(); Continue-Setup; Want $run.Wait() 1602 'cancelled'
         Wait-Until { (Get-StartMode) -eq 'Disabled' } 60 'the quarantine again'; Want ([bool](Get-AgentProcess)) $false 'nothing runs in quarantine'
         # The old version is older than the candidate that has failed, and is what is needed.
-        Want (Invoke-Msi "/fomus ""$first"" /qn") 0 'the package'
+        Want (Invoke-Msi "/fvomus ""$first"" /qn") 0 'the package'
         Wait-Until { -not (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) } 60 'the end'; Wait-Until { -not (Test-Path -LiteralPath $updates) } 30 'an empty update folder'
         Test-Clean $one 'cured'; $said = @(& $exe updates show 2>&1 | ForEach-Object { "$_" }) -join '; '; Want ($said -match 'failed \(superseded\)') $true "what the PC remembers ($said)"
     }
@@ -1167,16 +1253,16 @@ $cases = [ordered]@{
     'quarantine-with-damaged-records' = {
         Start-Quarantine; Stop-Recovery
         foreach ($record in "$updates\transaction.cache", "$state\update-trust.cache") { $f = [System.IO.File]::Open($record, 'Open', 'ReadWrite'); $f.Position = 60; $f.WriteByte(1); $f.Dispose() }
-        Resume-Recovery; Want (Invoke-Msi "/fomus ""$first"" /qn") 1603 'the package'; Test-Event 126
+        Resume-Recovery; Want (Invoke-Msi "/fvomus ""$first"" /qn") 1603 'the package'; Test-Event 126
         $said = @(& $exe updates new-record --none-retired 2>&1 | ForEach-Object { "$_" }) -join ' '; Want $LASTEXITCODE 0 "a new record ($said)"
-        Want (Invoke-Msi "/fomus ""$first"" /qn") 0 'the package, with a new record'
+        Want (Invoke-Msi "/fvomus ""$first"" /qn") 0 'the package, with a new record'
         Wait-Until { -not (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) } 60 'the end'; Wait-Until { -not (Test-Path -LiteralPath $updates) } 30 'an empty update folder'; Test-Clean $one 'cured'
     }
     'scripts-in-the-middle-of-an-update' = {
         # The recovery service rests, so that a slow PC has the time it needs.
         Start-Probation; $before = Get-AgentProcess; Stop-Recovery; $ErrorActionPreference = 'Continue'
         foreach ($name in 'install.ps1', 'uninstall.ps1') {
-            $script = "$PSScriptRoot\..\$name"; if (-not (Test-Path $script)) { $script = "$PSScriptRoot\$name" }
+            $script = "$oldScripts\$name"
             $more = $(if ($name -eq 'install.ps1') { @('-Origin', $serverHost, '-TokenStdin', '-AllowUnsignedScripts', '-AgentExe', "$Work\other.bin") } else { @() })
             $said = @(New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $script @more 2>&1 | ForEach-Object { "$_" }) -join ' ' -replace '\s+', ' '
             Want ($LASTEXITCODE -eq 0) $false $name; Want ($said -match 'not over') $true "$name says why ($said)"
@@ -1244,7 +1330,7 @@ $cases = [ordered]@{
     }
     'remove-by-the-script' = {
         # The unsigned scripts install and remove, and take no folder for theirs that has no proof (PK-9).
-        $where = $(if (Test-Path "$PSScriptRoot\..\install.ps1") { "$PSScriptRoot\.." } else { $PSScriptRoot })
+        $where = $oldScripts
         $shell = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"; $ErrorActionPreference = 'Continue'
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
         New-Token | & $shell -NoProfile -ExecutionPolicy Bypass -File "$where\install.ps1" -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
@@ -1268,8 +1354,7 @@ $cases = [ordered]@{
     'remove-by-the-console-after-the-scripts' = {
         # The clean-up of a console's removal has the agent's own program clear the state folder, as LocalSystem. Another
         # name for the program at the end says that all of it is gone.
-        $scripts = "$PSScriptRoot\..\install.ps1"
-        if (-not (Test-Path $scripts)) { $scripts = "$PSScriptRoot\install.ps1" }
+        $scripts = "$oldScripts\install.ps1"
         $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $first $old) "$old\ownrmm-agent.exe"
         New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
         Want $LASTEXITCODE 0 'the script'
@@ -1361,6 +1446,23 @@ function Invoke-StartupScript([string]$TokenFile) {
     Unregister-ScheduledTask 'OwnRMM lifecycle' -Confirm:$false
     return $code
 }
+# As another management tool runs install-agent.ps1: LocalSystem, session 0, no console, 32-bit where Windows has it.
+function Start-ToolJob([string]$Arguments, [string]$Token) {
+    $shell = @("$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe", "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" | Where-Object { Test-Path $_ })[0]
+    Write-File "$Work\job.token" $Token
+    [System.IO.File]::WriteAllText("$Work\job.bat", "@echo off`r`nset /p OWNRMM_LIFECYCLE_TOKEN=<""$Work\job.token""`r`n""$shell"" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$PSScriptRoot\install-agent.ps1"" $Arguments > ""$Work\job.txt"" 2>&1`r`nexit /b %ERRORLEVEL%`r`n")
+    $a = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\cmd.exe" -Argument "/c ""$Work\job.bat"""
+    $null = Register-ScheduledTask -TaskName 'OwnRMM lifecycle' -Action $a -User 'S-1-5-18' -RunLevel Highest -Force -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
+    Start-ScheduledTask 'OwnRMM lifecycle'; Start-Sleep -Milliseconds 300
+}
+function Wait-ToolJob {
+    Wait-Until { (Get-ScheduledTask 'OwnRMM lifecycle').State -eq 'Ready' } 120 'the job'
+    $code = (Get-ScheduledTaskInfo 'OwnRMM lifecycle').LastTaskResult; Unregister-ScheduledTask 'OwnRMM lifecycle' -Confirm:$false
+    $script:said = [System.IO.File]::ReadAllText("$Work\job.txt"); Remove-Item "$Work\job.token", "$Work\job.bat" -Force
+    Want ($script:said -match 'ownrmm-(enroll|trust)-v1\.') $false 'a token or a trust line in the output'
+    return $code
+}
+function Invoke-ToolJob([string]$Arguments, [string]$Token) { Start-ToolJob $Arguments $Token; return Wait-ToolJob }
 function Invoke-AsUser([string]$Arguments) {
     $script:log++
     return [AsUser]::Run('ownrmm-lifecycle', $password, "$env:SystemRoot\System32\msiexec.exe $Arguments /l*v C:\Users\Public\ownrmm-lifecycle-$($script:log).log")

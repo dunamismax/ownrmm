@@ -37,7 +37,9 @@ Subcommands:
 
   fetch [--run <id>] [--out <dir>] [--artifact <name>]
       Download the CI-built static-CRT Windows agent artifact via `gh run download`
-      into artifacts/lab-builds/ (or --out <dir>) and print its SHA-256 and size.
+      into artifacts/lab-builds/ (or --out <dir>) and print each file's SHA-256 and
+      size. --artifact ownrmm-agent-msi-x86_64-pc-windows-msvc has the installer
+      package and its scripts, in a folder of its own.
       Without --run, picks the newest passing `ci.yml` run on `main` that uploaded
       the artifact.
 
@@ -241,20 +243,25 @@ cmd_fetch() {
 
   [[ "$run_id" =~ ^[0-9]+$ ]] || die "invalid run id"
   local dest="$out_dir/run-${run_id}"
+  # Another artifact than the agent's program has several files, and gets a folder of its own.
+  [[ "$artifact" == "$DEFAULT_ARTIFACT" ]] || dest="$dest/$artifact"
   mkdir -p "$dest"
-  rm -f "$dest/ownrmm-agent.exe"
+  rm -f "$dest"/*.exe "$dest"/*.msi "$dest"/*.ps1 "$dest"/*.cs
 
   echo "Downloading '${artifact}' from CI run ${run_id} into ${dest}..."
   gh run download "$run_id" --name "$artifact" --dir "$dest"
 
-  local exe="$dest/ownrmm-agent.exe"
-  [[ -f "$exe" ]] || die "expected executable not found after download: $exe"
-
-  local digest size
-  digest="$(sha256_file "$exe")"
-  size="$(file_size_bytes "$exe")"
-  printf 'path=%s\nrun_id=%s\nartifact=%s\nsize_bytes=%s\nsha256=%s\n' \
-    "$exe" "$run_id" "$artifact" "$size" "$digest"
+  if [[ "$artifact" == "$DEFAULT_ARTIFACT" ]]; then
+    [[ -f "$dest/ownrmm-agent.exe" ]] || die "expected executable not found after download: $dest/ownrmm-agent.exe"
+  fi
+  local file found_any=""
+  printf 'run_id=%s\nartifact=%s\n' "$run_id" "$artifact"
+  for file in "$dest"/*; do
+    [[ -f "$file" ]] || continue
+    found_any=yes
+    printf 'path=%s\nsize_bytes=%s\nsha256=%s\n' "$file" "$(file_size_bytes "$file")" "$(sha256_file "$file")"
+  done
+  [[ -n "$found_any" ]] || die "the artifact holds no file: $artifact"
 }
 
 cmd_push() {

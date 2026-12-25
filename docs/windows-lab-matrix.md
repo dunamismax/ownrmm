@@ -1001,3 +1001,100 @@ Recorded 2026-12-25. What Windows Installer, a removal and the unsigned scripts 
 - A cut-off first install over an agent of the scripts in the middle of an update (installer.md, section 7).
 - A program that holds the recovery service's entry open during a removal. It is in the simulated tests.
 - ARM64 in the lab. CI runs the cases there.
+
+---
+
+## 26. Mass deployment (`P4.4`)
+
+Recorded 2026-12-25. The agent's package brought to PCs in the three ways of [the guide](deploying.md), each with a token that had run out, a new token and a real enrollment, and as a download on a fresh Windows 10 and 11. The rules are PK-29 to PK-37 in [installer.md](spec/installer.md).
+
+**Answer.** All three ways install the agent, and the server accepted each PC within seconds. A token that has run out leaves an agent that is not enrolled, and the same line with a new token cures it. The token was found only where it belongs. Windows warns about the downloaded file, because nobody has signed it, and lets it be installed. Defender said nothing.
+
+- **The program** in the first three parts is the shipping build of `02beb91`, versions `0.1.0` and `0.2.0`, without a feature. For a server of the lab one thing was changed in the finished file: the place of one public root certificate (57 and 89 bytes) holds the lab's own. So no option, no script and no other code differed from what ships. Where it says "unchanged", the file was not touched.
+- **The server** ran on the development machine with a throwaway database. Each PC reached it as `agent.ownrmm.test` on port 443 through a tunnel on its own loopback.
+- **The token** had a marker in it and was one that the server knew. So the search and the enrollment are of the same run. The search is `across-restarts.ps1`, with PowerShell logging and transcripts, command-line auditing and installer logging turned on.
+- Defender was on in every run.
+
+### Group Policy
+
+Windows Server 2019 (`17763`) as the domain controller, Windows 10 Pro `22H2` (`19045.6466`) as the client. The policy was made in Microsoft's editor.
+
+| Start of the PC | Result |
+| --- | --- |
+| First | The package is refused without an input (113), and the script brings it |
+| Second | Installed, in signed-script mode, and enrolled |
+| After a newer package was added to the policy | Upgraded at this one restart: the same device, now `0.2.0`. The editor had entered the old package under **Upgrades** by itself |
+| After the token file was deleted and both packages were withdrawn with "Immediately uninstall" | Removed. The server was told nothing, because the tunnel was not up yet when the PC started |
+| Again from the beginning, and the token runs out between the first and the second start | Installed. The server refuses the token, and the agent erases it (Q-175) |
+| Then a new token on the PC | **`msiexec /fomus` with a copy of the package failed** (1603, error 1706): Windows looked for the package on the share. `install-agent.ps1` repaired it, and so does `/fvomus`. A copy under another file name is refused either way |
+
+The token was in its file on the server, in `enroll.input`, and nowhere on the PC once it was enrolled: 236,845 files of the volume, the whole registry and 1,171 event logs. On the server it was also in three transcripts of our own remote sessions, which had handed it over; the search before those found only the file. Both planted leaks were found.
+
+### The job of another management tool
+
+A stand-in on Windows 11 Pro `26H2` (`26300.10253`): a program of its own, 32-bit and 64-bit, that runs as `SYSTEM` in session 0, puts the files into a folder of its own, gives the token to a batch file as an environment variable, has no console, and keeps the output. **No real product was tried.**
+
+| Job | Exit code |
+| --- | --- |
+| A token that has run out | 2, and it says so |
+| The same job with a new token | 0, enrolled |
+| A newer package | 0, the same device |
+| An older package | 1, with the reason. The input is deleted again |
+| Another SHA-256 than the one named | 1. Nothing was written |
+| The same package again, from a 64-bit tool | 0, the same device |
+
+The token was nowhere: 200,981 files of the volume, the registry and 1,210 event logs. Two planted leaks, a token on a command line and one in the output, were found.
+
+### One line of PowerShell
+
+Typed into an administrator's window on Windows 10 Pro and Windows 11 Pro, with all three files marked as downloaded from the internet and Windows' own execution policy. The token was typed at the prompt. First one that had run out (exit code 2), then a new one (0, enrolled). The token was nowhere, and a marker typed at the prompt of PowerShell itself was in its history, its transcript and its logs.
+
+### What Windows says about the download (`R-3`)
+
+The unchanged package, on a new account of a freshly restored VM, with Defender, SmartScreen and, on Windows 11, Smart App Control as Windows sets them up. Edge `159.0.4402.78` downloaded it from the development machine, and marked it as coming from the internet. Its SHA-256 is `43d4d13fe55c0f3108cd607cd6d6adf76fbbb1debcdab9ed98404825dd1d52fd`, and the program's `28564813d6c22524d8fdc6800d5481601cd0d63b1edf39350d819941aa349b73`.
+
+| Who | Windows 10 Pro | Windows 11 Pro |
+| --- | --- | --- |
+| Edge | "isn't commonly downloaded. Make sure you trust ownrmm-agent-x64.msi before you open it" | The same. Then "Microsoft Defender SmartScreen couldn't verify if this file is safe because it isn't commonly downloaded", "Publisher: Unknown", with **Delete** as the button and **Keep anyway** behind its arrow |
+| SmartScreen, at a double-click | "Windows protected your PC" | "Windows protected your PC", "Publisher: Unknown publisher", with **Run anyway** after **More info**. A file that Edge was told to keep went on to Windows' question for administrator rights without it |
+| Defender (engine `1.1.26110.10`, signatures `1.467.166.0` to `1.467.168.0`) | No detection | No detection |
+| Smart App Control | Not in Windows 10 | In evaluation, as Windows sets it up. It let everything run |
+
+SmartScreen does not ask when `msiexec`, a job or the script starts the installation.
+
+**Smart App Control turned on** (`VerifiedAndReputableDesktop` enforced, on the same VM). The agent that was there went on running. An upgrade, a first installation from a package marked as downloaded, and the bare program all ran. In the same hour it blocked an unsigned test program of ours (event 3077). So it was at work, and Microsoft's service had judged this build harmless. **That says nothing about the next build.**
+
+### A planted package (`PK-38`)
+
+Found while this step was read again, on Windows 11 Pro, with the package as it was before. A package with the same product code and package code and another program was put in place of the real one.
+
+| Repair | Windows took the package from | The planted program |
+| --- | --- | --- |
+| `msiexec /i` with the real package in another folder | The folder that was named | Did not get in |
+| `msiexec /fomus` with the product code, by an administrator | The folder of the installation, where the planted one lay | **Ran as `LocalSystem` and stayed** |
+| The same after the agent had taken that folder off the record | A mounted disc image without a name, made on another PC | **Ran as `LocalSystem` and stayed** |
+| The same after it had taken the discs off as well | Nowhere: "Failed to resolve source" | Did not get in. The agent ran on |
+
+### The cases of the package
+
+With the agent that has PK-38, on `02beb91` with this step's files, Defender on, from the clean checkpoint:
+
+| Windows | Build | Cases passed |
+| --- | --- | --- |
+| Windows 10 Pro `22H2` | `19045.6466` | 92 of 92 |
+| Windows 11 Pro `26H2` | `26300.10253` | 92 of 92 |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 92 of 92 |
+
+In the full runs `install-script-during-a-removal` failed on all three, because the case had been changed to look for a text that the old script does not have. The case was put right and passed on all three by itself. A repair that a standard user started ended with 1603 on all three, and changed nothing.
+
+Afterwards the stand-in's job ran again on Windows 10 and 11 with this agent and the final scripts: a token that had run out (2), a new one (0) and a newer package (0, the same device).
+
+### Not tried
+
+- A real management tool, Datto RMM among them (`P4.4d`).
+- Group Policy with the agent that has PK-38. The package's part of it is in the cases (`install-announced`, `repair-sources-after-other-events`).
+- A product entry that a user makes for themselves under the code of the package.
+- The words of Windows' question for administrator rights: it is on a desktop that no program can read.
+- A policy that lets only signed scripts run, and an App Control policy of an organisation.
+- A download from a public address, which may have a reputation of its own.
+- ARM64. CI runs the cases there.

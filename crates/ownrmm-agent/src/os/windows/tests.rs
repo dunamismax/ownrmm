@@ -611,7 +611,7 @@ fn p1_6c_scm_service_install_query_quoted_path_failure_actions_and_uninstall() {
     let mark = state_dir.join(crate::os::msi_setup::REMOVAL_MARK);
     fs::write(&mark, "").expect("write the removal mark");
     let refused = install_service(&opts).expect_err("installed in the middle of a removal");
-    assert!(refused.contains("uninstall.ps1"), "it does not say what to do: {refused}");
+    assert!(refused.contains("msiexec"), "it does not say what to do: {refused}");
     assert!(mark.exists() && !state_dir.join("config.json").exists());
     fs::remove_file(&mark).expect("remove the removal mark");
 

@@ -15,6 +15,39 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.4` closed on 2026-12-25
+
+- [x] **P4.4 · The installer and mass deployment** · Track A, O · Depends on: P4.4b1 (closed), P4.4b2 (closed), P4.4b3 (closed)
+  - Spec: TM-2, TM-39, TM-40, TM-42 to TM-46; PR-27 to PR-39, PR-133; MT-69, MT-95. Verified on Windows lab machines and in CI. Touches: installer and deployment guide.
+  - [ ] A fresh Windows 10 and a fresh Windows 11 machine install it with Defender and SmartScreen on, and what each says is recorded (R-3).
+    - Evidence: 2026-12-25, the unchanged build of `02beb91` on Windows 10 Pro 22H2 and Windows 11 Pro 26H2, on a new account of a freshly restored VM, with Defender, SmartScreen and Smart App Control as Windows sets them up. Edge and SmartScreen warn about an unknown publisher, Defender found nothing, and Smart App Control let this build run also when it was turned on ([the lab matrix, section 26](../windows-lab-matrix.md#26-mass-deployment-p44)).
+  - [ ] Mass deployment, documented and tried on lab machines: the MSI run by the outgoing RMM's own job (Datto RMM, for the owner's fleet), a Group Policy software installation, and a one-line PowerShell install for a single machine. Each takes a site's enrollment token, and none leaves the token in a log, a PowerShell transcript or the registry.
+    - Evidence: Group Policy, one line of PowerShell, and the job of another management tool with a stand-in (`SYSTEM`, session 0, 32-bit and 64-bit, output kept). The search of `P4.4a` over whole volumes (200,981 and 236,845 files), the registry and all event logs found the token only where it belongs. **No real management tool was tried:** the run in Datto RMM is `P4.4d`.
+  - [ ] Test each distribution path in its own lab session. Any account with an outside service needs the owner's authorization first. Test a failed enrollment and a replacement token, inspecting the same places as P4.4a for the token.
+    - Evidence: in all three ways a token that had run out was refused and reported, and a new one enrolled the PC. In the domain the token ran out between the two starts, and `install-agent.ps1` repaired the PC (Q-175).
+  - [ ] The guide says that the package is not code-signed, how an administrator checks its SHA-256 before it is deployed, and what to do when Windows or an antivirus blocks it. It never tells anybody to turn a protection off or to exclude the agent from Defender (DF-4).
+    - Evidence: `docs/deploying.md`, read by an independent reader (Q-87).
+  - Note (owner, 2026-12-25): **Windows builds are not code-signed** (D-22, Q-3). `P4.4c`, which would have signed them in CI, is dropped. `P4.5c2` has corrected the package's guide, `docs/spec/installer.md` and the comment in `ci.yml`. This step corrects the public site, which announces a signed installer (`site/src/routes/+page.svelte`; the site has to be deployed again). TM-42 has a new wording: have it read again here (Q-87).
+  - Note (owner, 2026-12-11): the mass-deployment criterion was added because `P6.4` enrolls the owner's fleet and no step said how the agent reaches it.
+  - Note (from `P4.6s1`): `ownrmm-cli.exe` for operators has no build job and no release yet. `cargo build -p ownrmm-cli --release --locked` for `x86_64-pc-windows-msvc` links the C runtime statically by `.cargo/config.toml`. It should be built and checked like the agent (`scripts/pe-imports.sh --no-c-runtime`).
+  - Note (self-hosting distribution): because the server address and the enrollment input are given at install time (the address as an MSI property, the token through a protected one-time input, `P4.4b1`) rather than compiled into the binary, each Windows target's agent and MSI work for every self-hosted instance with no per-server rebuild. `P4.5`'s `docs/release-signing.md` also documents how an operator who wants full build sovereignty compiles and signs with their own release keys.
+  - Note (from `P4.4b1`): what the unsigned scripts are still for ends here. When the package is tried in mass deployment, `install.ps1` and `uninstall.ps1` go, the walkthrough uses the package, and the case `install-over-script` stays for the PCs that have them.
+  - Note (from `P4.4b2`): the Group Policy path works with an assigned package, a transform (`make-transform.ps1`) and a startup script (`write-input.ps1 -TokenFile`), and a PC needs two restarts. Steps for an administrator: [the package's guide](../installer/windows/msi/README.md#group-policy). Still to try here: a real enrollment by this path, a token that has run out (Q-175: repaired by hand), a newer package through the policy's upgrade list. Under a policy that lets only signed scripts run, `write-input.ps1` does not run: the guide says so.
+  - Evidence: the package's 92 cases passed on Windows 10 Pro, Windows 11 Pro and Server 2019 with Defender on. One of them, `install-script-during-a-removal`, failed inside the full runs, because its expectation was wrong, and passed by itself after that was put right.
+  - Evidence: `PK-38`. A planted package with the same codes ran as `SYSTEM` by a repair with the product code, from the folder of the installation and from a mounted disc, before the correction and not after it.
+  - Evidence: an independent reader (Q-87) read the rules, the scripts, the guide and TM-42 (7 major and 6 minor), then the correction of `PK-38` (2 major and 5 minor). All major ones are corrected. **The last corrections were tested and not read again.**
+  - Evidence: gate on a Mac, on a copy of `d2b9fd6` with only this step's files: 1,914 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows check, the workspace and workflow rules and the script tests pass; the site's gate with 9 tests in Chromium. After it one line of `lifecycle.ps1` and the lab matrix changed.
+  - **Not proven when this was written:** CI had not run the job `Operator tool build (Windows)`, the changed upload or the new cases. Group Policy was not repeated with the agent that has `PK-38`.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.4`)
+
+**2026-12-25 · Tracks P, D, S · Closed `P3.2b2 · Compile and deliver both families`.** Nothing ran on Windows.
+
+- An operator can write policies for Windows Update at every level through the API, and the server sends the result to a PC whose agent lists the family. **No agent that ships does, and the door stays closed** until `P3.2d`: every PC gets the bytes it got before.
+- A change that begins or stops patching needs a fresh proof, also where it reaches no PC yet. Saving a policy returns the warnings of `WU-119`.
+- An independent reader found no critical and 4 major faults. The worst: one Windows Update policy that could not be read stopped every change of Defender. All are corrected. The last corrections were tested and not read again.
+- Gate on a Mac, on a copy with only this commit's files: 1,869 Rust tests passed, 0 failed, 11 ignored; 324 of `ownrmm-proto` with all features; 194 web tests, 88 in Chromium and 102 in Chromium against the real server; clippy, the Windows check, the workspace rules, the stored queries and the fixtures pass. `Deploy: N/A`. **Next:** `P3.2b3`.
+
 ## `P3.2b3` and `P3.2a2` closed on 2026-12-25
 
 - [x] **P3.2b3 · Approve, hold and decline** · Track S · Depends on: P3.2b2 (closed). Closes `P3.2a2`

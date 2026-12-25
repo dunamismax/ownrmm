@@ -183,7 +183,7 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
     if opts.state_dir.join(crate::os::msi_setup::REMOVAL_MARK).symlink_metadata().is_ok() {
         return Err(
             "an earlier agent is still being removed from this PC. Wait a minute and try again. If it stays like \
-                    this, run uninstall.ps1 first."
+                    this, install the agent's package (msiexec /i), which clears what is left."
                 .to_owned(),
         );
     }
@@ -920,6 +920,8 @@ fn run_service_body(
     //    standard users, no non-admin-writable ancestor, `TM-39`).
     let exe_path = std::env::current_exe().map_err(|_| CustodyError::InvalidPath)?;
     verify_path_custody(&exe_path, AclPolicy::ProgramBinary, true)?;
+    // The package's last action has done this. An installation that was taken back has undone it (`PK-38`).
+    let _ = super::msi::forget_source();
 
     // 2. Open custody-verified protected storage, logs dir, and SYSTEM-only DPAPI key custody (`TM-39`, `D-11`).
     let storage = WindowsStorage::for_service(cfg.state_dir.clone())
