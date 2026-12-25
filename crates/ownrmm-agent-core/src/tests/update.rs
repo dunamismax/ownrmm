@@ -27,7 +27,7 @@ use crate::retry::MeteredState;
 use crate::sim::{FaultRule, ScriptedRecv, SimulatedDriver, SimulatedTransport, SimulatedUpdates, WriteFault};
 use crate::store::{AgentStore, IdentityState, SpoolLimits};
 use crate::transport::{EnrollResult, TransportError};
-use crate::update::{FetchOrder, Own, UpdateEngine};
+use crate::update::{FetchOrder, Own, Stage, UpdateEngine};
 use crate::update::{
     Kept, Moment, NewRecordOutcome, NewRecordRequest, UPDATE_RECORD_PATH, read_record, unreadable_state,
 };
@@ -447,6 +447,152 @@ fn up_7_the_fourth_download_in_a_day_is_refused() {
     pc.driver.clock.advance_both_ms(24 * HOUR);
     pc.session(whole_way(offer(1, &release(6, FILE))));
     assert_eq!(pc.transport.fetched.len(), 4);
+}
+
+#[test]
+fn up_7_a_server_that_is_full_costs_no_try_and_is_asked_again() {
+    let mut pc = Pc::new();
+    // Twice as often as there are tries in a day.
+    pc.transport.busy = vec![Some(40); 6].into();
+    let mut said = pc.session(vec![Next::Sends(offer(1, &release(6, FILE))), Next::Waits(1)]);
+    assert_eq!(pc.transport.fetched.len(), 1);
+    assert_eq!(pc.refusal(offer(1, &release(7, FILE))), "busy", "it is still at this one");
+    for _ in 0..6 {
+        said.extend(pc.session(vec![Next::Waits(30_000), Next::Waits(30_000), Next::Waits(1)]));
+    }
+    assert_eq!(pc.transport.fetched.len(), 7);
+    let expected = [status(6, UpdateState::Downloading, None), status(6, UpdateState::Verified, None)];
+    assert_eq!(said, expected, "each once");
+    pc.session(vec![Next::Acks, Next::Waits(1), Next::Waits(1), Next::Waits(1)]);
+    assert_eq!(pc.updates().handed_over.len(), 1);
+}
+
+#[test]
+fn up_7_once_a_server_was_full_a_moment_without_a_network_does_not_end_the_try() {
+    for (is_full, begins, asked, end) in [
+        (true, false, 3, UpdateState::Verified),
+        // Without a full answer the first failure ends it, and so does a file that is cut off.
+        (false, false, 1, UpdateState::Failed),
+        (true, true, 2, UpdateState::Failed),
+    ] {
+        let moment = Moment { at_work: false, connected: true, acknowledged_ago_ms: Some(0) };
+        let mut driver = enrolled(45);
+        let keys = trusted(&[1]);
+        let own = Own { version: OWN, trusted: &keys };
+        let mut engine = UpdateEngine::open(&driver);
+        engine.on_offer(&sign_manifest(&release_key(1), &release(6, FILE)).expect("signs"), own, &mut driver);
+        let (mut requests, mut reached) = (0, UpdateState::Downloading);
+        for _ in 0..200 {
+            let mut fetch = |order: FetchOrder| {
+                requests += 1;
+                order.carry_out(|_, _, file, _| match requests {
+                    1 if is_full => Err(TransportError::RateLimited { retry_after_s: Some(30) }),
+                    1 | 2 => {
+                        if begins {
+                            file.write_all(b"x").expect("written");
+                        }
+                        Err(TransportError::TcpFailed(std::io::ErrorKind::ConnectionReset))
+                    }
+                    _ => {
+                        file.write_all(FILE).expect("written");
+                        Ok(FILE.len() as u64)
+                    }
+                });
+            };
+            engine.tick(&mut driver, own, moment, Some(&mut fetch));
+            while let Some(status) = engine.next_report() {
+                reached = status.state;
+            }
+            driver.clock.advance_both_ms(1_000);
+        }
+        assert_eq!((requests, reached), (asked, end), "full: {is_full}, begins: {begins}");
+    }
+}
+
+#[test]
+fn up_7_a_download_that_is_whole_counts_also_when_the_agent_looks_after_the_hour() {
+    let mut pc = Pc::new();
+    pc.transport.stalls = true;
+    pc.session(vec![Next::Sends(offer(1, &release(6, FILE))), Next::Waits(1)]);
+    pc.transport.stalled.pop().expect("an order").carry_out(|_, _, file, _| {
+        file.write_all(FILE).expect("written");
+        Ok(FILE.len() as u64)
+    });
+    pc.driver.clock.advance_both_ms(HOUR);
+    let said = pc.session(vec![Next::Waits(1)]);
+    assert_eq!(said, [status(6, UpdateState::Verified, None)]);
+}
+
+/// Asks in steps of one second what an engine does after one offer. `answer` is the `retry-after` of each `503`.
+fn asked_at(answer: Option<u64>, seconds: u64) -> (Vec<u64>, SimulatedDriver, UpdateEngine) {
+    let moment = Moment { at_work: false, connected: true, acknowledged_ago_ms: Some(0) };
+    let mut driver = enrolled(45);
+    let keys = trusted(&[1]);
+    let own = Own { version: OWN, trusted: &keys };
+    let mut engine = UpdateEngine::open(&driver);
+    engine.on_offer(&sign_manifest(&release_key(1), &release(6, FILE)).expect("signs"), own, &mut driver);
+    let mut asked = Vec::new();
+    for second in 0..=seconds {
+        let mut fetch = |order: FetchOrder| {
+            asked.push(second);
+            order.carry_out(|_, _, _, _| Err(TransportError::RateLimited { retry_after_s: answer }));
+        };
+        engine.tick(&mut driver, own, moment, Some(&mut fetch));
+        driver.clock.advance_both_ms(1_000);
+    }
+    (asked, driver, engine)
+}
+
+#[test]
+fn up_7_the_server_says_how_long_to_wait_within_bounds() {
+    // At least 30 seconds and at most 10 minutes, a minute if nothing is said, and up to a quarter more.
+    for (answer, least) in [(None, 60), (Some(0), 30), (Some(45), 45), (Some(3_600), 600)] {
+        let (asked, ..) = asked_at(answer, 45 * 60);
+        assert!(asked.len() >= 3, "{answer:?}: {asked:?}");
+        for pair in asked.windows(2) {
+            let waited = pair[1] - pair[0];
+            assert!((least..=least + least / 4 + 2).contains(&waited), "{answer:?}: {asked:?}");
+        }
+    }
+}
+
+#[test]
+fn up_7_a_server_that_is_always_full_gets_an_hour_and_one_try_for_each_offer() {
+    let (asked, mut driver, mut engine) = asked_at(Some(0), 60 * 60);
+    assert!(asked.last().is_some_and(|last| *last < 60 * 60) && (90..=121).contains(&asked.len()), "{}", asked.len());
+    assert!(!engine.is_working(), "the hour counts from the first request");
+    let record = read_record(driver.storage()).expect("readable").expect("a record");
+    let last = record.last_outcome().expect("an outcome");
+    assert_eq!(last.state, Outcome::Failed(UpdateFailure::Download).state());
+    // Two more offers in this day, and no fourth: a server that lies gains no request by it.
+    let keys = trusted(&[1]);
+    let own = Own { version: OWN, trusted: &keys };
+    let moment = Moment { at_work: false, connected: true, acknowledged_ago_ms: Some(0) };
+    let offered = sign_manifest(&release_key(1), &release(6, FILE)).expect("signs");
+    let mut begun = 0;
+    for _ in 0..4 {
+        engine.on_offer(&offered, own, &mut driver);
+        let mut fetch = |order: FetchOrder| {
+            begun += 1;
+            order.carry_out(|_, _, _, _| Err(TransportError::GivenUp));
+        };
+        for _ in 0..3 {
+            engine.tick(&mut driver, own, moment, Some(&mut fetch));
+        }
+    }
+    assert_eq!(begun, 2);
+}
+
+#[test]
+fn up_7_the_hour_also_ends_without_a_connection() {
+    let (_, mut driver, mut engine) = asked_at(None, 10);
+    assert!(engine.is_working());
+    let keys = trusted(&[1]);
+    let own = Own { version: OWN, trusted: &keys };
+    driver.clock.advance_both_ms(HOUR);
+    engine.tick(&mut driver, own, Moment::offline(false), None);
+    assert!(!engine.is_working());
+    assert_eq!(driver.updates.as_ref().and_then(SimulatedUpdates::on_disk), None);
 }
 
 #[test]
@@ -1054,4 +1200,134 @@ fn up_9_the_self_check_names_each_file_that_it_cannot_read_and_writes_nothing() 
     assert_eq!(unreadable_state(storage, None, &std::collections::BTreeMap::new()), ["policy"]);
     let after: Vec<_> = storage.all_paths().into_iter().map(|path| (storage.raw_file(&path), path)).collect();
     assert_eq!(before, after, "it wrote nothing");
+}
+
+#[test]
+fn up_10_up_12_nothing_is_tried_out_before_both_copies_lie_there() {
+    let mut pc = Pc::new();
+    pc.updates().copies = None;
+    pc.session(whole_way(offer(1, &release(6, FILE))));
+    assert_eq!(pc.updates().self_checks, 0);
+    assert!(!pc.agent.updates().holds_work(), "the agent works meanwhile");
+    pc.updates().copies = Some(Ok(()));
+    pc.session(vec![Next::Acks, Next::Waits(1), Next::Waits(1), Next::Waits(1)]);
+    assert_eq!(pc.updates().handed_over.len(), 1);
+
+    let mut pc = Pc::new();
+    pc.updates().copies = Some(Err(UpdateFailure::DiskFull));
+    let said = pc.session(whole_way(offer(1, &release(6, FILE))));
+    assert_eq!(said.last(), Some(&status(6, UpdateState::Failed, Some("disk_full"))));
+    assert_eq!(pc.updates().self_checks, 0);
+}
+
+#[test]
+fn up_18_a_candidate_says_how_far_it_has_come_and_tries_again_when_it_cannot() {
+    let start = || {
+        let pc = Pc::new();
+        pc.set_phase(Phase::Probation);
+        pc.restarted()
+    };
+    let stages = |pc: &mut Pc| pc.updates().health.iter().map(|(stage, _)| *stage).collect::<Vec<_>>();
+    let mut pc = start();
+    pc.transport.push_channel_error(TransportError::DnsFailed);
+    pc.agent.step(&mut pc.driver, &mut pc.transport);
+    assert_eq!(stages(&mut pc), [Stage::Started]);
+    pc.transport.push_channel_error(TransportError::ChannelClosed { code: None });
+    pc.agent.step(&mut pc.driver, &mut pc.transport);
+    assert_eq!(stages(&mut pc), [Stage::Started, Stage::Reached]);
+    pc.session(vec![Next::Waits(1), Next::Waits(1), Next::Acks, Next::Waits(1), Next::Acks, Next::Waits(1)]);
+    assert_eq!(stages(&mut pc), [Stage::Started, Stage::Reached, Stage::Welcomed, Stage::Acknowledged]);
+    pc.session(vec![Next::Acks, Next::Waits(1)]);
+    assert_eq!(stages(&mut pc).len(), 4, "only the first acknowledgment counts");
+
+    // What it could not write it writes later, with the time at which it happened.
+    let mut pc = start();
+    pc.updates().no_room_for_health = true;
+    let begun_ms = pc.driver.awake_ms();
+    pc.session(vec![Next::Acks, Next::Waits(1), Next::Waits(1), Next::Waits(1)]);
+    let acknowledged_ms = pc.driver.awake_ms();
+    let most = usize::try_from((acknowledged_ms - begun_ms) / 1_000).expect("few") + 4;
+    assert!((2..=most).contains(&pc.updates().health_tries), "once a second, and not at every turn");
+    pc.updates().no_room_for_health = false;
+    pc.driver.clock.advance_both_ms(5_000);
+    pc.session(vec![Next::Waits(1_001), Next::Waits(1)]);
+    let (stage, at_ms) = *pc.updates().health.last().expect("written");
+    assert!(stage == Stage::Acknowledged && at_ms <= acknowledged_ms, "{at_ms}, not after {acknowledged_ms}");
+
+    // Whoever is no candidate says nothing.
+    let mut pc = Pc::new();
+    pc.session(vec![Next::Acks, Next::Waits(1), Next::Waits(1)]);
+    assert_eq!(pc.updates().health_tries, 0);
+}
+
+#[test]
+fn up_24_an_agent_beside_an_open_update_looks_after_it_and_hears_when_it_is_over() {
+    let pc = Pc::new();
+    pc.set_phase(Phase::Beside);
+    let mut pc = pc.restarted();
+    let begun_ms = pc.driver.awake_ms();
+    pc.session(vec![Next::Waits(1), Next::Waits(1), Next::Waits(10_001), Next::Waits(1)]);
+    let most = usize::try_from((pc.driver.awake_ms() - begun_ms) / 10_000).expect("few");
+    assert!((1..=most).contains(&pc.updates().tended), "every 10 seconds");
+    // The recovery service has written the outcome, and wakes the agent.
+    let outcome = Outcome::RolledBack(RollbackReason::TimeoutConnect);
+    pc.remember(|record| record.end(&a_transaction(1), Version::new(1, 6, 0), outcome));
+    pc.set_phase(Phase::NoUpdate);
+    pc.driver.update_wake = true;
+    let said = pc.session(vec![Next::Waits(1), Next::Waits(1)]);
+    assert!(said.contains(&status(6, UpdateState::RolledBack, Some("timeout_connect"))), "{said:?}");
+}
+
+#[test]
+fn up_24_an_agent_that_did_not_know_of_an_update_hears_when_it_is_over() {
+    let mut pc = Pc::new();
+    pc.session(vec![Next::Waits(1), Next::Waits(1)]);
+    // The recovery service ends an update that this process has not seen, and wakes it.
+    let outcome = Outcome::Failed(UpdateFailure::SwapDenied);
+    pc.remember(|record| record.end(&a_transaction(1), Version::new(1, 6, 0), outcome));
+    *pc.updates().candidate.lock().expect("the file") = Some(b"what is left".to_vec());
+    pc.driver.update_wake = true;
+    let said = pc.session(vec![Next::Waits(1), Next::Waits(1)]);
+    let told = status(6, UpdateState::Failed, Some("swap_denied"));
+    assert!(said.contains(&told), "{said:?}");
+    assert_eq!(pc.updates().on_disk(), None);
+    // The same wake comes for every request of an administrator, and says nothing then.
+    let before = pc.updates().tended;
+    pc.driver.update_wake = true;
+    let said = pc.session(vec![Next::Waits(1), Next::Waits(1)]);
+    assert_eq!(said, [told], "once, at the start of the connection");
+    assert_eq!(pc.updates().tended, before);
+}
+
+#[test]
+fn up_3_a_new_record_knows_the_transaction_that_is_left_in_the_folder() {
+    let pc = Pc::new();
+    pc.driver.storage.overwrite_raw(UPDATE_RECORD_PATH, b"damaged".to_vec());
+    let mut pc = pc.restarted();
+    pc.updates().known_transaction = Some(a_transaction(4));
+    pc.driver
+        .new_record_requests
+        .push_back(NewRecordRequest { request_id: a_transaction(9), retired_keys: Vec::new() });
+    pc.session(vec![Next::Waits(1)]);
+    assert_eq!(pc.record().last_transaction(), Some(&a_transaction(4)));
+}
+
+#[test]
+fn up_24_an_agent_without_a_connection_still_deletes_what_an_update_has_left() {
+    let mut driver = enrolled(45);
+    let updates = driver.updates.as_mut().expect("an updater");
+    *updates.candidate.lock().expect("the file") = Some(b"what is left".to_vec());
+    // The recovery service is just ending, and runs from the folder.
+    updates.held_for = 1;
+    let mut engine = UpdateEngine::open(&driver);
+    let keys = trusted(&[1]);
+    let own = Own { version: OWN, trusted: &keys };
+    engine.tick(&mut driver, own, Moment::offline(false), None);
+    // Nothing else may wake the agent for minutes.
+    let again_ms = engine.looks_again_in(250).expect("it asks again by itself");
+    assert!((1_000..=10_000).contains(&again_ms), "{again_ms}");
+    driver.clock.advance_both_ms(again_ms);
+    engine.tick(&mut driver, own, Moment::offline(false), None);
+    assert_eq!(driver.updates.as_ref().and_then(SimulatedUpdates::on_disk), None);
+    assert_eq!(engine.looks_again_in(250), None, "and is quiet then");
 }

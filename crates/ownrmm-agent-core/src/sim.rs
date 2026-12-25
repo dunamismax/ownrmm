@@ -60,7 +60,7 @@ use crate::store::{SpooledOutputChunk, StoreError, VerifiedPolicy, write_atomic}
 use crate::transport::{EnrollResult, TransportError};
 use crate::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
 use crate::uninstall::{LocalUninstallAction, LocalUninstallRequest};
-use crate::update::{CandidateFile, FetchOrder, NewRecordOutcome, NewRecordRequest, UpdateBackend};
+use crate::update::{CandidateFile, FetchOrder, NewRecordOutcome, NewRecordRequest, Stage, UpdateBackend};
 use crate::ws::WsError;
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1083,6 +1083,8 @@ pub struct SimulatedDriver {
     pub updates: Option<SimulatedUpdates>,
     /// What this process is beside an open update (`UP-26`), shared so that a test can end the update.
     pub update_phase: Arc<Mutex<Phase>>,
+    /// The recovery service has just said that something changed.
+    pub update_wake: bool,
     /// What an administrator asks for next (`UP-3`).
     pub new_record_requests: VecDeque<NewRecordRequest>,
     /// The answers, in the order they were given.
@@ -1202,6 +1204,7 @@ impl SimulatedDriver {
             patch: None,
             updates: None,
             update_phase: Arc::new(Mutex::new(Phase::NoUpdate)),
+            update_wake: false,
             new_record_requests: VecDeque::new(),
             new_record_answers: Vec::new(),
             #[cfg(any(test, feature = "lab-install"))]
@@ -1752,6 +1755,10 @@ impl AgentDriver for SimulatedDriver {
 
     fn update_phase(&self) -> Phase {
         self.update_phase.lock().map_or(Phase::Probation, |phase| *phase)
+    }
+
+    fn take_update_wake(&mut self) -> bool {
+        std::mem::take(&mut self.update_wake)
     }
 
     fn take_new_record_request(&mut self) -> Option<NewRecordRequest> {
@@ -2487,6 +2494,8 @@ pub struct SimulatedUpdates {
     pub candidate: Arc<Mutex<Option<Vec<u8>>>>,
     /// Something changes the file between the last write and the reading.
     pub damages_file: bool,
+    /// So often something in the folder is still open when it is to be deleted.
+    pub held_for: usize,
     /// The disk takes no more than this many bytes.
     pub disk_bytes: Option<usize>,
     /// There is no room for an update at all.
@@ -2501,6 +2510,18 @@ pub struct SimulatedUpdates {
     pub self_checks: usize,
     /// How often one was stopped.
     pub stopped: usize,
+    /// What became of the two copies. `None`: they are still made.
+    pub copies: Option<Result<(), UpdateFailure>>,
+    /// The transaction that the update folder names.
+    pub known_transaction: Option<Id>,
+    /// The health marks of this candidate.
+    pub health: Vec<(Stage, u64)>,
+    /// How often one was written, or could not be.
+    pub health_tries: usize,
+    /// None can be written.
+    pub no_room_for_health: bool,
+    /// How often an open update was looked after.
+    pub tended: usize,
     /// What the hand-over answers.
     pub hand_over: Option<UpdateFailure>,
     /// The driver's [`SimulatedDriver::update_phase`]: after a hand-over an update is open.
@@ -2513,7 +2534,7 @@ impl SimulatedUpdates {
     /// A PC on which every candidate passes its self-check with this answer.
     #[must_use]
     pub fn answering(answer: &SelfCheckAnswer) -> Self {
-        Self { prints: answer.to_bytes().ok(), ..Self::default() }
+        Self { prints: answer.to_bytes().ok(), copies: Some(Ok(())), ..Self::default() }
     }
 
     /// What lies in the candidate's place now.
@@ -2575,6 +2596,10 @@ impl UpdateBackend for SimulatedUpdates {
     }
 
     fn discard(&mut self) -> bool {
+        if self.held_for > 0 {
+            self.held_for -= 1;
+            return false;
+        }
         self.candidate.lock().map(|mut file| *file = None).is_ok()
     }
 
@@ -2593,6 +2618,28 @@ impl UpdateBackend for SimulatedUpdates {
 
     fn stop_self_check(&mut self) {
         self.stopped += 1;
+    }
+
+    fn start_copies(&mut self) {}
+
+    fn poll_copies(&mut self) -> Option<Result<(), UpdateFailure>> {
+        self.copies
+    }
+
+    fn known_transaction(&self) -> Option<Id> {
+        self.known_transaction.clone()
+    }
+
+    fn write_health(&mut self, stage: Stage, at_ms: u64) -> bool {
+        self.health_tries += 1;
+        if !self.no_room_for_health {
+            self.health.push((stage, at_ms));
+        }
+        !self.no_room_for_health
+    }
+
+    fn tend(&mut self) {
+        self.tended += 1;
     }
 
     fn unreadable_here(&mut self) -> Vec<String> {
@@ -2818,6 +2865,8 @@ pub struct SimulatedTransport {
     channel_outcomes: VecDeque<ScriptedChannelOutcome>,
     /// What the server serves to each download, in order, with `None` for one that is cut off. The last stays.
     pub releases: VecDeque<Option<Vec<u8>>>,
+    /// The next downloads are answered with `503` or `429`, and this `retry-after`.
+    pub busy: VecDeque<Option<u64>>,
     /// Nothing comes and nothing ends: each order is kept here.
     pub stalls: bool,
     /// The orders of downloads that do not end.
@@ -2841,6 +2890,7 @@ impl SimulatedTransport {
             enroll_outcomes: VecDeque::new(),
             channel_outcomes: VecDeque::new(),
             releases: VecDeque::new(),
+            busy: VecDeque::new(),
             stalls: false,
             stalled: Vec::new(),
             fetched: Vec::new(),
@@ -2894,6 +2944,13 @@ impl ChannelTransport for SimulatedTransport {
     fn fetch_release(&mut self, order: FetchOrder) {
         if self.stalls {
             self.stalled.push(order);
+            return;
+        }
+        if let Some(retry_after_s) = self.busy.pop_front() {
+            order.carry_out(|sha256, _, _, _| {
+                self.fetched.push(*sha256);
+                Err(TransportError::RateLimited { retry_after_s })
+            });
             return;
         }
         let served = if self.releases.len() > 1 { self.releases.pop_front() } else { self.releases.front().cloned() };

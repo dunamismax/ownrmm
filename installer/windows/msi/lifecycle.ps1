@@ -74,6 +74,12 @@ public sealed class Setup
     public bool Ended { get { return !thread.IsAlive; } }
     public int Wait() { if (!thread.Join(300000)) { throw new TimeoutException("The installation did not end."); } return result; }
 }
+// The clock that nobody can set (UP-17).
+public static class Awake
+{
+    [DllImport("kernel32.dll")] static extern bool QueryUnbiasedInterruptTime(out ulong ticks);
+    public static ulong Milliseconds() { ulong t; QueryUnbiasedInterruptTime(out t); return t / 10000; }
+}
 // A process of another account. Windows Installer looks at the process that asks, not at the thread.
 public static class AsUser
 {
@@ -381,6 +387,59 @@ function Test-Waiting($Here, $Waiting, [string]$When) {
     if (Test-Path -LiteralPath $ours[1][0]) { Want (Get-FileHash -LiteralPath $ours[1][0]).Hash.ToLowerInvariant() $Waiting.Image "$When, what comes" }
     Want ((Get-ChildItem -LiteralPath $program -Force).Name -join ' ') "ownrmm-agent.exe ownrmm-agent.exe.back $(Split-Path $ours[1][0] -Leaf)" "$When, what is in the folder"
 }
+# ---- An update that the agent makes itself (self-update.md) ----
+
+# No server offers one here, and no program that ships trusts a key that a test has. So this script does what the agent does
+# before it hands over (UP-12): it lays the programs ready, writes the records, and registers the recovery service. The seal of
+# a record is a checksum. What protects it is the folder, and this script is an administrator.
+$updates = "$program Update"
+$transaction = '0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9'
+function Get-Hash([byte[]]$Bytes) { $sha = [System.Security.Cryptography.SHA256]::Create(); try { return , $sha.ComputeHash($Bytes) } finally { $sha.Dispose() } }
+function Write-Sealed([string]$Path, [string]$Kind, [string]$Payload) {
+    $inner = [System.Text.Encoding]::UTF8.GetBytes($Payload); $sizes = New-Object byte[] 16; $sizes[7] = 1
+    for ($i = 0; $i -lt 4; $i++) { $sizes[15 - $i] = ($inner.Length -shr (8 * $i)) -band 255 }
+    $tag = [BitConverter]::ToString((Get-Hash ([System.Text.Encoding]::ASCII.GetBytes("ownrmm.v1.cache`0$Kind`0") + $sizes + $inner))).Replace('-', '').ToLowerInvariant()
+    $text = [Convert]::ToBase64String($inner).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+    Write-File $Path "{""kind"":""$Kind"",""payload"":""$text"",""tag"":""$tag"",""v"":1}"
+}
+# The number of the agent's process, and when it was created, as Windows counts.
+function Get-AgentProcess {
+    $id = (Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMAgent'").ProcessId
+    if (-not $id) { return $null }
+    try { return @($id, (Get-Process -Id $id -ErrorAction Stop).StartTime.ToFileTimeUtc()) } catch { return $null }
+}
+function Start-Update([string]$Candidate) {
+    New-Folder $updates; $old = $one.Image; $new = (Get-FileHash -LiteralPath $Candidate).Hash.ToLowerInvariant(); $version = $two.Version
+    foreach ($copy in @($Candidate, 'candidate.exe'), @($exe, 'predecessor.exe'), @($exe, 'recovery.exe')) {
+        [System.IO.File]::WriteAllBytes("$updates\$($copy[1])", [System.IO.File]::ReadAllBytes($copy[0]))
+        $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm($fileList); [System.IO.File]::SetAccessControl("$updates\$($copy[1])", $acl)
+    }
+    $kept = '{"format":1,"retired_keys":["0123456789abcdef"],"barred":null,"failed_swaps":0,"failed_highest":null,"proven":null,"last_transaction":null,"last_outcome":null}'
+    Write-Sealed "$state\update-trust.cache" 'update-trust' $kept
+    $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey("SOFTWARE\OwnRMM Update Boot $transaction", $true, [Microsoft.Win32.RegistryOptions]::Volatile); $key.Dispose()
+    $writer = Get-AgentProcess; $names = $kept.Replace('"', '\"')
+    Write-Sealed "$updates\transaction.cache" 'update-transaction' ("{""began_ms"":null,""candidate"":[""$version"",""$new"",$((Get-Item $Candidate).Length)],""disabled"":false,""id"":""$transaction"",""outcome"":null," +
+        """predecessor"":[""$($one.Version)"",""$old"",$((Get-Item $exe).Length)],""prepared_ms"":$([Awake]::Milliseconds()),""record"":""$names"",""started"":null,""state"":""prepared"",""takeovers"":0,""waited_ms"":0,""writer"":[$($writer[0]),""$($writer[1])""]}")
+    $line = """$updates\recovery.exe"" recover --service-name OwnRMMAgent --state-dir ""$state"" --transaction $transaction --version $version --predecessor $old --candidate $new"
+    $answer = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{ Name = 'OwnRMMRecovery'; DisplayName = 'OwnRMM Agent Update Recovery'; PathName = $line; ServiceType = [byte]16; ErrorControl = [byte]1; StartMode = 'Automatic'; DesktopInteract = $false }
+    if ($answer.ReturnValue) { throw "The recovery service was not registered ($($answer.ReturnValue))." }
+    sc.exe failure OwnRMMRecovery reset= 86400 actions= restart/1000/restart/5000/restart/10000 | Out-Null
+    Start-Service OwnRMMRecovery
+}
+# The update is over: one agent runs, the record says how it ended, and nothing else of the PC's memory was touched.
+function Test-Updated($Which, [string]$Ended, [string]$Reason, [int]$Seconds) {
+    Wait-Until { -not (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) } $Seconds 'the end of the update'
+    # The agent cleans the folder at its next look.
+    Wait-Until { -not (Test-Path -LiteralPath $updates) -or -not (Get-ChildItem -LiteralPath $updates -Force) } 30 'an empty update folder'
+    Want (Get-Service OwnRMMAgent).Status 'Running' "$Ended, service"; Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $Which.Image "$Ended, program"
+    Want (@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$program*" }).Count) 1 "$Ended, processes"; Want (Get-Settings) $script:settings "$Ended, settings"
+    Want ((Get-Acl -LiteralPath $exe).Sddl -match ';;;BU\)') $true "$Ended, users may read the program again"; Want (Get-Scheduled) '' "$Ended, nothing is scheduled"
+    $null = & $exe verify-custody 2>&1; Want $LASTEXITCODE 0 "$Ended, verify-custody"
+    $said = @(& $exe updates show 2>&1 | ForEach-Object { "$_" }) -join '; '; Want ($said -match "Last update +$([regex]::Escape($two.Version)): $Ended \($Reason\)") $true "$Ended, what the PC remembers ($said)"
+    Want ($said -match "Barred up to +$(if ($Ended -eq 'rolled back') { [regex]::Escape($two.Version) } else { 'none' })") $true "$Ended, the bar ($said)"; Want ($said -match '0123456789abcdef') $true "$Ended, the retired key"
+}
+
 function Test-Refused([string]$Line, [int]$Event, [string]$When = 'refused') {
     Want (Invoke-Msi "/i ""$first"" /qn $Line") 1603 $When
     if ($Event) { Want ((Get-Events) -contains $Event) $true "$When, event $Event (there are $((Get-Events) -join ', '))" }
@@ -953,6 +1012,34 @@ $cases = [ordered]@{
         Remove-Item $others -Recurse -Force
     }
 
+    'update-that-never-connects' = {
+        # The newer package's own program. It runs, and there is no server. The recovery service is ended once meanwhile.
+        Install-First; $script:settings = Get-Settings; Start-Update (Expand-Program $second $Work)
+        Wait-Until { (Get-FileHash -LiteralPath $exe).Hash -eq $two.Image } 60 'the new program'; Start-Sleep -Seconds 10
+        Want ([bool](Get-AgentProcess)) $true 'the new agent runs'
+        Stop-Process -Id (Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMRecovery'").ProcessId -Force
+        Test-Updated $one 'rolled back' 'timeout_connect' 180
+    }
+    'update-that-ends-at-its-start' = {
+        # A program of Windows. As a service it ends at once.
+        Install-First; $script:settings = Get-Settings; Start-Update "$env:SystemRoot\System32\where.exe"
+        Test-Updated $one 'rolled back' '(exited|not_started)' 120
+    }
+    'update-that-is-healthy' = {
+        # This script says in the new agent's name that the server has acknowledged its heartbeat.
+        Install-First; $script:settings = Get-Settings; Start-Update (Expand-Program $second $Work)
+        Wait-Until { (Get-FileHash -LiteralPath $exe).Hash -eq $two.Image -and (Get-AgentProcess) } 60 'the new agent'; Start-Sleep -Seconds 5; $now = Get-AgentProcess
+        while (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) {
+            try { Write-Sealed "$updates\health.mark" 'update-health' "{""at_ms"":$([Awake]::Milliseconds()),""id"":""$transaction"",""process"":[$($now[0]),""$($now[1])""],""stage"":""acknowledged""}" } catch { $null = $_ }
+            Start-Sleep -Milliseconds 500
+        }
+        Test-Updated $two 'installed' 'no reason to give' 60
+    }
+    'update-with-the-program-held-open' = {
+        Install-First; $script:settings = Get-Settings; $before = Get-AgentProcess; $held = [System.IO.File]::Open($exe, 'Open', 'Read', 'Read')
+        try { Start-Update (Expand-Program $second $Work); Wait-Until { -not (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) } 90 'the end' } finally { $held.Dispose() }
+        Test-Updated $one 'failed' 'swap_denied' 10; Want ((Get-AgentProcess) -join ' ') ($before -join ' ') 'the agent has never stopped'
+    }
     'remove' = {
         Install-First
         # What scripts may leave behind: a read-only file, and a link to something that is not ours.
@@ -1117,6 +1204,10 @@ function Invoke-AsUser([string]$Arguments) {
 }
 
 function Clear-Machine {
+    if (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) {
+        $id = (Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMRecovery'").ProcessId; sc.exe delete OwnRMMRecovery | Out-Null
+        if ($id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }
+    }
     Remove-Item "$Work\go" -ErrorAction SilentlyContinue
     foreach ($code in Get-Products) { Continue-Setup; $null = Invoke-Msi "/x $code /qn" }
     if (Test-Path -LiteralPath $state) {

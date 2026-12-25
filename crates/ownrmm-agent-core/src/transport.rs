@@ -362,7 +362,8 @@ pub enum TransportError {
     MalformedHttp,
     /// Response body exceeded its protocol limit (`PR-101`, `PR-131`).
     BodyTooLarge,
-    /// Server answered `429` with optional parsed `Retry-After` seconds (`PR-106`, `PR-107`).
+    /// Server answered `429` with optional parsed `Retry-After` seconds (`PR-106`, `PR-107`). For a release also `503`
+    /// (`PR-211`).
     RateLimited {
         /// Parsed `Retry-After` delay in seconds (0..=3600), if valid.
         retry_after_s: Option<u64>,
@@ -400,6 +401,21 @@ pub enum TransportError {
 }
 
 impl TransportError {
+    /// Whether the server had answered by then: its certificate was good, and what failed came after it (`UP-18`).
+    #[must_use]
+    pub const fn came_after_tls(&self) -> bool {
+        !matches!(
+            self,
+            Self::Config(_)
+                | Self::DnsFailed
+                | Self::TcpFailed(_)
+                | Self::ProxyAuthRequired
+                | Self::ProxyRejected { .. }
+                | Self::Tls(_)
+                | Self::Timeout(TimeoutStage::TcpConnect | TimeoutStage::ProxyConnect | TimeoutStage::TlsHandshake)
+        )
+    }
+
     /// Maps this transport failure to its [`ConnectionEnding`] for `PR-107` backoff calculation.
     #[must_use]
     pub const fn to_connection_ending(&self) -> ConnectionEnding {
@@ -450,7 +466,7 @@ impl fmt::Display for TransportError {
             Self::UnsupportedContentEncoding => f.write_str("response used disallowed Content-Encoding"),
             Self::MalformedHttp => f.write_str("malformed or oversized HTTP/1.1 response"),
             Self::BodyTooLarge => f.write_str("HTTP response body exceeded protocol limit"),
-            Self::RateLimited { .. } => f.write_str("server rate-limited the request (429)"),
+            Self::RateLimited { .. } => f.write_str("the server has no room for the request (429 or 503)"),
             Self::UnsupportedProtocol => f.write_str("server does not support agent protocol v1"),
             Self::UnexpectedHttpStatus { status } => write!(f, "unexpected HTTP status {status}"),
             Self::InvalidUpgrade => f.write_str("invalid WebSocket upgrade response"),
@@ -803,7 +819,7 @@ where
     if head.is_html_content_type() {
         return Err(TransportError::CaptivePortal { status: head.status });
     }
-    if head.status == 429 {
+    if matches!(head.status, 429 | 503) {
         let retry_after_s = head.header("retry-after").and_then(parse_retry_after_s);
         return Err(TransportError::RateLimited { retry_after_s });
     }

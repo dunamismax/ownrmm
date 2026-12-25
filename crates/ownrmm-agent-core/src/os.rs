@@ -1120,6 +1120,11 @@ pub trait AgentDriver: fmt::Debug {
         Phase::NoUpdate
     }
 
+    /// Whether the recovery service has just said that the open update has changed (`UP-19`).
+    fn take_update_wake(&mut self) -> bool {
+        false
+    }
+
     /// A request for a new update record that an administrator left for the service (`UP-3`). It is gone once it was taken.
     fn take_new_record_request(&mut self) -> Option<NewRecordRequest> {
         None

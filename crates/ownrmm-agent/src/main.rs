@@ -81,6 +81,7 @@ struct SimulatedOptions {
 
 use crate::os::config::ServiceConfig;
 use crate::os::msi_setup::Asked;
+use crate::os::recovery_command::RECOVER_COMMAND;
 use crate::os::trust_local::LocalTrustCommand;
 use crate::os::{DEFAULT_SERVICE_NAME, DEFAULT_WINDOWS_STATE_DIR, ServiceInstallArgs, ServiceRunArgs};
 
@@ -134,6 +135,8 @@ enum Command {
     UpdateCheck {
         state_dir: PathBuf,
     },
+    /// The recovery service of an update, with the options that the agent registered (`UP-11`).
+    Recover(Vec<String>),
     Start {
         service_name: String,
     },
@@ -339,6 +342,7 @@ where
             }
             _ => Err("`update-check` takes --state-dir <dir>".to_owned()),
         },
+        RECOVER_COMMAND => Ok(Command::Recover(iter.collect())),
         "start" => parse_named_service_arg("start", iter).map(|service_name| Command::Start { service_name }),
         "stop" => parse_named_service_arg("stop", iter).map(|service_name| Command::Stop { service_name }),
         "service" => parse_service_run_args(iter),
@@ -2076,7 +2080,7 @@ fn main() -> ExitCode {
         Ok(Command::Updates { service_name, state_dir, new_record }) => {
             let result = match new_record {
                 None => os::show_updates(&service_name, state_dir.as_deref(), AGENT_VERSION),
-                Some(retired) => os::new_update_record(&service_name, state_dir.as_deref(), retired),
+                Some(retired) => os::new_update_record(&service_name, state_dir.as_deref(), retired, AGENT_VERSION),
             };
             said(result)
         }
@@ -2085,6 +2089,13 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Command::UpdateCheck { state_dir }) => said(os::update_check(&state_dir, AGENT_VERSION)),
+        Ok(Command::Recover(args)) => match os::run_recovery(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("error: {message}");
+                ExitCode::FAILURE
+            }
+        },
         Ok(Command::Start { service_name }) => match os::start_service(&service_name) {
             Ok(()) => {
                 println!("service started");

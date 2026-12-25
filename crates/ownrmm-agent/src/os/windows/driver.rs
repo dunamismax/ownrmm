@@ -28,9 +28,9 @@ use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::{StoreError, VerifiedPolicy, write_atomic};
 use ownrmm_agent_core::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
 use ownrmm_agent_core::uninstall::{LocalUninstallAction, LocalUninstallRequest, UninstallReportOutcome};
-use ownrmm_agent_core::update::{NewRecordOutcome, NewRecordRequest, UpdateBackend};
+use ownrmm_agent_core::update::{NewRecordOutcome, NewRecordRequest, PHASE_LOOK_MS, UpdateBackend};
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone, UpdateState, UpdateStatus};
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
 use ownrmm_proto::intent::TrustAnchor;
@@ -39,6 +39,7 @@ use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::policy::DEFENDER_FAMILY;
 use ownrmm_proto::remote_access::{ObservedProcesses, ObservedRustDeskState};
 use ownrmm_proto::uninstall::UninstallActorReport;
+use ownrmm_proto::update::Phase;
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, FILETIME, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HMODULE,
     INVALID_HANDLE_VALUE,
@@ -70,7 +71,7 @@ use super::inventory_readiness::collect_readiness_inventory;
 use super::inventory_software_services::{collect_services_inventory, collect_software_inventory};
 use super::process::{WindowsProcessRunner, resolve_trusted_interpreter};
 use super::storage::WindowsStorage;
-use super::update::WindowsUpdates;
+use super::update::{WindowsUpdates, update_is_there};
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
 use crate::os::metrics_parse::{
     CpuUsageSampler, RawCpuTimes, RawMemoryStatus, build_heartbeat_disk, finalize_heartbeat_disks, parse_memory_kib,
@@ -125,6 +126,8 @@ pub struct ServiceSignal {
     /// Somebody says that a request about trust waits in the state folder (`SI-57`). It is `true` at the start, because one
     /// may have been left while the service was starting.
     local_request_pending: AtomicBool,
+    /// The same call, for the open update (`UP-19`).
+    update_wake_pending: AtomicBool,
     stop_event: OwnedHandle,
     wake_event: OwnedHandle,
 }
@@ -151,6 +154,7 @@ impl ServiceSignal {
             resume_pending: AtomicBool::new(false),
             wsc_change_pending: AtomicBool::new(false),
             local_request_pending: AtomicBool::new(true),
+            update_wake_pending: AtomicBool::new(false),
             stop_event,
             wake_event,
         })
@@ -221,6 +225,7 @@ impl ServiceSignal {
     /// [`Self::wait_ms`].
     pub fn notify_local_request(&self) {
         self.local_request_pending.store(true, Ordering::SeqCst);
+        self.update_wake_pending.store(true, Ordering::SeqCst);
         // SAFETY: `self.wake_event` is a valid event handle owned by `self`.
         unsafe {
             let _ = SetEvent(self.wake_event.raw());
@@ -231,6 +236,12 @@ impl ServiceSignal {
     #[must_use]
     pub fn take_local_request(&self) -> bool {
         self.local_request_pending.swap(false, Ordering::SeqCst)
+    }
+
+    /// Consumes [`Self::notify_local_request`] for the open update.
+    #[must_use]
+    pub fn take_update_wake(&self) -> bool {
+        self.update_wake_pending.swap(false, Ordering::SeqCst)
     }
 
     /// Waits up to `duration_ms` milliseconds, returning immediately if shutdown, power-resume, or a WSC
@@ -673,6 +684,9 @@ pub struct WindowsAgentDriver {
     exe_path: Option<PathBuf>,
     /// The agent's own update. Only the service has it.
     own_updates: Option<WindowsUpdates>,
+    /// When it was last tried to set that up, and for which version.
+    own_updates_ms: u64,
+    version: Version,
     /// Somebody woke the service because of a request, and it may be one about the update record (`UP-3`).
     looks_for_new_record: bool,
     /// This process is the service, and says so to whoever asks on this PC (`SI-74`).
@@ -733,6 +747,8 @@ impl WindowsAgentDriver {
             service_name: None,
             exe_path: None,
             own_updates: None,
+            own_updates_ms: 0,
+            version: Version::new(0, 0, 0),
             looks_for_new_record: false,
             speaks: false,
         }
@@ -750,16 +766,24 @@ impl WindowsAgentDriver {
     /// Lets this process say on this PC what it enforces (`SI-74`). Only the service does: a word counts beside the process
     /// that Windows names for the service, and another process would only wipe out the one that counts.
     #[must_use]
-    pub fn speaking_for_the_service(mut self) -> Self {
+    pub fn speaking_for_the_service(mut self, version: Version) -> Self {
         self.speaks = true;
-        // `P4.5c` builds the swap and takes this condition away. A build that ships has nothing to announce until then.
-        if cfg!(feature = "dev-release-key") {
-            self.own_updates = self
-                .exe_path
-                .clone()
-                .and_then(|program| WindowsUpdates::new(program, self.storage.root().to_path_buf()));
-        }
+        self.version = version;
+        self.find_own_updates();
         self
+    }
+
+    /// An agent that trusts no release key has this too and announces nothing (`PR-209`). It has to read its own program for
+    /// it, which somebody can have open for themselves alone. So it is asked again.
+    fn find_own_updates(&mut self) {
+        if self.speaks
+            && self.own_updates.is_none()
+            && let (Some(program), Some(service)) = (self.exe_path.clone(), self.service_name.clone())
+        {
+            self.own_updates_ms = self.awake_ms();
+            let state_dir = self.storage.root().to_path_buf();
+            self.own_updates = WindowsUpdates::new(program, state_dir, service, self.version);
+        }
     }
 
     /// Returns `true` iff dynamic `wscapi.dll` `WscRegisterForChanges` registration succeeded (`DF-47`, `DF-48`).
@@ -1191,6 +1215,24 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn update_backend(&mut self) -> Option<&mut dyn UpdateBackend> {
         self.own_updates.as_mut().map(|updates| updates as &mut dyn UpdateBackend)
+    }
+
+    fn update_phase(&self) -> Phase {
+        match (&self.own_updates, &self.exe_path, &self.service_name) {
+            (Some(updates), ..) => updates.phase(),
+            // This service could not read its own program. If there is anything of an update, it may be the candidate.
+            (None, Some(program), Some(service)) if self.speaks && update_is_there(program, service) => {
+                Phase::Probation
+            }
+            _ => Phase::NoUpdate,
+        }
+    }
+
+    fn take_update_wake(&mut self) -> bool {
+        if self.own_updates.is_none() && self.awake_ms().saturating_sub(self.own_updates_ms) >= PHASE_LOOK_MS {
+            self.find_own_updates();
+        }
+        self.signal.take_update_wake()
     }
 
     fn take_new_record_request(&mut self) -> Option<NewRecordRequest> {

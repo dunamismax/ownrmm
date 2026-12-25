@@ -30,6 +30,7 @@ use ownrmm_agent_core::transport::TransportConfig;
 use ownrmm_agent_core::trust::TrustText;
 use ownrmm_proto::encoding::Version;
 use ownrmm_proto::enroll::EnrollmentToken;
+use ownrmm_proto::update::Phase;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_CALL_NOT_IMPLEMENTED, ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING,
     ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
@@ -928,11 +929,8 @@ fn run_service_body(
     let raw_cfg = storage.read_file("config.json", MAX_CONFIG_BYTES).map_err(|_| CustodyError::PermissionDenied)?;
     let service_cfg = ServiceConfig::parse_bytes(&raw_cfg).map_err(|_| CustodyError::InvalidPath)?;
 
-    // 4. Check durable restart throttling before opening transport (`P1.6c`).
     let mono = WindowsMonotonicClock;
     let wall = SystemWallClock;
-    let mut throttle = RestartThrottle::new(ThrottleConfig::DEFAULT);
-    let decision = throttle.on_startup(wall.unix_ms(), mono.now_ms(), &storage, &OsRandom);
 
     // 5. Open AgentLoop (performs crash recovery: cleans stale `.tmp.*`, marks interrupted jobs, `PR-78`).
     let loop_cfg = AgentLoopConfig::new(service_cfg.origin.host(), cfg.agent_version);
@@ -944,8 +942,16 @@ fn run_service_body(
         Arc::clone(&signal),
     )
     .with_uninstall_context(cfg.service_name.clone(), exe_path)
-    .speaking_for_the_service();
+    .speaking_for_the_service(cfg.agent_version);
     let mut agent = AgentLoop::open(loop_cfg, &driver).map_err(|_| CustodyError::Win32(1))?;
+
+    // 4. Check durable restart throttling before opening transport (`P1.6c`). Beside an update that is not over nobody waits and
+    //    nothing is counted: a candidate has 90 seconds, and its crashes are not the predecessor's (`UP-19`).
+    let mut throttle =
+        (agent.updates().phase() == Phase::NoUpdate).then(|| RestartThrottle::new(ThrottleConfig::DEFAULT));
+    let delay_ms = throttle
+        .as_mut()
+        .map_or(0, |throttle| throttle.on_startup(wall.unix_ms(), mono.now_ms(), &storage, &OsRandom).delay_ms);
 
     // Execute any administrator-staged local identity reset (`PR-133`, `Q-55`) as `LocalSystem` before
     // entering the loop so `SYSTEM`-only DPAPI keys are erased cleanly without relaxing `keys\` ACLs.
@@ -968,10 +974,9 @@ fn run_service_body(
         return Ok(());
     }
 
-    // Apply interruptible restart-throttle delay if we are in a crash loop. A candidate on probation has 90 seconds and no
-    // time for it (`UP-19`).
-    if decision.delay_ms > 0 && !agent.updates().phase().on_probation() {
-        let deadline = mono.now_ms().saturating_add(decision.delay_ms);
+    // Apply interruptible restart-throttle delay if we are in a crash loop.
+    if delay_ms > 0 {
+        let deadline = mono.now_ms().saturating_add(delay_ms);
         while !signal.is_shutdown_requested() && mono.now_ms() < deadline {
             let rem = deadline.saturating_sub(mono.now_ms()).min(1_000);
             signal.wait_ms(rem);
@@ -1021,7 +1026,9 @@ fn run_service_body(
     // Main loop: run step-by-step so `throttle.maybe_mark_healthy` clears crash history after 60 s uptime.
     let mut remotely_uninstalled = false;
     while !signal.is_shutdown_requested() {
-        let _ = throttle.maybe_mark_healthy(mono.now_ms(), &storage, &OsRandom);
+        if let Some(throttle) = &mut throttle {
+            throttle.maybe_mark_healthy(mono.now_ms(), &storage, &OsRandom);
+        }
         match agent.step(&mut driver, &mut transport) {
             ownrmm_agent_core::agent::LoopStep::Shutdown => break,
             ownrmm_agent_core::agent::LoopStep::Uninstalled { .. } => {
@@ -1046,7 +1053,7 @@ fn run_service_body(
         }
     }
 
-    if !remotely_uninstalled {
+    if !remotely_uninstalled && let Some(throttle) = &mut throttle {
         throttle.on_clean_shutdown(&storage, &OsRandom);
     }
 

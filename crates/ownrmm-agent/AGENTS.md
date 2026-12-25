@@ -120,13 +120,13 @@ It does nothing by itself either. It installs what `C:\ProgramData\OwnRMM\lab-in
 
 Without `window_minutes` it only downloads. A revision is tried once in each `slot`, so a new number means a new window. The file needs the same protected DACL as the agent's own files, or the agent refuses to read it: copy the ACL of `patch_state.cache` with `Set-Acl`. Never use such a build on a machine that is not a disposable lab VM, and never on the build VM.
 
-#### Try the agent's own update in the lab (`P4.5b`)
+#### Try the agent's own update in the lab (`P4.5b`, `P4.5c1`)
 
 ```sh
 cargo build --release --locked -p ownrmm-agent --features dev-ca,dev-release-key
 ```
 
-It trusts the development release key, whose seed is public, so never use such a build outside the lab. Until `P4.5c` an update ends there as `failed` with `not_prepared`. `ownrmm-agent updates keys` says which release keys a program trusts.
+It trusts the development release key, whose seed is public, so never use such a build outside the lab. An update runs there to its end. What every CI run tries is in `installer/windows/msi/lifecycle.ps1`, the four `update-*` cases. They lay the programs and the sealed records ready as the agent does and register the recovery service, so no program that ships needs a back door. `ownrmm-agent updates keys` says which release keys a program trusts.
 
 ## Agent invariants
 
@@ -211,3 +211,9 @@ It trusts the development release key, whose seed is public, so never use such a
 - **A script that starts commands of the agent leaves `conhost.exe` in event 4688** with the agent as its parent. The service did not start it (`P4.5b`).
 - **On CI's Windows runners a plain new folder belongs to the account that runs the test,** not to Administrators, and nothing protected can be made below it (`WritableNonAdminAncestor`). In a lab over SSH it belongs to Administrators, so the same test passes there. Make a test's folder with `create_protected_dir` or `ensure_protected_dir`. To try it in a lab, set the owner of the process's own token (`TokenOwner`) to the user before `cargo test`: every program that it starts inherits that (`P4.5b`).
 - **On Windows a reset destroys what has arrived and was not read yet.** A stand-in server that drops a socket with unread bytes waits first until the agent has read what the test is about (`PR-112`, `P4.5b`).
+- **Only `ownrmm_agent_core::update::recovery` decides what the recovery service does next, and everything it does to the PC goes through `Place`** (`P4.5c1`). A new call there needs a line in the simulated PC of `tests/update_recovery.rs`, which cuts the power at every one.
+- **What the recovery service's memory knows, a crash forgets.** After each step ask what the disk says at that moment (UP-25), and add the state to the cut test (`P4.5c1`).
+- **After a few power cuts in a row Windows starts its repair screen, and the VM never comes back by itself** (`P4.5c1`). Before the first cut: `bcdedit /set {default} recoveryenabled no`, `bcdedit /set {default} bootstatuspolicy ignoreallfailures`, and one ordinary restart. A checkpoint undoes it.
+- **A frozen process is no service that refuses to stop** (`P4.5c1`). Windows ends it by itself 60 seconds after the request. For the time-out a service has to answer the request and then not end.
+- **A file with another program's handle on it can be replaced only by a rename with POSIX semantics,** and only if that handle shares deletion (`P4.5c1`, W-2 and W-13 in the update spec). `MoveFileExW` never does it. Neither replaces a program that runs.
+- **A simulated PC that waits until everything is quiet hides a delay** (`P4.5c1`). A damaged record kept the outcome back for 10 minutes, and only the lab showed it. Assert how long an end took.

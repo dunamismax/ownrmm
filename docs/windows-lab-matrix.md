@@ -879,5 +879,70 @@ Recorded 2026-12-24. What an agent does with the offer of a new version when the
 
 ### Limits
 
-- The swap, the probation of a new agent and the way back were not run on Windows. `P4.5c` builds and proves them.
+- The swap, the probation of a new agent and the way back were not run on Windows. `P4.5c1` built and proved them (section 24).
 - Windows Server 2019 and ARM64 were not in this round.
+
+## 24. An update from the offer to its end (`P4.5c1`)
+
+Recorded 2026-12-25. An agent replaces its own program, and goes back if the new one does not prove itself. The rules are in [self-update.md](spec/self-update.md).
+
+**Answer.** On four versions of Windows every update ended with exactly one agent running, whose program was the right one and whose identity, settings, journal and retired keys were untouched. That held for a new agent that works, one that ends at its start, one that never connects and one whose heartbeat is never acknowledged. It held for a power cut and for a crash of the recovery service at each step of the swap and of the way back, and for the faults below.
+
+- **How it was run.** A server on the Mac offered signed releases to each VM over TLS 1.3. The agents were release builds that trust the public development key and that can be held at a named step, so that a cut or a crash meets exactly that step. A cut switches the VM off at the host. Defender was on, without an exclusion. All results are from one build, where nothing else is said.
+- **What was checked after each case:** the service runs and starts with Windows, one process, the hash of its program, its connection to the server, the reported outcome, no recovery service, an empty update folder, no file beside the program, nothing scheduled for the next restart, the same identity, settings and journal, and the program's access list.
+
+| Windows | Build | A whole update, 4 endings | Every step | Faults |
+| --- | --- | --- | --- | --- |
+| Windows 11 Pro `26H2` | `26300.10253` | 4 of 4 | 16 power cuts of 16 | a dead recovery service, 2 of 2 |
+| Windows 10 IoT Enterprise LTSC `21H2` | `19044.7943` | 4 of 4 | 15 crashes of 15 | restarts, a full disk, a dead recovery service, 7 of 7 |
+| Windows 10 Pro `22H2` | `19045.6466` | | | the program held open, an agent that does not stop, damaged records, quarantine, programs that Windows does not start, 14 of 14 |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 4 of 4 | 16 power cuts of 16 | damaged records, quarantine, 5 of 5 |
+
+A good release was installed after 51 to 66 seconds. One that ends at its start was taken back after 24 to 37 seconds, and one that never connects after 120 to 138.
+
+**The steps** at which the power was cut and the service was ended: before and after each write of the transaction record, before and after each rename, after the outcome, and after the registration is gone. After a cut on the way in the old agent runs. After a crash the update goes on if it had not yet told the agent to stop, or if the new agent was already on probation; in between the old one goes back. After `committed` both keep the new one.
+
+**The faults:**
+
+| What happens | How it ends |
+| --- | --- |
+| The program is held open before the swap, by a reader that shares nothing or only reading | `failed`, `swap_denied`. The agent has never stopped |
+| The same with a scanner that lets others delete | The update goes on |
+| The same scanner on the way back | The old agent is back at once |
+| A reader that does not let others delete, for 200 seconds on the way back | The old agent is back once the reader has let go |
+| The old agent answers the stop and does not end | `failed`, `stop_timeout`. The old agent runs again |
+| The old agent's process is frozen | Windows ends it after 60 seconds, and the update goes on |
+| No byte is free on the disk from the beginning of the swap on | A good release is installed, thanks to the spare file |
+| The same on probation, and the spare file is gone too | The old agent runs again at once. The outcome follows when there is room |
+| The transaction record is damaged | The old agent, `record_unreadable` |
+| The update record is damaged, or gone | It comes back from the copy |
+| An ordinary restart of the PC on probation | The old agent, `restarted` |
+| A restart after the update | The new agent stays |
+| No good program is left | The agent's service is disabled, and event 140 and `updates show` say so. A good copy ends that by itself |
+| The recovery service is dead for good | After 10 minutes the agent that runs takes over. A new one that had proved itself stays, and one that never connects is taken back |
+| Windows does not start the new program for its self-check | `failed`, `self_check`. The agent has never stopped |
+| Windows does not start the recovery service's program | `failed`, `not_prepared`. The agent has never stopped |
+
+- **The rename under power cuts.** On Server 2019 a loop replaced a program with the rename of W-13 until the host cut the power. After each of 17 cuts the file was one of the two whole programs.
+- **Defender's rule against rare programs** (`01443614-cd74-433a-b44e-2ecdc07bfc25`) was on in one update on each of the four, on Windows 11 and LTSC with an earlier build, and blocked nothing. That proves little: on Windows 10 Pro it did not block a program either that was compiled a moment before, although Defender's cloud was reachable. So the last two rows of the table stand in for it: there Windows itself refused to start the program.
+- **A server that is full** (UP-7). A later build got `503` or `429` four times in a row, which is more than the three tries of a day. It asked again after 37, 32, 38 and 40 seconds, got the release the fifth time, installed it, and had said `downloading` once. With that build Windows 10 Pro passed 11 cases again: the 4 endings, the damaged records, the agent that does not stop, and the program held open before the swap.
+- **In CI and with the real package:** the four `update-*` cases of [lifecycle.ps1](../installer/windows/msi/lifecycle.ps1) passed on all four with release builds, which have no lab switch. On Windows 10 Pro and Server 2019 so did the 69 older cases, `busy-pc` included.
+- **Native tests** with "recovery" or "update" in their names: 20 of 20 as `SYSTEM` on all four. As an administrator over SSH 18 of 20: the other two need DPAPI, which has no key in such a logon.
+
+### What we learned
+
+- `MoveFileExW` replaces no file that anybody has open. A rename with POSIX semantics does, if the reader lets others delete (W-2, W-13).
+- After several cuts in a row Windows starts its repair screen instead of itself. On a VM that is cut again and again it has to be turned off first.
+- A frozen process is no service that refuses to stop: Windows ends it after 60 seconds (W-15).
+
+### Limits
+
+- The packages of the 73 cases were built before that last change.
+- The first rounds ran with earlier builds and found four faults, which are named in section 14 of the rules. The numbers above are from the last of those builds alone. After it one thing changed: what the agent does when the server is full (above).
+
+### Not tried
+
+- Sleep, hibernation and fast startup: the VMs know none of them (Q-181).
+- ARM64 in the lab. CI runs the four `update-*` cases there.
+- A package beside an update, which is `P4.5c2`'s.
+- A power cut on a physical disk with a cache of its own.

@@ -13,6 +13,7 @@ pub mod metrics_parse;
 pub mod msi_setup;
 pub mod patch_parse;
 pub mod process_env;
+pub mod recovery_command;
 pub mod remote_access_parse;
 pub mod service_path;
 pub mod throttle;
@@ -286,6 +287,7 @@ pub fn self_check_portable() -> Result<(), String> {
     msi_setup::self_check_portable()?;
     trust_local::self_check_portable()?;
     update_local::self_check_portable()?;
+    recovery_command::self_check_portable()?;
     let actor = uninstall_actor::build_windows_uninstall_actor(
         Some(uninstall_actor::LOCAL_SYSTEM_SID),
         Some("NT AUTHORITY"),
@@ -546,8 +548,13 @@ pub fn show_updates(_service_name: &str, _state_dir: Option<&Path>, _version: Ve
 
 /// Has the service start a new update record in place of one that cannot be read (`UP-3`).
 #[cfg(windows)]
-pub fn new_update_record(service_name: &str, state_dir: Option<&Path>, retired: Vec<String>) -> Result<String, String> {
-    windows::update::new_record(service_name, state_dir, retired)
+pub fn new_update_record(
+    service_name: &str,
+    state_dir: Option<&Path>,
+    retired: Vec<String>,
+    version: Version,
+) -> Result<String, String> {
+    windows::update::new_record(service_name, state_dir, retired, version)
 }
 
 /// Starts a new update record (unsupported on non-Windows platforms).
@@ -556,8 +563,21 @@ pub fn new_update_record(
     _service_name: &str,
     _state_dir: Option<&Path>,
     _retired: Vec<String>,
+    _version: Version,
 ) -> Result<String, String> {
     Err("`updates` is supported only on Windows".to_owned())
+}
+
+/// Runs the recovery service of an update (`UP-11`). Only Windows starts it, with a command line that the agent registered.
+#[cfg(windows)]
+pub fn run_recovery(args: &[String]) -> Result<(), String> {
+    windows::recovery::run_service(args)
+}
+
+/// Runs the recovery service of an update (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn run_recovery(_args: &[String]) -> Result<(), String> {
+    Err("`recover` is supported only on Windows".to_owned())
 }
 
 /// What a candidate says in its self-check (`UP-9`).

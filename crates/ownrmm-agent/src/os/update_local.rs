@@ -6,10 +6,12 @@ use std::fmt::Write as _;
 use ownrmm_agent_core::clock::RandomSource;
 use ownrmm_agent_core::os::Storage;
 use ownrmm_agent_core::store::write_atomic;
+use ownrmm_agent_core::update::transaction::Transaction;
 use ownrmm_agent_core::update::{NewRecordOutcome, NewRecordRequest, read_record};
 use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::json::Value;
 use ownrmm_proto::manifest::is_key_id;
+use ownrmm_proto::update::TransactionState;
 
 use super::trust_local::{MAX_FILE_BYTES, REQUEST_AGE_MS, number, object, read, text, time};
 
@@ -158,13 +160,28 @@ pub fn in_words(outcome: NewRecordOutcome) -> Result<&'static str, String> {
 
 /// What `updates show` prints: what this PC remembers, whatever a server says about it.
 #[must_use]
-pub fn describe(storage: &dyn Storage, running: Version, trusted_keys: &[String]) -> String {
+pub fn describe(
+    storage: &dyn Storage,
+    running: Version,
+    trusted_keys: &[String],
+    open: Option<&Transaction>,
+) -> String {
     let mut out = String::new();
     // Writing to a `String` cannot fail.
     let mut line = |text: std::fmt::Arguments<'_>| {
         let _ = writeln!(out, "{text}");
     };
     line(format_args!("This program  {running}"));
+    if let Some(open) = open {
+        let state = match open.state {
+            TransactionState::Prepared => "is about to begin",
+            TransactionState::Swapping | TransactionState::Probation => "is being tried",
+            TransactionState::Committed => "works, and the update is about to end",
+            TransactionState::Restoring | TransactionState::Restored => "did not work, and the old program goes back",
+            TransactionState::Quarantined => "QUARANTINE: no good program is left. Install the package again",
+        };
+        line(format_args!("Open update   {} to {}: {state}", open.predecessor.version, open.candidate.version));
+    }
     match read_record(storage) {
         Err(_) => {
             line(format_args!("The update record CANNOT BE READ. The agent refuses every update."));
@@ -218,7 +235,7 @@ pub fn self_check_portable() -> Result<(), String> {
     let answered = take_answer(&storage, id).map(in_words);
     forget_answers(&storage);
     let again = take_back(&storage, id);
-    let shown = describe(&storage, Version::new(1, 0, 0), &[]);
+    let shown = describe(&storage, Version::new(1, 0, 0), &[], None);
     if taken.as_ref() != Some(&request) || !matches!(answered, Some(Ok(_))) || again || !shown.contains("1.0.0") {
         return Err("local update request self-check failed".to_owned());
     }
@@ -293,17 +310,17 @@ mod tests {
     fn up_3_show_tells_what_the_pc_remembers() {
         let (storage, rng) = (SimulatedStorage::new(), SimulatedRandom::new(1));
         let running = Version::new(1, 5, 0);
-        assert!(describe(&storage, running, &[]).contains("trusts no release key"));
+        assert!(describe(&storage, running, &[], None).contains("trusts no release key"));
         let mut record = UpdateRecord::default();
         record.retire(&[KEY.to_owned()]).expect("room");
         let outcome = Outcome::RolledBack(RollbackReason::TimeoutAck);
         record.end(&Id::from_bytes([1; 16]), Version::new(1, 6, 0), outcome);
         write_record(&storage, &rng, &record).expect("written");
-        let shown = describe(&storage, running, &["fedcba9876543210".to_owned()]);
+        let shown = describe(&storage, running, &["fedcba9876543210".to_owned()], None);
         for text in ["1.5.0", "Barred up to  1.6.0", KEY, "1.6.0: rolled back (timeout_ack)", "fedcba9876543210"] {
             assert!(shown.contains(text), "{text}\n{shown}");
         }
         storage.overwrite_raw(UPDATE_RECORD_PATH, b"x".to_vec());
-        assert!(describe(&storage, running, &[]).contains("CANNOT BE READ"));
+        assert!(describe(&storage, running, &[], None).contains("CANNOT BE READ"));
     }
 }

@@ -1630,7 +1630,7 @@ Paired with [self-update.md](self-update.md) (UP-1 to UP-31), which says what an
   2. Neither side sends `update.offer` or `update.status` unless both announced it. A receiver that reads one when it is not in force, or before `hello` (PR-58), answers `error` with `not_allowed` and does nothing else with it.
   3. *An older agent* does not announce it and is offered nothing. The console shows that it needs its package installed by hand. *An older server* offers nothing, and the agent keeps its last outcome until a server announces the feature (UP-30).
   4. What an agent enforces does not depend on the feature: retired keys, the bar and the probation hold whatever the server announces.
-  5. Until `P4.5c` has built the swap, only a build with the development release key announces it. CI looks into each finished agent and asks it for its keys (`scripts/agent-trusts-no-dev-key.sh`), and fails if it trusts that key (PR-98). `ownrmm-cli release sign` refuses such a program too, unless it is signed with the development key itself.
+  5. A program that ships announces it only once the owner's keys are compiled in (`P4.5`). CI looks into each finished agent and asks it for its keys (`scripts/agent-trusts-no-dev-key.sh`), and fails if it trusts that key (PR-98). `ownrmm-cli release sign` refuses such a program too, unless it is signed with the development key itself.
 
 ## Serving releases · 2026-12-25 (`P4.5s`)
 

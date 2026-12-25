@@ -4,8 +4,11 @@
 //! `ownrmm_proto::update` decides. This module keeps the record on the disk and drives the steps, and the operating
 //! system is behind [`UpdateBackend`]. Nothing here waits: the download runs on a thread of its own.
 
+pub mod handover;
 mod record;
+pub mod recovery;
 mod state;
+pub mod transaction;
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -24,15 +27,22 @@ use ownrmm_proto::update::{
 use sha2::{Digest, Sha256};
 
 use crate::os::{AgentDriver, LogEvent};
+use crate::retry::DEFAULT_RATE_LIMIT_RETRY_S;
 use crate::transport::TransportError;
 
 pub use record::{Kept, UPDATE_RECORD_PATH, read_record, write_record};
 pub use state::{FILES, can_read_within, knows, unreadable_state};
+pub use transaction::Stage;
 
 /// How long a version has to run, beside an acknowledged heartbeat, before it counts as proven (`UP-3`).
 const PROVEN_AFTER_MS: u64 = 60_000;
 /// How often a record that could not be read is looked at again, and one that could not be written is written again.
 const AGAIN_MS: u64 = 60_000;
+/// How often a health mark that could not be written is written again (`UP-18`), and what is left in the folder is deleted again.
+const HEALTH_AGAIN_MS: u64 = 1_000;
+const CLEAN_AGAIN_MS: u64 = 10_000;
+/// How long a server that is full is left alone at least, if it says nothing, and at most (`UP-7`).
+const FULL_S: (u64, u64, u64) = (30, DEFAULT_RATE_LIMIT_RETRY_S, 600);
 /// How often an agent beside an open update looks whether it is over (`UP-19`).
 pub const PHASE_LOOK_MS: u64 = 10_000;
 
@@ -80,12 +90,29 @@ pub trait UpdateBackend: fmt::Debug {
     /// The state files that this program cannot read either, by the same names. Asked only when a candidate names one.
     fn unreadable_here(&mut self) -> Vec<String>;
 
+    /// Lays the two copies of this program beside the candidate, on a thread (`UP-10`).
+    fn start_copies(&mut self);
+
+    /// Whether both lie there. `None` while they are made.
+    fn poll_copies(&mut self) -> Option<Result<(), UpdateFailure>>;
+
+    /// The transaction that is known on this PC, open or not (`UP-3`).
+    fn known_transaction(&self) -> Option<Id>;
+
+    /// Writes how far this candidate has come, and when (`UP-18`). Answers whether it is on the disk.
+    fn write_health(&mut self, stage: Stage, at_ms: u64) -> bool;
+
+    /// Looks after an open update: starts its recovery service if that does not run, and ends the update if the service is dead
+    /// (`UP-24`).
+    fn tend(&mut self);
+
     /// Prepares the swap and hands over to the recovery service (`UP-10` to `UP-12`). From then on [`AgentDriver::update_phase`]
     /// says that an update is open.
     ///
     /// # Errors
     ///
-    /// Why nothing was handed over. Nothing was replaced.
+    /// Why nothing was handed over. Nothing was replaced. An update that ends after its transaction record was written is no
+    /// error here: how it ended stands in the update record.
     fn hand_over(&mut self, manifest: &ReleaseManifest) -> Result<(), UpdateFailure>;
 }
 
@@ -93,16 +120,28 @@ pub trait UpdateBackend: fmt::Debug {
 #[derive(Debug, Default)]
 struct Link {
     stop: AtomicBool,
-    end: Mutex<Option<Result<(), UpdateFailure>>>,
+    end: Mutex<Option<Result<(), NotFetched>>>,
+}
+
+/// Why a release did not come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotFetched {
+    Failed(UpdateFailure),
+    /// The server has no room at the moment, and has sent nothing (`UP-7`).
+    Full {
+        retry_after_s: Option<u64>,
+    },
+    /// No byte came, and nobody has said why.
+    NotReached,
 }
 
 impl Link {
-    fn end_with(&self, end: Result<(), UpdateFailure>) {
+    fn end_with(&self, end: Result<(), NotFetched>) {
         let mut slot = self.end.lock().unwrap_or_else(PoisonError::into_inner);
         slot.get_or_insert(end);
     }
 
-    fn take_end(&self) -> Option<Result<(), UpdateFailure>> {
+    fn take_end(&self) -> Option<Result<(), NotFetched>> {
         self.end.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 }
@@ -120,6 +159,7 @@ pub struct FetchOrder {
 #[derive(Debug)]
 struct Stoppable<'a> {
     file: &'a mut dyn CandidateFile,
+    has_begun: bool,
     link: &'a Link,
 }
 
@@ -128,6 +168,7 @@ impl Write for Stoppable<'_> {
         if self.link.stop.load(Ordering::SeqCst) {
             return Err(io::ErrorKind::TimedOut.into());
         }
+        self.has_begun = true;
         self.file.write(bytes)
     }
 
@@ -146,16 +187,19 @@ impl FetchOrder {
         let Some(mut file) = self.file.take() else { return };
         let link = Arc::clone(&self.link);
         let gives_up = || link.stop.load(Ordering::SeqCst);
-        let fetched =
-            fetch(&self.sha256, self.size_bytes, &mut Stoppable { file: file.as_mut(), link: &link }, &gives_up);
+        let mut sink = Stoppable { file: file.as_mut(), has_begun: false, link: &link };
+        let fetched = fetch(&self.sha256, self.size_bytes, &mut sink, &gives_up);
+        let has_begun = sink.has_begun;
         let end = match fetched {
-            Ok(_) => {
-                file.close_and_reopen().map_err(|error| of_disk(error.kind())).and_then(|file| self.read_again(file))
-            }
+            Ok(_) => file
+                .close_and_reopen()
+                .map_err(|error| of_disk(error.kind()))
+                .and_then(|file| self.read_again(file))
+                .map_err(NotFetched::Failed),
             Err(error) => {
                 // Closed before anybody hears of it, so that it can be deleted.
                 drop(file);
-                Err(why(&error))
+                Err(why(&error, has_begun))
             }
         };
         self.link.end_with(end);
@@ -189,7 +233,7 @@ impl FetchOrder {
 impl Drop for FetchOrder {
     fn drop(&mut self) {
         // Also when the thread panicked: an update never waits for one that is gone.
-        self.link.end_with(Err(UpdateFailure::Download));
+        self.link.end_with(Err(NotFetched::Failed(UpdateFailure::Download)));
     }
 }
 
@@ -200,15 +244,22 @@ const fn of_disk(kind: io::ErrorKind) -> UpdateFailure {
     }
 }
 
-const fn why(error: &TransportError) -> UpdateFailure {
-    match error {
+const fn why(error: &TransportError, has_begun: bool) -> NotFetched {
+    let failure = match error {
+        TransportError::RateLimited { retry_after_s } => {
+            return NotFetched::Full { retry_after_s: *retry_after_s };
+        }
         TransportError::BodyTooLarge | TransportError::ReleaseSizeMismatch => UpdateFailure::SizeMismatch,
         TransportError::ReleaseIntegrityMismatch => UpdateFailure::HashMismatch,
         // The agent gave up. Why is known where it did.
         TransportError::SinkIo(io::ErrorKind::TimedOut) => UpdateFailure::Download,
         TransportError::SinkIo(kind) => of_disk(*kind),
+        // The server has an answer, and it will not change soon.
+        TransportError::UnexpectedHttpStatus { status: ..500 } => UpdateFailure::Download,
+        _ if !has_begun => return NotFetched::NotReached,
         _ => UpdateFailure::Download,
-    }
+    };
+    NotFetched::Failed(failure)
 }
 
 /// What the agent is doing, as far as an update has to know (`UP-13`).
@@ -258,15 +309,25 @@ enum Work {
     Idle,
     /// Accepted. The next tick with a connection fetches it.
     Accepted(Box<ReleaseManifest>),
+    /// The server was full. The first tick with a connection after `again_ms` asks once more. It is the same try, and its hour
+    /// goes on (`UP-7`).
+    AskingAgain {
+        manifest: Box<ReleaseManifest>,
+        since_ms: u64,
+        again_ms: u64,
+    },
     Fetching {
         manifest: Box<ReleaseManifest>,
         link: Arc<Link>,
         since_ms: u64,
+        /// The server has been full before.
+        was_full: bool,
     },
-    /// The file is good, and the agent waits for a quiet moment.
+    /// The file is good, and the agent waits for the copies of its own program and for a quiet moment.
     Waiting {
         manifest: Box<ReleaseManifest>,
         since_ms: u64,
+        has_copies: bool,
     },
     Checking {
         manifest: Box<ReleaseManifest>,
@@ -294,6 +355,9 @@ pub struct UpdateEngine {
     acknowledged: bool,
     again_ms: u64,
     looked_ms: u64,
+    clean_ms: u64,
+    /// How far this candidate has come, and when. The second is when it is written next, or `None` once it is on the disk.
+    health: Option<((Stage, u64), Option<u64>)>,
 }
 
 impl UpdateEngine {
@@ -319,6 +383,8 @@ impl UpdateEngine {
             acknowledged: false,
             again_ms: now_ms.saturating_add(AGAIN_MS),
             looked_ms: now_ms,
+            clean_ms: now_ms,
+            health: None,
         }
     }
 
@@ -359,6 +425,12 @@ impl UpdateEngine {
         !matches!(self.work, Work::Idle) || !matches!(self.phase, Phase::NoUpdate)
     }
 
+    /// How soon it has to be asked again without a connection. What an update has left is deleted then too.
+    #[must_use]
+    pub fn looks_again_in(&self, poll_ms: u64) -> Option<u64> {
+        if self.is_working() { Some(poll_ms) } else { self.has_leftovers.then_some(CLEAN_AGAIN_MS) }
+    }
+
     /// Begins a connection: the last outcome is said once more, and what was not said on the last one is old (`UP-30`).
     pub fn on_session_start(&mut self) {
         self.reports.clear();
@@ -394,8 +466,28 @@ impl UpdateEngine {
     }
 
     /// The server acknowledged a heartbeat.
-    pub const fn on_heartbeat_acknowledged(&mut self) {
+    pub fn on_heartbeat_acknowledged(&mut self, awake_ms: u64) {
         self.acknowledged = true;
+        self.has_come(Stage::Acknowledged, awake_ms);
+    }
+
+    /// This agent has come so far with its server. Only a candidate on probation says so to its recovery service (`UP-18`), and
+    /// only the first time counts.
+    pub fn has_come(&mut self, stage: Stage, awake_ms: u64) {
+        if self.phase == Phase::Probation && self.health.is_none_or(|((before, _), _)| before < stage) {
+            self.health = Some(((stage, awake_ms), Some(awake_ms)));
+        }
+    }
+
+    fn write_health(&mut self, driver: &mut dyn AgentDriver, now_ms: u64) {
+        self.has_come(Stage::Started, now_ms);
+        if let Some(((stage, at_ms), Some(due_ms))) = self.health
+            && now_ms >= due_ms
+        {
+            let is_written = driver.update_backend().is_some_and(|backend| backend.write_health(stage, at_ms));
+            let due_ms = (!is_written).then(|| now_ms.saturating_add(HEALTH_AGAIN_MS));
+            self.health = Some(((stage, at_ms), due_ms));
+        }
     }
 
     fn report(&mut self, driver: &dyn AgentDriver, status: UpdateStatus) {
@@ -473,18 +565,44 @@ impl UpdateEngine {
     ) -> bool {
         let now_ms = driver.awake_ms();
         let changed = self.look(driver, now_ms);
-        if self.has_leftovers && self.phase == Phase::NoUpdate && matches!(self.work, Work::Idle | Work::Accepted(_)) {
-            // A download that was given up can hold its file for a while. It is asked again at the next turn.
+        self.write_health(driver, now_ms);
+        if self.has_leftovers
+            && now_ms >= self.clean_ms
+            && self.phase == Phase::NoUpdate
+            && matches!(self.work, Work::Idle | Work::Accepted(_))
+        {
+            // A download that was given up can hold its file for a while, and the recovery service runs from the folder.
+            self.clean_ms = now_ms.saturating_add(CLEAN_AGAIN_MS);
             self.has_leftovers = driver.update_backend().is_some_and(|backend| !backend.discard());
         }
         self.keep_up(driver, own.version, now_ms);
         self.work = match std::mem::replace(&mut self.work, Work::Idle) {
             Work::Accepted(manifest) => match start {
-                Some(start) => self.fetch(driver, manifest, start, now_ms),
+                Some(start) => {
+                    self.downloads.push_back(now_ms);
+                    let version = manifest.version;
+                    let work = self.fetch(driver, manifest, start, (now_ms, false));
+                    if matches!(work, Work::Fetching { .. }) {
+                        self.report(driver, UpdateStatus { version, state: UpdateState::Downloading, reason: None });
+                    }
+                    work
+                }
                 None => Work::Accepted(manifest),
             },
-            Work::Fetching { manifest, link, since_ms } => self.fetching(driver, manifest, link, since_ms, now_ms),
-            Work::Waiting { manifest, since_ms } => self.waiting(driver, manifest, since_ms, moment, now_ms),
+            Work::AskingAgain { manifest, since_ms, again_ms } => match start {
+                _ if now_ms.saturating_sub(since_ms) >= DOWNLOAD_MS => {
+                    self.fail(driver, manifest.version, UpdateFailure::Download);
+                    Work::Idle
+                }
+                Some(start) if now_ms >= again_ms => self.fetch(driver, manifest, start, (since_ms, true)),
+                _ => Work::AskingAgain { manifest, since_ms, again_ms },
+            },
+            Work::Fetching { manifest, link, since_ms, was_full } => {
+                self.fetching(driver, manifest, link, (since_ms, was_full), now_ms)
+            }
+            Work::Waiting { manifest, since_ms, has_copies } => {
+                self.waiting(driver, manifest, (since_ms, has_copies), moment, now_ms)
+            }
             Work::Checking { manifest, since_ms, started_ms } => {
                 self.checking(driver, manifest, (since_ms, started_ms), moment, now_ms)
             }
@@ -496,10 +614,17 @@ impl UpdateEngine {
     /// Looks whether an open update is over (`UP-19`, `UP-24`).
     fn look(&mut self, driver: &mut dyn AgentDriver, now_ms: u64) -> bool {
         let is_open = self.phase != Phase::NoUpdate || matches!(self.work, Work::HandedOver);
-        if !is_open || now_ms.saturating_sub(self.looked_ms) < PHASE_LOOK_MS {
+        let is_woken = driver.take_update_wake();
+        if !is_open && !(is_woken && self.has_missed_one(driver)) {
+            return false;
+        }
+        if !is_woken && now_ms.saturating_sub(self.looked_ms) < PHASE_LOOK_MS {
             return false;
         }
         self.looked_ms = now_ms;
+        if let Some(backend) = driver.update_backend() {
+            backend.tend();
+        }
         let phase = driver.update_phase();
         if phase == self.phase && phase != Phase::NoUpdate {
             return false;
@@ -514,11 +639,19 @@ impl UpdateEngine {
             if let Some(outcome) = self.last_outcome() {
                 self.report(driver, outcome);
             }
-            self.has_leftovers = true;
+            (self.has_leftovers, self.clean_ms, self.health) = (true, now_ms, None);
             // `UP-3`: 60 seconds outside an update.
             self.opened_ms = now_ms;
         }
         true
+    }
+
+    /// Whether the record tells of the end of an update that this process has not known of. The same wake comes for an
+    /// administrator's request.
+    fn has_missed_one(&self, driver: &dyn AgentDriver) -> bool {
+        let last = |kept: &Kept| kept.record().and_then(UpdateRecord::last_transaction).cloned();
+        let now = last(&Kept::read(driver.storage()));
+        matches!(self.work, Work::Idle) && now.is_some() && now != last(&self.kept)
     }
 
     /// Notes that this version works here (`UP-3`), and looks after a record that could not be read.
@@ -545,9 +678,8 @@ impl UpdateEngine {
         driver: &mut dyn AgentDriver,
         manifest: Box<ReleaseManifest>,
         start: &mut dyn FnMut(FetchOrder),
-        now_ms: u64,
+        (since_ms, was_full): (u64, bool),
     ) -> Work {
-        self.downloads.push_back(now_ms);
         let created = driver.update_backend().map(UpdateBackend::create_candidate);
         let file = match created {
             Some(Ok(file)) => file,
@@ -557,7 +689,6 @@ impl UpdateEngine {
             }
             None => return Work::Idle,
         };
-        self.report(driver, UpdateStatus { version: manifest.version, state: UpdateState::Downloading, reason: None });
         let link = Arc::new(Link::default());
         start(FetchOrder {
             sha256: manifest.sha256,
@@ -565,7 +696,7 @@ impl UpdateEngine {
             file: Some(file),
             link: Arc::clone(&link),
         });
-        Work::Fetching { manifest, link, since_ms: now_ms }
+        Work::Fetching { manifest, link, since_ms, was_full }
     }
 
     fn fetching(
@@ -573,23 +704,38 @@ impl UpdateEngine {
         driver: &mut dyn AgentDriver,
         manifest: Box<ReleaseManifest>,
         link: Arc<Link>,
-        since_ms: u64,
+        (since_ms, was_full): (u64, bool),
         now_ms: u64,
     ) -> Work {
-        if now_ms.saturating_sub(since_ms) >= DOWNLOAD_MS {
-            // Whoever fetches ends at the next piece, or when the network gives up. Nobody waits for it.
-            link.stop.store(true, Ordering::SeqCst);
-            self.fail(driver, manifest.version, UpdateFailure::Download);
-            return Work::Idle;
-        }
         match link.take_end() {
-            None => Work::Fetching { manifest, link, since_ms },
+            None if now_ms.saturating_sub(since_ms) >= DOWNLOAD_MS => {
+                // Whoever fetches ends at the next piece, or when the network gives up. Nobody waits for it.
+                link.stop.store(true, Ordering::SeqCst);
+                self.fail(driver, manifest.version, UpdateFailure::Download);
+                Work::Idle
+            }
+            None => Work::Fetching { manifest, link, since_ms, was_full },
             Some(Ok(())) => {
                 let status = UpdateStatus { version: manifest.version, state: UpdateState::Verified, reason: None };
                 self.report(driver, status);
-                Work::Waiting { manifest, since_ms: now_ms }
+                if let Some(backend) = driver.update_backend() {
+                    backend.start_copies();
+                }
+                Work::Waiting { manifest, since_ms: now_ms, has_copies: false }
             }
-            Some(Err(why)) => {
+            Some(Err(NotFetched::NotReached)) if !was_full => {
+                self.fail(driver, manifest.version, UpdateFailure::Download);
+                Work::Idle
+            }
+            Some(Err(end @ (NotFetched::Full { .. } | NotFetched::NotReached))) => {
+                let retry_after_s = if let NotFetched::Full { retry_after_s } = end { retry_after_s } else { None };
+                let (least, unsaid, most) = FULL_S;
+                let wait_ms = retry_after_s.unwrap_or(unsaid).clamp(least, most) * 1_000;
+                // Up to a quarter more, so that not all PCs of one address come back together.
+                let wait_ms = driver.rng().uniform_u64(wait_ms, wait_ms + wait_ms / 4).unwrap_or(wait_ms);
+                Work::AskingAgain { manifest, since_ms, again_ms: now_ms.saturating_add(wait_ms) }
+            }
+            Some(Err(NotFetched::Failed(why))) => {
                 self.fail(driver, manifest.version, why);
                 Work::Idle
             }
@@ -600,7 +746,7 @@ impl UpdateEngine {
         &mut self,
         driver: &mut dyn AgentDriver,
         manifest: Box<ReleaseManifest>,
-        since_ms: u64,
+        (since_ms, mut has_copies): (u64, bool),
         moment: Moment,
         now_ms: u64,
     ) -> Work {
@@ -609,9 +755,19 @@ impl UpdateEngine {
             return Work::Idle;
         }
         let Some(backend) = driver.update_backend() else { return Work::Idle };
+        if !has_copies {
+            match backend.poll_copies() {
+                None => {}
+                Some(Ok(())) => has_copies = true,
+                Some(Err(why)) => {
+                    self.fail(driver, manifest.version, why);
+                    return Work::Idle;
+                }
+            }
+        }
         // The cheap question first: the installer is asked only in a moment that would do.
-        if !moment.is_quiet(false) || backend.installer_at_work() {
-            return Work::Waiting { manifest, since_ms };
+        if !has_copies || !moment.is_quiet(false) || backend.installer_at_work() {
+            return Work::Waiting { manifest, since_ms, has_copies };
         }
         if backend.start_self_check().is_err() {
             self.fail(driver, manifest.version, UpdateFailure::SelfCheck);
@@ -638,13 +794,13 @@ impl UpdateEngine {
                 Err(UpdateFailure::SelfCheck)
             }
             // The agent itself was away for long, in an attempt to connect. What was read then may not be what is there now.
-            Some(_) if is_late => return Work::Waiting { manifest, since_ms },
+            Some(_) if is_late => return Work::Waiting { manifest, since_ms, has_copies: true },
             Some(printed) => self.judge_answer(driver, &manifest, needs, printed),
         };
         let Some(backend) = driver.update_backend() else { return Work::Idle };
         if judged.is_ok() && !moment.still_quiet(backend.installer_at_work()) {
             // The agent takes work again, and waits for the next moment within the same 6 hours.
-            return Work::Waiting { manifest, since_ms };
+            return Work::Waiting { manifest, since_ms, has_copies: true };
         }
         match judged.and_then(|()| self.prepare(driver, &manifest)) {
             Ok(()) => {
@@ -683,7 +839,8 @@ impl UpdateEngine {
     fn prepare(&mut self, driver: &mut dyn AgentDriver, manifest: &ReleaseManifest) -> Result<(), UpdateFailure> {
         let mut record = self.kept.record().cloned().ok_or(UpdateFailure::NotPrepared)?;
         record.retire(&manifest.retired_keys).map_err(|_| UpdateFailure::NotPrepared)?;
-        if self.kept.record() != Some(&record) && !self.kept.write(driver, record) {
+        // In any case, also when nothing has changed: from here on a record that is gone counts as damaged (`UP-3`).
+        if !self.kept.write(driver, record) {
             return Err(UpdateFailure::NotPrepared);
         }
         driver.update_backend().ok_or(UpdateFailure::NotPrepared)?.hand_over(manifest)
@@ -703,7 +860,9 @@ impl UpdateEngine {
         if self.kept.record().is_some() {
             return NewRecordOutcome::Readable;
         }
-        let Ok(record) = UpdateRecord::started_anew(retired_keys, own, None) else {
+        // What is left of the last update would look like an open one to a record that does not know it.
+        let known = driver.update_backend().and_then(|backend| backend.known_transaction());
+        let Ok(record) = UpdateRecord::started_anew(retired_keys, own, known) else {
             return NewRecordOutcome::TooManyKeys;
         };
         if !self.kept.write(driver, record) {

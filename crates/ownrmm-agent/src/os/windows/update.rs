@@ -1,8 +1,6 @@
-//! The Windows side of the agent's own update, up to the hand-over (`docs/spec/self-update.md`, `UP-8`, `UP-9`): the update
-//! folder, the candidate's file, its self-check, and the commands about the update record.
-//!
-//! The swap and the recovery service are `P4.5c`. Until then [`UpdateBackend::hand_over`] refuses, and only a build with the
-//! development release key has a backend at all.
+//! The agent's side of its own update on Windows (`docs/spec/self-update.md`, `UP-8` to `UP-13`, `UP-24`, `UP-26`): the update
+//! folder, the candidate's file, its self-check, the copies of this program, the hand-over, and the commands about the update
+//! record. The recovery service is `recovery.rs`.
 
 #![expect(unsafe_code, reason = "Win32 calls for free space, awake time and the installer's mutex live under src/os/")]
 
@@ -19,12 +17,18 @@ use std::time::{Duration, Instant};
 use ownrmm_agent_core::clock::{OsRandom, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{KeyCustody as _, KeySlot, Storage, StorageError, TempWriteHandle};
 use ownrmm_agent_core::uninstall::generate_report_id;
-use ownrmm_agent_core::update::{
-    CandidateFile, NewRecordRequest, UpdateBackend, can_read_within, knows, unreadable_state,
+use ownrmm_agent_core::update::handover::{
+    Predecessor, clean_up, hand_over, known_transaction, open_transaction, phase_of, tend,
 };
-use ownrmm_proto::encoding::Version;
+use ownrmm_agent_core::update::recovery::{Hashed, Place as _};
+use ownrmm_agent_core::update::transaction::{CANDIDATE_FILE, HealthMark, OWN_FILE, Process, ProgramInfo, SECOND_FILE};
+use ownrmm_agent_core::update::{
+    CandidateFile, NewRecordRequest, Stage, UpdateBackend, can_read_within, knows, read_record, unreadable_state,
+    write_record,
+};
+use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
 use ownrmm_proto::manifest::{ReleaseManifest, trusted_release_keys};
-use ownrmm_proto::update::{SELF_CHECK_BYTES, SelfCheckAnswer, UpdateFailure};
+use ownrmm_proto::update::{Phase, SELF_CHECK_BYTES, SelfCheckAnswer, TransactionState, UpdateFailure, UpdateRecord};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetDiskFreeSpaceExW, SYNCHRONIZE,
@@ -33,17 +37,19 @@ use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_START_PENDIN
 use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, OpenMutexW};
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
+use super::deleting;
 use super::dpapi::WindowsDpapiKeyCustody;
 use super::handle::{OwnedHandle, to_wide_null};
 use super::process::windows_system_directory;
-use super::service::{query_service_current_state, wake_service};
+use super::recovery::{WindowsPlace, copy_program, hash_in_time, is_registered, process};
+use super::service::{query_service_config, query_service_current_state, wake_service};
 use super::storage::WindowsStorage;
 use super::uninstall::resolve_state_dir;
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
+use crate::os::recovery_command::update_folder;
+use crate::os::service_path::verify_quoted_service_command;
 use crate::os::update_local;
 
-/// The candidate's fixed name in the update folder (`UP-8`).
-const CANDIDATE: &str = "candidate.exe";
 /// What has to stay free beside the programs (`UP-6`).
 const SPARE_BYTES: u64 = 64 * 1024 * 1024;
 /// Windows Installer holds it while it processes an installation (`W-8`).
@@ -60,12 +66,15 @@ pub(super) fn awake_ms() -> Option<u64> {
     (ok != 0).then_some(ticks / 10_000)
 }
 
-/// The update folder: beside the program's folder, because the package empties that one (`PK-12`).
-fn update_folder(program: &Path) -> Option<PathBuf> {
-    let folder = program.parent()?;
-    let mut name = folder.file_name()?.to_owned();
-    name.push(" Update");
-    Some(folder.parent()?.join(name))
+/// Whether Windows Installer is at work (`W-8`).
+pub(super) fn installer_at_work() -> bool {
+    let Ok(name) = to_wide_null(INSTALLER_MUTEX) else { return true };
+    // SAFETY: `name` ends with a zero. The handle is closed when `OwnedHandle` is dropped.
+    let raw = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+    // SAFETY: the thread's own error code, read right after the call.
+    let code = unsafe { GetLastError() };
+    // One that is there and cannot be opened is there.
+    OwnedHandle::new(raw).is_some() || code != ERROR_FILE_NOT_FOUND
 }
 
 fn as_io(error: StorageError) -> io::Error {
@@ -114,20 +123,70 @@ struct Checking {
     printed: Option<JoinHandle<io::Result<Vec<u8>>>>,
 }
 
+/// Whether there is anything of an update, open or not. Without that the update folder is not made.
+pub(super) fn update_is_there(program: &Path, service: &str) -> bool {
+    update_folder(program).is_some_and(|folder| folder.exists()) || is_registered(service)
+}
+
 /// The agent's own update on Windows.
 #[derive(Debug)]
 pub(super) struct WindowsUpdates {
     program: PathBuf,
     folder: PathBuf,
     state_dir: PathBuf,
+    /// The agent's service.
+    service: String,
+    version: Version,
+    /// The SHA-256 of the program that runs, taken when it started (`UP-10`), and its size.
+    own: Sha256Hex,
+    own_bytes: u64,
+    /// This process, and since when it runs in awake time.
+    process: Process,
+    since_ms: u64,
     checking: Option<Checking>,
+    copies: Option<JoinHandle<Result<(), UpdateFailure>>>,
 }
 
 impl WindowsUpdates {
-    /// For the service whose program lies here.
-    pub(super) fn new(program: PathBuf, state_dir: PathBuf) -> Option<Self> {
+    /// For the service whose program lies here. It is read once, when the agent starts.
+    pub(super) fn new(program: PathBuf, state_dir: PathBuf, service: String, version: Version) -> Option<Self> {
         let folder = update_folder(&program)?;
-        Some(Self { program, folder, state_dir, checking: None })
+        let mut own = Hashed::Unreadable;
+        // A scanner may have it open for a moment.
+        can_read_within(|| {
+            own = hash_in_time(&program);
+            matches!(own, Hashed::Is(_))
+        });
+        let Hashed::Is(own) = own else { return None };
+        Some(Self {
+            own,
+            own_bytes: fs::metadata(&program).ok()?.len(),
+            process: process(std::process::id())?,
+            since_ms: awake_ms()?,
+            program,
+            folder,
+            state_dir,
+            service,
+            version,
+            checking: None,
+            copies: None,
+        })
+    }
+
+    fn place(&self) -> Result<WindowsPlace, String> {
+        WindowsPlace::open(&self.program, &self.folder, &self.service, &self.state_dir, None)
+    }
+
+    fn is_there(&self) -> bool {
+        update_is_there(&self.program, &self.service)
+    }
+
+    /// What this agent is beside an update (`UP-26`). Whoever cannot tell may be a candidate.
+    pub(super) fn phase(&self) -> Phase {
+        if !self.is_there() {
+            return Phase::NoUpdate;
+        }
+        self.place().map_or(Phase::Probation, |place| phase_of(&place, self.own))
     }
 
     fn storage(&self) -> io::Result<WindowsStorage> {
@@ -150,31 +209,73 @@ impl UpdateBackend for WindowsUpdates {
 
     fn create_candidate(&mut self) -> io::Result<Box<dyn CandidateFile>> {
         let storage = self.storage()?;
-        match storage.remove_file(CANDIDATE) {
+        match storage.remove_file(CANDIDATE_FILE) {
             Ok(()) | Err(StorageError::NotFound) => {}
             Err(error) => return Err(as_io(error)),
         }
-        let handle = storage.create_temp(CANDIDATE).map_err(as_io)?;
-        Ok(Box::new(Candidate { handle, path: self.folder.join(CANDIDATE) }))
+        let handle = storage.create_temp(CANDIDATE_FILE).map_err(as_io)?;
+        Ok(Box::new(Candidate { handle, path: self.folder.join(CANDIDATE_FILE) }))
     }
 
     fn discard(&mut self) -> bool {
         self.stop_self_check();
-        if !self.folder.exists() {
+        if self.copies.take_if(|copies| copies.is_finished()).is_none() && self.copies.is_some() {
+            return false;
+        }
+        if !self.is_there() {
             return true;
         }
-        self.storage()
-            .is_ok_and(|storage| matches!(storage.remove_file(CANDIDATE), Ok(()) | Err(StorageError::NotFound)))
+        let Ok(mut place) = self.place() else { return false };
+        if !clean_up(&mut place, self.own) {
+            return false;
+        }
+        // Goes only if nothing else is in it.
+        let _ = deleting::remove(&self.folder);
+        true
     }
 
     fn installer_at_work(&self) -> bool {
-        let Ok(name) = to_wide_null(INSTALLER_MUTEX) else { return true };
-        // SAFETY: `name` ends with a zero. The handle is closed when `OwnedHandle` is dropped.
-        let raw = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
-        // SAFETY: the thread's own error code, read right after the call.
-        let code = unsafe { GetLastError() };
-        // One that is there and cannot be opened is there.
-        OwnedHandle::new(raw).is_some() || code != ERROR_FILE_NOT_FOUND
+        installer_at_work()
+    }
+
+    fn start_copies(&mut self) {
+        let (program, updates, own) = (self.program.clone(), self.storage(), self.own);
+        self.copies = Some(thread::spawn(move || {
+            let updates = updates.map_err(|_| UpdateFailure::NotPrepared)?;
+            for name in [OWN_FILE, SECOND_FILE] {
+                copy_program(&program, &updates, name).map_err(|error| match error {
+                    StorageError::NoSpace => UpdateFailure::DiskFull,
+                    _ => UpdateFailure::NotPrepared,
+                })?;
+                if hash_in_time(&updates.root().join(name)) != Hashed::Is(own) {
+                    return Err(UpdateFailure::NotPrepared);
+                }
+            }
+            Ok(())
+        }));
+    }
+
+    fn poll_copies(&mut self) -> Option<Result<(), UpdateFailure>> {
+        let Some(copies) = self.copies.take_if(|copies| copies.is_finished()) else {
+            return self.copies.is_none().then_some(Err(UpdateFailure::NotPrepared));
+        };
+        Some(copies.join().unwrap_or(Err(UpdateFailure::NotPrepared)))
+    }
+
+    fn known_transaction(&self) -> Option<Id> {
+        self.is_there().then(|| self.place().ok()).flatten().and_then(|place| known_transaction(&place))
+    }
+
+    fn write_health(&mut self, stage: Stage, at_ms: u64) -> bool {
+        let Ok(place) = self.place() else { return false };
+        let Some(id) = known_transaction(&place) else { return false };
+        HealthMark { id, process: self.process, stage, at_ms }.write(place.updates(), &OsRandom).is_ok()
+    }
+
+    fn tend(&mut self) {
+        if let Ok(mut place) = self.place() {
+            tend(&mut place, self.own, self.since_ms);
+        }
     }
 
     fn start_self_check(&mut self) -> io::Result<()> {
@@ -182,7 +283,7 @@ impl UpdateBackend for WindowsUpdates {
         let system = windows_system_directory().map_err(|error| io::Error::other(error.to_string()))?;
         let windows = Path::new(&system).parent().map(Path::to_path_buf).unwrap_or_default();
         // Fixed arguments, nothing from the server, and no environment but what Windows itself needs.
-        let mut child = Command::new(self.folder.join(CANDIDATE))
+        let mut child = Command::new(self.folder.join(CANDIDATE_FILE))
             .arg("update-check")
             .arg("--state-dir")
             .arg(&self.state_dir)
@@ -240,9 +341,19 @@ impl UpdateBackend for WindowsUpdates {
         cannot_read(&self.state_dir).unwrap_or_default()
     }
 
-    fn hand_over(&mut self, _manifest: &ReleaseManifest) -> Result<(), UpdateFailure> {
-        // `P4.5c` lays the copies and the transaction record ready here, and starts the recovery service.
-        Err(UpdateFailure::NotPrepared)
+    fn hand_over(&mut self, manifest: &ReleaseManifest) -> Result<(), UpdateFailure> {
+        let unprepared = |_| UpdateFailure::NotPrepared;
+        // What the agent's service starts has to be what is exchanged (`UP-12`, item 4).
+        let registered = query_service_config(&self.service).map_err(unprepared)?;
+        let registered =
+            verify_quoted_service_command(&registered.binary_path_name).map_err(|_| UpdateFailure::NotPrepared)?;
+        if !self.program.to_str().is_some_and(|program| program.eq_ignore_ascii_case(&registered.exe_path)) {
+            return Err(UpdateFailure::NotPrepared);
+        }
+        let mut place = self.place().map_err(unprepared)?;
+        let id = generate_report_id(&OsRandom).map_err(|_| UpdateFailure::NotPrepared)?;
+        let program = ProgramInfo { version: self.version, sha256: self.own, size_bytes: self.own_bytes };
+        hand_over(&mut place, id, manifest, &Predecessor { program, process: self.process })
     }
 }
 
@@ -303,7 +414,17 @@ fn open(state_dir: &Path) -> Result<WindowsStorage, String> {
 pub fn show(service_name: &str, state_dir: Option<&Path>, version: Version) -> Result<String, String> {
     let storage = open(&resolve_state_dir(service_name, state_dir))?;
     let keys: Vec<String> = trusted_release_keys().iter().map(|key| key.key_id()).collect();
-    Ok(update_local::describe(&storage, version, &keys))
+    let open = place_of(service_name, state_dir).ok().and_then(|place| open_transaction(&place));
+    Ok(update_local::describe(&storage, version, &keys, open.as_ref()))
+}
+
+/// The update folder of the agent that is installed here.
+fn place_of(service_name: &str, state_dir: Option<&Path>) -> Result<WindowsPlace, String> {
+    let registered = query_service_config(service_name)?;
+    let program = verify_quoted_service_command(&registered.binary_path_name).map_err(|error| error.to_string())?;
+    let program = PathBuf::from(program.exe_path);
+    let folder = update_folder(&program).filter(|folder| folder.exists()).ok_or("there is no update folder")?;
+    WindowsPlace::open(&program, &folder, service_name, &resolve_state_dir(service_name, state_dir), None)
 }
 
 /// `ownrmm-agent updates new-record`.
@@ -311,8 +432,26 @@ pub fn show(service_name: &str, state_dir: Option<&Path>, version: Version) -> R
 /// # Errors
 ///
 /// A text for the administrator.
-pub fn new_record(service_name: &str, state_dir: Option<&Path>, retired_keys: Vec<String>) -> Result<String, String> {
+pub fn new_record(
+    service_name: &str,
+    state_dir: Option<&Path>,
+    retired_keys: Vec<String>,
+    version: Version,
+) -> Result<String, String> {
     let storage = open(&resolve_state_dir(service_name, state_dir))?;
+    // In quarantine the agent's service is disabled, so nobody else can (`UP-3`).
+    if let Ok(place) = place_of(service_name, state_dir)
+        && let Some(open) = open_transaction(&place)
+        && open.state == TransactionState::Quarantined
+        && read_record(&storage).is_err()
+    {
+        let record = UpdateRecord::started_anew(&retired_keys, version, None)
+            .map_err(|_| "at most 32 keys can be named, each by its identifier".to_owned())?;
+        write_record(&storage, &OsRandom, &record).map_err(|error| error.to_string())?;
+        return Ok(
+            "There is a new update record. Install the agent's package again: this PC is in quarantine.".to_owned()
+        );
+    }
     if !matches!(query_service_current_state(service_name), Ok(SERVICE_RUNNING | SERVICE_START_PENDING)) {
         return Err("the agent is not running. Start it first: ownrmm-agent start".to_owned());
     }
@@ -352,6 +491,7 @@ mod tests {
         AclPolicy, SDDL_PROGRAM_DIR, create_protected_dir, is_current_process_local_system, verify_path_custody,
     };
     use super::super::inspect::verify_non_admin_denied;
+    use super::super::own_folder;
     use super::super::tests::handle_activity_shared;
     use super::*;
 
@@ -371,7 +511,12 @@ mod tests {
         }
 
         fn updates(&self) -> WindowsUpdates {
-            WindowsUpdates::new(self.0.join("ownrmm-agent.exe"), self.0.join("state")).expect("a folder")
+            // A place in which nothing can be read of an update would count as one that is open.
+            let state = self.0.join("state");
+            own_folder::claim(&state).expect("a state folder");
+            let service = format!("OwnRMM-test-{}", std::process::id());
+            WindowsUpdates::new(self.0.join("ownrmm-agent.exe"), state, service, Version::new(1, 0, 0))
+                .expect("a program")
         }
     }
 
@@ -380,6 +525,7 @@ mod tests {
             let mut beside = self.0.as_os_str().to_owned();
             beside.push(" Update");
             let _ = fs::remove_dir_all(beside);
+            own_folder::forget(&self.0.join("state"));
             let _ = fs::remove_dir_all(&self.0);
         }
     }
@@ -394,7 +540,7 @@ mod tests {
         assert!(!updates.folder.exists(), "nothing is made before there is something to put there");
         let mut file = updates.create_candidate().expect("a file");
         file.write_all(b"the candidate").expect("written");
-        let path = updates.folder.join(CANDIDATE);
+        let path = updates.folder.join(CANDIDATE_FILE);
         assert!(fs::read(&path).is_err(), "nobody else opens it while it is written");
         let mut read = Vec::new();
         file.close_and_reopen().expect("a file").read_to_end(&mut read).expect("read");
@@ -462,7 +608,7 @@ mod tests {
             assert!(answer.expect("it ends").is_err(), "it did not end well");
         }
         assert!(updates.discard());
-        assert!(!updates.folder.join(CANDIDATE).exists(), "a program that has ended can be deleted");
+        assert!(!updates.folder.join(CANDIDATE_FILE).exists(), "a program that has ended can be deleted");
     }
 
     /// Needs a user whose DPAPI keys are there: `SYSTEM`, or CI's administrator. Over SSH with a key it fails.

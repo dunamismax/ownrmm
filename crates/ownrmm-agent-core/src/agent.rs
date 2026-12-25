@@ -77,7 +77,7 @@ use crate::uninstall::{
     LocalUninstallAction, LocalUninstallRequest, PendingRemoteUninstall, SendUninstallReportArgs,
     UninstallMissingReceiptReason, UninstallReportOutcome, generate_report_id, send_report_and_wait_ack,
 };
-use crate::update::{FetchOrder, Moment, Own, UpdateEngine};
+use crate::update::{FetchOrder, Moment, Own, Stage, UpdateEngine};
 use crate::ws::{WsError, WsMessage, WsStream};
 
 /// Maximum `error` frames sent to a peer within one 60-second rolling window before closing `4400`
@@ -1538,8 +1538,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 let wake = self.patch_engine.next_wake_mono_ms(now, false, &self.config.patch);
                 slice = slice.min(wake.saturating_sub(now).max(1));
             }
-            if self.updates.is_working() {
-                slice = slice.min(self.config.poll_slice_ms.max(1));
+            if let Some(update_ms) = self.updates.looks_again_in(self.config.poll_slice_ms) {
+                slice = slice.min(update_ms.max(1));
             }
             driver.wait_ms(slice.max(1));
         }
@@ -1770,6 +1770,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 if let TransportError::Tls(cause) = err {
                     driver.log().record(LogEvent::TlsFailure(cause));
                 }
+                if err.came_after_tls() {
+                    self.updates.has_come(Stage::Reached, driver.awake_ms());
+                }
                 let ending = err.to_connection_ending();
                 if matches!(ending, ConnectionEnding::CloseCode(close::REVOKED)) {
                     self.handle_revoked(driver);
@@ -1784,6 +1787,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         // PR-105: record authentication timestamp so backoff resets after 60 s authenticated.
         let auth_mono_ms = driver.mono_clock().now_ms();
         self.backoff.note_authenticated(auth_mono_ms);
+        self.updates.has_come(Stage::Welcomed, driver.awake_ms());
         driver.log().record(LogEvent::ChannelAuthenticated {
             session_id: opened.welcome.session_id.clone(),
             heartbeat_interval_s: opened.welcome.heartbeat_interval_s,
@@ -2631,7 +2635,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
                             if matches!(framed.frame, ServerFrame::HeartbeatAck(_)) {
                                 acknowledged_ms = Some(frame_mono);
-                                self.updates.on_heartbeat_acknowledged();
+                                self.updates.on_heartbeat_acknowledged(driver.awake_ms());
                             }
                             let Some(framed) = self.held.hold(framed, &self.updates) else { continue };
                             if let Some(ending) = self.handle_server_frame(

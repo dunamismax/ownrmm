@@ -162,7 +162,7 @@ cargo build --release --locked -p ownrmm-agent
 
 ## Test
 
-`lifecycle.ps1` takes a package and a newer one through 69 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
+`lifecycle.ps1` takes a package and a newer one through 73 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. The four `update-*` cases replace the installed agent the way it replaces itself, and take a bad one back ([self-update.md](../../../docs/spec/self-update.md)). `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
 
 ```powershell
 $env:OWNRMM_PROOF_MACHINE = '1'

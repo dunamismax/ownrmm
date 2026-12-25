@@ -75,7 +75,7 @@ const SESSION_MANAGER: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager
 const SCHEDULED: &str = "PendingFileRenameOperations";
 
 /// Protects the program itself. Every user may run it.
-const SDDL_PROGRAM_FILE: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)";
+pub(super) const SDDL_PROGRAM_FILE: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;GRGX;;;BU)";
 
 /// A refusal, and for something that could not be deleted what stood in the way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -798,7 +798,7 @@ pub(super) fn log_refusal(refusal: Refusal) {
 }
 
 /// Writes one event to the Application log. Setup does not fail for a log that cannot be written.
-fn log_event(kind: REPORT_EVENT_TYPE, id: u32, message: &str) {
+pub(super) fn log_event(kind: REPORT_EVENT_TYPE, id: u32, message: &str) {
     let (Ok(source), Ok(text)) = (to_wide_null(EVENT_SOURCE), to_wide_null(message)) else { return };
     // SAFETY: `source` is NUL-terminated and a null server name means this machine.
     let log = unsafe { RegisterEventSourceW(ptr::null(), source.as_ptr()) };

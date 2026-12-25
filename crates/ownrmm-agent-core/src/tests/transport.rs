@@ -1169,7 +1169,36 @@ fn q_47_pr_101_metered_networks_defer_bulk_transfers_and_a_release_is_whole_or_g
     assert_eq!(err2, TransportError::GivenUp);
     h2.join().expect("h2");
 
-    // 4) Tampered byte in release fails ReleaseIntegrityMismatch (PR-101).
+    // 4) A server that is full names its wait, and nothing is written (UP-7).
+    for (status, header, retry_after_s) in
+        [("503 Service Unavailable", "Retry-After: 40\r\n", Some(40)), ("429 Too Many Requests", "", None)]
+    {
+        let (addr, handle) = spawn_one_shot_tls(cert.server_config(), move |mut stream| {
+            let _ = read_http_request(&mut stream);
+            let _ = stream.write_all(format!("HTTP/1.1 {status}\r\n{header}Content-Length: 0\r\n\r\n").as_bytes());
+            let _ = stream.flush();
+        });
+        let cfg = make_config(addr, ca.cert_der.clone(), TlsPinSet::empty(), FakeWallClock::new(BASE_UNIX_MS));
+        let mut nothing = Vec::new();
+        let full = download_release(&cfg, &expected_sha, payload.len() as u64, &mut nothing, || false);
+        assert_eq!(full, Err(TransportError::RateLimited { retry_after_s }), "{status}");
+        assert!(nothing.is_empty());
+        handle.join().expect("the server");
+    }
+
+    // A page of somebody in between is no such answer.
+    let (addr, handle) = spawn_one_shot_tls(cert.server_config(), move |mut stream| {
+        let _ = read_http_request(&mut stream);
+        let head = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/html\r\nContent-Length: 6\r\n\r\n";
+        let _ = stream.write_all(format!("{head}<html>").as_bytes());
+        let _ = stream.flush();
+    });
+    let cfg = make_config(addr, ca.cert_der.clone(), TlsPinSet::empty(), FakeWallClock::new(BASE_UNIX_MS));
+    let page = download_release(&cfg, &expected_sha, payload.len() as u64, &mut Vec::new(), || false);
+    assert_eq!(page, Err(TransportError::CaptivePortal { status: 503 }));
+    handle.join().expect("the server");
+
+    // 5) Tampered byte in release fails ReleaseIntegrityMismatch (PR-101).
     let mut tampered = payload.clone();
     tampered[0] ^= 0xff;
     let (addr3, h3) = spawn_one_shot_tls(cert.server_config(), move |mut stream| {

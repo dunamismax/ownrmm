@@ -26,3 +26,4 @@ mod trust;
 mod uninstall;
 mod update;
 mod update_hostile;
+mod update_recovery;
