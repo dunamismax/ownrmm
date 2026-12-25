@@ -2,6 +2,7 @@
 
 use ownrmm_proto::encoding::{Sha256Hex, Version};
 use ownrmm_proto::manifest::{ReleaseManifest, verify_manifest};
+use ownrmm_proto::release_files::signer_line;
 
 use super::*;
 
@@ -231,7 +232,111 @@ fn pr_99_a_release_key_is_never_used_on_a_pc_with_the_agent() {
     let end = release::sign(&mut screen, &around, &keys, &path);
     assert!(matches!(end, Err(End::Cannot(problem)) if problem.contains("never used on such a PC")));
     assert_eq!(manifest_beside(&path), None);
-    for command in [&["release", "new-key", "x"][..], &["release", "sign", "x", "y"][..]] {
+    for command in [
+        &["release", "new-key", "x"][..],
+        &["release", "check-key", "x"][..],
+        &["release", "sign", "x", "y"][..],
+        &["release", "sign-files", "x", "y", "z"][..],
+    ] {
         assert_eq!(Command::read(command).expect("a command").key_use(), Some(KeyUse::Release));
     }
+    assert!(Command::read(&["release", "sign-files", "x"]).is_none());
+}
+
+/// Asks OpenSSH's own program, as an administrator does with the guide. Every system that tests this has it.
+fn openssh_says(folder: &std::path::Path, keys: &str) -> bool {
+    let signers = folder.join("signers");
+    fs::write(&signers, format!("{keys}\n")).expect("a file");
+    let mut child = std::process::Command::new("ssh-keygen")
+        .args(["-Y", "verify", "-I", "ownrmm-release", "-n", "ownrmm.v1.release-files", "-f"])
+        .arg(&signers)
+        .arg("-s")
+        .arg(folder.join("SHA256SUMS.sig"))
+        .stdin(fs::File::open(folder.join("SHA256SUMS")).expect("a list"))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("ssh-keygen is here");
+    child.wait().expect("it ends").success()
+}
+
+#[test]
+fn up_42_a_signed_list_is_one_that_openssh_accepts_and_no_other() {
+    let (folder, keys, path) = with_key(&program([0x64, 0x86]));
+    let package = path.with_file_name("ownrmm-agent-x64.msi");
+    fs::write(&package, b"a package").expect("a file");
+    let paths = [path.clone(), package.clone()];
+    let mut screen = Scripted::new([Does::Types("1.6"), Does::Types("1.6.0"), Does::Hides(PASSPHRASE)]);
+    release::sign_files(&mut screen, &AROUND, &keys, &paths).expect("signed");
+
+    let list = fs::read_to_string(folder.0.join("SHA256SUMS")).expect("a list");
+    let expected = format!(
+        "# OwnRMM 1.6.0\n{}  ownrmm-agent-x64.msi\n{}  ownrmm-agent.exe\n",
+        Sha256Hex::of(b"a package"),
+        Sha256Hex::of(&program([0x64, 0x86]))
+    );
+    assert_eq!(list, expected);
+    for line in list.lines() {
+        assert!(screen.text().contains(line), "{line} was not shown");
+    }
+    assert!(screen.text().contains(&Sha256Hex::of(list.as_bytes()).to_string()), "the one sum to compare");
+
+    let (own, other) = (key(KeyFamily::Release, 1).public_key(), signer_line(&key(KeyFamily::Release, 2).public_key()));
+    assert!(openssh_says(&folder.0, &signer_line(&own)));
+    assert!(openssh_says(&folder.0, &format!("{other}\n{}", signer_line(&own))));
+    assert!(!openssh_says(&folder.0, &other), "another key");
+    fs::write(folder.0.join("SHA256SUMS"), list.replace("1.6.0", "1.6.1")).expect("a list");
+    assert!(!openssh_says(&folder.0, &signer_line(&own)), "a changed list");
+
+    // Nothing is written over.
+    let again = release::sign_files(&mut Scripted::new([]), &AROUND, &keys, &paths);
+    assert!(matches!(again, Err(End::Cannot(problem)) if problem.contains("never writes over")));
+}
+
+#[test]
+fn up_42_nothing_is_listed_that_is_for_a_lab_or_lies_elsewhere_or_has_an_odd_name() {
+    let (folder, keys, path) = with_key(&program([0x64, 0x86]));
+    let refused = |paths: &[PathBuf], words: &str| {
+        let end = release::sign_files(&mut Scripted::new([]), &AROUND, &keys, paths);
+        assert!(matches!(&end, Err(End::Cannot(problem)) if problem.contains(words)), "{words}: {end:?}");
+        assert!(!folder.0.join("SHA256SUMS").exists() && !folder.0.join("SHA256SUMS.sig").exists());
+    };
+    refused(&[path.clone(), keys.join("release-key.json")], "one folder");
+    refused(&[path.with_file_name("missing.msi")], "cannot be read");
+    let odd = path.with_file_name("a package.msi");
+    fs::write(&odd, b"x").expect("a file");
+    refused(&[odd], "cannot stand in the list");
+    let lab = path.with_file_name("lab.exe");
+    fs::write(&lab, ownrmm_proto::manifest::DEV_RELEASE_KEY_NOTICE).expect("a file");
+    refused(&[path.clone(), lab], "not for release");
+    refused(&vec![path.clone(); 33], "32 files");
+    // The same file twice, after the version.
+    let twice = release::sign_files(&mut Scripted::new([Does::Types("1.6.0")]), &AROUND, &keys, &[path.clone(), path]);
+    assert!(matches!(twice, Err(End::Cannot(problem)) if problem.contains("twice")));
+}
+
+#[test]
+fn q_27_a_copy_of_a_release_key_can_be_tried_and_signs_nothing() {
+    let (folder, keys, _path) = with_key(b"");
+    let try_it = |does: Vec<Does>| {
+        let mut screen = Scripted::new(does);
+        (release::check_key(&mut screen, &AROUND, &keys), screen.text())
+    };
+    let (end, shown) = try_it(vec![Does::Hides("not the passphrase"), Does::Hides(PASSPHRASE)]);
+    assert_eq!(end, Ok(()));
+    let public = key(KeyFamily::Release, 1).public_key();
+    assert!(shown.contains("This copy is good") && shown.contains(&public.key_id()));
+    assert!(shown.contains(&signer_line(&public)));
+    assert_eq!(try_it(vec![Does::Hides("")]).0, Err(End::Nothing));
+
+    // One character of the secret is another one, as after years in a drawer.
+    let key_path = keys.join("release-key.json");
+    let text = fs::read_to_string(&key_path).expect("a key");
+    let at = text.find("\"sealed\":\"").expect("the secret") + 12;
+    let other = if text.as_bytes()[at] == b'A' { "B" } else { "A" };
+    fs::write(&key_path, format!("{}{other}{}", &text[..at], &text[at + 1..])).expect("a key");
+    let (end, shown) = try_it(vec![Does::Hides(PASSPHRASE); 3]);
+    assert!(matches!(end, Err(End::Cannot(_))));
+    assert!(!shown.contains("This copy is good"));
+    assert_eq!(fs::read_dir(&folder.0).expect("a folder").count(), 2, "nothing was written");
 }

@@ -1,7 +1,8 @@
-//! What the owner does with a release key (`PR-97` to `PR-99`; Q-9, Q-27): make one, and sign a new version of the agent.
+//! What the owner does with a release key (`PR-97` to `PR-99`, `UP-42`; Q-9, Q-27, Q-177): make one, try a copy of it, sign a
+//! new version of the agent, and sign the list of the files that people download.
 //!
 //! It runs on a machine that is offline. Nothing here asks a network, a server or a database, and nothing here gives a
-//! signature away: the manifest is a file beside the program.
+//! signature away: each is a file beside what was signed.
 
 use std::fs::File;
 use std::io::Read as _;
@@ -14,6 +15,9 @@ use ownrmm_proto::limits::RELEASE_FILE_BYTES;
 use ownrmm_proto::manifest::{
     DEV_RELEASE_KEY_ID, DEV_RELEASE_KEY_NOTICE, ReleaseManifest, is_key_id, sign_manifest, trusted_release_keys,
     verify_manifest,
+};
+use ownrmm_proto::release_files::{
+    LIST_NAME, LISTED_FILES, SIGNATURE_ENDING, is_listed_name, list_text, sign_list, signer_line,
 };
 use ownrmm_proto::update::MANIFEST_RETIRED_KEYS;
 
@@ -73,11 +77,27 @@ pub fn show_key(screen: &mut dyn Screen, folder: &Path) -> Result<(), End> {
     print_public_half(screen, &key_file(folder)?)
 }
 
+/// `ownrmm-cli release check-key <folder>`: whether this copy of the key and this passphrase still are a key. It signs
+/// nothing.
+pub fn check_key(screen: &mut dyn Screen, around: &Surroundings, folder: &Path) -> Result<(), End> {
+    let file = key_file(folder)?;
+    screen.print("A copy that is damaged and a wrong passphrase look the same here.")?;
+    let question = "Type the release key's passphrase to try this copy (Enter alone: stop): ";
+    // Whatever opens also fits the public half that the file names, which the agents hold: `KeyFile::open`.
+    if open_key(screen, &file, question, &|| still_allowed(around))?.is_none() {
+        return Err(End::Nothing);
+    }
+    screen.print("This copy is good, and so is the passphrase. Nothing was signed.")?;
+    print_public_half(screen, &file)
+}
+
 fn print_public_half(screen: &mut dyn Screen, file: &KeyFile) -> Result<(), End> {
     let key = file.public_key();
     screen.print("Its public half, which goes into the agent. It is no secret.")?;
     screen.print(&format!("  Public key  {}", b64_encode(&key.to_bytes())))?;
     screen.print(&format!("  Identifier  {}", key.key_id()))?;
+    screen.print("The same key in a line for ssh-keygen, with which people check a download:")?;
+    screen.print(&signer_line(key))?;
     Ok(())
 }
 
@@ -100,15 +120,32 @@ fn target_of(program: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Reads the program, and never more of it than a release may have.
+/// Reads a file of the release, and never more of it than an agent may have.
 fn read_program(path: &Path) -> Result<Vec<u8>, End> {
     let problem = |error: std::io::Error| format!("{} cannot be read: {}.", path.display(), error.kind());
     let mut program = Vec::new();
     File::open(path).and_then(|file| file.take(RELEASE_FILE_BYTES + 1).read_to_end(&mut program)).map_err(problem)?;
     if program.len() as u64 > RELEASE_FILE_BYTES {
-        return Err(format!("{} is larger than an agent may be ({RELEASE_FILE_BYTES} bytes).", path.display()).into());
+        return Err(format!(
+            "{} is larger than a file of a release may be ({RELEASE_FILE_BYTES} bytes).",
+            path.display()
+        )
+        .into());
     }
     Ok(program)
+}
+
+/// The seed of the development key is public. A program that trusts it is for a lab, and nothing but that key itself signs it.
+fn refuse_lab_program(path: &Path, program: &[u8], own: &str) -> Result<(), End> {
+    let notice = DEV_RELEASE_KEY_NOTICE.as_bytes();
+    if own != DEV_RELEASE_KEY_ID && program.windows(notice.len()).any(|piece| piece == notice) {
+        return Err(format!(
+            "{} trusts the development release key, which anybody can sign with. It is not for release. Nothing was signed.",
+            path.display()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn ask_version(screen: &mut dyn Screen, question: &str, if_empty: Option<Version>) -> Result<Version, End> {
@@ -157,18 +194,7 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, folder: &Path, progr
     let target = target_of(&program)
         .ok_or_else(|| format!("{} is no Windows program for x64 or ARM64.", program_path.display()))?;
 
-    // The seed of that key is public. A program that trusts it is for a lab, and nothing but that key itself signs it.
-    let holds_notice = || {
-        let notice = DEV_RELEASE_KEY_NOTICE.as_bytes();
-        program.windows(notice.len()).any(|piece| piece == notice)
-    };
-    if own != DEV_RELEASE_KEY_ID && holds_notice() {
-        return Err(format!(
-            "{} trusts the development release key, which anybody can sign with. It is not for release. Nothing was signed.",
-            program_path.display()
-        )
-        .into());
-    }
+    refuse_lab_program(program_path, &program, &own)?;
 
     let version = ask_version(screen, "The version of this program: ", None)?;
     let min_version = loop {
@@ -207,6 +233,67 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, folder: &Path, progr
     create(&manifest_path, &text)?;
     show(screen, &[Row::after("Signed: ", manifest_path.display().to_string())])?;
     screen.print("It is no secret, and good from any server. A signed version cannot be called back.")?;
+    Ok(())
+}
+
+/// `ownrmm-cli release sign-files <folder> <file>...`: the list of what people download, with its SHA-256 sums (`UP-42`).
+pub fn sign_files(screen: &mut dyn Screen, around: &Surroundings, folder: &Path, paths: &[PathBuf]) -> Result<(), End> {
+    let file = key_file(folder)?;
+    let own = file.public_key().key_id();
+    let beside = paths.first().and_then(|path| path.parent()).ok_or("Name the files of the release.")?;
+    if paths.iter().any(|path| path.parent() != Some(beside)) {
+        return Err("The files have to lie in one folder, where the list is written too.".into());
+    }
+    let list_path = beside.join(LIST_NAME);
+    let signature_path = beside.join(format!("{LIST_NAME}{SIGNATURE_ENDING}"));
+    for path in [&list_path, &signature_path] {
+        if path.exists() {
+            return Err(format!("{} is there already, and this tool never writes over it.", path.display()).into());
+        }
+    }
+    if paths.len() > LISTED_FILES {
+        return Err(format!("A list has {LISTED_FILES} files at most.").into());
+    }
+    let mut files = Vec::with_capacity(paths.len());
+    for path in paths {
+        let name = path.file_name().and_then(|name| name.to_str()).filter(|name| is_listed_name(name));
+        let name = name.ok_or_else(|| {
+            format!(
+                "{} cannot stand in the list: its name has to be of letters, digits, '.', '-' and '_'.",
+                path.display()
+            )
+        })?;
+        let bytes = read_program(path)?;
+        // This tool itself holds the notice as text, because it looks for it.
+        if name != "ownrmm-cli.exe" {
+            refuse_lab_program(path, &bytes, &own)?;
+        }
+        files.push((name.to_owned(), Sha256Hex::of(&bytes)));
+    }
+    let version = ask_version(screen, "The version of this release: ", None)?;
+    let list = list_text(version, &files).map_err(|_| "A file was named twice. Nothing was signed.")?;
+
+    let mut rows = vec![Row::own(""), Row::own("The list, whole:")];
+    rows.extend(list.lines().map(|line| Row::own(format!("  {line}"))));
+    rows.push(Row::own(""));
+    rows.push(Row::own(format!("  The list's own SHA-256  {}", Sha256Hex::of(list.as_bytes()))));
+    rows.push(Row::own(format!("  Signed with             {own}{}", known(&own))));
+    rows.push(Row::own(""));
+    rows.push(Row::own("Whoever checks a download believes this list. Its own SHA-256 is the one that the comparison"));
+    rows.push(Row::own("of the builds named: compare all of it. It stands for every line above."));
+    show_and_wait(screen, &rows)?;
+    let question = "Type the release key's passphrase to sign this list (Enter alone: stop): ";
+    let Some(key) = open_key(screen, &file, question, &|| still_allowed(around))? else {
+        return Err(End::Nothing);
+    };
+    let signature = sign_list(&key, &list).map_err(|_| "The list cannot be signed as it is.")?;
+    drop(key);
+    // `create` ends each file with the line break that both texts have already.
+    create(&list_path, list.trim_end())?;
+    create(&signature_path, signature.trim_end())?;
+    show(screen, &[Row::after("Signed: ", list_path.display().to_string())])?;
+    show(screen, &[Row::after("Its signature: ", signature_path.display().to_string())])?;
+    screen.print("Neither is a secret. Publish both beside the files.")?;
     Ok(())
 }
 

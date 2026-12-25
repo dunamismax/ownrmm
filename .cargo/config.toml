@@ -8,11 +8,16 @@
 # (scripts/pe-imports.sh --no-c-runtime). An environment that sets RUSTFLAGS
 # replaces these flags: scripts/ci-agent-build.sh does that once, on purpose,
 # to build the executable that check must fail on.
+#
+# /Brepro makes the linker write a hash of the program where it would write the
+# time of the build. Without it no two builds are the same file, and nobody
+# could compare what CI built with a build of their own (TM-46,
+# docs/release-signing.md).
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/Brepro"]
 
 [target.aarch64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/Brepro"]
 
 # Developers' Macs only: nothing that ships is built there. By default Cargo
 # keeps every object file on macOS because the debug information stays in them.

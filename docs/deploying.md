@@ -18,13 +18,41 @@ How an administrator brings the agent onto Windows PCs: one PC, many PCs through
 
 ## Check the package first
 
-**The package is not code-signed,** and neither is the program in it (D-22). Windows cannot tell you who made it. Its SHA-256 is all you have, so compare it once, before the first PC, on a PC you trust:
+**The package is not code-signed,** and neither is the program in it (D-22). Windows cannot tell you who made it. Its SHA-256 is all you have, so check it once, before the first PC, on a PC you trust:
 
 ```powershell
 Get-FileHash .\ownrmm-agent-x64.msi, .\install-agent.ps1, .\write-input.ps1
 ```
 
-**Compare it with a sum from another place than the file.** A list that lies beside the package proves nothing, because whoever changed one could change the other. Until there is a release, take the sums from the log of the CI run that built the package, step **Build the installer package and check it**, on the project's page at GitHub. Take a run that passed as a whole, and look at its commit.
+**Compare it with a sum from another place than the file.** A list that lies beside the package proves nothing by itself, because whoever changed one could change the other. What counts is who has signed the list.
+
+### From the first release on: a signed list
+
+There is no release yet, so this is how it will be. Beside the files lie `SHA256SUMS`, the list of their sums, and `SHA256SUMS.sig`. The owner of the project signs the list on a computer that is never online ([how](release-signing.md)). `ssh-keygen` checks it. That program comes with Windows 10, 11 and Server 2019 and is signed by Microsoft, so you need nothing of ours for this. It has to be of version 8.1 or later (`ssh -V`); the PCs that we tried with current updates had 9.5. If it is missing, it is Windows' optional feature **OpenSSH Client**. One check on one PC is enough for all.
+
+1. Write the project's keys into the file `ownrmm-keys.txt` in your own user folder (`%USERPROFILE%`), once, and keep it. **Not into the folder with the download:** what lies there comes from whoever made the download. One line is one key:
+
+   ```text
+   ownrmm-release ssh-ed25519 <a key>
+   ```
+
+   **There is no key yet.** They will stand here. Take them from this page at GitHub, not from a file beside the package. Then compare them with another place where the project shows them. **Look at this page again before each check,** and take out what it no longer shows: whoever has stolen a key can sign a false list, and your file would still call it good.
+2. In the folder with the files, in PowerShell. Type the first line as it stands, with the whole path: a download can bring a false `ssh-keygen` of its own, and `cmd` would take that one. It is a line for `cmd` because PowerShell changes the bytes of what it hands on:
+
+   ```powershell
+   cmd /c "%SystemRoot%\System32\OpenSSH\ssh-keygen.exe -Y verify -f ""%USERPROFILE%\ownrmm-keys.txt"" -I ownrmm-release -n ownrmm.v1.release-files -s SHA256SUMS.sig < SHA256SUMS"
+   Get-Content SHA256SUMS -TotalCount 1
+   Get-Content SHA256SUMS | Select-Object -Skip 1 | ForEach-Object { $sum, $name = $_ -split '  '; if (-not (Test-Path $name)) { "not here   $name" } elseif ((Get-FileHash $name).Hash -eq $sum) { "same       $name" } else { "DIFFERENT  $name" } }
+   ```
+
+3. **All three have to be right:**
+   - The first line of the answer is `Good "ownrmm.v1.release-files" signature for ownrmm-release`. If it says anything else, such as `Could not verify signature`, or nothing, stop. Install nothing.
+   - The second line has the version that you want, like `# OwnRMM 1.4.0`. An old list with old packages is genuine too.
+   - The package and both scripts are `same`. A file that you did not download is `not here`. **What the list does not name was signed by nobody.**
+
+### Until then: the log of the build
+
+Take the sums from the log of the CI run that built the package, step **Build the installer package and check it**, on the project's page at GitHub. Take a run that passed as a whole, and look at its commit.
 
 **That shows a change after the build, and no more.** Whoever controls the project's CI or its account at GitHub controls the package and the log. If you do not want to trust them, [build the package yourself](../installer/windows/msi/README.md#build) from the source that you have read.
 

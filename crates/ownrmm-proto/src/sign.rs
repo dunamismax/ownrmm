@@ -1,12 +1,14 @@
 //! Signatures and envelopes: `docs/spec/protocol.md`, section 4.
 //!
 //! Every signature is pure Ed25519 over `purpose || 0x00 || payload` (PR-21), verified strictly (PR-20), by
-//! a verifier written for one purpose (PR-24), with a key of the one family that purpose belongs to (PR-26).
+//! a verifier written for one purpose (PR-24), with a key of the one family that purpose belongs to (PR-26). The one
+//! exception in form is a file that people check with OpenSSH's own tool (`UP-42`).
 
 use std::fmt;
 
 use ed25519_dalek::Signer as _;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha512};
 
 use crate::encoding::{Bytes, FixedBytes, hex_encode, sha256};
 
@@ -19,6 +21,9 @@ pub enum Purpose {
     Handshake,
     /// `ownrmm.v1.release-manifest`: the owner's release key vouches for an agent release.
     ReleaseManifest,
+    /// `ownrmm.v1.release-files`: the owner's release key vouches for the files that people download (`UP-42`). It has
+    /// OpenSSH's form and is no envelope: [`SigningKey::sign_file`].
+    ReleaseFiles,
     /// `ownrmm.v1.script`: an operator allows one run of one script on one PC (`SI-15`).
     Script,
     /// `ownrmm.v1.withdrawal`: an operator takes such a statement back (`SI-21`).
@@ -35,10 +40,11 @@ pub enum Purpose {
 
 impl Purpose {
     /// Every purpose of v1.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Enroll,
         Self::Handshake,
         Self::ReleaseManifest,
+        Self::ReleaseFiles,
         Self::Script,
         Self::Withdrawal,
         Self::Protection,
@@ -53,6 +59,7 @@ impl Purpose {
             Self::Enroll => "ownrmm.v1.enroll",
             Self::Handshake => "ownrmm.v1.handshake",
             Self::ReleaseManifest => "ownrmm.v1.release-manifest",
+            Self::ReleaseFiles => "ownrmm.v1.release-files",
             Self::Script => "ownrmm.v1.script",
             Self::Withdrawal => "ownrmm.v1.withdrawal",
             Self::Protection => "ownrmm.v1.protection",
@@ -66,7 +73,7 @@ impl Purpose {
     pub const fn family(self) -> KeyFamily {
         match self {
             Self::Enroll | Self::Handshake => KeyFamily::Device,
-            Self::ReleaseManifest => KeyFamily::Release,
+            Self::ReleaseManifest | Self::ReleaseFiles => KeyFamily::Release,
             Self::Script | Self::Withdrawal | Self::Protection => KeyFamily::Operator,
             Self::OperatorKeys | Self::TrustChange => KeyFamily::TenantRoot,
         }
@@ -126,6 +133,27 @@ fn signed_message(purpose: Purpose, payload: &[u8]) -> Vec<u8> {
     message
 }
 
+/// Appends `bytes` with their length before them, as RFC 4251, section 5, writes a string.
+pub(crate) fn push_ssh_string(into: &mut Vec<u8>, bytes: &[u8]) {
+    // Every caller passes a fixed text, a key, a hash or a signature.
+    into.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
+    into.extend_from_slice(bytes);
+}
+
+/// The hash that [`SigningKey::sign_file`] uses, by its name in OpenSSH.
+pub(crate) const SSH_HASH: &str = "sha512";
+
+/// What a signature over a file covers, as OpenSSH's `PROTOCOL.sshsig`, section 3, lays it down. The purpose stands in it as
+/// the namespace. It begins with `SSHSIG` and every other signed message with `ownrmm.v1.`, so neither is ever the other.
+fn ssh_signed_message(purpose: Purpose, file: &[u8]) -> Vec<u8> {
+    let mut message = b"SSHSIG".to_vec();
+    push_ssh_string(&mut message, purpose.as_str().as_bytes());
+    push_ssh_string(&mut message, b"");
+    push_ssh_string(&mut message, SSH_HASH.as_bytes());
+    push_ssh_string(&mut message, &Sha512::digest(file));
+    message
+}
+
 /// A private key. It is made from 32 bytes that the caller takes from a cryptographic random source: this
 /// crate is pure and reaches no random source of its own. The key is wiped from memory when dropped.
 pub struct SigningKey {
@@ -158,8 +186,24 @@ impl SigningKey {
         Ok(self.sign_bare(&signed_message(purpose, payload)))
     }
 
-    /// Signs exactly `message`, with no purpose in front. Only [`Self::sign`] and the RFC 8032 vectors use it:
-    /// nothing in OwnRMM is ever signed bare (PR-21).
+    /// Signs a whole file so that OpenSSH's `ssh-keygen -Y verify` can check it, which Windows brings along (`UP-42`).
+    ///
+    /// # Errors
+    ///
+    /// [`SignatureError::WrongPurpose`] for every purpose but [`Purpose::ReleaseFiles`], and
+    /// [`SignatureError::WrongKeyFamily`] when this key's family does not sign it (PR-26).
+    pub fn sign_file(&self, purpose: Purpose, file: &[u8]) -> Result<[u8; 64], SignatureError> {
+        if purpose != Purpose::ReleaseFiles {
+            return Err(SignatureError::WrongPurpose);
+        }
+        if purpose.family() != self.family {
+            return Err(SignatureError::WrongKeyFamily);
+        }
+        Ok(self.sign_bare(&ssh_signed_message(purpose, file)))
+    }
+
+    /// Signs exactly `message`, with no purpose in front. Only [`Self::sign`], [`Self::sign_file`], which put it in, and the
+    /// RFC 8032 vectors use it: nothing in OwnRMM is ever signed bare (PR-21).
     fn sign_bare(&self, message: &[u8]) -> [u8; 64] {
         self.inner.sign(message).to_bytes()
     }
@@ -229,6 +273,21 @@ impl PublicKey {
             return Err(SignatureError::WrongKeyFamily);
         }
         self.verify_bare(&signed_message(purpose, payload), signature)
+    }
+
+    /// Verifies what [`SigningKey::sign_file`] made, strictly (PR-20).
+    ///
+    /// # Errors
+    ///
+    /// As [`SigningKey::sign_file`], and [`SignatureError::BadSignature`] when the signature does not verify.
+    pub fn verify_file(&self, purpose: Purpose, file: &[u8], signature: &[u8; 64]) -> Result<(), SignatureError> {
+        if purpose != Purpose::ReleaseFiles {
+            return Err(SignatureError::WrongPurpose);
+        }
+        if purpose.family() != self.family {
+            return Err(SignatureError::WrongKeyFamily);
+        }
+        self.verify_bare(&ssh_signed_message(purpose, file), signature)
     }
 
     /// Verifies a signature over exactly `message`, strictly. See [`SigningKey::sign_bare`].

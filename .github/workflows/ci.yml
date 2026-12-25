@@ -109,6 +109,9 @@ jobs:
       - name: Test the Windows lab helper offline
         run: ./scripts/test-lab-windows.sh
 
+      - name: Test the comparison of a release with an own build, offline
+        run: ./scripts/test-compare-release.sh
+
       - name: Test what keeps a developer's target folder small
         run: ./scripts/test-trim-target.sh
 
@@ -422,8 +425,7 @@ jobs:
           $newer = $text -replace 'const AGENT_VERSION: Version = Version::new\(\d+, \d+, \d+\);', 'const AGENT_VERSION: Version = Version::new(200, 0, 0);'
           if ($newer -eq $text) { throw 'The version is not where it was.' }
           [System.IO.File]::WriteAllText("$PWD\$main", $newer)
-          cargo build --release --locked -p ownrmm-agent --target $env:TARGET
-          if ($LASTEXITCODE) { exit 1 }
+          .\scripts\agent-build.ps1 -Target $env:TARGET
           Copy-Item "target\$env:TARGET\release\ownrmm-agent.exe" packages\newer.exe
           .\installer\windows\msi\build.ps1 -Exe packages\newer.exe -Architecture $env:PACKAGE -Version 200.0.0 -Out packages\again\newer.msi
 

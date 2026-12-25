@@ -15,6 +15,32 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.5a1`)
+
+**2026-12-25 · Track W · Closed `P3.2b4 · Decide in the console`.** Nothing ran on Windows.
+
+- A new page *Updates* shows what Windows offers the PCs of a tenant. An operator approves, holds or declines an update for a PC, a tag, a ring, a site, a tenant or all tenants, and sees first what that does and which PCs it does not reach. Rings, kinds, maintenance windows and restarts are a policy beside Defender's. Each PC has an Updates tab. **The console says everywhere that nothing installs yet.**
+- An approval names how far it reaches. The server proposes the limit that most PCs report, and the console warns of one that a single PC reports. After any change by somebody else it asks for a fresh preview.
+- An independent reader found no critical and 9 major faults; all are corrected and were looked at again. The last, minor corrections were tested and not read again.
+- The preview of a tag's end now says how many decisions about updates end with it.
+- Gate on a Mac, on a copy of `65cd622` with only this step's files: 2,012 workspace tests passed, 0 failed, 12 ignored; 325 of `ownrmm-proto` with all features; 219 web tests; in Chromium 99 without a server and 114 with the real server, 0 failed; clippy, the Windows clippy check, the workspace rules, the stored queries and `types.ts` pass. All five browsers ran before that on `d2b9fd6`, with 495 and 570 passed and 0 failed; nothing under `web/` has changed on `main` since. `Deploy: N/A`, until the server's next one. **Next:** `P3.2b5`, when its tracks are free.
+
+## `P4.5a1` closed on 2026-12-25
+
+Split from `P4.5`, whose two criteria stay open there.
+
+- [x] **P4.5a1 · Prepare the release signing** · Track O, S · Depends on: P4.5b (closed), P4.5d2 (closed)
+  - Spec: [self-update.md](spec/self-update.md) (UP-42, UP-43); TM-42, TM-43, TM-46; PR-97 to PR-99; Q-9, Q-27, Q-177.
+  - [x] Two builds of one commit for x64 in different places are the same file, and a script says whether CI's are.
+  - [x] The guide for the owner, with its commands run with throwaway keys.
+  - [x] A signed list of the packages' sums, which an administrator can check (Q-177).
+  - Evidence for the first: 2026-12-25, on the build VM: two builds with other folders, other crate folders and at other times gave one file, and a whole release (seven files, the package among them) twice the same. `compare-release.sh` ran for real against that VM, with a stand-in for CI's files; `scripts/test-compare-release.sh` has the substituted ones. Before, 24 bytes differed between two runs of CI, and 1,467,959 between two folders of one PC.
+  - Evidence for the second: [release-signing.md](release-signing.md), in a real terminal on Windows 11 and on a Mac. Installing Windows 10 without a network was not tried.
+  - Evidence for the third: `up_42_a_signed_list_is_one_that_openssh_accepts_and_no_other` with the real `ssh-keygen` on macOS and Windows; the guide's own lines on Windows 10 Pro and Windows 11, where a changed list, a foreign key and a missing key file were refused and a false `ssh-keygen` in the download was not taken.
+  - Evidence: gate on a Mac with PostgreSQL 18, on `a347c6d`: 2,063 Rust tests passed, 0 failed, 13 ignored; clippy, the Windows check, the workspace rules, the workflow rules and the scripts' own tests pass.
+  - **Remaining:** CI's own files against the build PC, after the landing.
+  - The notes of `P4.5` from `P0.5`, `P0.4`, `P4.5a`, `P4.5b` and `P4.5s` are done and were taken out there.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.5d2`)
 
 **2026-12-25 · Track A · Closed `P4.3b2 · Contain the terminal's processes`.** Nothing opens a terminal before `P4.3b`.

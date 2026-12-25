@@ -54,6 +54,7 @@ classify() {
     # sources and fails while an embedded file has no rule that names rust.
     docs/spec/multi-tenancy.md) echo "rust server" ;;                # crates/ownrmm-server/src/authz.rs
     docs/spec/remote-access-catalog.md) echo "rust server agent" ;;  # crates/ownrmm-policy/src/remote_access.rs
+    docs/deploying.md) echo rust ;;                                  # crates/ownrmm-proto/src/manifest.rs
     web/src/lib/api/types.ts) echo "rust server web" ;;              # crates/ownrmm-proto/src/api.rs
     web/scripts/lib/security-headers.js) echo "rust server web" ;;   # crates/ownrmm-server/src/headers.rs
     # A document a web test reads: it compares the design document's tables with
@@ -92,6 +93,8 @@ classify() {
     # The operator's tool is built whenever the Rust gate runs.
     scripts/ci-cli-build.sh) echo "rust ops" ;;
     scripts/pe-machine.sh | scripts/pe-imports.sh) echo "rust agent ops" ;;
+    # Windows' builds of the agent and of the tool.
+    scripts/agent-build.ps1) echo "rust agent ops" ;;
     # A Rust test reads it as well.
     scripts/agent-trusts-no-dev-key.sh) echo "rust agent ops" ;;
     # Installs the browsers for each job that runs browser tests.

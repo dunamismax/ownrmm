@@ -39,6 +39,7 @@ pub mod metrics;
 pub mod patch;
 pub mod policy;
 pub mod policy_report;
+pub mod release_files;
 pub mod remote_access;
 pub mod sign;
 pub mod terminal;

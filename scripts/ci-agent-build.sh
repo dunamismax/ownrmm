@@ -66,6 +66,14 @@ if [[ -n "$target" ]]; then
   build+=(--target "$target")
   out="$target_dir/$target/release"
 fi
+# On Windows the script builds that whoever compares CI's build with their own
+# runs as well (docs/release-signing.md). It takes one exact compiler.
+if [[ "$fixture" == no && "$host" == *-windows-* && "$target" == *-windows-* ]]; then
+  build=(powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/agent-build.ps1 -Target "$target")
+  # What ships is compiled from nothing. The cache may hold objects of an older
+  # compiler, and nothing would say so (UP-43).
+  rm -rf "$out" "$target_dir/release"
+fi
 cold=yes
 [[ ! -d "$out" ]] || cold=no
 exe="$out/ownrmm-agent"
@@ -159,4 +167,4 @@ if [[ "$windows" == yes ]]; then
   imports="${imports%,}"
 fi
 
-echo "agent-build target=$built_for host=$host cold=$cold build_seconds=$seconds size_bytes=$size run=$run cmake=$cmake nasm=$nasm clang=$clang imports=$imports"
+echo "agent-build target=$built_for host=$host cold=$cold build_seconds=$seconds size_bytes=$size sha256=$(sha256sum "$exe" | cut -d' ' -f1) run=$run cmake=$cmake nasm=$nasm clang=$clang imports=$imports"

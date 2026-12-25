@@ -57,7 +57,7 @@ Use `D-n`, [docs/decisions.md](docs/decisions.md), and `Q-n` defaults rather tha
     - **Rust (`crates/`, `Cargo.toml`, `Cargo.lock`, `clippy.toml`):** `cargo fmt --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked` (with a disposable `OWNRMM_TEST_DATABASE_URL`, `OWNRMM_TEST_DATABASE_REQUIRED=1` and `DATABASE_URL` unset); `./scripts/check-workspace.sh`; `./scripts/sqlx-prepare.sh --check` if SQL/migrations changed; `./scripts/check-windows-agent.sh` if `ownrmm-agent` or `ownrmm-agent-core` changed. Never mask exit codes with `| tail` without `pipefail`.
     - **Contracts (`crates/ownrmm-proto/`):** also `cargo clippy/test -p ownrmm-proto --all-targets --all-features --locked`, regenerate `web/src/lib/api/types.ts` ([§7](#7-commands)), run the web gate, fuzz changed decoders, and run the WebAuthn, signed-intent and update fixture `node` checks if fixtures/rules changed.
     - **Web (`web/`, `site/`):** `pnpm check && pnpm lint && pnpm test && pnpm build`, then `pnpm e2e --project chromium`. If `web/scripts/`, Playwright config, or `@server` tests changed, run `pnpm e2e:server` in all five projects.
-    - **Deploy & CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, plus the test script for any check changed (`test-check-workspace.sh`, `test-check-workflows.sh`, `test-pe-machine.sh`, `test-pe-imports.sh`, `test-ci-postgres-version.sh`, `test-ci-install-browsers.sh`, `test-lab-windows.sh`, `test-trim-target.sh`). New root files, directories, embedded Rust inputs, CI scripts, or `check-workflows.sh` inputs must have rules in `scripts/ci-filter.sh`. For Caddy fragment edits, build `site/` and run `deploy/site/try-fragment.sh`.
+    - **Deploy & CI (`deploy/`, `.github/`, `scripts/`, `installer/`):** `shellcheck scripts/*.sh deploy/*.sh deploy/site/*.sh`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, plus the test script for any check changed (`test-check-workspace.sh`, `test-check-workflows.sh`, `test-pe-machine.sh`, `test-pe-imports.sh`, `test-ci-postgres-version.sh`, `test-ci-install-browsers.sh`, `test-compare-release.sh`, `test-lab-windows.sh`, `test-trim-target.sh`). New root files, directories, embedded Rust inputs, CI scripts, or `check-workflows.sh` inputs must have rules in `scripts/ci-filter.sh`. For Caddy fragment edits, build `site/` and run `deploy/site/try-fragment.sh`.
     - **Docs/prose only (`BUILD.md`, `**/AGENTS.md`, `README.md`, `docs/`, `licenses/`):** no suite required, except `docs/spec/multi-tenancy.md` (`cargo test -p ownrmm-server --locked`) and `docs/design.md` (`pnpm test` in `web/`).
   - **Windows code is judged on Windows:** run `./scripts/check-windows-agent.sh` locally first. For fast native feedback use the [Windows development VM](crates/ownrmm-agent/AGENTS.md#native-windows-tests). Prove via CI Windows jobs and Windows 10/11/Server lab VMs before ticking done.
 - **Stage explicit paths (`git commit -- <paths>`)** — never `git add -A`. Verify `git status` shows no stray files, build outputs, secrets, or `artifacts/`. Messages: imperative summary + concise body naming the `BUILD.md` step; **zero AI attribution**.
@@ -135,6 +135,7 @@ actionlint
 ./scripts/test-ci-filter.sh && ./scripts/test-lab-windows.sh && ./scripts/test-trim-target.sh
 ./scripts/trim-target.pl --dry-run              # what it would delete from target/ (limit: 30 GB)
 ./scripts/test-pe-machine.sh && ./scripts/test-pe-imports.sh && ./scripts/test-ci-postgres-version.sh && ./scripts/test-ci-install-browsers.sh
+./scripts/test-compare-release.sh                  # whether CI built what the source says, offline (UP-43)
 ./scripts/agent-trusts-no-dev-key.sh --self-test   # an agent that ships must not trust the development release key
 git diff --name-only origin/main | ./scripts/ci-filter.sh
 gh run list --limit 3 && gh run view <run-id> --log-failed
@@ -145,12 +146,12 @@ gh run list --limit 3 && gh run view <run-id> --log-failed
 | Job | Filter condition | Runs |
 | --- | --- | --- |
 | Path filter | Always | `test-ci-filter.sh`, then `ci-filter.sh --last-pass` |
-| Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `check-workflows.sh`, script tests |
+| Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `check-workflows.sh`, script tests, the offline test of `compare-release.sh` |
 | Rust gate (Linux) | `rust` | `fmt`, clippy, workspace tests on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), `ownrmm-proto --all-features`, `sqlx-prepare.sh --check` |
 | Workspace rules | `rust` | `check-workspace.sh` and its test, beside the Linux gate because they compile nothing |
 | Rust gate (Windows) | `rust` | Workspace clippy and tests |
-| Operator tool build (Windows) | `rust` | `ci-cli-build.sh`: release build of `ownrmm-cli.exe` for x64, runs it, PE header and import checks, prints its SHA-256, uploads it for the lab (`P4.4`) |
-| Agent build (3 Windows matrices) | `agent` (also `installer/windows/msi/` and the proof) | `ci-agent-build.sh`: `+crt-static` release build, probe, PE header/import checks, a check that the agent does not trust the development release key (`agent-trusts-no-dev-key.sh`), artifact upload, dynamic-CRT negative test. On x64 and native ARM64 also: builds the installer package twice and compares, `check.ps1` (with Microsoft's rules on x64), `lifecycle.ps1` with a newer build, and on x64 the token's proof with the package. Uploads the unsigned MSI with its scripts, and prints their SHA-256 (`P4.4`) |
+| Operator tool build (Windows) | `rust` | `ci-cli-build.sh`: release build of `ownrmm-cli.exe` for x64 with `agent-build.ps1`, whose bytes repeat (UP-43), runs it, PE header and import checks, prints its SHA-256, uploads it for the lab (`P4.4`) |
+| Agent build (3 Windows matrices) | `agent` (also `installer/windows/msi/` and the proof) | `ci-agent-build.sh`: `+crt-static` release build with `agent-build.ps1`, whose bytes repeat (UP-43), probe, PE header/import checks, a check that the agent does not trust the development release key (`agent-trusts-no-dev-key.sh`), artifact upload, dynamic-CRT negative test. On x64 and native ARM64 also: builds the installer package twice and compares, `check.ps1` (with Microsoft's rules on x64), `lifecycle.ps1` with a newer build, and on x64 the token's proof with the package. Uploads the unsigned MSI with its scripts, and prints their SHA-256 (`P4.4`) |
 | Installer input proof | `installer` (`installer/windows/provisioning-proof/`) | On a Windows runner of its own: `prove.ps1` installs packages that carry a random marker and searches the runner for it (`P4.4a`) |
 | Console against a real server | `server` (backend or console, excludes site-only) | Builds `ownrmm-server`, `ownrmm-cli`, `web/`; cached Playwright browsers; 5-browser `pnpm e2e:server` (`OWNRMM_E2E_STACK_REQUIRED=1`), shared out between four runners |
 | Web gate | `web` | `check`, `lint`, `test`, `build` for `web/` |
@@ -289,9 +290,10 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for scoped manuals.
 | [docs/windows-lab-matrix.md](docs/windows-lab-matrix.md), [docs/console-accessibility.md](docs/console-accessibility.md), [docs/compliance-matrix-benchmark.md](docs/compliance-matrix-benchmark.md) | Dated verification records: the agent on each Windows version, WCAG 2.2 AA, the 2,500-device compliance matrix |
 | [docs/deploying.md](docs/deploying.md) | The administrators' guide to bringing the agent onto PCs: one PC, another management tool, a domain, checking an unsigned package, and what to do when Windows blocks it (`P4.4`) |
 | [docs/signing.md](docs/signing.md) | The operators' guide to signed scripts: keys, lists, signing, and what to do when a key is lost (`P4.6s1`) |
+| [docs/release-signing.md](docs/release-signing.md) | The owner's guide to the release keys: the offline computer, two keys, comparing a build, signing, a lost and a stolen key (`P4.5a1`) |
 | [docs/community-priorities.md](docs/community-priorities.md) | Practitioner research and roadmap rationale |
 | [deploy/README.md](deploy/README.md), [deploy/site/README.md](deploy/site/README.md) | Server host runbook (`P1.9a`+) and `ownrmm.com` deploy runbook (`P0.7`) |
-| Planned docs | `docs/release-signing.md` (`P4.5`), `docs/self-hosting.md` (`P5.3`), `docs/load-test.md` (`P6.1`), `docs/security-review.md` (`P6.2`), `docs/shadow-run.md` (`P6.4`) |
+| Planned docs | `docs/self-hosting.md` (`P5.3`), `docs/load-test.md` (`P6.1`), `docs/security-review.md` (`P6.2`), `docs/shadow-run.md` (`P6.4`) |
 
 Write plainly in short sentences; state facts with sources and mark anything unverified.
 
@@ -306,7 +308,7 @@ Write plainly in short sentences; state facts with sources and mark anything unv
 | `sqlx-cli` / `cargo-fuzz` | `sqlx-cli` `0.9.1` (postgres only); `cargo-fuzz` `0.13.2` + nightly (dev only) | `scripts/ci-install-sqlx-cli.sh`, `crates/ownrmm-proto/fuzz/` |
 | Node / pnpm | Node `26.13.1` (build-time only), pnpm `12.18.0` | `web/.node-version`, `site/.node-version`, `packageManager` |
 | Web stack | SvelteKit `3.5.3`, Svelte `5.63.0`, `adapter-static` `4.0.1`, TS `6.0.3`, Vite `8.4.4`, Tailwind `4.3.5`, Vitest `5.1.2`, Playwright `1.66.1`, ESLint `10.17.0`, Prettier `3.10.3` | `web/package.json`, `site/package.json`, lockfiles |
-| Windows targets | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (D-26) | `.github/workflows/ci.yml` |
+| Windows targets | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (D-26); what ships is built with the MSVC toolset `14.44.35207` and the Windows SDK `10.0.26100.0` | `.github/workflows/ci.yml`, `scripts/agent-build.ps1` |
 | PostgreSQL / Caddy | PostgreSQL `18` (`18.7` by digest in CI); Caddy + rate-limit plugin on host | `.github/workflows/ci.yml`, `ubuntu-vm` |
 | CI actions & linters | Commit-pinned actions; `actionlint` `1.7.12` (SHA-256); `jq`, `shellcheck`, `perl` | `.github/workflows/ci.yml`, `scripts/ci-install-actionlint.sh` |
 

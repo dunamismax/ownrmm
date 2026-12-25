@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::encoding::{Sha256Hex, Version, require, text_within};
+use crate::encoding::{Sha256Hex, Version, b64_decode, require, text_within};
 use crate::error::{DecodeError, EncodeError};
 use crate::json;
 use crate::limits::{MANIFEST_PAYLOAD_BYTES, RELEASE_FILE_BYTES};
@@ -17,7 +17,16 @@ use crate::update::MANIFEST_RETIRED_KEYS;
 ///
 /// **It is empty today**, because no release key exists yet. A build with no key here accepts no update at
 /// all, which is the safe side of the rule. Only the owner adds a key, and only its public half.
-const RELEASE_PUBLIC_KEYS: [[u8; 32]; 0] = [];
+///
+/// Each is what `ownrmm-cli release show-key` prints as **Public key**: 43 characters, in the order of their use. Its line
+/// for `ssh-keygen` goes into `docs/deploying.md` in the same change, and a test compares the two. The steps are in
+/// `docs/release-signing.md`. `scripts/agent-trusts-no-dev-key.sh` reads the number from this line.
+const RELEASE_PUBLIC_KEYS: [&str; 0] = [];
+
+fn release_key(text: &str) -> Option<PublicKey> {
+    let bytes = b64_decode(text, 32).ok()?;
+    PublicKey::from_bytes(KeyFamily::Release, &bytes.try_into().ok()?).ok()
+}
 
 /// The seed of the development release key. It is public on purpose: it signs manifests in tests and lab
 /// builds, and no release build trusts it (PR-98).
@@ -38,8 +47,7 @@ pub const DEV_RELEASE_KEY_NOTICE: &str = "THIS PROGRAM TRUSTS THE DEVELOPMENT RE
 #[must_use]
 pub fn trusted_release_keys() -> Vec<PublicKey> {
     #[allow(unused_mut, reason = "the development key is added only with its feature")]
-    let mut keys: Vec<PublicKey> =
-        RELEASE_PUBLIC_KEYS.iter().filter_map(|bytes| PublicKey::from_bytes(KeyFamily::Release, bytes).ok()).collect();
+    let mut keys: Vec<PublicKey> = RELEASE_PUBLIC_KEYS.iter().filter_map(|text| release_key(text)).collect();
     #[cfg(feature = "dev-release-key")]
     {
         keys.push(SigningKey::from_seed(KeyFamily::Release, &DEV_RELEASE_KEY_SEED).public_key());
@@ -368,6 +376,37 @@ mod tests {
         let script = include_str!("../../../scripts/agent-trusts-no-dev-key.sh");
         assert!(script.contains(&format!("DEV_KEY={dev}\n")), "the script needs DEV_KEY={dev}");
         assert!(script.contains(&format!("NOTICE=\"{DEV_RELEASE_KEY_NOTICE}\"\n")));
+    }
+
+    #[test]
+    fn pr_98_every_release_key_can_be_read_and_the_guide_for_administrators_has_its_line() {
+        let guide = include_str!("../../../docs/deploying.md");
+        // Of the lines that name a key to `ssh-keygen`, those that stand alone: the ones that people copy.
+        let in_guide: Vec<&str> = guide
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with(crate::release_files::SIGNER) && !line.contains('<'))
+            .collect();
+        // One that cannot be read would be left out of every agent, and nobody would notice.
+        let keys: Vec<PublicKey> =
+            RELEASE_PUBLIC_KEYS.iter().map(|text| super::release_key(text).expect("a public key")).collect();
+        let lines: Vec<String> = keys.iter().map(crate::release_files::signer_line).collect();
+        assert_eq!(in_guide, lines, "docs/deploying.md needs these lines, in this order, and no other");
+        assert!(keys.len() <= 3);
+        for (at, key) in keys.iter().enumerate() {
+            assert!(!keys[..at].contains(key), "a key is there twice");
+            assert_ne!(key.key_id(), DEV_RELEASE_KEY_ID);
+        }
+    }
+
+    #[test]
+    fn pr_98_a_release_key_is_read_as_the_tool_prints_it() {
+        let public = release_key(1).public_key();
+        let text = crate::encoding::b64_encode(&public.to_bytes());
+        assert_eq!(super::release_key(&text), Some(public));
+        for bad in [&text[..42], &format!("{text}A"), &text.replace(&text[..1], "!"), "", &"A".repeat(43)] {
+            assert_eq!(super::release_key(bad), None, "{bad}");
+        }
     }
 
     #[cfg(not(feature = "dev-release-key"))]

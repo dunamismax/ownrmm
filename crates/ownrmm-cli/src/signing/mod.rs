@@ -9,8 +9,8 @@
 //! - [`home`] is what is kept on this PC. [`sign`] is the daily act, and [`rule`] what it shows of a
 //!   rule. [`take_back`] takes back what was signed. [`root`] is what the root key does, and [`change`] how it changes
 //!   what a PC trusts.
-//! - [`release`] is apart from all of that: the owner's release key, which signs new versions of the agent. It needs no
-//!   network and no server.
+//! - [`release`] is apart from all of that: the owner's release key, which signs new versions of the agent and the list of
+//!   its files. It needs no network and no server.
 
 mod change;
 mod here;
@@ -118,8 +118,12 @@ pub enum Command {
     NewReleaseKey(PathBuf),
     /// `release show-key <folder>`
     ShowReleaseKey(PathBuf),
+    /// `release check-key <folder>`
+    CheckReleaseKey(PathBuf),
     /// `release sign <folder> <file>`
     SignRelease(PathBuf, PathBuf),
+    /// `release sign-files <folder> <file>...`
+    SignReleaseFiles(PathBuf, Vec<PathBuf>),
 }
 
 impl Command {
@@ -142,6 +146,10 @@ impl Command {
             ["signing", "replace-root", path, new] => Self::ReplaceRoot(folder(path), folder(new)),
             ["release", "new-key", path] => Self::NewReleaseKey(folder(path)),
             ["release", "show-key", path] => Self::ShowReleaseKey(folder(path)),
+            ["release", "check-key", path] => Self::CheckReleaseKey(folder(path)),
+            ["release", "sign-files", path, files @ ..] if !files.is_empty() => {
+                Self::SignReleaseFiles(folder(path), files.iter().map(|file| folder(file)).collect())
+            }
             ["release", "sign", path, file] => Self::SignRelease(folder(path), folder(file)),
             _ => return None,
         })
@@ -152,7 +160,9 @@ impl Command {
         match self {
             Self::Sign | Self::NewKey | Self::TakeBack(_) => Some(KeyUse::Operator),
             Self::NewRoot(_) | Self::Keys(_) | Self::Leave(_) | Self::ReplaceRoot(..) => Some(KeyUse::Root),
-            Self::NewReleaseKey(_) | Self::SignRelease(..) => Some(KeyUse::Release),
+            Self::NewReleaseKey(_) | Self::CheckReleaseKey(_) | Self::SignRelease(..) | Self::SignReleaseFiles(..) => {
+                Some(KeyUse::Release)
+            }
             Self::ShowKey | Self::AddTenant(_) | Self::Tenants | Self::Trust(_) | Self::ShowReleaseKey(_) => None,
         }
     }
@@ -211,7 +221,9 @@ fn carry_out(screen: &mut dyn Screen, around: &Surroundings, home: &Home, comman
         Command::ReplaceRoot(folder, new) => change::replace_root(screen, around, folder, new),
         Command::NewReleaseKey(folder) => release::new_key(screen, around, folder, KEY_FILE_PARAMS),
         Command::ShowReleaseKey(folder) => release::show_key(screen, folder),
+        Command::CheckReleaseKey(folder) => release::check_key(screen, around, folder),
         Command::SignRelease(folder, file) => release::sign(screen, around, folder, file),
+        Command::SignReleaseFiles(folder, files) => release::sign_files(screen, around, folder, files),
     }
 }
 

@@ -73,9 +73,15 @@ ON THE MACHINE THAT IS OFFLINE, FOR WHOEVER RELEASES THE AGENT
                  offline, and away from every server.
   release show-key <folder>
                  Print its public half and its identifier.
+  release check-key <folder>
+                 Try a copy of the key with its passphrase. Signs nothing.
   release sign <folder> <agent program>
                  Sign a new version of the agent. Asks for its version and shows everything that is signed.
                  Writes the manifest beside the program. Needs no network and no database.
+  release sign-files <folder> <file>...
+                 Sign the list of the files that people download, with their SHA-256: the packages and the
+                 scripts beside them. Writes SHA256SUMS and SHA256SUMS.sig beside the files. Windows' own
+                 ssh-keygen checks them (docs/deploying.md).
 
 ON THE SERVER
 

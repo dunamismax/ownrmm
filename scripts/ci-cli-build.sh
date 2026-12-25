@@ -25,7 +25,9 @@ target="$1"
 exe="target/$target/release/ownrmm-cli.exe"
 
 cargo fetch --locked
-cargo build --release --locked -p ownrmm-cli --target "$target"
+# Compiled from nothing: the cache may hold objects of an older compiler (UP-43).
+rm -rf "target/$target/release" target/release
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/agent-build.ps1 -Package ownrmm-cli -Target "$target"
 [[ -f "$exe" ]] || fail "the build left no $exe"
 
 # It has no command that does nothing, so it is asked for its usage, which ends with 2.
