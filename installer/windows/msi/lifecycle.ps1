@@ -403,8 +403,18 @@ function Write-Sealed([string]$Path, [string]$Kind, [string]$Payload) {
     if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
     Write-File $Path "{""kind"":""$Kind"",""payload"":""$text"",""tag"":""$tag"",""v"":1}"
 }
-# The program in place, or nothing in the moment in which it is exchanged.
-function Get-Image { try { return (Get-FileHash -LiteralPath $exe -ErrorAction Stop).Hash } catch { return '' } }
+# The SHA-256 of the program in place while an update goes on, or nothing if it cannot be read yet. Get-FileHash lets others only
+# read meanwhile. So Windows refuses it while the agent has the program open for writing, to put it on the disk, or for deleting,
+# and it would itself be in the way of the exchange. This lets others do everything. Anything else that is wrong is an error.
+function Get-Image {
+    try { $file = New-Object System.IO.FileStream $exe, 'Open', 'Read', ([System.IO.FileShare]'ReadWrite, Delete') } catch {
+        $why = $_.Exception.GetBaseException()
+        # A sharing violation, or no file between two exchanges.
+        if ($why -is [System.IO.FileNotFoundException] -or $why.HResult -eq 0x80070020) { return '' }
+        throw
+    }
+    try { return (Get-FileHash -InputStream $file).Hash } finally { $file.Dispose() }
+}
 # The number of the agent's process, and when it was created, as Windows counts.
 function Get-AgentProcess {
     $id = (Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMAgent'").ProcessId
