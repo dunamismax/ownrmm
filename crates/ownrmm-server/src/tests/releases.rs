@@ -381,12 +381,10 @@ fn pr_211_a_file_that_shrinks_or_grows_under_a_download_cuts_it_off() {
             store.add(v(1, 5), v(0, 0), &good);
             let server = store.serve(quick_bounds(), 1).await;
             let slow = Slow::ask(&server, &path_of(&good)).await;
-            let mut file = fs::File::options().append(true).open(store.file(&good)).expect("a file");
-            if shrinks {
-                file.set_len(good.len() as u64 - 100).expect("shorter");
-            } else {
-                std::io::Write::write_all(&mut file, b"x").expect("longer");
-            }
+            // Opened for writing: on Windows a file that is open for appending alone cannot be given a length.
+            let file = fs::File::options().write(true).open(store.file(&good)).expect("a file");
+            let changed = if shrinks { good.len() - 100 } else { good.len() + 1 };
+            file.set_len(changed as u64).expect("another length");
             let reply = slow.rest().await;
             assert!(!is_whole(&reply) && good.starts_with(&reply.body), "{shrinks}: {}", reply.body.len());
             assert_eq!(server.via_proxy(Listener::Agent, get(&path_of(&good))).await.status, 404);
@@ -401,14 +399,15 @@ fn pr_211_a_client_that_takes_nothing_or_takes_too_long_is_cut_off() {
         let store = Store::new();
         let large = program(4, 12 * 1024 * 1024);
         store.add(v(1, 5), v(0, 0), &large);
+        let at = path_of(&large);
         let quick = Bounds { release_downloads_at_once: 1, ..quick_bounds() };
 
         // It takes nothing. Its place is free again without a word from it.
         let server = store.serve(Bounds { release_idle: Duration::from_millis(400), ..quick }, 1).await;
-        let slow = Slow::ask(&server, &path_of(&large)).await;
+        let slow = Slow::ask(&server, &at).await;
         let started = Instant::now();
         loop {
-            let reply = Slow::ask_any(&server, &path_of(&large)).await;
+            let reply = Slow::ask_any(&server, &at).await;
             if reply == 200 {
                 break;
             }
@@ -422,7 +421,7 @@ fn pr_211_a_client_that_takes_nothing_or_takes_too_long_is_cut_off() {
         let bounds =
             Bounds { release_time: Duration::from_millis(900), release_idle: Duration::from_secs(60), ..quick };
         let server = store.serve(bounds, 1).await;
-        let mut slow = Slow::ask(&server, &path_of(&large)).await;
+        let mut slow = Slow::ask(&server, &at).await;
         let started = Instant::now();
         let mut piece = vec![0; 64 * 1024];
         while let Ok(got) = slow.stream.read(&mut piece).await
@@ -456,20 +455,21 @@ fn pr_211_downloads_are_bounded_and_one_that_runs_is_left_alone() {
         let store = Store::new();
         let large = program(5, 12 * 1024 * 1024);
         store.add(v(1, 5), v(0, 0), &large);
+        let at = path_of(&large);
         let bounds = Bounds {
             release_downloads_at_once: 2,
             release_downloads: Rule { limit: 6, window_ms: 600_000 },
             ..quick_bounds()
         };
         let server = store.serve(bounds, 1).await;
-        let running = [Slow::ask(&server, &path_of(&large)).await, Slow::ask(&server, &path_of(&large)).await];
+        let running = [Slow::ask(&server, &at).await, Slow::ask(&server, &at).await];
         for _ in 0..3 {
-            let refused = server.via_proxy(Listener::Agent, get(&path_of(&large))).await;
+            let refused = server.via_proxy(Listener::Agent, get(&at)).await;
             assert_eq!((refused.status, refused.text().as_str()), (503, r#"{"error":"unavailable"}"#));
         }
         // An unknown one counts as well. The seventh request of one address in the window is too many.
         assert_eq!(server.via_proxy(Listener::Agent, get(&path_of(b"unknown"))).await.status, 404);
-        let limited = server.via_proxy(Listener::Agent, get(&path_of(&large))).await;
+        let limited = server.via_proxy(Listener::Agent, get(&at)).await;
         assert_eq!(limited.status, 429);
         assert!(limited.header("retry-after").expect("a time").parse::<u64>().expect("seconds") > 0);
         // None of it has ended the two that run.
@@ -477,15 +477,15 @@ fn pr_211_downloads_are_bounded_and_one_that_runs_is_left_alone() {
             assert!(slow.rest().await.body == large);
         }
         // Another address has its own count, and the places are free again.
-        let elsewhere = get(&path_of(&large)).mark(AGENT_MARK).from("203.0.113.99");
+        let elsewhere = get(&at).mark(AGENT_MARK).from("203.0.113.99");
         assert!(server.send(Listener::Agent, &elsewhere).await.body == large);
         assert!(server.stop().await);
 
         // One address does not get all of them.
         let bounds = Bounds { release_downloads_of_one_address: 1, ..quick_bounds() };
         let server = store.serve(bounds, 1).await;
-        let running = Slow::ask(&server, &path_of(&large)).await;
-        assert_eq!(server.via_proxy(Listener::Agent, get(&path_of(&large))).await.status, 503);
+        let running = Slow::ask(&server, &at).await;
+        assert_eq!(server.via_proxy(Listener::Agent, get(&at)).await.status, 503);
         assert!(server.send(Listener::Agent, &elsewhere).await.body == large);
         assert!(running.rest().await.body == large);
         assert!(server.stop().await);

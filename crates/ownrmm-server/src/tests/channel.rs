@@ -1437,12 +1437,69 @@ fn pr_149_pr_122_version_pairs_feature_negotiation_and_180_day_reconnect() {
     });
 }
 
+/// Apart from the test below, and with limits of its own: under a short limit of silence every other part of that one could
+/// be ended by it on a slow machine.
+#[test]
+fn pr_58_pr_63_pr_64_a_channel_without_hello_and_a_silent_one_are_ended_and_pings_change_nothing() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds {
+            channel_hello_timeout: Duration::from_secs(2),
+            channel_silence_timeout: Duration::from_secs(2),
+            ..roomy_bounds()
+        };
+        let Some(world) = World::start(bounds).await else { return };
+        let admin = world.operator("admin", true).await;
+        let admin_s = world.session(&admin).await;
+        let tenant = world.tenant(&admin_s, "Tenant Silence").await;
+        let (dev1, key1) = enroll_device(&world, &admin_s, &tenant, "Site S1", 0x84).await;
+        let agent_addr = world.server.running.agent;
+
+        // PR-58: missing `hello` past `channel_hello_timeout` closes 4408.
+        let mut ws = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
+        let _ = ws.authenticate(&dev1, &key1, world.now_ms()).await;
+        assert_eq!(ws.expect_close(close::TIMEOUT).await, "timeout");
+        drop(ws);
+
+        // PR-63, PR-64: WebSocket Pings are answered with Pongs and do NOT reset the silence timer.
+        let mut ws_silent = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
+        let _ = ws_silent.authenticate(&dev1, &key1, world.now_ms()).await;
+        // The silence begins when the server has read this frame, and the pings go on until the server ends it. So a slow
+        // machine changes only how many of them are answered. If one of them reset the timer, no end would come.
+        let silent_start = Instant::now();
+        ws_silent.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[START_GRANT_FEATURE])))).await;
+        let mut answered = 0_u32;
+        let reason = loop {
+            assert!(
+                silent_start.elapsed() < Duration::from_secs(15),
+                "{answered} pings kept a silent agent's channel open"
+            );
+            let ping = format!("ping-{answered}").into_bytes();
+            ws_silent.send_ping(&ping).await;
+            match ws_silent.recv().await {
+                ClientWsEvent::Pong(pong) => {
+                    assert_eq!(pong, ping);
+                    answered += 1;
+                }
+                ClientWsEvent::Closed { code, reason } => {
+                    assert_eq!(code, Some(close::TIMEOUT), "{answered} answered");
+                    break reason;
+                }
+                other => panic!("neither a pong nor the end: {other:?}"),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(reason, "timeout");
+        assert!(answered > 0, "no ping was answered");
+        assert!(silent_start.elapsed() >= Duration::from_secs(2));
+        drop(ws_silent);
+        world.stop().await;
+    });
+}
+
 #[test]
 fn pr_55_to_pr_64_pr_106_pr_115_established_bounds_queues_silence_and_shutdown() {
     ownrmm_db::testing::run(async {
         let bounds = Bounds {
-            channel_hello_timeout: Duration::from_millis(250),
-            channel_silence_timeout: Duration::from_millis(350),
             channel_frame_bytes_to_server: 8 * 1024,
             channel_frames_burst: 6,
             channel_frames_per_second: 1,
@@ -1460,13 +1517,7 @@ fn pr_55_to_pr_64_pr_106_pr_115_established_bounds_queues_silence_and_shutdown()
         let (dev3, key3) = enroll_device(world, &admin_s, &tenant, "Site B3", 0x83).await;
         let agent_addr = world.server.running.agent;
 
-        // 1. PR-58: missing `hello` past `channel_hello_timeout` closes 4408.
-        let mut ws = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
-        let _ = ws.authenticate(&dev1, &key1, world.now_ms()).await;
-        assert_eq!(ws.expect_close(close::TIMEOUT).await, "timeout");
-        drop(ws);
-
-        // 2. PR-58 (frame before hello -> not_allowed), PR-59 (heartbeat < half interval -> invalid),
+        // 1. PR-58 (frame before hello -> not_allowed), PR-59 (heartbeat < half interval -> invalid),
         // PR-57 (unknown_type), PR-117 (error frame never answered with error), and 3-error/min cap -> 4400.
         world.state().0.clock.stop();
         let mut ws = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
@@ -1531,7 +1582,7 @@ fn pr_55_to_pr_64_pr_106_pr_115_established_bounds_queues_silence_and_shutdown()
         assert_eq!(ws_h.recv_server_frame().await.re, Some(4));
         drop(ws_h);
 
-        // 3. Oversized established frame (> 8 KiB) -> 4413; bad `seq` -> 4400.
+        // 2. Oversized established frame (> 8 KiB) -> 4413; bad `seq` -> 4400.
         let mut ws = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
         let _ = ws.authenticate(&dev1, &key1, world.now_ms()).await;
         ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[START_GRANT_FEATURE])))).await;
@@ -1544,7 +1595,7 @@ fn pr_55_to_pr_64_pr_106_pr_115_established_bounds_queues_silence_and_shutdown()
         ws.send_agent_frame(3, None, AgentFrame::Heartbeat(sample_heartbeat(world.now_ms()))).await; // skipped seq 2
         assert_eq!(ws.expect_close(close::PROTOCOL_ERROR).await, "protocol error");
 
-        // 4. Inbound frame rate limit (`burst = 6`, `1/s`): 7th frame at same monotonic ms -> bye(rate_limited) + 4429.
+        // 3. Inbound frame rate limit (`burst = 6`, `1/s`): 7th frame at same monotonic ms -> bye(rate_limited) + 4429.
         let mut ws = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
         let _ = ws.authenticate(&dev1, &key1, world.now_ms()).await;
         ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[START_GRANT_FEATURE])))).await;
@@ -1567,23 +1618,7 @@ fn pr_55_to_pr_64_pr_106_pr_115_established_bounds_queues_silence_and_shutdown()
         assert_eq!(ws.expect_close(close::RATE_LIMITED).await, "rate limited");
         drop(ws);
 
-        // 5. PR-63 & PR-64 silence timer: WebSocket Pings are answered with Pongs and do NOT reset the silence timer!
-        let mut ws_silent = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
-        let _ = ws_silent.authenticate(&dev1, &key1, world.now_ms()).await;
-        ws_silent.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[START_GRANT_FEATURE])))).await;
-        until("dev1 hello", || world.state().0.channels.connection_info(&dev1).is_some_and(|i| i.hello_received)).await;
-        let silent_start = Instant::now();
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        ws_silent.send_ping(b"ping-1").await;
-        assert_eq!(ws_silent.recv().await, ClientWsEvent::Pong(b"ping-1".to_vec()));
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        ws_silent.send_ping(b"ping-2").await;
-        assert_eq!(ws_silent.recv().await, ClientWsEvent::Pong(b"ping-2".to_vec()));
-        assert_eq!(ws_silent.expect_close(close::TIMEOUT).await, "timeout");
-        assert!(silent_start.elapsed() >= Duration::from_millis(300));
-        drop(ws_silent);
-
-        // 6. PR-115 outbound queue overflow: pushing faster than capacity=2 triggers QueueFull without blocking
+        // 4. PR-115 outbound queue overflow: pushing faster than capacity=2 triggers QueueFull without blocking
         // and closes the connection with bye(rate_limited) + 4429.
         let mut ws_ov = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
         let _ = ws_ov.authenticate(&dev2, &key2, world.now_ms()).await;
@@ -1623,7 +1658,7 @@ fn pr_55_to_pr_64_pr_106_pr_115_established_bounds_queues_silence_and_shutdown()
         }
         drop(ws_ov);
 
-        // 7. PR-106 / PR-118: graceful shutdown sends `bye { reason: "restart", retry_after_s: 0 }` + close `1012`
+        // 5. PR-106 / PR-118: graceful shutdown sends `bye { reason: "restart", retry_after_s: 0 }` + close `1012`
         // and drains cleanly!
         let mut ws_shut = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
         let _ = ws_shut.authenticate(&dev3, &key3, world.now_ms()).await;
