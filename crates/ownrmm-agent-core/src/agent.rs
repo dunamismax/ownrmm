@@ -1083,6 +1083,25 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.patch_engine.holds_machine() || self.updates.holds_work()
     }
 
+    /// Whether a remote uninstall waits: for the machine (`WU-39`), or for a policy cycle, which writes no more from now on
+    /// (`RT-51`).
+    fn uninstall_has_to_wait(&self) -> bool {
+        if self.machine_is_held() {
+            return true;
+        }
+        self.policy_engine.stand_down();
+        self.policy_engine.is_asking()
+    }
+
+    /// Whether something runs that the agent's own update waits for (`UP-13`).
+    pub(crate) fn is_at_work(&self, driver: &mut dyn AgentDriver) -> bool {
+        self.job_handler.is_busy_for_update()
+            || self.patch_engine.holds_machine()
+            || self.pending_remote_uninstall.is_some()
+            || NoticeEngine::is_open(driver)
+            || self.policy_engine.is_asking()
+    }
+
     /// Lets the agent's own update go on. `acknowledged_ms` is when the server last acknowledged a heartbeat of this
     /// connection, and `transport` is there only while there is one.
     fn tick_update(
@@ -1096,10 +1115,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             driver.answer_new_record_request(&request.request_id, outcome);
         }
         let now = driver.mono_clock().now_ms();
-        let at_work = self.job_handler.is_busy_for_update()
-            || self.patch_engine.holds_machine()
-            || self.pending_remote_uninstall.is_some()
-            || NoticeEngine::is_open(driver);
+        let at_work = self.is_at_work(driver);
         let moment = Moment {
             at_work,
             connected: transport.is_some(),
@@ -1274,6 +1290,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     /// Returns [`StoreError`] if persisting the unenrolled state or erasing stored keys fails.
     pub fn local_reset_identity(&mut self, driver: &mut dyn AgentDriver) -> Result<(), StoreError> {
         driver.processes().kill_all();
+        // What a cycle has written belongs to the old identity, and so does what it says of it (`RT-51`).
+        self.finish_policy_cycle(driver);
         // Before the identity goes: a cut between the two must not leave the outcome to the next one (`UP-3`).
         self.updates.on_new_identity(driver);
         if let Some(policy_cache) = driver.policy_cache() {
@@ -1421,10 +1439,25 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
         }
         driver.processes().kill_all();
+        self.finish_policy_cycle(driver);
+    }
+
+    /// Lets a running policy cycle end, and keeps what it has done (`RT-51`). Whoever calls [`Self::step`] calls this after
+    /// the last one: a stop can come right behind it.
+    pub fn finish_policy_cycle(&mut self, driver: &mut dyn AgentDriver) {
+        self.policy_engine.finish(driver, &mut self.store);
     }
 
     /// Executes one top-level lifecycle iteration (enrollment attempt or channel session + backoff).
     pub fn step(&mut self, driver: &mut dyn AgentDriver, transport: &mut dyn ChannelTransport) -> LoopStep {
+        let step = self.step_once(driver, transport);
+        if driver.is_shutdown_requested() || matches!(step, LoopStep::Shutdown | LoopStep::Uninstalled { .. }) {
+            self.finish_policy_cycle(driver);
+        }
+        step
+    }
+
+    fn step_once(&mut self, driver: &mut dyn AgentDriver, transport: &mut dyn ChannelTransport) -> LoopStep {
         if driver.is_shutdown_requested() {
             driver.processes().kill_all();
             return LoopStep::Shutdown;
@@ -1565,6 +1598,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     }
 
     fn step_enrollment(&mut self, driver: &mut dyn AgentDriver, transport: &mut dyn ChannelTransport) -> LoopStep {
+        // A device that enrolls again gives up its old identity here, and with it the old policy.
+        self.finish_policy_cycle(driver);
         let Some(token) = driver.pending_enrollment_token() else {
             self.wait_offline_enforcing(driver, self.config.poll_slice_ms.max(1));
             return LoopStep::WaitingForToken;
@@ -1940,7 +1975,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         // `agent.uninstall_ack` in transit, immediately retry with the exact same `report_id` BEFORE sending
         // heartbeats/jobs/inventory (since an already-removed device only accepts `agent.uninstall_report`).
         // `WU-39`: while an update is being installed it waits, here and below.
-        let mut uninstall_waits = has_uninstall && self.machine_is_held() && self.pending_remote_uninstall.is_some();
+        let mut uninstall_waits =
+            has_uninstall && self.pending_remote_uninstall.is_some() && self.uninstall_has_to_wait();
         if has_uninstall
             && !uninstall_waits
             && let Some(pending) = self.pending_remote_uninstall.clone()
@@ -2292,7 +2328,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     return SessionOutcome::Ended(ending);
                 }
             }
-            if uninstall_waits && !self.machine_is_held() {
+            if uninstall_waits && !self.uninstall_has_to_wait() {
                 uninstall_waits = false;
                 if let Some(pending) = self.pending_remote_uninstall.clone()
                     && let Some(outcome) = self.execute_remote_uninstall_report(
@@ -2635,7 +2671,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                         .as_ref()
                                         .is_some_and(|old| old.report_sent && old.report_id == report_id),
                                 });
-                                if self.machine_is_held() {
+                                if self.uninstall_has_to_wait() {
                                     uninstall_waits = true;
                                     continue;
                                 }

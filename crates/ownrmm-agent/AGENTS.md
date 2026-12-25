@@ -162,6 +162,7 @@ It trusts the development release key, whose seed is public, so never use such a
 - **Time is stored in UTC with the device's zone beside it.** Maintenance windows are computed in the device's local time by a pure function with the clock passed in.
 - **Nothing is ever copied out of a user's process into the service** (`WU-130`). By then the user can have put any object in its place. Hand a handle in, with exactly the rights it needs, and let its use prove that it arrived.
 - **A process for a user is made in its job** (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), with `DETACHED_PROCESS`: a console would bring `conhost.exe`, and the job allows one process (`WU-85`).
+- **Nothing on the agent's loop waits for another program of Windows** (`RT-51`, `P4.3b1`). WMI, the security center, Defender and the event log are asked on a thread, and only the loop writes the agent's files. A new question goes into `PolicyMachine` or gets a thread of its own.
 
 ## Testing pitfalls
 
@@ -243,3 +244,5 @@ It trusts the development release key, whose seed is public, so never use such a
 - **Two threads that write to a full pipe and cancel that write can wait for each other for good** (Windows 11, `P3.2c`). Break the pipe before a test joins them.
 - **Two users on one lab VM without a password in a file or a chat:** a throwaway user with a random password that stays on the VM, and `mstsc /v:127.0.0.2` from the other user's session. On Windows 10 and 11 that session has to be disconnected first (`tsdiscon`), because only one can be active. `tscon <id> /dest:console` as `SYSTEM` brings a session to the console, unlocked. Turn off Windows' first sign-in page first (`DisablePrivacyExperience`), because it covers every window (`P3.2c`).
 - **An idle agent looks at a lab file only when something wakes it.** A build with `lab-install` wakes twice a second for that (`P3.2c`).
+- **A tick that starts a policy cycle has not finished it** (`P4.3b1`). With the Windows driver, tick until `policy_engine().is_asking()` is false. A simulated driver without a `machine` still answers at once.
+- **To see what the agent does when Windows hangs,** freeze the process of the service `winmgmt` and every `WmiPrvSE` with `NtSuspendProcess`, and thaw them later (`P4.3b1`).

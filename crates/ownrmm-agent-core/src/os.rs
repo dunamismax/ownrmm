@@ -31,6 +31,7 @@ use crate::clock::{MonotonicClock, RandomSource, WallClock};
 use crate::defender::{DefenderObservationSnapshot, RawDefenderPreferences, RawDefenderStatus};
 use crate::notice::NoticeBackend;
 use crate::patch::PatchBackend;
+use crate::policy_engine::PolicyMachine;
 use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::tls::TlsFailureCause;
@@ -740,6 +741,8 @@ pub enum LogEvent {
     /// Cached policy failed integrity or verification on load and was discarded without applying (`DF-55`,
     /// `PR-108`, `TM-52`).
     PolicyCacheCorrupt,
+    /// The thread of a policy cycle ended without an answer (`RT-51`). It is tried again in its time.
+    PolicyCheckLost,
     /// A `policy.report` frame was acknowledged by the server (`PR-174`).
     PolicyReportDelivered {
         /// Policy family name.
@@ -1092,6 +1095,11 @@ pub trait AgentDriver: fmt::Debug {
         Vec::new()
     }
 
+    /// The same, to be taken to a thread of its own (`RT-51`). Without it the log is read on the loop.
+    fn detached_event_log(&self) -> Option<crate::event_log::ReadsEventLog> {
+        None
+    }
+
     /// Collects bounded running-process executable basenames (`PR-188`, `TM-34`, `IN-12`).
     ///
     /// Implementations must collect executable basenames only — never command lines, arguments, or full
@@ -1107,6 +1115,12 @@ pub trait AgentDriver: fmt::Debug {
     /// Defaults to [`ObservedRustDeskState::unavailable`] on platforms without a RustDesk config observer.
     fn observe_rustdesk_state(&self) -> ObservedRustDeskState {
         ObservedRustDeskState::unavailable()
+    }
+
+    /// The part of this driver that a policy cycle asks, to be taken to a thread of its own (`RT-51`). Without one the cycle
+    /// runs on the loop, which then waits for it.
+    fn detached_machine(&self) -> Option<Box<dyn PolicyMachine + Send>> {
+        None
     }
 
     /// The operating system's update interface (`P3.1b`). `None` where there is none, and then nothing is

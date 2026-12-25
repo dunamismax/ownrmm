@@ -16,6 +16,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, RandomSource, SystemWallClock, WallClock};
 use ownrmm_agent_core::defender::DefenderObservationSnapshot;
@@ -25,6 +26,7 @@ use ownrmm_agent_core::os::{
     ProcessRunner, Storage, StorageError,
 };
 use ownrmm_agent_core::patch::PatchBackend;
+use ownrmm_agent_core::policy_engine::PolicyMachine;
 use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::{StoreError, VerifiedPolicy, write_atomic};
 use ownrmm_agent_core::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
@@ -527,6 +529,7 @@ impl EventLog for ServiceFileEventLog {
             LogEvent::UpdateRecordUnreadable => {
                 format!("{{\"ts_ms\":{ts},\"event\":\"update_record_unreadable\"}}\n")
             }
+            LogEvent::PolicyCheckLost => format!("{{\"ts_ms\":{ts},\"event\":\"policy_check_lost\"}}\n"),
             LogEvent::PatchScanStuck => format!("{{\"ts_ms\":{ts},\"event\":\"patch_scan_stuck\"}}\n"),
             LogEvent::Notice { state, people, shown, agreed, snoozes_used, fault } => format!(
                 "{{\"ts_ms\":{ts},\"event\":\"notice\",\"state\":\"{state}\",\"people\":{people},\"shown\":{shown},\"agreed\":{agreed},\"snoozes_used\":{snoozes_used},\"fault\":\"{}\"}}\n",
@@ -664,6 +667,108 @@ pub fn collect_windows_inventory_sections(
     out
 }
 
+/// How long the service waits for the first look at the capabilities before its loop begins without it.
+const FIRST_LOOK: Duration = Duration::from_secs(120);
+/// How old the machine's capabilities may be before they are asked for again.
+const CAPABILITIES_AGE: Duration = Duration::from_secs(60);
+/// After this time a thread that asks for them counts as lost.
+const CAPABILITIES_LOST: Duration = Duration::from_secs(600);
+
+/// What the machine can do, as it was seen last (`PR-67`). To find out takes a tenth of a second, and minutes if an interface
+/// of Windows hangs. So a thread asks for it: once before the loop begins, and then whenever the answer is old (`RT-51`).
+#[derive(Clone)]
+struct Capabilities {
+    seen: Arc<Mutex<Seen>>,
+    /// Asks Windows, and waits for it.
+    probe: fn() -> BTreeMap<String, Capability>,
+}
+
+#[derive(Default)]
+struct Seen {
+    what: Option<BTreeMap<String, Capability>>,
+    at: Option<Instant>,
+    /// Since when a thread has been asking.
+    asking_since: Option<Instant>,
+}
+
+impl Capabilities {
+    fn new(probe: fn() -> BTreeMap<String, Capability>) -> Self {
+        Self { seen: Arc::default(), probe }
+    }
+
+    fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Asks Windows, here and now.
+    fn ask(&self) -> BTreeMap<String, Capability> {
+        let what = (self.probe)();
+        let mut seen = self.seen();
+        (seen.what, seen.at) = (Some(what.clone()), Some(Instant::now()));
+        what
+    }
+
+    /// Waits for the first look, unless the service is told to stop meanwhile.
+    fn first(&self, stops: impl Fn() -> bool) {
+        let (here, began) = (self.clone(), Instant::now());
+        if thread::Builder::new().name("ownrmm-caps".to_owned()).spawn(move || drop(here.ask())).is_err() {
+            return;
+        }
+        while self.seen().what.is_none() && !stops() && began.elapsed() < FIRST_LOOK {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Gives what was seen last, and has a thread look again if that is too long ago.
+    fn last(&self) -> BTreeMap<String, Capability> {
+        let mut seen = self.seen();
+        let Some(what) = seen.what.clone() else {
+            drop(seen);
+            return self.ask();
+        };
+        let is_older = |at: Option<Instant>, age| at.is_none_or(|at| at.elapsed() >= age);
+        if is_older(seen.at, CAPABILITIES_AGE) && is_older(seen.asking_since, CAPABILITIES_LOST) {
+            let here = self.clone();
+            let asks = move || {
+                here.ask();
+                here.seen().asking_since = None;
+            };
+            if thread::Builder::new().name("ownrmm-caps".to_owned()).spawn(asks).is_ok() {
+                seen.asking_since = Some(Instant::now());
+            }
+        }
+        what
+    }
+}
+
+/// What a policy cycle asks of Windows, on whatever thread it runs.
+struct WindowsPolicyMachine {
+    defender: super::defender::WindowsDefenderBackend,
+    capabilities: Capabilities,
+}
+
+impl PolicyMachine for WindowsPolicyMachine {
+    fn os_info(&self) -> OsInfo {
+        read_windows_hello_os_info()
+    }
+
+    fn capabilities(&self) -> BTreeMap<String, Capability> {
+        self.capabilities.ask()
+    }
+
+    fn observe_defender(&mut self) -> DefenderObservationSnapshot {
+        super::defender::observe_windows_defender()
+    }
+
+    fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
+        Some(&mut self.defender)
+    }
+
+    fn clone_mono_clock(&self) -> Option<Box<dyn MonotonicClock>> {
+        Some(Box::new(WindowsMonotonicClock))
+    }
+}
+
 /// Production Windows [`AgentDriver`] wiring `WindowsStorage`, `WindowsDpapiKeyCustody`,
 /// `WindowsMonotonicClock`, `WindowsProcessRunner`, `ServiceSignal`, and `ServiceFileEventLog`.
 pub struct WindowsAgentDriver {
@@ -681,6 +786,7 @@ pub struct WindowsAgentDriver {
     cpu_sampler: Mutex<CpuUsageSampler>,
     inventory_worker: Option<InventoryWorker>,
     defender: super::defender::WindowsDefenderBackend,
+    capabilities: Capabilities,
     updates: super::wua::WuaBackend,
     notices: NoticeThread<super::notice::WindowsDesk>,
     /// The slot of `lab-install.json`, and when this process first saw it.
@@ -710,6 +816,12 @@ impl fmt::Debug for WindowsAgentDriver {
 }
 
 impl WindowsAgentDriver {
+    /// Looks at what the machine can do, before the agent's loop begins: `hello` needs it, and the server waits for a `hello`
+    /// for 10 seconds only (`RT-51`, `PR-58`).
+    pub fn look_at_capabilities(&self) {
+        self.capabilities.first(|| self.signal.is_shutdown_requested());
+    }
+
     /// Creates a [`WindowsAgentDriver`] from already custody-verified storage, key custody, log path, and
     /// service signal.
     #[must_use]
@@ -747,6 +859,7 @@ impl WindowsAgentDriver {
             cpu_sampler: Mutex::new(cpu_sampler),
             inventory_worker: None,
             defender: super::defender::WindowsDefenderBackend,
+            capabilities: Capabilities::new(|| probe_windows_capabilities(None, None)),
             updates: super::wua::WuaBackend::default(),
             notices: NoticeThread::new(super::notice::WindowsDesk::new),
             #[cfg(feature = "lab-install")]
@@ -1107,7 +1220,7 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn capabilities(&self) -> BTreeMap<String, Capability> {
-        probe_windows_capabilities(None, None)
+        self.capabilities.last()
     }
 
     fn policy_schemas(&self) -> BTreeMap<String, u16> {
@@ -1330,6 +1443,14 @@ impl AgentDriver for WindowsAgentDriver {
         Some(&mut self.defender)
     }
 
+    /// Each of these questions waits for other programs, some for 30 seconds, so none belongs on the loop (`RT-51`).
+    fn detached_machine(&self) -> Option<Box<dyn PolicyMachine + Send>> {
+        Some(Box::new(WindowsPolicyMachine {
+            defender: super::defender::WindowsDefenderBackend,
+            capabilities: self.capabilities.clone(),
+        }))
+    }
+
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
         Some(&mut self.updates)
     }
@@ -1371,6 +1492,10 @@ impl AgentDriver for WindowsAgentDriver {
         super::event_log::poll_windows_event_log_matches(rules, local_wall_now_ms, scan_cap)
     }
 
+    fn detached_event_log(&self) -> Option<ownrmm_agent_core::event_log::ReadsEventLog> {
+        Some(Box::new(super::event_log::poll_windows_event_log_matches))
+    }
+
     fn observe_running_processes(&self) -> ObservedProcesses {
         super::remote_access::collect_windows_running_processes()
     }
@@ -1401,5 +1526,62 @@ impl AgentDriver for WindowsAgentDriver {
             &self.keys,
             self.exe_path.as_deref(),
         )
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use std::sync::atomic::AtomicU32;
+
+    use super::*;
+
+    /// How often the stand-in for Windows was asked, and whether it answers.
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    static ANSWERS: AtomicBool = AtomicBool::new(false);
+
+    fn probe() -> BTreeMap<String, Capability> {
+        let number = ASKED.fetch_add(1, Ordering::SeqCst) + 1;
+        while !ANSWERS.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let what = Capability { available: true, value: Some(number.to_string()), detail: None };
+        BTreeMap::from([("answer".to_owned(), what)])
+    }
+
+    fn number(what: &BTreeMap<String, Capability>) -> Option<&str> {
+        what.get("answer")?.value.as_deref()
+    }
+
+    /// Waits until the thread is done.
+    fn settles(capabilities: &Capabilities) {
+        ANSWERS.store(true, Ordering::SeqCst);
+        let end = Instant::now() + Duration::from_secs(20);
+        while capabilities.seen().what.is_none() || capabilities.seen().asking_since.is_some() {
+            assert!(Instant::now() < end, "the thread never came back");
+            thread::sleep(Duration::from_millis(5));
+        }
+        ANSWERS.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn rt_51_the_loop_gets_the_last_answer_and_a_thread_looks_again() {
+        let capabilities = Capabilities::new(probe);
+        // Windows does not answer, and the service is told to stop after a moment.
+        let began = Instant::now();
+        capabilities.first(|| began.elapsed() > Duration::from_millis(200));
+        assert!(began.elapsed() < Duration::from_secs(10));
+        settles(&capabilities);
+        assert_eq!(number(&capabilities.last()), Some("1"));
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1, "the answer is young");
+
+        // It is a minute old, and Windows does not answer again. The loop gets the old one, and one thread asks.
+        capabilities.seen().at = Instant::now().checked_sub(CAPABILITIES_AGE);
+        let began = Instant::now();
+        for _ in 0..20 {
+            assert_eq!(number(&capabilities.last()), Some("1"));
+        }
+        assert!(began.elapsed() < Duration::from_secs(5));
+        settles(&capabilities);
+        assert_eq!((number(&capabilities.last()), ASKED.load(Ordering::SeqCst)), (Some("2"), 2));
     }
 }

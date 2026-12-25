@@ -899,6 +899,11 @@ pub fn verify_offline_policy_lab(
 
     // Run one real offline enforcement tick (zero network connection)!
     agent.tick_policy_offline(&mut driver);
+    // A thread asks Windows (`RT-51`), and the answer is taken in by a later tick.
+    while agent.policy_engine().is_asking() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        agent.tick_policy_offline(&mut driver);
+    }
 
     let last_report_json = agent.store().policy_store().last_report().map(encode_report_canonical_json).transpose()?;
     let wsc_watcher_active = driver.is_wsc_change_watcher_active();

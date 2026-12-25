@@ -1141,3 +1141,18 @@ A notice that was made small came back when a minute was left, without taking th
 **Beside it,** the four native tests of the notice passed on Windows 11 Enterprise LTSC (26100.10253), among them a user who takes a half-finished write back while the service reads (`WU-88`).
 
 **State of the machines.** Each run began from the older checkpoint that has somebody signed in to Windows, because a notice needs a person. Afterwards each of the three went back to the newest clean checkpoint and passed `check-clean`.
+
+## 28. The agent's loop beside a policy cycle (`P4.3b1`, 2026-12-25)
+
+One policy cycle of the real engine, with writes to Defender, on Windows 11 Pro 26H2 (26300.10253) as `SYSTEM` in Session 0, with Defender on. A lab build timed each turn of the loop. For the second row, the service `winmgmt` and every `WmiPrvSE` were frozen for 40 seconds, 6 seconds before the cycle began.
+
+| Case | Rule | Turns of the loop | The longest | What came of it |
+| --- | --- | --- | --- | --- |
+| As usual | `RT-51` | 6 in 0.32 s | 39 ms | the cycle was finished |
+| Windows' management service answers nothing | `RT-51` | 681 in 34.3 s | 34 ms | the cycle was finished once the service answered |
+
+In both rows the loop asked for the machine's capabilities after each turn, and an answer counted as old after 5 seconds. The longest of these looks took 0.1 ms. The same question asked on the loop itself, as `hello` did before, took 37.5 seconds in an earlier run with the service frozen.
+
+**Beside it,** the native tests on Windows 11. As an administrator over SSH 174 passed and 9 failed, all of which need the data protection key of a real logon. As `SYSTEM` 181 passed and 2 failed, which make their ordinary user out of an administrator's token. One test, `p1_6h`, stopped early both ways, so its later checks were not seen here.
+
+**Not tried:** Windows 10 and Windows Server 2019; an event log service that does not answer (a test on the Mac stands in for it); a real connection to a server during the freeze.

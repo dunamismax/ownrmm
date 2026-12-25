@@ -2,6 +2,10 @@
 //! semantics, retry/queue correlation, and `PR-149` old-server / new-agent compatibility (`PR-178` to `PR-181`,
 //! `AL-2`, `AL-12`).
 
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use ownrmm_proto::alert::AlertSeverity;
 use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed, ServerFrame, Welcome, close, decode_agent_frame};
 use ownrmm_proto::encoding::{Id, Version};
@@ -343,4 +347,87 @@ fn pr_178_pr_179_agent_polls_retries_with_stable_report_id_pauses_on_archived_an
     // Local identity reset clears any pending checkpoints and resets state (`PR-133`, `PR-179`).
     agent.local_reset_identity(&mut driver).expect("reset identity");
     assert_eq!(agent.event_log_engine().pending_len(), 0);
+}
+
+/// `RT-51`: the log's service can take its time, and the connection goes on meanwhile.
+#[test]
+fn rt_51_the_event_log_is_read_apart_from_the_loop() {
+    let mut cfg = AgentLoopConfig::new("agent.example", Version::new(0, 1, 0));
+    cfg.event_log_rules = vec![sample_spec()];
+    cfg.event_log_poll_interval_ms = 300_000;
+    let (mut agent, mut driver, mut transport) = enrolled_agent(3, cfg);
+    let (says, hears) = std::sync::mpsc::channel::<()>();
+    let (hears, reads) = (Arc::new(Mutex::new(hears)), Arc::new(AtomicU32::new(0)));
+    let (here, began) = (Arc::clone(&hears), Arc::clone(&reads));
+    driver.event_log_reader = Some(Arc::new(move || {
+        let (hears, began) = (Arc::clone(&here), Arc::clone(&began));
+        Box::new(move |rules, now, cap| {
+            began.fetch_add(1, Ordering::SeqCst);
+            hears.lock().expect("the test").recv().expect("the test says go on");
+            rules.iter().map(|rule| aggregate_event_log_matches(rule, &[], now, cap, false)).collect()
+        })
+    }));
+    let mut connect = |agent: &mut AgentLoop, driver: &mut SimulatedDriver, ticks: usize| {
+        let mut script: Vec<ScriptedRecv> = (0..ticks).map(|_| ScriptedRecv::Tick { advance_ms: 60_000 }).collect();
+        script.push(ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: String::new() });
+        let session = transport.push_session(make_welcome(NOW_MS, vec![EVENT_LOG_FEATURE.to_owned()]), script);
+        let _ = agent.step(driver, &mut transport);
+        let decoded = session.sent_frames().into_iter();
+        decoded.filter_map(|bytes| decode_agent_frame(&bytes, &EffectiveLimits::BUILT_IN).ok()).collect::<Vec<_>>()
+    };
+    let begin = Instant::now();
+    // A server that says nothing is left after two silent intervals, so this takes six connections.
+    let sent: Vec<_> = (0..6).flat_map(|_| connect(&mut agent, &mut driver, 2)).collect();
+    assert!(begin.elapsed() < Duration::from_secs(10), "{:?}", begin.elapsed());
+    let heartbeats = sent.iter().filter(|frame| matches!(frame.frame, AgentFrame::Heartbeat(_))).count();
+    assert!(heartbeats >= 6, "{heartbeats}");
+    assert!(!sent.iter().any(|frame| matches!(frame.frame, AgentFrame::EventLogReport(_))));
+    // Twelve minutes are two more times to read, and one thread still waits. Another one is never started beside it.
+    let end = Instant::now() + Duration::from_secs(20);
+    while reads.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < end, "the thread never began");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let wake = agent.event_log_engine().next_wake_mono_ms(1_000, true, true, 300_000, 30_000);
+    assert_eq!(wake, Some(1_250), "the loop looks for the answer, and does not spin");
+    says.send(()).expect("the thread listens");
+    drop(says);
+    // The thread gives its answer, and the next connection carries it.
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let sent = connect(&mut agent, &mut driver, 1);
+        let mut reports = sent.iter().filter_map(|frame| match &frame.frame {
+            AgentFrame::EventLogReport(report) => Some(report),
+            _ => None,
+        });
+        if let Some(report) = reports.next() {
+            assert_eq!((report.sequence, report.observations.len()), (1, 1));
+            break;
+        }
+        assert!(Instant::now() < end, "the answer never came in");
+    }
+    assert_eq!(driver.event_log_poll_count(), 0, "never on the loop");
+}
+
+/// `RT-51`, `PR-133`: what a thread read for the old identity is not reported for the new one.
+#[test]
+fn rt_51_a_new_identity_does_not_get_what_was_read_for_the_old_one() {
+    let mut cfg = AgentLoopConfig::new("agent.example", Version::new(0, 1, 0));
+    cfg.event_log_rules = vec![sample_spec()];
+    let (mut agent, mut driver, mut transport) = enrolled_agent(4, cfg);
+    driver.event_log_reader = Some(Arc::new(|| {
+        Box::new(|rules, now, cap| {
+            rules.iter().map(|rule| aggregate_event_log_matches(rule, &[], now, cap, false)).collect()
+        })
+    }));
+    let closed = ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: String::new() };
+    transport.push_session(make_welcome(NOW_MS, vec![EVENT_LOG_FEATURE.to_owned()]), vec![closed]);
+    let _ = agent.step(&mut driver, &mut transport);
+    let is_reading = |agent: &AgentLoop| {
+        agent.event_log_engine().next_wake_mono_ms(1_000, true, true, u64::MAX / 2, 30_000) == Some(1_250)
+    };
+    assert!(is_reading(&agent), "the connection was over before the answer was looked for");
+    agent.local_reset_identity(&mut driver).expect("reset");
+    assert!(!is_reading(&agent));
 }

@@ -1029,6 +1029,7 @@ fn run_service_body(
 
     // Main loop: run step-by-step so `throttle.maybe_mark_healthy` clears crash history after 60 s uptime.
     let mut remotely_uninstalled = false;
+    driver.look_at_capabilities();
     while !signal.is_shutdown_requested() {
         if let Some(throttle) = &mut throttle {
             throttle.maybe_mark_healthy(mono.now_ms(), &storage, &OsRandom);
@@ -1043,6 +1044,7 @@ fn run_service_body(
         }
     }
     driver.processes().kill_all();
+    agent.finish_policy_cycle(&mut driver);
 
     // If `SERVICE_CONTROL_STOP` arrived while disconnected/backing off (so the live session did not already
     // consume `uninstall-report.request`), flush one bounded local uninstall report before exiting.

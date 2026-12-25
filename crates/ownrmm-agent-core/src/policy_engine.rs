@@ -3,9 +3,14 @@
 //! `PR-173` to `PR-177`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use std::thread;
+use std::time::Duration;
 
 use ownrmm_policy::{DefenderRunningMode, DeviceProfile};
-use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed};
+use ownrmm_proto::channel::{AgentFrame, Capability, ErrorFrame, Framed, OsInfo};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, MAX_INT, Value};
@@ -14,13 +19,14 @@ use ownrmm_proto::policy::{DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, PolicyValue, S
 use ownrmm_proto::policy_report::{PolicyReport, PolicyReportAck, PolicyReportAckStatus, PolicyReportRejectReason};
 
 use crate::agent::ChannelSession;
-use crate::clock::{RandomSource, ServerTimeEstimator};
+use crate::clock::{MonotonicClock, RandomSource, ServerTimeEstimator};
 use crate::defender::{
-    AntivirusOwnership, DefenderEnforcementScope, DefenderEnforcementState, DefenderObservationContext,
-    Df49NoAntivirusTracker, MAX_ENFORCEMENT_STATE_BYTES, enforce_defender_cycle_with_deadline,
-    evaluate_defender_observation, is_other_antivirus_active, parse_gpo_registry_snapshot,
+    AntivirusOwnership, DefenderEnforcementOutcome, DefenderEnforcementScope, DefenderEnforcementState,
+    DefenderObservationContext, DefenderObservationSnapshot, Df49NoAntivirusTracker, MAX_ENFORCEMENT_STATE_BYTES,
+    enforce_defender_cycle_with_deadline, evaluate_defender_observation, is_other_antivirus_active,
+    parse_gpo_registry_snapshot,
 };
-use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
+use crate::os::{AgentDriver, DefenderBackend, LogEvent, Storage, StorageError};
 use crate::store::{AgentStore, StoragePolicyCache, StoreError, can_read, open_record, seal_record, write_atomic};
 use crate::transport::TransportError;
 
@@ -500,6 +506,242 @@ pub struct PolicySessionCtx<'a> {
     pub ack_timeout_ms: u64,
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// What Windows is asked, apart from the loop (`RT-51`)
+// ---------------------------------------------------------------------------------------------------------
+
+/// The part of the operating system that a policy cycle asks. Each call can take many seconds: they go through interfaces
+/// of Windows that wait for other programs. So a driver gives one that can leave the loop's thread
+/// ([`AgentDriver::detached_machine`]).
+pub trait PolicyMachine {
+    /// See [`AgentDriver::os_info`].
+    fn os_info(&self) -> OsInfo;
+    /// See [`AgentDriver::capabilities`].
+    fn capabilities(&self) -> BTreeMap<String, Capability>;
+    /// See [`AgentDriver::observe_defender`].
+    fn observe_defender(&mut self) -> DefenderObservationSnapshot;
+    /// See [`AgentDriver::defender_backend`].
+    fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend>;
+    /// See [`AgentDriver::clone_mono_clock`].
+    fn clone_mono_clock(&self) -> Option<Box<dyn MonotonicClock>>;
+}
+
+/// The driver itself, for one that has no such part.
+struct OnTheLoop<'a>(&'a mut dyn AgentDriver);
+
+impl PolicyMachine for OnTheLoop<'_> {
+    fn os_info(&self) -> OsInfo {
+        self.0.os_info()
+    }
+
+    fn capabilities(&self) -> BTreeMap<String, Capability> {
+        self.0.capabilities()
+    }
+
+    fn observe_defender(&mut self) -> DefenderObservationSnapshot {
+        if let Some(backend) = self.0.defender_backend() {
+            return backend.observe_defender();
+        }
+        self.0.observe_defender()
+    }
+
+    fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
+        self.0.defender_backend()
+    }
+
+    fn clone_mono_clock(&self) -> Option<Box<dyn MonotonicClock>> {
+        self.0.clone_mono_clock()
+    }
+}
+
+/// How often the loop looks for an answer, in the time in which nothing else wakes it.
+const ANSWER_POLL_MS: u64 = 250;
+/// How long a stop waits for the answer of a cycle that was told to write no more. Whoever stops the service waits longer.
+const FINISH_WITHIN: Duration = Duration::from_secs(25);
+/// How long after the end of its writes a cycle may still read, before it counts as lost.
+const ANSWERS_WITHIN_MS: u64 = 10 * 60 * 1_000;
+/// Most threads that are there at once: the one that asks, and lost ones that Windows still keeps.
+const MOST_THREADS: usize = 3;
+
+/// The clock of a cycle's write deadline (`DF-50`). Once the cycle has to stand down it is past every deadline.
+#[derive(Debug)]
+struct UntilStandDown {
+    clock: Option<Box<dyn MonotonicClock>>,
+    stands_down: Arc<AtomicBool>,
+}
+
+impl MonotonicClock for UntilStandDown {
+    fn now_ms(&self) -> u64 {
+        if self.stands_down.load(Ordering::SeqCst) {
+            return u64::MAX;
+        }
+        self.clock.as_ref().map_or(0, |clock| clock.now_ms())
+    }
+
+    fn counts_sleep(&self) -> bool {
+        self.clock.as_ref().is_some_and(|clock| clock.counts_sleep())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum What {
+    CorruptCache,
+    Grace,
+    Cycle,
+}
+
+#[derive(Debug)]
+enum Question {
+    /// What Defender is like, for the report on a cache that was damaged (`DF-55`).
+    CorruptCache,
+    /// Whether Defender is ready, or will not be (`DF-49`).
+    Grace(Box<crate::store::VerifiedPolicy>),
+    /// One whole cycle. The state goes with it and comes back changed.
+    Cycle(Box<(crate::store::VerifiedPolicy, DefenderEnforcementState)>),
+}
+
+impl Question {
+    const fn what(&self) -> What {
+        match self {
+            Self::CorruptCache => What::CorruptCache,
+            Self::Grace(_) => What::Grace,
+            Self::Cycle(_) => What::Cycle,
+        }
+    }
+}
+
+/// A question with all that the loop knew when it was asked.
+#[derive(Debug)]
+struct Asked {
+    began_mono_ms: u64,
+    now_utc_ms: i64,
+    time_source: InventoryTimeSource,
+    report_id: Id,
+    sequence: u64,
+    active_or_passive_ms: u64,
+    question: Question,
+}
+
+#[derive(Debug)]
+enum Said {
+    Report(Option<Box<PolicyReport>>),
+    IsReady(bool),
+    /// `None` without a `DefenderBackend`.
+    Cycle(Option<Result<Box<DefenderEnforcementOutcome>, String>>),
+}
+
+#[derive(Debug)]
+struct Answer {
+    asked: Asked,
+    said: Said,
+}
+
+/// A thread that is asking.
+#[derive(Debug)]
+struct Asking {
+    answers: Receiver<Answer>,
+    what: What,
+    began_mono_ms: u64,
+    /// In awake time: a PC that slept in the middle of a cycle has lost nothing.
+    lost_at_awake_ms: u64,
+    /// Tells the cycle to write no more.
+    stands_down: Arc<AtomicBool>,
+}
+
+impl Asked {
+    /// Asks Windows. It touches nothing of the agent's own.
+    fn ask(mut self, machine: &mut dyn PolicyMachine, stands_down: Arc<AtomicBool>) -> Answer {
+        let profile = DeviceProfile::from_hello(&machine.os_info(), &machine.capabilities());
+        let base = DefenderObservationContext::read_only(
+            self.report_id.clone(),
+            self.sequence,
+            self.now_utc_ms,
+            self.time_source,
+            self.active_or_passive_ms,
+        );
+        let said = match &mut self.question {
+            Question::CorruptCache => {
+                // A live `policy.report` with `policy_sha256: None, settings: {}` (`PR-173`, `DF-55`, `TM-52`).
+                let snapshot = machine.observe_defender();
+                let ctx = DefenderObservationContext { active_or_passive_duration_ms: 0, ..base };
+                let judged = evaluate_defender_observation(&snapshot, None, None, DEFENDER_SCHEMA_V1_0, &profile, &ctx);
+                Said::Report(judged.ok().map(|judged| Box::new(judged.report)))
+            }
+            Question::Grace(policy) => Said::IsReady(is_ready(machine, policy, profile)),
+            Question::Cycle(cycle) => {
+                let (policy, state) = &mut **cycle;
+                let ctx = DefenderObservationContext { max_frame_bytes: FRAME_BYTES_TO_SERVER, ..base };
+                let drift_interval_ms = policy.defender_drift_interval_ms().unwrap_or(DEFAULT_DRIFT_INTERVAL_MS);
+                let write_deadline_mono_ms = self.began_mono_ms.saturating_add(drift_interval_ms / 2);
+                let clock = UntilStandDown { clock: machine.clone_mono_clock(), stands_down };
+                let settings = policy.defender_policy();
+                let outcome = settings.zip(machine.defender_backend()).map(|((schema_version, settings), backend)| {
+                    enforce_defender_cycle_with_deadline(
+                        backend,
+                        settings,
+                        policy.sha256,
+                        schema_version,
+                        &profile,
+                        &ctx,
+                        state,
+                        DefenderEnforcementScope::All,
+                        Some((&clock, write_deadline_mono_ms)),
+                    )
+                    .map(Box::new)
+                });
+                Said::Cycle(outcome)
+            }
+        };
+        Answer { asked: self, said }
+    }
+}
+
+/// Whether the startup grace of `DF-49` is over: Defender is active, or it is clear that it will not be.
+fn is_ready(
+    machine: &mut dyn PolicyMachine,
+    policy: &crate::store::VerifiedPolicy,
+    mut effective_profile: DeviceProfile,
+) -> bool {
+    let Some(backend) = machine.defender_backend() else {
+        return true;
+    };
+    let snapshot = backend.observe_defender();
+    if !snapshot.defender_modern_available {
+        return true;
+    }
+    if let Some(sc_avail) = snapshot.security_center_available {
+        effective_profile.security_center2_available = sc_avail;
+    }
+    let parsed_reg = parse_gpo_registry_snapshot(&snapshot.registry);
+    if parsed_reg.disable_antispyware_gpo == Some(true) {
+        return true;
+    }
+    let mode = snapshot.status.as_ref().map_or(DefenderRunningMode::Off, |st| {
+        ownrmm_policy::classify_running_mode(
+            st.am_service_enabled.unwrap_or(false),
+            st.am_running_mode.as_deref(),
+            parsed_reg.force_defender_passive_mode,
+        )
+    });
+    if mode == DefenderRunningMode::Active {
+        return true;
+    }
+    // Exit early if another AV is visibly active in WSC (`DF-48`, `DF-49`).
+    if snapshot.security_center_available != Some(false) && is_other_antivirus_active(&snapshot.registered_antivirus) {
+        return true;
+    }
+    // Exit early on Windows Server (or client without WSC) when policy declares `third_party` (`DF-48`,
+    // `DF-49`, `DF-60`). Never exit early on a WSC-capable client merely because an inherited tenant policy
+    // sets `server_primary_antivirus = third_party` (which is `not_applicable(server_only)` there).
+    if effective_profile.requires_server_primary_av_declaration()
+        && let Some((_, settings)) = policy.defender_policy()
+        && matches!(settings.server_primary_antivirus.value, PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty))
+    {
+        return true;
+    }
+    false
+}
+
 /// Manages monotonic-clock policy enforcement scheduling, `DF-49` startup grace, corrupt-cache reporting,
 /// offline `DF-55` persistence, and `policy.report.v1` upload/acknowledgement (`P2.4b`).
 #[derive(Debug)]
@@ -510,9 +752,14 @@ pub struct PolicyEnforcementEngine {
     startup_grace_next_poll_mono_ms: u64,
     fallback_enforce_interval_ms: u64,
     corrupt_cache_report_pending: bool,
+    /// Not before this, after a try that came to nothing.
+    corrupt_cache_next_mono_ms: u64,
     next_cycle_mono_ms: Option<u64>,
     pending_immediate_rerun: bool,
-    cycle_in_progress: bool,
+    /// What a thread is asking Windows now, and what the answer is for (`RT-51`).
+    asking: Option<Asking>,
+    /// Every thread holds a copy, so the count says how many are there.
+    threads: Arc<()>,
     last_observed_active: Option<bool>,
     last_antivirus_ownership: Option<AntivirusOwnership>,
     df49_tracker: Df49NoAntivirusTracker,
@@ -525,7 +772,7 @@ pub struct PolicyEnforcementEngine {
 impl PolicyEnforcementEngine {
     /// Creates a new engine anchored at `agent_start_mono_ms`.
     #[must_use]
-    pub const fn new(
+    pub fn new(
         agent_start_mono_ms: u64,
         startup_grace_ms: u64,
         fallback_enforce_interval_ms: u64,
@@ -538,9 +785,11 @@ impl PolicyEnforcementEngine {
             startup_grace_next_poll_mono_ms: agent_start_mono_ms,
             fallback_enforce_interval_ms,
             corrupt_cache_report_pending: policy_corrupt_on_open,
+            corrupt_cache_next_mono_ms: 0,
             next_cycle_mono_ms: Some(agent_start_mono_ms),
             pending_immediate_rerun: false,
-            cycle_in_progress: false,
+            asking: None,
+            threads: Arc::default(),
             last_observed_active: None,
             last_antivirus_ownership: None,
             df49_tracker: Df49NoAntivirusTracker::new(),
@@ -599,6 +848,8 @@ impl PolicyEnforcementEngine {
     /// an immediate enforcement cycle (non-overlapping).
     pub fn on_policy_accepted(&mut self, mono_now: u64) {
         self.corrupt_cache_report_pending = false;
+        // The old policy writes nothing more, so that an acknowledged change to observation only holds (`DF-64`).
+        self.stand_down();
         self.trigger_immediate(mono_now);
     }
 
@@ -612,22 +863,24 @@ impl PolicyEnforcementEngine {
         if !self.startup_grace_done {
             self.startup_grace_next_poll_mono_ms = self.startup_grace_next_poll_mono_ms.min(mono_now);
         }
-        if self.cycle_in_progress {
+        if self.asking.is_some() {
             self.pending_immediate_rerun = true;
         } else {
             self.next_cycle_mono_ms = Some(mono_now);
         }
     }
 
-    /// Resets transient scheduling state after a device re-enrollment or local identity reset (`PR-41`).
+    /// Resets transient scheduling state after a device re-enrollment or local identity reset (`PR-41`). Whoever calls this
+    /// has called [`Self::finish`] before the old identity went.
     pub fn reset(&mut self, mono_now: u64) {
+        self.stand_down();
         self.agent_start_mono_ms = mono_now;
         self.startup_grace_done = self.startup_grace_ms == 0;
         self.startup_grace_next_poll_mono_ms = mono_now;
         self.corrupt_cache_report_pending = false;
         self.next_cycle_mono_ms = Some(mono_now);
         self.pending_immediate_rerun = false;
-        self.cycle_in_progress = false;
+        self.asking = None;
         self.last_observed_active = None;
         self.last_antivirus_ownership = None;
         self.df49_tracker.reset();
@@ -653,11 +906,14 @@ impl PolicyEnforcementEngine {
             });
         };
 
-        if self.corrupt_cache_report_pending {
-            consider(mono_now);
+        if self.asking.is_some() {
+            // The answer settles what comes next.
+            consider(mono_now.saturating_add(ANSWER_POLL_MS));
+        } else if self.corrupt_cache_report_pending {
+            consider(self.corrupt_cache_next_mono_ms.max(mono_now));
         }
 
-        if store.policy().is_some() {
+        if self.asking.is_none() && store.policy().is_some() {
             if self.pending_immediate_rerun {
                 consider(mono_now);
             } else if !self.startup_grace_done {
@@ -679,8 +935,16 @@ impl PolicyEnforcementEngine {
         wake
     }
 
+    /// Whether a thread is asking Windows, and may be changing Defender's settings (`RT-51`, `UP-13`).
+    #[must_use]
+    pub const fn is_asking(&self) -> bool {
+        self.asking.is_some()
+    }
+
     /// Runs one tick of local policy enforcement (offline or online): handles corrupt-cache reporting,
     /// WSC provider-change events, `DF-49` non-blocking startup grace, and due enforcement cycles.
+    ///
+    /// Everything that Windows is asked for is asked on a thread of its own, where the driver has one for it (`RT-51`).
     pub fn tick_local(
         &mut self,
         driver: &mut dyn AgentDriver,
@@ -688,36 +952,45 @@ impl PolicyEnforcementEngine {
         time_estimator: &ServerTimeEstimator,
         online: bool,
     ) {
+        // Check Windows Security Center provider-change notification (`DF-47`, `DF-50`). Beside a running cycle it asks for
+        // another one.
+        if driver.take_wsc_change_event() {
+            self.on_immediate_event(driver.mono_clock().now_ms());
+        }
+
+        if let Some(asking) = &self.asking {
+            match asking.answers.try_recv() {
+                Ok(answer) => self.settle(driver, store, answer, online),
+                Err(TryRecvError::Empty) if driver.awake_ms() < asking.lost_at_awake_ms => return,
+                Err(_) => self.give_up(driver, store),
+            }
+        }
+
         let mono_now = driver.mono_clock().now_ms();
 
-        // 1. Corrupt cached policy found on open (`DF-55`, `PR-108`, `PR-173`, `TM-52`):
-        //    durably spool `policy_sha256: None, settings: {}` with live Defender observation BEFORE erasing the
-        //    corrupt cache file so a crash cannot lose the report and leave stale green compliance on the server.
-        if self.corrupt_cache_report_pending {
-            self.emit_corrupt_cache_report_and_discard(driver, store, time_estimator, mono_now);
+        // Corrupt cached policy found on open (`DF-55`, `PR-108`, `PR-173`, `TM-52`): durably spool `policy_sha256: None,
+        // settings: {}` with live Defender observation BEFORE erasing the corrupt cache file so a crash cannot lose the
+        // report and leave stale green compliance on the server.
+        if self.corrupt_cache_report_pending && mono_now >= self.corrupt_cache_next_mono_ms {
+            driver.log().record(LogEvent::PolicyCacheCorrupt);
+            self.ask(driver, store, Question::CorruptCache, time_estimator, online);
+            if self.asking.is_some() {
+                return;
+            }
         }
 
-        // 2. Check Windows Security Center provider-change notification (`DF-47`, `DF-50`).
-        if driver.take_wsc_change_event() {
-            self.on_immediate_event(mono_now);
-        }
-
-        // 3. Enforce verified policy if one is held (`PR-93`: no policy -> enforce nothing).
+        // Enforce verified policy if one is held (`PR-93`: no policy -> enforce nothing).
         let Some(policy) = store.policy().cloned() else {
             return;
         };
-
-        if self.cycle_in_progress {
-            return;
-        }
 
         let due = self.pending_immediate_rerun || self.next_cycle_mono_ms.is_none_or(|deadline| mono_now >= deadline);
         if !due {
             return;
         }
 
-        // 4. `DF-49` non-blocking startup grace (up to 5 minutes from agent start when Defender is not yet active).
-        //    Applies only when a real DefenderBackend is attached and policy is not observation-only.
+        // `DF-49` non-blocking startup grace (up to 5 minutes from agent start when Defender is not yet active).
+        // Applies only when a real DefenderBackend is attached and policy is not observation-only.
         if !self.startup_grace_done && policy.defender_policy().is_some() {
             let grace_end = self.agent_start_mono_ms.saturating_add(self.startup_grace_ms);
             if mono_now >= grace_end || policy.is_defender_observation_only() {
@@ -726,194 +999,238 @@ impl PolicyEnforcementEngine {
                 if mono_now < self.startup_grace_next_poll_mono_ms {
                     return;
                 }
-                let ready = self.probe_startup_grace_ready(driver, &policy);
-                if ready {
-                    self.startup_grace_done = true;
-                } else {
-                    self.startup_grace_next_poll_mono_ms =
-                        mono_now.saturating_add(STARTUP_GRACE_POLL_INTERVAL_MS).min(grace_end);
+                self.ask(driver, store, Question::Grace(Box::new(policy.clone())), time_estimator, online);
+                if !self.startup_grace_done {
                     return;
                 }
             }
         }
 
         self.pending_immediate_rerun = false;
-        self.cycle_in_progress = true;
-        self.run_one_cycle(driver, store, time_estimator, &policy, online);
-        self.cycle_in_progress = false;
+        if policy.defender_policy().is_none() {
+            // Policy has no Defender family (e.g. non-Defender family in future schema).
+            self.enforce_the_plain_way(driver, &policy, online);
+            return;
+        }
+        let state = store.policy_store().defender_state().clone();
+        self.ask(driver, store, Question::Cycle(Box::new((policy, state))), time_estimator, online);
+    }
 
-        if self.pending_immediate_rerun {
-            let now_after = driver.mono_clock().now_ms();
-            self.next_cycle_mono_ms = Some(now_after);
+    /// Tells a running cycle to write no more. A write that has begun is still finished and read back.
+    pub fn stand_down(&self) {
+        if let Some(asking) = &self.asking {
+            asking.stands_down.store(true, Ordering::SeqCst);
         }
     }
 
-    fn emit_corrupt_cache_report_and_discard(
+    /// Lets a running cycle stand down, waits for its answer and settles that. It may have added exclusions whose record
+    /// (`DF-63`) is only in its answer, so nothing that ends the agent or its identity goes ahead of it (`RT-51`). Past
+    /// [`FINISH_WITHIN`] that record is lost, as with a crash.
+    pub fn finish(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore) {
+        self.stand_down();
+        if let Some(asking) = &self.asking {
+            match asking.answers.recv_timeout(FINISH_WITHIN) {
+                Ok(answer) => self.settle(driver, store, answer, false),
+                Err(_) => self.give_up(driver, store),
+            }
+        }
+    }
+
+    /// Asks Windows, on a thread where the driver has a part of itself for it, and otherwise here and now.
+    fn ask(
         &mut self,
         driver: &mut dyn AgentDriver,
         store: &mut AgentStore,
+        question: Question,
         time_estimator: &ServerTimeEstimator,
-        mono_now: u64,
+        online: bool,
     ) {
-        driver.log().record(LogEvent::PolicyCacheCorrupt);
-
-        // Build a live `policy.report` with `policy_sha256: None, settings: {}` (`PR-173`, `DF-55`, `TM-52`).
-        let snapshot = if let Some(backend) = driver.defender_backend() {
-            backend.observe_defender()
-        } else {
-            driver.observe_defender()
+        let began_mono_ms = driver.mono_clock().now_ms();
+        let (now_utc_ms, time_source) = current_utc_and_source(driver, time_estimator, began_mono_ms);
+        let asked = Asked {
+            began_mono_ms,
+            now_utc_ms,
+            time_source,
+            report_id: random_id(driver.rng()),
+            sequence: store.policy_store().peek_next_sequence(DEFENDER_FAMILY),
+            active_or_passive_ms: self
+                .active_or_passive_since_mono_ms
+                .map_or(0, |since| began_mono_ms.saturating_sub(since)),
+            question,
         };
-        let os_info = driver.os_info();
-        let capabilities = driver.capabilities();
-        let profile = DeviceProfile::from_hello(&os_info, &capabilities);
-        let (now_utc_ms, time_source) = current_utc_and_source(driver, time_estimator, mono_now);
-        let report_id = random_id(driver.rng());
-        let sequence = store.policy_store().peek_next_sequence(DEFENDER_FAMILY);
-        let ctx = DefenderObservationContext::read_only(report_id, sequence, now_utc_ms, time_source, 0);
+        if let Some(mut machine) = driver.detached_machine() {
+            let what = asked.question.what();
+            let interval_ms = store
+                .policy()
+                .and_then(crate::store::VerifiedPolicy::defender_drift_interval_ms)
+                .unwrap_or(DEFAULT_DRIFT_INTERVAL_MS);
+            let (sender, answers) = sync_channel(1);
+            let stands_down = Arc::new(AtomicBool::new(false));
+            self.asking = Some(Asking {
+                answers,
+                what,
+                began_mono_ms,
+                lost_at_awake_ms: driver.awake_ms().saturating_add(interval_ms / 2).saturating_add(ANSWERS_WITHIN_MS),
+                stands_down: Arc::clone(&stands_down),
+            });
+            let is_there = Arc::clone(&self.threads);
+            let asks = move || {
+                let _ = sender.send(asked.ask(&mut *machine, stands_down));
+                drop(is_there);
+            };
+            if Arc::strong_count(&self.threads) > MOST_THREADS + 1
+                || thread::Builder::new().name("ownrmm-policy".to_owned()).spawn(asks).is_err()
+            {
+                self.give_up(driver, store);
+            }
+        } else {
+            let answer = asked.ask(&mut OnTheLoop(driver), Arc::default());
+            self.settle(driver, store, answer, online);
+        }
+    }
 
-        if let Ok(eval) = evaluate_defender_observation(&snapshot, None, None, DEFENDER_SCHEMA_V1_0, &profile, &ctx) {
-            match store.policy_store_mut().enqueue_report(driver.storage(), eval.report, driver.rng()) {
-                Ok(()) => {
-                    // Only erase the corrupt cache file AFTER the report is durably spooled!
-                    if let Some(custody) = driver.policy_cache() {
-                        let _ = store.erase_policy_cache_with_custody(custody);
-                    } else {
-                        let fallback = StoragePolicyCache(driver.storage());
-                        let _ = store.erase_policy_cache_with_custody(&fallback);
-                    }
-                    self.corrupt_cache_report_pending = false;
+    /// The thread could not be started, it ended without an answer, or it has had more than enough time. What it was to do is
+    /// tried again in its time.
+    fn give_up(&mut self, driver: &dyn AgentDriver, store: &AgentStore) {
+        self.stand_down();
+        let Some(asking) = self.asking.take() else { return };
+        self.pending_immediate_rerun = false;
+        let now = driver.mono_clock().now_ms();
+        driver.log().record(LogEvent::PolicyCheckLost);
+        match asking.what {
+            What::Grace => self.look_for_defender_again(now),
+            What::CorruptCache => self.corrupt_cache_next_mono_ms = now.saturating_add(STARTUP_GRACE_POLL_INTERVAL_MS),
+            What::Cycle => {
+                let interval = store
+                    .policy()
+                    .and_then(crate::store::VerifiedPolicy::defender_drift_interval_ms)
+                    .unwrap_or(DEFAULT_DRIFT_INTERVAL_MS);
+                self.schedule_next(driver, asking.began_mono_ms, interval, self.last_observed_active.unwrap_or(true));
+            }
+        }
+    }
+
+    /// The next look of the startup grace (`DF-49`).
+    fn look_for_defender_again(&mut self, last_mono_ms: u64) {
+        let grace_end = self.agent_start_mono_ms.saturating_add(self.startup_grace_ms);
+        self.startup_grace_next_poll_mono_ms =
+            last_mono_ms.saturating_add(STARTUP_GRACE_POLL_INTERVAL_MS).min(grace_end);
+    }
+
+    fn schedule_next(&mut self, driver: &dyn AgentDriver, began_mono_ms: u64, interval_ms: u64, was_active: bool) {
+        let now = driver.mono_clock().now_ms();
+        let next = compute_next_cycle_deadline_mono_ms(began_mono_ms, now, interval_ms, was_active, driver.rng());
+        self.next_cycle_mono_ms = Some(next);
+    }
+
+    /// Takes an answer in. All that is written to the agent's own files is written here, on the loop.
+    fn settle(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore, answer: Answer, online: bool) {
+        let stood_down = self.asking.take().is_some_and(|asking| asking.stands_down.load(Ordering::SeqCst));
+        let Answer { asked, said } = answer;
+        match (asked.question, said) {
+            (Question::CorruptCache, Said::Report(report)) => self.settle_corrupt_cache(driver, store, report),
+            (Question::Grace(policy), Said::IsReady(is_ready)) => {
+                // Whether Defender will come at all also depends on the policy, so an answer counts for that one alone.
+                if is_ready && store.policy().is_some_and(|now| now.sha256 == policy.sha256) {
+                    self.startup_grace_done = true;
+                } else {
+                    self.look_for_defender_again(asked.began_mono_ms);
                 }
+            }
+            (Question::Cycle(cycle), Said::Cycle(outcome)) => {
+                let (policy, state) = *cycle;
+                self.settle_cycle(driver, store, &policy, state, outcome, asked.began_mono_ms, online);
+                if stood_down {
+                    // What it stood down for may come to nothing, and the policy is then still to be enforced.
+                    let soon = driver.mono_clock().now_ms().saturating_add(STARTUP_GRACE_POLL_INTERVAL_MS);
+                    self.next_cycle_mono_ms = self.next_cycle_mono_ms.map(|next| next.min(soon));
+                }
+            }
+            // Each question has its own answer (`Asked::ask`).
+            _ => {}
+        }
+        if std::mem::take(&mut self.pending_immediate_rerun) {
+            let now = driver.mono_clock().now_ms();
+            self.next_cycle_mono_ms = Some(now);
+            if !self.startup_grace_done {
+                self.startup_grace_next_poll_mono_ms = now;
+            }
+        }
+    }
+
+    fn settle_corrupt_cache(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        store: &mut AgentStore,
+        report: Option<Box<PolicyReport>>,
+    ) {
+        if !self.corrupt_cache_report_pending {
+            // A new policy was stored meanwhile. The file that was damaged is gone, and the new one must not be erased.
+            return;
+        }
+        // Even if observation cannot assemble, never leave a corrupt cache file behind.
+        if let Some(mut report) = report {
+            // The server may have moved the number on meanwhile (`PR-174`), and would refuse an older one.
+            report.sequence = store.policy_store().peek_next_sequence(DEFENDER_FAMILY);
+            match store.policy_store_mut().enqueue_report(driver.storage(), *report, driver.rng()) {
+                // Only erase the corrupt cache file AFTER the report is durably spooled!
+                Ok(()) => {}
                 Err(StoreError::Storage(se)) => {
                     driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                    let now = driver.mono_clock().now_ms();
+                    self.corrupt_cache_next_mono_ms = now.saturating_add(STARTUP_GRACE_POLL_INTERVAL_MS);
+                    return;
                 }
                 Err(_) => {
                     self.corrupt_cache_report_pending = false;
+                    return;
                 }
             }
+        }
+        if let Some(custody) = driver.policy_cache() {
+            let _ = store.erase_policy_cache_with_custody(custody);
         } else {
-            // Even if observation cannot assemble, never leave a corrupt cache file behind.
-            if let Some(custody) = driver.policy_cache() {
-                let _ = store.erase_policy_cache_with_custody(custody);
-            } else {
-                let fallback = StoragePolicyCache(driver.storage());
-                let _ = store.erase_policy_cache_with_custody(&fallback);
-            }
-            self.corrupt_cache_report_pending = false;
+            let fallback = StoragePolicyCache(driver.storage());
+            let _ = store.erase_policy_cache_with_custody(&fallback);
         }
+        self.corrupt_cache_report_pending = false;
     }
 
-    fn probe_startup_grace_ready(&self, driver: &mut dyn AgentDriver, policy: &crate::store::VerifiedPolicy) -> bool {
-        let os_info = driver.os_info();
-        let capabilities = driver.capabilities();
-        let Some(backend) = driver.defender_backend() else {
-            return true;
-        };
-        let snapshot = backend.observe_defender();
-        if !snapshot.defender_modern_available {
-            return true;
-        }
-        let mut effective_profile = DeviceProfile::from_hello(&os_info, &capabilities);
-        if let Some(sc_avail) = snapshot.security_center_available {
-            effective_profile.security_center2_available = sc_avail;
-        }
-        let parsed_reg = parse_gpo_registry_snapshot(&snapshot.registry);
-        if parsed_reg.disable_antispyware_gpo == Some(true) {
-            return true;
-        }
-        let mode = snapshot.status.as_ref().map_or(DefenderRunningMode::Off, |st| {
-            ownrmm_policy::classify_running_mode(
-                st.am_service_enabled.unwrap_or(false),
-                st.am_running_mode.as_deref(),
-                parsed_reg.force_defender_passive_mode,
-            )
-        });
-        if mode == DefenderRunningMode::Active {
-            return true;
-        }
-        // Exit early if another AV is visibly active in WSC (`DF-48`, `DF-49`).
-        if snapshot.security_center_available != Some(false)
-            && is_other_antivirus_active(&snapshot.registered_antivirus)
-        {
-            return true;
-        }
-        // Exit early on Windows Server (or client without WSC) when policy declares `third_party` (`DF-48`,
-        // `DF-49`, `DF-60`). Never exit early on a WSC-capable client merely because an inherited tenant policy
-        // sets `server_primary_antivirus = third_party` (which is `not_applicable(server_only)` there).
-        if effective_profile.requires_server_primary_av_declaration()
-            && let Some((_, settings)) = policy.defender_policy()
-            && matches!(settings.server_primary_antivirus.value, PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty))
-        {
-            return true;
-        }
-        false
-    }
-
-    fn run_one_cycle(
+    /// No `DefenderBackend`, or no Defender family: the legacy `enforce_policy` hook and the configured fallback interval.
+    fn enforce_the_plain_way(
         &mut self,
         driver: &mut dyn AgentDriver,
-        store: &mut AgentStore,
-        time_estimator: &ServerTimeEstimator,
         policy: &crate::store::VerifiedPolicy,
         online: bool,
     ) {
-        let status_read_mono_ms = driver.mono_clock().now_ms();
-        let os_info = driver.os_info();
-        let capabilities = driver.capabilities();
-        let profile = DeviceProfile::from_hello(&os_info, &capabilities);
-        let (now_utc_ms, time_source) = current_utc_and_source(driver, time_estimator, status_read_mono_ms);
-        let report_id = random_id(driver.rng());
-        let sequence = store.policy_store().peek_next_sequence(DEFENDER_FAMILY);
+        let _report = driver.enforce_policy(policy);
+        self.enforced_count = self.enforced_count.saturating_add(1);
+        driver.log().record(LogEvent::PolicyEnforced { sha256: policy.sha256, online });
+        let interval = self.fallback_enforce_interval_ms.max(1);
+        self.next_cycle_mono_ms = Some(driver.mono_clock().now_ms().saturating_add(interval));
+    }
 
-        let Some((schema_version, defender_settings)) = policy.defender_policy() else {
-            // Policy has no Defender family (e.g. non-Defender family in future schema).
-            let _report = driver.enforce_policy(policy);
-            self.enforced_count = self.enforced_count.saturating_add(1);
-            driver.log().record(LogEvent::PolicyEnforced { sha256: policy.sha256, online });
-            let interval = self.fallback_enforce_interval_ms.max(1);
-            self.next_cycle_mono_ms = Some(driver.mono_clock().now_ms().saturating_add(interval));
-            return;
-        };
+    /// Takes over and saves what a cycle has to remember (`DF-55`, `DF-63`).
+    fn remember(driver: &dyn AgentDriver, store: &mut AgentStore, state: DefenderEnforcementState) {
+        *store.policy_store_mut().defender_state_mut() = state;
+        if let Err(StoreError::Storage(se)) = store.policy_store().save_defender_state(driver.storage(), driver.rng()) {
+            driver.log().record(LogEvent::StoreFailure { area: "defender_state", error: se });
+        }
+    }
 
+    #[expect(clippy::too_many_arguments, reason = "what a cycle was for and what came of it, taken apart once")]
+    fn settle_cycle(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        store: &mut AgentStore,
+        policy: &crate::store::VerifiedPolicy,
+        state: DefenderEnforcementState,
+        outcome: Option<Result<Box<DefenderEnforcementOutcome>, String>>,
+        began_mono_ms: u64,
+        online: bool,
+    ) {
         let drift_interval_ms = policy.defender_drift_interval_ms().unwrap_or(DEFAULT_DRIFT_INTERVAL_MS);
-        let write_deadline_mono_ms = status_read_mono_ms.saturating_add(drift_interval_ms / 2);
-
-        let active_or_passive_duration_ms =
-            self.active_or_passive_since_mono_ms.map_or(0, |since| status_read_mono_ms.saturating_sub(since));
-
-        let ctx = DefenderObservationContext {
-            max_frame_bytes: FRAME_BYTES_TO_SERVER,
-            ..DefenderObservationContext::read_only(
-                report_id,
-                sequence,
-                now_utc_ms,
-                time_source,
-                active_or_passive_duration_ms,
-            )
-        };
-
-        // Run Defender enforcement if a backend is attached; otherwise fall back to `driver.enforce_policy` so
-        // non-Defender platforms and pre-P2.4b simulated drivers retain their exact behavior.
-        let defender_outcome = if driver.defender_backend().is_some() {
-            // Take the clock deadline check via a thin wrapper because we cannot borrow `driver.mono_clock()`
-            let clock = driver.clone_mono_clock();
-            driver.defender_backend().map(|backend| {
-                enforce_defender_cycle_with_deadline(
-                    backend,
-                    defender_settings,
-                    policy.sha256,
-                    schema_version,
-                    &profile,
-                    &ctx,
-                    store.policy_store_mut().defender_state_mut(),
-                    DefenderEnforcementScope::All,
-                    clock.as_deref().map(|c| (c, write_deadline_mono_ms)),
-                )
-            })
-        } else {
-            None
-        };
-
-        match defender_outcome {
+        match outcome {
             Some(Ok(outcome)) => {
                 let running_mode = outcome.evaluation.actual.running_mode;
                 let defender_was_active = running_mode == DefenderRunningMode::Active;
@@ -924,7 +1241,7 @@ impl PolicyEnforcementEngine {
                 match running_mode {
                     DefenderRunningMode::Active | DefenderRunningMode::Passive => {
                         if self.active_or_passive_since_mono_ms.is_none() {
-                            self.active_or_passive_since_mono_ms = Some(status_read_mono_ms);
+                            self.active_or_passive_since_mono_ms = Some(began_mono_ms);
                         }
                     }
                     DefenderRunningMode::Off => {
@@ -933,50 +1250,31 @@ impl PolicyEnforcementEngine {
                 }
 
                 // Persist `DF-55` state (`defender_state.cache`) and queue `policy.report` atomically.
-                if let Err(StoreError::Storage(se)) =
-                    store.policy_store().save_defender_state(driver.storage(), driver.rng())
-                {
-                    driver.log().record(LogEvent::StoreFailure { area: "defender_state", error: se });
-                }
-                if let Err(StoreError::Storage(se)) =
-                    store.policy_store_mut().enqueue_report(driver.storage(), outcome.evaluation.report, driver.rng())
-                {
-                    driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                Self::remember(driver, store, state);
+                // A cycle that stood down for another policy would only report what that one is about to change.
+                if store.policy().is_none_or(|now| now.sha256 == policy.sha256) {
+                    let mut report = outcome.evaluation.report;
+                    // The server may have moved the number on meanwhile (`PR-174`), and would refuse an older one.
+                    report.sequence = store.policy_store().peek_next_sequence(DEFENDER_FAMILY);
+                    if let Err(StoreError::Storage(se)) =
+                        store.policy_store_mut().enqueue_report(driver.storage(), report, driver.rng())
+                    {
+                        driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                    }
                 }
 
                 self.enforced_count = self.enforced_count.saturating_add(1);
                 driver.log().record(LogEvent::PolicyEnforced { sha256: policy.sha256, online });
-
-                let cycle_end_mono_ms = driver.mono_clock().now_ms();
-                let next_mono = compute_next_cycle_deadline_mono_ms(
-                    status_read_mono_ms,
-                    cycle_end_mono_ms,
-                    drift_interval_ms,
-                    defender_was_active,
-                    driver.rng(),
-                );
-                self.next_cycle_mono_ms = Some(next_mono);
+                self.schedule_next(driver, began_mono_ms, drift_interval_ms, defender_was_active);
             }
             Some(Err(_)) => {
-                // Report validation failed unexpectedly; retry on the normal schedule without crashing.
-                let cycle_end_mono_ms = driver.mono_clock().now_ms();
-                let next_mono = compute_next_cycle_deadline_mono_ms(
-                    status_read_mono_ms,
-                    cycle_end_mono_ms,
-                    drift_interval_ms,
-                    self.last_observed_active.unwrap_or(true),
-                    driver.rng(),
-                );
-                self.next_cycle_mono_ms = Some(next_mono);
+                // Report validation failed unexpectedly; retry on the normal schedule without crashing. What was written
+                // to Defender is remembered all the same.
+                Self::remember(driver, store, state);
+                let was_active = self.last_observed_active.unwrap_or(true);
+                self.schedule_next(driver, began_mono_ms, drift_interval_ms, was_active);
             }
-            None => {
-                // No `DefenderBackend` attached: use legacy `enforce_policy` hook and configured fallback interval.
-                let _report = driver.enforce_policy(policy);
-                self.enforced_count = self.enforced_count.saturating_add(1);
-                driver.log().record(LogEvent::PolicyEnforced { sha256: policy.sha256, online });
-                let interval = self.fallback_enforce_interval_ms.max(1);
-                self.next_cycle_mono_ms = Some(driver.mono_clock().now_ms().saturating_add(interval));
-            }
+            None => self.enforce_the_plain_way(driver, policy, online),
         }
     }
 

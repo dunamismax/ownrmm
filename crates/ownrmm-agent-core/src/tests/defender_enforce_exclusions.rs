@@ -2,6 +2,8 @@
 //! `DF-37`, `DF-38` to `DF-41`, `DF-51` to `DF-56`, `DF-59`, `DF-60`, `DF-63`, `Q-28`, `Q-105`, §11 items 7–8).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ownrmm_policy::{
     ASR_RULE_OFFICE_MACRO_WIN32, ASR_RULE_WEBSHELL_SERVER, ASR_RULE_WMI_PERSISTENCE, ComplianceState,
@@ -17,10 +19,14 @@ use ownrmm_proto::policy::{
     ServerPrimaryAntivirus, SetOverride, Toggle,
 };
 
+use crate::clock::MonotonicClock;
 use crate::defender::{
-    DefenderEnforcementState, DefenderExclusionWrite, DefenderObservationContext, DefenderWriteError,
-    UNKNOWN_RETRY_INTERVAL_MS, enforce_defender_all, enforce_defender_family3,
+    DefenderAsrRuleWrite, DefenderEnforcementScope, DefenderEnforcementState, DefenderExclusionWrite,
+    DefenderObservationContext, DefenderObservationSnapshot, DefenderScalarWrite, DefenderWriteError,
+    RawDefenderPreferences, RawDefenderStatus, UNKNOWN_RETRY_INTERVAL_MS, enforce_defender_all,
+    enforce_defender_cycle_with_deadline, enforce_defender_family3,
 };
+use crate::os::DefenderBackend;
 use crate::sim::{SimulatedDefenderBackend, SimulatedWriteAction};
 
 const NOW_MS: i64 = 1_766_200_000_000;
@@ -882,4 +888,137 @@ fn p2_2c_df_51_unified_all_families_cycle_enforces_families_1_2_3_and_converges_
         out2.evaluation.report.settings[&format!("asr_rule_exclusions.{r13}")].state,
         ComplianceState::Compliant
     );
+}
+
+/// A Defender that counts what is written to it. The count is the time, too.
+#[derive(Debug)]
+struct Counting {
+    inner: SimulatedDefenderBackend,
+    writes: Arc<Writes>,
+}
+
+#[derive(Debug, Default)]
+struct Writes(AtomicU64);
+
+impl MonotonicClock for Writes {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn counts_sleep(&self) -> bool {
+        true
+    }
+}
+
+impl DefenderBackend for Counting {
+    fn observe_defender(&self) -> DefenderObservationSnapshot {
+        self.inner.observe_defender()
+    }
+
+    fn read_defender_status(&self) -> Result<RawDefenderStatus, String> {
+        self.inner.read_defender_status()
+    }
+
+    fn read_defender_preferences(&self) -> Result<RawDefenderPreferences, String> {
+        self.inner.read_defender_preferences()
+    }
+
+    fn write_defender_scalar(&mut self, _write: &DefenderScalarWrite) -> Result<(), DefenderWriteError> {
+        unreachable!("only exclusions differ")
+    }
+
+    fn write_defender_asr_rules(&mut self, _rules: &[DefenderAsrRuleWrite]) -> Result<(), DefenderWriteError> {
+        unreachable!("only exclusions differ")
+    }
+
+    fn write_defender_exclusion(&mut self, write: &DefenderExclusionWrite) -> Result<(), DefenderWriteError> {
+        self.writes.0.fetch_add(1, Ordering::SeqCst);
+        self.inner.write_defender_exclusion(write)
+    }
+}
+
+/// `DF-50`, `RT-51`: the time for writes can end, or the cycle be told to stand down, between any two writes. Then no other
+/// one begins, also inside a set. The one exception puts back what the write before it has taken away.
+#[test]
+fn rt_51_a_cycle_can_be_cut_off_between_any_two_writes() {
+    let (r13, r16) = (rule_id(13), rule_id(16));
+    let policy = |paths: &[&str], rule: &[&str]| {
+        compile_tenant_doc(DefenderPolicyDocument {
+            exclusion_paths: Some(SetOverride::unlocked(paths.iter().copied())),
+            exclusion_extensions: Some(SetOverride::unlocked([".keep"])),
+            asr_rule_exclusions: BTreeMap::from([
+                (r13.clone(), SetOverride::unlocked(rule.iter().copied())),
+                (r16.clone(), SetOverride::unlocked([r"C:\Tools\r16.exe"])),
+            ]),
+            remove_unlisted_exclusions: Some(ScalarOverride::unlocked(Toggle::On)),
+            ..Default::default()
+        })
+    };
+    let run =
+        |backend: &mut Counting, policy: &(CompiledDefenderSettings, Sha256Hex, SchemaVersion), state: &mut _, end| {
+            let writes = Arc::clone(&backend.writes);
+            let (settings, sha256, version) = policy;
+            let (profile, ctx) = (win11_profile(), ctx_at(1, NOW_MS));
+            let scope = DefenderEnforcementScope::Family3Exclusions;
+            let deadline = Some((&*writes as &dyn MonotonicClock, end));
+            enforce_defender_cycle_with_deadline(
+                backend, settings, *sha256, *version, &profile, &ctx, state, scope, deadline,
+            )
+            .expect("a cycle")
+        };
+    // The first policy leaves entries that the agent has added. Then somebody else adds some, and the second policy comes.
+    let mut defender = SimulatedDefenderBackend::default_win11();
+    defender.snapshot.available_wmi_parameters = Some(full_wmi_parameters());
+    let mut backend = Counting { inner: defender, writes: Arc::default() };
+    let mut state = DefenderEnforcementState::default();
+    run(&mut backend, &policy(&[r"C:\Old"], &[r"C:\Tools\old1.exe", r"C:\Tools\old2.exe"]), &mut state, u64::MAX);
+    {
+        let prefs = backend.inner.prefs_mut().expect("preferences");
+        prefs.exclusion_paths.as_mut().expect("paths").push(r"C:\Clinic".to_owned());
+        prefs.exclusion_extensions.as_mut().expect("extensions").push("keep".to_owned());
+        // Defender keeps the paths of one rule in one text.
+        let rule = prefs.asr_rule_exclusions.as_mut().expect("paths").iter_mut().find(|paths| paths.contains("old1"));
+        rule.expect("the rule").push_str(r"|C:\Clinic\1.exe|C:\Clinic\2.exe");
+    }
+    let next = policy(&[r"C:\New"], &[r"C:\Tools\new1.exe", r"C:\Tools\new2.exe"]);
+    let begin = |state: &DefenderEnforcementState| {
+        (Counting { inner: backend.inner.clone(), writes: Arc::default() }, state.clone())
+    };
+    let left = |backend: &Counting| {
+        let prefs = backend.inner.read_defender_preferences().expect("preferences");
+        let sorted = |list: Option<Vec<String>>| list.unwrap_or_default().into_iter().collect::<BTreeSet<_>>();
+        [prefs.exclusion_paths, prefs.exclusion_extensions, prefs.asr_rule_exclusions].map(sorted)
+    };
+
+    let (mut whole, mut whole_state) = begin(&state);
+    let outcome = run(&mut whole, &next, &mut whole_state, u64::MAX);
+    let all = whole.writes.now_ms();
+    assert!(!outcome.stopped_on_cycle_deadline && outcome.write_errors.is_empty());
+    // Three for the paths, two for the extensions, and two each to add, to remove and to clear in the rule.
+    assert_eq!(all, 3 + 2 + 6, "{:?}", whole.inner.recorded_exclusion_writes);
+
+    for end in 0..all {
+        let (mut cut, mut cut_state) = begin(&state);
+        let outcome = run(&mut cut, &next, &mut cut_state, end);
+        let is_restored = end == 4;
+        assert_eq!(cut.writes.now_ms(), end + u64::from(is_restored), "cut off after {end}");
+        assert_eq!(outcome.stopped_on_cycle_deadline, end < all, "cut off after {end}");
+        assert!(left(&cut)[1].contains(".keep"), "what the policy wants is never left out, cut off after {end}");
+        let reasons = outcome.evaluation.report.settings.values().filter_map(|setting| setting.reason.as_deref());
+        assert!(reasons.into_iter().any(|reason| reason == "cycle_timeout"), "cut off after {end}");
+        // A set that was begun and not finished is not reported as repaired.
+        let rule = format!("asr_rule_exclusions.{r13}");
+        for (key, unfinished) in [("exclusion_paths", 0..3), (rule.as_str(), 5..all)] {
+            let setting = &outcome.evaluation.report.settings[key];
+            if unfinished.contains(&end) {
+                let expected = (ComplianceState::Drift, Some("cycle_timeout"));
+                assert_eq!((setting.state, setting.reason.as_deref()), expected, "{key}, cut off after {end}");
+            }
+        }
+        // What was added is known, so the next cycle can go on, and a later policy can take it away again.
+        run(&mut cut, &next, &mut cut_state, u64::MAX);
+        assert_eq!(left(&cut), left(&whole), "cut off after {end}");
+        assert_eq!(cut_state.agent_added_exclusions, whole_state.agent_added_exclusions, "cut off after {end}");
+        assert_eq!(cut_state.agent_added_asr_rule_exclusions, whole_state.agent_added_asr_rule_exclusions);
+    }
 }

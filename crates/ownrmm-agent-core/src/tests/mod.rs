@@ -18,6 +18,7 @@ mod offline_policy;
 mod patch;
 mod patch_work;
 mod pki;
+mod policy_thread;
 mod real_server;
 mod remote_access_delivery;
 mod signed_jobs;

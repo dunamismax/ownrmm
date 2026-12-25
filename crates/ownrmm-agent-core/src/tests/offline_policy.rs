@@ -38,19 +38,19 @@ use crate::transport::TransportError;
 // Helpers
 // ---------------------------------------------------------------------------------------------------------
 
-fn test_id(byte: u8) -> Id {
+pub(super) fn test_id(byte: u8) -> Id {
     Id::from_bytes([byte; 16])
 }
 
-fn encode_server_frame(seq: u64, re: Option<u64>, frame: ServerFrame) -> Vec<u8> {
+pub(super) fn encode_server_frame(seq: u64, re: Option<u64>, frame: ServerFrame) -> Vec<u8> {
     Framed { seq, re, frame }.encode(&EffectiveLimits::BUILT_IN).expect("valid server frame")
 }
 
-fn decode_sent_frames(raw: &[Vec<u8>]) -> Vec<Framed<AgentFrame>> {
+pub(super) fn decode_sent_frames(raw: &[Vec<u8>]) -> Vec<Framed<AgentFrame>> {
     raw.iter().map(|b| decode_agent_frame(b, &EffectiveLimits::BUILT_IN).expect("valid agent frame")).collect()
 }
 
-fn make_welcome(server_time_ms: u64, features: Vec<String>) -> Welcome {
+pub(super) fn make_welcome(server_time_ms: u64, features: Vec<String>) -> Welcome {
     Welcome {
         session_id: test_id(0xaa),
         server_time_ms,
@@ -60,7 +60,7 @@ fn make_welcome(server_time_ms: u64, features: Vec<String>) -> Welcome {
     }
 }
 
-fn compile_policy_set(device_id: &Id, version: u64, doc: DefenderPolicyDocument) -> PolicySet {
+pub(super) fn compile_policy_set(device_id: &Id, version: u64, doc: DefenderPolicyDocument) -> PolicySet {
     let mut input = DefenderCompileInput::new(device_id.clone());
     input.layers.push(DefenderLayer::tenant(&test_id(0x11), test_id(0x22), 1, doc));
     let compiled = compile_defender(&input).expect("compile defender policy");
@@ -68,7 +68,7 @@ fn compile_policy_set(device_id: &Id, version: u64, doc: DefenderPolicyDocument)
 }
 
 /// Seeds an enrolled device identity + real Ed25519 key in `driver`.
-fn seed_enrolled_driver(driver: &SimulatedDriver, device_id: &Id) {
+pub(super) fn seed_enrolled_driver(driver: &SimulatedDriver, device_id: &Id) {
     let seed = [0x42; 32];
     driver.keys.store_seed(KeySlot::Active, &seed).expect("store active seed");
     let pk = SigningKey::from_seed(KeyFamily::Device, &seed).public_key().to_bytes();

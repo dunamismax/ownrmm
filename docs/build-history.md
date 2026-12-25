@@ -15,6 +15,27 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.3b1` closed on 2026-12-25
+
+- [x] **P4.3b1 · Keep the agent's loop free** · Track A · Depends on: P4.3a (closed), P1.6 (open, waived by Q-114)
+  - Spec: RT-30 and RT-51 in [terminal.md](spec/terminal.md); DF-10, DF-49, DF-50, DF-55, DF-63, DF-64; PR-58, PR-62, PR-67, PR-69, PR-178, UP-13. Touches: policy engine, event log, Windows driver.
+  - [x] Nothing that waits for another program of Windows runs on the agent's loop once it is connected. While Defender or Windows' management service does not answer, heartbeats, policies and jobs go on. No cycle's work is forgotten by a stop, an uninstall, a new identity or an update.
+  - Evidence: on Windows 11 Pro 26300.10253 as `SYSTEM`, with Windows' management service frozen for 40 seconds, the loop made 681 turns, the longest of 34 ms, and the cycle was finished afterwards ([lab matrix, section 28](windows-lab-matrix.md)). 27 new tests of the core and one for Windows. 38 changes to the code, each of which took out one check, were all noticed.
+  - Evidence: two readings (Q-87): 8 major and 8 minor faults, then 2 major and 8 minor ones. All major ones are corrected (`spec/terminal.md`, section 15). The corrections of the second reading were tested, and read by the coordinating session, not by an independent reader.
+  - Evidence: gate on a Mac with PostgreSQL 18, on a copy of `2d5a700` with only this step's files: 1,985 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows clippy check and the workspace rules pass. `Deploy: N/A`.
+  - **Not proven:** Windows 10 and Server 2019; a real connection to a server while Windows hangs; an event log service that hangs on a real Windows (a test with a stand-in passes); the 25 seconds that a stop waits at most, for which there is no test.
+  - **Left open:** a policy cycle can still begin while an update of the agent is being handed over. The stop that follows tells it to begin no more writes.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.3b1`)
+
+**2026-12-25 · Track S · Closed `P3.2b3 · Approve, hold and decline`, and with it `P3.2a2`.** Nothing ran on Windows.
+
+- An operator approves, holds and declines Windows updates through the API, for a PC, a tag, a ring, a site, a tenant or all tenants, sees first what it does, and withdraws it again. An approval reaches only what a PC reported and the operator chose. **The door stays closed** until `P3.2d`.
+- After any change by somebody else the server asks for a fresh preview. A locked decision is an administrator's. Every change is in the audit log with what it does to wider levels.
+- An independent reader found no critical and 7 major faults, for example that a preview counted PCs which the decision would not reach. All are corrected and were looked at again. The last, minor corrections were tested and not read again.
+- Migration `0029` stores compiled policies with `lz4`, where PostgreSQL has it. The longest hold of a tenant's row at 2,500 PCs went from about 2 to 1.4 seconds.
+- Gate on a Mac, on a copy with only this commit's files: 1,912 workspace tests passed, 0 failed, 12 ignored; 325 of `ownrmm-proto` with all features; 194 web tests and 88 in Chromium; 102 in Chromium against the real server; clippy, the Windows clippy check, the workspace rules, the fixtures and the stored queries pass. `Deploy: N/A`. **Next:** `P3.2b4`.
+
 ## `P3.2c` closed on 2026-12-25
 
 - [x] **P3.2c · Prove notice isolation** · Track P, A · Depends on: P3.1a (closed)

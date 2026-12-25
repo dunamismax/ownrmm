@@ -1339,6 +1339,9 @@ impl EventLog for StderrEventLog {
             LogEvent::UpdateRecordUnreadable => {
                 eprintln!("{{\"event\":\"update_record_unreadable\"}}");
             }
+            LogEvent::PolicyCheckLost => {
+                eprintln!("{{\"event\":\"policy_check_lost\"}}");
+            }
             LogEvent::PatchScanStuck => {
                 eprintln!("{{\"event\":\"patch_scan_stuck\"}}");
             }

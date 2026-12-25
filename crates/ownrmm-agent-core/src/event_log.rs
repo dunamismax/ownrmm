@@ -6,6 +6,8 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
+use std::thread;
 
 use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed};
 use ownrmm_proto::encoding::Id;
@@ -29,7 +31,14 @@ pub const MAX_EVENT_LOG_PENDING_REPORTS: usize = 8;
 /// Default timeout waiting for `event_log.report_ack` before retransmitting (`PR-179` item 6: 30 s).
 pub const DEFAULT_EVENT_LOG_ACK_TIMEOUT_MS: u64 = 30_000;
 
+/// How often the loop looks for the answer of the thread that reads the log.
+const ANSWER_POLL_MS: u64 = 250;
+
 const MAX_INT_U64: u64 = MAX_INT as u64;
+
+/// Reads the event log for these rules, at this local time, with this most of records a rule. It runs on a thread of its own,
+/// because the log's service can take its time (`RT-51`).
+pub type ReadsEventLog = Box<dyn FnOnce(&[EventLogWatchSpec], u64, u32) -> Vec<EventLogRuleObservation> + Send>;
 
 /// Structured Windows Event Log system-header record read via `EvtRenderContextSystem` (`PR-178`, `AL-2`).
 ///
@@ -206,8 +215,10 @@ struct InFlightReport {
 }
 
 /// Bounded in-memory scheduler and upload queue for `event-log.v1` (`PR-178`, `PR-179`, `PR-181`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct EventLogEngine {
+    /// A thread reads the log, for a report with this time of the server.
+    reading: Option<(Receiver<Vec<EventLogRuleObservation>>, u64)>,
     next_sequence: u64,
     last_poll_mono_ms: Option<u64>,
     pending: VecDeque<EventLogReport>,
@@ -227,6 +238,7 @@ impl EventLogEngine {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            reading: None,
             next_sequence: 1,
             last_poll_mono_ms: None,
             pending: VecDeque::new(),
@@ -267,6 +279,7 @@ impl EventLogEngine {
 
     /// Clears all queued checkpoints and resets sequence state on local device identity reset (`PR-133`, `PR-179`).
     pub fn reset(&mut self) {
+        self.reading = None;
         self.next_sequence = 1;
         self.last_poll_mono_ms = None;
         self.pending.clear();
@@ -285,38 +298,66 @@ impl EventLogEngine {
             return Ok(());
         }
 
+        if let Some((answers, server_now_ms)) = &self.reading {
+            let server_now_ms = *server_now_ms;
+            match answers.try_recv() {
+                Ok(observations) => {
+                    self.reading = None;
+                    self.report(ctx, observations, server_now_ms);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.reading = None,
+            }
+        }
+
         let poll_interval = ctx.poll_interval_ms.max(1);
         let due_for_poll = match self.last_poll_mono_ms {
             None => true,
             Some(last) => mono_now.saturating_sub(last) >= poll_interval,
         };
 
-        if due_for_poll && let Some(server_now_ms) = ctx.time_estimator.estimate_ms(mono_now) {
+        // One at a time. While the log's service does not answer, nothing is reported, and the server has no opinion.
+        if due_for_poll
+            && self.reading.is_none()
+            && let Some(server_now_ms) = ctx.time_estimator.estimate_ms(mono_now)
+        {
             self.last_poll_mono_ms = Some(mono_now);
             let bounded_rules = &ctx.rules[..ctx.rules.len().min(MAX_EVENT_LOG_OBSERVATIONS)];
             let local_wall_now_ms = ctx.driver.wall_clock().unix_ms();
-            let observations = ctx.driver.poll_event_log_matches(bounded_rules, local_wall_now_ms, ctx.scan_cap);
-            if !observations.is_empty() {
-                let mut id_bytes = [0u8; 16];
-                if ctx.driver.rng().fill_bytes(&mut id_bytes).is_ok() {
-                    let report_id = Id::from_bytes(id_bytes);
-                    let sequence = self.next_sequence;
-                    self.next_sequence = self.next_sequence.saturating_add(1).min(MAX_INT_U64);
-                    let report = EventLogReport {
-                        report_id,
-                        sequence,
-                        collected_at_ms: server_now_ms.min(MAX_INT_U64),
-                        time_source: InventoryTimeSource::ServerEstimate,
-                        observations,
-                    };
-                    if report.validate().is_ok() {
-                        self.enqueue_report(report);
-                    }
+            if let Some(reads) = ctx.driver.detached_event_log() {
+                let (sender, answers) = sync_channel(1);
+                let (rules, scan_cap) = (bounded_rules.to_vec(), ctx.scan_cap);
+                let work = move || drop(sender.send(reads(&rules, local_wall_now_ms, scan_cap)));
+                if thread::Builder::new().name("ownrmm-events".to_owned()).spawn(work).is_ok() {
+                    self.reading = Some((answers, server_now_ms));
                 }
+            } else {
+                let observations = ctx.driver.poll_event_log_matches(bounded_rules, local_wall_now_ms, ctx.scan_cap);
+                self.report(ctx, observations, server_now_ms);
             }
         }
 
         self.flush_head(ctx, mono_now)
+    }
+
+    /// Queues a report on what was read when the server's clock stood at `server_now_ms`.
+    fn report(&mut self, ctx: &EventLogSessionCtx<'_>, observations: Vec<EventLogRuleObservation>, server_now_ms: u64) {
+        let mut id_bytes = [0u8; 16];
+        if observations.is_empty() || ctx.driver.rng().fill_bytes(&mut id_bytes).is_err() {
+            return;
+        }
+        let sequence = self.next_sequence;
+        self.next_sequence = self.next_sequence.saturating_add(1).min(MAX_INT_U64);
+        let report = EventLogReport {
+            report_id: Id::from_bytes(id_bytes),
+            sequence,
+            collected_at_ms: server_now_ms.min(MAX_INT_U64),
+            time_source: InventoryTimeSource::ServerEstimate,
+            observations,
+        };
+        if report.validate().is_ok() {
+            self.enqueue_report(report);
+        }
     }
 
     fn enqueue_report(&mut self, report: EventLogReport) {
@@ -450,6 +491,9 @@ impl EventLogEngine {
             None => Some(mono_now),
             Some(last) => Some(last.saturating_add(poll_interval_ms.max(1))),
         };
+        if self.reading.is_some() {
+            wake = Some(mono_now.saturating_add(ANSWER_POLL_MS));
+        }
         if !self.paused_for_session {
             if let Some(in_flight) = &self.in_flight {
                 let retry_at = in_flight.sent_mono_ms.saturating_add(ack_timeout_ms.max(1));

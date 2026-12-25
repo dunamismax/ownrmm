@@ -56,6 +56,7 @@ use crate::patch::{
     PatchBackend, PatchEvent, RawEnvironment, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawScan,
     RawSearch, RawWork, ScanRequest, WorkOrder, WorkRequest,
 };
+use crate::policy_engine::PolicyMachine;
 use crate::retry::MeteredState;
 use crate::store::{SpooledOutputChunk, StoreError, VerifiedPolicy, write_atomic};
 use crate::transport::{EnrollResult, TransportError};
@@ -1090,6 +1091,12 @@ pub struct SimulatedDriver {
     pub new_record_requests: VecDeque<NewRecordRequest>,
     /// The answers, in the order they were given.
     pub new_record_answers: Vec<NewRecordOutcome>,
+    /// The service is stopped at the end of the wait with this number.
+    pub stops_after_waits: Option<u32>,
+    /// Makes what a policy cycle asks on a thread of its own (`RT-51`). `None`: it asks this driver, on the loop.
+    pub machine: Option<MakesMachine>,
+    /// Makes what reads the event log on a thread of its own (`RT-51`). `None`: this driver is asked, on the loop.
+    pub event_log_reader: Option<MakesEventLogReader>,
     /// What shows a notice to whoever is signed in (`WU-84`).
     pub notices: Option<Box<dyn NoticeBackend + Send>>,
     /// What [`AgentDriver::lab_notice`] answers.
@@ -1213,6 +1220,9 @@ impl SimulatedDriver {
             update_wake: false,
             new_record_requests: VecDeque::new(),
             new_record_answers: Vec::new(),
+            stops_after_waits: None,
+            machine: None,
+            event_log_reader: None,
             notices: None,
             #[cfg(any(test, feature = "lab-install"))]
             notice_order: None,
@@ -1676,6 +1686,12 @@ impl AgentDriver for SimulatedDriver {
     fn wait_ms(&mut self, duration_ms: u64) {
         self.clock.advance_mono_ms(duration_ms);
         self.total_waited_ms = self.total_waited_ms.saturating_add(duration_ms);
+        if let Some(left) = &mut self.stops_after_waits {
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                self.shutdown_requested.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     fn start_inventory_collection(&mut self, sections: &[InventorySection]) -> bool {
@@ -1708,6 +1724,10 @@ impl AgentDriver for SimulatedDriver {
 
     fn defender_backend(&mut self) -> Option<&mut dyn DefenderBackend> {
         self.defender_backend.as_mut().map(|b| b as &mut dyn DefenderBackend)
+    }
+
+    fn detached_event_log(&self) -> Option<crate::event_log::ReadsEventLog> {
+        self.event_log_reader.as_ref().map(|make| make())
     }
 
     fn poll_event_log_matches(
@@ -1780,6 +1800,10 @@ impl AgentDriver for SimulatedDriver {
 
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
         self.patch.as_mut().map(|backend| &mut **backend as &mut dyn PatchBackend)
+    }
+
+    fn detached_machine(&self) -> Option<Box<dyn PolicyMachine + Send>> {
+        self.machine.as_ref().map(|make| make())
     }
 
     fn notice_backend(&mut self) -> Option<&mut dyn NoticeBackend> {
@@ -1917,6 +1941,11 @@ pub enum SimulatedWriteAction {
     /// Fail the WMI call AND immediately mark Defender `Not running` / stopped (`DF-51` mid-cycle stop).
     FailAndStopDefender(DefenderWriteError),
 }
+
+/// Makes the part of a PC that a policy cycle takes to its thread (`RT-51`).
+pub type MakesMachine = Arc<dyn Fn() -> Box<dyn PolicyMachine + Send> + Send + Sync>;
+/// Makes what reads the event log on a thread of its own (`RT-51`).
+pub type MakesEventLogReader = Arc<dyn Fn() -> crate::event_log::ReadsEventLog + Send + Sync>;
 
 /// Deterministic in-memory [`DefenderBackend`] for cross-platform Family 1 enforcement tests (`P2.2c`).
 ///

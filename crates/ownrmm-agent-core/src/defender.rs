@@ -3874,6 +3874,9 @@ pub fn enforce_defender_cycle_with_deadline(
             suppressed_unlisted_owners: &mut suppressed_unlisted_owners,
             consecutive_failures: &mut consecutive_failures,
             aborted_defender_inactive: &mut aborted_defender_inactive,
+            time_is_over: &deadline_expired,
+            stopped_on_cycle_deadline: &mut stopped_on_cycle_deadline,
+            cycle_timeout_keys: &mut cycle_timeout_keys,
         };
 
         let global_sets: [(&str, ExclusionKind, &MergedSet, &ObservedSet, &SetDiff); 5] = [
@@ -3918,9 +3921,7 @@ pub fn enforce_defender_cycle_with_deadline(
             if *accum.aborted_defender_inactive {
                 break;
             }
-            if set_diff.needs_write() && (stopped_on_cycle_deadline || deadline_expired()) {
-                stopped_on_cycle_deadline = true;
-                cycle_timeout_keys.insert(setting_key.to_owned());
+            if set_diff.needs_write() && accum.is_over(setting_key) {
                 continue;
             }
             enforce_global_exclusion_set(
@@ -3948,9 +3949,7 @@ pub fn enforce_defender_cycle_with_deadline(
                 if *accum.aborted_defender_inactive {
                     break;
                 }
-                if rule_set_diff.needs_write() && (stopped_on_cycle_deadline || deadline_expired()) {
-                    stopped_on_cycle_deadline = true;
-                    cycle_timeout_keys.insert(format!("asr_rule_exclusions.{guid}"));
+                if rule_set_diff.needs_write() && accum.is_over(&format!("asr_rule_exclusions.{guid}")) {
                     continue;
                 }
                 let desired_set = desired.asr_rule_exclusions.get(guid).unwrap_or(&empty_desired);
@@ -4032,6 +4031,21 @@ struct Family3Accum<'a> {
     suppressed_unlisted_owners: &'a mut BTreeMap<(String, String), PolicyOwner>,
     consecutive_failures: &'a mut u32,
     aborted_defender_inactive: &'a mut bool,
+    time_is_over: &'a dyn Fn() -> bool,
+    stopped_on_cycle_deadline: &'a mut bool,
+    cycle_timeout_keys: &'a mut BTreeSet<String>,
+}
+
+impl Family3Accum<'_> {
+    /// Whether no write may begin any more, because the time for them is over (`DF-50`) or the cycle was told to stand down
+    /// (`RT-51`). What is left of the setting then counts as not done.
+    fn is_over(&mut self, setting_key: &str) -> bool {
+        *self.stopped_on_cycle_deadline |= (self.time_is_over)();
+        if *self.stopped_on_cycle_deadline {
+            self.cycle_timeout_keys.insert(setting_key.to_owned());
+        }
+        *self.stopped_on_cycle_deadline
+    }
 }
 
 fn agent_added_mut(
@@ -4272,6 +4286,7 @@ fn enforce_global_exclusion_set(
     let mut set_failed_owner: Option<PolicyOwner> = None;
     let mut set_became_hidden = false;
     let mut set_had_error = false;
+    let mut was_cut_off = false;
 
     // Step A: `Add` missing policy-allowed exclusions (`DF-33`, `DF-63`).
     if !set_diff.to_add.is_empty() {
@@ -4379,7 +4394,8 @@ fn enforce_global_exclusion_set(
     };
 
     // Step B1: `Remove` OwnRMM-tracked entries that left the policy (`DF-63`), using exact `readback_text`.
-    if !set_became_hidden && !set_diff.to_remove_own.is_empty() {
+    was_cut_off = was_cut_off || (!set_diff.to_remove_own.is_empty() && accum.is_over(setting_key));
+    if !set_became_hidden && !was_cut_off && !set_diff.to_remove_own.is_empty() {
         let remove_texts: Vec<String> = set_diff.to_remove_own.iter().map(|t| t.readback_text.clone()).collect();
         *accum.writes_attempted = accum.writes_attempted.saturating_add(1);
         state.last_write_utc_ms.insert(setting_key.to_owned(), now_utc_ms);
@@ -4467,7 +4483,8 @@ fn enforce_global_exclusion_set(
     }
 
     // Step B2: `Remove` unlisted non-GPO entries when `remove_unlisted_exclusions = on` (`DF-34`, `DF-59`).
-    if !set_became_hidden && !active_remove_unlisted.is_empty() {
+    was_cut_off = was_cut_off || (!active_remove_unlisted.is_empty() && accum.is_over(setting_key));
+    if !set_became_hidden && !was_cut_off && !active_remove_unlisted.is_empty() {
         *accum.writes_attempted = accum.writes_attempted.saturating_add(1);
         state.last_write_utc_ms.insert(setting_key.to_owned(), now_utc_ms);
         let rem_cmd = DefenderExclusionWrite::RemoveGlobal { kind, entries: active_remove_unlisted.clone() };
@@ -4625,7 +4642,7 @@ fn enforce_global_exclusion_set(
         if let Some(failed) = set_failed_owner {
             accum.settings_failed_readback.push((setting_key.to_owned(), failed));
         }
-    } else if set_repaired && !set_had_error {
+    } else if set_repaired && !set_had_error && !was_cut_off {
         state.suppressed.remove(setting_key);
         let _count_7d = state.record_repair(setting_key, now_utc_ms);
         if let Some(pre) = pre_repair_actual {
@@ -4739,6 +4756,7 @@ fn enforce_asr_rule_exclusion_set(
     let mut set_failed_owner: Option<PolicyOwner> = None;
     let mut set_became_hidden = false;
     let mut set_had_error = false;
+    let mut was_cut_off = false;
 
     let read_rule_entries = |fresh_prefs: &RawDefenderPreferences| -> ObservedSet {
         let decoded = decode_asr_rule_exclusions(
@@ -4752,7 +4770,8 @@ fn enforce_asr_rule_exclusion_set(
 
     // Step A: `Add` missing per-rule ASR exclusions one path at a time (`Q-28`, `Q-105`, §11 item 8).
     for policy_text in &set_diff.to_add {
-        if set_became_hidden {
+        was_cut_off = was_cut_off || accum.is_over(&setting_key);
+        if set_became_hidden || was_cut_off {
             break;
         }
         *accum.writes_attempted = accum.writes_attempted.saturating_add(1);
@@ -4833,7 +4852,8 @@ fn enforce_asr_rule_exclusion_set(
 
     // Step B1: `Remove` OwnRMM-tracked per-rule entries via scalar `String` `Remove(Id, Exclusions)` (`DF-63`, §11 item 8).
     for tracked in &set_diff.to_remove_own {
-        if set_became_hidden {
+        was_cut_off = was_cut_off || accum.is_over(&setting_key);
+        if set_became_hidden || was_cut_off {
             break;
         }
         *accum.writes_attempted = accum.writes_attempted.saturating_add(1);
@@ -4913,7 +4933,8 @@ fn enforce_asr_rule_exclusion_set(
 
     // Step B2: `Remove` unlisted per-rule entries when `remove_unlisted_exclusions = on` (`DF-34`, `DF-59`).
     for unlisted_text in &active_remove_unlisted {
-        if set_became_hidden {
+        was_cut_off = was_cut_off || accum.is_over(&setting_key);
+        if set_became_hidden || was_cut_off {
             break;
         }
         *accum.writes_attempted = accum.writes_attempted.saturating_add(1);
@@ -4991,7 +5012,7 @@ fn enforce_asr_rule_exclusion_set(
         if let Some(failed) = set_failed_owner {
             accum.settings_failed_readback.push((setting_key, failed));
         }
-    } else if set_repaired && !set_had_error {
+    } else if set_repaired && !set_had_error && !was_cut_off {
         state.suppressed.remove(&setting_key);
         let _count_7d = state.record_repair(&setting_key, now_utc_ms);
         if let Some(pre) = pre_repair_actual {
