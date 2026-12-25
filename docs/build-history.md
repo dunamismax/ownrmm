@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (deployed `6c0b2d5`)
+
+**2026-12-25 · Track A · Corrected the installer after a failure in CI (`P4.4b3`).** CI passed on x64 and ARM64.
+
+- **A failed upgrade could keep its own program for good.** If something has the new program open while Windows takes it back, Windows leaves the old one for the next restart. Our last rollback action deleted it. An agent went on running, but the wrong one, and one that does not start would have left the PC without any.
+- Setup now moves the new program out of the way, trying for up to 20 seconds. If that fails, it leaves Windows' plan alone, and event 104 asks for a restart (PK-18, items 2 to 5). `P4.5c` has a note: what Windows puts back can come only at the restart.
+- 69 of 69 cases on Windows 10, Windows 11 and Server 2019 with Defender on, four of them new. Under the load the old agent had the wrong program in 8 of 114 failed upgrades, the corrected one in none of 114.
+- An independent reader found two more critical faults in the first correction, both corrected and tested. The last two corrections were tested and not read again.
+- Gate on a Mac: 1,678 Rust tests passed, 0 failed, 10 ignored; clippy, the Windows check, the workspace rules and the workflow checks pass. Raised no question. `Deploy: N/A`. **Next:** `P4.5s` and `P4.5c`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P3.2a1`)
 
 **2026-12-24 · Track A · Closed `P4.4b2 · Prove Group Policy delivery`.** Its cases passed in CI on x64 and ARM64.
@@ -35,6 +45,7 @@ the move together with the change to `BUILD.md`.
     - Evidence: 2026-12-25, the same commit. `crates/ownrmm-policy/tests/windows.rs` with Berlin, New York, Sydney, Lord Howe, Cairo and Samoa, and a random comparison with a search minute by minute. `wu_71_a_compiled_policy_installs_in_its_window_and_nowhere_else` drives a compiled policy through the agent's engine on a simulated PC. No code reads the zone from Windows yet (`P3.2d`). What an operator asks for by name passes the decision (`may_be_asked_for`), and the job is `P3.2b`'s.
   - [x] Tests cover missing release evidence, a hold and an approval that conflict, supersedence, windows that cross midnight, local times that are skipped or repeated, a change of time zone, and resume. A slot whose local time does not exist is skipped, and a repeated occurrence is used once. When eligibility is unknown, the update is deferred.
     - Evidence: 2026-12-25, the same commit. `wu_49_*`, `wu_50_*`, `wu_61_*` and `wu_63_*` in `updates.rs`, `wu_65_*` to `wu_71_*` in `windows.rs`. Its last sentence, about the audit log, is `P3.2a2`.
+  - Evidence, CI: run `51759110526`, on `1e38726`, passed in every job. The step's own run, `51756484641`, was red on Windows for one test of `P4.5s`.
   - Note: read twice by an independent reader (`docs/spec/patching.md`, section 20). They changed the code in 50 places, and what no test had noticed has a test now.
   - Note: `repeated_failure` ends with an approval that was not there at the third attempt (`WU-36`). `floor.rs` reads the family into the rows of section 3 of the protection floor.
   - Note (from `P3.1c`): this step opens the door. `PatchPermission::from_policy` in `crates/ownrmm-agent-core/src/patch/work.rs` answers "nothing" for every policy, and the calls that install are compiled only with the feature `lab-install` (`crates/ownrmm-agent/src/os/windows/wua_work.rs`). When the policy can be read, both change, and `scripts/agent-cannot-install.sh` with its CI step goes. Do that last, after eligibility, windows and the hold of `WU-16` are there. The attention `repeated_failure` must then also end with a new approval (`WU-36`).
@@ -49,6 +60,8 @@ the move together with the change to `BUILD.md`.
     - Evidence: 2026-12-25, the commit that closes this step. `GET /v1/agent/releases/{sha256}` sends the exact file, up to 64 MiB, on the agent listener alone (PR-210, PR-211). On real sockets (`crates/ownrmm-server/src/tests/releases.rs`): an unknown hash and 19 other wrong names, a file of another size or content, one that shrinks or grows during a download, a client that stands still or takes too long, a full server, the operator's listener, and a 1.0 that 3.0 refuses and that comes to it through 2.0. An agent without the feature is offered nothing and told `not_allowed` (`update_status.rs`).
     - Evidence, the agent's side: the real client (`download_release`) against the real server and the real `release add`, behind a proxy that lies, on a Mac: a cut, a stall, a redirect, a wrong size, a foreign name in the certificate and a changed file were each refused. That was one run by hand; in CI `update_hostile.rs` has the agent's part.
     - Evidence, the outcome and the feature: MT-179, MT-180 and PR-212 against PostgreSQL 18 with the production roles, a foreign tenant included. `pr_209_no_code_of_this_server_makes_an_offer` and `pr_209_a_server_that_announces_the_feature_offers_nothing`.
+  - Evidence, CI: run `51759110526`, on `1e38726`, passed in every job. The first run, `51755384354`, was red for two tests, which that commit corrects.
+  - Evidence, live: deployed on 2026-12-25 with `6c0b2d5`. Through Caddy, an unknown hash is answered `404`, 40 times in a row.
   - Note (from `P4.5a`): UP-27 to UP-30 are the server's: no "try again", 50 devices at once, a place held for at most 8 hours, 5 minutes of quiet after a start, and an outcome that comes after every `hello`. `P4.5d` builds the rings on them.
   - Note (from `P4.5b`): the server still answers `update.status` with `not_allowed`, because it does not announce `update.v1`. `too_often`, `busy` and `disk_full` are refusals that can pass. The lying server in `crates/ownrmm-agent-core/src/tests/update_hostile.rs` is a model for the route's tests.
   - Note: read twice by an independent reader (Q-87). Nothing critical, 4 major and 15 minor findings. The last corrections were tested and not read again.
