@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (deployed `a347c6d`)
+
+**2026-12-25 · Tracks P, D, S · Closed `P4.5d1 · Roll out ring by ring`, and split `P4.5d`.** No PC in use gets an update by it: no program that ships trusts a release key before `P4.5`.
+
+- A `super_admin` starts a rollout of one version for all tenants, with a fresh proof. The server writes every PC down with its ring, offers the version to at most 50 at once, canaries first, and opens the next ring only when every PC before it has passed. One PC that went back stops every offer until a person has looked at it (`UP-32` to `UP-41`, migration `0030`).
+- Everything is in the database, so a restart goes on where it was and offers no PC a version that it went back from. A refused download no longer counts towards the limit of its address.
+- **Pause a rollout before every deploy of the server,** and wait until no PC is `offered` ([deploy/README.md](../deploy/README.md)).
+- **Not proven:** waits of days and more than 50 PCs ran with simulated PCs only. The last corrections were tested and read by the coordinating session, not by an independent reader. Raised `Q-178`, `Q-179`, `Q-180` and `Q-200`.
+- `Deploy:` the server, with migration `0030`. **Next:** `P4.5d2`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.5a1`)
 
 **2026-12-25 · Track W · Closed `P3.2b4 · Decide in the console`.** Nothing ran on Windows.

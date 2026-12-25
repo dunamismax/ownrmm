@@ -145,6 +145,13 @@ Built and rehearsed on disposable PostgreSQL 18 clusters (`P1.9c`, `deploy/rehea
   - Through Caddy: an unknown release `404`, 40 times in a row; agent `/healthz` `404`; an empty enrollment `400`; the agent channel sends its `challenge`; the console `200` with its security headers; `/api/v1/session` and three new routes `401` without a session; the operator name `403` from outside the tailnet.
   - The other sites on the host answered as before the reload. `bin/coverage` passes with one new row in `config/coverage-exceptions.tsv`: the release store holds public files that the owner keeps elsewhere.
   - Not seen: an agent that reconnects (the four lab PCs were offline) and an operator who signs in.
+- **Deploy of 2026-12-25 (`6c0b2d5` -> `a347c6d`, migrations `0028` to `0030`):**
+  - Before it: the live version's own tests ran against the new schema (471 server tests passed, 0 failed), and `rehearse-upgrade.sh` passed from the real `6c0b2d5`. No release key was in the build and no rollout existed, so there was nothing to pause. SSH to the host first asked the owner for a Tailscale sign-in check.
+  - The cutover ran at 21:46 UTC and took about a second: dump and audit anchor (3 chains, 0 broken), migrations, candidate and switch. Unit and Caddy fragment were unchanged, so Caddy was not reloaded.
+  - After it: 30 migrations applied, `compiled_policies.document` compresses with `lz4`, `audit verify` 0 broken, no restart and no error in the log. `releases_off` is the one warning, as before.
+  - Through Caddy: the answers of the last deploy again, the console's `/updates` `200`, and `agent-releases`, `agent-rollouts` and `update-decisions/global` `401` without a session. For the first frame of the channel a probe has to name the subprotocol `ownrmm.agent.v1`, and the frame's kind is in the member `t`.
+  - All 22 names on the host answered as before, Caddy and PostgreSQL were not restarted, and `bin/coverage` passes.
+  - Not seen: an agent that reconnects and an operator who signs in.
 
 ## First-time private owner bootstrap (`P1.9d`)
 
