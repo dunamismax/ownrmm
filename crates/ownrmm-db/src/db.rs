@@ -294,6 +294,7 @@ impl Db {
                 AND to_regclass('app.rule_statements') IS NOT NULL
                 AND to_regclass('app.device_trust_changes') IS NOT NULL
                 AND to_regclass('app.signature_withdrawals') IS NOT NULL
+                AND to_regclass('app.device_updates') IS NOT NULL
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

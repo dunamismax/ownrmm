@@ -45,6 +45,7 @@ pub(crate) mod pki;
 mod policy;
 mod policy_authoring;
 mod policy_recompile;
+mod releases;
 mod remote_access_alerts;
 mod revoke_archive;
 mod rule_routes;
@@ -61,6 +62,7 @@ mod sites_tokens;
 mod trust_changes;
 mod turns;
 mod uninstall;
+mod update_status;
 mod upgrade;
 pub(crate) mod world;
 
@@ -111,6 +113,8 @@ pub(crate) fn config_at(origin: &str, database_url: &str, pool_size: u32) -> Con
         agent_origin: AGENT_ORIGIN.to_owned(),
         sealing_keys: ownrmm_db::credentials::SealingKeys::parse(SEALING_KEYS).expect("sealing keys"),
         state_dir: None,
+        release_dir: None,
+        release_keys: Vec::new(),
     }
 }
 

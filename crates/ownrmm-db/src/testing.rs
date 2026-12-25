@@ -368,15 +368,25 @@ impl TestDatabase {
     ///
     /// If the statement fails.
     pub async fn refuse_patch_reports(&self, code: Option<&str>) {
+        self.refuse_writes("device_patch_reports", code).await;
+    }
+
+    /// Makes every insert into a table of schema `app`, and every change of its rows, fail with `code`, a SQLSTATE, or work
+    /// again.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails.
+    pub async fn refuse_writes(&self, table: &str, code: Option<&str>) {
         let mut admin = self.connect_as_superuser(true).await;
         let sql = match code {
             Some(code) => format!(
                 "CREATE OR REPLACE FUNCTION app.test_refuse() RETURNS trigger LANGUAGE plpgsql AS
                      $$ BEGIN RAISE EXCEPTION 'refused by a test' USING ERRCODE = '{code}'; END $$;
-                 CREATE OR REPLACE TRIGGER test_refuse BEFORE INSERT OR UPDATE ON app.device_patch_reports
+                 CREATE OR REPLACE TRIGGER test_refuse BEFORE INSERT OR UPDATE ON app.{table}
                      FOR EACH ROW EXECUTE FUNCTION app.test_refuse();"
             ),
-            None => "DROP TRIGGER IF EXISTS test_refuse ON app.device_patch_reports;".to_owned(),
+            None => format!("DROP TRIGGER IF EXISTS test_refuse ON app.{table};"),
         };
         sqlx::raw_sql(AssertSqlSafe(sql))
             .execute(&mut admin)

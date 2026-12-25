@@ -23,6 +23,7 @@ mod platform;
 mod policy;
 mod queue;
 mod recovery;
+mod releases;
 mod remote_access;
 mod rules;
 mod signature_withdrawals;
@@ -31,6 +32,7 @@ mod signing;
 mod trust;
 mod trust_changes;
 mod uninstall;
+mod updates;
 mod upgrade;
 mod withdrawal;
 
@@ -64,6 +66,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "device_trust_changes",
     "device_uninstall_history",
     "device_uninstall_requests",
+    "device_updates",
     "devices",
     "enrollment_tokens",
     "job_output",
@@ -404,6 +407,8 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                      now(), '{{}}');
          INSERT INTO app.device_trust (id, tenant_id, device_id, state, change_serial, reported_at)
              VALUES ('{trust}', '{tenant}', '{device}', 'none', 0, now());
+         INSERT INTO app.device_updates (id, tenant_id, device_id, state, version, reported_at)
+             VALUES ('{update}', '{tenant}', '{device}', 'installed', '{{1,0,0}}', now());
          INSERT INTO app.device_trust_changes
                  (id, tenant_id, device_id, kind, serial, signed_at, expires_at, root_key, statement, stored_at, stored_by)
              VALUES ('{trust_change}', '{tenant}', '{device}', 'leave', 1, now(), now() + interval '1 day', sha256(''),
@@ -500,6 +505,7 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         patch_update = t(0x2f),
         trust = t(0x30),
         trust_change = t(0x32),
+        update = t(0x35),
         withdrawal = t(0x33),
         withdrawal_device = t(0x34),
     );

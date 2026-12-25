@@ -45,6 +45,9 @@ impl Rule {
     pub const ENROLL_REFUSALS: Self = Self { limit: 10, window_ms: 10 * MINUTE_MS };
     /// Channel upgrades from one client address: 600 a minute.
     pub const CHANNEL_UPGRADES: Self = Self { limit: 600, window_ms: MINUTE_MS };
+    /// Release downloads from one client address: 120 in 10 minutes, more than twice the 50 PCs that may update at once
+    /// (`PR-211`, `UP-29`).
+    pub const RELEASE_DOWNLOADS: Self = Self { limit: 120, window_ms: 10 * MINUTE_MS };
     /// Failed handshakes from one client address: 30 a minute, after which that address's handshakes are
     /// slowed, not refused.
     pub const HANDSHAKE_FAILURES: Self = Self { limit: 30, window_ms: MINUTE_MS };

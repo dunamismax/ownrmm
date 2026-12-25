@@ -14,6 +14,9 @@
 //! - **Upgrades.** A connection that a handler upgraded ([`Connection::upgrade`]) has `upgrade_timeout` to
 //!   complete what it was upgraded for, which its handler says with [`Pending::established`]; until then it
 //!   is one of at most `upgrades`, and the one that has taken longest gives way to one more.
+//! - **Long answers.** A handler whose answer is large holds the connection to a time of its own
+//!   ([`Connection::answer_within`]). hyper does not ask a body for more while the client takes nothing, so the body
+//!   itself could never notice.
 //! - **Shutdown.** When the server is told to stop, every connection finishes the request it is answering
 //!   and closes; an idle one closes at once, and so does an upgrade that is not complete. If the caller stops
 //!   waiting and drops [`serve`], every connection that is still open is cut off with it.
@@ -40,8 +43,9 @@ use hyper::upgrade::{OnUpgrade, Upgraded};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::log::{Log, Value};
 use crate::respond::Refusal;
@@ -97,6 +101,20 @@ struct Asked {
     then: Continuation,
 }
 
+/// The times that a long answer is held to.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    ends: Instant,
+    idle: Duration,
+    moved: Instant,
+}
+
+impl Limits {
+    fn due(&self) -> Instant {
+        self.ends.min(self.moved + self.idle)
+    }
+}
+
 /// What one connection's task and the requests on that connection share.
 struct Link {
     /// The listener's connections that are waiting for a request's headers.
@@ -105,6 +123,10 @@ struct Link {
     waiting: Mutex<Option<Place>>,
     /// What to run when the connection has been upgraded, if a handler asked.
     asked: Mutex<Option<Asked>>,
+    /// The times of the answer that is being written, if its handler set any.
+    limits: Mutex<Option<Limits>>,
+    /// Says that `limits` were set.
+    limited: Notify,
 }
 
 impl Link {
@@ -112,7 +134,33 @@ impl Link {
     /// connection is accepted, so that the order of waiting is the order of arriving.
     fn accepted(waiting_room: Arc<Room>) -> Arc<Self> {
         let place = waiting_room.enter();
-        Arc::new(Self { waiting_room, waiting: Mutex::new(Some(place)), asked: Mutex::new(None) })
+        Arc::new(Self {
+            waiting_room,
+            waiting: Mutex::new(Some(place)),
+            asked: Mutex::new(None),
+            limits: Mutex::new(None),
+            limited: Notify::new(),
+        })
+    }
+
+    fn limits(&self) -> std::sync::MutexGuard<'_, Option<Limits>> {
+        self.limits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns when an answer has run out of one of its times.
+    async fn overdue(&self) {
+        loop {
+            let due = self.limits().map(|limits| limits.due());
+            match due {
+                None => self.limited.notified().await,
+                // It may have moved while this slept, or belong to a later answer: then there is another time to wait for.
+                Some(due) if due > Instant::now() => tokio::select! {
+                    () = tokio::time::sleep_until(due) => {}
+                    () = self.limited.notified() => {}
+                },
+                Some(_) => return,
+            }
+        }
     }
 
     /// The connection waits for a request's headers again: the response before was written to its end.
@@ -122,8 +170,10 @@ impl Link {
     }
 
     /// The connection waits for headers no longer: a request's have arrived, or the connection is done with
-    /// HTTP. If its place had been told to give way and nobody had acted on that yet, nobody will.
+    /// HTTP. If its place had been told to give way and nobody had acted on that yet, nobody will. Whatever was answered
+    /// before is with the client, and its times are over.
     fn occupied(&self) {
+        *self.limits() = None;
         let place = self.waiting.lock().unwrap_or_else(PoisonError::into_inner).take();
         // Given back here, with this connection's own lock released.
         drop(place);
@@ -171,6 +221,46 @@ impl Connection {
         let then: Continuation = Box::new(move |stream, pending| Box::pin(then(stream, pending)));
         *self.0.asked.lock().unwrap_or_else(PoisonError::into_inner) = Some(Asked { on_upgrade, then });
         Ok(())
+    }
+
+    /// Holds the answer to this request to `all` the time it may take, and to `idle`, the time in which the client may take
+    /// nothing of it. Past either, the connection is closed with the answer cut short. What is returned lives in the
+    /// answer's body and says each time that the client has taken something.
+    #[must_use]
+    pub fn answer_within(&self, all: Duration, idle: Duration) -> Answer {
+        let now = Instant::now();
+        *self.0.limits() = Some(Limits { ends: now + all, idle, moved: now });
+        self.0.limited.notify_one();
+        Answer(self.0.clone())
+    }
+}
+
+/// An answer that is held to a time ([`Connection::answer_within`]). hyper drops it with the body, and that is when it has
+/// taken the last piece and not when the client has. So what is left then has the time in which a client may take nothing,
+/// and the limits go when the next request's headers arrive.
+pub struct Answer(Arc<Link>);
+
+impl fmt::Debug for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Answer").finish_non_exhaustive()
+    }
+}
+
+impl Answer {
+    /// The client has taken what it was given.
+    pub fn moves(&self) {
+        if let Some(limits) = self.0.limits().as_mut() {
+            limits.moved = Instant::now();
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(limits) = self.0.limits().as_mut() {
+            let now = Instant::now();
+            *limits = Limits { ends: now + limits.idle, idle: limits.idle, moved: now };
+        }
     }
 }
 
@@ -275,6 +365,8 @@ async fn connection(stream: tokio::net::TcpStream, link: Arc<Link>, shared: Arc<
             // Too many connections wait for headers, and this one has waited longest. It has no request in
             // flight: its place is given back the moment a request's headers arrive.
             () = poll_fn(|context| link.poll_gave_way(context)) => false,
+            // A long answer has had its time, or its client takes nothing more of it.
+            () = link.overdue() => false,
         }
         // Here hyper's connection is dropped, and with it whatever it still held: a request cut short, a
         // response not written.
@@ -369,4 +461,48 @@ pub async fn serve(socket: TcpListener, app: Router, serving: Serving) {
 
     drop(socket);
     while connections.join_next().await.is_some() {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entropy::Clock;
+    use crate::room::Stage;
+
+    #[test]
+    fn pr_211_what_is_left_of_a_long_answer_keeps_a_deadline_until_the_next_request() {
+        ownrmm_db::testing::run(async {
+            let (log, _) = Log::captured();
+            let link = Link::accepted(Room::new(Stage::Headers, Listener::Agent, 4, log, Clock::start()));
+            let connection = Connection(link.clone());
+            let is_due =
+                async |within_ms| tokio::time::timeout(Duration::from_millis(within_ms), link.overdue()).await.is_ok();
+            let (long, short) = (Duration::from_secs(600), Duration::from_millis(150));
+            assert!(!is_due(50).await, "no answer has a time yet");
+            // The client takes something again and again, and is left alone.
+            let answer = connection.answer_within(long, short);
+            for _ in 0..6 {
+                assert!(!is_due(60).await);
+                answer.moves();
+            }
+            // hyper has the last piece and drops the body. The client may still have to take it.
+            drop(answer);
+            assert!(!is_due(50).await && is_due(5_000).await);
+            // The next request ends that, and a later answer has its own times.
+            link.occupied();
+            assert!(!is_due(300).await);
+            let answer = connection.answer_within(short, long);
+            assert!(!is_due(50).await);
+            answer.moves();
+            assert!(is_due(5_000).await, "all of it has a time as well");
+            // One that begins while the connection waits for an earlier one's end.
+            let _long = connection.answer_within(long, long);
+            let waits = async { is_due(5_000).await };
+            let begins = async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                connection.answer_within(short, long)
+            };
+            assert!(tokio::join!(waits, begins).0);
+        });
+    }
 }

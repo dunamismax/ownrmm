@@ -99,6 +99,20 @@ impl World {
         Some(Self { database, server, db })
     }
 
+    /// [`World::start`], with a server whose release store is this folder and that takes these keys for the owner's
+    /// (`PR-210`).
+    pub(crate) async fn start_with_releases(
+        bounds: Bounds,
+        store: std::path::PathBuf,
+        keys: Vec<ownrmm_proto::sign::PublicKey>,
+    ) -> Option<Self> {
+        let database = TestDatabase::create().await?;
+        let config = Config { release_dir: Some(store), release_keys: keys, ..config(&database.web_url(), POOL) };
+        let server = TestServer::start_configured(&config, bounds, Vec::new(), Vec::new()).await;
+        let db = database.connect(2).await;
+        Some(Self { database, server, db })
+    }
+
     pub(crate) fn state(&self) -> &AppState {
         &self.server.running.state
     }

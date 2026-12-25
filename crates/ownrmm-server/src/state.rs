@@ -34,6 +34,7 @@ use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::remote_access::REMOTE_ACCESS_FEATURE;
 use ownrmm_proto::sign::PublicKey;
 use ownrmm_proto::uninstall::UNINSTALL_FEATURE;
+use ownrmm_proto::update::{DOWNLOAD_MS, UPDATE_FEATURE};
 
 use crate::alerts::ALERTS_PAGE_DEFAULT;
 use crate::client::{ProxyMark, Salt};
@@ -62,6 +63,7 @@ use crate::presence::{MAX_PRESENCE_BATCH, PresenceTracker};
 use crate::ratelimit::{HandshakeThrottle, Limiter, LockoutLimiter, LockoutRule, Rule};
 use crate::recompiler::PolicyRecompiler;
 use crate::registry::ChannelRegistry;
+use crate::releases::Releases;
 use crate::remote_access::{
     DEFAULT_REMOTE_ACCESS_REEVAL_BATCH_LIMIT, DEFAULT_REMOTE_ACCESS_REEVAL_MAX_BATCHES_PER_PASS,
     DEFAULT_REMOTE_ACCESS_REEVAL_QUEUE_MAX, RemoteAccessReevaluator,
@@ -130,6 +132,20 @@ pub struct Bounds {
     pub enroll_refusals: LockoutRule,
     /// Channel upgrades from one client address: 600 a minute (protocol section 16).
     pub channel_upgrades: Rule,
+    /// Release downloads from one client address: 120 in 10 minutes (`PR-211`).
+    pub release_downloads: Rule,
+    /// Release downloads that may run at once, server-wide. One more is refused (`PR-211`: 128).
+    pub release_downloads_at_once: usize,
+    /// The same for one client address: the 50 PCs that may update at once can all be in one office (`PR-211`, `UP-29`).
+    pub release_downloads_of_one_address: usize,
+    /// How long one release download may take: as long as an agent waits for it (`PR-211`, `UP-7`: 60 minutes).
+    pub release_time: Duration,
+    /// How long a client may take nothing of a release that it downloads (`PR-211`: 5 minutes).
+    pub release_idle: Duration,
+    /// Reads of releases that may occupy a thread at once.
+    pub release_reads: usize,
+    /// How often the server looks into the release store (`PR-210`: 60 seconds).
+    pub release_look_interval: Duration,
     /// Failed handshakes from one client address: 30 in 1 minute, slowing that address for 1 full minute
     /// without refusing honest machines with `429` (protocol section 16).
     pub handshake_failures: LockoutRule,
@@ -569,6 +585,13 @@ impl Default for Bounds {
             enroll_requests: Rule::ENROLL_REQUESTS,
             enroll_refusals: LockoutRule::ENROLL_REFUSALS,
             channel_upgrades: Rule::CHANNEL_UPGRADES,
+            release_downloads: Rule::RELEASE_DOWNLOADS,
+            release_downloads_at_once: 128,
+            release_downloads_of_one_address: 50,
+            release_time: Duration::from_millis(DOWNLOAD_MS),
+            release_idle: Duration::from_secs(5 * 60),
+            release_reads: 8,
+            release_look_interval: Duration::from_secs(60),
             handshake_failures: LockoutRule::HANDSHAKE_FAILURES,
             handshake_failure_slow_concurrency: 2,
             agent_db_concurrency: 4,
@@ -823,6 +846,10 @@ pub(crate) struct Shared {
     pub(crate) enroll_refusals: LockoutLimiter,
     /// Channel upgrades from one client address: 600 a minute (protocol section 16).
     pub(crate) channel_upgrades: Limiter,
+    /// Release downloads from one client address (`PR-211`).
+    pub(crate) release_downloads: Limiter,
+    /// The agent's releases that this server holds (`PR-210`).
+    pub(crate) releases: Releases,
     /// Failed handshakes from one client address: slows to 2 concurrent for 1 minute after 30 failures.
     pub(crate) handshake_failures: HandshakeThrottle,
     /// Fixed dummy Ed25519 public key used to verify handshakes claiming an unknown device (PR-48).
@@ -932,6 +959,18 @@ pub(crate) struct Shared {
     pub(crate) watermark_notify: Option<Arc<tokio::sync::Notify>>,
     /// Whether this instance is the active serving process or an isolated upgrade candidate (`TM-56`).
     pub(crate) mode: ServerMode,
+}
+
+impl Shared {
+    /// The features that `welcome` lists (`PR-122`): those of the bounds, and `update.v1` if this server can serve releases
+    /// (`PR-209`). **Listing it offers nothing:** no code of this server sends an `update.offer` before `P4.5d`.
+    pub(crate) fn channel_features(&self) -> Vec<&'static str> {
+        let mut features = self.bounds.channel_features.to_vec();
+        if self.releases.can_serve() {
+            features.push(UPDATE_FEATURE);
+        }
+        features
+    }
 }
 
 /// The state every handler is given. Cloning it is cheap.
@@ -1075,6 +1114,8 @@ impl AppState {
             enroll_requests: Limiter::new(bounds.enroll_requests, bounds.limiter_keys),
             enroll_refusals: LockoutLimiter::new(bounds.enroll_refusals, bounds.limiter_keys),
             channel_upgrades: Limiter::new(bounds.channel_upgrades, bounds.limiter_keys),
+            release_downloads: Limiter::new(bounds.release_downloads, bounds.limiter_keys),
+            releases: Releases::new(config, &bounds),
             handshake_failures: HandshakeThrottle::new(
                 bounds.handshake_failures,
                 bounds.handshake_failure_slow_concurrency,
@@ -1205,6 +1246,12 @@ mod tests {
         assert_eq!(bounds.enroll_requests, Rule { limit: 30, window_ms: 300_000 });
         assert_eq!(bounds.enroll_refusals, LockoutRule { limit: 10, window_ms: 600_000, lockout_ms: 600_000 });
         assert_eq!(bounds.channel_upgrades, Rule { limit: 600, window_ms: 60_000 });
+        assert_eq!(bounds.release_downloads, Rule { limit: 120, window_ms: 600_000 });
+        assert_eq!((bounds.release_downloads_at_once, bounds.release_downloads_of_one_address), (128, 50));
+        assert_eq!(bounds.release_reads, 8);
+        assert_eq!(bounds.release_time, Duration::from_secs(3_600));
+        assert_eq!(bounds.release_idle, Duration::from_secs(300));
+        assert_eq!(bounds.release_look_interval, Duration::from_secs(60));
         assert_eq!(bounds.handshake_failures, LockoutRule { limit: 30, window_ms: 60_000, lockout_ms: 60_000 });
         assert_eq!(bounds.handshake_failure_slow_concurrency, 2);
         assert_eq!((bounds.agent_db_concurrency, bounds.agent_db_wait), (4, Duration::from_secs(10)));
@@ -1460,7 +1507,10 @@ mod tests {
             assert!(waiting + bodies + upgrades < connections, "{waiting} + {bodies} + {upgrades} of {connections}");
         }
         // On the agent listener what is left holds 2,500 channels, the fleet of `P17.2`. 1.0 proves 500 (D-23).
-        assert!(bounds.agent_connections - bounds.agent_waiting - bounds.agent_bodies - bounds.agent_upgrades >= 2_500);
+        // The downloads of releases have their places beside the stages (`PR-211`).
+        let staged =
+            bounds.agent_waiting + bounds.agent_bodies + bounds.agent_upgrades + bounds.release_downloads_at_once;
+        assert!(bounds.agent_connections - staged >= 2_500);
     }
 
     #[test]

@@ -19,7 +19,7 @@ const AGENT_MARK: &str = "program-agent-mark-0123456789abcdef0123456";
 const OPERATOR_MARK: &str = "program-operator-mark-0123456789abcdef012";
 const NO_DATABASE: &str = "postgres://nobody:not-a-real-password@127.0.0.1:1/ownrmm";
 const SEALING_KEYS: &str = "1:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
-const VARIABLES: [&str; 12] = [
+const VARIABLES: [&str; 13] = [
     "OWNRMM_DATABASE_URL",
     "OWNRMM_MIGRATION_DATABASE_URL",
     "OWNRMM_MIGRATE_LOCK_TIMEOUT_MS",
@@ -32,6 +32,7 @@ const VARIABLES: [&str; 12] = [
     "OWNRMM_AGENT_ORIGIN",
     "OWNRMM_SEALING_KEYS",
     "OWNRMM_STATE_DIR",
+    "OWNRMM_RELEASE_DIR",
 ];
 
 /// The program, with none of its settings inherited from whoever runs the tests.

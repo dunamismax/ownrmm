@@ -15,8 +15,8 @@ pub const USAGE: &str = "usage: ownrmm-server <serve|migrate>
             Settings are read from the environment (CONTRIBUTING.md lists them):
             OWNRMM_DATABASE_URL, OWNRMM_AGENT_LISTEN, OWNRMM_OPERATOR_LISTEN,
             OWNRMM_AGENT_PROXY_SECRET, OWNRMM_OPERATOR_PROXY_SECRET, OWNRMM_OPERATOR_ORIGIN,
-            OWNRMM_AGENT_ORIGIN, OWNRMM_SEALING_KEYS, and optionally OWNRMM_DATABASE_POOL
-            and OWNRMM_STATE_DIR.
+            OWNRMM_AGENT_ORIGIN, OWNRMM_SEALING_KEYS, and optionally OWNRMM_DATABASE_POOL,
+            OWNRMM_STATE_DIR and OWNRMM_RELEASE_DIR.
             With --candidate, runs in isolated upgrade-verification mode: clamps the DB pool to 1,
             verifies schema and sealing readiness, serves only GET /healthz on the operator port
             and 404 on the agent port, and never takes the presence epoch, dispatches jobs, runs

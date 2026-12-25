@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use ownrmm_db::credentials::SealingKeys;
 use ownrmm_db::{DEFAULT_MIGRATE_LOCK_TIMEOUT, MIGRATE_LOCK_TIMEOUT_MAX_MS, MIGRATE_LOCK_TIMEOUT_MIN_MS};
+use ownrmm_proto::manifest::trusted_release_keys;
+use ownrmm_proto::sign::PublicKey;
 
 /// The web role's connection string. A secret.
 pub const DATABASE_URL: &str = "OWNRMM_DATABASE_URL";
@@ -42,6 +44,9 @@ pub const SEALING_KEYS: &str = "OWNRMM_SEALING_KEYS";
 /// Optional local state directory kept outside PostgreSQL for the TM-53 platform audit watermark and
 /// quarantine latch (`audit-watermark.json`, `quarantine.json`; e.g. `/var/lib/ownrmm-server`).
 pub const STATE_DIR: &str = "OWNRMM_STATE_DIR";
+
+/// Optional release store: the folder with the agent's signed releases (`PR-210`). The server only reads it.
+pub const RELEASE_DIR: &str = "OWNRMM_RELEASE_DIR";
 
 /// The fewest and the most bytes a proxy mark may have.
 pub const PROXY_SECRET_BYTES: std::ops::RangeInclusive<usize> = 32..=128;
@@ -110,6 +115,20 @@ pub struct Config {
     pub sealing_keys: SealingKeys,
     /// Optional out-of-database state directory for TM-53 rewind detection and quarantine.
     pub state_dir: Option<PathBuf>,
+    /// Optional folder with the agent's signed releases (`PR-210`). Without one the server serves none.
+    pub release_dir: Option<PathBuf>,
+    /// The release keys that tell what in it is a release: those that are compiled in, and no setting (`PR-98`).
+    pub release_keys: Vec<PublicKey>,
+}
+
+/// An optional folder: absolute, and with no control character.
+fn folder(lookup: &impl Fn(&str) -> Option<String>, variable: &'static str) -> Result<Option<PathBuf>, ConfigError> {
+    let Some(text) = lookup(variable) else { return Ok(None) };
+    let path = PathBuf::from(&text);
+    if text.is_empty() || text.chars().any(char::is_control) || !path.is_absolute() {
+        return Err(ConfigError { variable, problem: "must be an absolute directory path with no control character" });
+    }
+    Ok(Some(path))
 }
 
 fn required(lookup: &impl Fn(&str) -> Option<String>, variable: &'static str) -> Result<String, ConfigError> {
@@ -279,19 +298,8 @@ impl Config {
             problem: "must be version:key entries separated by commas: a number from 1, a colon, and 32 bytes \
                       as 64 lower-case hexadecimal characters",
         })?;
-        let state_dir = match lookup(STATE_DIR) {
-            None => None,
-            Some(text) => {
-                let path = PathBuf::from(&text);
-                if text.is_empty() || text.chars().any(char::is_control) || !path.is_absolute() {
-                    return Err(ConfigError {
-                        variable: STATE_DIR,
-                        problem: "must be an absolute directory path with no control character",
-                    });
-                }
-                Some(path)
-            }
-        };
+        let state_dir = folder(&lookup, STATE_DIR)?;
+        let release_dir = folder(&lookup, RELEASE_DIR)?;
         Ok(Self {
             database_url,
             pool_size,
@@ -303,6 +311,8 @@ impl Config {
             agent_origin,
             sealing_keys,
             state_dir,
+            release_dir,
+            release_keys: trusted_release_keys(),
         })
     }
 }
@@ -520,6 +530,18 @@ mod tests {
         let abs = std::env::temp_dir();
         let abs_str = abs.to_str().expect("utf8");
         assert_eq!(with(STATE_DIR, abs_str).expect("abs").state_dir, Some(abs));
+    }
+
+    #[test]
+    fn pr_210_the_release_store_is_an_absolute_path_and_no_setting_brings_a_key() {
+        let config = read(&complete()).expect("default");
+        assert_eq!((config.release_dir, config.release_keys), (None, trusted_release_keys()));
+        for bad in ["", "releases", "../releases", "releases\n/dir"] {
+            assert_eq!(with(RELEASE_DIR, bad).expect_err("refused").variable, RELEASE_DIR, "{bad:?}");
+        }
+        let folder = std::env::temp_dir();
+        let config = with(RELEASE_DIR, folder.to_str().expect("utf8")).expect("a folder");
+        assert_eq!((config.release_dir, config.state_dir), (Some(folder), None));
     }
 
     #[test]

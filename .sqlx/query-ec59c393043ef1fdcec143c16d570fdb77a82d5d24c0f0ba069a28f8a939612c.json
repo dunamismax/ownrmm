@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices SET hostname = nullif($3, ''), agent_version = $4\n             WHERE tenant_id = $1 AND id = $2\n               AND (hostname, agent_version) IS DISTINCT FROM (nullif($3, ''), $4::text)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ec59c393043ef1fdcec143c16d570fdb77a82d5d24c0f0ba069a28f8a939612c"
+}

@@ -35,6 +35,7 @@ pub mod platform;
 mod policy;
 mod policy_authoring;
 pub mod recovery;
+pub mod releases;
 mod remote_access;
 mod roles;
 mod rules;
@@ -45,6 +46,7 @@ mod tenants;
 mod trust;
 mod trust_changes;
 mod uninstall;
+mod updates;
 mod withdrawal;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -158,6 +160,7 @@ pub use uninstall::{
     ConfirmUninstallInput, ConfirmUninstallOutcome, RequestUninstallOutcome, UNINSTALL_HISTORY_PAGE,
     UNINSTALL_HISTORY_PAGE_MAX, UninstallHistoryFilter,
 };
+pub use updates::{CommitUpdateStatusOutcome, DeviceUpdate, UpdateNews, UpdateOutcome};
 pub use withdrawal::{OwedCancel, WithdrawnJobs};
 
 /// The most connections the server's pool may hold: the host gives the web role 12, and the server keeps one

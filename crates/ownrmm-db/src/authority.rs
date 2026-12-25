@@ -115,6 +115,9 @@ pub(crate) enum Place {
     /// 13: the trust change that waits for a device (`device_trust_changes`), always taken after `Device` at place 11, whose
     /// row guards it (MT-95, MT-173).
     DeviceTrustChange,
+    /// 13: what became of a device's last update (`device_updates`), always taken after `Device` at place 11, whose row
+    /// guards it (MT-95, MT-179).
+    DeviceUpdate,
     /// 13: a tenant policy (`policies`, MT-95, MT-114).
     Policy,
     /// 13: a tenant policy assignment (`policy_assignments`, MT-95, MT-114).
@@ -221,6 +224,7 @@ impl Held {
             | Place::DevicePatch
             | Place::DeviceTrust
             | Place::DeviceTrustChange
+            | Place::DeviceUpdate
             | Place::Policy
             | Place::PolicyAssignment
             | Place::CompiledPolicy
@@ -747,6 +751,7 @@ mod tests {
             Place::DevicePatch,
             Place::DeviceTrust,
             Place::DeviceTrustChange,
+            Place::DeviceUpdate,
             Place::Policy,
             Place::PolicyAssignment,
             Place::CompiledPolicy,
@@ -981,6 +986,7 @@ mod tests {
             Place::DevicePatch,
             Place::DeviceTrust,
             Place::DeviceTrustChange,
+            Place::DeviceUpdate,
             Place::Alert,
             Place::TenantScript,
             Place::TenantScriptVersion,
@@ -1006,6 +1012,7 @@ mod tests {
             Place::DevicePatch,
             Place::DeviceTrust,
             Place::DeviceTrustChange,
+            Place::DeviceUpdate,
             Place::Alert,
             Place::TenantScript,
             Place::TenantScriptVersion,

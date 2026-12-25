@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# For lab builds and never on in a release: the development release key, whose seed is public, also says what is a release
+# (`PR-98`, `PR-210`). Each PC judges for itself, and an agent that ships does not trust that key.
+dev-release-key = ["ownrmm-proto/dev-release-key"]
+
 [dependencies]
 ownrmm-proto.workspace = true
 ownrmm-policy.workspace = true

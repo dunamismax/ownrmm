@@ -126,6 +126,7 @@ cargo test -p ownrmm-db --locked
 | `OWNRMM_OPERATOR_ORIGIN` | The console's origin, exactly as a browser writes it in `Origin`: `https://rmm.example.com`. `http` is accepted for `localhost` and `127.0.0.1` alone. |
 | `OWNRMM_AGENT_ORIGIN` | The agent origin's lowercase DNS hostname, matched against signed `audience` claims (PR-31, PR-33, PR-47), such as `rmm-agent.example.com` or `agent.localhost`. Must differ from `OWNRMM_OPERATOR_ORIGIN`'s host (D-16). |
 | `OWNRMM_STATE_DIR` | Optional. An absolute directory for the audit watermark and the quarantine latch, which let the server notice at startup that its database was rolled back (TM-53). Unset, neither check runs. |
+| `OWNRMM_RELEASE_DIR` | Optional. An absolute path of the folder with the agent's signed releases, which `ownrmm-cli release add` fills (PR-210). The server only reads it. Unset, it serves none and does not announce `update.v1`. |
 | `OWNRMM_MIGRATE_LOCK_TIMEOUT_MS` | Optional, for `migrate` alone. How long a migration waits for a lock before it gives up, 100 to 300000. Default 5000. |
 | `OWNRMM_SEALING_KEYS` | The keys that seal what the database must give back, such as a TOTP seed: `version:key` entries separated by commas, each key 32 bytes as 64 lower-case hexadecimal characters. A secret. `ownrmm-cli bootstrap` reads it too. Losing it loses every sealed value ([docs/security.md](docs/security.md#15-secrets-at-rest)). |
 

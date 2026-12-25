@@ -20,8 +20,8 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    inventory, jobs, library, operators, policy_api, remote_access, rules, setup, signature_withdrawals, signed_mode,
-    signin, signing, signing_rules, sites, stream, tenants, trust_changes,
+    inventory, jobs, library, operators, policy_api, releases, remote_access, rules, setup, signature_withdrawals,
+    signed_mode, signin, signing, signing_rules, sites, stream, tenants, trust_changes,
 };
 
 /// The methods a route may take.
@@ -96,13 +96,13 @@ where
     Route { verb, path, access, handler: gated }
 }
 
-/// The agent API's routes (MT-101, PR-162). Enrollment is `P1.3d`, the channel is `P1.3e`, and release
-/// downloads arrive with `P4.5`.
+/// The agent API's routes (MT-101, PR-162): enrollment (`P1.3d`), the channel (`P1.3e`) and release downloads (`P4.5s`).
 #[must_use]
 pub fn agent_routes() -> Vec<Route> {
     vec![
         route(Verb::Post, "/v1/agent/enroll", Access::Open, enroll::enroll),
         route(Verb::Get, "/v1/agent/channel", Access::Open, channel::upgrade),
+        route(Verb::Get, "/v1/agent/releases/{sha256}", Access::Open, releases::download),
     ]
 }
 
@@ -732,7 +732,11 @@ mod tests {
 
         // An agent authenticates as a device, in its route's own way: no agent route asks for an operator,
         // and the agent allowlist is exact (MT-101, PR-162).
-        const AGENT_OPEN: [(Verb, &str); 2] = [(Verb::Post, "/v1/agent/enroll"), (Verb::Get, "/v1/agent/channel")];
+        const AGENT_OPEN: [(Verb, &str); 3] = [
+            (Verb::Post, "/v1/agent/enroll"),
+            (Verb::Get, "/v1/agent/channel"),
+            (Verb::Get, "/v1/agent/releases/{sha256}"),
+        ];
         let agent = agent_routes();
         assert!(agent.iter().all(|route| route.access == Access::Open));
         let agent_listed: Vec<_> = agent.iter().map(|route| (route.verb, route.path)).collect();

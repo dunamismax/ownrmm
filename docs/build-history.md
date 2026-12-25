@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.5s` closed on 2026-12-25
+
+- [x] **P4.5s · Serve verified releases** · Track S · Depends on: P4.5b (closed)
+  - Spec: [self-update.md](spec/self-update.md) (section 13 names each step's rules); PR-209; TM-10, TM-12, TM-14, TM-46; PR-7 to PR-9, PR-98 to PR-103, PR-131, PR-142, PR-151; MT-95. Touches: agent routes, immutable release storage and tests.
+  - [x] The server serves the exact bytes of each release, addressed by their content hash, through the agent listener. Tests cover an unknown hash, a wrong size, changed content, truncation, a timeout, a redirect, a wrong origin, a blocked old client and an upgrade through a verified intermediate release. The route never exposes the admin origin and never takes a file path from a request.
+    - Evidence: 2026-12-25, the commit that closes this step. `GET /v1/agent/releases/{sha256}` sends the exact file, up to 64 MiB, on the agent listener alone (PR-210, PR-211). On real sockets (`crates/ownrmm-server/src/tests/releases.rs`): an unknown hash and 19 other wrong names, a file of another size or content, one that shrinks or grows during a download, a client that stands still or takes too long, a full server, the operator's listener, and a 1.0 that 3.0 refuses and that comes to it through 2.0. An agent without the feature is offered nothing and told `not_allowed` (`update_status.rs`).
+    - Evidence, the agent's side: the real client (`download_release`) against the real server and the real `release add`, behind a proxy that lies, on a Mac: a cut, a stall, a redirect, a wrong size, a foreign name in the certificate and a changed file were each refused. That was one run by hand; in CI `update_hostile.rs` has the agent's part.
+    - Evidence, the outcome and the feature: MT-179, MT-180 and PR-212 against PostgreSQL 18 with the production roles, a foreign tenant included. `pr_209_no_code_of_this_server_makes_an_offer` and `pr_209_a_server_that_announces_the_feature_offers_nothing`.
+  - Note (from `P4.5a`): UP-27 to UP-30 are the server's: no "try again", 50 devices at once, a place held for at most 8 hours, 5 minutes of quiet after a start, and an outcome that comes after every `hello`. `P4.5d` builds the rings on them.
+  - Note (from `P4.5b`): the server still answers `update.status` with `not_allowed`, because it does not announce `update.v1`. `too_often`, `busy` and `disk_full` are refusals that can pass. The lying server in `crates/ownrmm-agent-core/src/tests/update_hostile.rs` is a model for the route's tests.
+  - Note: read twice by an independent reader (Q-87). Nothing critical, 4 major and 15 minor findings. The last corrections were tested and not read again.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.5s`)
+
+**2026-12-24 · Tracks P, A, S · Closed `P4.5b · Verify manifests offline`.** CI passed with the correction of two tests (`ff08b3f`).
+
+- `ownrmm-cli release sign` signs a release of the agent on a machine without a network. The agent judges an offer by its own keys and its own memory (retired keys, barred versions), fetches the file, reads it again from the disk, and has the new program say what it can read before anything is replaced. A lying server got nothing in, in the tests and on Windows 10 and 11.
+- **No agent can update itself yet.** The swap is `P4.5c`. A build that ships announces nothing and trusts no release key, and CI fails if it trusts the development key.
+- While an update is on probation, the new agent takes no job and stores nothing that the server sends (UP-19). The table of what to do after a cut (UP-25) is a pure function that matches every line of the fixture. A release is downloaded on a metered connection too (Q-170).
+- Read twice by an independent reader: nothing critical, 7 major findings, all taken up. Three late corrections were tested and not read again: what a self-check never excuses, the second try when a file is held open, and Q-170.
+- Gate on a Mac, on a copy with only this commit's files: 1,676 Rust tests passed, 0 failed, 10 ignored; 314 of `ownrmm-proto` with all features; 194 web tests and 88 in Chromium; 169,237 fuzz runs of the decoders without a crash; clippy, the Windows check, the workspace rules, the fixtures and the workflow checks pass. Raised no new question. `Deploy: N/A`. **Next:** `P4.5s` and `P4.5c`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.4b3`)
 
 **2026-12-24 · Track A · Closed `P4.4b3 · Remove cleanly on a busy PC`.**

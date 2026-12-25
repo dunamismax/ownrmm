@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ownrmm_proto::alert::{AlertKind, alert_event_id};
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::channel::{PolicyAck, PolicyRefusal};
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::POLICY_BYTES;
@@ -981,21 +981,28 @@ impl TenantTx {
         Ok(outcome)
     }
 
-    /// Stores the name that a device gave in its `hello`, when it is another one than before (`PR-66`, `SI-31`). A name of no
-    /// characters is none. The caller holds the device's row exclusively.
+    /// Stores the name and the version of the agent that a device gave in its `hello`, when either is another one than before
+    /// (`PR-66`, `SI-31`, `MT-180`). A name of no characters is none. The caller holds the device's row exclusively.
     ///
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`] or a database error.
-    pub async fn record_hello_name(&mut self, device_id: &Id, hostname: &str) -> Result<(), Error> {
+    pub async fn record_hello_name(
+        &mut self,
+        device_id: &Id,
+        hostname: &str,
+        agent_version: Version,
+    ) -> Result<(), Error> {
         let device = convert::uuid(device_id)?;
         self.held.require_exclusive(Place::Device, device)?;
         sqlx::query!(
-            "UPDATE app.devices SET hostname = nullif($3, '')
-             WHERE tenant_id = $1 AND id = $2 AND hostname IS DISTINCT FROM nullif($3, '')",
+            "UPDATE app.devices SET hostname = nullif($3, ''), agent_version = $4
+             WHERE tenant_id = $1 AND id = $2
+               AND (hostname, agent_version) IS DISTINCT FROM (nullif($3, ''), $4::text)",
             self.tenant,
             device,
             hostname,
+            agent_version.to_string(),
         )
         .execute(&mut *self.tx)
         .await?;

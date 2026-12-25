@@ -1,0 +1,72 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state, version, reason, barred_version,\n                      round(extract(epoch FROM reported_at) * 1000)::bigint AS reported_ms\n               FROM app.device_updates\n               WHERE tenant_id = $1 AND device_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_updates",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "device_updates",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_updates",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "barred_version",
+        "type_info": "Int4Array",
+        "origin": {
+          "Table": {
+            "table": "device_updates",
+            "name": "barred_version"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "reported_ms",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "38ca1680cc5dbeee3f67df87007d30988a339ff46eb76d3b51258ecd7edfce76"
+}

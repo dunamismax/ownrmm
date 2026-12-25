@@ -139,9 +139,9 @@ fn tm_12_every_operator_route_is_a_404_on_the_agent_listener() {
         }
 
         // And the other way round: nothing of the agent's is on the operator listener.
-        let mut paths: Vec<String> = routes::agent_routes().iter().map(|route| sample(route.path)).collect();
+        let paths: Vec<String> = routes::agent_routes().iter().map(|route| sample(route.path)).collect();
         assert!(paths.contains(&"/v1/agent/enroll".to_owned()), "the agent table has the enrollment route");
-        paths.extend(["/v1/agent/channel", "/v1/agent/releases/sample"].map(String::from));
+        assert!(paths.contains(&"/v1/agent/releases/sample".to_owned()), "and the one for release downloads");
         for path in &paths {
             for method in METHODS {
                 let reply = server.via_proxy(Listener::Operator, request(method, path).origin(ORIGIN)).await;
@@ -151,11 +151,11 @@ fn tm_12_every_operator_route_is_a_404_on_the_agent_listener() {
                 }
             }
         }
-        // The control: every agent route exists on the agent listener.
+        // The control: every agent route exists on the agent listener. Asked by a method that none takes, because a release
+        // that the server does not have is a `404` too.
         for route in routes::agent_routes() {
-            let reply =
-                server.via_proxy(Listener::Agent, request(route.verb.method().as_str(), &sample(route.path))).await;
-            assert_ne!(reply.status, 404, "{:?} {} on the agent listener", route.verb, route.path);
+            let reply = server.via_proxy(Listener::Agent, request("DELETE", &sample(route.path))).await;
+            assert_eq!(reply.status, 405, "{:?} {} on the agent listener", route.verb, route.path);
         }
         assert!(server.stop().await);
     });

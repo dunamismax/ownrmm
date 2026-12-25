@@ -5,6 +5,7 @@
 //! network either (`PR-99`).
 
 mod recovery;
+mod release_store;
 mod signing;
 
 use std::process::ExitCode;
@@ -78,6 +79,12 @@ ON THE MACHINE THAT IS OFFLINE, FOR WHOEVER RELEASES THE AGENT
 
 ON THE SERVER
 
+  release add <store> <agent program>
+                 Put a signed release of the agent into the server's release store: the folder that
+                 OWNRMM_RELEASE_DIR names. The manifest that 'release sign' wrote has to lie beside the
+                 program. Checks the signature, the size and the SHA-256, and never writes over anything.
+                 Exits 0 if the store has the release, 1 if it was not added.
+
   bootstrap <email> <name>
                  Create the first operator of an instance, a super_admin, and print the password and
                  the TOTP secret they sign in with. Both are random, made here, and shown once.
@@ -147,6 +154,7 @@ fn main() -> ExitCode {
         ["restore", "revoke-device", tenant, device] => recovery::restore_revoke_device(tenant, device),
         ["restore", "disable-operator", email] => recovery::restore_disable_operator(email),
         ["restore", "release", rest @ ..] => recovery::restore_release(rest),
+        ["release", "add", store, program] => release_store::add(store, program),
         ["bootstrap", email, name] => bootstrap(email, name),
         ["operator", "recover", email] => operator_recover(email),
         _ => {

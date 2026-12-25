@@ -19,18 +19,18 @@ use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use ownrmm_db::{
     ClaimedOffer, CommitInventoryInput, CommitInventoryOutcome, CommitPatchReportInput, CommitPatchReportOutcome,
-    CommitPolicyReportInput, CommitPolicyReportOutcome, CommitTrustReportOutcome, ConfirmUninstallInput,
-    ConfirmUninstallOutcome, DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState, DuplicateIdentityEvent,
-    DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold,
-    JobAckOutcome, JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, RecordHelloPolicyOutcome,
-    RecordPolicyAckOutcome, RecordRemoteAccessObservationInput, RecordRemoteAccessObservationOutcome, SectionCheck,
-    StartGrantOutcome, TenantScope, WithdrawalAnswer,
+    CommitPolicyReportInput, CommitPolicyReportOutcome, CommitTrustReportOutcome, CommitUpdateStatusOutcome,
+    ConfirmUninstallInput, ConfirmUninstallOutcome, DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState,
+    DuplicateIdentityEvent, DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice,
+    HandshakeFailureReason, Hold, JobAckOutcome, JobOutputOutcome, JobResultOutcome, JobStatusOutcome,
+    JournalIdOutcome, RecordHelloPolicyOutcome, RecordPolicyAckOutcome, RecordRemoteAccessObservationInput,
+    RecordRemoteAccessObservationOutcome, SectionCheck, StartGrantOutcome, TenantScope, UpdateNews, WithdrawalAnswer,
 };
 use ownrmm_policy::DeviceProfile;
 use ownrmm_proto::api::{JobOutputPiece, TrustChangeState};
 use ownrmm_proto::channel::{
     AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
-    HeartbeatAck, Hello, PROTOCOL_V1, PolicyAck, SUBPROTOCOL_V1, SeqCheck, ServerFrame, Welcome, close,
+    HeartbeatAck, Hello, PROTOCOL_V1, PolicyAck, SUBPROTOCOL_V1, SeqCheck, ServerFrame, UpdateStatus, Welcome, close,
     decode_agent_frame,
 };
 use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex, b64_encode};
@@ -383,6 +383,8 @@ struct AuthenticatedCtx {
     trust_wake: Arc<Notify>,
     /// What the device said last on this connection about signed-script mode.
     trust_reported: Option<TrustReportFrame>,
+    /// The last `update.status` of this connection that was stored. The same one again asks the database nothing.
+    update_stored: Option<UpdateStatus>,
     /// Whether the device is left alone because it could not judge a job yet (`PR-204`, item 2), and not because it was busy.
     waits_to_judge: bool,
     effective_limits: EffectiveLimits,
@@ -756,7 +758,7 @@ async fn run_handshake(
         server_time_ms: state.wall.now_ms(),
         heartbeat_interval_s: state.bounds.channel_heartbeat_interval_s,
         limits: welcome_limits,
-        features: state.bounds.channel_features.iter().map(|s| (*s).to_owned()).collect(),
+        features: state.channel_features().into_iter().map(str::to_owned).collect(),
     };
     let Ok(welcome_bytes) = welcome.encode() else {
         close_with(ws, close::GOING_AWAY, "going away").await;
@@ -783,6 +785,7 @@ async fn run_handshake(
         policy_wake: registered.policy_wake,
         trust_wake: registered.trust_wake,
         trust_reported: None,
+        update_stored: None,
         waits_to_judge: false,
         effective_limits,
         _registration: registration,
@@ -2123,8 +2126,21 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 ctx.trust_wake.notify_one();
                             }
                         }
-                        AgentFrame::UpdateStatus(_) => {
-                            // PR-116: valid frame type not permitted for this connection yet (no update held).
+                        AgentFrame::UpdateStatus(status) => {
+                            let (code, message) = match handle_update_status(state, &mut ctx, &status).await {
+                                // PR-212: there is no answer to it.
+                                UpdateStatusStep::Taken => continue,
+                                UpdateStatusStep::ErrorInvalid => (ErrorFrame::INVALID, "a reason of another form"),
+                                UpdateStatusStep::ErrorNotAllowed => (ErrorFrame::NOT_ALLOWED, "agent already removed"),
+                                UpdateStatusStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                UpdateStatusStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                            };
                             if !send_error_bounded(
                                 ws,
                                 &ctx.effective_limits,
@@ -2133,8 +2149,8 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 max_errors_per_minute,
                                 now_mono,
                                 framed.seq,
-                                ErrorFrame::NOT_ALLOWED,
-                                "frame not permitted",
+                                code,
+                                message,
                                 state.bounds.channel_write_timeout,
                             )
                             .await
@@ -2641,7 +2657,7 @@ async fn handle_hello(
         Ok(Some(dev)) if dev.agent_removed => {
             let _ = tx.rollback().await;
             ctx.agent_removed = true;
-            *negotiated_features = intersect_features(state.bounds.channel_features, &hello.features);
+            *negotiated_features = intersect_features(&state.channel_features(), &hello.features);
             state.channels.mark_hello(&ctx.device_id, &ctx.session_id, negotiated_features.clone(), now_wall);
             return JobStep::Continue;
         }
@@ -2676,8 +2692,9 @@ async fn handle_hello(
         }
         RecordHelloPolicyOutcome::Updated { needs_compile, .. } => needs_compile,
     };
-    // PR-66, SI-31: an operator signs for the name that the PC has now. A PC that was renamed says so here.
-    if let Err(err) = tx.record_hello_name(&ctx.device_id, &hello.hostname).await {
+    // PR-66, SI-31: an operator signs for the name that the PC has now. A PC that was renamed says so here. So does one that
+    // has another version of the agent (MT-180).
+    if let Err(err) = tx.record_hello_name(&ctx.device_id, &hello.hostname, hello.agent.version).await {
         let _ = tx.rollback().await;
         state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
         return JobStep::CloseGoingAway;
@@ -2708,7 +2725,7 @@ async fn handle_hello(
     }
 
     // MT-165, item 3: what an earlier agent said about the mode is not true of one that does not speak of it.
-    let features = intersect_features(state.bounds.channel_features, &hello.features);
+    let features = intersect_features(&state.channel_features(), &hello.features);
     if !features.contains(SIGNED_MODE_FEATURE)
         && let Err(err) = tx.forget_trust_report(&ctx.device_id).await
     {
@@ -3238,6 +3255,59 @@ async fn handle_trust_report(state: &Shared, ctx: &mut AuthenticatedCtx, report:
         Err(err) => {
             state.log.error("trust_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
             TrustReportStep::CloseGoingAway
+        }
+    }
+}
+
+/// What becomes of an `update.status` (`PR-212`, `MT-179`).
+enum UpdateStatusStep {
+    Taken,
+    ErrorInvalid,
+    ErrorNotAllowed,
+    CloseRevoked,
+    CloseGoingAway,
+}
+
+async fn handle_update_status(state: &Shared, ctx: &mut AuthenticatedCtx, status: &UpdateStatus) -> UpdateStatusStep {
+    match UpdateNews::of(status) {
+        None => return UpdateStatusStep::ErrorInvalid,
+        Some(UpdateNews::Nothing) => return UpdateStatusStep::Taken,
+        Some(UpdateNews::Outcome | UpdateNews::RolledBack | UpdateNews::Barred) => {}
+    }
+    if ctx.scope.is_read_only() {
+        return UpdateStatusStep::CloseRevoked;
+    }
+    if ctx.update_stored.as_ref() == Some(status) {
+        return UpdateStatusStep::Taken;
+    }
+    let Ok(row_id) = new_id() else { return UpdateStatusStep::CloseGoingAway };
+    let store = async {
+        let mut tx = ctx.scope.begin(&state.db).await?;
+        if tx.lock_tenant(Hold::Shared).await? != Some(false) {
+            let _ = tx.rollback().await;
+            return Ok(CommitUpdateStatusOutcome::DeviceRevoked);
+        }
+        let outcome = tx.commit_update_status(&row_id, &ctx.device_id, status, state.wall.now_ms()).await?;
+        if outcome == CommitUpdateStatusOutcome::Stored {
+            tx.commit().await?;
+        } else {
+            let _ = tx.rollback().await;
+        }
+        Ok::<_, ownrmm_db::Error>(outcome)
+    };
+    match store.await {
+        Ok(CommitUpdateStatusOutcome::Stored | CommitUpdateStatusOutcome::Unchanged) => {
+            ctx.update_stored = Some(status.clone());
+            UpdateStatusStep::Taken
+        }
+        Ok(CommitUpdateStatusOutcome::DeviceRevoked) => UpdateStatusStep::CloseRevoked,
+        Ok(CommitUpdateStatusOutcome::DeviceAgentRemoved) => {
+            ctx.agent_removed = true;
+            UpdateStatusStep::ErrorNotAllowed
+        }
+        Err(err) => {
+            state.log.error("update_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            UpdateStatusStep::CloseGoingAway
         }
     }
 }

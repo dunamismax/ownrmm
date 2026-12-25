@@ -38,6 +38,7 @@ use crate::metrics_maintenance;
 use crate::monitor_worker;
 use crate::presence;
 use crate::recompiler;
+use crate::releases;
 use crate::remote_access;
 use crate::room::Stage;
 use crate::routes::{self, Verb};
@@ -920,6 +921,7 @@ async fn start_with_routes_and_builtins(
         .push(tokio::spawn(monitor_worker::run_site_offline_periodic(state.clone(), scheduler_stop_seen.clone())));
     scheduler_tasks.push(tokio::spawn(remote_access::run_reevaluator(state.clone(), scheduler_stop_seen.clone())));
     scheduler_tasks.push(tokio::spawn(rule_worker::run_periodic(state.clone(), scheduler_stop_seen.clone())));
+    scheduler_tasks.push(tokio::spawn(releases::run_periodic(state.clone(), scheduler_stop_seen.clone())));
     scheduler_tasks.push(tokio::spawn(delivery::run_periodic(state.clone(), scheduler_stop_seen)));
 
     let (presence_stop, presence_stop_seen) = watch::channel(false);
