@@ -28,6 +28,7 @@ use super::screen::scripted::{Does, Scripted};
 use super::*;
 
 mod changes;
+mod release_key;
 mod rules;
 mod taking_back;
 

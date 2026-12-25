@@ -2009,6 +2009,54 @@ fn wu_4_no_policy_frame_or_cached_policy_starts_an_install() {
 }
 
 #[test]
+fn up_19_a_candidate_installs_no_windows_update_until_its_own_is_over() {
+    use ownrmm_proto::update::Phase;
+    for (phase, installs) in [(Phase::Probation, false), (Phase::Committed, false), (Phase::NoUpdate, true)] {
+        let mut agent = willing();
+        agent.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));
+        *agent.driver.update_phase.lock().expect("a phase") = phase;
+        let mut config = AgentLoopConfig::new("agent.example", Version::new(0, 1, 0));
+        config.patch.start_spread_ms = 0;
+        agent.agent = AgentLoop::open(config, &agent.driver).expect("open agent");
+        agent.connect(&[PATCH_FEATURE], vec![wait(1_000); 8]);
+        assert_eq!(!agent.machine.0.lock().expect("machine").orders.is_empty(), installs, "{phase:?}");
+    }
+}
+
+#[test]
+fn up_12_no_windows_update_begins_while_a_candidate_is_asked() {
+    use super::update::{enrolled as with_updater, offer, release, trusted};
+    let mut agent = willing();
+    agent.driver.updates = with_updater(45).updates;
+    agent.driver.updates.as_mut().expect("an updater").prints = None;
+    let mut config = AgentLoopConfig::new("agent.example", Version::new(1, 5, 0));
+    config.release_keys = trusted(&[1]);
+    config.patch.start_spread_ms = 0;
+    agent.agent = AgentLoop::open(config, &agent.driver).expect("open agent");
+    agent.transport.releases.push_back(Some(b"file".to_vec()));
+    let now = NOW_MS + agent.driver.clock.now_ms();
+    let ack = ServerFrame::HeartbeatAck(ownrmm_proto::channel::HeartbeatAck { server_time_ms: now });
+    let ack = Framed { seq: 2, re: Some(1), frame: ack }.encode(&EffectiveLimits::BUILT_IN).expect("a frame");
+    let script = vec![server(1, offer(1, &release(6, b"file"))), wait(1), ScriptedRecv::Text(ack), wait(1), wait(1)];
+    agent.connect(&[PATCH_FEATURE, "update.v1"], script);
+    assert!(agent.agent.updates().holds_work(), "the candidate has not answered yet");
+    // Now an update of Windows may be installed.
+    agent.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));
+    let begins = |agent: &mut Loop| {
+        for _ in 0..8 {
+            agent.agent.tick_patch(&mut agent.driver);
+        }
+        !agent.machine.0.lock().expect("machine").orders.is_empty()
+    };
+    assert!(!begins(&mut agent), "it waits for the agent's own update");
+    // The candidate never answers. That is noticed on the next connection, and then it has its turn.
+    agent.driver.clock.advance_both_ms(30_000);
+    agent.connect(&[PATCH_FEATURE, "update.v1"], vec![wait(1); 8]);
+    assert!(!agent.agent.updates().holds_work());
+    assert!(begins(&mut agent));
+}
+
+#[test]
 fn wu_39_an_install_and_a_script_never_overlap() {
     let mut agent = willing();
     agent.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));

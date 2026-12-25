@@ -32,6 +32,7 @@ use ownrmm_proto::job::{
 };
 use ownrmm_proto::limits::{EffectiveLimits, Limits};
 use ownrmm_proto::sign::{Envelope, KeyFamily, Purpose, SignatureError, SigningKey};
+use ownrmm_proto::update::UPDATE_FEATURE;
 use proptest::prelude::*;
 
 const AUDIENCE: &str = "rmm-agent.example";
@@ -1088,12 +1089,17 @@ fn pr_149_the_start_grant_is_in_force_only_where_both_sides_announced_it() {
     };
     let welcome = Welcome::decode(&welcome.encode().expect("encodes")).expect("decodes");
     assert!(start_grant_negotiated(&read.features, &welcome.features));
-    // Each frame says which feature it belongs to, and only the three frames of PR-153 and PR-154 name one.
+    // Each frame says which feature it belongs to. Of the others here only the two of PR-209 name one.
     let (from_agent, from_server) = start_grant_frames();
     assert!(from_agent.iter().all(|framed| framed.frame.feature() == Some(START_GRANT_FEATURE)));
     assert!(from_server.iter().all(|framed| framed.frame.feature() == Some(START_GRANT_FEATURE)));
-    assert!(every_agent_frame().iter().all(|framed| framed.frame.feature().is_none()));
-    assert!(every_server_frame().iter().all(|framed| framed.frame.feature().is_none()));
+    let update = |name: &str| if name.starts_with("update.") { Some(UPDATE_FEATURE) } else { None };
+    for framed in every_agent_frame() {
+        assert_eq!(framed.frame.feature(), update(framed.frame.type_name()), "{}", framed.frame.type_name());
+    }
+    for framed in every_server_frame() {
+        assert_eq!(framed.frame.feature(), update(framed.frame.type_name()), "{}", framed.frame.type_name());
+    }
 }
 
 /// The frames an earlier build wrote, as they were committed under `fuzz/seeds/` before the start grant

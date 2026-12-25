@@ -33,6 +33,8 @@ pub enum KeyUse {
     Operator,
     /// The root holder signs a list.
     Root,
+    /// The owner signs a release (`PR-99`).
+    Release,
 }
 
 /// Where the programs of Windows are that are asked. Nobody without administrator rights can write there, which cannot
@@ -61,6 +63,13 @@ pub fn may_use(
             return Err(
                 "The OwnRMM agent is on this PC, or may be, and a root key is never used on such a PC. Use one \
                         that OwnRMM does not manage. Nothing was signed."
+                    .into(),
+            );
+        }
+        (_, KeyUse::Release) => {
+            return Err(
+                "The OwnRMM agent is on this PC, or may be, and a release key is never used on such a PC: whoever has it \
+                 can replace every agent. Use one that is offline and that OwnRMM does not manage. Nothing was signed."
                     .into(),
             );
         }

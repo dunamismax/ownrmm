@@ -18,6 +18,7 @@ pub mod service_path;
 pub mod throttle;
 pub mod trust_local;
 pub mod uninstall_actor;
+pub mod update_local;
 
 #[cfg(unix)]
 pub mod unix_policy_cache;
@@ -284,6 +285,7 @@ pub fn self_check_portable() -> Result<(), String> {
     ownrmm_agent_core::defender::self_check_portable()?;
     msi_setup::self_check_portable()?;
     trust_local::self_check_portable()?;
+    update_local::self_check_portable()?;
     let actor = uninstall_actor::build_windows_uninstall_actor(
         Some(uninstall_actor::LOCAL_SYSTEM_SID),
         Some("NT AUTHORITY"),
@@ -528,6 +530,46 @@ pub fn change_trust(
     _command: &trust_local::LocalTrustCommand,
 ) -> Result<(), String> {
     Err("`trust` is supported only on Windows".to_owned())
+}
+
+/// What this PC remembers about releases, for `ownrmm-agent updates show` (`UP-3`).
+#[cfg(windows)]
+pub fn show_updates(service_name: &str, state_dir: Option<&Path>, version: Version) -> Result<String, String> {
+    windows::update::show(service_name, state_dir, version)
+}
+
+/// What this PC remembers about releases (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn show_updates(_service_name: &str, _state_dir: Option<&Path>, _version: Version) -> Result<String, String> {
+    Err("`updates` is supported only on Windows".to_owned())
+}
+
+/// Has the service start a new update record in place of one that cannot be read (`UP-3`).
+#[cfg(windows)]
+pub fn new_update_record(service_name: &str, state_dir: Option<&Path>, retired: Vec<String>) -> Result<String, String> {
+    windows::update::new_record(service_name, state_dir, retired)
+}
+
+/// Starts a new update record (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn new_update_record(
+    _service_name: &str,
+    _state_dir: Option<&Path>,
+    _retired: Vec<String>,
+) -> Result<String, String> {
+    Err("`updates` is supported only on Windows".to_owned())
+}
+
+/// What a candidate says in its self-check (`UP-9`).
+#[cfg(windows)]
+pub fn update_check(state_dir: &Path, version: Version) -> Result<String, String> {
+    windows::update::self_check(state_dir, version, windows::driver::WINDOWS_TARGET)
+}
+
+/// What a candidate says in its self-check (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn update_check(_state_dir: &Path, _version: Version) -> Result<String, String> {
+    Err("`update-check` is supported only on Windows".to_owned())
 }
 
 /// Runs the agent under the Windows Service Control Manager (`StartServiceCtrlDispatcherW`).

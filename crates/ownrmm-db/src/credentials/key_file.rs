@@ -30,6 +30,8 @@ pub enum KeyFileKind {
         /// The tenant.
         tenant_id: Id,
     },
+    /// A release key, which signs what every agent installs and belongs to no tenant (`PR-98`, Q-9).
+    Release,
 }
 
 impl KeyFileKind {
@@ -37,6 +39,7 @@ impl KeyFileKind {
         match self {
             Self::Operator => "operator",
             Self::TenantRoot { .. } => "tenant_root",
+            Self::Release => "release",
         }
     }
 
@@ -44,12 +47,13 @@ impl KeyFileKind {
         match self {
             Self::Operator => KeyFamily::Operator,
             Self::TenantRoot { .. } => KeyFamily::TenantRoot,
+            Self::Release => KeyFamily::Release,
         }
     }
 
     const fn tenant_id(&self) -> Option<&Id> {
         match self {
-            Self::Operator => None,
+            Self::Operator | Self::Release => None,
             Self::TenantRoot { tenant_id } => Some(tenant_id),
         }
     }
@@ -195,6 +199,7 @@ impl KeyFile {
         };
         let kind = match string("kind")? {
             "operator" => KeyFileKind::Operator,
+            "release" => KeyFileKind::Release,
             "tenant_root" => KeyFileKind::TenantRoot { tenant_id: Id::parse(string("tenant_id")?).ok()? },
             _ => return None,
         };
@@ -243,7 +248,7 @@ mod tests {
 
     #[test]
     fn si_43_a_key_file_opens_with_its_passphrase_and_no_other() {
-        for kind in [KeyFileKind::Operator, root()] {
+        for kind in [KeyFileKind::Operator, root(), KeyFileKind::Release] {
             let file = file(kind.clone());
             let text = file.to_text();
             let read = KeyFile::parse(&text).expect("read");
@@ -298,7 +303,7 @@ mod tests {
             String::new(),
             "{}".to_owned(),
             text.replace(r#""format":1"#, r#""format":2"#),
-            text.replace("operator", "release"),
+            text.replace("operator", "releases"),
             text.replace("operator", "tenant_root"),
             text.replace(r#""memory_kib":64"#, r#""memory_kib":1048577"#),
             text.replace(r#""passes":1"#, r#""passes":17"#),
@@ -310,6 +315,28 @@ mod tests {
             assert_eq!(KeyFile::parse(&text).err(), Some(CredentialError::Keys), "{text}");
         }
         assert!(KeyFile::parse(&format!("{text}\r\n")).is_ok(), "an editor's line end does no harm");
+    }
+
+    #[test]
+    fn pr_98_a_file_of_one_kind_never_opens_as_another() {
+        let tenant = format!(r#","tenant_id":"{}""#, Id::from_bytes([9; 16]));
+        let release = file(KeyFileKind::Release).to_text();
+        assert!(!release.contains("tenant_id"));
+        // The kind is bound to the seal, so whoever renames it has a file that opens with no passphrase.
+        let as_operator = release.replace(r#""release""#, r#""operator""#);
+        let as_root = release.replace(r#""release""#, r#""tenant_root""#).replacen('}', &format!("{tenant}}}"), 1);
+        let from_operator = file(KeyFileKind::Operator).to_text().replace(r#""operator""#, r#""release""#);
+        let from_root = file(root()).to_text().replace(r#""tenant_root""#, r#""release""#).replace(&tenant, "");
+        for (renamed, kind) in [
+            (as_operator, KeyFileKind::Operator),
+            (as_root, root()),
+            (from_operator, KeyFileKind::Release),
+            (from_root, KeyFileKind::Release),
+        ] {
+            let read = KeyFile::parse(&renamed).unwrap_or_else(|_| panic!("still a key file: {renamed}"));
+            assert_eq!(read.kind(), &kind);
+            assert_eq!(read.open(PASSPHRASE).err(), Some(CredentialError::Sealed), "{kind:?}");
+        }
     }
 
     #[test]

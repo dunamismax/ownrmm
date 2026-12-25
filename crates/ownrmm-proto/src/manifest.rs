@@ -24,6 +24,13 @@ const RELEASE_PUBLIC_KEYS: [[u8; 32]; 0] = [];
 #[cfg(any(test, feature = "dev-release-key"))]
 pub const DEV_RELEASE_KEY_SEED: [u8; 32] = *b"ownrmm development release key!!";
 
+/// The identifier of the development release key, which is no secret.
+pub const DEV_RELEASE_KEY_ID: &str = "ec63470793c577b0";
+
+/// This text is in every program that trusts the development key, and in no other agent. Whoever ships or signs a program
+/// looks for it (PR-98).
+pub const DEV_RELEASE_KEY_NOTICE: &str = "THIS PROGRAM TRUSTS THE DEVELOPMENT RELEASE KEY";
+
 /// The keys this build accepts a manifest from.
 ///
 /// A build made with the `dev-release-key` feature also trusts the development key; no release build
@@ -34,7 +41,11 @@ pub fn trusted_release_keys() -> Vec<PublicKey> {
     let mut keys: Vec<PublicKey> =
         RELEASE_PUBLIC_KEYS.iter().filter_map(|bytes| PublicKey::from_bytes(KeyFamily::Release, bytes).ok()).collect();
     #[cfg(feature = "dev-release-key")]
-    keys.push(SigningKey::from_seed(KeyFamily::Release, &DEV_RELEASE_KEY_SEED).public_key());
+    {
+        keys.push(SigningKey::from_seed(KeyFamily::Release, &DEV_RELEASE_KEY_SEED).public_key());
+        // Here and nowhere else, because this feature alone decides. `black_box` keeps the text in the program.
+        std::hint::black_box(DEV_RELEASE_KEY_NOTICE);
+    }
     keys
 }
 
@@ -64,11 +75,40 @@ impl ReleaseManifest {
     /// Whether `retired_keys` has the form of PR-97. That it does not name the signer is a check of its own.
     fn retired_keys_are_well_formed(&self) -> bool {
         self.retired_keys.len() <= MANIFEST_RETIRED_KEYS
-            && self.retired_keys.iter().all(|key| {
-                key.len() == 16 && key.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            })
+            && self.retired_keys.iter().all(|key| is_key_id(key))
             && self.retired_keys.is_sorted_by(|earlier, later| earlier < later)
     }
+
+    /// The checks of PR-100 after the signature and the format, in their order: whether this release is for an agent
+    /// that is `installed` and `target`. `signer` is the identifier of the key that signed it.
+    ///
+    /// # Errors
+    ///
+    /// The [`ManifestError`] of the first check that failed.
+    pub fn fits(&self, installed: Version, target: &str, signer: &str) -> Result<(), ManifestError> {
+        if self.target_triple != target {
+            return Err(ManifestError::Target);
+        }
+        if self.version <= installed {
+            return Err(ManifestError::NotNewer);
+        }
+        if installed < self.min_version {
+            return Err(ManifestError::MinVersion);
+        }
+        if self.size_bytes > RELEASE_FILE_BYTES {
+            return Err(ManifestError::Size);
+        }
+        if self.retired_keys.iter().any(|key| key == signer) {
+            return Err(ManifestError::RetiresSigner);
+        }
+        Ok(())
+    }
+}
+
+/// Whether this is the identifier of a key as it is written everywhere: 16 lowercase hexadecimal characters.
+#[must_use]
+pub fn is_key_id(text: &str) -> bool {
+    text.len() == 16 && text.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 /// Why an agent refused a manifest. [`Self::reason`] is the text for `update.status` (PR-102).
@@ -130,21 +170,13 @@ pub fn sign_manifest(key: &SigningKey, manifest: &ReleaseManifest) -> Result<Env
         .map_err(|_| EncodeError(DecodeError::Invalid))
 }
 
-/// Verifies a manifest for one agent: its signature against the trusted keys (PR-24), then the checks of
-/// PR-100 in their order.
-///
-/// `trusted` is [`trusted_release_keys`] in the agent; tests pass their own. `installed` and `target` are
-/// what this agent is.
+/// Opens a manifest: its signature against the trusted keys (PR-24), and then its form. What it says is the owner's
+/// word from here on. Whether it fits this agent is [`ReleaseManifest::fits`].
 ///
 /// # Errors
 ///
 /// The [`ManifestError`] of the first check that failed. Nothing in the manifest is used after an error.
-pub fn verify_manifest(
-    envelope: &Envelope,
-    trusted: &[PublicKey],
-    installed: Version,
-    target: &str,
-) -> Result<ReleaseManifest, ManifestError> {
+pub fn open_manifest(envelope: &Envelope, trusted: &[PublicKey]) -> Result<ReleaseManifest, ManifestError> {
     // The hint selects a candidate and proves nothing: the signature below is what counts.
     let unverified = envelope.unverified_payload(Purpose::ReleaseManifest).map_err(ManifestError::Signature)?;
     if unverified.len() > MANIFEST_PAYLOAD_BYTES {
@@ -163,21 +195,25 @@ pub fn verify_manifest(
     if !manifest.retired_keys_are_well_formed() {
         return Err(ManifestError::Malformed);
     }
-    if manifest.target_triple != target {
-        return Err(ManifestError::Target);
-    }
-    if manifest.version <= installed {
-        return Err(ManifestError::NotNewer);
-    }
-    if installed < manifest.min_version {
-        return Err(ManifestError::MinVersion);
-    }
-    if manifest.size_bytes > RELEASE_FILE_BYTES {
-        return Err(ManifestError::Size);
-    }
-    if manifest.retired_keys.contains(&envelope.key_id) {
-        return Err(ManifestError::RetiresSigner);
-    }
+    Ok(manifest)
+}
+
+/// Verifies a manifest for one agent: [`open_manifest`], then the checks of PR-100 in their order.
+///
+/// `trusted` is [`trusted_release_keys`] in the agent; tests pass their own. `installed` and `target` are
+/// what this agent is. An agent also counts what the PC remembers: `UpdateRecord::check` in [`crate::update`].
+///
+/// # Errors
+///
+/// The [`ManifestError`] of the first check that failed. Nothing in the manifest is used after an error.
+pub fn verify_manifest(
+    envelope: &Envelope,
+    trusted: &[PublicKey],
+    installed: Version,
+    target: &str,
+) -> Result<ReleaseManifest, ManifestError> {
+    let manifest = open_manifest(envelope, trusted)?;
+    manifest.fits(installed, target, &envelope.key_id)?;
     Ok(manifest)
 }
 
@@ -323,6 +359,15 @@ mod tests {
         // A device key cannot sign a manifest at all (PR-26).
         let device = SigningKey::from_seed(KeyFamily::Device, &[1; 32]);
         assert!(sign_manifest(&device, &manifest()).is_err());
+    }
+
+    #[test]
+    fn pr_98_the_development_key_has_the_identifier_that_the_check_of_a_finished_agent_looks_for() {
+        let dev = SigningKey::from_seed(KeyFamily::Release, &DEV_RELEASE_KEY_SEED).public_key().key_id();
+        assert_eq!(dev, DEV_RELEASE_KEY_ID);
+        let script = include_str!("../../../scripts/agent-trusts-no-dev-key.sh");
+        assert!(script.contains(&format!("DEV_KEY={dev}\n")), "the script needs DEV_KEY={dev}");
+        assert!(script.contains(&format!("NOTICE=\"{DEV_RELEASE_KEY_NOTICE}\"\n")));
     }
 
     #[cfg(not(feature = "dev-release-key"))]

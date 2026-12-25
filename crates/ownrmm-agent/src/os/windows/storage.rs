@@ -40,7 +40,7 @@ use super::handle::{OwnedHandle, path_to_wide_null};
 use super::own_folder;
 
 /// Bounded retry schedule when encountering transient sharing violations or pending-deletion states.
-const TRANSIENT_RETRY_DELAYS_MS: [u64; 4] = [10, 20, 30, 40];
+pub(super) const TRANSIENT_RETRY_DELAYS_MS: [u64; 4] = [10, 20, 30, 40];
 
 fn map_win32_to_storage(code: u32) -> StorageError {
     match code {

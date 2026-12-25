@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use ownrmm_proto::channel::{
-    AgentFrame, Challenge, ErrorFrame, Framed, HeartbeatAck, ServerFrame, UpdateOffer, UpdateState, Welcome, close,
+    AgentFrame, Challenge, ErrorFrame, Framed, HeartbeatAck, ServerFrame, UpdateOffer, Welcome, close,
     decode_agent_frame,
 };
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, Sha256Hex, Version};
@@ -2067,7 +2067,7 @@ fn tm_15_pr_76_pr_77_pr_81_pr_108_pr_130_pr_146_pr_148_limits_expiry_offline_tim
     assert!(agent.store().journal().is_empty());
 
     // D. `PR-130` & `PR-153` item 1: an active unspent start attempt (before spawn) counts as running so
-    // `is_busy_for_update()` returns `true` (and an untrusted `UpdateOffer` is still rejected cleanly as `unknown_key`).
+    // `is_busy_for_update()` returns `true` (and an `UpdateOffer` that was not negotiated is still refused cleanly).
     assert!(!agent.job_handler().is_busy_for_update());
     let j_upd = test_id(0xc7);
     let o_upd = make_offer(j_upd.clone(), base + 650_000, base + 900_000);
@@ -2103,9 +2103,10 @@ fn tm_15_pr_76_pr_77_pr_81_pr_108_pr_130_pr_146_pr_148_limits_expiry_offline_tim
         let _ = agent.step(&mut driver, &mut transport);
     }
     assert!(agent.job_handler().is_busy_for_update(), "PR-130: unspent attempt counts as running for updates");
+    // PR-209: this agent cannot replace itself, so it takes no offer at all.
     assert!(core.lock().expect("lock").all_agent_frames.iter().any(|f| matches!(
         &f.frame,
-        AgentFrame::UpdateStatus(s) if s.state == UpdateState::Refused && s.reason.as_deref() == Some("untrusted_key")
+        AgentFrame::Error(error) if error.code == "not_allowed"
     )));
 }
 

@@ -106,6 +106,7 @@ expect_jobs "the toolchain installer every Rust, server and agent job runs" "tru
 expect_jobs "the PE header reader the agent builds run" "false false true false true" scripts/pe-machine.sh
 expect_jobs "the PE header reader's test, which only the ops job runs" "false false false false true" scripts/test-pe-machine.sh
 expect_jobs "the script the agent builds run" "false false true false true" scripts/ci-agent-build.sh
+expect_jobs "the check for the development release key" "true false true false true" scripts/agent-trusts-no-dev-key.sh
 expect_jobs "the PE import reader, which that build runs" "false false true false true" scripts/pe-imports.sh
 expect_jobs "the PE import reader's test, which only the ops job runs" "false false false false true" scripts/test-pe-imports.sh
 expect_jobs "the check of the test database's version, which each job with the service runs" "true true false false true" scripts/ci-postgres-version.sh

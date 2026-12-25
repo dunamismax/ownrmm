@@ -23,6 +23,9 @@ set -euo pipefail
 # No executable may be able to download or install an update before the agent can
 # read a policy that says so (scripts/agent-cannot-install.sh).
 #
+# No executable may trust the development release key, whose seed is public
+# (scripts/agent-trusts-no-dev-key.sh).
+#
 # --dynamic-crt builds the fixture that check must fail on: the same agent,
 # linked against the runtime's DLLs as Rust does without +crt-static, in a
 # directory of its own. It fails unless the check refuses that executable and
@@ -135,6 +138,14 @@ if [[ "$windows" == yes ]]; then
   ./scripts/agent-cannot-install.sh --windows "$exe"
 else
   ./scripts/agent-cannot-install.sh "$exe"
+fi
+
+# `PR-98`: an update is signed with a key that only the owner has.
+./scripts/agent-trusts-no-dev-key.sh --self-test
+if [[ "$run" == ok ]]; then
+  ./scripts/agent-trusts-no-dev-key.sh --run "$exe"
+else
+  ./scripts/agent-trusts-no-dev-key.sh "$exe"
 fi
 
 imports="-"

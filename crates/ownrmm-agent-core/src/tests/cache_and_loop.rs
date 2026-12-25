@@ -52,7 +52,7 @@ fn default_schemas() -> BTreeMap<String, u16> {
     m
 }
 
-fn make_policy_doc(device_id: &Id, schemas: &[(&str, &str)], extra_setting: &str) -> Vec<u8> {
+pub(super) fn make_policy_doc(device_id: &Id, schemas: &[(&str, &str)], extra_setting: &str) -> Vec<u8> {
     use ownrmm_policy::{DefenderCompileInput, DefenderLayer, compile_defender};
     use ownrmm_proto::policy::{DEFENDER_BUILTIN_VERSION, DefenderPolicyDocument, SetOverride};
 
@@ -895,8 +895,9 @@ fn tm_52_pr_146_pr_62_clock_backward_jump_uncertain_resume_and_silence_timeout()
     let mut driver = SimulatedDriver::new(501);
     let dev = test_id(0x51);
     let _ = enroll_driver_directly(&driver, &dev, 0x51);
-    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
-    cfg.probation_mode = true; // sends heartbeat right after hello so we test HeartbeatAck directly
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    // A candidate sends its heartbeat right after `hello`, so that `heartbeat.ack` is tested directly.
+    *driver.update_phase.lock().expect("phase") = ownrmm_proto::update::Phase::Committed;
     let mut agent = AgentLoop::open(cfg, &driver).expect("open");
     let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
 
@@ -1668,7 +1669,7 @@ fn pr_55_pr_69_pr_100_pr_117_seq_error_hello_update_malformed_error_and_update_o
     let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
 
     // Session 1: malformed `error` frame (missing `re`) must NOT be answered with `error` (PR-117),
-    // untrusted `update.offer` refused with `UpdateStatus { version: 0.0.0, state: Refused }` (PR-24/PR-100),
+    // an `update.offer` that was not negotiated is answered with `not_allowed` (PR-209),
     // then out-of-order `seq` closes with `4400` (PR-55).
     let fake_key = ownrmm_proto::sign::SigningKey::from_seed(ownrmm_proto::sign::KeyFamily::Release, &[0xfe; 32]);
     let manifest = ownrmm_proto::manifest::ReleaseManifest {
@@ -1688,7 +1689,7 @@ fn pr_55_pr_69_pr_100_pr_117_seq_error_hello_update_malformed_error_and_update_o
         vec![
             // Malformed `error` frame (no `re`): PR-117 forbids replying with an `error`.
             ScriptedRecv::Text(br#"{"t":"error","seq":1,"code":"internal","message":"no re"}"#.to_vec()),
-            // Untrusted `update.offer`: PR-24/PR-100 refuses without reflecting untrusted version 9.9.9.
+            // `update.offer` to an agent that cannot replace itself: PR-209, item 2.
             ScriptedRecv::Text(encode_server_frame(
                 2,
                 None,
@@ -1703,11 +1704,12 @@ fn pr_55_pr_69_pr_100_pr_117_seq_error_hello_update_malformed_error_and_update_o
         matches!(step1, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(c), .. } if c == close::PROTOCOL_ERROR)
     );
     let sent1 = decode_sent_agent_frames(&transcript1.sent_frames());
-    assert!(!sent1.iter().any(|f| matches!(f.frame, AgentFrame::Error(_))));
-    assert!(sent1.iter().any(|f| matches!(
-        &f.frame,
-        AgentFrame::UpdateStatus(s) if s.state == ownrmm_proto::channel::UpdateState::Refused && s.version == Version::new(0, 0, 0)
-    )));
+    let errors: Vec<_> = sent1
+        .iter()
+        .filter_map(|f| if let AgentFrame::Error(error) = &f.frame { Some((f.re, error.code.as_str())) } else { None })
+        .collect();
+    assert_eq!(errors, [(Some(2), "not_allowed")], "one answer, and it is for the offer");
+    assert!(!sent1.iter().any(|f| matches!(f.frame, AgentFrame::UpdateStatus(_))));
     assert!(transcript1.sent_closes().iter().any(|(c, _)| *c == close::PROTOCOL_ERROR));
 
     // Session 2: PR-69 `hello` resend when hostname changes after 60 s.
@@ -1957,8 +1959,9 @@ fn p2_6b_pr_60_pr_149_heartbeat_sanitizes_missing_disks_and_discontinuous_counte
         });
     }
 
-    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
-    cfg.probation_mode = true; // emit heartbeat immediately after hello
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    // A candidate sends its heartbeat right after `hello`.
+    *driver.update_phase.lock().expect("phase") = ownrmm_proto::update::Phase::Committed;
     let mut agent = AgentLoop::open(cfg, &driver).expect("open");
     let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
 

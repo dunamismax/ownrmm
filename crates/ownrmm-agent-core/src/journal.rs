@@ -22,7 +22,7 @@ use ownrmm_proto::limits::{JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES,
 use crate::clock::RandomSource;
 use crate::os::{Storage, StorageError};
 use crate::store::{
-    AtomicWriteStage, MIN_RESULT_RESERVATION_BYTES, StoreError, open_record, seal_record, write_atomic,
+    AtomicWriteStage, MIN_RESULT_RESERVATION_BYTES, StoreError, can_read, open_record, seal_record, write_atomic,
     write_atomic_staged,
 };
 
@@ -1043,4 +1043,12 @@ fn decode_job_params(expected_job_id: &Id, raw: &[u8]) -> Result<JobParams, Stor
     }
 
     Ok(JobParams { job_id, args, env, stdin, signed })
+}
+
+pub(crate) fn can_read_journal(storage: &dyn Storage) -> Result<(), StoreError> {
+    can_read(storage, JOURNAL_PATH, MAX_JOURNAL_RECORD_BYTES, decode_journal)
+}
+
+pub(crate) fn can_read_params(storage: &dyn Storage, job_id: &Id) -> Result<(), StoreError> {
+    can_read(storage, &job_params_path(job_id), MAX_JOB_PARAMS_RECORD_BYTES, |raw| decode_job_params(job_id, raw))
 }

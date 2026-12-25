@@ -1595,3 +1595,43 @@ impl AgentStore {
         Ok(map.len())
     }
 }
+
+/// Reads a file of the state folder only to see whether this program can (`UP-9`). One that is not there is no problem.
+pub(crate) fn can_read<T>(
+    storage: &dyn Storage,
+    path: &str,
+    max_bytes: usize,
+    decode: impl FnOnce(&[u8]) -> Result<T, StoreError>,
+) -> Result<(), StoreError> {
+    match storage.read_file(path, max_bytes) {
+        Ok(raw) => decode(&raw).map(|_| ()),
+        Err(StorageError::NotFound) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub(crate) fn can_read_identity(storage: &dyn Storage) -> Result<(), StoreError> {
+    can_read(storage, IDENTITY_CACHE_PATH, MAX_IDENTITY_RECORD_BYTES, decode_identity_state)
+}
+
+/// A policy in a schema that this program does not know counts as one that it cannot read.
+pub(crate) fn can_read_policy(
+    storage: &dyn Storage,
+    custody: Option<&dyn PolicyCacheCustody>,
+    schemas: &BTreeMap<String, u16>,
+) -> Result<(), StoreError> {
+    let identity = read_identity_state(storage)?;
+    let fallback = StoragePolicyCache(storage);
+    let raw = custody.unwrap_or(&fallback).load_policy_record(MAX_POLICY_RECORD_BYTES)?;
+    raw.map_or(Ok(()), |raw| decode_cached_policy(&raw, identity.device_id(), schemas).map(|_| ()))
+}
+
+pub(crate) fn can_read_results(storage: &dyn Storage) -> Result<(), StoreError> {
+    can_read(storage, RESULTS_SPOOL_PATH, MAX_RESULTS_SPOOL_RECORD_BYTES, decode_results_spool)
+}
+
+pub(crate) fn can_read_output(storage: &dyn Storage, job_id: &Id) -> Result<(), StoreError> {
+    can_read(storage, &job_output_spool_path(job_id), MAX_JOB_OUTPUT_RECORD_BYTES, |raw| {
+        decode_job_output_spool(job_id, raw)
+    })
+}

@@ -34,7 +34,7 @@ use crate::agent::ChannelSession;
 use crate::clock::{RandomSource, ServerTimeEstimator};
 use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
 use crate::store::{
-    AgentStore, AtomicWriteStage, StoreError, cleanup_stale_temps, open_record, seal_record, write_atomic,
+    AgentStore, AtomicWriteStage, StoreError, can_read, cleanup_stale_temps, open_record, seal_record, write_atomic,
     write_atomic_staged,
 };
 use crate::transport::TransportError;
@@ -1474,4 +1474,8 @@ fn send_inventory_chunk(
     ctx.session.send_text(&encoded, ctx.driver.rng())?;
     *ctx.send_seq = seq.saturating_add(1);
     Ok(seq)
+}
+
+pub(crate) fn can_read_inventory(storage: &dyn Storage) -> Result<(), StoreError> {
+    can_read(storage, INVENTORY_STATE_PATH, MAX_INVENTORY_STATE_RECORD_BYTES, decode_inventory_state)
 }

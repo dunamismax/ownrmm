@@ -24,3 +24,5 @@ mod signed_rules;
 mod transport;
 mod trust;
 mod uninstall;
+mod update;
+mod update_hostile;

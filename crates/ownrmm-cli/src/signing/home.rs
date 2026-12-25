@@ -548,7 +548,7 @@ impl Home {
         if *file.kind() == KeyFileKind::Operator {
             Ok(file)
         } else {
-            Err(format!("{} holds a root key and not an operator's key.", path.display()))
+            Err(format!("{} holds another kind of key and not an operator's key.", path.display()))
         }
     }
 

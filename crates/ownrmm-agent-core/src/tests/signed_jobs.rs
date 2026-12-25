@@ -16,6 +16,7 @@ use ownrmm_proto::job::{
 };
 use ownrmm_proto::limits::Limits;
 use ownrmm_proto::sign::{Envelope, KeyFamily, SigningKey};
+use ownrmm_proto::update::Phase;
 
 use super::journal_and_grant::{
     IdleAction, MockJobSession, MockServerCore, ServerJobState, StartRequestHook, enroll_driver, make_offer,
@@ -548,6 +549,60 @@ fn si_14_si_29_a_job_that_waited_is_judged_by_what_holds_now() {
             assert!(machine.driver.storage.raw_file(&job_params_path(&job(1))).is_none(), "SI-18: the salt is gone");
         }
     }
+}
+
+fn set_phase(machine: &Machine, phase: Phase) {
+    *machine.driver.update_phase.lock().expect("a phase") = phase;
+}
+
+fn taken_back_job_1(machine: &Machine) -> ServerFrame {
+    let now = machine.wall();
+    let withdrawal = Withdrawal {
+        tenant_id: Id::from_bytes(TENANT),
+        device_id: Some(Id::from_bytes(DEVICE)),
+        every_pc: None,
+        signed_ms: now,
+        withdrawn: TakenBack::Once(Withdrawn { statement_id: job(1), signed_ms: now, expires_ms: now + HOUR }),
+    };
+    let withdrawal = withdrawal.sign(&operator(ALICE)).expect("a withdrawal");
+    ServerFrame::TrustWithdraw(Box::new(TrustWithdraw { withdrawal }))
+}
+
+#[test]
+fn up_19_once_a_candidate_stays_what_takes_a_script_back_counts_as_soon_as_scripts_run_again() {
+    // The script was taken back, and the server that was taken over offers it all the same.
+    let machine = Machine::in_mode();
+    set_phase(&machine, Phase::Committed);
+    let mut machine = machine.restarted();
+    let offer = machine.offered(rich_offer(1, machine.wall()));
+    let back = taken_back_job_1(&machine);
+    machine.session(vec![back, offer]);
+    assert_eq!(machine.spawned(), 0);
+    assert_eq!(machine.acks(1), [refused(1, "withdrawn", None)]);
+    // Its signer's key was taken off the list.
+    let machine = Machine::in_mode();
+    set_phase(&machine, Phase::Committed);
+    let mut machine = machine.restarted();
+    let offer = machine.offered(rich_offer(1, machine.wall()));
+    let without_alice = list(1, 2, machine.wall(), DAY, &[BOB]);
+    machine.session(vec![without_alice, offer]);
+    assert_eq!(machine.spawned(), 0);
+    assert_eq!(machine.acks(1), [refused(1, "unknown_signer", None)]);
+}
+
+#[test]
+fn up_19_a_script_that_waits_when_a_probation_begins_starts_only_after_it() {
+    let (mut machine, _) = waiting();
+    for phase in [Phase::Probation, Phase::Restoring] {
+        set_phase(&machine, phase);
+        machine = machine.restarted();
+        machine.session(Vec::new());
+        assert_eq!((machine.spawned(), machine.asked_to_start(1)), (0, 0), "{phase:?}");
+    }
+    set_phase(&machine, Phase::NoUpdate);
+    let mut machine = machine.restarted();
+    machine.session(Vec::new());
+    assert_eq!((machine.spawned(), machine.ended(1)), (1, Some((AgentJobState::Finished, None))));
 }
 
 #[test]

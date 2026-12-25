@@ -10,11 +10,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use ownrmm_proto::channel::{
     AgentFrame, AgentInfo, Bye, ErrorFrame, FrameError, Framed, Heartbeat, Hello, PolicyAck, SeqCheck, ServerFrame,
-    UpdateState, UpdateStatus, Welcome, close, decode_server_frame,
+    Welcome, close, decode_server_frame,
 };
 use ownrmm_proto::encoding::{Bytes, Id, OsFamily, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
@@ -32,7 +33,7 @@ use ownrmm_proto::job::{
 };
 use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::limits::EffectiveLimits;
-use ownrmm_proto::manifest::{trusted_release_keys, verify_manifest};
+use ownrmm_proto::manifest::trusted_release_keys;
 use ownrmm_proto::patch::{PATCH_FEATURE, patch_negotiated};
 use ownrmm_proto::policy_report::{POLICY_REPORT_FEATURE, policy_report_negotiated};
 use ownrmm_proto::remote_access::{
@@ -42,6 +43,7 @@ use ownrmm_proto::sign::{KeyFamily, PublicKey, SigningKey};
 use ownrmm_proto::uninstall::{
     DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UNINSTALL_FEATURE, UninstallMechanism, UninstallSource, uninstall_negotiated,
 };
+use ownrmm_proto::update::UPDATE_FEATURE;
 
 use crate::clock::{
     ClockInvalidReason, HeartbeatTimeOutcome, MonotonicClock, RandomSource, ResumeOutcome, ServerTimeEstimator,
@@ -67,12 +69,15 @@ use crate::store::{
     AgentStore, IdentityState, MIN_RESULT_RESERVATION_BYTES, PendingAttempt, SpoolLimits, StoragePolicyCache,
     StoreError, validate_policy_set,
 };
-use crate::transport::{EnrollResult, TlsStream, TransportConfig, TransportError, enroll, open_channel};
+use crate::transport::{
+    EnrollResult, TlsStream, TransportConfig, TransportError, download_release, enroll, open_channel,
+};
 use crate::trust::{OwnIdentity, TrustKeeper};
 use crate::uninstall::{
     LocalUninstallAction, LocalUninstallRequest, PendingRemoteUninstall, SendUninstallReportArgs,
     UninstallMissingReceiptReason, UninstallReportOutcome, generate_report_id, send_report_and_wait_ack,
 };
+use crate::update::{FetchOrder, Moment, Own, UpdateEngine};
 use crate::ws::{WsError, WsMessage, WsStream};
 
 /// Maximum `error` frames sent to a peer within one 60-second rolling window before closing `4400`
@@ -183,19 +188,26 @@ pub trait ChannelTransport: fmt::Debug {
         mono_clock: &dyn MonotonicClock,
         time_estimator: &mut ServerTimeEstimator,
     ) -> Result<OpenedChannel, TransportError>;
+
+    /// Fetches a release beside the channel, without making anybody wait (`PR-101`). An order that is dropped has failed.
+    fn fetch_release(&mut self, _order: FetchOrder) {}
+
+    /// An update is on probation, or no longer: attempts to connect are given less time (`UP-19`).
+    fn set_on_probation(&mut self, _on_probation: bool) {}
 }
 
 /// Live TLS 1.3 [`ChannelTransport`] backed by [`crate::transport`].
 #[derive(Debug, Clone)]
 pub struct LiveTransport {
     config: TransportConfig,
+    on_probation: bool,
 }
 
 impl LiveTransport {
     /// Creates a live transport using `config`.
     #[must_use]
     pub fn new(config: TransportConfig) -> Self {
-        Self { config }
+        Self { config, on_probation: false }
     }
 
     /// Underlying transport configuration.
@@ -299,16 +311,34 @@ impl ChannelTransport for LiveTransport {
         mono_clock: &dyn MonotonicClock,
         time_estimator: &mut ServerTimeEstimator,
     ) -> Result<OpenedChannel, TransportError> {
-        let channel = open_channel(&self.config, signing_key, device_id, agent_version, mono_clock, time_estimator)?;
+        let mut config = self.config.clone();
+        if self.on_probation {
+            config.timeouts = config.timeouts.on_probation();
+        }
+        let channel = open_channel(&config, signing_key, device_id, agent_version, mono_clock, time_estimator)?;
         Ok(OpenedChannel {
             session: Box::new(LiveChannelSession {
                 ws: channel.ws,
-                write_timeout: self.config.timeouts.headers,
+                write_timeout: config.timeouts.headers,
                 closed: false,
             }),
             welcome: channel.welcome,
             effective_limits: channel.effective_limits,
         })
+    }
+
+    fn fetch_release(&mut self, order: FetchOrder) {
+        let config = self.config.clone();
+        // If there is no thread to be had, the order is dropped, and so it has failed.
+        let _ = thread::Builder::new().name("release".to_owned()).spawn(move || {
+            order.carry_out(|sha256, size_bytes, file, gives_up| {
+                download_release(&config, sha256, size_bytes, file, gives_up)
+            });
+        });
+    }
+
+    fn set_on_probation(&mut self, on_probation: bool) {
+        self.on_probation = on_probation;
     }
 }
 
@@ -721,8 +751,8 @@ pub struct AgentLoopConfig {
     pub uninstall_receipt_timeout_ms: u64,
     /// Protocol features advertised by this agent in `hello` (`PR-122`, `PR-149`, `PR-163`, `PR-173`, `PR-178`, `PR-182`, `PR-187`).
     pub features: Vec<String>,
-    /// Whether the agent is in post-update probation (`PR-59`, `PR-151`: immediate first heartbeat).
-    pub probation_mode: bool,
+    /// The release keys of this build (`PR-98`). Nothing outside this crate can set them: they are compiled in.
+    pub(crate) release_keys: Vec<PublicKey>,
 }
 
 impl AgentLoopConfig {
@@ -760,7 +790,7 @@ impl AgentLoopConfig {
                 SIGNED_MODE_FEATURE.to_owned(),
                 SIGNED_JOB_FEATURE.to_owned(),
             ],
-            probation_mode: false,
+            release_keys: trusted_release_keys(),
         }
     }
 }
@@ -819,7 +849,40 @@ pub struct AgentLoop<H = JobEngine> {
     patch_engine: PatchEngine,
     pending_remote_uninstall: Option<PendingRemoteUninstall>,
     trust: TrustKeeper,
+    updates: UpdateEngine,
+    held: HeldFrames,
     next_connection_id: u64,
+}
+
+/// What the server sent to be stored while an update may still go back: of each the newest, unanswered (`UP-19`). The server
+/// sends all of it again on the next connection, because nothing was acknowledged.
+#[derive(Debug, Default)]
+struct HeldFrames {
+    policy: Option<Framed<ServerFrame>>,
+    keys: Option<Framed<ServerFrame>>,
+    change: Option<Framed<ServerFrame>>,
+}
+
+impl HeldFrames {
+    /// Keeps a frame if it is one that waits now, or gives it back.
+    fn hold(&mut self, framed: Framed<ServerFrame>, updates: &UpdateEngine) -> Option<Framed<ServerFrame>> {
+        let place = match &framed.frame {
+            ServerFrame::PolicySet(_) if updates.holds_policy() => &mut self.policy,
+            ServerFrame::TrustKeys(_) if updates.phase().holds_work() => &mut self.keys,
+            ServerFrame::TrustChange(_) if updates.phase().holds_work() => &mut self.change,
+            _ => return Some(framed),
+        };
+        *place = Some(framed);
+        None
+    }
+
+    /// The next one that waits no longer, in the order in which they are taken: a trust change may drop the list.
+    fn next(&mut self, updates: &UpdateEngine) -> Option<Framed<ServerFrame>> {
+        let trust = !updates.phase().holds_work();
+        let keys = self.keys.take_if(|_| trust);
+        let change = || self.change.take_if(|_| trust);
+        keys.or_else(change).or_else(|| self.policy.take_if(|_| !updates.holds_policy()))
+    }
 }
 
 impl AgentLoop<JobEngine> {
@@ -842,7 +905,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     ///
     /// Returns [`StoreError`] if generating a fresh `journal_id` fails.
     pub fn open_with_handler(
-        config: AgentLoopConfig,
+        mut config: AgentLoopConfig,
         driver: &dyn AgentDriver,
         mut job_handler: H,
     ) -> Result<Self, StoreError> {
@@ -871,7 +934,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         if report.policy_corrupt {
             driver.log().record(LogEvent::PolicyCacheCorrupt);
         }
-        let mut trust = TrustKeeper::open(driver, config.probation_mode);
+        // `PR-209`: only an agent that can replace itself, and that trusts a key to say with what.
+        let announces = !config.release_keys.is_empty() && driver.can_update();
+        config.features.retain(|feature| feature != UPDATE_FEATURE);
+        if announces {
+            config.features.push(UPDATE_FEATURE.to_owned());
+        }
+        let updates = UpdateEngine::open(driver);
+        let mut trust = TrustKeeper::open(driver, updates.phase());
         if report.journal_id_regenerated {
             // The server hears that these are lost. What they kept is about to be deleted, so it is used now (`SI-71`).
             for withdrawn in orphaned_statements(driver.storage(), store.journal()) {
@@ -896,12 +966,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         );
         let patch_engine = PatchEngine::open(driver);
         // `WU-31`: an install of an earlier process may still run, and no script starts beside it.
-        job_handler.hold_starts(patch_engine.holds_machine());
+        job_handler.hold_starts(patch_engine.holds_machine() || updates.holds_work());
+        let mut backoff = ReconnectBackoff::new();
+        backoff.set_on_probation(updates.phase().on_probation());
         Ok(Self {
             config,
             store,
             time_estimator: ServerTimeEstimator::new(),
-            backoff: ReconnectBackoff::new(),
+            backoff,
             job_handler,
             inventory_engine,
             policy_engine,
@@ -910,6 +982,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             patch_engine,
             pending_remote_uninstall: None,
             trust,
+            updates,
+            held: HeldFrames::default(),
             next_connection_id: 1,
         })
     }
@@ -994,11 +1068,73 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         &self.trust
     }
 
+    /// What the agent's own update is doing (`UP-6` to `UP-13`).
+    #[must_use]
+    pub const fn updates(&self) -> &UpdateEngine {
+        &self.updates
+    }
+
+    /// Whether nothing may begin that changes the machine: Windows updates are being installed (`WU-39`), or the agent is
+    /// about to be replaced or was just now (`UP-12`, `UP-19`).
+    const fn machine_is_held(&self) -> bool {
+        self.patch_engine.holds_machine() || self.updates.holds_work()
+    }
+
+    /// Lets the agent's own update go on. `acknowledged_ms` is when the server last acknowledged a heartbeat of this
+    /// connection, and `transport` is there only while there is one.
+    fn tick_update(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        transport: Option<&mut dyn ChannelTransport>,
+        acknowledged_ms: Option<u64>,
+    ) {
+        if let Some(request) = driver.take_new_record_request() {
+            let outcome = self.updates.new_record(driver, &request.retired_keys, self.config.agent_version);
+            driver.answer_new_record_request(&request.request_id, outcome);
+        }
+        let now = driver.mono_clock().now_ms();
+        let at_work = self.job_handler.is_busy_for_update()
+            || self.patch_engine.holds_machine()
+            || self.pending_remote_uninstall.is_some();
+        let moment = Moment {
+            at_work,
+            connected: transport.is_some(),
+            acknowledged_ago_ms: acknowledged_ms.map(|acknowledged| now.saturating_sub(acknowledged)),
+        };
+        let own = Own { version: self.config.agent_version, trusted: &self.config.release_keys };
+        let changed = match transport {
+            Some(transport) => {
+                self.updates.tick(driver, own, moment, Some(&mut |order| transport.fetch_release(order)))
+            }
+            None => self.updates.tick(driver, own, moment, None),
+        };
+        if changed {
+            let phase = self.updates.phase();
+            self.trust.set_phase(phase);
+            self.backoff.set_on_probation(phase.on_probation());
+        }
+        self.job_handler.hold_starts(self.machine_is_held());
+    }
+
+    /// Sends what there is to say about the agent's own update (`PR-102`, `UP-30`).
+    fn flush_update_reports(
+        &mut self,
+        driver: &dyn AgentDriver,
+        session: &mut dyn ChannelSession,
+        limits: &EffectiveLimits,
+        send_seq: &mut u64,
+    ) -> Result<(), TransportError> {
+        while let Some(status) = self.updates.next_report() {
+            send_agent_frame(session, limits, send_seq, None, AgentFrame::UpdateStatus(status), driver.rng())?;
+        }
+        Ok(())
+    }
+
     /// Does what an administrator has asked for on this PC, if they have (`SI-57`), and saves the signed floor when that
     /// is due (`SI-24`).
     fn tick_trust(&mut self, driver: &mut dyn AgentDriver) {
         if let Some(request) = driver.take_local_trust_request() {
-            let outcome = self.trust.local(&request, self.config.probation_mode, driver, &self.time_estimator);
+            let outcome = self.trust.local(&request, self.updates.holds_trust(), driver, &self.time_estimator);
             // The scripts first: whoever asked may be told only what is already so.
             self.follow_trust(driver);
             driver.answer_local_trust_request(&request.request_id, outcome);
@@ -1057,7 +1193,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     }
 
     /// Lets the update scanner work, if this agent is enrolled (`WU-26`). Never waits.
-    fn tick_patch(&mut self, driver: &mut dyn AgentDriver) {
+    pub(crate) fn tick_patch(&mut self, driver: &mut dyn AgentDriver) {
         if matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. }) {
             let now = driver.mono_clock().now_ms();
             // `WU-4`: no policy allows anything yet, so outside a lab build this is always `None`.
@@ -1065,11 +1201,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             #[cfg(any(test, feature = "lab-install"))]
             let permission = permission.or_else(|| driver.lab_patch_permission());
             // A remote uninstall that waits goes before the next install, as a script does (`WU-39`).
-            let machine_in_use = self.job_handler.holds_machine() || self.pending_remote_uninstall.is_some();
+            let machine_in_use = self.job_handler.holds_machine()
+                || self.pending_remote_uninstall.is_some()
+                || self.updates.holds_work();
+            // `UP-19`: a candidate installs nothing until the update is over.
+            let permission = permission.filter(|_| !self.updates.phase().on_probation());
             let inputs = PatchInputs { permission: permission.as_ref(), machine_in_use };
             self.patch_engine.tick(driver, &self.time_estimator, &self.config.patch, inputs, now);
             // `WU-39`: one operation that changes the machine at a time.
-            self.job_handler.hold_starts(self.patch_engine.holds_machine());
+            self.job_handler.hold_starts(self.machine_is_held());
         }
     }
 
@@ -1119,6 +1259,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     /// Returns [`StoreError`] if persisting the unenrolled state or erasing stored keys fails.
     pub fn local_reset_identity(&mut self, driver: &mut dyn AgentDriver) -> Result<(), StoreError> {
         driver.processes().kill_all();
+        // Before the identity goes: a cut between the two must not leave the outcome to the next one (`UP-3`).
+        self.updates.on_new_identity(driver);
         if let Some(policy_cache) = driver.policy_cache() {
             self.store.local_reset_identity_with_custody(
                 driver.storage(),
@@ -1361,6 +1503,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             self.poll_inventory_offline(driver);
             self.maybe_enforce_policy(driver, false);
             self.tick_patch(driver);
+            self.tick_update(driver, None, None);
             let now = driver.mono_clock().now_ms();
             if now >= target {
                 return;
@@ -1394,6 +1537,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             {
                 let wake = self.patch_engine.next_wake_mono_ms(now, false, &self.config.patch);
                 slice = slice.min(wake.saturating_sub(now).max(1));
+            }
+            if self.updates.is_working() {
+                slice = slice.min(self.config.poll_slice_ms.max(1));
             }
             driver.wait_ms(slice.max(1));
         }
@@ -1445,6 +1591,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     revoked: false,
                     pending_reenroll: None,
                 };
+                // First, because from the next line on this PC speaks in the new name, whatever goes wrong after that (`UP-3`).
+                if prior_device_id.as_ref() != Some(&resp.device_id) {
+                    self.updates.on_new_identity(driver);
+                }
                 if let Err(err) = self.store.save_identity(driver.storage(), new_identity, driver.rng()) {
                     if let StoreError::Storage(se) = err {
                         driver.log().record(LogEvent::StoreFailure { area: "identity", error: se });
@@ -1607,6 +1757,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         };
         let signing_key = SigningKey::from_seed(KeyFamily::Device, &seed);
 
+        transport.set_on_probation(self.updates.phase().on_probation());
         let opened = match transport.open_channel(
             &signing_key,
             &device_id,
@@ -1660,7 +1811,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             driver.log().record(LogEvent::RevocationCleared);
         }
 
-        let outcome = self.run_authenticated_session(driver, opened, auth_mono_ms);
+        let outcome = self.run_authenticated_session(driver, transport, opened, auth_mono_ms);
+        self.held = HeldFrames::default();
         // PR-147, PR-153 item 5: unbind every start-grant attempt immediately when a session ends.
         self.job_handler.on_session_ended(driver, &mut self.store);
         self.inventory_engine.on_session_ended();
@@ -1705,6 +1857,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     fn run_authenticated_session(
         &mut self,
         driver: &mut dyn AgentDriver,
+        transport: &mut dyn ChannelTransport,
         mut opened: OpenedChannel,
         auth_mono_ms: u64,
     ) -> SessionOutcome {
@@ -1738,6 +1891,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.remote_access_engine.on_session_start();
         let has_patch = patch_negotiated(&self.config.features, &opened.welcome.features);
         self.patch_engine.on_session_start();
+        let has_update = negotiated_features.contains(UPDATE_FEATURE);
+        self.updates.on_session_start();
+        // When the server last acknowledged a heartbeat of this connection (`UP-13`).
+        let mut acknowledged_ms: Option<u64> = None;
         let has_signed_mode = signed_mode_negotiated(&self.config.features, &opened.welcome.features);
         // The state of the last `trust.report` on this connection (`PR-202`).
         let mut reported_trust: Option<u64> = None;
@@ -1760,8 +1917,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         // `agent.uninstall_ack` in transit, immediately retry with the exact same `report_id` BEFORE sending
         // heartbeats/jobs/inventory (since an already-removed device only accepts `agent.uninstall_report`).
         // `WU-39`: while an update is being installed it waits, here and below.
-        let mut uninstall_waits =
-            has_uninstall && self.patch_engine.holds_machine() && self.pending_remote_uninstall.is_some();
+        let mut uninstall_waits = has_uninstall && self.machine_is_held() && self.pending_remote_uninstall.is_some();
         if has_uninstall
             && !uninstall_waits
             && let Some(pending) = self.pending_remote_uninstall.clone()
@@ -1782,7 +1938,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         // immediately after `hello`, BEFORE flushing spooled results, so a large spool cannot delay probation.
         let interval_s = opened.welcome.heartbeat_interval_s;
         let silence_limit_ms = u64::from(interval_s).saturating_mul(2_000);
-        let mut next_heartbeat_mono_ms = if self.config.probation_mode {
+        let mut next_heartbeat_mono_ms = if self.updates.phase().on_probation() {
             let hb = self.build_heartbeat(driver);
             if let Err(err) = send_agent_frame(
                 opened.session.as_mut(),
@@ -1812,6 +1968,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             ) {
                 return SessionOutcome::Ended(err.to_connection_ending());
             }
+        }
+
+        // `UP-30`: the last outcome comes after the first `hello` of every connection.
+        if has_update
+            && let Err(err) =
+                self.flush_update_reports(driver, opened.session.as_mut(), &opened.effective_limits, &mut send_seq)
+        {
+            return SessionOutcome::Ended(err.to_connection_ending());
         }
 
         // Flush any unacknowledged results from the offline spool (`PR-80`, `PR-129`).
@@ -2074,7 +2238,37 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
             // Scan for updates on schedule and send what changed (`WU-18`, `WU-98`, `PR-191` to `PR-193`).
             self.tick_patch(driver);
-            if uninstall_waits && !self.patch_engine.holds_machine() {
+            self.tick_update(driver, Some(&mut *transport), acknowledged_ms);
+            if has_update
+                && let Err(err) =
+                    self.flush_update_reports(driver, opened.session.as_mut(), &opened.effective_limits, &mut send_seq)
+            {
+                return SessionOutcome::Ended(err.to_connection_ending());
+            }
+            // `UP-19`: what has waited for long enough is taken now.
+            while let Some(framed) = self.held.next(&self.updates) {
+                if let Some(ending) = self.handle_server_frame(
+                    driver,
+                    opened.session.as_mut(),
+                    &opened.effective_limits,
+                    &mut send_seq,
+                    &mut errors_sent,
+                    &mut pending_bye,
+                    &mut flush_states,
+                    connection_id,
+                    has_start_grant,
+                    has_signed_job,
+                    has_inventory,
+                    has_policy_report,
+                    last_server_frame_mono_ms,
+                    silence_limit_ms,
+                    mono_now,
+                    framed,
+                ) {
+                    return SessionOutcome::Ended(ending);
+                }
+            }
+            if uninstall_waits && !self.machine_is_held() {
                 uninstall_waits = false;
                 if let Some(pending) = self.pending_remote_uninstall.clone()
                     && let Some(outcome) = self.execute_remote_uninstall_report(
@@ -2417,7 +2611,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                         .as_ref()
                                         .is_some_and(|old| old.report_sent && old.report_id == report_id),
                                 });
-                                if self.patch_engine.holds_machine() {
+                                if self.machine_is_held() {
                                     uninstall_waits = true;
                                     continue;
                                 }
@@ -2435,6 +2629,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 continue;
                             }
 
+                            if matches!(framed.frame, ServerFrame::HeartbeatAck(_)) {
+                                acknowledged_ms = Some(frame_mono);
+                                self.updates.on_heartbeat_acknowledged();
+                            }
+                            let Some(framed) = self.held.hold(framed, &self.updates) else { continue };
                             if let Some(ending) = self.handle_server_frame(
                                 driver,
                                 opened.session.as_mut(),
@@ -2834,25 +3033,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     .map(|e| e.to_connection_ending())
             }
             ServerFrame::UpdateOffer(offer) => {
-                let trusted = trusted_release_keys();
-                let target = driver.agent_target();
-                let busy = self.job_handler.is_busy_for_update();
-                let status = match verify_manifest(&offer.manifest, &trusted, self.config.agent_version, &target) {
-                    Ok(manifest) => UpdateStatus {
-                        version: manifest.version,
-                        state: UpdateState::Refused,
-                        reason: Some(if busy { "busy" } else { "updater_not_enabled" }.to_owned()),
-                    },
-                    Err(err) => UpdateStatus {
-                        // PR-24: never trust or reflect unverified payload fields.
-                        version: Version::new(0, 0, 0),
-                        state: UpdateState::Refused,
-                        reason: Some(err.reason().to_owned()),
-                    },
-                };
-                send_agent_frame(session, limits, send_seq, None, AgentFrame::UpdateStatus(status), driver.rng())
-                    .err()
-                    .map(|e| e.to_connection_ending())
+                let own = Own { version: self.config.agent_version, trusted: &self.config.release_keys };
+                self.updates.on_offer(&offer.manifest, own, driver);
+                self.flush_update_reports(driver, session, limits, send_seq).err().map(|e| e.to_connection_ending())
             }
             ServerFrame::Bye(bye) => {
                 *pending_bye = Some(bye);
@@ -3072,7 +3255,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         // full held-job window is retried on next result instead of waiting 5 min.
         let active_count = self.job_handler.active_job_count(&self.store);
         let max_held = usize::try_from(limits.jobs_held).unwrap_or(4).min(4);
-        if active_count >= max_held {
+        // `UP-12`, `UP-19`: from the quiet moment before an update until it is over no job is taken.
+        if active_count >= max_held || self.updates.holds_work() {
             return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Busy }, false);
         }
 

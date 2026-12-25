@@ -120,6 +120,14 @@ It does nothing by itself either. It installs what `C:\ProgramData\OwnRMM\lab-in
 
 Without `window_minutes` it only downloads. A revision is tried once in each `slot`, so a new number means a new window. The file needs the same protected DACL as the agent's own files, or the agent refuses to read it: copy the ACL of `patch_state.cache` with `Set-Acl`. Never use such a build on a machine that is not a disposable lab VM, and never on the build VM.
 
+#### Try the agent's own update in the lab (`P4.5b`)
+
+```sh
+cargo build --release --locked -p ownrmm-agent --features dev-ca,dev-release-key
+```
+
+It trusts the development release key, whose seed is public, so never use such a build outside the lab. Until `P4.5c` an update ends there as `failed` with `not_prepared`. `ownrmm-agent updates keys` says which release keys a program trusts.
+
 ## Agent invariants
 
 - **One codebase.** No fork per Windows version and no `cfg` for one: the agent finds out what the machine can do at run time and reports it (D-9).
@@ -197,3 +205,6 @@ Without `window_minutes` it only downloads. A revision is tried once in each `sl
 - **Four threads that open one file over and over leave next to no gap in which it can be deleted.** A scanner in a test reads files of others too, or it asks for something that Windows does for nobody (`Q-169`). Its threads begin at different files, or they act as one (`P4.4b3`).
 - **A command line that tries again cannot look at the clock.** 6,000 tries took 5 seconds on an idle PC and more than 100 on one without processor time (`P4.4b3`).
 - **"Access denied" also means that a file waits for its deletion or runs.** Use `deleting::why`, which looks, and `deleting::remove`, which takes the name away at once. A loop that tries again works only inside `own_folder::inside` (`PK-28`, `P4.4b3`).
+- **What a feature of a deeper crate turns on, the program's own feature does not know.** So a check of a finished program looks for something that the deeper feature itself puts there, as `scripts/agent-trusts-no-dev-key.sh` does (`P4.5b`).
+- **`MoveFileExW` replaces no file that somebody has open, whatever the reader shares.** Whatever writes a file that a scanner or another program can read tries again for a moment, as `WindowsStorage::replace_file` does (`UP-9`, `P4.5b`).
+- **A script that starts commands of the agent leaves `conhost.exe` in event 4688** with the agent as its parent. The service did not start it (`P4.5b`).

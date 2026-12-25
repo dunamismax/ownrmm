@@ -965,8 +965,9 @@ fn run_service_body(
         return Ok(());
     }
 
-    // Apply interruptible restart-throttle delay if we are in a crash loop.
-    if decision.delay_ms > 0 {
+    // Apply interruptible restart-throttle delay if we are in a crash loop. A candidate on probation has 90 seconds and no
+    // time for it (`UP-19`).
+    if decision.delay_ms > 0 && !agent.updates().phase().on_probation() {
         let deadline = mono.now_ms().saturating_add(decision.delay_ms);
         while !signal.is_shutdown_requested() && mono.now_ms() < deadline {
             let rem = deadline.saturating_sub(mono.now_ms()).min(1_000);

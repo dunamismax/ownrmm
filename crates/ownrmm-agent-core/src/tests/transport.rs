@@ -34,13 +34,13 @@ use crate::transport::{
 use crate::ws::{WsError, WsMessage, WsStream, compute_accept_key};
 
 /// 2026-12-14T00:00:00Z in milliseconds.
-const BASE_UNIX_MS: u64 = 1_797_206_400_000;
+pub(super) const BASE_UNIX_MS: u64 = 1_797_206_400_000;
 
 #[derive(Debug)]
-struct FakeWallClock(AtomicU64);
+pub(super) struct FakeWallClock(AtomicU64);
 
 impl FakeWallClock {
-    fn new(ms: u64) -> Arc<Self> {
+    pub(super) fn new(ms: u64) -> Arc<Self> {
         Arc::new(Self(AtomicU64::new(ms)))
     }
 
@@ -136,13 +136,13 @@ impl RandomSource for StuckRng {
     }
 }
 
-fn make_test_pki() -> (TestCa, TestServerCert) {
+pub(super) fn make_test_pki() -> (TestCa, TestServerCert) {
     let ca = TestCa::generate([0x11; 32], "OwnRMM Test CA");
     let cert = ca.issue_server_cert([0x22; 32], &["agent.example.test"], "260101000000Z", "280101000000Z");
     (ca, cert)
 }
 
-fn make_config(
+pub(super) fn make_config(
     addr: SocketAddr,
     ca_der: rustls::pki_types::CertificateDer<'static>,
     pins: TlsPinSet,
@@ -190,7 +190,7 @@ fn spawn_one_shot_tls(
     (addr, handle)
 }
 
-fn read_http_request(stream: &mut impl Read) -> String {
+pub(super) fn read_http_request(stream: &mut impl Read) -> String {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 512];
     loop {
@@ -223,7 +223,14 @@ fn read_http_request(stream: &mut impl Read) -> String {
     String::from_utf8_lossy(&buf).to_string()
 }
 
-fn write_server_ws_frame(stream: &mut impl Write, fin: bool, opcode: u8, masked: bool, rsv: u8, payload: &[u8]) {
+pub(super) fn write_server_ws_frame(
+    stream: &mut impl Write,
+    fin: bool,
+    opcode: u8,
+    masked: bool,
+    rsv: u8,
+    payload: &[u8],
+) {
     let mut frame = Vec::new();
     frame.push((if fin { 0x80 } else { 0 }) | (rsv & 0x70) | (opcode & 0x0f));
     let mask_bit = if masked { 0x80 } else { 0 };
@@ -248,7 +255,7 @@ fn write_server_ws_frame(stream: &mut impl Write, fin: bool, opcode: u8, masked:
     let _ = stream.flush();
 }
 
-fn read_client_ws_frame(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
+pub(super) fn read_client_ws_frame(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     let mut hdr = [0u8; 2];
     stream.read_exact(&mut hdr)?;
     let opcode = hdr[0] & 0x0f;
@@ -279,7 +286,7 @@ fn read_client_ws_frame(stream: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     Ok((opcode, payload))
 }
 
-fn upgrade_server_ws(stream: &mut (impl Read + Write)) -> String {
+pub(super) fn upgrade_server_ws(stream: &mut (impl Read + Write)) -> String {
     let req = read_http_request(stream);
     let key = req
         .lines()
@@ -1072,14 +1079,13 @@ fn pr_53_pr_146_tm_52_clock_skew_wall_jump_backward_jump_and_long_suspend() {
 }
 
 // =========================================================================================================
-// 6. Metered network transitions and release downloads (Q-47, PR-101)
+// 6. Metered networks (Q-47) and release downloads (PR-101, Q-170)
 // =========================================================================================================
 
-/// Q-47, PR-101: metered network defers bulk transfers/installs without opening sockets or looping,
-/// while preserving control channel, heartbeats, job results and policy enforcement; transitions
-/// Unmetered <-> Metered work cleanly.
+/// Q-47: a metered network defers bulk transfers and installs of updates, and nothing else. PR-101, Q-170: a release of the
+/// agent is none of these. It is whole, or it is refused.
 #[test]
-fn q_47_pr_101_metered_network_defers_bulk_transfer_and_resumes_when_unmetered() {
+fn q_47_pr_101_metered_networks_defer_bulk_transfers_and_a_release_is_whole_or_given_up() {
     // Policy matrix check
     for activity in [
         NetworkActivity::ControlChannel,
@@ -1102,7 +1108,7 @@ fn q_47_pr_101_metered_network_defers_bulk_transfer_and_resumes_when_unmetered()
     let payload = b"ownrmm-signed-release-binary-bytes-0123456789".to_vec();
     let expected_sha = Sha256Hex::of(&payload);
 
-    // 1) While metered, download_release defers immediately without resolving DNS or opening a socket.
+    // 1) A download that nobody waits for any more does not even resolve DNS or open a socket.
     let resolver = FixedResolver::new(vec![]);
     let mut cfg = make_config(
         "127.0.0.1:443".parse().expect("addr"),
@@ -1112,13 +1118,12 @@ fn q_47_pr_101_metered_network_defers_bulk_transfer_and_resumes_when_unmetered()
     );
     cfg.resolver = Arc::clone(&resolver) as Arc<dyn Resolver>;
     let mut sink = Vec::new();
-    let err = download_release(&cfg, &expected_sha, payload.len() as u64, &mut sink, || MeteredState::Metered)
-        .expect_err("metered download must defer");
-    assert_eq!(err, TransportError::Deferred(DeferralReason::MeteredNetwork));
-    assert_eq!(resolver.call_count(), 0, "must not even resolve DNS when metered");
+    let err = download_release(&cfg, &expected_sha, payload.len() as u64, &mut sink, || true).expect_err("given up");
+    assert_eq!(err, TransportError::GivenUp);
+    assert_eq!(resolver.call_count(), 0, "must not even resolve DNS");
     assert!(sink.is_empty());
 
-    // 2) Transition to Unmetered -> downloads and verifies exact size and SHA-256 (PR-101).
+    // 2) Otherwise it downloads and verifies exact size and SHA-256 (PR-101), on whatever connection (Q-170).
     let payload_c = payload.clone();
     let expected_path = format!("GET /v1/agent/releases/{expected_sha} HTTP/1.1");
     let (addr1, h1) = spawn_one_shot_tls(cert.server_config(), move |mut stream| {
@@ -1134,13 +1139,13 @@ fn q_47_pr_101_metered_network_defers_bulk_transfer_and_resumes_when_unmetered()
     });
     let cfg1 = make_config(addr1, ca.cert_der.clone(), TlsPinSet::empty(), FakeWallClock::new(BASE_UNIX_MS));
     let mut out = Vec::new();
-    let n = download_release(&cfg1, &expected_sha, payload.len() as u64, &mut out, || MeteredState::Unmetered)
-        .expect("unmetered download succeeds");
+    let n = download_release(&cfg1, &expected_sha, payload.len() as u64, &mut out, || false)
+        .expect("the download succeeds");
     assert_eq!(n, payload.len() as u64);
     assert_eq!(out, payload);
     h1.join().expect("h1");
 
-    // 3) Transition Unmetered -> Metered mid-download aborts cleanly as Deferred(MeteredNetwork).
+    // 3) Given up in the middle, it ends at the next piece (UP-7).
     let chunk_data = vec![b'x'; 20_000];
     let chunk_sha = Sha256Hex::of(&chunk_data);
     let chunk_c = chunk_data.clone();
@@ -1158,11 +1163,10 @@ fn q_47_pr_101_metered_network_defers_bulk_transfer_and_resumes_when_unmetered()
     let checks = AtomicUsize::new(0);
     let mut partial = Vec::new();
     let err2 = download_release(&cfg2, &chunk_sha, chunk_data.len() as u64, &mut partial, || {
-        // First 2 checks (pre-connect + chunk 1) unmetered; then switches to metered!
-        if checks.fetch_add(1, Ordering::SeqCst) < 2 { MeteredState::Unmetered } else { MeteredState::Metered }
+        checks.fetch_add(1, Ordering::SeqCst) >= 2
     })
-    .expect_err("mid-download switch to metered must defer");
-    assert_eq!(err2, TransportError::Deferred(DeferralReason::MeteredNetwork));
+    .expect_err("given up in the middle");
+    assert_eq!(err2, TransportError::GivenUp);
     h2.join().expect("h2");
 
     // 4) Tampered byte in release fails ReleaseIntegrityMismatch (PR-101).
@@ -1177,7 +1181,7 @@ fn q_47_pr_101_metered_network_defers_bulk_transfer_and_resumes_when_unmetered()
     });
     let cfg3 = make_config(addr3, ca.cert_der, TlsPinSet::empty(), FakeWallClock::new(BASE_UNIX_MS));
     let mut bad_out = Vec::new();
-    let err3 = download_release(&cfg3, &expected_sha, payload.len() as u64, &mut bad_out, || MeteredState::Unmetered)
+    let err3 = download_release(&cfg3, &expected_sha, payload.len() as u64, &mut bad_out, || false)
         .expect_err("tampered release must fail");
     assert_eq!(err3, TransportError::ReleaseIntegrityMismatch);
     h3.join().expect("h3");

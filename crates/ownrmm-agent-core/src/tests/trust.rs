@@ -15,6 +15,7 @@ use ownrmm_proto::job::{AgentJobState, JobAck, JobOffer, JobRef, StartGrant, Sta
 use ownrmm_proto::limits::{EffectiveLimits, Limits};
 use ownrmm_proto::sign::{Envelope, KeyFamily, Purpose, SigningKey};
 use ownrmm_proto::uninstall::AgentUninstall;
+use ownrmm_proto::update::Phase;
 
 use super::journal_and_grant::make_offer;
 use crate::agent::{AgentLoop, AgentLoopConfig, LoopStep};
@@ -458,12 +459,9 @@ fn si_5_a_clock_that_is_wrong_or_cannot_be_compared_stops_a_join() {
 
 #[test]
 fn si_10_nobody_joins_while_an_update_is_on_probation() {
-    let driver = Machine::enrolled().driver;
-    let mut config = AgentLoopConfig::new("agent.test.invalid", Version::new(0, 1, 0));
-    config.probation_mode = true;
-    let agent = AgentLoop::open(config, &driver).expect("an agent");
-    let transport = SimulatedTransport::new(driver.clock.clone());
-    let mut machine = Machine { driver, transport, agent, sent: Vec::new() };
+    let machine = Machine::enrolled();
+    *machine.driver.update_phase.lock().expect("phase") = ownrmm_proto::update::Phase::Probation;
+    let mut machine = machine.restarted();
     assert_eq!(machine.ask(LocalTrustAction::Join(anchor(1, 1)), true), LocalTrustOutcome::OnProbation);
     assert_eq!(machine.ask(LocalTrustAction::NewRecord(anchor(1, 1)), true), LocalTrustOutcome::OnProbation);
     assert_eq!(machine.on_disk(), None);
@@ -609,6 +607,50 @@ fn si_21_si_63_a_withdrawal_is_kept_and_a_repeated_one_writes_nothing() {
     machine.driver.storage.inject_fault(FaultRule::persistent(TRUST_RECORD_PATH, fault));
     machine.session(vec![taken(1), taken(1)]);
     assert_eq!(machine.acks(), [accepted(), accepted()]);
+}
+
+#[test]
+fn up_19_on_probation_nothing_about_trust_is_stored_and_all_of_it_is_taken_when_that_is_over() {
+    let mut machine = Machine::in_mode(&anchor(1, 1));
+    let now = machine.wall();
+    machine.session(vec![keys(list(1, 5, now, &[1]))]);
+    let before = machine.driver.storage.raw_file(TRUST_RECORD_PATH);
+    let set = |machine: &Machine, phase| *machine.driver.update_phase.lock().expect("a phase") = phase;
+    let back = || {
+        let withdrawal = withdrawal(1, &job(8), now);
+        ServerFrame::TrustWithdraw(Box::new(TrustWithdraw { withdrawal }))
+    };
+    let hostname = machine.driver.hostname.clone();
+    let frames = || vec![back(), keys(list(1, 6, now, &[1])), changed(change(1, 3, now, Some(2), &hostname))];
+    for phase in [Phase::Probation, Phase::Restoring] {
+        set(&machine, phase);
+        machine = machine.restarted();
+        machine.session(frames());
+        assert_eq!(machine.acks(), [refused("on_probation")], "{phase:?}: the other two are not answered at all");
+        assert_eq!(machine.driver.storage.raw_file(TRUST_RECORD_PATH), before, "{phase:?}");
+    }
+    // The update ends in the middle of a connection. What waits is taken then, and so is what comes afterwards.
+    set(&machine, Phase::Probation);
+    let mut machine = machine.restarted();
+    set(&machine, Phase::NoUpdate);
+    let encode = |seq, frame: ServerFrame| {
+        ScriptedRecv::Text(Framed { seq, re: None, frame }.encode(&EffectiveLimits::BUILT_IN).expect("a frame"))
+    };
+    let mut events: Vec<_> = (1..).zip(frames()).map(|(seq, frame)| encode(seq, frame)).collect();
+    events.extend([ScriptedRecv::Tick { advance_ms: 11_000 }, ScriptedRecv::Tick { advance_ms: 1 }]);
+    let new_list = list(2, 1, now, &[1]);
+    events.extend([encode(4, keys(new_list)), encode(5, back()), ScriptedRecv::Tick { advance_ms: 1 }]);
+    events.push(ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: String::new() });
+    let features = machine.all_features();
+    let names: Vec<&str> = features.iter().map(String::as_str).collect();
+    let transcript = machine.transport.push_session(machine.welcome(&names), events);
+    machine.agent.step(&mut machine.driver, &mut machine.transport);
+    machine.sent = read(&transcript);
+    // On probation, then the list, then the change of the root key, then the new root's list and the withdrawal.
+    assert_eq!(machine.acks(), [refused("on_probation"), accepted(), accepted(), accepted(), accepted()]);
+    let record = machine.on_disk().expect("a record");
+    assert_eq!(record.anchor().map(TrustAnchor::root), Some(&root(2).public_key()));
+    assert_eq!(record.taken_back().0, 1);
 }
 
 #[test]

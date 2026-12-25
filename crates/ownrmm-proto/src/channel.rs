@@ -20,6 +20,7 @@ use crate::policy_report::{POLICY_REPORT_FEATURE, PolicyReport, PolicyReportAck}
 use crate::remote_access::{REMOTE_ACCESS_FEATURE, RemoteAccessReport, RemoteAccessReportAck};
 use crate::sign::{Envelope, PublicKey, Purpose, SignatureError, SigningKey};
 use crate::uninstall::{AgentUninstall, AgentUninstallAck, AgentUninstallReport, UNINSTALL_FEATURE};
+use crate::update::UPDATE_FEATURE;
 
 /// The WebSocket subprotocol of version 1 (PR-42).
 pub const SUBPROTOCOL_V1: &str = "ownrmm.agent.v1";
@@ -748,6 +749,7 @@ impl AgentFrame {
             Self::RemoteAccessReport(_) => Some(REMOTE_ACCESS_FEATURE),
             Self::PatchReport(_) => Some(PATCH_FEATURE),
             Self::TrustReport(_) | Self::TrustAck(_) => Some(SIGNED_MODE_FEATURE),
+            Self::UpdateStatus(_) => Some(UPDATE_FEATURE),
             _ => None,
         }
     }
@@ -884,6 +886,7 @@ impl ServerFrame {
             Self::RemoteAccessReportAck(_) => Some(REMOTE_ACCESS_FEATURE),
             Self::PatchReportAck(_) => Some(PATCH_FEATURE),
             Self::TrustKeys(_) | Self::TrustChange(_) | Self::TrustWithdraw(_) => Some(SIGNED_MODE_FEATURE),
+            Self::UpdateOffer(_) => Some(UPDATE_FEATURE),
             _ => None,
         }
     }

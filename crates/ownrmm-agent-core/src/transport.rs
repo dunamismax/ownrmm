@@ -27,10 +27,7 @@ use crate::clock::{
     ClockError, MonotonicClock, OsRandom, RandomSource, ServerTimeEstimator, SystemWallClock, WallClock,
     WallClockTimeProvider,
 };
-use crate::retry::{
-    ActivityDecision, ConnectionEnding, DeferralReason, MeteredState, NetworkActivity, decide_activity,
-    parse_retry_after_s,
-};
+use crate::retry::{ConnectionEnding, parse_retry_after_s};
 use crate::tls::{TlsConfigError, TlsFailureCause, TlsPinSet, TlsTrust, build_client_config, classify_io_tls_error};
 use crate::ws::{DeadlineIo, WsError, WsMessage, WsStream, compute_accept_key, make_client_key};
 
@@ -229,6 +226,13 @@ impl TransportTimeouts {
         body_idle: Duration::from_secs(60),
         handshake_frame: Duration::from_secs(10),
     };
+
+    /// The same for an agent on probation: a step may take 15 seconds, so that several attempts fit into its 90 (`UP-19`).
+    #[must_use]
+    pub fn on_probation(self) -> Self {
+        const STEP: Duration = Duration::from_secs(15);
+        Self { connect: self.connect.min(STEP), tls: self.tls.min(STEP), headers: self.headers.min(STEP), ..self }
+    }
 }
 
 impl Default for TransportTimeouts {
@@ -385,10 +389,12 @@ pub enum TransportError {
     ProtocolEncode,
     /// Server timestamp in `welcome` was invalid (`PR-53`).
     InvalidServerTime(ClockError),
-    /// Downloaded release file size or SHA-256 did not match the verified manifest (`PR-101`).
+    /// The release file ended before it had the size of the verified manifest (`PR-101`).
+    ReleaseSizeMismatch,
+    /// The SHA-256 of the release file did not match the verified manifest (`PR-101`).
     ReleaseIntegrityMismatch,
-    /// Activity was deferred by policy (for example a bulk download on a metered link, `Q-47`).
-    Deferred(DeferralReason),
+    /// Whoever asked for a download waits for it no longer (`UP-7`).
+    GivenUp,
     /// Local sink write failed while streaming a release download.
     SinkIo(io::ErrorKind),
 }
@@ -419,8 +425,9 @@ impl TransportError {
             | Self::ProtocolDecode
             | Self::ProtocolEncode
             | Self::InvalidServerTime(_)
+            | Self::ReleaseSizeMismatch
             | Self::ReleaseIntegrityMismatch
-            | Self::Deferred(_)
+            | Self::GivenUp
             | Self::SinkIo(_) => ConnectionEnding::NetworkError,
         }
     }
@@ -453,8 +460,9 @@ impl fmt::Display for TransportError {
             Self::ProtocolDecode => f.write_str("protocol message failed validation"),
             Self::ProtocolEncode => f.write_str("protocol message failed encoding"),
             Self::InvalidServerTime(err) => err.fmt(f),
-            Self::ReleaseIntegrityMismatch => f.write_str("downloaded release size or SHA-256 mismatch"),
-            Self::Deferred(reason) => reason.fmt(f),
+            Self::ReleaseSizeMismatch => f.write_str("downloaded release size mismatch"),
+            Self::ReleaseIntegrityMismatch => f.write_str("downloaded release SHA-256 mismatch"),
+            Self::GivenUp => f.write_str("the download was given up"),
             Self::SinkIo(kind) => write!(f, "local output write failed ({kind:?})"),
         }
     }
@@ -747,32 +755,33 @@ pub fn enroll(
     }
 }
 
-/// Streams `GET /v1/agent/releases/<sha256>` into `sink`, enforcing metered-network deferral (`Q-47`),
-/// exact size cap, 60-second idle timeout (`PR-131`), and exact SHA-256 integrity (`PR-101`).
+/// Streams `GET /v1/agent/releases/<sha256>` into `sink`, enforcing the exact size cap, the 60-second idle timeout
+/// (`PR-131`), and exact SHA-256 integrity (`PR-101`). It asks nothing about a metered connection: a release of the agent
+/// goes over every one (`Q-170`).
 ///
 /// Callers must pass a temporary/staging writer for `sink` and discard it whenever this function returns
 /// `Err(...)` (`PR-130`): bytes are streamed before the final digest check completes.
 ///
-/// `is_metered` is checked before connecting and between chunks so a mid-download transition to a metered
-/// network defers cleanly without looping (`Q-47`).
+/// `gives_up` is asked before connecting and between chunks.
 ///
 /// # Errors
 ///
-/// Returns [`TransportError::Deferred`] when metered, [`TransportError::ReleaseIntegrityMismatch`] if
-/// size or SHA-256 differs, or another [`TransportError`].
+/// Returns [`TransportError::GivenUp`] when `gives_up` said so, [`TransportError::BodyTooLarge`] or
+/// [`TransportError::ReleaseSizeMismatch`] for another size, [`TransportError::ReleaseIntegrityMismatch`] for another
+/// SHA-256, or another [`TransportError`].
 pub fn download_release<W, F>(
     config: &TransportConfig,
     expected_sha256: &Sha256Hex,
     expected_size_bytes: u64,
     mut sink: W,
-    mut is_metered: F,
+    mut gives_up: F,
 ) -> Result<u64, TransportError>
 where
     W: Write,
-    F: FnMut() -> MeteredState,
+    F: FnMut() -> bool,
 {
-    if let ActivityDecision::Defer(reason) = decide_activity(is_metered(), NetworkActivity::BulkTransfer) {
-        return Err(TransportError::Deferred(reason));
+    if gives_up() {
+        return Err(TransportError::GivenUp);
     }
     if expected_size_bytes > RELEASE_FILE_BYTES {
         return Err(TransportError::BodyTooLarge);
@@ -811,7 +820,7 @@ where
         leftover,
         expected_size_bytes,
         config.timeouts.body_idle,
-        || matches!(decide_activity(is_metered(), NetworkActivity::BulkTransfer), ActivityDecision::Defer(_)),
+        gives_up,
         |chunk| {
             hasher.update(chunk);
             sink.write_all(chunk).map_err(|e| TransportError::SinkIo(e.kind()))?;
@@ -821,7 +830,7 @@ where
     )?;
 
     if written != expected_size_bytes {
-        return Err(TransportError::ReleaseIntegrityMismatch);
+        return Err(TransportError::ReleaseSizeMismatch);
     }
     let digest: [u8; 32] = hasher.finalize().into();
     if Sha256Hex(digest) != *expected_sha256 {
@@ -1498,7 +1507,7 @@ fn stream_http_body<F, C>(
     leftover: Vec<u8>,
     max_bytes: u64,
     idle_timeout: Duration,
-    mut cancel_metered: F,
+    mut gives_up: F,
     mut on_chunk: C,
 ) -> Result<(), TransportError>
 where
@@ -1517,8 +1526,8 @@ where
             }
             let mut remaining = declared;
             while remaining > 0 {
-                if cancel_metered() {
-                    return Err(TransportError::Deferred(DeferralReason::MeteredNetwork));
+                if gives_up() {
+                    return Err(TransportError::GivenUp);
                 }
                 let want = usize::try_from(remaining.min(scratch.len() as u64)).unwrap_or(scratch.len());
                 let n = reader.read_more(&mut scratch[..want])?;
@@ -1530,8 +1539,8 @@ where
             }
         }
         BodyFraming::Chunked => loop {
-            if cancel_metered() {
-                return Err(TransportError::Deferred(DeferralReason::MeteredNetwork));
+            if gives_up() {
+                return Err(TransportError::GivenUp);
             }
             let size_line = reader.read_line(MAX_CHUNK_LINE_BYTES)?;
             let size_text = std::str::from_utf8(&size_line).map_err(|_| TransportError::MalformedHttp)?;
@@ -1562,8 +1571,8 @@ where
             }
             let mut left = chunk_len;
             while left > 0 {
-                if cancel_metered() {
-                    return Err(TransportError::Deferred(DeferralReason::MeteredNetwork));
+                if gives_up() {
+                    return Err(TransportError::GivenUp);
                 }
                 let want = usize::try_from(left.min(scratch.len() as u64)).unwrap_or(scratch.len());
                 let n = reader.read_more(&mut scratch[..want])?;
@@ -1580,8 +1589,8 @@ where
             }
         },
         BodyFraming::CloseDelimited => loop {
-            if cancel_metered() {
-                return Err(TransportError::Deferred(DeferralReason::MeteredNetwork));
+            if gives_up() {
+                return Err(TransportError::GivenUp);
             }
             let n = reader.read_more(&mut scratch)?;
             if n == 0 {

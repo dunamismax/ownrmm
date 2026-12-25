@@ -106,6 +106,7 @@ It is the trust boundary of signed scripts: the server is hostile there, also in
 - **A question goes through `screen::ask` or `ask_hidden`,** which throw away what was typed ahead. Never read standard input directly.
 - **The holder's folder is no safe place for what a server made.** A browser saves downloads where it likes. So a file there counts only when the root key signed it, and the new root key only when its passphrase opens it (SI-95, SI-96).
 - **What is taken back comes from the record or from a signed statement** (`P4.6s2`, SI-101). The console's file of statements is the server's: what it calls a script is shown as its word and is never signed.
+- **`release.rs` signs the agent's releases and is apart from the rest** (`P4.5b`, PR-99). It uses the screen and the key file and nothing of `https.rs`, because it runs on a machine without a network. A new member of `ReleaseManifest` does not compile until `document` shows it.
 - `cargo test -p ownrmm-cli --bin ownrmm-cli --locked` runs the tool against a server that lies, and judges what it signed with the check a PC will use. `web/e2e/signing-server.e2e.ts` runs the real program in a real terminal.
 
 ## Testing pitfalls

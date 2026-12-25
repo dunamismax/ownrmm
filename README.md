@@ -276,7 +276,7 @@ ownrmm/
 │   ├── ownrmm-server/               The server: API, agent channel, scheduler, alerts
 │   ├── ownrmm-agent-core/           The agent's loop, transport and offline cache
 │   ├── ownrmm-agent/                The agent binary and its Windows backend
-│   └── ownrmm-cli/                  Host tool: first operator, account recovery, audit checks, restores
+│   └── ownrmm-cli/                  Host tool: first operator, account recovery, audit checks, restores; signs scripts and releases
 ├── web/                             The operator console
 ├── site/                            The public site, ownrmm.com
 ├── installer/                       Lab install scripts for Windows, and the unsigned installer package (MSI)

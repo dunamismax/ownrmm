@@ -15,8 +15,8 @@ use ownrmm_proto::intent::TrustAnchor;
 use ownrmm_proto::json::{self, MAX_INT, Value};
 
 /// How far a request's time may be from the service's own clock (`SI-57`, item 1).
-const REQUEST_AGE_MS: u64 = 5 * 60 * 1000;
-const MAX_FILE_BYTES: usize = 2 * 1024;
+pub(super) const REQUEST_AGE_MS: u64 = 5 * 60 * 1000;
+pub(super) const MAX_FILE_BYTES: usize = 2 * 1024;
 const PREFIX: &str = "trust-";
 const REQUEST: &str = ".request";
 const ANSWER: &str = ".answer";
@@ -29,29 +29,29 @@ fn answer_name(id: &Id) -> String {
     format!("{PREFIX}{id}{ANSWER}")
 }
 
-fn object(members: Vec<(&str, Value)>) -> Vec<u8> {
+pub(super) fn object(members: Vec<(&str, Value)>) -> Vec<u8> {
     json::to_canonical(&Value::Object(members.into_iter().map(|(name, value)| (name.to_owned(), value)).collect()))
 }
 
-fn number(value: u64) -> Value {
+pub(super) fn number(value: u64) -> Value {
     Value::Int(i64::try_from(value).unwrap_or(MAX_INT))
 }
 
-fn read(raw: &[u8]) -> Option<BTreeMap<String, Value>> {
+pub(super) fn read(raw: &[u8]) -> Option<BTreeMap<String, Value>> {
     match json::parse(raw, MAX_FILE_BYTES) {
         Ok(Value::Object(members)) => Some(members),
         _ => None,
     }
 }
 
-fn text<'a>(members: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a str> {
+pub(super) fn text<'a>(members: &'a BTreeMap<String, Value>, name: &str) -> Option<&'a str> {
     match members.get(name) {
         Some(Value::Str(text)) => Some(text),
         _ => None,
     }
 }
 
-fn time(members: &BTreeMap<String, Value>, name: &str) -> Option<u64> {
+pub(super) fn time(members: &BTreeMap<String, Value>, name: &str) -> Option<u64> {
     match members.get(name) {
         Some(Value::Int(value)) => u64::try_from(*value).ok(),
         _ => None,

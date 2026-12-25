@@ -21,7 +21,7 @@ use crate::defender::{
     evaluate_defender_observation, is_other_antivirus_active, parse_gpo_registry_snapshot,
 };
 use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
-use crate::store::{AgentStore, StoragePolicyCache, StoreError, open_record, seal_record, write_atomic};
+use crate::store::{AgentStore, StoragePolicyCache, StoreError, can_read, open_record, seal_record, write_atomic};
 use crate::transport::TransportError;
 
 /// Relative storage path for persisted `DF-55` Defender enforcement state (`DF-41`, `DF-53`, `DF-63`).
@@ -1171,4 +1171,12 @@ fn random_id(rng: &dyn RandomSource) -> Id {
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Id::from_bytes(bytes)
+}
+
+pub(crate) fn can_read_defender_state(storage: &dyn Storage) -> Result<(), StoreError> {
+    can_read(storage, DEFENDER_STATE_PATH, MAX_DEFENDER_STATE_RECORD_BYTES, decode_defender_state_record)
+}
+
+pub(crate) fn can_read_policy_reports(storage: &dyn Storage) -> Result<(), StoreError> {
+    can_read(storage, POLICY_REPORTS_SPOOL_PATH, MAX_POLICY_REPORTS_RECORD_BYTES, decode_policy_reports_record)
 }

@@ -29,6 +29,7 @@ use crate::terminal::{
     TerminalResize, is_terminal_answer,
 };
 use crate::uninstall::UninstallHistoryCursor;
+use crate::update::{SelfCheckAnswer, UpdateRecord};
 use crate::webauthn::{
     AssertionResponse, AttestationObject, AuthenticatorData, ClientData, CoseKey, EcdsaSignature, Expect, Reason,
     RegistrationResponse, Statement,
@@ -75,6 +76,16 @@ pub fn decode_everything(data: &[u8]) {
             TerminalResize,
             TerminalOutput,
             TerminalClosed
+        );
+    }
+    if let Ok(record) = UpdateRecord::from_bytes(data) {
+        assert_eq!(record.to_bytes().map(|bytes| UpdateRecord::from_bytes(&bytes)), Ok(Ok(record)), "it round-trips");
+    }
+    if let Ok(answer) = SelfCheckAnswer::from_bytes(data) {
+        assert_eq!(
+            answer.to_bytes().map(|bytes| SelfCheckAnswer::from_bytes(&bytes)),
+            Ok(Ok(answer)),
+            "it round-trips"
         );
     }
     let _ = is_terminal_answer(data);

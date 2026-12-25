@@ -1,9 +1,18 @@
 //! The names and numbers of the agent's own update: `docs/spec/self-update.md` (`UP-n`).
 //!
-//! Only what the agent, its recovery service and the server have to agree on. Nothing here decides anything:
-//! `P4.5b` builds the decisions and holds them against `fixtures/update/recovery.json`.
+//! What the agent, its recovery service and the server have to agree on, and the decisions that need no operating
+//! system: [`UpdateRecord`] judges an offer by what the PC remembers, and [`recover`] is the table of `UP-25`. Both are
+//! held against the files under `fixtures/update/`.
+
+mod record;
+mod recovery;
+mod self_check;
 
 use serde::{Deserialize, Serialize};
+
+pub use record::{Outcome, RECORD_BYTES, RefusedOffer, UpdateRecord};
+pub use recovery::{Boot, Found, Installer, Phase, Program, Sighting, Step, SwapMoment, phase, recover};
+pub use self_check::{KNOWS_FLOOR, KNOWS_MODE, NEVER_EXCUSED, SELF_CHECK_BYTES, SelfCheckAnswer, SelfCheckNeeds};
 
 /// The feature of `update.offer` and `update.status` (`PR-209`).
 pub const UPDATE_FEATURE: &str = "update.v1";
@@ -96,6 +105,33 @@ pub enum UpdateRefusal {
     DiskFull,
 }
 
+impl UpdateRefusal {
+    /// Every one.
+    pub const ALL: [Self; 7] = [
+        Self::RecordUnreadable,
+        Self::Busy,
+        Self::RetiredKey,
+        Self::RecordFull,
+        Self::PreviouslyFailed,
+        Self::TooOften,
+        Self::DiskFull,
+    ];
+
+    /// Its name in `update.status` (`PR-102`).
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::RecordUnreadable => "record_unreadable",
+            Self::Busy => "busy",
+            Self::RetiredKey => "retired_key",
+            Self::RecordFull => "record_full",
+            Self::PreviouslyFailed => "previously_failed",
+            Self::TooOften => "too_often",
+            Self::DiskFull => "disk_full",
+        }
+    }
+}
+
 /// Why an update ended as `failed`. Nothing is barred but by the fifth in a row (`UP-7`, `UP-21`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +160,41 @@ pub enum UpdateFailure {
     Superseded,
 }
 
+impl UpdateFailure {
+    /// Every one.
+    pub const ALL: [Self; 11] = [
+        Self::Download,
+        Self::SizeMismatch,
+        Self::HashMismatch,
+        Self::SelfCheck,
+        Self::NotPrepared,
+        Self::NeverIdle,
+        Self::DiskFull,
+        Self::StopTimeout,
+        Self::SwapDenied,
+        Self::Interrupted,
+        Self::Superseded,
+    ];
+
+    /// Its name in `update.status` (`PR-102`).
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Download => "download",
+            Self::SizeMismatch => "size_mismatch",
+            Self::HashMismatch => "hash_mismatch",
+            Self::SelfCheck => "self_check",
+            Self::NotPrepared => "not_prepared",
+            Self::NeverIdle => "never_idle",
+            Self::DiskFull => "disk_full",
+            Self::StopTimeout => "stop_timeout",
+            Self::SwapDenied => "swap_denied",
+            Self::Interrupted => "interrupted",
+            Self::Superseded => "superseded",
+        }
+    }
+}
+
 /// Why the predecessor was put back. Each bars the version (`UP-21`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -144,6 +215,35 @@ pub enum RollbackReason {
     ProgramChanged,
     /// The transaction record could not be read (`UP-25`).
     RecordUnreadable,
+}
+
+impl RollbackReason {
+    /// Every one.
+    pub const ALL: [Self; 8] = [
+        Self::NotStarted,
+        Self::Exited,
+        Self::TimeoutConnect,
+        Self::TimeoutWelcome,
+        Self::TimeoutAck,
+        Self::Restarted,
+        Self::ProgramChanged,
+        Self::RecordUnreadable,
+    ];
+
+    /// Its name in `update.status` (`PR-102`).
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::NotStarted => "not_started",
+            Self::Exited => "exited",
+            Self::TimeoutConnect => "timeout_connect",
+            Self::TimeoutWelcome => "timeout_welcome",
+            Self::TimeoutAck => "timeout_ack",
+            Self::Restarted => "restarted",
+            Self::ProgramChanged => "program_changed",
+            Self::RecordUnreadable => "record_unreadable",
+        }
+    }
 }
 
 /// The one reason that goes with `installed`: no copy of the predecessor could be trusted, so the candidate stayed

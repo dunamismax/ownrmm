@@ -1,8 +1,8 @@
 //! The OwnRMM operator tool: the first operator, account recovery, the audit verifier, backups and restores, and the
 //! tool that signs scripts.
 //!
-//! `USAGE` lists its commands. The offline release signer arrives with `P4.5`. Signing needs no database, and nothing
-//! of it runs on the server.
+//! `USAGE` lists its commands. Signing needs no database, and nothing of it runs on the server. Signing a release needs no
+//! network either (`PR-99`).
 
 mod recovery;
 mod signing;
@@ -64,6 +64,17 @@ ON AN OPERATOR'S OWN PC (docs/signing.md)
   signing leave <folder>
                  Sign for PCs that you choose that they leave signed-script mode. Whoever controls the server
                  can then run anything on them.
+
+ON THE MACHINE THAT IS OFFLINE, FOR WHOEVER RELEASES THE AGENT
+
+  release new-key <folder>
+                 Make a release key. Agents that hold its public half install what it signs. Keep the folder
+                 offline, and away from every server.
+  release show-key <folder>
+                 Print its public half and its identifier.
+  release sign <folder> <agent program>
+                 Sign a new version of the agent. Asks for its version and shows everything that is signed.
+                 Writes the manifest beside the program. Needs no network and no database.
 
 ON THE SERVER
 

@@ -25,6 +25,7 @@ pub mod state_value;
 pub mod storage;
 pub mod trust;
 pub mod uninstall;
+pub mod update;
 pub mod verify_inventory;
 pub mod wmi;
 pub mod wua;

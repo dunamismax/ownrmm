@@ -11,6 +11,8 @@ use std::ffi::c_void;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::thread;
+use std::time::Duration;
 
 use ownrmm_agent_core::clock::{OsRandom, RandomSource};
 use ownrmm_agent_core::os::{KeyCustody, KeySlot, PolicyCacheCustody, StorageError};
@@ -35,6 +37,7 @@ use super::acl::{
     handle_is_reparse_point, verify_ancestors, verify_handle_custody,
 };
 use super::handle::{OwnedHandle, OwnedLocalAlloc, OwnedSecretLocalAlloc, path_to_wide_null, secure_zero};
+use super::storage::TRANSIENT_RETRY_DELAYS_MS;
 
 /// Maximum DPAPI ciphertext blob size accepted for a 32-byte Ed25519 seed (`16 KiB`).
 const MAX_DPAPI_BLOB_BYTES: usize = 16 * 1024;
@@ -111,6 +114,18 @@ impl WindowsDpapiKeyCustody {
         })
     }
 
+    /// The same directory for reading only: nothing is made, and nothing about it is changed (`UP-9`). Each file is checked
+    /// when it is read.
+    #[must_use]
+    pub fn for_reading(keys_dir: PathBuf) -> Self {
+        Self {
+            keys_dir,
+            sddl: SDDL_SYSTEM_ONLY_KEY.to_owned(),
+            policy: AclPolicy::SystemOnlyKey,
+            check_ancestors_admin_only: true,
+        }
+    }
+
     /// Test-only constructor scoped to the current elevated user on CI Windows runners (where `cargo test`
     /// runs as an Administrator user rather than `LocalSystem`). Exercises the exact same `CryptProtectData`,
     /// `CryptUnprotectData`, atomic replace, reparse-point checks, and protected DACL checks.
@@ -153,7 +168,8 @@ impl WindowsDpapiKeyCustody {
             CreateFileW(
                 wide.as_ptr(),
                 GENERIC_READ | READ_CONTROL,
-                FILE_SHARE_READ,
+                // With `FILE_SHARE_DELETE` the running agent can put a new file in its place meanwhile (`UP-9`).
+                FILE_SHARE_READ | FILE_SHARE_DELETE,
                 ptr::null(),
                 OPEN_EXISTING,
                 FILE_FLAG_OPEN_REPARSE_POINT,
@@ -288,9 +304,18 @@ impl WindowsDpapiKeyCustody {
             }
         }
 
-        // SAFETY: `tmp_wide` and `dst_wide` are valid NUL-terminated paths in the same directory.
-        let moved = unsafe {
-            MoveFileExW(tmp_wide.as_ptr(), dst_wide.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+        // Windows replaces no file that somebody reads at this moment, whatever the reader shares (`W-2`): a candidate that
+        // checks itself, or a scanner. So it is tried again for a moment, as `WindowsStorage::replace_file` does.
+        let mut delays = TRANSIENT_RETRY_DELAYS_MS.iter().copied();
+        let moved = loop {
+            // SAFETY: `tmp_wide` and `dst_wide` are valid NUL-terminated paths in the same directory.
+            let moved = unsafe {
+                MoveFileExW(tmp_wide.as_ptr(), dst_wide.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+            };
+            match delays.next() {
+                Some(delay_ms) if moved == 0 => thread::sleep(Duration::from_millis(delay_ms)),
+                _ => break moved,
+            }
         };
         if moved == 0 {
             // SAFETY: clean up temp file on failed replace.

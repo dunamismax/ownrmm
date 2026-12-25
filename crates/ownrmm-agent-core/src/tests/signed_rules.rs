@@ -8,10 +8,10 @@ use ownrmm_proto::intent::{
 };
 use ownrmm_proto::job::{AgentJobState, FullOffer, JobAck, JobRef, JobSignature};
 
+use ownrmm_proto::update::Phase;
+
 use super::journal_and_grant::make_offer;
 use super::signed_jobs::{ALICE, DAY, DEVICE, HOUR, MINUTE, Machine, TENANT, anchor, job, operator, refused, signed};
-use crate::agent::AgentLoop;
-use crate::agent::AgentLoopConfig;
 use crate::os::{AgentDriver, Storage, StorageError};
 use crate::sim::{FaultRule, SimulatedProcessPlan, WriteFault};
 use crate::trust::{LocalTrustAction, LocalTrustOutcome, TRUST_RECORD_PATH, Trust, TrustText};
@@ -419,16 +419,18 @@ fn si_82_a_full_record_makes_room_by_itself() {
 
 #[test]
 fn si_82_an_agent_on_probation_runs_no_rule_and_the_older_one_can_still_read() {
-    let mut machine = Machine::in_mode();
+    let machine = Machine::in_mode();
     let rule = Rule::new(&machine, daily(&machine, 10));
-    let mut config = AgentLoopConfig::new("agent.test.invalid", ownrmm_proto::encoding::Version::new(0, 1, 0));
-    config.probation_mode = true;
-    machine.agent = AgentLoop::open(config, &machine.driver).expect("an agent");
+    // The record says already that the candidate stays, so it takes jobs. Rules still wait for the end (`UP-19`).
+    let set = |machine: &Machine, phase| *machine.driver.update_phase.lock().expect("phase") = phase;
+    set(&machine, Phase::Committed);
+    let mut machine = machine.restarted();
     let frames = vec![rule.job(1, &machine), rule.taken_back(&machine)];
     machine.session(frames);
     assert_eq!(machine.acks(1), [refused(1, "on_probation", None)]);
     let record = Trust::read(machine.driver.storage(), &TrustText::Absent, 0);
     assert_eq!(record.record().map(crate::trust::TrustRecord::rules), Some(0));
+    set(&machine, Phase::NoUpdate);
     let mut machine = machine.restarted();
     machine.session(vec![rule.job(2, &machine)]);
     assert_eq!(machine.ended(2), FINISHED);

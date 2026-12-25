@@ -21,6 +21,7 @@ pub mod tls;
 pub mod transport;
 pub mod trust;
 pub mod uninstall;
+pub mod update;
 pub mod ws;
 
 #[cfg(test)]

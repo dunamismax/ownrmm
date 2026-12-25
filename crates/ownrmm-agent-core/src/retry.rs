@@ -29,6 +29,11 @@ pub const UNSUPPORTED_PROTOCOL_MIN_MS: u64 = 5 * 60 * 60 * 1_000;
 /// Unsupported protocol (`PR-42`) reconnect window upper bound: 7 hours (`PR-107`: 6 hours ± 1 hour).
 pub const UNSUPPORTED_PROTOCOL_MAX_MS: u64 = 7 * 60 * 60 * 1_000;
 
+/// The shortest wait between two attempts on probation (`UP-19`).
+pub const PROBATION_WAIT_MIN_MS: u64 = 2_000;
+/// The longest one.
+pub const PROBATION_WAIT_MAX_MS: u64 = 10_000;
+
 /// Parses an HTTP `Retry-After` header value per `PR-106`.
 ///
 /// The agent reads ONLY a non-negative base-10 integer number of seconds (with optional HTTP whitespace)
@@ -97,13 +102,21 @@ pub struct ReconnectBackoff {
     next_ceiling_ms: Option<u64>,
     /// Monotonic timestamp when the current connection received `welcome` (`PR-105`).
     authenticated_at_mono_ms: Option<u64>,
+    /// An update is on probation, which is over in 90 seconds (`UP-19`).
+    on_probation: bool,
 }
 
 impl ReconnectBackoff {
     /// Starts a fresh backoff schedule at the initial `[1s, 30s]` window.
     #[must_use]
     pub const fn new() -> Self {
-        Self { next_ceiling_ms: None, authenticated_at_mono_ms: None }
+        Self { next_ceiling_ms: None, authenticated_at_mono_ms: None, on_probation: false }
+    }
+
+    /// On probation the agent's own part of every wait is 2 to 10 seconds, in place of `PR-104` (`UP-19`). A wait that the
+    /// server stated still holds.
+    pub const fn set_on_probation(&mut self, on_probation: bool) {
+        self.on_probation = on_probation;
     }
 
     /// Records that a connection reached `welcome` at `mono_now_ms` (`PR-105`).
@@ -147,7 +160,9 @@ impl ReconnectBackoff {
             }
             ConnectionEnding::CloseCode(4401) => {
                 // PR-107: 4401 starts PR-104 at the 15-minute ceiling.
-                self.next_ceiling_ms = Some(MAX_CEILING_MS);
+                if !self.on_probation {
+                    self.next_ceiling_ms = Some(MAX_CEILING_MS);
+                }
                 self.next_pr104_wait_ms(false, rng)
             }
             ConnectionEnding::Bye { reason, retry_after_s } => {
@@ -214,6 +229,10 @@ impl ReconnectBackoff {
     }
 
     fn next_pr104_wait_ms(&mut self, job_running: bool, rng: &dyn RandomSource) -> Result<u64, RandomError> {
+        if self.on_probation {
+            // The schedule stays where it is, for the time after the update.
+            return rng.uniform_u64(PROBATION_WAIT_MIN_MS, PROBATION_WAIT_MAX_MS);
+        }
         match self.next_ceiling_ms {
             None => {
                 self.next_ceiling_ms = Some(INITIAL_CEILING_MS);
@@ -258,7 +277,7 @@ pub enum NetworkActivity {
     JobResult,
     /// Local enforcement of the cached policy (`PR-108`, `TM-19`).
     PolicyEnforcement,
-    /// Bulk download such as an update binary (`PR-101`).
+    /// Bulk download. A release of the agent itself is none: it goes over every connection (`Q-170`).
     BulkTransfer,
     /// Applying a software/OS update install (`Q-47`, `P3.2`).
     UpdateInstall,

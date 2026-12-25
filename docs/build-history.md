@@ -15,6 +15,34 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.5b` closed on 2026-12-24
+
+- [x] **P4.5b · Verify manifests offline** · Track P, A, S · Depends on: P4.5a (closed)
+  - Spec: [self-update.md](spec/self-update.md) (section 13 names each step's rules); PR-209; TM-14, TM-40, TM-42, TM-46, TM-55; PR-97 to PR-103, PR-130, PR-142, PR-149, PR-151; MT-95. Verified on Windows lab machines and in CI. Touches: manifest, CLI, agent verifier.
+  - [x] `ownrmm-cli` signs a release manifest with no database and no network, because it runs on the offline machine. The agent accepts an update only if the manifest verifies against its compiled-in key, names its target, is newer than what is installed, and the download matches the manifest's SHA-256.
+    - Evidence: 2026-12-24, the commit that closes this step. `ownrmm-cli release sign` made a manifest in a real terminal with an empty environment, so without a database, and with every network call denied by macOS; a counter-check under the same rules could open no connection. The agent checks the signature, the target, the version and the file's SHA-256, which it reads again from the disk (UP-6, UP-8). On Windows 11 Pro and Windows 10 LTSC, with Defender on, an agent took a release that the real tool had signed and refused every other. It then stops before the swap, which is `P4.5c`'s.
+  - [x] A server that offers a manifest signed by any other key, or a genuine old one, is refused, and the refusal is reported. This is tested against a test server made deliberately malicious.
+    - Evidence: 2026-12-24, the same commit. A lying server over real TLS, in the tests (`update_hostile.rs`: 12 manifests and 8 ways to send a wrong file) and on both Windows PCs (35 of 35 checks on each). Each refusal came back as `update.status` with its reason. Nothing was fetched for a refused offer, and Windows' own event 4688 shows that no program was started.
+  - [x] Tests use development fixtures only. Verify that signing needs no network and no database. Verify that the agent rejects a malformed manifest, a manifest for the wrong target, an installed version below the manifest's minimum version, a version equal to the installed one, and a changed file. Exercise two trusted public release keys (roots) and the retirement of one, including a stale peer: an agent that was offline through the change.
+    - Evidence: 2026-12-24, the same commit. Throwaway seeds and the public development key only. Each case is refused in the tests and on Windows. Two trusted keys, the retirement of one, and a PC that slept through the change: `up_4_a_retired_key_stays_retired_through_a_rollback…` and `pr_151_a_pc_that_slept_through_a_change_of_keys…`.
+    - Evidence, the three hostile tests of section 13: `up_3_up_21_a_barred_version_is_refused_after_a_restart…`, `up_4_a_manifest_that_retires_its_own_signer…` and `up_4_a_hostile_server_cannot_bring_a_retired_key_back_after_a_rollback`.
+  - Note (from `P4.6d1`): nothing sets `probation_mode` of the agent's loop yet. While it is on, no rule runs and none is taken back, or the older agent could not read the trust record (SI-82, item 4). `TrustKeeper` takes the flag once, when it opens.
+  - Note (from `P4.5a`): `ownrmm_proto::update` has the states, reasons and numbers. `fixtures/update/manifests.json` has the answers with (`answer`) and without (`by_itself`) the update record, and `recovery.json` the table of UP-25 that a pure function has to match. That function needs more than the table: an outcome that is there, a removed agent, the package's note, Windows Installer at work, and UP-14's conditions.
+  - Note (from `P4.5a`): `retired_key` comes before the manifest's own checks, so `verify_manifest` has to know the retired keys. `RELEASE_PUBLIC_KEYS` is still empty. Nobody announces `UPDATE_FEATURE` yet, and `AgentFrame::feature` and `ServerFrame::feature` do not know it.
+  - Note (from `P4.5a`): during a probation the loop leaves `policy.set`, `trust.keys` and `trust.change` unanswered (UP-19). `TrustKeeper` reads `on_probation` only when it opens, and has to learn that the update is over.
+  - Note (tested and not read again): two readings by an independent reader found nothing critical and 7 major problems, all taken up. Three corrections came after the second reading: the self-check never excuses a wrong identity, configuration or key; what the agent stores is tried again for a moment when another program has the file open; and a release goes over a metered connection too (Q-170).
+  - Note (native tests): 13 of 14 passed as an administrator over SSH, where Windows gives that logon no DPAPI keys (`up_9_the_running_agent_can_store_a_policy…`). That one passed with the other 4 of the Windows part as `SYSTEM`, on both PCs.
+  - Evidence: Gate on a Mac, on a copy with only this commit's files: 1,676 Rust tests passed, 0 failed, 10 ignored; 314 of `ownrmm-proto` with all features; 194 web tests and 88 in Chromium; 169,237 fuzz runs of the decoders without a crash; clippy, the Windows check, the workspace rules, the fixtures and the workflow checks pass.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.5b`)
+
+**2026-12-24 · Tracks S, A · Corrected the tests that failed now and then (`P1.16`).** The step is closed: CI passed with it on Linux and Windows.
+
+- The signing test counted anybody who waited for a lock. The worker that compiles policies and a run can meet at a new device's row, and the test ended the run there, too early to see it taken back. The server was not at fault. Every test that waits for a request beside a device now says which row it means, and whose hold.
+- The process tree test waited for the first PowerShell of a runner. It uses `cmd.exe` now and reads the tree from Windows, and it fails when nothing kills the tree, which the old one would not have.
+- A third test, of a withdrawal that waits for a row, asked for a stricter order than MT-95 promises. It now allows what the rule allows, and holds what passed to having committed first.
+- Tests only: no rule, server or agent code changed. Gate: 1,593 Rust tests passed, 0 failed, 10 ignored. Raised no question. `Deploy: N/A`. **Next:** `P4.5a`.
+
 ## `P4.4b3` closed on 2026-12-24
 
 - [x] **P4.4b3 · Remove cleanly on a busy PC** · Track A · Depends on: P4.4b1 (closed)

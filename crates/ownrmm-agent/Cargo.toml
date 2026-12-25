@@ -15,6 +15,9 @@ dev-ca = ["ownrmm-agent-core/dev-ca"]
 # Lets a lab machine download and install the updates that `lab-install.json` names (`WU-4`, `P3.1c`). No release build
 # enables it: scripts/ci-agent-build.sh fails if the finished program can install anything.
 lab-install = ["ownrmm-agent-core/lab-install"]
+# Trusts the development release key, whose seed is public, and so takes updates that anybody can sign (`PR-98`, `P4.5b`). No
+# release build enables it: scripts/agent-trusts-no-dev-key.sh fails if the finished program does.
+dev-release-key = ["ownrmm-agent-core/dev-release-key"]
 
 [dependencies]
 ownrmm-proto.workspace = true

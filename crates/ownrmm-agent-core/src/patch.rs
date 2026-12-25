@@ -9,7 +9,7 @@
 //! values. This module decides what they mean, so all of it is tested without Windows. A value that could not be
 //! read never makes a machine look better than it is (`WU-37`).
 
-mod journal;
+pub(crate) mod journal;
 mod work;
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -33,8 +33,8 @@ use ownrmm_proto::patch::{
 use crate::agent::ChannelSession;
 use crate::clock::ServerTimeEstimator;
 use crate::defender::{days_from_civil, days_in_month};
-use crate::os::{AgentDriver, LogEvent, StorageError};
-use crate::store::{StoreError, open_record, seal_record, write_atomic};
+use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
+use crate::store::{StoreError, can_read, open_record, seal_record, write_atomic};
 use crate::transport::TransportError;
 
 use journal::{Journal, Watched};
@@ -1985,4 +1985,8 @@ fn moment(driver: &dyn AgentDriver, estimator: &ServerTimeEstimator, now: u64) -
 fn with_jitter(driver: &dyn AgentDriver, value: u64) -> u64 {
     let tenth = value / 10;
     driver.rng().uniform_u64(value - tenth, value.saturating_add(tenth)).unwrap_or(value)
+}
+
+pub(crate) fn can_read_patch_state(storage: &dyn Storage) -> Result<(), StoreError> {
+    can_read(storage, PATCH_STATE_PATH, MAX_STATE_BYTES, PatchState::decode)
 }

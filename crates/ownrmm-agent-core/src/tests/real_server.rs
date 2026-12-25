@@ -1951,8 +1951,7 @@ fn p1_5_q_55_local_reset_and_tm_52_six_month_resume_with_changed_zone_stale_sche
             POLICY_CACHE_PATH,
             b"{\"v\":1,\"kind\":\"policy\",\"payload\":\"AAAA\",\"tag\":\"0000000000000000000000000000000000000000000000000000000000000000\"}".to_vec(),
         );
-        let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
-        cfg.probation_mode = true;
+        let cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
         let mut agent = AgentLoop::open(cfg, &driver).expect("open");
         assert!(agent.store().policy().is_none(), "TM-52: corrupt policy cache MUST NOT load");
         assert_eq!(agent.enforced_count(), 0, "TM-52: corrupt policy cache MUST NOT be enforced");

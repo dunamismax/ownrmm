@@ -80,6 +80,7 @@ pub fn root_file(folder: &Path) -> Result<(KeyFile, Id), End> {
     match file.kind().clone() {
         KeyFileKind::TenantRoot { tenant_id } => Ok((file, tenant_id)),
         KeyFileKind::Operator => Err(format!("{} holds an operator's key and not a root key.", path.display()).into()),
+        KeyFileKind::Release => Err(format!("{} holds a release key and not a root key.", path.display()).into()),
     }
 }
 

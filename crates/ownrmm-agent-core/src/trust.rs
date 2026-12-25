@@ -17,6 +17,7 @@ use ownrmm_proto::intent::{
 };
 use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::sign::{Envelope, PublicKey};
+use ownrmm_proto::update::Phase;
 
 use crate::clock::{RandomSource, ServerTimeEstimator};
 use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
@@ -342,14 +343,15 @@ pub struct TrustKeeper {
     next_save_ms: u64,
     /// Whether this process has given its word on this PC (`SI-74`), so that it has one to take back.
     said: bool,
-    /// An update of the agent is on probation: no rule runs, and none is taken back (`SI-82`, item 4).
-    on_probation: bool,
+    /// What this agent is beside an update. While that is open no rule runs and none is taken back (`SI-82`, item 4), and as
+    /// long as the predecessor can come back nothing is stored that the server sends (`UP-19`).
+    phase: Phase,
 }
 
 impl TrustKeeper {
     /// Reads the PC's trust when the agent starts, and finishes a leave that was cut off (`SI-9`, item 4).
     #[must_use]
-    pub fn open(driver: &dyn AgentDriver, on_probation: bool) -> Self {
+    pub fn open(driver: &dyn AgentDriver, phase: Phase) -> Self {
         let mono_ms = driver.mono_clock().now_ms();
         let text = driver.trust_text();
         let trust = Trust::read(driver.storage(), &text, mono_ms);
@@ -359,17 +361,16 @@ impl TrustKeeper {
             Trust::Out(_) | Trust::In(_) => {}
         }
         let wait_ms = if matches!(trust, Trust::Unreadable(_)) { READ_AGAIN_MS } else { SAVE_FLOOR_MS };
-        let mut keeper = Self {
-            trust,
-            keys: None,
-            changes: 0,
-            next_save_ms: mono_ms.saturating_add(wait_ms),
-            said: false,
-            on_probation,
-        };
+        let mut keeper =
+            Self { trust, keys: None, changes: 0, next_save_ms: mono_ms.saturating_add(wait_ms), said: false, phase };
         keeper.keys = keeper.read_keys();
         keeper.say(driver);
         keeper
+    }
+
+    /// The agent's own update has gone on, or is over.
+    pub const fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
     }
 
     /// Says on this PC what holds now (`SI-74`, item 2). If that fails the signing tool only refuses.
@@ -559,7 +560,11 @@ impl TrustKeeper {
         let record = self.in_mode()?;
         let pc = Self::pc(record, self.keys.as_ref(), own, Self::clocks(record, driver, time))?;
         let withdrawal = check_withdrawal(envelope, &pc).map_err(TrustRefusal::Check)?;
-        if self.on_probation && matches!(withdrawal.withdrawn, TakenBack::Rule(_)) {
+        // `UP-19`: no script runs meanwhile, and the server sends it again. Once the candidate stays, scripts run again, so what
+        // takes one back counts again too. Rules still wait, and so does what takes them back.
+        let waits = self.phase.holds_work()
+            || (self.phase.on_probation() && matches!(withdrawal.withdrawn, TakenBack::Rule(_)));
+        if waits {
             return Err(TrustRefusal::Check(Refusal::OnProbation));
         }
         let mut next = record.clone();
@@ -692,7 +697,7 @@ impl TrustKeeper {
             Trust::Out(_) => Ok(None),
             Trust::Unreadable(_) => Err(TrustRefusal::NoRecord),
             Trust::In(record) => Self::pc(record, self.keys.as_ref(), own, Self::clocks(record, driver, time))
-                .map(|pc| Some(Pc { on_probation: self.on_probation, ..pc })),
+                .map(|pc| Some(Pc { on_probation: self.phase.on_probation(), ..pc })),
         }
     }
 

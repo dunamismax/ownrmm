@@ -89,6 +89,8 @@ classify() {
     scripts/check-workspace.sh | scripts/test-check-workspace.sh) echo "rust ops" ;;
     scripts/sqlx-prepare.sh | scripts/ci-install-sqlx-cli.sh | scripts/ci-postgres-version.sh) echo "rust server ops" ;;
     scripts/ci-agent-build.sh | scripts/pe-machine.sh | scripts/pe-imports.sh | scripts/agent-cannot-install.sh) echo "agent ops" ;;
+    # A Rust test reads it as well.
+    scripts/agent-trusts-no-dev-key.sh) echo "rust agent ops" ;;
     # Installs the browsers for each job that runs browser tests.
     scripts/ci-install-browsers.sh) echo "server web site ops" ;;
     web/*) echo "server web" ;;

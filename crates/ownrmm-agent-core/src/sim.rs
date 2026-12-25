@@ -27,6 +27,7 @@ use ownrmm_proto::inventory::{
     UnloadedProfilesSummary, VolumeInfo, Windows11Checks, Windows11Readiness,
 };
 use ownrmm_proto::job::Interpreter;
+use ownrmm_proto::manifest::ReleaseManifest;
 use ownrmm_proto::patch::UpdateIdentity;
 use ownrmm_proto::policy::{
     ASR_RULES, AsrRuleMode, CloudBlockLevel, ExclusionKind, ProtectionMode, SampleSubmission, Toggle,
@@ -35,6 +36,7 @@ use ownrmm_proto::policy_report::{AntivirusRegistrationState, RegisteredAntiviru
 use ownrmm_proto::remote_access::{ObservedProcesses, ObservedRustDeskState};
 use ownrmm_proto::sign::SigningKey;
 use ownrmm_proto::uninstall::{UninstallActorKind, UninstallActorReport};
+use ownrmm_proto::update::{Phase, SelfCheckAnswer, UpdateFailure};
 
 use crate::agent::{ChannelEvent, ChannelSession, ChannelTransport, OpenedChannel};
 use crate::clock::{MonotonicClock, RandomError, RandomSource, ServerTimeEstimator, WallClock};
@@ -58,6 +60,7 @@ use crate::store::{SpooledOutputChunk, StoreError, VerifiedPolicy, write_atomic}
 use crate::transport::{EnrollResult, TransportError};
 use crate::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
 use crate::uninstall::{LocalUninstallAction, LocalUninstallRequest};
+use crate::update::{CandidateFile, FetchOrder, NewRecordOutcome, NewRecordRequest, UpdateBackend};
 use crate::ws::WsError;
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1076,6 +1079,14 @@ pub struct SimulatedDriver {
     /// Simulated update interface, shared so that a test can change the machine while the loop runs. `None` where
     /// a system has none (`WU-1`).
     pub patch: Option<Box<dyn PatchBackend + Send>>,
+    /// What the agent's own update finds. `None` where the agent cannot replace itself (`PR-209`).
+    pub updates: Option<SimulatedUpdates>,
+    /// What this process is beside an open update (`UP-26`), shared so that a test can end the update.
+    pub update_phase: Arc<Mutex<Phase>>,
+    /// What an administrator asks for next (`UP-3`).
+    pub new_record_requests: VecDeque<NewRecordRequest>,
+    /// The answers, in the order they were given.
+    pub new_record_answers: Vec<NewRecordOutcome>,
     /// What [`AgentDriver::lab_patch_permission`] answers.
     #[cfg(any(test, feature = "lab-install"))]
     pub patch_permission: Option<crate::patch::PatchPermission>,
@@ -1189,6 +1200,10 @@ impl SimulatedDriver {
             remote_uninstall_requests: Arc::new(Mutex::new(Vec::new())),
             remote_uninstall_action: LocalUninstallAction::Initiated,
             patch: None,
+            updates: None,
+            update_phase: Arc::new(Mutex::new(Phase::NoUpdate)),
+            new_record_requests: VecDeque::new(),
+            new_record_answers: Vec::new(),
             #[cfg(any(test, feature = "lab-install"))]
             patch_permission: None,
         }
@@ -1725,6 +1740,26 @@ impl AgentDriver for SimulatedDriver {
 
     fn uninstall_actor(&self) -> UninstallActorReport {
         self.uninstall_actor.clone()
+    }
+
+    fn can_update(&self) -> bool {
+        self.updates.is_some()
+    }
+
+    fn update_backend(&mut self) -> Option<&mut dyn UpdateBackend> {
+        self.updates.as_mut().map(|updates| updates as &mut dyn UpdateBackend)
+    }
+
+    fn update_phase(&self) -> Phase {
+        self.update_phase.lock().map_or(Phase::Probation, |phase| *phase)
+    }
+
+    fn take_new_record_request(&mut self) -> Option<NewRecordRequest> {
+        self.new_record_requests.pop_front()
+    }
+
+    fn answer_new_record_request(&mut self, _request_id: &Id, outcome: NewRecordOutcome) {
+        self.new_record_answers.push(outcome);
     }
 
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
@@ -2442,6 +2477,141 @@ pub fn default_simulated_inventory(
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// The agent's own update
+// ---------------------------------------------------------------------------------------------------------
+
+/// What the agent's own update finds on a simulated PC. The file is shared with the thread that fetches.
+#[derive(Debug, Clone, Default)]
+pub struct SimulatedUpdates {
+    /// The candidate's file, as it lies on the disk.
+    pub candidate: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Something changes the file between the last write and the reading.
+    pub damages_file: bool,
+    /// The disk takes no more than this many bytes.
+    pub disk_bytes: Option<usize>,
+    /// There is no room for an update at all.
+    pub no_room: bool,
+    /// Windows Installer is at work.
+    pub installer_at_work: Arc<AtomicBool>,
+    /// What the candidate prints. `None`: it does not end.
+    pub prints: Option<Vec<u8>>,
+    /// What this program cannot read either.
+    pub unreadable_here: Vec<String>,
+    /// How often a candidate was started for its self-check.
+    pub self_checks: usize,
+    /// How often one was stopped.
+    pub stopped: usize,
+    /// What the hand-over answers.
+    pub hand_over: Option<UpdateFailure>,
+    /// The driver's [`SimulatedDriver::update_phase`]: after a hand-over an update is open.
+    pub opens: Option<Arc<Mutex<Phase>>>,
+    /// The releases that were handed over.
+    pub handed_over: Vec<ReleaseManifest>,
+}
+
+impl SimulatedUpdates {
+    /// A PC on which every candidate passes its self-check with this answer.
+    #[must_use]
+    pub fn answering(answer: &SelfCheckAnswer) -> Self {
+        Self { prints: answer.to_bytes().ok(), ..Self::default() }
+    }
+
+    /// What lies in the candidate's place now.
+    #[must_use]
+    pub fn on_disk(&self) -> Option<Vec<u8>> {
+        self.candidate.lock().map_or(None, |file| file.clone())
+    }
+}
+
+/// The candidate's file on a simulated disk.
+#[derive(Debug)]
+struct SimulatedCandidate {
+    file: Arc<Mutex<Option<Vec<u8>>>>,
+    damages_file: bool,
+    disk_bytes: Option<usize>,
+}
+
+impl std::io::Write for SimulatedCandidate {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let mut file = self.file.lock().map_err(|_| std::io::ErrorKind::Other)?;
+        let file = file.get_or_insert_default();
+        if self.disk_bytes.is_some_and(|limit| file.len().saturating_add(bytes.len()) > limit) {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        file.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CandidateFile for SimulatedCandidate {
+    fn close_and_reopen(self: Box<Self>) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        let mut file = self.file.lock().map_err(|_| std::io::ErrorKind::Other)?;
+        let file = file.get_or_insert_default();
+        if self.damages_file
+            && let Some(byte) = file.last_mut()
+        {
+            *byte ^= 1;
+        }
+        Ok(Box::new(std::io::Cursor::new(file.clone())))
+    }
+}
+
+impl UpdateBackend for SimulatedUpdates {
+    fn has_room(&self, _candidate_bytes: u64) -> bool {
+        !self.no_room
+    }
+
+    fn create_candidate(&mut self) -> std::io::Result<Box<dyn CandidateFile>> {
+        *self.candidate.lock().map_err(|_| std::io::ErrorKind::Other)? = Some(Vec::new());
+        Ok(Box::new(SimulatedCandidate {
+            file: Arc::clone(&self.candidate),
+            damages_file: self.damages_file,
+            disk_bytes: self.disk_bytes,
+        }))
+    }
+
+    fn discard(&mut self) -> bool {
+        self.candidate.lock().map(|mut file| *file = None).is_ok()
+    }
+
+    fn installer_at_work(&self) -> bool {
+        self.installer_at_work.load(Ordering::SeqCst)
+    }
+
+    fn start_self_check(&mut self) -> std::io::Result<()> {
+        self.self_checks += 1;
+        Ok(())
+    }
+
+    fn poll_self_check(&mut self) -> Option<std::io::Result<Vec<u8>>> {
+        self.prints.clone().map(Ok)
+    }
+
+    fn stop_self_check(&mut self) {
+        self.stopped += 1;
+    }
+
+    fn unreadable_here(&mut self) -> Vec<String> {
+        self.unreadable_here.clone()
+    }
+
+    fn hand_over(&mut self, manifest: &ReleaseManifest) -> Result<(), UpdateFailure> {
+        self.handed_over.push(manifest.clone());
+        if let Some(why) = self.hand_over {
+            return Err(why);
+        }
+        if let Some(mut phase) = self.opens.as_ref().and_then(|phase| phase.lock().ok()) {
+            *phase = Phase::Beside;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
 // Scriptable In-Memory ChannelTransport (for deterministic loop tests)
 // ---------------------------------------------------------------------------------------------------------
 
@@ -2646,6 +2816,16 @@ pub struct SimulatedTransport {
     clock: Arc<SimulatedClock>,
     enroll_outcomes: VecDeque<Result<EnrollResult, TransportError>>,
     channel_outcomes: VecDeque<ScriptedChannelOutcome>,
+    /// What the server serves to each download, in order, with `None` for one that is cut off. The last stays.
+    pub releases: VecDeque<Option<Vec<u8>>>,
+    /// Nothing comes and nothing ends: each order is kept here.
+    pub stalls: bool,
+    /// The orders of downloads that do not end.
+    pub stalled: Vec<FetchOrder>,
+    /// The hashes that were asked for.
+    pub fetched: Vec<Sha256Hex>,
+    /// What the loop said last about a probation.
+    pub on_probation: bool,
     /// All enrollment attempts observed.
     pub enroll_attempts: Vec<RecordedEnrollAttempt>,
     /// All `(device_id, public_key)` pairs that attempted `open_channel`.
@@ -2660,6 +2840,11 @@ impl SimulatedTransport {
             clock,
             enroll_outcomes: VecDeque::new(),
             channel_outcomes: VecDeque::new(),
+            releases: VecDeque::new(),
+            stalls: false,
+            stalled: Vec::new(),
+            fetched: Vec::new(),
+            on_probation: false,
             enroll_attempts: Vec::new(),
             channel_attempts: Vec::new(),
         }
@@ -2706,6 +2891,24 @@ impl SimulatedTransport {
 }
 
 impl ChannelTransport for SimulatedTransport {
+    fn fetch_release(&mut self, order: FetchOrder) {
+        if self.stalls {
+            self.stalled.push(order);
+            return;
+        }
+        let served = if self.releases.len() > 1 { self.releases.pop_front() } else { self.releases.front().cloned() };
+        order.carry_out(|sha256, _, file, _| {
+            self.fetched.push(*sha256);
+            let bytes = served.flatten().ok_or(TransportError::TcpFailed(std::io::ErrorKind::ConnectionReset))?;
+            file.write_all(&bytes).map_err(|error| TransportError::SinkIo(error.kind()))?;
+            Ok(bytes.len() as u64)
+        });
+    }
+
+    fn set_on_probation(&mut self, on_probation: bool) {
+        self.on_probation = on_probation;
+    }
+
     fn enroll(
         &mut self,
         signing_key: &SigningKey,

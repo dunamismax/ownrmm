@@ -9,11 +9,14 @@
 //! - [`home`] is what is kept on this PC. [`sign`] is the daily act, and [`rule`] what it shows of a
 //!   rule. [`take_back`] takes back what was signed. [`root`] is what the root key does, and [`change`] how it changes
 //!   what a PC trusts.
+//! - [`release`] is apart from all of that: the owner's release key, which signs new versions of the agent. It needs no
+//!   network and no server.
 
 mod change;
 mod here;
 mod home;
 mod https;
+mod release;
 mod root;
 mod rule;
 mod screen;
@@ -111,6 +114,12 @@ pub enum Command {
     Leave(PathBuf),
     /// `signing replace-root <folder> <new folder>`
     ReplaceRoot(PathBuf, PathBuf),
+    /// `release new-key <folder>`
+    NewReleaseKey(PathBuf),
+    /// `release show-key <folder>`
+    ShowReleaseKey(PathBuf),
+    /// `release sign <folder> <file>`
+    SignRelease(PathBuf, PathBuf),
 }
 
 impl Command {
@@ -131,6 +140,9 @@ impl Command {
             ["signing", "trust", path] => Self::Trust(folder(path)),
             ["signing", "leave", path] => Self::Leave(folder(path)),
             ["signing", "replace-root", path, new] => Self::ReplaceRoot(folder(path), folder(new)),
+            ["release", "new-key", path] => Self::NewReleaseKey(folder(path)),
+            ["release", "show-key", path] => Self::ShowReleaseKey(folder(path)),
+            ["release", "sign", path, file] => Self::SignRelease(folder(path), folder(file)),
             _ => return None,
         })
     }
@@ -140,7 +152,8 @@ impl Command {
         match self {
             Self::Sign | Self::NewKey | Self::TakeBack(_) => Some(KeyUse::Operator),
             Self::NewRoot(_) | Self::Keys(_) | Self::Leave(_) | Self::ReplaceRoot(..) => Some(KeyUse::Root),
-            Self::ShowKey | Self::AddTenant(_) | Self::Tenants | Self::Trust(_) => None,
+            Self::NewReleaseKey(_) | Self::SignRelease(..) => Some(KeyUse::Release),
+            Self::ShowKey | Self::AddTenant(_) | Self::Tenants | Self::Trust(_) | Self::ShowReleaseKey(_) => None,
         }
     }
 }
@@ -196,6 +209,9 @@ fn carry_out(screen: &mut dyn Screen, around: &Surroundings, home: &Home, comman
         Command::Trust(folder) => root::trust(screen, folder),
         Command::Leave(folder) => change::leave(screen, around, folder),
         Command::ReplaceRoot(folder, new) => change::replace_root(screen, around, folder, new),
+        Command::NewReleaseKey(folder) => release::new_key(screen, around, folder, KEY_FILE_PARAMS),
+        Command::ShowReleaseKey(folder) => release::show_key(screen, folder),
+        Command::SignRelease(folder, file) => release::sign(screen, around, folder, file),
     }
 }
 

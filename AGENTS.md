@@ -135,6 +135,7 @@ actionlint
 ./scripts/test-ci-filter.sh && ./scripts/test-lab-windows.sh && ./scripts/test-trim-target.sh
 ./scripts/trim-target.pl --dry-run              # what it would delete from target/ (limit: 30 GB)
 ./scripts/test-pe-machine.sh && ./scripts/test-pe-imports.sh && ./scripts/test-ci-postgres-version.sh && ./scripts/test-ci-install-browsers.sh
+./scripts/agent-trusts-no-dev-key.sh --self-test   # an agent that ships must not trust the development release key
 git diff --name-only origin/main | ./scripts/ci-filter.sh
 gh run list --limit 3 && gh run view <run-id> --log-failed
 ```
@@ -148,7 +149,7 @@ gh run list --limit 3 && gh run view <run-id> --log-failed
 | Rust gate (Linux) | `rust` | `fmt`, clippy, workspace tests on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), `ownrmm-proto --all-features`, `sqlx-prepare.sh --check` |
 | Workspace rules | `rust` | `check-workspace.sh` and its test, beside the Linux gate because they compile nothing |
 | Rust gate (Windows) | `rust` | Workspace clippy and tests |
-| Agent build (3 Windows matrices) | `agent` (also `installer/windows/msi/`, `install.ps1`, `uninstall.ps1` and the proof) | `ci-agent-build.sh`: `+crt-static` release build, probe, PE header/import checks, artifact upload, dynamic-CRT negative test. On x64 and native ARM64 also: builds the installer package twice and compares, `check.ps1` (with Microsoft's rules on x64), `lifecycle.ps1` with a newer build, and on x64 the token's proof with the package. Uploads the unsigned MSI (`P4.4b1`) |
+| Agent build (3 Windows matrices) | `agent` (also `installer/windows/msi/`, `install.ps1`, `uninstall.ps1` and the proof) | `ci-agent-build.sh`: `+crt-static` release build, probe, PE header/import checks, a check that the agent does not trust the development release key (`agent-trusts-no-dev-key.sh`), artifact upload, dynamic-CRT negative test. On x64 and native ARM64 also: builds the installer package twice and compares, `check.ps1` (with Microsoft's rules on x64), `lifecycle.ps1` with a newer build, and on x64 the token's proof with the package. Uploads the unsigned MSI (`P4.4b1`) |
 | Installer input proof | `installer` (`installer/windows/provisioning-proof/`) | On a Windows runner of its own: `prove.ps1` installs packages that carry a random marker and searches the runner for it (`P4.4a`) |
 | Console against a real server | `server` (backend or console, excludes site-only) | Builds `ownrmm-server`, `ownrmm-cli`, `web/`; cached Playwright browsers; 5-browser `pnpm e2e:server` (`OWNRMM_E2E_STACK_REQUIRED=1`), shared out between four runners |
 | Web gate | `web` | `check`, `lint`, `test`, `build` for `web/` |

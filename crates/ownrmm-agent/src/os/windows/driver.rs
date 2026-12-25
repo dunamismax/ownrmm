@@ -28,7 +28,8 @@ use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::{StoreError, VerifiedPolicy, write_atomic};
 use ownrmm_agent_core::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
 use ownrmm_agent_core::uninstall::{LocalUninstallAction, LocalUninstallRequest, UninstallReportOutcome};
-use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone};
+use ownrmm_agent_core::update::{NewRecordOutcome, NewRecordRequest, UpdateBackend};
+use ownrmm_proto::channel::{Capability, Disk, OsInfo, Timezone, UpdateState, UpdateStatus};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
@@ -69,6 +70,7 @@ use super::inventory_readiness::collect_readiness_inventory;
 use super::inventory_software_services::{collect_services_inventory, collect_software_inventory};
 use super::process::{WindowsProcessRunner, resolve_trusted_interpreter};
 use super::storage::WindowsStorage;
+use super::update::WindowsUpdates;
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
 use crate::os::metrics_parse::{
     CpuUsageSampler, RawCpuTimes, RawMemoryStatus, build_heartbeat_disk, finalize_heartbeat_disks, parse_memory_kib,
@@ -77,7 +79,7 @@ use crate::os::metrics_parse::{
 use crate::os::msi_setup::{
     CONFIG_FILE_NAME, ENROLL_INPUT_FILE_NAME, EnrollInput, is_left_over, keep_join, settle_trust,
 };
-use crate::os::trust_local;
+use crate::os::{trust_local, update_local};
 
 /// Maximum log file size before rotating `agent.log` -> `agent.log.1` (`4 MiB`).
 const MAX_LOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -506,6 +508,13 @@ impl EventLog for ServiceFileEventLog {
                     "{{\"ts_ms\":{ts},\"event\":\"patch_work_finished\",\"operation\":\"{operation}\",\"code\":{code},\"hresult\":{hresult}}}\n"
                 )
             }
+            LogEvent::Update(status) => update_event(ts, &status),
+            LogEvent::CandidateCannotRead { file } => {
+                format!("{{\"ts_ms\":{ts},\"event\":\"candidate_cannot_read\",\"file\":\"{file}\"}}\n")
+            }
+            LogEvent::UpdateRecordUnreadable => {
+                format!("{{\"ts_ms\":{ts},\"event\":\"update_record_unreadable\"}}\n")
+            }
             LogEvent::PatchScanStuck => format!("{{\"ts_ms\":{ts},\"event\":\"patch_scan_stuck\"}}\n"),
             LogEvent::PatchReportDelivered { sequence, duplicate } => format!(
                 "{{\"ts_ms\":{ts},\"event\":\"patch_report_delivered\",\"sequence\":{sequence},\"duplicate\":{duplicate}}}\n"
@@ -662,6 +671,10 @@ pub struct WindowsAgentDriver {
     lab_slot: Option<(u64, u64)>,
     service_name: Option<String>,
     exe_path: Option<PathBuf>,
+    /// The agent's own update. Only the service has it.
+    own_updates: Option<WindowsUpdates>,
+    /// Somebody woke the service because of a request, and it may be one about the update record (`UP-3`).
+    looks_for_new_record: bool,
     /// This process is the service, and says so to whoever asks on this PC (`SI-74`).
     speaks: bool,
 }
@@ -696,6 +709,7 @@ impl WindowsAgentDriver {
             cpu_sampler.seed(now_mono, raw_cpu);
         }
         trust_local::forget_answers(&storage);
+        update_local::forget_answers(&storage);
         let processes = Box::new(WindowsProcessRunner::for_service(storage.clone()));
         let wsc_watcher = WscChangeRegistration::try_register(Arc::clone(&signal));
         Self {
@@ -718,6 +732,8 @@ impl WindowsAgentDriver {
             lab_slot: None,
             service_name: None,
             exe_path: None,
+            own_updates: None,
+            looks_for_new_record: false,
             speaks: false,
         }
     }
@@ -734,8 +750,15 @@ impl WindowsAgentDriver {
     /// Lets this process say on this PC what it enforces (`SI-74`). Only the service does: a word counts beside the process
     /// that Windows names for the service, and another process would only wipe out the one that counts.
     #[must_use]
-    pub const fn speaking_for_the_service(mut self) -> Self {
+    pub fn speaking_for_the_service(mut self) -> Self {
         self.speaks = true;
+        // `P4.5c` builds the swap and takes this condition away. A build that ships has nothing to announce until then.
+        if cfg!(feature = "dev-release-key") {
+            self.own_updates = self
+                .exe_path
+                .clone()
+                .and_then(|program| WindowsUpdates::new(program, self.storage.root().to_path_buf()));
+        }
         self
     }
 
@@ -967,11 +990,33 @@ fn erase_protected_enroll_token(path: &Path) {
     }
 }
 
+/// A line about the agent's own update. Its reason is from a fixed list (`PR-102`).
+fn update_event(ts: u64, status: &UpdateStatus) -> String {
+    let state = match status.state {
+        UpdateState::Refused => "refused",
+        UpdateState::Downloading => "downloading",
+        UpdateState::Verified => "verified",
+        UpdateState::Installed => "installed",
+        UpdateState::Failed => "failed",
+        UpdateState::RolledBack => "rolled_back",
+    };
+    let reason = status.reason.as_deref().unwrap_or("none");
+    let version = status.version;
+    format!(
+        "{{\"ts_ms\":{ts},\"event\":\"agent_update\",\"state\":\"{state}\",\"version\":\"{version}\",\"reason\":\"{reason}\"}}\n"
+    )
+}
+
+/// The policies that this agent enforces, with the highest schema of each (`PR-65`).
+pub(super) fn policy_schemas() -> BTreeMap<String, u16> {
+    BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1)])
+}
+
 #[cfg(target_arch = "aarch64")]
-const WINDOWS_TARGET: &str = "aarch64-pc-windows-msvc";
+pub(crate) const WINDOWS_TARGET: &str = "aarch64-pc-windows-msvc";
 
 #[cfg(not(target_arch = "aarch64"))]
-const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+pub(crate) const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 
 impl AgentDriver for WindowsAgentDriver {
     fn storage(&self) -> &dyn Storage {
@@ -1035,7 +1080,7 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn policy_schemas(&self) -> BTreeMap<String, u16> {
-        BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1)])
+        policy_schemas()
     }
 
     fn telemetry(&self) -> HostTelemetry {
@@ -1122,6 +1167,7 @@ impl AgentDriver for WindowsAgentDriver {
         if !self.signal.take_local_request() {
             return None;
         }
+        self.looks_for_new_record = true;
         let request = trust_local::take_request(&self.storage, self.wall.unix_ms());
         if request.is_some() {
             // There may be another one. It is looked for at the next turn.
@@ -1132,6 +1178,32 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn answer_local_trust_request(&mut self, request_id: &Id, outcome: LocalTrustOutcome) {
         trust_local::leave_answer(&self.storage, &self.rng, request_id, outcome);
+    }
+
+    fn awake_ms(&self) -> u64 {
+        // Windows gives no reason for which this could fail. The other clock runs through a sleep and is otherwise as good.
+        super::update::awake_ms().unwrap_or_else(|| self.mono.now_ms())
+    }
+
+    fn can_update(&self) -> bool {
+        self.own_updates.is_some()
+    }
+
+    fn update_backend(&mut self) -> Option<&mut dyn UpdateBackend> {
+        self.own_updates.as_mut().map(|updates| updates as &mut dyn UpdateBackend)
+    }
+
+    fn take_new_record_request(&mut self) -> Option<NewRecordRequest> {
+        if !std::mem::take(&mut self.looks_for_new_record) {
+            return None;
+        }
+        let request = update_local::take_request(&self.storage, self.wall.unix_ms());
+        self.looks_for_new_record = request.is_some();
+        request
+    }
+
+    fn answer_new_record_request(&mut self, request_id: &Id, outcome: NewRecordOutcome) {
+        update_local::leave_answer(&self.storage, &self.rng, request_id, outcome);
     }
 
     fn take_resume_event(&mut self) -> bool {

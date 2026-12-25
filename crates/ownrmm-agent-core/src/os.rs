@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use ownrmm_proto::channel::{Capability, Disk, OsInfo, PolicyRefusal, Timezone};
+use ownrmm_proto::channel::{Capability, Disk, OsInfo, PolicyRefusal, Timezone, UpdateStatus};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
@@ -25,6 +25,8 @@ use ownrmm_proto::uninstall::{
     UninstallAckStatus, UninstallActorReport, UninstallMechanism, UninstallRejectReason, UninstallSource,
 };
 
+use ownrmm_proto::update::Phase;
+
 use crate::clock::{MonotonicClock, RandomSource, WallClock};
 use crate::defender::{DefenderObservationSnapshot, RawDefenderPreferences, RawDefenderStatus};
 use crate::patch::PatchBackend;
@@ -33,6 +35,7 @@ use crate::store::{SpooledOutputChunk, VerifiedPolicy};
 use crate::tls::TlsFailureCause;
 use crate::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
 use crate::uninstall::{LocalUninstallAction, LocalUninstallRequest, UninstallReportOutcome};
+use crate::update::{NewRecordOutcome, NewRecordRequest, UpdateBackend};
 use ownrmm_policy::ObservedAsrRuleMode;
 use ownrmm_proto::policy::{AsrRuleMode, CloudBlockLevel, ExclusionKind, ProtectionMode, SampleSubmission, Toggle};
 
@@ -136,7 +139,7 @@ pub fn validate_relative_dir(dir: &str) -> Result<Vec<&str>, StorageError> {
 ///
 /// Keeping chunked writes and explicit durability syncs as separate methods allows tests to inject short
 /// writes, full-disk failures, and power cuts at every boundary of an atomic cache write.
-pub trait TempWriteHandle: fmt::Debug {
+pub trait TempWriteHandle: fmt::Debug + Send {
     /// Writes some or all of `data` to the temporary file and returns how many bytes were written.
     ///
     /// Returning `Ok(0)` for a non-empty `data` slice signals a short write.
@@ -790,6 +793,15 @@ pub enum LogEvent {
     },
     /// A scan neither ended nor stopped when it was cancelled (`WU-28`).
     PatchScanStuck,
+    /// What was said to the server about an update of the agent (`PR-102`). The reason is from a fixed list.
+    Update(UpdateStatus),
+    /// The candidate of an update cannot read this file of the state folder (`UP-9`).
+    CandidateCannotRead {
+        /// One of the names in `update::FILES`.
+        file: &'static str,
+    },
+    /// The update record is there and cannot be read. Every update is refused (`UP-3`).
+    UpdateRecordUnreadable,
     /// The server confirmed a `patch.report` (`PR-193`).
     PatchReportDelivered {
         /// The report's sequence.
@@ -1086,6 +1098,35 @@ pub trait AgentDriver: fmt::Debug {
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
         None
     }
+
+    /// A clock that nobody can set and that stands still while the machine sleeps (`UP-7`, `W-9`). By default the monotonic
+    /// clock, which is right for a system whose clock does that.
+    fn awake_ms(&self) -> u64 {
+        self.mono_clock().now_ms()
+    }
+
+    /// Whether this agent can replace itself. One that cannot announces no `update.v1`, and is offered nothing (`PR-209`).
+    fn can_update(&self) -> bool {
+        false
+    }
+
+    /// What the agent's own update needs of the operating system. It is there exactly when [`Self::can_update`] says so.
+    fn update_backend(&mut self) -> Option<&mut dyn UpdateBackend> {
+        None
+    }
+
+    /// What this process is beside an update that is not over (`UP-26`). Whoever cannot tell says `Probation`.
+    fn update_phase(&self) -> Phase {
+        Phase::NoUpdate
+    }
+
+    /// A request for a new update record that an administrator left for the service (`UP-3`). It is gone once it was taken.
+    fn take_new_record_request(&mut self) -> Option<NewRecordRequest> {
+        None
+    }
+
+    /// Leaves the answer where whoever asked looks for it.
+    fn answer_new_record_request(&mut self, _request_id: &Id, _outcome: NewRecordOutcome) {}
 
     /// What a person at a lab machine allows by hand, in a build made for that (`WU-4`, `P3.1c`). A shipped agent
     /// does not have this function.

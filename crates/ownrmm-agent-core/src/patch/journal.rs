@@ -16,7 +16,7 @@ use ownrmm_proto::patch::{
 use super::{RawBoot, number};
 use crate::clock::RandomSource;
 use crate::os::{Storage, StorageError};
-use crate::store::{StoreError, open_record, seal_record, write_atomic};
+use crate::store::{StoreError, can_read, open_record, seal_record, write_atomic};
 
 /// Where the journal is kept.
 pub const PATCH_JOURNAL_PATH: &str = "patch_journal.cache";
@@ -568,3 +568,7 @@ impl Entry {
 }
 
 const _: () = assert!(MAX_PATCH_OUTCOMES <= MAX_JOURNAL_ENTRIES);
+
+pub(crate) fn can_read_patch_journal(storage: &dyn Storage) -> Result<(), StoreError> {
+    can_read(storage, PATCH_JOURNAL_PATH, MAX_JOURNAL_BYTES, |raw| Journal::decode(raw).ok_or(StoreError::Corrupt))
+}

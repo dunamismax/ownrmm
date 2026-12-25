@@ -51,6 +51,7 @@ use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::intent::TrustAnchor;
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
+use ownrmm_proto::manifest::trusted_release_keys;
 use ownrmm_proto::uninstall::{DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UninstallActorReport, UninstallMechanism};
 
 /// Agent version compiled into this binary (`PR-17`).
@@ -120,6 +121,18 @@ enum Command {
         service_name: String,
         state_dir: Option<PathBuf>,
         change: Option<LocalTrustCommand>,
+    },
+    /// `updates show`, or `updates new-record` with the release keys that are retired (`UP-3`).
+    Updates {
+        service_name: String,
+        state_dir: Option<PathBuf>,
+        new_record: Option<Vec<String>>,
+    },
+    /// The release keys that this program trusts (`PR-98`). It asks nothing of the machine, so that a build can be asked.
+    UpdateKeys,
+    /// What a candidate says about itself before it takes over (`UP-9`).
+    UpdateCheck {
+        state_dir: PathBuf,
     },
     Start {
         service_name: String,
@@ -319,6 +332,13 @@ where
         "uninstall" => parse_uninstall_args(iter),
         "report-uninstall" => parse_report_uninstall_args(iter),
         "trust" => parse_trust_args(iter),
+        "updates" => parse_updates_args(iter),
+        "update-check" => match (iter.next().as_deref(), iter.next(), iter.next()) {
+            (Some("--state-dir"), Some(dir), None) if !dir.is_empty() => {
+                Ok(Command::UpdateCheck { state_dir: PathBuf::from(dir) })
+            }
+            _ => Err("`update-check` takes --state-dir <dir>".to_owned()),
+        },
         "start" => parse_named_service_arg("start", iter).map(|service_name| Command::Start { service_name }),
         "stop" => parse_named_service_arg("stop", iter).map(|service_name| Command::Stop { service_name }),
         "service" => parse_service_run_args(iter),
@@ -513,6 +533,40 @@ fn parse_trust_line(line: Option<String>) -> Result<TrustAnchor, String> {
     TrustAnchor::parse(line.trim()).map_err(|_| {
         "that is not a trust line, or a character of it is wrong. Take it from whoever holds the root key".to_owned()
     })
+}
+
+fn parse_updates_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let makes_new = match iter.next().as_deref() {
+        Some("show") => false,
+        Some("new-record") => true,
+        Some("keys") if iter.next().is_none() => return Ok(Command::UpdateKeys),
+        _ => return Err("`updates` takes show, keys or new-record".to_owned()),
+    };
+    let (mut retired, mut none_retired) = (Vec::new(), false);
+    let mut service_name = DEFAULT_SERVICE_NAME.to_owned();
+    let mut state_dir = None;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--retired" if makes_new => {
+                retired.push(iter.next().ok_or_else(|| "--retired requires a key's identifier".to_owned())?);
+            }
+            "--none-retired" if makes_new => none_retired = true,
+            "--service-name" => {
+                service_name = iter.next().ok_or_else(|| "--service-name requires a service name".to_owned())?;
+                validate_service_name(&service_name)?;
+            }
+            "--state-dir" => {
+                let dir = iter.next().filter(|dir| !dir.is_empty());
+                state_dir = Some(PathBuf::from(dir.ok_or_else(|| "--state-dir requires a directory path".to_owned())?));
+            }
+            other => return Err(format!("unknown `updates` option: {other}")),
+        }
+    }
+    let new_record = makes_new.then(|| os::update_local::retired_keys(&retired, none_retired)).transpose()?;
+    Ok(Command::Updates { service_name, state_dir, new_record })
 }
 
 fn parse_trust_args<I>(mut iter: I) -> Result<Command, String>
@@ -1267,6 +1321,20 @@ impl EventLog for StderrEventLog {
                     "{{\"event\":\"patch_work_finished\",\"operation\":\"{operation}\",\"code\":{code},\"hresult\":{hresult}}}"
                 );
             }
+            LogEvent::Update(status) => {
+                eprintln!(
+                    "{{\"event\":\"agent_update\",\"state\":\"{:?}\",\"version\":\"{}\",\"reason\":\"{}\"}}",
+                    status.state,
+                    status.version,
+                    status.reason.as_deref().unwrap_or("none")
+                );
+            }
+            LogEvent::CandidateCannotRead { file } => {
+                eprintln!("{{\"event\":\"candidate_cannot_read\",\"file\":\"{file}\"}}");
+            }
+            LogEvent::UpdateRecordUnreadable => {
+                eprintln!("{{\"event\":\"update_record_unreadable\"}}");
+            }
             LogEvent::PatchScanStuck => {
                 eprintln!("{{\"event\":\"patch_scan_stuck\"}}");
             }
@@ -1832,6 +1900,8 @@ fn print_usage() {
          \townrmm-agent trust join <trust line> [--yes] [--accept-clock]\n\
          \townrmm-agent trust new-record <trust line> [--yes] [--accept-clock]\n\
          \townrmm-agent trust leave [--yes]\n\
+         \townrmm-agent updates show|keys\n\
+         \townrmm-agent updates new-record (--retired <key identifier>... | --none-retired)\n\
          \townrmm-agent start|stop [--service-name <name>]\n\
          \townrmm-agent uninstall [--service-name <name>] [--state-dir <dir>] [--mechanism cli|script|msi] [--receipt-timeout-ms <1000..=30000>] [--skip-report]\n\
          \townrmm-agent report-uninstall [--state-dir <dir>] [--mechanism cli|script|msi] [--receipt-timeout-ms <1000..=30000>] [--simulated --origin <hostname>{dev_flags}]\n\
@@ -1845,6 +1915,29 @@ fn print_usage() {
          \townrmm-agent observe-updates\n\
          \t(Enrollment tokens are read from {ENROLL_TOKEN_ENV} or protected input, never CLI arguments.)"
     );
+}
+
+/// Prints the identifiers of the release keys that are compiled in. scripts/agent-trusts-no-dev-key.sh reads it.
+fn print_update_keys() {
+    let keys = trusted_release_keys();
+    println!("trusted release keys: {}", keys.len());
+    for key in &keys {
+        println!("{}", key.key_id());
+    }
+}
+
+/// Prints what a command has to say.
+fn said(result: Result<String, String>) -> ExitCode {
+    match result {
+        Ok(text) => {
+            println!("{}", text.trim_end());
+            ExitCode::SUCCESS
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -1980,6 +2073,18 @@ fn main() -> ExitCode {
                 |()| ExitCode::SUCCESS,
             )
         }
+        Ok(Command::Updates { service_name, state_dir, new_record }) => {
+            let result = match new_record {
+                None => os::show_updates(&service_name, state_dir.as_deref(), AGENT_VERSION),
+                Some(retired) => os::new_update_record(&service_name, state_dir.as_deref(), retired),
+            };
+            said(result)
+        }
+        Ok(Command::UpdateKeys) => {
+            print_update_keys();
+            ExitCode::SUCCESS
+        }
+        Ok(Command::UpdateCheck { state_dir }) => said(os::update_check(&state_dir, AGENT_VERSION)),
         Ok(Command::Start { service_name }) => match os::start_service(&service_name) {
             Ok(()) => {
                 println!("service started");
@@ -2278,6 +2383,19 @@ mod tests {
         assert!(join.yes && join.accept_clock && matches!(join.action, LocalTrustAction::Join(_)));
         assert!(matches!(words("trust show --state-dir x"), Ok(Command::Trust { change: None, .. })));
         assert!(matches!(words("trust leave"), Ok(Command::Trust { change: Some(leave), .. }) if !leave.yes));
+        let new_record = |new_record| {
+            let service_name = DEFAULT_SERVICE_NAME.to_owned();
+            Ok(Command::Updates { service_name, state_dir: None, new_record })
+        };
+        assert_eq!(words("updates show"), new_record(None));
+        assert_eq!(words("updates keys"), Ok(Command::UpdateKeys));
+        assert_eq!(words("updates new-record --none-retired"), new_record(Some(Vec::new())));
+        let key = "0123456789abcdef".to_owned();
+        assert_eq!(words(&format!("updates new-record --retired {key}")), new_record(Some(vec![key])));
+        assert_eq!(words("update-check --state-dir x"), Ok(Command::UpdateCheck { state_dir: PathBuf::from("x") }));
+        for bad in ["updates", "updates new-record", "updates show --none-retired", "updates keys x", "update-check"] {
+            assert!(words(bad).is_err(), "{bad}");
+        }
         for bad in ["trust", "trust join", "trust new-record x", "trust show --yes", "trust leave --force", "trust x"] {
             assert!(words(bad).is_err(), "{bad}");
         }
