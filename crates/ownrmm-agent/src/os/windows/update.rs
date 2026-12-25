@@ -348,7 +348,9 @@ mod tests {
 
     use ownrmm_agent_core::sim::SimulatedRandom;
 
-    use super::super::acl::{AclPolicy, is_current_process_local_system, verify_path_custody};
+    use super::super::acl::{
+        AclPolicy, SDDL_PROGRAM_DIR, create_protected_dir, is_current_process_local_system, verify_path_custody,
+    };
     use super::super::inspect::verify_non_admin_denied;
     use super::super::tests::handle_activity_shared;
     use super::*;
@@ -361,7 +363,9 @@ mod tests {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let name = format!("OwnRMM-test-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
             let folder = PathBuf::from(r"C:\Program Files").join(name);
-            fs::create_dir(&folder).expect("this test runs as an administrator");
+            // As the installer leaves it. A plain new folder belongs on CI's runners to the one administrator who runs
+            // the test and not to the group, and nothing of the agent's is made below such a folder (`TM-39`).
+            assert!(create_protected_dir(&folder, SDDL_PROGRAM_DIR).expect("this test runs as an administrator"));
             fs::write(folder.join("ownrmm-agent.exe"), b"the program that runs").expect("a program");
             Self(folder)
         }

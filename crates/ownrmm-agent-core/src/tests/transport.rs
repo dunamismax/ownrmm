@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1891,14 +1891,16 @@ fn pr_48_pr_49_pr_126_ws_protocol_violations_and_channel_close_codes() {
 }
 
 /// Opens a real channel to a server that welcomes the agent, waits until bytes of the agent's lie unread in its
-/// socket, and then sends one text frame and `Close(4403)` in a single TLS record and drops the socket. The
-/// unread bytes make the operating system reset the connection. Both frames share a record so that the agent
-/// holds the close frame in its own memory once it has read the text: a reset can then destroy nothing, on any
-/// operating system, and the tests below judge the agent alone.
+/// socket, and then sends one text frame and `Close(4403)` in a single TLS record. Both frames share a record so
+/// that the agent holds the close frame in its own memory once it has read the text. Only then does the server
+/// drop the socket, and the unread bytes make the operating system reset the connection: on Windows a reset also
+/// destroys what has arrived and was not read yet. So it can destroy nothing here, on any operating system, and
+/// the tests below judge the agent alone.
 fn session_whose_server_revoked_it_and_reset() -> (Box<dyn ChannelSession>, thread::JoinHandle<()>) {
     let (ca, cert) = make_test_pki();
     let key = SigningKey::from_seed(KeyFamily::Device, &[0x44; 32]);
-    let (addr, handle) = spawn_one_shot_tls(cert.server_config(), |mut stream| {
+    let (record_was_read, agent_has_read) = mpsc::channel();
+    let (addr, handle) = spawn_one_shot_tls(cert.server_config(), move |mut stream| {
         let _ = upgrade_server_ws(&mut stream);
         let challenge =
             Challenge { nonce: FixedBytes([0x11; 32]), server_time_ms: BASE_UNIX_MS }.encode().expect("challenge");
@@ -1922,6 +1924,7 @@ fn session_whose_server_revoked_it_and_reset() -> (Box<dyn ChannelSession>, thre
         write_server_ws_frame(&mut last_record, true, 0x8, false, 0, &close);
         stream.write_all(&last_record).expect("text and close");
         stream.flush().expect("flush");
+        agent_has_read.recv_timeout(Duration::from_secs(10)).expect("the agent reads the record");
     });
 
     let cfg = make_config(addr, ca.cert_der, TlsPinSet::empty(), FakeWallClock::new(BASE_UNIX_MS));
@@ -1937,6 +1940,7 @@ fn session_whose_server_revoked_it_and_reset() -> (Box<dyn ChannelSession>, thre
         Ok(ChannelEvent::Text(b"last words".to_vec())),
         "the frame before the close"
     );
+    record_was_read.send(()).expect("the server still holds the connection");
     (session, handle)
 }
 

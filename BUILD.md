@@ -618,8 +618,6 @@ Ideas that are not decisions. Each becomes a step only if the owner adds it. Bef
 
 - **A PC can wait five minutes for a policy after a database error** (found on 2026-12-24 with `MT-122`, item 7). The pass that compiles a changed global policy takes a lease of five minutes on each PC first. If the database then fails for one PC, or the pass stops in the middle of a batch, nothing gives the lease back, so that PC waits for its end. Give it back after an error that can pass, and keep it for an overflow (`MT-123`), where it prevents a loop. Touches `crates/ownrmm-server/src/recompiler.rs` and its rule.
 
-- **A transport test that a reset can still beat** (seen once, 2026-12-24, on the build VM). `pr_112_a_received_4403_is_read_after_the_connection_was_reset` got `ConnectionReset` in place of the last text frame. It puts both frames into one record so that a reset destroys nothing once the agent has read the text, but Windows can drop that record before it is read. CI's Windows runner passed it the same day. Let the stand-in server wait until the agent has read the record.
-
 - **Two checks of `verify-scripts` depend on how fast PowerShell starts** (found in `P1.16`, by reading). In `crates/ownrmm-agent/src/os/windows/process.rs`, check 5 allows a PowerShell script 40 seconds. Check 6 ends a script after 3 seconds, and passes without a look at the grandchild when PowerShell had not named one yet, so on a slow PC it proves nothing about the tree. Read the tree from Windows, as the test of `P1.16` does.
 
 When you find work you are not doing now, add it here or as a step, never only in chat or a commit message.
