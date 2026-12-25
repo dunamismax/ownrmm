@@ -138,6 +138,27 @@ impl Desk {
         (compiled.version, compiled.sha256)
     }
 
+    /// Lets the sweep run until a device has the policy that it should have, and gives its bytes.
+    ///
+    /// One pass is not enough. The server's own worker looks by itself, several times in the minute after a change
+    /// (`MT-122`, item 7). A device that it has just claimed is under its lease, so the test's pass finds nothing to do while
+    /// the worker still compiles. Nothing here ends a lease: a device that is left behind stays so for five minutes, and this
+    /// fails long before.
+    async fn swept(&self, device: &Id) -> Vec<u8> {
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        let since = std::time::Instant::now();
+        loop {
+            let swept = run_recompile_sweep_once(&self.world.state().0, &stop).await.expect("a pass");
+            assert_eq!((swept.limit_overflowed, swept.errors), (0, 0), "{swept:?}");
+            let (stored, made) = self.stored_and_made(device).await;
+            if stored == made {
+                return stored;
+            }
+            assert!(since.elapsed() < Duration::from_secs(30), "the device misses what it should have");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     pub(super) async fn connect(&self, device: &Id, key: &SigningKey, families: &[&str]) -> TestWsClient {
         let world = &self.world;
         let mut ws = TestWsClient::connect(world.server.address(Listener::Agent), CLIENT, SUBPROTOCOL_V1).await;
@@ -714,12 +735,7 @@ fn wu_126_a_global_hold_reaches_a_device_that_has_all_that_its_tenant_may_give_i
             assert_eq!(matches!(set, SetDecision::LimitReached), number == 1_320, "{number}");
         }
         tx.commit().await.expect("commit");
-        let (_stop, stop) = tokio::sync::watch::channel(false);
-        let swept = run_recompile_sweep_once(&world.state().0, &stop).await.expect("a pass");
-        assert_eq!((swept.limit_overflowed, swept.errors), (0, 0), "{swept:?}");
-
-        let (stored, made) = desk.stored_and_made(&device).await;
-        assert_eq!(stored, made);
+        let stored = desk.swept(&device).await;
         let document: Json = serde_json::from_slice(&stored).expect("JSON");
         let decisions = &document["families"]["windows_update"]["settings"]["update_decisions"];
         assert_eq!(decisions.as_object().expect("a map").len(), 320);
@@ -862,6 +878,11 @@ fn mt_186_an_unreadable_update_policy_stops_no_other_change_and_can_be_repaired(
         let body = json!({ "base_version": 0, "document": quiet }).to_string();
         let set = world.call("PUT", global, Some(&desk.admin_cookie), Some(&body)).await;
         let set: GlobalPolicyUpdateResponse = serde_json::from_slice(&set.body).expect("the answer");
+        // Both have it before it can no longer be read. Otherwise the worker could still be compiling when the look below is
+        // taken.
+        for device in [&old, &new] {
+            desk.swept(device).await;
+        }
         let later = r#"{"a_later_setting": {"value": 1, "locked": false}}"#;
         for (id, is_global) in
             [(&broken.id, false), (&unused.id, false), (set.policy.id.as_ref().expect("saved"), true)]
@@ -891,10 +912,7 @@ fn mt_186_an_unreadable_update_policy_stops_no_other_change_and_can_be_repaired(
             world.database.set_policy_document(id, is_global, &quiet.to_string()).await;
         }
         world.database.make_policy_retry_due(&new).await;
-        let (_stop, stop) = tokio::sync::watch::channel(false);
-        run_recompile_sweep_once(&world.state().0, &stop).await.expect("a pass");
-        let (stored, made) = desk.stored_and_made(&new).await;
-        assert_eq!(stored, made, "it misses nothing");
+        let stored = desk.swept(&new).await;
         assert!(String::from_utf8(stored).expect("text").contains(strict.id.as_str()));
         for (id, is_global) in [(&broken.id, false), (set.policy.id.as_ref().expect("saved"), true)] {
             world.database.set_policy_document(id, is_global, later).await;
