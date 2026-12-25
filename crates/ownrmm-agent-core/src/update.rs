@@ -78,7 +78,8 @@ pub trait UpdateBackend: fmt::Debug {
     ///
     /// # Errors
     ///
-    /// The [`io::Error`].
+    /// [`io::ErrorKind::PermissionDenied`] if a policy or a security product did not allow the program to start, or another
+    /// [`io::Error`].
     fn start_self_check(&mut self) -> io::Result<()>;
 
     /// What the candidate printed, once it has ended well. `None` while it runs.
@@ -772,8 +773,10 @@ impl UpdateEngine {
         if !has_copies || !moment.is_quiet(false) || backend.installer_at_work() {
             return Work::Waiting { manifest, since_ms, has_copies };
         }
-        if backend.start_self_check().is_err() {
-            self.fail(driver, manifest.version, UpdateFailure::SelfCheck);
+        if let Err(error) = backend.start_self_check() {
+            let is_denied = error.kind() == io::ErrorKind::PermissionDenied;
+            let why = if is_denied { UpdateFailure::NotAllowed } else { UpdateFailure::SelfCheck };
+            self.fail(driver, manifest.version, why);
             return Work::Idle;
         }
         Work::Checking { manifest, since_ms, started_ms: now_ms }

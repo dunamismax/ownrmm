@@ -123,6 +123,8 @@ struct World {
     asked_to_start: usize,
     registered: Option<Order>,
     registration_stays: bool,
+    /// Windows does not allow the program of the recovery service to start.
+    copy_is_banned: bool,
     recovery_enabled: bool,
     installer_until_ms: u64,
     shuts_down_at_ms: Option<u64>,
@@ -301,6 +303,7 @@ impl Pc {
             asked_to_start: 0,
             registered: None,
             registration_stays: false,
+            copy_is_banned: false,
             recovery_enabled: false,
             installer_until_ms: 0,
             events: Vec::new(),
@@ -709,14 +712,14 @@ impl Place for Pc {
             world.registered.clone().map_or(Registration::Nothing, |order| Registration::There(Some(order)))
         })
     }
-    fn register(&mut self, order: &Order) -> bool {
+    fn register(&mut self, order: &Order) -> Result<(), UpdateFailure> {
         step(&self.world);
         self.change(|world| {
             if world.registration_stays || world.is_marked {
-                return false;
+                return Err(UpdateFailure::NotPrepared);
             }
             (world.registered, world.recovery_enabled) = (Some(order.clone()), true);
-            true
+            if world.copy_is_banned { Err(UpdateFailure::NotAllowed) } else { Ok(()) }
         })
     }
     fn start_recovery(&mut self) {
@@ -1820,6 +1823,18 @@ fn up_12_a_service_that_cannot_be_registered_ends_the_update_and_counts() {
     pc.assert_sound("never registered");
     assert_eq!(outcome(&pc), said("Failed", "not_prepared"));
     assert_eq!(pc.record().failed_swaps(), 1, "UP-7");
+}
+
+#[test]
+fn up_12_a_recovery_service_that_windows_does_not_allow_ends_the_update_before_the_swap() {
+    let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+    pc.change(|world| world.copy_is_banned = true);
+    pc.hand_over().expect("how it ended stands in the record");
+    assert_eq!(outcome(&pc), said("Failed", "not_allowed"));
+    assert_eq!(phase_of(&pc, hash_of(Code::Old)), Phase::NoUpdate);
+    pc.settle();
+    pc.assert_sound("a copy of the old program would not have started either");
+    assert_eq!((outcome(&pc), pc.record().barred()), (said("Failed", "not_allowed"), None));
 }
 
 #[test]

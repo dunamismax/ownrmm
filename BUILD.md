@@ -11,8 +11,8 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). |
-| **Next step** | **`P4.5d2 · Prove the rings on Windows` (Tracks A, O),** then `P4.6` in the owner's order, which waits for `P4.5` and the small `P4.6s3` (Q-163). `P3.2b5 · Install by name` is next in the line of `P3.2b`; it waits for Tracks P, D and S, which `P4.5d` has first. `P4.3b` (Tracks P, S, A) can follow once Tracks P and S are free. Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1a` and `P4.2a` each need both Track P and Track A. |
-| **In progress** | `P4.5d2` (Tracks A, O), since 2026-12-25. |
+| **Next step** | **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27), and the small `P4.6s3` (Q-163). `P4.6` follows both in the owner's order. `P4.5d3 · Show a rollout in the console` (Track W) is ready and comes before 1.0. `P3.2b5 · Install by name` (Tracks P, D, S, A, W) is next in the line of `P3.2b`. `P4.3b` (Tracks P, S, A) can follow once Tracks P and S are free. Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1a` and `P4.2a` each need both Track P and Track A. |
+| **In progress** | None. |
 | **Background run** | The runs of the commits that closed `P4.3b2` (the first with real terminals in the Windows job) and `P3.2b4`, and the one of `P4.5d1` and `P4.5d2`, which were pushed together. The last ones known to have passed, `51831861184` on `2d5a700` and `51834613568` on `d10a0de` (`P4.3b1`), passed in every job that they started. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). `P4.5` needs the owner's two release keys, made on a machine without a network (Q-9, Q-27). `P4.4d` needs the owner's Datto account, before their fleet moves. Windows builds are not code-signed (D-22), so nothing waits for a signing account any more. |
@@ -349,17 +349,12 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
   - [ ] Tested in its own lab session, with a failed enrollment and a replacement token, inspecting the same places as P4.4a for the token.
   - Note (from `P4.4`): a stand-in for the tool passed all of it, and the steps for Datto are written from its public help. Look at what Datto itself writes on the PC: its package folder, its log, and the job's output. One lab PC in the owner's Datto account is needed. It comes before the first PC of the owner's fleet is enrolled (`P6.4`).
 
-- [ ] **P4.5d2 · Prove the rings on Windows** · Track A, O · Depends on: P4.5d1 (closed)
-  - Spec: [self-update.md](docs/spec/self-update.md) (UP-9, UP-12, UP-33 to UP-41). Touches: lab, the agent's update.
-  - [ ] The new version must check in healthy before the old one is removed; if it does not, the agent goes back to the old version by itself. A test ships a build that cannot connect, and every test agent recovers (R-5).
-  - [ ] An update is tried on a PC with Smart App Control on, and the outcome says that the program was not allowed to start.
-
 - [ ] **P4.5d3 · Show a rollout in the console** · Track W · Depends on: P4.5d1 (closed)
   - Spec: [self-update.md](docs/spec/self-update.md), section 10a (UP-32 to UP-41) and UP-27; PR-209, PR-227; [multi-tenancy.md](docs/spec/multi-tenancy.md) (MT-190 to MT-194). Touches: `web/`.
   - [ ] A `super_admin` starts, pauses, goes on with and ends a rollout in the console, sees what holds the next ring up, and sets a PC aside. The page of a PC names a barred version, the reason and the cure, and says when its package has to be installed by hand (UP-27, PR-209, item 3).
   - Note (from `P4.5d1`): the API has all of it: `ownrmm_proto::api::rollouts`. It comes before 1.0 and does not hold `P4.5` up: until then a rollout is started with a request to the API.
 
-- [ ] **P4.5 · Signed self-update** · Track O, S · Depends on: P4.5d2, P4.4 (closed) · **Owner gate:** owner alone creates and uses the two production keys (Q-9, Q-27)
+- [ ] **P4.5 · Signed self-update** · Track O, S · Depends on: P4.5d2 (closed), P4.4 (closed) · **Owner gate:** owner alone creates and uses the two production keys (Q-9, Q-27)
   - Spec: [self-update.md](docs/spec/self-update.md) (section 13 names each step's rules); TM-14, TM-40, TM-42, TM-46, TM-55; PR-97 to PR-103, PR-130, PR-142, PR-149, PR-151; MT-95. Touches: docs/release-signing.md, release verification.
   - [ ] The key's creation, storage, backup and use are written in `docs/release-signing.md` and carried out by the owner.
   - [ ] The owner verifies that the build comes from the reviewed revision, compares it with an independent build before signing, and checks the SHA-256 of the final bytes against the exact manifest digest. Verify that actual release builds hold the Q-27 public keys and refuse development signatures. No production private key material enters this process.
@@ -627,6 +622,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-25 · Tracks A, O · Closed `P4.5d2 · Prove the rings on Windows`.** `P4.5` is next, and it needs the owner's two release keys.
+
+- On three real PCs, one in each ring, a release that cannot connect reached the canary alone. Every PC that got it was back on its old version by itself in about two minutes. A good release then went through all three rings, across a restart of the server ([lab matrix, section 30](docs/windows-lab-matrix.md)).
+- **Smart App Control judges each build anew.** It blocked the recovery service of one build and let the next one through. Nothing was replaced, because the recovery service starts before the swap. The outcome is now `not_allowed` in place of a vague `not_prepared`.
+- **Not proven:** waits of days, more than 50 real PCs, AppLocker, a scanner that blocks, and ARM. The last corrections were read by the coordinating session, not by an independent reader.
+- Gate, both parts together: on a Mac with PostgreSQL 18, on `0492cbe`: 2,054 Rust tests passed, 0 failed, 13 ignored; 327 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries and the generated types pass; `web/`: check, lint, test and build, 99 browser tests in Chromium, and 114 with a real server behind them. **Next:** `P4.5d3` and `P4.6s3`; `P4.5` waits for the owner.
+
 **2026-12-25 · Tracks P, D, S · Closed `P4.5d1 · Roll out ring by ring`, and split `P4.5d`.** No PC in use gets an update by it: no program that ships trusts a release key before `P4.5`.
 
 - A `super_admin` starts a rollout of one version for all tenants, with a fresh proof. The server writes every PC down with its ring, offers the version to at most 50 at once, canaries first, and opens the next ring only when every PC before it has passed. One PC that went back stops every offer until a person has looked at it (`UP-32` to `UP-41`, migration `0030`).
@@ -642,11 +644,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - An independent reader found no critical and 9 major faults; all are corrected and were looked at again. The last, minor corrections were tested and not read again.
 - The preview of a tag's end now says how many decisions about updates end with it.
 - Gate on a Mac, on a copy of `65cd622` with only this step's files: 2,012 workspace tests passed, 0 failed, 12 ignored; 325 of `ownrmm-proto` with all features; 219 web tests; in Chromium 99 without a server and 114 with the real server, 0 failed; clippy, the Windows clippy check, the workspace rules, the stored queries and `types.ts` pass. All five browsers ran before that on `d2b9fd6`, with 495 and 570 passed and 0 failed; nothing under `web/` has changed on `main` since. `Deploy: N/A`, until the server's next one. **Next:** `P3.2b5`, when its tracks are free.
-
-**2026-12-25 · Track A · Closed `P4.3b2 · Contain the terminal's processes`.** Nothing opens a terminal before `P4.3b`.
-
-- The agent can run `cmd` and PowerShell in a terminal, two at most, through ConPTY. Whatever ends one, in the middle of a flood too, every process of it is gone within milliseconds: a close, a limit of time, a stop, an announced sleep and a killed agent.
-- **Text that no program reads cannot fill a PC's memory.** Windows' console host keeps it without a limit, 88 MB for each MB on Windows 11. It may have 128 MB now.
-- The readings found 4 major faults. The worst was in a correction: deleting a terminal's folder would have followed a link and emptied what it names, as `SYSTEM`. It never left this Mac and the lab, and a test holds it now.
-- **Not proven:** a real sleep, and Windows 10 1809 as a client. Windows 10 and Server 2019 keep one handle for each terminal by themselves (raised `Q-205`). The last corrections were read by the coordinating session, not by an independent reader.
-- Gate on a Mac, on a copy of `d10a0de` with only this step's files: 2,012 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows check and the workspace rules pass. `Deploy: N/A`. **Next:** `P4.5d`; `P4.3b` when Tracks P and S are free.

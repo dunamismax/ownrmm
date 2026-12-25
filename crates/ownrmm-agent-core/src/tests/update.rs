@@ -631,6 +631,17 @@ fn up_9_a_candidate_that_does_not_fit_this_pc_is_never_handed_over() {
         assert_eq!(pc.record().barred(), None, "it never took over");
         assert_eq!(pc.updates().on_disk(), None);
     }
+    // The system does not start it, because of a policy or for another reason. The outcome tells the two apart.
+    for (kind, reason) in
+        [(std::io::ErrorKind::PermissionDenied, "not_allowed"), (std::io::ErrorKind::NotFound, "self_check")]
+    {
+        let mut pc = Pc::new();
+        pc.updates().not_started = Some(kind);
+        let said = pc.session(whole_way(offer(1, &release(6, FILE))));
+        assert_eq!(said.last(), Some(&status(6, UpdateState::Failed, Some(reason))));
+        assert_eq!((pc.record().barred(), pc.updates().on_disk()), (None, None));
+        assert!(pc.updates().handed_over.is_empty());
+    }
     // One that does not end is stopped after 30 seconds, and no job begins meanwhile.
     let mut pc = Pc::new();
     pc.updates().prints = None;

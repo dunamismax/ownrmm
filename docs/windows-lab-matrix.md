@@ -1183,3 +1183,32 @@ Real terminals through ConPTY, as `SYSTEM` in Session 0, with Defender on where 
 **Not tried:** a real sleep (`RT-49`), which no lab VM can do; the handler was called with Windows' numbers instead. Windows 10 1809 as a client. A terminal that a server opened, which is `P4.3b`.
 
 **State of the machines.** All but the build VM went back to their clean checkpoint and passed `check-clean`.
+
+## 30. A rollout ring by ring (`P4.5d2`, 2026-12-25)
+
+A real `ownrmm-server` with its own PostgreSQL, a release store and TLS 1.3 in front, and real agents as the installed service, enrolled over the network. The operator used the API with a fresh proof. All programs were lab builds that trust the development release key, and the manifests were signed with that key. Defender was on, and found nothing. The waiting time was 0 hours, so this says nothing about a wait of days.
+
+**A release that cannot connect (0.2.2), then a good one (0.3.0)**
+
+| Case | Rule | Windows 10 LTSC 21H2 (19044.7943) | Windows 10 Pro 22H2 (19045.6466) | Server 2019 (17763.9625) |
+| --- | --- | --- | --- | --- |
+| First rollout of 0.2.2: who is offered it | `UP-33`, `UP-36` | canary: offered at once after the server's 5 quiet minutes | standard: never offered | critical: never offered |
+| Back on 0.1.0 by itself, from the offer | `UP-17` to `UP-23` | 133 s, `timeout_connect` | not in this rollout | not in this rollout |
+| Second rollout of 0.2.2, all three as canaries | `UP-32`, `UP-41` | `rolled_back` from the start, never offered again. It stopped the rollout until a person set it aside | back after 107 s, `timeout_connect` | back after 105 s, `timeout_connect` |
+| Afterwards | `UP-24` | the old program, no recovery service left | the same | the same |
+| Rollout of 0.3.0 | `UP-33` | canary: installed 42 s after the offer | standard: offered only after the canary had passed; 65 s | critical: offered 8 s after the standard PC had passed; 46 s |
+
+The server was restarted twice in the middle: while the canary ran the release that cannot connect, and after the canary had 0.3.0 and before the next ring opened. Both times the rollout went on from what was stored, after the 5 quiet minutes (`UP-41`). No PC was offered a version that it had gone back from.
+
+**A program that Windows does not allow (`UP-9`, `UP-12`)**
+
+| What stands in the way | PC | What came of it |
+| --- | --- | --- |
+| An App Control policy that denies the candidate's hash | Windows 10 LTSC | The self-check did not start (event 3077). `failed` with `not_allowed` 22 s after the offer. The old agent had never stopped, and no other PC was offered the version |
+| Smart App Control on, first build | Windows 11 Pro 26H2 (26300.10253) | The installed agent ran on after a restart and the candidate's self-check ran, but Windows did not start the recovery service, a copy of the installed program (events 7000 and 3077). Nothing was swapped. The reason was still `not_prepared`, which was corrected |
+| Smart App Control on, second build, after the correction | Windows 11 Pro, freshly restored | It let everything run: installed 50 s after the offer. Its verdict differs from build to build |
+| An App Control policy that denies only the path of the recovery program, after the correction | Windows 10 LTSC, freshly restored | `failed` with `not_allowed` 54 s after the offer (events 7000 and 3077). The old agent ran on, and no recovery service was left |
+
+**Not tried:** a waiting time of hours or days on real PCs, more PCs than places (both are tested with simulated PCs), AppLocker, a virus scanner that blocks the program, and Windows on ARM.
+
+**State of the machines.** All four disposable VMs are back on their clean checkpoint, and each passed `check-clean`.

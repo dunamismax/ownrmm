@@ -2555,6 +2555,8 @@ pub struct SimulatedUpdates {
     pub unreadable_here: Vec<String>,
     /// How often a candidate was started for its self-check.
     pub self_checks: usize,
+    /// Why the system does not start a candidate.
+    pub not_started: Option<std::io::ErrorKind>,
     /// How often one was stopped.
     pub stopped: usize,
     /// What became of the two copies. `None`: they are still made.
@@ -2656,7 +2658,7 @@ impl UpdateBackend for SimulatedUpdates {
 
     fn start_self_check(&mut self) -> std::io::Result<()> {
         self.self_checks += 1;
-        Ok(())
+        self.not_started.map_or(Ok(()), |kind| Err(kind.into()))
     }
 
     fn poll_self_check(&mut self) -> Option<std::io::Result<Vec<u8>>> {

@@ -102,15 +102,17 @@ pub fn hand_over(
     };
     transaction.write(place.updates(), place.rng()).map_err(of_disk)?;
     let order = transaction.order();
-    if !place.register(&order) && place.end_recovery() {
+    if let Err(why) = place.register(&order)
+        && place.end_recovery()
+    {
         // Windows may have started it a moment later all the same. Then the update goes on.
         match Transaction::read(place.updates()) {
             Ok(Some(now)) if now.state != TransactionState::Prepared => {
-                place.register(&order);
+                let _ = place.register(&order);
             }
             _ => {
                 let mut kept = transaction.record;
-                kept.end(&order.transaction, order.version, Outcome::Failed(UpdateFailure::NotPrepared));
+                kept.end(&order.transaction, order.version, Outcome::Failed(why));
                 if save(place, &kept) && place.deregister() {
                     let _ = place.updates().remove_file(TRANSACTION_FILE);
                 }
@@ -373,7 +375,7 @@ fn hand_back(
             return false;
         }
     }
-    let is_registered = place.register(order);
+    let is_registered = place.register(order).is_ok();
     // The new one has its 10 minutes too.
     place.give_sign_of_life();
     is_registered

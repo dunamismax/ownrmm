@@ -124,5 +124,5 @@ A warning that the file is unknown is true: it says nothing about good or bad. *
 
 **Turn no protection off, and make no exclusion for OwnRMM,** neither for the file, nor for its folder, nor for its process. The agent never does so itself (DF-4). An exclusion would cover whatever somebody else puts there later, and the agent runs as `SYSTEM`.
 
-- **Smart App Control has no exception for a single program** ([Microsoft](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)). If it blocks the agent on a PC, OwnRMM does not run there.
+- **Smart App Control has no exception for a single program** ([Microsoft](https://support.microsoft.com/en-us/windows/smart-app-control-frequently-asked-questions-285ea03d-fa88-4d56-882e-6698afdb7003)). If it blocks the agent on a PC, OwnRMM does not run there. It can also block an update alone: then the agent keeps its version, goes on working, and reports `not_allowed`. An App Control policy or AppLocker can do the same, and there an administrator can allow the new version.
 - **If your organisation allows programs by a list** (App Control for Business, AppLocker), a rule for this package's and this program's SHA-256 is the narrow way. Each new version needs a new one. There is no publisher that a rule could name.

@@ -29,7 +29,14 @@ use ownrmm_agent_core::update::{
 use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
 use ownrmm_proto::manifest::{ReleaseManifest, trusted_release_keys};
 use ownrmm_proto::update::{Phase, SELF_CHECK_BYTES, SelfCheckAnswer, UpdateFailure, UpdateRecord};
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GetLastError};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DISABLED_BY_POLICY, ERROR_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY, ERROR_FILE_NOT_FOUND,
+    ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE, ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE, ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE, ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE,
+    ERROR_VIRUS_DELETED, ERROR_VIRUS_INFECTED, GetLastError,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetDiskFreeSpaceExW, SYNCHRONIZE,
 };
@@ -294,7 +301,8 @@ impl UpdateBackend for WindowsUpdates {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
+            .spawn()
+            .map_err(name_a_ban)?;
         let printed = child.stdout.take().map(|stdout| {
             thread::spawn(move || {
                 let mut printed = Vec::new();
@@ -477,6 +485,29 @@ pub fn new_record(service_name: &str, state_dir: Option<&Path>, retired_keys: Ve
     )
 }
 
+/// The ways in which Windows says that a program may not run here: a software restriction policy or AppLocker, App Control
+/// and Smart App Control, and a virus scanner. Rust has a name for a plain `ERROR_ACCESS_DENIED` alone.
+const BANS: [u32; 12] = [
+    ERROR_ACCESS_DISABLED_BY_POLICY,
+    ERROR_ACCESS_DISABLED_NO_SAFER_UI_BY_POLICY,
+    ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_DANGEROUS_EXT,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE,
+    ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE,
+    ERROR_VIRUS_INFECTED,
+    ERROR_VIRUS_DELETED,
+];
+
+/// Gives such a way the kind [`io::ErrorKind::PermissionDenied`].
+pub(super) fn name_a_ban(error: io::Error) -> io::Error {
+    let code = error.raw_os_error().and_then(|code| u32::try_from(code).ok());
+    if code.is_some_and(|code| BANS.contains(&code)) { io::ErrorKind::PermissionDenied.into() } else { error }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -490,6 +521,19 @@ mod tests {
     use super::super::own_folder;
     use super::super::tests::handle_activity_shared;
     use super::*;
+
+    #[test]
+    fn up_9_a_program_that_windows_does_not_allow_has_a_name_of_its_own() {
+        let kind = |code: u32| name_a_ban(io::Error::from_raw_os_error(code as i32)).kind();
+        // Smart App Control and App Control, AppLocker, a virus scanner, and a plain refusal.
+        for code in [4551, 4556, 1260, 225, 5] {
+            assert_eq!(kind(code), io::ErrorKind::PermissionDenied, "{code}");
+        }
+        // The file is gone, or is no program for this PC.
+        for code in [2, 193, 216] {
+            assert_ne!(kind(code), io::ErrorKind::PermissionDenied, "{code}");
+        }
+    }
 
     /// A program folder of its own, where users cannot make one, and the update folder beside it. Both are gone afterwards.
     struct Place(PathBuf);

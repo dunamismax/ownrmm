@@ -144,6 +144,8 @@ pub enum UpdateFailure {
     HashMismatch,
     /// The candidate did not pass its self-check (`UP-9`).
     SelfCheck,
+    /// Windows, or a security product on it, did not allow the candidate to start for its self-check (`UP-9`).
+    NotAllowed,
     /// Something could not be laid ready (`UP-10` to `UP-12`, `UP-14`).
     NotPrepared,
     /// There was no moment without a job for 6 hours (`UP-13`).
@@ -162,11 +164,12 @@ pub enum UpdateFailure {
 
 impl UpdateFailure {
     /// Every one.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Download,
         Self::SizeMismatch,
         Self::HashMismatch,
         Self::SelfCheck,
+        Self::NotAllowed,
         Self::NotPrepared,
         Self::NeverIdle,
         Self::DiskFull,
@@ -184,6 +187,7 @@ impl UpdateFailure {
             Self::SizeMismatch => "size_mismatch",
             Self::HashMismatch => "hash_mismatch",
             Self::SelfCheck => "self_check",
+            Self::NotAllowed => "not_allowed",
             Self::NotPrepared => "not_prepared",
             Self::NeverIdle => "never_idle",
             Self::DiskFull => "disk_full",

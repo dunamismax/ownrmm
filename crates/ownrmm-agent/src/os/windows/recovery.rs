@@ -8,7 +8,7 @@
 
 use std::ffi::c_void;
 use std::fs;
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,6 +23,7 @@ use ownrmm_agent_core::update::recovery::{
 };
 use ownrmm_agent_core::update::transaction::{CANDIDATE_FILE, OWN_FILE, Order, Process, SECOND_FILE};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
+use ownrmm_proto::update::UpdateFailure;
 use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND,
     ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SUCCESS,
@@ -317,14 +318,20 @@ impl Service {
         }
     }
 
-    /// Asks Windows to start it. Answers whether it runs or begins to.
-    fn start(&self) -> bool {
+    /// Asks Windows to start it.
+    ///
+    /// # Errors
+    ///
+    /// Why it does not run and does not begin to: [`io::ErrorKind::PermissionDenied`] if Windows does not allow its program.
+    fn start(&self) -> io::Result<()> {
         // SAFETY: the handle may start the service. There are no arguments.
         let started = unsafe { StartServiceW(self.handle.raw(), 0, ptr::null()) } != 0;
         // Windows also says that a service runs already while it is stopping, and does not start it afterwards (`W-13`).
-        started
-            || (last_error() == ERROR_SERVICE_ALREADY_RUNNING
-                && self.status().is_ok_and(|status| status.dwCurrentState != SERVICE_STOP_PENDING))
+        let code = last_error();
+        let runs = started
+            || (code == ERROR_SERVICE_ALREADY_RUNNING
+                && self.status().is_ok_and(|status| status.dwCurrentState != SERVICE_STOP_PENDING));
+        if runs { Ok(()) } else { Err(super::update::name_a_ban(io::Error::from_raw_os_error(code as i32))) }
     }
 }
 
@@ -668,7 +675,7 @@ impl Place for WindowsPlace {
     }
 
     fn start_agent(&mut self) -> bool {
-        open_service(&self.service, SERVICE_START | SERVICE_QUERY_STATUS).is_ok_and(|service| service.start())
+        open_service(&self.service, SERVICE_START | SERVICE_QUERY_STATUS).is_ok_and(|service| service.start().is_ok())
     }
 
     fn enable_agent(&mut self, enabled: bool) -> bool {
@@ -742,17 +749,17 @@ impl Place for WindowsPlace {
         )
     }
 
-    fn register(&mut self, order: &Order) -> bool {
+    fn register(&mut self, order: &Order) -> Result<(), UpdateFailure> {
         let folder = self.updates.root().to_str().unwrap_or_default();
-        let Ok(line) = self.command(order).format(folder) else { return false };
-        let Ok(line_wide) = to_wide_null(&line) else { return false };
+        let Ok(line) = self.command(order).format(folder) else { return Err(UpdateFailure::NotPrepared) };
+        let Ok(line_wide) = to_wide_null(&line) else { return Err(UpdateFailure::NotPrepared) };
         let service = match open_service(&self.recovery(), SERVICE_ALL_ACCESS) {
             Ok(service) => service,
             Err(ERROR_SERVICE_DOES_NOT_EXIST) => match self.create(&line_wide) {
                 Ok(service) => service,
-                Err(_) => return false,
+                Err(_) => return Err(UpdateFailure::NotPrepared),
             },
-            Err(_) => return false,
+            Err(_) => return Err(UpdateFailure::NotPrepared),
         };
         let is_ready = Self::configure(&service)
             && service.change(SERVICE_AUTO_START, Some(&line_wide))
@@ -760,7 +767,13 @@ impl Place for WindowsPlace {
                 .config()
                 .is_ok_and(|(registered, start_type)| registered == line && start_type == SERVICE_AUTO_START);
         flush_services();
-        is_ready && service.start()
+        if !is_ready {
+            return Err(UpdateFailure::NotPrepared);
+        }
+        service.start().map_err(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied => UpdateFailure::NotAllowed,
+            _ => UpdateFailure::NotPrepared,
+        })
     }
 
     fn start_recovery(&mut self) {
@@ -776,7 +789,7 @@ impl Place for WindowsPlace {
                 && service.status().is_ok_and(|status| status.dwCurrentState == SERVICE_STOPPED)
                 && service.config().is_ok_and(|(_, start_type)| start_type == SERVICE_AUTO_START)
             {
-                service.start();
+                let _ = service.start();
             }
             ASKING.store(false, Ordering::SeqCst);
         });
@@ -935,7 +948,7 @@ fn recover(command: &RecoveryCommand, signal: Arc<ServiceSignal>) -> Result<End,
         if [command.order.predecessor, command.order.candidate].iter().any(|good| hash == Hashed::Is(*good))
             && let Ok(service) = open_service(&command.service, SERVICE_START | SERVICE_QUERY_STATUS)
         {
-            service.start();
+            let _ = service.start();
         }
     })?;
     Ok(run_recovery(&mut place, &command.order))
@@ -1086,7 +1099,7 @@ mod tests {
         assert_eq!(pc.place.registration(), Registration::Nothing);
         assert!(pc.place.end_recovery() && pc.place.deregister(), "nothing is there to end or to delete");
         // There is no program to start, so it is registered and does not run.
-        assert!(!pc.place.register(&order));
+        assert!(pc.place.register(&order).is_err());
         assert_eq!(pc.place.registration(), Registration::There(Some(order.clone())));
         let service = open_service(&pc.place.recovery(), SERVICE_ALL_ACCESS).expect("open");
         assert_eq!(service.config().expect("asked").1, SERVICE_AUTO_START, "it starts with Windows");
@@ -1103,7 +1116,7 @@ mod tests {
         assert!(service.change(SERVICE_NO_CHANGE, Some(&odd)));
         drop(service);
         assert_eq!(pc.place.registration(), Registration::There(None));
-        assert!(!pc.place.register(&order), "an entry that is there is changed and not made anew");
+        assert!(pc.place.register(&order).is_err(), "an entry that is there is changed and not made anew");
         assert_eq!(pc.place.registration(), Registration::There(Some(order)));
         assert!(pc.place.deregister());
         assert_eq!(pc.place.registration(), Registration::Nothing);
@@ -1146,7 +1159,7 @@ mod tests {
             };
             assert_eq!(code, windows_sys::Win32::Foundation::ERROR_CHILD_MUST_BE_VOLATILE, "{key}");
         }
-        pc.place.register(&order);
+        let _ = pc.place.register(&order);
         assert!(pc.place.deregister());
         assert!(!pc.place.has_boot_mark(&order.transaction), "both go with the registration");
         assert_eq!(pc.place.last_sign_of_life(), None);
@@ -1177,7 +1190,7 @@ mod tests {
         };
         transaction.write(pc.place.updates(), &OsRandom).expect("written");
         pc.lay(SECOND_FILE, b"old");
-        pc.place.register(&order);
+        let _ = pc.place.register(&order);
         assert_eq!((phase_of(&pc.place, old), phase_of(&pc.place, new)), (Phase::Beside, Phase::Probation));
         assert!(!clean_up(&mut pc.place, new));
         let since_ms = pc.place.awake_ms();

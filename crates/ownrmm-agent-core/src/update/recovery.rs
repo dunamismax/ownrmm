@@ -192,8 +192,12 @@ pub trait Place: fmt::Debug {
     fn make_boot_mark(&mut self, id: &Id) -> bool;
     /// What is registered as the recovery service.
     fn registration(&self) -> Registration;
-    /// Registers the recovery service with this command line, enabled, and starts it. Answers whether that worked.
-    fn register(&mut self, order: &Order) -> bool;
+    /// Registers the recovery service with this command line, enabled, and starts it.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateFailure::NotAllowed`] if Windows does not allow its program to start, or [`UpdateFailure::NotPrepared`].
+    fn register(&mut self, order: &Order) -> Result<(), UpdateFailure>;
     /// Starts the recovery service if it is registered, enabled and does not run (`UP-24`).
     fn start_recovery(&mut self);
     /// Disables the recovery service and ends its process. Answers whether it does not run any more.

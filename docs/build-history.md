@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.5d2`)
+
+**2026-12-25 · Track A · Closed `P4.3b2 · Contain the terminal's processes`.** Nothing opens a terminal before `P4.3b`.
+
+- The agent can run `cmd` and PowerShell in a terminal, two at most, through ConPTY. Whatever ends one, in the middle of a flood too, every process of it is gone within milliseconds: a close, a limit of time, a stop, an announced sleep and a killed agent.
+- **Text that no program reads cannot fill a PC's memory.** Windows' console host keeps it without a limit, 88 MB for each MB on Windows 11. It may have 128 MB now.
+- The readings found 4 major faults. The worst was in a correction: deleting a terminal's folder would have followed a link and emptied what it names, as `SYSTEM`. It never left this Mac and the lab, and a test holds it now.
+- **Not proven:** a real sleep, and Windows 10 1809 as a client. Windows 10 and Server 2019 keep one handle for each terminal by themselves (raised `Q-205`). The last corrections were read by the coordinating session, not by an independent reader.
+- Gate on a Mac, on a copy of `d10a0de` with only this step's files: 2,012 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows check and the workspace rules pass. `Deploy: N/A`. **Next:** `P4.5d`; `P4.3b` when Tracks P and S are free.
+
+## `P4.5d2` closed on 2026-12-25
+
+- [x] **P4.5d2 · Prove the rings on Windows** · Track A, O · Depends on: P4.5d1 (closed)
+  - Spec: [self-update.md](spec/self-update.md) (UP-9, UP-12, UP-33 to UP-41). Touches: lab, the agent's update.
+  - [x] The new version must check in healthy before the old one is removed; if it does not, the agent goes back to the old version by itself. A test ships a build that cannot connect, and every test agent recovers (R-5).
+  - [x] An update is tried on a PC with Smart App Control on, and the outcome says that the program was not allowed to start.
+  - Evidence for the first criterion: 2026-12-25, a real server and the real agent as a service on Windows 10 LTSC 21H2, Windows 10 Pro 22H2 and Server 2019, one in each ring, with Defender on. A release that cannot connect was offered to the canary alone, and the other rings stayed closed. The other two got it in a second rollout. Each of the three was back on its old version by itself, 105 to 133 s after the offer. The next release went through all three rings in order, across a restart of the server ([lab matrix, section 30](windows-lab-matrix.md)).
+  - Evidence for the second: Smart App Control on Windows 11 Pro 26H2 kept the recovery service of one build from starting, before anything was replaced, and let the next build through. The outcome says `not_allowed` since then, proven with two App Control policies on Windows 10 LTSC, one for the candidate and one for the recovery service (UP-9, UP-12, W-16).
+  - Evidence: the native tests of the update and the recovery on Windows 11 LTSC 24H2: as `SYSTEM` all 23 passed. As an administrator over SSH 21 passed, and the two that need the data protection key of a real logon failed.
+  - Evidence: gate, together with `P4.5d1`: on a Mac with PostgreSQL 18, on `0492cbe`: 2,054 Rust tests passed, 0 failed, 13 ignored; 327 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries and the generated types pass; `web/`: check, lint, test and build, 99 browser tests in Chromium, and 114 with a real server behind them.
+  - **Not proven:** waits of hours or days and more than 50 PCs on real PCs, AppLocker, a virus scanner that blocks the program, and Windows on ARM. The lab agents were built from `2d5a700`, before `P4.3b1`. The corrections of this step were read by the coordinating session, not by an independent reader.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.5d1`)
 
 **2026-12-25 · Track A · Closed `P4.3b1 · Keep the agent's loop free`,** the first of three parts of `P4.3b`. No PC in use runs it yet.
