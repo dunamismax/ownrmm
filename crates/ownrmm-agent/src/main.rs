@@ -1342,6 +1342,12 @@ impl EventLog for StderrEventLog {
             LogEvent::PatchScanStuck => {
                 eprintln!("{{\"event\":\"patch_scan_stuck\"}}");
             }
+            LogEvent::Notice { state, people, shown, agreed, snoozes_used, fault } => {
+                eprintln!(
+                    "{{\"event\":\"notice\",\"state\":\"{state}\",\"people\":{people},\"shown\":{shown},\"agreed\":{agreed},\"snoozes_used\":{snoozes_used},\"fault\":\"{}\"}}",
+                    fault.unwrap_or("none")
+                );
+            }
             LogEvent::PatchReportDelivered { sequence, duplicate } => {
                 eprintln!("{{\"event\":\"patch_report_delivered\",\"sequence\":{sequence},\"duplicate\":{duplicate}}}");
             }
@@ -1953,6 +1959,12 @@ fn main() -> ExitCode {
     {
         return os::run_msi_step(os::msi_setup::parse_step(rest), AGENT_VERSION)
             .map_or_else(ExitCode::from, |()| ExitCode::SUCCESS);
+    }
+    // The notice before a restart, in a user's session (`WU-84`). It comes before anything else, and reads nothing but this.
+    if let Some((first, rest)) = args.split_first()
+        && first == "notice"
+    {
+        return if os::run_notice(rest) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
     match parse_args(args) {
         Ok(Command::Probe) => run_probe(),

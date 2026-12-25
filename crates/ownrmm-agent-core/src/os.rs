@@ -29,6 +29,7 @@ use ownrmm_proto::update::Phase;
 
 use crate::clock::{MonotonicClock, RandomSource, WallClock};
 use crate::defender::{DefenderObservationSnapshot, RawDefenderPreferences, RawDefenderStatus};
+use crate::notice::NoticeBackend;
 use crate::patch::PatchBackend;
 use crate::retry::{ConnectionEnding, DeferralReason, MeteredState};
 use crate::store::{SpooledOutputChunk, VerifiedPolicy};
@@ -793,6 +794,21 @@ pub enum LogEvent {
     },
     /// A scan neither ended nor stopped when it was cancelled (`WU-28`).
     PatchScanStuck,
+    /// How the notices before a restart stand (`WU-133`). Names nobody, and nothing that a user's process sent.
+    Notice {
+        /// The state's name.
+        state: &'static str,
+        /// How many people are signed in.
+        people: usize,
+        /// How many of them see the notice.
+        shown: usize,
+        /// How many agreed to a restart now.
+        agreed: usize,
+        /// The snoozes used so far.
+        snoozes_used: u32,
+        /// Why somebody has no notice (`WU-90`).
+        fault: Option<&'static str>,
+    },
     /// What was said to the server about an update of the agent (`PR-102`). The reason is from a fixed list.
     Update(UpdateStatus),
     /// The candidate of an update cannot read this file of the state folder (`UP-9`).
@@ -1096,6 +1112,18 @@ pub trait AgentDriver: fmt::Debug {
     /// The operating system's update interface (`P3.1b`). `None` where there is none, and then nothing is
     /// scanned and nothing reported (`WU-1`).
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
+        None
+    }
+
+    /// What shows a notice to whoever is signed in (`WU-84`). `None` where there is nothing that can.
+    fn notice_backend(&mut self) -> Option<&mut dyn NoticeBackend> {
+        None
+    }
+
+    /// The notice that a person at a lab machine asks for, in a build made for that (`WU-136`). A shipped agent does not
+    /// have this function.
+    #[cfg(any(test, feature = "lab-install"))]
+    fn lab_notice(&mut self) -> Option<crate::notice::NoticeOrder> {
         None
     }
 

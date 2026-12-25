@@ -1098,3 +1098,46 @@ Afterwards the stand-in's job ran again on Windows 10 and 11 with this agent and
 - A policy that lets only signed scripts run, and an App Control policy of an organisation.
 - A download from a public address, which may have a reputation of its own.
 - ARM64. CI runs the cases there.
+
+---
+
+## 27. The notice before a restart (`P3.2c`, 2026-12-25)
+
+A build with `lab-install`, installed as the service, showed the notice that a file asked for. It restarts nothing (`WU-136`). Two people were signed in: the VM's own user, and a throwaway standard user. The attacks ran as that standard user, from a program that opened the notice's process with every right. Defender was on. After each case the log said what the service made of it, no process of a notice was left, and the service ran on with the same number of handles (Windows 10: 233 to 245 while a notice was open and 231 to 237 after it; Server 2019: 187 to 192 and 179 to 184; Windows 11: 246 to 259 and 244 to 251).
+
+| Case | Rule | Windows 10 LTSC 21H2 (19044.7943) | Server 2019 (17763.9625) | Windows 11 Pro 26H2 (26300.10253) |
+| --- | --- | --- | --- | --- |
+| Two people, each with a notice in their own session; nobody has the keyboard taken away | `WU-84`, `WU-85`, `WU-132` | yes | yes, both active at once | yes |
+| The process has one pipe handle, with access `0x2`; no standard handles, no handle of the service, no child process | `WU-85`, `WU-130` | yes | the same | as on Windows 10 |
+| The process has one privilege, `SeChangeNotifyPrivilege`, also for the built-in Administrator, and runs in a job | `WU-85` | not looked at | yes | yes, for a standard user and an administrator |
+| What the handle allows | `WU-130` | write only. Read, look, change of mode, more rights and a new access list each refused, error 5 (a probe that hands over a pipe in the same way; the native test asks the agent's own pipe the same on Windows 11) | access `0x2`; more rights refused, error 5 | access `0x2`; more rights refused, error 5 |
+| A message of an unknown kind; one byte; the wrong identifier | `WU-88` | `malformed`, both notices withdrawn | the same | as on Windows 10 |
+| 50 MB in one write; good messages without end | `WU-88` | `malformed`; the write ended with error 109, the flood with its 12th message and error 232 | the same | as on Windows 10 |
+| Killed, while another program keeps a copy of the handle | `WU-88`, `WU-90` | `ended`; the copy was dead afterwards (error 232) | the same | as on Windows 10 |
+| The handle taken out of the process and closed | `WU-90` | `ended` | the same | as on Windows 10 |
+| Frozen from its first moment | `WU-87` | `not_shown` after 32 s | `not_shown` after 31 s | `not_shown` after 31 s |
+| Frozen after it was shown | `WU-135` | counts as shown | the same | as on Windows 10 |
+| `WM_CLOSE` and the close command | `WU-132` | nothing happens | the same | as on Windows 10 |
+| A click in the first 1.5 s | `WU-132` | the button is off | the same | as on Windows 10 |
+| One agrees; then both; then an answer after the end | `WU-76`, `WU-89` | goes on; over; error 232 | the same | as on Windows 10 |
+| One agrees, the other snoozes | `WU-76` | snoozed for both | the same | as on Windows 10 |
+| No snooze left, and one is forged | `WU-89` | no button; dropped | the same | as on Windows 10 |
+| The time runs out | `WU-76` | after 20 of 20 s | the same | as on Windows 10 |
+| Somebody disconnected, `away_sessions` at `wait` | `WU-77` | nobody has a notice | one locked during the notice: everybody's is withdrawn | as on Windows 10 |
+| One disconnected and one locked, `after_notice` | `WU-77` | both have one | one active and one locked: both have one | as on Windows 10 |
+| Nobody signed in, the sign-in screen up | `WU-131` | nothing is started | the same | as on Windows 10 |
+| Somebody signs in during a notice | `WU-78` | everybody has a new one after 6 s | everybody has a new one | everybody has a new one |
+| Somebody signs out during a notice | `WU-90` | no failure, the other's goes on | the same | as on Windows 10 |
+| The service is killed | `WU-85` | no notice is left after 0.4 s | the same | as on Windows 10 |
+| Notice mode as `SYSTEM`; as the user, without the service | `WU-84` | ends at once; ends after 10 s, no window | not tried | ends at once; ends after 11 s, no window |
+| A text that imitates a security alert, with reversed letters, stacked marks and a link | `WU-132` | plain text in its frame, nothing else moved | not tried | plain text in its frame, nothing else moved |
+
+A notice that was made small came back when a minute was left, without taking the keyboard (all three). On Windows 10 and Windows 11 a snooze of 15 minutes ended after 15 minutes, and the next notice offered none (`WU-74`).
+
+**What Windows says of a session.** `WTSINFOEX` said *unlocked* for an active session, *locked* after `LockWorkStation`, *locked* for a disconnected one, and *unlocked* again once it was back at the console. That was so on Windows 10 and Windows 11; on Server 2019 only the active and the locked session were looked at. At the sign-in screen `WTSQueryUserToken` answered `ERROR_NO_TOKEN` with no user name. Asked every few milliseconds during a sign-in, the name and the token came together.
+
+**Seen and not solved.** Windows' first sign-in page (*Choose privacy settings*) covers every window, and the notice too. So does the Start menu while it is open, which Windows 11 opens by itself at a user's first sign-in (Q-195).
+
+**Beside it,** the four native tests of the notice passed on Windows 11 Enterprise LTSC (26100.10253), among them a user who takes a half-finished write back while the service reads (`WU-88`).
+
+**State of the machines.** Each run began from the older checkpoint that has somebody signed in to Windows, because a notice needs a person. Afterwards each of the three went back to the newest clean checkpoint and passed `check-clean`.

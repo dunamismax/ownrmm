@@ -13,6 +13,7 @@ mod defender_observe;
 mod event_log_delivery;
 mod inventory_delivery;
 mod journal_and_grant;
+mod notice;
 mod offline_policy;
 mod patch;
 mod patch_work;

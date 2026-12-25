@@ -16,6 +16,8 @@ pub mod inventory_net_accounts;
 pub mod inventory_readiness;
 pub mod inventory_software_services;
 pub mod msi;
+mod notice;
+mod notice_window;
 pub mod own_folder;
 pub mod process;
 pub mod recovery;
@@ -30,6 +32,8 @@ pub mod update;
 pub mod verify_inventory;
 pub mod wmi;
 pub mod wua;
+
+pub use notice_window::run as run_notice;
 #[cfg(feature = "lab-install")]
 mod wua_work;
 

@@ -55,6 +55,7 @@ use crate::inventory::{
 };
 use crate::jobs::JobEngine;
 use crate::journal::{KeptSignature, orphaned_statements};
+use crate::notice::{NoticeEngine, NoticeOrder};
 use crate::os::{AgentDriver, KeySlot, LogEvent};
 use crate::patch::{PatchEngine, PatchInputs, PatchPermission, PatchSessionCtx, PatchTiming};
 use crate::policy_engine::{
@@ -847,6 +848,7 @@ pub struct AgentLoop<H = JobEngine> {
     event_log_engine: EventLogEngine,
     remote_access_engine: RemoteAccessEngine,
     patch_engine: PatchEngine,
+    notices: NoticeEngine,
     pending_remote_uninstall: Option<PendingRemoteUninstall>,
     trust: TrustKeeper,
     updates: UpdateEngine,
@@ -980,6 +982,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             event_log_engine: EventLogEngine::new(),
             remote_access_engine: RemoteAccessEngine::new(),
             patch_engine,
+            notices: NoticeEngine::new(),
             pending_remote_uninstall: None,
             trust,
             updates,
@@ -1095,7 +1098,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let now = driver.mono_clock().now_ms();
         let at_work = self.job_handler.is_busy_for_update()
             || self.patch_engine.holds_machine()
-            || self.pending_remote_uninstall.is_some();
+            || self.pending_remote_uninstall.is_some()
+            || NoticeEngine::is_open(driver);
         let moment = Moment {
             at_work,
             connected: transport.is_some(),
@@ -1211,6 +1215,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             // `WU-39`: one operation that changes the machine at a time.
             self.job_handler.hold_starts(self.machine_is_held());
         }
+    }
+
+    /// Goes on with the notices before a restart (`WU-84` to `WU-91`). Never waits, and restarts nothing.
+    pub(crate) fn tick_notices(&mut self, driver: &mut dyn AgentDriver) {
+        // `WU-136`: no policy asks for one yet, so outside a lab build this is always `None`.
+        let order = NoticeOrder::from_policy(self.store.policy());
+        #[cfg(any(test, feature = "lab-install"))]
+        let order = order.or_else(|| driver.lab_notice());
+        // `WU-134`: a notice runs the program that an update is about to exchange.
+        let is_held = self.updates.holds_work() || self.updates.phase().on_probation();
+        self.notices.tick(driver, order, is_held);
     }
 
     /// Executes one local policy enforcement tick (offline) without opening a network channel (`P2.4b`).
@@ -1503,6 +1518,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             self.poll_inventory_offline(driver);
             self.maybe_enforce_policy(driver, false);
             self.tick_patch(driver);
+            self.tick_notices(driver);
             self.tick_update(driver, None, None);
             let now = driver.mono_clock().now_ms();
             if now >= target {
@@ -1537,6 +1553,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             {
                 let wake = self.patch_engine.next_wake_mono_ms(now, false, &self.config.patch);
                 slice = slice.min(wake.saturating_sub(now).max(1));
+            }
+            if let Some(notice_ms) = self.notices.looks_again_in() {
+                slice = slice.min(notice_ms);
             }
             if let Some(update_ms) = self.updates.looks_again_in(self.config.poll_slice_ms) {
                 slice = slice.min(update_ms.max(1));
@@ -2242,6 +2261,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
             // Scan for updates on schedule and send what changed (`WU-18`, `WU-98`, `PR-191` to `PR-193`).
             self.tick_patch(driver);
+            self.tick_notices(driver);
             self.tick_update(driver, Some(&mut *transport), acknowledged_ms);
             if has_update
                 && let Err(err) =

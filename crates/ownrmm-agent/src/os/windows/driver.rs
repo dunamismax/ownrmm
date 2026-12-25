@@ -19,6 +19,7 @@ use std::thread;
 
 use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, RandomSource, SystemWallClock, WallClock};
 use ownrmm_agent_core::defender::DefenderObservationSnapshot;
+use ownrmm_agent_core::notice::{NoticeBackend, NoticeThread};
 use ownrmm_agent_core::os::{
     AgentDriver, DefenderBackend, EnforcementReport, EventLog, HostTelemetry, KeyCustody, LogEvent, PolicyCacheCustody,
     ProcessRunner, Storage, StorageError,
@@ -527,6 +528,10 @@ impl EventLog for ServiceFileEventLog {
                 format!("{{\"ts_ms\":{ts},\"event\":\"update_record_unreadable\"}}\n")
             }
             LogEvent::PatchScanStuck => format!("{{\"ts_ms\":{ts},\"event\":\"patch_scan_stuck\"}}\n"),
+            LogEvent::Notice { state, people, shown, agreed, snoozes_used, fault } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"notice\",\"state\":\"{state}\",\"people\":{people},\"shown\":{shown},\"agreed\":{agreed},\"snoozes_used\":{snoozes_used},\"fault\":\"{}\"}}\n",
+                fault.unwrap_or("none")
+            ),
             LogEvent::PatchReportDelivered { sequence, duplicate } => format!(
                 "{{\"ts_ms\":{ts},\"event\":\"patch_report_delivered\",\"sequence\":{sequence},\"duplicate\":{duplicate}}}\n"
             ),
@@ -677,6 +682,7 @@ pub struct WindowsAgentDriver {
     inventory_worker: Option<InventoryWorker>,
     defender: super::defender::WindowsDefenderBackend,
     updates: super::wua::WuaBackend,
+    notices: NoticeThread<super::notice::WindowsDesk>,
     /// The slot of `lab-install.json`, and when this process first saw it.
     #[cfg(feature = "lab-install")]
     lab_slot: Option<(u64, u64)>,
@@ -742,6 +748,7 @@ impl WindowsAgentDriver {
             inventory_worker: None,
             defender: super::defender::WindowsDefenderBackend,
             updates: super::wua::WuaBackend::default(),
+            notices: NoticeThread::new(super::notice::WindowsDesk::new),
             #[cfg(feature = "lab-install")]
             lab_slot: None,
             service_name: None,
@@ -1325,6 +1332,19 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
         Some(&mut self.updates)
+    }
+
+    /// Only the service can start a process in somebody's session, so only it has this (`WU-85`).
+    fn notice_backend(&mut self) -> Option<&mut dyn NoticeBackend> {
+        if self.speaks { Some(&mut self.notices) } else { None }
+    }
+
+    /// `lab-notice.json` in the agent's own state directory, which only `SYSTEM` can write (`WU-136`).
+    #[cfg(feature = "lab-install")]
+    fn lab_notice(&mut self) -> Option<ownrmm_agent_core::notice::NoticeOrder> {
+        ownrmm_agent_core::notice::NoticeOrder::from_lab_file(
+            &self.storage.read_file("lab-notice.json", 4 * 1024).ok()?,
+        )
     }
 
     /// `lab-install.json` in the agent's own state directory, which only `SYSTEM` can write.

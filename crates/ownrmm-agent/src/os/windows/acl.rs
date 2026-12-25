@@ -268,18 +268,22 @@ impl SidBuf {
             return Err(map_win32_error(unsafe { GetLastError() }));
         }
         let token = OwnedHandle::new(raw_token).ok_or(CustodyError::Win32(0))?;
+        Self::user_of(token.raw())
+    }
+
+    /// Reads a token's user SID (`GetTokenInformation(TokenUser)`). The token has to be open for queries.
+    pub fn user_of(token: HANDLE) -> Result<Self, CustodyError> {
         let mut needed: u32 = 0;
         // SAFETY: size query with null buffer and zero length.
-        let _ = unsafe { GetTokenInformation(token.raw(), TokenUser, ptr::null_mut(), 0, &mut needed) };
+        let _ = unsafe { GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed) };
         if needed == 0 || needed > 64 * 1024 {
             // SAFETY: thread-local error code.
             return Err(map_win32_error(unsafe { GetLastError() }));
         }
         let mut buf = vec![0u8; needed as usize];
         // SAFETY: `buf` is allocated to `needed` bytes for `TOKEN_USER` + trailing SID.
-        let ok = unsafe {
-            GetTokenInformation(token.raw(), TokenUser, buf.as_mut_ptr().cast::<c_void>(), needed, &mut needed)
-        };
+        let ok =
+            unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast::<c_void>(), needed, &mut needed) };
         if ok == 0 {
             // SAFETY: thread-local error code.
             return Err(map_win32_error(unsafe { GetLastError() }));

@@ -15,6 +15,29 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P3.2c` closed on 2026-12-25
+
+- [x] **P3.2c · Prove notice isolation** · Track P, A · Depends on: P3.1a (closed)
+  - Spec: TM-19, TM-23, TM-52, TM-54; PR-92 to PR-96, PR-146, PR-149; MT-63, MT-69, MT-95, `docs/spec/patching.md` (P3.1a). Verified on Windows lab machines and in CI. Touches: patching spec, os/windows notice.
+  - [x] The notice reaches each signed-in user. The service starts `ownrmm-agent` in notice mode in that user's session, handing it one pipe handle and nothing else, and it shows the policy's message with Snooze (up to the policy's limit) and Restart now. There is no port, no named pipe and no second executable (D-2). The notice process runs as the user, holds no key, and can do nothing but report the user's choice. The service treats what arrives on the pipe as untrusted input from that user: a fixed set of bounded messages, none of which can make the service start anything. This is tested with two users signed in, with a locked session, with no one signed in, and with a notice process replaced by one that sends malformed and oversized messages. *Evidence:* [lab matrix, section 27](windows-lab-matrix.md): Windows 10 LTSC, Windows 11 Pro and Server 2019, two people signed in, Defender on. 43 tests in `crates/ownrmm-agent-core/src/tests/notice.rs` name their rules, and 4 native ones are in `os/windows/notice.rs`.
+  - [x] Prove the cross-session handoff before anything relies on it. Windows [forbids cross-session handle inheritance](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessasuserw). So the service must transfer one restricted handle after the notice process has started, and verify the transfer. No service handle is inherited, and there is no listener and no named pipe. Defer on failure. *Evidence:* on all three versions the handle had access `0x2`, which is writing alone, and more rights were refused with error 5. The transfer counts only once *shown* has come through it (`WU-130`). Every failure in the lab ended as `notice_failed`, with no notice left. Nothing restarts yet, so the deferral itself is seen in the log; `P3.2d` proves it with a restart.
+  - Note (from `P4.5a`): a restart notice runs the agent's program as the signed-in user (WU-84), so users keep read access to that file, and the agent does not swap while a notice is open (UP-13).
+  - **Not tried on Server 2019:** the imitation security alert, notice mode as `SYSTEM` and without its service, and the 15-minute snooze. All three passed on Windows 10 and 11.
+  - **A notice that something covers counts as shown** (`Q-195`): Windows' first sign-in page, and an open Start menu.
+  - **Nothing asks for a notice before `P3.2d`** (`WU-136`). Only a build with `lab-install` shows one, and it restarts nothing.
+  - Evidence: two readings (Q-87): 1 critical and 7 major faults in the rules, then 5 major ones in the code against the corrected rules (`spec/patching.md`, section 20). All are corrected and tested; the corrections of the second reading were read by the coordinating session and not by an independent reader.
+  - Evidence: gate on a Mac with PostgreSQL 18, on a copy of `5ec00d9` with only this step's files: 1,958 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows clippy check and the workspace rules pass. `Deploy: N/A`.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P3.2c`)
+
+**2026-12-25 · Track A · Closed `P4.5c2 · A package beside an update`.** With it everything that the agent does for its own update is built. No PC in use updates itself before `P4.5d` and `P4.5`.
+
+- An older package no longer puts an older agent back, whoever starts it. In the middle of an update a package wins if it succeeds; if it is refused, cancelled or cut off, the agent from before the update comes back. A removal takes the update with it, the scripts wait, and a package cures a quarantine.
+- An independent reading (Q-87) found 1 critical and 6 major faults. The critical one: Windows takes a cut-off installation back when the next one of anything runs, days later perhaps, and brought the program back that had failed meanwhile. The lab saw it before the correction and not after it. **The corrections were tested and not read again by an independent reader.** The run with a server and the power cuts used the build from right before the last one.
+- **Not tried:** a first install over an agent of the scripts that is cut off in the middle of an update; there the failed program can still come back. Event 102 no longer says that the server knows of a PC that never enrolled, and the package's words about code signing are gone.
+- CI's agent job has 60 minutes instead of 40: with 73 cases it took 33, and there are 87 now. Raised no question.
+- Gate on a Mac, on a copy with only this commit's files: 1,879 Rust tests passed, 0 failed, 11 ignored; clippy, the Windows check, the workspace rules and the script checks pass. All 87 cases of the package passed on four versions of Windows. `Deploy: N/A`. **Next:** `P4.5d`, and `P4.4` is ready.
+
 ## `P4.4` closed on 2026-12-25
 
 - [x] **P4.4 · The installer and mass deployment** · Track A, O · Depends on: P4.4b1 (closed), P4.4b2 (closed), P4.4b3 (closed)

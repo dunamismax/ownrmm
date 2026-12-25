@@ -10,6 +10,7 @@ pub mod event_log;
 pub mod inventory;
 pub mod jobs;
 pub mod journal;
+pub mod notice;
 pub mod os;
 pub mod patch;
 pub mod policy_engine;

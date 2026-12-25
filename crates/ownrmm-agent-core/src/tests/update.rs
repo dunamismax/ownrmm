@@ -2,7 +2,7 @@
 //! that lies about it.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ownrmm_proto::channel::{
     AgentFrame, Framed, HeartbeatAck, PolicySet, ServerFrame, UpdateOffer, UpdateState, UpdateStatus, Welcome, close,
@@ -22,6 +22,7 @@ use super::journal_and_grant::make_offer;
 use crate::agent::{AgentLoop, AgentLoopConfig, JobOfferHandler, LoopStep};
 use crate::clock::WallClock as _;
 use crate::jobs::JobEngine;
+use crate::notice::{NoticeBackend, NoticeContent, NoticeFacts};
 use crate::os::{AgentDriver, KeyCustody as _, KeySlot, LogEvent, StorageError};
 use crate::retry::MeteredState;
 use crate::sim::{FaultRule, ScriptedRecv, SimulatedDriver, SimulatedTransport, SimulatedUpdates, WriteFault};
@@ -752,6 +753,36 @@ fn up_12_when_the_moment_is_gone_after_the_self_check_the_agent_takes_work_again
     pc.updates().installer_at_work.store(false, Ordering::SeqCst);
     pc.session(vec![Next::Acks, Next::Waits(1), Next::Waits(1)]);
     assert_eq!((pc.updates().self_checks, pc.updates().handed_over.len()), (2, 1));
+}
+
+/// A notice to a user that is open or not (`WU-134`).
+#[derive(Debug)]
+struct OpenNotice(Arc<AtomicBool>);
+
+impl NoticeBackend for OpenNotice {
+    fn show(&mut self, _content: &NoticeContent, _waits_for_away: bool) {}
+    fn withdraw(&mut self) {}
+    fn ask(&mut self) -> u64 {
+        0
+    }
+    fn facts(&self) -> Option<NoticeFacts> {
+        None
+    }
+    fn is_open(&self, _now_ms: u64) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn up_13_no_update_goes_on_while_a_notice_is_open() {
+    let mut pc = Pc::new();
+    let is_open = Arc::new(AtomicBool::new(true));
+    pc.driver.notices = Some(Box::new(OpenNotice(Arc::clone(&is_open))));
+    pc.session(vec![Next::Sends(offer(1, &release(6, FILE))), Next::Waits(1), Next::Acks, Next::Waits(1)]);
+    assert_eq!(pc.updates().self_checks, 0);
+    is_open.store(false, Ordering::SeqCst);
+    pc.session(vec![Next::Acks, Next::Waits(1), Next::Waits(1)]);
+    assert_eq!(pc.updates().self_checks, 1);
 }
 
 #[test]

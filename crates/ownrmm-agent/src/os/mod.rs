@@ -476,6 +476,19 @@ pub fn report_uninstall_windows(
     )
 }
 
+/// Shows the notice before a restart to the user whose session this is, for the service that started this process
+/// (`P3.2c`, `WU-84`). `false` if there is no such service, or if this is no such session.
+#[cfg(windows)]
+pub fn run_notice(args: &[String]) -> bool {
+    windows::run_notice(args)
+}
+
+/// Shows the notice before a restart (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn run_notice(_args: &[String]) -> bool {
+    false
+}
+
 /// Runs one action of the Windows Installer package as `LocalSystem` and writes its outcome to the event log
 /// (`P4.4b1`, `PK-12` to `PK-23`).
 #[cfg(windows)]

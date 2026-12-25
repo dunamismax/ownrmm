@@ -120,6 +120,16 @@ It does nothing by itself either. It installs what `C:\ProgramData\OwnRMM\lab-in
 
 Without `window_minutes` it only downloads. A revision is tried once in each `slot`, so a new number means a new window. The file needs the same protected DACL as the agent's own files, or the agent refuses to read it: copy the ACL of `patch_state.cache` with `Set-Acl`. Never use such a build on a machine that is not a disposable lab VM, and never on the build VM.
 
+#### Show a notice on a lab VM (`WU-136`)
+
+A build with `lab-install` shows the notice that `C:\ProgramData\OwnRMM\lab-notice.json` asks for, writes what comes of it to `logs\agent.log` (event `notice`), and restarts nothing:
+
+```json
+{"seconds": 600, "snooze_minutes": 60, "snooze_limit": 2, "waits_for_away": false, "message": "Please save your work."}
+```
+
+The file needs the DACL of the agent's own files. Deleting it ends the notice and forgets the snoozes. It works without a server.
+
 #### Try the agent's own update in the lab (`P4.5b`, `P4.5c1`)
 
 ```sh
@@ -150,6 +160,8 @@ It trusts the development release key, whose seed is public, so never use such a
 - **COM runs on its own thread** with an explicit apartment, timeouts and cancellation.
 - **The service's files are a security boundary.** The program, its configuration and its key are writable only by `SYSTEM` and Administrators. The service path is quoted. Nothing is loaded from a directory a standard user can write.
 - **Time is stored in UTC with the device's zone beside it.** Maintenance windows are computed in the device's local time by a pure function with the clock passed in.
+- **Nothing is ever copied out of a user's process into the service** (`WU-130`). By then the user can have put any object in its place. Hand a handle in, with exactly the rights it needs, and let its use prove that it arrived.
+- **A process for a user is made in its job** (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), with `DETACHED_PROCESS`: a console would bring `conhost.exe`, and the job allows one process (`WU-85`).
 
 ## Testing pitfalls
 
@@ -227,3 +239,7 @@ It trusts the development release key, whose seed is public, so never use such a
 - **A repair without `v` looks for the package on that record** (`P4.4`), and fails with 1706. Use `/fvomus`, and keep the file's name. The lines `SOURCEMGMT` and `SOURCEDIR` in a `/l*v` log say which package Windows takes.
 - **A lab agent for a server of the lab needs no other build** (`P4.4`). Put the lab's CA in the place of one public root in the finished program, with the same length. Then the program, its options and the scripts are the ones that ship.
 - **Nobody can click on the desktop that asks for administrator rights,** and the lock screen hides a signed-in session (`P4.4`). A test of dialogs makes a throwaway administrator with a random password that signs in by itself, on a VM that is restored afterwards.
+- **`PeekNamedPipe` also counts the bytes of a write that still waits for room.** Whoever made that write can take it back (`CancelSynchronousIo`), and a read that follows waits. Seen once in 7 million tries on Windows 10. Read with `PIPE_NOWAIT` (`WU-88`, `P3.2c`).
+- **Two threads that write to a full pipe and cancel that write can wait for each other for good** (Windows 11, `P3.2c`). Break the pipe before a test joins them.
+- **Two users on one lab VM without a password in a file or a chat:** a throwaway user with a random password that stays on the VM, and `mstsc /v:127.0.0.2` from the other user's session. On Windows 10 and 11 that session has to be disconnected first (`tsdiscon`), because only one can be active. `tscon <id> /dest:console` as `SYSTEM` brings a session to the console, unlocked. Turn off Windows' first sign-in page first (`DisablePrivacyExperience`), because it covers every window (`P3.2c`).
+- **An idle agent looks at a lab file only when something wakes it.** A build with `lab-install` wakes twice a second for that (`P3.2c`).

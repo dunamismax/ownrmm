@@ -45,6 +45,7 @@ use crate::defender::{
     is_tamper_protected_setting,
 };
 use crate::event_log::{RawEventLogRecord, aggregate_event_log_matches};
+use crate::notice::NoticeBackend;
 use crate::os::{
     AgentDriver, DefenderAsrRuleWrite, DefenderBackend, DefenderExclusionWrite, DefenderScalarWrite,
     DefenderWriteError, EnforcementReport, EventLog, HostTelemetry, KeyCustody, KeySlot, LogEvent, ProcessError,
@@ -1089,6 +1090,11 @@ pub struct SimulatedDriver {
     pub new_record_requests: VecDeque<NewRecordRequest>,
     /// The answers, in the order they were given.
     pub new_record_answers: Vec<NewRecordOutcome>,
+    /// What shows a notice to whoever is signed in (`WU-84`).
+    pub notices: Option<Box<dyn NoticeBackend + Send>>,
+    /// What [`AgentDriver::lab_notice`] answers.
+    #[cfg(any(test, feature = "lab-install"))]
+    pub notice_order: Option<crate::notice::NoticeOrder>,
     /// What [`AgentDriver::lab_patch_permission`] answers.
     #[cfg(any(test, feature = "lab-install"))]
     pub patch_permission: Option<crate::patch::PatchPermission>,
@@ -1207,6 +1213,9 @@ impl SimulatedDriver {
             update_wake: false,
             new_record_requests: VecDeque::new(),
             new_record_answers: Vec::new(),
+            notices: None,
+            #[cfg(any(test, feature = "lab-install"))]
+            notice_order: None,
             #[cfg(any(test, feature = "lab-install"))]
             patch_permission: None,
         }
@@ -1771,6 +1780,15 @@ impl AgentDriver for SimulatedDriver {
 
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
         self.patch.as_mut().map(|backend| &mut **backend as &mut dyn PatchBackend)
+    }
+
+    fn notice_backend(&mut self) -> Option<&mut dyn NoticeBackend> {
+        self.notices.as_mut().map(|backend| &mut **backend as &mut dyn NoticeBackend)
+    }
+
+    #[cfg(any(test, feature = "lab-install"))]
+    fn lab_notice(&mut self) -> Option<crate::notice::NoticeOrder> {
+        self.notice_order.clone()
     }
 
     #[cfg(any(test, feature = "lab-install"))]
