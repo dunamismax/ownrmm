@@ -4,7 +4,7 @@
 //! Two tables: the latest report, and each outcome an agent has reported. Both change in the transaction whose
 //! commit lets the server answer `accepted`, so nothing is confirmed that is not kept.
 
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::patch::{Moment, OutcomeOperation, OutcomeState, PatchOutcome, PatchReport, UpdateIdentity};
@@ -242,12 +242,13 @@ impl TenantTx {
                 i32::try_from(outcome.identity.revision()).map_err(|_| invalid("a revision is out of range"))?;
             let update_id = convert::uuid(outcome.identity.update_id())?;
             // `WHERE` refuses another update for a known outcome, and the statement then returns no row. A verified
-            // outcome keeps what it says (`PR-193`, item 2); only its last receipt moves.
+            // outcome keeps what it says (`PR-193`, item 2); only its last receipt moves. The policy that allowed it is the
+            // first one that was named (`PR-213`).
             let kept = sqlx::query_scalar!(
                 r#"INSERT INTO app.device_patch_outcomes AS o
                        (id, tenant_id, device_id, outcome_id, operation, update_id, revision, state,
                         started_at, started_source, changed_at, changed_source, licence_accepted, hresult,
-                        first_received_at, last_received_at)
+                        first_received_at, last_received_at, policy_sha256)
                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8,
                            timezone('UTC', 'epoch'::timestamp
                                + make_interval(days => ($9::bigint / 86400000)::integer)
@@ -258,7 +259,7 @@ impl TenantTx {
                                + ($11::bigint % 86400000) * interval '1 millisecond'),
                            $12, $13, $14,
                            'epoch'::timestamptz + $15::bigint * interval '1 millisecond',
-                           'epoch'::timestamptz + $15::bigint * interval '1 millisecond')
+                           'epoch'::timestamptz + $15::bigint * interval '1 millisecond', $16)
                    ON CONFLICT (tenant_id, device_id, outcome_id) DO UPDATE
                    SET state = CASE WHEN o.state = 'verified' THEN o.state ELSE EXCLUDED.state END,
                        started_at = CASE WHEN o.state = 'verified' THEN o.started_at ELSE EXCLUDED.started_at END,
@@ -270,7 +271,8 @@ impl TenantTx {
                        licence_accepted =
                            CASE WHEN o.state = 'verified' THEN o.licence_accepted ELSE EXCLUDED.licence_accepted END,
                        hresult = CASE WHEN o.state = 'verified' THEN o.hresult ELSE EXCLUDED.hresult END,
-                       last_received_at = greatest(o.last_received_at, EXCLUDED.last_received_at)
+                       last_received_at = greatest(o.last_received_at, EXCLUDED.last_received_at),
+                       policy_sha256 = coalesce(o.policy_sha256, EXCLUDED.policy_sha256)
                    WHERE o.operation = EXCLUDED.operation
                      AND o.update_id = EXCLUDED.update_id
                      AND o.revision = EXCLUDED.revision
@@ -290,6 +292,7 @@ impl TenantTx {
                 outcome.licence_accepted,
                 outcome.hresult.map(i64::from),
                 received,
+                outcome.policy_sha256.as_ref().map(|sha256| &sha256.0[..]),
             )
             .fetch_optional(&mut *self.tx)
             .await?;
@@ -353,7 +356,7 @@ impl TenantTx {
     ) -> Result<Vec<StoredPatchOutcome>, Error> {
         let rows = sqlx::query!(
             r#"SELECT outcome_id, operation, update_id, revision, state, started_source, changed_source,
-                      licence_accepted, hresult,
+                      licence_accepted, hresult, policy_sha256,
                       round(extract(epoch FROM started_at) * 1000)::bigint AS "started_ms!",
                       round(extract(epoch FROM changed_at) * 1000)::bigint AS "changed_ms!",
                       round(extract(epoch FROM first_received_at) * 1000)::bigint AS "first_received_ms!",
@@ -386,6 +389,14 @@ impl TenantTx {
                         hresult: row
                             .hresult
                             .map(|code| u32::try_from(code).map_err(|_| invalid("a stored HRESULT is out of range")))
+                            .transpose()?,
+                        policy_sha256: row
+                            .policy_sha256
+                            .map(|hash| {
+                                hash.try_into()
+                                    .map(Sha256Hex)
+                                    .map_err(|_| invalid("a stored policy hash is not 32 bytes"))
+                            })
                             .transpose()?,
                     },
                     first_received_at_ms: convert::unsigned(row.first_received_ms)?,

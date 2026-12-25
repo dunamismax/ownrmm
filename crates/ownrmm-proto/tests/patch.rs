@@ -88,6 +88,7 @@ fn report() -> PatchReport {
             changed: at(NOW - 700),
             licence_accepted: true,
             hresult: None,
+            policy_sha256: Some(Sha256Hex([0x5a; 32])),
         }],
         restart: RestartReport::Needed(PatchRestart {
             state: RestartState::Snoozed,
@@ -592,7 +593,7 @@ fn pr_192_bounds_hold_in_both_directions() {
         let RestartReport::Needed(restart) = &mut report.restart else { unreachable!("a restart") };
         restart
     }
-    let breaks: [(&str, Break); 30] = [
+    let breaks: [(&str, Break); 31] = [
         ("sequence 0", |r| r.sequence = 0),
         ("sequence over 2^53 - 1", |r| r.sequence = 1 << 53),
         ("a time over 2^53 - 1", |r| r.collected.at_ms = 1 << 53),
@@ -615,6 +616,7 @@ fn pr_192_bounds_hold_in_both_directions() {
         ("an update that replaces itself", |r| first(r).supersedes = vec![id(3)]),
         ("an end of a wait that is over", |r| first(r).decision = PatchDecision::Eligible),
         ("one outcome twice", |r| r.outcomes = [r.outcomes.clone(), r.outcomes.clone()].concat()),
+        ("a policy for what was only observed", |r| r.outcomes[0].operation = OutcomeOperation::Observed),
         ("a restart that is none", |r| restart(r).state = RestartState::None),
         ("a restart that is unknown", |r| restart(r).state = RestartState::Unknown),
         ("a notice for somebody else's restart", |r| restart(r).cause = RestartCause::Other),
@@ -661,6 +663,18 @@ fn pr_192_bounds_hold_in_both_directions() {
     let mut chatty = value;
     member(&mut chatty, &["restart"]).insert("snoozes_used".to_owned(), Value::Int(1));
     assert!(PatchReport::from_value(chatty).is_err());
+    // PR-213: an outcome says which policy allowed it, and one from an older agent does not.
+    let mut old = report().to_value().expect("a valid report");
+    let Some(Value::Array(outcomes)) = member(&mut old, &[]).get_mut("outcomes") else { panic!("a list") };
+    let Value::Object(first) = &mut outcomes[0] else { panic!("an outcome") };
+    assert_eq!(first.remove("policy_sha256"), Some(Value::Str("5a".repeat(32))));
+    assert_eq!(PatchReport::from_value(old.clone()).expect("a report").outcomes[0].policy_sha256, None);
+    let Some(Value::Array(outcomes)) = member(&mut old, &[]).get_mut("outcomes") else { panic!("a list") };
+    let Value::Object(first) = &mut outcomes[0] else { panic!("an outcome") };
+    for bad in [Value::Null, Value::Str("5A".repeat(32)), Value::Str("5a".repeat(31)), Value::Int(1)] {
+        first.insert("policy_sha256".to_owned(), bad.clone());
+        assert!(read_outcome(Value::Object(first.clone())).is_err(), "{bad:?}");
+    }
     // The reader checks what the writer checks.
     let mut value = report().to_value().expect("a valid report");
     member(&mut value, &["restart"]).insert("state".to_owned(), Value::Str("none".to_owned()));

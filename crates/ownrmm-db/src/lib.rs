@@ -46,6 +46,7 @@ mod tenants;
 mod trust;
 mod trust_changes;
 mod uninstall;
+mod update_decisions;
 mod updates;
 mod withdrawal;
 
@@ -124,9 +125,9 @@ pub use policy::{
     StoredPolicyReport, TagCascadeLayerRow, ring_str as ring_name,
 };
 pub use policy_authoring::{
-    ActiveDevicePolicyInput, CreatedPolicy, CreatedTag, DevicePlacementRow, GlobalPolicyRow, GlobalPolicySnapshot,
-    POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, PolicyAssignmentRow, PolicyRow, PolicySummaryRow,
-    TAGS_PAGE, TAGS_PER_TENANT, TagRow, TenantDefenderState, UpdatedPolicy, UpdatedTag,
+    ActiveDevicePolicyInput, CreatedPolicy, CreatedTag, DeletedTag, DevicePlacementRow, GlobalPolicyRow,
+    GlobalPolicySnapshot, POLICIES_PAGE, POLICIES_PER_TENANT, POLICY_ASSIGNMENTS_PAGE, PolicyAssignmentRow, PolicyRow,
+    PolicySummaryRow, TAGS_PAGE, TAGS_PER_TENANT, TagRow, TenantDefenderState, UpdatedPolicy, UpdatedTag,
 };
 pub use remote_access::{
     ACTIVE_DEVICES_REEVAL_PAGE_MAX, DeviceRemoteAccessObservation, RecordRemoteAccessObservationInput,
@@ -159,6 +160,11 @@ pub use trust_changes::{
 pub use uninstall::{
     ConfirmUninstallInput, ConfirmUninstallOutcome, RequestUninstallOutcome, UNINSTALL_HISTORY_PAGE,
     UNINSTALL_HISTORY_PAGE_MAX, UninstallHistoryFilter,
+};
+pub use update_decisions::{
+    DecisionEnd, EndedDecision, GLOBAL_UPDATE_DECISIONS, NewDecision, PageAfter, SetDecision, StoredDecision,
+    TargetedDecision, UPDATE_DECISIONS_PAGE, UPDATE_DECISIONS_PER_TENANT, UPDATE_EXCEPTIONS_PER_TENANT,
+    UpdateException,
 };
 pub use updates::{CommitUpdateStatusOutcome, DeviceUpdate, UpdateNews, UpdateOutcome};
 pub use withdrawal::{OwedCancel, WithdrawnJobs};

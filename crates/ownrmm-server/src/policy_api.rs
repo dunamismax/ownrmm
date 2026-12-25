@@ -2373,7 +2373,7 @@ async fn try_delete_tag(
     };
     change.rejudge(Action::ManageTenantObjects, facts, state)?;
 
-    let (deleted, devices_untagged, assignments_removed) = match change.tx.delete_tag_cascade(&tag_id).await {
+    let deleted = match change.tx.delete_tag_cascade(&tag_id, &actor, now_ms).await {
         Ok(found) => found.ok_or(Refusal::NotFound)?,
         // MT-146: a rule still targets the tag.
         Err(error) if error.kind() == ErrorKind::ForeignKey => return Err(Refusal::Conflict),
@@ -2388,14 +2388,18 @@ async fn try_delete_tag(
         time_ms: now_ms,
         actor: AuditActor::Operator(actor),
         action: "tag.delete".to_owned(),
-        target: Some(("tag".to_owned(), Some(deleted.id))),
+        target: Some(("tag".to_owned(), Some(deleted.tag.id))),
         detail: BTreeMap::from([
-            ("assignments_removed".to_owned(), Value::Int(i64::try_from(assignments_removed).unwrap_or(i64::MAX))),
+            (
+                "assignments_removed".to_owned(),
+                Value::Int(i64::try_from(deleted.assignments_removed).unwrap_or(i64::MAX)),
+            ),
             ("changed_devices".to_owned(), Value::Int(i64::try_from(changed_devices).unwrap_or(i64::MAX))),
             ("compiled_devices".to_owned(), Value::Int(i64::try_from(compiled_devices).unwrap_or(i64::MAX))),
-            ("devices_untagged".to_owned(), Value::Int(i64::try_from(devices_untagged).unwrap_or(i64::MAX))),
-            ("name".to_owned(), Value::Str(deleted.name)),
-            ("priority".to_owned(), Value::Int(i64::from(deleted.priority))),
+            ("decisions_ended".to_owned(), Value::Int(i64::try_from(deleted.decisions_ended).unwrap_or(i64::MAX))),
+            ("devices_untagged".to_owned(), Value::Int(i64::try_from(deleted.devices_untagged).unwrap_or(i64::MAX))),
+            ("name".to_owned(), Value::Str(deleted.tag.name)),
+            ("priority".to_owned(), Value::Int(i64::from(deleted.tag.priority))),
             ("weakened".to_owned(), Value::Bool(eval.weakens_defender)),
         ]),
     });

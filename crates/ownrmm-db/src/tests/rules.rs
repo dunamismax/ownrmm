@@ -1362,7 +1362,7 @@ fn mt_146_a_site_or_a_tag_that_a_rule_targets_stays_until_the_rule_lets_go() {
         assert_eq!(tx.delete_site(&site).await.expect("judged"), DeletedSite::InUse);
         tx.rollback().await;
         let mut tx = bench.change(&id(ADMIN)).await;
-        let refused = tx.delete_tag_cascade(&tag).await.expect_err("a rule targets it");
+        let refused = tx.delete_tag_cascade(&tag, &id(ADMIN), MONDAY).await.expect_err("a rule targets it");
         assert_eq!(refused.kind(), ErrorKind::ForeignKey);
         tx.rollback().await;
 
@@ -1374,7 +1374,7 @@ fn mt_146_a_site_or_a_tag_that_a_rule_targets_stays_until_the_rule_lets_go() {
         assert!(matches!(tx.delete_site(&site).await.expect("judged"), DeletedSite::Deleted(_)));
         tx.commit().await.expect("commit");
         let mut tx = bench.change(&id(ADMIN)).await;
-        assert!(tx.delete_tag_cascade(&tag).await.expect("judged").is_some());
+        assert!(tx.delete_tag_cascade(&tag, &id(ADMIN), MONDAY).await.expect("judged").is_some());
         tx.commit().await.expect("commit");
         // The marks stay, for the jobs that point at them.
         let kept =

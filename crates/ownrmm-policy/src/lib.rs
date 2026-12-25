@@ -10,6 +10,7 @@ use ownrmm_proto::policy::{PolicyLevel, ProvenanceSource};
 
 pub mod applicability;
 pub mod compliance;
+pub mod decisions;
 pub mod defender;
 pub mod diff;
 pub mod floor;
@@ -31,6 +32,10 @@ pub use compliance::{
     DefenderComplianceClassification, DefenderComplianceInput, DefenderReportSnapshot, PolicyReportSummaryMetrics,
     classify_defender_device, defender_stale_after_ms, is_blocking_not_enforced_reason,
     summarize_policy_report_settings,
+};
+pub use decisions::{
+    DecisionEffect, LimitReports, approval_limits, changes_patching, effect_of_deciding, effect_of_withdrawing,
+    global_changes_patching,
 };
 pub use defender::{
     CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, PolicyLayer, SourceDocument,

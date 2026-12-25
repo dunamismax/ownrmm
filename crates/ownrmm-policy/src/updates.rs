@@ -210,8 +210,11 @@ fn fold_decisions(
             return Err(CompileError::InvalidDecision(key));
         }
         let Some((widest, first)) = levels.first().cloned() else { continue };
-        let merged = fold_choice(first.value, &widest, &levels, mode);
+        let mut merged = fold_choice(first.value, &widest, &levels, mode);
         let otherwise = behind(&merged, &levels);
+        // What a lock voids says nothing to a device, and would make a policy grow without a bound under a global lock
+        // (`WU-126`). The server shows it from the decisions themselves.
+        merged.refused.clear();
         folded.insert(key, MergedDecision { merged, otherwise });
     }
     let (count, limit) = (folded.len(), MAX_UPDATE_DECISIONS);
@@ -224,7 +227,7 @@ fn fold_decisions(
 
 /// The wider decisions that an approval leaves something to (`WU-61`): it replaces them only for what it covers. Without
 /// them, an old approval on a device would hide its tenant's hold on the next revision.
-fn behind(
+pub(crate) fn behind(
     merged: &MergedScalar<PolicyValue<UpdateDecision>, DecisionSource>,
     levels: &[(DecisionSource, ScalarOverride<UpdateDecision>)],
 ) -> Vec<WiderDecision> {
@@ -629,7 +632,7 @@ impl Decided {
 }
 
 /// The time of the release, if it can be believed (`WU-48`, item 4).
-fn released_at(update: &OfferedUpdate, source: SourceKind, now_ms: Option<u64>) -> Option<u64> {
+pub(crate) fn released_at(update: &OfferedUpdate, source: SourceKind, now_ms: Option<u64>) -> Option<u64> {
     let ReleaseEvidence { kind, at_ms } = update.evidence?;
     let given = match source {
         SourceKind::WindowsUpdate | SourceKind::MicrosoftUpdate => kind == EvidenceKind::Published,
@@ -914,19 +917,12 @@ impl OuterEffect {
         }
     }
 
-    /// Compares the decision that counts from now on with that of the wider levels, both for one key. An approval that
-    /// reaches less far than a wider one narrows nothing, because the wider one speaks for the rest (`WU-61`).
-    #[must_use]
-    pub fn of(outer: UpdateDecision, now: UpdateDecision) -> Self {
-        let reach = |decision| match decision {
-            UpdateDecision::Hold | UpdateDecision::Decline => None,
-            UpdateDecision::Approve(ApprovalLimit::ThroughRevision(revision)) => Some(u64::from(revision)),
-            UpdateDecision::Approve(ApprovalLimit::ReleasedThroughMs(at_ms)) => Some(at_ms),
-        };
-        match reach(now).cmp(&reach(outer)) {
+    /// Compares how far approvals reach before and after a change. `None` is a hold or a decline.
+    pub(crate) fn between(before: Option<u64>, after: Option<u64>) -> Self {
+        match after.cmp(&before) {
             std::cmp::Ordering::Greater => Self::Widens,
-            std::cmp::Ordering::Less if reach(now).is_none() => Self::Narrows,
-            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => Self::Same,
+            std::cmp::Ordering::Less => Self::Narrows,
+            std::cmp::Ordering::Equal => Self::Same,
         }
     }
 }

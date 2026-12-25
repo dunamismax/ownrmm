@@ -19,6 +19,9 @@ const NO_UPDATE: &[&str] = &[
     "job_output",
     "metric_rollups",
     "metric_samples",
+    "update_decision_history",
+    "update_decisions",
+    "update_exceptions",
 ];
 const NO_DELETE: &[&str] = &[
     "alert_events",
@@ -35,6 +38,8 @@ const NO_DELETE: &[&str] = &[
     "rules",
     "tenant_script_versions",
     "tenant_settings",
+    "update_decision_history",
+    "update_exceptions",
     "tenants",
 ];
 

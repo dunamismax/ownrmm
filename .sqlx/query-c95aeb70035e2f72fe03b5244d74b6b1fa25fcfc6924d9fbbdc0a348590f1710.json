@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id FROM app.update_decisions\n               WHERE tenant_id = $1 AND update_key = $2 AND level = $3 AND site_id IS NOT DISTINCT FROM $4\n                 AND ring IS NOT DISTINCT FROM $5 AND tag_id IS NOT DISTINCT FROM $6\n                 AND device_id IS NOT DISTINCT FROM $7",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "update_decisions",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c95aeb70035e2f72fe03b5244d74b6b1fa25fcfc6924d9fbbdc0a348590f1710"
+}

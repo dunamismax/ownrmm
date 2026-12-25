@@ -1,0 +1,98 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, level, target, update_key, reason, recorded_by,\n                      round(extract(epoch FROM recorded_at) * 1000)::bigint AS \"recorded_ms!\"\n               FROM app.update_exceptions\n               WHERE tenant_id = $1\n                 AND ($2::bigint IS NULL\n                      OR (recorded_at, id) < ('epoch'::timestamptz + $2::bigint * interval '1 millisecond', $3::uuid))\n               ORDER BY recorded_at DESC, id DESC\n               LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "update_exceptions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "level",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_exceptions",
+            "name": "level"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "target",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_exceptions",
+            "name": "target"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "update_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_exceptions",
+            "name": "update_key"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_exceptions",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "recorded_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "update_exceptions",
+            "name": "recorded_by"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "recorded_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "f049fef3f17e791a1ed4289c18bd916cfed449d10bc0108a0b4bc98f2148f616"
+}

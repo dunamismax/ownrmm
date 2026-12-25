@@ -792,11 +792,10 @@ fn mt_117_mt_119_policy_authoring_tags_placement_and_revision_locks() {
         assert_eq!(locked.len(), 1);
         assert_eq!(locked[0].device_id, active_dev);
         // Deleting tag_a cleans up BOTH active and revoked device_tags AND policy_assignments without FK error!
-        let (deleted_tag, devices_untagged, assignments_removed) =
-            tx.delete_tag_cascade(&tag_a).await.expect("delete tag").expect("deleted");
-        assert_eq!(deleted_tag.id, tag_a);
-        assert_eq!(devices_untagged, 2, "must delete device_tags for both active and revoked devices");
-        assert_eq!(assignments_removed, 1);
+        let deleted = tx.delete_tag_cascade(&tag_a, &id(ADMIN), T0).await.expect("delete tag").expect("deleted");
+        assert_eq!(deleted.tag.id, tag_a);
+        assert_eq!(deleted.devices_untagged, 2, "must delete device_tags for both active and revoked devices");
+        assert_eq!(deleted.assignments_removed, 1);
         tx.commit().await.expect("commit tag delete");
 
         // Deleting pol_id removes remaining site assignment cleanly in its own transaction.

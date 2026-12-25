@@ -272,7 +272,7 @@ impl TenantTx {
     }
 
     /// Deletes a site under the tenant's exclusive lock (MT-16, MT-95, MT-102, MT-105). Refuses with
-    /// [`DeletedSite::InUse`] when any device, enrollment token, policy assignment or rule references the site.
+    /// [`DeletedSite::InUse`] when any device, enrollment token, policy assignment, rule or decision on an update references the site.
     ///
     /// # Errors
     ///
@@ -305,6 +305,7 @@ impl TenantTx {
                    OR EXISTS (SELECT 1 FROM app.site_offline_members WHERE tenant_id = $1 AND site_id = $2)
                    OR EXISTS (SELECT 1 FROM app.device_uninstall_history WHERE tenant_id = $1 AND site_id = $2)
                    OR EXISTS (SELECT 1 FROM app.rules WHERE tenant_id = $1 AND site_id = $2)
+                   OR EXISTS (SELECT 1 FROM app.update_decisions WHERE tenant_id = $1 AND site_id = $2)
                ) AS "in_use!""#,
             self.tenant,
             site_uuid,

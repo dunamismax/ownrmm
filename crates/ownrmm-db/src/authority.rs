@@ -67,6 +67,9 @@ pub(crate) enum Place {
     SaViewUse,
     /// 7: `global_policies`, the platform-wide policy for one family (MT-95, MT-119).
     GlobalPolicy,
+    /// 7: the decisions on Windows updates at the `global` level (`global_update_decisions`, MT-95, MT-182). The platform's
+    /// one row guards them all, so they are one lock.
+    GlobalUpdateDecision,
     /// 8: the tenant's row.
     Tenant,
     /// 9: a role's row.
@@ -122,6 +125,9 @@ pub(crate) enum Place {
     Policy,
     /// 13: a tenant policy assignment (`policy_assignments`, MT-95, MT-114).
     PolicyAssignment,
+    /// 13: a tenant's decisions on Windows updates (`update_decisions`, MT-95, MT-182). The tenant's row, held exclusively,
+    /// guards them all, so they are one lock.
+    UpdateDecision,
     /// 13: a device's compiled effective policy (`compiled_policies`, MT-95, MT-114).
     CompiledPolicy,
     /// 13: a device's policy compliance and report rows (`device_policy_reports`, `compliance`, MT-95, MT-114).

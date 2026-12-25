@@ -316,6 +316,7 @@ fn wu_40_updates_are_downloaded_together_and_installed_one_by_one_and_verified()
         site.report().outcomes.into_iter().filter(|o| o.operation == OutcomeOperation::Install).collect();
     assert_eq!(installs.len(), 3);
     assert!(installs.iter().all(|outcome| outcome.state == OutcomeState::Verified), "{installs:?}");
+    assert!(installs.iter().all(|outcome| outcome.policy_sha256 == Some(policy())), "PR-213: {installs:?}");
     assert!(site.scans() >= scans, "one scan verified them all");
     site.run(2 * HOUR);
     assert_eq!(site.orders().len(), 4, "and nothing is done twice");
@@ -1821,6 +1822,27 @@ fn wu_116_what_was_observed_leaves_room_for_installs() {
 // ---------------------------------------------------------------------------------------------------------
 
 /// A machine that has installed update 1, waits for a restart and restarts, with the agent.
+#[test]
+fn pr_213_an_outcome_keeps_the_policy_that_allowed_it() {
+    let mut site = restarted(OutcomeState::Verified);
+    // Another policy came meanwhile, and the agent was restarted once more.
+    let newer = Sha256Hex([0x77; 32]);
+    site.permission = Some(PatchPermission::by_hand(newer, BTreeSet::new(), None));
+    site.settle();
+    site.restart_agent();
+    site.settle();
+    let report = site.report();
+    assert_eq!(report.policy_sha256, Some(newer));
+    assert_eq!(report.outcomes.len(), 1);
+    assert_eq!(report.outcomes[0].policy_sha256, Some(policy()));
+    // The journal has the policy where an older agent looks for it, and once (`UP-2`).
+    let raw = site.driver.storage.raw_file(PATCH_JOURNAL_PATH).expect("a journal");
+    let text = open_record("patch_journal.v1", &raw, 65_536, 65_536).expect("an intact one");
+    let text = String::from_utf8(text).expect("text");
+    assert_eq!(text.matches(&policy().to_string()).count(), 1);
+    assert!(!text.contains("policy_sha256"), "{text}");
+}
+
 fn restarted(outcome: OutcomeState) -> Site {
     let mut site = Site::new(vec![downloaded(1)]);
     site.set(|machine| machine.outcome = operation(2, true, vec![item(2, 0, true)]));

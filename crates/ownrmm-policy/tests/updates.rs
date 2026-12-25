@@ -1,5 +1,5 @@
 //! Which Windows update may install: the cascade of `windows_update`, the cautious reading of what is not known, and the
-//! decision for each update (`docs/spec/patching.md`, `WU-48` to `WU-64`, `WU-92`, `WU-96`, `WU-119`; `PR-194`).
+//! decision for each update (`docs/spec/patching.md`, `WU-48` to `WU-64`, `WU-92`, `WU-119`, `WU-126`; `PR-194`).
 
 #![expect(clippy::expect_used, reason = "test helpers unwrap deterministic fixtures")]
 
@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_policy::{
     Cause, CompileError, Decided, DecisionLayer, DefenderBuiltins, DefenderCompileInput, Evidence, FoldMode, Offer,
-    OuterEffect, RingRule, UpdatePolicyWarning, UpdateSettings, WindowsUpdateInput, WindowsUpdateLayer,
-    compile_defender, compile_families, compile_windows_update, decide, update_policy_warnings,
+    RingRule, UpdatePolicyWarning, UpdateSettings, WindowsUpdateInput, WindowsUpdateLayer, compile_defender,
+    compile_families, compile_windows_update, decide, update_policy_warnings,
 };
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::encoding::Id;
@@ -989,20 +989,42 @@ fn wu_119_a_policy_that_cannot_do_what_it_says_is_warned_about() {
 }
 
 #[test]
-fn wu_96_an_override_says_whether_it_widens_or_narrows() {
-    use OuterEffect::{Narrows, Same, Widens};
-    let (hold, decline) = (UpdateDecision::Hold, UpdateDecision::Decline);
-    for (outer, now, effect) in [
-        (hold, through(200), Widens),
-        (decline, released_through(0), Widens),
-        (through(200), hold, Narrows),
-        (hold, decline, Same),
-        (hold, hold, Same),
-        (through(200), through(201), Widens),
-        (through(200), through(199), Same),
-        (released_through(5), released_through(5), Same),
+fn wu_126_global_decisions_add_a_bounded_number_of_bytes_whatever_a_tenant_has_decided() {
+    // Each key is decided at every level of the tenant, with a hold on the device that hides the approvals behind it.
+    let own = |keys: u32| {
+        let at = |key: u32| {
+            let approvals = (1..6).map(move |place| made(place, UpdateKey::Kb(key), released_through(RELEASED), false));
+            approvals.chain([made(6, UpdateKey::Kb(key), UpdateDecision::Hold, false)])
+        };
+        (1..=keys).flat_map(at).collect::<Vec<_>>()
+    };
+    let supported = BTreeMap::from([(WINDOWS_UPDATE_FAMILY.to_owned(), 1)]);
+    let size = |decisions: Vec<DecisionLayer>| {
+        let updates = input(DeviceRing::Standard, Vec::new(), decisions);
+        let defender = DefenderCompileInput::new(device());
+        let policy = compile_families(&defender, Some(&updates), &supported, &DefenderBuiltins::v1());
+        policy.expect("compiles").canonical_bytes.len()
+    };
+    let before = size(own(256));
+    for (value, locked) in [
+        (UpdateDecision::Hold, true),
+        (UpdateDecision::Hold, false),
+        (released_through(u64::MAX >> 11), true),
+        (released_through(u64::MAX >> 11), false),
     ] {
-        assert_eq!(OuterEffect::of(outer, now), effect, "{outer:?} {now:?}");
+        // The largest number has the longest text. Over keys that the tenant decided, and over new ones.
+        for first in [1, 4_000_000_000] {
+            let global = (first..first + 128).map(|key| made(0, UpdateKey::Kb(key), value, locked));
+            let after = size(own(256).into_iter().chain(global).collect());
+            assert!(after <= before + 65_536, "{value:?} {locked} {first}: {before} and {after}");
+        }
     }
-    assert_eq!([Widens, Narrows, Same].map(OuterEffect::as_str), ["widens", "narrows", "same"]);
+    // A decision that a lock voids is not sent, and the one that binds is.
+    let decisions = vec![
+        made(0, UpdateKey::Kb(1), UpdateDecision::Hold, true),
+        made(6, UpdateKey::Kb(1), released_through(RELEASED), false),
+    ];
+    let compiled = compiled(&input(DeviceRing::Standard, Vec::new(), decisions));
+    let entry = &compiled.update_decisions["kb:1"];
+    assert_eq!((entry.merged.refused.len(), entry.merged.source.level), (0, PolicyLevel::Global));
 }

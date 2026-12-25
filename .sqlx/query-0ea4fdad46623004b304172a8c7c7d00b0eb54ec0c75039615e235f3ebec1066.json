@@ -1,0 +1,131 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM app.global_update_decisions\n               WHERE id = $1\n               RETURNING id, update_key, decision, through_revision, released_through_ms, locked, reason, version,\n                         decided_by, round(extract(epoch FROM decided_at) * 1000)::bigint AS \"decided_ms!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "global_update_decisions",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "update_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "global_update_decisions",
+            "name": "update_key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "decision",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "global_update_decisions",
+            "name": "decision"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "through_revision",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "global_update_decisions",
+            "name": "through_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "released_through_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "global_update_decisions",
+            "name": "released_through_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "locked",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "global_update_decisions",
+            "name": "locked"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "global_update_decisions",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "global_update_decisions",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "decided_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "global_update_decisions",
+            "name": "decided_by"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "decided_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "0ea4fdad46623004b304172a8c7c7d00b0eb54ec0c75039615e235f3ebec1066"
+}

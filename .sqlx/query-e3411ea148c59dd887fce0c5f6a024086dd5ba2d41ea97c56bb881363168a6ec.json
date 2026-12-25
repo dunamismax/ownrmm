@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.update_decision_history\n                   (id, tenant_id, level, target, update_key, decision, through_revision, released_through_ms, locked,\n                    reason, version, decided_by, decided_at, ended, ended_by, ended_at, ended_reason)\n               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,\n                       'epoch'::timestamptz + $13::bigint * interval '1 millisecond', $14, $15,\n                       'epoch'::timestamptz + $16::bigint * interval '1 millisecond', $17)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int4",
+        "Int8",
+        "Bool",
+        "Text",
+        "Int8",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Uuid",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e3411ea148c59dd887fce0c5f6a024086dd5ba2d41ea97c56bb881363168a6ec"
+}

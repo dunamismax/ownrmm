@@ -123,6 +123,19 @@ pub struct TagRow {
     pub created_ms: u64,
 }
 
+/// What went with a tag that was deleted ([`TenantTx::delete_tag_cascade`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedTag {
+    /// The tag.
+    pub tag: TagRow,
+    /// Devices, active and revoked, that carried it.
+    pub devices_untagged: u64,
+    /// Policy assignments that were made to it.
+    pub assignments_removed: u64,
+    /// Decisions on Windows updates that were made for it, and went to the history (`WU-124`).
+    pub decisions_ended: u64,
+}
+
 /// Complete tenant Defender cascade state loaded once under an exclusive tenant lock or read snapshot (`MT-117`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantDefenderState {
@@ -210,7 +223,7 @@ pub enum UpdatedTag {
     DuplicatePriority,
 }
 
-fn parse_policy_target(
+pub(crate) fn parse_policy_target(
     level: &str,
     site_id: Option<Uuid>,
     ring: Option<&str>,
@@ -1241,14 +1254,19 @@ impl TenantTx {
     }
 
     /// Deletes a tenant tag, explicitly removing all `app.device_tags` (active and revoked devices) and all
-    /// `app.policy_assignments` referencing it in strict `MT-119` order (`Place::Tag` lock → `Place::DeviceTag`
-    /// delete → `Place::PolicyAssignment` delete → delete already-locked `Place::Tag` row under exclusive tenant
-    /// lock, respecting `MT-16`). Returns `(deleted_tag, devices_untagged, assignments_removed)`.
+    /// `app.policy_assignments` referencing it, and ending the decisions on updates made for it (`WU-124`), in strict
+    /// `MT-119` order (`Place::Tag` lock → `Place::DeviceTag` delete → `Place::PolicyAssignment` delete →
+    /// `Place::UpdateDecision` → delete already-locked `Place::Tag` row under exclusive tenant lock, respecting `MT-16`).
     ///
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`] or a database error.
-    pub async fn delete_tag_cascade(&mut self, tag_id: &Id) -> Result<Option<(TagRow, u64, u64)>, Error> {
+    pub async fn delete_tag_cascade(
+        &mut self,
+        tag_id: &Id,
+        deleted_by: &Id,
+        now_ms: u64,
+    ) -> Result<Option<DeletedTag>, Error> {
         self.held.require_exclusive(Place::Tenant, self.tenant)?;
         let tag_uuid = convert::uuid(tag_id)?;
         self.held.take(Place::Tag, tag_uuid, Hold::Exclusive)?;
@@ -1284,13 +1302,15 @@ impl TenantTx {
         .await?
         .rows_affected();
 
+        let decisions_ended = self.end_update_decisions_at_tag(tag_uuid, deleted_by, now_ms).await?;
+
         self.held.require_exclusive(Place::Tag, tag_uuid)?;
         sqlx::query!("DELETE FROM app.tags WHERE tenant_id = $1 AND id = $2", self.tenant, tag_uuid)
             .execute(&mut *self.tx)
             .await?;
 
-        Ok(Some((
-            TagRow {
+        Ok(Some(DeletedTag {
+            tag: TagRow {
                 id: convert::id(row.id),
                 name: row.name,
                 priority: row.priority,
@@ -1298,7 +1318,8 @@ impl TenantTx {
             },
             devices_untagged,
             assignments_removed,
-        )))
+            decisions_ended,
+        }))
     }
 
     /// Checks whether a site exists in this tenant (`MT-65`, `MT-118`).

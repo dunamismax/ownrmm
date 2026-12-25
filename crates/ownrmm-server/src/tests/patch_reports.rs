@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ownrmm_db::{ArchiveOutcome, Hold, StoredPatchOutcome, StoredPatchReport, TenantScope};
 use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed, SUBPROTOCOL_V1, ServerFrame, close};
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::inventory::{INVENTORY_FEATURE, InventoryTimeSource};
 use ownrmm_proto::patch::*;
 use ownrmm_proto::sign::SigningKey;
@@ -69,6 +69,7 @@ fn outcome(byte: u8, now: u64) -> PatchOutcome {
         changed: at(now),
         licence_accepted: false,
         hresult: Some(0x8024_0022),
+        policy_sha256: Some(Sha256Hex([0x5a; 32])),
     }
 }
 

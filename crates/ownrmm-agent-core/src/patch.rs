@@ -1438,6 +1438,7 @@ impl PatchEngine {
                 changed,
                 licence_accepted: false,
                 hresult: None,
+                policy_sha256: None,
             };
             if driver.rng().fill_bytes(&mut id).is_err() || !self.journal.observe(outcome(id)) {
                 unsettled.insert(gone.clone(), offered_by.clone());

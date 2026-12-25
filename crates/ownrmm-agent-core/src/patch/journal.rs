@@ -38,8 +38,6 @@ pub(super) struct Entry {
     pub outcome: PatchOutcome,
     /// The boot in which it started (`WU-114`). A download may have none, and what was observed has none.
     pub boot: Option<Id>,
-    /// The policy that allowed it. Nothing allowed what OwnRMM did not do.
-    pub policy: Option<Sha256Hex>,
     /// Started, and no result yet. Its state is `unknown` until there is one.
     pub running: bool,
     /// How many clean searches in a row have found nothing (`WU-34`).
@@ -146,10 +144,13 @@ impl Journal {
             .entries
             .values()
             .map(|entry| {
+                // The policy has always had a place of its own here, and keeps it: an older agent reads it there (`UP-2`).
+                let policy = entry.outcome.policy_sha256;
+                let outcome = PatchOutcome { policy_sha256: None, ..entry.outcome.clone() };
                 Ok(Value::Array(vec![
-                    write_outcome(&entry.outcome).map_err(|_| StoreError::EncodeFailed)?,
+                    write_outcome(&outcome).map_err(|_| StoreError::EncodeFailed)?,
                     id_or_null(entry.boot.as_ref()),
-                    entry.policy.map_or(Value::Null, |policy| Value::Str(policy.to_string())),
+                    policy.map_or(Value::Null, |policy| Value::Str(policy.to_string())),
                     Value::Bool(entry.running),
                     number(u64::from(entry.nothing)),
                     Value::Bool(entry.confirmed),
@@ -216,20 +217,18 @@ impl Journal {
                 return None;
             };
             let [Value::Bool(outlived), Value::Bool(crossed)] = ends else { return None };
-            let entry =
-                Entry {
-                    outcome: read_outcome(outcome.clone()).ok()?,
-                    boot: maybe(boot, id)?,
-                    policy: maybe(policy, |value| {
-                        if let Value::Str(text) = value { Sha256Hex::parse(text).ok() } else { None }
-                    })?,
-                    running: *running,
-                    nothing: small(nothing)?,
-                    confirmed: *confirmed,
-                    order: uint(order)?,
-                    outlived: *outlived,
-                    crossed: *crossed,
-                };
+            let policy_sha256 =
+                maybe(policy, |value| if let Value::Str(text) = value { Sha256Hex::parse(text).ok() } else { None })?;
+            let entry = Entry {
+                outcome: PatchOutcome { policy_sha256, ..read_outcome(outcome.clone()).ok()? },
+                boot: maybe(boot, id)?,
+                running: *running,
+                nothing: small(nothing)?,
+                confirmed: *confirmed,
+                order: uint(order)?,
+                outlived: *outlived,
+                crossed: *crossed,
+            };
             entries.insert(entry.outcome.outcome_id.clone(), entry);
         }
         let Some(Value::Array(rows)) = members.remove("tries") else { return None };
@@ -300,20 +299,12 @@ impl Journal {
     }
 
     /// Writes down what is about to start. `approvals` are those that cover the update now.
-    pub fn intend(
-        &mut self,
-        outcome: PatchOutcome,
-        boot: Option<&Id>,
-        policy: Sha256Hex,
-        slot: Option<u64>,
-        approvals: &Approvals,
-    ) {
+    pub fn intend(&mut self, outcome: PatchOutcome, boot: Option<&Id>, slot: Option<u64>, approvals: &Approvals) {
         self.next_order = self.next_order.saturating_add(1);
         let (install, identity) = (outcome.operation == OutcomeOperation::Install, outcome.identity.clone());
         let entry = Entry {
             outcome,
             boot: boot.cloned(),
-            policy: Some(policy),
             running: true,
             nothing: 0,
             confirmed: false,
@@ -369,7 +360,6 @@ impl Journal {
         let entry = Entry {
             outcome,
             boot: None,
-            policy: None,
             running: false,
             nothing: 0,
             confirmed: false,
@@ -678,10 +668,10 @@ mod tests {
                 changed: at,
                 licence_accepted: true,
                 hresult: Some(u32::MAX),
+                policy_sha256: Some(Sha256Hex([0xff; 32])),
             };
             journal.tries_mut(&identity(n)).installs = MAX_INSTALL_TRIES - 1;
-            let (policy, boot) = (Sha256Hex([0xff; 32]), id_of(1));
-            journal.intend(outcome, Some(&boot), policy, Some(latest), &approvals(MAX_OLD_APPROVALS));
+            journal.intend(outcome, Some(&id_of(1)), Some(latest), &approvals(MAX_OLD_APPROVALS));
             journal.tries_mut(&identity(n)).refused_slot = Some(latest);
             journal.tries_mut(&identity(n)).redone_slot = Some(latest);
         }

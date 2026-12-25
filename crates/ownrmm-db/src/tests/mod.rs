@@ -32,6 +32,7 @@ mod signing;
 mod trust;
 mod trust_changes;
 mod uninstall;
+mod update_decisions;
 mod updates;
 mod upgrade;
 mod withdrawal;
@@ -90,6 +91,9 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "tenant_scripts",
     "tenant_settings",
     "tenants",
+    "update_decision_history",
+    "update_decisions",
+    "update_exceptions",
 ];
 
 /// The tenant-owned tables that are partitioned by time (MT-84).
@@ -102,6 +106,8 @@ pub(crate) const PLATFORM_TABLES: &[&str] = &[
     "global_policies",
     "global_script_versions",
     "global_scripts",
+    "global_update_decision_history",
+    "global_update_decisions",
     "metric_rollup_hours",
     "operator_passkeys",
     "operator_passwords",
@@ -426,6 +432,23 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                   started_source, changed_at, changed_source, licence_accepted, first_received_at, last_received_at)
              VALUES ('{patch_outcome}', '{tenant}', '{device}', '{patch_outcome_id}', 'install', '{patch_update}',
                      200, 'unknown', now(), 'server_estimate', now(), 'server_estimate', false, now(), now());
+         INSERT INTO app.update_decisions
+                 (id, tenant_id, level, site_id, tag_id, device_id, update_key, decision, locked, reason, version,
+                  decided_by, decided_at)
+             VALUES (gen_random_uuid(), '{tenant}', 'site', '{site}', NULL, NULL, 'kb:5000001', 'hold', false, 'fixture',
+                     1, '{ADMIN}', now()),
+                    (gen_random_uuid(), '{tenant}', 'tag', NULL, '{tag}', NULL, 'kb:5000001', 'hold', false, 'fixture', 1,
+                     '{ADMIN}', now()),
+                    (gen_random_uuid(), '{tenant}', 'device', NULL, NULL, '{device}', 'kb:5000001', 'hold', false,
+                     'fixture', 1, '{ADMIN}', now());
+         INSERT INTO app.update_decision_history
+                 (id, tenant_id, level, update_key, decision, locked, reason, version, decided_by, decided_at, ended,
+                  ended_by, ended_at, ended_reason)
+             VALUES (gen_random_uuid(), '{tenant}', 'tenant', 'kb:5000001', 'hold', false, 'fixture', 1, '{ADMIN}', now(),
+                     'withdrawn', '{ADMIN}', now(), 'fixture');
+         INSERT INTO app.update_exceptions
+                 (id, tenant_id, level, update_key, reason, recorded_by, recorded_at)
+             VALUES (gen_random_uuid(), '{tenant}', 'tenant', 'kb:5000001', 'fixture', '{ADMIN}', now());
          INSERT INTO app.rules
                  (id, tenant_id, name, tenant_script_version_id, trigger, weekdays, local_minute, time_zone, level,
                   site_id, cooldown_s, cutoff_runs, late_limit_s, job_life_s, enabled, created_by, created_at,

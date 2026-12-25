@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (\n                   EXISTS (SELECT 1 FROM app.devices WHERE tenant_id = $1 AND site_id = $2)\n                   OR EXISTS (SELECT 1 FROM app.enrollment_tokens WHERE tenant_id = $1 AND site_id = $2)\n                   OR EXISTS (SELECT 1 FROM app.policy_assignments WHERE tenant_id = $1 AND site_id = $2)\n                   OR EXISTS (SELECT 1 FROM app.alerts WHERE tenant_id = $1 AND site_id = $2)\n                   OR EXISTS (SELECT 1 FROM app.monitor_states WHERE tenant_id = $1 AND site_id = $2)\n                   OR EXISTS (SELECT 1 FROM app.site_offline_members WHERE tenant_id = $1 AND site_id = $2)\n                   OR EXISTS (SELECT 1 FROM app.device_uninstall_history WHERE tenant_id = $1 AND site_id = $2)\n                   OR EXISTS (SELECT 1 FROM app.rules WHERE tenant_id = $1 AND site_id = $2)\n                   OR EXISTS (SELECT 1 FROM app.update_decisions WHERE tenant_id = $1 AND site_id = $2)\n               ) AS \"in_use!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "in_use!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1a3ff67d6f7e470fea43e96ddb19aed780770875dfedc6f438d06195a01993c6"
+}

@@ -1,7 +1,7 @@
 //! What the server keeps of a `patch.report` (`docs/spec/multi-tenancy.md`, `MT-158`; `docs/spec/protocol.md`,
 //! `PR-193`; `docs/spec/patching.md`, `WU-25`, `WU-35`).
 
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::patch::*;
 use sqlx::Connection;
@@ -84,6 +84,7 @@ fn outcome(n: u32, state: OutcomeState) -> PatchOutcome {
         changed: at(T0 + 1),
         licence_accepted: false,
         hresult: Some(u32::MAX),
+        policy_sha256: Some(Sha256Hex([0x5a; 32])),
     }
 }
 
@@ -251,6 +252,42 @@ fn mt_158_pr_193_an_outcome_is_kept_once_and_a_verified_one_stays_verified() {
         // Nothing of a report that is not accepted is kept.
         world.send(&with(5, 2, vec![outcome(9, OutcomeState::Failed)]), T0 + 5).await;
         assert_eq!(world.outcomes().await.len(), 3);
+        world.stop().await;
+    });
+}
+
+#[test]
+fn pr_213_the_first_policy_that_an_outcome_names_is_the_one_that_is_kept() {
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        let named = |state, policy: Option<u8>| {
+            let policy_sha256 = policy.map(|byte| Sha256Hex([byte; 32]));
+            vec![PatchOutcome { policy_sha256, ..outcome(1, state) }]
+        };
+        // An older agent names none, and says it once it has been updated. Nothing said later moves it.
+        let steps = [
+            (OutcomeState::RestartPending, None, None),
+            (OutcomeState::RestartPending, Some(7), Some(7)),
+            (OutcomeState::Failed, Some(8), Some(7)),
+            (OutcomeState::Verified, None, Some(7)),
+            (OutcomeState::Verified, Some(9), Some(7)),
+        ];
+        for (n, (state, sent, kept)) in (1..).zip(steps) {
+            let report = PatchReport { outcomes: named(state, sent), ..report(n, u64::from(n)) };
+            assert_eq!(world.send(&report, T0 + u64::from(n)).await, ACCEPTED);
+            let rows = world.outcomes().await;
+            assert_eq!(rows.iter().map(|row| row.outcome.clone()).collect::<Vec<_>>(), named(state, kept), "step {n}");
+        }
+        // One that was verified before anybody named its policy gets it too, and nothing else of it moves.
+        let late = |state, policy| vec![PatchOutcome { policy_sha256: policy, ..outcome(2, state) }];
+        for (n, state, policy) in
+            [(6, OutcomeState::Verified, None), (7, OutcomeState::Failed, Some(Sha256Hex([7; 32])))]
+        {
+            let report = PatchReport { outcomes: late(state, policy), ..report(n, u64::from(n)) };
+            assert_eq!(world.send(&report, T0 + u64::from(n)).await, ACCEPTED);
+        }
+        let rows = world.outcomes().await;
+        assert_eq!(rows[1].outcome, late(OutcomeState::Verified, Some(Sha256Hex([7; 32])))[0]);
         world.stop().await;
     });
 }

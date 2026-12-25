@@ -1,0 +1,176 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, update_key, decision, through_revision, released_through_ms, locked, reason, version, decided_by,\n                      ended, ended_by, ended_reason, round(extract(epoch FROM decided_at) * 1000)::bigint AS \"decided_ms!\",\n                      round(extract(epoch FROM ended_at) * 1000)::bigint AS \"ended_ms!\"\n               FROM app.global_update_decision_history\n               WHERE $1::bigint IS NULL\n                  OR (ended_at, id) < ('epoch'::timestamptz + $1::bigint * interval '1 millisecond', $2::uuid)\n               ORDER BY ended_at DESC, id DESC\n               LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "update_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "update_key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "decision",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "decision"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "through_revision",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "through_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "released_through_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "released_through_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "locked",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "locked"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "decided_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "decided_by"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "ended",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "ended"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "ended_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "ended_by"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "ended_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "global_update_decision_history",
+            "name": "ended_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "decided_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "ended_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "1a9d42ce23995a607bed8fe7866507260a63e296f6d51c00728b33b5369e1350"
+}

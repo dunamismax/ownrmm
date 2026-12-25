@@ -453,6 +453,18 @@ fn mt_78_the_web_role_cannot_rewrite_the_audit_log_run_ddl_or_become_the_owner()
         .await;
         assert_eq!(uninstall_history_grants, 2);
 
+        // MT-181, WU-100: what was decided, and why something was late, is never rewritten.
+        for table in ["update_decision_history", "global_update_decision_history", "update_exceptions"] {
+            for statement in [format!("UPDATE app.{table} SET reason = 'x'"), format!("DELETE FROM app.{table}")] {
+                denied(exec(&mut web, &statement).await, &statement);
+                denied(super::in_tenant(&mut web, Some(&tenant), &statement).await, &statement);
+            }
+        }
+        for table in ["update_decisions", "global_update_decisions"] {
+            let statement = format!("UPDATE app.{table} SET reason = 'x'");
+            denied(super::in_tenant(&mut web, Some(&tenant), &statement).await, &statement);
+        }
+
         // MT-21: no DDL in schema app, of any kind.
         for statement in [
             "CREATE TABLE app.sneaky (id uuid)",

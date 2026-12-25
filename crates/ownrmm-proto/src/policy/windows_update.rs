@@ -312,7 +312,7 @@ impl fmt::Display for UpdateKey {
 }
 
 /// How far an approval reaches (`WU-62`). It is given for content that exists.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ApprovalLimit {
     /// For an `update:` key: this revision and earlier ones.
     ThroughRevision(u32),

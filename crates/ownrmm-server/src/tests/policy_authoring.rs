@@ -494,6 +494,25 @@ fn mt_116_mt_118_policy_tag_assignment_crud_pagination_noops_and_validation() {
         assert_eq!(tenant_audit_count(world, &tenant_a, &admin).await, audit_before_refusal);
         world.database.delete_rule_on_tag(&tag_1.id).await;
 
+        // A decision on an update that was made for the tag ends with it (WU-124).
+        let decision_id = crate::entropy::new_id().expect("an id");
+        let scope = ownrmm_db::TenantScope::for_operator(&world.db, &admin.id, &tenant_a).await.expect("lookup");
+        let scope = scope.expect("a super_admin's scope");
+        let mut tx = scope.begin(&world.db).await.expect("begin");
+        tx.lock_tenant(ownrmm_db::Hold::Exclusive).await.expect("tenant");
+        let target = ownrmm_db::PolicyTarget::Tag(tag_1.id.clone());
+        let held = ownrmm_db::NewDecision {
+            id: &decision_id,
+            key: &ownrmm_proto::policy::UpdateKey::Kb(5_000_001),
+            decision: ownrmm_proto::policy::UpdateDecision::Hold,
+            locked: false,
+            reason: "breaks the scanner",
+            by: &admin.id,
+            now_ms: world.now_ms(),
+        };
+        tx.set_update_decision(&target, &held, 5).await.expect("set");
+        tx.commit().await.expect("commit");
+
         // Delete tag_1 (carries strict pol_2 and is attached to both dev_active and dev_revoked):
         // requires step-up, deletes both active+revoked device_tags (`devices_untagged == 2`) and assignment (`1`).
         let del_tag = world
@@ -506,6 +525,13 @@ fn mt_116_mt_118_policy_tag_assignment_crud_pagination_noops_and_validation() {
         let detail = &last.entry.detail;
         assert_eq!(detail.get("devices_untagged"), Some(&ownrmm_proto::json::Value::Int(2)));
         assert_eq!(detail.get("assignments_removed"), Some(&ownrmm_proto::json::Value::Int(1)));
+        assert_eq!(detail.get("decisions_ended"), Some(&ownrmm_proto::json::Value::Int(1)));
+        let mut tx = scope.begin_read(&world.db).await.expect("begin");
+        assert_eq!(tx.update_decisions().await.expect("read"), []);
+        let ended = tx.ended_update_decisions(None, 5).await.expect("read");
+        let ended: Vec<_> = ended.into_iter().map(|e| (e.decision.id, e.ended, e.ended_by)).collect();
+        assert_eq!(ended, [(decision_id, ownrmm_db::DecisionEnd::TargetDeleted, ta.id.clone())]);
+        drop(tx);
 
         // Archived tenant rules (MT-7, MT-116, MT-117.5): archive tenant_b, then check GET vs preview vs write.
         let arch =

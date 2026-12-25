@@ -1,0 +1,201 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id, level, target, update_key, decision, through_revision, released_through_ms, locked, reason,\n                      version, decided_by, ended, ended_by, ended_reason,\n                      round(extract(epoch FROM decided_at) * 1000)::bigint AS \"decided_ms!\",\n                      round(extract(epoch FROM ended_at) * 1000)::bigint AS \"ended_ms!\"\n               FROM app.update_decision_history\n               WHERE tenant_id = $1\n                 AND ($2::bigint IS NULL\n                      OR (ended_at, id) < ('epoch'::timestamptz + $2::bigint * interval '1 millisecond', $3::uuid))\n               ORDER BY ended_at DESC, id DESC\n               LIMIT $4",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "level",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "level"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "target",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "target"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "update_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "update_key"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "decision",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "decision"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "through_revision",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "through_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "released_through_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "released_through_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "locked",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "locked"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "reason"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "version",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "version"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "decided_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "decided_by"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "ended",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "ended"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "ended_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "ended_by"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "ended_reason",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "update_decision_history",
+            "name": "ended_reason"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "decided_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "ended_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "5e7c15500f8e8172096630cb5730af1408907bf32c6dcd8efd6f6190905aba2e"
+}

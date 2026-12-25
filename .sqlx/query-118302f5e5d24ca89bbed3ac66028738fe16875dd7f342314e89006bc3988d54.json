@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.update_exceptions\n                   (id, tenant_id, level, target, update_key, reason, recorded_by, recorded_at)\n               SELECT $1, $2, $3, $4, $5, $6, $7, 'epoch'::timestamptz + $8::bigint * interval '1 millisecond'\n               WHERE (SELECT count(*) FROM app.update_exceptions WHERE tenant_id = $2) < $9",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "118302f5e5d24ca89bbed3ac66028738fe16875dd7f342314e89006bc3988d54"
+}

@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P3.2b1` closed on 2026-12-25
+
+`P3.2b` was split into five parts, and this is the first. What went elsewhere: the word "reboot" of its criterion to `P3.2d`.
+
+- [x] **P3.2b1 · Lay down the contracts and the data** · Track P, D · Depends on: P3.2a1 (closed)
+  - Spec: WU-59 to WU-62, WU-96, WU-97, WU-100, WU-107, WU-121 to WU-128 in `spec/patching.md`; PR-213; MT-9, MT-10, MT-13, MT-16, MT-95, MT-181, MT-182. Touches: `ownrmm-proto` (outcome), `ownrmm-policy`, `ownrmm-db`, the agent's patch journal.
+  - [x] The database keeps each decision in force once for a key and a target, moves what ends to a history that the web role cannot change, and keeps exceptions that nobody can change. The production roles and a foreign tenant are in the tests. *Evidence:* `crates/ownrmm-db/src/tests/update_decisions.rs` (8 tests with the production roles, a foreign tenant and each `CHECK`), `catalog.rs`, `isolation.rs`, `upgrade.rs` (from every schema 0 to 27 to 28), and the deletion of a tag over a real socket in `policy_authoring.rs`.
+  - [x] An outcome names the policy that allowed it, from the agent's journal to `device_patch_outcomes`, and an older agent's outcome without one is stored as before. *Evidence:* `pr_213_*` in `patch_work.rs` (another policy and a restart of the agent in between; the journal keeps its form on the disk) and in the database's `tests/patch.rs` (an older agent, a second hash, a verified outcome).
+  - Evidence: two readings (Q-87) found 3 critical, 15 major and 18 minor problems. What was taken and what was not is in `spec/patching.md`, section 20. The corrections after the second reading were tested, and nobody has read them again.
+  - Evidence: gate on a Mac with PostgreSQL 18.7, on a copy with only this commit's files: 1,779 workspace tests passed, 0 failed, 10 ignored; 324 of `ownrmm-proto` with all features; 194 web tests and 88 in Chromium; 402,180 fuzz runs of the decoders without a crash; clippy, the Windows clippy check, the workspace rules, the fixtures and the stored queries pass; `types.ts` is unchanged.
+  - **Nothing ran on Windows.** The Windows check only compiles. `Deploy: N/A`: migration `0028` only adds and is not deployed.
+  - Note (from `P3.1c`, moved here from `P3.2b`): an outcome does not say which policy allowed the install, and the agent forgets it once the server has confirmed it. Add an optional `policy_sha256` to the outcome in the report and in `device_patch_outcomes` here, before any policy can install (`WU-100`). The jobs *install now* and *restart* (`WU-92`, `WU-93`) had no step: the first belongs here and the second to `P3.2d`.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P3.2b1`)
+
+**2026-12-25 · Tracks P, D, S · Closed `P4.5s · Serve verified releases`.** Its first CI run (`51755384354`) was red for two tests, and not for the server. One of its own tests opened a file in a way that Windows does not let shorten. An older test of the channel held all its parts to 350 ms of silence, which a slow runner passes; it failed in the same way without this step. Both tests are corrected, and CI passed in every job (`51759110526`).
+
+- The server holds the agent's signed releases in a folder of its host and sends one to whoever names its SHA-256, on the agent listener only. It takes a release only with the owner's signature, and never sends a changed file to its end. `ownrmm-cli release add` puts one there (Q-176, a default).
+- It stores what became of a device's last update and the version that it never offers that device again (migration `0027`). **It offers nothing:** no code makes an `update.offer` until `P4.5d`, and without a release key it serves and announces nothing. Each `hello` now stores the version that runs; until now the console went on showing the one from the enrollment.
+- The real agent's client fetched two releases from the real server and refused each lie of a proxy in between. Read twice by an independent reader: nothing critical, 4 major findings. Two are corrected here; the limit in Caddy and the lost try of the agent are notes under `P4.5d`. The last corrections were tested and not read again.
+- Gate on a Mac, on a copy with only this commit's files: 1,713 Rust tests passed, 0 failed, 10 ignored; 102 browser tests in Chromium against the real server; clippy, the workspace rules and the stored queries pass. Raised `Q-176`. `Deploy: N/A`. **Next:** `P4.5c`, then `P4.5d`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (deployed `6c0b2d5`)
 
 **2026-12-25 · Track A · Corrected the installer after a failure in CI (`P4.4b3`).** CI passed on x64 and ARM64.

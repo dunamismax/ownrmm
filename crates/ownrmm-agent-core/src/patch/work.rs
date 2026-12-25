@@ -773,11 +773,12 @@ impl PatchEngine {
                 changed: at,
                 licence_accepted: *licence_accepted,
                 hresult: None,
+                policy_sha256: Some(permission.policy_sha256),
             };
             started.push((update.clone(), outcome.outcome_id.clone()));
             let none = Approvals::new();
             let approvals = permission.approvals.get(update).unwrap_or(&none);
-            self.journal.intend(outcome, boot, permission.policy_sha256, work.slot, approvals);
+            self.journal.intend(outcome, boot, work.slot, approvals);
         }
         // `WU-38`: the intent is on disk, or nothing starts.
         if started.len() < order.len() || !self.save_journal(driver) {

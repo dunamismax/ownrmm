@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.global_update_decision_history\n                   (id, update_key, decision, through_revision, released_through_ms, locked, reason, version, decided_by,\n                    decided_at, ended, ended_by, ended_at, ended_reason)\n               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,\n                       'epoch'::timestamptz + $10::bigint * interval '1 millisecond', $11, $12,\n                       'epoch'::timestamptz + $13::bigint * interval '1 millisecond', $14)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4",
+        "Int8",
+        "Bool",
+        "Text",
+        "Int8",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Uuid",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c8d891d50d59abb61f3d3546df5cac0bc03b11ce9246dcb6105ddc88f4f6a5b"
+}

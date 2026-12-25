@@ -1210,6 +1210,9 @@ pub struct PatchOutcome {
     pub licence_accepted: bool,
     /// The error, as Windows gave it.
     pub hresult: Option<u32>,
+    /// The compiled policy that allowed it (`PR-213`). Nothing allowed what was only observed, and an older agent does not
+    /// say it.
+    pub policy_sha256: Option<Sha256Hex>,
 }
 
 /// What a report says about a restart (`PR-192`).
@@ -1404,6 +1407,8 @@ impl PatchReport {
         require(self.outcomes.len() <= MAX_PATCH_OUTCOMES)?;
         require(self.outcomes.windows(2).all(|pair| matches!(pair, [a, b] if a.outcome_id < b.outcome_id)))?;
         for outcome in &self.outcomes {
+            // PR-213: nothing allowed what was only observed.
+            require(outcome.operation != OutcomeOperation::Observed || outcome.policy_sha256.is_none())?;
             time_in_range(outcome.started.at_ms)?;
             time_in_range(outcome.changed.at_ms)?;
         }
@@ -1757,6 +1762,7 @@ pub fn read_outcome(value: Value) -> Result<PatchOutcome, DecodeError> {
         changed: read_moment(members.take("changed")?)?,
         licence_accepted: members.flag("licence_accepted")?,
         hresult: members.optional("hresult", uint32)?,
+        policy_sha256: members.optional("policy_sha256", |value| Sha256Hex::parse(&text(value)?))?,
     })
 }
 
@@ -1777,6 +1783,9 @@ pub fn write_outcome(outcome: &PatchOutcome) -> Result<Value, DecodeError> {
     out.put("licence_accepted", Value::Bool(outcome.licence_accepted));
     if let Some(hresult) = outcome.hresult {
         out.uint("hresult", u64::from(hresult))?;
+    }
+    if let Some(sha256) = &outcome.policy_sha256 {
+        out.str("policy_sha256", &crate::encoding::hex_encode(&sha256.0));
     }
     Ok(out.done())
 }
