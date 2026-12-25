@@ -1123,6 +1123,11 @@ pub trait AgentDriver: fmt::Debug {
         None
     }
 
+    /// The terminals of this PC (`RT-29`). `None` where there are none, and then every opening is refused.
+    fn terminal_backend(&mut self) -> Option<&mut dyn crate::terminal::TerminalBackend> {
+        None
+    }
+
     /// The operating system's update interface (`P3.1b`). `None` where there is none, and then nothing is
     /// scanned and nothing reported (`WU-1`).
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {

@@ -18,6 +18,7 @@ pub mod remote_access;
 pub mod retry;
 pub mod sim;
 pub mod store;
+pub mod terminal;
 pub mod tls;
 pub mod transport;
 pub mod trust;

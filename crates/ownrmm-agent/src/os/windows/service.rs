@@ -26,6 +26,7 @@ use ownrmm_agent_core::agent::{AgentLoop, AgentLoopConfig, LiveTransport};
 use ownrmm_agent_core::clock::{MonotonicClock, OsRandom, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{AgentDriver, Storage, StorageError};
 use ownrmm_agent_core::store::{read_identity_state, write_atomic};
+use ownrmm_agent_core::terminal::Terminals;
 use ownrmm_agent_core::transport::TransportConfig;
 use ownrmm_agent_core::trust::TrustText;
 use ownrmm_proto::encoding::Version;
@@ -60,6 +61,7 @@ use super::driver::{ServiceSignal, WindowsAgentDriver, WindowsMonotonicClock};
 use super::handle::{OwnedScHandle, to_wide_null, wide_ptr_to_string};
 use super::own_folder;
 use super::storage::WindowsStorage;
+use super::terminal::ConPtyHost;
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
 use crate::os::msi_setup::{Asked, plan_trust};
 use crate::os::service_path::{format_quoted_service_command, verify_quoted_service_command};
@@ -81,6 +83,7 @@ pub const RESET_IDENTITY_REQUEST_PATH: &str = "reset-identity.request";
 const LOCAL_REQUEST_CONTROL: u32 = 128;
 
 /// Win32 `WM_POWERBROADCAST` resume event codes (Microsoft Docs: `WM_POWERBROADCAST`).
+const PBT_APMSUSPEND: u32 = 0x0004;
 const PBT_APMRESUMESUSPEND: u32 = 0x0007;
 const PBT_APMRESUMEAUTOMATIC: u32 = 0x0012;
 
@@ -758,7 +761,21 @@ struct ControlState {
     signal: Arc<ServiceSignal>,
     checkpoint: AtomicU32,
     stopping: AtomicBool,
+    /// Set once the service has its driver.
+    terminals: OnceLock<Terminals<ConPtyHost>>,
 }
+
+impl ControlState {
+    /// Begins to end every terminal, without waiting for the agent's loop (`RT-36`).
+    fn end_terminals(&self) {
+        if let Some(terminals) = self.terminals.get() {
+            terminals.stop();
+        }
+    }
+}
+
+/// How long a stop waits for the terminals to be gone. A teardown has five seconds (`RT-34`).
+const TERMINALS_HAVE: Duration = Duration::from_secs(6);
 
 /// Runs the agent as a Windows SCM service (`StartServiceCtrlDispatcherW`).
 ///
@@ -831,6 +848,7 @@ unsafe extern "system" fn service_control_handler(
             if !state.stopping.swap(true, Ordering::SeqCst) {
                 let cp = state.checkpoint.fetch_add(1, Ordering::SeqCst).saturating_add(1);
                 report_service_status(handle, SERVICE_STOP_PENDING, NO_ERROR, cp, 20_000);
+                state.end_terminals();
                 state.signal.request_shutdown();
             }
             NO_ERROR
@@ -839,6 +857,7 @@ unsafe extern "system" fn service_control_handler(
             if !state.stopping.swap(true, Ordering::SeqCst) {
                 let cp = state.checkpoint.fetch_add(1, Ordering::SeqCst).saturating_add(1);
                 report_service_status(handle, SERVICE_STOP_PENDING, NO_ERROR, cp, 20_000);
+                state.end_terminals();
                 state.signal.request_os_shutdown();
             }
             NO_ERROR
@@ -849,6 +868,19 @@ unsafe extern "system" fn service_control_handler(
             NO_ERROR
         }
         SERVICE_CONTROL_POWEREVENT => {
+            // Here and now, because Windows gives two seconds and the loop may be busy (`RT-49`).
+            if event_type == PBT_APMSUSPEND
+                && let Some(terminals) = state.terminals.get()
+            {
+                terminals.suspend();
+            }
+            // Every resume brings this one. The other one also comes when somebody first touches a PC that woke by itself,
+            // hours later perhaps, and no terminal that was opened meanwhile may end by that.
+            if event_type == PBT_APMRESUMEAUTOMATIC
+                && let Some(terminals) = state.terminals.get()
+            {
+                terminals.resume();
+            }
             if event_type == PBT_APMRESUMEAUTOMATIC || event_type == PBT_APMRESUMESUSPEND {
                 state.signal.notify_resume();
             }
@@ -876,6 +908,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut windows_sys::core
         signal: Arc::clone(&signal),
         checkpoint: AtomicU32::new(1),
         stopping: AtomicBool::new(false),
+        terminals: OnceLock::new(),
     });
     let ctrl_ptr = Box::into_raw(ctrl_box);
 
@@ -947,6 +980,11 @@ fn run_service_body(
     )
     .with_uninstall_context(cfg.service_name.clone(), exe_path)
     .speaking_for_the_service(cfg.agent_version);
+    // From here on a stop and a sleep reach the terminals, before there can be one.
+    // SAFETY: `ctrl_ptr` stays valid until the service has said that it stopped, which is after this function.
+    let _ = unsafe { &*ctrl_ptr }.terminals.set(driver.terminals());
+    // What a killed agent has left behind (`RT-32`). Nobody waits for it.
+    drop(ConPtyHost::clear_leftovers(storage.root()));
     let mut agent = AgentLoop::open(loop_cfg, &driver).map_err(|_| CustodyError::Win32(1))?;
 
     // 4. Check durable restart throttling before opening transport (`P1.6c`). Beside an update that is not over nobody waits and
@@ -1043,8 +1081,11 @@ fn run_service_body(
             _ => {}
         }
     }
+    // `RT-36`: the terminals first. The control handler has done it for a stop, and nobody yet for a remote uninstall.
+    driver.terminals().stop();
     driver.processes().kill_all();
     agent.finish_policy_cycle(&mut driver);
+    let _ = driver.terminals().wait_until_gone(TERMINALS_HAVE);
 
     // If `SERVICE_CONTROL_STOP` arrived while disconnected/backing off (so the live session did not already
     // consume `uninstall-report.request`), flush one bounded local uninstall report before exiting.
@@ -1131,4 +1172,79 @@ pub fn verify_installation_custody(
         bound_udp_ports: ports.udp_bound,
         process_handle_count: handle_count,
     })
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use ownrmm_agent_core::terminal::{TerminalBackend as _, TerminalKey, TerminalLimits, TerminalStatus};
+    use ownrmm_proto::terminal::{TerminalEnd, TerminalRefusal, TerminalShell, TerminalSize};
+
+    use super::super::terminal::tests::State;
+    use super::super::tests::handle_measurement_exclusive;
+    use super::*;
+
+    fn open(terminals: &mut Terminals<ConPtyHost>) -> Result<TerminalKey, TerminalRefusal> {
+        let limits = TerminalLimits { lease_until_ms: u64::MAX, idle_s: 900, life_s: 14_400 };
+        terminals.open(TerminalShell::Cmd, TerminalSize::new(80, 25).expect("a size"), limits)
+    }
+
+    fn waits_for(terminals: &Terminals<ConPtyHost>, key: TerminalKey, is_so: impl Fn(TerminalStatus) -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !terminals.status(key).is_some_and(&is_so) {
+            assert!(std::time::Instant::now() < end, "{:?}", terminals.status(key));
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// `RT-36`, `RT-49`: what Windows tells the service reaches its terminals at once, with no agent loop in this test.
+    #[test]
+    fn rt_36_rt_49_the_control_handler_ends_the_terminals_itself() {
+        let _alone = handle_measurement_exclusive();
+        let folder = State::new("service");
+        let mut terminals = folder.terminals();
+        let state = ControlState {
+            status_handle: 0,
+            signal: Arc::new(ServiceSignal::new().expect("a signal")),
+            checkpoint: AtomicU32::new(1),
+            stopping: AtomicBool::new(false),
+            terminals: OnceLock::new(),
+        };
+        assert!(state.terminals.set(terminals.clone()).is_ok());
+        let tell = |control, event| {
+            // SAFETY: `state` outlives the call, and the handler takes nothing else from its caller.
+            let said = unsafe {
+                service_control_handler(control, event, ptr::null_mut(), ptr::from_ref(&state).cast_mut().cast())
+            };
+            assert_eq!(said, NO_ERROR);
+        };
+        let ended = |terminals: &mut Terminals<ConPtyHost>, key, why| {
+            waits_for(terminals, key, |status| matches!(status, TerminalStatus::Ended(_)));
+            let Some(TerminalStatus::Ended(ending)) = terminals.status(key) else { panic!("it has ended") };
+            assert_eq!((ending.why, ending.tree_ended), (why, true));
+            terminals.forget(key);
+        };
+
+        let key = open(&mut terminals).expect("opened");
+        waits_for(&terminals, key, |status| status == TerminalStatus::Running);
+        // Somebody touches a PC that had woken by itself long ago.
+        tell(SERVICE_CONTROL_POWEREVENT, PBT_APMRESUMESUSPEND);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(terminals.status(key), Some(TerminalStatus::Running));
+        tell(SERVICE_CONTROL_POWEREVENT, PBT_APMSUSPEND);
+        ended(&mut terminals, key, TerminalEnd::Suspended);
+        assert_eq!(open(&mut terminals), Err(TerminalRefusal::Stopping));
+        tell(SERVICE_CONTROL_POWEREVENT, PBT_APMRESUMEAUTOMATIC);
+
+        // A sleep that nobody announced.
+        let key = open(&mut terminals).expect("opened");
+        waits_for(&terminals, key, |status| status == TerminalStatus::Running);
+        tell(SERVICE_CONTROL_POWEREVENT, PBT_APMRESUMEAUTOMATIC);
+        ended(&mut terminals, key, TerminalEnd::Suspended);
+
+        let key = open(&mut terminals).expect("opened");
+        waits_for(&terminals, key, |status| status == TerminalStatus::Running);
+        tell(SERVICE_CONTROL_STOP, 0);
+        ended(&mut terminals, key, TerminalEnd::Stopping);
+        assert_eq!(open(&mut terminals), Err(TerminalRefusal::Stopping));
+    }
 }

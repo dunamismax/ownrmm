@@ -15,6 +15,29 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.3b2` closed on 2026-12-25
+
+- [x] **P4.3b2 · Contain the terminal's processes** · Track A · Depends on: P4.3b1 (closed)
+  - Spec: [terminal.md](spec/terminal.md), RT-24, RT-29 to RT-34, RT-36, RT-37, RT-47, RT-49, and section 11, items 1 to 10, 12 and 13; TM-16 to TM-18, TM-49; PR-138, PR-150. Verified on Windows lab machines and in CI. Touches: PTY trait and os/windows.
+  - [x] The agent runs terminals through ConPTY on every supported Windows (D-26). ConPTY sits behind a trait, so that tests can stand in for it.
+  - [x] Each of these, under heavy output, ends the whole process tree in the job, closes its handles and leaves no console host: an end, a resize followed by one, a time that is over, a stop of the agent service and a killed agent. Input of one terminal never reaches another.
+  - Evidence: 13 native tests pass as `SYSTEM` on Windows 10 Pro 22H2 and LTSC 21H2, Server 2019, Windows 11 Pro and Windows 11 Enterprise LTSC, and 26 tests of the core with a stand-in. With Defender on, the installed service with two terminals in a flood was stopped and killed on all of them but Windows 11 Enterprise, and nothing was left ([lab matrix, section 29](windows-lab-matrix.md)).
+  - **One limit:** Windows 10 and Server 2019 themselves keep one handle for each pseudoconsole. All that the agent opens are closed (`Q-205`).
+  - **Not proven:** a real sleep, for which the service's handler was called with Windows' numbers (`P1.6h`); Windows 10 1809 as a client (D-26); ARM64.
+  - Evidence: two readings (Q-87): 3 major and 9 minor faults, then 1 major and 4 minor ones (`spec/terminal.md`, section 15). The major ones are corrected. The last corrections were tested, and read by the coordinating session, not by an independent reader.
+  - Evidence: 38 changes to the core, each of which took out one check: 36 were noticed. Two cannot be: one moves a limit by a millisecond, and one swaps two steps of which the second is repeated.
+  - Evidence: gate on a Mac with PostgreSQL 18, on a copy of `d10a0de` with only this step's files: 2,012 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows clippy check and the workspace rules pass. After it one comment was moved, and the format, clippy and the Windows check passed again. `Deploy: N/A`.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.3b2`)
+
+**2026-12-25 · Tracks A, O · Closed `P4.4 · The installer and mass deployment`.** The run in Datto RMM itself is `P4.4d`: it needs the owner's account.
+
+- One command, `install-agent.ps1`, installs the package on one PC or as the job of another management tool. It checks the package's SHA-256, takes the token from the keyboard or from a variable, and says whether the server has accepted the PC. [docs/deploying.md](deploying.md) has the three ways and what to do when Windows blocks the file, which nobody has signed.
+- In the lab, with real enrollments: a domain, a stand-in for a management tool, and one line of PowerShell on fresh Windows 10 and 11, each with a token that had run out and a new one. Edge and SmartScreen warn; Defender found nothing. The repair in the old guide, `msiexec /fomus`, did not work for a PC of Group Policy and is corrected.
+- **A security hole of the package is closed (`PK-38`), older than this step.** A repair by product code ran a package with copied codes as `SYSTEM`, from the folder of the installation or from any mounted disc. A repair needs the package at hand now. No released agent had it.
+- **Not proven:** CI has not run the new job, the changed upload or the new cases. Group Policy was not repeated with the agent that has `PK-38`. The last corrections were tested and not read again. No real management tool was tried. One of the 92 cases passed by itself, after it was corrected, and not inside the full run.
+- Gate on a Mac, on a copy with only this commit's files: 1,914 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows check, the workspace rules, the script checks and the site's gate pass. 92 cases of the package on Windows 10, 11 and Server 2019. Raised `Q-177`. **Deploy:** the public site, with the server's next one. **Next:** `P4.5d`.
+
 ## `P4.3b1` closed on 2026-12-25
 
 - [x] **P4.3b1 · Keep the agent's loop free** · Track A · Depends on: P4.3a (closed), P1.6 (open, waived by Q-114)

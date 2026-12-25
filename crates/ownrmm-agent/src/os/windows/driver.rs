@@ -29,6 +29,7 @@ use ownrmm_agent_core::patch::PatchBackend;
 use ownrmm_agent_core::policy_engine::PolicyMachine;
 use ownrmm_agent_core::retry::MeteredState;
 use ownrmm_agent_core::store::{StoreError, VerifiedPolicy, write_atomic};
+use ownrmm_agent_core::terminal::{TerminalBackend, Terminals};
 use ownrmm_agent_core::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
 use ownrmm_agent_core::uninstall::{LocalUninstallAction, LocalUninstallRequest, UninstallReportOutcome};
 use ownrmm_agent_core::update::{NewRecordOutcome, NewRecordRequest, PHASE_LOOK_MS, UpdateBackend};
@@ -74,6 +75,7 @@ use super::inventory_readiness::collect_readiness_inventory;
 use super::inventory_software_services::{collect_services_inventory, collect_software_inventory};
 use super::process::{WindowsProcessRunner, resolve_trusted_interpreter};
 use super::storage::WindowsStorage;
+use super::terminal::ConPtyHost;
 use super::update::{WindowsUpdates, update_is_there};
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
 use crate::os::metrics_parse::{
@@ -787,6 +789,7 @@ pub struct WindowsAgentDriver {
     inventory_worker: Option<InventoryWorker>,
     defender: super::defender::WindowsDefenderBackend,
     capabilities: Capabilities,
+    terminals: Terminals<ConPtyHost>,
     updates: super::wua::WuaBackend,
     notices: NoticeThread<super::notice::WindowsDesk>,
     /// The slot of `lab-install.json`, and when this process first saw it.
@@ -822,6 +825,12 @@ impl WindowsAgentDriver {
         self.capabilities.first(|| self.signal.is_shutdown_requested());
     }
 
+    /// The same terminals, for whoever hears of a stop or a sleep before the agent's loop does (`RT-36`, `RT-49`).
+    #[must_use]
+    pub fn terminals(&self) -> Terminals<ConPtyHost> {
+        self.terminals.clone()
+    }
+
     /// Creates a [`WindowsAgentDriver`] from already custody-verified storage, key custody, log path, and
     /// service signal.
     #[must_use]
@@ -844,6 +853,7 @@ impl WindowsAgentDriver {
         update_local::forget_answers(&storage);
         let processes = Box::new(WindowsProcessRunner::for_service(storage.clone()));
         let wsc_watcher = WscChangeRegistration::try_register(Arc::clone(&signal));
+        let terminals = Terminals::new(ConPtyHost::new(storage.root()));
         Self {
             storage,
             keys,
@@ -860,6 +870,7 @@ impl WindowsAgentDriver {
             inventory_worker: None,
             defender: super::defender::WindowsDefenderBackend,
             capabilities: Capabilities::new(|| probe_windows_capabilities(None, None)),
+            terminals,
             updates: super::wua::WuaBackend::default(),
             notices: NoticeThread::new(super::notice::WindowsDesk::new),
             #[cfg(feature = "lab-install")]
@@ -1449,6 +1460,10 @@ impl AgentDriver for WindowsAgentDriver {
             defender: super::defender::WindowsDefenderBackend,
             capabilities: self.capabilities.clone(),
         }))
+    }
+
+    fn terminal_backend(&mut self) -> Option<&mut dyn TerminalBackend> {
+        Some(&mut self.terminals)
     }
 
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {

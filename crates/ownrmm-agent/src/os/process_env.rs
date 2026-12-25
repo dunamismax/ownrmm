@@ -9,6 +9,7 @@ use std::fmt;
 
 use ownrmm_proto::job::{Interpreter, has_case_insensitive_env_collision, is_reserved_env_name, is_valid_env_name};
 use ownrmm_proto::limits::SCRIPT_BODY_BYTES;
+use ownrmm_proto::terminal::TerminalShell;
 
 /// UTF-8 byte-order mark required by Windows PowerShell 5.1 to parse UTF-8 `.ps1` files (`PR-135`).
 pub const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
@@ -222,6 +223,45 @@ pub fn build_windows_base_env(
     Ok(base)
 }
 
+/// The environment of a terminal (`RT-32`): that of a script, but with everything that a shell keeps in the terminal's own
+/// folder, and with no search for a program in the current directory.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn terminal_environment(mut base: BTreeMap<String, String>, folder: &str) -> BTreeMap<String, String> {
+    for name in ["TEMP", "TMP", "APPDATA", "LOCALAPPDATA"] {
+        base.insert(name.to_owned(), folder.to_owned());
+    }
+    base.insert("NoDefaultCurrentDirectoryInExePath".to_owned(), "1".to_owned());
+    base
+}
+
+/// The fixed command line of a terminal's shell (`RT-31`). The one path in it is the agent's own.
+///
+/// # Errors
+///
+/// [`ProcessEnvError::InvalidPath`] if that path has a character that would need quoting.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn format_terminal_command_line(
+    exe_path: &str,
+    shell: TerminalShell,
+    folder: &str,
+) -> Result<String, ProcessEnvError> {
+    check_safe_windows_path(exe_path)?;
+    match shell {
+        TerminalShell::Cmd => Ok(format!("\"{exe_path}\" /d")),
+        TerminalShell::Powershell => {
+            check_safe_windows_path(folder)?;
+            let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || b":\\.-_~".contains(&byte);
+            if !folder.bytes().all(is_plain) {
+                return Err(ProcessEnvError::InvalidPath);
+            }
+            Ok(format!(
+                "\"{exe_path}\" -NoLogo -NoProfile -NoExit -Command Set-PSReadLineOption -HistorySaveStyle SaveNothing \
+                 -HistorySavePath {folder}\\history.txt"
+            ))
+        }
+    }
+}
+
 /// Validates script arguments and environment parameters for Windows (`PR-71`, `PR-72`, `PR-135`, `PR-150`).
 pub fn validate_windows_process_params(
     interpreter: Interpreter,
@@ -371,6 +411,34 @@ mod tests {
             format_cmd_command_line(r"C:\Windows\System32\cmd.exe", r#"C:\a\"evil.cmd"#),
             Err(ProcessEnvError::InvalidPath)
         );
+    }
+
+    #[test]
+    fn rt_31_rt_32_a_terminal_has_a_fixed_command_and_a_folder_of_its_own() {
+        let folder = r"C:\ProgramData\OwnRMM\state\terminals\0123456789abcdef";
+        let exe = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        assert_eq!(
+            format_terminal_command_line(exe, TerminalShell::Powershell, folder).expect("a command"),
+            format!(
+                "\"{exe}\" -NoLogo -NoProfile -NoExit -Command Set-PSReadLineOption -HistorySaveStyle SaveNothing \
+                 -HistorySavePath {folder}\\history.txt"
+            )
+        );
+        let cmd = r"C:\Windows\System32\cmd.exe";
+        assert_eq!(
+            format_terminal_command_line(cmd, TerminalShell::Cmd, folder).expect("a command"),
+            format!("\"{cmd}\" /d")
+        );
+        for bad in [r"C:\a b", r"C:\a;calc", r"C:\a$x", r"C:\a`b", r"C:\a'b", r"C:\ä", r"..\a", ""] {
+            assert!(format_terminal_command_line(exe, TerminalShell::Powershell, bad).is_err(), "{bad}");
+        }
+        let (base, environment) = (sample_base(), terminal_environment(sample_base(), folder));
+        for name in ["TEMP", "TMP", "APPDATA", "LOCALAPPDATA"] {
+            assert_eq!(environment[name], folder);
+        }
+        assert_eq!(environment["NoDefaultCurrentDirectoryInExePath"], "1");
+        assert_eq!(environment.len(), base.len() + 1);
+        assert_eq!((&environment["Path"], &environment["USERPROFILE"]), (&base["Path"], &base["USERPROFILE"]));
     }
 
     #[test]

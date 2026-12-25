@@ -1156,3 +1156,30 @@ In both rows the loop asked for the machine's capabilities after each turn, and 
 **Beside it,** the native tests on Windows 11. As an administrator over SSH 174 passed and 9 failed, all of which need the data protection key of a real logon. As `SYSTEM` 181 passed and 2 failed, which make their ordinary user out of an administrator's token. One test, `p1_6h`, stopped early both ways, so its later checks were not seen here.
 
 **Not tried:** Windows 10 and Windows Server 2019; an event log service that does not answer (a test on the Mac stands in for it); a real connection to a server during the freeze.
+
+## 29. Terminals inside the agent (`P4.3b2`, 2026-12-25)
+
+Real terminals through ConPTY, as `SYSTEM` in Session 0, with Defender on where the table says *service*. No server took part: the tests, and in the last two rows a lab build of the service, opened the terminals. Each flood was a loop of `cmd` that prints without an end, with nobody reading, and a `ping` for minutes beside it.
+
+| Case | Rule | Windows 10 (Pro 22H2, 19045, and LTSC 21H2, 19044) | Server 2019 (17763) | Windows 11 (Pro 26H2, 26300.10253, and Enterprise LTSC, 26100.10253) |
+| --- | --- | --- | --- | --- |
+| Two terminals at once, 20 marked lines each: each shell heard only its own | `RT-18` | yes | yes | yes |
+| Ended in a flood, by a close, a stop after 20 resizes and an announced sleep: until everything was gone | `RT-34`, `RT-36`, `RT-49` | 4 to 7 ms | 8 to 25 ms | 8 to 28 ms |
+| Ended in a flood by the limit of time | `RT-27` | yes | yes | yes |
+| Handles of the agent after that | `RT-34` | one more for each terminal, which Windows itself keeps | the same | as before |
+| The shell exits: its code, its last words, and the `ping` it started is gone | `RT-33`, `RT-34` | yes | yes | yes |
+| Own folder for `TEMP` and the profile, no history, folder deleted | `RT-32`, `RT-41` | yes | yes | yes |
+| A program planted in the current directory | `RT-32` | does not run by its name | the same | the same |
+| A link in place of the terminal's folder | `RT-32` | the link goes, what it names stays | the same | the same |
+| Text that no program reads | `RT-52` | the console host stops at 118 MB and drops the rest | the same at 121 MB | the console host ends after 1.5 MB of text, and its terminal with it |
+| A process with an open terminal is killed | `RT-36` | nothing is left | nothing is left | nothing is left |
+| *Service*, two terminals in a flood, `Stop-Service` | `RT-36` | stopped after 504 and 771 ms, nothing left | 520 ms, nothing left | 505 ms (Pro), nothing left |
+| *Service*, two terminals in a flood, killed | `RT-36` | nothing left after 50 and 61 ms; the next start deleted the folders | 42 ms, the same | 44 ms (Pro), the same |
+
+**The handle that Windows keeps.** A pseudoconsole that is made and closed with nothing else around it leaves one handle to its ended console host in the process, on Windows 10 and Server 2019. The agent does not search for it (`Q-205`). A hundred pseudoconsoles left 100 handles, and less than 50 KB of memory on the whole PC, which is the noise of that measurement.
+
+**A check of the check.** With the look for a link taken out, the test for it failed: the file behind the link was gone.
+
+**Not tried:** a real sleep (`RT-49`), which no lab VM can do; the handler was called with Windows' numbers instead. Windows 10 1809 as a client. A terminal that a server opened, which is `P4.3b`.
+
+**State of the machines.** All but the build VM went back to their clean checkpoint and passed `check-clean`.

@@ -79,7 +79,7 @@ static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 /// count, while non-measuring tests take a shared read guard and still execute in parallel with each other.
 static PROCESS_HANDLE_BARRIER: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-fn handle_measurement_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+pub(super) fn handle_measurement_exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
     PROCESS_HANDLE_BARRIER.write().unwrap_or_else(|e| e.into_inner())
 }
 

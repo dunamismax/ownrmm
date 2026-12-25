@@ -165,6 +165,16 @@ fn read_processor_count() -> u32 {
     info.dwNumberOfProcessors.max(1)
 }
 
+/// The fixed environment of `PR-150` on this PC, with these folders.
+pub(super) fn base_environment(
+    system: &str,
+    temp: &str,
+    profile: &str,
+) -> Result<BTreeMap<String, String>, crate::os::process_env::ProcessEnvError> {
+    let (computer, count) = (read_netbios_computer_name(), read_processor_count());
+    build_windows_base_env(system, &computer, temp, profile, WINDOWS_PROCESSOR_ARCH, count)
+}
+
 /// RAII wrapper around a Win32 `PROC_THREAD_ATTRIBUTE_LIST` containing `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
 struct ProcThreadAttributeList {
     backing: Vec<usize>,
@@ -826,15 +836,7 @@ impl ProcessRunner for WindowsProcessRunner {
             job_temp_str.to_owned()
         };
 
-        let base_env = build_windows_base_env(
-            &sys_dir,
-            &read_netbios_computer_name(),
-            job_temp_str,
-            &user_profile,
-            WINDOWS_PROCESSOR_ARCH,
-            read_processor_count(),
-        )
-        .map_err(|_| {
+        let base_env = base_environment(&sys_dir, job_temp_str, &user_profile).map_err(|_| {
             remove_staged_artifacts(&staged_script_path, &job_temp_dir);
             ProcessError::SpawnFailed
         })?;

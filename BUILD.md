@@ -11,9 +11,9 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). |
-| **Next step** | **`P4.5d · Gate each ring` (Tracks P, D, S, A),** which has begun. Then `P4.6` in the owner's order, which waits for `P4.5` and the small `P4.6s3` (Q-163). `P3.2b4 · Decide in the console` (Track W) has begun too, and `P3.2b5` follows it. `P4.3b2 · Contain the terminal's processes` (Track A) has begun, and `P4.3b` follows it. Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1a` and `P4.2a` each need both Track P and Track A. |
-| **In progress** | `P3.2b4` (Track W), `P4.5d` (Tracks P, D, S) and `P4.3b2` (Track A), all since 2026-12-25. |
-| **Background run** | `51831861184` on `2d5a700`, the first with the corrected test of `P3.2b2`, and the run of the commit that closed `P4.3b1`. The last one known to have passed, `51827825448` on `d43ecc4` (`P3.2c`), passed in every job; it was the first with the tests of the notice on Windows. |
+| **Next step** | **`P4.5d · Gate each ring` (Tracks P, D, S, A),** which has begun. Then `P4.6` in the owner's order, which waits for `P4.5` and the small `P4.6s3` (Q-163). `P3.2b4 · Decide in the console` (Track W) has begun too, and `P3.2b5` follows it. `P4.3b` (Tracks P, S, A) can follow once Tracks P and S are free. Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1a` and `P4.2a` each need both Track P and Track A. |
+| **In progress** | `P3.2b4` (Track W) and `P4.5d` (Tracks P, D, S), both since 2026-12-25. |
+| **Background run** | The run of the commit that closed `P4.3b2`, the first with real terminals in the Windows job. The last ones known to have passed, `51831861184` on `2d5a700` and `51834613568` on `d10a0de` (`P4.3b1`), passed in every job that they started. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). `P4.5` needs the owner's two release keys, made on a machine without a network (Q-9, Q-27). `P4.4d` needs the owner's Datto account, before their fleet moves. Windows builds are not code-signed (D-22), so nothing waits for a signing account any more. |
 | **Live site** | `ownrmm-server` `6c0b2d5`, deployed 2026-12-25 with migration `0027`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it, no tenant on it is in signed-script mode, and it holds no release key, so it serves no release of the agent. [ownrmm.com](https://ownrmm.com) serves `56a93f2`, deployed 2026-12-23, and waits for a deploy: it still announces a signed installer. It leads with containment as a goal, says the checks are not built yet (D-29), and shows Defender compliance. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-Seven questions are open. `Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-178`; `Q-177`, `Q-181`, `Q-187` to `Q-189`, `Q-195` and `Q-196` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
+Eight questions are open. `Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-178`; `Q-177`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196` and `Q-205` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -148,6 +148,7 @@ Seven questions are open. `Q-176` has a default that is in use ([decisions.md](d
 | Q-189 | **May a technician replace or withdraw a decision that an administrator locked?** | **Default:** no. A lock binds other levels, so it is judged like a policy (`WU-59`, `WU-123`). **A yes costs** the lock its meaning at its own level. | P3.2b3 |
 | Q-195 | **Does a notice count as shown when something covers it?** Windows' first sign-in page and an open Start menu cover every window, and perhaps a full-screen program does. The program says *shown* all the same. | **Default:** yes. **A no costs** about a day, and Windows gives no sure answer: the program would have to ask whether another window lies above its own, and a full-screen presentation could then put off restarts for ever. | P3.2d |
 | Q-196 | **In which languages does the notice speak?** The policy's own message can be in any. | **Default:** English only, like the console. **A yes costs** a translation of about 12 short texts and a rule for which language is used: about half a day for the first one. | P3.2d |
+| Q-205 | **May a terminal leave one handle to its ended console host in the agent?** Windows 10 and Server 2019 keep it themselves for each pseudoconsole, also with nothing of the agent around it. Windows 11 keeps none. Everything the agent opens is closed. | **Default:** yes, until the agent restarts. A hundred terminals leave 100 handles; what they cost in memory was lost in the noise of the measurement, under 50 KB for the whole PC. The agent does not search for them, because a mistake would close a handle of somebody else in a service that runs as `SYSTEM`. **A no costs** a helper process for each open terminal, which takes the handle with it when it ends: one more program that runs as `SYSTEM`, a private pipe and its rules between it and the agent, another reading and another round in the lab. That is about an hour of work, measured by `P4.3b2`. | P4.3b |
 
 ## Phase overview
 
@@ -409,16 +410,12 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
   - [ ] Only after that do the README and the site state the promise of D-29, with its limits beside it.
   - Note (from `P4.7a`): what needs a signature is one short table, section 1 of [protection-floor.md](docs/spec/protection-floor.md). The tool signs a tenant's whole list each time and shows what is added and removed (PF-13). The console asks for a new list when its signer's key is removed or its end is near, and offers a shorter one when a policy no longer needs an item (PF-17).
 
-- [ ] **P4.3b2 · Contain the terminal's processes** · Track A · Depends on: P4.3b1 (closed)
-  - Spec: [terminal.md](docs/spec/terminal.md), RT-24, RT-29 to RT-34, RT-36, RT-37, RT-47, RT-49, and section 11, items 1 to 10, 12 and 13; TM-16 to TM-18, TM-49; PR-138, PR-150. Verified on Windows lab machines and in CI. Touches: PTY trait and os/windows.
-  - [ ] The agent runs terminals through ConPTY on every supported Windows (D-26). ConPTY sits behind a trait, so that tests can stand in for it.
-  - [ ] Each of these, under heavy output, ends the whole process tree in the job, closes its handles and leaves no console host: an end, a resize followed by one, a time that is over, a stop of the agent service and a killed agent. Input of one terminal never reaches another.
-
-- [ ] **P4.3b · Contain terminal processes** · Track P, S, A · Depends on: P4.3b2
+- [ ] **P4.3b · Contain terminal processes** · Track P, S, A · Depends on: P4.3b2 (closed)
   - Spec: [terminal.md](docs/spec/terminal.md) (section 12 names each step's rules), PR-196 to PR-199, MT-159 to MT-162, TM-58, TM-59; TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Verified on Windows lab machines and in CI. Touches: PTY trait and os/windows.
   - [ ] The agent runs terminals through ConPTY on every supported Windows (D-26). ConPTY sits behind a trait, so that tests can stand in for it.
   - [ ] Test a disconnect under heavy output, a resize, a timeout, and a stop of the agent service. In each case, verify that the whole process tree in the job ends, its handles close, and input cannot reconnect to another session.
   - Note (from `P4.3a`, reworded when the step was split on 2026-12-25): `P4.3b1` and `P4.3b2` stay inside the agent. This step joins them to the server and proves both criteria with a real connection. It adds the `terminal.*` frames to `AgentFrame` and `ServerFrame` with the arms on both sides, because both match without a default arm, so it needs Tracks P, S and A in one commit. With them come the lease and the windows (RT-13 to RT-15, RT-18 to RT-23, RT-25 to RT-28, RT-35, RT-38, RT-40, RT-41, RT-45, RT-46) and the 25 milliseconds of RT-30. The agent may announce `terminal.v1`; the server must not before `P4.3c` (RT-45).
+  - Note (from `P4.3b2`): "its handles close" waits for `Q-205`. Until RT-38 refuses a terminal while an update holds the machine, the self-check of an update could inherit a handle that `CreatePseudoConsole` makes for a moment, and one teardown would then count as late.
 
 - [ ] **P4.3c · Enforce the session lease** · Track D, S · Depends on: P4.3b
   - Spec: [terminal.md](docs/spec/terminal.md) (section 12 names each step's rules), PR-196 to PR-199, MT-159 to MT-162, TM-58, TM-59; TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Touches: terminal routes, session and audit.
@@ -635,6 +632,14 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-25 · Track A · Closed `P4.3b2 · Contain the terminal's processes`.** Nothing opens a terminal before `P4.3b`.
+
+- The agent can run `cmd` and PowerShell in a terminal, two at most, through ConPTY. Whatever ends one, in the middle of a flood too, every process of it is gone within milliseconds: a close, a limit of time, a stop, an announced sleep and a killed agent.
+- **Text that no program reads cannot fill a PC's memory.** Windows' console host keeps it without a limit, 88 MB for each MB on Windows 11. It may have 128 MB now.
+- The readings found 4 major faults. The worst was in a correction: deleting a terminal's folder would have followed a link and emptied what it names, as `SYSTEM`. It never left this Mac and the lab, and a test holds it now.
+- **Not proven:** a real sleep, and Windows 10 1809 as a client. Windows 10 and Server 2019 keep one handle for each terminal by themselves (raised `Q-205`). The last corrections were read by the coordinating session, not by an independent reader.
+- Gate on a Mac, on a copy of `d10a0de` with only this step's files: 2,012 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows check and the workspace rules pass. `Deploy: N/A`. **Next:** `P4.5d`; `P4.3b` when Tracks P and S are free.
+
 **2026-12-25 · Track A · Closed `P4.3b1 · Keep the agent's loop free`,** the first of three parts of `P4.3b`. No PC in use runs it yet.
 
 - **The agent no longer stands still while Windows does not answer** (`RT-51`). A policy cycle, the machine's capabilities and the event log are asked on threads. Before, each question could stop heartbeats, jobs and policies for up to 30 seconds, and a terminal cannot live with that.
@@ -650,11 +655,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Two readings found 1 critical and 12 major faults, all corrected and tested. One of them let a user stop the thread that listens. **The corrections of the second reading were not read again by an independent reader;** the coordinating session read the code.
 - **Not tried on Server 2019:** the imitation security alert, the program without its service, and the 15-minute snooze. A notice that something covers counts as shown (`Q-195`). Raised `Q-195` and `Q-196`.
 - Gate on a Mac, on a copy with only this commit's files: 1,958 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows check and the workspace rules pass. `Deploy: N/A`. **Next:** `P4.3b`, the part inside the agent.
-
-**2026-12-25 · Tracks A, O · Closed `P4.4 · The installer and mass deployment`.** The run in Datto RMM itself is `P4.4d`: it needs the owner's account.
-
-- One command, `install-agent.ps1`, installs the package on one PC or as the job of another management tool. It checks the package's SHA-256, takes the token from the keyboard or from a variable, and says whether the server has accepted the PC. [docs/deploying.md](docs/deploying.md) has the three ways and what to do when Windows blocks the file, which nobody has signed.
-- In the lab, with real enrollments: a domain, a stand-in for a management tool, and one line of PowerShell on fresh Windows 10 and 11, each with a token that had run out and a new one. Edge and SmartScreen warn; Defender found nothing. The repair in the old guide, `msiexec /fomus`, did not work for a PC of Group Policy and is corrected.
-- **A security hole of the package is closed (`PK-38`), older than this step.** A repair by product code ran a package with copied codes as `SYSTEM`, from the folder of the installation or from any mounted disc. A repair needs the package at hand now. No released agent had it.
-- **Not proven:** CI has not run the new job, the changed upload or the new cases. Group Policy was not repeated with the agent that has `PK-38`. The last corrections were tested and not read again. No real management tool was tried. One of the 92 cases passed by itself, after it was corrected, and not inside the full run.
-- Gate on a Mac, on a copy with only this commit's files: 1,914 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows check, the workspace rules, the script checks and the site's gate pass. 92 cases of the package on Windows 10, 11 and Server 2019. Raised `Q-177`. **Deploy:** the public site, with the server's next one. **Next:** `P4.5d`.

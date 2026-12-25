@@ -163,6 +163,8 @@ It trusts the development release key, whose seed is public, so never use such a
 - **Nothing is ever copied out of a user's process into the service** (`WU-130`). By then the user can have put any object in its place. Hand a handle in, with exactly the rights it needs, and let its use prove that it arrived.
 - **A process for a user is made in its job** (`PROC_THREAD_ATTRIBUTE_JOB_LIST`), with `DETACHED_PROCESS`: a console would bring `conhost.exe`, and the job allows one process (`WU-85`).
 - **Nothing on the agent's loop waits for another program of Windows** (`RT-51`, `P4.3b1`). WMI, the security center, Defender and the event log are asked on a thread, and only the loop writes the agent's files. A new question goes into `PolicyMachine` or gets a thread of its own.
+- **A pseudoconsole's host is a child of the agent and not of the shell** (`RT-52`, `P4.3b2`). It gets a job of its own with a memory limit. Without one, 1 MB of typed text that nobody reads costs 88 MB, without an end.
+- **A shell in a pseudoconsole is started with `STARTF_USESTDHANDLES` and three null handles** (`P4.3b2`). Otherwise it takes the agent's own handles when those are redirected, as they are in a test, and prints past the pseudoconsole.
 
 ## Testing pitfalls
 
@@ -246,3 +248,5 @@ It trusts the development release key, whose seed is public, so never use such a
 - **An idle agent looks at a lab file only when something wakes it.** A build with `lab-install` wakes twice a second for that (`P3.2c`).
 - **A tick that starts a policy cycle has not finished it** (`P4.3b1`). With the Windows driver, tick until `policy_engine().is_asking()` is false. A simulated driver without a `machine` still answers at once.
 - **To see what the agent does when Windows hangs,** freeze the process of the service `winmgmt` and every `WmiPrvSE` with `NtSuspendProcess`, and thaw them later (`P4.3b1`).
+- **To fill a console host with input, change the key each time** (`P4.3b2`). The host counts the same key twice as one that is held down, and 260 MB of one letter cost it nothing.
+- **`PBT_APMRESUMESUSPEND` can come hours after the PC woke** (`P4.3b2`), when somebody first touches it. Every resume brings `PBT_APMRESUMEAUTOMATIC`.

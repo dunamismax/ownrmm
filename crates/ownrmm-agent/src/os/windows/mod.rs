@@ -26,6 +26,7 @@ pub mod remote_access;
 pub mod service;
 pub mod state_value;
 pub mod storage;
+pub mod terminal;
 pub mod trust;
 pub mod uninstall;
 pub mod update;

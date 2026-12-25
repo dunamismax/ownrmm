@@ -1,0 +1,550 @@
+//! Real terminals on a real Windows (`RT-31` to `RT-37`, `RT-52`, and section 11 of `terminal.md`).
+
+use std::io::Read as _;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use ownrmm_agent_core::terminal::{
+    TerminalBackend as _, TerminalEnding, TerminalKey, TerminalLimits, TerminalStatus, Terminals,
+};
+use ownrmm_proto::terminal::TerminalEnd;
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount, PROCESS_SYNCHRONIZE};
+
+use super::super::tests::handle_measurement_exclusive;
+use super::*;
+
+const LONG: TerminalLimits = TerminalLimits { lease_until_ms: u64::MAX, idle_s: 900, life_s: 14_400 };
+/// Prints without an end.
+const FLOOD: &str = "for /l %i in (1,1,100000000) do @echo flood flood flood flood flood %i\r";
+
+/// The agent's state folder of one test.
+pub(in crate::os::windows) struct State(PathBuf);
+
+impl State {
+    pub(in crate::os::windows) fn new(name: &str) -> Self {
+        let mut random = [0; 4];
+        OsRandom.fill_bytes(&mut random).expect("random");
+        let root = std::env::temp_dir().join(format!("ownrmm-pty-{name}-{:08x}", u32::from_le_bytes(random)));
+        ensure_protected_dir(&root, SDDL_STATE_DIR, AclPolicy::ProtectedState, false).expect("a state folder");
+        Self(root)
+    }
+
+    pub(in crate::os::windows) fn terminals(&self) -> Terminals<ConPtyHost> {
+        Terminals::new(ConPtyHost { root: self.0.clone(), is_strict: false })
+    }
+
+    /// The folders of terminals that are there.
+    fn folders(&self) -> usize {
+        std::fs::read_dir(self.0.join(FOLDER)).map_or(0, Iterator::count)
+    }
+
+    /// Waits until they are deleted, which nothing else waits for.
+    fn has_no_folder(&self) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.folders() > 0 {
+            assert!(Instant::now() < end, "a folder is left");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        delete_tree(&self.0);
+    }
+}
+
+/// A terminal with what it has printed so far.
+struct Seen {
+    terminals: Terminals<ConPtyHost>,
+    key: TerminalKey,
+    text: String,
+}
+
+impl Seen {
+    fn open(terminals: &Terminals<ConPtyHost>, shell: TerminalShell, limits: TerminalLimits) -> Self {
+        let mut terminals = terminals.clone();
+        let key = terminals.open(shell, TerminalSize::new(120, 30).expect("a size"), limits).expect("opened");
+        let mut seen = Self { terminals, key, text: String::new() };
+        seen.waits_for(if shell == TerminalShell::Cmd { ">" } else { "PS " });
+        seen
+    }
+
+    fn look(&mut self) {
+        let bytes = self.terminals.take_output(self.key, usize::MAX);
+        self.text.push_str(&String::from_utf8_lossy(&bytes));
+    }
+
+    fn waits_for(&mut self, what: &str) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !self.text.contains(what) {
+            assert!(Instant::now() < end, "{what} never came: {:?} {}", self.terminals.status(self.key), self.text);
+            thread::sleep(Duration::from_millis(5));
+            self.look();
+        }
+    }
+
+    fn types(&mut self, line: &str) {
+        assert_eq!(self.terminals.offer_input(self.key, line.as_bytes()), line.len());
+    }
+
+    fn ending(&mut self) -> TerminalEnding {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(TerminalStatus::Ended(ending)) = self.terminals.status(self.key) {
+                return ending;
+            }
+            assert!(Instant::now() < end, "it never ends: {:?}", self.terminals.status(self.key));
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Floods, and waits until the buffers are full because nobody takes anything.
+    fn floods(&mut self) {
+        self.types(FLOOD);
+        self.waits_for("flood 50");
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn handles() -> u32 {
+    let mut count = 0;
+    // SAFETY: the pseudo handle of this process, and a valid out-pointer.
+    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+    count
+}
+
+/// How many handles Windows itself keeps for each pseudoconsole, with no terminal of ours around it. Windows 10 and Server
+/// 2019 keep one, to the console host that has ended. Windows 11 keeps none.
+fn kept_by_windows() -> u32 {
+    let console = || {
+        let ((their_input, input), (output, their_output)) = (pipe().expect("a pipe"), pipe().expect("a pipe"));
+        let mut handle: HPCON = 0;
+        // SAFETY: both handles are open, and `handle` is a valid out-pointer.
+        let result = unsafe {
+            CreatePseudoConsole(COORD { X: 80, Y: 25 }, their_input.raw(), their_output.raw(), 0, &mut handle)
+        };
+        assert_eq!(result, 0);
+        drop((their_input, their_output, output));
+        // SAFETY: it is open, and nobody else has it.
+        unsafe { ClosePseudoConsole(handle) };
+        drop(input);
+    };
+    console();
+    let before = handles();
+    (0..4).for_each(|_| console());
+    let kept = handles().saturating_sub(before).div_ceil(4);
+    // One that has ended can still be in the list of processes for a moment.
+    let (left, end) = (hosts(), Instant::now() + Duration::from_secs(20));
+    while hosts() != Some(vec![]) {
+        assert!(Instant::now() < end, "still there: {:?}", hosts());
+        thread::sleep(Duration::from_millis(5));
+    }
+    println!("Windows keeps {kept} for each console; in the list at first: {left:?}");
+    assert!(kept <= 1);
+    kept
+}
+
+/// Whether a process with this number is there and runs.
+fn runs(id: u32) -> bool {
+    // SAFETY: takes no pointers.
+    let process = OwnedHandle::new(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, id) });
+    // SAFETY: the handle is open.
+    process.is_some_and(|it| unsafe { WaitForSingleObject(it.raw(), 0) } != WAIT_OBJECT_0)
+}
+
+#[test]
+fn rt_18_two_terminals_hear_only_what_was_typed_for_them() {
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("two");
+    let terminals = state.terminals();
+    let mut one = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+    let mut two = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+    assert_eq!(state.folders(), 2);
+    for round in 0..20 {
+        one.types(&format!("echo mar^ker-one-{round}\r"));
+        two.types(&format!("echo mar^ker-two-{round}\r"));
+    }
+    one.waits_for("marker-one-19");
+    two.waits_for("marker-two-19");
+    assert!(!one.text.contains("two-") && !two.text.contains("one-"));
+    one.terminals.end(one.key, TerminalEnd::Closed);
+    assert_eq!(one.terminals.offer_input(one.key, b"echo late\r"), 0);
+    assert!(one.ending().tree_ended);
+    two.types("echo still-he^re\r");
+    two.waits_for("still-here");
+    assert!(!two.text.contains("late"));
+    terminals.stop();
+    assert!(two.ending().tree_ended);
+    state.has_no_folder();
+    assert_eq!(hosts(), Some(vec![]));
+}
+
+/// `RT-34`: each way to end one, in a flood that nobody reads, with a child that would go on for minutes. Nothing is left,
+/// and the count of handles is what it was.
+#[test]
+fn rt_34_every_end_in_a_flood_leaves_no_process_no_folder_and_no_handle() {
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("flood");
+    let (kept, mut before) = (kept_by_windows(), 0);
+    for round in 0..9 {
+        let mut terminals = state.terminals();
+        let limits = TerminalLimits { idle_s: if round % 4 == 3 { 4 } else { 900 }, ..LONG };
+        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, limits);
+        seen.types("start /b ping -n 300 127.0.0.1 >nul\r");
+        seen.floods();
+        let began = Instant::now();
+        let why = match round % 4 {
+            0 => {
+                // The connection is gone.
+                terminals.end_all(TerminalEnd::Closed);
+                TerminalEnd::Closed
+            }
+            1 => {
+                for cols in 40..60 {
+                    terminals.resize(seen.key, TerminalSize::new(cols, 50).expect("a size"));
+                }
+                terminals.stop();
+                TerminalEnd::Stopping
+            }
+            2 => {
+                terminals.suspend();
+                TerminalEnd::Suspended
+            }
+            _ => TerminalEnd::Idle,
+        };
+        assert!(began.elapsed() < Duration::from_secs(1), "RT-29: the loop waited for {:?}", began.elapsed());
+        let ending = seen.ending();
+        assert_eq!(ending, TerminalEnding { why, exit_code: None, tree_ended: true, output_dropped: false });
+        println!("{why:?} took {:?}", began.elapsed());
+        terminals.forget(seen.key);
+        drop((seen, terminals));
+        state.has_no_folder();
+        assert_eq!(hosts(), Some(vec![]), "{why:?}");
+        // The first rounds load libraries and make what stays.
+        if round == 3 {
+            thread::sleep(Duration::from_millis(500));
+            before = handles();
+        }
+    }
+    thread::sleep(Duration::from_millis(500));
+    let after = handles();
+    println!("handles {before}, then {after}");
+    assert!(after <= before + 5 * kept, "handles {before}, then {after}");
+}
+
+#[test]
+fn rt_34_a_shell_that_exits_says_its_code_and_its_last_words() {
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("exit");
+    let terminals = state.terminals();
+    let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+    // What it started goes with it.
+    seen.types("start /b ping -n 300 127.0.0.1 >nul\r");
+    seen.types("echo last-wo^rds & exit 3221225477\r");
+    let ending = seen.ending();
+    seen.look();
+    assert!(seen.text.contains("last-words"), "{}", seen.text);
+    assert_eq!((ending.why, ending.exit_code, ending.tree_ended), (TerminalEnd::Exited, Some(3_221_225_477), true));
+    assert_eq!(hosts(), Some(vec![]));
+}
+
+/// `RT-31`, `RT-32`, `RT-41`: PowerShell keeps no history, and everything it writes is in the terminal's own folder.
+#[test]
+fn rt_32_the_shell_has_its_own_folder_and_keeps_no_history() {
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("folder");
+    let terminals = state.terminals();
+    let mut seen = Seen::open(&terminals, TerminalShell::Powershell, LONG);
+    let folder = std::fs::read_dir(state.0.join(FOLDER)).expect("folders").next().expect("one").expect("one").path();
+    let name = folder.file_name().and_then(|name| name.to_str()).expect("a name").to_owned();
+    seen.types("'style=' + (Get-PSReadLineOption).HistorySaveStyle + ';'\r");
+    seen.waits_for("style=SaveNothing;");
+    seen.types("foreach ($n in 'TEMP','TMP','APPDATA','LOCALAPPDATA') { \"$n=\" + [Environment]::GetEnvironmentVariable($n).Substring([Environment]::GetEnvironmentVariable($n).Length - 16) + ';' }\r");
+    for variable in ["TEMP", "TMP", "APPDATA", "LOCALAPPDATA"] {
+        seen.waits_for(&format!("{variable}={name};"));
+    }
+    assert!(!seen.text.contains("CategoryInfo"), "{}", seen.text);
+    assert!(!folder.join("history.txt").exists());
+    terminals.stop();
+    assert!(seen.ending().tree_ended);
+    state.has_no_folder();
+    // Section 11, item 6: the profile of `LocalSystem`, whatever `APPDATA` says. Another account's can have one of its own.
+    if is_current_process_local_system().expect("an account") {
+        let system = windows_system_directory().expect("a folder");
+        let real = r"config\systemprofile\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine";
+        assert!(!Path::new(&system).join(real).exists());
+    }
+}
+
+/// Section 11, item 10: a program in the current directory does not run because an operator types a name of Windows'.
+#[test]
+fn rt_32_a_planted_program_in_the_current_directory_does_not_run() {
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("planted");
+    let there = state.0.join("downloads");
+    std::fs::create_dir(&there).expect("a folder");
+    std::fs::write(there.join("ipconfig.cmd"), "@echo plan^ted-ran\r\n").expect("planted");
+    let terminals = state.terminals();
+    let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+    seen.types(&format!("cd /d {}\r", there.display()));
+    seen.types("ipconfig /? & echo do^ne-1\r");
+    seen.waits_for("done-1");
+    assert!(!seen.text.contains("planted-ran"), "{}", seen.text);
+    seen.types("cmd /c ipconfig /? & echo do^ne-2\r");
+    seen.waits_for("done-2");
+    assert!(!seen.text.contains("planted-ran"), "{}", seen.text);
+    // Section 13, item 7: with a path it does run. So the check above can see it.
+    seen.types(".\\ipconfig & echo do^ne-3\r");
+    seen.waits_for("planted-ran");
+    terminals.stop();
+    assert!(seen.ending().tree_ended);
+}
+
+/// `RT-52`: the console host keeps all input of a shell that does not read, up to its limit. What it does there differs: that of
+/// Windows 11 ends, and its terminal with it; that of Windows 10 and Server 2019 drops what comes after.
+#[test]
+fn rt_52_input_that_nobody_reads_is_bounded_and_touches_no_other_terminal() {
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("input");
+    let terminals = state.terminals();
+    let mut other = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+    let first = hosts().expect("hosts");
+    let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+    let host = hosts().expect("hosts").into_iter().find(|id| !first.contains(id)).expect("its own");
+    seen.types("ping -n 300 127.0.0.1 >nul\r");
+    thread::sleep(Duration::from_millis(500));
+    let (mut taken, end) = (0, Instant::now() + Duration::from_secs(100));
+    // The host counts the same key twice as one that is held down, so no two neighbours are the same.
+    let piece: Vec<u8> = (0..4_096_u32).map(|i| if i % 64 == 63 { b'\r' } else { b'a' + (i % 26) as u8 }).collect();
+    let runs_on = |seen: &Seen| seen.terminals.status(seen.key) == Some(TerminalStatus::Running);
+    // Without its limit the host would need about 350 MB for this.
+    while runs_on(&seen) && taken < 4 << 20 {
+        assert!(Instant::now() < end, "only {taken} bytes were taken");
+        taken += seen.terminals.offer_input(seen.key, &piece);
+        seen.look();
+        seen.text.clear();
+        thread::sleep(Duration::from_micros(200));
+    }
+    if runs_on(&seen) {
+        let asks = format!("(Get-Process -Id {host}).PeakPagedMemorySize64");
+        let said = Command::new("powershell").args(["-NoProfile", "-Command", &asks]).output().expect("ran").stdout;
+        let peak: usize = String::from_utf8_lossy(&said).trim().parse().expect("a number");
+        println!("runs on after {taken} bytes, and the host had {peak} at most");
+        assert!((HOST_MEMORY_BYTES / 2..=HOST_MEMORY_BYTES).contains(&peak), "{peak}");
+        seen.terminals.end(seen.key, TerminalEnd::Closed);
+        assert_eq!((seen.ending().why, seen.ending().tree_ended), (TerminalEnd::Closed, true));
+    } else {
+        println!("ended after {taken} bytes");
+        let ending = seen.ending();
+        assert!(matches!(ending.why, TerminalEnd::Failed | TerminalEnd::Exited) && ending.tree_ended, "{ending:?}");
+    }
+    other.types("echo not-tou^ched\r");
+    other.waits_for("not-touched");
+    terminals.stop();
+    assert!(other.ending().tree_ended);
+}
+
+/// The variable that makes the test below the agent that is killed.
+const CHILD: &str = "OWNRMM_TEST_PTY_CHILD";
+
+/// `RT-36`: the agent is killed while a program floods the output. The shell, what it started and the console host are gone,
+/// and the next start deletes the folder.
+#[test]
+fn rt_36_a_killed_agent_leaves_no_process() {
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let terminals = Terminals::new(ConPtyHost { root, is_strict: false });
+        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+        seen.types("start /b ping -n 300 127.0.0.1 >nul\r");
+        seen.floods();
+        println!("READY {:?}", hosts().expect("hosts"));
+        thread::sleep(Duration::from_secs(120));
+        return;
+    }
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("killed");
+    let mut agent = Command::new(std::env::current_exe().expect("this program"))
+        .args(["--exact", "--nocapture", "os::windows::terminal::tests::rt_36_a_killed_agent_leaves_no_process"])
+        .env(CHILD, &state.0)
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("started");
+    let mut said = String::new();
+    let mut output = agent.stdout.take().expect("its output");
+    while !said.contains(']') {
+        let mut piece = [0; 256];
+        let count = output.read(&mut piece).expect("read");
+        assert!(count > 0, "it ended by itself: {said}");
+        said.push_str(&String::from_utf8_lossy(&piece[..count]));
+    }
+    let tree = descendants(agent.id());
+    println!("{said} {tree:?}");
+    let named = |name: &str| tree.iter().any(|(_, it)| it.eq_ignore_ascii_case(name));
+    assert!(named("cmd.exe") && named("conhost.exe") && named("ping.exe"), "{tree:?}");
+    assert_eq!(state.folders(), 1);
+    agent.kill().expect("killed");
+    agent.wait().expect("ended");
+    let end = Instant::now() + Duration::from_secs(10);
+    while tree.iter().any(|(id, _)| runs(*id)) {
+        assert!(Instant::now() < end, "still there: {:?}", tree.iter().filter(|(id, _)| runs(*id)).collect::<Vec<_>>());
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state.folders(), 1);
+    ConPtyHost::clear_leftovers(&state.0).expect("one is left").join().expect("deleted");
+    assert_eq!(state.folders(), 0);
+}
+
+/// Every process below this one, with its name.
+fn descendants(root: u32) -> Vec<(u32, String)> {
+    // SAFETY: takes no pointers.
+    let snapshot = OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }).expect("a snapshot");
+    // SAFETY: a plain structure for which zeros are valid.
+    let mut entry: PROCESSENTRY32W = unsafe { mem::zeroed() };
+    entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).expect("a size");
+    let mut all = Vec::new();
+    // SAFETY: `entry` has its size set and lives through every call.
+    let mut is_there = unsafe { Process32FirstW(snapshot.raw(), &mut entry) } != 0;
+    while is_there {
+        let name: Vec<u16> = entry.szExeFile.iter().copied().take_while(|unit| *unit != 0).collect();
+        all.push((entry.th32ProcessID, entry.th32ParentProcessID, String::from_utf16_lossy(&name)));
+        // SAFETY: as above.
+        is_there = unsafe { Process32NextW(snapshot.raw(), &mut entry) } != 0;
+    }
+    let (mut found, mut next) = (Vec::new(), vec![root]);
+    while let Some(parent) = next.pop() {
+        for (id, _, name) in all.iter().filter(|(id, of, _)| *of == parent && *id != parent) {
+            found.push((*id, name.clone()));
+            next.push(*id);
+        }
+    }
+    found
+}
+
+/// `RT-52`, item 2: two that start in the same moment each find their own console host. And everything of a terminal is given
+/// back once it is forgotten, with the others still in use.
+#[test]
+fn rt_52_two_at_the_same_moment_and_nothing_is_kept_of_one_that_is_forgotten() {
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("again");
+    let mut terminals = state.terminals();
+    let (kept, mut before) = (kept_by_windows(), 0);
+    for round in 0..8 {
+        let size = TerminalSize::new(80, 25).expect("a size");
+        let keys = [(); 2].map(|()| terminals.open(TerminalShell::Cmd, size, LONG).expect("opened"));
+        let end = Instant::now() + Duration::from_secs(60);
+        while keys.iter().any(|key| terminals.status(*key) != Some(TerminalStatus::Running)) {
+            assert!(Instant::now() < end, "{:?}", keys.map(|key| terminals.status(key)));
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(hosts().map(|hosts| hosts.len()), Some(2));
+        for key in keys {
+            terminals.forget(key);
+        }
+        assert!(terminals.wait_until_gone(Duration::from_secs(20)));
+        while terminals.count() > 0 {
+            assert!(Instant::now() < end, "a place is still taken");
+            thread::sleep(Duration::from_millis(2));
+        }
+        state.has_no_folder();
+        assert_eq!(hosts(), Some(vec![]));
+        thread::sleep(Duration::from_millis(300));
+        if round == 1 {
+            before = handles();
+        }
+    }
+    let after = handles();
+    println!("handles {before}, then {after}");
+    assert!(after <= before + 12 * kept, "handles {before}, then {after}");
+}
+
+/// `RT-29`: a start that fails leaves no process and no folder.
+#[test]
+fn rt_29_a_start_that_fails_leaves_nothing_on_windows() {
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("fails");
+    let not_started = |root: PathBuf, shell| {
+        let mut terminals = Terminals::new(ConPtyHost { root, is_strict: false });
+        let key = terminals.open(shell, TerminalSize::new(80, 25).expect("a size"), LONG).expect("begun");
+        let end = Instant::now() + Duration::from_secs(20);
+        while terminals.status(key) == Some(TerminalStatus::Starting) {
+            assert!(Instant::now() < end, "it never comes back");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(terminals.status(key), Some(TerminalStatus::NotStarted));
+        terminals.forget(key);
+        assert_eq!((terminals.count(), hosts()), (0, Some(vec![])));
+    };
+    not_started(state.0.join("is-not-there"), TerminalShell::Cmd);
+    // PowerShell's command holds the path, and this one would need quoting.
+    let quoted = state.0.join("a b");
+    ensure_protected_dir(&quoted, SDDL_STATE_DIR, AclPolicy::ProtectedState, false).expect("a folder");
+    not_started(quoted.clone(), TerminalShell::Powershell);
+    assert_eq!(std::fs::read_dir(quoted.join(FOLDER)).expect("the folder of all").count(), 0);
+}
+
+/// `RT-32`: what an operator has unpacked there goes as well, and what a link names stays.
+#[test]
+fn rt_32_a_folder_goes_with_everything_in_it() {
+    let state = State::new("full");
+    let (full, other) = (state.0.join("full"), state.0.join("other"));
+    fs::create_dir_all(&other).expect("a folder");
+    fs::write(other.join("stays.txt"), "stays").expect("a file");
+    // Deeper than Windows' old limit for a path, and than the stack of a thread allows a call for each.
+    let mut deep = PathBuf::from(format!(r"\\?\{}", full.display()));
+    for _ in 0..300 {
+        deep.push("a-folder-in-a-folder");
+        if deep.as_os_str().len() > 30_000 {
+            break;
+        }
+    }
+    fs::create_dir_all(&deep).expect("folders");
+    fs::write(deep.join("deep.txt"), "deep").expect("a file");
+    for number in 0..500 {
+        let file = full.join(format!("file-{number}.txt"));
+        fs::write(&file, "text").expect("a file");
+        let mut permissions = fs::metadata(&file).expect("a file").permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions).expect("read-only");
+    }
+    let made =
+        Command::new("cmd").args(["/c", "mklink", "/j"]).arg(full.join("link")).arg(&other).output().expect("ran");
+    assert!(made.status.success());
+    delete_tree(&full);
+    assert!(fs::symlink_metadata(&full).is_err());
+    assert_eq!(fs::read_to_string(other.join("stays.txt")).expect("still there"), "stays");
+}
+
+/// `RT-32`: a link that stands in place of the folder is taken away, and nothing that it names. Whoever works in a terminal can
+/// put one there, and the agent deletes as `LocalSystem`.
+#[test]
+fn rt_32_a_link_in_place_of_the_folder_is_never_followed() {
+    let state = State::new("link");
+    let other = state.0.join("other");
+    fs::create_dir_all(other.join("below")).expect("folders");
+    fs::write(other.join("below").join("stays.txt"), "stays").expect("a file");
+    let link = |at: &Path| {
+        let made = Command::new("cmd").args(["/c", "mklink", "/j"]).arg(at).arg(&other).output().expect("ran");
+        assert!(made.status.success() && !is_folder(at));
+    };
+    let stays = || fs::read_to_string(other.join("below").join("stays.txt")).expect("still there");
+
+    let folder = state.0.join("folder");
+    link(&folder);
+    delete_tree(&folder);
+    assert!(fs::symlink_metadata(&folder).is_err());
+    assert_eq!(stays(), "stays");
+
+    // In place of the folder that holds them all, and among them.
+    let all = state.0.join(FOLDER);
+    link(&all);
+    assert!(ConPtyHost::clear_leftovers(&state.0).is_none());
+    assert!(fs::symlink_metadata(&all).is_err());
+    assert_eq!(stays(), "stays");
+    fs::create_dir(&all).expect("a folder");
+    link(&all.join("0123456789abcdef"));
+    fs::write(all.join("a-file"), "text").expect("a file");
+    ConPtyHost::clear_leftovers(&state.0).expect("something is left").join().expect("deleted");
+    assert_eq!((state.folders(), stays().as_str()), (0, "stays"));
+}

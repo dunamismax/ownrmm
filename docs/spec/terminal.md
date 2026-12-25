@@ -107,11 +107,13 @@ The server can crash, hang or lose the network without the agent seeing the conn
   | --- | --- |
   | open (shell, size) | begins to start the shell in a tree of its own, and returns at once |
   | status | starting; running; exited, with a code; broken; or ended, and whether the whole tree is gone. A start that fails ends with nothing left behind |
-  | offer input | takes as many bytes as fit into a buffer of 16,384 and says how many the pseudo-terminal has taken since the last call |
+  | offer input | takes as many bytes as fit into a buffer of 16,384. Another call says how many the pseudo-terminal has taken in all |
   | take output | gives at most the number of bytes asked for, from a buffer of at most 65,536 |
   | resize | sets the latest size |
+  | renew, act | moves the end of the lease to a later time; notes an act of the operator. Both are times of the clock of RT-27, and the terminal's own thread compares them |
   | end | begins the teardown of RT-34 |
   | end all | the same for every terminal, for a stop, for `4403` and before the machine sleeps |
+  | forget | lets go of one that is over. Its place is free once nothing of it is left (RT-34) |
 
   *While it starts,* the terminal counts and is bound like any other (RT-18), and the server sends nothing for it but `terminal.lease` and `terminal.close`: no input and no size before `terminal.opened`. If it has to end meanwhile, whatever the start produced is torn down as soon as the start returns. The lease is checked once more before `terminal.opened` is sent.
 
@@ -130,20 +132,24 @@ The server can crash, hang or lose the network without the agent seeing the conn
   - `powershell`: `-NoLogo -NoProfile -NoExit -Command` and the fixed text `Set-PSReadLineOption -HistorySaveStyle SaveNothing -HistorySavePath` with a file name in the directory of RT-32 (RT-41). No execution policy is set.
   - `cmd`: `/d`, so that no `AutoRun` command of the registry runs (S-9).
 
-  It starts in the system directory, which no ordinary account can write.
-- **RT-32.** *The environment* is the fixed one of PR-150, with nothing from a frame, and with three differences. `TEMP`, `TMP`, `APPDATA` and `LOCALAPPDATA` point into a protected directory made for this terminal, which is deleted when it ends and, for one left behind, when the agent starts. `NoDefaultCurrentDirectoryInExePath` is set: `cmd` then does not look for a program in the current directory first (S-8). Without it, an operator who changes into a user's folder and types `ipconfig` would run that user's `ipconfig.exe` as `SYSTEM`. No handle of the agent is inherited (TM-16).
+  It starts in the system directory, which no ordinary account can write. Its start information names its standard handles as none. If it named nothing, a shell of an agent whose own handles are redirected would print into those, past the pseudoconsole (section 11, item 5).
+- **RT-32.** *The environment* is the fixed one of PR-150, with nothing from a frame, and with two differences. `TEMP`, `TMP`, `APPDATA` and `LOCALAPPDATA` point into a protected directory made for this terminal, which is deleted after it has ended and, for one left behind, when the agent starts. Nothing waits for that, so a folder full of files does not keep the terminal's place. A link is deleted itself and never followed, also when it stands in place of the folder: whoever works in the terminal can put one there, and the agent deletes as `LocalSystem`. `NoDefaultCurrentDirectoryInExePath` is set: `cmd` then does not look for a program in the current directory first (S-8). Without it, an operator who changes into a user's folder and types `ipconfig` would run that user's `ipconfig.exe` as `SYSTEM`. No handle of the agent is inherited (TM-16).
 - **RT-33.** *How it ends on the agent:* `exited` (the shell itself exited, with its code), `closed` (`terminal.close`), `lease_expired`, `idle`, `life_over`, `failed`, `protocol`, `stopping` and `suspended` (RT-49). RT-48 says what the server makes of each. When the shell exits, the terminal ends, and whatever else still runs in its tree is ended with it.
 - **RT-34.** *Teardown on Windows.* The shell is created inside a Job Object that has `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` and neither breakaway limit, so its children belong to the job and none can leave it (S-5). The order is fixed:
   1. No more input is taken, and input that waits is thrown away.
   2. `TerminateJobObject` ends the whole tree. No process can postpone it (S-6). This comes before the pseudoconsole is closed, because closing sends `CTRL_CLOSE_EVENT` and lets each program go on writing (S-3), and because closing while a program is still starting can leave an error dialog (S-1). When the shell exited by itself, this step waits 250 milliseconds for its last output, and never longer.
   3. The output is read until the pipe breaks, on its own thread. `ClosePseudoConsole` runs on another. Before Windows 11 24H2 it waits without limit for the pseudoconsole to exit, and it never returns if nobody reads. From 24H2 it returns at once, and only the end of the output says that every client is gone (S-3). Closing can itself print a last piece (S-1).
   4. The reader never stops during a teardown, whatever the browser does: with a full buffer it would keep the pipe, and so the close, from ending. What is read is thrown away, except when the shell exited by itself. Then what fits into the buffer is kept and sent, within the window and for at most 5 seconds, and what does not fit is dropped and reported as `output_dropped`.
-  5. **It is done when three things are true: the job is empty, `ClosePseudoConsole` has returned, and the output pipe has broken.** The agent waits at most 5 seconds for them, at the same time as it sends what item 4 keeps, and sends `terminal.closed` when both are over. If one of the three is missing it says `tree_ended` `false`, and the terminal keeps its place in the count of RT-26 until all three are true. The agent does not close its own end of the pipe before that. Two such leave the device without a terminal until the agent restarts, and nothing else is affected.
+  5. **It is done when three things are true: the job is empty, `ClosePseudoConsole` has returned, and the output pipe has broken.** The agent waits at most 5 seconds for them, in which the machine is awake, at the same time as it sends what item 4 keeps, and sends `terminal.closed` when both are over. If one of the three is missing it says `tree_ended` `false`, and the terminal keeps its place in the count of RT-26 until all three are true. The agent does not close its own end of the pipe before that. Two such leave the device without a terminal until the agent restarts, and nothing else is affected.
+- **RT-52.** *The console host.* Windows starts one for each pseudoconsole, as a child of the agent and outside the shell's job. It takes all input into its memory, without a limit, when the shell does not read (section 11, item 12): 1 MB of typed text costs it about 88 MB. An operator could thus fill the memory of a PC through a window of 16 KB.
+  1. The agent puts it into a job of its own, which ends with the last handle to it and allows 128 MB. At the limit the host of Windows 11 ends, and its terminal with it, as `failed`, or as `exited` if the shell is seen to go first. The host of Windows 10 and Server 2019 goes on and drops the input that does not fit any more. Either way no other terminal and nothing else on the PC is touched. With the window of RT-22 and pastes of at most 64 KB it takes well over a megabyte of text that a program has not read.
+  2. The host is found by comparing the agent's children named `conhost.exe` before and after the pseudoconsole is made, one start at a time. There has to be exactly one new one, and it has to be there still once the agent holds a handle to it. Otherwise the terminal is refused as `failed_to_start`.
+  3. A teardown that is not over after 3 seconds ends the host by force. That breaks its pipes, so a close that hangs returns. RT-34 item 5 also asks whether the host is gone.
 - **RT-35.** *The connection ends.* Whatever the reason (a close, `4403`, an error, two silent intervals, a replaced connection), the agent ends every terminal of that connection as soon as it sees it, sends nothing more about them, and keeps nothing for the next connection. PR-112 therefore covers terminals. PR-195 does not count them, because none is left while the agent waits.
-- **RT-36.** *The agent stops.* On a normal stop it ends its terminals first, says `stopping` if it still can, and then closes the connection. If its process is killed or crashes, Windows closes the last handle of each Job Object and that ends the trees (S-5). The agent keeps no record of a terminal on its disk, so a new process has none to find, and it resumes none. The one thing it finds is a directory of RT-32 that was left behind, and it deletes that.
+- **RT-36.** *The agent stops.* On a normal stop it ends its terminals first, in the part of the service that receives the request, so that a busy loop does not hold that up. It opens none after that. It says `stopping` if it still can, and then closes the connection. The service waits for at most 6 seconds until nothing of them is left. If its process is killed or crashes, Windows closes the last handle of each Job Object and that ends the trees (S-5). The agent keeps no record of a terminal on its disk, so a new process has none to find, and it resumes none. The one thing it finds is a directory of RT-32 that was left behind, and it deletes that.
 - **RT-37.** *What the tree does not hold.* A process that another service starts for the shell is not its child: one made through WMI (S-5), a scheduled task, a service, a job of the update service. It goes on after the terminal has ended, as it would after any administrator's console. The console says so where a terminal is opened.
 - **RT-38.** *Beside updates.* A terminal is no job: `jobs_running` does not count it, it does not hold the lock of WU-39, and scripts run beside it. But wherever a rule asks whether a script runs before it installs an update, restarts by policy or replaces the agent (PR-130, WU-39, WU-41), an open terminal counts as one, and the report on updates says `script_running` for it. A policy write does not wait for a terminal. The other way round, a `terminal.open` that arrives while an install, a restart or an agent update holds the machine is refused as `machine_busy`. An operator's own restart or uninstall does not wait for a terminal. It ends it, as `stopping`.
-- **RT-49.** *Sleep.* When Windows announces that the machine is about to be suspended (`PBT_APMSUSPEND`, S-11), the agent ends every terminal at once, as `suspended`. It does the same on a resume, whatever the lease says. The first keeps a line that was typed ahead from running hours later. The second covers a suspend that was not announced.
+- **RT-49.** *Sleep.* When Windows announces that the machine is about to be suspended (`PBT_APMSUSPEND`, S-11), the agent ends every terminal at once, as `suspended`. It does the same on a resume (`PBT_APMRESUMEAUTOMATIC`, S-13), whatever the lease says. `PBT_APMRESUMESUSPEND` ends nothing: it also comes when somebody first touches a PC that woke by itself, which can be hours later. The first keeps a line that was typed ahead from running hours later. The second covers a suspend that was not announced.
   1. Windows allows about two seconds, which is less than a teardown may take. So the part of the service that receives the announcement calls `TerminateJobObject` for each terminal itself, without waiting for the agent's loop, waits at most 1 second for the jobs to be empty, and answers. The rest of RT-34 follows on the terminal's threads.
   2. From the announcement until the resume, every `terminal.open` is refused as `stopping`, and a shell that is just starting is ended when its start returns (RT-29). Should the resume never be announced, the refusal ends after 60 seconds in which the machine was awake (a wait of S-12).
 
@@ -254,7 +260,8 @@ The server can crash, hang or lose the network without the agent seeing the conn
 | Silence from the browser or the agent | 30 seconds, asked every 10 | the terminal ends | RT-17 |
 | An opening, from the browser's `open` to its commit | 20 seconds | refused as `server_error` | MT-159 |
 | Closing, on the server | 15 seconds | the place is given back | RT-12 |
-| Teardown on the agent | 5 seconds | `tree_ended` `false` | RT-34 |
+| Teardown on the agent | 3 seconds; 5 seconds | the console host is ended by force; `tree_ended` `false` | RT-52, RT-34 |
+| Memory of one console host | 128 MB | it ends, and its terminal with it | RT-52 |
 
 ## 11. What Microsoft's documentation does not settle
 
@@ -276,6 +283,24 @@ Each needs an answer on a lab machine, on the oldest and the newest Windows that
 | 12 | Does the console host stop taking input when the shell does not read, or does it take everything into its own memory? The first reader found the second in its published source. | One paste is at most 65,536 bytes (RT-22), and what the host has taken counts as delivered (section 13, item 8). | `P4.3b` |
 | 13 | Does a service get `PBT_APMSUSPEND` before each kind of sleep, and are its two seconds enough to end two terminals? | RT-49 also ends them on waking, and the lease does so without either. | `P4.3b`, `P1.6h` |
 
+### What the lab answered (`P4.3b2`, 2026-12-25)
+
+Asked on Windows 11 (26H2, 26300.10253, and Enterprise LTSC, 26100.10253), Windows 10 Pro 22H2 (19045) and Windows Server 2019 (17763), as `SYSTEM` in Session 0. Items 6 to 9 were asked on Windows 11 only, but for the history in item 6. An answer without a name of a system is the same on all of them. Windows 10 1809 as a client was not there to ask (D-26).
+
+- **Item 1.** Yes. A pseudoconsole works for `LocalSystem` in Session 0.
+- **Item 2.** Yes. When the agent is killed during a flood, the shell, what it started and the console host are gone. RT-52 makes sure of the host with a job.
+- **Item 3.** With the tree ended first and the reader running, a teardown in a flood took 4 to 28 milliseconds in all, also where the close waits for the host.
+- **Item 4.** Yes. One list holds both, so the shell is in its job from its first moment.
+- **Item 5.** Not by itself. A shell whose start information says nothing about standard handles prints past the pseudoconsole when the agent's are redirected. With `STARTF_USESTDHANDLES` and three null handles it does not (RT-31).
+- **Item 6.** Yes, under the default policy, `Restricted` and `AllSigned`. No history was in the real profile, and none in the terminal's folder.
+- **Item 7.** It turns on a private key mode and focus reports at the start. The prompt came without an answer from the terminal.
+- **Item 8.** Only once somebody reads. A `Ctrl+C` that was typed into a full pipe ended the flood after the reading went on.
+- **Item 9.** No. It returned after 1 millisecond.
+- **Item 10.** A plain name does not run a program in the current directory, neither from `cmd` nor from a `cmd /c` that it starts. `.\name` does.
+- **Item 12.** The host takes everything, about 88 KB of memory for each KB of typed text on Windows 11, and more than 1 GB when it is not bounded. RT-52 bounds it. One key repeated without a pause costs next to nothing, because the host counts it as held down.
+- **Not asked before:** Windows 10 and Server 2019 keep one handle in the agent for each pseudoconsole, to its host that has ended, also when nothing else of the agent is involved. Windows 11 keeps none. The agent does not search for it: a mistake would close somebody else's handle.
+- **Item 13** is open. No lab machine was put to sleep. The code for it has tests with a stand-in only.
+
 ## 12. What each step proves
 
 - **`P4.3b`, on Windows lab machines and in CI.** RT-13 to RT-15, RT-18 to RT-38, RT-40, RT-41, RT-45 to RT-47, RT-49, and items 1 to 10, 12 and 13 above. A connection cut, a lease that ends, a resize, both limits of time, a normal stop and a killed agent, each while a program floods the output: every process of the tree and the console host are gone, and the count of handles returns to what it was. Two terminals at once, with marked input for each, and input for an ended terminal and for one of an earlier connection: no byte arrives in the wrong shell. A shell that never reads and one that never stops printing: heartbeats stay on time and memory stays inside the buffers. A planted program in the current directory does not run. A machine that is suspended with input in its socket, and with a line typed ahead of a running program, runs neither on waking.
@@ -292,7 +317,7 @@ Each needs an answer on a lab machine, on the oldest and the newest Windows that
 5. **An operator can still be tricked by what is printed.** RT-44 keeps output from acting. It cannot keep it from lying.
 6. **The proxy in front ends TLS** and could read a terminal, as it could read everything else (B4). It logs a URL without a terminal's name and never a frame.
 7. **A program in the current directory** can still be run by a name with a path, such as `.\setup`, or by a script that does so.
-8. **What the pseudo-terminal has taken is out of the agent's hands.** A line typed ahead of a running program waits in the console, not in the agent. When a machine loses power to its processor before RT-49 can act, that line can be read in the instant between waking and the end of the tree.
+8. **What the pseudo-terminal has taken is out of the agent's hands,** and it takes everything at once (RT-52). A line typed ahead of a running program waits in the console, not in the agent. When a machine loses power to its processor before RT-49 can act, that line can be read in the instant between waking and the end of the tree.
 
 ## 14. Sources
 
@@ -311,6 +336,7 @@ Microsoft's pages, read on 2026-12-22. The date is the one the page carries as i
 | S-9 | [cmd](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd) | 2025-10-22 |
 | S-10 | [about_Group_Policy_Settings](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_group_policy_settings?view=powershell-5.1) | 2026-01-19 |
 | S-11 | [PBT_APMSUSPEND](https://learn.microsoft.com/en-us/windows/win32/power/pbt-apmsuspend): "approximately two seconds" | 2025-07-16 |
+| S-13 | [PBT_APMRESUMEAUTOMATIC](https://learn.microsoft.com/en-us/windows/win32/power/pbt-apmresumeautomatic) and [PBT_APMRESUMESUSPEND](https://learn.microsoft.com/en-us/windows/win32/power/pbt-apmresumesuspend), read on 2026-12-25 | 2025-07-14 |
 | S-12 | [WaitForSingleObject](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject) | 2024-11-20 |
 
 ## 15. Independent reading
@@ -350,3 +376,8 @@ Somebody who had not written this document read it on 2026-12-22 with PR-196 to 
 **RT-51, 2026-12-25 (`P4.3b1`).** Somebody who had not written the rule read it with the code, without the author's reasons, and found 8 major and 8 minor problems. A shorter second look at the corrections found 2 major and 8 minor ones. The rule contains the corrections of both, but nobody has read the last ones again.
 - *First reading, major:* a stop without a connection, a new enrollment and a remote uninstall went ahead of a running cycle, and the record of what it had added to Defender was lost; the loop woke without a pause during the startup grace; `hello` still asked Windows on the loop; a thread without an answer was waited for without a limit; a stop could take longer than Windows allows; and the old policy went on writing after its successor was acknowledged.
 - *Second look, major:* a cycle that was told to stand down still finished its list of exclusions, and the event log was still read on the loop.
+
+**RT-52 and the agent's part of sections 3 and 6, 2026-12-25 (`P4.3b2`).** Somebody who had not written it read the rules with the code, without the author's reasons, and found 3 major and 9 minor problems and 8 gaps in the tests. A shorter second look at the corrections found 1 major and 4 minor new ones. What follows from both is corrected, but nobody has read the last corrections again.
+- *First reading, major:* a folder full of files made a clean end look like one that had failed, and kept the place; one read-only file kept a folder for good; and the first key that somebody pressed on a PC that had woken by itself ended a terminal that was opened since.
+- *Second look, major:* the corrected deletion followed a link that stood in place of the terminal's own folder, and would have emptied what it named.
+- *Left as it is:* a console host that could not be put into its job is ended only by the pipe that breaks (RT-52, item 2).
