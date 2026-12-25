@@ -962,6 +962,75 @@ fn p1_6c_boot_before_network_scm_stop_and_crash_recovery_with_dpapi_identity() {
 /// .NET/PowerShell startups nor races `std::env::set_var("PATH", ...)` inside `verify_scripts`.
 static WINDOWS_PROCESS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// How long the first PowerShell of this test program may take. The longest one seen took more than 75 seconds.
+const FIRST_POWERSHELL_LIMIT_S: u32 = 300;
+
+/// Waits until one PowerShell has started, run a script and ended: once for this test program, whoever asks first.
+///
+/// On a CI runner that has just been made, the first one can need longer than the scripts of the tests may run
+/// (`P1.16`, `P4.5b`). Those limits are what the tests are about, so they stay, and the first start is not one of the
+/// things that they time. It is started as the agent starts a script, and it is not tried a second time.
+///
+/// Call it with the test's guards held, because it has open handles while it waits. It takes no lock itself.
+fn wait_for_first_powershell() {
+    static FIRST: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    if let Err(why) = FIRST.get_or_init(first_powershell) {
+        panic!("the first PowerShell of this machine is not ready, so no test can time one: {why}");
+    }
+}
+
+fn first_powershell() -> Result<(), String> {
+    use std::io::Write as _;
+
+    use super::process::WindowsProcessRunner;
+
+    let root = TempTestDir::new("first-powershell");
+    let storage = WindowsStorage::for_test_dir(root.path().join("state")).map_err(|error| error.to_string())?;
+    storage.ensure_dir("jobs/first").map_err(|error| error.to_string())?;
+    // It also loads the two modules that the tests' own scripts use.
+    let body = "$me = Get-Process -Id $PID\nWrite-Output \"READY=$($me.Id -eq $PID)\"\n".to_owned();
+    write_atomic(&storage, "jobs/first/script", body.as_bytes(), &OsRandom).map_err(|error| error.to_string())?;
+    let mut runner = WindowsProcessRunner::for_dir(storage, false);
+    let began = Instant::now();
+    let handle = runner
+        .spawn(ProcessSpec {
+            job_id: Id::from_bytes([0xF1; 16]),
+            interpreter: Interpreter::Powershell,
+            script_rel_path: "jobs/first/script".to_owned(),
+            body,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            stdin: None,
+            timeout_s: FIRST_POWERSHELL_LIMIT_S,
+            output_cap_bytes: 65_536,
+        })
+        .map_err(|error| error.to_string())?;
+    let mut output = Vec::new();
+    // The runner ends the script at its limit. The second limit is for a runner that does not.
+    let deadline = began + Duration::from_secs(u64::from(FIRST_POWERSHELL_LIMIT_S) + 15);
+    let exit = loop {
+        output.extend(runner.drain_output(handle).map_err(|error| error.to_string())?);
+        if let Some(exit) = runner.try_wait(handle).map_err(|error| error.to_string())? {
+            output.extend(runner.drain_output(handle).unwrap_or_default());
+            break exit;
+        }
+        if Instant::now() >= deadline {
+            let _ = runner.kill_tree(handle);
+            return Err(format!("it was neither done nor ended after {:.0?}", began.elapsed()));
+        }
+        thread::sleep(Duration::from_millis(15));
+    };
+    let took = began.elapsed();
+    let output: Vec<u8> = output.into_iter().flat_map(|chunk| chunk.data).collect();
+    let output = String::from_utf8_lossy(&output);
+    if exit != ProcessExit::Exited(0) || !output.contains("READY=True") {
+        return Err(format!("after {took:.1?} of at most {FIRST_POWERSHELL_LIMIT_S} s: {exit:?}, output {output:?}"));
+    }
+    // Past the capture of a test that passes, so that every CI log says how long it was.
+    let _ = writeln!(std::io::stderr(), "the first PowerShell was ready after {took:.1?}");
+    Ok(())
+}
+
 #[test]
 fn p1_6g_pr_138_tm_49_resolves_trusted_fixed_interpreters_and_ignores_poisoned_path() {
     use super::process::{resolve_trusted_interpreter, windows_system_directory};
@@ -1002,6 +1071,7 @@ fn p1_6g_verify_scripts_proves_powershell_cmd_unicode_metacharacters_flood_desce
 
     let _exclusive = handle_measurement_exclusive();
     let _guard = WINDOWS_PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    wait_for_first_powershell();
     let root = TempTestDir::new("p16g-verify");
     let state_dir = root.path().join("state");
     let report = verify_scripts(&state_dir, false, false).expect("verify_scripts suite must pass on Windows");
@@ -1171,6 +1241,7 @@ fn p1_6g_agent_loop_end_to_end_executes_real_powershell_and_cmd_jobs_through_sta
 
     let _shared = handle_activity_shared();
     let _guard = WINDOWS_PROCESS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    wait_for_first_powershell();
 
     #[derive(Debug)]
     struct JobScriptSession {
@@ -3144,6 +3215,7 @@ fn p2_6f_pr_183_detached_cleanup_worker_runs_powershell_5_1_and_deletes_only_the
     use super::uninstall::{DETACHED_CLEANUP_CREATION_FLAGS, launch_detached_cleanup_worker};
 
     let _shared = handle_activity_shared();
+    wait_for_first_powershell();
     // Regression guard: `CREATE_NO_WINDOW` combined with `DETACHED_PROCESS` is ignored by Windows and
     // causes PowerShell 5.1 ConsoleHost to exit 0 without executing `-File cleanup.ps1`.
     assert_eq!(DETACHED_CLEANUP_CREATION_FLAGS & DETACHED_PROCESS, 0);
