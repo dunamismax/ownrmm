@@ -26,6 +26,7 @@ BACKUP_DIR="/var/backups/ownrmm-deploy"
 WORK_ROOT="${OWNRMM_DEPLOY_WORK_ROOT:-$HOME/web-work}"
 LIVE_AGENT_LISTEN="127.0.0.1:4341"
 LIVE_OPERATOR_LISTEN="127.0.0.1:4342"
+UNIT_DIR="/etc/systemd/system"
 SERVICE_DRIVER=""
 REHEARSAL="${OWNRMM_DEPLOY_REHEARSAL:-0}"
 
@@ -41,6 +42,7 @@ if [[ "$REHEARSAL" == "1" ]]; then
   LIVE_AGENT_LISTEN="${OWNRMM_DEPLOY_AGENT_LISTEN:-$LIVE_AGENT_LISTEN}"
   LIVE_OPERATOR_LISTEN="${OWNRMM_DEPLOY_OPERATOR_LISTEN:-$LIVE_OPERATOR_LISTEN}"
   SERVICE_DRIVER="${OWNRMM_DEPLOY_SERVICE_DRIVER:-}"
+  UNIT_DIR="${OWNRMM_DEPLOY_UNIT_DIR:-$SRV/units}"
 fi
 
 die() {
@@ -215,6 +217,35 @@ run_with_migration_env() {
     unset DATABASE_URL
     OWNRMM_MIGRATION_DATABASE_URL="$mig_url" "$@"
   )
+}
+
+# Installs the unit and its drop-in when the release brings other ones, and makes the release store's folder
+# (contract, section 8, step 5). The running process keeps what it has until it is started again.
+install_host_files() {
+  local release="$1"
+  [[ -d "$SRV/shared/agent-releases" ]] || {
+    # Root writes, and the service's account only reads (PR-210).
+    mkdir -p "$SRV/shared/agent-releases"
+    chmod 0755 "$SRV/shared" "$SRV/shared/agent-releases"
+    echo "made: $SRV/shared/agent-releases"
+  }
+  local unit="$release/deploy/$SERVICE_NAME" limits="$release/deploy/50-resource-boundaries.conf"
+  local live_unit="$UNIT_DIR/$SERVICE_NAME" live_limits="$UNIT_DIR/$SERVICE_NAME.d/50-resource-boundaries.conf"
+  if cmp -s "$unit" "$live_unit" && cmp -s "$limits" "$live_limits"; then
+    echo "unit unchanged"
+    return 0
+  fi
+  if [[ "$REHEARSAL" != "1" ]]; then
+    systemd-analyze verify "$unit" || die "systemd refuses the release's unit"
+  fi
+  mkdir -p "$UNIT_DIR/$SERVICE_NAME.d"
+  install -m 0644 "$unit" "$live_unit"
+  install -m 0644 "$limits" "$live_limits"
+  if [[ "$REHEARSAL" != "1" ]]; then
+    systemctl daemon-reload
+    [[ "$(systemctl show "$SERVICE_NAME" -p LoadState --value)" == "loaded" ]] || die 'systemd did not load the installed unit'
+  fi
+  echo "unit installed"
 }
 
 service_stop() {
@@ -520,6 +551,7 @@ cmd_cutover() {
   # --- 6. Fence incumbent, switch current symlink, and activate new release (TM-56). ------
   CURRENT_STEP="6 switch"
   step "$CURRENT_STEP"
+  install_host_files "$release"
   # Stop incumbent FIRST so it drains, flushes presence, syncs watermark, closes its DB pool,
   # and releases the PostgreSQL active-server session advisory lock before the new release starts.
   service_stop

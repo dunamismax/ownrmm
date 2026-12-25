@@ -4,6 +4,9 @@
 # and real ownrmm-server / ownrmm-cli / deploy/update.sh code paths.
 #
 # Touches NO live host, NO live database, and NO real secret.
+#
+# OWNRMM_REHEARSAL_V1_SERVER may name the server that is live today, built from its own commit with
+# OWNRMM_REVISION set to forty times "1". The rehearsal then goes from that one, on its own schema, to this tree's.
 set -Eeuo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -112,7 +115,7 @@ unset DATABASE_URL
 OWNRMM_REVISION="$REV_V1" cargo build -p ownrmm-server -p ownrmm-cli --locked > /dev/null
 SERVER_V1="$WORK/ownrmm-server-v1"
 CLI_BIN="$WORK/ownrmm-cli"
-cp "$ROOT/target/debug/ownrmm-server" "$SERVER_V1"
+cp "${OWNRMM_REHEARSAL_V1_SERVER:-$ROOT/target/debug/ownrmm-server}" "$SERVER_V1"
 cp "$ROOT/target/debug/ownrmm-cli" "$CLI_BIN"
 
 OWNRMM_REVISION="$REV_V2" cargo build -p ownrmm-server --locked > /dev/null
@@ -241,6 +244,12 @@ export OWNRMM_DEPLOY_MIN_FREE_BYTES=104857600
 
 "$ROOT/deploy/update.sh" cutover "$CAND_V1"
 [[ "$(readlink "$SRV_DIR/current")" == "$SRV_DIR/releases/$REV_V1" ]] || die "current symlink not pointing to REV_V1"
+cmp "$ROOT/deploy/ownrmm-server.service" "$SRV_DIR/units/ownrmm-server.service" || die "the unit was not installed"
+cmp "$ROOT/deploy/50-resource-boundaries.conf" "$SRV_DIR/units/ownrmm-server.service.d/50-resource-boundaries.conf" \
+  || die "the unit's drop-in was not installed"
+[[ -d "$SRV_DIR/shared/agent-releases" ]] || die "the release store's folder was not made"
+# What is changed by hand is put right by the next cutover.
+echo "# changed by hand" >> "$SRV_DIR/units/ownrmm-server.service"
 
 # Bootstrap an operator (writes sealed TOTP seed) so later candidate/sealing checks exercise real sealed rows.
 OWNRMM_DATABASE_URL="$WEB_URL" OWNRMM_SEALING_KEYS="1:$SEALING_HEX" \
@@ -398,6 +407,7 @@ echo "ok: second active server blocked on PostgreSQL advisory fence with zero du
 step "8. Run full live upgrade cutover REV_V1 -> REV_V2 via real deploy/update.sh cutover"
 "$ROOT/deploy/update.sh" cutover "$CAND_V2"
 [[ "$(readlink "$SRV_DIR/current")" == "$SRV_DIR/releases/$REV_V2" ]] || die "current symlink not pointing to REV_V2"
+cmp "$ROOT/deploy/ownrmm-server.service" "$SRV_DIR/units/ownrmm-server.service" || die "the unit was not put right"
 
 EPOCH_AFTER="$(psql -h 127.0.0.1 -p "$PG_PORT" -U postgres -d ownrmm -XAtc "SELECT presence_epoch FROM app.platform_state WHERE singleton")"
 [[ "$EPOCH_AFTER" == "$((EPOCH_BEFORE + 1))" ]] || die "expected presence_epoch to advance by +1 ($EPOCH_BEFORE -> $EPOCH_AFTER)"

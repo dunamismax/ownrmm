@@ -57,9 +57,19 @@
 			events 720
 			window 1m
 		}
+		# The 50 PCs that may update at once can all be behind one address (UP-29), and a PC that
+		# is refused loses one of its three tries. The server's own limit is 120 (PR-211).
+		zone ownrmm_agent_releases {
+			match {
+				path /v1/agent/releases/*
+			}
+			key {remote_host}
+			events 150
+			window 10m
+		}
 		zone ownrmm_agent_other {
 			match {
-				not path /v1/agent/enroll /v1/agent/channel
+				not path /v1/agent/enroll /v1/agent/channel /v1/agent/releases/*
 			}
 			key {remote_host}
 			events 30
