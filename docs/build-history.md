@@ -48,7 +48,8 @@ Split from `P4.5`, whose two criteria stay open there.
   - Evidence for the second: [release-signing.md](release-signing.md), in a real terminal on Windows 11 and on a Mac. Installing Windows 10 without a network was not tried.
   - Evidence for the third: `up_42_a_signed_list_is_one_that_openssh_accepts_and_no_other` with the real `ssh-keygen` on macOS and Windows; the guide's own lines on Windows 10 Pro and Windows 11, where a changed list, a foreign key and a missing key file were refused and a false `ssh-keygen` in the download was not taken.
   - Evidence: gate on a Mac with PostgreSQL 18, on `a347c6d`: 2,063 Rust tests passed, 0 failed, 13 ignored; clippy, the Windows check, the workspace rules, the workflow rules and the scripts' own tests pass.
-  - **Remaining:** CI's own files against the build PC, after the landing.
+  - Evidence, after the landing: CI run `51851917803` on `530c911` passed in every job, and `compare-release.sh --rehearsal` found all seven of its files the same as an own build on the build VM (`ownrmm-agent.exe` `da058296…`, `ownrmm-agent-x64.msi` `71d83850…`, `ownrmm-cli.exe` `7617a682…`). Microsoft's compiler, linker and libraries had the same SHA-256 on both. NASM had the same version from another packager. The version is asked for since then, and the build was tried with none and with another one, which both fail.
+  - **Not proven:** a comparison weeks apart, and installing Windows 10 without a network, for which the lab has no medium.
   - The notes of `P4.5` from `P0.5`, `P0.4`, `P4.5a`, `P4.5b` and `P4.5s` are done and were taken out there.
 
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.5d2`)

@@ -8,8 +8,8 @@
     Three things made two builds of one source differ, and this and .cargo/config.toml take each away:
 
     - The time of the build, which the linker writes. /Brepro in .cargo/config.toml puts a hash there.
-    - The compiler. A runner's image brings a new one every few weeks. This script takes one exact MSVC toolset and
-      Windows SDK, and fails where they are not installed.
+    - The compiler. A runner's image brings a new one every few weeks. This script takes one exact MSVC toolset, Windows SDK
+      and, for x64, NASM, and fails where they are not installed.
     - The folder of the crates, which carries the name of whoever builds. The compilers write it into messages. This script
       has them write "crates" in its place.
 
@@ -35,6 +35,7 @@ Set-Location (Split-Path $PSScriptRoot)
 # The toolset that Visual Studio 2022 ended with. GitHub's images have it beside their newer one.
 $toolset = '14.44.35207'
 $sdk = '10.0.26100.0'
+$assembler = '2.16.01'
 
 # An environment that sets RUSTFLAGS would replace the flags of .cargo/config.toml, without a word.
 foreach ($name in 'RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS') {
@@ -50,6 +51,12 @@ $tools = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*
     ForEach-Object { Join-Path $_.FullName "VC\Tools\MSVC\$toolset" } |
     Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 if (-not $tools) { throw "The MSVC toolset $toolset is not installed." }
+# Only the x64 build of aws-lc-sys assembles with it (Q-92). Two packagers' builds of this version gave the same program.
+$nasm = Get-Command nasm.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($Target -like 'x86_64-*') {
+    $found = if ($nasm) { "$(& $nasm.Source -v)" } else { 'none' }
+    if ($found -notmatch "^NASM version $([regex]::Escape($assembler))( |$)") { throw "NASM $assembler has to be on the PATH, and there is: $found" }
+}
 $env:VCToolsVersion = $toolset
 $env:WindowsSdkDir = $kits
 $env:WindowsSDKVersion = "$sdk\"
@@ -85,7 +92,6 @@ Invoke-Cargo build --release --locked -p $Package --target $Target --target-dir 
 # If two builds differ all the same, these sums say whether the tools did: a later repair of the same toolset or SDK comes
 # into a folder of the same name.
 $cpu = if ($Target -like 'aarch64-*') { 'arm64' } else { 'x64' }
-$nasm = Get-Command nasm.exe -ErrorAction SilentlyContinue
 "tool $((& rustc --version))"
 foreach ($file in $(if ($nasm) { $nasm.Source }), "$tools\bin\Hostx64\x64\cl.exe", "$tools\bin\Hostx64\$cpu\link.exe", "$tools\lib\$cpu\libcmt.lib",
     "$tools\lib\$cpu\libvcruntime.lib", "${kits}Lib\$sdk\ucrt\$cpu\libucrt.lib", "${kits}Lib\$sdk\um\$cpu\kernel32.lib") {

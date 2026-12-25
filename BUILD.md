@@ -634,7 +634,7 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **One source gives one file (x64).** The time of the build, the names of folders and the compiler's version no longer change what ships. `scripts/compare-release.sh` builds a commit on a PC of the owner's, compares every file with CI's and otherwise says SIGN NOTHING (`UP-43`).
 - The owner can sign a list of the packages' sums. Windows' own `ssh-keygen` checks it, so an administrator needs no tool of ours for that (`UP-42`, Q-177).
 - [The owner's guide](docs/release-signing.md) covers two keys, their backups, signing, a lost and a stolen key. Its commands ran with throwaway keys, which are deleted. Two independent readings found 3 critical faults, all in the guides, and all are corrected; the last three sentences were not read again.
-- **Remaining:** CI's real files against the build PC, which was not possible before this landing. ARM64 cannot be compared (raised `Q-206` and `Q-207`).
+- **CI's real files are the build PC's, all seven,** compared after the landing (run `51851917803` on `530c911`, which passed in every job). A new NASM on CI's image can no longer change what ships: the build asks for 2.16.01. ARM64 cannot be compared (raised `Q-206` and `Q-207`).
 - Gate on a Mac with PostgreSQL 18, on `a347c6d`: 2,063 Rust tests passed, 0 failed, 13 ignored; clippy, the Windows check, the workspace rules, the workflow rules and the scripts' own tests pass. `Deploy: N/A`. **Next:** the owner's keys; `P4.5d3` and `P4.6s3`.
 
 **2026-12-25 · Tracks A, O · Closed `P4.5d2 · Prove the rings on Windows`.** `P4.5` is next, and it needs the owner's two release keys.

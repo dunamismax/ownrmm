@@ -308,7 +308,7 @@ Write plainly in short sentences; state facts with sources and mark anything unv
 | `sqlx-cli` / `cargo-fuzz` | `sqlx-cli` `0.9.1` (postgres only); `cargo-fuzz` `0.13.2` + nightly (dev only) | `scripts/ci-install-sqlx-cli.sh`, `crates/ownrmm-proto/fuzz/` |
 | Node / pnpm | Node `26.13.1` (build-time only), pnpm `12.18.0` | `web/.node-version`, `site/.node-version`, `packageManager` |
 | Web stack | SvelteKit `3.5.3`, Svelte `5.63.0`, `adapter-static` `4.0.1`, TS `6.0.3`, Vite `8.4.4`, Tailwind `4.3.5`, Vitest `5.1.2`, Playwright `1.66.1`, ESLint `10.17.0`, Prettier `3.10.3` | `web/package.json`, `site/package.json`, lockfiles |
-| Windows targets | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (D-26); what ships is built with the MSVC toolset `14.44.35207` and the Windows SDK `10.0.26100.0` | `.github/workflows/ci.yml`, `scripts/agent-build.ps1` |
+| Windows targets | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (D-26); what ships is built with the MSVC toolset `14.44.35207`, the Windows SDK `10.0.26100.0` and, for x64, NASM `2.16.01` | `.github/workflows/ci.yml`, `scripts/agent-build.ps1` |
 | PostgreSQL / Caddy | PostgreSQL `18` (`18.7` by digest in CI); Caddy + rate-limit plugin on host | `.github/workflows/ci.yml`, `ubuntu-vm` |
 | CI actions & linters | Commit-pinned actions; `actionlint` `1.7.12` (SHA-256); `jq`, `shellcheck`, `perl` | `.github/workflows/ci.yml`, `scripts/ci-install-actionlint.sh` |
 

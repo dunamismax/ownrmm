@@ -144,7 +144,7 @@ After that, bring a new `ownrmm-cli.exe` to the laptop, **with the same check as
 
 - The version in `crates/ownrmm-agent/src/main.rs` (`AGENT_VERSION`) is higher than every version that was ever signed. **Leave room below the next one:** after 1.4.0 comes 1.5.0, so that 1.4.1 is free if [a release has to be repeated](#repeat-a-release).
 - CI has passed for this very commit and has built it. It keeps the files for 7 days, and it builds only what a commit can have changed. If files are missing, start it by hand, which builds everything. That works only while the commit is the newest one: `gh workflow run ci.yml --ref main`.
-- Your build PC has what the script asks for. You do this once: the MSVC toolset 14.44.35207 for x64 and the Windows SDK 10.0.26100.0 (both are parts of Microsoft's Build Tools), CMake, [NASM](https://www.nasm.us) and [Rust](https://rustup.rs), all on the `PATH`, and an SSH server that lets your Mac in with a key. The user's name has no space in it. The PC has no OwnRMM agent.
+- Your build PC has what the script asks for. You do this once: the MSVC toolset 14.44.35207 for x64 and the Windows SDK 10.0.26100.0 (both are parts of Microsoft's Build Tools), CMake, [NASM](https://www.nasm.us) 2.16.01 and [Rust](https://rustup.rs), all on the `PATH`, and an SSH server that lets your Mac in with a key. The user's name has no space in it. The PC has no OwnRMM agent.
 
 ### Compare the build
 
