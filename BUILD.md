@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-No question is open. A new one takes the next free number (`Q-170`; `Q-145`, `Q-151` to `Q-153` and `Q-164` to `Q-168` were never used).
+No question is open. A new one takes the next free number (`Q-171`; `Q-145`, `Q-151` to `Q-153` and `Q-164` to `Q-168` were never used).
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
