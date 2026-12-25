@@ -27,7 +27,7 @@ namespace OwnRMMProof
 
     public static class Markers
     {
-        static readonly string Run = "ZQ" + Hex(5);
+        static string Run = "ZQ" + Hex(5);
         static readonly Dictionary<string, string> ByCase = new Dictionary<string, string>();
         static readonly Dictionary<string, string> ByMarker = new Dictionary<string, string>();
 
@@ -50,6 +50,16 @@ namespace OwnRMMProof
                 ByMarker[m] = name;
             }
             return m;
+        }
+
+        // A run that goes over restarts of the machine, and over two machines, brings its markers along. This comes before
+        // anything else uses them.
+        public static void Adopt(string name, string marker)
+        {
+            if (!Regex.IsMatch(marker, "\\AZQ[0-9A-F]{10}C[0-9]{2}N[0-9A-F]{16}\\z") || (ByCase.Count > 0 && marker.Substring(0, 12) != Run)) { throw new ArgumentException("That is no marker of this run."); }
+            Run = marker.Substring(0, 12);
+            ByCase[name] = marker;
+            ByMarker[marker] = name;
         }
 
         internal const int Length = 32;
@@ -460,7 +470,8 @@ namespace OwnRMMProof
             foreach (FileSystemAccessRule r in rules)
             {
                 string sid = r.IdentityReference.Value;
-                bool everyday = sid == "S-1-1-0" || sid == "S-1-5-11" || sid == "S-1-5-32-545" || sid == "S-1-5-4";
+                // The last two are a domain's users and its computers.
+                bool everyday = sid == "S-1-1-0" || sid == "S-1-5-11" || sid == "S-1-5-32-545" || sid == "S-1-5-4" || (sid.StartsWith("S-1-5-21-") && (sid.EndsWith("-513") || sid.EndsWith("-515")));
                 if (everyday && r.AccessControlType == AccessControlType.Allow && (r.FileSystemRights & FileSystemRights.ReadData) != 0) { return true; }
             }
             return false;

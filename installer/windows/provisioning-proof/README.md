@@ -24,6 +24,19 @@ $env:OWNRMM_PROOF_MACHINE = '1'
 
 `property-dialog` and `reference-window` need a signed-in user's session, because Windows Installer shows no window in session 0. Without one they are reported as not run.
 
+## Group Policy
+
+`prove.ps1` holds an installation and searches in one run. Group Policy installs while the PC starts, and the token lies on a server first. For that, `across-restarts.ps1` searches the same places with markers that stay the same over restarts and on both machines (`P4.4b2`).
+
+It needs two disposable machines: a domain controller and a client. **The domain must not serve DNS or DHCP to anything else.**
+
+1. Set up what [the guide](../msi/README.md#group-policy) says, with the policy editor of Windows. The token file has a marker inside a token that is well formed and unknown to every server: `ownrmm-enroll-v1.`, the marker and 11 more letters.
+2. Plant two leaks that the search has to catch: a second transform that sets `ARPCOMMENTS` to another marker, and a second startup script with a third marker as its parameter. They have to turn up in the domain's shared folder, the client's copy of the policy, its registry and its logs. Otherwise a clean result means nothing.
+3. On both machines, before the policy reaches the client, `across-restarts.ps1 -Start` with the three markers on standard input, one `name marker` on each line. The names are `token`, `control-transform` and `control-script`. They never go on a command line or into a script.
+4. After each restart, and while a package holds the installation, `across-restarts.ps1 -Stage name`. At the end once with `-Events`. On the server, `-TokenFile` names the token's file. It ends with 1 if the token is anywhere else, or if a planted leak was not caught.
+
+The token's marker may be only in the token file on the server, and on the client in `enroll.input` and `enroll.token`. [The lab matrix](../../../docs/windows-lab-matrix.md) has the result.
+
 ## What it searches
 
 - **Files.** The change journal lists every file touched since the case began, and each one that still exists is read: installer logs, `C:\Windows\Installer`, `C:\Config.Msi`, temporary directories, transcripts and everything else. A file that a program holds open is read from a shadow copy. Compound files (packages, transforms, install scripts) are also read stream by stream.
@@ -42,6 +55,7 @@ It looks for the marker as single-byte text, UTF-16 and Base64 of either, in upp
 | `prove.ps1` | The cases, the packages' tables and the verdicts |
 | `Packages.cs` | Writes a package or a transform with Windows' own `msi.dll`, and runs an installation |
 | `Search.cs` | The search |
+| `across-restarts.ps1` | The search for a Group Policy installation, over restarts and on two machines |
 | `Payload.cs` | The program the packages run as `LocalSystem`. It stands in for the agent |
 | `write-input.ps1` | Writes the protected file from standard input, without a trace in PowerShell's own logs |
 

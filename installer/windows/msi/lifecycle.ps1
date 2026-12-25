@@ -494,13 +494,43 @@ $cases = [ordered]@{
         Test-Agent $one 'installed'; Want (Test-Path $fixed) $false 'the input is gone'
     }
     'install-with-transform' = {
-        # Group Policy gives a package its properties in a transform.
-        Copy-Item $first "$Work\changed.msi"
-        $old = New-Object OwnRMMSetup.Database $first, 0; $db = New-Object OwnRMMSetup.Database "$Work\changed.msi", 1
-        $db.Run('INSERT INTO `Property` (`Property`, `Value`) VALUES (?, ?)', @('SERVERHOST', $serverHost)); $db.Commit()
-        $db.WriteTransform($old, "$Work\server.mst"); $db.Dispose(); $old.Dispose()
+        # Group Policy gives a package its properties in a transform (PK-29).
+        $null = & "$PSScriptRoot\make-transform.ps1" -Package $first -ServerHost $serverHost -Out "$Work\server.mst"
+        foreach ($bad in @{ ServerHost = "https://$serverHost" }, @{ ServerHost = $serverHost; EnrollFile = New-Token }, @{ ServerHost = $serverHost; ServerProxy = 'a" --b' }) {
+            $refused = $false
+            try { $null = & "$PSScriptRoot\make-transform.ps1" -Package $first -Out "$Work\bad.mst" @bad } catch { $refused = $true }
+            Want "$refused $(Test-Path "$Work\bad.mst")" 'True False' "a transform with $($bad.Keys -join ' and ')"
+        }
         Write-Fixed; Want (Invoke-Msi "/i ""$first"" /qn TRANSFORMS=""$Work\server.mst""") 0 'the installation'
         Test-Agent $one 'installed'; Want (Test-Path $fixed) $false 'the input is gone'
+        Want (Invoke-Msi "/i ""$second"" /qn TRANSFORMS=""$Work\server.mst""") 0 'the same transform with a newer package'; Test-Agent $two 'upgraded'
+    }
+    'install-by-startup-script' = {
+        # Group Policy has nobody on the PC who writes the input. A startup script does, as SYSTEM (PK-30).
+        New-Folder "$Work\share"; $file = "$Work\share\token.txt"; $token = New-Token
+        $owner = { if (Test-Path $fixed) { (Get-Acl -LiteralPath $fixed).Sddl } }
+        Write-File $file "$token`r`n"; Want (Invoke-StartupScript $file) 0 'the script'
+        Want (& $owner) 'O:SYG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)' 'whose the input is'; Want ([System.IO.File]::ReadAllText($fixed)) "$token`r`n$allow" 'what is in it'
+        Remove-Item $file; $token = New-Token; Write-File $file $token; Want (Invoke-StartupScript $file) 0 'the script again'
+        Want ([System.IO.File]::ReadAllText($fixed)) "$token`r`n$allow" 'a new token replaces the old one'
+        # What Windows PowerShell's > writes.
+        Remove-Item $file; [System.IO.File]::WriteAllText($file, "$token`r`n", [System.Text.Encoding]::Unicode); Want (Invoke-StartupScript $file) 0 'a token in UTF-16'
+        Want ([System.IO.File]::ReadAllText($fixed)) "$token`r`n$allow" 'is read as well'
+        foreach ($bad in "$token`r`n$allow", ('x' * 2000), '') {
+            Remove-Item $file; Write-File $file $bad; Want (Invoke-StartupScript $file) 1 "a file of $($bad.Length) bytes"
+            Want ([System.IO.File]::ReadAllText($fixed)) "$token`r`n$allow" 'and the input stays'
+        }
+        Want ((Get-Reasons) -join ' ') '140 140 140' 'the reasons'
+        Remove-Item $file; Write-File $file $token 'O:BAG:SYD:P(D;;FR;;;SY)(A;;FA;;;BA)'; Want (Invoke-StartupScript $file) 1 'a file that the PC may not read'
+        Want (Invoke-StartupScript "$Work\nowhere\token.txt") 1 'a folder that is not there'; Want (Test-Path $fixed) $true 'and the input stays'
+        Remove-Item $file -Force; Want (Invoke-StartupScript $file) 0 'without a token file'; Want (Get-Reasons)[-1] 141 'it says so'; Want (Test-Path $fixed) $false 'the input it wrote is gone'
+        Write-File $fixed (New-Input); Want (Invoke-StartupScript $file) 0 'and again'; Want (Test-Path $fixed) $true 'an input of an administrator stays'
+        # A folder without a record may be a user's, so nothing in it is touched (PK-9).
+        $record9 = (Get-ItemProperty -LiteralPath $folders).($state.ToLowerInvariant()); Remove-Item $fixed; Remove-Item $folders; Write-File $file $token
+        Want (Invoke-StartupScript $file) 1 'a folder that nobody vouches for'; Want (Test-Path "$state\folder.id") $true 'and it is left alone'
+        $null = New-Item -Path $folders; Set-ItemProperty -LiteralPath $folders -Name $state.ToLowerInvariant() -Value $record9; Want (Invoke-StartupScript $file) 0 'the last one'
+        Want (Invoke-Msi "/i ""$first"" /qn SERVERHOST=$serverHost") 0 'the installation'; Test-Agent $one 'installed'
+        Want (Invoke-StartupScript $file) 0 'after the installation'; Want (Test-Path $fixed) $false 'no token for a PC that has the agent'
     }
     'install-over-script' = {
         # The unsigned scripts of P1.6h installed this PC. The package takes it over, and it stays the same device.
@@ -949,6 +979,21 @@ $password = 'aA1!' + (New-Token).Substring(17, 24)
 $account = New-LocalUser -Name 'ownrmm-lifecycle' -Password (ConvertTo-SecureString $password -AsPlainText -Force)
 Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $account
 $script:user = $account.SID.Value
+function Get-Reasons {
+    $query = "*[System[Provider[@Name='Application'] and (EventID=140 or EventID=141) and EventRecordID > $($script:began)]]"
+    return @(Get-WinEvent -LogName Application -FilterXPath $query -Oldest -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
+}
+# As Group Policy runs it: LocalSystem, in session 0, without a console.
+function Invoke-StartupScript([string]$TokenFile) {
+    $a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ""try { & '$PSScriptRoot\write-input.ps1' -AllowUnsignedScripts -TokenFile '$TokenFile' } catch { exit 1 }"""
+    $null = Register-ScheduledTask -TaskName 'OwnRMM lifecycle' -Action $a -User 'S-1-5-18' -RunLevel Highest -Force -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries)
+    Start-ScheduledTask 'OwnRMM lifecycle'
+    Start-Sleep -Milliseconds 300
+    Wait-Until { (Get-ScheduledTask 'OwnRMM lifecycle').State -eq 'Ready' } 60 'the startup script'
+    $code = (Get-ScheduledTaskInfo 'OwnRMM lifecycle').LastTaskResult
+    Unregister-ScheduledTask 'OwnRMM lifecycle' -Confirm:$false
+    return $code
+}
 function Invoke-AsUser([string]$Arguments) {
     $script:log++
     return [AsUser]::Run('ownrmm-lifecycle', $password, "$env:SystemRoot\System32\msiexec.exe $Arguments /l*v C:\Users\Public\ownrmm-lifecycle-$($script:log).log")

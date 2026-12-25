@@ -23,13 +23,23 @@
     The PC goes without signed-script mode. Whoever controls the server can then run anything on it. This changes nothing on
     a PC that is in the mode already.
 
+.PARAMETER TokenFile
+    For a startup script of Group Policy (README.md, "Group Policy"). Takes the token from this file, which may be on a
+    share, instead of asking for it. It does nothing where the agent is installed. It replaces an input that is there,
+    because the policy says what the PC gets. If the file is gone from its folder, the deployment is over: an input that an
+    earlier start wrote is deleted, and one that an administrator wrote stays. An input that this wrote belongs to SYSTEM,
+    and one that was written by hand to Administrators.
+
 .EXAMPLE
     .\write-input.ps1 -TrustLine ownrmm-trust-v1.<the rest of the line>
     msiexec /i ownrmm-agent.msi /qn SERVERHOST=agent.example.com
 #>
-param([string]$TrustLine, [switch]$AllowUnsignedScripts)
+param([string]$TrustLine, [switch]$AllowUnsignedScripts, [string]$TokenFile)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# Group Policy logs only that a startup script failed (event 1130), so this says why. The source is one that Windows has.
+function Write-Reason([string]$Text, [string]$Kind, [int]$Id) { try { [System.Diagnostics.EventLog]::WriteEntry('Application', "OwnRMM, write-input.ps1: $Text", $Kind, $Id) } catch { } }
+trap { if ($TokenFile) { Write-Reason $_.Exception.Message 'Error' 140 }; break }
 $folder = [Environment]::GetFolderPath('CommonApplicationData') + '\OwnRMM'
 $folderList = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 
@@ -43,15 +53,42 @@ if (-not $AllowUnsignedScripts) {
 }
 
 $line = $null
-if ([Console]::IsInputRedirected) { $line = [Console]::In.ReadLine() } else {
+$target = "$folder\enroll.input"
+$withdrawn = $false
+if ($TokenFile) {
+    # The same start of the PC may have installed the agent just before this script ran.
+    if ([Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\OwnRMMAgent')) { 'The agent is installed. Nothing to do.'; exit 0 }
+    if ([Security.Principal.WindowsIdentity]::GetCurrent().User.Value -ne 'S-1-5-18') { throw '-TokenFile is for a startup script, which runs as SYSTEM.' }
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            $source = [System.IO.FileStream]::new($TokenFile, 'Open', 'Read', 'Read')
+            try {
+                $raw = [byte[]]::new(1025); $length = 0
+                while (($read = $source.Read($raw, $length, $raw.Length - $length)) -gt 0) { $length += $read }
+            } finally { $source.Dispose() }
+            if ($length -gt 1024) { throw [System.IO.InvalidDataException]::new('The token file is too large.') }
+            # UTF-8, or whatever its first bytes say: Windows PowerShell writes UTF-16.
+            $line = [System.IO.StreamReader]::new([System.IO.MemoryStream]::new($raw, 0, $length), [System.Text.Encoding]::UTF8, $true).ReadToEnd(); [Array]::Clear($raw, 0, $raw.Length)
+            break
+        } catch {
+            $why = $_.Exception.GetBaseException()
+            if ($why -is [System.IO.FileNotFoundException]) { $withdrawn = $true; break }
+            # The network may need a moment after a start. No right to read is an answer. One try can take half a minute.
+            if ($why -is [System.UnauthorizedAccessException] -or $why -is [System.IO.InvalidDataException] -or $clock.Elapsed.TotalSeconds -ge 30) { throw "The token file could not be read: $($why.Message)" }
+            [System.Threading.Thread]::Sleep(2000)
+        }
+    }
+} elseif ([Console]::IsInputRedirected) { $line = [Console]::In.ReadLine() } else {
     $typed = Read-Host -Prompt 'Enrollment token' -AsSecureString
     $text = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($typed)
     try { $line = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($text) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($text) }
 }
+if ($withdrawn) { $line = '' }
 if ($null -eq $line) { throw 'There was no token on standard input.' }
-$line = $line.Trim([char]0xFEFF, ' ', "`t", "`r")
-$none = $line.Length -eq 0 -and -not $AllowUnsignedScripts
-if (-not $none -and -not [regex]::IsMatch($line, '\Aownrmm-enroll-v1\.[A-Za-z0-9_-]{43}\z')) { throw 'That is not an enrollment token. Nothing was written.' }
+$line = $line.Trim([char]0xFEFF, ' ', "`t", "`r", "`n")
+$none = $line.Length -eq 0 -and -not $AllowUnsignedScripts -and -not $TokenFile
+if (-not $none -and -not $withdrawn -and -not [regex]::IsMatch($line, '\Aownrmm-enroll-v1\.[A-Za-z0-9_-]{43}\z')) { throw 'That is not an enrollment token. Nothing was written.' }
 
 # The same place for 32-bit PowerShell, which other management tools use.
 $machine = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
@@ -72,10 +109,31 @@ function Test-Ours {
         }
     } finally { $key.Dispose() }
 }
+function Test-Written {
+    # Whether an earlier start wrote the input that is there. Looked at only in a folder that is ours.
+    if (-not [System.IO.File]::Exists($target)) { return $false }
+    return [System.IO.File]::GetAccessControl($target, 'Owner').GetOwner([System.Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-18'
+}
+function Remove-Input {
+    # Something may have it open for a moment.
+    for ($try = 0; ; $try++) {
+        try { $old = [System.IO.FileStream]::new($target, 'Open', 'Write', 'None', 4096, 'WriteThrough'); break } catch { if ($try -ge 20) { throw } }
+        [System.Threading.Thread]::Sleep(50)
+    }
+    try { $zero = [byte[]]::new($old.Length); $old.Write($zero, 0, $zero.Length); $old.Flush($true) } finally { $old.Dispose() }
+    [System.IO.File]::Delete($target)
+}
+if ($withdrawn) {
+    $said = "There is no file $TokenFile. If the deployment is not over, its name is wrong."
+    if ((Test-Ours) -and (Test-Written)) { Remove-Input; $said += ' The input that an earlier start wrote was deleted.' }
+    Write-Reason $said 'Warning' 141
+    $said; exit 0
+}
 $advice = "$folder was not made by OwnRMM, or somebody other than SYSTEM and Administrators can change it. Check what is in it, delete it, and run this again."
 if ([System.IO.Directory]::Exists($folder) -and -not (Test-Ours)) {
     # An empty one is of use to nobody. One with something in it stays.
     if ([System.IO.File]::GetAttributes($folder) -band [System.IO.FileAttributes]::ReparsePoint) { throw $advice }
+    # Not even a lone folder.id is deleted here: a user who made the folder could lead that through a link.
     try { [System.IO.Directory]::Delete($folder) } catch { throw $advice }
 }
 if (-not [System.IO.Directory]::Exists($folder)) {
@@ -111,10 +169,11 @@ $others = @($has.GetAccessRules($true, $true, [System.Security.Principal.Securit
 if (($there.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -or $owner -notin $trusted -or -not $has.AreAccessRulesProtected -or $others.Count -or -not (Test-Ours)) { throw $advice }
 
 $list = [System.Security.AccessControl.FileSecurity]::new()
-$list.SetSecurityDescriptorSddlForm('O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)')
+$list.SetSecurityDescriptorSddlForm("O:$(if ($TokenFile) { 'SY' } else { 'BA' })G:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)")
 $choice = if ($AllowUnsignedScripts) { 'ownrmm-allow-unsigned-scripts' } else { $TrustLine }
 $bytes = [System.Text.Encoding]::ASCII.GetBytes($(if ($none) { $choice } else { "$line`r`n$choice" }))
-$file = [System.IO.FileStream]::new("$folder\enroll.input", 'CreateNew', 'Write', 'None', 4096, 'WriteThrough', $list)
+if ($TokenFile -and [System.IO.File]::Exists($target)) { Remove-Input }
+$file = [System.IO.FileStream]::new($target, 'CreateNew', 'Write', 'None', 4096, 'WriteThrough', $list)
 try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose(); [Array]::Clear($bytes, 0, $bytes.Length) }
 if ($none) { 'The trust line is in its protected place. There is no token, so only a PC that is enrolled already can use it.' }
 elseif ($AllowUnsignedScripts) { 'The enrollment token is in its protected place. This PC will run whatever its server sends.' }

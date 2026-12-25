@@ -794,3 +794,67 @@ Recorded 2026-12-24. The package's life while a scanner opens every file of the 
 - ARM64 runs in CI only.
 - The old load was not tried on Server 2019 with the correction.
 - The scanner is a program of the test. No real virus scanner other than Defender was there.
+
+## 22. Group Policy (`P4.4b2`)
+
+Recorded 2026-12-24. The agent's package, installed by a Group Policy software installation in a real domain. The rules are PK-29 to PK-32 in [installer.md](spec/installer.md), and the steps for an administrator are in [the package's guide](../installer/windows/msi/README.md#group-policy).
+
+**Answer.** It works. A PC has the agent, in signed-script mode, after two restarts. The package gets the server's address and the name of the protected input in a transform, and a startup script brings the token from a share. The token was found in the token file on the server, in the protected input and in the service's protected copy, and nowhere else on either machine.
+
+- **The domain.** Windows Server 2019 Standard (`17763.9625`) as the only domain controller and Windows 10 Pro `22H2` (`19045.6466`) as the client, both from their clean checkpoints, on a private network. The server answered DNS only to the client, and there was no DHCP server. Defender was on in both.
+- **The policy** was made in Microsoft's Group Policy Management Editor (`gpme.msc`) on the server: the package as **Assigned** through **Advanced**, with its transform, and the startup script with the trust line as its parameter. The settings for hardened paths and for waiting for the network were made with Microsoft's `GroupPolicy` module.
+- **The package** is the unsigned one of CI run `51696866664`, on `b1c03d3`, with `P4.4b3`. It names a server that does not exist, so nothing was enrolled. Enrolling was shown in section 12.
+- **The marker** was inside a token that is well formed and unknown to every server. The search is `across-restarts.ps1`, on both machines, with PowerShell logging and transcripts, command-line auditing, installer logging and Group Policy's own debug logs turned on.
+
+### What happened
+
+| Start of the PC | Result | Where the token was on the PC |
+| --- | --- | --- |
+| The first with the policy, on a PC that had been in the domain | The package waits (event 1112), the script brings the input | `enroll.input` |
+| The first after joining the domain | The package is tried without an input and refused (113), nothing stays, the script brings the input | `enroll.input` |
+| The second | Installed in 3 seconds, before anybody could sign in. Running, in signed-script mode, input erased | `enroll.token` |
+| A package that fails at the end | 1603, everything taken back | During: both files. After: `enroll.input` |
+| The power is cut in the middle of the installation | The next start installs | During: both files. After: `enroll.token` |
+| The PC is not in the group | The script is refused (1130, with the reason in 140) and brings no input. In a first round with the package of `fa88b6a`, the package was refused as well (113) | nowhere |
+| Token file deleted, PC without the agent | The script deletes the input that it had written and says so (141) | nowhere |
+| Token file deleted, then removed in the policy, "Immediately uninstall" | Removed at the next start: service, program, state folder and its record are gone. The script writes nothing | nowhere |
+
+- **Planted leaks.** A marker in a second transform and one in a second script's parameter were found, among other places, in the domain's shared folder, the client's copy of the policy, its registry, the cached transform, installer logs, Group Policy's debug log, transcripts, the PowerShell logs and the Security log. Standard users may read most of these.
+- **Who can read it.** A user of the domain and a computer account outside the group were refused the token file. The user was refused the files on the PC as well. Both can read the package, and neither can change it.
+- **Every file of both system volumes,** from shadow copies, with the agent installed: 236,592 files on the PC and 375,205 on the server, the whole registry and every event log. The token was in `enroll.token` on the PC and in its file on the server.
+- **The tests.** `install-with-transform` and `install-by-startup-script` of `lifecycle.ps1` passed on this Windows 10. The second package there was not a newer version but one of the same version with other contents. CI has a newer one.
+
+### What we learned
+
+- **The order is the wrong way round for us.** Windows applies software before it runs startup scripts, so one start is never enough.
+- **With the token file still on the share, a removal is followed by the token.** The script runs right after the removal, finds no agent and writes the input again. The guide says to delete the file first.
+- **Group Policy does not bring back an agent that was removed on the PC.** Four restarts, `gpupdate /force` and "Redeploy application" did not install it.
+- A server that does not answer costs 31 seconds for each try. The script stops after about a minute.
+- A refused first install leaves no event source behind, and `Get-WinEvent -FilterHashtable` with the name `OwnRMM` then fails. The guide has a command that works.
+
+### Not tried
+
+- More than one domain controller, a read-only one, other versions of Windows as the client, and ARM64.
+- A newer package through the policy's **Upgrades** list.
+- Fast startup, and a policy that lets only signed scripts run.
+
+## 23. A release that the agent checks and fetches (`P4.5b`)
+
+Recorded 2026-12-24. What an agent does with the offer of a new version when the server lies. The rules are in [self-update.md](spec/self-update.md).
+
+**Answer.** An agent took a release that the real signing tool had signed, and refused every other. It stops before it replaces itself, which is `P4.5c`'s.
+
+- **How it was run.** A lying server over TLS 1.3 offered manifests and files to each PC. Defender was on. Both PCs were restored to the clean checkpoint before and after. The agents were lab builds that trust the public development key, because an agent that ships trusts no release key yet.
+
+| Windows | Checks passed |
+| --- | --- |
+| Windows 11 Pro (`26300`) | 35 of 35 |
+| Windows 10 LTSC (`19044`) | 35 of 35 |
+
+- **Each refusal came back with its reason.** Nothing was fetched for an offer that was refused, and Windows' own event 4688 shows that no program was started.
+- **Native tests** of the update code: 13 of 14 passed as an administrator over SSH. The other one, `up_9_the_running_agent_can_store_a_policy...`, needs DPAPI, which has no key in such a logon. As `SYSTEM` all 5 of the Windows part passed, that one included. On the build VM the 355 tests of `ownrmm-agent-core` that need no database passed.
+
+### Limits
+
+- The swap, the probation of a new agent and the way back were not run on Windows. `P4.5c` builds and proves them.
+- Windows Server 2019 and ARM64 were not in this round.

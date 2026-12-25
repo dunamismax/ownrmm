@@ -15,6 +15,29 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.4b2` closed on 2026-12-24
+
+- [x] **P4.4b2 · Prove Group Policy delivery** · Track A · Depends on: P4.4b1 (closed)
+  - Spec: [installer.md](spec/installer.md) (PK-6 to PK-9, PK-13, PK-14, PK-29 to PK-32); TM-2, TM-39, TM-40, TM-42 to TM-46. Verified on Windows lab machines: a domain controller and a client that joined it. Touches: installer guide, the proof and the lab matrix.
+  - [x] The package is installed by a Group Policy software installation in a real domain, made with Microsoft's own policy editor. It takes the server address and a reference to the protected input, never the token. Success, failure, interruption and cleanup are verified, and the token is searched for in the same places as in `P4.4a`, the domain's shared folder and the client's copy of the policy among them.
+    - Evidence: 2026-12-24, the commit that closes this step. Windows Server 2019 as the domain controller, Windows 10 22H2 as the client, Defender on, and the package of CI run `51696866664` (`b1c03d3`) ([the lab matrix, section 22](windows-lab-matrix.md)). The package's entry and the startup script were made in `gpme.msc`. A fresh PC had the agent after its second restart. A failing package was taken back, and a power cut in the middle was finished by the next start. A removal by the policy left nothing.
+    - Evidence, the token: every file of both system volumes, the whole registry and every event log were searched. It was only in its file on the server and in the two protected files on the PC. Two planted leaks were found in the domain's shared folder and in the client's copy of the policy.
+    - Evidence, the tests: `install-with-transform` and `install-by-startup-script` of `lifecycle.ps1` passed on Windows 10, with a second package of the same version in place of a newer one.
+    - **CI: not in the evidence yet.** `Agent build` (65 cases, with a newer package) and `Installer input proof` have to pass on this commit.
+  - Note: read once by an independent reader, with a short check of the corrections. One critical finding, in a correction, and 7 major ones, all taken up. The last small corrections were tested and not read again.
+  - Note (from `P4.4b1`): what Group Policy does to a package passed by itself: announced, with a transform, as `LocalSystem`, and started by a user. In a domain made of two lab VMs the client joined, read the policy and ran its software extension, and did not take up a package entry written by hand from [MS-GPSI].
+  - Note (from `P4.4b1`): use the policy editor on a Server VM, in a signed-in session. OpenSSH stopped accepting logons when that VM became a domain controller, so plan another way in. `djoin` joins a client without a password. The software extension is `{C6DC5466-785A-11D2-84D0-00C04FB169F7}`. How the PC gets its input is `Q-154`.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.4b2`)
+
+**2026-12-24 · Track P · Specified how the agent updates itself and goes back (`P4.5a`).**
+
+- New spec [self-update.md](spec/self-update.md), UP-1 to UP-31. A separate recovery service, run from a copy of the old program, exchanges one file. The new agent has 90 seconds of awake time to have a heartbeat acknowledged, or the old one comes back. The state folder is never rolled back, so the mode, the keys, the journal and the bars stay.
+- Every rollback bars that version and every lower one on that PC, an outage included (Q-57). The same source under a higher number is the cure. The server never offers a barred version again.
+- The release manifest has a new member, `retired_keys`. The installer package compares itself with the version that the PC has proven, also in a repair, which any user can start (PK-25). Feature `update.v1` (PR-209) is specified and announced by nobody.
+- Read twice by an independent reader: 3 critical and 23 major findings, all taken up. The corrections after the second reading were not read again. **Nothing of it has run on Windows:** `P4.5b` writes the checks, `P4.5c` proves the recovery in the lab.
+- Gate on a Mac, on a copy with only this commit's files: 1,599 Rust tests passed, 0 failed, 10 ignored; 295 of `ownrmm-proto` with all features; 194 web tests and 88 in Chromium. No question raised. `Deploy: N/A`. **Next:** `P4.5b`.
+
 ## `P4.5b` closed on 2026-12-24
 
 - [x] **P4.5b · Verify manifests offline** · Track P, A, S · Depends on: P4.5a (closed)
@@ -22,7 +45,7 @@ the move together with the change to `BUILD.md`.
   - [x] `ownrmm-cli` signs a release manifest with no database and no network, because it runs on the offline machine. The agent accepts an update only if the manifest verifies against its compiled-in key, names its target, is newer than what is installed, and the download matches the manifest's SHA-256.
     - Evidence: 2026-12-24, the commit that closes this step. `ownrmm-cli release sign` made a manifest in a real terminal with an empty environment, so without a database, and with every network call denied by macOS; a counter-check under the same rules could open no connection. The agent checks the signature, the target, the version and the file's SHA-256, which it reads again from the disk (UP-6, UP-8). On Windows 11 Pro and Windows 10 LTSC, with Defender on, an agent took a release that the real tool had signed and refused every other. It then stops before the swap, which is `P4.5c`'s.
   - [x] A server that offers a manifest signed by any other key, or a genuine old one, is refused, and the refusal is reported. This is tested against a test server made deliberately malicious.
-    - Evidence: 2026-12-24, the same commit. A lying server over real TLS, in the tests (`update_hostile.rs`: 12 manifests and 8 ways to send a wrong file) and on both Windows PCs (35 of 35 checks on each). Each refusal came back as `update.status` with its reason. Nothing was fetched for a refused offer, and Windows' own event 4688 shows that no program was started.
+    - Evidence: 2026-12-24, the same commit. A lying server over real TLS, in the tests (`update_hostile.rs`: 12 manifests and 8 ways to send a wrong file) and on both Windows PCs (35 of 35 checks on each, [the lab matrix, section 23](windows-lab-matrix.md)). Each refusal came back as `update.status` with its reason. Nothing was fetched for a refused offer, and Windows' own event 4688 shows that no program was started.
   - [x] Tests use development fixtures only. Verify that signing needs no network and no database. Verify that the agent rejects a malformed manifest, a manifest for the wrong target, an installed version below the manifest's minimum version, a version equal to the installed one, and a changed file. Exercise two trusted public release keys (roots) and the retirement of one, including a stale peer: an agent that was offline through the change.
     - Evidence: 2026-12-24, the same commit. Throwaway seeds and the public development key only. Each case is refused in the tests and on Windows. Two trusted keys, the retirement of one, and a PC that slept through the change: `up_4_a_retired_key_stays_retired_through_a_rollback…` and `pr_151_a_pc_that_slept_through_a_change_of_keys…`.
     - Evidence, the three hostile tests of section 13: `up_3_up_21_a_barred_version_is_refused_after_a_restart…`, `up_4_a_manifest_that_retires_its_own_signer…` and `up_4_a_hostile_server_cannot_bring_a_retired_key_back_after_a_rollback`.

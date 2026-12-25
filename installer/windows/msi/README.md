@@ -37,6 +37,70 @@ msiexec /i ownrmm-agent-x64.msi /qn SERVERHOST=agent.example.com
 - **The input is used once** and erased when the install succeeds. After a failure it stays for the next try. A job that gives up has to delete it.
 - **Start it from an administrator's own prompt.** The settings are not passed on from a double-click or a prompt without administrator rights, because a standard user could then choose the server.
 
+## Group Policy
+
+Group Policy can install the package on the PCs of a domain. It has no command line and nobody on the PC, so the settings come in a **transform**, and a **startup script** brings the token.
+
+**Who can read the token.** Until it expires, everything that uses the computer's account on one of the PCs meant can read it from the share: an administrator, `SYSTEM`, and also services that run as `NetworkService` or under a virtual account, such as an IIS application pool. So give the token a use count of the number of PCs and a site of its own, and leave out servers that run such services. **Never put it in the policy, in a transform or in a script:** every user of the domain can read those.
+
+**How long it has to live.** Until every PC meant has been restarted twice. A PC whose token runs out between the two starts installs the agent and cannot enroll, and Group Policy does not repair that. The cure is on the PC: a new token with `write-input.ps1`, then `msiexec /fomus` with the package.
+
+**1. Two shares.** Set the rights on the shares and on their folders, without inheritance, before anything is in them. Use the server's full name in every path. The domain's name leads only to DFS folders.
+
+| Share | Read | Change | What is in it |
+| --- | --- | --- | --- |
+| `deploy` | Domain Computers | Administrators only. Whoever can change it runs programs as `SYSTEM` on every PC | The package and the transform |
+| `ownrmm-input$` | A group with the computer accounts meant, and nobody else | Administrators only | `token.txt`: the enrollment token, one line |
+
+```powershell
+New-SmbShare -Name 'ownrmm-input$' -Path D:\ownrmm-input -ReadAccess 'EXAMPLE\OwnRMM enroll' -FullAccess 'BUILTIN\Administrators' -EncryptData $true
+```
+
+- `-EncryptData` keeps the token from being read on the network.
+- Make `token.txt` with Notepad in that folder, not with a command: PowerShell keeps a history of what you type. Check that it is not called `token.txt.txt`.
+- A PC sees that it is in the group after its next restart.
+
+**2. The transform.** It names the server:
+
+```powershell
+.\make-transform.ps1 -Package ownrmm-agent-x64.msi -ServerHost agent.example.com -Out ownrmm-server.mst
+```
+
+**3. The policy.** Make one for the PCs meant, and edit its **Computer Configuration**:
+
+- *Policies, Administrative Templates, Network, Network Provider, Hardened UNC Paths:* `\\*\deploy` with `RequireMutualAuthentication=1, RequireIntegrity=1`, and `\\*\ownrmm-input$` with `RequireMutualAuthentication=1, RequireIntegrity=1, RequirePrivacy=1`. Add `\\*\SYSVOL` and `\\*\NETLOGON` like the first, if no other policy has them. Without this, somebody on the network could pretend to be the server and hand the PC another package.
+- *Policies, Administrative Templates, System, Logon, Always wait for the network at computer startup and logon:* enabled.
+- *Policies, Windows Settings, Scripts, Startup, PowerShell Scripts:* put `write-input.ps1` in the policy's folder (**Show Files**) and add it with the parameters `-TrustLine ownrmm-trust-v1.<the rest of the line> -TokenFile \\server.example.com\ownrmm-input$\token.txt`.
+- *Policies, Software Settings, Software installation:* **New, Package**, name the package by its network path, choose **Advanced**, and add the transform under **Modifications** before the first OK. It cannot be added later.
+
+**4. Restart the PCs twice.** Windows installs software before it runs startup scripts, so the first start brings the input and the second installs. A PC that has just joined the domain, or that waits for the network at its start anyway, tries the package at the first start without the input. It is refused with event 113, changes nothing, and installs at the second. **Use Restart, not Shut down:** with fast startup, a PC that was shut down does not go through a full start.
+
+After a failure or a power cut there is nothing to do: the input stays, and the next start tries again.
+
+**5. When the PCs are enrolled,** in this order:
+
+1. In the policy: **All Tasks, Remove, Allow users to continue to use the software, but prevent new installations.** The agents stay.
+2. Delete `token.txt`, and revoke the token. Every PC without the agent gets the token again at each start as long as the file is there, also one whose agent was just removed.
+3. Leave the script in the policy until every PC has been restarted once more. It deletes an input that it wrote and nobody used. Then remove it.
+
+To go on with PCs that come later, leave the policy as it is and put a new token in the file well before the old one runs out. The old one has to stay good until every PC that has it was restarted: such a PC installs with it.
+
+**To remove the agent,** delete `token.txt` first, then use **All Tasks, Remove, Immediately uninstall**. It happens at the next restart. After step 5 the policy no longer has the package: use the console, or `msiexec /x` on the PC.
+
+**Where to look.** The System log has event 1130 for a startup script that failed and 102 for a package that failed (source `Application Management Group Policy`). The Application log has the reasons. For the package they are [below](#when-it-fails), and for the script:
+
+```powershell
+Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='Application'] and (EventID=140 or EventID=141)]]" -MaxEvents 5 |
+    ForEach-Object { "$($_.TimeCreated)  $($_.Id)  $($_.Properties.Value)" }
+```
+
+140 is a failure. 141 says that there is no file of that name: the deployment is over, or the name in the policy is wrong.
+
+- **Group Policy does not bring an agent back** that was removed on the PC or from the console. Neither `gpupdate /force` nor **Redeploy application** changes that. Install it by hand. Meanwhile the script puts the token on that PC at each start, as long as `token.txt` is there.
+- **The script brings no PC into signed-script mode that has the agent already.** It does nothing there.
+- If a policy lets only signed scripts run, `write-input.ps1` does not run yet (`P4.4c`).
+- This was tried in a domain of two lab machines ([the lab matrix](../../../docs/windows-lab-matrix.md#22-group-policy-p44b2)). A newer package through the policy's **Upgrades** list was not tried. Never replace the package's file on the share: Windows does not notice.
+
 ## Upgrade, repair, remove
 
 ```powershell
@@ -58,7 +122,8 @@ msiexec /x ownrmm-agent-x64.msi /qn          # remove, and tell the server
 `msiexec` answers 1603 and shows only "error 1722". The reason is in the Application log:
 
 ```powershell
-Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'OwnRMM' } -MaxEvents 5 | Format-List TimeCreated, Id, Message
+Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM']]]" -MaxEvents 5 |
+    ForEach-Object { "$($_.TimeCreated)  $($_.Id)  $($_.Properties.Value)" }
 ```
 
 | Event | Meaning |
@@ -96,7 +161,7 @@ cargo build --release --locked -p ownrmm-agent
 
 ## Test
 
-`lifecycle.ps1` takes a package and a newer one through 64 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
+`lifecycle.ps1` takes a package and a newer one through 65 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
 
 ```powershell
 $env:OWNRMM_PROOF_MACHINE = '1'
@@ -111,7 +176,8 @@ CI builds the package for both processors and runs these cases on Windows Server
 | `build.ps1` | The package's tables, and the build |
 | `check.ps1` | The checks of a finished package |
 | `lifecycle.ps1` | The cases |
-| `write-input.ps1` | Puts a token, and the trust line or the choice to go without, in their protected place |
+| `write-input.ps1` | Puts a token, and the trust line or the choice to go without, in their protected place. By hand, from a job, or as a startup script |
+| `make-transform.ps1` | Writes the transform that gives the package its settings under Group Policy |
 | `Msi.cs` | Reads and writes packages with Windows' own `msi.dll` |
 
 The actions themselves are in the agent: `crates/ownrmm-agent/src/os/msi_setup.rs` decides, and `os/windows/msi.rs` does.
