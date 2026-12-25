@@ -15,6 +15,7 @@
 		effectiveTenantRole,
 		roleLabel
 	} from './permissions.ts';
+	import { canRollOutAgent } from './rollouts.ts';
 	import StepUpDialog from './StepUpDialog.svelte';
 	import { consoleStore } from './store.svelte.ts';
 
@@ -25,6 +26,7 @@
 		| '/compliance'
 		| '/policies'
 		| '/updates'
+		| '/rollouts'
 		| '/software'
 		| '/scripts'
 		| '/rules'
@@ -50,6 +52,7 @@
 			canReadGlobalScriptLibrary(session)
 	);
 	const showOperators = $derived(canSeeOperators(session));
+	const showRollouts = $derived(canRollOutAgent(session));
 	const showAudit = $derived(canSeeAnyAudit(session, consoleStore.selectedTenantId));
 	const showTokenLabel = $derived(canSeeEnrollmentTokens(session, consoleStore.selectedTenantId));
 	const currentRole = $derived(
@@ -155,6 +158,15 @@
 							aria-current={current === '/updates' ? 'page' : undefined}
 						>
 							Updates
+						</a>
+					{/if}
+					{#if showRollouts}
+						<a
+							href={resolve('/rollouts')}
+							class="nav-link"
+							aria-current={current === '/rollouts' ? 'page' : undefined}
+						>
+							Agent rollouts
 						</a>
 					{/if}
 					<a

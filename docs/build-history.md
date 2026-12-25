@@ -15,6 +15,26 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.5d3`)
+
+**2026-12-25 · Tracks A, O · Closed `P4.5d2 · Prove the rings on Windows`.** `P4.5` is next, and it needs the owner's two release keys.
+
+- On three real PCs, one in each ring, a release that cannot connect reached the canary alone. Every PC that got it was back on its old version by itself in about two minutes. A good release then went through all three rings, across a restart of the server ([lab matrix, section 30](windows-lab-matrix.md)).
+- **Smart App Control judges each build anew.** It blocked the recovery service of one build and let the next one through. Nothing was replaced, because the recovery service starts before the swap. The outcome is now `not_allowed` in place of a vague `not_prepared`.
+- **Not proven:** waits of days, more than 50 real PCs, AppLocker, a scanner that blocks, and ARM. The last corrections were read by the coordinating session, not by an independent reader.
+- Gate, both parts together: on a Mac with PostgreSQL 18, on `0492cbe`: 2,054 Rust tests passed, 0 failed, 13 ignored; 327 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries and the generated types pass; `web/`: check, lint, test and build, 99 browser tests in Chromium, and 114 with a real server behind them. **Next:** `P4.5d3` and `P4.6s3`; `P4.5` waits for the owner.
+
+## `P4.5d3` closed on 2026-12-25
+
+- [x] **P4.5d3 · Show a rollout in the console** · Track W · Depends on: P4.5d1 (closed)
+  - Spec: [self-update.md](spec/self-update.md), section 10a (UP-32 to UP-41) and UP-27; PR-209, PR-227; [multi-tenancy.md](spec/multi-tenancy.md) (MT-190 to MT-194). Touches: `web/`.
+  - [x] A `super_admin` starts, pauses, goes on with and ends a rollout in the console, sees what holds the next ring up, and sets a PC aside. The page of a PC names a barred version, the reason and the cure, and says when its package has to be installed by hand (UP-27, PR-209, item 3).
+  - Note (from `P4.5d1`): the API has all of it: `ownrmm_proto::api::rollouts`. It comes before 1.0 and does not hold `P4.5` up: until then a rollout is started with a request to the API.
+  - Evidence for the console: `web/e2e/rollouts-server.e2e.ts`, with a real `ownrmm-server`, PostgreSQL 18, a signed test release and three simulated PCs. A canary goes back, the rollout stops, the page says why, the PC is set aside, and the rollout is paused, resumed and ended. `web/e2e/rollouts-flows.e2e.ts` has the refusals, a cancelled proof, conflicts, somebody else who was faster, reads that fail, and WCAG 2.2 AA in both themes at 1,280 and 320 pixels. A tenant's administrator sees no rollout, and the page asks the server for none.
+  - Evidence for a PC's page: the same two files. `web/src/lib/console/rollouts.spec.ts` compares the words for reasons with the Rust source: each of the 41 has some.
+  - Evidence: Gate on a Mac, on `34134cd`: `web/` check, lint, 234 tests and build; in all five browsers 575 tests passed and 85 that need a server were skipped, then 655 passed and 5 were skipped with a real server behind them, and each test that needs one ran in each browser; the workflow rules and the CI filter's test. The web checks but the browsers again on the commit before this one. No Rust code changed.
+  - **Not proven:** a ring that opens or a PC that gets its offer, in a browser against a real server, because the server offers nothing in its first 5 minutes; `P4.5d2` has both on real PCs. A screen reader. An independent reader found 4 major and 9 minor faults, and 5 minor ones in a second look. All are corrected; the last 5 were tested and not read again.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (deployed `a347c6d`)
 
 **2026-12-25 · Tracks P, D, S · Closed `P4.5d1 · Roll out ring by ring`, and split `P4.5d`.** No PC in use gets an update by it: no program that ships trusts a release key before `P4.5`.

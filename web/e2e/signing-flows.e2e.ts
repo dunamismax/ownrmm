@@ -21,6 +21,7 @@ import type {
 	TrustChangesPage,
 	WithdrawnSignatures
 } from '../src/lib/api/types.ts';
+import { NOTHING_KNOWN } from './lib/rollouts-mock.ts';
 import { NEVER_SAID, NO_CHANGES, NOTHING_TAKEN_BACK, NO_PCS } from './lib/signed-mode.ts';
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
@@ -857,6 +858,7 @@ test('MT-165, SI-38: a device page says what the PC said last, and shows no key'
 	await page.route(`${BASE}/sites`, (route) => json(route, listOf([])));
 	await page.route(`${BASE}/devices/${DEVICE}`, (route) => json(route, device));
 	await page.route(`${BASE}/devices/${DEVICE}/inventory`, (route) => json(route, inventory));
+	await page.route(`${BASE}/devices/${DEVICE}/agent-update`, (route) => json(route, NOTHING_KNOWN));
 	await page.route(`${BASE}/devices/${DEVICE}/signed-mode`, (route) =>
 		info === null ? refused(route, 503, 'unavailable') : json(route, info)
 	);

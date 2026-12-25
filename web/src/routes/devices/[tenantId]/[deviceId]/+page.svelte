@@ -93,6 +93,7 @@
 		type PolicyNameResolvers
 	} from '#lib/console/policy.ts';
 	import EffectivePolicyView from '#lib/console/policy/EffectivePolicyView.svelte';
+	import DeviceAgentUpdate from '#lib/console/rollouts/DeviceAgentUpdate.svelte';
 	import DeviceSignedModePanel from '#lib/console/signing/DeviceSignedModePanel.svelte';
 	import PolicyPreviewPanel from '#lib/console/policy/PolicyPreviewPanel.svelte';
 	import UpdatePolicyView from '#lib/console/policy/UpdatePolicyView.svelte';
@@ -1004,6 +1005,13 @@
 					</div>
 				{/if}
 			</section>
+
+			<DeviceAgentUpdate
+				tenantId={routeTenantId}
+				deviceId={routeDeviceId}
+				isGone={device.revoked_ms !== null || agentRemoved}
+				refresh={lastUpdatedAt}
+			/>
 
 			<DeviceSignedModePanel
 				tenantId={routeTenantId}

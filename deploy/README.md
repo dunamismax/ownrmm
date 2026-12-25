@@ -151,7 +151,7 @@ Built and rehearsed on disposable PostgreSQL 18 clusters (`P1.9c`, `deploy/rehea
   - After it: 30 migrations applied, `compiled_policies.document` compresses with `lz4`, `audit verify` 0 broken, no restart and no error in the log. `releases_off` is the one warning, as before.
   - Through Caddy: the answers of the last deploy again, the console's `/updates` `200`, and `agent-releases`, `agent-rollouts` and `update-decisions/global` `401` without a session. For the first frame of the channel a probe has to name the subprotocol `ownrmm.agent.v1`, and the frame's kind is in the member `t`.
   - All 22 names on the host answered as before, Caddy and PostgreSQL were not restarted, and `bin/coverage` passes.
-  - Not seen: an agent that reconnects and an operator who signs in.
+  - The owner signed in to the console the same day and says that it works. Not seen: an agent that reconnects.
 
 ## First-time private owner bootstrap (`P1.9d`)
 

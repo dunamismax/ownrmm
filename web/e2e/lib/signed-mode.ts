@@ -6,6 +6,7 @@ import type {
 	TenantSigningInfo,
 	TrustChangesPage
 } from '../../src/lib/api/types.ts';
+import { NOTHING_KNOWN } from './rollouts-mock.ts';
 
 /** What a PC that has never spoken of signed-script mode is shown as (MT-165). */
 export const NEVER_SAID: DeviceSignedModeInfo = {
@@ -42,7 +43,10 @@ export const NO_CHANGES: TrustChangesPage = {
 
 export const NOTHING_TAKEN_BACK: SignatureWithdrawalsPage = { items: [], next_cursor: null };
 
-/** Answers how a tenant signs (MT-163, MT-165) on pages that are about something else. A later route wins over it. */
+/**
+ * Answers how a tenant signs (MT-163, MT-165), and what is known of the updates of a PC's agent (MT-194), on pages that
+ * are about something else. A later route wins over it.
+ */
 export async function seedSignedMode(page: Page) {
 	const answer = (body: unknown) => ({
 		status: 200,
@@ -61,5 +65,8 @@ export async function seedSignedMode(page: Page) {
 	);
 	await page.route('**/api/v1/tenants/*/devices/*/signed-mode', (route) =>
 		route.fulfill(answer(NEVER_SAID))
+	);
+	await page.route('**/api/v1/tenants/*/devices/*/agent-update', (route) =>
+		route.fulfill(answer(NOTHING_KNOWN))
 	);
 }

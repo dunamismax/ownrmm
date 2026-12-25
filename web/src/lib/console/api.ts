@@ -216,7 +216,7 @@ export type ApiClientHooks = {
 	onWrite?: () => void;
 };
 
-type RequestOptions = {
+export type RequestOptions = {
 	method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
 	path: string;
 	body?: unknown;
@@ -308,6 +308,11 @@ export class ApiClient {
 		}
 		this.#tenantControllers.clear();
 		return this.#tenantEpoch;
+	}
+
+	/** For the routes that a module of their own describes, such as `rollout-api.ts`: the same five invariants. */
+	call<T>(options: RequestOptions): Promise<T> {
+		return this.#send(options);
 	}
 
 	async #send<T>(options: RequestOptions): Promise<T> {

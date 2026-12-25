@@ -9,6 +9,7 @@ import { HOST, startLoopbackOrigin } from '../../scripts/lib/console-origin.js';
 import { createDevelopmentCertificate } from '../../scripts/lib/dev-certificate.js';
 import { CLIENT_ADDRESS, PROXY_MARK } from '../../scripts/lib/forward.js';
 import { codeAt, STEP_SECONDS, stepAt } from '../../scripts/lib/totp.js';
+import { makeReleaseStore } from './releases.ts';
 
 /**
  * Whether this run has a real ownrmm-server behind the console's origin
@@ -204,7 +205,11 @@ async function waitHealthy(port: number, secret: string): Promise<boolean> {
  * rate limits and security invariants untouched while exercising full multi-operator workflows in
  * all five browser projects.
  */
-export async function startIsolatedStack(): Promise<IsolatedStack> {
+export async function startIsolatedStack(
+	options: {
+		/** The versions of the agent in its release store. Without any it has no store. */ releases?: string[];
+	} = {}
+): Promise<IsolatedStack> {
 	const adminText = process.env.OWNRMM_TEST_DATABASE_URL ?? '';
 	if (adminText === '') {
 		throw new Error('OWNRMM_TEST_DATABASE_URL is not set');
@@ -217,6 +222,11 @@ export async function startIsolatedStack(): Promise<IsolatedStack> {
 	}
 
 	const undo: Array<() => void | Promise<void>> = [];
+	const makeStore = (versions: string[]) => {
+		const store = makeReleaseStore(versions);
+		undo.push(() => rmSync(store, { recursive: true, force: true }));
+		return store;
+	};
 	const cleanup = async () => {
 		for (const step of undo.reverse()) {
 			try {
@@ -289,7 +299,8 @@ export async function startIsolatedStack(): Promise<IsolatedStack> {
 			OWNRMM_OPERATOR_PROXY_SECRET: operatorSecret,
 			OWNRMM_OPERATOR_ORIGIN: origin,
 			OWNRMM_AGENT_ORIGIN: agentOrigin,
-			OWNRMM_SEALING_KEYS: `1:${randomBytes(32).toString('hex')}`
+			OWNRMM_SEALING_KEYS: `1:${randomBytes(32).toString('hex')}`,
+			...(options.releases ? { OWNRMM_RELEASE_DIR: makeStore(options.releases) } : {})
 		};
 
 		const migrated = spawnSync(serverProgram, ['migrate'], {

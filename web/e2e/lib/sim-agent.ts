@@ -386,6 +386,12 @@ export class SimulatedAgent {
 		);
 	}
 
+	/** Says how an update of the agent ended (PR-102). A real one has tried it; this one says what a test wants. */
+	sendUpdateStatus(version: string, state: string, reason?: string): void {
+		this.#seq += 1;
+		this.#sendText(JSON.stringify({ t: 'update.status', seq: this.#seq, version, state, reason }));
+	}
+
 	/** Says which root key this PC trusts (PR-202). A real PC judges what it is sent; this one says what a test wants. */
 	sendTrustReport(
 		tenantId: string,

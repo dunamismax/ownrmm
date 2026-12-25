@@ -216,9 +216,13 @@ if (STATE !== '') {
 
 // 2. The programs, from this checkout.
 say('building ownrmm-server and ownrmm-cli');
-await run('cargo', ['build', '--locked', '-p', 'ownrmm-server', '-p', 'ownrmm-cli'], {
-	what: 'the build'
-});
+// They trust the development release key, which is public and signs the releases of the browser tests (PR-98).
+const features = 'ownrmm-server/dev-release-key,ownrmm-cli/dev-release-key';
+await run(
+	'cargo',
+	['build', '--locked', '-p', 'ownrmm-server', '-p', 'ownrmm-cli', '--features', features],
+	{ what: 'the build' }
+);
 const serverProgram = join(TARGET, 'debug', 'ownrmm-server');
 const cliProgram = join(TARGET, 'debug', 'ownrmm-cli');
 

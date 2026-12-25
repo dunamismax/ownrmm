@@ -1,0 +1,169 @@
+import { expect, test } from '@playwright/test';
+import type { DeviceRing } from '../src/lib/api/types.ts';
+import { SimulatedAgent } from './lib/sim-agent.ts';
+import {
+	NO_STACK,
+	SERVER_TAG,
+	STACK,
+	startIsolatedStack,
+	type IsolatedStack
+} from './lib/stack.ts';
+import { settleBeforeNavigating } from './lib/watch.ts';
+
+// P4.5d3 against a real ownrmm-server, PostgreSQL 18, a release store with a signed release, and three
+// simulated PCs: a canary that goes back from the release, one of the next ring, and one whose agent cannot
+// update itself. The server offers nothing in its first five minutes (UP-29), so the canary reports without
+// an offer, which counts all the same (UP-34, item 1).
+
+const VERSION = '9.1.0';
+
+test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }, () => {
+	test.skip(!STACK, NO_STACK);
+	let stack: IsolatedStack | undefined;
+
+	test.beforeAll(async () => {
+		if (STACK) stack = await startIsolatedStack({ releases: [VERSION, '9.0.0'] });
+	});
+	test.afterAll(async () => {
+		await stack?.stop();
+		stack = undefined;
+	});
+
+	test('starts one, is stopped by a PC that went back, sets it aside, pauses, goes on and ends', async ({
+		page
+	}) => {
+		test.setTimeout(180_000);
+		if (!stack) throw new Error('isolated stack not started');
+		const errors: string[] = [];
+		settleBeforeNavigating(page);
+		page.on('pageerror', (error) => errors.push(error.message));
+		page.on('console', (message) => {
+			if (message.type() === 'error') errors.push(message.text());
+		});
+		await page.goto(stack.origin, { waitUntil: 'networkidle' });
+		await page.getByLabel('Email address').fill(stack.operator.email);
+		await page.getByLabel('Password').fill(stack.operator.password);
+		await page.getByLabel('Authenticator code').fill(await stack.totp.nextCode());
+		await page.getByRole('button', { name: 'Sign in with password' }).click();
+		await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
+		await page.getByLabel('Tenant name').fill('Rollout Lab');
+		await page.getByRole('button', { name: 'Create tenant' }).click();
+		await expect(page.getByText('Tenant "Rollout Lab" created.')).toBeVisible();
+		const nav = page.getByRole('navigation', { name: 'Console' });
+		await nav.getByRole('link', { name: 'Sites & tokens' }).click();
+		await page.getByLabel('New site name').fill('Main Office');
+		await page.getByRole('button', { name: 'Create site' }).click();
+		await expect(page.getByText('Site "Main Office" created.')).toBeVisible();
+		await page.getByLabel('Max uses').fill('3');
+		await page.getByRole('button', { name: 'Create enrollment token' }).click();
+		const token = (await page.getByTestId('issued-enrollment-token').textContent())?.trim() ?? '';
+		const tenantId = await page.getByLabel('Active tenant').inputValue();
+
+		const canary = new SimulatedAgent(stack, { hostname: 'ROLL-CANARY' });
+		const standard = new SimulatedAgent(stack, { hostname: 'ROLL-STANDARD' });
+		const old = new SimulatedAgent(stack, { hostname: 'ROLL-BY-HAND' });
+		try {
+			for (const agent of [canary, standard, old]) {
+				expect((await agent.enroll(token)).status).toBe(200);
+			}
+			const features = ['inventory.v1', 'job.start-grant'];
+			await canary.connect({ features: [...features, 'update.v1'] });
+			await standard.connect({ features: [...features, 'update.v1'] });
+			await old.connect({ features });
+			const place = async (agent: SimulatedAgent, ring: DeviceRing) => {
+				const status = await page.evaluate(
+					async ([path, wanted]) => {
+						const sites = await (await fetch(`${path?.split('/devices/')[0]}/sites`)).json();
+						const answer = await fetch(`${path}/placement`, {
+							method: 'PUT',
+							headers: { 'content-type': 'application/json' },
+							body: JSON.stringify({
+								site_id: sites.items[0].id,
+								ring: wanted,
+								tag_ids: [],
+								base_tenant_revision: null,
+								base_global_version: null
+							})
+						});
+						return answer.status;
+					},
+					[`/api/v1/tenants/${tenantId}/devices/${agent.deviceId}`, ring] as const
+				);
+				expect(status).toBe(200);
+			};
+			await place(canary, 'canary');
+
+			await nav.getByRole('link', { name: 'Agent rollouts' }).click();
+			await expect(page.getByLabel('Version', { exact: true })).toHaveValue(VERSION);
+			// What the last PC can do is known once the server has read its hello.
+			await expect(async () => {
+				await page.getByRole('button', { name: /^(See which PCs it reaches|Look again)$/ }).click();
+				await expect(page.getByTestId('start-rollout-passed-over')).toContainText(
+					'1 PC runs an agent that cannot update itself.',
+					{ timeout: 2_000 }
+				);
+			}).toPass({ timeout: 30_000 });
+			await expect(page.getByRole('row', { name: /^Canary 1 1 0 0$/ })).toBeVisible();
+			await expect(page.getByRole('row', { name: /^Standard 1 1 0 0$/ })).toBeVisible();
+			await page.getByLabel('Waiting time in hours').fill('0');
+			await page.getByLabel('Reason').fill('Browser test');
+			// The sign-in was a moment ago, so it is a fresh proof.
+			await page.getByRole('button', { name: `Roll out ${VERSION} to 2 PCs` }).click();
+			await expect(page.getByTestId('rollouts-notice')).toContainText('has started');
+			const view = page.getByTestId('rollout-view');
+			const lines = page.getByTestId('rollout-situation');
+			await expect(lines).toContainText('1 PC holds the ring Standard up.');
+
+			// The canary goes back.
+			canary.sendUpdateStatus(VERSION, 'rolled_back', 'timeout_connect');
+			await expect(async () => {
+				await view.getByRole('button', { name: 'Refresh' }).click();
+				await expect(lines).toContainText('Stopped', { timeout: 2_000 });
+			}).toPass({ timeout: 30_000 });
+			const row = page.getByRole('row').filter({ hasText: 'ROLL-CANARY' });
+			await expect(row).toContainText('the new program did not reach the server in time');
+
+			// Its page says why it stays on its version, and that of the old one what somebody has to do.
+			await row.getByRole('link', { name: 'ROLL-CANARY' }).click();
+			await expect(page.getByTestId('device-agent-barred')).toContainText(
+				`never offered version ${VERSION} or a lower one again`
+			);
+			await page.goto(`${stack.origin}/devices/${tenantId}/${old.deviceId}`, {
+				waitUntil: 'networkidle'
+			});
+			await expect(page.getByTestId('device-agent-by-hand')).toBeVisible();
+			await expect(page.getByTestId('device-agent-update')).toContainText(
+				'so its package has to be installed by hand'
+			);
+
+			await page.getByRole('link', { name: 'All agent rollouts' }).click();
+			await row.getByRole('checkbox').check();
+			await page.getByRole('button', { name: 'Set aside (1)…' }).click();
+			await page.getByLabel('Reason').fill('Its network card is broken');
+			await page.getByRole('button', { name: 'Set 1 PC aside' }).click();
+			await expect(page.getByTestId('rollout-notice')).toHaveText('1 PC set aside.');
+			await expect(lines).not.toContainText('Stopped');
+			// No canary can pass any more, so the next ring stays closed.
+			await expect(lines).toContainText('If none can pass any more, end the rollout.');
+
+			await view.getByRole('button', { name: 'Pause' }).click();
+			await expect(lines).toContainText('Paused.');
+			await view.getByRole('button', { name: 'Go on' }).click();
+			await expect(page.getByTestId('rollout-notice')).toContainText('goes on');
+			await view.getByRole('button', { name: 'End…' }).click();
+			await view.getByRole('button', { name: 'End the rollout' }).click();
+			await expect(lines).toContainText('Ended by a person.');
+
+			// The same version again: the PC that went back is still known, and no other canary is there.
+			await page.getByRole('button', { name: 'See which PCs it reaches' }).click();
+			await expect(page.getByTestId('start-rollout-warning')).toContainText('1 PC went back');
+			await expect(page.getByTestId('start-rollout-blocked')).toBeVisible();
+
+			await nav.getByRole('link', { name: 'Audit' }).click();
+			await expect(page.getByText('agent_rollout.set_aside').first()).toBeVisible();
+			expect(errors).toEqual([]);
+		} finally {
+			for (const agent of [canary, standard, old]) await agent.disconnect();
+		}
+	});
+});
