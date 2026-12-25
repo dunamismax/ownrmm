@@ -10,6 +10,7 @@ use crate::error::{DecodeError, EncodeError};
 use crate::json;
 use crate::limits::{MANIFEST_PAYLOAD_BYTES, RELEASE_FILE_BYTES};
 use crate::sign::{Envelope, KeyFamily, PublicKey, Purpose, SignatureError, SigningKey};
+use crate::update::MANIFEST_RETIRED_KEYS;
 
 /// The release public keys a release build trusts (PR-98): between one and three, once the owner has made
 /// them (Q-9, Q-27, `P4.5`).
@@ -54,6 +55,20 @@ pub struct ReleaseManifest {
     pub min_version: Version,
     /// When it was signed. Shown, never used to accept or refuse.
     pub created_ms: u64,
+    /// The identifiers of the release keys that this release retires (`UP-4`): at most 8, ascending, none twice, never
+    /// the one that signs the manifest. Whoever installs the release writes them down before the swap.
+    pub retired_keys: Vec<String>,
+}
+
+impl ReleaseManifest {
+    /// Whether `retired_keys` has the form of PR-97. That it does not name the signer is a check of its own.
+    fn retired_keys_are_well_formed(&self) -> bool {
+        self.retired_keys.len() <= MANIFEST_RETIRED_KEYS
+            && self.retired_keys.iter().all(|key| {
+                key.len() == 16 && key.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+            && self.retired_keys.is_sorted_by(|earlier, later| earlier < later)
+    }
 }
 
 /// Why an agent refused a manifest. [`Self::reason`] is the text for `update.status` (PR-102).
@@ -76,6 +91,8 @@ pub enum ManifestError {
     MinVersion,
     /// `size_bytes` is over the limit.
     Size,
+    /// It retires the key that signed it, which could leave a PC with no key at all (`UP-4`).
+    RetiresSigner,
 }
 
 impl ManifestError {
@@ -91,6 +108,7 @@ impl ManifestError {
             Self::NotNewer => "not_newer",
             Self::MinVersion => "min_version",
             Self::Size => "size_bytes",
+            Self::RetiresSigner => "retires_signer",
         }
     }
 }
@@ -105,6 +123,8 @@ pub fn sign_manifest(key: &SigningKey, manifest: &ReleaseManifest) -> Result<Env
     require(manifest.format == 1 && manifest.size_bytes <= RELEASE_FILE_BYTES)?;
     text_within(&manifest.target_triple, 64)?;
     require(!manifest.target_triple.is_empty())?;
+    require(manifest.retired_keys_are_well_formed())?;
+    require(!manifest.retired_keys.contains(&key.public_key().key_id()))?;
     let payload = json::encode(manifest, MANIFEST_PAYLOAD_BYTES)?;
     Envelope::seal(key, Purpose::ReleaseManifest, &key.public_key().key_id(), payload)
         .map_err(|_| EncodeError(DecodeError::Invalid))
@@ -140,6 +160,9 @@ pub fn verify_manifest(
     if manifest.format != 1 {
         return Err(ManifestError::Format);
     }
+    if !manifest.retired_keys_are_well_formed() {
+        return Err(ManifestError::Malformed);
+    }
     if manifest.target_triple != target {
         return Err(ManifestError::Target);
     }
@@ -151,6 +174,9 @@ pub fn verify_manifest(
     }
     if manifest.size_bytes > RELEASE_FILE_BYTES {
         return Err(ManifestError::Size);
+    }
+    if manifest.retired_keys.contains(&envelope.key_id) {
+        return Err(ManifestError::RetiresSigner);
     }
     Ok(manifest)
 }
@@ -174,6 +200,7 @@ mod tests {
             size_bytes: 9_000_000,
             min_version: Version::new(1, 0, 0),
             created_ms: 1_800_000_000_000,
+            retired_keys: Vec::new(),
         }
     }
 
@@ -270,7 +297,7 @@ mod tests {
         };
         let body = |format: u32, size: u64| {
             format!(
-                "{{\"format\":{format},\"version\":\"1.4.0\",\"target_triple\":\"{TARGET}\",\"sha256\":\"{}\",\"size_bytes\":{size},\"min_version\":\"1.0.0\",\"created_ms\":1}}",
+                "{{\"format\":{format},\"version\":\"1.4.0\",\"target_triple\":\"{TARGET}\",\"sha256\":\"{}\",\"size_bytes\":{size},\"min_version\":\"1.0.0\",\"created_ms\":1,\"retired_keys\":[]}}",
                 Sha256Hex::of(b"x")
             )
         };

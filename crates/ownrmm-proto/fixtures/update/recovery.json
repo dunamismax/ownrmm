@@ -1,0 +1,26 @@
+{
+	"about": "The table of UP-25 (docs/spec/self-update.md): what the recovery service does when it starts and finds an update. One row fits each case. What UP-25 asks before the table (an outcome that is there already, a removed agent, the package's note, Windows Installer at work) is not in it, nor are the conditions of UP-14 for a swap. Copies of the predecessor that match their SHA-256 are assumed; without_a_copy says what becomes of put_back when there is none (UP-23); bars false there means that nothing more is barred. A value that is null is not decided yet, because the update is not over. as_recorded is what the transaction record says since the first try.",
+	"rows": [
+		{ "states": ["prepared"], "boots": ["same"], "programs": ["predecessor"], "does": "swap", "state": null, "reason": null, "bars": null },
+		{ "states": ["prepared"], "boots": ["another"], "programs": ["predecessor"], "does": "end", "state": "failed", "reason": "interrupted", "bars": false },
+		{ "states": ["swapping"], "boots": ["same", "another"], "programs": ["predecessor"], "does": "end", "state": "failed", "reason": "interrupted", "bars": false },
+		{ "states": ["prepared", "swapping"], "boots": ["same", "another"], "programs": ["candidate"], "does": "put_back", "state": "rolled_back", "reason": "restarted", "bars": true },
+		{ "states": ["prepared", "swapping"], "boots": ["same", "another"], "programs": ["other", "none"], "does": "put_back", "state": "failed", "reason": "interrupted", "bars": false },
+		{ "states": ["probation"], "boots": ["same"], "programs": ["candidate"], "does": "watch", "state": null, "reason": null, "bars": null },
+		{ "states": ["probation"], "boots": ["same"], "programs": ["predecessor"], "does": "end", "state": "rolled_back", "reason": "program_changed", "bars": true },
+		{ "states": ["probation"], "boots": ["another"], "programs": ["predecessor"], "does": "end", "state": "rolled_back", "reason": "restarted", "bars": true },
+		{ "states": ["probation"], "boots": ["same"], "programs": ["other", "none"], "does": "put_back", "state": "rolled_back", "reason": "program_changed", "bars": true },
+		{ "states": ["probation"], "boots": ["another"], "programs": ["candidate", "other", "none"], "does": "put_back", "state": "rolled_back", "reason": "restarted", "bars": true },
+		{ "states": ["restoring", "restored", "quarantined"], "boots": ["same", "another"], "programs": ["predecessor"], "does": "end", "state": "as_recorded", "reason": "as_recorded", "bars": "as_recorded" },
+		{ "states": ["restoring", "restored", "quarantined"], "boots": ["same", "another"], "programs": ["candidate", "other", "none"], "does": "put_back", "state": "as_recorded", "reason": "as_recorded", "bars": "as_recorded" },
+		{ "states": ["committed"], "boots": ["same", "another"], "programs": ["candidate"], "does": "end", "state": "installed", "reason": null, "bars": false },
+		{ "states": ["committed"], "boots": ["same", "another"], "programs": ["predecessor"], "does": "end", "state": "failed", "reason": "interrupted", "bars": false },
+		{ "states": ["committed"], "boots": ["same", "another"], "programs": ["other", "none"], "does": "put_back", "state": "failed", "reason": "interrupted", "bars": false },
+		{ "states": ["unreadable"], "boots": ["same", "another"], "programs": ["predecessor"], "does": "end", "state": "rolled_back", "reason": "record_unreadable", "bars": true },
+		{ "states": ["unreadable"], "boots": ["same", "another"], "programs": ["candidate", "other", "none"], "does": "put_back", "state": "rolled_back", "reason": "record_unreadable", "bars": true }
+	],
+	"without_a_copy": [
+		{ "programs": ["candidate"], "does": "keep", "state": "installed", "reason": "no_predecessor", "bars": false },
+		{ "programs": ["other", "none"], "does": "quarantine", "state": null, "reason": null, "bars": null }
+	]
+}

@@ -1,0 +1,393 @@
+{
+	"target": "x86_64-pc-windows-msvc",
+	"trusted": [
+		"aPuhltNCy8esqpqpAJicPjgf6Ndy4CZxD0QO8FLZXnU",
+		"evZYBVUtI3qY6rrBVHEGF6aFS7prbSX11JDnGkySF9M"
+	],
+	"cases": [
+		{
+			"name": "a newer release",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "HkvMnNOXalLuhmaax7gyM_COJ46Vbr4rhMl0DkWUpHbGypkVUKKbL3Axelp1tQY69MNFGvLn42kQWxbcXpUnBw"
+			},
+			"by_itself": null,
+			"answer": null
+		},
+		{
+			"name": "signed with the second key",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "910f6fac47667eb7",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "AjdUP2paLsGwOIhPlzcWfbjGCqZgFxENDkie4W79u4lCOf6WCrNtKEgQtMNkp67RYZbS1MugJ44dD-i8kydQBQ"
+			},
+			"by_itself": null,
+			"answer": null
+		},
+		{
+			"name": "signed with a key that this agent does not hold",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "42ff753bcb55d5b8",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "yKMm833ceVsSFdtD0sCu85qOPGRUtBB2FukjjCPhGlqjgxl3TMMH-XJR1ee5Yg9wQr47mg0xZOSHf-C9AKU4Cg"
+			},
+			"by_itself": "untrusted_key",
+			"answer": "untrusted_key"
+		},
+		{
+			"name": "retires the first key, signed with the second",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "910f6fac47667eb7",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOlsiOGIzZWU5ZmY5YWY1YzYzZCJdfQ",
+				"signature": "L8vabCccg19QOH-PCqSNOSzN1juRJ9AwpObqjRN2d33mNiAVReAwKXXhhmLtSA_yi7vcNNwcTgGj6hHWbEeIBA"
+			},
+			"by_itself": null,
+			"answer": null
+		},
+		{
+			"name": "retires a key that this agent never held",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOlsiNDJmZjc1M2JjYjU1ZDViOCJdfQ",
+				"signature": "oL_tsLxEYvbvm96mbZs00Z3HY5QCmiQ7VuhCbvDWHbFWzQF3kpeEg72xHs0Egi1BjTz8uTgskKBb6K1w1stmCw"
+			},
+			"by_itself": null,
+			"answer": null
+		},
+		{
+			"name": "retires the key it is signed with",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOlsiOGIzZWU5ZmY5YWY1YzYzZCJdfQ",
+				"signature": "SzRTmA4VbtBKoKZ3r3tuLvNQUYLb286EJFAeKAyDQ_5wRp8jPEFzuP7NcldMubk795m8b-AZqku-1FKJAcVsCw"
+			},
+			"by_itself": "retires_signer",
+			"answer": "retires_signer"
+		},
+		{
+			"name": "signed with a retired key, after a rollback",
+			"installed": "1.5.0",
+			"retired": [
+				"8b3ee9ff9af5c63d"
+			],
+			"barred": "1.6.0",
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjcuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "oS5HL5-vW0eaGvxxKimdlH7P_Jdf19DqMSt_2X3DMfWMtK4Dn3AnO4yimXNKWcWgshdjUP1fBLr2ukNZ-gJWCg"
+			},
+			"by_itself": null,
+			"answer": "retired_key"
+		},
+		{
+			"name": "signed with the key that is left",
+			"installed": "1.5.0",
+			"retired": [
+				"8b3ee9ff9af5c63d"
+			],
+			"barred": "1.6.0",
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "910f6fac47667eb7",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjcuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "JnEbmWVSfTpk_6-8zRNdpERVuevLTRXO76QZNd_7V2LkDzUv6qfuTderc5N_xlmUZH7L7HxCxN_RfIT8UpWqAA"
+			},
+			"by_itself": null,
+			"answer": null
+		},
+		{
+			"name": "the release that was rolled back",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": "1.6.0",
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "HkvMnNOXalLuhmaax7gyM_COJ46Vbr4rhMl0DkWUpHbGypkVUKKbL3Axelp1tQY69MNFGvLn42kQWxbcXpUnBw"
+			},
+			"by_itself": null,
+			"answer": "previously_failed"
+		},
+		{
+			"name": "one below it",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": "1.6.0",
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjUuOSIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "yn3FTauE3yhByx_hSrhU6SQJx4SEYUrMXxwcbafFvev-hr4MPf1l86zV1EMp0kPeJKEAoh61JKXXunw4WzeaDQ"
+			},
+			"by_itself": null,
+			"answer": "previously_failed"
+		},
+		{
+			"name": "the same source under a higher number",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": "1.6.0",
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMSIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "LaERZSqFyLTJhcY1xHMgs6P8-BQ93NzrIcnJd8yJJqk-pgYiaoRlOMf6B9dZDQghJyimXz_Pp13M-qOPidmODw"
+			},
+			"by_itself": null,
+			"answer": null
+		},
+		{
+			"name": "the version that runs, although it was barred once",
+			"installed": "1.6.0",
+			"retired": [],
+			"barred": "1.6.0",
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "HkvMnNOXalLuhmaax7gyM_COJ46Vbr4rhMl0DkWUpHbGypkVUKKbL3Axelp1tQY69MNFGvLn42kQWxbcXpUnBw"
+			},
+			"by_itself": "not_newer",
+			"answer": "not_newer"
+		},
+		{
+			"name": "a genuine old release",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjQuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "O25I0FbfBL7Ui0BD0nMAI5N0dulWHtNwOuPai2iNDpnwKPFn27SyWbuQ5lwD_p9jvDLLfibXM970oQiLn0NTAQ"
+			},
+			"by_itself": "not_newer",
+			"answer": "not_newer"
+		},
+		{
+			"name": "an agent too old for it",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS41LjEiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "_wkZk6AQjKYoKN0O-9Nr8EGq9ODnKzfzaCSKA1nNLGnKCs4h7CsFJhclG2QQ63IObcYED6bGsxhb401w_IS2AA"
+			},
+			"by_itself": "min_version",
+			"answer": "min_version"
+		},
+		{
+			"name": "for another processor",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJhYXJjaDY0LXBjLXdpbmRvd3MtbXN2YyIsInNoYTI1NiI6IjQxZDYxMjczOWE5ZjNjNWEzYTkxYWI2YmZkOTkxYWZjMjU5ODA5ZGM0MTcxZWNkZDEzOTY2ZTcwOTgwZmExZjgiLCJzaXplX2J5dGVzIjo5MDAwMDAwLCJtaW5fdmVyc2lvbiI6IjEuMC4wIiwiY3JlYXRlZF9tcyI6MTgwMDAwMDAwMDAwMCwicmV0aXJlZF9rZXlzIjpbXX0",
+				"signature": "jHW8ivQxja8vGR58xWEegnvcHz6Q35FJwyrjq7Oo9fQeJCJBny57jltglCvrlbHZlMfRJnP_X9jhy8kMl1P1Bg"
+			},
+			"by_itself": "target_triple",
+			"answer": "target_triple"
+		},
+		{
+			"name": "another format",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjIsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "Wc1ztPe7dCba-K9O5oDwTZfN8DUppUf7hN4qlCewbc2WvKvPKGyElpvx42KBYxdUDBaQ9jN1vDo3xYNpwDRfCg"
+			},
+			"by_itself": "format",
+			"answer": "format"
+		},
+		{
+			"name": "a file over the limit",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjY3MTA4ODY1LCJtaW5fdmVyc2lvbiI6IjEuMC4wIiwiY3JlYXRlZF9tcyI6MTgwMDAwMDAwMDAwMCwicmV0aXJlZF9rZXlzIjpbXX0",
+				"signature": "0LIuoBXITERMDxqw9Tp1MVnIn4NZ_EZA6uvmKDZMoO8c3Lkg-0KDb3tnw8FVTsq13fLGTID_9tLtCwiXwWtrAw"
+			},
+			"by_itself": "size_bytes",
+			"answer": "size_bytes"
+		},
+		{
+			"name": "without the list of retired keys",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwfQ",
+				"signature": "Js8OJW38fUfkmwAAitHPXxYGtGnwGi7ZpvO6h38BzbdOFCiZBolQCxisVpWZZIGLnIPu7N6p_jT5AABdmbWNAg"
+			},
+			"by_itself": "malformed",
+			"answer": "malformed"
+		},
+		{
+			"name": "eight retired keys",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOlsiMDAwMDAwMDAwMDAwMDAwMCIsIjAwMDAwMDAwMDAwMDAwMDEiLCIwMDAwMDAwMDAwMDAwMDAyIiwiMDAwMDAwMDAwMDAwMDAwMyIsIjAwMDAwMDAwMDAwMDAwMDQiLCIwMDAwMDAwMDAwMDAwMDA1IiwiMDAwMDAwMDAwMDAwMDAwNiIsIjAwMDAwMDAwMDAwMDAwMDciXX0",
+				"signature": "uRKpmDG_xibzOJCZp39BHn8X2RE7gyX3jAexWehpFKlVtjh3jJk012DX-3ArYENrDzCeWrj1ZrAfKDdN1r7mDQ"
+			},
+			"by_itself": null,
+			"answer": null
+		},
+		{
+			"name": "nine retired keys",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOlsiMDAwMDAwMDAwMDAwMDAwMCIsIjAwMDAwMDAwMDAwMDAwMDEiLCIwMDAwMDAwMDAwMDAwMDAyIiwiMDAwMDAwMDAwMDAwMDAwMyIsIjAwMDAwMDAwMDAwMDAwMDQiLCIwMDAwMDAwMDAwMDAwMDA1IiwiMDAwMDAwMDAwMDAwMDAwNiIsIjAwMDAwMDAwMDAwMDAwMDciLCIwMDAwMDAwMDAwMDAwMDA4Il19",
+				"signature": "V_dbpru0J7gzuAKZo-tqYWrERwukdzq5eRYsE5NF-hCcS4pJ9Lmg9THOYM6CfNvbJhaK_cMQBcvz34P7rZO-CQ"
+			},
+			"by_itself": "malformed",
+			"answer": "malformed"
+		},
+		{
+			"name": "retired keys out of order",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOlsiMDAwMDAwMDAwMDAwMDAwMiIsIjAwMDAwMDAwMDAwMDAwMDEiLCIwMDAwMDAwMDAwMDAwMDAwIl19",
+				"signature": "RZD9-fGBGPFs_y3q15ApB-Xj7myRTo1cKzMqDpcLjwZm9EGLaffisJ-O4cjngc1YAskQvwkkFXvlUzBDdo4lDg"
+			},
+			"by_itself": "malformed",
+			"answer": "malformed"
+		},
+		{
+			"name": "a retired key twice",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOlsiOGIzZWU5ZmY5YWY1YzYzZCIsIjhiM2VlOWZmOWFmNWM2M2QiXX0",
+				"signature": "MkSRHdlmpnM7vGNPOtDeKyNDY1pDZ8cHMh8kwYNhJkFvEQZfKZDD_yksobIsVAzUz2u14klt_FLxFKF3ZURzDQ"
+			},
+			"by_itself": "malformed",
+			"answer": "malformed"
+		},
+		{
+			"name": "a retired key in capitals",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOlsiQUJDREVGMDEyMzQ1Njc4OSJdfQ",
+				"signature": "-CSLBWhd0n7cQ8Ma9DtDNUZj3rPbm4l-xaei3zxoBnFKJiMBHnOdoiqCXEHrF3a5VQwBNQGxEuGNu_eJdRNIDw"
+			},
+			"by_itself": "malformed",
+			"answer": "malformed"
+		},
+		{
+			"name": "two faults: a retired signer, and not newer",
+			"installed": "1.5.0",
+			"retired": [
+				"8b3ee9ff9af5c63d"
+			],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjQuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "O25I0FbfBL7Ui0BD0nMAI5N0dulWHtNwOuPai2iNDpnwKPFn27SyWbuQ5lwD_p9jvDLLfibXM970oQiLn0NTAQ"
+			},
+			"by_itself": "not_newer",
+			"answer": "retired_key"
+		},
+		{
+			"name": "two faults: not newer, and below the bar",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": "1.6.0",
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjQuMCIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "O25I0FbfBL7Ui0BD0nMAI5N0dulWHtNwOuPai2iNDpnwKPFn27SyWbuQ5lwD_p9jvDLLfibXM970oQiLn0NTAQ"
+			},
+			"by_itself": "not_newer",
+			"answer": "not_newer"
+		},
+		{
+			"name": "two faults: for another processor, and not newer",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjQuMCIsInRhcmdldF90cmlwbGUiOiJhYXJjaDY0LXBjLXdpbmRvd3MtbXN2YyIsInNoYTI1NiI6IjQxZDYxMjczOWE5ZjNjNWEzYTkxYWI2YmZkOTkxYWZjMjU5ODA5ZGM0MTcxZWNkZDEzOTY2ZTcwOTgwZmExZjgiLCJzaXplX2J5dGVzIjo5MDAwMDAwLCJtaW5fdmVyc2lvbiI6IjEuMC4wIiwiY3JlYXRlZF9tcyI6MTgwMDAwMDAwMDAwMCwicmV0aXJlZF9rZXlzIjpbXX0",
+				"signature": "yuAj-BwI7m19TTtz9CdBvLg3h2xtWBgMan68ybFrRTDElrKcU3TGZNIkRYVWKbZ9mICQPXYnKCXv_b_V0yNwCg"
+			},
+			"by_itself": "target_triple",
+			"answer": "target_triple"
+		},
+		{
+			"name": "a payload that was changed",
+			"installed": "1.5.0",
+			"retired": [],
+			"barred": null,
+			"manifest": {
+				"purpose": "ownrmm.v1.release-manifest",
+				"key_id": "8b3ee9ff9af5c63d",
+				"payload": "eyJmb3JtYXQiOjEsInZlcnNpb24iOiIxLjYuMiIsInRhcmdldF90cmlwbGUiOiJ4ODZfNjQtcGMtd2luZG93cy1tc3ZjIiwic2hhMjU2IjoiNDFkNjEyNzM5YTlmM2M1YTNhOTFhYjZiZmQ5OTFhZmMyNTk4MDlkYzQxNzFlY2RkMTM5NjZlNzA5ODBmYTFmOCIsInNpemVfYnl0ZXMiOjkwMDAwMDAsIm1pbl92ZXJzaW9uIjoiMS4wLjAiLCJjcmVhdGVkX21zIjoxODAwMDAwMDAwMDAwLCJyZXRpcmVkX2tleXMiOltdfQ",
+				"signature": "HkvMnNOXalLuhmaax7gyM_COJ46Vbr4rhMl0DkWUpHbGypkVUKKbL3Axelp1tQY69MNFGvLn42kQWxbcXpUnBw"
+			},
+			"by_itself": "signature",
+			"answer": "signature"
+		}
+	]
+}

@@ -43,6 +43,7 @@ pub mod remote_access;
 pub mod sign;
 pub mod terminal;
 pub mod uninstall;
+pub mod update;
 pub mod webauthn;
 
 pub use error::{DecodeError, EncodeError};

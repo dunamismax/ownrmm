@@ -1679,6 +1679,7 @@ fn pr_55_pr_69_pr_100_pr_117_seq_error_hello_update_malformed_error_and_update_o
         size_bytes: 12,
         min_version: Version::new(0, 1, 0),
         created_ms: 1_760_000_000_000,
+        retired_keys: Vec::new(),
     };
     let env = ownrmm_proto::manifest::sign_manifest(&fake_key, &manifest).expect("sign fake manifest");
 

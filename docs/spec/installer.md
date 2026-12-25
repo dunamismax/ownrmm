@@ -82,6 +82,17 @@ An administrator of the PC is not kept out. They can already do everything the p
   5. The trust text is no secret. It lies in the protected file all the same, because whoever could change it would choose who may run code there (SI-6).
   6. The unsigned scripts ask the same: `install.ps1` takes `-TrustLine` or `-AllowUnsignedScripts`, and `ownrmm-agent install` takes `--trust` or `--allow-unsigned-scripts`. For a PC that is not enrolled, one of the two has to be there.
 
+- **PK-25.** *The true version.* Windows compares the package with the product it has on record. That record is behind once the agent has replaced its own program (UP-15), and a repair writes the old program again whatever version is there (`REINSTALLMODE=amus`), **which any user of the PC can start** (PK-11). So the package does not trust that record alone:
+  1. The agent keeps the **proven version** in its update record (UP-3).
+  2. The configure action compares its own version with it, and while an update is not over (UP-24) also with the candidate's, the higher of the two, together with the decisions of PK-13 and before the first change. If the package is older, the installation stops, whether it is an upgrade, a repair or a first install over an agent of the scripts. The rollback brings back the program that was there. The message names the proven version and says to use a package of that version or a later one. The same version is taken, also with other contents (PK-17).
+  3. If the update record is there and cannot be read, the installation stops as well. An administrator starts a new record on the PC first.
+  4. Only the version that is proven counts. The bar of UP-3 does not bind an administrator: a package of a barred version can be installed by hand.
+  5. What Windows shows in its list of programs stays the package's version. The console shows the agent's own.
+- **PK-26.** *A package beside an update that is not over* (UP-25). When the configure action goes ahead, it leaves a note in the update folder with the identifier of the transaction and the SHA-256 of the package's program, after the undo record (PK-15) and before any other change. Its undo takes the note away. **If it cannot write the note, the installation stops.** When the installer has finished, the recovery service finds that program in place, ends the update, and leaves the program there. After an installation that was refused or taken back, Windows has put the program back that was there, and the recovery service goes back to the predecessor, because the candidate was stopped (UP-18). If the recovery service has disabled the agent's service (UP-23), the configure action enables it before it checks how it is registered, and its undo disables it again. An input with a trust text is refused meanwhile (PK-24, item 4). The unsigned scripts refuse to install and to remove until the update is over.
+- **PK-27.** *A removal takes the update with it.* The removal's first commit action stops and deletes the recovery service before it erases anything, and deletes the files of the update folder by their fixed names, then the empty folder. The console's removal waits until an update is over (UP-19).
+
+`P4.5c` builds PK-25 to PK-27.
+
 ## 5. Removing
 
 - **PK-19.** *The order.* Everything that cannot be undone happens in commit actions, so that a cancelled removal leaves a working, enrolled agent.
@@ -119,7 +130,7 @@ An administrator of the PC is not kept out. They can already do everything the p
 - Windows has no lock for `PendingFileRenameOperations`: it is read again right before it is written, and a very short gap stays.
 - When a commit action was skipped, `setup-undo` can keep a copy of the token that was waiting before that install, with the same protection, until the next one.
 - A console's removal that is cut off, that waits 10 minutes for another installation, or that finds a folder it does not trust leaves files without a service and without keys, and a package stays listed. Remove it with `msiexec /x` or `uninstall.ps1`, or install again.
-- The package compares versions with the product that Windows has on record. Once `P4.5` replaces the program without the package, that record is behind, and `P4.5a` has to say how a package learns the true version.
+- The package compares versions with the product that Windows has on record. Once `P4.5` replaces the program without the package, that record is behind. PK-25 says how a package learns the true version, and `P4.5c` builds it. **Until then an older package, or a repair by any user, would put an older program back.** No agent replaces its own program before that.
 - **On a PC where a scanner keeps every file open and no processor time is left, a removal can leave something behind.** Installing, repairing and upgrading worked there in the lab. A removal left protected files in `C:\ProgramData\OwnRMM` on Windows 10, Windows 11 and Server 2019, and the empty folder `C:\Program Files\OwnRMM\removal` on Windows 11. On Server 2019 `setup-undo` stayed for a while. So "erases", "deletes" and "nothing left" in PK-15, PK-19, PK-21 and PK-22 are proven only for a PC that is not that busy. `P4.4b3` corrects it.
 - ARM64 is tested only on CI's runner. No ARM64 PC in the lab has run the package, and CI has no server for it to enroll with.
 

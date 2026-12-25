@@ -15,6 +15,30 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.5a` closed on 2026-12-24
+
+- [x] **P4.5a · Specify swap and recovery** · Track P · Depends on: P4.4b1 (closed)
+  - Spec: TM-14, TM-40, TM-42, TM-46, TM-55; PR-97 to PR-103, PR-130, PR-142, PR-149, PR-151; MT-95. Touches: protocol and release fixtures.
+  - [x] The spec says how PR-130's `previously_failed` treats a rollback during which the server could not be reached at all, so that a network outage cannot bar a good release for good, and a release that breaks its own connection is not retried for ever.
+    - Evidence: 2026-12-24, the commit that closes this step. UP-3 and UP-21 in [self-update.md](spec/self-update.md): every rollback bars that version and every lower one on that PC, an unreachable server included (Q-57), and only a higher verified release replaces it, so a release that breaks its own connection is tried once and an outage costs a new number, not the code. In a simulation (UP-29), not a measurement, an outage of up to 60 seconds barred no PC, one of 90 seconds 3 to 5, and a longer one about 8 of 50; `P4.5d` compares that with the lab.
+  - [x] Before any code is written, the spec fixes the exact health deadline, the states of the update transaction, what cached state counts as compatible, and how the service recovers. Under PR-151, a higher verified release is what replaces a barred version, even after an outage. The server never offers a rolled-back version again to test whether connectivity is back.
+    - Evidence: 2026-12-24, the same commit. UP-17 (90,000 ms of awake time from the new agent's start), UP-15 (seven states), UP-25 (every state, boot and program in place, as `fixtures/update/recovery.json`), UP-2 (compatible state), UP-11 to UP-24 (the recovery service) and UP-27 (never offered again).
+  - Note (from `P1.2r`): PR-151 gained four requirements from the reading: a candidate in probation sends its first heartbeat as soon as it has sent `hello`; a retired release key stays retired through a rollback only by a protected record outside the program; a release signed only by a new key needs an earlier release that carries that key, named by `min_version`; and recovery never restores the journal, that record or the barred versions. Q-57 is the owner's decision (2026-12-13) for a probation that failed because the server was unreachable.
+  - Note (from `P4.6a`): a PC in signed-script mode never goes back to an agent that does not know the mode (SI-10). PR-151 says so now.
+  - Note (from `P4.4b1`): **the package compares versions with the product that Windows has on record.** Once the agent replaces its own program, that record is behind, and an older package than the running agent would install. The spec has to say how a package learns the true version. The package always writes its program again (`upgrade-over-other-program` tests that), so nothing stops it today.
+  - Note (where the notes above are answered): the four requirements of `P1.2r` in UP-2 to UP-4, UP-18 and UP-31, SI-10 in UP-5 and UP-9, and the package's true version in PK-25.
+  - Evidence: Gate on a Mac, on a copy with only this commit's files: 1,599 Rust tests passed, 0 failed, 10 ignored; 295 of `ownrmm-proto` with all features; 194 web tests and 88 in Chromium.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.5a`)
+
+**2026-12-24 · Tracks P, D, S, A, W · Closed `P4.6s2 · Finish the signing tool`.** The `P4.6s` family is closed. (Since then Q-163 added `P4.6s3`.)
+
+- An operator takes back what was signed: `ownrmm-cli signing take-back`, from the tool's own record, or from statements that somebody on the list signed. The console takes the file, the server cancels the job or stops the rule, and each PC gets the withdrawal, also one that joins later or has lost its record. For a rule one withdrawal counts on every PC, and takes back everything that was signed for it until then.
+- **It works on a PC only once that PC has it,** and the tool, the console and the guide say so. In the lab a lying server that held withdrawals back still ran what was taken back. Once the PC had them, it refused, on Windows 10, 11 and Server 2019 with Defender on. The tool ran on a clean Windows 11 with nothing else installed ([lab matrix, section 20](windows-lab-matrix.md#20-a-signature-taken-back-from-the-tool-to-the-pc-p46s2)).
+- **Nobody who did not build it has followed the guide with a clock yet.** That criterion is open and moved to `P1.10` word for word; Step 8 of the walkthrough is ready for it.
+- Two independent readers found nothing critical, 10 major and 12 minor problems, 7 of the major ones in the rules before the code. The worst: somebody with a key on the list could have filled a PC's record so that it refused every script, and a restored backup would have run a rule again that had been taken back. All are corrected.
+- **Nobody may say yet that a PC is protected against a hacked server.** `P4.6`, `P4.7b` and `P4.7` are still to come. Raised `Q-163`, which the owner has answered since (`P4.6s3`). The tool does not take back a signed change of protection yet: `P4.7b` adds it. Not deployed (`Deploy: N/A`). **Next:** `P4.5a` or another ready step; `P4.6` waits for `P4.5`.
+
 ## `P1.16` closed on 2026-12-24
 
 - [x] **P1.16 · Two CI tests that fail now and then** · Track S, A · Depends on: none

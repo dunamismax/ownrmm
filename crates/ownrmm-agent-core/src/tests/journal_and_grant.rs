@@ -2081,6 +2081,7 @@ fn tm_15_pr_76_pr_77_pr_81_pr_108_pr_130_pr_146_pr_148_limits_expiry_offline_tim
         size_bytes: 11,
         min_version: Version::new(0, 1, 0),
         created_ms: base,
+        retired_keys: Vec::new(),
     };
     let env = sign_manifest(&untrusted_key, &manifest).expect("sign");
     {
