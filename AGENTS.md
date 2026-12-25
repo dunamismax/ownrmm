@@ -16,7 +16,7 @@ Use [Now](BUILD.md#now) for current status. [D-1 through D-29](BUILD.md#settled-
 
 Full procedure in [BUILD.md](BUILD.md#how-to-keep-this-file):
 
-1. **Orient.** Read **Now** in `BUILD.md` and the scoped `AGENTS.md` for every directory you will edit ([§8](#8-conventions-and-invariants)). Run `git status --short --branch`, `git log -5 --oneline --decorate`, and `gh run list --limit 3` (a real CI failure is the first job before any new step). Check [§5](#5-parallel-sessions-and-background-runs) for active heavy runs or lab reservations; preserve unrelated edits.
+1. **Orient.** Read **Now** in `BUILD.md` and the scoped `AGENTS.md` for every directory you will edit ([§8](#8-conventions-and-invariants)). Run `git status --short --branch`, `git log -5 --oneline --decorate`, and `gh run list --limit 3` (a real CI failure is the first job before any new step; once a session is on it, steps that do not touch the same area go on). Check [§5](#5-parallel-sessions-and-background-runs) for active heavy runs or lab reservations; preserve unrelated edits.
 2. **Choose.** Follow the owner's request, coordinating assignment, **Next step**, or the first ready step whose dependencies are ticked and track is free. Note it under **In progress** locally; never commit just to claim a step.
 3. **Read the spec.** Build from the step's `Spec:` under `docs/spec/`; fix missing/wrong specs first ([§8](#8-conventions-and-invariants)).
 4. **Build and verify.** Write tests with code (failing test first for bugs). Verify every indented criterion through its real entry point (server API, browser, real OS — macOS never proves Windows). Run targeted checks while working, then the scoped local gate before pushing ([§4](#4-git)).
@@ -258,7 +258,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for area-specific pitfa
 - **Headers:** strict CSP (`default-src 'self'`, `script-src 'self'`, `style-src 'self'`, `object-src 'none'`, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, restrictive `Permissions-Policy`, `Strict-Transport-Security`.
 - **Audit:** every mutating operator action writes an append-only audit entry in the same transaction.
 - **Secrets never enter Git** (host root-only files, CI secret store, or untracked `.env`).
-- **CI is attack surface:** commit-pinned actions, digest-pinned images, read-only default token, secrets banned until `P4.4c` (`scripts/check-workflows.sh`).
+- **CI is attack surface:** commit-pinned actions, digest-pinned images, read-only default token, secrets banned (`scripts/check-workflows.sh`).
 - **Zero telemetry:** no analytics or third-party update checks.
 
 ## 12. Repository boundaries
