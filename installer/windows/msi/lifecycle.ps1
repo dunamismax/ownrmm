@@ -421,14 +421,48 @@ function Get-AgentProcess {
     if (-not $id) { return $null }
     try { return @($id, (Get-Process -Id $id -ErrorAction Stop).StartTime.ToFileTimeUtc()) } catch { return $null }
 }
+# What this PC remembers of its agent's versions.
+function Get-Kept([string]$Proven) { return '{"format":1,"retired_keys":["0123456789abcdef"],"barred":null,"failed_swaps":0,"failed_highest":null,"proven":' + $(if ($Proven) { """$Proven""" } else { 'null' }) + ',"last_transaction":null,"last_outcome":null}' }
+function Write-Kept([string]$Proven) { Write-Sealed "$state\update-trust.cache" 'update-trust' (Get-Kept $Proven) }
+# The agent has replaced its own program, and that has worked. Windows' list still names the first package.
+function Set-OtherProgram($Which, [string]$From) {
+    Stop-Agent; [System.IO.File]::WriteAllBytes($exe, [System.IO.File]::ReadAllBytes((Expand-Program $From $Work))); Write-Kept $Which.Version; Start-Service OwnRMMAgent
+}
+# The newer program with a byte more. It runs like that one, never connects, and is no package's.
+function Start-Probation([string]$From = $first) {
+    Write-Fixed; Want (Invoke-Msi "/i ""$From"" /qn SERVERHOST=$serverHost") 0 'the installation'; $script:settings = Get-Settings; $other = "$Work\other.bin"
+    [System.IO.File]::WriteAllBytes($other, [System.IO.File]::ReadAllBytes((Expand-Program $second $Work)) + [byte[]]1); $hash = (Get-FileHash -LiteralPath $other).Hash
+    Start-Update $other; Wait-Until { (Get-Image) -eq $hash -and (Get-AgentProcess) } 60 'the new program'; Start-Sleep -Seconds 3
+}
+# Windows Installer's own processes first, or it would take the installation back because its action has failed.
+function Stop-Setup($Run) {
+    Stop-Process -Name msiexec -Force -ErrorAction SilentlyContinue
+    Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -like '*wait.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+    $null = $Run.Wait()
+}
+# The recovery service stays registered and rests: what a test does to the update meanwhile is seen only afterwards.
+function Stop-Recovery {
+    $id = (Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMRecovery'").ProcessId; sc.exe config OwnRMMRecovery start= disabled | Out-Null
+    if ($id) { Stop-Process -Id $id -Force; Start-Sleep -Seconds 1 }
+}
+function Resume-Recovery { sc.exe config OwnRMMRecovery start= auto | Out-Null; Start-Service OwnRMMRecovery }
+# No program is good any more: neither the one in place nor a copy.
+function Start-Quarantine {
+    Start-Probation; Stop-Recovery; Stop-Agent
+    foreach ($copy in $exe, "$updates\predecessor.exe", "$updates\recovery.exe") { $f = [System.IO.File]::Open($copy, 'Append'); $f.WriteByte(1); $f.Dispose() }
+    Resume-Recovery; Wait-Until { (Get-StartMode) -eq 'Disabled' } 60 'the quarantine'; Test-Event 140
+}
+function Test-NoUpdate([string]$When) { Want ([bool](Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue)) $false "$When, recovery service"; Want (Test-Path -LiteralPath $updates) $false "$When, update folder" }
+function Test-Event([int]$Id) { Want ((Get-Events) -contains $Id) $true "event $Id (there are $((Get-Events) -join ', '))" }
+function Get-EventText([int]$Id) { return (Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM'] and EventID=$Id]]" -MaxEvents 1).Properties[0].Value }
+function Get-StartMode { return (Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMAgent'").StartMode }
 function Start-Update([string]$Candidate) {
     New-Folder $updates; $old = $one.Image; $new = (Get-FileHash -LiteralPath $Candidate).Hash.ToLowerInvariant(); $version = $two.Version
     foreach ($copy in @($Candidate, 'candidate.exe'), @($exe, 'predecessor.exe'), @($exe, 'recovery.exe')) {
         [System.IO.File]::WriteAllBytes("$updates\$($copy[1])", [System.IO.File]::ReadAllBytes($copy[0]))
         $acl = New-Object System.Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm($fileList); [System.IO.File]::SetAccessControl("$updates\$($copy[1])", $acl)
     }
-    $kept = '{"format":1,"retired_keys":["0123456789abcdef"],"barred":null,"failed_swaps":0,"failed_highest":null,"proven":null,"last_transaction":null,"last_outcome":null}'
-    Write-Sealed "$state\update-trust.cache" 'update-trust' $kept
+    $kept = Get-Kept; Write-Kept
     $key = [Microsoft.Win32.Registry]::LocalMachine.CreateSubKey("SOFTWARE\OwnRMM Update Boot $transaction", $true, [Microsoft.Win32.RegistryOptions]::Volatile); $key.Dispose()
     $writer = Get-AgentProcess; $names = $kept.Replace('"', '\"')
     Write-Sealed "$updates\transaction.cache" 'update-transaction' ("{""began_ms"":null,""candidate"":[""$version"",""$new"",$((Get-Item $Candidate).Length)],""disabled"":false,""id"":""$transaction"",""outcome"":null," +
@@ -1052,6 +1086,123 @@ $cases = [ordered]@{
         try { Start-Update (Expand-Program $second $Work); Wait-Until { -not (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) } 90 'the end' } finally { $held.Dispose() }
         Test-Updated $one 'failed' 'swap_denied' 10; Want ((Get-AgentProcess) -join ' ') ($before -join ' ') 'the agent has never stopped'
     }
+    'package-older-than-the-agent' = {
+        # Windows has the first package on record and would take both (PK-25).
+        Install-First; Set-OtherProgram $two $second; $before = Get-Settings
+        foreach ($try in "/fomus ""$first""", "/i ""$(New-Variant $first 6590 'fail')""") {
+            $script:began = Get-LastEvent; Want (Invoke-Msi "$try /qn") 1603 $try; Test-Event 125
+            Test-Clean @{ Image = $two.Image; Code = $one.Code } $try; Want (Get-Settings) $before "$try, settings"
+        }
+        $said = Get-EventText 125; Want ($said -match "version $([regex]::Escape($two.Version))\.") $true "it names the version ($said)"
+        Want (Invoke-Msi "/i ""$second"" /qn") 0 'the same version'; Test-Clean $two 'the same version'
+    }
+    'package-older-than-the-agent-of-the-scripts' = {
+        $scripts = "$PSScriptRoot\..\install.ps1"; if (-not (Test-Path $scripts)) { $scripts = "$PSScriptRoot\install.ps1" }
+        $old = "$Work\old"; New-Folder $old; Copy-Item (Expand-Program $second $old) "$old\ownrmm-agent.exe" -Force
+        New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $scripts -Origin $serverHost -TokenStdin -AllowUnsignedScripts -AgentExe "$old\ownrmm-agent.exe" | Out-Null
+        Want $LASTEXITCODE 0 'the script'; Write-Kept $two.Version; $before = Get-Settings
+        Want (Invoke-Msi "/i ""$first"" /qn") 1603 'the older package'; Test-Event 125
+        Wait-Until { (Get-Service OwnRMMAgent).Status -eq 'Running' } 30 'the agent'; Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $two.Image 'the program'
+        Want (Get-Scheduled) '' 'nothing is scheduled'; Want (Get-Settings) $before 'the settings'; Want ((Get-Products) -join ' ') '' 'products'
+        Want (Invoke-Msi "/i ""$second"" /qn") 0 'the same version'; Test-Agent $two 'the same version'
+    }
+    'package-and-a-damaged-record' = {
+        Install-First; Stop-Agent; Write-Kept $one.Version; $f = [System.IO.File]::Open("$state\update-trust.cache", 'Open', 'ReadWrite'); $f.Position = 60; $f.WriteByte(1); $f.Dispose()
+        Want (Invoke-Msi "/i ""$second"" /qn") 1603 'the newer package'; Test-Event 126
+        Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $one.Image 'the program'; Write-Kept $one.Version
+        Want (Invoke-Msi "/i ""$second"" /qn") 0 'with a good record'; Test-Clean $two 'with a good record'
+    }
+    'package-in-the-middle-of-an-update' = {
+        Start-Probation; Want (Invoke-Msi "/i ""$second"" /qn") 0 'the package'
+        Test-Updated $two 'failed' 'superseded' 60; Test-Clean $two 'the package wins'
+    }
+    'package-refused-in-the-middle-of-an-update' = {
+        # The candidate's version counts, although nothing is proven yet. Some versions of Windows let any user start this repair.
+        Start-Probation; Want (Invoke-Msi "/fomus $($one.Code) /qn") 1603 'the older package'; Test-Event 125
+        Test-Updated $one 'rolled back' '(exited|program_changed|timeout_connect)' 120; Test-Clean $one 'the old agent'
+    }
+    'package-taken-back-in-the-middle-of-an-update' = {
+        # Its agent has run already, and its note says so.
+        $waiting = New-Variant $second 6505 'wait'; Start-Probation
+        $run = Start-Setup $waiting '' $false; Wait-Hold $run; Want (Test-Path "$updates\package.note") $true 'the note'
+        $run.Cancel(); Continue-Setup; Want $run.Wait() 1602 'cancelled'
+        Test-Updated $one 'rolled back' '(exited|program_changed|timeout_connect)' 120; Test-Clean $one 'the old agent'
+    }
+    'package-cut-off-in-the-middle-of-an-update' = {
+        $waiting = New-Variant $second 5825 'wait'; Start-Probation
+        $run = Start-Setup $waiting '' $false; Wait-Hold $run; Want (Test-Path "$updates\package.note") $true 'the note'; Stop-Setup $run
+        # Windows takes it back only when the next installation runs.
+        Test-Updated $one 'rolled back' '(exited|program_changed|timeout_connect)' 120
+        # Windows takes it back when the next installation of anything runs, and would bring the program back that was there
+        # when it began: the one that has failed since.
+        Want (Invoke-Msi "/i ""$second"" /qn SERVERHOST=""a"""" --input """"b""") 1603 'a refused one'; Wait-Until { (Get-Service OwnRMMAgent).Status -eq 'Running' } 60 'an agent'
+        Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $one.Image 'the program that has failed does not come back'; Test-Clean $one 'after the refused one'
+        Want (Invoke-Msi "/i ""$second"" /qn") 0 'the next try'; Test-Clean $two 'the next try'
+    }
+    'package-cures-a-quarantine' = {
+        Start-Quarantine
+        # One that is taken back changes nothing.
+        $run = Start-Setup (New-Variant $second 5825 'wait') '' $false; Wait-Hold $run; Want (Get-StartMode) 'Auto' 'enabled for the package'
+        $run.Cancel(); Continue-Setup; Want $run.Wait() 1602 'cancelled'
+        Wait-Until { (Get-StartMode) -eq 'Disabled' } 60 'the quarantine again'; Want ([bool](Get-AgentProcess)) $false 'nothing runs in quarantine'
+        # The old version is older than the candidate that has failed, and is what is needed.
+        Want (Invoke-Msi "/fomus ""$first"" /qn") 0 'the package'
+        Wait-Until { -not (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) } 60 'the end'; Wait-Until { -not (Test-Path -LiteralPath $updates) } 30 'an empty update folder'
+        Test-Clean $one 'cured'; $said = @(& $exe updates show 2>&1 | ForEach-Object { "$_" }) -join '; '; Want ($said -match 'failed \(superseded\)') $true "what the PC remembers ($said)"
+    }
+    'package-after-a-package-in-the-middle-of-an-update' = {
+        # One has succeeded, and before the recovery service has seen it a second one is refused, and a third is taken back.
+        Start-Probation; Stop-Recovery; Want (Invoke-Msi "/i ""$second"" /qn") 0 'the first'
+        $script:began = Get-LastEvent; Want (Invoke-Msi "/i ""$(New-Variant $second 6590 'fail')"" /qn SERVERHOST=""a"""" --input """"b""") 1603 'the second'; Test-Event 110
+        $run = Start-Setup (New-Variant $second 5835 'wait') '' $false; Wait-Hold $run; $run.Cancel(); Continue-Setup; Want $run.Wait() 1602 'the third'
+        Resume-Recovery; Test-Updated $two 'failed' 'superseded' 120; Test-Clean $two 'the first one stands'
+    }
+    'package-exchanged-in-the-middle-of-an-update' = {
+        # Something moves another program over the package's before its agent starts. The package must not call that a success.
+        $waiting = New-Variant $second 5835 'wait'; Start-Probation; Stop-Recovery
+        $run = Start-Setup $waiting '' $false; Wait-Hold $run; [System.IO.File]::WriteAllBytes($exe, [System.IO.File]::ReadAllBytes("$Work\other.bin")); Continue-Setup
+        Want $run.Wait() 1603 'the package'; Test-Event 111; Resume-Recovery
+        Test-Updated $one 'rolled back' '(exited|program_changed|timeout_connect)' 120; Test-Clean $one 'the old agent'
+    }
+    'quarantine-with-damaged-records' = {
+        Start-Quarantine; Stop-Recovery
+        foreach ($record in "$updates\transaction.cache", "$state\update-trust.cache") { $f = [System.IO.File]::Open($record, 'Open', 'ReadWrite'); $f.Position = 60; $f.WriteByte(1); $f.Dispose() }
+        Resume-Recovery; Want (Invoke-Msi "/fomus ""$first"" /qn") 1603 'the package'; Test-Event 126
+        $said = @(& $exe updates new-record --none-retired 2>&1 | ForEach-Object { "$_" }) -join ' '; Want $LASTEXITCODE 0 "a new record ($said)"
+        Want (Invoke-Msi "/fomus ""$first"" /qn") 0 'the package, with a new record'
+        Wait-Until { -not (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) } 60 'the end'; Wait-Until { -not (Test-Path -LiteralPath $updates) } 30 'an empty update folder'; Test-Clean $one 'cured'
+    }
+    'scripts-in-the-middle-of-an-update' = {
+        # The recovery service rests, so that a slow PC has the time it needs.
+        Start-Probation; $before = Get-AgentProcess; Stop-Recovery; $ErrorActionPreference = 'Continue'
+        foreach ($name in 'install.ps1', 'uninstall.ps1') {
+            $script = "$PSScriptRoot\..\$name"; if (-not (Test-Path $script)) { $script = "$PSScriptRoot\$name" }
+            $more = $(if ($name -eq 'install.ps1') { @('-Origin', $serverHost, '-TokenStdin', '-AllowUnsignedScripts', '-AgentExe', "$Work\other.bin") } else { @() })
+            $said = @(New-Token | & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $script @more 2>&1 | ForEach-Object { "$_" }) -join ' ' -replace '\s+', ' '
+            Want ($LASTEXITCODE -eq 0) $false $name; Want ($said -match 'not over') $true "$name says why ($said)"
+        }
+        $said = @(& $exe uninstall --skip-report 2>&1 | ForEach-Object { "$_" }) -join ' '; Want ($LASTEXITCODE -eq 0) $false 'the command'; Want ($said -match 'not over') $true "the command says why ($said)"
+        Want ((Get-AgentProcess) -join ' ') ($before -join ' ') 'the agent goes on'
+        # Stopped, so that the end comes at once.
+        Stop-Agent; Resume-Recovery; Test-Updated $one 'rolled back' '(exited|timeout_connect)' 120
+    }
+    'remove-in-the-middle-of-an-update' = {
+        Start-Probation; Want (Invoke-Msi "/x ""$first"" /qn") 0 'the removal'; Test-Gone 'removed'; Test-NoUpdate 'removed'
+        Test-Event 102; $said = Get-EventText 102; Want ($said -match 'had not enrolled') $true "it does not say that the server knows ($said)"
+        # What is left of an update that is over goes too.
+        Install-First; Stop-Agent; New-Folder $updates; foreach ($left in 'candidate.exe', 'spare.bin') { Write-File "$updates\$left" 'x' }
+        Want (Invoke-Msi "/x ""$first"" /qn") 0 'the second removal'; Test-Gone 'the second removal'; Test-NoUpdate 'the second removal'
+    }
+    'remove-taken-back-in-the-middle-of-an-update' = {
+        $waiting = New-Variant $first 4000 'wait'; $db = New-Object OwnRMMSetup.Database $waiting, 1
+        $db.Run('UPDATE `InstallExecuteSequence` SET `Condition` = ''REMOVE="ALL"'' WHERE `Action` = ''Test''', @()); $db.Commit(); $db.Dispose()
+        $this = Read-Package $waiting; Start-Probation $waiting
+        $run = Start-Setup $this.Code 'REMOVE=ALL' $true; Wait-Hold $run; Want (Test-Path $exe) $false 'it was in the middle'; Start-Sleep -Seconds 15
+        Want ([bool](Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue)) $true 'the recovery service waits'
+        $run.Cancel(); Continue-Setup; Want $run.Wait() 1602 'cancelled'
+        Test-Updated $one 'rolled back' '(exited|program_changed|timeout_connect)' 120; Test-Clean $this 'the old agent'
+        Remove-Item "$Work\go" -ErrorAction SilentlyContinue; Continue-Setup
+    }
     'remove' = {
         Install-First
         # What scripts may leave behind: a read-only file, and a link to something that is not ours.
@@ -1234,6 +1385,7 @@ function Clear-Machine {
         }
     }
     Remove-Item "$Work\waiting", "$Work\go", $folders -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $updates) { Remove-Item -LiteralPath $updates -Recurse -Force }
 }
 
 $failed = 0; $ran = 0
@@ -1244,12 +1396,15 @@ try {
         $script:began = Get-LastEvent
         $clock = [System.Diagnostics.Stopwatch]::StartNew(); $ran++
         try { & $cases[$name] } catch { $script:wrong.Add("stopped: $($_.Exception.Message) $($_.InvocationInfo.PositionMessage.Split("`n")[0])") }
+        $script:told = @(Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM'] and EventRecordID > $($script:began)]]" -Oldest -ErrorAction SilentlyContinue | ForEach-Object { "$($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id) $($_.Properties[0].Value)" })
+        if ($script:wrong.Count -and (Test-Path -LiteralPath $exe)) { try { $script:told += @(& $exe updates show 2>&1 | ForEach-Object { "$_" }) } catch { $null = $_ } }
         try { Clear-Machine; Test-Gone 'cleared' } catch { $script:wrong.Add("clearing: $($_.Exception.Message)") }
         # A virus scanner that had the program open leaves a file that goes at the next restart. One case fails for it, not all.
         if (-not (Get-Products)) { Remove-Item -LiteralPath $program -Recurse -Force -ErrorAction SilentlyContinue }
         if ($script:wrong.Count) { $failed++ }
         Write-Output ("{0} {1,-30} {2,4:n0} s{3}" -f $(if ($script:wrong.Count) { 'FAIL' } else { 'ok  ' }), $name, $clock.Elapsed.TotalSeconds, $(if ($script:note) { "  ($($script:note))" }))
         foreach ($w in $script:wrong) { Write-Output "       $w" }
+        if ($script:wrong.Count) { Write-Output "       the agent's events: $($script:told -join ' | ')" }
     }
 } finally { Remove-LocalUser -Name 'ownrmm-lifecycle' }
 $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'

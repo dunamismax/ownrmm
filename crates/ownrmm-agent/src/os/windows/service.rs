@@ -153,6 +153,8 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
         return Err(format!("service `{}` already exists; uninstall first before reinstalling", opts.service_name));
     }
 
+    super::recovery::refuse_beside_update(&opts.service_name, &opts.exe_path)?;
+
     // Validate executable custody before registering it to run as LocalSystem (`TM-39`).
     verify_path_custody(&opts.exe_path, AclPolicy::ProgramBinary, opts.check_ancestors_admin_only)
         .map_err(|e| format!("executable custody check failed: {e}"))?;

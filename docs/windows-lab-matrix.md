@@ -944,5 +944,60 @@ A good release was installed after 51 to 66 seconds. One that ends at its start 
 
 - Sleep, hibernation and fast startup: the VMs know none of them (Q-181).
 - ARM64 in the lab. CI runs the four `update-*` cases there.
-- A package beside an update, which is `P4.5c2`'s.
+- A package beside an update. That is section 25.
 - A power cut on a physical disk with a cache of its own.
+
+## 25. A package, a removal and the scripts beside an update (`P4.5c2`)
+
+Recorded 2026-12-25. What Windows Installer, a removal and the unsigned scripts do while the agent replaces its own program, and afterwards. The rules are PK-25 to PK-27 in [installer.md](spec/installer.md).
+
+**Answer.** A package that is older than the agent is refused, and the newer agent runs on. In the middle of an update a package wins if it succeeds, and changes nothing if it is refused, cancelled or cut off. A removal takes the update with it. The scripts wait.
+
+- **How it was run.** 14 new cases of [lifecycle.ps1](../installer/windows/msi/lifecycle.ps1) with release builds, which have no lab switch, in an ordinary administrator's prompt with Defender on. A server and power cuts at the host were used on Windows 10 LTSC, with lab builds.
+
+| Windows | Build | All cases of `lifecycle.ps1` | Native tests as `SYSTEM` |
+| --- | --- | --- | --- |
+| Windows 11 Pro `26H2` | `26300.10253` | 87 of 87 | 74 of 74 |
+| Windows 10 Pro `22H2` | `19045.6466` | 87 of 87 | 74 of 74 |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 87 of 87 | 74 of 74 |
+| Windows 10 IoT Enterprise LTSC `21H2` | `19044.7943` | 87 of 87 | 74 of 74 |
+
+| What happens | How it ends |
+| --- | --- |
+| An older package, as an upgrade or a repair, after the agent has replaced itself | Refused with event 125, which names the version that is needed. The newer agent runs |
+| The same over an agent of the scripts | The same |
+| A package of the same version | It is taken |
+| The update record is damaged | Refused with event 126. With a new record it is taken |
+| A package on probation of another program | The package's agent stays: `failed`, `superseded` |
+| An older package on probation | Refused, and the agent from before the update is back |
+| A package that is cancelled after its agent has run | The same |
+| A package that is killed in the middle, and then a refused one | The same, twice: Windows takes the killed one back only then |
+| Another program is moved over the package's before it starts | The package fails with event 111 |
+| A second package is refused and a third cancelled before the recovery service has seen the first | The first one stays |
+| Quarantine, and a package that is cancelled | Quarantine again |
+| Quarantine, and the package of the old version | Cured |
+| Quarantine with both records damaged | Event 126. After `updates new-record` the package cures it |
+| `install.ps1`, `uninstall.ps1` or `ownrmm-agent uninstall` | Refused. The agent runs on |
+| A removal, and a removal that is cancelled | Nothing is left; the update ends by itself |
+
+- **With a server:** a package that was installed on probation connected as the same PC, and the server got `failed` with `superseded`.
+- **Real power cuts,** 1.5 to 6 seconds after the package had begun on probation: 5 of 5 ended with the old agent and nothing else, and the same command installed the package afterwards.
+
+### What we learned
+
+- **Windows takes an installation that was cut off back when the next one of anything runs,** and brings back the program that it had saved. Before our correction that was the program that had failed meanwhile (PK-18, item 6).
+- Windows Installer puts back the program that was on the disk, and not the one that it had installed.
+- Server 2019 refused a repair that a standard user had started, before any action of ours ran.
+- The recovery service rests after five starts in ten minutes (UP-11). A test that starts it often has to delete its count.
+
+### Limits
+
+- The runs with a server and the power cuts used a build from right before the last change. That change is in one rollback action: it does nothing if Windows has brought the same program back. Everything else in this section is from the last build.
+- After the 87 cases the script got another way to read the agent's program while an update runs (`5a351c7`). The 14 new cases and the four `update-*` cases passed again with it on all four machines, 72 of 72.
+- The native tests are those with `pk_`, "recovery" or "update" in their names. As an administrator over SSH three of them fail on every machine, because that logon has no key for DPAPI.
+
+### Not tried
+
+- A cut-off first install over an agent of the scripts in the middle of an update (installer.md, section 7).
+- A program that holds the recovery service's entry open during a removal. It is in the simulated tests.
+- ARM64 in the lab. CI runs the cases there.

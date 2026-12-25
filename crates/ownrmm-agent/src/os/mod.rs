@@ -548,13 +548,8 @@ pub fn show_updates(_service_name: &str, _state_dir: Option<&Path>, _version: Ve
 
 /// Has the service start a new update record in place of one that cannot be read (`UP-3`).
 #[cfg(windows)]
-pub fn new_update_record(
-    service_name: &str,
-    state_dir: Option<&Path>,
-    retired: Vec<String>,
-    version: Version,
-) -> Result<String, String> {
-    windows::update::new_record(service_name, state_dir, retired, version)
+pub fn new_update_record(service_name: &str, state_dir: Option<&Path>, retired: Vec<String>) -> Result<String, String> {
+    windows::update::new_record(service_name, state_dir, retired)
 }
 
 /// Starts a new update record (unsupported on non-Windows platforms).
@@ -563,7 +558,6 @@ pub fn new_update_record(
     _service_name: &str,
     _state_dir: Option<&Path>,
     _retired: Vec<String>,
-    _version: Version,
 ) -> Result<String, String> {
     Err("`updates` is supported only on Windows".to_owned())
 }

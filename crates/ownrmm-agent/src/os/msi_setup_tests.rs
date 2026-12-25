@@ -44,7 +44,19 @@ impl Pc {
 
     fn configure_with(&self, request: &SetupRequest, input: Option<&str>) -> Result<Configured, Refusal> {
         let input = input.map(|text| parse_enroll_input(text.as_bytes()).unwrap());
-        configure(&self.storage, &self.rng, request, input, NOW, &|keep| clear_simulated(&self.storage, keep))
+        configure(&self.storage, &self.rng, request, input, NOW, &|keep| clear_simulated(&self.storage, keep), None)
+    }
+
+    /// While an update of the agent is not over. `note` tells its recovery service.
+    fn configure_beside(
+        &self,
+        request: &SetupRequest,
+        input: Option<&str>,
+        note: &dyn Fn() -> Result<(), Refusal>,
+    ) -> Result<Configured, Refusal> {
+        let input = input.map(|text| parse_enroll_input(text.as_bytes()).unwrap());
+        let clear = |keep: &[&str]| clear_simulated(&self.storage, keep);
+        configure(&self.storage, &self.rng, request, input, NOW, &clear, Some(note))
     }
 
     /// What the agent finds when it starts.
@@ -222,6 +234,52 @@ fn pk_24_a_first_install_says_one_or_the_other_or_changes_nothing() {
         assert_eq!(pc.configure(&request, Some(1)), Ok(joined), "{request:?}");
         assert_eq!(pc.mark(), Some(0));
     }
+}
+
+#[test]
+fn pk_26_beside_an_update_the_note_comes_after_the_undo_record_and_before_any_other_change() {
+    let pc = Pc::new();
+    pc.configure(&server(HOST), Some(1)).unwrap();
+    drop_undo(&pc.storage).unwrap();
+    pc.enroll(false);
+    let proxied = SetupRequest { proxy: "proxy.example.test:3128".to_owned(), ..server(HOST) };
+    let before = pc.get(CONFIG_FILE_NAME);
+    // It cannot be written: the installation stops, and there is nothing to take back.
+    let full = || Err(Refusal::UpdateOpen);
+    assert_eq!(pc.configure_beside(&proxied, None, &full), Err(Refusal::UpdateOpen));
+    assert_eq!(pc.get(CONFIG_FILE_NAME), before);
+    pc.undo();
+    assert_eq!(pc.get(CONFIG_FILE_NAME), before);
+    let seen = std::cell::Cell::new(false);
+    let note = || {
+        assert!(pc.get(UNDO_RECORD).is_some(), "there is a way back already");
+        assert_eq!(pc.get(CONFIG_FILE_NAME), before, "and nothing has changed");
+        seen.set(true);
+        Ok(())
+    };
+    assert_eq!(pc.configure_beside(&proxied, None, &note), Ok(KEPT_IDENTITY));
+    assert!(seen.get() && pc.get(CONFIG_FILE_NAME) != before);
+    // What is refused leaves no note.
+    let never = || -> Result<(), Refusal> { panic!("a refused installation says nothing") };
+    drop_undo(&pc.storage).unwrap();
+    assert_eq!(pc.configure_beside(&server("other.example.test"), None, &never), Err(Refusal::OtherServer));
+}
+
+#[test]
+fn pk_24_pk_26_nothing_makes_a_pc_join_the_mode_beside_an_update() {
+    let pc = Pc::new();
+    pc.configure(&server(HOST), Some(1)).unwrap();
+    drop_undo(&pc.storage).unwrap();
+    pc.enroll(false);
+    let input = format!("{}\n{}", token_text(1), trust_line(1, 1));
+    let before = pc.names();
+    let refused = pc.configure_beside(&server(HOST), Some(&input), &|| Ok(()));
+    assert_eq!((refused, pc.names()), (Err(Refusal::UpdateOpen), before));
+    // Once it has joined, the same input changes nothing, and one command still does for every PC.
+    pc.configure_with(&server(HOST), Some(&input)).unwrap();
+    drop_undo(&pc.storage).unwrap();
+    let joined = Configured { kept_identity: true, in_mode: true };
+    assert_eq!(pc.configure_beside(&server(HOST), Some(&input), &|| Ok(())), Ok(joined));
 }
 
 #[test]
@@ -754,7 +812,7 @@ fn pk_13_what_cannot_be_erased_leaves_the_mark_and_the_server() {
     let pc = half_removed();
     let held = |_: &[&str]| Err(Refusal::Storage);
     let input = parse_enroll_input(format!("{}\n{ALLOW_UNSIGNED}", token_text(2)).as_bytes()).unwrap();
-    assert_eq!(configure(&pc.storage, &pc.rng, &repair(), Some(input), NOW, &held), Err(Refusal::Storage));
+    assert_eq!(configure(&pc.storage, &pc.rng, &repair(), Some(input), NOW, &held, None), Err(Refusal::Storage));
     pc.undo();
     assert!(exists(&pc.storage, REMOVAL_MARK).unwrap());
     assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), None, "no token is written while the mark is there");
@@ -764,7 +822,7 @@ fn pk_13_what_cannot_be_erased_leaves_the_mark_and_the_server() {
     let pc = half_removed();
     let gone = |_: &[&str]| remove(&pc.storage, REMOVAL_MARK);
     let input = parse_enroll_input(format!("{}\n{ALLOW_UNSIGNED}", token_text(2)).as_bytes()).unwrap();
-    assert_eq!(configure(&pc.storage, &pc.rng, &repair(), Some(input), NOW, &gone), Err(Refusal::Storage));
+    assert_eq!(configure(&pc.storage, &pc.rng, &repair(), Some(input), NOW, &gone, None), Err(Refusal::Storage));
     assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), None);
 }
 
@@ -774,7 +832,7 @@ fn pk_23_refusals_say_what_to_do_and_repeat_nothing() {
     self_check_portable().unwrap();
     assert_eq!(
         Refusal::ALL.map(Refusal::code),
-        [110, 111, 112, 113, 114, 115, 117, 118, 119, 120, 121, 122, 123, 124, 130, 131]
+        [110, 111, 112, 113, 114, 115, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127, 130, 131]
     );
 }
 

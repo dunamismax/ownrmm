@@ -312,6 +312,12 @@ if ($ServiceName -notmatch '^[A-Za-z0-9_-]{1,64}$') {
 if ($Origin -cmatch '[A-Z]' -or $Origin -match '[:/@?#\s]' -or $Origin.Length -gt 253) {
     throw 'Origin must be a valid lowercase DNS hostname (without scheme or port).'
 }
+# The agent may be replacing its own program. Its recovery service would take what happens here for a failed update (PK-26).
+# An entry without its program is only waiting for its deletion.
+$recovery = if ($ServiceName -eq 'OwnRMMAgent') { 'OwnRMMRecovery' } else { "${ServiceName}Recovery" }
+if ($null -ne (Get-Service -Name $recovery -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath "$($InstallDir.TrimEnd('\')) Update\recovery.exe")) {
+    throw "An update of the agent is not over ('$recovery' is there). Wait until 'ownrmm-agent.exe updates show' names no open update, and try again. In a quarantine, install the agent's package (msiexec /i)."
+}
 if ($null -ne (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue)) {
     throw "Windows service '$ServiceName' is already installed. Run uninstall.ps1 first before reinstalling."
 }

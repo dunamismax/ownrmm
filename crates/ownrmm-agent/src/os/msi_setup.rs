@@ -92,6 +92,12 @@ pub enum Refusal {
     TrustMissing = 123,
     /// The input names another trust than the one in force, or the one in force cannot be read (`PK-24`).
     OtherTrust = 124,
+    /// The agent on this PC has already been a newer version, or is becoming one (`PK-25`).
+    Older = 125,
+    /// What the PC remembers of its agent's versions cannot be read (`PK-25`).
+    RecordUnreadable = 126,
+    /// An update of the agent is not over, and this does not go beside it (`PK-26`).
+    UpdateOpen = 127,
     /// The input was used and could not be erased.
     InputNotErased = 130,
     /// The agent was removed and something of it is left.
@@ -100,7 +106,7 @@ pub enum Refusal {
 
 impl Refusal {
     /// All of them.
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 19] = [
         Self::Arguments,
         Self::WrongProgram,
         Self::FolderNotProtected,
@@ -115,6 +121,9 @@ impl Refusal {
         Self::NotStarting,
         Self::TrustMissing,
         Self::OtherTrust,
+        Self::Older,
+        Self::RecordUnreadable,
+        Self::UpdateOpen,
         Self::InputNotErased,
         Self::RemovalIncomplete,
     ];
@@ -171,11 +180,20 @@ impl fmt::Display for Refusal {
             Self::OtherTrust => {
                 r"This PC is in signed-script mode already, and trusts another root key than the one in the enrollment input, or cannot read what it trusts. Setup does not change that. Run ownrmm-agent.exe trust show in C:\Program Files\OwnRMM, and trust new-record with the right trust line."
             }
+            Self::Older => {
+                "This package is older than the agent on this PC, which replaces its own program, so it was not installed. Use a package of the version named here or a later one. To go back to an older version, remove the agent first (msiexec /x)."
+            }
+            Self::RecordUnreadable => {
+                r"Setup cannot tell which version of the agent has worked on this PC: C:\ProgramData\OwnRMM\update-trust.cache is damaged. Run ownrmm-agent.exe updates new-record in C:\Program Files\OwnRMM, and install again."
+            }
+            Self::UpdateOpen => {
+                r"The agent is replacing its own program. A PC does not join signed-script mode meanwhile, and nothing is installed if the disk has no room for a note about it. Run ownrmm-agent.exe updates show in C:\Program Files\OwnRMM. If it speaks of a quarantine, install without a trust line, and let the PC join afterwards. Otherwise wait until no update is open, and install again."
+            }
             Self::InputNotErased => {
                 "The agent is installed, but its enrollment input could not be erased. Delete that file."
             }
             Self::RemovalIncomplete => {
-                r"The agent was removed, but not everything in C:\ProgramData\OwnRMM could be deleted. Delete that folder."
+                r"The agent was removed, but not everything could be deleted. Delete C:\ProgramData\OwnRMM and C:\Program Files\OwnRMM Update."
             }
         })
     }
@@ -659,7 +677,9 @@ pub struct Configured {
 
 /// Decides and writes (`PK-12`, `PK-13`, `PK-15`). Until it has decided, it changes nothing.
 ///
-/// `clear` deletes everything in the state folder but the names it is given. It is used when a removal was not finished.
+/// `clear` deletes everything in the state folder but the names it is given, and what is left of an update. It is used when a
+/// removal was not finished. `note` is there while an update of the agent is not over, and tells its recovery service of this
+/// installation (`PK-26`).
 ///
 /// # Errors
 ///
@@ -671,13 +691,14 @@ pub fn configure(
     input: Option<EnrollInput>,
     wall_ms: u64,
     clear: &dyn Fn(&[&str]) -> Result<(), Refusal>,
+    note: Option<&dyn Fn() -> Result<(), Refusal>>,
 ) -> Result<Configured, Refusal> {
     // An undo record that a finished installation left leads back to before that installation. Nobody wants to go there.
     if request.finished_before {
         drop_undo(storage)?;
     }
     // The server has been told that this device is gone, or is about to be (PK-19). It cannot come back.
-    let removed = exists(storage, REMOVAL_MARK)?;
+    let removed = is_removed(storage)?;
     let old = match read(storage, CONFIG_FILE_NAME, MAX_CONFIG_BYTES)? {
         // A finished device says only which server a repair means.
         Some(_) if removed && !request.server.is_empty() => None,
@@ -704,6 +725,10 @@ pub fn configure(
         if removed { (&nothing_there as &dyn Storage, &TrustText::Absent) } else { (storage, &new.trust) };
     let plan = plan_trust(place, text, enrolled, &asked, wall_ms)?;
     new.trust.clone_from(&plan.text);
+    // SI-10: an older program would not start with it, and may be on its way back.
+    if note.is_some() && plan.join.is_some() {
+        return Err(Refusal::UpdateOpen);
+    }
 
     if removed {
         // The clean-up of a console's removal may still be at work, and deletes until the mark is gone. It also holds the
@@ -716,6 +741,9 @@ pub fn configure(
         take_away(storage, REMOVAL_MARK).map_err(|_| Refusal::Storage)?;
     }
     begin_undo(storage, rng, enrolled)?;
+    if let Some(note) = note {
+        note()?;
+    }
     if plan.join.is_some() {
         write(storage, UNDO_JOIN, plan.undo.as_bytes(), rng)?;
     }
@@ -727,6 +755,15 @@ pub fn configure(
         write(storage, ENROLL_TOKEN_FILE_NAME, token.expose().as_bytes(), rng)?;
     }
     Ok(Configured { kept_identity: enrolled, in_mode: plan.in_mode })
+}
+
+/// Whether a removal was not finished. What is there then says nothing about the next agent (`PK-13`).
+///
+/// # Errors
+///
+/// [`Refusal::Storage`].
+pub fn is_removed(storage: &dyn Storage) -> Result<bool, Refusal> {
+    exists(storage, REMOVAL_MARK)
 }
 
 fn write_config(storage: &dyn Storage, rng: &dyn RandomSource, config: &ServiceConfig) -> Result<(), Refusal> {
@@ -993,10 +1030,10 @@ pub fn self_check_portable() -> Result<(), String> {
         check_input_path(r"C:\ProgramData\OwnRMM\enroll.input", 'C')?;
         let input = parse_enroll_input(format!("{}\n{ALLOW_UNSIGNED}", token.expose()).as_bytes())?;
         let clear = |keep: &[&str]| clear_simulated(&storage, keep);
-        configure(&storage, &rng, &request, Some(input.clone()), 0, &clear)?;
+        configure(&storage, &rng, &request, Some(input.clone()), 0, &clear, None)?;
         undo(&storage, &rng)?;
         let undone = !exists(&storage, ENROLL_TOKEN_FILE_NAME)? && !exists(&storage, CONFIG_FILE_NAME)?;
-        let done = configure(&storage, &rng, &request, Some(input.clone()), 0, &clear)?;
+        let done = configure(&storage, &rng, &request, Some(input.clone()), 0, &clear, None)?;
         settle_trust(&storage, &rng)?;
         keep_join(&storage, &rng)?;
         drop_undo(&storage)?;

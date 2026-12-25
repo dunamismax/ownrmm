@@ -68,7 +68,7 @@ use super::service::wake_service;
 use super::state_value;
 use super::storage::WindowsStorage;
 use super::update::{awake_ms, installer_at_work};
-use crate::os::recovery_command::{RecoveryCommand, program_beside, recovery_service_name};
+use crate::os::recovery_command::{RecoveryCommand, program_beside, recovery_service_name, update_folder};
 
 /// Lets only `SYSTEM` and Administrators read the program while an update is open (`UP-15`).
 const SDDL_CLOSED_FILE: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
@@ -386,6 +386,22 @@ pub(super) fn is_registered(agent_service: &str) -> bool {
     )
 }
 
+/// The agent is neither installed nor removed by a command while it replaces its own program (`PK-26`, item 6).
+///
+/// # Errors
+///
+/// What to do.
+pub(super) fn refuse_beside_update(agent_service: &str, program: &Path) -> Result<(), String> {
+    // An entry without its program is only waiting for its deletion.
+    let is_there = |folder: PathBuf| folder.join(OWN_FILE).exists();
+    if !is_registered(agent_service) || !update_folder(program).is_some_and(is_there) {
+        return Ok(());
+    }
+    Err("an update of the agent is not over. Wait until `ownrmm-agent updates show` names no open update, and try again. In \
+         a quarantine, install the agent's package (msiexec /i)"
+        .to_owned())
+}
+
 impl WindowsPlace {
     /// For the program that lies here, the agent's service and its state folder.
     ///
@@ -406,6 +422,18 @@ impl WindowsPlace {
             updates: WindowsStorage::for_admin_dir(folder.to_path_buf()).map_err(|error| error.to_string())?,
             service: service.to_owned(),
             signal,
+        })
+    }
+
+    /// To clear an update away, also where there is no state folder any more. The state is not looked at for that.
+    pub(super) fn to_clear(program: &Path, folder: &Path, service: &str) -> Option<Self> {
+        let open = || WindowsStorage::for_admin_dir(folder.to_path_buf()).ok();
+        Some(Self {
+            program: program.to_path_buf(),
+            state: open()?,
+            updates: open()?,
+            service: service.to_owned(),
+            signal: None,
         })
     }
 

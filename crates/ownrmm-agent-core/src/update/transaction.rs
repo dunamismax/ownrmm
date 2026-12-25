@@ -292,11 +292,37 @@ pub struct PackageNote {
     pub id: Id,
     /// The SHA-256 of the package's program.
     pub program: Sha256Hex,
-    /// The new agent was seen to run. Without this the note means nothing: the installation may have been cut off.
+    /// The installation has succeeded. Without this the note means nothing: it may have been cut off or taken back.
     pub finished: bool,
+    /// The program of an installation that had succeeded right before this one.
+    pub earlier: Option<Sha256Hex>,
 }
 
 impl PackageNote {
+    /// The note of an installation that begins, over the one that is there.
+    #[must_use]
+    pub fn begin(there: Option<Self>, id: Id, program: Sha256Hex) -> Self {
+        let there = there.filter(|note| note.id == id);
+        let earlier = there.and_then(|note| if note.finished { Some(note.program) } else { note.earlier });
+        Self { id, program, finished: false, earlier }
+    }
+
+    /// What is left of this note when its installation is taken back. A finished one is another installation's.
+    #[must_use]
+    pub fn taken_back(self) -> Option<Self> {
+        if self.finished {
+            return Some(self);
+        }
+        let program = self.earlier?;
+        Some(Self { program, finished: true, earlier: None, ..self })
+    }
+
+    /// Whether an installation that has succeeded put this program in place during this transaction.
+    #[must_use]
+    pub fn stands(&self, id: &Id, in_place: Sha256Hex) -> bool {
+        self.id == *id && (self.finished && self.program == in_place || self.earlier == Some(in_place))
+    }
+
     /// Writes it.
     ///
     /// # Errors
@@ -307,6 +333,7 @@ impl PackageNote {
             ("id".to_owned(), text(&self.id)),
             ("program".to_owned(), text(self.program)),
             ("finished".to_owned(), Value::Bool(self.finished)),
+            ("earlier".to_owned(), self.earlier.map_or(Value::Null, text)),
         ]);
         write_small(folder, rng, NOTE_FILE, KIND_NOTE, members)
     }
@@ -319,6 +346,10 @@ impl PackageNote {
             id: Id::parse(&as_text(members.remove("id")?)?).ok()?,
             program: Sha256Hex::parse(&as_text(members.remove("program")?)?).ok()?,
             finished: as_flag(&members.remove("finished")?)?,
+            earlier: match members.remove("earlier")? {
+                Value::Null => None,
+                earlier => Some(Sha256Hex::parse(&as_text(earlier)?).ok()?),
+            },
         })
     }
 }
@@ -513,9 +544,27 @@ mod tests {
             mark.write(&folder, &rng).expect("written");
             assert_eq!(HealthMark::read(&folder), Some(mark));
         }
-        let note = PackageNote { id: Id::from_bytes([7; 16]), program: Sha256Hex([1; 32]), finished: true };
-        note.write(&folder, &rng).expect("written");
-        assert_eq!(PackageNote::read(&folder), Some(note));
+        let (id, [a, b]) = (Id::from_bytes([7; 16]), [Sha256Hex([1; 32]), Sha256Hex([2; 32])]);
+        let begun = PackageNote::begin(None, id.clone(), a);
+        assert!(!begun.stands(&id, a), "it can still be taken back");
+        assert_eq!(begun.clone().taken_back(), None);
+        let first = PackageNote { finished: true, ..begun };
+        assert!(first.stands(&id, a) && !first.stands(&id, b) && !first.stands(&Id::from_bytes([8; 16]), a));
+        // A second one begins, once with another program and once with the same.
+        for program in [b, a] {
+            let second = PackageNote::begin(Some(first.clone()), id.clone(), program);
+            assert!(second.stands(&id, a), "what the first has put there stands");
+            assert!(!second.stands(&id, b));
+            second.write(&folder, &rng).expect("written");
+            assert_eq!(PackageNote::read(&folder), Some(second.clone()));
+            let third = PackageNote::begin(Some(second.clone()), id.clone(), b);
+            assert_eq!(third.earlier, Some(a), "one that was cut off is passed over");
+            assert_eq!(second.taken_back(), Some(first.clone()));
+        }
+        assert_eq!(first.clone().taken_back(), Some(first.clone()), "a refused one has begun none");
+        assert_eq!(PackageNote::begin(Some(first.clone()), Id::from_bytes([8; 16]), b).earlier, None);
+        first.write(&folder, &rng).expect("written");
+        assert_eq!(PackageNote::read(&folder), Some(first));
         for name in [HEALTH_FILE, NOTE_FILE] {
             let mut raw = folder.read_file(name, SMALL_BYTES).expect("read");
             let middle = raw.len() / 2;

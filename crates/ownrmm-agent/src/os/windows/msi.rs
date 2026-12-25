@@ -8,6 +8,7 @@
 use std::cell::Cell;
 use std::fmt;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::thread;
@@ -15,7 +16,10 @@ use std::time::Duration;
 
 use ownrmm_agent_core::clock::{OsRandom, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{KeyCustody, KeySlot, PolicyCacheCustody, Storage, StorageError};
-use ownrmm_agent_core::store::{IDENTITY_CACHE_PATH, read_identity_state};
+use ownrmm_agent_core::store::{IDENTITY_CACHE_PATH, StoreError, read_identity_state};
+use ownrmm_agent_core::update::handover::{abolish, beside, delete_leftovers, lowest_for_package};
+use ownrmm_agent_core::update::recovery::{AgentService, Place};
+use ownrmm_agent_core::update::transaction::{NOTE_FILE, PackageNote};
 use ownrmm_proto::encoding::{Sha256Hex, Version};
 use ownrmm_proto::uninstall::{DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UninstallMechanism};
 use windows_sys::Win32::Foundation::{
@@ -41,15 +45,18 @@ use super::dpapi::WindowsDpapiKeyCustody;
 use super::handle::{OwnedHandle, path_to_wide_null, secure_zero, to_wide_null};
 use super::own_folder;
 use super::process::windows_system_directory;
+use super::recovery::{WindowsPlace, is_registered};
 use super::registry::rewrite_hklm_multi_sz;
 use super::service::{DEFAULT_STATE_DIR, start_and_watch, stop_service, tune_registered_service};
 use super::storage::WindowsStorage;
 use super::uninstall::{report_local_uninstall_as_system, windows_actor_from_sid};
+use super::update::update_is_there;
 use crate::os::DEFAULT_SERVICE_NAME;
 use crate::os::msi_setup::{
     self, ENROLL_INPUT_FILE_NAME, ENROLL_TOKEN_FILE_NAME, EnrollInput, MAX_ENROLL_INPUT_BYTES, MsiStep,
     PROOF_FILE_NAME, Patience, REMOVAL_DIR, REMOVAL_MARK, Refusal, SetupRequest,
 };
+use crate::os::recovery_command::{PROGRAM_FILE, update_folder};
 
 /// The event source that the package registers (`PK-23`).
 const EVENT_SOURCE: &str = "OwnRMM";
@@ -62,6 +69,8 @@ const EVENT_WAITS_FOR_RESTART: u32 = 104;
 const REMOVED_EXTENSION: &str = "exe.removed";
 /// What the program of a failed upgrade or repair is called until the last rollback action deletes it.
 const UNDONE_EXTENSION: &str = "exe.undone";
+/// The program that somebody has put in place since, while the installation that is taken back now was cut off (`PK-18`, item 6).
+const KEPT_EXTENSION: &str = "exe.kept";
 /// Says between two rollback actions that the program in place is the old one. The last one deletes it.
 const STAYS_EXTENSION: &str = "exe.stays";
 /// Holds the name of the file that is the way back after a failed installation (`PK-18`), as long as there is one.
@@ -82,23 +91,26 @@ pub(super) const SDDL_PROGRAM_FILE: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;G
 pub(super) struct Stopped {
     refusal: Refusal,
     stuck: Option<Stuck>,
+    /// The version that a package needs to have here (`PK-25`).
+    needed: Option<Version>,
 }
 
 impl Stopped {
     fn by(refusal: Refusal, stuck: impl Into<Stuck>) -> Self {
-        Self { refusal, stuck: Some(stuck.into()) }
+        Self { refusal, stuck: Some(stuck.into()), needed: None }
     }
 }
 
 impl From<Refusal> for Stopped {
     fn from(refusal: Refusal) -> Self {
-        Self { refusal, stuck: None }
+        Self { refusal, stuck: None, needed: None }
     }
 }
 
 impl fmt::Display for Stopped {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.refusal.fmt(f)?;
+        self.needed.map_or(Ok(()), |needed| write!(f, " This PC needs version {needed}."))?;
         self.stuck.map_or(Ok(()), |stuck| write!(f, " {stuck}"))
     }
 }
@@ -170,18 +182,49 @@ fn configure(request: &SetupRequest, image: Sha256Hex, package: &str, version: V
         }
         None => None,
     };
+    // What a removal has left says nothing about the next agent (PK-25, item 6).
+    let is_removed = msi_setup::is_removed(&storage)?;
+    let mut place = if is_removed { None } else { place_of_update(&exe)? };
+    let beside = place.as_ref().and_then(|place| beside(place));
+    if !is_removed {
+        let lowest = lowest_for_package(&storage, place.as_ref().map(|place| place as &dyn Place)).map_err(|err| {
+            // One that is too large is as damaged as any other.
+            let later = matches!(&err, StoreError::Storage(why) if *why != StorageError::TooLarge);
+            if later { Refusal::Storage } else { Refusal::RecordUnreadable }
+        })?;
+        if let Some(needed) = lowest.filter(|lowest| version < *lowest) {
+            return Err(Stopped { needed: Some(needed), ..Refusal::Older.into() });
+        }
+    }
+    let write_note = || {
+        let (Some(place), Some(beside)) = (&place, &beside) else { return Ok(()) };
+        PackageNote::begin(PackageNote::read(place.updates()), beside.id.clone(), image)
+            .write(place.updates(), &OsRandom)
+            .map_err(|_| Refusal::UpdateOpen)
+    };
     let stuck = Cell::new(None);
     let clear = |keep: &[&str]| {
-        Patience::new().repeat(Stuck::in_use, || clear_state(root, keep)).map_err(|why| {
-            stuck.set(Some(why));
-            Refusal::Storage
-        })
+        clear_update(&exe, Some(DEFAULT_SERVICE_NAME))
+            .and_then(|()| Patience::new().repeat(Stuck::in_use, || clear_state(root, keep)))
+            .map_err(|why| {
+                stuck.set(Some(why));
+                Refusal::Storage
+            })
     };
     let done = own_folder::inside(root, || {
-        msi_setup::configure(&storage, &OsRandom, request, input, SystemWallClock.unix_ms(), &clear)
+        let note = beside.is_some().then_some(&write_note as &dyn Fn() -> Result<(), Refusal>);
+        msi_setup::configure(&storage, &OsRandom, request, input, SystemWallClock.unix_ms(), &clear, note)
     })
     .map_err(|stuck| Stopped::by(Refusal::Storage, stuck))?
-    .map_err(|refusal| Stopped { refusal, stuck: stuck.get() })?;
+    .map_err(|refusal| Stopped { stuck: stuck.get(), ..refusal.into() })?;
+
+    // A quarantine has disabled the service. The recovery service does it again if this installation is taken back.
+    if beside.is_some()
+        && let Some(place) = &mut place
+        && matches!(place.agent(), AgentService::There { disabled: true, .. })
+    {
+        place.enable_agent(true);
+    }
 
     // The way back of an earlier installation stays until this one has started its program.
     protect_program(&exe, &spared(&exe, image))?;
@@ -197,6 +240,49 @@ fn configure(request: &SetupRequest, image: Sha256Hex, package: &str, version: V
     };
     log_event(EVENTLOG_INFORMATION_TYPE, event, &format!("{text} {mode}"));
     Ok(())
+}
+
+/// What there is of an update of the program that is installed here, open or not. `None` if there is nothing.
+fn place_of_update(exe: &Path) -> Result<Option<WindowsPlace>, Refusal> {
+    if !update_is_there(exe, DEFAULT_SERVICE_NAME) {
+        return Ok(None);
+    }
+    let folder = update_folder(exe).ok_or(Refusal::Storage)?;
+    WindowsPlace::open(exe, &folder, DEFAULT_SERVICE_NAME, Path::new(DEFAULT_STATE_DIR), None)
+        .map(Some)
+        .map_err(|_| Refusal::Storage)
+}
+
+/// Whether the recovery service has disabled the agent's (`UP-23`).
+fn is_disabled_beside_update(exe: &Path) -> bool {
+    place_of_update(exe).ok().flatten().is_some_and(|place| {
+        beside(&place).is_some() && matches!(place.agent(), AgentService::There { disabled: true, .. })
+    })
+}
+
+/// Clears away what an update has left, and with the agent's `service` also one that is not over (`PK-27`).
+fn clear_update(program: &Path, service: Option<&str>) -> Result<(), Stuck> {
+    let Some(folder) = update_folder(program) else { return Ok(()) };
+    if !folder.exists() && service.is_none_or(|service| !is_registered(service)) {
+        return Ok(());
+    }
+    Patience::new().repeat(Stuck::in_use, || {
+        let is_clear = match service {
+            Some(service) => {
+                WindowsPlace::to_clear(program, &folder, service).is_some_and(|mut place| abolish(&mut place))
+            }
+            None => WindowsStorage::for_admin_dir(folder.clone()).is_ok_and(|updates| delete_leftovers(&updates)),
+        };
+        if is_clear {
+            // Goes only if nothing else is in it.
+            return remove(&folder)
+                .map(drop)
+                .or_else(|stuck| if stuck == Stuck::NotEmpty { Ok(()) } else { Err(stuck) });
+        }
+        // The process that ran from there may just be ending. Each try asks Windows several things.
+        thread::sleep(Duration::from_millis(100));
+        Err(Stuck::InUse)
+    })
 }
 
 fn protect_files(exe: &Path) -> Result<(), Refusal> {
@@ -249,7 +335,17 @@ pub(super) fn forget_scheduled(dir: &Path, keep: &[PathBuf]) -> Result<(), Refus
 /// must not go it.
 fn start() -> Result<(), Stopped> {
     start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
-    Ok(settle(&std::env::current_exe().map_err(|_| Refusal::Service)?, &[])?)
+    let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
+    settle(&exe, &[])?;
+    // While an update is not over the recovery service moves programs too. If it has moved one over ours, this is another.
+    if let Some(place) = place_of_update(&exe)?
+        && let Some(note) = PackageNote::read(place.updates())
+        && !note.finished
+        && is_program(&exe, note.program) != Some(true)
+    {
+        return Err(Refusal::WrongProgram.into());
+    }
+    Ok(())
 }
 
 /// The programs that Windows has left beside this one to take its place at the next restart, in its order.
@@ -321,7 +417,11 @@ fn make_room(image: Sha256Hex) {
     if !package.is_empty() {
         let _ = fs::write(&stays, b"");
     }
-    if !package.is_empty() || stays.exists() || is_program(&exe, image) != Some(true) {
+    if !package.is_empty() || stays.exists() {
+        return;
+    }
+    if is_program(&exe, image) != Some(true) {
+        keep_program(&exe);
         return;
     }
     if set_aside(&exe, &exe.with_extension(UNDONE_EXTENSION)).is_ok() {
@@ -332,6 +432,39 @@ fn make_room(image: Sha256Hex) {
         // and the agent refuses to run from a program that others may change.
         let _ = protect_files(&exe);
     }
+}
+
+/// Lays a copy of the program in place aside. Windows takes back an installation that was cut off when the next one of anything
+/// runs, which can be days later, and puts back what it had saved. Whoever has replaced the program meanwhile knew more: the
+/// recovery service, or the agent itself.
+fn keep_program(exe: &Path) {
+    let kept = exe.with_extension(KEPT_EXTENSION);
+    // This runs twice in an upgrade. The second time Windows may have put its own back already.
+    if kept.exists() {
+        return;
+    }
+    let copied = read_program(exe).is_some_and(|bytes| {
+        fs::File::create(&kept).and_then(|mut file| file.write_all(&bytes).and_then(|()| file.sync_all())).is_ok()
+    });
+    if !copied {
+        let _ = fs::remove_file(&kept);
+    }
+}
+
+/// Puts back the program that [`keep_program`] has laid aside. This program runs from the one that goes, which can only be
+/// given another name. Answers whether there was one, and Windows has put another program in its place.
+fn put_kept_back(exe: &Path) -> bool {
+    let (kept, aside) = (exe.with_extension(KEPT_EXTENSION), exe.with_extension(UNDONE_EXTENSION));
+    // Often Windows has put the very same one back, or has never moved it. The copy goes with everything else in the folder.
+    let is_same = |bytes: Vec<u8>| read_program(exe).is_some_and(|here| here == bytes);
+    if !kept.exists() || read_program(&kept).is_none_or(is_same) {
+        return false;
+    }
+    let _ = stop_service(DEFAULT_SERVICE_NAME);
+    if set_aside(exe, &aside).is_ok() && set_aside(&kept, exe).is_err() {
+        let _ = set_aside(&aside, exe);
+    }
+    true
 }
 
 /// Gives a program, which may be running, another name. Nothing keeps that name for it.
@@ -351,6 +484,13 @@ fn undo(stop: bool, alone: bool, image: Sha256Hex) -> Result<(), Stopped> {
         // Its program could not be taken away while it runs. It may not be there, or not be running.
         let _ = stop_service(DEFAULT_SERVICE_NAME);
     }
+    let exe = std::env::current_exe().map_err(|_| Refusal::Service);
+    // The recovery service goes by what is in place then, as if this installation had never been (PK-26).
+    if let Ok(exe) = &exe
+        && let Ok(Some(place)) = place_of_update(exe)
+    {
+        take_note_back(&place);
+    }
     let state = existing_state().and_then(|storage| {
         let Some(storage) = storage else { return Ok(()) };
         own_folder::inside(storage.root(), || msi_setup::undo(&storage, &OsRandom)).map_err(|_| Refusal::Storage)??;
@@ -364,9 +504,32 @@ fn undo(stop: bool, alone: bool, image: Sha256Hex) -> Result<(), Stopped> {
     }
     // Nothing else does it when there was no older package. It has nothing to do with the state folder, so it is done
     // whatever became of that (PK-18).
-    let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
+    let exe = exe?;
     let (_, earlier) = waiting_for(&exe, image);
     Ok(state.and(forget_scheduled(exe.parent().ok_or(Refusal::Service)?, &earlier))?)
+}
+
+/// Leaves the note as it was before this installation. One that was refused has written none.
+fn take_note_back(place: &WindowsPlace) {
+    let Some(note) = PackageNote::read(place.updates()) else { return };
+    match note.taken_back() {
+        Some(earlier) => {
+            let _ = earlier.write(place.updates(), &OsRandom);
+        }
+        None => {
+            let in_use = |err: &StorageError| *err == StorageError::InterruptedReplace;
+            let _ = Patience::new().repeat(in_use, || place.updates().remove_file(NOTE_FILE));
+        }
+    }
+}
+
+/// Says that the installation has succeeded: from now on the recovery service takes its program for the one that stays
+/// (`PK-26`). If this cannot be written, the update ends as if there had been no installation.
+fn finish_note() -> Result<(), Refusal> {
+    let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
+    let Some(place) = place_of_update(&exe)? else { return Ok(()) };
+    let Some(note) = PackageNote::read(place.updates()) else { return Ok(()) };
+    PackageNote { finished: true, ..note }.write(place.updates(), &OsRandom).map_err(|_| Refusal::UpdateOpen)
 }
 
 /// Forgets the undo record, in the folder that is checked and held meanwhile (`PK-9`, `PK-15`).
@@ -377,12 +540,13 @@ fn drop_undo(storage: &WindowsStorage) -> Result<(), Stopped> {
 }
 
 fn commit(input: &str) -> Result<(), Stopped> {
+    let noted = finish_note();
     // The record first: erasing may wait for somebody who has the input open. One does not stop the other.
     let dropped = existing_state()
         .map_err(Stopped::from)
         .and_then(|storage| storage.map_or(Ok(()), |storage| drop_undo(&storage)));
     erase_input(&input_path(input)?, &|_| true)?;
-    dropped
+    dropped.and(noted.map_err(Stopped::from))
 }
 
 /// Opens the state folder, or creates it. Never takes over one that somebody else made (`PK-9`).
@@ -565,6 +729,7 @@ fn undo_removal() -> Result<(), Stopped> {
     // Windows Installer puts the program, its folder and the service back, without their protection and restart rules.
     // The copy that `prepare_removal` made goes with everything else in the folder that is not the program.
     let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
+    let was_kept = put_kept_back(&exe);
     // Windows could not put the old program back, and will at the next restart. Without that file and that entry the
     // program of the failed installation would stay for good, also one that does not start (PK-18).
     let here = read_program(&exe);
@@ -573,7 +738,12 @@ fn undo_removal() -> Result<(), Stopped> {
     // first is what was there before the first failure.
     old.retain(|file| file.is_file() && read_program(file).is_none_or(|bytes| here.as_ref() != Some(&bytes)));
     old.truncate(1);
-    protect_program(&exe, &old)?;
+    // In a quarantine the service is disabled, and stays so.
+    if let Err(refusal) = protect_program(&exe, &old)
+        && !is_disabled_beside_update(&exe)
+    {
+        return Err(refusal.into());
+    }
     if let Some(name) = old.first().and_then(|old| old.file_name()?.to_str()) {
         let _ = fs::write(exe.with_extension(WAY_BACK_EXTENSION), name);
         log_event(
@@ -583,36 +753,59 @@ fn undo_removal() -> Result<(), Stopped> {
              one back at the next restart. Restart this PC, or install again.",
         );
     }
+    if was_kept {
+        // Windows has started the other one, or none if none ran when that installation began.
+        start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
+    }
     Ok(())
 }
 
 /// Runs from the copy, after the service and the installed program are gone for good (`PK-19`).
 fn finish_removal(user_sid: &str, version: Version) -> Result<(), Stopped> {
+    let exe = std::env::current_exe().map_err(|_| Refusal::RemovalIncomplete)?;
+    // Before anything is erased: the recovery service would find an agent without its memory (PK-27).
+    let cleared = exe
+        .parent()
+        .and_then(Path::parent)
+        .map_or(Ok(()), |program| clear_update(&program.join(PROGRAM_FILE), Some(DEFAULT_SERVICE_NAME)));
     let erased = erase_state(user_sid, version);
     // Windows Installer leaves files that were held open once. They may be free by now. Not this program: it runs. What is
     // held open longer goes at the next restart, and msiexec says so (PK-21).
-    let exe = std::env::current_exe().map_err(|_| Refusal::RemovalIncomplete)?;
     if let Some(program) = exe.parent().and_then(Path::parent)
         && verify_path_custody(program, AclPolicy::ProgramBinary, true).is_ok()
     {
         let _ = Patience::new().repeat(Stuck::in_use, || clear_folder(program, &[REMOVAL_DIR]));
     }
     match erased? {
-        Some(true) => {
-            log_event(EVENTLOG_INFORMATION_TYPE, EVENT_REMOVED, "The agent was removed and the server knows.")
+        Some(Told::Yes) => {
+            log_event(EVENTLOG_INFORMATION_TYPE, EVENT_REMOVED, "The agent was removed and the server knows.");
         }
-        Some(false) => log_event(
+        Some(Told::NeverEnrolled) => log_event(
+            EVENTLOG_INFORMATION_TYPE,
+            EVENT_REMOVED,
+            "The agent was removed. It had not enrolled, so there was no server to tell.",
+        ),
+        Some(Told::No) => log_event(
             EVENTLOG_WARNING_TYPE,
             EVENT_REMOVED_OFFLINE,
             "The agent was removed. The server did not confirm it and shows this PC as offline.",
         ),
         None => {}
     }
-    Ok(())
+    cleared.map_err(|stuck| Stopped::by(Refusal::RemovalIncomplete, stuck))
 }
 
-/// Reports the removal and erases the state folder. Says whether the server has confirmed it, or `None` if there is none.
-fn erase_state(user_sid: &str, version: Version) -> Result<Option<bool>, Stopped> {
+/// Whether the server knows that an agent was removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Told {
+    Yes,
+    No,
+    /// It never knew this PC.
+    NeverEnrolled,
+}
+
+/// Reports the removal and erases the state folder. Says whether the server knows, or `None` if there is no state folder.
+fn erase_state(user_sid: &str, version: Version) -> Result<Option<Told>, Stopped> {
     let storage = match existing_state() {
         Ok(Some(storage)) => storage,
         Ok(None) => return Ok(None),
@@ -620,7 +813,7 @@ fn erase_state(user_sid: &str, version: Version) -> Result<Option<bool>, Stopped
         Err(_) => return Err(Refusal::RemovalIncomplete.into()),
     };
     let root = storage.root().to_path_buf();
-    let mut confirmed = true;
+    let mut told = Told::Yes;
     // The mark is there already when the server asked for the removal: it knows.
     if storage.read_file(REMOVAL_MARK, 0).is_err() {
         // Without it, as on a full disk, only a removal that is cut off is worse. The keys and the identity still go.
@@ -634,7 +827,9 @@ fn erase_state(user_sid: &str, version: Version) -> Result<Option<bool>, Stopped
                 DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS,
                 version,
             );
-            confirmed = report.is_ok_and(|status| status.confirmed_at_ms.is_some());
+            told = if report.is_ok_and(|status| status.confirmed_at_ms.is_some()) { Told::Yes } else { Told::No };
+        } else {
+            told = Told::NeverEnrolled;
         }
     }
     // A scanner that has a file open, or an agent whose process is just ending, only makes this slower (PK-21).
@@ -653,7 +848,7 @@ fn erase_state(user_sid: &str, version: Version) -> Result<Option<bool>, Stopped
         }
     });
     erase_folder(&root).map_err(|stuck| Stopped::by(Refusal::RemovalIncomplete, stuck))?;
-    Ok(Some(confirmed))
+    Ok(Some(told))
 }
 
 /// Deletes the state folder and everything in it. The mark goes last: while it is there, nobody takes what is left for a
@@ -686,6 +881,8 @@ pub(super) fn finish_console_removal(root: &Path, exe: &Path) -> Result<(), Stop
     // Any user can make a folder of that name in `C:\ProgramData` once ours is gone.
     own_folder::verify(root).map_err(|_| Refusal::RemovalIncomplete)?;
     let mark = hold(&root.join(REMOVAL_MARK)).map_err(incomplete)?;
+    // The console's removal has waited until an update was over (UP-19). Its files may still be there.
+    clear_update(exe, None).map_err(incomplete)?;
     // If it does not all go, the mark stays: whoever comes next knows that this identity is finished.
     Patience::new()
         .repeat(Stuck::in_use, || clear_state(root, &[REMOVAL_MARK, PROOF_FILE_NAME]))

@@ -16,7 +16,9 @@ use ownrmm_proto::update::{
 use crate::clock::RandomSource;
 use crate::os::{Storage, StorageError, TempWriteHandle};
 use crate::sim::{SimulatedRandom, SimulatedStorage};
-use crate::update::handover::{Predecessor, clean_up, hand_over, phase_of, tend};
+use crate::update::handover::{
+    Beside, Predecessor, abolish, beside, clean_up, hand_over, lowest_for_package, phase_of, tend,
+};
 use crate::update::recovery::{AgentService, Doing, End, File, Hashed, Notice, Place, Registration, run};
 use crate::update::transaction::{
     HealthMark, Order, PackageNote, Process, ProgramInfo, Stage, TRANSACTION_FILE, Transaction,
@@ -86,6 +88,9 @@ struct Running {
     stopping: bool,
 }
 
+/// What somebody else does, and when.
+type Event = (u64, fn(&mut World));
+
 #[derive(Debug, Clone)]
 struct World {
     now_ms: u64,
@@ -96,6 +101,8 @@ struct World {
     cut_in: Option<TransactionState>,
     torn: Torn,
     installed: Option<Code>,
+    /// What Windows Installer has saved of it.
+    saved: Option<Code>,
     candidate: Option<Code>,
     second: Option<Code>,
     own: Option<Code>,
@@ -143,6 +150,11 @@ struct World {
     refusals: usize,
     notices: usize,
     woken: usize,
+    /// What others do at their time.
+    events: Vec<Event>,
+    /// A package of ours has stopped the agent and is not done. So often somebody started it or moved a program meanwhile.
+    package_works: bool,
+    disturbed: usize,
     /// How long no agent ran, at the longest.
     without_agent_since_ms: Option<u64>,
     longest_gap_ms: u64,
@@ -269,6 +281,7 @@ impl Pc {
             cut_in: None,
             torn: Torn::New,
             installed: Some(Code::Old),
+            saved: None,
             candidate: Some(Code::New),
             second: Some(Code::Old),
             own: Some(Code::Old),
@@ -290,6 +303,9 @@ impl Pc {
             registration_stays: false,
             recovery_enabled: false,
             installer_until_ms: 0,
+            events: Vec::new(),
+            package_works: false,
+            disturbed: 0,
             shuts_down_at_ms: None,
             refuses_until_ms: 0,
             unreadable_until_ms: 0,
@@ -348,6 +364,12 @@ impl Pc {
         let mut mark = None;
         self.change(|world| {
             world.now_ms += ms;
+            let now_ms = world.now_ms;
+            let (due, later) = std::mem::take(&mut world.events).into_iter().partition(|(at_ms, _)| *at_ms <= now_ms);
+            world.events = later;
+            for (_, happens) in due as Vec<Event> {
+                happens(world);
+            }
             if world.is_marked && world.now_ms >= world.entry_held_until_ms {
                 (world.is_marked, world.registered) = (false, None);
             }
@@ -543,6 +565,7 @@ impl Place for Pc {
                 return Err(StorageError::InterruptedReplace);
             }
             let old = world.installed;
+            world.disturbed += usize::from(world.package_works);
             world.installed = source.take();
             world.protected = false;
             Ok(old)
@@ -626,7 +649,10 @@ impl Place for Pc {
     }
     fn start_agent(&mut self) -> bool {
         step(&self.world);
-        self.change(World::start)
+        self.change(|world| {
+            world.disturbed += usize::from(world.package_works);
+            world.start()
+        })
     }
     fn enable_agent(&mut self, enabled: bool) -> bool {
         step(&self.world);
@@ -1098,12 +1124,269 @@ fn up_10_up_23_without_a_good_copy_the_candidate_stays_and_without_any_program_t
     // The package has been installed again: that is the cure (PK-26).
     pc.boot();
     pc.change(|world| (world.installed, world.disabled) = (Some(Code::Package), false));
-    PackageNote { id: id(), program: hash_of(Code::Package), finished: true }
+    PackageNote { finished: true, ..PackageNote::begin(None, id(), hash_of(Code::Package)) }
         .write(&pc.updates.files, &pc.rng)
         .expect("written");
     pc.settle();
     assert_eq!(outcome(&pc), said("Failed", "superseded"));
     assert_eq!(pc.change(|world| world.running.map(|running| running.code)), Some(Code::Package));
+}
+
+/// The service waits in quarantine.
+fn quarantined() -> Pc {
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        (world.second, world.own, world.installed) = (Some(Code::Torn), Some(Code::Torn), Some(Code::Torn))
+    });
+    run_for(&mut pc, MINUTE);
+    assert_eq!(pc.transaction_state(), Some(TransactionState::Quarantined));
+    pc
+}
+
+/// The service runs for so long, and then Windows shuts down.
+fn run_for(pc: &mut Pc, ms: u64) {
+    pc.change(|world| world.shuts_down_at_ms = Some(world.now_ms + ms));
+    let order = pc.change(|world| world.registered.clone()).expect("registered");
+    assert_eq!(run(pc, &order), End::ShutDown);
+    pc.change(|world| world.shuts_down_at_ms = None);
+}
+
+#[test]
+fn up_25_pk_26_in_quarantine_the_service_leaves_every_installation_alone() {
+    // The package holds a new program, or the very one that was there before.
+    for code in [Code::Package, Code::Old] {
+        let mut pc = quarantined();
+        // Other installations have used up what it waits for one.
+        pc.change(|world| world.installer_until_ms = u64::MAX);
+        run_for(&mut pc, 12 * MINUTE);
+        let note = PackageNote::begin(None, id(), hash_of(code));
+        pc.change(|world| (world.installed, world.disabled) = (Some(code), false));
+        run_for(&mut pc, MINUTE);
+        pc.change(|world| assert!(world.running.is_none(), "{code:?}: the package starts it, nobody else"));
+        note.write(&pc.updates.files, &pc.rng).expect("written");
+        pc.change(World::start);
+        run_for(&mut pc, MINUTE);
+        pc.change(|world| {
+            assert!(!world.disabled, "{code:?}");
+            assert_eq!(world.running.map(|running| running.code), Some(code));
+        });
+        assert_eq!(pc.record().last_transaction(), None, "{code:?}: it can still be taken back");
+        PackageNote { finished: true, ..note }.write(&pc.updates.files, &pc.rng).expect("written");
+        pc.change(|world| world.installer_until_ms = 0);
+        pc.settle();
+        assert_eq!(outcome(&pc), said("Failed", "superseded"), "{code:?}");
+        assert_eq!(pc.change(|world| world.running.map(|running| running.code)), Some(code));
+    }
+    // The same when nothing says any more that this is a quarantine.
+    let mut pc = quarantined();
+    assert!(pc.updates.files.corrupt_byte(TRANSACTION_FILE, 50));
+    pc.change(|world| {
+        world.installer_until_ms = u64::MAX;
+        world.events.push((world.now_ms + 12 * MINUTE, |world| world.disabled = false));
+    });
+    run_for(&mut pc, 14 * MINUTE);
+    pc.change(|world| assert!(!world.disabled, "an installation is at work"));
+    // One that is taken back leaves the quarantine as it was.
+    let mut pc = quarantined();
+    pc.change(|world| (world.installer_until_ms, world.disabled) = (0, false));
+    run_for(&mut pc, MINUTE);
+    pc.change(|world| assert!(world.disabled && world.running.is_none()));
+}
+
+#[test]
+fn up_25_pk_26_a_package_that_carries_the_old_program_is_waited_for_too() {
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Restoring);
+    // It has put the predecessor in place itself, and has not started it.
+    let note = PackageNote::begin(None, id(), hash_of(Code::Old));
+    note.write(&pc.updates.files, &pc.rng).expect("written");
+    pc.change(|world| (world.installed, world.running, world.installer_until_ms) = (Some(Code::Old), None, u64::MAX));
+    run_for(&mut pc, MINUTE);
+    pc.change(|world| assert!(world.running.is_none(), "the package starts it"));
+    PackageNote { finished: true, ..note }.write(&pc.updates.files, &pc.rng).expect("written");
+    pc.change(|world| {
+        world.start();
+        world.installer_until_ms = 0;
+    });
+    pc.settle();
+    assert_eq!(outcome(&pc), said("Failed", "superseded"));
+}
+
+#[test]
+fn pk_25_the_candidate_counts_as_long_as_it_may_stay() {
+    use TransactionState::{Committed, Prepared, Probation, Restored, Restoring, Swapping};
+    let proven = Version::new(1, 0, 0);
+    for (state, counts) in [
+        (Prepared, true),
+        (Swapping, true),
+        (Probation, true),
+        (Committed, true),
+        (Restoring, false),
+        (Restored, false),
+    ] {
+        let behaves = if counts { Candidate::Healthy(5 * SECOND) } else { Candidate::NeverConnects };
+        let mut pc = Pc::new(behaves);
+        let mut record = pc.record();
+        record.prove(proven);
+        write_record(&pc.state.files, &pc.rng, &record).expect("written");
+        pc.hand_over().expect("handed over");
+        if state != Prepared {
+            until(&mut pc, state);
+        }
+        let candidate = counts.then_some(NEW);
+        assert_eq!(beside(&pc), Some(Beside { id: id(), candidate }), "{state:?}");
+        let lowest = Some(if counts { NEW } else { proven });
+        assert_eq!(lowest_for_package(&pc.state.files, Some(&pc)), Ok(lowest), "{state:?}");
+        // The copy stands in for a record that was damaged meanwhile.
+        assert!(pc.state.files.corrupt_byte(UPDATE_RECORD_PATH, 50));
+        assert_eq!(lowest_for_package(&pc.state.files, Some(&pc)), Ok(lowest), "{state:?}, damaged");
+        pc.settle();
+        assert_eq!(beside(&pc), None, "{state:?}: it is over");
+        assert_eq!(lowest_for_package(&pc.state.files, Some(&pc)), Ok(pc.record().proven()));
+    }
+    // One whose record says nothing goes back, whatever it was.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, Probation);
+    assert!(pc.updates.files.corrupt_byte(TRANSACTION_FILE, 50));
+    assert_eq!(beside(&pc), Some(Beside { id: id(), candidate: None }));
+    assert_eq!(lowest_for_package(&pc.state.files, Some(&pc)), Ok(None));
+    // Without an update there is no copy.
+    let pc = Pc::new(Candidate::NeverConnects);
+    assert_eq!(lowest_for_package(&pc.state.files, None), Ok(None));
+    assert!(pc.state.files.corrupt_byte(UPDATE_RECORD_PATH, 50));
+    assert!(lowest_for_package(&pc.state.files, None).is_err());
+    assert!(lowest_for_package(&pc.state.files, Some(&pc)).is_err());
+    pc.state.files.remove_file(UPDATE_RECORD_PATH).expect("removed");
+    assert_eq!(lowest_for_package(&pc.state.files, None), Ok(None));
+}
+
+#[test]
+fn pk_27_a_removal_clears_an_open_update_away() {
+    for state in [TransactionState::Probation, TransactionState::Restoring] {
+        let mut pc = Pc::new(Candidate::NeverConnects);
+        pc.hand_over().expect("handed over");
+        until(&mut pc, state);
+        pc.change(|world| (world.agent_is_there, world.running) = (false, None));
+        assert!(abolish(&mut pc), "{state:?}");
+        assert_eq!(pc.updates.files.all_paths(), Vec::<String>::new());
+        assert_eq!(pc.change(|world| world.registered.clone()), None);
+    }
+    // Somebody has a handle to the recovery service. Its entry stays, and the next installation finds no update.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        (world.agent_is_there, world.running) = (false, None);
+        world.entry_held_until_ms = u64::MAX;
+    });
+    assert!(abolish(&mut pc));
+    assert!(pc.change(|world| world.registered.is_some()));
+    pc.state.files.remove_file(UPDATE_RECORD_PATH).expect("removed");
+    pc.change(|world| (world.second, world.own, world.candidate) = (None, None, None));
+    assert_eq!(beside(&pc), None);
+    assert_eq!(lowest_for_package(&pc.state.files, Some(&pc)), Ok(None));
+}
+
+/// A package of ours begins while the service is in this state. It stops the agent, writes its program after `writes_ms`, and
+/// is done after a minute.
+fn package_begins(state: TransactionState, behaves: Candidate, writes_ms: u64) -> Pc {
+    let mut pc = Pc::new(behaves);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, state);
+    pc.change(|world| (world.installer_until_ms, world.running, world.again_ms) = (u64::MAX, None, None));
+    run_for(&mut pc, writes_ms);
+    pc.change(|world| assert!(world.running.is_none(), "{state:?}: nobody starts the agent beside the package"));
+    let before = pc.change(|world| world.installed);
+    pc.change(|world| world.installed = Some(Code::Package));
+    let note = PackageNote::begin(None, id(), hash_of(Code::Package));
+    note.write(&pc.updates.files, &pc.rng).expect("written");
+    run_for(&mut pc, MINUTE);
+    pc.change(|world| {
+        assert_eq!(world.installed, Some(Code::Package), "{state:?}: nobody moves anything over it, before {before:?}");
+        assert!(world.running.is_none());
+    });
+    PackageNote { finished: true, ..note }.write(&pc.updates.files, &pc.rng).expect("written");
+    pc.change(|world| {
+        world.start();
+        world.installer_until_ms = 0;
+    });
+    pc.settle();
+    pc
+}
+
+#[test]
+fn up_25_pk_26_a_package_that_begins_in_any_state_is_not_disturbed() {
+    use TransactionState::{Committed, Probation, Restored, Restoring, Swapping};
+    for state in [Swapping, Probation, Restoring, Restored, Committed] {
+        let behaves = if state == Committed { Candidate::Healthy(5 * SECOND) } else { Candidate::NeverConnects };
+        let pc = package_begins(state, behaves, 10 * SECOND);
+        assert_eq!(outcome(&pc), said("Failed", "superseded"), "{state:?}");
+        assert_eq!(pc.change(|world| world.running.map(|running| running.code)), Some(Code::Package));
+    }
+}
+
+#[test]
+fn up_25_a_package_that_begins_at_any_moment_and_is_taken_back_is_never_disturbed() {
+    // It stops the agent, writes its program 3 seconds later, and puts everything back after 20 seconds.
+    for behaves in [Candidate::NeverConnects, Candidate::Healthy(5 * SECOND), Candidate::ExitsAtStart] {
+        for at_ms in (0..135_000).step_by(730) {
+            let mut pc = Pc::new(behaves);
+            pc.hand_over().expect("handed over");
+            pc.change(|world| {
+                let begun_ms = world.now_ms + at_ms;
+                world.events.push((begun_ms, |world| {
+                    (world.installer_until_ms, world.package_works) = (u64::MAX, true);
+                    (world.running, world.again_ms, world.saved) = (None, None, world.installed);
+                }));
+                world.events.push((begun_ms + 3 * SECOND, |world| world.installed = Some(Code::Package)));
+                world.events.push((begun_ms + 20 * SECOND, |world| {
+                    (world.installer_until_ms, world.package_works, world.installed) = (0, false, world.saved);
+                    world.start();
+                }));
+            });
+            pc.settle();
+            pc.assert_sound(&format!("{behaves:?} at {at_ms}"));
+            assert_eq!(pc.change(|world| world.disturbed), 0, "{behaves:?} at {at_ms}");
+        }
+    }
+}
+
+#[test]
+fn up_15_up_25_repairs_again_and_again_do_not_count_against_a_committed_candidate() {
+    let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Committed);
+    pc.change(|world| {
+        for turn in 0..40 {
+            let begun_ms = world.now_ms + turn * 6 * SECOND;
+            world.events.push((begun_ms, |world| {
+                (world.installer_until_ms, world.running) = (world.now_ms + 5 * SECOND, None);
+            }));
+        }
+    });
+    pc.settle();
+    assert_eq!(outcome(&pc), said("Installed", ""));
+}
+
+#[test]
+fn up_25_an_installation_of_something_else_costs_the_pc_no_more_than_half_a_minute_each_time() {
+    for state in [TransactionState::Swapping, TransactionState::Restoring, TransactionState::Restored] {
+        let mut pc = Pc::new(Candidate::NeverConnects);
+        pc.hand_over().expect("handed over");
+        until(&mut pc, state);
+        pc.change(|world| (world.installer_until_ms, world.longest_gap_ms) = (world.now_ms + 9 * MINUTE, 0));
+        run_for(&mut pc, 2 * MINUTE);
+        pc.change(|world| {
+            assert!(world.running.is_some(), "{state:?}");
+            assert!(world.longest_gap_ms <= 90 * SECOND, "{state:?}: {}", world.longest_gap_ms);
+        });
+        pc.settle();
+        pc.assert_sound(&format!("{state:?}"));
+    }
 }
 
 #[test]
@@ -1519,9 +1802,7 @@ fn up_25_pk_26_the_note_of_a_package_that_was_cut_off_means_nothing() {
     pc.hand_over().expect("handed over");
     until(&mut pc, TransactionState::Probation);
     // The package carries the very release that is on probation.
-    PackageNote { id: id(), program: hash_of(Code::New), finished: false }
-        .write(&pc.updates.files, &pc.rng)
-        .expect("written");
+    PackageNote::begin(None, id(), hash_of(Code::New)).write(&pc.updates.files, &pc.rng).expect("written");
     pc.boot();
     pc.settle();
     pc.assert_sound("an installation that was cut off");

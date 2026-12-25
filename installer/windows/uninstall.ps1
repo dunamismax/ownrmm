@@ -44,6 +44,13 @@ if ($ServiceName -notmatch '^[A-Za-z0-9_-]{1,64}$') {
     throw 'ServiceName must be 1..64 ASCII letters, digits, underscore, or hyphen.'
 }
 
+# The agent may be replacing its own program. Its recovery service would take what happens here for a failed update (PK-26).
+# An entry without its program is only waiting for its deletion.
+$recovery = if ($ServiceName -eq 'OwnRMMAgent') { 'OwnRMMRecovery' } else { "${ServiceName}Recovery" }
+if ($null -ne (Get-Service -Name $recovery -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath "$($InstallDir.TrimEnd('\')) Update\recovery.exe")) {
+    throw "An update of the agent is not over ('$recovery' is there). Wait until 'ownrmm-agent.exe updates show' names no open update, and try again. In a quarantine, install the agent's package (msiexec /i)."
+}
+
 # Windows would go on listing a package whose files this script has deleted.
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $packages = @($installer.GetType().InvokeMember('RelatedProducts', 'GetProperty', $null, $installer, @('{870CF0AA-9599-4626-90F3-B62EA66927A6}')))
@@ -182,6 +189,8 @@ if ($null -ne $svc) {
 }
 
 Remove-TreeSafe -Path $InstallDir
+# What the agent's last update has left (PK-27).
+Remove-TreeSafe -Path "$($InstallDir.TrimEnd('\')) Update"
 if (-not $KeepState.IsPresent) {
     # Any user can make a folder of that name once ours is gone, and deleting in it could delete anything (PK-9). A folder
     # of ours has a value whose hash is in the registry.

@@ -2,7 +2,7 @@
 
 One package for each processor (x64, ARM64) installs, upgrades, repairs and removes the agent (`P4.4b1`). It works with any OwnRMM server, because the server's address is given at install time. The rules it keeps are in `docs/spec/installer.md` (`PK-n`).
 
-**Packages are not signed yet** (`P4.4c`). Use them on lab machines only.
+**Packages are not code-signed** (D-22), so Windows names no publisher, and SmartScreen or Smart App Control can warn or block. Use them on lab machines only.
 
 ## Install
 
@@ -98,7 +98,7 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='Applica
 
 - **Group Policy does not bring an agent back** that was removed on the PC or from the console. Neither `gpupdate /force` nor **Redeploy application** changes that. Install it by hand. Meanwhile the script puts the token on that PC at each start, as long as `token.txt` is there.
 - **The script brings no PC into signed-script mode that has the agent already.** It does nothing there.
-- If a policy lets only signed scripts run, `write-input.ps1` does not run yet (`P4.4c`).
+- If a policy lets only signed scripts run, `write-input.ps1` does not run, because it is not signed (D-22).
 - This was tried in a domain of two lab machines ([the lab matrix](../../../docs/windows-lab-matrix.md#22-group-policy-p44b2)). A newer package through the policy's **Upgrades** list was not tried. Never replace the package's file on the share: Windows does not notice.
 
 ## Upgrade, repair, remove
@@ -109,7 +109,9 @@ msiexec /fomus ownrmm-agent-x64.msi /qn      # repair
 msiexec /x ownrmm-agent-x64.msi /qn          # remove, and tell the server
 ```
 
-- An older version is refused. To go back, remove the agent first.
+- An older version is refused. To go back, remove the agent first. **What counts is the version that has worked here,** and not the one in Windows' list of programs: the agent can have replaced its own program since (event 125).
+- A package that is installed while the agent replaces its own program wins. One that is refused or cancelled then leaves the old agent, because it has interrupted the new one.
+- **When the agent's service is disabled and event 140 speaks of its damaged program,** install a package again, also the one that was there before.
 - An upgrade that fails or is cancelled ends with the old agent running. There is one exception, which event 104 reports: something kept the new program open, as a rule for more than 20 seconds, and let nobody delete it. Then the new one stays in place until the PC restarts, and Windows puts the old one back at that restart. An upgrade that succeeds puts it right too. After a first install over an agent of the unsigned scripts there is no event.
 - After a power cut in the middle, the agent may not run until the same command has run again. That one command is enough.
 - A removal deletes the program, the service and all of `C:\ProgramData\OwnRMM`: identity, keys, settings and logs. It works offline too. The server then shows the PC as offline instead of removed.
@@ -129,7 +131,7 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM'
 | Event | Meaning |
 | --- | --- |
 | 100, 101 | Configured: the PC will enroll, or it kept its identity. Both say whether the PC is in signed-script mode |
-| 102, 103 | Removed: the server knows, or it could not be reached |
+| 102, 103 | Removed: the server knows or never knew this PC, or it could not be reached |
 | 104 | A warning: a failed upgrade or repair was taken back, but its program stays in place until the next restart, because another program kept it open. Restart the PC, or install again |
 | 110 | Options that setup does not take, for example a quotation mark in a property |
 | 111 | The program on the disk is not the one in the package, mostly because another program holds the file open |
@@ -142,6 +144,9 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM'
 | 122 | The new agent did not start. What was there before is back, unless event 104 follows |
 | 123 | The input does not say whether the PC runs only signed scripts |
 | 124 | The PC is in signed-script mode under another root key, or cannot read what it trusts. `ownrmm-agent trust new-record` on the PC is the way |
+| 125 | The agent has replaced its own program with a newer version than the package holds. The text names the version that is needed. To go back, remove the agent first |
+| 126 | The record of which version has worked here is damaged. `ownrmm-agent updates new-record` on the PC is the way |
+| 127 | An update that the agent makes itself is not over, and either the PC was to join signed-script mode or the disk is full. `ownrmm-agent updates show` says when it is over |
 | 130, 131 | A warning: the input, or something in the state folder, could not be deleted. Where something could not be deleted, 120 and 131 also say whether another program had it open or Windows refused for another reason |
 
 An older version, `REMOVE` together with `REINSTALL`, rollback that is turned off and a Windows before version 1809 are refused by Windows Installer itself. Those reasons are in the same log under `MsiInstaller`.
@@ -162,7 +167,7 @@ cargo build --release --locked -p ownrmm-agent
 
 ## Test
 
-`lifecycle.ps1` takes a package and a newer one through 73 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. The four `update-*` cases replace the installed agent the way it replaces itself, and take a bad one back ([self-update.md](../../../docs/spec/self-update.md)). `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
+`lifecycle.ps1` takes a package and a newer one through 87 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. The `update-*` cases replace the installed agent the way it replaces itself, and take a bad one back ([self-update.md](../../../docs/spec/self-update.md)). The `*-of-an-update` cases bring a package, a removal or the scripts into the middle of that. `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
 
 ```powershell
 $env:OWNRMM_PROOF_MACHINE = '1'

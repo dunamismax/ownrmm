@@ -14,7 +14,7 @@ pub const RECOVER_COMMAND: &str = "recover";
 /// What the update folder's name has more than the program's.
 const FOLDER_SUFFIX: &str = " Update";
 /// The name of the agent's program in its folder.
-const PROGRAM_FILE: &str = "ownrmm-agent.exe";
+pub const PROGRAM_FILE: &str = "ownrmm-agent.exe";
 
 /// What the recovery service is told.
 #[derive(Debug, Clone, PartialEq, Eq)]

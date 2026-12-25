@@ -283,6 +283,11 @@ pub fn run_local_uninstall(
     skip_report: bool,
     agent_version: Version,
 ) -> Result<StagedUninstallStatus, String> {
+    if let Ok(info) = query_service_config(service_name)
+        && let Ok(registered) = verify_quoted_service_command(&info.binary_path_name)
+    {
+        super::recovery::refuse_beside_update(service_name, Path::new(&registered.exe_path))?;
+    }
     let clamped_timeout = receipt_timeout_ms.clamp(MIN_UNINSTALL_RECEIPT_TIMEOUT_MS, MAX_UNINSTALL_RECEIPT_TIMEOUT_MS);
     let state_dir = resolve_state_dir(service_name, explicit_state_dir);
 

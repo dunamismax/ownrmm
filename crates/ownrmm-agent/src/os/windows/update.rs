@@ -18,9 +18,9 @@ use ownrmm_agent_core::clock::{OsRandom, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{KeyCustody as _, KeySlot, Storage, StorageError, TempWriteHandle};
 use ownrmm_agent_core::uninstall::generate_report_id;
 use ownrmm_agent_core::update::handover::{
-    Predecessor, clean_up, hand_over, known_transaction, open_transaction, phase_of, tend,
+    Predecessor, beside, clean_up, hand_over, known_transaction, open_transaction, phase_of, tend,
 };
-use ownrmm_agent_core::update::recovery::{Hashed, Place as _};
+use ownrmm_agent_core::update::recovery::{AgentService, Hashed, Place as _};
 use ownrmm_agent_core::update::transaction::{CANDIDATE_FILE, HealthMark, OWN_FILE, Process, ProgramInfo, SECOND_FILE};
 use ownrmm_agent_core::update::{
     CandidateFile, NewRecordRequest, Stage, UpdateBackend, can_read_within, knows, read_record, unreadable_state,
@@ -28,7 +28,7 @@ use ownrmm_agent_core::update::{
 };
 use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
 use ownrmm_proto::manifest::{ReleaseManifest, trusted_release_keys};
-use ownrmm_proto::update::{Phase, SELF_CHECK_BYTES, SelfCheckAnswer, TransactionState, UpdateFailure, UpdateRecord};
+use ownrmm_proto::update::{Phase, SELF_CHECK_BYTES, SelfCheckAnswer, UpdateFailure, UpdateRecord};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, GetLastError};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetDiskFreeSpaceExW, SYNCHRONIZE,
@@ -432,20 +432,16 @@ fn place_of(service_name: &str, state_dir: Option<&Path>) -> Result<WindowsPlace
 /// # Errors
 ///
 /// A text for the administrator.
-pub fn new_record(
-    service_name: &str,
-    state_dir: Option<&Path>,
-    retired_keys: Vec<String>,
-    version: Version,
-) -> Result<String, String> {
+pub fn new_record(service_name: &str, state_dir: Option<&Path>, retired_keys: Vec<String>) -> Result<String, String> {
     let storage = open(&resolve_state_dir(service_name, state_dir))?;
-    // In quarantine the agent's service is disabled, so nobody else can (`UP-3`).
+    // In quarantine the agent's service is disabled, so nobody else can (`UP-3`). Both records may be damaged then.
     if let Ok(place) = place_of(service_name, state_dir)
-        && let Some(open) = open_transaction(&place)
-        && open.state == TransactionState::Quarantined
-        && read_record(&storage).is_err()
+        && matches!(place.agent(), AgentService::There { disabled: true, .. })
+        && beside(&place).is_some_and(|open| open.candidate.is_none())
+        && !matches!(read_record(&storage), Ok(Some(_)))
     {
-        let record = UpdateRecord::started_anew(&retired_keys, version, None)
+        // The damaged program's version has proved nothing, and the package of an older one may be the cure (`PK-25`).
+        let record = UpdateRecord::started_anew(&retired_keys, Version::new(0, 0, 0), None)
             .map_err(|_| "at most 32 keys can be named, each by its identifier".to_owned())?;
         write_record(&storage, &OsRandom, &record).map_err(|error| error.to_string())?;
         return Ok(

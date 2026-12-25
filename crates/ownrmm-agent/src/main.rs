@@ -2080,7 +2080,7 @@ fn main() -> ExitCode {
         Ok(Command::Updates { service_name, state_dir, new_record }) => {
             let result = match new_record {
                 None => os::show_updates(&service_name, state_dir.as_deref(), AGENT_VERSION),
-                Some(retired) => os::new_update_record(&service_name, state_dir.as_deref(), retired, AGENT_VERSION),
+                Some(retired) => os::new_update_record(&service_name, state_dir.as_deref(), retired),
             };
             said(result)
         }

@@ -1,7 +1,7 @@
 //! The agent's side of a swap (`docs/spec/self-update.md`): it hands over to the recovery service (`UP-12`), sees what an
 //! open update makes of it (`UP-26`), cleans up after one (`UP-24`), and ends one whose recovery service is dead.
 
-use ownrmm_proto::encoding::{Id, Sha256Hex};
+use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
 use ownrmm_proto::manifest::ReleaseManifest;
 use ownrmm_proto::update::{
     ABANDONED_MS, Boot, Found, Installer, Outcome, Phase, Program, Sighting, Step, TransactionState, UpdateFailure,
@@ -17,7 +17,7 @@ use super::transaction::{
     CANDIDATE_FILE, HEALTH_FILE, NOTE_FILE, OWN_FILE, Order, Process, ProgramInfo, SECOND_FILE, SPARE_BYTES,
     SPARE_FILE, TRANSACTION_FILE, Transaction,
 };
-use crate::os::StorageError;
+use crate::os::{Storage, StorageError};
 use crate::store::{StoreError, cleanup_stale_temps, write_atomic};
 
 /// Everything that an update leaves in its folder. The transaction record goes last (`UP-24`).
@@ -130,8 +130,14 @@ struct Seen {
 }
 
 fn see(place: &dyn Place, own: Sha256Hex) -> Seen {
-    let registration = place.registration();
     let record = Transaction::read(place.updates());
+    let registration = match place.registration() {
+        // An entry that somebody still has open after a removal. Without its program and its record it is no update (`W-7`).
+        Registration::There(_) if record == Ok(None) && place.hash(File::Own) == Hashed::Nothing => {
+            Registration::Nothing
+        }
+        registration => registration,
+    };
     let kept = read_record(place.state()).ok().flatten();
     let named = if let Registration::There(order) = &registration { order.clone() } else { None };
     let recorded = record.as_ref().ok().and_then(|record| record.as_ref()).map(Transaction::order);
@@ -164,6 +170,57 @@ pub fn open_transaction(place: &dyn Place) -> Option<Transaction> {
     Transaction::read(place.updates()).ok().flatten().filter(|_| !over)
 }
 
+/// An update that is not over, as an installation finds it (`PK-25`, `PK-26`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Beside {
+    /// Its transaction, which the package's note names.
+    pub id: Id,
+    /// The candidate's version, as long as the candidate may still stay.
+    pub candidate: Option<Version>,
+}
+
+/// The update that is not over, if there is one and something names it.
+pub fn beside(place: &dyn Place) -> Option<Beside> {
+    use TransactionState::{Committed, Prepared, Probation, Swapping};
+    let Seen { sighting, order } = see(place, Sha256Hex([0; 32]));
+    let order = order.filter(|_| !sighting.is_over)?;
+    let may_stay = matches!(sighting.state, Some(Prepared | Swapping | Probation | Committed));
+    Some(Beside { id: order.transaction, candidate: may_stay.then_some(order.version) })
+}
+
+/// The lowest version that a package may have on this PC (`PK-25`). `None` if any will do.
+///
+/// # Errors
+///
+/// Why what the PC remembers cannot be read.
+pub fn lowest_for_package(state: &dyn Storage, place: Option<&dyn Place>) -> Result<Option<Version>, StoreError> {
+    let open = place.and_then(|place| Some((place, beside(place)?)));
+    let Some((place, open)) = open else {
+        return Ok(read_record(state)?.and_then(|record| record.proven()));
+    };
+    let copy = Transaction::read(place.updates()).ok().flatten().filter(|record| record.id == open.id);
+    match ledger(place, copy.as_ref().map(|record| &record.record)) {
+        Ledger::Record(record) => Ok(record.proven().max(open.candidate)),
+        Ledger::Later => Err(StoreError::Storage(StorageError::InterruptedReplace)),
+        Ledger::Lost => Err(StoreError::Corrupt),
+    }
+}
+
+/// Clears an update away with everything it has left, open or not (`PK-27`). Answers whether nothing is left but an entry that
+/// is marked for deletion.
+pub fn abolish(place: &mut dyn Place) -> bool {
+    let is_removed = place.registration() == Registration::Nothing || (place.end_recovery() && place.deregister());
+    delete_leftovers(place.updates()) && is_removed
+}
+
+/// Deletes the files of an update. Answers whether none is left.
+pub fn delete_leftovers(updates: &dyn Storage) -> bool {
+    // What a cut has left of a file that was being written.
+    cleanup_stale_temps(updates, "");
+    // One that is still in use does not stop the rest.
+    LEFTOVERS.iter().filter(|name| !gone(updates.remove_file(name))).count() == 0
+}
+
 /// Deletes what an update has left, with its registration (`UP-11`, `UP-24`). It never touches an open one. Answers whether
 /// nothing is left.
 pub fn clean_up(place: &mut dyn Place, own: Sha256Hex) -> bool {
@@ -171,12 +228,7 @@ pub fn clean_up(place: &mut dyn Place, own: Sha256Hex) -> bool {
     if (seen.recovery_service || seen.record) && !seen.is_over {
         return false;
     }
-    if !remove_registration(place) {
-        return false;
-    }
-    // What a cut has left of a file that was being written.
-    cleanup_stale_temps(place.updates(), "");
-    LEFTOVERS.iter().all(|name| gone(place.updates().remove_file(name)))
+    remove_registration(place) && delete_leftovers(place.updates())
 }
 
 /// Looks after an open update from the agent's side: ends it once its recovery service has been silent for 10 minutes of awake

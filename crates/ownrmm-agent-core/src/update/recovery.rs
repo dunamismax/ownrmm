@@ -41,6 +41,8 @@ const START_MS: u64 = 2 * 60_000;
 const PATIENCE_MS: u64 = 20_000;
 /// How often the candidate is looked at.
 const LOOK_MS: u64 = 250;
+/// How long an installation that has just begun may take until it shows whether it is one of ours (`UP-25`).
+const GRACE_MS: u64 = 30_000;
 /// From this start in 10 minutes on, the service leaves the work to the agent (`UP-11`).
 const MANY_STARTS: u32 = 5;
 /// For this long: more than the 10 minutes after which the agent takes over.
@@ -236,6 +238,17 @@ enum Seen {
     Refused,
     /// An administrator has disabled it.
     Disabled,
+    /// A package of ours is at work, and starts the agent itself.
+    GivesWay,
+}
+
+/// What became of an exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moved {
+    Yes,
+    No,
+    /// A package of ours is at work. Nothing was moved.
+    GivesWay,
 }
 
 /// Runs an update to its end, from wherever it is.
@@ -271,9 +284,8 @@ pub(super) fn drop_unreadable(place: &dyn Place) {
 
 /// Whether the package has put its program in place, and said so for this transaction (`PK-26`).
 fn package_took_over(place: &dyn Place, order: &Order) -> bool {
-    PackageNote::read(place.updates()).is_some_and(|note| {
-        note.finished && note.id == order.transaction && place.hash(File::Installed) == Hashed::Is(note.program)
-    })
+    let Some(note) = PackageNote::read(place.updates()) else { return false };
+    matches!(place.hash(File::Installed), Hashed::Is(program) if note.stands(&order.transaction, program))
 }
 
 /// How far the candidate has come, by its own word. A mark of another process counts for nothing.
@@ -541,12 +553,17 @@ impl<'a> Recovery<'a> {
         let may_be_good = |file| {
             matches!(place.hash(file), Hashed::Unreadable) || place.hash(file) == Hashed::Is(self.order.predecessor)
         };
+        let has_a_copy = may_be_good(File::Second) || may_be_good(File::Own);
+        // In quarantine there is nothing to do but wait for a good program, and an installation may bring it.
+        let is_quarantined = matches!(&self.record, Some(record) if record.state == TransactionState::Quarantined)
+            || !has_a_copy && matches!(program, Program::Other | Program::Nothing);
+        let waited_ms = if is_quarantined { 0 } else { self.waited_ms };
         // A removal can still be taken back while it goes on.
         let is_being_removed =
-            service == Some(AgentService::Gone) && place.installer_at_work() && self.waited_ms < INSTALLER_WAIT_MS;
+            service == Some(AgentService::Gone) && place.installer_at_work() && waited_ms < INSTALLER_WAIT_MS;
         let installer = if place.installer_at_work() {
-            let touched_the_agent = is_being_removed || self.is_touched(program);
-            Installer::AtWork { touched_the_agent, waited_ms: self.waited_ms }
+            let touched_the_agent = is_being_removed || is_quarantined || self.has_note() || self.is_touched(program);
+            Installer::AtWork { touched_the_agent, waited_ms }
         } else {
             Installer::Idle
         };
@@ -559,7 +576,7 @@ impl<'a> Recovery<'a> {
             program,
             installer,
             package_took_over: package_took_over(place, self.order),
-            has_a_copy: may_be_good(File::Second) || may_be_good(File::Own),
+            has_a_copy,
         })
     }
 
@@ -600,6 +617,28 @@ impl<'a> Recovery<'a> {
             }
             _ => matches!(program, Program::Other | Program::Nothing),
         }
+    }
+
+    /// A package of ours says that it is at work (`PK-26`). It may carry the very program that was there before.
+    fn has_note(&self) -> bool {
+        PackageNote::read(self.place.updates()).is_some_and(|note| note.id == self.order.transaction)
+    }
+
+    /// Before the agent is started or its program is moved: an installation that has just begun gets a moment to show whether
+    /// it is one of ours. Answers whether it is (`UP-25`).
+    fn gives_way(&mut self) -> Result<bool, ShutDown> {
+        let until = self.place.awake_ms().saturating_add(GRACE_MS);
+        while self.place.installer_at_work() && self.waited_ms < INSTALLER_WAIT_MS {
+            let is_other = matches!(program(self.place, self.order), Some(Program::Other | Program::Nothing));
+            if is_other || self.has_note() {
+                return Ok(true);
+            }
+            if self.place.awake_ms() >= until {
+                return Ok(false);
+            }
+            self.nap(LOOK_MS)?;
+        }
+        Ok(false)
     }
 
     fn wait_for_installer(&mut self) -> Done {
@@ -713,6 +752,13 @@ impl<'a> Recovery<'a> {
                     }
                     _ => {
                         running = None;
+                        if self.place.installer_at_work() {
+                            // It may have stopped the agent, so nothing is counted against the program.
+                            started_ms = None;
+                            if self.gives_way()? {
+                                return Ok(Seen::GivesWay);
+                            }
+                        }
                         if asked_ms.is_none_or(|asked| since(asked) >= 1_000) {
                             asked_ms = Some(now_ms);
                             if self.place.start_agent() {
@@ -736,10 +782,13 @@ impl<'a> Recovery<'a> {
 
     // ---- The swap ----
 
-    /// Moves a program onto the program's place, and tries again for as long as it is told. Answers whether it is there.
-    fn exchange(&mut self, from: File, limit_ms: u64) -> Result<bool, ShutDown> {
+    /// Moves a program onto the program's place, and tries again for as long as it is told.
+    fn exchange(&mut self, from: File, limit_ms: u64) -> Result<Moved, ShutDown> {
         let until = self.place.awake_ms().saturating_add(limit_ms);
         loop {
+            if self.gives_way()? {
+                return Ok(Moved::GivesWay);
+            }
             // Windows can have started the agent by itself after an earlier crash, and no program is replaced while it runs.
             if !matches!(self.place.agent(), AgentService::There { doing: Doing::Stopped, .. } | AgentService::Gone) {
                 self.stop(PAUSE_MS)?;
@@ -748,10 +797,10 @@ impl<'a> Recovery<'a> {
             match self.place.exchange(from) {
                 Ok(()) => {
                     self.stopped = false;
-                    return Ok(true);
+                    return Ok(Moved::Yes);
                 }
-                Err(StorageError::NotFound) => return Ok(false),
-                Err(_) if self.place.awake_ms() >= until => return Ok(false),
+                Err(StorageError::NotFound) => return Ok(Moved::No),
+                Err(_) if self.place.awake_ms() >= until => return Ok(Moved::No),
                 Err(_) => self.nap(1_000)?,
             }
         }
@@ -795,9 +844,12 @@ impl<'a> Recovery<'a> {
             return self.end(Outcome::Failed(UpdateFailure::NotPrepared));
         }
         let moved = self.exchange(File::Candidate, EXCHANGE_MS)?;
+        if moved == Moved::GivesWay {
+            return Ok(Next::Look);
+        }
         match self.program_in_place()? {
             Program::Candidate => {}
-            Program::Predecessor if !moved => return self.end(Outcome::Failed(UpdateFailure::SwapDenied)),
+            Program::Predecessor if moved == Moved::No => return self.end(Outcome::Failed(UpdateFailure::SwapDenied)),
             _ => return self.put_back(Outcome::Failed(UpdateFailure::Interrupted)),
         }
         // Windows can have started the agent by itself again, after a crash. Nobody can say which program that process has.
@@ -895,7 +947,11 @@ impl<'a> Recovery<'a> {
         }
         self.stop(STOP_CANDIDATE_MS)?;
         let limit_ms = if self.refused { SHORT_EXCHANGE_MS } else { EXCHANGE_MS };
-        if self.second_is_ready() && self.exchange(File::Second, limit_ms)? {
+        let moved = if self.second_is_ready() { self.exchange(File::Second, limit_ms)? } else { Moved::No };
+        if moved == Moved::GivesWay {
+            return Ok(Next::Look);
+        }
+        if moved == Moved::Yes {
             if matches!(self.place.agent(), AgentService::There { process: Some(_), .. }) {
                 self.stop(PAUSE_MS)?;
             }
@@ -972,6 +1028,7 @@ impl<'a> Recovery<'a> {
                 return self.put_back(Outcome::RolledBack(RollbackReason::Exited));
             }
             Seen::KeepsEnding => {}
+            Seen::GivesWay => return Ok(Next::Look),
             Seen::Refused => {
                 self.nap(PAUSE_MS)?;
                 return Ok(Next::Look);

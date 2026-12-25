@@ -289,7 +289,7 @@ jobs:
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       TARGET: ${{ matrix.target }}
       # Where this runner's processor can run what it built, the agent is also packed into its installer package, and the
@@ -340,7 +340,7 @@ jobs:
           cargo test -p ownrmm-agent --features dev-ca,lab-install --locked wu_
 
       # The package is written with Windows' own msi.dll, twice, and both have to be the same. Then it is checked against
-      # its rules and, where the runner's Windows SDK has them, Microsoft's. It is not signed: that is P4.4c.
+      # its rules and, where the runner's Windows SDK has them, Microsoft's. It is not code-signed (D-22).
       - name: Build the installer package and check it
         if: env.PACKAGE != ''
         shell: powershell
