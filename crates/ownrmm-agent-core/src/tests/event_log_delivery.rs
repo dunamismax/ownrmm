@@ -375,10 +375,9 @@ fn rt_51_the_event_log_is_read_apart_from_the_loop() {
         let decoded = session.sent_frames().into_iter();
         decoded.filter_map(|bytes| decode_agent_frame(&bytes, &EffectiveLimits::BUILT_IN).ok()).collect::<Vec<_>>()
     };
-    let begin = Instant::now();
+    // The log says nothing until the test lets it, so a connection that waited for it would never end.
     // A server that says nothing is left after two silent intervals, so this takes six connections.
     let sent: Vec<_> = (0..6).flat_map(|_| connect(&mut agent, &mut driver, 2)).collect();
-    assert!(begin.elapsed() < Duration::from_secs(10), "{:?}", begin.elapsed());
     let heartbeats = sent.iter().filter(|frame| matches!(frame.frame, AgentFrame::Heartbeat(_))).count();
     assert!(heartbeats >= 6, "{heartbeats}");
     assert!(!sent.iter().any(|frame| matches!(frame.frame, AgentFrame::EventLogReport(_))));

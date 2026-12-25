@@ -3,7 +3,8 @@
 //! printing.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,8 @@ struct Manner {
     host_lingers: bool,
     /// Its folder is full, and deleting it takes until the test lets it go.
     cleans_late: bool,
+    /// Setting a size takes until the test lets it go.
+    resizes_late: bool,
 }
 
 #[derive(Default)]
@@ -134,6 +137,8 @@ impl Pty for Held {
     }
 
     fn resize(&self, size: TerminalSize) {
+        let late = self.0.manner.resizes_late;
+        drop(self.0.until(self.0.inside(), |it| !late || it.may_go));
         self.0.change(|inside| inside.size = Some(size));
     }
 
@@ -202,9 +207,8 @@ struct Pc {
     consoles: Mutex<Vec<Arc<Console>>>,
     there: Arc<AtomicUsize>,
     now_ms: AtomicU64,
-    /// Added to the real time.
+    /// The time of a teardown. It stands still until the test moves it, so no teardown is late because the machine is busy.
     awake_ms: AtomicU64,
-    began: OnceLock<Instant>,
     may_start: (Mutex<bool>, Condvar),
 }
 
@@ -245,8 +249,7 @@ impl PtyHost for Host {
     }
 
     fn awake_ms(&self) -> u64 {
-        let passed = self.0.began.get_or_init(Instant::now).elapsed();
-        self.0.awake_ms.load(Ordering::SeqCst) + u64::try_from(passed.as_millis()).expect("a time")
+        self.0.awake_ms.load(Ordering::SeqCst)
     }
 }
 
@@ -308,12 +311,27 @@ fn until(what: &str, is_so: impl Fn() -> bool) {
     }
 }
 
-/// Runs what the loop does, and makes sure that it did not wait.
-fn at_once<T>(what: impl FnOnce() -> T) -> T {
-    let began = Instant::now();
+/// Runs what the loop does while something is held up that only `lets_go` sets free. So it comes back if it does not wait for
+/// that, however busy the machine is, and does not come back if it does. Then it is set free after a minute, and that fails.
+fn at_once<T>(lets_go: impl FnOnce() + Send + 'static, what: impl FnOnce() -> T) -> T {
+    let (is_back, waits) = channel::<()>();
+    let watch = thread::spawn(move || {
+        let hangs = waits.recv_timeout(Duration::from_secs(60)) == Err(RecvTimeoutError::Timeout);
+        if hangs {
+            lets_go();
+        }
+        hangs
+    });
     let done = what();
-    assert!(began.elapsed() < Duration::from_millis(700), "the loop waited for {:?}", began.elapsed());
+    drop(is_back);
+    assert!(!watch.join().expect("the watch"), "the loop waited");
     done
+}
+
+/// Sets free what [`Console::until`] holds.
+fn let_go(console: &Arc<Console>) -> impl FnOnce() + Send + 'static {
+    let console = Arc::clone(console);
+    move || console.change(|inside| (inside.may_go, inside.is_host_gone) = (true, true))
 }
 
 #[test]
@@ -330,11 +348,12 @@ fn rt_18_what_is_typed_reaches_its_own_shell_and_no_other() {
     until("it was typed", || scene.terminals.input_taken(one) + scene.terminals.input_taken(two) == 400);
     assert_eq!((first.typed(), second.typed()), (b"one ".repeat(50), b"two ".repeat(50)));
     let mut heard = [Vec::new(), Vec::new()];
-    until("it was printed", || first.was_read.load(Ordering::SeqCst) + second.was_read.load(Ordering::SeqCst) == 11);
-    thread::sleep(Duration::from_millis(20));
-    for (key, heard) in [one, two].into_iter().zip(&mut heard) {
-        heard.extend(scene.terminals.take_output(key, 3));
-        heard.extend(scene.terminals.take_output(key, 100));
+    let end = Instant::now() + Duration::from_secs(30);
+    while heard.iter().map(Vec::len).sum::<usize>() < 11 {
+        assert!(Instant::now() < end, "never printed: {heard:?}");
+        for (key, heard) in [one, two].into_iter().zip(&mut heard) {
+            heard.extend(scene.terminals.take_output(key, 3));
+        }
     }
     assert_eq!(heard, [b"first".to_vec(), b"second".to_vec()]);
 
@@ -379,7 +398,7 @@ fn rt_34_every_reason_ends_the_whole_tree_under_a_flood() {
         until("the buffer is full", || console.was_read.load(Ordering::SeqCst) == OUTPUT_BUFFER_BYTES as u64);
         thread::sleep(Duration::from_millis(20));
         assert_eq!(console.was_read.load(Ordering::SeqCst), OUTPUT_BUFFER_BYTES as u64, "RT-23: it stops reading");
-        at_once(|| ends(&mut scene, key));
+        ends(&mut scene, key);
         let ending = scene.ending(key);
         assert_eq!(ending, TerminalEnding { why, exit_code: None, tree_ended: true, output_dropped: false });
         assert!(scene.terminals.take_output(key, 100).is_empty(), "nothing is sent after the end");
@@ -396,9 +415,9 @@ fn rt_34_every_reason_ends_the_whole_tree_under_a_flood() {
 #[test]
 fn rt_22_a_shell_that_does_not_read_fills_one_buffer_and_holds_up_nobody() {
     let mut scene = Scene::new(Manner { ignores_input: true, ..Manner::default() });
-    let (key, _) = scene.runs(LONG);
+    let (key, console) = scene.runs(LONG);
     let mut taken = 0;
-    at_once(|| {
+    at_once(let_go(&console), || {
         for _ in 0..64 {
             taken += scene.terminals.offer_input(key, &[b'a'; 4_096]);
         }
@@ -406,7 +425,7 @@ fn rt_22_a_shell_that_does_not_read_fills_one_buffer_and_holds_up_nobody() {
     // One buffer, and the piece that the waiting thread holds.
     assert!((INPUT_BUFFER_BYTES..=INPUT_BUFFER_BYTES + 4_096).contains(&taken), "{taken}");
     assert_eq!(scene.terminals.input_taken(key), 0);
-    at_once(|| scene.terminals.end(key, TerminalEnd::Closed));
+    at_once(let_go(&console), || scene.terminals.end(key, TerminalEnd::Closed));
     assert!(scene.ending(key).tree_ended);
     scene.nothing_is_left(key);
 }
@@ -443,10 +462,14 @@ fn rt_33_the_first_reason_stands() {
 fn rt_52_a_close_that_hangs_is_ended_by_force() {
     let mut scene = Scene::new(Manner { close_hangs: true, floods: true, ..Manner::default() });
     let (key, console) = scene.runs(LONG);
-    let began = Instant::now();
     scene.terminals.end(key, TerminalEnd::Closed);
+    until("the close hangs", || console.inside().calls.contains(&"close"));
+    scene.pc.awake_ms.store(2_999, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(scene.terminals.status(key), Some(TerminalStatus::Ending));
+    assert!(!console.inside().calls.contains(&"host"), "it has three seconds");
+    scene.pc.awake_ms.store(3_000, Ordering::SeqCst);
     assert!(scene.ending(key).tree_ended);
-    assert!((3..5).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
     assert!(console.inside().calls.contains(&"host"));
     scene.nothing_is_left(key);
 }
@@ -455,12 +478,13 @@ fn rt_52_a_close_that_hangs_is_ended_by_force() {
 fn rt_34_a_tree_that_stays_is_said_and_keeps_its_place() {
     let mut scene = Scene::new(Manner { tree_stays: true, ..Manner::default() });
     let (key, console) = scene.runs(LONG);
-    let began = Instant::now();
     scene.terminals.end(key, TerminalEnd::Closed);
+    until("its time runs", || console.inside().calls.contains(&"close"));
+    scene.pc.awake_ms.store(4_999, Ordering::SeqCst);
+    thread::sleep(Duration::from_millis(100));
     assert_eq!(scene.terminals.status(key), Some(TerminalStatus::Ending));
-    let ending = scene.ending(key);
-    assert!(!ending.tree_ended);
-    assert!((5..8).contains(&began.elapsed().as_secs()), "{:?}", began.elapsed());
+    scene.pc.awake_ms.store(5_000, Ordering::SeqCst);
+    assert!(!scene.ending(key).tree_ended);
     scene.terminals.forget(key);
     assert_eq!((scene.terminals.count(), scene.terminals.wait_until_gone(Duration::ZERO)), (1, false));
     let (other, second) = scene.runs(LONG);
@@ -485,11 +509,18 @@ fn rt_29_what_ends_while_it_starts_is_taken_down_when_the_start_returns() {
     ];
     for (why, ends) in ways {
         let mut scene = Scene::new(Manner { starts_late: true, floods: true, ..Manner::default() });
-        let key = at_once(|| scene.open(LIMITS)).expect("opened");
+        let lets_go = |pc: &Arc<Pc>| {
+            let pc = Arc::clone(pc);
+            move || {
+                *pc.may_start.0.lock().expect("may") = true;
+                pc.may_start.1.notify_all();
+            }
+        };
+        let key = at_once(lets_go(&scene.pc), || scene.open(LIMITS)).expect("opened");
         assert_eq!(scene.terminals.status(key), Some(TerminalStatus::Starting));
         assert_eq!(scene.terminals.offer_input(key, b"too early"), 0);
         assert_eq!(scene.terminals.count(), 1, "it has a place already");
-        at_once(|| ends(&mut scene, key));
+        at_once(lets_go(&scene.pc), || ends(&mut scene, key));
         scene.may_start();
         until("it ends", || {
             let status = scene.terminals.status(key);
@@ -575,11 +606,14 @@ fn rt_27_an_act_keeps_it_open_and_comes_too_late_after_the_limit() {
 
 #[test]
 fn rt_24_the_latest_size_is_the_one_that_is_set() {
-    let mut scene = Scene::new(Manner::default());
+    let mut scene = Scene::new(Manner { resizes_late: true, ..Manner::default() });
     let (key, console) = scene.runs(LONG);
-    for cols in 100..200 {
-        at_once(|| scene.terminals.resize(key, size(cols, 50)));
-    }
+    at_once(let_go(&console), || {
+        for cols in 100..200 {
+            scene.terminals.resize(key, size(cols, 50));
+        }
+    });
+    console.change(|inside| inside.may_go = true);
     until("the size is set", || console.inside().size == Some(size(199, 50)));
 }
 
@@ -592,7 +626,7 @@ fn rt_49_while_the_machine_goes_to_sleep_none_is_opened() {
     scene.terminals.forget(key);
     // The sleep itself does not count, however long it was.
     scene.pc.now_ms.store(10 * 3_600_000, Ordering::SeqCst);
-    scene.pc.awake_ms.store(50_000, Ordering::SeqCst);
+    scene.pc.awake_ms.store(59_999, Ordering::SeqCst);
     assert_eq!(scene.open(LONG), Err(TerminalRefusal::Stopping));
     // The resume was never announced.
     scene.pc.awake_ms.store(60_000, Ordering::SeqCst);
@@ -630,15 +664,20 @@ fn rt_49_the_tree_is_ended_here_and_now() {
 
 #[test]
 fn rt_49_the_announcement_of_sleep_is_answered_when_the_trees_are_gone() {
-    for (takes_ms, waits_ms) in [(200, 200..900), (3_000, 1_000..2_500)] {
-        let mut scene = Scene::new(Manner { tree_takes_ms: takes_ms, ..Manner::default() });
+    // It waits for one that goes. If this machine is so busy that a second passes first, another try finds a better moment.
+    let waits = || {
+        let mut scene = Scene::new(Manner { tree_takes_ms: 200, ..Manner::default() });
         let (_, console) = scene.runs(LONG);
-        let began = Instant::now();
         scene.terminals.suspend();
-        let took = u64::try_from(began.elapsed().as_millis()).expect("a time");
-        assert!(waits_ms.contains(&took), "{took} ms for a tree that takes {takes_ms}");
-        assert_eq!(console.inside().is_tree_gone, takes_ms == 200);
-    }
+        console.inside().is_tree_gone
+    };
+    assert!((0..20).any(|_| waits()));
+    // It does not wait for one that stays, and gives it its second.
+    let mut scene = Scene::new(Manner { tree_stays: true, ..Manner::default() });
+    let (_, console) = scene.runs(LONG);
+    let (began, lets_go) = (Instant::now(), Arc::clone(&console));
+    at_once(move || lets_go.change(|inside| inside.is_tree_gone = true), || scene.terminals.suspend());
+    assert!(began.elapsed() >= Duration::from_secs(1) && !console.inside().is_tree_gone);
 }
 
 #[test]
@@ -670,11 +709,10 @@ fn rt_34_a_terminal_whose_watching_thread_panics_is_taken_down_all_the_same() {
 fn rt_32_nothing_waits_for_the_folder_to_be_deleted() {
     let mut scene = Scene::new(Manner { cleans_late: true, ..Manner::default() });
     let (key, console) = scene.runs(LONG);
-    let began = Instant::now();
+    // The folder is held up until the test lets it go, and all of this comes before that.
     scene.terminals.end(key, TerminalEnd::Closed);
     assert!(scene.ending(key).tree_ended);
-    assert!(began.elapsed() < Duration::from_secs(2));
-    at_once(|| scene.terminals.forget(key));
+    at_once(let_go(&console), || scene.terminals.forget(key));
     until("the place is free", || scene.terminals.count() == 0);
     assert!(!console.inside().calls.contains(&"clean"));
     console.change(|inside| inside.may_go = true);

@@ -444,7 +444,7 @@ mod tests {
 
     use std::os::windows::io::AsRawHandle as _;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::IO::CancelSynchronousIo;
 
@@ -521,50 +521,80 @@ mod tests {
     }
 
     /// Somebody writes more than the pipe holds, so that the write waits, and takes it back at the worst moment.
+    ///
+    /// How long a look takes says nothing: a busy machine keeps any thread from running for seconds, this one too. So the
+    /// writer writes again only after two more looks have come back. A look that waits for that next write then never comes
+    /// back, and every other one does, however late.
     #[test]
     fn wu_88_no_read_waits_for_a_write_that_is_taken_back() {
+        const NEVER: Duration = Duration::from_secs(60);
         let _handles = handle_activity_shared();
         // SAFETY: a pseudo-handle to this process.
         let (ours, theirs) = hand_over_pipe(unsafe { GetCurrentProcess() }).expect("a pipe");
         let theirs = OwnedHandle::new(ptr::with_exposed_provenance_mut(theirs as usize)).expect("a handle");
         let is_over = Arc::new(AtomicBool::new(false));
+        let (looks, writes) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let reader = std::thread::spawn({
+            let (is_over, looks) = (Arc::clone(&is_over), Arc::clone(&looks));
+            move || {
+                let (mut desk, mut notice, mut buffer) = (WindowsDesk::new(), stand_in(ours), [0_u8; 256]);
+                while !is_over.load(Ordering::SeqCst) && desk.listen(&mut notice, &mut buffer) != Heard::Broken {
+                    looks.fetch_add(1, Ordering::SeqCst);
+                }
+                // Their two threads can wait for each other for good (seen on Windows 11). Our end goes here, and the broken
+                // pipe sets them free.
+            }
+        });
         let writer = std::thread::spawn({
-            let is_over = Arc::clone(&is_over);
+            let (is_over, looks, writes) = (Arc::clone(&is_over), Arc::clone(&looks), Arc::clone(&writes));
             move || {
                 let bytes = vec![7_u8; 1024 * 1024];
                 while !is_over.load(Ordering::SeqCst) {
                     let mut count = 0;
                     // SAFETY: this thread owns the handle, and the bytes are there.
                     unsafe { WriteFile(theirs.raw(), bytes.as_ptr(), 1024 * 1024, &mut count, ptr::null_mut()) };
+                    writes.fetch_add(1, Ordering::SeqCst);
+                    // The look that was under way, and one more.
+                    let enough = looks.load(Ordering::SeqCst) + 2;
+                    while looks.load(Ordering::SeqCst) < enough && !is_over.load(Ordering::SeqCst) {
+                        std::thread::yield_now();
+                    }
                 }
+                // The other end goes here, which also sets a look free that waits.
             }
         });
-        let canceller = std::thread::spawn({
-            let is_over = Arc::clone(&is_over);
-            move || {
-                while !is_over.load(Ordering::SeqCst) {
-                    // SAFETY: the handle of the writer's thread, which is open until it is joined below.
-                    unsafe { CancelSynchronousIo(writer.as_raw_handle()) };
-                }
-                while !writer.is_finished() {
-                    // SAFETY: as above. The last write waits, too.
-                    unsafe { CancelSynchronousIo(writer.as_raw_handle()) };
-                }
-                writer.join().expect("the writer");
+        let canceller = std::thread::spawn(move || {
+            while !writer.is_finished() {
+                // SAFETY: the handle of the writer's thread, which is open until it is joined below.
+                unsafe { CancelSynchronousIo(writer.as_raw_handle()) };
+                std::thread::yield_now();
             }
+            writer.join().expect("the writer");
         });
-        let (mut desk, mut notice, mut buffer) = (WindowsDesk::new(), stand_in(ours), [0_u8; 256]);
-        let (begin, mut longest, mut looks) = (Instant::now(), Duration::ZERO, 0_u32);
-        while begin.elapsed() < Duration::from_secs(3) {
-            let look = Instant::now();
-            assert_ne!(desk.listen(&mut notice, &mut buffer), Heard::Broken);
-            (longest, looks) = (longest.max(look.elapsed()), looks + 1);
-        }
+        let (begin, mut last) = (Instant::now(), (0, Instant::now()));
+        let hangs = loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let now = looks.load(Ordering::SeqCst);
+            if now == last.0 {
+                if last.1.elapsed() > NEVER {
+                    break true;
+                }
+                continue;
+            }
+            // It ends well only here, where a look has just come back.
+            last = (now, Instant::now());
+            let (passed, writes) = (begin.elapsed(), writes.load(Ordering::SeqCst));
+            if passed > Duration::from_secs(3) && (writes >= 500 || passed > NEVER) {
+                break false;
+            }
+        };
         is_over.store(true, Ordering::SeqCst);
-        // Their two threads can wait for each other for good (seen on Windows 11). The broken pipe sets them free.
-        drop(notice);
         canceller.join().expect("the canceller");
-        assert!(looks > 1_000 && longest < Duration::from_secs(2), "{looks} looks, the longest took {longest:?}");
+        reader.join().expect("the reader");
+        let (looks, writes) = (looks.load(Ordering::SeqCst), writes.load(Ordering::SeqCst));
+        println!("{looks} looks, {writes} writes taken back");
+        assert!(!hangs, "after {looks} looks and {writes} writes a look did not come back");
+        assert!(writes > 0);
     }
 
     /// A notice whose process is this one, and whose job is empty.

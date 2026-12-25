@@ -256,13 +256,11 @@ fn rt_51_the_loop_goes_on_while_defender_does_not_answer() {
     let mut scene = Scene::new(false, 0);
     scene.tick();
     scene.is_asked();
-    // Windows says nothing, and every tick comes back.
-    let begin = Instant::now();
+    // Windows says nothing until the test lets it, and every tick comes back. One that waited for it would never do that.
     for _ in 0..50 {
         scene.tick();
         scene.driver.clock.advance_both_ms(1_000);
     }
-    assert!(begin.elapsed() < Duration::from_secs(5), "{:?}", begin.elapsed());
     assert!(scene.agent.policy_engine().is_asking());
     assert!(scene.reports().is_empty());
     scene.answer();
