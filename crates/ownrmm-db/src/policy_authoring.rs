@@ -814,6 +814,7 @@ impl TenantTx {
                FROM app.devices AS d
                WHERE d.tenant_id = $1
                  AND d.revoked_at IS NULL
+                 AND d.agent_removed_at IS NULL
                  AND (
                      $2::boolean
                      OR d.site_id = ANY($3::uuid[])
@@ -869,6 +870,7 @@ impl TenantTx {
                FROM app.devices AS d
                WHERE d.tenant_id = $1
                  AND d.revoked_at IS NULL
+                 AND d.agent_removed_at IS NULL
                  AND (
                      $2::boolean
                      OR d.site_id = ANY($3::uuid[])

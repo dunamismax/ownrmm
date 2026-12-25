@@ -385,3 +385,157 @@ fn mt_158_the_guards_the_locks_and_the_constraints() {
         world.stop().await;
     });
 }
+
+/// `MT-188`, `WU-121`, `WU-122`, `MT-3`: what devices were offered is read in one tenant, for its active devices, and by exactly
+/// the key and the limit that are asked for. A report that cannot be read is told apart from one that has nothing.
+#[test]
+fn wu_121_offers_are_read_by_key_and_limit_and_only_of_active_devices_of_the_tenant() {
+    use crate::{Offers, TenantScope};
+    use ownrmm_proto::policy::{ApprovalLimit, UpdateKey};
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        let (device, foreign) = (world.device.clone(), id(&fixture_id(2, 6)));
+        let mut told = report(1, 1);
+        told.snapshot = Some(list(T0));
+        assert_eq!(world.send(&told, T0 + 5).await, CommitPatchReportOutcome::Accepted { passed_over: 0 });
+        let ids = [device.clone(), foreign.clone(), new_id(999)];
+        let (kb, update) = (UpdateKey::Kb(5_071_959), UpdateKey::Update(new_id(500)));
+        let read = async |scope: &TenantScope, key: &UpdateKey, limit: Option<ApprovalLimit>| {
+            let mut tx = scope.begin_read(&world.db).await.expect("begin");
+            tx.device_offers(&ids, key, limit).await.expect("read")
+        };
+        let offers = &list(T0).updates;
+        for key in [&kb, &update] {
+            let found = read(&world.scope, key, None).await;
+            assert_eq!(found.len(), 1, "neither the device of another tenant nor one that is nobody's");
+            assert_eq!((&found[0].device_id, found[0].snapshot), (&device, Some((at(T0), T0 + 5))));
+            assert_eq!(found[0].offers, Offers::Some(SourceKind::WindowsUpdate, offers.clone()));
+        }
+        let matches =
+            async |key: &UpdateKey, limit| read(&world.scope, key, Some(limit)).await[0].offers != Offers::None;
+        assert!(matches(&update, ApprovalLimit::ThroughRevision(200)).await);
+        assert!(!matches(&update, ApprovalLimit::ThroughRevision(20)).await);
+        assert!(matches(&kb, ApprovalLimit::ReleasedThroughMs(T0)).await);
+        assert!(!matches(&kb, ApprovalLimit::ReleasedThroughMs(T0 + 1)).await);
+        assert_eq!(read(&world.scope, &UpdateKey::Kb(507_195), None).await[0].offers, Offers::None);
+        let other = TenantScope::for_claimed(&Claimed { tenant: id(&fixture_id(2, 1)), id: id(&fixture_id(2, 1)) });
+        let there = read(&other.expect("scope"), &kb, None).await;
+        assert_eq!(there.iter().map(|found| &found.device_id).collect::<Vec<_>>(), [&foreign]);
+
+        let whole = async || {
+            let mut tx = world.scope.begin_read(&world.db).await.expect("begin");
+            tx.tenant_offers(None, 100).await.expect("read").offers
+        };
+        let listed = whole().await;
+        assert_eq!((listed.len(), &listed[0].update), (1, &offers[0]));
+        assert_eq!(listed[0].rings.iter().map(|(_, devices)| devices).sum::<u64>(), 1);
+
+        // A report that this server cannot read.
+        let change = |set: &str| format!("UPDATE app.{set} = '{device}'");
+        let mut admin = world.database.connect_as_superuser(true).await;
+        super::must(&mut admin, &change("device_patch_reports SET report = report - 'manager' WHERE device_id")).await;
+        assert_eq!(read(&world.scope, &kb, None).await[0].offers, Offers::Unreadable);
+        assert_eq!(read(&world.scope, &UpdateKey::Kb(1), None).await[0].offers, Offers::None);
+        // A device whose agent was removed, and one that is revoked.
+        for column in ["agent_removed_at", "revoked_at"] {
+            super::must(&mut admin, &change(&format!("devices SET {column} = now() WHERE id"))).await;
+            assert!(read(&world.scope, &kb, None).await.is_empty(), "{column}");
+            assert!(whole().await.is_empty(), "{column}");
+            super::must(&mut admin, &change(&format!("devices SET {column} = NULL WHERE id"))).await;
+        }
+        assert_eq!(read(&world.scope, &kb, None).await.len(), 1);
+        let _ = admin.close().await;
+        world.stop().await;
+    });
+}
+
+/// `MT-188`: an update whose description this server cannot read, as after a step back to an older one, hides no other and does
+/// not end the list. What has no release date comes last, also across pages.
+#[test]
+fn mt_188_an_update_that_cannot_be_read_hides_no_other() {
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        let mut told = report(1, 1);
+        let mut listed = list(T0);
+        let first = listed.updates[0].clone();
+        listed.updates = (0..5)
+            .map(|n: u32| {
+                let mut update = first.clone();
+                update.identity = UpdateIdentity::new(new_id(500 + n), 1).expect("valid");
+                let released = ReleaseEvidence { kind: EvidenceKind::Published, at_ms: T0 - u64::from(n) };
+                update.evidence = (n < 3).then_some(released);
+                update
+            })
+            .collect();
+        listed.updates.sort_by(|a, b| a.identity.cmp(&b.identity));
+        listed.offered = 5;
+        told.snapshot = Some(listed.clone());
+        assert_eq!(world.send(&told, T0 + 5).await, ACCEPTED);
+        let pages = async || {
+            let (mut found, mut pages, mut after) = (Vec::new(), 0, None);
+            loop {
+                let mut tx = world.scope.begin_read(&world.db).await.expect("begin");
+                let page = tx.tenant_offers(after.as_ref(), 1).await.expect("read");
+                found.extend(page.offers);
+                pages += 1;
+                assert!(pages < 10, "the pages end");
+                let Some(next) = page.next else { return found };
+                after = Some(next);
+            }
+        };
+        let order: Vec<Id> = pages().await.iter().map(|offer| offer.update.identity.update_id().clone()).collect();
+        let mut undated = [new_id(503), new_id(504)];
+        undated.sort();
+        assert_eq!(order, [[new_id(500), new_id(501), new_id(502)].as_slice(), &undated].concat());
+
+        let place = listed.updates.iter().position(|update| *update.identity.update_id() == new_id(501)).expect("it");
+        let other = listed.updates.iter().position(|update| *update.identity.update_id() == new_id(500)).expect("it");
+        let later = format!(
+            "UPDATE app.device_patch_reports
+             SET report = jsonb_set(jsonb_set(report, '{{snapshot,updates,{place},classification}}', '\"later\"'),
+                                    '{{snapshot,updates,{other},decision}}', '\"later\"')
+             WHERE device_id = '{}'",
+            world.device
+        );
+        let mut admin = world.database.connect_as_superuser(true).await;
+        super::must(&mut admin, &later).await;
+        let _ = admin.close().await;
+        // The first cannot be read either, because its decision is one of its members.
+        assert_eq!(pages().await.len(), 3);
+        world.stop().await;
+    });
+}
+
+/// `WU-125`, `MT-187`: the tenants that a look at all of them reads are those that are not archived, by name, up to the bound,
+/// beyond the first page of the function that names them. Nobody but a `super_admin` gets any.
+#[test]
+fn wu_125_the_tenants_to_read_are_counted_beyond_one_page_and_without_the_archived() {
+    use crate::platform::PlatformTx;
+    run(async {
+        let Some(world) = World::start().await else { return };
+        let mut admin = world.database.connect_as_superuser(true).await;
+        super::must(
+            &mut admin,
+            "INSERT INTO app.tenants (id, name, created_at, archived_at)
+             SELECT gen_random_uuid(), 'Zz ' || lpad(n::text, 4, '0'), now(), CASE WHEN n % 10 = 0 THEN now() END
+             FROM generate_series(1, 250) AS n",
+        )
+        .await;
+        let here = super::count(&mut admin, "SELECT count(*) FROM app.tenants WHERE archived_at IS NULL").await;
+        let here = usize::try_from(here).expect("few");
+        let operator = id(super::ADMIN);
+        let mut tx = PlatformTx::begin_read(&world.db).await.expect("begin");
+        let (all, has_more) = tx.tenants_to_read(&operator, 500).await.expect("read");
+        assert_eq!((all.len(), has_more), (here, false));
+        assert_eq!(all.iter().collect::<std::collections::BTreeSet<_>>().len(), here, "each once");
+        let (some, has_more) = tx.tenants_to_read(&operator, here).await.expect("read");
+        assert_eq!((some.len(), has_more), (here, false));
+        let (some, has_more) = tx.tenants_to_read(&operator, 210).await.expect("read");
+        assert_eq!((&some[..], has_more), (&all[..210], true));
+        let refused = tx.tenants_to_read(&new_id(4), 5).await.expect_err("nobody");
+        assert_eq!(refused.kind(), ErrorKind::Denied);
+        drop(tx);
+        let _ = admin.close().await;
+        world.stop().await;
+    });
+}

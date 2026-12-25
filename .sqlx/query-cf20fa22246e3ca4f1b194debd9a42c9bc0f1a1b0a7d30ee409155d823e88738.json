@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH offered AS (\n                   SELECT d.id AS device_id, d.ring, u.place, (u.item ->> 'update_id')::uuid AS update_id,\n                          (u.item ->> 'revision')::integer AS revision, u.item ->> 'decision' AS decision,\n                          coalesce((u.item #>> '{evidence,at_ms}')::bigint, -1) AS released_ms\n                   FROM app.devices AS d\n                   JOIN app.device_patch_reports AS r ON r.tenant_id = d.tenant_id AND r.device_id = d.id\n                   CROSS JOIN LATERAL jsonb_array_elements(r.report #> '{snapshot,updates}')\n                       WITH ORDINALITY AS u (item, place)\n                   WHERE d.tenant_id = $1 AND d.revoked_at IS NULL AND d.agent_removed_at IS NULL\n               ), counted AS (\n                   SELECT update_id, revision,\n                          count(*) FILTER (WHERE ring = 'canary') AS canary,\n                          count(*) FILTER (WHERE ring = 'standard') AS standard,\n                          count(*) FILTER (WHERE ring = 'critical') AS critical,\n                          (array_agg(released_ms ORDER BY device_id))[1] AS released_ms,\n                          (array_agg(device_id ORDER BY device_id))[1] AS device_id,\n                          (array_agg(place ORDER BY device_id))[1] AS place,\n                          array_agg(decision) AS decisions\n                   FROM offered\n                   GROUP BY update_id, revision\n               ), page AS (\n                   SELECT * FROM counted\n                   WHERE $2::bigint IS NULL OR released_ms < $2\n                      OR (released_ms = $2 AND (update_id, revision) > ($3::uuid, $4::integer))\n                   ORDER BY released_ms DESC, update_id, revision\n                   LIMIT $5\n               )\n               SELECT p.update_id AS \"update_id!\", p.revision AS \"revision!\", p.released_ms AS \"released_ms!\",\n                      p.canary AS \"canary!\", p.standard AS \"standard!\", p.critical AS \"critical!\",\n                      (r.report #> '{snapshot,updates}' -> (p.place::integer - 1))::text AS \"item!\",\n                      (SELECT coalesce(jsonb_object_agg(n.decision, n.devices), '{}'::jsonb)::text\n                       FROM (SELECT decision, count(*) AS devices FROM unnest(p.decisions) AS decision\n                             WHERE decision IS NOT NULL GROUP BY decision) AS n) AS \"decisions!\"\n               FROM page AS p\n               JOIN app.device_patch_reports AS r ON r.tenant_id = $1 AND r.device_id = p.device_id\n               ORDER BY p.released_ms DESC, p.update_id, p.revision",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "update_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "revision!",
+        "type_info": "Int4",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "released_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "canary!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "standard!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "critical!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "item!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "decisions!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "cf20fa22246e3ca4f1b194debd9a42c9bc0f1a1b0a7d30ee409155d823e88738"
+}

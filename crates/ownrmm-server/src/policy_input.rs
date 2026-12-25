@@ -13,8 +13,8 @@ use ownrmm_policy::{
 use ownrmm_proto::api::{ApiPolicyTarget, DeviceRing, WindowsUpdateWarning};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::policy::{
-    DEFENDER_FAMILY, DecisionSource, DefenderPolicyDocument, ProvenanceSource, ScalarOverride, UpdateDecision,
-    UpdateKey, WINDOWS_UPDATE_FAMILY, WindowsUpdatePolicyDocument,
+    DEFENDER_FAMILY, DecisionSource, DefenderPolicyDocument, PolicyLevel, ProvenanceSource, ScalarOverride,
+    UpdateDecision, UpdateKey, WINDOWS_UPDATE_FAMILY, WindowsUpdatePolicyDocument,
 };
 
 use crate::policy_change::map_warning;
@@ -248,7 +248,23 @@ fn stands_alone(family: &str) -> bool {
     family == WINDOWS_UPDATE_FAMILY
 }
 
+/// Puts a decision among those of one target, in the place of the one about the same key.
+fn put_decision(decisions: &mut Vec<Made>, decision: &StoredDecision) {
+    decisions.retain(|made| made.key != decision.key);
+    decisions.push(Made::of(decision));
+}
+
 impl GlobalLevel {
+    /// Puts a decision of the `global` level into force.
+    pub(crate) fn decide(&mut self, decision: &StoredDecision) {
+        put_decision(&mut self.decisions, decision);
+    }
+
+    /// Ends one.
+    pub(crate) fn withdraw(&mut self, id: &Id) {
+        self.decisions.retain(|made| made.id != *id);
+    }
+
     pub(crate) fn read(rows: &GlobalPolicies) -> Result<Self, Unreadable> {
         let mut level = Self {
             global_policy_version: rows.global_policy_version,
@@ -352,6 +368,47 @@ impl TenantLevels {
         self.tags.insert(tag.clone(), priority);
     }
 
+    /// Puts a decision into force, in the place of the one about the same key that is there (`WU-124`).
+    pub(crate) fn decide(&mut self, target: &PolicyTarget, decision: &StoredDecision) {
+        put_decision(self.decisions.entry(target_of(target)).or_default(), decision);
+    }
+
+    /// Ends a decision.
+    pub(crate) fn withdraw(&mut self, target: &PolicyTarget, id: &Id) {
+        let target = target_of(target);
+        if let Some(made) = self.decisions.get_mut(&target) {
+            made.retain(|made| made.id != *id);
+            // A target without a decision is no place where one is set (`WU-126`, `MT-186`, item 4).
+            if made.is_empty() {
+                self.decisions.remove(&target);
+            }
+        }
+    }
+
+    /// The decisions about `key` that a spot has, each with where it was made, from the widest on. `below` leaves out that
+    /// target and every narrower one: what is left is what a decision there meets (`WU-96`, `WU-123`).
+    pub(crate) fn heard(
+        &self,
+        global: &GlobalLevel,
+        spot: &Spot,
+        key: &UpdateKey,
+        below: Option<&PolicyTarget>,
+    ) -> Vec<DecisionLayer> {
+        let place = |level: PolicyLevel, tag: Option<i32>| (level, tag.unwrap_or(0));
+        let limit = below.map(|target| match target {
+            PolicyTarget::Tenant => place(PolicyLevel::Tenant, None),
+            PolicyTarget::Site(_) => place(PolicyLevel::Site, None),
+            PolicyTarget::Ring(_) => place(PolicyLevel::Ring, None),
+            PolicyTarget::Tag(tag) => place(PolicyLevel::Tag, self.tags.get(tag).copied()),
+            PolicyTarget::Device(_) => place(PolicyLevel::Device, None),
+        });
+        let decisions = self.decisions_at(global, &self.levels(spot));
+        let mut heard: Vec<_> = decisions.into_iter().filter(|made| made.key == *key).collect();
+        heard.retain(|made| limit.is_none_or(|limit| place(made.source.level, made.source.tag_priority) < limit));
+        heard.sort_by_key(|made| place(made.source.level, made.source.tag_priority));
+        heard
+    }
+
     /// Removes a tag with every assignment and decision that is there.
     pub(crate) fn remove_tag(&mut self, tag: &Id) {
         let target = ApiPolicyTarget::Tag { tag_id: tag.clone() };
@@ -416,6 +473,18 @@ impl TenantLevels {
         levels
     }
 
+    fn decisions_at(&self, global: &GlobalLevel, levels: &[Level]) -> Vec<DecisionLayer> {
+        let mut decisions = Vec::new();
+        for level in levels {
+            let made = match level.target() {
+                None => Some(&global.decisions),
+                Some(target) => self.decisions.get(&target),
+            };
+            decisions.extend(made.into_iter().flatten().map(|made| made.at(level)));
+        }
+        decisions
+    }
+
     /// Everything that the policy at a spot is compiled from.
     pub(crate) fn input(&self, global: &GlobalLevel, spot: &Spot) -> Input {
         fn layers<D: Clone>(levels: &[Level], global: Option<&Named<D>>, own: &Family<D>) -> Vec<PolicyLayer<D>> {
@@ -427,14 +496,7 @@ impl TenantLevels {
             found.map(|(source, policy)| PolicyLayer { source, document: policy.document.clone() }).collect()
         }
         let levels = self.levels(spot);
-        let mut decisions = Vec::new();
-        for level in &levels {
-            let made = match level.target() {
-                None => Some(&global.decisions),
-                Some(target) => self.decisions.get(&target),
-            };
-            decisions.extend(made.into_iter().flatten().map(|made| made.at(level)));
-        }
+        let decisions = self.decisions_at(global, &levels);
         let assigned = levels.iter().filter_map(|level| self.updates.assigned.get(&level.target()?));
         let unreadable = assigned.filter(|id| self.updates.unreadable.contains(*id)).chain(&global.unreadable);
         let unreadable = unreadable.cloned().collect();

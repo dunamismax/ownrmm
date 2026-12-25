@@ -31,8 +31,11 @@ use crate::state::{Bounds, Shared};
 pub(crate) enum Kind {
     /// A Defender policy or its assignment. `PR-92` bounds it, and `WU-126` only for a device whose agent takes both families.
     Defender,
-    /// A policy about Windows updates or its assignment.
+    /// A policy about Windows updates or its assignment, or a decision that is made.
     Updates,
+    /// A decision that is withdrawn. No bound refuses that (`WU-126`): it can uncover approvals that a hold had hidden, and a
+    /// device whose policy gets too long by it keeps the one it has.
+    Withdrawal,
     /// A device's place, or a tag. Both can change every family.
     Place,
 }
@@ -232,10 +235,17 @@ impl Judge<'_> {
             }
         }
         // WU-126: what makes a bound worse is refused, and nothing else.
-        // How much an unreadable policy took is not known, and replacing it must be possible.
-        if (self.change.kind != Kind::Defender || takes_updates) && is_readable {
+        let is_bounded = match self.change.kind {
+            Kind::Defender => takes_updates,
+            Kind::Updates | Kind::Place => true,
+            Kind::Withdrawal => false,
+        };
+        if is_bounded {
             let room = |input: &DeviceInput| input.room(self.builtins).map_err(map_compile_err);
-            if room(old)?.is_overrun_by(room(new)?) {
+            let (old, new) = (room(old)?, room(new)?);
+            // How many bytes an unreadable policy took is not known, and replacing it must be possible. The keys are counted
+            // without any policy.
+            if old.has_too_many_keys(new) || (is_readable && old.is_overrun_by(new)) {
                 return Err(Refusal::Conflict);
             }
         }
@@ -284,12 +294,18 @@ impl Judge<'_> {
         let hash = |input| -> Result<Option<Sha256Hex>, Refusal> {
             Ok(self.shown(input, &device.policy_schemas)?.map(|policy| policy.sha256))
         };
-        let changes = self.change.is_preview && before != after && hash(before)? != hash(after)?;
+        // One that keeps what it has is sent nothing.
+        let changes = self.change.is_preview
+            && before != after
+            && match hash(after)? {
+                Some(after) => hash(before)? != Some(after),
+                None => false,
+            };
         Ok(Class { effect, changes, delivery })
     }
 
     /// What a device is to be sent. It keeps what it has if it could not be compiled before either: the change does not make
-    /// that worse (`WU-126`, `MT-123`, `MT-186`, item 8).
+    /// that worse (`WU-126`, `MT-123`, `MT-186`, item 8). Only a withdrawal may leave it so.
     fn delivery(
         &self,
         before: &Input,
@@ -298,7 +314,9 @@ impl Judge<'_> {
     ) -> Result<DeliveryCompile, Refusal> {
         let device_id = device.device_id.clone();
         let Some((compiled, unsupported_families)) = self.compiled(after, &device.policy_schemas)? else {
-            if self.compiled(before, &device.policy_schemas)?.is_some() {
+            let is_worse =
+                self.change.kind != Kind::Withdrawal && self.compiled(before, &device.policy_schemas)?.is_some();
+            if is_worse {
                 return Err(Refusal::Conflict);
             }
             return Ok(DeliveryCompile { device_id, document: Document::Kept, unsupported_families: Vec::new() });

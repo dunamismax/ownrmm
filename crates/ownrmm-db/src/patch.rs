@@ -93,7 +93,7 @@ fn stored_form(report: &PatchReport) -> Result<String, Error> {
     String::from_utf8(json::to_canonical(&Value::Object(members))).map_err(|_| invalid("patch.report is not UTF-8"))
 }
 
-fn read_stored(text: &str) -> Result<PatchReport, Error> {
+pub(crate) fn read_stored(text: &str) -> Result<PatchReport, Error> {
     let value = json::parse(text.as_bytes(), MAX_STORED_REPORT_BYTES)
         .map_err(|_| invalid("a stored patch report does not parse"))?;
     let Value::Object(mut members) = value else { return Err(invalid("a stored patch report is not an object")) };

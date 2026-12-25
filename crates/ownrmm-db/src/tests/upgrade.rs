@@ -27,13 +27,16 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
         let versions = migration_versions();
         assert_eq!(
             versions,
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+                29
+            ],
             "update test if a new migration is added"
         );
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=27) stepping forward to 28.
-        for start_version in 0..=27i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=28) stepping forward to 29.
+        for start_version in 0..=28i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();
@@ -167,13 +170,16 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             }
             admin.close().await.expect("close admin");
 
-            // Before upgrading to current (10), candidate readiness MUST fail cleanly!
+            // Before upgrading, candidate readiness MUST fail cleanly. Migration 29 is no part of it: a server works without
+            // it, and where PostgreSQL has no `lz4` it leaves nothing to look for.
             let db = crate::Db::connect(&web_url, 1).await.expect("connect web");
-            let pre_err = db
-                .check_candidate_readiness(&keys)
-                .await
-                .expect_err("candidate readiness must fail on schema older than 11");
-            assert_eq!(pre_err.kind(), ErrorKind::Invalid, "start_version={start_version}: {pre_err}");
+            let before = db.check_candidate_readiness(&keys).await;
+            if start_version < 28 {
+                let pre_err = before.expect_err("candidate readiness must fail on a schema older than 28");
+                assert_eq!(pre_err.kind(), ErrorKind::Invalid, "start_version={start_version}: {pre_err}");
+            } else {
+                before.expect("a server needs nothing of migration 29");
+            }
 
             // Migrate forward to current (10), then run again (idempotent no-op).
             migrate_with_lock_timeout(&mig_url, Duration::from_secs(5))
@@ -246,6 +252,56 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             db.close().await;
             database.destroy().await;
         }
+    });
+}
+
+/// How `app.compiled_policies.document` is compressed: `l` for `lz4`, nothing for the server's default.
+async fn compression_of_policies(connection: &mut sqlx::PgConnection) -> String {
+    sqlx::query_scalar(
+        "SELECT attcompression::text FROM pg_attribute
+         WHERE attrelid = 'app.compiled_policies'::regclass AND attname = 'document'",
+    )
+    .fetch_one(connection)
+    .await
+    .expect("the column")
+}
+
+/// Migration 29 (`P3.2b3`): policies are compressed with `lz4` where PostgreSQL has it. Where it was built without, that one
+/// answer changes nothing and stops nothing, and every other error still fails the migration.
+#[test]
+fn tm_56_migration_0029_uses_lz4_and_goes_on_without_it() {
+    const STATEMENT: &str = "ALTER TABLE app.compiled_policies ALTER COLUMN document SET COMPRESSION lz4;";
+    const MIGRATION: &str = include_str!("../../migrations/0029_policy_compression.sql");
+    run(async {
+        let Some(database) = TestDatabase::create_unmigrated().await else { return };
+        let url = database.migration_url();
+        migrate_up_to(&url, 28, Duration::from_secs(5)).await.expect("to 28");
+        let mut owner = database.connect_as_superuser(true).await;
+        let has_lz4: bool = sqlx::query_scalar(
+            "SELECT 'lz4' = ANY(enumvals) FROM pg_settings WHERE name = 'default_toast_compression'",
+        )
+        .fetch_one(&mut owner)
+        .await
+        .expect("what this server can do");
+
+        // A server without it answers `0A000` (`NO_LZ4_SUPPORT` in PostgreSQL's `toast_compression.c`). None is at hand, so
+        // the statement is replaced by that answer. What catches it is the migration's own text.
+        let answering = |state: &str| {
+            assert_eq!(MIGRATION.matches(STATEMENT).count(), 1);
+            let answer = format!("RAISE EXCEPTION 'compression method lz4 not supported' USING ERRCODE = '{state}';");
+            MIGRATION.replace(STATEMENT, &answer)
+        };
+        owner.execute(AssertSqlSafe(answering("0A000"))).await.expect("a server without lz4 goes on");
+        assert_eq!(compression_of_policies(&mut owner).await, "", "and the column is as it was");
+        for state in ["55P03", "42501", "42703", "22023"] {
+            let failed = owner.execute(AssertSqlSafe(answering(state))).await.expect_err("any other error stops it");
+            assert_eq!(failed.as_database_error().and_then(|e| e.code()).as_deref(), Some(state));
+        }
+
+        migrate_with_lock_timeout(&url, Duration::from_secs(5)).await.expect("to the current version");
+        assert_eq!(compression_of_policies(&mut owner).await, if has_lz4 { "l" } else { "" });
+        owner.close().await.expect("close");
+        database.destroy().await;
     });
 }
 

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id, d.site_id, d.ring, d.policy_schemas::text AS \"policy_schemas_json!\"\n               FROM app.devices AS d\n               WHERE d.tenant_id = $1\n                 AND d.revoked_at IS NULL\n                 AND (\n                     $2::boolean\n                     OR d.site_id = ANY($3::uuid[])\n                     OR d.ring = ANY($4::text[])\n                     OR d.id = ANY($5::uuid[])\n                     OR EXISTS (\n                         SELECT 1 FROM app.device_tags AS dt\n                         WHERE dt.tenant_id = d.tenant_id\n                           AND dt.device_id = d.id\n                           AND dt.tag_id = ANY($6::uuid[])\n                     )\n                 )\n               ORDER BY d.id ASC",
+  "query": "SELECT d.id, d.site_id, d.ring, d.policy_schemas::text AS \"policy_schemas_json!\"\n               FROM app.devices AS d\n               WHERE d.tenant_id = $1\n                 AND d.revoked_at IS NULL\n                 AND d.agent_removed_at IS NULL\n                 AND (\n                     $2::boolean\n                     OR d.site_id = ANY($3::uuid[])\n                     OR d.ring = ANY($4::text[])\n                     OR d.id = ANY($5::uuid[])\n                     OR EXISTS (\n                         SELECT 1 FROM app.device_tags AS dt\n                         WHERE dt.tenant_id = d.tenant_id\n                           AND dt.device_id = d.id\n                           AND dt.tag_id = ANY($6::uuid[])\n                     )\n                 )\n               ORDER BY d.id ASC\n               FOR NO KEY UPDATE OF d",
   "describe": {
     "columns": [
       {
@@ -60,5 +60,5 @@
       null
     ]
   },
-  "hash": "5b603c135cd9d2cc5c273e8abcb800d53917dc8576d54e87a2f3b876c7a17e51"
+  "hash": "50d4ceb0c9535debfad24874a668c80cab8927d57404252d6745c4c78760fc53"
 }

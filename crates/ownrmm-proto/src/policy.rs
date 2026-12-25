@@ -194,7 +194,9 @@ impl fmt::Display for SchemaVersion {
 }
 
 /// One level of the policy cascade, ordered from widest (`Builtin`) to narrowest (`Device`) (`MT-50`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
 pub enum PolicyLevel {
     /// Rank 0: family spec hardened defaults.
     Builtin,

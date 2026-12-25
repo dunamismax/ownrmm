@@ -860,7 +860,7 @@ impl PlatformTx {
             .collect()
     }
 
-    async fn global_version(&mut self) -> Result<u64, Error> {
+    pub(crate) async fn global_version(&mut self) -> Result<u64, Error> {
         let version = sqlx::query_scalar!("SELECT global_policy_version FROM app.platform_state WHERE singleton")
             .fetch_one(&mut *self.tx)
             .await?;

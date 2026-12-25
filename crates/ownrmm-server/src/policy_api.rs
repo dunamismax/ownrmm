@@ -263,7 +263,7 @@ fn check_optional_revisions(
 
 /// Enforces `MT-121.3` fail-closed exact built-in version match on every operator compile, preview, and
 /// weakening-judgement path (`503 unavailable` when `db_builtin_version != server.builtins.version`).
-fn check_builtin_version(state: &Shared, db_builtin_version: u64) -> Result<(), Refusal> {
+pub(crate) fn check_builtin_version(state: &Shared, db_builtin_version: u64) -> Result<(), Refusal> {
     if db_builtin_version == state.builtins.version {
         return Ok(());
     }
@@ -289,7 +289,7 @@ fn check_builtin_version(state: &Shared, db_builtin_version: u64) -> Result<(), 
 }
 
 /// Reads the `global` level of every family (`MT-117`, item 3).
-async fn load_global(tx: &mut ownrmm_db::TenantTx, state: &Shared) -> Result<GlobalLevel, Refusal> {
+pub(crate) async fn load_global(tx: &mut ownrmm_db::TenantTx, state: &Shared) -> Result<GlobalLevel, Refusal> {
     let rows = tx.load_global_policies(&POLICY_FAMILIES).await.map_err(|error| database_refusal(state, &error))?;
     check_builtin_version(state, rows.builtin_policy_version)?;
     GlobalLevel::read(&rows).map_err(|Unreadable| Refusal::Internal)
@@ -301,7 +301,7 @@ fn targets_of_tag(levels: &TenantLevels, tag_id: &Id) -> Vec<PolicyTarget> {
     if levels.has_any_at(&target) { vec![target] } else { Vec::new() }
 }
 
-fn read_levels(tenant_id: &Id, rows: &TenantPolicies) -> Result<TenantLevels, Refusal> {
+pub(crate) fn read_levels(tenant_id: &Id, rows: &TenantPolicies) -> Result<TenantLevels, Refusal> {
     TenantLevels::read(tenant_id, rows).map_err(|Unreadable| Refusal::Internal)
 }
 
@@ -311,7 +311,7 @@ fn targets_of(rows: &TenantPolicies, policy_id: &Id) -> Vec<PolicyTarget> {
 }
 
 /// The active devices at `targets`, with the tags of each. A commit locks them (`MT-119`), and a preview only reads.
-async fn reached(
+pub(crate) async fn reached(
     tx: &mut ownrmm_db::TenantTx,
     targets: &[PolicyTarget],
     is_preview: bool,
@@ -333,7 +333,7 @@ fn facts_of(condition: Condition, holds: bool) -> Facts {
     if holds { Facts::none().holds(condition) } else { Facts::none().rules_out(condition) }
 }
 
-async fn persist_delivery_compiles(
+pub(crate) async fn persist_delivery_compiles(
     tx: &mut ownrmm_db::TenantTx,
     compiles: Vec<DeliveryCompile>,
     global: &GlobalLevel,
@@ -382,7 +382,7 @@ async fn persist_delivery_compiles(
     Ok((compiled_count, changed_devices, last_saved))
 }
 
-fn wake_devices(channels: &crate::registry::ChannelRegistry, devices: &[Id]) {
+pub(crate) fn wake_devices(channels: &crate::registry::ChannelRegistry, devices: &[Id]) {
     for device_id in devices {
         channels.wake_policy(device_id);
     }

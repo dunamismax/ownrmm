@@ -8,6 +8,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::encoding::{Id, Sha256Hex, require};
 use crate::error::DecodeError;
 use crate::inventory::InventoryTimeSource;
@@ -67,12 +69,13 @@ pub const fn snapshot_stale_after_ms(scan_interval_hours: u32) -> u64 {
     (scan_interval_hours as u64) * 7_920_000
 }
 
-/// An enumeration with one name for each value, the same on the wire and in the database.
+/// An enumeration with one name for each value, the same on the wire, in the database and for the console.
 macro_rules! names {
     ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident = $text:literal,)+ }) => {
         $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub enum $name { $($(#[$vmeta])* $variant,)+ }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+        pub enum $name { $($(#[$vmeta])* #[serde(rename = $text)] $variant,)+ }
 
         impl $name {
             /// Every value, in the order of the specification.
@@ -1680,6 +1683,15 @@ fn write_snapshot(snapshot: &PatchSnapshot) -> Result<Value, DecodeError> {
     }
     out.list("updates", &snapshot.updates, write_update)?;
     Ok(out.done())
+}
+
+/// Reads one update of a snapshot, as [`PatchReport::to_value`] wrote it.
+///
+/// # Errors
+///
+/// [`DecodeError`] if a member is missing or malformed.
+pub fn read_offered_update(value: Value) -> Result<OfferedUpdate, DecodeError> {
+    read_update(value)
 }
 
 fn read_update(value: Value) -> Result<OfferedUpdate, DecodeError> {

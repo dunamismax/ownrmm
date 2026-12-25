@@ -738,6 +738,25 @@ impl Cleared {
         Ok(Reading { tx, role, tenant_archived: false })
     }
 
+    /// [`Cleared::tenant_read`] in one tenant, for a route of the platform that looks at one after another (`WU-125`). The
+    /// operator is judged again on each snapshot. `None` for a tenant that is gone or archived by now.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cleared::tenant_read`].
+    pub(crate) async fn read_in(&self, state: &Shared, tenant: &Id) -> Result<Option<TenantTx>, Refusal> {
+        let scope = TenantScope::for_operator(&state.db, &self.signed.session.operator.id, tenant)
+            .await
+            .map_err(|error| database_refusal(state, &error))?;
+        let Some(scope) = scope else {
+            // The tenant is gone, or the operator may no longer look at every tenant. That is said, and not passed over.
+            self.platform_read(state).await?;
+            return Ok(None);
+        };
+        let reading = Self { scope: Some(scope), ..self.clone() }.tenant_read(state).await?;
+        Ok((!reading.tenant_archived).then_some(reading.tx))
+    }
+
     /// Begins a transaction that only reads inside the tenant the path named, on one snapshot, and judges
     /// the request on that snapshot: the session, the tenant and the role are read as of the moment the
     /// rest is read.

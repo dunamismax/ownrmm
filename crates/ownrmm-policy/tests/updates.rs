@@ -1029,3 +1029,27 @@ fn wu_126_global_decisions_add_a_bounded_number_of_bytes_whatever_a_tenant_has_d
     let entry = &compiled.update_decisions["kb:1"];
     assert_eq!((entry.merged.refused.len(), entry.merged.source.level), (0, PolicyLevel::Global));
 }
+
+/// `WU-25`: a snapshot is current while its receipt and its observation are both younger than two missed scans, and stale at
+/// equality. A time that the device's own clock gave, or that lies more than five minutes ahead, says nothing.
+#[test]
+fn wu_25_a_snapshot_is_current_until_two_scans_were_missed() {
+    use ownrmm_policy::is_snapshot_current;
+    use ownrmm_proto::inventory::InventoryTimeSource::{DeviceWallClock, ServerEstimate};
+    use ownrmm_proto::patch::Moment;
+    const LIMIT: u64 = 22 * 7_920_000;
+    let now = 1_800_000_000_000;
+    let current = |observed: u64, received: u64| {
+        is_snapshot_current(Moment { at_ms: observed, time_source: ServerEstimate }, received, now, 22)
+    };
+    assert!(current(now, now));
+    assert!(current(now - LIMIT + 1, now - LIMIT + 1));
+    assert!(!current(now - LIMIT, now), "observed too long ago");
+    assert!(!current(now - LIMIT, now - LIMIT), "at equality");
+    assert!(!current(now - LIMIT + 1, now - LIMIT), "received too long ago");
+    assert!(current(now + 300_000, now) && !current(now + 300_001, now));
+    assert!(current(now - 1, now - 300_001) && !current(now, now - 300_001), "observed after it was received");
+    let own = Moment { at_ms: now, time_source: DeviceWallClock };
+    assert!(!is_snapshot_current(own, now, now, 22));
+    assert!(is_snapshot_current(Moment { at_ms: now, time_source: ServerEstimate }, now, now, 1));
+}

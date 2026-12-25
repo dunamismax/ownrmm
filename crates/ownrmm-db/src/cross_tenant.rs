@@ -742,6 +742,20 @@ impl PlatformTx {
         Ok(())
     }
 
+    /// Records the use of a view that reads through each tenant's own scope afterwards (`MT-94`).
+    pub(crate) async fn note_view(
+        &mut self,
+        view: &SuperAdminView,
+        name: &'static str,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let session = convert::uuid(&view.session)?;
+        self.held.require_exclusive(Place::Operator, convert::uuid(&view.operator)?)?;
+        self.held.require_exclusive(Place::Session, session)?;
+        self.held.take(Place::SaViewUse, session, Hold::Exclusive)?;
+        self.note_view_use(view, name, now_ms).await
+    }
+
     /// MT-44, MT-95, MT-103, MT-105: every tenant with its counts, ordered `(name ASC, id ASC)`, after the
     /// tenant `after` names (UUID cursor; unknown UUID returns empty), at most 200 at a time.
     ///

@@ -3671,6 +3671,812 @@ kept_devices: number,
  */
 changed_devices: number, };
 
+export type PolicyLevel = "builtin" | "global" | "tenant" | "site" | "ring" | "tag" | "device";
+
+export type AttentionReason = "licence_terms" | "user_input" | "hidden_locally" | "repeated_failure" | "low_disk";
+
+export type Classification = "application" | "connectors" | "critical_updates" | "definition_updates" | "developer_kits" | "feature_packs" | "guidance" | "security_updates" | "service_packs" | "tools" | "update_rollups" | "updates" | "upgrades" | "unknown";
+
+export type EvidenceKind = "published" | "server_deployed";
+
+export type IncompleteReason = "cut" | "paused" | "restart" | "source" | "unreadable";
+
+export type PatchDecision = "eligible" | "excluded" | "held" | "declined" | "superseded" | "awaiting_approval" | "release_unknown" | "waiting";
+
+export type PatchSeverity = "critical" | "important" | "moderate" | "low";
+
+export type ScanResult = "succeeded" | "incomplete" | "failed" | "aborted" | "timed_out";
+
+export type ScanTrigger = "schedule" | "startup" | "request" | "window" | "verify" | "retry";
+
+export type SourceKind = "windows_update" | "microsoft_update" | "wsus" | "other" | "unknown";
+
+export type UpdateDecisionKind = "approve" | "hold" | "decline";
+
+export type UpdateDecisionEnd = "withdrawn" | "replaced" | "target_deleted";
+
+export type UpdateOuterEffect = "widens" | "narrows" | "same";
+
+export type UpdateDecisionInfo = { 
+/**
+ * The decision. Another one for the same key never has this identifier.
+ */
+id: string, 
+/**
+ * `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+ */
+key: string, 
+/**
+ * The devices it is for, or `null` for every tenant.
+ */
+target: ApiPolicyTarget | null, 
+/**
+ * What it says.
+ */
+decision: UpdateDecisionKind, 
+/**
+ * The last revision that an approval of an identifier covers.
+ */
+through_revision: number | null, 
+/**
+ * The last release that an approval of a KB number covers.
+ */
+released_through_ms: number | null, 
+/**
+ * Whether it binds narrower levels (`MT-56`).
+ */
+locked: boolean, 
+/**
+ * Why, in an operator's words.
+ */
+reason: string, 
+/**
+ * One more than that of the decision whose place it took.
+ */
+version: number, 
+/**
+ * Who decided.
+ */
+decided_by: string, 
+/**
+ * When.
+ */
+decided_ms: number, };
+
+export type EndedUpdateDecisionInfo = { 
+/**
+ * The decision.
+ */
+id: string, 
+/**
+ * `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+ */
+key: string, 
+/**
+ * The level it was made at.
+ */
+level: PolicyLevel, 
+/**
+ * The site, tag or device by its identifier, or the ring by its name. `null` for a whole tenant and for all of them.
+ */
+target: string | null, 
+/**
+ * What it said.
+ */
+decision: UpdateDecisionKind, 
+/**
+ * The last revision that an approval of an identifier covers.
+ */
+through_revision: number | null, 
+/**
+ * The last release that an approval of a KB number covers.
+ */
+released_through_ms: number | null, 
+/**
+ * Whether it bound narrower levels.
+ */
+locked: boolean, 
+/**
+ * Why it was made.
+ */
+reason: string, 
+/**
+ * Its version.
+ */
+version: number, 
+/**
+ * Who decided.
+ */
+decided_by: string, 
+/**
+ * When.
+ */
+decided_ms: number, 
+/**
+ * How it ended.
+ */
+ended: UpdateDecisionEnd, 
+/**
+ * Who ended it.
+ */
+ended_by: string, 
+/**
+ * When.
+ */
+ended_ms: number, 
+/**
+ * Why it was withdrawn.
+ */
+ended_reason: string | null, };
+
+export type DecideUpdateRequest = { 
+/**
+ * `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+ */
+key: string, 
+/**
+ * The devices it is for.
+ */
+target: ApiPolicyTarget, 
+/**
+ * What it says.
+ */
+decision: UpdateDecisionKind, 
+/**
+ * For an approval of an identifier: one of the limits that the preview lists (`WU-121`). `null` otherwise.
+ */
+through_revision: number | null, 
+/**
+ * For an approval of a KB number: one of the limits that the preview lists. `null` otherwise.
+ */
+released_through_ms: number | null, 
+/**
+ * Whether it binds narrower levels (`WU-123`).
+ */
+locked: boolean, 
+/**
+ * Why: 1 to 500 characters.
+ */
+reason: string, 
+/**
+ * The tenant's `policy_revision` that the preview named (`WU-95`).
+ */
+base_tenant_revision: number, 
+/**
+ * The platform's global version that the preview named.
+ */
+base_global_version: number, };
+
+export type WithdrawUpdateDecisionRequest = { 
+/**
+ * Why: 1 to 500 characters.
+ */
+reason: string, 
+/**
+ * The tenant's `policy_revision` that the preview named (`WU-95`).
+ */
+base_tenant_revision: number, 
+/**
+ * The platform's global version that the preview named.
+ */
+base_global_version: number, };
+
+export type DecideGlobalUpdateRequest = { 
+/**
+ * `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+ */
+key: string, 
+/**
+ * What it says.
+ */
+decision: UpdateDecisionKind, 
+/**
+ * For an approval of an identifier: one of the limits that the preview lists (`WU-121`). `null` otherwise.
+ */
+through_revision: number | null, 
+/**
+ * For an approval of a KB number: one of the limits that the preview lists. `null` otherwise.
+ */
+released_through_ms: number | null, 
+/**
+ * Whether it binds narrower levels (`WU-123`).
+ */
+locked: boolean, 
+/**
+ * Why: 1 to 500 characters.
+ */
+reason: string, 
+/**
+ * The platform's global version that the preview named.
+ */
+base_global_version: number, };
+
+export type WithdrawGlobalUpdateDecisionRequest = { 
+/**
+ * Why: 1 to 500 characters.
+ */
+reason: string, 
+/**
+ * The platform's global version that the preview named.
+ */
+base_global_version: number, };
+
+export type PreviewUpdateDecisionRequest = { "kind": "decide", 
+/**
+ * `kb:<number>` or `update:<UpdateID>`.
+ */
+key: string, 
+/**
+ * The devices it is for.
+ */
+target: ApiPolicyTarget, 
+/**
+ * What it says.
+ */
+decision: UpdateDecisionKind, 
+/**
+ * The limit of an approval of an identifier. `null` asks for the one that most devices report (`WU-129`).
+ */
+through_revision: number | null, 
+/**
+ * The limit of an approval of a KB number. `null` asks for the one that most devices report.
+ */
+released_through_ms: number | null, 
+/**
+ * Whether it binds narrower levels.
+ */
+locked: boolean, } | { "kind": "withdraw", 
+/**
+ * The decision.
+ */
+decision_id: string, };
+
+export type PreviewGlobalUpdateDecisionRequest = { "kind": "decide", 
+/**
+ * `kb:<number>` or `update:<UpdateID>`.
+ */
+key: string, 
+/**
+ * What it says.
+ */
+decision: UpdateDecisionKind, 
+/**
+ * The limit of an approval of an identifier. `null` asks for the one that most devices report (`WU-129`).
+ */
+through_revision: number | null, 
+/**
+ * The limit of an approval of a KB number. `null` asks for the one that most devices report.
+ */
+released_through_ms: number | null, 
+/**
+ * Whether it binds narrower levels.
+ */
+locked: boolean, } | { "kind": "withdraw", 
+/**
+ * The decision.
+ */
+decision_id: string, };
+
+export type RingCounts = { 
+/**
+ * In the ring `canary`.
+ */
+canary: number, 
+/**
+ * In the ring `standard`.
+ */
+standard: number, 
+/**
+ * In the ring `critical`.
+ */
+critical: number, };
+
+export type ApprovalLimitInfo = { 
+/**
+ * This revision and earlier ones, for an identifier.
+ */
+through_revision: number | null, 
+/**
+ * Releases until this time, for a KB number.
+ */
+released_through_ms: number | null, 
+/**
+ * How many devices report exactly this.
+ */
+device_count: number, 
+/**
+ * How many of these get their updates from a WSUS server. Its date is later than the release (`WU-48`).
+ */
+wsus_device_count: number, };
+
+export type OfferedUpdateInfo = { 
+/**
+ * Its identifier, which all its revisions share.
+ */
+update_id: string, 
+/**
+ * Its revision.
+ */
+revision: number, 
+/**
+ * Its title. Plain text.
+ */
+title: string, 
+/**
+ * Its KB numbers.
+ */
+kbs: Array<number>, 
+/**
+ * Whether it has more numbers than fit.
+ */
+kbs_truncated: boolean, 
+/**
+ * What kind of update it is.
+ */
+classification: Classification, 
+/**
+ * Microsoft's rating, if it has one.
+ */
+severity: PatchSeverity | null, 
+/**
+ * Whether Windows calls it optional.
+ */
+optional: boolean, 
+/**
+ * Whether it is a beta.
+ */
+beta: boolean, 
+/**
+ * When it was released, as far as that is known.
+ */
+evidence: ReleaseEvidenceInfo | null, };
+
+export type ReleaseEvidenceInfo = { 
+/**
+ * What kind of date it is.
+ */
+kind: EvidenceKind, 
+/**
+ * The date.
+ */
+at_ms: number, };
+
+export type UpdateDecisionChange = { 
+/**
+ * The update.
+ */
+update: OfferedUpdateInfo, 
+/**
+ * What the policy says about it now.
+ */
+from: PatchDecision, 
+/**
+ * What it would say.
+ */
+to: PatchDecision, 
+/**
+ * On how many devices.
+ */
+device_count: number, };
+
+export type UpdateDecisionVoided = { 
+/**
+ * The level that holds the lock.
+ */
+level: PolicyLevel, 
+/**
+ * On how many devices.
+ */
+device_count: number, };
+
+export type UpdateDecisionEffect = { 
+/**
+ * Active devices that the decision is for.
+ */
+device_count: number, 
+/**
+ * These devices by ring.
+ */
+rings: RingCounts, 
+/**
+ * Those that never sent what they are offered.
+ */
+without_snapshot_count: number, 
+/**
+ * Those whose last snapshot is not current (`WU-25`).
+ */
+stale_snapshot_count: number, 
+/**
+ * Those whose policy or report the server cannot read, or whose policy is past a limit. The counts below leave them out.
+ */
+not_judged_count: number, 
+/**
+ * Those whose agent takes no policy for Windows updates, so that nothing is sent to them yet.
+ */
+unsupported_agent_count: number, 
+/**
+ * Those whose policy only observes, so that nothing installs there.
+ */
+observing_count: number, 
+/**
+ * Those that were offered an update that the key matches.
+ */
+offered_count: number, 
+/**
+ * The updates whose decision changes, those on the most devices first.
+ */
+changes: Array<UpdateDecisionChange>, 
+/**
+ * Whether there are more.
+ */
+changes_truncated: boolean, 
+/**
+ * Where a wider lock voids the decision, by level.
+ */
+voided: Array<UpdateDecisionVoided>, 
+/**
+ * For an approval: the limits that it can have, those that the most devices report first. With none it cannot be made.
+ */
+limits: Array<ApprovalLimitInfo>, 
+/**
+ * Whether there are more.
+ */
+limits_truncated: boolean, };
+
+export type UpdateDecisionPreviewResponse = { 
+/**
+ * To send back as `base_tenant_revision`.
+ */
+tenant_revision: number, 
+/**
+ * To send back as `base_global_version`.
+ */
+global_version: number, 
+/**
+ * The decision in force that would be withdrawn or replaced.
+ */
+decision: UpdateDecisionInfo | null, 
+/**
+ * Whether the same is in force already, so that a request changes nothing (`WU-124`).
+ */
+is_in_force: boolean, 
+/**
+ * The limit that was judged.
+ */
+through_revision: number | null, 
+/**
+ * The limit that was judged.
+ */
+released_through_ms: number | null, 
+/**
+ * What it does to what the wider levels say, or `null` if they say nothing (`WU-96`).
+ */
+outer_effect: UpdateOuterEffect | null, 
+/**
+ * The level whose lock voids it on every device it is for.
+ */
+refused_by: PolicyLevel | null, 
+/**
+ * What it does.
+ */
+effect: UpdateDecisionEffect, 
+/**
+ * Devices that would be sent another policy.
+ */
+changed_device_count: number, 
+/**
+ * Devices that would keep the policy they have for now (`MT-186`, item 8).
+ */
+kept_device_count: number, };
+
+export type GlobalUpdateDecisionPreviewResponse = { 
+/**
+ * To send back as `base_global_version`.
+ */
+global_version: number, 
+/**
+ * The decision in force that would be withdrawn or replaced.
+ */
+decision: UpdateDecisionInfo | null, 
+/**
+ * Whether the same is in force already.
+ */
+is_in_force: boolean, 
+/**
+ * The limit that was judged.
+ */
+through_revision: number | null, 
+/**
+ * The limit that was judged.
+ */
+released_through_ms: number | null, 
+/**
+ * What it does in the tenants that were read.
+ */
+effect: UpdateDecisionEffect, 
+/**
+ * How many tenants were read.
+ */
+tenant_count: number, 
+/**
+ * Whether there may be tenants or devices that were not read.
+ */
+has_more_tenants: boolean, };
+
+export type UpdateDecisionResponse = { 
+/**
+ * The decision that is in force.
+ */
+decision: UpdateDecisionInfo, 
+/**
+ * `false` if the same was in force already. Then nothing was written.
+ */
+changed: boolean, 
+/**
+ * The tenant's `policy_revision` now.
+ */
+tenant_revision: number, 
+/**
+ * What it does to what the wider levels say.
+ */
+outer_effect: UpdateOuterEffect | null, 
+/**
+ * The level whose lock voids it.
+ */
+refused_by: PolicyLevel | null, 
+/**
+ * Devices that were compiled again.
+ */
+compiled_devices: number, 
+/**
+ * Devices that miss this change for now (`MT-186`, item 8).
+ */
+kept_devices: number, 
+/**
+ * Devices that have another policy now.
+ */
+changed_devices: number, };
+
+export type UpdateDecisionWithdrawalResponse = { 
+/**
+ * The tenant's `policy_revision` now.
+ */
+tenant_revision: number, 
+/**
+ * What counts from now on, compared with what counted until now.
+ */
+outer_effect: UpdateOuterEffect | null, 
+/**
+ * Devices that were compiled again.
+ */
+compiled_devices: number, 
+/**
+ * Devices that miss this change for now.
+ */
+kept_devices: number, 
+/**
+ * Devices that have another policy now.
+ */
+changed_devices: number, };
+
+export type GlobalUpdateDecisionResponse = { 
+/**
+ * The decision that is in force.
+ */
+decision: UpdateDecisionInfo, 
+/**
+ * `false` if the same was in force already.
+ */
+changed: boolean, 
+/**
+ * The platform's global version now.
+ */
+global_version: number, };
+
+export type GlobalUpdateDecisionWithdrawalResponse = { 
+/**
+ * The platform's global version now.
+ */
+global_version: number, };
+
+export type CreateUpdateExceptionRequest = { 
+/**
+ * `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+ */
+key: string, 
+/**
+ * A device, a site or the whole tenant.
+ */
+target: ApiPolicyTarget, 
+/**
+ * Why the update was late or is absent: 1 to 500 characters.
+ */
+reason: string, };
+
+export type UpdateExceptionInfo = { 
+/**
+ * The exception.
+ */
+id: string, 
+/**
+ * `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+ */
+key: string, 
+/**
+ * `tenant`, `site` or `device`.
+ */
+level: PolicyLevel, 
+/**
+ * The site or the device, which may be gone. `null` for the whole tenant.
+ */
+target_id: string | null, 
+/**
+ * Why, in an operator's words.
+ */
+reason: string, 
+/**
+ * Who recorded it.
+ */
+recorded_by: string, 
+/**
+ * When.
+ */
+recorded_ms: number, };
+
+export type TenantUpdateInfo = { 
+/**
+ * The update, in the words of the device with the lowest identifier.
+ */
+update: OfferedUpdateInfo, 
+/**
+ * On how many devices, by ring.
+ */
+offered: RingCounts, 
+/**
+ * How many of these devices report each decision.
+ */
+decisions: { [key in PatchDecision]?: number }, };
+
+export type UpdateCause = { "kind": "never_installed" } | { "kind": "unknown_classification" } | { "kind": "unreadable" } | { "kind": "decision", 
+/**
+ * The key.
+ */
+key: string, 
+/**
+ * The level it was made at.
+ */
+level: PolicyLevel, 
+/**
+ * The decision.
+ */
+decision_id: string, } | { "kind": "replaced_by", 
+/**
+ * That update.
+ */
+update_id: string, } | { "kind": "setting", 
+/**
+ * Its name.
+ */
+setting: string, } | { "kind": "no_evidence" };
+
+export type DeviceUpdateInfo = { 
+/**
+ * The update.
+ */
+update: OfferedUpdateInfo, 
+/**
+ * What the device says about it.
+ */
+decision: PatchDecision, 
+/**
+ * When the ring's wait ends.
+ */
+eligible_at_ms: number | null, 
+/**
+ * What decided, or `null` if the server does not come to the device's answer (`WU-64`).
+ */
+cause: UpdateCause | null, 
+/**
+ * Why it needs a person.
+ */
+attention: AttentionReason | null, 
+/**
+ * Whether somebody hid it on the device.
+ */
+hidden: boolean, 
+/**
+ * Whether it is downloaded.
+ */
+downloaded: boolean, };
+
+export type DeviceSnapshotInfo = { 
+/**
+ * When the device saw it, by its own statement.
+ */
+observed_ms: number, 
+/**
+ * When the server first received it.
+ */
+received_ms: number, 
+/**
+ * Whether it is current.
+ */
+current: boolean, 
+/**
+ * Where the updates came from.
+ */
+source: SourceKind, 
+/**
+ * Why something can be missing.
+ */
+incomplete: Array<IncompleteReason>, 
+/**
+ * How many updates there were. The device sends at most 128.
+ */
+offered: number, 
+/**
+ * The updates.
+ */
+updates: Array<DeviceUpdateInfo>, };
+
+export type DeviceScanAttempt = { 
+/**
+ * Why it began.
+ */
+trigger: ScanTrigger, 
+/**
+ * When it ended.
+ */
+finished_ms: number, 
+/**
+ * What became of it.
+ */
+result: ScanResult, 
+/**
+ * Windows' own code, if it failed.
+ */
+hresult: number | null, };
+
+export type DeviceUpdateWindow = { 
+/**
+ * When it begins.
+ */
+start_ms: number, 
+/**
+ * When it ends.
+ */
+end_ms: number, };
+
+export type DeviceUpdatesResponse = { 
+/**
+ * The device.
+ */
+device_id: string, 
+/**
+ * Whether the device is active. Nothing is shown of one that is revoked or whose agent was removed.
+ */
+active: boolean, 
+/**
+ * Whether there is a report that this server cannot read. Nothing of it is shown.
+ */
+unreadable: boolean, 
+/**
+ * When the last report was received, or `null` if there is none.
+ */
+received_ms: number | null, 
+/**
+ * The last attempt to scan.
+ */
+attempt: DeviceScanAttempt | null, 
+/**
+ * What the device was offered last.
+ */
+snapshot: DeviceSnapshotInfo | null, 
+/**
+ * The next maintenance window.
+ */
+next_window: DeviceUpdateWindow | null, };
+
 export type TagInfo = { 
 /**
  * Tag identifier.

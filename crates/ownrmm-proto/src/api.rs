@@ -41,7 +41,11 @@ pub use crate::job::{
     is_valid_env_name,
 };
 use crate::limits::KIB;
-pub use crate::policy::ExclusionKind;
+pub use crate::patch::{
+    AttentionReason, Classification, EvidenceKind, IncompleteReason, PatchDecision, PatchSeverity, ScanResult,
+    ScanTrigger, SourceKind,
+};
+pub use crate::policy::{ExclusionKind, PolicyLevel};
 pub use crate::policy_report::{
     AntivirusRegistrationState, ComplianceState, DefenderReportObservation, DefenderRunningMode, PolicyOwner,
     RegisteredAntivirus, UnlistedExclusionBucket, UnlistedExclusionEntry,
@@ -3484,6 +3488,656 @@ pub struct PolicyAssignmentResponse {
     pub changed_devices: u64,
 }
 
+// ------------------------------------------- decisions on Windows updates (MT-181 to MT-189, WU-59 to WU-62, WU-95)
+
+/// The largest reason of a decision, a withdrawal or an exception, in characters (`WU-59`).
+pub const UPDATE_REASON_MAX_CHARS: usize = 500;
+
+/// Whether an operator may write this as a reason: 1 to 500 characters, not all of them white space, and no control
+/// character (`WU-59`, `MT-181`).
+#[must_use]
+pub fn is_update_reason(text: &str) -> bool {
+    text.chars().count() <= UPDATE_REASON_MAX_CHARS && !text.trim().is_empty() && !text.chars().any(char::is_control)
+}
+
+/// What an operator decides about an update (`WU-59`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateDecisionKind {
+    /// It may install without waiting, as far as the limit reaches.
+    Approve,
+    /// It must not install until this is withdrawn.
+    Hold,
+    /// It is not wanted.
+    Decline,
+}
+
+/// How a decision ended (`WU-124`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateDecisionEnd {
+    /// Somebody took it away.
+    Withdrawn,
+    /// Another one took its place.
+    Replaced,
+    /// Its tag was deleted.
+    TargetDeleted,
+}
+
+/// What a decision does to what the wider levels say about the same key (`WU-96`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateOuterEffect {
+    /// More may install.
+    Widens,
+    /// Less may install.
+    Narrows,
+    /// The same may install.
+    Same,
+}
+
+/// A decision on Windows updates that is in force (`MT-181`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UpdateDecisionInfo {
+    /// The decision. Another one for the same key never has this identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+    pub key: String,
+    /// The devices it is for, or `null` for every tenant.
+    pub target: Option<ApiPolicyTarget>,
+    /// What it says.
+    pub decision: UpdateDecisionKind,
+    /// The last revision that an approval of an identifier covers.
+    pub through_revision: Option<u32>,
+    /// The last release that an approval of a KB number covers.
+    pub released_through_ms: Option<u64>,
+    /// Whether it binds narrower levels (`MT-56`).
+    pub locked: bool,
+    /// Why, in an operator's words.
+    pub reason: String,
+    /// One more than that of the decision whose place it took.
+    pub version: u64,
+    /// Who decided.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub decided_by: Id,
+    /// When.
+    pub decided_ms: u64,
+}
+
+/// A decision that ended (`WU-124`). Its site, tag or device may be gone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct EndedUpdateDecisionInfo {
+    /// The decision.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+    pub key: String,
+    /// The level it was made at.
+    pub level: PolicyLevel,
+    /// The site, tag or device by its identifier, or the ring by its name. `null` for a whole tenant and for all of them.
+    pub target: Option<String>,
+    /// What it said.
+    pub decision: UpdateDecisionKind,
+    /// The last revision that an approval of an identifier covers.
+    pub through_revision: Option<u32>,
+    /// The last release that an approval of a KB number covers.
+    pub released_through_ms: Option<u64>,
+    /// Whether it bound narrower levels.
+    pub locked: bool,
+    /// Why it was made.
+    pub reason: String,
+    /// Its version.
+    pub version: u64,
+    /// Who decided.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub decided_by: Id,
+    /// When.
+    pub decided_ms: u64,
+    /// How it ended.
+    pub ended: UpdateDecisionEnd,
+    /// Who ended it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub ended_by: Id,
+    /// When.
+    pub ended_ms: u64,
+    /// Why it was withdrawn.
+    pub ended_reason: Option<String>,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/update-decisions` (`MT-183`, `MT-184`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct DecideUpdateRequest {
+    /// `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+    pub key: String,
+    /// The devices it is for.
+    pub target: ApiPolicyTarget,
+    /// What it says.
+    pub decision: UpdateDecisionKind,
+    /// For an approval of an identifier: one of the limits that the preview lists (`WU-121`). `null` otherwise.
+    #[serde(deserialize_with = "present")]
+    pub through_revision: Option<u32>,
+    /// For an approval of a KB number: one of the limits that the preview lists. `null` otherwise.
+    #[serde(deserialize_with = "present")]
+    pub released_through_ms: Option<u64>,
+    /// Whether it binds narrower levels (`WU-123`).
+    pub locked: bool,
+    /// Why: 1 to 500 characters.
+    pub reason: String,
+    /// The tenant's `policy_revision` that the preview named (`WU-95`).
+    pub base_tenant_revision: u64,
+    /// The platform's global version that the preview named.
+    pub base_global_version: u64,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/update-decisions/{decision_id}/withdraw` (`MT-183`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawUpdateDecisionRequest {
+    /// Why: 1 to 500 characters.
+    pub reason: String,
+    /// The tenant's `policy_revision` that the preview named (`WU-95`).
+    pub base_tenant_revision: u64,
+    /// The platform's global version that the preview named.
+    pub base_global_version: u64,
+}
+
+/// Request body for `POST /api/v1/update-decisions/global` (`MT-183`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct DecideGlobalUpdateRequest {
+    /// `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+    pub key: String,
+    /// What it says.
+    pub decision: UpdateDecisionKind,
+    /// For an approval of an identifier: one of the limits that the preview lists (`WU-121`). `null` otherwise.
+    #[serde(deserialize_with = "present")]
+    pub through_revision: Option<u32>,
+    /// For an approval of a KB number: one of the limits that the preview lists. `null` otherwise.
+    #[serde(deserialize_with = "present")]
+    pub released_through_ms: Option<u64>,
+    /// Whether it binds narrower levels (`WU-123`).
+    pub locked: bool,
+    /// Why: 1 to 500 characters.
+    pub reason: String,
+    /// The platform's global version that the preview named.
+    pub base_global_version: u64,
+}
+
+/// Request body for `POST /api/v1/update-decisions/global/{decision_id}/withdraw` (`MT-183`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawGlobalUpdateDecisionRequest {
+    /// Why: 1 to 500 characters.
+    pub reason: String,
+    /// The platform's global version that the preview named.
+    pub base_global_version: u64,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/update-decisions/preview` (`WU-95`, `WU-125`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PreviewUpdateDecisionRequest {
+    /// To decide.
+    Decide {
+        /// `kb:<number>` or `update:<UpdateID>`.
+        key: String,
+        /// The devices it is for.
+        target: ApiPolicyTarget,
+        /// What it says.
+        decision: UpdateDecisionKind,
+        /// The limit of an approval of an identifier. `null` asks for the one that most devices report (`WU-129`).
+        #[serde(deserialize_with = "present")]
+        through_revision: Option<u32>,
+        /// The limit of an approval of a KB number. `null` asks for the one that most devices report.
+        #[serde(deserialize_with = "present")]
+        released_through_ms: Option<u64>,
+        /// Whether it binds narrower levels.
+        locked: bool,
+    },
+    /// To withdraw a decision that is in force.
+    Withdraw {
+        /// The decision.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        decision_id: Id,
+    },
+}
+
+/// Request body for `POST /api/v1/update-decisions/global/preview` (`WU-95`, `WU-125`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PreviewGlobalUpdateDecisionRequest {
+    /// To decide.
+    Decide {
+        /// `kb:<number>` or `update:<UpdateID>`.
+        key: String,
+        /// What it says.
+        decision: UpdateDecisionKind,
+        /// The limit of an approval of an identifier. `null` asks for the one that most devices report (`WU-129`).
+        #[serde(deserialize_with = "present")]
+        through_revision: Option<u32>,
+        /// The limit of an approval of a KB number. `null` asks for the one that most devices report.
+        #[serde(deserialize_with = "present")]
+        released_through_ms: Option<u64>,
+        /// Whether it binds narrower levels.
+        locked: bool,
+    },
+    /// To withdraw a decision that is in force.
+    Withdraw {
+        /// The decision.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        decision_id: Id,
+    },
+}
+
+/// Devices by ring.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RingCounts {
+    /// In the ring `canary`.
+    pub canary: u64,
+    /// In the ring `standard`.
+    pub standard: u64,
+    /// In the ring `critical`.
+    pub critical: u64,
+}
+
+/// A limit that an approval can have, as devices report it (`WU-121`). A device can report anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ApprovalLimitInfo {
+    /// This revision and earlier ones, for an identifier.
+    pub through_revision: Option<u32>,
+    /// Releases until this time, for a KB number.
+    pub released_through_ms: Option<u64>,
+    /// How many devices report exactly this.
+    pub device_count: u64,
+    /// How many of these get their updates from a WSUS server. Its date is later than the release (`WU-48`).
+    pub wsus_device_count: u64,
+}
+
+/// One Windows update, as a device describes it. All text is the device's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct OfferedUpdateInfo {
+    /// Its identifier, which all its revisions share.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub update_id: Id,
+    /// Its revision.
+    pub revision: u32,
+    /// Its title. Plain text.
+    pub title: String,
+    /// Its KB numbers.
+    pub kbs: Vec<u32>,
+    /// Whether it has more numbers than fit.
+    pub kbs_truncated: bool,
+    /// What kind of update it is.
+    pub classification: Classification,
+    /// Microsoft's rating, if it has one.
+    pub severity: Option<PatchSeverity>,
+    /// Whether Windows calls it optional.
+    pub optional: bool,
+    /// Whether it is a beta.
+    pub beta: bool,
+    /// When it was released, as far as that is known.
+    pub evidence: Option<ReleaseEvidenceInfo>,
+}
+
+/// When an update was released (`WU-48`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ReleaseEvidenceInfo {
+    /// What kind of date it is.
+    pub kind: EvidenceKind,
+    /// The date.
+    pub at_ms: u64,
+}
+
+/// An update whose decision changes on some devices (`WU-125`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UpdateDecisionChange {
+    /// The update.
+    pub update: OfferedUpdateInfo,
+    /// What the policy says about it now.
+    pub from: PatchDecision,
+    /// What it would say.
+    pub to: PatchDecision,
+    /// On how many devices.
+    pub device_count: u64,
+}
+
+/// On how many devices a wider lock voids the decision (`WU-123`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UpdateDecisionVoided {
+    /// The level that holds the lock.
+    pub level: PolicyLevel,
+    /// On how many devices.
+    pub device_count: u64,
+}
+
+/// What a decision or its withdrawal does (`WU-125`). The server judges with its own time and each device's last snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UpdateDecisionEffect {
+    /// Active devices that the decision is for.
+    pub device_count: u64,
+    /// These devices by ring.
+    pub rings: RingCounts,
+    /// Those that never sent what they are offered.
+    pub without_snapshot_count: u64,
+    /// Those whose last snapshot is not current (`WU-25`).
+    pub stale_snapshot_count: u64,
+    /// Those whose policy or report the server cannot read, or whose policy is past a limit. The counts below leave them out.
+    pub not_judged_count: u64,
+    /// Those whose agent takes no policy for Windows updates, so that nothing is sent to them yet.
+    pub unsupported_agent_count: u64,
+    /// Those whose policy only observes, so that nothing installs there.
+    pub observing_count: u64,
+    /// Those that were offered an update that the key matches.
+    pub offered_count: u64,
+    /// The updates whose decision changes, those on the most devices first.
+    pub changes: Vec<UpdateDecisionChange>,
+    /// Whether there are more.
+    pub changes_truncated: bool,
+    /// Where a wider lock voids the decision, by level.
+    pub voided: Vec<UpdateDecisionVoided>,
+    /// For an approval: the limits that it can have, those that the most devices report first. With none it cannot be made.
+    pub limits: Vec<ApprovalLimitInfo>,
+    /// Whether there are more.
+    pub limits_truncated: bool,
+}
+
+/// Answer to `POST /api/v1/tenants/{tenant_id}/update-decisions/preview` (`WU-95`, `WU-125`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UpdateDecisionPreviewResponse {
+    /// To send back as `base_tenant_revision`.
+    pub tenant_revision: u64,
+    /// To send back as `base_global_version`.
+    pub global_version: u64,
+    /// The decision in force that would be withdrawn or replaced.
+    pub decision: Option<UpdateDecisionInfo>,
+    /// Whether the same is in force already, so that a request changes nothing (`WU-124`).
+    pub is_in_force: bool,
+    /// The limit that was judged.
+    pub through_revision: Option<u32>,
+    /// The limit that was judged.
+    pub released_through_ms: Option<u64>,
+    /// What it does to what the wider levels say, or `null` if they say nothing (`WU-96`).
+    pub outer_effect: Option<UpdateOuterEffect>,
+    /// The level whose lock voids it on every device it is for.
+    pub refused_by: Option<PolicyLevel>,
+    /// What it does.
+    pub effect: UpdateDecisionEffect,
+    /// Devices that would be sent another policy.
+    pub changed_device_count: u64,
+    /// Devices that would keep the policy they have for now (`MT-186`, item 8).
+    pub kept_device_count: u64,
+}
+
+/// Answer to `POST /api/v1/update-decisions/global/preview` (`WU-125`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct GlobalUpdateDecisionPreviewResponse {
+    /// To send back as `base_global_version`.
+    pub global_version: u64,
+    /// The decision in force that would be withdrawn or replaced.
+    pub decision: Option<UpdateDecisionInfo>,
+    /// Whether the same is in force already.
+    pub is_in_force: bool,
+    /// The limit that was judged.
+    pub through_revision: Option<u32>,
+    /// The limit that was judged.
+    pub released_through_ms: Option<u64>,
+    /// What it does in the tenants that were read.
+    pub effect: UpdateDecisionEffect,
+    /// How many tenants were read.
+    pub tenant_count: u64,
+    /// Whether there may be tenants or devices that were not read.
+    pub has_more_tenants: bool,
+}
+
+/// Answer to a decision in a tenant (`MT-184`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UpdateDecisionResponse {
+    /// The decision that is in force.
+    pub decision: UpdateDecisionInfo,
+    /// `false` if the same was in force already. Then nothing was written.
+    pub changed: bool,
+    /// The tenant's `policy_revision` now.
+    pub tenant_revision: u64,
+    /// What it does to what the wider levels say.
+    pub outer_effect: Option<UpdateOuterEffect>,
+    /// The level whose lock voids it.
+    pub refused_by: Option<PolicyLevel>,
+    /// Devices that were compiled again.
+    pub compiled_devices: u64,
+    /// Devices that miss this change for now (`MT-186`, item 8).
+    pub kept_devices: u64,
+    /// Devices that have another policy now.
+    pub changed_devices: u64,
+}
+
+/// Answer to a withdrawal in a tenant (`MT-184`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UpdateDecisionWithdrawalResponse {
+    /// The tenant's `policy_revision` now.
+    pub tenant_revision: u64,
+    /// What counts from now on, compared with what counted until now.
+    pub outer_effect: Option<UpdateOuterEffect>,
+    /// Devices that were compiled again.
+    pub compiled_devices: u64,
+    /// Devices that miss this change for now.
+    pub kept_devices: u64,
+    /// Devices that have another policy now.
+    pub changed_devices: u64,
+}
+
+/// Answer to a decision for every tenant (`MT-184`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct GlobalUpdateDecisionResponse {
+    /// The decision that is in force.
+    pub decision: UpdateDecisionInfo,
+    /// `false` if the same was in force already.
+    pub changed: bool,
+    /// The platform's global version now.
+    pub global_version: u64,
+}
+
+/// Answer to a withdrawal for every tenant (`MT-184`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct GlobalUpdateDecisionWithdrawalResponse {
+    /// The platform's global version now.
+    pub global_version: u64,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/update-exceptions` (`WU-107`, `WU-128`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct CreateUpdateExceptionRequest {
+    /// `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+    pub key: String,
+    /// A device, a site or the whole tenant.
+    pub target: ApiPolicyTarget,
+    /// Why the update was late or is absent: 1 to 500 characters.
+    pub reason: String,
+}
+
+/// Why an update was late or absent (`WU-107`). Nobody changes or removes one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UpdateExceptionInfo {
+    /// The exception.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub id: Id,
+    /// `kb:<number>` or `update:<UpdateID>` (`WU-60`).
+    pub key: String,
+    /// `tenant`, `site` or `device`.
+    pub level: PolicyLevel,
+    /// The site or the device, which may be gone. `null` for the whole tenant.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub target_id: Option<Id>,
+    /// Why, in an operator's words.
+    pub reason: String,
+    /// Who recorded it.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub recorded_by: Id,
+    /// When.
+    pub recorded_ms: u64,
+}
+
+/// One update that devices of a tenant were offered (`MT-188`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TenantUpdateInfo {
+    /// The update, in the words of the device with the lowest identifier.
+    pub update: OfferedUpdateInfo,
+    /// On how many devices, by ring.
+    pub offered: RingCounts,
+    /// How many of these devices report each decision.
+    pub decisions: BTreeMap<PatchDecision, u64>,
+}
+
+/// What decided about an update on a device (`WU-64`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UpdateCause {
+    /// OwnRMM never installs it: a beta or a feature update.
+    NeverInstalled,
+    /// Nobody knows what kind of update it is.
+    UnknownClassification,
+    /// Something about it could not be read on the device.
+    Unreadable,
+    /// A decision.
+    Decision {
+        /// The key.
+        key: String,
+        /// The level it was made at.
+        level: PolicyLevel,
+        /// The decision.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        decision_id: Id,
+    },
+    /// Another update replaces it.
+    ReplacedBy {
+        /// That update.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        update_id: Id,
+    },
+    /// A setting of the policy.
+    Setting {
+        /// Its name.
+        setting: String,
+    },
+    /// It has no release date that can be used.
+    NoEvidence,
+}
+
+/// One update that a device was offered (`MT-188`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceUpdateInfo {
+    /// The update.
+    pub update: OfferedUpdateInfo,
+    /// What the device says about it.
+    pub decision: PatchDecision,
+    /// When the ring's wait ends.
+    pub eligible_at_ms: Option<u64>,
+    /// What decided, or `null` if the server does not come to the device's answer (`WU-64`).
+    pub cause: Option<UpdateCause>,
+    /// Why it needs a person.
+    pub attention: Option<AttentionReason>,
+    /// Whether somebody hid it on the device.
+    pub hidden: bool,
+    /// Whether it is downloaded.
+    pub downloaded: bool,
+}
+
+/// What a device was offered last (`WU-22`, `WU-25`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceSnapshotInfo {
+    /// When the device saw it, by its own statement.
+    pub observed_ms: u64,
+    /// When the server first received it.
+    pub received_ms: u64,
+    /// Whether it is current.
+    pub current: bool,
+    /// Where the updates came from.
+    pub source: SourceKind,
+    /// Why something can be missing.
+    pub incomplete: Vec<IncompleteReason>,
+    /// How many updates there were. The device sends at most 128.
+    pub offered: u32,
+    /// The updates.
+    pub updates: Vec<DeviceUpdateInfo>,
+}
+
+/// The last attempt of a device to scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceScanAttempt {
+    /// Why it began.
+    pub trigger: ScanTrigger,
+    /// When it ended.
+    pub finished_ms: u64,
+    /// What became of it.
+    pub result: ScanResult,
+    /// Windows' own code, if it failed.
+    pub hresult: Option<u32>,
+}
+
+/// A maintenance window on a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceUpdateWindow {
+    /// When it begins.
+    pub start_ms: u64,
+    /// When it ends.
+    pub end_ms: u64,
+}
+
+/// Answer to `GET /api/v1/tenants/{tenant_id}/devices/{device_id}/updates` (`MT-188`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct DeviceUpdatesResponse {
+    /// The device.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Whether the device is active. Nothing is shown of one that is revoked or whose agent was removed.
+    pub active: bool,
+    /// Whether there is a report that this server cannot read. Nothing of it is shown.
+    pub unreadable: bool,
+    /// When the last report was received, or `null` if there is none.
+    pub received_ms: Option<u64>,
+    /// The last attempt to scan.
+    pub attempt: Option<DeviceScanAttempt>,
+    /// What the device was offered last.
+    pub snapshot: Option<DeviceSnapshotInfo>,
+    /// The next maintenance window.
+    pub next_window: Option<DeviceUpdateWindow>,
+}
+
 /// One tag of a tenant (`MT-4`, `MT-52`, `MT-118`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -5314,6 +5968,49 @@ pub fn typescript() -> String {
         PolicyAssignmentInfo::decl(&config),
         AssignPolicyRequest::decl(&config),
         PolicyAssignmentResponse::decl(&config),
+        PolicyLevel::decl(&config),
+        AttentionReason::decl(&config),
+        Classification::decl(&config),
+        EvidenceKind::decl(&config),
+        IncompleteReason::decl(&config),
+        PatchDecision::decl(&config),
+        PatchSeverity::decl(&config),
+        ScanResult::decl(&config),
+        ScanTrigger::decl(&config),
+        SourceKind::decl(&config),
+        UpdateDecisionKind::decl(&config),
+        UpdateDecisionEnd::decl(&config),
+        UpdateOuterEffect::decl(&config),
+        UpdateDecisionInfo::decl(&config),
+        EndedUpdateDecisionInfo::decl(&config),
+        DecideUpdateRequest::decl(&config),
+        WithdrawUpdateDecisionRequest::decl(&config),
+        DecideGlobalUpdateRequest::decl(&config),
+        WithdrawGlobalUpdateDecisionRequest::decl(&config),
+        PreviewUpdateDecisionRequest::decl(&config),
+        PreviewGlobalUpdateDecisionRequest::decl(&config),
+        RingCounts::decl(&config),
+        ApprovalLimitInfo::decl(&config),
+        OfferedUpdateInfo::decl(&config),
+        ReleaseEvidenceInfo::decl(&config),
+        UpdateDecisionChange::decl(&config),
+        UpdateDecisionVoided::decl(&config),
+        UpdateDecisionEffect::decl(&config),
+        UpdateDecisionPreviewResponse::decl(&config),
+        GlobalUpdateDecisionPreviewResponse::decl(&config),
+        UpdateDecisionResponse::decl(&config),
+        UpdateDecisionWithdrawalResponse::decl(&config),
+        GlobalUpdateDecisionResponse::decl(&config),
+        GlobalUpdateDecisionWithdrawalResponse::decl(&config),
+        CreateUpdateExceptionRequest::decl(&config),
+        UpdateExceptionInfo::decl(&config),
+        TenantUpdateInfo::decl(&config),
+        UpdateCause::decl(&config),
+        DeviceUpdateInfo::decl(&config),
+        DeviceSnapshotInfo::decl(&config),
+        DeviceScanAttempt::decl(&config),
+        DeviceUpdateWindow::decl(&config),
+        DeviceUpdatesResponse::decl(&config),
         TagInfo::decl(&config),
         CreateTagRequest::decl(&config),
         UpdateTagRequest::decl(&config),
@@ -5497,6 +6194,34 @@ mod tests {
             ChangePasswordRequest { new_password: "correct horse battery".to_owned() }
         );
         assert!(!shown.contains("287082") && !shown.contains("correct"), "{shown}");
+    }
+
+    /// `WU-59`, `WU-129`: what counts as a reason, and that a preview may leave the limit open and nothing else.
+    #[test]
+    fn wu_59_a_reason_is_one_line_and_a_preview_names_every_member() {
+        assert!(is_update_reason("w") && is_update_reason(&"é".repeat(500)) && is_update_reason(" padded "));
+        for bad in ["", " ", "\u{a0}", "a\nb", "a\tb", "a\u{7f}", "a\u{85}"] {
+            assert!(!is_update_reason(bad), "{bad:?}");
+        }
+        assert!(!is_update_reason(&"é".repeat(501)));
+
+        let read =
+            |text: &str| crate::json::decode::<PreviewUpdateDecisionRequest>(text.as_bytes(), SMALL_REQUEST_BYTES);
+        let whole = r#"{"kind":"decide","key":"kb:5","target":{"level":"tenant"},"decision":"approve","through_revision":null,"released_through_ms":null,"locked":false}"#;
+        assert!(matches!(
+            read(whole),
+            Ok(PreviewUpdateDecisionRequest::Decide {
+                decision: UpdateDecisionKind::Approve,
+                through_revision: None,
+                ..
+            })
+        ));
+        for member in [r#","through_revision":null"#, r#","released_through_ms":null"#, r#","locked":false"#] {
+            assert!(read(&whole.replace(member, "")).is_err(), "{member}");
+        }
+        assert!(read(&whole.replace("\"locked\":false", "\"locked\":false,\"reason\":\"x\"")).is_err());
+        assert!(read(&whole.replace("through_revision\":null", "through_revision\":4294967296")).is_err());
+        assert!(read(&whole.replace("through_revision\":null", "through_revision\":-1")).is_err());
     }
 
     #[test]

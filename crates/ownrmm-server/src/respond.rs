@@ -241,6 +241,54 @@ impl SigningProblem {
     }
 }
 
+/// Why a decision on a Windows update or an exception was not taken (`MT-189`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateProblem {
+    /// `update_reason`: the reason is not one (`WU-59`).
+    Reason,
+    /// `update_limit`: the limit does not fit the key, or stands beside a hold or a decline (`WU-62`).
+    Limit,
+    /// `update_not_reported`: no active device it is for reports exactly this limit (`WU-121`, `WU-122`).
+    NotReported,
+    /// `update_decisions_full`: there is no room for another decision (`WU-97`, `WU-126`).
+    Full,
+    /// `update_policy_full`: some device would get more decisions than its policy has room for (`WU-126`).
+    NoRoom,
+    /// `update_exceptions_full` (`MT-187`).
+    ExceptionsFull,
+}
+
+impl UpdateProblem {
+    fn status(self) -> StatusCode {
+        match self {
+            Self::Reason | Self::Limit => StatusCode::BAD_REQUEST,
+            Self::NotReported | Self::Full | Self::NoRoom | Self::ExceptionsFull => StatusCode::CONFLICT,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Reason => "update_reason",
+            Self::Limit => "update_limit",
+            Self::NotReported => "update_not_reported",
+            Self::Full => "update_decisions_full",
+            Self::NoRoom => "update_policy_full",
+            Self::ExceptionsFull => "update_exceptions_full",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::Reason => "Give a reason of 1 to 500 characters on one line.",
+            Self::Limit => "This limit does not go with this decision.",
+            Self::NotReported => "No PC that this is for reports this update with this limit. Look at a fresh preview.",
+            Self::Full => "There are too many decisions already. Withdraw some first.",
+            Self::NoRoom => "Some PC would get more decisions than its policy has room for. Withdraw some first.",
+            Self::ExceptionsFull => "This tenant has too many exceptions already.",
+        }
+    }
+}
+
 /// A refusal the server itself makes, before or instead of a handler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -295,6 +343,8 @@ pub enum Refusal {
     Rule(RuleProblem),
     /// Something about signing was refused (`MT-163`, `MT-164`).
     Signing(SigningProblem),
+    /// `400` or `409`: a decision on a Windows update or an exception that the server does not take, with its own code.
+    Update(UpdateProblem),
     /// Something the server depends on did not answer.
     Unavailable,
     /// The server failed. The log says how; the answer does not.
@@ -321,6 +371,7 @@ impl Refusal {
             | Self::DeviceAgentRemoved => StatusCode::CONFLICT,
             Self::Rule(problem) => problem.status(),
             Self::Signing(problem) => problem.status(),
+            Self::Update(problem) => problem.status(),
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             Self::BadRequest | Self::PasskeyRefused => StatusCode::BAD_REQUEST,
@@ -360,6 +411,7 @@ impl Refusal {
             Self::DeviceAgentRemoved => "device_agent_removed",
             Self::Rule(problem) => problem.code(),
             Self::Signing(problem) => problem.code(),
+            Self::Update(problem) => problem.code(),
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",
         }
@@ -391,6 +443,7 @@ impl Refusal {
             Self::DeviceAgentRemoved => "This device's agent has been removed.",
             Self::Rule(problem) => problem.message(),
             Self::Signing(problem) => problem.message(),
+            Self::Update(problem) => problem.message(),
             Self::Unavailable => "The server cannot do this right now. Try again shortly.",
             Self::Internal => "The server failed to do this.",
         }
@@ -450,7 +503,13 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 41] = [
+    const ALL: [Refusal; 47] = [
+        Refusal::Update(UpdateProblem::Reason),
+        Refusal::Update(UpdateProblem::Limit),
+        Refusal::Update(UpdateProblem::NotReported),
+        Refusal::Update(UpdateProblem::Full),
+        Refusal::Update(UpdateProblem::NoRoom),
+        Refusal::Update(UpdateProblem::ExceptionsFull),
         Refusal::Forbidden,
         Refusal::BadRequest,
         Refusal::RateLimited { retry_after_s: 17 },

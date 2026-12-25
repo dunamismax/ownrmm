@@ -21,7 +21,7 @@ use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
     inventory, jobs, library, operators, policy_api, releases, remote_access, rules, setup, signature_withdrawals,
-    signed_mode, signin, signing, signing_rules, sites, stream, tenants, trust_changes,
+    signed_mode, signin, signing, signing_rules, sites, stream, tenants, trust_changes, update_decisions, update_views,
 };
 
 /// The methods a route may take.
@@ -345,6 +345,74 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/policies/global/{family}",
             action(Action::EditGlobalLibraryAndPolicy),
             policy_api::update_global_policy,
+        ),
+        // Decisions on Windows updates, exceptions, and what devices were offered (MT-183, MT-188).
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/updates", action(Action::SeeDevices), update_views::tenant),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/updates",
+            action(Action::SeeDevices),
+            update_views::device,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/update-decisions",
+            action(Action::SeeDevices),
+            update_decisions::list,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/update-decisions/preview",
+            action(Action::DecideUpdate),
+            update_decisions::preview,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/update-decisions",
+            action(Action::DecideUpdate),
+            update_decisions::decide,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/update-decisions/{decision_id}/withdraw",
+            action(Action::DecideUpdate),
+            update_decisions::withdraw,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/update-exceptions",
+            action(Action::SeeDevices),
+            update_decisions::list_exceptions,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/update-exceptions",
+            action(Action::DecideUpdate),
+            update_decisions::create_exception,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/update-decisions/global",
+            action(Action::EditGlobalLibraryAndPolicy),
+            update_decisions::list_global,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/update-decisions/global/preview",
+            action(Action::EditGlobalLibraryAndPolicy),
+            update_decisions::preview_global,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/update-decisions/global",
+            action(Action::EditGlobalLibraryAndPolicy),
+            update_decisions::decide_global,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/update-decisions/global/{decision_id}/withdraw",
+            action(Action::EditGlobalLibraryAndPolicy),
+            update_decisions::withdraw_global,
         ),
         // Endpoint inventory and tenant-scoped software search (MT-107 to MT-110, IN-1 to IN-15).
         route(
@@ -796,8 +864,10 @@ mod tests {
                 };
                 assert_eq!(route.access, expected, "{route:?}");
             }
-            // Global policy routes are all behind `EditGlobalLibraryAndPolicy` (MT-116).
-            if route.path.starts_with("/api/v1/policies/global/") {
+            // Global policy routes are all behind `EditGlobalLibraryAndPolicy` (MT-116), and so are the decisions on updates
+            // for every tenant (MT-183).
+            if route.path.starts_with("/api/v1/policies/global/") || route.path.starts_with("/api/v1/update-decisions/")
+            {
                 assert_eq!(route.access, Access::Action(Action::EditGlobalLibraryAndPolicy), "{route:?}");
             }
         }

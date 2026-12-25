@@ -137,6 +137,7 @@ pub struct Running {
     log: Log,
     drain_timeout: Duration,
     turns: Arc<Turns>,
+    preview_turns: Arc<Turns>,
     output_hub: Arc<OutputHub>,
     #[cfg(test)]
     pub(crate) state: AppState,
@@ -683,6 +684,7 @@ pub(crate) async fn start_candidate_with_builtins(
         log,
         drain_timeout: bounds.drain_timeout,
         turns: state.0.turns.clone(),
+        preview_turns: state.0.preview_turns.clone(),
         output_hub: state.0.output_hub.clone(),
         #[cfg(test)]
         state,
@@ -968,6 +970,7 @@ async fn start_with_routes_and_builtins(
         log,
         drain_timeout: bounds.drain_timeout,
         turns: state.0.turns.clone(),
+        preview_turns: state.0.preview_turns.clone(),
         output_hub: state.0.output_hub.clone(),
         #[cfg(test)]
         state,
@@ -998,6 +1001,7 @@ impl Running {
             log,
             drain_timeout,
             turns,
+            preview_turns,
             output_hub,
             ..
         } = self;
@@ -1006,6 +1010,7 @@ impl Running {
         let _ = scheduler_stop.send(true);
         // A request that waits for its operator's turn is answered now: a drain is for what is in flight.
         turns.stop();
+        preview_turns.stop();
         let aborts: Vec<_> = listeners.iter().map(JoinHandle::abort_handle).collect();
         let all = async {
             for listener in listeners {

@@ -15,6 +15,33 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P3.2b3` and `P3.2a2` closed on 2026-12-25
+
+- [x] **P3.2b3 · Approve, hold and decline** · Track S · Depends on: P3.2b2 (closed). Closes `P3.2a2`
+  - Spec: WU-59 to WU-64, WU-94 to WU-97, WU-107, WU-121 to WU-128 in `spec/patching.md`; MT-183 to MT-188; TM-24. Touches: decision and exception routes, permission walk.
+  - [x] A test takes every approval, hold and exception action through its row of the permission table. After a concurrent change, the server requires a fresh preview. *Evidence:* the walk `walk_update_routes` in `crates/ownrmm-server/src/tests/permissions.rs` (12 routes; an approval, a hold and a decline, open and locked, each withdrawn again, for five operators in four states of a proof), and `wu_95_after_a_concurrent_change_a_fresh_preview_is_asked_for` in `tests/update_decisions.rs` (a decision, a policy and a global decision in between, for a decision and for a withdrawal).
+  - Note (from `P3.2b2`): a withdrawal is never refused for the bounds of `WU-126`, so it needs a `Kind` of its own beside `Kind::Updates` in `policy_change.rs`. The bounds of 2,000 and 128 are parameters of the database's functions. Migration `0029` is this step's: `lz4` for `compiled_policies.document`, also where PostgreSQL was built without it.
+  - Evidence: gate on a Mac with PostgreSQL 18.7, on a copy of `02beb91` with only this step's 46 files: 1,912 workspace tests passed, 0 failed, 12 ignored; 325 of `ownrmm-proto` with all features; 194 web tests and 88 in Chromium; 102 in Chromium against the real server; clippy, the Windows clippy check, the workspace rules, the fixtures and the stored queries pass; `types.ts` is regenerated. The other four browsers did not run. No decoder of an agent's bytes changed, so nothing was fuzzed.
+  - Evidence: two looks by an independent reader (Q-87): 0 critical, 7 major and 6 minor problems in the code, all major ones corrected and confirmed as corrected by the same reader, who then found 6 more minor ones (`spec/patching.md`, section 20). **The corrections of those last ones were tested and not read again.** The reader also read the last corrections of `P3.2b2`, which nobody had read: right, but for one gap in the bound of keys, corrected.
+  - Evidence: times at 2,500 PCs (release build on the Mac, load average 4 to 5): the tenant's row is held about 0.4 s for a decision, and 1.1 to 1.4 s in the worst case of `WU-126`, which was 1.9 to 2.1 s before `lz4`. A preview takes 0.9 s for a hold and 1.8 s for an approval whose limit is not chosen yet, with 128 offers on every PC. These were measured before the corrections of the reading. After them, with others building on the Mac (load average 14 to 26), a decision took 0.35 to 0.41 s in all, the worst case took 1.5 to 1.75 s, and the previews 1.0 and 2.0 s: a check, and no new baseline.
+  - Migration `0029` (`lz4`): tried on PostgreSQL 18.7 with `lz4`. For one without it, only its documented answer (`0A000`) was played to the migration; no such server was at hand.
+  - **Nothing ran on Windows.** `Deploy: N/A`.
+
+- [x] **P3.2a2 · Write overrides to the audit log** · Track D, S · Depends on: P3.2a1 (closed). Built with the decisions of P3.2b
+  - Spec: TM-23, TM-54; MT-63, MT-69, MT-72, MT-95, `spec/patching.md` (WU-96). Touches: the routes for decisions, and for policies of this family.
+  - [x] Scoped overrides are written to the audit log. *Evidence:* `wu_96_overrides_are_written_to_the_audit_log_with_what_they_do_to_wider_levels` and `wu_96_a_withdrawal_widens_or_narrows_by_what_the_wider_levels_say` in `tests/update_decisions.rs`; changes of a policy or an assignment of the family since `P3.2b2`.
+  - Note (from `P3.2a1`): this is the last sentence of the third criterion of `P3.2a`, which was split. It needs the table and the routes for decisions, which `P3.2b` makes. It means each decision at each level, and each change of a policy or an assignment of the family `windows_update`, in the transaction that makes the change. The policy routes take both families since `P3.2b2` (`policy_api.rs`), and their entries name the family, the level, the target and the versions. `OuterEffect` in `ownrmm_policy` says whether a decision widens or narrows a wider one.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P3.2b3`)
+
+**2026-12-25 · Track A · Closed `P4.5c1 · Recover on Windows`, and split `P4.5c`.** An agent replaces its own program and goes back by itself if the new one fails. **No PC in use does it yet:** no server offers a release before `P4.5d`, and no program that ships trusts a release key before `P4.5`.
+
+- A small service that runs from a copy of the old program does the swap, gives the new one 90 seconds, and survives a restart, a power cut and its own crash at every step. If it is dead, the agent takes over after 10 minutes. If no good program is left, the agent's service is disabled and event 140 says so.
+- With Defender on, 32 power cuts, 15 crashes and 28 faults on four versions of Windows each ended with one healthy agent and nothing of its memory lost. The lab found four faults that two readings had missed. **Not repeated on the last build:** the cuts, the crashes and the 73 cases of the package; only the retry of a download changed after them.
+- A server that is full (`503`, `429`) no longer ends a download at once (UP-7). The last correction of that was tested and read by the coordinating session, and not again by an independent reader.
+- **Not proven:** sleep, hibernation and fast startup. Raised `Q-181`. Two notes for `P4.5d` say how a restarted agent and a shared address could stop a ring.
+- Gate on a Mac, on a copy with only this commit's files: 1,849 Rust tests passed, 0 failed, 10 ignored; clippy, the Windows check, the workspace rules and the script checks pass. `Deploy: N/A`. **Next:** `P4.5c2`, then `P4.5d`.
+
 ## `P4.5c2` closed on 2026-12-25
 
 - [x] **P4.5c2 · A package beside an update** · Track A · Depends on: P4.5c1 (closed)

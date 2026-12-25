@@ -32,18 +32,22 @@ use crate::recompiler::run_recompile_sweep_once;
 use crate::state::Listener;
 
 /// A tenant with an administrator, and a session with a fresh proof.
-struct Desk {
-    world: World,
-    admin: Account,
-    owner: Account,
-    admin_cookie: String,
-    cookie: String,
-    tenant: Id,
+pub(super) struct Desk {
+    pub(super) world: World,
+    pub(super) admin: Account,
+    pub(super) owner: Account,
+    pub(super) admin_cookie: String,
+    pub(super) cookie: String,
+    pub(super) tenant: Id,
 }
 
 impl Desk {
     async fn open() -> Option<Self> {
-        let bounds = Bounds { policy_set_min_interval: Duration::from_millis(1), ..roomy_bounds() };
+        Self::open_with(roomy_bounds()).await
+    }
+
+    pub(super) async fn open_with(bounds: Bounds) -> Option<Self> {
+        let bounds = Bounds { policy_set_min_interval: Duration::from_millis(1), ..bounds };
         let world = World::start(bounds).await?;
         let admin = world.operator("patch-admin", true).await;
         let owner = world.operator("patch-owner", false).await;
@@ -63,22 +67,22 @@ impl Desk {
         stale
     }
 
-    async fn send(&self, method: &str, path: &str, cookie: &str, body: Option<&Json>) -> Reply {
+    pub(super) async fn send(&self, method: &str, path: &str, cookie: &str, body: Option<&Json>) -> Reply {
         let path = format!("/api/v1/tenants/{}/{path}", self.tenant);
         self.world.call(method, &path, Some(cookie), body.map(Json::to_string).as_deref()).await
     }
 
-    async fn ok<T: serde::de::DeserializeOwned>(&self, method: &str, path: &str, body: &Json) -> T {
+    pub(super) async fn ok<T: serde::de::DeserializeOwned>(&self, method: &str, path: &str, body: &Json) -> T {
         let reply = self.send(method, path, &self.cookie, Some(body)).await;
         assert!((200..300).contains(&reply.status), "{method} {path}: {} {}", reply.status, reply.text());
         serde_json::from_slice(&reply.body).expect("the answer")
     }
 
-    async fn policy(&self, family: &str, name: &str, document: Json) -> PolicyInfo {
+    pub(super) async fn policy(&self, family: &str, name: &str, document: Json) -> PolicyInfo {
         self.ok("POST", "policies", &json!({ "family": family, "name": name, "document": document })).await
     }
 
-    async fn assign(&self, policy: &PolicyInfo, target: Json) -> PolicyAssignmentResponse {
+    pub(super) async fn assign(&self, policy: &PolicyInfo, target: Json) -> PolicyAssignmentResponse {
         self.ok("PUT", "policy-assignments", &assignment(policy, target)).await
     }
 
@@ -86,19 +90,24 @@ impl Desk {
         self.ok("POST", "policies/preview", &body).await
     }
 
-    async fn place(&self, device: &Id, site: &Id, ring: &str, tags: &[&Id]) -> Reply {
+    pub(super) async fn place(&self, device: &Id, site: &Id, ring: &str, tags: &[&Id]) -> Reply {
         self.send("PUT", &format!("devices/{device}/placement"), &self.cookie, Some(&placement(site, ring, tags))).await
     }
 
     /// Puts decisions into force without a route, and compiles nobody.
-    async fn decide_all(&self, target: &PolicyTarget, keys: impl Iterator<Item = u32>, decision: UpdateDecision) {
+    pub(super) async fn decide_all(
+        &self,
+        target: &PolicyTarget,
+        keys: impl Iterator<Item = u32>,
+        decision: UpdateDecision,
+    ) {
         let scope = self.scope().await;
         let mut tx = scope.begin(&self.world.db).await.expect("begin");
         assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("the tenant"), Some(false));
         for number in keys {
             let (id, key, by, now_ms) = (new_id().expect("an id"), kb(number), &self.owner.id, self.world.now_ms());
             let new = NewDecision { id: &id, key: &key, decision, locked: false, reason: "A test", by, now_ms };
-            let set = tx.set_update_decision(target, &new, 2_000).await.expect("a decision");
+            let set = tx.set_update_decision(target, &new, 10_000).await.expect("a decision");
             assert!(matches!(set, SetDecision::Set { .. }));
         }
         tx.commit().await.expect("commit");
@@ -108,12 +117,12 @@ impl Desk {
         self.decide_all(target, std::iter::once(number), decision).await;
     }
 
-    async fn scope(&self) -> TenantScope {
+    pub(super) async fn scope(&self) -> TenantScope {
         TenantScope::for_operator(&self.world.db, &self.owner.id, &self.tenant).await.expect("scope").expect("a role")
     }
 
     /// The document that is stored for a device, and the one that a `hello` or the sweep would make of the rows now.
-    async fn stored_and_made(&self, device: &Id) -> (Vec<u8>, Vec<u8>) {
+    pub(super) async fn stored_and_made(&self, device: &Id) -> (Vec<u8>, Vec<u8>) {
         let mut tx = self.scope().await.begin(&self.world.db).await.expect("begin");
         let stored = tx.device_policy_delivery_state(device).await.expect("state").expect("a device");
         let cascade = tx.load_device_policy_cascade(device).await.expect("rows").expect("a device");
@@ -122,14 +131,14 @@ impl Desk {
     }
 
     /// The version and the hash of the policy that is stored for a device.
-    async fn stored_and_kept(&self, device: &Id) -> (u64, [u8; 32]) {
+    pub(super) async fn stored_and_kept(&self, device: &Id) -> (u64, [u8; 32]) {
         let mut tx = self.scope().await.begin(&self.world.db).await.expect("begin");
         let stored = tx.device_policy_delivery_state(device).await.expect("state").expect("a device");
         let compiled = stored.compiled.expect("compiled");
         (compiled.version, compiled.sha256)
     }
 
-    async fn connect(&self, device: &Id, key: &SigningKey, families: &[&str]) -> TestWsClient {
+    pub(super) async fn connect(&self, device: &Id, key: &SigningKey, families: &[&str]) -> TestWsClient {
         let world = &self.world;
         let mut ws = TestWsClient::connect(world.server.address(Listener::Agent), CLIENT, SUBPROTOCOL_V1).await;
         let _welcome = ws.authenticate(device, key, world.now_ms()).await;
@@ -140,7 +149,7 @@ impl Desk {
         ws
     }
 
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.world.stop().await;
     }
 }
@@ -156,15 +165,15 @@ fn placement(site: &Id, ring: &str, tags: &[&Id]) -> Json {
             "base_tenant_revision": null, "base_global_version": null })
 }
 
-fn at_tag(tag: &Id) -> Json {
+pub(super) fn at_tag(tag: &Id) -> Json {
     json!({ "level": "tag", "tag_id": tag.as_str() })
 }
 
-fn at_site(site: &Id) -> Json {
+pub(super) fn at_site(site: &Id) -> Json {
     json!({ "level": "site", "site_id": site.as_str() })
 }
 
-fn mode(value: &str) -> Json {
+pub(super) fn mode(value: &str) -> Json {
     json!({ "enforcement_mode": { "value": value, "locked": false } })
 }
 
@@ -172,14 +181,14 @@ fn locked_mode(value: &str) -> Json {
     json!({ "enforcement_mode": { "value": value, "locked": true } })
 }
 
-fn kb(number: u32) -> UpdateKey {
+pub(super) fn kb(number: u32) -> UpdateKey {
     UpdateKey::Kb(number)
 }
 
-const BOTH: [&str; 2] = [DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY];
+pub(super) const BOTH: [&str; 2] = [DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY];
 const APPROVED: UpdateDecision = UpdateDecision::Approve(ApprovalLimit::ReleasedThroughMs(1_797_000_000_000));
 
-async fn next_policy(ws: &mut TestWsClient) -> CompiledPolicyDocument {
+pub(super) async fn next_policy(ws: &mut TestWsClient) -> CompiledPolicyDocument {
     let framed = ws.recv_server_frame().await;
     let ServerFrame::PolicySet(set) = framed.frame else { panic!("expected a policy, got {:?}", framed.frame) };
     let document: Json = serde_json::from_slice(&set.document.0).expect("JSON");
@@ -188,7 +197,7 @@ async fn next_policy(ws: &mut TestWsClient) -> CompiledPolicyDocument {
     CompiledPolicyDocument::decode_policy_set(&set, &device, &both).expect("an agent reads it")
 }
 
-async fn nothing_waits(ws: &mut TestWsClient) {
+pub(super) async fn nothing_waits(ws: &mut TestWsClient) {
     ws.send_ping(b"quiet").await;
     match ws.recv().await {
         ClientWsEvent::Pong(payload) => assert_eq!(payload, b"quiet"),

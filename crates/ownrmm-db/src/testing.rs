@@ -693,6 +693,31 @@ impl TestDatabase {
         let _ = connection.close().await;
     }
 
+    /// Gives every device of a site the same patch report (a JSON object without `outcomes`), received now.
+    ///
+    /// # Panics
+    ///
+    /// If the insert fails.
+    pub async fn fill_patch_reports(&self, site: &ownrmm_proto::encoding::Id, report: &str) {
+        let mut connection = self.connect_as_superuser(true).await;
+        let inserted = sqlx::query(
+            "INSERT INTO app.device_patch_reports
+                 (id, tenant_id, device_id, report_id, sequence, collected_at, time_source, received_at,
+                  snapshot_received_at, report)
+             SELECT gen_random_uuid(), tenant_id, id, gen_random_uuid(), 1, now(), 'server_estimate', now(), now(),
+                    $2::text::jsonb
+             FROM app.devices WHERE site_id = $1::uuid",
+        )
+        .bind(site.as_str())
+        .bind(report)
+        .execute(&mut connection)
+        .await;
+        if let Err(error) = inserted {
+            panic!("adding reports failed: {}", crate::Error::from(error));
+        }
+        let _ = connection.close().await;
+    }
+
     /// Lets the sweep try a device again now, and not only after the five minutes that follow a try (`MT-122`).
     ///
     /// # Panics
@@ -710,6 +735,25 @@ impl TestDatabase {
     pub async fn set_policy_document(&self, policy: &ownrmm_proto::encoding::Id, is_global: bool, document: &str) {
         let table = if is_global { "global_policies" } else { "policies" };
         self.change_one_row(format!("UPDATE app.{table} SET document = '{document}' WHERE id = '{policy}'")).await;
+    }
+
+    /// Marks a device's agent as removed (`PR-186`), without a report about it.
+    ///
+    /// # Panics
+    ///
+    /// If there is no such device.
+    pub async fn mark_agent_removed(&self, device: &ownrmm_proto::encoding::Id) {
+        self.change_one_row(format!("UPDATE app.devices SET agent_removed_at = now() WHERE id = '{device}'")).await;
+    }
+
+    /// Makes a device's stored patch report one that this server cannot read.
+    ///
+    /// # Panics
+    ///
+    /// If the device never sent one.
+    pub async fn break_patch_report(&self, device: &ownrmm_proto::encoding::Id) {
+        let broken = "UPDATE app.device_patch_reports SET report = report - 'manager' WHERE device_id";
+        self.change_one_row(format!("{broken} = '{device}'")).await;
     }
 
     async fn change_one_row(&self, statement: String) {

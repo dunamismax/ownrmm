@@ -83,7 +83,7 @@ pub use remote_access::{
 pub use updates::{
     Cause, Decided, DecisionLayer, Evidence, NoticeRules, Offer, OuterEffect, RestartRules, RingRule,
     UpdatePolicyWarning, UpdateSettings, WindowsUpdateInput, WindowsUpdateLayer, compile_windows_update, decide,
-    update_policy_warnings,
+    is_snapshot_current, update_policy_warnings,
 };
 pub use weaken::{
     DeviceComparison, DeviceWeakening, FleetWeakeningReport, IMAGINED_DEVICE_ID_BYTES, WeakeningFinding, WeakeningKind,

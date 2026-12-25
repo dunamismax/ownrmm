@@ -12,10 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use ownrmm_proto::DecodeError;
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::Value;
 use ownrmm_proto::patch::{
-    AttentionReason, Classification, EvidenceKind, MAX_UNKNOWN_SETTINGS, OfferedUpdate, PatchDecision, ReleaseEvidence,
-    SourceKind, UpdateIdentity, is_setting_name,
+    AttentionReason, Classification, EvidenceKind, MAX_UNKNOWN_SETTINGS, Moment, OfferedUpdate, PatchDecision,
+    ReleaseEvidence, SourceKind, UpdateIdentity, is_setting_name, snapshot_stale_after_ms,
 };
 use ownrmm_proto::policy::{
     ApprovalLimit, AutomaticUpdating, AwaySessions, CascadePlaces, CompiledWindowsUpdateSettings, DecisionSource,
@@ -639,6 +640,20 @@ impl Decided {
             | PatchDecision::Waiting => true,
         }
     }
+}
+
+/// How far ahead of the server's time an observation may be (`DF-65`).
+const OBSERVATION_AHEAD_MS: u64 = 300_000;
+
+/// Whether a snapshot is current (`WU-25`): both its receipt and its observation are younger than two missed scans. One that
+/// was observed at a time that the device's own clock gave, or that lies ahead, is not.
+#[must_use]
+pub const fn is_snapshot_current(observed: Moment, received_ms: u64, now_ms: u64, scan_interval_hours: u64) -> bool {
+    let limit = scan_interval_hours.saturating_mul(snapshot_stale_after_ms(1));
+    let is_ambiguous = !matches!(observed.time_source, InventoryTimeSource::ServerEstimate)
+        || observed.at_ms > now_ms.saturating_add(OBSERVATION_AHEAD_MS)
+        || observed.at_ms > received_ms.saturating_add(OBSERVATION_AHEAD_MS);
+    !is_ambiguous && now_ms.saturating_sub(received_ms) < limit && now_ms.saturating_sub(observed.at_ms) < limit
 }
 
 /// The time of the release, if it can be believed (`WU-48`, item 4).

@@ -490,6 +490,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
         let alert_route = format!("{{{}}}", crate::alert_routes::ROUTE_PARAMETER);
         let rule = format!("{{{}}}", crate::rules::RULE_PARAMETER);
         let signing = format!("{{{}}}", crate::signing::REQUEST_PARAMETER);
+        let decision = format!("{{{}}}", crate::update_decisions::DECISION_PARAMETER);
         let mut gated: Vec<_> = operator_routes()
             .into_iter()
             .filter(|route| route.access != Access::Open)
@@ -516,7 +517,8 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     .replace(&alert, fixture_alert.as_str())
                     .replace(&alert_route, fixture_alert_route.as_str())
                     .replace(&rule, fixture_rule.as_str())
-                    .replace(&signing, "00000000-0000-4000-8000-000000000000");
+                    .replace(&signing, "00000000-0000-4000-8000-000000000000")
+                    .replace(&decision, "00000000-0000-4000-8000-000000000000");
                 (method_of(route.verb), path, route.access)
             })
             .collect();
@@ -2063,7 +2065,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 132] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 144] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2122,6 +2124,18 @@ mod integration {
                 (Verb::Get, "/api/v1/policies/global/{family}"),
                 (Verb::Post, "/api/v1/policies/global/{family}/preview"),
                 (Verb::Put, "/api/v1/policies/global/{family}"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/updates"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/updates"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/update-decisions"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/update-decisions/preview"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/update-decisions"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/update-decisions/{decision_id}/withdraw"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/update-exceptions"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/update-exceptions"),
+                (Verb::Get, "/api/v1/update-decisions/global"),
+                (Verb::Post, "/api/v1/update-decisions/global/preview"),
+                (Verb::Post, "/api/v1/update-decisions/global"),
+                (Verb::Post, "/api/v1/update-decisions/global/{decision_id}/withdraw"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/inventory/{section}/history"),
@@ -5017,6 +5031,20 @@ mod integration {
             ))
             .await;
 
+            // 7b. Decisions on Windows updates and exceptions (`P3.2b3`: 12 routes).
+            Box::pin(walk_update_routes(
+                world,
+                &cast,
+                &admin_account,
+                &mut members,
+                &primary_site,
+                &primary_token_id,
+                &mut audit,
+                &routes,
+                &mut walked_seen,
+            ))
+            .await;
+
             // =========================================================================
             // 8. Alert routes CRUD, test-send & alert deliveries inspection (P2.6e Session 1: 7 routes)
             // =========================================================================
@@ -6417,6 +6445,274 @@ mod integration {
         match granted.confirm(facts) {
             Ok(_) => respond::body(StatusCode::OK, &json!({ "ok": true })),
             Err(refusal) => refusal.response(Listener::Operator),
+        }
+    }
+
+    /// `P3.2b`, `MT-183`, `WU-94`, `WU-123`: every approval, hold and exception action through its row, for each role and each
+    /// state of a proof: none of them asks for a fresh one. What touches a locked decision is an administrator's.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    async fn walk_update_routes(
+        world: &World,
+        cast: &Cast,
+        admin_account: &Account,
+        members: &mut [Member],
+        primary_site: &SiteInfo,
+        primary_token_id: &Id,
+        audit: &mut AuditCursor,
+        routes: &[crate::routes::Route],
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        const T: &str = "/api/v1/tenants/{tenant_id}";
+        let access_of = |verb: Verb, path: &str| -> Access {
+            routes.iter().find(|r| r.verb == verb && r.path == path).unwrap_or_else(|| panic!("missing {path}")).access
+        };
+        let template = |verb: Verb, path: &str| -> &'static str {
+            routes.iter().find(|r| r.verb == verb && r.path == path).unwrap_or_else(|| panic!("missing {path}")).path
+        };
+        let device = new_id().expect("a device");
+        let released = world.now_ms();
+        let scope = TenantScope::for_operator(&world.db, &admin_account.id, &cast.tenant_a)
+            .await
+            .expect("lookup")
+            .expect("scope");
+        {
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("the tenant");
+            let new = NewDevice {
+                id: device.clone(),
+                site: primary_site.id.clone(),
+                public_key: [0xA6; 32],
+                enrollment_token: Some(primary_token_id.clone()),
+                enrolled_ms: released,
+                hostname: Some("walk-updates".to_owned()),
+                os_family: Some(OsFamily::Windows),
+                os_version: None,
+                arch: None,
+                agent_version: None,
+            };
+            assert!(tx.insert_device(&new).await.expect("a device"));
+            let mut told = super::super::patch_reports::report(0x77, 1, released);
+            let snapshot = told.snapshot.as_mut().expect("a snapshot");
+            snapshot.offered = 1;
+            snapshot.updates = vec![super::super::update_decisions::offered(9, 200, 5_031_234, released)];
+            let input = ownrmm_db::CommitPatchReportInput {
+                row_id: &new_id().expect("a row"),
+                outcome_row_ids: &[],
+                device_id: &device,
+                report: &told,
+                received_at_ms: released,
+            };
+            tx.commit_patch_report(&input).await.expect("stored");
+            tx.commit().await.expect("commit");
+        }
+        let versions = || async {
+            let mut tx = scope.begin_read(&world.db).await.expect("tx");
+            let global = tx.load_global_policies(&[]).await.expect("the versions").global_policy_version;
+            (tx.load_tenant_policies().await.expect("the tenant").0, global)
+        };
+        let is_admin = |m: &Member| m.is_super_admin || m.role_in_a == Some(Role::TenantAdmin);
+        let basic_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp];
+        let everywhere = json!({ "level": "tenant" });
+        let decision = |kind: &str, key: String, locked: bool| {
+            let limit = (kind == "approve").then_some(released);
+            json!({ "key": key, "decision": kind, "through_revision": null, "released_through_ms": limit,
+                    "locked": locked })
+        };
+        let mut number = 1_000_u32;
+        for m in members.iter_mut() {
+            for proof in basic_proofs {
+                let who = format!("{} {proof:?}", m.account.email);
+                // --- What is only read.
+                for (tenant_wide, path) in [
+                    (true, "updates"),
+                    (true, "devices/{device_id}/updates"),
+                    (true, "update-decisions"),
+                    (true, "update-exceptions"),
+                    (false, "/api/v1/update-decisions/global"),
+                ] {
+                    let path = if tenant_wide { format!("{T}/{path}") } else { path.to_owned() };
+                    let access = access_of(Verb::Get, &path);
+                    walked_seen.insert((Verb::Get, template(Verb::Get, &path)));
+                    let filled =
+                        path.replace("{tenant_id}", cast.tenant_a.as_str()).replace("{device_id}", device.as_str());
+                    assert_eq!(world.call("GET", &filled, None, None).await.status, 401, "{path}");
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let reply = world.call("GET", &filled, Some(&s), None).await;
+                    match gate_expect(access, m, proof) {
+                        GateExpect::Allow => assert_eq!(reply.status, 200, "{path} {who}: {}", reply.text()),
+                        other => assert_gate_refusal(&reply, other, &format!("{path} {who}")),
+                    }
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty(), "{path} {who}");
+                }
+
+                // --- Deciding in the tenant: an approval, a hold and a decline, open and locked, and each withdrawn again.
+                for (kind, locked) in
+                    [("approve", false), ("hold", false), ("decline", false), ("approve", true), ("hold", true)]
+                {
+                    number += 1;
+                    let key = if kind == "approve" { "kb:5031234".to_owned() } else { format!("kb:{number}") };
+                    let label = format!("{kind} locked={locked} {who}");
+                    let expected = |access: Access, m: &Member| match gate_expect(access, m, proof) {
+                        GateExpect::Allow if locked && !is_admin(m) => GateExpect::PermissionDenied,
+                        other => other,
+                    };
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let mut wanted = decision(kind, key, locked);
+                    wanted["target"] = everywhere.clone();
+
+                    let preview = format!("{T}/update-decisions/preview");
+                    walked_seen.insert((Verb::Post, template(Verb::Post, &preview)));
+                    let mut look = wanted.clone();
+                    look["kind"] = json!("decide");
+                    let filled = preview.replace("{tenant_id}", cast.tenant_a.as_str());
+                    assert_eq!(world.call("POST", &filled, None, Some(&look.to_string())).await.status, 401);
+                    let reply = world.call("POST", &filled, Some(&s), Some(&look.to_string())).await;
+                    match expected(access_of(Verb::Post, &preview), m) {
+                        GateExpect::Allow => assert_eq!(reply.status, 200, "{label}: {}", reply.text()),
+                        other => assert_gate_refusal(&reply, other, &label),
+                    }
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty(), "a preview writes nothing");
+
+                    let decide = format!("{T}/update-decisions");
+                    walked_seen.insert((Verb::Post, template(Verb::Post, &decide)));
+                    let filled = decide.replace("{tenant_id}", cast.tenant_a.as_str());
+                    let (revision, global) = versions().await;
+                    wanted["reason"] = json!("A walk");
+                    wanted["base_tenant_revision"] = json!(revision);
+                    wanted["base_global_version"] = json!(global);
+                    assert_eq!(world.call("POST", &filled, None, Some(&wanted.to_string())).await.status, 401);
+                    let reply = world.call("POST", &filled, Some(&s), Some(&wanted.to_string())).await;
+                    let allowed = match expected(access_of(Verb::Post, &decide), m) {
+                        GateExpect::Allow => {
+                            assert_eq!(reply.status, 200, "{label}: {}", reply.text());
+                            true
+                        }
+                        other => {
+                            assert_gate_refusal(&reply, other, &label);
+                            false
+                        }
+                    };
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    let wrote: &[&str] = if allowed { &["update_decision.set"] } else { &[] };
+                    assert!(p.is_empty());
+                    assert_eq!(actions(&t), wrote, "{label}");
+                    if !allowed {
+                        // Somebody who may makes it, so that whoever may not finds one to withdraw.
+                        let s = world.session(admin_account).await;
+                        let reply = world.call("POST", &filled, Some(&s), Some(&wanted.to_string())).await;
+                        assert_eq!(reply.status, 200, "{label}: {}", reply.text());
+                        let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    }
+                    let made: Vec<_> = {
+                        let mut tx = scope.begin_read(&world.db).await.expect("tx");
+                        tx.update_decisions().await.expect("the decisions")
+                    };
+                    assert_eq!(made.len(), 1, "{label}");
+                    let id = made[0].decision.id.clone();
+
+                    let withdraw = format!("{T}/update-decisions/{{decision_id}}/withdraw");
+                    walked_seen.insert((Verb::Post, template(Verb::Post, &withdraw)));
+                    let filled =
+                        withdraw.replace("{tenant_id}", cast.tenant_a.as_str()).replace("{decision_id}", id.as_str());
+                    let (revision, global) = versions().await;
+                    let end = json!({ "reason": "The walk goes on", "base_tenant_revision": revision,
+                                      "base_global_version": global })
+                    .to_string();
+                    assert_eq!(world.call("POST", &filled, None, Some(&end)).await.status, 401);
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let reply = world.call("POST", &filled, Some(&s), Some(&end)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match expected(access_of(Verb::Post, &withdraw), m) {
+                        GateExpect::Allow => {
+                            assert_eq!(reply.status, 200, "{label}: {}", reply.text());
+                            assert_eq!(actions(&t), ["update_decision.withdraw"]);
+                        }
+                        other => {
+                            assert_gate_refusal(&reply, other, &label);
+                            assert!(t.is_empty());
+                            let cookie = world.session(admin_account).await;
+                            assert_eq!(world.call("POST", &filled, Some(&cookie), Some(&end)).await.status, 200);
+                            let _ = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        }
+                    }
+                }
+
+                // --- An exception uses the row of a decision (`Q-122`).
+                {
+                    let path = format!("{T}/update-exceptions");
+                    walked_seen.insert((Verb::Post, template(Verb::Post, &path)));
+                    let filled = path.replace("{tenant_id}", cast.tenant_a.as_str());
+                    let body = json!({ "key": "kb:5031234", "target": everywhere, "reason": "A walk" }).to_string();
+                    assert_eq!(world.call("POST", &filled, None, Some(&body)).await.status, 401);
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let reply = world.call("POST", &filled, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty());
+                    match gate_expect(access_of(Verb::Post, &path), m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(reply.status, 201, "{who}: {}", reply.text());
+                            assert_eq!(actions(&t), ["update_exception.create"]);
+                        }
+                        other => {
+                            assert_gate_refusal(&reply, other, &format!("exception {who}"));
+                            assert!(t.is_empty());
+                        }
+                    }
+                }
+
+                // --- For every tenant: a `super_admin` alone.
+                {
+                    let (preview, decide) =
+                        ("/api/v1/update-decisions/global/preview", "/api/v1/update-decisions/global");
+                    let withdraw = "/api/v1/update-decisions/global/{decision_id}/withdraw";
+                    for path in [preview, decide, withdraw] {
+                        walked_seen.insert((Verb::Post, template(Verb::Post, path)));
+                    }
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let mut wanted = decision("hold", format!("kb:{number}"), false);
+                    let mut look = wanted.clone();
+                    look["kind"] = json!("decide");
+                    wanted["reason"] = json!("A walk");
+                    wanted["base_global_version"] = json!(versions().await.1);
+                    let mut nobody = "00000000-0000-4000-8000-000000000000".to_owned();
+                    for path in [preview, decide, withdraw] {
+                        let end = json!({ "reason": "Over", "base_global_version": versions().await.1 });
+                        let body = match path {
+                            _ if path == preview => &look,
+                            _ if path == decide => &wanted,
+                            _ => &end,
+                        };
+                        let filled = path.replace("{decision_id}", &nobody);
+                        assert_eq!(world.call("POST", &filled, None, Some(&body.to_string())).await.status, 401);
+                        let reply = world.call("POST", &filled, Some(&s), Some(&body.to_string())).await;
+                        let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                        assert!(t.is_empty());
+                        match gate_expect(access_of(Verb::Post, path), m, proof) {
+                            GateExpect::Allow => {
+                                assert_eq!(reply.status, 200, "{path} {who}: {}", reply.text());
+                                let wrote = match path {
+                                    _ if path == preview => "super_admin.view",
+                                    _ if path == decide => "global_update_decision.set",
+                                    _ => "global_update_decision.withdraw",
+                                };
+                                assert_eq!(actions(&p), [wrote]);
+                                if path == decide {
+                                    let made: serde_json::Value =
+                                        serde_json::from_slice(&reply.body).expect("an answer");
+                                    nobody = made["decision"]["id"].as_str().expect("an identifier").to_owned();
+                                }
+                            }
+                            other => {
+                                assert_gate_refusal(&reply, other, &format!("{path} {who}"));
+                                assert!(p.is_empty());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

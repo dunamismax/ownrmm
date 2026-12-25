@@ -424,6 +424,28 @@ pub struct Bounds {
     pub policy_preview_sample_devices_max: usize,
     /// Maximum target-baseline previews returned in one preview response (`MT-118`: 10).
     pub policy_preview_targets_max: usize,
+    /// Decisions on Windows updates in force in one tenant (`WU-97`: 2,000).
+    pub update_decisions_per_tenant: u32,
+    /// Decisions on Windows updates in force for every tenant (`WU-126`: 128).
+    pub global_update_decisions: u32,
+    /// Exceptions of one tenant (`MT-187`: 10,000).
+    pub update_exceptions_per_tenant: u32,
+    /// Rows in one page of updates, decisions and exceptions (`MT-187`: 100).
+    pub update_rows_page: u32,
+    /// Previews of decisions that run at the same time (`MT-187`: 4), one of them for every tenant and one for each operator.
+    pub update_previews: usize,
+    /// Previews that wait for the one of the same operator that runs (`MT-187`: 3).
+    pub update_previews_waiting_per_operator: usize,
+    /// Previews that wait so, all operators together (`MT-187`: 32).
+    pub update_previews_waiting: usize,
+    /// Devices whose reports a preview of a decision reads at a time (`MT-187`: 200).
+    pub update_preview_devices_at_once: usize,
+    /// Updates, and limits of an approval, that one preview names (`MT-189`: 100 each).
+    pub update_preview_rows_max: usize,
+    /// Tenants that the preview of a decision for all of them reads (`MT-187`: 500).
+    pub update_preview_tenants: usize,
+    /// Devices that it reads in all of them (`MT-187`: 10,000).
+    pub update_preview_devices: usize,
     /// Changes and previews of policies that are judged at the same time (`MT-186`, item 9: 4). The others wait.
     pub policy_judges: usize,
     /// The first wait after a requested pass of cross-tenant policy recompilation. Each later one is twice as long, up to
@@ -733,6 +755,17 @@ impl Default for Bounds {
             policy_preview_findings_max: 200,
             policy_preview_sample_devices_max: 10,
             policy_preview_targets_max: 10,
+            update_decisions_per_tenant: ownrmm_db::UPDATE_DECISIONS_PER_TENANT,
+            global_update_decisions: ownrmm_db::GLOBAL_UPDATE_DECISIONS,
+            update_exceptions_per_tenant: ownrmm_db::UPDATE_EXCEPTIONS_PER_TENANT,
+            update_rows_page: ownrmm_db::UPDATE_DECISIONS_PAGE,
+            update_previews: 4,
+            update_previews_waiting_per_operator: 3,
+            update_previews_waiting: 32,
+            update_preview_devices_at_once: 200,
+            update_preview_rows_max: 100,
+            update_preview_tenants: 500,
+            update_preview_devices: 10_000,
             policy_judges: 4,
             policy_recompile_first_wait: Duration::from_millis(250),
             policy_recompile_sweep_interval: Duration::from_secs(60),
@@ -872,6 +905,12 @@ pub(crate) struct Shared {
     pub(crate) builtins: DefenderBuiltins,
     /// The places for judging a change of policies (`MT-186`, item 9).
     pub(crate) policy_judges: Arc<tokio::sync::Semaphore>,
+    /// The previews of decisions that run (`MT-187`).
+    pub(crate) update_previews: Arc<tokio::sync::Semaphore>,
+    /// The one among them that looks at every tenant.
+    pub(crate) update_preview_of_all: Arc<tokio::sync::Semaphore>,
+    /// One preview at a time for each operator. It is no turn of a change (`MT-95`): a change never waits for a preview.
+    pub(crate) preview_turns: Arc<Turns>,
     /// Cross-tenant policy recompilation sweep coordinator (`MT-86`, `MT-121`, `MT-122`).
     pub(crate) recompiler: Arc<PolicyRecompiler>,
     /// Metric partition rolling and hourly rollup maintenance coordinator (`MT-84`, `MT-125`, `MT-126`).
@@ -1099,6 +1138,13 @@ impl AppState {
             log.clone(),
             clock.clone(),
         );
+        let preview_turns = Turns::new(
+            bounds.turn_wait,
+            bounds.update_previews_waiting_per_operator,
+            bounds.update_previews_waiting,
+            log.clone(),
+            clock.clone(),
+        );
         Self(Arc::new(Shared {
             turns,
             rooms: Rooms {
@@ -1140,6 +1186,9 @@ impl AppState {
             scheduler: JobScheduler::new(),
             builtins,
             policy_judges: Arc::new(tokio::sync::Semaphore::new(bounds.policy_judges.max(1))),
+            update_previews: Arc::new(tokio::sync::Semaphore::new(bounds.update_previews.max(1))),
+            update_preview_of_all: Arc::new(tokio::sync::Semaphore::new(1)),
+            preview_turns,
             recompiler: PolicyRecompiler::new(),
             metrics_maintenance: MetricsMaintenance::new(),
             metrics_ingest: MetricIngester::new(bounds.metric_ingest_queue_max, bounds.metric_sample_batch_max),
@@ -1420,6 +1469,13 @@ mod tests {
             (200, 10, 10)
         );
         assert_eq!(bounds.policy_judges, 4);
+        // WU-97, WU-126, MT-187, MT-189.
+        assert_eq!((bounds.update_decisions_per_tenant, bounds.global_update_decisions), (2_000, 128));
+        assert_eq!((bounds.update_exceptions_per_tenant, bounds.update_rows_page), (10_000, 100));
+        assert_eq!(bounds.update_previews, 4);
+        assert_eq!((bounds.update_previews_waiting_per_operator, bounds.update_previews_waiting), (3, 32));
+        assert_eq!((bounds.update_preview_devices_at_once, bounds.update_preview_rows_max), (200, 100));
+        assert_eq!((bounds.update_preview_tenants, bounds.update_preview_devices), (500, 10_000));
         // `docs/spec/multi-tenancy.md`, MT-126; `docs/security.md`, section 6.
         assert_eq!(bounds.partition_roll_interval, Duration::from_secs(24 * 60 * 60));
         assert_eq!(bounds.metric_rollup_interval, Duration::from_secs(15 * 60));
@@ -1544,8 +1600,8 @@ mod tests {
         // operator listener. With every queue, stream and stage full, the listener still accepts.
         let held = bounds.operator_waiting + bounds.operator_bodies + bounds.operator_upgrades + bounds.turn_waiting;
         assert_eq!(held, 352);
-        let held_with_streams = held + bounds.operator_streams_total;
-        assert_eq!(held_with_streams, 416);
+        let held_with_streams = held + bounds.operator_streams_total + bounds.update_previews_waiting;
+        assert_eq!(held_with_streams, 448);
         assert!(
             held_with_streams < bounds.operator_connections,
             "{held_with_streams} of {}",

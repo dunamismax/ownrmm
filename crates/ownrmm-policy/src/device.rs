@@ -41,10 +41,16 @@ pub struct Room {
 }
 
 impl Room {
+    /// Whether a change to `after` gives the device more keys than it may have, and more than it has.
+    #[must_use]
+    pub const fn has_too_many_keys(self, after: Self) -> bool {
+        after.tenant_keys > TENANT_KEYS_PER_DEVICE && after.tenant_keys > self.tenant_keys
+    }
+
     /// Whether a change to `after` has to be refused. Only what makes a bound worse is, each bound judged for itself.
     #[must_use]
     pub const fn is_overrun_by(self, after: Self) -> bool {
-        let keys = after.tenant_keys > TENANT_KEYS_PER_DEVICE && after.tenant_keys > self.tenant_keys;
+        let keys = self.has_too_many_keys(after);
         let bytes = after.bytes > SAVED_POLICY_BYTES && after.bytes > self.bytes;
         keys || bytes
     }

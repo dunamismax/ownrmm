@@ -107,6 +107,9 @@ pub mod stream;
 pub mod tenants;
 pub mod trust_changes;
 pub(crate) mod turns;
+pub mod update_decisions;
+mod update_effect;
+pub mod update_views;
 pub mod ws;
 
 #[cfg(test)]
