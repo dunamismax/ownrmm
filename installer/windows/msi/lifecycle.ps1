@@ -403,6 +403,8 @@ function Write-Sealed([string]$Path, [string]$Kind, [string]$Payload) {
     if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
     Write-File $Path "{""kind"":""$Kind"",""payload"":""$text"",""tag"":""$tag"",""v"":1}"
 }
+# The program in place, or nothing in the moment in which it is exchanged.
+function Get-Image { try { return (Get-FileHash -LiteralPath $exe -ErrorAction Stop).Hash } catch { return '' } }
 # The number of the agent's process, and when it was created, as Windows counts.
 function Get-AgentProcess {
     $id = (Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMAgent'").ProcessId
@@ -431,7 +433,7 @@ function Start-Update([string]$Candidate) {
 function Test-Updated($Which, [string]$Ended, [string]$Reason, [int]$Seconds) {
     Wait-Until { -not (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) } $Seconds 'the end of the update'
     # The agent cleans the folder at its next look.
-    Wait-Until { -not (Test-Path -LiteralPath $updates) -or -not (Get-ChildItem -LiteralPath $updates -Force) } 30 'an empty update folder'
+    Wait-Until { -not (Test-Path -LiteralPath $updates) -or -not (Get-ChildItem -LiteralPath $updates -Force -ErrorAction SilentlyContinue) } 30 'an empty update folder'
     Want (Get-Service OwnRMMAgent).Status 'Running' "$Ended, service"; Want (Get-FileHash -LiteralPath $exe).Hash.ToLowerInvariant() $Which.Image "$Ended, program"
     Want (@(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -like "$program*" }).Count) 1 "$Ended, processes"; Want (Get-Settings) $script:settings "$Ended, settings"
     Want ((Get-Acl -LiteralPath $exe).Sddl -match ';;;BU\)') $true "$Ended, users may read the program again"; Want (Get-Scheduled) '' "$Ended, nothing is scheduled"
@@ -1015,7 +1017,7 @@ $cases = [ordered]@{
     'update-that-never-connects' = {
         # The newer package's own program. It runs, and there is no server. The recovery service is ended once meanwhile.
         Install-First; $script:settings = Get-Settings; Start-Update (Expand-Program $second $Work)
-        Wait-Until { (Get-FileHash -LiteralPath $exe).Hash -eq $two.Image } 60 'the new program'; Start-Sleep -Seconds 10
+        Wait-Until { (Get-Image) -eq $two.Image } 60 'the new program'; Start-Sleep -Seconds 10
         Want ([bool](Get-AgentProcess)) $true 'the new agent runs'
         Stop-Process -Id (Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMRecovery'").ProcessId -Force
         Test-Updated $one 'rolled back' 'timeout_connect' 180
@@ -1028,7 +1030,7 @@ $cases = [ordered]@{
     'update-that-is-healthy' = {
         # This script says in the new agent's name that the server has acknowledged its heartbeat.
         Install-First; $script:settings = Get-Settings; Start-Update (Expand-Program $second $Work)
-        Wait-Until { (Get-FileHash -LiteralPath $exe).Hash -eq $two.Image -and (Get-AgentProcess) } 60 'the new agent'; Start-Sleep -Seconds 5; $now = Get-AgentProcess
+        Wait-Until { (Get-Image) -eq $two.Image -and (Get-AgentProcess) } 60 'the new agent'; Start-Sleep -Seconds 5; $now = Get-AgentProcess
         while (Get-Service OwnRMMRecovery -ErrorAction SilentlyContinue) {
             try { Write-Sealed "$updates\health.mark" 'update-health' "{""at_ms"":$([Awake]::Milliseconds()),""id"":""$transaction"",""process"":[$($now[0]),""$($now[1])""],""stage"":""acknowledged""}" } catch { $null = $_ }
             Start-Sleep -Milliseconds 500
@@ -1208,6 +1210,8 @@ function Clear-Machine {
         $id = (Get-CimInstance Win32_Service -Filter "Name = 'OwnRMMRecovery'").ProcessId; sc.exe delete OwnRMMRecovery | Out-Null
         if ($id) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue; Start-Sleep -Seconds 1 }
     }
+    # It counts its starts there, and rests after five in ten minutes (UP-11). By itself it deletes the key when it ends.
+    Remove-Item -LiteralPath 'HKLM:\SOFTWARE\OwnRMM Update Life OwnRMMAgent' -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item "$Work\go" -ErrorAction SilentlyContinue
     foreach ($code in Get-Products) { Continue-Setup; $null = Invoke-Msi "/x $code /qn" }
     if (Test-Path -LiteralPath $state) {
