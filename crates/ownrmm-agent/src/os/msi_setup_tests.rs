@@ -720,3 +720,104 @@ fn pk_23_refusals_say_what_to_do_and_repeat_nothing() {
         [110, 111, 112, 113, 114, 115, 117, 118, 119, 120, 121, 122, 123, 124, 130, 131]
     );
 }
+
+/// A folder in which other programs have files open: each change fails so many times, with this error.
+#[derive(Debug)]
+struct Held<'a> {
+    storage: &'a SimulatedStorage,
+    error: StorageError,
+    times: u32,
+    asked: std::sync::Mutex<std::collections::BTreeMap<String, u32>>,
+}
+
+impl<'a> Held<'a> {
+    fn new(storage: &'a SimulatedStorage, error: StorageError, times: u32) -> Self {
+        Self { storage, error, times, asked: std::sync::Mutex::default() }
+    }
+
+    fn fails(&self, what: &str, name: &str) -> Result<(), StorageError> {
+        let mut asked = self.asked.lock().unwrap();
+        let count = asked.entry(format!("{what} {name}")).or_default();
+        *count += 1;
+        if *count > self.times { Ok(()) } else { Err(self.error) }
+    }
+
+    fn asked(&self, what: &str) -> u32 {
+        self.asked.lock().unwrap().get(what).copied().unwrap_or(0)
+    }
+}
+
+impl Storage for Held<'_> {
+    fn ensure_dir(&self, dir: &str) -> Result<(), StorageError> {
+        self.storage.ensure_dir(dir)
+    }
+    fn read_file(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
+        self.storage.read_file(path, max_bytes)
+    }
+    fn create_temp(&self, path: &str) -> Result<Box<dyn ownrmm_agent_core::os::TempWriteHandle>, StorageError> {
+        self.storage.create_temp(path)
+    }
+    fn replace_file(&self, temp: &str, target: &str) -> Result<(), StorageError> {
+        self.fails("replace", target)?;
+        self.storage.replace_file(temp, target)
+    }
+    fn sync_dir(&self, dir: &str) -> Result<(), StorageError> {
+        self.storage.sync_dir(dir)
+    }
+    fn remove_file(&self, path: &str) -> Result<(), StorageError> {
+        self.fails("delete", path)?;
+        self.storage.remove_file(path)
+    }
+    fn remove_dir(&self, dir: &str) -> Result<(), StorageError> {
+        self.fails("delete", dir)?;
+        self.storage.remove_dir(dir)
+    }
+    fn list_dir(&self, dir: &str) -> Result<Vec<String>, StorageError> {
+        self.storage.list_dir(dir)
+    }
+}
+
+#[test]
+fn pk_15_a_scanner_that_has_the_undo_record_open_only_delays() {
+    let pc = Pc::new();
+    pc.configure(&server(HOST), Some(1)).unwrap();
+    let held = Held::new(&pc.storage, StorageError::InterruptedReplace, 3);
+    drop_undo(&held).unwrap();
+    assert_eq!(pc.names(), [CONFIG_FILE_NAME, ENROLL_TOKEN_FILE_NAME]);
+    assert_eq!((held.asked("delete setup-undo/record"), held.asked("delete setup-undo")), (4, 4));
+
+    // The same for a rollback, which also writes.
+    let before = pc.get(CONFIG_FILE_NAME);
+    pc.configure(&server("other.example.test"), Some(2)).unwrap();
+    let held = Held::new(&pc.storage, StorageError::InterruptedReplace, 3);
+    undo(&held, &pc.rng).unwrap();
+    assert_eq!((pc.get(CONFIG_FILE_NAME), pc.get(ENROLL_TOKEN_FILE_NAME)), (before, Some(token_text(1))));
+    assert_eq!(pc.names(), [CONFIG_FILE_NAME, ENROLL_TOKEN_FILE_NAME], "nor a file that a try left");
+    assert_eq!(held.asked("replace config.json"), 4);
+}
+
+#[test]
+fn pk_15_nothing_but_a_file_in_use_is_tried_again() {
+    for error in [StorageError::PermissionDenied, StorageError::NoSpace, StorageError::Io(std::io::ErrorKind::Other)] {
+        let pc = Pc::new();
+        pc.configure(&server(HOST), Some(1)).unwrap();
+        let held = Held::new(&pc.storage, error, 1);
+        assert_eq!(drop_undo(&held), Err(error), "it says why");
+        assert_eq!(held.asked("delete setup-undo/record"), 1, "{error:?} was tried again");
+        assert_eq!(write(&held, CONFIG_FILE_NAME, b"x", &pc.rng), Err(Refusal::Storage));
+        assert_eq!(held.asked("replace config.json"), 1, "{error:?} was tried again");
+    }
+}
+
+#[test]
+fn pk_21_patience_ends_by_the_clock() {
+    // One that has run out still tries once: what was in the way may just have ended.
+    let patience = Patience { until: Instant::now() };
+    let mut tries = 0;
+    let mut act = || {
+        tries += 1;
+        Err::<(), ()>(())
+    };
+    assert_eq!(patience.repeat(|()| true, &mut act), Err(()));
+    assert_eq!(tries, 1);
+}

@@ -2,11 +2,12 @@
 //! `C:\ProgramData`, where a standard user may make folders too.
 
 use std::os::windows::fs::{OpenOptionsExt as _, symlink_dir, symlink_file};
-use std::process::Command;
+use std::os::windows::io::AsRawHandle as _;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use ownrmm_agent_core::store::IDENTITY_CACHE_PATH;
+use ownrmm_agent_core::store::write_atomic;
 use ownrmm_agent_core::uninstall::LocalUninstallAction;
 use ownrmm_proto::enroll::EnrollmentToken;
 
@@ -15,7 +16,10 @@ use super::super::registry::read_hklm_multi_sz;
 use super::super::tests::handle_activity_shared;
 use super::super::uninstall::begin_windows_remote_uninstall;
 use super::*;
-use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, WRITE_DAC};
+use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FileDispositionInfo, WRITE_DAC,
+};
 
 const SDDL_FILE: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
@@ -59,7 +63,7 @@ impl Folder {
 
 impl Drop for Folder {
     fn drop(&mut self) {
-        clear_folder(&self.0, &[]);
+        let _ = clear_folder(&self.0, &[]);
         own_folder::forget(&self.0);
         // Some tests leave a folder that the code above rightly does not enter.
         let _ = fs::remove_dir_all(&self.0);
@@ -167,7 +171,7 @@ fn pk_21_clearing_deletes_links_and_never_what_they_name() {
     permissions.set_readonly(true);
     fs::set_permissions(&read_only, permissions).expect("read-only");
     fs::write(folder.0.join("stays"), "x").expect("write");
-    assert!(clear_folder(&folder.0, &["stays"]));
+    assert_eq!(clear_folder(&folder.0, &["stays"]), Ok(()));
     let left: Vec<_> = fs::read_dir(&folder.0).expect("list").map(|entry| entry.expect("entry").file_name()).collect();
     assert_eq!(left, ["stays"]);
     assert_eq!(fs::read_to_string(&keep).expect("untouched"), "keep");
@@ -175,7 +179,7 @@ fn pk_21_clearing_deletes_links_and_never_what_they_name() {
     // What another program holds open is reported and does not stop the rest.
     fs::write(folder.0.join("more"), "x").expect("write");
     let held = fs::OpenOptions::new().read(true).share_mode(1).open(folder.0.join("stays")).expect("hold");
-    assert!(!clear_folder(&folder.0, &[]));
+    assert_eq!(clear_folder(&folder.0, &[]), Err(Stuck::InUse));
     assert!(!folder.0.join("more").exists());
     drop(held);
 }
@@ -200,7 +204,7 @@ fn give_to_users(path: &Path) {
 fn finish(root: &Path) -> Result<(), Refusal> {
     let programs = Folder::new();
     let exe = programs.file("ownrmm-agent.exe", "", SDDL_FILE);
-    let result = finish_console_removal(root, &exe);
+    let result = finish_console_removal(root, &exe).map_err(|stopped| stopped.refusal);
     assert_eq!(exe.exists(), result.is_err(), "the program has another name once everything is gone");
     assert_eq!(programs.0.join("ownrmm-agent.exe.removed").exists(), result.is_ok());
     result
@@ -235,7 +239,7 @@ fn pk_9_only_a_folder_with_its_proof_is_ours() {
         .open(&link.0);
     assert!(WindowsStorage::for_service(link.0.clone()).is_err());
     drop(options);
-    assert!(WindowsStorage::for_service(link.0.clone()).is_err() && !own_folder::delete(&link.0));
+    assert!(WindowsStorage::for_service(link.0.clone()).is_err() && own_folder::delete(&link.0).is_err());
     assert_eq!(fs::read_to_string(&other).expect("untouched"), "important");
     fs::remove_dir(&link.0).expect("the link");
 
@@ -295,10 +299,11 @@ fn pk_22_a_folder_that_an_installation_has_begun_to_use_stays_ours() {
     let _shared = handle_activity_shared();
     let folder = Folder::ours();
     folder.file("config.json", "x", SDDL_FILE);
-    assert!(!own_folder::delete(&folder.0));
+    assert_eq!(own_folder::delete(&folder.0), Err(Stuck::NotEmpty));
     assert!(WindowsStorage::existing(folder.0.clone()).expect("ours").is_some());
     fs::remove_file(folder.0.join("config.json")).expect("remove");
-    assert!(own_folder::delete(&folder.0) && !folder.0.exists());
+    assert_eq!(own_folder::delete(&folder.0), Ok(()));
+    assert!(!folder.0.exists());
 }
 
 #[test]
@@ -317,7 +322,7 @@ fn pk_9_our_own_folder_stays_ours() {
     assert!(WindowsStorage::for_service(folder.0.clone()).is_err());
     // A folder that is gone and one that is forgotten.
     let gone = Folder::ours();
-    clear_folder(&gone.0, &[]);
+    clear_folder(&gone.0, &[]).expect("cleared");
     fs::remove_dir(&gone.0).expect("delete");
     assert!(WindowsStorage::existing(gone.0.clone()).expect("no error").is_none());
     let forgotten = Folder::ours();
@@ -395,13 +400,14 @@ fn pk_19_pk_22_a_folder_inside_that_a_user_could_change_is_not_entered() {
         if sddl.ends_with("(A;OICI;FA;;;BA)") {
             give_to_users(&theirs);
         }
-        assert!(!clear_folder(&folder.0, &[REMOVAL_MARK]), "{sddl}");
+        assert_eq!(clear_folder(&folder.0, &[REMOVAL_MARK]), Err(Stuck::NotOurs), "{sddl}");
         assert!(file.is_file(), "it was entered: {sddl}");
     }
     assert!(!folder.0.join("config.json").exists(), "the rest goes");
     // An empty one goes as any other.
     fs::remove_file(&file).expect("remove");
-    assert!(clear_folder(&folder.0, &[REMOVAL_MARK]) && !theirs.exists());
+    assert_eq!(clear_folder(&folder.0, &[REMOVAL_MARK]), Ok(()));
+    assert!(!theirs.exists());
 }
 
 #[test]
@@ -482,4 +488,101 @@ fn pk_18_what_another_program_schedules_meanwhile_is_not_lost() {
     assert_eq!(left, Some(vec!["theirs".to_owned(), "new".to_owned()]));
     assert!(never.is_err());
     assert_eq!(last, Some(vec!["theirs".to_owned(), count.to_string()]));
+}
+
+/// Opens a file as a scanner does and closes it after this long. `share` 7 lets others delete it, 1 does not.
+fn scan(path: PathBuf, share: u32, milliseconds: u64) -> thread::JoinHandle<()> {
+    let open = fs::OpenOptions::new().read(true).share_mode(share).open(&path).expect("a scanner opens it");
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(milliseconds));
+        drop(open);
+    })
+}
+
+#[test]
+fn pk_21_what_a_scanner_has_open_is_deleted_a_moment_later() {
+    let _shared = handle_activity_shared();
+    for share in [1, 7] {
+        let folder = removed_agent();
+        let started = Instant::now();
+        let scanners = ["config.json", REMOVAL_MARK, PROOF_FILE_NAME, r"jobs\one\a b.txt"]
+            .map(|name| scan(folder.0.join(name), share, 1_000));
+        assert_eq!(erase_folder(&folder.0), Ok(()), "{share}");
+        assert!(!folder.0.exists());
+        if share == 1 {
+            assert!(started.elapsed() >= Duration::from_secs(1), "nobody could delete them before");
+        }
+        scanners.into_iter().for_each(|scanner| scanner.join().expect("ended"));
+    }
+}
+
+#[test]
+fn pk_21_what_is_refused_for_another_reason_is_not_tried_again() {
+    let _shared = handle_activity_shared();
+    let folder = removed_agent();
+    let theirs = folder.0.join("theirs");
+    fs::create_dir(&theirs).expect("folder");
+    fs::write(theirs.join("a"), "keep").expect("write");
+    give_to_users(&theirs);
+    // A file that is in use all the while does not hide it.
+    let held = fs::OpenOptions::new().read(true).share_mode(1).open(folder.0.join("config.json")).expect("hold");
+    let started = Instant::now();
+    assert_eq!(erase_folder(&folder.0), Err(Stuck::NotOurs));
+    assert!(started.elapsed() < Duration::from_secs(10), "it waited: {:?}", started.elapsed());
+    assert!(folder.0.join(REMOVAL_MARK).is_file(), "the mark stays with what is left");
+    drop(held);
+    let said = Stopped::by(Refusal::RemovalIncomplete, Stuck::Refused(1314)).to_string();
+    assert!(said.starts_with(&Refusal::RemovalIncomplete.to_string()) && said.ends_with("(error 1314)."), "{said}");
+}
+
+#[test]
+fn pk_21_in_use_is_told_from_access_denied() {
+    let _shared = handle_activity_shared();
+    let folder = Folder::new();
+    // Nobody has it open. A refusal has another reason then.
+    let path = folder.file("free", "x", SDDL_FILE);
+    assert_eq!(why(&path, ERROR_ACCESS_DENIED), Stuck::Refused(ERROR_ACCESS_DENIED));
+    // Open, also in a way that lets others do everything.
+    for share in [1, 7] {
+        let open = fs::OpenOptions::new().read(true).share_mode(share).open(&path).expect("open");
+        assert_eq!(why(&path, ERROR_ACCESS_DENIED), Stuck::InUse, "{share}");
+        drop(open);
+    }
+    // Deleted the old way, the name stays until the last one has closed it.
+    let open = fs::OpenOptions::new().access_mode(GENERIC_READ | DELETE).share_mode(7).open(&path).expect("open");
+    let gone = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: `open` is open for deleting, and `gone` is the structure that the class names, one byte long.
+    let marked = unsafe {
+        SetFileInformationByHandle(open.as_raw_handle().cast(), FileDispositionInfo, (&raw const gone).cast(), 1)
+    };
+    assert_ne!(marked, 0);
+    assert_eq!(why(&path, ERROR_ACCESS_DENIED), Stuck::InUse, "it waits for its deletion");
+    assert_eq!(remove(&path), Err(Stuck::InUse));
+    drop(open);
+    assert_eq!(remove(&path).map(drop), Ok(()));
+    // A program that runs.
+    let path = folder.0.join("runs.exe");
+    fs::copy(format!(r"{}\ping.exe", windows_system_directory().expect("System32")), &path).expect("copy");
+    let mut program =
+        Command::new(&path).args(["-n", "60", "127.0.0.1"]).stdout(Stdio::null()).spawn().expect("it starts");
+    assert_eq!(remove(&path), Err(Stuck::InUse), "it runs");
+    program.kill().expect("end it");
+    program.wait().expect("ended");
+    assert_eq!(Patience::new().repeat(Stuck::in_use, || remove(&path)).map(drop), Ok(()));
+}
+
+#[test]
+fn pk_15_the_undo_record_goes_although_a_scanner_has_it_open() {
+    let _shared = handle_activity_shared();
+    for share in [1, 7] {
+        let folder = Folder::new();
+        let storage = WindowsStorage::for_admin_dir(folder.0.clone()).expect("storage");
+        for name in ["setup-undo/record", "setup-undo/config.json"] {
+            write_atomic(&storage, name, b"x", &OsRandom).expect("write");
+        }
+        let scanners = ["record", "config.json"].map(|name| scan(folder.0.join("setup-undo").join(name), share, 500));
+        assert_eq!(msi_setup::drop_undo(&storage), Ok(()), "{share}");
+        assert!(!folder.0.join("setup-undo").exists(), "{share}");
+        scanners.into_iter().for_each(|scanner| scanner.join().expect("ended"));
+    }
 }

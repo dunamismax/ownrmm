@@ -5,6 +5,7 @@
 
 pub mod acl;
 pub mod defender;
+mod deleting;
 pub mod dpapi;
 pub mod driver;
 pub mod event_log;

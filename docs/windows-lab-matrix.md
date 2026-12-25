@@ -492,7 +492,7 @@ On Windows 10 Pro `19045.6466`, Windows 11 Pro `26300.10253` and Server 2019 `17
 ### Limits
 
 - Group Policy as the way to bring the trust line was not tried (`P4.4b2`).
-- ARM64 has no lab machine. CI runs the 62 cases there.
+- ARM64 has no lab machine. CI runs the cases there.
 - Nobody but the author has followed the guide.
 
 ---
@@ -767,3 +767,30 @@ The second look: a rule whose signer leaves the list is stopped at the server's 
 - The tool asked the agent for its place a few seconds after the PC had joined the mode. In one trial it asked sooner and refused to sign, because the agent had not said yet that it runs only signed scripts. That is the safe side; the next try worked.
 - Nobody but the person who built it has followed the guide for this. `P1.10` has that test.
 - ARM64 has no lab machine.
+
+## 21. A removal on a busy PC (`P4.4b3`)
+
+Recorded 2026-12-24. The package's life while a scanner opens every file of the agent again and again and no processor time is left.
+
+**Answer.** On Windows 10, Windows 11 and Server 2019 a removal now leaves nothing behind, and an install, a repair, a failed upgrade and an upgrade leave no `setup-undo`. That holds with a scanner that lets others delete what it reads, and with one that does not, as long as it reads other files too (see the load below). The agent before this step fails the same case on all three.
+
+- **How it was run.** Release builds `0.1.0` and `0.2.0`, each in its package, from the clean checkpoints, in an ordinary administrator's prompt, with Defender on. 63 cases ran on the three VMs at the same time, and `busy-pc` alone on one VM after the other.
+- **The load** ([lifecycle.ps1](../installer/windows/msi/lifecycle.ps1), `busy-pc`): four threads open one file after the other, each for 200 ms, with a backup program's right to read everything. They look at both folders of the agent again before each file. Two threads for each processor compute, with 1 ms of sleep every 40 ms. The scanner met the program, its copy, the settings, the token, the keys, the undo record, the mark and the agent's own temporary files.
+
+| Windows | Build | The 63 other cases | `busy-pc` | The agent before this step in `busy-pc` |
+| --- | --- | --- | --- | --- |
+| Windows 10 IoT Enterprise LTSC `21H2` | `19044.7943` | 63 of 63 | passed, 121 s | failed: after a refused install the empty state folder stayed, after a failed upgrade `setup-undo`, after the removal the state folder with event 131 |
+| Windows 11 Pro `26H2` | `26300.10253` | 63 of 63 | passed, 95 s | failed: `setup-undo` after a failed upgrade; after the removal the state folder with event 131, and the program folder |
+| Windows Server 2019 Standard `1809` | `17763.9625` | 63 of 63 | passed, 227 s | failed: the same, also with the scanner that lets others delete |
+
+- **`busy-refused-while-held` passes without this step too,** on all three. What Windows had scheduled was already forgotten (PK-18). With that turned off in a test build the case fails: the next restart would have deleted the installed agent.
+- **A failed upgrade under a scanner that lets nobody delete,** again and again, because there Windows itself has to put the old program back: 15 of 15 on Windows 11 and 15 of 15 on Server 2019 ended with the old agent running and no `setup-undo`.
+- **The agent's process after its service has stopped,** 12 stops without processor time on Windows 11: the process was there for up to 150 ms more, and its program could not be opened for writing in 4 of them. The repairs, upgrades and removals of `busy-pc` all begin with such a stop, and none was harmed.
+- **The load is not the one that the step had described** (Q-169). There the scanner read only the agent's files. Once one file is left, four threads practically always have it open, and Windows deletes no such file. With earlier builds of this correction and that load, the state folder with identity, keys and token was gone on Windows 10 and 11, and the copy of the program in `C:\Program Files\OwnRMM\removal` stayed, when the scanner let nobody delete. So the scanner of the case reads seven files of others as well.
+- **Native tests** of the installer's rules (`pk_`): 49 of 49 as `SYSTEM` on Windows 10 Pro, with Defender on.
+
+### Limits
+
+- ARM64 runs in CI only.
+- The old load was not tried on Server 2019 with the correction.
+- The scanner is a program of the test. No real virus scanner other than Defender was there.

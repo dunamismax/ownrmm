@@ -6,12 +6,12 @@
 
 use std::fmt;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ownrmm_agent_core::clock::RandomSource;
 use ownrmm_agent_core::os::{Storage, StorageError};
 use ownrmm_agent_core::sim::SimulatedStorage;
-use ownrmm_agent_core::store::{IDENTITY_CACHE_PATH, IdentityState, read_identity_state, write_atomic};
+use ownrmm_agent_core::store::{IDENTITY_CACHE_PATH, IdentityState, StoreError, read_identity_state, write_atomic};
 use ownrmm_agent_core::tls::TlsPinSet;
 use ownrmm_agent_core::transport::{AgentOrigin, HttpProxy};
 use ownrmm_agent_core::trust::{TRUST_RECORD_PATH, Trust, TrustRecord, TrustText, same_trust};
@@ -179,6 +179,49 @@ impl fmt::Display for Refusal {
             }
         })
     }
+}
+
+/// How long setup tries again what another program is in the way of (`PK-15`, `PK-19`, `PK-21`).
+const PATIENCE: Duration = Duration::from_secs(20);
+/// Short, because a scanner that is followed by the next one leaves only a moment in between.
+const PAUSE: Duration = Duration::from_millis(2);
+
+/// Up to 20 seconds, from now on, for what a virus scanner, a backup or a program that is just ending has open.
+#[derive(Debug, Clone, Copy)]
+pub struct Patience {
+    until: Instant,
+}
+
+impl Patience {
+    /// Begins now.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { until: Instant::now() + PATIENCE }
+    }
+
+    /// Does something again as long as it fails for that reason and there is time. Any other failure ends it at once.
+    ///
+    /// # Errors
+    ///
+    /// The last failure.
+    pub fn repeat<T, E>(&self, in_use: impl Fn(&E) -> bool, mut act: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+        loop {
+            match act() {
+                Err(err) if in_use(&err) && Instant::now() < self.until => thread::sleep(PAUSE),
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn is_in_use(err: &StorageError) -> bool {
+    *err == StorageError::InterruptedReplace
 }
 
 impl From<StorageError> for Refusal {
@@ -510,7 +553,9 @@ impl TrustPlan {
     ///
     /// [`Refusal::Storage`].
     pub fn carry_out(&self, storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), Refusal> {
-        self.join.as_ref().map_or(Ok(()), |record| record.write(storage, rng, 0).map_err(|_| Refusal::Storage))
+        self.join
+            .as_ref()
+            .map_or(Ok(()), |record| written(storage, TRUST_RECORD_PATH, || record.write(storage, rng, 0)))
     }
 }
 
@@ -621,21 +666,54 @@ pub fn configure(
     }
     begin_undo(storage, rng, enrolled)?;
     if plan.join.is_some() {
-        write_atomic(storage, UNDO_JOIN, plan.undo.as_bytes(), rng).map_err(|_| Refusal::Storage)?;
+        write(storage, UNDO_JOIN, plan.undo.as_bytes(), rng)?;
     }
     if !removed && old.as_ref() != Some(&new) {
         write_config(storage, rng, &new)?;
     }
     plan.carry_out(storage, rng)?;
     if let Some(token) = token {
-        write_atomic(storage, ENROLL_TOKEN_FILE_NAME, token.expose().as_bytes(), rng).map_err(|_| Refusal::Storage)?;
+        write(storage, ENROLL_TOKEN_FILE_NAME, token.expose().as_bytes(), rng)?;
     }
     Ok(Configured { kept_identity: enrolled, in_mode: plan.in_mode })
 }
 
 fn write_config(storage: &dyn Storage, rng: &dyn RandomSource, config: &ServiceConfig) -> Result<(), Refusal> {
     let raw = config.to_canonical_bytes().map_err(|_| Refusal::SettingsInvalid)?;
-    write_atomic(storage, CONFIG_FILE_NAME, &raw, rng).map_err(|_| Refusal::Storage)
+    write(storage, CONFIG_FILE_NAME, &raw, rng)
+}
+
+/// Writes a file that something may have open at this moment, the old one or the new one.
+///
+/// # Errors
+///
+/// [`Refusal::Storage`].
+pub fn write(storage: &dyn Storage, name: &str, bytes: &[u8], rng: &dyn RandomSource) -> Result<(), Refusal> {
+    written(storage, name, || write_atomic(storage, name, bytes, rng))
+}
+
+fn written(
+    storage: &dyn Storage,
+    name: &str,
+    mut write: impl FnMut() -> Result<(), StoreError>,
+) -> Result<(), Refusal> {
+    let in_use = |err: &StoreError| matches!(err, StoreError::Storage(err) if is_in_use(err));
+    let patience = Patience::new();
+    let mut tries = 0;
+    let result = patience.repeat(in_use, || {
+        tries += 1;
+        write()
+    });
+    if result.is_err() || tries > 1 {
+        // A try that failed can leave its new file, if that was open too. It can hold the token.
+        let (dir, file) = name.rsplit_once('/').unwrap_or(("", name));
+        let left = storage.list_dir(dir).unwrap_or_default();
+        for left in left.iter().filter(|left| left.starts_with(&format!("{file}.tmp."))) {
+            let path = if dir.is_empty() { left.clone() } else { format!("{dir}/{left}") };
+            let _ = patience.repeat(is_in_use, || storage.remove_file(&path));
+        }
+    }
+    result.map_err(|_| Refusal::Storage)
 }
 
 /// The configuration to run with: what was given, and for the rest what is there.
@@ -697,7 +775,7 @@ fn begin_undo(storage: &dyn Storage, rng: &dyn RandomSource, enrolled: bool) -> 
         [(CONFIG_FILE_NAME, UNDO_CONFIG, MAX_CONFIG_BYTES), (ENROLL_TOKEN_FILE_NAME, UNDO_TOKEN, MAX_TOKEN_BYTES)]
     {
         if let Some(bytes) = read(storage, name, limit)? {
-            write_atomic(storage, copy, &bytes, rng).map_err(|_| Refusal::Storage)?;
+            write(storage, copy, &bytes, rng)?;
             record.push_str(name);
             record.push('\n');
         }
@@ -706,7 +784,7 @@ fn begin_undo(storage: &dyn Storage, rng: &dyn RandomSource, enrolled: bool) -> 
         record.push_str(IDENTITY_CACHE_PATH);
         record.push('\n');
     }
-    write_atomic(storage, UNDO_RECORD, record.as_bytes(), rng).map_err(|_| Refusal::Storage)
+    write(storage, UNDO_RECORD, record.as_bytes(), rng)
 }
 
 /// Puts back what an unfinished [`configure`] changed (`PK-15`). Does nothing if there is none.
@@ -730,7 +808,8 @@ pub fn undo(storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), Refusal
             Some(word) if word == JOIN_NEW.as_bytes() => remove(storage, TRUST_RECORD_PATH)?,
             Some(word) if word == JOIN_LEFT.as_bytes() => {
                 if let Ok(Some(record)) = TrustRecord::read(storage, 0) {
-                    record.left().write(storage, rng, 0).map_err(|_| Refusal::Storage)?;
+                    let record = record.left();
+                    written(storage, TRUST_RECORD_PATH, || record.write(storage, rng, 0))?;
                 }
             }
             Some(_) => return Err(Refusal::Storage),
@@ -746,29 +825,32 @@ pub fn undo(storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), Refusal
                 }
             } else if had(name) {
                 let bytes = read(storage, copy, limit)?.ok_or(Refusal::Storage)?;
-                write_atomic(storage, name, &bytes, rng).map_err(|_| Refusal::Storage)?;
+                write(storage, name, &bytes, rng)?;
             } else {
                 remove(storage, name)?;
             }
         }
     }
-    drop_undo(storage)
+    drop_undo(storage).map_err(Refusal::from)
 }
 
 /// Forgets the undo record: the installation has succeeded.
 ///
 /// # Errors
 ///
-/// [`Refusal::Storage`].
-pub fn drop_undo(storage: &dyn Storage) -> Result<(), Refusal> {
+/// Why some of it is still there. `InterruptedReplace` if another program had it open all the while.
+pub fn drop_undo(storage: &dyn Storage) -> Result<(), StorageError> {
     // The record goes first. Without it, the copies beside it mean nothing.
+    let patience = Patience::new();
+    let gone = |result| match result {
+        Err(StorageError::NotFound) => Ok(()),
+        result => result,
+    };
     for name in [UNDO_RECORD, UNDO_JOIN, UNDO_TOKEN, UNDO_CONFIG] {
-        remove(storage, name)?;
+        gone(patience.repeat(is_in_use, || storage.remove_file(name)))?;
     }
-    match storage.remove_dir(UNDO_DIR) {
-        Ok(()) | Err(StorageError::NotFound) => Ok(()),
-        Err(_) => Err(Refusal::Storage),
-    }
+    // A file that was just deleted can keep its name, and the folder with it, as long as something has it open.
+    gone(patience.repeat(is_in_use, || storage.remove_dir(UNDO_DIR)))
 }
 
 /// Deletes everything in a simulated state folder but `keep`. The real one can hold links and read-only files.
@@ -818,13 +900,7 @@ fn remove(storage: &dyn Storage, name: &str) -> Result<(), Refusal> {
 
 /// Deletes a file that something may have open at this moment. It is an error if somebody else has deleted it.
 fn take_away(storage: &dyn Storage, name: &str) -> Result<(), StorageError> {
-    for _ in 0..20 {
-        match storage.remove_file(name) {
-            Err(StorageError::InterruptedReplace) => thread::sleep(Duration::from_millis(50)),
-            result => return result,
-        }
-    }
-    storage.remove_file(name)
+    Patience::new().repeat(is_in_use, || storage.remove_file(name))
 }
 
 /// Runs an installation, its rollback and its success against a simulated folder (`ownrmm-agent self-check`).

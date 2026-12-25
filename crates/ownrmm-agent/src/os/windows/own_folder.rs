@@ -19,11 +19,11 @@ use std::time::Duration;
 
 use ownrmm_agent_core::clock::{OsRandom, RandomSource};
 use ownrmm_proto::encoding::Sha256Hex;
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_LIST_DIRECTORY, FILE_SHARE_READ, FILE_SHARE_WRITE, FileDispositionInfo, GetFinalPathNameByHandleW,
-    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, SetFileInformationByHandle,
+    CreateFileW, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
+    READ_CONTROL,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_SZ, RegCreateKeyExW,
@@ -34,6 +34,7 @@ use super::acl::{
     AclPolicy, AclViolation, CustodyError, SDDL_STATE_DIR, create_protected_dir, ensure_protected_dir,
     handle_is_reparse_point, map_win32_error, verify_ancestors, verify_handle_custody, verify_path_custody,
 };
+use super::deleting::{Stuck, delete_by_handle, error_code, why};
 use super::handle::{OwnedHandle, path_to_wide_null, to_wide_null};
 use super::registry::{OwnedHkey, enum_hklm_value_names, read_hklm_string};
 use crate::os::msi_setup::PROOF_FILE_NAME;
@@ -61,7 +62,7 @@ pub fn claim(root: &Path) -> Result<(), CustodyError> {
         // An administrator may have put a link there. It is not followed, and it is not for us to delete.
         Err(CustodyError::ReparsePoint) => Err(CustodyError::ReparsePoint),
         // An empty one is of use to nobody. So is one that was made and not recorded, because the power went in between.
-        Err(_) if hold(root, DELETE).is_ok_and(|folder| remove_unused(&folder, root) == Removal::Done) => make(root),
+        Err(_) if hold(root, DELETE).is_ok_and(|folder| remove_unused(&folder, root) == Ok(())) => make(root),
         result => result,
     }
 }
@@ -76,7 +77,7 @@ pub fn verify(root: &Path) -> Result<(), CustodyError> {
         Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed)) => true,
         Err(err) => return Err(err),
     };
-    if !is_proven(&folder, root) {
+    if !is_proven(&folder, root).unwrap_or(false) {
         return Err(NOT_OURS);
     }
     if opened_up || verify_path_custody(root, AclPolicy::ProtectedState, true).is_err() {
@@ -87,23 +88,39 @@ pub fn verify(root: &Path) -> Result<(), CustodyError> {
 }
 
 /// Deletes a folder of ours that holds nothing but its proof. One that an installation has begun to use stays ours.
-pub fn delete(root: &Path) -> bool {
-    let Ok(folder) = hold(root, DELETE) else { return false };
-    if !is_proven(&folder, root) {
-        return false;
+///
+/// # Errors
+///
+/// Why it is still there. It is still ours then.
+pub(super) fn delete(root: &Path) -> Result<(), Stuck> {
+    let folder = hold(root, DELETE)?;
+    if !is_proven(&folder, root)? {
+        return Err(Stuck::NotOurs);
     }
-    match remove_unused(&folder, root) {
-        Removal::Done => {
-            forget(root);
-            true
-        }
-        Removal::OnlyProof => {
-            // Something came into it at the last moment. Only we can write there, and it is held: so it is still ours.
-            let _ = write_proof(root).and_then(|proof| record(root, &proof));
-            false
-        }
-        Removal::Nothing => false,
+    let removed = remove_unused(&folder, root);
+    if removed.is_ok() {
+        forget(root);
+    } else if !root.join(PROOF_FILE_NAME).exists() {
+        // Something came into it at the last moment. Only we can write there, and it is held: so it is still ours.
+        let _ = write_proof(root).and_then(|proof| record(root, &proof));
     }
+    removed
+}
+
+/// Does something in the folder while it is open, so that it stays where it is and stays ours. Checked each time: between
+/// two tries somebody could have deleted ours, and any user could have put a link in its place.
+///
+/// # Errors
+///
+/// Why nothing was done.
+pub(super) fn inside<T>(root: &Path, act: impl FnOnce() -> T) -> Result<T, Stuck> {
+    let folder = hold(root, 0)?;
+    if !is_proven(&folder, root)? {
+        return Err(Stuck::NotOurs);
+    }
+    let result = act();
+    drop(folder);
+    Ok(result)
 }
 
 /// Opens the folder, or a link that is in its place, so that it stays where it is. While this is open nobody can move it
@@ -122,42 +139,35 @@ fn hold(root: &Path, more: u32) -> Result<OwnedHandle, CustodyError> {
     }
 }
 
-fn is_proven(folder: &OwnedHandle, root: &Path) -> bool {
+fn is_proven(folder: &OwnedHandle, root: &Path) -> Result<bool, Stuck> {
     let recorded = value_name(root).ok().and_then(|name| read_hklm_string(FOLDERS_KEY, &name).ok().flatten());
-    let (Some(recorded), Some(proof)) = (recorded, read_proof(folder, root)) else { return false };
-    proof.len() == PROOF_BYTES && Sha256Hex::of(&proof).to_string() == recorded
-}
-
-#[derive(PartialEq, Eq)]
-enum Removal {
-    Done,
-    /// The proof is gone and the folder is not, because something else is in it.
-    OnlyProof,
-    Nothing,
+    let (Some(recorded), Some(proof)) = (recorded, read_proof(folder, root)?) else { return Ok(false) };
+    Ok(proof.len() == PROOF_BYTES && Sha256Hex::of(&proof).to_string() == recorded)
 }
 
 /// Removes the folder that is held if there is nothing in it but a proof. That is the one file this can ever delete, and
 /// it deletes both through their handles, so it cannot be led anywhere else.
-fn remove_unused(folder: &OwnedHandle, root: &Path) -> Removal {
-    let Ok(entries) = fs::read_dir(root) else { return Removal::Nothing };
+fn remove_unused(folder: &OwnedHandle, root: &Path) -> Result<(), Stuck> {
+    let entries = fs::read_dir(root).map_err(|err| Stuck::Refused(error_code(&err)))?;
     let mut proof = false;
     for entry in entries {
         if !entry.is_ok_and(|entry| entry.file_name() == PROOF_FILE_NAME) {
-            return Removal::Nothing;
+            return Err(Stuck::NotEmpty);
         }
         proof = true;
     }
     if proof {
-        let Ok(file) = open(&root.join(PROOF_FILE_NAME), DELETE) else { return Removal::Nothing };
-        if !is_inside(folder, file.raw()) || !delete_by_handle(&file) {
-            return Removal::Nothing;
+        let path = root.join(PROOF_FILE_NAME);
+        let file = open(&path, DELETE).map_err(|err| match err {
+            CustodyError::PermissionDenied => why(&path, ERROR_ACCESS_DENIED),
+            err => err.into(),
+        })?;
+        if !is_inside(folder, file.raw()) {
+            return Err(Stuck::NotOurs);
         }
+        delete_by_handle(&file)?;
     }
-    match (delete_by_handle(folder), proof) {
-        (true, _) => Removal::Done,
-        (false, true) => Removal::OnlyProof,
-        (false, false) => Removal::Nothing,
-    }
+    delete_by_handle(folder)
 }
 
 /// Whether an open file is the proof in the open folder. The folder can be turned into a link while it is open, and the
@@ -174,40 +184,30 @@ fn final_path(handle: HANDLE) -> Option<String> {
     path.get(..usize::try_from(length).ok()?).filter(|path| !path.is_empty()).map(String::from_utf16_lossy)
 }
 
-/// Deletes what is open for deleting, once the handle is closed. A folder has to be empty.
-pub(super) fn delete_by_handle(handle: &OwnedHandle) -> bool {
-    let gone = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: `handle` is open for deleting, and `gone` is the structure that `FileDispositionInfo` names.
-    unsafe {
-        SetFileInformationByHandle(
-            handle.raw(),
-            FileDispositionInfo,
-            (&raw const gone).cast(),
-            u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).unwrap_or(0),
-        ) != 0
-    }
-}
-
-fn read_proof(folder: &OwnedHandle, root: &Path) -> Option<Vec<u8>> {
+/// The proof, or `None` if there is none in the folder.
+fn read_proof(folder: &OwnedHandle, root: &Path) -> Result<Option<Vec<u8>>, Stuck> {
+    let path = root.join(PROOF_FILE_NAME);
     let mut tries = 0;
     let file = loop {
         let mut options = OpenOptions::new();
-        match options.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(root.join(PROOF_FILE_NAME)) {
+        match options.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path) {
             Ok(file) => break file,
             // Something may have it open for a moment. That does not make the folder somebody else's.
             Err(err) if err.kind() != std::io::ErrorKind::NotFound && tries < TRIES => {
                 tries += 1;
                 thread::sleep(PAUSE);
             }
-            Err(_) => return None,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(why(&path, error_code(&err))),
         }
     };
-    if !file.metadata().ok()?.is_file() || !is_inside(folder, file.as_raw_handle().cast()) {
-        return None;
+    let refused = |err: std::io::Error| Stuck::Refused(error_code(&err));
+    if !file.metadata().map_err(refused)?.is_file() || !is_inside(folder, file.as_raw_handle().cast()) {
+        return Ok(None);
     }
     let mut proof = Vec::new();
-    file.take(PROOF_BYTES as u64 + 1).read_to_end(&mut proof).ok()?;
-    Some(proof)
+    file.take(PROOF_BYTES as u64 + 1).read_to_end(&mut proof).map_err(refused)?;
+    Ok(Some(proof))
 }
 
 /// Opens a file or a folder, and a link itself. Others may read and write meanwhile, and not delete or rename it.
@@ -258,13 +258,13 @@ fn make(root: &Path) -> Result<(), CustodyError> {
         move_into_place(&new, root)?;
         // Two installations at once: the other one may have taken this for a folder that was cut off, and made its own.
         let folder = hold(root, 0)?;
-        let ours = read_proof(&folder, root).is_some_and(|there| there == proof.as_bytes());
+        let ours = matches!(read_proof(&folder, root), Ok(Some(there)) if there == proof.as_bytes());
         if ours { record(root, &proof) } else { Err(NOT_OURS) }
     });
     if made.is_err()
         && let Ok(folder) = hold(&new, DELETE)
     {
-        remove_unused(&folder, &new);
+        let _ = remove_unused(&folder, &new);
     }
     made
 }

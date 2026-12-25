@@ -25,9 +25,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE, GetLastError, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateFileW, DeleteFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_FLAG_WRITE_THROUGH, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, ReadFile, WriteFile,
+    CREATE_NEW, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_WRITE_THROUGH,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, READ_CONTROL, ReadFile, WriteFile,
 };
 
 use super::acl::{
@@ -35,6 +35,7 @@ use super::acl::{
     handle_is_delete_pending, handle_is_directory, handle_is_reparse_point, open_no_follow, verify_handle_custody,
     verify_path_custody,
 };
+use super::deleting::{self, Stuck};
 use super::handle::{OwnedHandle, path_to_wide_null};
 use super::own_folder;
 
@@ -62,6 +63,21 @@ fn map_custody_to_storage(err: CustodyError) -> StorageError {
         CustodyError::InvalidPath => StorageError::InvalidPath,
         CustodyError::Win32(code) => map_win32_to_storage(code),
     }
+}
+
+/// Whether a program has this file open, or it waits for its deletion. A file that is not there is in nobody's way.
+fn in_the_way(path: &Path, code: u32) -> bool {
+    fs::symlink_metadata(path).map_or_else(|err| err.kind() != std::io::ErrorKind::NotFound, |_| true)
+        && deleting::why(path, code).in_use()
+}
+
+/// Opens what is about to be deleted, and a link itself. What a program has open at this moment is `InterruptedReplace`: it
+/// can be tried again.
+fn open_for_deletion(path: &Path, access: u32) -> Result<OwnedHandle, StorageError> {
+    open_no_follow(path, access).map_err(|err| match err {
+        CustodyError::PermissionDenied => deleting::why(path, ERROR_ACCESS_DENIED).into(),
+        err => map_custody_to_storage(err),
+    })
 }
 
 /// Protected Windows filesystem [`Storage`] rooted at a custody-verified directory (`TM-39`, `TM-40`).
@@ -339,8 +355,8 @@ impl Storage for WindowsStorage {
         let src_wide = path_to_wide_null(&src).map_err(|_| StorageError::InvalidPath)?;
         let dst_wide = path_to_wide_null(&dst).map_err(|_| StorageError::InvalidPath)?;
 
-        let last_code;
         let mut delays = TRANSIENT_RETRY_DELAYS_MS.iter().copied();
+        let mut missed = 0;
         loop {
             // SAFETY: both paths are NUL-terminated UTF-16 paths verified inside the protected state root.
             let ok = unsafe {
@@ -351,24 +367,22 @@ impl Storage for WindowsStorage {
             }
             // SAFETY: thread-local error code.
             let code = unsafe { GetLastError() };
-            let retryable = matches!(code, ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DELETE_PENDING);
-            if !retryable {
-                last_code = code;
-                break;
+            if !matches!(code, ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_DELETE_PENDING) {
+                return Err(map_win32_to_storage(code));
             }
-            let Some(delay_ms) = delays.next() else {
-                last_code = code;
-                break;
-            };
-            thread::sleep(Duration::from_millis(delay_ms));
-        }
-
-        match last_code {
-            ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL => Err(StorageError::NoSpace),
-            ERROR_DELETE_PENDING | ERROR_SHARING_VIOLATION | ERROR_ACCESS_DENIED => {
-                Err(StorageError::InterruptedReplace)
+            if let Some(delay_ms) = delays.next() {
+                thread::sleep(Duration::from_millis(delay_ms));
+                continue;
             }
-            _ => Err(StorageError::InterruptedReplace),
+            // Setup goes on trying when it is told that something is in use, so no other failure may be called that. What
+            // was in the way may have gone before it could be found, so one look is not enough to say so.
+            if in_the_way(&dst, code) || in_the_way(&src, code) {
+                return Err(StorageError::InterruptedReplace);
+            }
+            missed += 1;
+            if missed == 3 {
+                return Err(map_win32_to_storage(code));
+            }
         }
     }
 
@@ -426,25 +440,20 @@ impl Storage for WindowsStorage {
         let segments = validate_relative_path(path)?;
         let full = self.resolve_and_verify_parents(&segments)?;
         // Refuse removing through a reparse point.
-        let handle = open_no_follow(&full, 0).map_err(map_custody_to_storage)?;
+        let handle = open_for_deletion(&full, 0)?;
         if handle_is_reparse_point(handle.raw()).map_err(map_custody_to_storage)? {
             return Err(StorageError::PermissionDenied);
         }
         drop(handle);
 
-        let wide = path_to_wide_null(&full).map_err(|_| StorageError::InvalidPath)?;
-        // SAFETY: `wide` is NUL-terminated.
-        if unsafe { DeleteFileW(wide.as_ptr()) } == 0 {
-            // SAFETY: thread-local error code.
-            return Err(map_win32_to_storage(unsafe { GetLastError() }));
-        }
-        Ok(())
+        // Somebody else may have deleted it since.
+        if deleting::remove(&full)? { Ok(()) } else { Err(StorageError::NotFound) }
     }
 
     fn remove_dir(&self, dir: &str) -> Result<(), StorageError> {
         let segments = validate_relative_path(dir)?;
         let full = self.resolve_and_verify_parents(&segments)?;
-        let handle = open_no_follow(&full, READ_CONTROL).map_err(map_custody_to_storage)?;
+        let handle = open_for_deletion(&full, READ_CONTROL)?;
         if handle_is_reparse_point(handle.raw()).map_err(map_custody_to_storage)? {
             return Err(StorageError::PermissionDenied);
         }
@@ -499,7 +508,10 @@ fn remove_dir_no_follow(dir: &Path) -> Result<(), StorageError> {
     for entry in entries {
         let entry = entry.map_err(|e| StorageError::Io(e.kind()))?;
         let child = entry.path();
-        let h = open_no_follow(&child, 0).map_err(map_custody_to_storage)?;
+        let h = match open_for_deletion(&child, 0) {
+            Err(StorageError::NotFound) => continue,
+            open => open?,
+        };
         let is_rp = handle_is_reparse_point(h.raw()).map_err(map_custody_to_storage)?;
         let is_dir = handle_is_directory(h.raw()).map_err(map_custody_to_storage)?;
         drop(h);
@@ -509,20 +521,14 @@ fn remove_dir_no_follow(dir: &Path) -> Result<(), StorageError> {
         if is_dir {
             remove_dir_no_follow(&child)?;
         } else {
-            let wide = path_to_wide_null(&child).map_err(|_| StorageError::InvalidPath)?;
-            // SAFETY: `wide` is NUL-terminated.
-            if unsafe { DeleteFileW(wide.as_ptr()) } == 0 {
-                // SAFETY: thread-local error code.
-                let code = unsafe { GetLastError() };
-                if code != ERROR_FILE_NOT_FOUND {
-                    return Err(map_win32_to_storage(code));
-                }
-            }
+            deleting::remove(&child)?;
         }
     }
-    fs::remove_dir(dir).map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => StorageError::NotFound,
-        std::io::ErrorKind::PermissionDenied => StorageError::PermissionDenied,
-        kind => StorageError::Io(kind),
-    })
+    match deleting::remove(dir) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(StorageError::NotFound),
+        // Everything in it has just been deleted. A name stays as long as something has the file open.
+        Err(Stuck::NotEmpty) => Err(StorageError::InterruptedReplace),
+        Err(stuck) => Err(stuck.into()),
+    }
 }

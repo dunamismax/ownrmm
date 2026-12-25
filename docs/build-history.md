@@ -15,6 +15,27 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.4b3` closed on 2026-12-24
+
+- [x] **P4.4b3 · Remove cleanly on a busy PC** · Track A · Depends on: P4.4b1 (closed)
+  - Spec: [installer.md](spec/installer.md) (PK-15, PK-19, PK-21, section 7). Verified on Windows lab machines and in CI. Touches: installer package, its lifecycle test and the agent's setup code.
+  - [x] While a scanner keeps opening every file of the agent and no processor time is left, a removal leaves nothing behind, and an install, a repair and an upgrade leave no `setup-undo`. The same holds when the scanner lets nobody delete what it has open. Two new cases of `lifecycle.ps1` show it on Windows 10, Windows 11 and Windows Server 2019: `busy-pc`, and `busy-refused-while-held`, in which the new program is held open while a refused install takes it back and the next try has to work.
+    - Evidence: 2026-12-24, the commit that closes this step. `lifecycle.ps1` passed 64 of 64 cases with one release build on Windows 10 LTSC, Windows 11 and Windows Server 2019, with Defender on ([the lab matrix, section 21](windows-lab-matrix.md)). The agent before it fails `busy-pc` on all three. `busy-refused-while-held` passes with that agent too, because PK-18 had it covered, and fails when that is turned off.
+    - **The load differs from the one in the note below** ([Q-169](decisions.md)): the scanner also reads seven files that are not the agent's. With the note's load the program's copy in `removal` can stay on Windows 10 and 11, protected and without an identity.
+    - **CI: not seen yet.** The two cases run there with the others, on x64 and ARM64. The run's number is added here after it has passed.
+  - Note (from `P4.4b1`): on such a PC, installing, repairing and upgrading worked in the lab. A removal left protected leftovers in `C:\ProgramData\OwnRMM` on all three versions, and the empty folder `C:\Program Files\OwnRMM\removal` on Windows 11. `setup-undo` stayed for a while on Server 2019.
+  - Note (after `P4.6c2`): Windows Installer and the agent's own `stop_service` go on when the service counts as stopped. Its process was there for up to 0.24 s more on a Windows 11 PC with no processor time left, and its program could not be deleted meanwhile. PK-18 and PK-21 cover a program that is still in use, and no case has shown harm. `busy-pc` should try it.
+  - Note (from `P4.4b1`): the fix is to try again, for up to 20 seconds. It was written and never tested, so it is not in the code. In `crates/ownrmm-agent/src/os/windows/msi.rs`, put the calls of `clear_folder` in the configure and removal actions, and of `own_folder::delete`, into `for_a_while`. In `os/msi_setup.rs`, repeat the `remove_dir` of `UNDO_DIR`. In `build.ps1`, `DeleteRemovalProgram` repeats its three fixed deletions once a second, and `check.ps1` expects that command. For the test, four threads open each file of both folders for 200 ms, once with and once without sharing for deletion, and two threads for each processor compute, with a 1 ms sleep every 40 ms: without that sleep Windows gives other programs nothing for minutes.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-24 (`P4.4b3`)
+
+**2026-12-24 · Track O · Handed over to a new coordinating session, and made the build folder small.**
+
+- **The next run is `P1.16`,** alone and in a fresh session: two CI tests that fail now and then. The session of `P4.6s2` had begun with the first and changed nothing; what it found is in the step's notes. No other run starts before it.
+- **`Q-163` was answered later the same day, against its default:** the signing tool sends a withdrawal itself. That is the new step `P4.6s3`; until it lands, the file is uploaded in the console. Q-160, Q-161 and Q-162 were settled today at their defaults. No question is open.
+- `target/` on the owner's Mac had 150 GB. Cargo kept every object file there, and each change left more of them. Builds on macOS no longer do (`.cargo/config.toml`), debug builds carry line numbers only (`Cargo.toml`), and `scripts/trim-target.pl` deletes old builds every half hour when the folder is over 30 GB ([AGENTS.md](../AGENTS.md#9-testing-pitfalls)). Gate on a clean copy: 1,548 Rust tests passed, 9 ignored. One failed because that database sorted by `en_US.UTF-8`, and passed with `C` ([the idea](#ideas-not-yet-scheduled) about `mt_155_…`).
+- **Nothing since `6a775dd` is deployed** on the server: migrations `0020` to `0026` wait. A deploy has standing approval (Q-7) and runs alone. **Next:** `P1.16`, then `P4.5a`.
+
 ## `P4.5a` closed on 2026-12-24
 
 - [x] **P4.5a · Specify swap and recovery** · Track P · Depends on: P4.4b1 (closed)

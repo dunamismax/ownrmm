@@ -60,7 +60,7 @@ $actions = @(
     'Commit|3666|agent|msi commit --input "[ENROLLFILE]"|NOT Installed'
     "CommitRepair|3666|agent|msi commit --input """"|$repairing"
     "FinishRemoval|3698|RemovalProgram|msi finish-removal --user ""[UserSID]""|$removing"
-    "DeleteRemovalProgram|3698|CommandProgram|/d /c del /f /q ""[ProgramFiles64Folder]OwnRMM\removal\ownrmm-agent.exe"" & rd ""[ProgramFiles64Folder]OwnRMM\removal"" & rd ""[ProgramFiles64Folder]OwnRMM""|$removing"
+    ('DeleteRemovalProgram|3698|CommandProgram|/d /e:on /c cd /d "[ProgramFiles64Folder]" && for /l %i in (1,1,15) do @(for /l %j in (1,1,60) do @if exist OwnRMM\removal del /f /q OwnRMM\removal\ownrmm-agent.exe & rd OwnRMM\removal) & rd OwnRMM & if exist OwnRMM [System64Folder]ping.exe -n 2 127.0.0.1|' + $removing)
 )
 # Each has to come before the next.
 $order = 'NeverRestart KeepRollback ForgetOlder ForgetNewer AlwaysReplace AllAgain StopBoth CostInitialize CostFinalize InstallValidate StopNoRollback SetRemovalProgram SetCommandProgram InstallInitialize FindRelatedProducts StopNewer RemoveExistingProducts UndoRemoval PrepareRemoval StopServices DeleteServices RemoveFiles InstallFiles InstallServices UndoConfigure UndoRepair Configure ConfigureRepair PublishProduct Start Commit CommitRepair FinishRemoval DeleteRemovalProgram InstallFinalize'

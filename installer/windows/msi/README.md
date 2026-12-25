@@ -50,7 +50,8 @@ msiexec /x ownrmm-agent-x64.msi /qn          # remove, and tell the server
 - After a power cut in the middle, the agent may not run until the same command has run again. That one command is enough.
 - A removal deletes the program, the service and all of `C:\ProgramData\OwnRMM`: identity, keys, settings and logs. It works offline too. The server then shows the PC as offline instead of removed.
 - If the PC's clock is set back by a few seconds during a removal, Windows skips the last steps and still answers 0. Then `C:\ProgramData\OwnRMM` is left, with its protection, and the server is not told. Look for event 102 or 103. If there is none, delete the folder and the registry key `HKLM\SOFTWARE\OwnRMM Folders`.
-- `msiexec` answers 0 for success, and 3010 when a removal has to leave one file, held open by another program, for the next restart. The package never restarts the PC.
+- **Other programs may have the agent's files open,** as a virus scanner or a backup does. Setup tries again for up to 20 seconds, so a step can take longer. Only what a program has open all that time, and lets nobody delete, is left behind.
+- `msiexec` answers 0 for success, and 3010 when Windows could not replace or delete a file at once. After a removal that can be one file, held open by another program, which goes at the next restart. The package never restarts the PC.
 
 ## When it fails
 
@@ -75,7 +76,7 @@ Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'OwnRMM
 | 122 | The new agent did not start. What was there before is back |
 | 123 | The input does not say whether the PC runs only signed scripts |
 | 124 | The PC is in signed-script mode under another root key, or cannot read what it trusts. `ownrmm-agent trust new-record` on the PC is the way |
-| 130, 131 | A warning: the input, or something in the state folder, could not be deleted |
+| 130, 131 | A warning: the input, or something in the state folder, could not be deleted. Where something could not be deleted, 120 and 131 also say whether another program had it open or Windows refused for another reason |
 
 An older version, `REMOVE` together with `REINSTALL`, rollback that is turned off and a Windows before version 1809 are refused by Windows Installer itself. Those reasons are in the same log under `MsiInstaller`.
 
@@ -95,11 +96,11 @@ cargo build --release --locked -p ownrmm-agent
 
 ## Test
 
-`lifecycle.ps1` takes a package and a newer one through 62 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. **Run it only on a disposable machine.**
+`lifecycle.ps1` takes a package and a newer one through 64 cases on this machine: refusals, installs, repairs, upgrades, interruptions and removals. `busy-pc` takes all processor time for two to four minutes. **Run it only on a disposable machine.**
 
 ```powershell
 $env:OWNRMM_PROOF_MACHINE = '1'
-.\lifecycle.ps1 -Package ownrmm-agent-x64.msi -Newer newer.msi          # all, about 5 minutes
+.\lifecycle.ps1 -Package ownrmm-agent-x64.msi -Newer newer.msi          # all, about 10 minutes
 .\lifecycle.ps1 -Package ownrmm-agent-x64.msi -Newer newer.msi -Only 'upgrade*'
 ```
 

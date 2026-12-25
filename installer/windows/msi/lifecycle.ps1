@@ -113,6 +113,67 @@ public static class AsUser
         return code;
     }
 }
+// A virus scanner, a backup or an indexer that opens every file it finds again and again and keeps each for a moment, on a
+// PC with no processor time left. It may open what only SYSTEM may read, as such programs do. The computing threads sleep
+// for a moment now and then, as every program does: without that Windows gives others of the same priority nothing for minutes.
+public sealed class Busy : IDisposable
+{
+    [StructLayout(LayoutKind.Sequential, Pack = 4)] struct Privilege { public int Count; public long Id; public int Attributes; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string path, uint access, System.IO.FileShare share, IntPtr security, int how, int flags, IntPtr template);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentThread();
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool ImpersonateSelf(int level);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenThreadToken(IntPtr thread, int access, bool self, out IntPtr token);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool LookupPrivilegeValueW(string system, string name, out long id);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool AdjustTokenPrivileges(IntPtr token, bool all, ref Privilege to, int length, IntPtr old, IntPtr needed);
+    volatile bool stop; readonly System.Collections.Generic.List<Thread> threads = new System.Collections.Generic.List<Thread>();
+    readonly System.Collections.Generic.Dictionary<string, int> opened = new System.Collections.Generic.Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+    public Busy(string[] folders, System.IO.FileShare share, int milliseconds)
+    {
+        for (int i = 0; i < 4; i++) { int part = i; Run(delegate { Allow(); Scan(folders, share, milliseconds, part); }); }
+        for (int i = 0; i < Environment.ProcessorCount * 2; i++) { Run(delegate { while (!stop) { DateTime until = DateTime.UtcNow.AddMilliseconds(40); while (DateTime.UtcNow < until) { } Thread.Sleep(1); } }); }
+    }
+    void Run(ThreadStart what) { Thread t = new Thread(what); t.IsBackground = true; threads.Add(t); t.Start(); }
+    // Turns on the right of a backup program, for this thread alone: the cases go on without it.
+    static void Allow()
+    {
+        IntPtr token; Privilege p = new Privilege(); p.Count = 1; p.Attributes = 2;
+        if (!ImpersonateSelf(2) || !OpenThreadToken(GetCurrentThread(), 0x28, true, out token)) { return; }
+        if (LookupPrivilegeValueW(null, "SeBackupPrivilege", out p.Id)) { AdjustTokenPrivileges(token, false, ref p, 0, IntPtr.Zero, IntPtr.Zero); }
+        CloseHandle(token);
+    }
+    // One file after the other by name, from the beginning again after the last. Each thread begins at another part, and looks
+    // what is there before each file, so that one that is there for a moment only is found too.
+    void Scan(string[] folders, System.IO.FileShare share, int milliseconds, int part)
+    {
+        string last = null;
+        while (!stop)
+        {
+            System.Collections.Generic.List<string> files = new System.Collections.Generic.List<string>();
+            foreach (string folder in folders) { Find(folder, files); }
+            files.Sort(StringComparer.OrdinalIgnoreCase);
+            if (files.Count == 0) { Thread.Sleep(1); continue; }
+            int next = last == null ? files.Count * part / 4 : files.FindIndex(delegate(string f) { return StringComparer.OrdinalIgnoreCase.Compare(f, last) > 0; });
+            last = files[next < 0 ? 0 : next];
+            using (Microsoft.Win32.SafeHandles.SafeFileHandle handle = CreateFileW(last, 0x80000000, share, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero))
+            {
+                if (handle.IsInvalid) { continue; }
+                lock (opened) { int n; opened.TryGetValue(last, out n); opened[last] = n + 1; }
+                Thread.Sleep(milliseconds);
+            }
+        }
+    }
+    static void Find(string folder, System.Collections.Generic.List<string> files)
+    {
+        string[] inside;
+        try { files.AddRange(System.IO.Directory.GetFiles(folder)); inside = System.IO.Directory.GetDirectories(folder); } catch (Exception) { return; }
+        foreach (string next in inside) { Find(next, files); }
+    }
+    // What was opened, each once.
+    public string[] Files() { lock (opened) { string[] names = new string[opened.Count]; opened.Keys.CopyTo(names, 0); return names; } }
+    public void Dispose() { stop = true; foreach (Thread t in threads) { t.Join(); } }
+}
 public static class Junction
 {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool RemoveDirectoryW(string path);
@@ -682,6 +743,67 @@ $cases = [ordered]@{
         Want (Get-Scheduled) '' 'nothing is scheduled'
         Want (Invoke-Msi "/i ""$second"" /qn") 0 'the next try'; Test-Agent $two 'the next try'
         Want ((Get-ChildItem $program -Force).Name -join ' ') 'ownrmm-agent.exe' 'what is in the folder'
+    }
+    'busy-refused-while-held' = {
+        # A scanner has the new program open while a refused install takes it back. Windows renames it and deletes it at the
+        # next restart, or leaves it where it is. The next try has to work without help, at the latest when the scanner is done.
+        foreach ($share in 'ReadWrite, Delete', 'Read') {
+            $run = Start-Setup (New-Variant $first 4010 'wait') "SERVERHOST=$serverHost" $false; Wait-Hold $run
+            $held = [System.IO.File]::Open($exe, 'Open', 'Read', $share)
+            try {
+                Continue-Setup; Want $run.Wait() 1603 "$share, without a token"
+                $left = @(Get-ChildItem -LiteralPath $program -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name -replace '^TB.*\.tmp$', 'TB*.tmp' }) -join ' '
+                Write-Fixed; $code = Invoke-Msi "/i ""$second"" /qn SERVERHOST=$serverHost"
+                $script:note = "$($script:note) $($share): left '$left', then $code."
+            } finally { $held.Dispose() }
+            if ($code -ne 0) { Want $code 1603 "$share, a clean refusal"; Want (Invoke-Msi "/i ""$second"" /qn SERVERHOST=$serverHost") 0 "$share, the next try" }
+            Test-Agent $two "$share, afterwards"; Want (Get-Scheduled) '' "$share, nothing is scheduled"
+            Want ((Get-ChildItem -LiteralPath $program -Force).Name -join ' ') 'ownrmm-agent.exe' "$share, what is in the folder"
+            Want (Invoke-Msi "/x ""$second"" /qn") 0 "$share, the removal"; Test-Gone "$share, removed"
+        }
+    }
+    'busy-pc' = {
+        # Every file of ours is opened again and again, and there is no processor time left. A step may be slow. One that is
+        # refused works once the PC is quiet. A removal leaves nothing, also where the scanner lets nobody delete what it reads.
+        # It reads seven files of others too. With four threads and only one file left, somebody would always have that one
+        # open, and Windows deletes no such file for anybody.
+        $late = New-Variant $second 6505 'fail'; $others = "$Work\others"; New-Folder $others; 1..7 | ForEach-Object { Set-Content "$others\$_" 'x' }
+        $seen = @()
+        foreach ($share in 'ReadWrite, Delete', 'Read') {
+            foreach ($step in 'refused', 'install', 'again', 'failed', 'upgrade', 'remove') {
+                if ($step -in 'install', 'again') { Write-Fixed }
+                $line = @{ refused = "/i ""$first"" /qn SERVERHOST=$serverHost"; install = "/i ""$first"" /qn SERVERHOST=$serverHost"; again = "/i ""$first"" /qn"; failed = "/i ""$late"" /qn"; upgrade = "/i ""$second"" /qn"; remove = "/x ""$second"" /qn" }[$step]
+                $clock = [System.Diagnostics.Stopwatch]::StartNew(); $busy = New-Object Busy @($program, $state, $others), $share, 200
+                try { $code = Invoke-Msi $line } finally { $busy.Dispose() }
+                $seen += @($busy.Files() | Where-Object { $_ -notlike "$others\*" } | ForEach-Object { $_.Replace($program, 'program').Replace($state, 'state') })
+                $script:note = "$($script:note) $step $code in $([int]$clock.Elapsed.TotalSeconds) s"
+                if ($step -eq 'refused') {
+                    # Windows takes its own program back after our rollback has run. One that was open then stays, and goes with the next.
+                    Want $code 1603 "$share, without a token"; Want ((Get-Products) -join ' ') '' "$share, refused, products"
+                    Want ([bool](Get-Service OwnRMMAgent -ErrorAction SilentlyContinue)) $false "$share, refused, service"; Want (Test-Path -LiteralPath $state) $false "$share, refused, state folder"; continue
+                }
+                if ($step -eq 'remove') {
+                    # 3010 is the answer when Windows itself could not delete the program at once. It is gone all the same.
+                    Want ($code -in 0, 3010) $true "$share, the removal ended with $code"; Test-Gone "$share, removed"
+                    Want ((Get-Events) -contains 131) $false "$share, event 131"
+                } else {
+                    if ($step -eq 'failed') { Want $code 1603 "$share, the upgrade that fails" }
+                    # Where the scanner lets others delete, nothing it does may stop an installation. Only the service may take
+                    # longer to start than Windows waits (event 122).
+                    elseif ($share -ne 'Read' -and (Get-Events) -notcontains 122) { Want ($code -in 0, 3010) $true "$share, $step ended with $code" }
+                    elseif ($code -notin 0, 3010) { if ($step -ne 'upgrade' -and -not (Test-Path $fixed)) { Write-Fixed }; Want (Invoke-Msi $line) 0 "$share, $step, the next try after $code" }
+                    Test-Agent $(if ($step -eq 'upgrade') { $two } else { $one }) "$share, $step"
+                    if ($step -ne 'failed') { Want (Get-Scheduled) '' "$share, $step, nothing is scheduled" }
+                }
+            }
+            # What Windows still has to do at its next restart does not stop an installation before that.
+            Install-First; Test-Agent $one "$share, installed after all of it"; Want (Get-Scheduled) '' "$share, nothing is scheduled"
+            Want (Invoke-Msi "/x ""$first"" /qn") 0 "$share, the last removal"; Test-Gone "$share, the end"
+        }
+        # That the scanner met what matters: the undo record, the copy that ends a removal, and the settings.
+        foreach ($name in 'state\setup-undo\', 'program\removal\', 'state\config.json') { Want ([bool]($seen -like "$name*")) $true "$name was opened" }
+        $script:note = "$($script:note); opened: $(($seen | Sort-Object -Unique) -replace '[0-9a-f]{16,}', '*' -join ' ')"
+        Remove-Item $others -Recurse -Force
     }
 
     'remove' = {

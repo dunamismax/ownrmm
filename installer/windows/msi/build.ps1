@@ -178,8 +178,10 @@ $actions = @(
     , @('Commit', $commit, 'agent', 'msi commit --input "[ENROLLFILE]"', $first, 6510)
     , @('CommitRepair', $commit, 'agent', 'msi commit --input ""', $repair, 6520)
     , @('FinishRemoval', $afterwards, 'RemovalProgram', 'msi finish-removal --user "[UserSID]"', $removal, 6530)
-    # The copy cannot delete itself. Three fixed names, one at a time, and nothing that is not empty.
-    , @('DeleteRemovalProgram', $afterwards, 'CommandProgram', "/d /c del /f /q ""$program\removal\ownrmm-agent.exe"" & rd ""$program\removal"" & rd ""$program""", $removal, 6540)
+    # The copy cannot delete itself. Three fixed names, one at a time, and nothing that is not empty. Fifteen
+    # times 60 tries in a row and a second's rest, which is about 15 seconds, because a virus scanner may have the copy open and
+    # may leave only a moment in between (PK-28).
+    , @('DeleteRemovalProgram', $afterwards, 'CommandProgram', '/d /e:on /c cd /d "[ProgramFiles64Folder]" && for /l %i in (1,1,15) do @(for /l %j in (1,1,60) do @if exist OwnRMM\removal del /f /q OwnRMM\removal\ownrmm-agent.exe & rd OwnRMM\removal) & rd OwnRMM & if exist OwnRMM [System64Folder]ping.exe -n 2 127.0.0.1', $removal, 6540)
 )
 foreach ($a in $actions) {
     Add CustomAction @($a[0], $a[1], $a[2], $a[3])
