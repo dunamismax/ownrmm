@@ -18,6 +18,16 @@ use crate::error::{DecodeError, EncodeError};
 use crate::json::{self, MAX_INT, Value};
 use crate::limits::POLICY_BYTES;
 
+mod windows_update;
+
+pub use windows_update::{
+    ApprovalLimit, AutomaticUpdating, AwaySessions, CascadePlaces, CompiledWindowsUpdateSettings, DecisionSource,
+    Inclusion, LicenceTerms, MAX_MAINTENANCE_WINDOWS, MAX_NOTICE_MESSAGE_BYTES, MAX_RING_WAIT_DAYS,
+    MAX_UPDATE_DECISIONS, MaintenanceWindow, MergedDecision, MeteredDownloads, RestartPolicy, RingApproval,
+    UpdateDecision, UpdateKey, WINDOWS_UPDATE_BUILTIN_VERSION, WINDOWS_UPDATE_FAMILY, WINDOWS_UPDATE_SCHEMA_V1_0,
+    Weekday, WiderDecision, WindowsUpdatePolicyDocument, read_notice_message,
+};
+
 /// The compiled policy document envelope format version (`PR-168`).
 pub const POLICY_DOCUMENT_FORMAT_V1: u64 = 1;
 
@@ -91,6 +101,17 @@ fn is_family_name(text: &str) -> bool {
 fn parse_plain_u16(text: &str) -> Result<u16, DecodeError> {
     let valid = !text.is_empty()
         && text.len() <= 5
+        && text.bytes().all(|byte| byte.is_ascii_digit())
+        && (text == "0" || !text.starts_with('0'));
+    if !valid {
+        return Err(DecodeError::Invalid);
+    }
+    text.parse().map_err(|_| DecodeError::Invalid)
+}
+
+fn parse_plain_u32(text: &str) -> Result<u32, DecodeError> {
+    let valid = !text.is_empty()
+        && text.len() <= 10
         && text.bytes().all(|byte| byte.is_ascii_digit())
         && (text == "0" || !text.starts_with('0'));
     if !valid {
@@ -1482,6 +1503,8 @@ pub enum UnknownPolicyValue {
     String(String),
     /// An integer outside the `1.0` range (within `±(2^53 - 1)`).
     Int(i64),
+    /// Any other form, as it came. Only the family `windows_update` has values that are neither text nor a number.
+    Other(Value),
 }
 
 impl UnknownPolicyValue {
@@ -1489,6 +1512,7 @@ impl UnknownPolicyValue {
         match self {
             Self::String(text) => Value::Str(text.clone()),
             Self::Int(number) => Value::Int(*number),
+            Self::Other(value) => value.clone(),
         }
     }
 }
@@ -1513,35 +1537,56 @@ impl<T> PolicyValue<T> {
     }
 }
 
+/// What a merged value needs to know about the level it comes from: a policy's source, or a decision's (`PR-194`).
+trait CascadeSource {
+    fn cascade_key(&self) -> (u8, i32);
+    fn is_builtin(&self) -> bool;
+    fn to_value(&self) -> Value;
+}
+
+impl CascadeSource for ProvenanceSource {
+    fn cascade_key(&self) -> (u8, i32) {
+        Self::cascade_key(self)
+    }
+
+    fn is_builtin(&self) -> bool {
+        self.level == PolicyLevel::Builtin
+    }
+
+    fn to_value(&self) -> Value {
+        self.to_json_value()
+    }
+}
+
 /// Active lock/floor on a compiled scalar setting (`MT-56`, `MT-85`, `PR-169`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScalarLock<V> {
+pub struct ScalarLock<V, S = ProvenanceSource> {
     /// Locked value (exact value for choice; minimum floor for graded).
     pub value: V,
     /// Widest level holding this floor (`MT-85`, `PR-169`).
-    pub source: ProvenanceSource,
+    pub source: S,
 }
 
 /// A narrower scalar value refused by an active lock (`MT-56`, `MT-58`, `MT-85`, `PR-169`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RefusedScalar<V> {
+pub struct RefusedScalar<V, S = ProvenanceSource> {
     /// The refused value.
     pub value: V,
     /// The narrower level whose value (and any lock it carried) was refused.
-    pub source: ProvenanceSource,
+    pub source: S,
 }
 
 /// Compiled choice or graded scalar setting with full provenance (`MT-58`, `MT-85`, `PR-169`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergedScalar<V> {
+pub struct MergedScalar<V, S = ProvenanceSource> {
     /// Winning effective value.
     pub value: V,
     /// Level that supplied `value` (`Builtin` iff never overridden by an accepted narrower level, `DF-61`).
-    pub source: ProvenanceSource,
+    pub source: S,
     /// Active lock/floor, if any.
-    pub lock: Option<ScalarLock<V>>,
+    pub lock: Option<ScalarLock<V, S>>,
     /// Narrower values refused by a lock, in strict ascending cascade order.
-    pub refused: Vec<RefusedScalar<V>>,
+    pub refused: Vec<RefusedScalar<V, S>>,
 }
 
 /// One member of a compiled set with every contributing level in cascade order (`MT-58`, `MT-85`, `PR-169`).
@@ -1646,6 +1691,13 @@ pub enum CompiledFamily {
         /// Merged settings and provenance.
         settings: Box<CompiledDefenderSettings>,
     },
+    /// The `windows_update` family (schema major `1`, `PR-194`).
+    WindowsUpdate {
+        /// Family schema version.
+        schema_version: SchemaVersion,
+        /// Merged settings, decisions and provenance.
+        settings: Box<CompiledWindowsUpdateSettings>,
+    },
 }
 
 impl CompiledFamily {
@@ -1654,6 +1706,7 @@ impl CompiledFamily {
     pub const fn family_name(&self) -> &'static str {
         match self {
             Self::Defender { .. } => DEFENDER_FAMILY,
+            Self::WindowsUpdate { .. } => WINDOWS_UPDATE_FAMILY,
         }
     }
 
@@ -1661,19 +1714,37 @@ impl CompiledFamily {
     #[must_use]
     pub const fn schema_version(&self) -> SchemaVersion {
         match self {
-            Self::Defender { schema_version, .. } => *schema_version,
+            Self::Defender { schema_version, .. } | Self::WindowsUpdate { schema_version, .. } => *schema_version,
+        }
+    }
+
+    /// The version and settings of the `defender` family, if this is it.
+    #[must_use]
+    pub const fn as_defender(&self) -> Option<(SchemaVersion, &CompiledDefenderSettings)> {
+        match self {
+            Self::Defender { schema_version, settings } => Some((*schema_version, settings)),
+            Self::WindowsUpdate { .. } => None,
+        }
+    }
+
+    /// The version and settings of the `windows_update` family, if this is it.
+    #[must_use]
+    pub const fn as_windows_update(&self) -> Option<(SchemaVersion, &CompiledWindowsUpdateSettings)> {
+        match self {
+            Self::WindowsUpdate { schema_version, settings } => Some((*schema_version, settings)),
+            Self::Defender { .. } => None,
         }
     }
 
     fn to_json_value(&self) -> Value {
-        match self {
-            Self::Defender { schema_version, settings } => {
-                let mut map = BTreeMap::new();
-                map.insert("schema_version".to_owned(), Value::Str(schema_version.to_string()));
-                map.insert("settings".to_owned(), settings.to_json_value());
-                Value::Object(map)
-            }
-        }
+        let settings = match self {
+            Self::Defender { settings, .. } => settings.to_json_value(),
+            Self::WindowsUpdate { settings, .. } => settings.to_json_value(),
+        };
+        Value::Object(BTreeMap::from([
+            ("schema_version".to_owned(), Value::Str(self.schema_version().to_string())),
+            ("settings".to_owned(), settings),
+        ]))
     }
 }
 
@@ -1871,7 +1942,8 @@ impl CompiledPolicyDocument {
             if supported_major == 0 || schema_version.major > supported_major {
                 return Err(PolicyRefusal::UnsupportedSchema);
             }
-            if !(family_name == DEFENDER_FAMILY && schema_version.major == 1) {
+            if !([DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY].contains(&family_name.as_str()) && schema_version.major == 1)
+            {
                 return Err(PolicyRefusal::UnsupportedSchema);
             }
         }
@@ -1884,6 +1956,11 @@ impl CompiledPolicyDocument {
                 let settings = decode_compiled_defender_settings(settings_obj, schema_version.minor, valid_sources)
                     .map_err(|_| PolicyRefusal::Invalid)?;
                 families.insert(family_name, CompiledFamily::Defender { schema_version, settings });
+            } else if family_name == WINDOWS_UPDATE_FAMILY && schema_version.major == 1 {
+                let settings =
+                    CompiledWindowsUpdateSettings::read(settings_obj, schema_version.minor, &device_id, valid_sources)
+                        .map_err(|_| PolicyRefusal::Invalid)?;
+                families.insert(family_name, CompiledFamily::WindowsUpdate { schema_version, settings });
             } else {
                 return Err(PolicyRefusal::UnsupportedSchema);
             }
@@ -2071,14 +2148,17 @@ fn encode_policy_value<T>(val: &PolicyValue<T>, encode_known: impl Fn(&T) -> Val
     }
 }
 
-fn encode_merged_scalar<T>(scalar: &MergedScalar<PolicyValue<T>>, encode_known: impl Fn(&T) -> Value) -> Value {
+fn encode_merged_scalar<T, S: CascadeSource>(
+    scalar: &MergedScalar<PolicyValue<T>, S>,
+    encode_known: impl Fn(&T) -> Value,
+) -> Value {
     let mut map = BTreeMap::new();
     map.insert("value".to_owned(), encode_policy_value(&scalar.value, &encode_known));
-    map.insert("source".to_owned(), scalar.source.to_json_value());
+    map.insert("source".to_owned(), scalar.source.to_value());
     if let Some(lock) = &scalar.lock {
         let mut lock_map = BTreeMap::new();
         lock_map.insert("value".to_owned(), encode_policy_value(&lock.value, &encode_known));
-        lock_map.insert("source".to_owned(), lock.source.to_json_value());
+        lock_map.insert("source".to_owned(), lock.source.to_value());
         map.insert("lock".to_owned(), Value::Object(lock_map));
     }
     if !scalar.refused.is_empty() {
@@ -2088,7 +2168,7 @@ fn encode_merged_scalar<T>(scalar: &MergedScalar<PolicyValue<T>>, encode_known: 
             .map(|entry| {
                 let mut item_map = BTreeMap::new();
                 item_map.insert("value".to_owned(), encode_policy_value(&entry.value, &encode_known));
-                item_map.insert("source".to_owned(), entry.source.to_json_value());
+                item_map.insert("source".to_owned(), entry.source.to_value());
                 Value::Object(item_map)
             })
             .collect();
@@ -2266,25 +2346,36 @@ fn decode_merged_scalar<T>(
     check_lock_order: impl Fn(&T, &T) -> bool,
     check_refused_violates: impl Fn(&T, &T) -> bool,
 ) -> Result<MergedScalar<PolicyValue<T>>, DecodeError> {
+    let source = |value: &Value| decode_provenance_checked(value, valid_sources);
+    decode_merged(value, minor, source, parse_val, check_lock_order, check_refused_violates)
+}
+
+fn decode_merged<T, S: CascadeSource>(
+    value: &Value,
+    minor: u16,
+    read_source: impl Fn(&Value) -> Result<S, DecodeError>,
+    parse_val: impl Fn(&Value) -> Result<PolicyValue<T>, DecodeError>,
+    check_lock_order: impl Fn(&T, &T) -> bool,
+    check_refused_violates: impl Fn(&T, &T) -> bool,
+) -> Result<MergedScalar<PolicyValue<T>, S>, DecodeError> {
     let map = expect_object(value)?;
     let mut parsed_value: Option<PolicyValue<T>> = None;
-    let mut source: Option<ProvenanceSource> = None;
-    let mut lock: Option<ScalarLock<PolicyValue<T>>> = None;
-    let mut refused: Option<Vec<RefusedScalar<PolicyValue<T>>>> = None;
+    let mut source: Option<S> = None;
+    let mut lock: Option<ScalarLock<PolicyValue<T>, S>> = None;
+    let mut refused: Option<Vec<RefusedScalar<PolicyValue<T>, S>>> = None;
 
     for (key, member) in map {
         match key.as_str() {
             "value" => parsed_value = Some(parse_val(member)?),
-            "source" => source = Some(decode_provenance_checked(member, valid_sources)?),
+            "source" => source = Some(read_source(member)?),
             "lock" => {
                 let lock_obj = expect_object(member)?;
                 if lock_obj.len() != 2 {
                     return Err(DecodeError::Invalid);
                 }
                 let lock_val = parse_val(lock_obj.get("value").ok_or(DecodeError::Invalid)?)?;
-                let lock_src =
-                    decode_provenance_checked(lock_obj.get("source").ok_or(DecodeError::Invalid)?, valid_sources)?;
-                require(lock_src.level != PolicyLevel::Builtin)?;
+                let lock_src = read_source(lock_obj.get("source").ok_or(DecodeError::Invalid)?)?;
+                require(!lock_src.is_builtin())?;
                 lock = Some(ScalarLock { value: lock_val, source: lock_src });
             }
             "refused" => {
@@ -2298,8 +2389,8 @@ fn decode_merged_scalar<T>(
                         return Err(DecodeError::Invalid);
                     }
                     let val = parse_val(obj.get("value").ok_or(DecodeError::Invalid)?)?;
-                    let src = decode_provenance_checked(obj.get("source").ok_or(DecodeError::Invalid)?, valid_sources)?;
-                    require(src.level != PolicyLevel::Builtin)?;
+                    let src = read_source(obj.get("source").ok_or(DecodeError::Invalid)?)?;
+                    require(!src.is_builtin())?;
                     let k = src.cascade_key();
                     if let Some(prev) = prev_key
                         && k <= prev

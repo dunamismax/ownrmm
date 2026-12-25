@@ -16,7 +16,7 @@ use crate::CompileError;
 pub enum SetGrowth {
     /// Adding entries weakens protection (e.g. Defender exclusions): a lock blocks narrower additions.
     LargerIsWeaker,
-    /// Adding entries strengthens protection (e.g. approved updates): narrower levels may still add after a lock.
+    /// Adding entries strengthens protection: narrower levels may still add after a lock.
     LargerIsStronger,
 }
 
@@ -31,31 +31,33 @@ pub enum FoldMode {
 
 /// Folds a *choice* setting across cascade-ordered overrides (`MT-53`, `MT-56`, `MT-85`, `PR-169`).
 ///
-/// `overrides` must already be sorted in strict ascending cascade order (`ProvenanceSource::cascade_key`).
+/// `overrides` must already be sorted in strict ascending cascade order (`ProvenanceSource::cascade_key`). `S` is where a
+/// value comes from: a policy, or for a decision about an update the decision itself (`PR-194`).
 #[must_use]
-pub fn fold_choice<T: Copy + Eq>(
+pub fn fold_choice<T: Clone + Eq, S: Clone>(
     builtin_value: T,
-    builtin_source: &ProvenanceSource,
-    overrides: &[(ProvenanceSource, ScalarOverride<T>)],
+    builtin_source: &S,
+    overrides: &[(S, ScalarOverride<T>)],
     mode: FoldMode,
-) -> MergedScalar<PolicyValue<T>> {
+) -> MergedScalar<PolicyValue<T>, S> {
     let mut value = builtin_value;
     let mut source = builtin_source.clone();
-    let mut lock: Option<ScalarLock<T>> = None;
-    let mut refused: Vec<RefusedScalar<PolicyValue<T>>> = Vec::new();
+    let mut lock: Option<ScalarLock<T, S>> = None;
+    let mut refused = Vec::new();
 
     for (level_source, entry) in overrides {
         if mode == FoldMode::EnforceLocks
             && let Some(active_lock) = &lock
             && entry.value != active_lock.value
         {
-            refused.push(RefusedScalar { value: PolicyValue::Known(entry.value), source: level_source.clone() });
+            refused
+                .push(RefusedScalar { value: PolicyValue::Known(entry.value.clone()), source: level_source.clone() });
             continue;
         }
-        value = entry.value;
+        value = entry.value.clone();
         source = level_source.clone();
         if mode == FoldMode::EnforceLocks && entry.locked && lock.is_none() {
-            lock = Some(ScalarLock { value: entry.value, source: level_source.clone() });
+            lock = Some(ScalarLock { value: entry.value.clone(), source: level_source.clone() });
         }
     }
 

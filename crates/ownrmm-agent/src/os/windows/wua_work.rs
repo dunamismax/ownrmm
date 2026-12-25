@@ -1,8 +1,8 @@
 //! Downloads and installs through the Windows Update Agent (`docs/spec/patching.md`, `WU-26`, `WU-40` to `WU-45`,
 //! `WU-114`, `WU-117`; `P3.1c`).
 //!
-//! **Not part of a shipped agent.** This file is compiled only with the feature `lab-install`, until the step that reads
-//! the policy (`P3.2a`) can say who may use it (`WU-4`).
+//! **Not part of a shipped agent.** This file is compiled only with the feature `lab-install`, until `P3.2d` opens
+//! the door, after the hold on Windows' own updating is there (`WU-4`, `WU-16`).
 //!
 //! It runs on `wua`'s thread. It prepares an operation, says what it read, and waits for an order. Every decision is
 //! the engine's. Nothing here restarts the machine, and an install that needs a restart only says so.

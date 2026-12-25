@@ -757,7 +757,10 @@ fn p2_4b_df_47_df_50_monotonic_clock_jitter_handover_deadline_clamp_and_half_int
     let mut slow_backend = SlowWriteBackend { inner, clock: Arc::clone(&slow_clock), ms_per_write: 400_000 };
     let compiled = compile_defender(&DefenderCompileInput::new(device_id)).expect("compile");
     let ownrmm_proto::policy::CompiledFamily::Defender { schema_version, settings } =
-        compiled.document.families.get(DEFENDER_FAMILY).expect("defender");
+        compiled.document.families.get(DEFENDER_FAMILY).expect("defender")
+    else {
+        panic!("the defender family")
+    };
     let profile = ownrmm_policy::DeviceProfile::from_hello(&driver.os_info, &driver.capabilities);
     let ctx = crate::defender::DefenderObservationContext::read_only(
         test_id(0x99),

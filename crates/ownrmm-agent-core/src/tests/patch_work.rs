@@ -3,11 +3,21 @@
 
 use std::collections::BTreeSet;
 
+use ownrmm_policy::windows::{self, LocalClock, SeenSlots};
+use ownrmm_policy::{
+    DecisionLayer, Evidence, FoldMode, Offer, UpdateSettings, WindowsUpdateInput, WindowsUpdateLayer,
+    compile_windows_update,
+};
+use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::channel::{AgentFrame, Framed, PolicySet, ServerFrame};
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, Version};
 use ownrmm_proto::job::JobAck;
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::patch::*;
+use ownrmm_proto::policy::{
+    ApprovalLimit, DecisionSource, EnforcementMode, MaintenanceWindow, PolicyLevel, ScalarOverride, UpdateDecision,
+    UpdateKey, Weekday, WindowsUpdatePolicyDocument,
+};
 use ownrmm_proto::uninstall::{AgentUninstall, UNINSTALL_FEATURE};
 
 use super::patch::*;
@@ -429,6 +439,238 @@ fn wu_33_an_install_that_fails_is_reported_and_tried_three_times_in_three_slots(
     site.permission = Some(PatchPermission::by_hand(policy(), BTreeSet::from([who(1, 1), who(1, 2)]), slot));
     site.run(23 * HOUR);
     assert_eq!(site.orders().len(), 4);
+}
+
+/// A policy of one tenant that enforces, for a PC in the ring `standard` with a window on Sunday from two to five.
+fn enforcing(decisions: Vec<DecisionLayer>) -> UpdateSettings {
+    let window = MaintenanceWindow::new([Weekday::Sunday], 120, 180).expect("a window");
+    let document = WindowsUpdatePolicyDocument {
+        enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Enforce)),
+        maintenance_windows: Some(ScalarOverride::unlocked(vec![window])),
+        ..WindowsUpdatePolicyDocument::default()
+    };
+    let (device, tenant) = (Id::from_bytes([1; 16]), Id::from_bytes([2; 16]));
+    let layers = vec![WindowsUpdateLayer::tenant(&tenant, Id::from_bytes([3; 16]), 1, document)];
+    let input = WindowsUpdateInput { ring: DeviceRing::Standard, layers, decisions };
+    let compiled = compile_windows_update(&device, &input, FoldMode::EnforceLocks).expect("compiles").0;
+    UpdateSettings::of(Some(&compiled))
+}
+
+fn tenant_decides(n: u32, value: UpdateDecision, decision: u8) -> DecisionLayer {
+    let key = UpdateKey::Update(who(n, 1).update_id().clone());
+    let source = DecisionSource {
+        level: PolicyLevel::Tenant,
+        target: Some(Id::from_bytes([2; 16]).as_str().to_owned()),
+        tag_priority: None,
+        decision_id: Id::from_bytes([decision; 16]),
+        decision_version: 1,
+    };
+    DecisionLayer { key, source, decision: ScalarOverride::unlocked(value) }
+}
+
+/// A device in a place where the local clock shows UTC.
+struct Greenwich;
+
+impl LocalClock for Greenwich {
+    fn offset_minutes(&self, _utc_ms: u64) -> Option<i32> {
+        Some(0)
+    }
+}
+
+impl Site {
+    /// Gives the engine what the policy allows now, by its own estimate of the server's time.
+    fn follow(&mut self, settings: &UpdateSettings, seen: &mut SeenSlots) {
+        let now = self.estimator.estimate_ms(self.driver.clock.now_ms());
+        let updates = self.engine.report().and_then(|r| r.snapshot.as_ref()).map(|s| s.updates.clone());
+        let updates = updates.unwrap_or_default();
+        let offered: Vec<Offer<'_>> = updates.iter().map(|update| Offer { update, unreadable: false }).collect();
+        let (replaces, none) = (std::collections::BTreeMap::new(), BTreeSet::new());
+        let evidence = Evidence {
+            offered: &offered,
+            source: SourceKind::WindowsUpdate,
+            replaces: &replaces,
+            verified: &none,
+            unsettled: &none,
+            now_ms: now,
+        };
+        let window = windows::open(&settings.windows, &Greenwich, now, None, seen);
+        self.permission = PatchPermission::by_policy(policy(), settings, &evidence, window);
+    }
+
+    /// Passes time under a policy, in steps of ten minutes, and says when each install was ordered.
+    fn live(&mut self, settings: &UpdateSettings, seen: &mut SeenSlots, ms: u64) -> Vec<u64> {
+        let mut installs = Vec::new();
+        for _ in 0..ms / (10 * MINUTE) {
+            let before = self.orders().len();
+            self.follow(settings, seen);
+            self.run(10 * MINUTE);
+            let now = self.estimator.estimate_ms(self.driver.clock.now_ms()).expect("a time");
+            installs.extend((before..self.orders().len()).map(|_| now));
+        }
+        installs
+    }
+}
+
+#[test]
+fn wu_71_a_compiled_policy_installs_in_its_window_and_nowhere_else() {
+    let held = tenant_decides(2, UpdateDecision::Hold, 7);
+    let settings = enforcing(vec![held]);
+    // `NOW_MS` is Tuesday, 2026-12-22, and both updates were released a fortnight before.
+    let mut site = Site::new(vec![downloaded(1), downloaded(2)]);
+    let mut seen = SeenSlots::default();
+    let installs = site.live(&settings, &mut seen, 8 * 24 * HOUR);
+    assert_eq!(site.orders(), [vec![who(1, 1)]], "one is held");
+    let sunday = PATCH_TUESDAY + 19 * 24 * HOUR;
+    let opened = (sunday + 2 * HOUR)..=(sunday + 5 * HOUR);
+    assert!(installs.iter().all(|at| opened.contains(at)), "{installs:?}");
+
+    // The same without a window, and the same policy when it only observes.
+    let mut nowhere = settings.clone();
+    nowhere.windows.clear();
+    let mut observing = settings.clone();
+    observing.enforce = false;
+    for settings in [nowhere, observing] {
+        let mut site = Site::new(vec![downloaded(1)]);
+        assert!(site.live(&settings, &mut SeenSlots::default(), 7 * 24 * HOUR).is_empty());
+        assert!(site.orders().is_empty());
+    }
+}
+
+#[test]
+fn wu_36_a_new_approval_ends_the_attention_and_an_old_one_does_not() {
+    let approve = |decision| tenant_decides(1, UpdateDecision::Approve(ApprovalLimit::ThroughRevision(1)), decision);
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.set(|machine| machine.outcome = operation(4, false, vec![item(4, 0x8007_0643, false)]));
+    let slot = |id| Some(windows::Open { slot: windows::Slot { start_ms: 0, end_ms: 0, name: id }, left_ms: 3 * HOUR });
+    let run = |site: &mut Site, id: u64, decisions: Vec<DecisionLayer>| {
+        let settings = enforcing(decisions);
+        for _ in 0..2 {
+            site.follow(&settings, &mut SeenSlots::default());
+            if let Some(permission) = &mut site.permission {
+                *permission = permission.clone().in_window(slot(id));
+            }
+            site.run(HOUR);
+        }
+        let attention = snapshot(&site.report()).updates[0].attention;
+        (site.orders().len(), attention)
+    };
+    let needs_a_person = Some(AttentionReason::RepeatedFailure);
+    for id in 1..=2 {
+        assert_eq!(run(&mut site, id, vec![approve(7)]), (usize::try_from(id).expect("small"), None));
+    }
+    // Two approvals cover it at the third attempt. Taking one away, or giving it no approval at all, is nothing new.
+    let by_kb = |decision| DecisionLayer {
+        key: UpdateKey::Kb(5_000_001),
+        decision: ScalarOverride::unlocked(UpdateDecision::Approve(ApprovalLimit::ReleasedThroughMs(NOW_MS))),
+        ..approve(decision)
+    };
+    assert_eq!(run(&mut site, 3, vec![approve(7), by_kb(8)]), (3, needs_a_person));
+    for (id, decisions) in [(4, vec![by_kb(8)]), (5, vec![approve(7)]), (6, Vec::new())] {
+        assert_eq!(run(&mut site, id, decisions), (3, needs_a_person));
+    }
+    // It is remembered through a restart of the agent.
+    site.restart_agent();
+    site.run(HOUR);
+    assert_eq!(run(&mut site, 7, vec![approve(7)]), (3, needs_a_person));
+    // A new one gives three new attempts, but none in a slot that was used.
+    assert_eq!(run(&mut site, 8, vec![approve(9)]).0, 4);
+    assert_eq!(run(&mut site, 8, vec![approve(9)]).0, 4);
+    assert_eq!(run(&mut site, 9, vec![approve(9)]).0, 5);
+    assert_eq!(run(&mut site, 10, vec![approve(9)]), (6, needs_a_person));
+    assert_eq!(run(&mut site, 11, vec![approve(9)]), (6, needs_a_person));
+    // In the slot of the third attempt a new approval ends the attention and starts nothing.
+    assert_eq!(run(&mut site, 10, vec![approve(10)]), (6, None));
+    assert_eq!(run(&mut site, 12, vec![approve(10)]).0, 7);
+}
+
+#[test]
+fn wu_54_a_permission_says_what_the_policy_says() {
+    let mut site = Site::new(vec![downloaded(1), RawUpdate { changed_ms: Some(NOW_MS - 1), ..downloaded(2) }]);
+    site.settle();
+    let report = site.report();
+    let updates = &snapshot(&report).updates;
+    let offered: Vec<Offer<'_>> = updates.iter().map(|update| Offer { update, unreadable: false }).collect();
+    let (replaces, none) = (std::collections::BTreeMap::new(), BTreeSet::new());
+    let evidence = Evidence {
+        offered: &offered,
+        source: SourceKind::WindowsUpdate,
+        replaces: &replaces,
+        verified: &none,
+        unsettled: &none,
+        now_ms: Some(NOW_MS),
+    };
+    let open = windows::Open { slot: windows::Slot { start_ms: 5, end_ms: 9, name: 77 }, left_ms: 1_234_567 };
+    let made = |settings: &UpdateSettings, window| PatchPermission::by_policy(policy(), settings, &evidence, window);
+    let mut settings = enforcing(Vec::new());
+    // The second update still waits for its ring.
+    let by_hand = |slot| PatchPermission::by_hand(policy(), BTreeSet::from([who(1, 1)]), slot);
+    let slot = Some(OpenSlot { id: 77, left_ms: 1_234_567 });
+    assert_eq!(made(&settings, Some(open)), Some(by_hand(slot)));
+    assert_eq!(made(&settings, None), Some(by_hand(None)), "downloads may run outside a window");
+    settings.accept_licences = true;
+    settings.minimum_free_disk_mb = Some(2_048);
+    let expected = by_hand(slot).accepting_licences().with_free_bytes(2 * GIB);
+    assert_eq!(made(&settings, Some(open)), Some(expected.clone()));
+    settings.metered_downloads = true;
+    assert_eq!(made(&settings, Some(open)), Some(expected.over_metered()));
+    settings.minimum_free_disk_mb = None;
+    assert_eq!(made(&settings, Some(open)), None);
+    settings.minimum_free_disk_mb = Some(2_048);
+    settings.enforce = false;
+    assert_eq!(made(&settings, Some(open)), None);
+}
+
+#[test]
+fn wu_63_without_a_policy_the_agent_decides_as_the_shared_function_does() {
+    // The categories of `WU-8`, and none.
+    let kinds = [
+        "5c9376ab-8ce6-464a-b136-22113dd69801",
+        "434de588-ed14-48f5-8eed-a15e09a991f6",
+        "e6cf1350-c01b-414d-a61f-263d14d133b4",
+        "e0789628-ce08-4437-be74-2495b842f43b",
+        "e140075d-8433-45c3-ad87-e72345b36078",
+        "b54e7d24-7add-428f-8b75-90a396fa584f",
+        "9511d615-35b2-47bb-927f-f73d8e9260bb",
+        "0fa1201d-4330-4fa8-8ae9-b877473b6441",
+        "68c5b0a3-d1a6-4553-ae49-01d3a7827828",
+        "b4832bd8-e735-4761-8daf-37f882276dab",
+        "28bc880e-0592-4cbf-8f95-c79b17911d5f",
+        "cd5ffd1e-e932-4e3a-bf74-18bf0b1bbd83",
+        "3689bdc8-b205-4af4-8d4a-a63924c5e9d5",
+        "00000000-0000-0000-0000-000000000000",
+    ];
+    let mut updates = Vec::new();
+    for (n, kind) in (1..).zip(kinds) {
+        for (more, optional, beta) in [(0, false, false), (100, true, false), (200, false, true)] {
+            let category_ids = vec![kind.to_owned()];
+            updates.push(RawUpdate {
+                category_ids,
+                browse_only: Some(optional),
+                beta: Some(beta),
+                ..update(n + more, 1)
+            });
+        }
+    }
+    updates.push(RawUpdate { kbs: None, ..update(300, 1) });
+    let mut site = Site::new(updates);
+    site.settle();
+    let report = site.report();
+    let updates = &snapshot(&report).updates;
+    assert_eq!(updates.len(), 3 * 14 + 1);
+    let offered: Vec<Offer<'_>> = updates.iter().map(|update| Offer { update, unreadable: false }).collect();
+    let (replaces, none) = (std::collections::BTreeMap::new(), BTreeSet::new());
+    let evidence = Evidence {
+        offered: &offered,
+        source: SourceKind::WindowsUpdate,
+        replaces: &replaces,
+        verified: &none,
+        unsettled: &none,
+        now_ms: Some(NOW_MS),
+    };
+    let decided = ownrmm_policy::decide(&UpdateSettings::of(None), &evidence);
+    for update in updates {
+        assert_eq!(update.decision, decided[&update.identity].decision, "{}", update.title);
+    }
 }
 
 #[test]

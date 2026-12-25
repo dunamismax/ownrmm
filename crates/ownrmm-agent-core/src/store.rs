@@ -404,10 +404,7 @@ impl VerifiedPolicy {
     /// Returns the compiled Defender policy `(schema_version, settings)` if present in this document.
     #[must_use]
     pub fn defender_policy(&self) -> Option<(SchemaVersion, &CompiledDefenderSettings)> {
-        self.compiled
-            .families
-            .get(DEFENDER_FAMILY)
-            .map(|CompiledFamily::Defender { schema_version, settings }| (*schema_version, settings.as_ref()))
+        self.compiled.families.get(DEFENDER_FAMILY).and_then(CompiledFamily::as_defender)
     }
 
     /// Returns the Defender drift interval in milliseconds from `drift_interval_minutes` (`15..=60` min,

@@ -1329,8 +1329,9 @@ fn time_in_range(at_ms: u64) -> Result<(), DecodeError> {
     require(at_ms <= MAX_INT_U64)
 }
 
-/// A setting's name: a lowercase letter, then at most 63 lowercase letters, digits and underscores.
-fn is_setting_name(name: &str) -> bool {
+/// Whether this is a setting's name: a lowercase letter, then at most 63 lowercase letters, digits and underscores.
+#[must_use]
+pub fn is_setting_name(name: &str) -> bool {
     name.len() <= 64
         && name.starts_with(|first: char| first.is_ascii_lowercase())
         && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')

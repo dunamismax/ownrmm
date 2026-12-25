@@ -235,8 +235,12 @@ fn tm_20_mt_63_mt_96_weakening_when_effective_value_does_not_change() {
     // Confirm effective values did NOT change at all!
     let c_before = compile_defender(&before).expect("compiles");
     let c_after = compile_defender(&after_parked).expect("compiles");
-    let CompiledFamily::Defender { settings: s_before, .. } = &c_before.document.families[DEFENDER_FAMILY];
-    let CompiledFamily::Defender { settings: s_after, .. } = &c_after.document.families[DEFENDER_FAMILY];
+    let CompiledFamily::Defender { settings: s_before, .. } = &c_before.document.families[DEFENDER_FAMILY] else {
+        panic!("the defender family")
+    };
+    let CompiledFamily::Defender { settings: s_after, .. } = &c_after.document.families[DEFENDER_FAMILY] else {
+        panic!("the defender family")
+    };
     assert_eq!(s_before.network_protection.value, s_after.network_protection.value);
     assert_eq!(s_before.exclusion_paths.members, s_after.exclusion_paths.members);
     assert_eq!(s_before.server_primary_antivirus.value, s_after.server_primary_antivirus.value);
@@ -409,9 +413,15 @@ fn mt_96_df_61_explicit_override_equal_to_builtin_weakens_and_giving_back_respec
     let mut stricter_device = DefenderActualState::compliant_builtin_defaults();
     stricter_device.pua_protection = ObservedSetting::Value(ProtectionMode::Block);
     let CompiledFamily::Defender { settings: s_builtin, .. } =
-        &compile_defender(&builtin_only).expect("compiles").document.families[DEFENDER_FAMILY];
+        &compile_defender(&builtin_only).expect("compiles").document.families[DEFENDER_FAMILY]
+    else {
+        panic!("the defender family")
+    };
     let CompiledFamily::Defender { settings: s_explicit, .. } =
-        &compile_defender(&explicit_equal).expect("compiles").document.families[DEFENDER_FAMILY];
+        &compile_defender(&explicit_equal).expect("compiles").document.families[DEFENDER_FAMILY]
+    else {
+        panic!("the defender family")
+    };
     let diff_before = diff_defender(s_builtin, &stricter_device, &profile);
     let diff_after = diff_defender(s_explicit, &stricter_device, &profile);
     assert_eq!(diff_before.pua_protection.state, ComplianceState::Compliant);
@@ -707,7 +717,9 @@ fn tm_20_mt_63_mt_96_empty_tag_assignment_and_fleet_mixed_effect() {
 #[test]
 fn mt_96_unknown_minor_schema_settings_or_values_cannot_exclude_weakening() {
     let base = compile_defender(&DefenderCompileInput::new(id(0x05))).expect("compiles");
-    let CompiledFamily::Defender { settings: s_before, .. } = &base.document.families[DEFENDER_FAMILY];
+    let CompiledFamily::Defender { settings: s_before, .. } = &base.document.families[DEFENDER_FAMILY] else {
+        panic!("the defender family")
+    };
     let mut s_after = s_before.clone();
     s_after.unknown_settings.insert("future_setting".to_owned(), Value::Str("relaxed".to_owned()));
     s_after.cloud_block_level.value = PolicyValue::Unknown(UnknownPolicyValue::String("future_level".to_owned()));
@@ -946,7 +958,10 @@ fn mt_121_df_61_defender_builtins_validation_provenance_and_global_weakening() {
     let compiled_v2 = compile_defender_with_builtins(&input_v2, &v2).expect("v2");
     assert_ne!(compiled_v1.sha256, compiled_v2.sha256);
 
-    let CompiledFamily::Defender { settings, .. } = compiled_v2.document.families.get("defender").expect("defender");
+    let CompiledFamily::Defender { settings, .. } = compiled_v2.document.families.get("defender").expect("defender")
+    else {
+        panic!("the defender family")
+    };
     assert_eq!(settings.network_protection.value, PolicyValue::Known(ProtectionMode::Block));
     assert_eq!(settings.network_protection.source.level, PolicyLevel::Builtin);
     assert_eq!(settings.network_protection.source.policy_version, 2);

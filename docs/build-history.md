@@ -15,6 +15,32 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P3.2a1`)
+
+**2026-12-24 · Track A · Closed `P4.4b2 · Prove Group Policy delivery`.** Its cases passed in CI on x64 and ARM64.
+
+- A real domain of two lab VMs installed the package through a policy made in Microsoft's own editor. A PC has the agent, in signed-script mode, after two restarts. A failing package and a power cut in the middle were made good by the next start.
+- The package takes the server's name in a transform (new: `make-transform.ps1`). `write-input.ps1 -TokenFile` is the startup script of Q-154: it takes the token from a share, brings none to a PC that has the agent, and deletes its input when the token file is gone (PK-29 to PK-32 in [installer.md](spec/installer.md)).
+- The token was only in its file on the server and in the two protected files on the PC. Two planted leaks were found in the domain's shared folder, the client's copy of the policy, its registry and its logs.
+- **Q-154 was decided on too narrow a sentence:** services that use the computer's account can read the token as well, not only `SYSTEM`. The guide says to leave out such servers. It also says that `token.txt` goes before the agent is removed, and that Group Policy does not bring back an agent that was removed on the PC. Raised `Q-175`.
+- Gate on a Mac: `shellcheck`, `actionlint`, the workflow rules with their test and the filter's 157 cases pass, and the scripts parse. No Rust changed. `Deploy: N/A`. **Next:** `P4.5s` and `P4.5c`.
+
+## `P3.2a1` closed on 2026-12-25
+
+- [x] **P3.2a1 · Calculate eligibility** · Track P · Depends on: P3.1 (closed), P2.1 (closed)
+  - Spec: TM-19, TM-23, TM-52, TM-54; PR-92 to PR-96, PR-146, PR-149; MT-63, MT-69, MT-95, `docs/spec/patching.md` (P3.1a). Touches: policy, time fixtures, patching spec.
+  - [x] Rings `Canary` (+0 days), `Standard` (+7) and `Critical` (+14, or manual approval) defer an update from its release date. Categories can be included or excluded, and a KB can be approved, declined or held at any level of the cascade.
+    - Evidence: 2026-12-25, the commit that closes this step. Each ring to the millisecond, each line of WU-63, and two keys that disagree at every pair of the seven levels (`crates/ownrmm-policy/tests/updates.rs`, 23 tests; the wire form in `crates/ownrmm-proto/tests/windows_update.rs`, 10 tests).
+  - [x] Maintenance windows are in the device's local time, and a test shows they survive a daylight-saving change. Nothing installs outside a window unless an operator says so.
+    - Evidence: 2026-12-25, the same commit. `crates/ownrmm-policy/tests/windows.rs` with Berlin, New York, Sydney, Lord Howe, Cairo and Samoa, and a random comparison with a search minute by minute. `wu_71_a_compiled_policy_installs_in_its_window_and_nowhere_else` drives a compiled policy through the agent's engine on a simulated PC. No code reads the zone from Windows yet (`P3.2d`). What an operator asks for by name passes the decision (`may_be_asked_for`), and the job is `P3.2b`'s.
+  - [x] Tests cover missing release evidence, a hold and an approval that conflict, supersedence, windows that cross midnight, local times that are skipped or repeated, a change of time zone, and resume. A slot whose local time does not exist is skipped, and a repeated occurrence is used once. When eligibility is unknown, the update is deferred.
+    - Evidence: 2026-12-25, the same commit. `wu_49_*`, `wu_50_*`, `wu_61_*` and `wu_63_*` in `updates.rs`, `wu_65_*` to `wu_71_*` in `windows.rs`. Its last sentence, about the audit log, is `P3.2a2`.
+  - Note: read twice by an independent reader (`docs/spec/patching.md`, section 20). They changed the code in 50 places, and what no test had noticed has a test now.
+  - Note: `repeated_failure` ends with an approval that was not there at the third attempt (`WU-36`). `floor.rs` reads the family into the rows of section 3 of the protection floor.
+  - Note (from `P3.1c`): this step opens the door. `PatchPermission::from_policy` in `crates/ownrmm-agent-core/src/patch/work.rs` answers "nothing" for every policy, and the calls that install are compiled only with the feature `lab-install` (`crates/ownrmm-agent/src/os/windows/wua_work.rs`). When the policy can be read, both change, and `scripts/agent-cannot-install.sh` with its CI step goes. Do that last, after eligibility, windows and the hold of `WU-16` are there. The attention `repeated_failure` must then also end with a new approval (`WU-36`).
+  - Note (from `P3.1`): after a boot the hold of `WU-34` lasts 30 to 40 minutes. A window that is meant to install again after its own restart has to be long enough for that; say so when a policy is saved.
+  - Note (from `P4.7a`): `crates/ownrmm-policy/src/floor.rs` stops compiling when `CompiledFamily` gets `windows_update`. Read every setting of PR-194 into the rows of `UPDATE_SETTINGS` there, taken apart member by member (section 3 of [protection-floor.md](spec/protection-floor.md)). In signed-script mode a window is open only by the machine's own clock as well (PF-27), and an operator's restart needs a signature (PF-24), which `P3.2d` leaves refused there until `P4.7b`.
+
 ## `P4.5s` closed on 2026-12-25
 
 - [x] **P4.5s · Serve verified releases** · Track S · Depends on: P4.5b (closed)

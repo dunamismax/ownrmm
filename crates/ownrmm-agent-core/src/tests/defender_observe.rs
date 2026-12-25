@@ -82,7 +82,10 @@ fn compile_with_layers(layers: Vec<DefenderLayer>) -> CompiledTestDefender {
     })
     .expect("compile Defender policy");
     let CompiledFamily::Defender { settings, .. } =
-        compiled.document.families.get(DEFENDER_FAMILY).expect("defender family");
+        compiled.document.families.get(DEFENDER_FAMILY).expect("defender family")
+    else {
+        panic!("the defender family")
+    };
     CompiledTestDefender { defender: (**settings).clone(), sha256: compiled.sha256 }
 }
 

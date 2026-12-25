@@ -16,7 +16,9 @@ pub mod floor;
 pub mod fold;
 pub mod monitor;
 pub mod remote_access;
+pub mod updates;
 pub mod weaken;
+pub mod windows;
 
 pub use applicability::{
     ASR_RULE_OFFICE_MACRO_WIN32, ASR_RULE_WEBSHELL_SERVER, ASR_RULE_WMI_PERSISTENCE, Applicability,
@@ -31,9 +33,9 @@ pub use compliance::{
     summarize_policy_report_settings,
 };
 pub use defender::{
-    CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, compile_defender,
-    compile_defender_unblocked, compile_defender_unblocked_with_builtins, compile_defender_with_builtins,
-    compile_for_device, compile_for_device_with_builtins,
+    CompiledPolicy, DefenderBuiltins, DefenderCompileInput, DefenderLayer, PolicyLayer, SourceDocument,
+    compile_defender, compile_defender_unblocked, compile_defender_unblocked_with_builtins,
+    compile_defender_with_builtins, compile_families, compile_for_device, compile_for_device_with_builtins,
 };
 pub use diff::{
     ASR_WARN_MIN_ENGINE, ASR_WARN_MIN_PLATFORM, AgentAddedExclusion, ComplianceDetail, ComplianceState,
@@ -71,6 +73,11 @@ pub use remote_access::{
     evaluate_unapproved_remote_access, extract_tracked_sources, find_remote_access_product, match_installed_software,
     match_running_processes, match_services, remote_access_catalog, validate_allowed_remote_access_products,
 };
+pub use updates::{
+    Cause, Decided, DecisionLayer, Evidence, NoticeRules, Offer, OuterEffect, RestartRules, RingRule,
+    UpdatePolicyWarning, UpdateSettings, WindowsUpdateInput, WindowsUpdateLayer, compile_windows_update, decide,
+    update_policy_warnings,
+};
 pub use weaken::{
     DeviceComparison, DeviceWeakening, FleetWeakeningReport, IMAGINED_DEVICE_ID_BYTES, WeakeningFinding, WeakeningKind,
     WeakeningPass, WeakeningReport, compare_defender_device, compare_defender_device_with_builtins,
@@ -101,6 +108,8 @@ pub enum CompileError {
     DuplicateTagPriority(i32),
     /// Two tag layers named the same `tag_id` (`MT-51`).
     DuplicateTagId(String),
+    /// Two decisions about one update at the same level (`WU-61`), or one that cannot be made for its key (`WU-62`).
+    InvalidDecision(String),
     /// An effective set exceeded its family limit (`MT-55`, `DF-30`; the compiler never truncates).
     SetLimitExceeded {
         /// Family name (e.g. `"defender"`).
@@ -131,6 +140,7 @@ impl fmt::Display for CompileError {
             Self::DuplicateLevel(level) => write!(f, "duplicate policy assignment at level {}", level.as_str()),
             Self::DuplicateTagPriority(priority) => write!(f, "duplicate tag priority {priority}"),
             Self::DuplicateTagId(tag_id) => write!(f, "duplicate tag assignment for {tag_id}"),
+            Self::InvalidDecision(key) => write!(f, "invalid or duplicate decision for {key}"),
             Self::SetLimitExceeded { family, setting, count, limit } => {
                 write!(f, "{family}.{setting} effective set has {count} entries, limit is {limit}")
             }

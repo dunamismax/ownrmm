@@ -1,14 +1,15 @@
 //! Downloading and installing (`docs/spec/patching.md`, `WU-26` to `WU-47`, `WU-114`, `WU-117`, `WU-118`; `P3.1c`).
 //!
 //! **Nothing here starts without a [`PatchPermission`],** and nothing outside a test or a build with the feature
-//! `lab-install` can make one: the step that reads the policy (`P3.2a`) has not been built. So a shipped agent has no
-//! way to download or install, whatever a policy, a frame, a command line or a file says (`WU-4`).
+//! `lab-install` can make one: `P3.2a` built what a policy allows, and `P3.2d` lets it into the agent, once the hold on
+//! Windows' own updating is there (`WU-16`). So a shipped agent has no way to download or install, whatever a policy, a
+//! frame, a command line or a file says (`WU-4`).
 //!
 //! An operation has three parts. The backend finds the live update and reads the machine ([`RawReady`]); this module
 //! makes every check on that, writes the intent and says *go on* in one step (`WU-41`); the backend does it and hands
 //! back each update's own result ([`RawWork`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::patch::{
@@ -17,7 +18,7 @@ use ownrmm_proto::patch::{
     UpdateManager, WorkerAction, WorkerState,
 };
 
-use super::journal::MAX_INSTALL_TRIES;
+use super::journal::{Approvals, MAX_INSTALL_TRIES};
 use super::{
     HOUR_MS, MINUTE_MS, Merged, PatchEngine, PatchTiming, RawBoot, RawEnvironment, RawSearch, RawUpdate, identity,
     judge_manager, moment,
@@ -75,6 +76,8 @@ pub struct OpenSlot {
 pub struct PatchPermission {
     policy_sha256: Sha256Hex,
     eligible: BTreeSet<UpdateIdentity>,
+    /// The approvals that cover each update, where there is one (`WU-36`).
+    approvals: BTreeMap<UpdateIdentity, Approvals>,
     slot: Option<OpenSlot>,
     accept_licences: bool,
     minimum_free_bytes: u64,
@@ -82,8 +85,9 @@ pub struct PatchPermission {
 }
 
 impl PatchPermission {
-    /// What the agent's verified policy allows. **Nothing, always:** the reader of the family `windows_update` is
-    /// `P3.2a`'s, and until it exists no policy can say `enforce` in words that this agent understands (`WU-4`).
+    /// What the agent's verified policy allows. **Nothing, always,** until `P3.2d` opens the door: the hold on Windows' own
+    /// updating has to be there first (`WU-4`, `WU-16`). What a policy would allow is [`Self::by_policy`], which a shipped
+    /// agent does not have.
     #[must_use]
     pub const fn from_policy(_policy: Option<&VerifiedPolicy>) -> Option<Self> {
         None
@@ -96,6 +100,7 @@ impl PatchPermission {
         Self {
             policy_sha256,
             eligible,
+            approvals: BTreeMap::new(),
             slot,
             accept_licences: false,
             minimum_free_bytes: 10_240 * 1024 * 1024,
@@ -103,11 +108,60 @@ impl PatchPermission {
         }
     }
 
+    /// What a policy allows at this moment (`WU-63`, `WU-71`). `None` if it only observes, or if the free space it asks for
+    /// is not known (`WU-54`). A shipped agent does not have this function: `P3.2d` lets it into one, together with the
+    /// hold of `WU-16`.
+    #[cfg(any(test, feature = "lab-install"))]
+    #[must_use]
+    pub fn by_policy(
+        policy_sha256: Sha256Hex,
+        settings: &ownrmm_policy::UpdateSettings,
+        evidence: &ownrmm_policy::Evidence<'_>,
+        window: Option<ownrmm_policy::windows::Open>,
+    ) -> Option<Self> {
+        let free_mb = settings.minimum_free_disk_mb.filter(|_| settings.enforce)?;
+        let decided = ownrmm_policy::decide(settings, evidence);
+        let eligible = decided
+            .into_iter()
+            .filter(|(_, decided)| decided.decision == PatchDecision::Eligible)
+            .map(|(identity, _)| identity)
+            .collect();
+        let approvals = evidence.offered.iter().filter_map(|offer| {
+            let approvals = settings.approvals(offer.update, evidence.source, evidence.now_ms);
+            (!approvals.is_empty()).then(|| (offer.update.identity.clone(), approvals))
+        });
+        Some(Self {
+            policy_sha256,
+            eligible,
+            approvals: approvals.collect(),
+            slot: window.map(|open| OpenSlot { id: open.slot.name, left_ms: open.left_ms }),
+            accept_licences: settings.accept_licences,
+            minimum_free_bytes: free_mb.saturating_mul(1024 * 1024),
+            pause_on_metered: !settings.metered_downloads,
+        })
+    }
+
     /// The slot this is for, if a window is open.
     #[cfg(any(test, feature = "lab-install"))]
     #[must_use]
     pub const fn slot(&self) -> Option<OpenSlot> {
         self.slot
+    }
+
+    /// Allows downloads over a connection that costs money (`WU-45`).
+    #[cfg(test)]
+    #[must_use]
+    pub const fn over_metered(mut self) -> Self {
+        self.pause_on_metered = false;
+        self
+    }
+
+    /// The same permission in this window.
+    #[cfg(test)]
+    #[must_use]
+    pub fn in_window(mut self, window: Option<ownrmm_policy::windows::Open>) -> Self {
+        self.slot = window.map(|open| OpenSlot { id: open.slot.name, left_ms: open.left_ms });
+        self
     }
 
     /// Takes the time off that the window has been open already.
@@ -431,7 +485,13 @@ impl PatchEngine {
         now: u64,
     ) {
         let eligible = permission.map(|permission| (permission.policy_sha256, permission.eligible.clone()));
-        if self.allowed != eligible {
+        // A new approval gives an update that failed three times new attempts (`WU-36`).
+        let approved = permission.into_iter().flat_map(|permission| &permission.approvals);
+        let renewed = approved.fold(false, |any, (update, approvals)| self.journal.renew(update, approvals) || any);
+        if renewed {
+            self.save_journal(driver);
+        }
+        if self.allowed != eligible || renewed {
             self.allowed = eligible;
             if self.state.report.is_some() {
                 self.publish(driver, estimator, now);
@@ -715,7 +775,9 @@ impl PatchEngine {
                 hresult: None,
             };
             started.push((update.clone(), outcome.outcome_id.clone()));
-            self.journal.intend(outcome, boot, permission.policy_sha256, work.slot);
+            let none = Approvals::new();
+            let approvals = permission.approvals.get(update).unwrap_or(&none);
+            self.journal.intend(outcome, boot, permission.policy_sha256, work.slot, approvals);
         }
         // `WU-38`: the intent is on disk, or nothing starts.
         if started.len() < order.len() || !self.save_journal(driver) {

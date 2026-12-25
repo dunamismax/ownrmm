@@ -33,6 +33,7 @@ fn rule_id(number: u8) -> Id {
 fn defender_settings(doc: &CompiledPolicyDocument) -> &CompiledDefenderSettings {
     match doc.families.get(DEFENDER_FAMILY).expect("defender family") {
         CompiledFamily::Defender { settings, .. } => settings,
+        CompiledFamily::WindowsUpdate { .. } => panic!("the defender family"),
     }
 }
 
@@ -56,7 +57,10 @@ fn mt_60_mt_61_pr_92_pr_168_builtin_defaults_version_determinism_and_policy_set_
     assert_eq!(first.document.sources[0].provenance, ProvenanceSource::builtin(DEFENDER_BUILTIN_VERSION));
 
     let CompiledFamily::Defender { schema_version, settings } =
-        first.document.families.get(DEFENDER_FAMILY).expect("defender");
+        first.document.families.get(DEFENDER_FAMILY).expect("defender")
+    else {
+        panic!("the defender family")
+    };
     assert_eq!(*schema_version, DEFENDER_SCHEMA_V1_0);
 
     // Every built-in default from `defender-baseline.md` sections 4 and 5.

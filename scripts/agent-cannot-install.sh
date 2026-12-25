@@ -4,7 +4,7 @@ set -euo pipefail
 # Fails if an agent executable could download or install a Windows update
 # (docs/spec/patching.md, WU-4; P3.1c).
 #
-# Until P3.2a reads the policy, only a build with the feature `lab-install` may.
+# Until P3.2d opens the door, only a build with the feature `lab-install` may.
 # The agent calls the Windows Update Agent by the names of its methods, so a
 # program that can start a download or an install holds those names as text, and
 # one that cannot does not. The name of the search is the counter-check: a

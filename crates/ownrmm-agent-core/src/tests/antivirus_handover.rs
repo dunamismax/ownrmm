@@ -256,7 +256,10 @@ fn compile_policy(device_id: Id, doc: DefenderPolicyDocument) -> (CompiledDefend
     })
     .expect("compile Defender policy");
     let CompiledFamily::Defender { settings, .. } =
-        compiled.document.families.get(DEFENDER_FAMILY).expect("defender family");
+        compiled.document.families.get(DEFENDER_FAMILY).expect("defender family")
+    else {
+        panic!("the defender family")
+    };
     ((**settings).clone(), compiled.sha256, compiled.to_policy_set(1))
 }
 

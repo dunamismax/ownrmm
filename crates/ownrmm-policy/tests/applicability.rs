@@ -30,6 +30,7 @@ fn rule_id(guid: &str) -> Id {
 fn defender_settings(doc: &CompiledPolicyDocument) -> &CompiledDefenderSettings {
     match doc.families.get(DEFENDER_FAMILY).expect("defender family") {
         CompiledFamily::Defender { settings, .. } => settings,
+        CompiledFamily::WindowsUpdate { .. } => panic!("the defender family"),
     }
 }
 

@@ -108,7 +108,10 @@ fn compile_tenant_doc(doc: DefenderPolicyDocument) -> (CompiledDefenderSettings,
     })
     .expect("compile Defender policy");
     let CompiledFamily::Defender { schema_version, settings } =
-        compiled.document.families.get(DEFENDER_FAMILY).expect("defender family");
+        compiled.document.families.get(DEFENDER_FAMILY).expect("defender family")
+    else {
+        panic!("the defender family")
+    };
     ((**settings).clone(), compiled.sha256, *schema_version)
 }
 

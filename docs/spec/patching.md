@@ -2,7 +2,7 @@
 
 How OwnRMM finds, chooses, installs and proves Windows updates, how it asks the person at the desk before a restart, and what the server may claim about a device afterwards.
 
-**Status:** written 2026-12-22 for `P3.1a`. The types of sections 2, 5 and 14 are in `ownrmm_proto::patch`, with tests. `P3.1b` corrected the rules on 2026-12-22 after asking five lab machines ([section 16](#16-what-microsofts-documentation-does-not-settle)) and built sections 2 to 4 and the report of section 14. `P3.1c` had them read again, asked the lab again, and built sections 5 and 6. `P3.1` had the last corrections read, proved the driver through restarts, power cuts and rollbacks in the lab, and built the outcomes `observed` (WU-34). What is still open is in section 16 too, and the step that needs each answer finds it on a lab machine first.
+**Status:** written 2026-12-22 for `P3.1a`. The types of sections 2, 5 and 14 are in `ownrmm_proto::patch`, with tests. `P3.1b` corrected the rules on 2026-12-22 after asking five lab machines ([section 16](#16-what-microsofts-documentation-does-not-settle)) and built sections 2 to 4 and the report of section 14. `P3.1c` had them read again, asked the lab again, and built sections 5 and 6. `P3.1` had the last corrections read, proved the driver through restarts, power cuts and rollbacks in the lab, and built the outcomes `observed` (WU-34). `P3.2a` built sections 7 to 10 as pure functions on 2026-12-25 (`ownrmm_proto::policy`, `ownrmm_policy::updates` and `ownrmm_policy::windows`), and nothing on a PC uses them yet. What is still open is in section 16 too, and the step that needs each answer finds it on a lab machine first.
 
 **How to read it.** Every rule has an identifier (`WU-1`, `WU-2`, ...) that never changes and is never reused. A new rule takes the next free number wherever it is placed, and a withdrawn rule keeps its number with the word *withdrawn*. A test that proves a rule names it. The two wire frames and the compiled policy are `PR-191` to `PR-194` in [protocol.md](protocol.md#patch-reports--2026-12-22-p31a).
 
@@ -21,7 +21,7 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
 - **WU-3.** *When unsure, wait.* An update that cannot be read, dated, matched or verified is deferred and shown with its reason. It is never installed, and never counted as installed, on a guess. The same holds for a restart (TM-54).
 - **WU-4.** *Observation first.* With `enforcement_mode` at `observe`, its built-in value, or with a value the agent does not know, the agent scans and reports and does nothing else. It downloads nothing, installs nothing, writes no Windows Update setting, shows no notice and restarts nothing, whoever asks. The same holds while the agent has no verified policy for this family. The one change it still makes is to take back its own values, when WU-16 says so.
 
-  *Until `P3.2a` reads the policy* there is no policy that this agent could understand as `enforce`. The engine takes what is allowed as an input (WU-41), the service has nothing to give it, and the calls that download and install are not in the program at all. Only a build with the feature `lab-install` has them, for lab machines, where `lab-install.json` in the agent's own directory names the identities and the window. Every other check and the journal apply there unchanged. No release build enables the feature, and `scripts/agent-cannot-install.sh` reads each finished program for those calls.
+  *Until `P3.2d` opens the door* no policy can make a shipped agent install. `P3.2a` built the policy, the decision and the windows as pure functions, and the agent does not list the family (PR-95). The engine takes what is allowed as an input (WU-41), the service has nothing to give it, and the calls that download and install are not in the program at all. Only a build with the feature `lab-install` has them, for lab machines, where `lab-install.json` in the agent's own directory names the identities and the window. Every other check and the journal apply there unchanged. No release build enables the feature, and `scripts/agent-cannot-install.sh` reads each finished program for those calls.
 
 ## 2. An update
 
@@ -227,7 +227,7 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
 
   An observed outcome starts when that scan began. It has no HRESULT, no licence and no policy. It is not OwnRMM's own: it starts no restart by policy, and the cause of a restart stays `other` (WU-74); it uses up no attempt and gives none back (WU-36). While OwnRMM's own outcome for an update is open, that one says what becomes of it, and one that ended `verified` or `superseded` is not observed as well. An update that is removed, offered and installed again is observed again.
 - **WU-35.** *Final and open outcomes.* `not_started`, `failed`, `not_installed`, `superseded`, `downloaded` and `verified` are final for that attempt. `unknown`, `installed_unverified`, `restart_pending` and `unresolved` are open. An open outcome is reported on its own, counts as not installed, and is checked again at each complete scan. Only `verified` is ever shown as installed.
-- **WU-36.** *Trying again.* A revision may be installed again only from `idle`, after a complete scan still offers it, no earlier outcome of it is open, and WU-63 still allows it. The policy installs it at most once in one slot (WU-65) and at most three times in all. These limits count installs only, and an install counts from its intent on, so one that the agent did not live to see has counted. After the third it needs attention (`repeated_failure`). A verified install sets the count back to zero: if the update is removed and offered again, that is a new beginning. The attention ends with a new revision, or with an approval whose decision identifier or version differs from the one in force at the third attempt, which the journal keeps (`P3.2a`).
+- **WU-36.** *Trying again.* A revision may be installed again only from `idle`, after a complete scan still offers it, no earlier outcome of it is open, and WU-63 still allows it. The policy installs it at most once in one slot (WU-65) and at most three times in all. These limits count installs only, and an install counts from its intent on, so one that the agent did not live to see has counted. After the third it needs attention (`repeated_failure`). A verified install sets the count back to zero: if the update is removed and offered again, that is a new beginning. The attention ends with a new revision, or with an approval that covers the update and was not there at the third attempt. The journal keeps the identifier and version of every approval that covered it then, those behind another one included (WU-61), for at most 128 revisions and 32 approvals each. So taking an approval away, which lets a wider one speak that was there all along, ends nothing. Where the journal has no such note, only a new revision ends it.
 
   *What uses up no attempt:* an outcome of `not_started`, an install that WU-118 describes, and one that an operator asked for (WU-92), which these limits do not stop. After a `not_started` the same revision waits 15 minutes, and after the fourth in one slot for the next slot. Otherwise a busy machine would be asked in a loop, and each time would leave one more outcome.
 
@@ -295,10 +295,16 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
   1. The agent keeps the first value it read for an identity and a source. A later scan that gives another value does not move the wait, and the report says that it changed (`evidence_changed`).
   2. A new revision has evidence of its own, so its wait starts again. New content has had no time in an earlier ring.
   3. When the source changes, the evidence of the new source is used.
-  4. No value, a value before 2015-07-29 (the day Windows 10 was released, S-24), or one more than 5 minutes ahead of the agent's estimate of the server's time is **no evidence**. So is a source of kind `other` or `unknown`.
+  4. No value, a value before 2015-07-29 (the day Windows 10 was released, S-24), or one more than 5 minutes ahead of the agent's estimate of the server's time is **no evidence**. So is a source of kind `other` or `unknown`. The agent looks at a scan, and the function of WU-64 looks again, at the kind of the source too, because the server gives it what a device reported.
   5. One device's report never sets the evidence used for another device's wait. A machine can report anything (DF-58).
 - **WU-49.** *Missing evidence defers.* An update without evidence for its wait has the decision `release_unknown`. It installs only under an approval of its identity (WU-62). It stays visible, and it is outside every verified target (WU-106).
-- **WU-50.** *Supersedence.* `SupersededUpdateIDs` lists `UpdateID`s without revisions (S-22). The agent keeps the relations between updates it has seen on this machine. An offered update is `superseded` only while an update that supersedes it, directly or through others, is already `verified`, or is offered in the same snapshot, has the decision `eligible` and needs no attention (WU-42). The checks of the moment in WU-41 do not count here. While the newer one waits, is held, is declined or needs a person, the older one is judged on its own. Relations that form a cycle are ignored as a whole.
+- **WU-50.** *Supersedence.* `SupersededUpdateIDs` lists `UpdateID`s without revisions (S-22). The agent keeps the relations between updates it has seen on this machine. An offered update is `superseded` only while an update that supersedes it, directly or through others, is already `verified`, has an install that is not settled, or is offered in the same snapshot, has the decision `eligible` and needs no person (WU-42; `low_disk` ends by itself and does not count). The checks of the moment in WU-41 do not count here. While the newer one waits, is held, is declined or needs a person, the older one is judged on its own.
+  - *Through others:* if C replaces B and B replaces A, C counts for A also when B is not offered, is held or is itself superseded.
+  - *`verified`* counts only while no revision of that newer update is offered. One that is offered again is missing (WU-112), and is then judged by its decision like any other.
+  - *Not settled* is an outcome of an install that is `unknown`, `installed_unverified`, `restart_pending` or `unresolved`, OwnRMM's own or an observed one. It counts whether or not the newer update is still offered: on Windows 10 one that waits for its restart may be gone from the offer.
+  - *Licence terms* need no person here if the policy accepts them.
+  - *What the agent keeps:* the relations, and which newer updates were verified, for as long as an update that they replace is offered, also after the server has confirmed the outcome. `P3.2d` stores both with the journal (WU-116).
+  - *A cycle:* if two updates replace each other, directly or through others, every relation between them is ignored. A relation that leads into or out of the cycle still counts.
 - **WU-51.** *What a search still shows.* Microsoft says that `IncludePotentiallySupersededUpdates` is no longer supported from Windows 10 version 1709 (S-23), which is every version in scope. In the lab it changed nothing: each search returned the newest Defender definition and the newest cumulative update, and none that they replace (section 16, item 14). So an update vanishes from the offer when its successor appears.
 
   Whether the successor names what it replaced depends on the kind. Defender definitions, .NET updates and the removal tool do. The cumulative update of Windows itself does not: on all five machines its `SupersededUpdateIDs` was empty. No rule may therefore wait for that relation, and WU-112 has a way to close a monthly update without it. A ring's wait is at most 21 days (WU-53), shorter than the 28 days that can lie between two monthly releases, so that a ring can finish before the update vanishes.
@@ -318,7 +324,7 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
   | `ring_wait_days` | map of choices | for each ring: 0 to 21 | `canary` 0, `standard` 7, `critical` 14 (D-18) |
   | `ring_approval` | map of choices | for each ring: `automatic`, `manual` | `automatic` for each |
   | `update_decisions` | map of choices | section 9 | empty |
-  | `maintenance_windows` | choice of a whole list | 0 to 14 windows (WU-65) | an empty list |
+  | `maintenance_windows` | choice of a whole list | 0 to 14 windows (WU-65, WU-120) | an empty list |
   | `restart_policy` | choice | `suppress`, `notify`, `window_only` | `suppress` |
   | `notice_minutes` | choice | 5 to 1,440 | 30 |
   | `snooze_minutes` | choice | 15 to 1,440 | 60 |
@@ -330,7 +336,7 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
   | `licence_terms` | choice | `needs_attention`, `accept` | `needs_attention` |
 
   *The owner decided the built-in values as Q-120.* `definition_updates` are excluded because Defender fetches its own (DF-14); `definition_updates` that are offered stay visible.
-- **WU-54.** *Unknown values.* A value that the agent does not know, from a newer minor version (MT-61), is `not_applicable` with `unknown_setting`, and its setting is named in the report (`unknown_settings`). The agent then acts on the cautious side. An integer outside its range counts as unknown.
+- **WU-54.** *Unknown values.* A value that the agent does not know, from a newer minor version (MT-61), is `not_applicable` with `unknown_setting`, and its setting is named in the report (`unknown_settings`). The agent then acts on the cautious side. An integer outside its range counts as unknown, and so does a window or a decision with a member that the agent does not know: what it would leave out could be a limit. In schema `1.0` itself nothing is unknown. There a value, a name or a member that this document does not have, and a setting that is missing, make the policy invalid (PR-171).
 
   | Setting | What an unknown value means |
   | --- | --- |
@@ -338,7 +344,7 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
   | `windows_automatic_updates` | nothing is written and nothing is taken back |
   | `classifications`, `optional_updates` | `exclude` |
   | `ring_wait_days`, `ring_approval` | `manual` |
-  | `maintenance_windows` | no window |
+  | `maintenance_windows`: any part of any window | no window at all |
   | `restart_policy`, `notice_minutes`, `snooze_minutes`, `snooze_limit`, `notice_message` | `suppress`, because the promise of WU-73 cannot be read |
   | `away_sessions` | `wait` |
   | `metered_downloads` | `pause` |
@@ -347,6 +353,17 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
   | `scan_interval_hours` | 22, for the agent and for the server's WU-25 |
   | `update_decisions`: a value | the update is `held` |
   | `update_decisions`: a form of key | if its value is `approve`, it is ignored. Otherwise every update is `held`, because it cannot be known which one was meant |
+
+  A name of a map that the agent does not know, a classification or a ring for example, changes nothing for the names it does know. It is reported all the same.
+- **WU-120.** *How a window and the ring maps are written.* A window is `{"days", "length_minutes", "start_minute"}`. `days` holds 1 to 7 of `monday` to `sunday`, in the order of the week and none twice. `start_minute` is 0 to 1,439, counted from local midnight, and `length_minutes` 60 to 1,440. The list is ordered by start, then length, then days, and has no window twice, so that the same windows are always the same bytes: an operator signs them as part of the plan (PF-10). A policy may be saved in any order and is stored in this one. Every compiled policy names all 13 classifications and all three rings.
+- **WU-119.** *What the server says when a policy is saved.* None of these stops the change. They are judged on the values one device would get. The *longest period* is the longest time without a gap that its windows give in a week (WU-66), changes of clock left out:
+
+  | Warning | When |
+  | --- | --- |
+  | `no_window` | `enforce` with no window: nothing installs by policy (WU-71), and Windows goes on updating by itself (WU-16) |
+  | `no_restart_in_window` | `enforce` and `window_only`, and the longest period is shorter than `notice_minutes` and 5 minutes: a machine that somebody uses is never restarted (WU-74) |
+  | `one_install_per_window` | `enforce` with a window and a `restart_policy` other than `suppress`, and the longest period is shorter than 70 minutes: after a restart in it nothing installs until the next one. The first 30 to 40 minutes after a start settle nothing (WU-34), and an install needs 30 minutes that are left (WU-41) |
+  | `never_restarts` | `enforce` with a window and `suppress`: updates that need a restart are never finished by OwnRMM |
 - **WU-55.** *Which ring.* A device's ring (MT-3) is an input to the compile and is written into the compiled family's `settings` as `ring` (PR-194), so an agent that is offline knows its own. The whole of both ring maps is compiled as well (MT-59). A device whose compiled `ring` is missing or unknown uses `manual`.
 - **WU-56.** *The wait is measured* from the evidence of WU-48 as `days × 86,400,000` ms. The update may install at equality. It is not rounded to a day and has no time zone.
 - **WU-57.** *Offline.* The agent acts on its verified cached policy while it is disconnected, including after a restart (PR-108). A cached decision or wait never expires into something more permissive. A cache that fails its check is discarded, and WU-4 applies (TM-52).
@@ -362,13 +379,17 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
   - `decline`: this organisation does not want it.
 
   `hold` and `decline` stop an install equally. They differ in what a person means and in how the console words it.
-- **WU-60.** *A key* is `kb:<number>` or `update:<UpdateID>`. A `kb` key matches every update that carries the number. An `update` key matches every revision of that identifier.
-- **WU-61.** *Levels.* Decisions are stored as rows of their own and not inside a policy document, because a technician may decide updates and may not edit a policy (the permission table). At compile time they fold per key as a choice (MT-53, MT-57): the narrowest level wins, unless a wider level locked its decision (MT-56). Each entry names the level, the target, the decision's identifier and its version, in a form of its own (PR-194), because it comes from no policy.
-- **WU-62.** *What an approval covers.* An approval is given for content that exists, not for whatever follows. It carries a limit, set by the server when it is made:
-  - an approval of `update:` carries `through_revision`, the revision that the operator saw. It covers that revision and earlier ones, with or without release evidence;
-  - an approval of `kb:` carries `released_through_ms`, the server's time when it was made. It covers updates whose evidence is at or before it. It does not cover an update without evidence.
+- **WU-60.** *A key* is `kb:<number>` or `update:<UpdateID>`. A `kb` key matches every update that carries the number. An `update` key matches every revision of that identifier. The number is written in plain decimal digits without a leading zero, and the identifier in canonical lowercase form, so one update has one key of each kind. Where several keys lead to the same decision, the first in the order of their text is named as the cause.
+- **WU-61.** *Levels.* Decisions are stored as rows of their own and not inside a policy document, because a technician may decide updates and may not edit a policy (the permission table). At compile time they fold per key as a choice (MT-53, MT-57): the narrowest level wins, unless a wider level locked its decision (MT-56). Each entry names the level, the target, the decision's identifier and its version, in a form of its own (PR-194), because it comes from no policy. There is no built-in decision. One level has at most one decision for a key.
 
-  An update outside the limit is judged as if there were no approval. `released_through_ms` is part of the stored decision. It is not a compile time, so the same inputs still give the same bytes (MT-61). A hold or a decline has no limit and covers every revision, present and future.
+  *An approval replaces a wider decision only for what it covers* (WU-62). About any other update the next wider level that did not lose to a lock speaks, and so on outwards. Otherwise an approval of revision 200 that a device still has would hide the hold that its tenant puts on revision 201. So the compiled entry of an approval carries the wider decisions behind it, as `otherwise`: from the narrowest on, and up to the first hold or decline, which is the last.
+- **WU-62.** *What an approval covers.* An approval is given for content that exists, not for whatever follows. It carries a limit, set by the server when it is made:
+  - an approval of `update:` carries `through_revision`, the revision that the operator saw. It covers that revision and earlier ones of that identifier, with or without release evidence;
+  - an approval of `kb:` carries `released_through_ms`: the latest release evidence that the server holds, when the approval is made, for an update with that number on a device it is for, and never later than the server's time then. It covers updates whose evidence is at or before it. It does not cover an update without evidence. If no such device has reported evidence for the number, the approval is refused (`Q-187`). The server's own time would be too late a limit: evidence is a day without a time (WU-48), so what Microsoft releases in the evening has a time before an approval of that morning.
+
+    *What remains:* two updates with one number and the same day cannot be told apart by it. An approval of `update:` is exact, and the console offers it first.
+
+  An update outside the limit is judged by the next wider decision (WU-61), and without one as if there were no approval. `released_through_ms` is part of the stored decision. It is not a compile time, so the same inputs still give the same bytes (MT-61). A hold or a decline has no limit and covers every revision, present and future.
 - **WU-63.** *The decision for one update,* by the first line that applies:
 
   | # | If | Decision |
@@ -376,8 +397,8 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
   | 1 | WU-2 rules it out | `excluded` |
   | 2 | its classification is `unknown` | `excluded` |
   | 3 | `kb_truncated` is set, a property could not be read (WU-37), or a relation or key cannot be read (WU-54) | `held` |
-  | 4 | any key that matches it is `decline` | `declined` |
-  | 5 | any key that matches it is `hold` | `held` |
+  | 4 | what speaks for any key that matches it (WU-61) is a `decline` | `declined` |
+  | 5 | what speaks for any key that matches it is a `hold` | `held` |
   | 6 | WU-50 finds it superseded | `superseded` |
   | 7 | an approval that covers it matches | `eligible` |
   | 8 | it is optional and `optional_updates` is `exclude`; or its classification is excluded | `excluded` |
@@ -386,21 +407,39 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
   | 11 | the time is uncertain, or the wait is not over | `waiting`, with the time it ends if known |
   | 12 | otherwise | `eligible` |
 
-  *Without a policy.* An agent that has no policy for this family (WU-4), as every agent until `P3.2a`, takes the built-in values of WU-53. It has no compiled ring, so line 9 applies (WU-55). Each update is then `excluded`, `held` or `awaiting_approval`, and never `eligible`.
+  *Without a policy.* An agent that has no policy for this family (WU-4), as every agent until `P3.2d`, takes the built-in values of WU-53. It has no compiled ring, so line 9 applies (WU-55). Each update is then `excluded`, `held`, `superseded` or `awaiting_approval`, and never `eligible`.
 
-  So a hold beats an approval when two *keys* match one update, at whatever levels they were set. For one key, WU-61 has already chosen. An `eligible` update still has to pass WU-41.
-- **WU-64.** The decision is one pure function in `ownrmm-policy`. The agent uses it to act, and the server uses it to preview and explain. It takes the policy, the snapshot, the relations, the evidence and a time, and reads no clock. It returns each update's decision with the setting or key that caused it. The report carries only the decision. The server finds the cause by running the same function on the reported snapshot and the policy whose hash the report names, and shows none if it no longer has that policy.
+  So a hold beats an approval when two *keys* match one update, at whatever levels they were set. For one key, WU-61 says which level speaks. An `eligible` update still has to pass WU-41. A key whose decision the agent does not know counts as a `hold` in line 5 (WU-54).
+
+  In line 11 the end of the wait is named also while the time is uncertain, because it follows from the evidence alone.
+- **WU-64.** The decision is one pure function in `ownrmm-policy`. The agent uses it to act, and the server uses it to preview and explain. It takes the policy, the snapshot, the relations, the evidence and a time, and reads no clock. It returns each update's decision with the setting or key that caused it. The report carries only the decision. The server finds the cause by running the same function on the reported snapshot and the policy whose hash the report names. It shows none if it no longer has that policy, or if its answer differs from the reported one: a snapshot that was cut, or a relation through an update that is not offered, is known to the agent alone.
+
+  *What could not be read* (line 3) is an input of its own, beside the update. The report has no member for it. If the server's answer differs from a reported `held` and the snapshot is incomplete as `unreadable`, the cause is that a property could not be read. The agent keeps that mark for each update of its snapshot, apart from the decision: a `held` that a policy caused has to end with that policy.
+
+  *An operator's request* (WU-92) asks the same function: it may go on unless one of lines 1 to 6 decided.
 - **WU-113.** *What this changes elsewhere.* MT-55 names approved updates as an example of a set. They are a map (MT-57), because one key can be approved at one level and held at another. A decision is one more input that compiles a device's policy again (MT-62), and saving or removing one raises `policy_revision`, or at the `global` level the version of the family's global policy (MT-117).
 
 ## 10. Maintenance windows
 
 - **WU-65.** *A window* is a set of weekdays, a local start time in whole minutes, and a length of 60 to 1,440 minutes. A **slot** is one local date on one of those weekdays. The window belongs to the date on which it starts, so a window that starts on Friday at 23:00 for four hours is Friday's window, and its last three hours are on Saturday.
-- **WU-66.** *A slot in time.* Its start is the instant at which the device's local clock shows that date and time. Its end is the start plus the length in elapsed time, so a clock change in the middle makes a window neither longer nor shorter. It is open from its start, included, to its end, excluded. Overlapping slots are one open period.
+- **WU-66.** *A slot in time.* Its start is the instant at which the device's local clock shows that date and time. Its end is the start plus the length in elapsed time, so a clock change in the middle makes a window neither longer nor shorter. It is open from its start, included, to its end, excluded.
+
+  *Overlapping slots are one open period:* the time that is left (WU-41) runs on through each slot that begins before the last one ends, or at that moment. It is counted at most 48 hours ahead, because windows can follow each other for ever. For the limits of WU-36 the slot **in use** is the open one that began first, until it ends. Windows of 24 hours on every day are therefore a new slot each day, and not one that never ends.
+
+  Two windows that begin at the same time on one date are one slot, with the longer length.
 - **WU-67.** *Daylight saving.* A start time that does not occur on that date gives no slot: the window is skipped that day. A start time that occurs twice gives one slot, at the first of the two. Rules that run scripts differ on purpose (MT-147): a script that moves by an hour is harmless, and an install or a restart at a time nobody chose is not.
-- **WU-68.** *Finding the instant.* `TzSpecificLocalTimeToSystemTimeEx` returns a time for a skipped local time too, and takes the first of two (S-25). So the agent converts the answer back to local time, and a result that differs from the start time means that the start does not occur. The device's dynamic time zone is read each time and never cached across a change.
-- **WU-69.** *A change of time zone* changes the slots from that moment. A slot is known by its local date and its window, and each is used once: a machine that travels west does not get the same Friday window twice. An open window is judged again at once and may close.
-- **WU-70.** *No catching up.* A window that passed while the machine was off, asleep, offline or unsure of the time is gone. Nothing runs late because of it. The next window is the next slot that starts after now, or one that is open now. When a slot passed and an update was eligible for the whole of it and nothing was started, the report names the latest such slot (`missed_window`), so the console can say that a window was missed.
-- **WU-71.** Nothing installs outside a window, except what an operator asked for by name (WU-92). With no window set, nothing installs by policy. The agent reports the next slot, or that there is none. While the time is uncertain (PR-146), no window counts as open. *In signed-script mode* a window is open only while the machine's own wall clock says so as well (PF-27).
+- **WU-68.** *Finding the instant.* Only one question is put to Windows: what the local clock shows at an instant (`SystemTimeToTzSpecificLocalTimeEx`, S-50, with the zone of `GetDynamicTimeZoneInformation`). The difference is the **offset**, in whole minutes. The way back, `TzSpecificLocalTimeToSystemTimeEx`, is not used: it returns a time for a skipped local time too, and Microsoft advises against it where precision matters (S-25).
+
+  For a local start time `L`, read as if it were UTC, the offsets at `L` − 15 hours and `L` + 15 hours are the two that can apply, because no zone is further than 14 hours from UTC. Each gives one candidate, `L` minus the offset. A candidate counts only if the offset *at that candidate* is the one that made it. If neither counts, the time does not occur. If both do, the earlier one is the start. An offset that cannot be read, or is over 15 hours, gives no slot.
+
+  The device's zone is read each time and never kept across a change.
+- **WU-69.** *A change of time zone* changes the slots from that moment. A slot is known by its **name**: its local date and start time, as the minutes from 1970-01-01 00:00 on the local clock. Each is used once. The agent notes every slot that it sees open, by its name and the instant at which it began, and a slot whose name was noted with another instant is not open. Nor does it count anywhere else in this section: not for the time that is left, not as the next window, and not as a missed one. So a machine that travels west does not get the same Friday window twice, one that travels back to where it began finds its window as it was, and a change between two zones with the same time changes nothing. An open window is judged again at once and may close.
+
+  The notes are kept through a restart of the agent. A note may go once its date is more than 2 days from the local date of now, and at most 128 are kept, the latest by name. `P3.2d` stores them with the journal (WU-116).
+- **WU-70.** *No catching up.* A window that passed while the machine was off, asleep, offline or unsure of the time is gone. Nothing runs late because of it. The next window is the next slot that starts after now, or the one in use now, looked for 15 days ahead: a weekly window whose time is skipped once is still found. While the time is uncertain, no next window is reported.
+
+  When a slot passed and an update was eligible for the whole of it and no install of any update began in it, the report names the latest such slot (`missed_window`), so the console can say that a window was missed. It is looked for 15 days back. The agent keeps since when some update has been eligible without a break, and since when its windows have been what they are, and a slot counts only if both were so at its start. So neither an approval nor a new window makes a slot look missed that was before it.
+- **WU-71.** Nothing installs outside a window, except what an operator asked for by name (WU-92). With no window set, nothing installs by policy. The agent reports the next slot, or that there is none. While the time is uncertain (PR-146), no window counts as open. *In signed-script mode* a slot counts only while it is open by the machine's own wall clock as well. The slot in use is the one of these that began first, and the smaller of the two times that are left counts (PF-27).
 
 ## 11. Restarts
 
@@ -496,7 +535,9 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
 - **WU-95.** *Preview, then commit.* Before a decision is saved, the server shows what it would change: how many devices, in which rings, and which updates would become eligible or stop being so. The preview names the tenant's `policy_revision` and the version of the family's global policy, `base_tenant_revision` and `base_global_version` (MT-117), because either can change the answer. The commit sends both back, and the server refuses with `409` if one has moved, so that the operator looks at a fresh preview. The commit takes the locks of MT-95, writes the decision and its audit entry, and raises `policy_revision`, in one transaction.
 
   A decision at the `global` level belongs to no tenant. Its preview counts devices over all tenants and names the global version alone, and its commit raises that version.
-- **WU-96.** *Audit.* Every action of this section writes one audit entry in the same transaction, with the actor, the key, the level and target, the reason, and the value before and after (MT-72). A decision that widens or narrows what an outer level set says so in its entry.
+- **WU-96.** *Audit.* Every action of this section writes one audit entry in the same transaction, with the actor, the key, the level and target, the reason, and the value before and after (MT-72). A decision that widens or narrows what an outer level set says so in its entry (`outer_effect`): what the wider levels say about the same key is compared with what counts from now on. The wider levels are those that hold the whole target: `global` and `tenant` for a site, a ring or a tag, and every wider level for a device. Their decision is folded as in WU-61, and its first one is compared. An approval over a hold or a decline `widens`, and so does one that reaches further than a wider approval. A hold or a decline over an approval `narrows`. Everything else is the `same`, an approval that reaches less far included, because the wider one speaks for the rest. The member is absent where no wider level has a decision for the key. A change that a lock voids (MT-56) is written with `refused_by`, the level that holds the lock.
+
+  A change of the *settings* of this family, on a policy or an assignment, is audited like one of any family: the entry names the family, the level, the target and the versions before and after (`policy.update`, `policy_assignment.set`).
 - **WU-97.** *Bounds.* A tenant has at most 2,000 decisions and a device's compiled policy at most 512. A change that would pass either is refused when it is saved. A decision at the `global` level cannot be checked against every tenant then, and MT-55 says what happens: a device whose limit it would pass keeps the policy it has, and the server raises an alert. A decision made at the wrong level is removed or replaced, never edited in place, so its history stays whole.
 
 ## 14. What the agent reports
@@ -507,7 +548,7 @@ Contents: [1. Scope](#1-scope) · [2. An update](#2-an-update) · [3. Where upda
 
   *`control` when nothing is enforced.* It is `observe`, whatever `manager` says. Two reasons are reported as `held` in either mode, because the agent then cannot even scan: `wua_stuck` (WU-29), and `wua_unavailable`, when the last attempt failed because the interface is not there (`0x80040154`) or the update service is disabled (`0x80070422`). An agent on a system without this interface at all sends no report.
 
-  *Until `P3.2a`* a shipped agent has no outcomes but observed ones (WU-34) and never restarts anything. `automatic_updates` is `left`, `policy_sha256` is absent, and a restart that is needed is `pending` with the cause `other`, since the moment the agent first saw it. `attention` is reported from the start. Once an install of OwnRMM's own is `restart_pending`, the cause is `ownrmm`, whatever Windows says of the machine as a whole.
+  *Until `P3.2d`* a shipped agent has no outcomes but observed ones (WU-34) and never restarts anything. `automatic_updates` is `left`, `policy_sha256` is absent, and a restart that is needed is `pending` with the cause `other`, since the moment the agent first saw it. `attention` is reported from the start. Once an install of OwnRMM's own is `restart_pending`, the cause is `ownrmm`, whatever Windows says of the machine as a whole.
 - **WU-116.** *What the agent keeps, and how a report gets there.* The latest report, whether the server confirmed it, the next sequence and the evidence of WU-48 are one record, written atomically before the report is sent. A new report is made only when something changed and gets a new identifier and the next sequence; it replaces one that was not confirmed. A report that is sent again is the same, byte for byte. It is sent again on every new connection, and after 30 seconds without an answer, until the server confirms it. A record that is missing or fails its check is lost as a whole: the agent starts again at sequence 1, the server answers `stale`, and the agent sends its present state under the next free sequence, without a new scan. When the device is enrolled anew or its identity is reset, the record is erased, so that nothing of one tenant reaches another. A moment in the record is never converted to another clock later, because the server would take an old snapshot for a new one (MT-158, item 2). Outcomes that the last confirmed report did not carry count as a change, so that the 65th does not wait for something else to happen.
 
   *The journal* (WU-38) is a second record with a check of its own, so that neither is lost with the other. It holds every outcome that is open or not confirmed, how often each revision was tried and in which slot, how many empty searches in a row an outcome has seen (WU-34), whether the machine has booted since, which updates the last complete scan offered and by which source (at most 2,048 with those still looked for), and whether an install runs and in which boot. Later steps add the restart limits, the call of `Commit` and what WU-16 wrote. It holds at most 1,024 outcomes; when it is full, nothing starts. None is observed once it is half full, so that they never stop an install. One without room is looked for again, and is lost if it has been replaced by then. It remembers the tries of at most 1,024 revisions and forgets first those that are neither offered nor open.
@@ -623,10 +664,11 @@ Every criterion of `P3.1b` to `P3.3c`, and the rules it is built from. A step th
 | `P3.1c` | scan before any retry after an uncertain end | WU-28, WU-31, WU-34, WU-36 |
 | `P3.1` | lab: Windows 10, 11 and Server, a failed install, a restart in the middle of one | WU-31, WU-33, WU-34, WU-83, section 16 |
 | `P3.1` | each revision compared with what is installed after the restart; a batch closes nothing; unresolved kept apart; what OwnRMM did not install | WU-32 to WU-35, WU-83 |
-| `P3.2a` | rings, classifications, approve, decline, hold at any level | WU-52 to WU-63, WU-113, PR-194 |
+| `P3.2a` | rings, classifications, approve, decline, hold at any level | WU-52 to WU-64, WU-113, WU-119, WU-120, PR-194 |
 | `P3.2a` | missing evidence, hold against approval, supersedence | WU-48 to WU-51, WU-63 |
 | `P3.2a` | windows over midnight, skipped and repeated times, change of zone, resume | WU-65 to WU-71 |
-| `P3.2a` | overrides in the audit log | WU-96 |
+| `P3.2a2` | overrides in the audit log | WU-96 |
+| `P3.2d` | the agent acts on the policy: it lists the family, reads the zone, keeps its slots, and the calls that install are compiled in | WU-4, WU-16, WU-57, WU-68, WU-69 |
 | `P3.2b` | an operator's *install now*, and which policy allowed an install | WU-92, PR-191 item 4, WU-100 |
 | `P3.2d` | an operator's restart | WU-93 |
 | `P3.2b` | the permission row of each action, foreign device, concurrent change needs a fresh preview | WU-58, WU-94, WU-95, WU-97 |
@@ -709,6 +751,7 @@ Read on 2026-12-22. The date is the one the page carries. Unless a full address 
 | S-47 | IsDeviceRegisteredWithManagement | 2018-12-05 | `win32/api/mdmregistration/nf-mdmregistration-isdeviceregisteredwithmanagement` |
 | S-48 | WUA success and error codes | 2018-05-31 | `win32/wua_sdk/wua-success-and-error-codes-` |
 | S-49 | Windows Update error codes by component | 2018-09-18 | `deployment/update/windows-update-error-reference` |
+| S-50 | SystemTimeToTzSpecificLocalTimeEx (read 2026-12-25) | 2018-12-05 | `win32/api/timezoneapi/nf-timezoneapi-systemtimetotzspecificlocaltimeex` |
 
 ## 20. Independent reading · 2026-12-22
 
@@ -764,3 +807,14 @@ The sixth reading checked these last corrections.
 - *Minor:* a scan that ran when the half hour ended was not followed by another; entries of one successor that disagree proved it; a change of source ended the search for an update; and three rules said more than the code does (WU-34, WU-39, WU-43, WU-116).
 
 The corrections of the seventh reading were read by nobody but their author. Each fault in the code has a test that fails without its correction, and the lab ran the final program.
+
+**Eighth reading, for `P3.2a`, 2026-12-25, before the code** (Q-87). A reader with a fresh context read sections 7 to 10 with sixteen cases and without the author's reasons. They compared the method of WU-68 with a search minute by minute over every zone of the IANA data from 1995 to 2037, and found no difference. They found 2 critical, 5 major and 9 minor problems. All are corrected above.
+- *Critical:* an old approval on a device hid its tenant's hold on the next revision (WU-61, PR-194). An approval by KB also covered what is released later on the same day (WU-62).
+- *Major:* an older update could install while its successor waited for a restart, or after the server had confirmed it (WU-50); nothing said how this family is decoded (WU-54, PR-171); two clocks with overlapping windows had no answer (WU-71, PF-27); an approval or a new window made earlier slots look missed (WU-70); and the audit entry compared a decision with a wider one that need not exist (WU-96).
+- *Minor:* no bound for the time that is left, slots of another zone in the report, `low_disk` in two rules, warnings that judged windows one by one, and forms and orders that were not said (WU-50, WU-60, WU-66, WU-69, WU-119, WU-120).
+
+**Ninth reading, of the code against the rules, the same day.** Another reader traced each rule through the code and made 50 changes to it to see whether a test notices. They found no critical fault, 1 major and 4 minor ones. All are corrected, and what no test had noticed has a test now.
+- *Major:* the journal kept only the approval that spoke, so taking it away made the one behind it look new and gave three more attempts (WU-36). The approvals behind another one are now all carried (WU-61).
+- *Minor:* the compiler took decisions of two tenants, whose document every agent refuses; an unknown decision behind an approval was not reported; `null` was taken for a later setting, and the days of a saved window had to be in order; and the kind of the source was not looked at again (WU-48, WU-54, WU-120, PR-194).
+
+The corrections of the ninth reading were read by nobody but their author.

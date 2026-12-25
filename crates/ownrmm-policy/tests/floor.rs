@@ -5,17 +5,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_policy::{
-    CLASSIFIED, DefenderBuiltins, DefenderCompileInput, DefenderLayer, FREE_WAIT_DAYS, Floor, Judgement, Rule, Setting,
-    SettingName, Start, TooWeak, UPDATE_PLAN, UPDATE_SETTINGS, Values, WINDOWS_UPDATE_FAMILY, WeakeningKind,
-    WeakeningPass, classified, compare_defender_device, compile_defender,
+    CLASSIFIED, DecisionLayer, DefenderBuiltins, DefenderCompileInput, DefenderLayer, FREE_WAIT_DAYS, Floor, Judgement,
+    Rule, Setting, SettingName, Start, TooWeak, UPDATE_PLAN, UPDATE_SETTINGS, Values, WINDOWS_UPDATE_FAMILY,
+    WeakeningKind, WeakeningPass, WindowsUpdateInput, WindowsUpdateLayer, classified, compare_defender_device,
+    compile_defender, compile_families,
 };
+use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::intent::{Clocks, Exception};
 use ownrmm_proto::json::{self, Value};
+use ownrmm_proto::patch::Classification;
 use ownrmm_proto::policy::{
-    ASR_RULES, AsrRuleMode, CloudBlockLevel, CompiledFamily, CompiledPolicyDocument, DEFENDER_FAMILY,
-    DefenderPolicyDocument, EnforcementMode, PolicyValue, ProtectionMode, SampleSubmission, ScalarOverride,
-    ServerPrimaryAntivirus, SetOverride, Toggle, UnknownPolicyValue,
+    ASR_RULES, ApprovalLimit, AsrRuleMode, AutomaticUpdating, AwaySessions, CloudBlockLevel, CompiledFamily,
+    CompiledPolicyDocument, CompiledWindowsUpdateSettings, DEFENDER_FAMILY, DecisionSource, DefenderPolicyDocument,
+    EnforcementMode, Inclusion, LicenceTerms, MaintenanceWindow, MeteredDownloads, PolicyLevel, PolicyValue,
+    ProtectionMode, RestartPolicy, RingApproval, SampleSubmission, ScalarOverride, ServerPrimaryAntivirus, SetOverride,
+    Toggle, UnknownPolicyValue, UpdateDecision, UpdateKey, Weekday, WindowsUpdatePolicyDocument,
 };
 use proptest::prelude::*;
 
@@ -430,14 +435,20 @@ fn pf_4_what_the_pc_does_not_know_switches_nothing_off() {
     let start = Floor::start(DEFENDER);
     // A setting that a later version classifies is not read. A value that nobody knows is below the floor.
     let mut document = compiled(DefenderPolicyDocument::default());
-    let CompiledFamily::Defender { settings, .. } = document.families.get_mut(DEFENDER_FAMILY).expect("the family");
+    let CompiledFamily::Defender { settings, .. } = document.families.get_mut(DEFENDER_FAMILY).expect("the family")
+    else {
+        panic!("the defender family")
+    };
     settings.unknown_settings.insert("a_later_setting".to_owned(), text("off"));
     let later_rule = Id::parse("11111111-2222-4333-8444-555555555555").expect("an id");
     let mode = settings.asr_rules.values().next().expect("a rule").clone();
     settings.asr_rules.insert(later_rule.clone(), mode);
     settings.asr_rule_exclusions.insert(later_rule, settings.exclusion_paths.clone());
     assert_eq!(take(&start, &Values::of(&document), &[], NOW).floor, start);
-    let CompiledFamily::Defender { settings, .. } = document.families.get_mut(DEFENDER_FAMILY).expect("the family");
+    let CompiledFamily::Defender { settings, .. } = document.families.get_mut(DEFENDER_FAMILY).expect("the family")
+    else {
+        panic!("the defender family")
+    };
     settings.cloud_block_level.value = PolicyValue::Unknown(UnknownPolicyValue::String("absolute".to_owned()));
     assert_eq!(refused(&start, &Values::of(&document), &[], NOW), ["defender.cloud_block_level"]);
 
@@ -741,17 +752,215 @@ fn updates(settings: &[(&str, Setting)]) -> Values {
     values
 }
 
+/// One window of three hours at two in the morning, as a compiled policy writes it.
+fn windows(days: &[Weekday]) -> Value {
+    let window = MaintenanceWindow::new(days.iter().copied(), 120, 180).expect("a window");
+    MaintenanceWindow::write_list(&[window])
+}
+
+/// A list in which one day of one window has a name that only a later version knows.
+fn a_later_weekday() -> Value {
+    let Value::Array(mut list) = windows(&[Weekday::Sunday]) else { panic!("a list") };
+    let mut second = list.first().expect("a window").clone();
+    let Value::Object(members) = &mut second else { panic!("a window") };
+    members.insert("days".to_owned(), Value::Array(vec![text("holiday")]));
+    list.push(second);
+    Value::Array(list)
+}
+
+/// The family as one PC gets it, with one tenant's policy and decisions.
+fn update_policy(
+    ring: DeviceRing,
+    document: WindowsUpdatePolicyDocument,
+    decisions: Vec<DecisionLayer>,
+    change: impl Fn(&mut CompiledWindowsUpdateSettings),
+) -> CompiledPolicyDocument {
+    let layers = vec![WindowsUpdateLayer::tenant(&Id::from_bytes([2; 16]), Id::from_bytes([3; 16]), 1, document)];
+    let updates = WindowsUpdateInput { ring, layers, decisions };
+    let supported = BOTH.iter().map(|family| ((*family).to_owned(), 1)).collect();
+    let defender = DefenderCompileInput::new(Id::from_bytes([1; 16]));
+    let mut compiled =
+        compile_families(&defender, Some(&updates), &supported, &DefenderBuiltins::v1()).expect("compiles").document;
+    let Some(CompiledFamily::WindowsUpdate { settings, .. }) = compiled.families.get_mut(WINDOWS_UPDATE_FAMILY) else {
+        panic!("the family")
+    };
+    change(settings);
+    compiled
+}
+
+fn decided(level: PolicyLevel, key: &str, value: UpdateDecision) -> DecisionLayer {
+    let target = match level {
+        PolicyLevel::Tenant => Id::from_bytes([2; 16]),
+        _ => Id::from_bytes([1; 16]),
+    };
+    let decision_id = Id::from_bytes([8; 16]);
+    let target = Some(target.as_str().to_owned());
+    let source = DecisionSource { level, target, tag_priority: None, decision_id, decision_version: 1 };
+    DecisionLayer { key: UpdateKey::parse(key).expect("a key"), source, decision: ScalarOverride::unlocked(value) }
+}
+
+#[test]
+fn pf_10_the_floor_reads_exactly_what_is_sent_of_the_update_family() {
+    let nothing = |_: &mut CompiledWindowsUpdateSettings| ();
+    let document = update_policy(DeviceRing::Standard, WindowsUpdatePolicyDocument::default(), Vec::new(), nothing);
+    // The names come from the bytes that are sent, and not from the reader that is tested.
+    let Value::Object(top) = json::parse(&document.encode_canonical().expect("encodes"), 262_144).expect("parses")
+    else {
+        panic!("an object")
+    };
+    let mut at = &Value::Object(top);
+    for name in ["families", WINDOWS_UPDATE_FAMILY, "settings"] {
+        let Value::Object(map) = at else { panic!("an object") };
+        at = &map[name];
+    }
+    let Value::Object(sent) = at else { panic!("settings") };
+    assert!(sent.keys().map(String::as_str).eq(UPDATE_SETTINGS.iter().map(|(name, _)| *name)));
+    let values = Values::of(&document);
+    let read: BTreeSet<&str> = values
+        .iter()
+        .filter(|(name, _)| name.family == WINDOWS_UPDATE_FAMILY)
+        .map(|(n, _)| n.setting.as_str())
+        .collect();
+    let rows: BTreeSet<&str> =
+        CLASSIFIED.iter().filter(|row| row.family == WINDOWS_UPDATE_FAMILY).map(|row| row.setting).collect();
+    assert_eq!(read, rows);
+    // The built-in policy needs no signature in any ring, and the plan it holds is the one the floor starts with.
+    let start = Floor::start(BOTH);
+    for ring in DeviceRing::ALL {
+        let document = update_policy(ring, WindowsUpdatePolicyDocument::default(), Vec::new(), nothing);
+        assert!(take(&start, &Values::of(&document), &[], NOW).raised.is_empty(), "{ring:?}");
+    }
+    let name = SettingName::new(WINDOWS_UPDATE_FAMILY, "update_plan");
+    let Some(Setting::One { value, .. }) = values.get(&name) else { panic!("a plan") };
+    assert_eq!(*value, plan(&[]));
+}
+
+#[test]
+fn pf_10_each_setting_of_a_compiled_update_policy_is_judged_where_section_3_says() {
+    let start = Floor::start(BOTH);
+    let judge = |ring, document: WindowsUpdatePolicyDocument, decisions, change: &dyn Fn(&mut _)| {
+        refused(&start, &Values::of(&update_policy(ring, document, decisions, change)), &[], NOW)
+    };
+    let nothing: &dyn Fn(&mut CompiledWindowsUpdateSettings) = &|_| ();
+    let default = WindowsUpdatePolicyDocument::default;
+    let weak = |document| judge(DeviceRing::Standard, document, Vec::new(), nothing);
+    let sunday = MaintenanceWindow::new([Weekday::Sunday], 120, 180).expect("a window");
+    // Each of the nine is a part of the plan.
+    for document in [
+        WindowsUpdatePolicyDocument {
+            enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Enforce)),
+            ..default()
+        },
+        WindowsUpdatePolicyDocument {
+            windows_automatic_updates: Some(ScalarOverride::unlocked(AutomaticUpdating::Leave)),
+            ..default()
+        },
+        WindowsUpdatePolicyDocument { maintenance_windows: Some(ScalarOverride::unlocked(vec![sunday])), ..default() },
+        WindowsUpdatePolicyDocument {
+            restart_policy: Some(ScalarOverride::unlocked(RestartPolicy::Notify)),
+            ..default()
+        },
+        WindowsUpdatePolicyDocument { notice_minutes: Some(ScalarOverride::unlocked(31)), ..default() },
+        WindowsUpdatePolicyDocument { snooze_minutes: Some(ScalarOverride::unlocked(61)), ..default() },
+        WindowsUpdatePolicyDocument { snooze_limit: Some(ScalarOverride::unlocked(4)), ..default() },
+        WindowsUpdatePolicyDocument { notice_message: Some(ScalarOverride::unlocked("Hello".to_owned())), ..default() },
+        WindowsUpdatePolicyDocument {
+            away_sessions: Some(ScalarOverride::unlocked(AwaySessions::AfterNotice)),
+            ..default()
+        },
+    ] {
+        assert_eq!(weak(document), ["windows_update.update_plan"]);
+    }
+    // The rest, weaker and stronger.
+    let kind = |kind, value| WindowsUpdatePolicyDocument {
+        classifications: BTreeMap::from([(kind, ScalarOverride::unlocked(value))]),
+        ..WindowsUpdatePolicyDocument::default()
+    };
+    let security = "windows_update.classifications.security_updates";
+    assert_eq!(weak(kind(Classification::SecurityUpdates, Inclusion::Exclude)), [security]);
+    let more_room =
+        WindowsUpdatePolicyDocument { minimum_free_disk_mb: Some(ScalarOverride::unlocked(10_241)), ..default() };
+    assert_eq!(weak(more_room), ["windows_update.minimum_free_disk_mb"]);
+    let free = WindowsUpdatePolicyDocument {
+        metered_downloads: Some(ScalarOverride::unlocked(MeteredDownloads::Allow)),
+        licence_terms: Some(ScalarOverride::unlocked(LicenceTerms::Accept)),
+        optional_updates: Some(ScalarOverride::unlocked(Inclusion::Include)),
+        scan_interval_hours: Some(ScalarOverride::unlocked(24)),
+        minimum_free_disk_mb: Some(ScalarOverride::unlocked(2_048)),
+        ..kind(Classification::Tools, Inclusion::Include)
+    };
+    let free = Values::of(&update_policy(DeviceRing::Standard, free, Vec::new(), nothing));
+    take(&start, &free, &[], NOW);
+    // Only the PC's own ring counts.
+    let slow = || WindowsUpdatePolicyDocument {
+        ring_wait_days: BTreeMap::from([(DeviceRing::Critical, ScalarOverride::unlocked(15))]),
+        ring_approval: BTreeMap::from([(DeviceRing::Canary, ScalarOverride::unlocked(RingApproval::Manual))]),
+        ..WindowsUpdatePolicyDocument::default()
+    };
+    assert_eq!(judge(DeviceRing::Critical, slow(), Vec::new(), nothing), ["windows_update.own_ring_wait_days"]);
+    assert_eq!(judge(DeviceRing::Canary, slow(), Vec::new(), nothing), ["windows_update.own_ring_approval"]);
+    let standard = Values::of(&update_policy(DeviceRing::Standard, slow(), Vec::new(), nothing));
+    take(&start, &standard, &[], NOW);
+
+    // Decisions: an approval is free, and a hold behind it is not (`WU-61`).
+    let key = "update:0a0a0a0a-0a0a-0a0a-0a0a-0a0a0a0a0a0a";
+    let approve = UpdateDecision::Approve(ApprovalLimit::ThroughRevision(200));
+    let approved = vec![decided(PolicyLevel::Device, key, approve)];
+    let values = Values::of(&update_policy(DeviceRing::Standard, default(), approved.clone(), nothing));
+    take(&start, &values, &[], NOW);
+    assert_eq!(values.get(&SettingName::new(WINDOWS_UPDATE_FAMILY, "approved_updates")), Some(&members(&[key])));
+    let held = ["windows_update.held_updates"];
+    for stop in [UpdateDecision::Hold, UpdateDecision::Decline] {
+        let alone = vec![decided(PolicyLevel::Tenant, key, stop)];
+        assert_eq!(judge(DeviceRing::Standard, default(), alone.clone(), nothing), held);
+        let behind = [approved.clone(), alone].concat();
+        assert_eq!(judge(DeviceRing::Standard, default(), behind, nothing), held);
+    }
+
+    // What the PC does not know (`PF-4`, `WU-54`).
+    let later = |word: &str| UnknownPolicyValue::String(word.to_owned());
+    let changed = |change: &dyn Fn(&mut _)| judge(DeviceRing::Standard, default(), approved.clone(), change);
+    let window = |s: &mut CompiledWindowsUpdateSettings| {
+        s.maintenance_windows.value = PolicyValue::Unknown(UnknownPolicyValue::Other(a_later_weekday()));
+    };
+    assert_eq!(changed(&window), ["windows_update.update_plan"]);
+    assert_eq!(changed(&|s| s.ring = PolicyValue::Unknown(later("nightly"))), ["windows_update.own_ring_approval"]);
+    let decision = |s: &mut CompiledWindowsUpdateSettings| {
+        let entry = s.update_decisions.values_mut().next().expect("a decision");
+        entry.merged.value = PolicyValue::Unknown(later("postpone"));
+    };
+    assert_eq!(changed(&decision), held);
+    for (word, expected) in [("hold", &held[..]), ("approve", &[])] {
+        let odd_key = |s: &mut CompiledWindowsUpdateSettings| {
+            let mut entry = s.update_decisions.values().next().expect("a decision").clone();
+            let object = Value::Object(BTreeMap::from([("decision".to_owned(), text(word))]));
+            entry.merged.value = PolicyValue::Unknown(UnknownPolicyValue::Other(object));
+            s.update_decisions.insert("title:abc".to_owned(), entry);
+        };
+        let policy = Values::of(&update_policy(DeviceRing::Standard, default(), approved.clone(), odd_key));
+        let answer = start.judge(&policy, &[], &at(NOW)).err().map(|weak| weak.settings).unwrap_or_default();
+        assert_eq!(answer.iter().map(ToString::to_string).collect::<Vec<_>>(), expected, "{word}");
+    }
+    let firmware = |s: &mut CompiledWindowsUpdateSettings| {
+        let entry = s.classifications["tools"].clone();
+        s.classifications.insert("firmware".to_owned(), entry);
+        s.unknown_settings.insert("a_later_setting".to_owned(), text("off"));
+    };
+    let policy = Values::of(&update_policy(DeviceRing::Standard, default(), Vec::new(), firmware));
+    take(&start, &policy, &[], NOW);
+}
+
 #[test]
 fn pf_10_the_update_plan_is_signed_as_one_value() {
     let sunday = plan(&[
         ("enforcement_mode", text("enforce")),
         ("restart_policy", text("window_only")),
-        ("maintenance_windows", Value::Array(vec![text("sunday")])),
+        ("maintenance_windows", windows(&[Weekday::Sunday])),
     ]);
     let monday = plan(&[
         ("enforcement_mode", text("enforce")),
         ("restart_policy", text("notify")),
-        ("maintenance_windows", Value::Array(vec![text("monday")])),
+        ("maintenance_windows", windows(&[Weekday::Monday])),
     ]);
     let signed = |value: &Value| item(WINDOWS_UPDATE_FAMILY, "update_plan", value.clone(), None);
     let list = [signed(&sunday), signed(&monday)];
@@ -765,8 +974,7 @@ fn pf_10_the_update_plan_is_signed_as_one_value() {
     take(&floor, &of(&monday), &list, NOW);
     assert_eq!(refused(&floor, &of(&plan(&[])), &list, NOW), [name], "back to observing needs a signature too");
     // The parts of two signed plans make no signed plan, and each of the nine counts.
-    let mixed =
-        plan(&[("enforcement_mode", text("enforce")), ("maintenance_windows", Value::Array(vec![text("sunday")]))]);
+    let mixed = plan(&[("enforcement_mode", text("enforce")), ("maintenance_windows", windows(&[Weekday::Sunday]))]);
     assert_eq!(refused(&start, &of(&mixed), &list, NOW), [name]);
     for part in UPDATE_PLAN {
         let changed = plan(&[(part, text("x"))]);
@@ -776,7 +984,9 @@ fn pf_10_the_update_plan_is_signed_as_one_value() {
     for (part, unknown) in [
         ("away_sessions", text("never")),
         ("enforcement_mode", text("a_later_mode")),
-        ("maintenance_windows", Value::Array(vec![text("sunday"); 15])),
+        ("maintenance_windows", Value::Array(vec![text("sunday")])),
+        ("maintenance_windows", a_later_weekday()),
+        ("notice_message", text("a\tb")),
         ("notice_message", text(&"x".repeat(501))),
         ("notice_minutes", Value::Bool(true)),
         ("notice_minutes", Value::Int(4)),

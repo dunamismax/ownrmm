@@ -343,7 +343,10 @@ fn pr_93_mt_61_pr_171_minor_version_1_1_forward_compatibility() {
     // Exact canonical round-trip!
     assert_eq!(parsed.encode_canonical().as_deref(), Ok(bytes.as_slice()));
 
-    let CompiledFamily::Defender { schema_version, settings } = parsed.families.get(DEFENDER_FAMILY).expect("defender");
+    let CompiledFamily::Defender { schema_version, settings } = parsed.families.get(DEFENDER_FAMILY).expect("defender")
+    else {
+        panic!("the defender family")
+    };
     assert_eq!(schema_version.minor, 1);
     assert!(settings.unknown_settings.contains_key("future_protection"));
     assert_eq!(settings.cloud_block_level.value, PolicyValue::Known(CloudBlockLevel::High));

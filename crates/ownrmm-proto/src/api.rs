@@ -907,6 +907,11 @@ pub enum DeviceRing {
     Critical,
 }
 
+impl DeviceRing {
+    /// Every ring, from the earliest to the latest.
+    pub const ALL: [Self; 3] = [Self::Canary, Self::Standard, Self::Critical];
+}
+
 /// What `POST /api/v1/tenants/{tenant_id}/sites` takes (MT-102).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]

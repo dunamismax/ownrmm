@@ -106,7 +106,7 @@ If a VM is off the tailnet but running, look for its address on the host's virtu
 
 #### Install updates on a lab VM (`WU-4`)
 
-No agent that ships can download or install an update before `P3.2a` reads the policy: the calls are not in the program, and `scripts/agent-cannot-install.sh` proves it for each build in CI. A lab build has them:
+No agent that ships can download or install an update before `P3.2d` opens the door: the calls are not in the program, and `scripts/agent-cannot-install.sh` proves it for each build in CI. A lab build has them:
 
 ```sh
 cargo build --release --locked -p ownrmm-agent --features dev-ca,lab-install

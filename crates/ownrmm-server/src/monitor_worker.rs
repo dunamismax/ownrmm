@@ -897,10 +897,10 @@ fn decode_defender_compiled_settings(
         &supported,
     )
     .ok()?;
-    doc.families
-        .into_iter()
-        .find(|(k, _)| k == DEFENDER_FAMILY)
-        .map(|(_, CompiledFamily::Defender { settings, .. })| settings)
+    doc.families.into_values().find_map(|family| match family {
+        CompiledFamily::Defender { settings, .. } => Some(settings),
+        CompiledFamily::WindowsUpdate { .. } => None,
+    })
 }
 
 fn drift_minutes_from_compiled(compiled: Option<&CompiledPolicyRow>, device_id: &Id, default_minutes: u64) -> u16 {

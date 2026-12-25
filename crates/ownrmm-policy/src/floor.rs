@@ -14,12 +14,14 @@ use ownrmm_proto::encoding::Id;
 use ownrmm_proto::intent::{Clocks, Exception};
 use ownrmm_proto::json::Value;
 use ownrmm_proto::policy::{
-    ASR_RULES, CompiledDefenderSettings, CompiledFamily, CompiledPolicyDocument, DEFENDER_FAMILY, MergedScalar,
-    MergedSet, PolicyLevel, PolicyValue, UnknownPolicyValue, asr_rule_by_guid,
+    ASR_RULES, CompiledDefenderSettings, CompiledFamily, CompiledPolicyDocument, CompiledWindowsUpdateSettings,
+    DEFENDER_FAMILY, MaintenanceWindow, MergedScalar, MergedSet, PolicyLevel, PolicyValue, UnknownPolicyValue,
+    UpdateDecision, UpdateKey, asr_rule_by_guid, read_notice_message,
 };
 
-/// The family of Windows Update (`WU-52`).
-pub const WINDOWS_UPDATE_FAMILY: &str = "windows_update";
+pub use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
+
+use crate::updates::{ring_name, says_approve};
 
 /// The nine settings that are signed as one value, the update plan (`PF-10`).
 pub const UPDATE_PLAN: [&str; 9] = [
@@ -140,15 +142,16 @@ impl Start {
     }
 }
 
-/// Whether `WU-53` has this value for a member of the plan. What is inside a window is read by `P3.2a`.
+/// Whether `WU-53` has this value for a member of the plan. One part of one window that is not known makes the list
+/// unknown (`PF-4`).
 fn is_known_in_a_plan(name: &str, value: &Value) -> bool {
     let names = |names: &'static [&'static str]| Scale::Names(names).rank(value).is_some();
     let number = |min, max| Scale::More(min, max).rank(value).is_some();
     match name {
         "away_sessions" => names(&["wait", "after_notice"]),
         "enforcement_mode" => names(&["observe", "enforce"]),
-        "maintenance_windows" => matches!(value, Value::Array(windows) if windows.len() <= 14),
-        "notice_message" => matches!(value, Value::Str(text) if text.len() <= 500),
+        "maintenance_windows" => MaintenanceWindow::read_list(value).is_ok(),
+        "notice_message" => read_notice_message(value).is_ok(),
         "notice_minutes" => number(5, 1_440),
         "restart_policy" => names(&["suppress", "notify", "window_only"]),
         "snooze_limit" => number(0, 20),
@@ -290,7 +293,8 @@ pub const CLASSIFIED: &[Classified] = &[
     updates("scan_interval_hours", Rule::Free, Start::Nowhere),
 ];
 
-/// Where each setting of `WU-53` is judged, and `ring` of `PR-194`. `P3.2a` reads the family into [`Values`] by it.
+/// Where each setting of `WU-53` is judged, and `ring` of `PR-194`. A test compares it with what
+/// [`Values::of`] reads.
 pub const UPDATE_SETTINGS: [(&str, &[&str]); 19] = [
     ("away_sessions", &["update_plan"]),
     ("classifications", &["classifications.*"]),
@@ -366,6 +370,18 @@ pub enum Setting {
     List(BTreeSet<String>),
 }
 
+/// What a merged value would enforce. A value that this version does not know is kept, and is below every floor.
+fn one<T>(merged: &MergedScalar<PolicyValue<T>>, write: impl Fn(&T) -> Value) -> Setting {
+    let MergedScalar { value, source, lock: _, refused: _ } = merged;
+    let value = match value {
+        PolicyValue::Known(value) => write(value),
+        PolicyValue::Unknown(UnknownPolicyValue::String(text)) => Value::Str(text.clone()),
+        PolicyValue::Unknown(UnknownPolicyValue::Int(number)) => Value::Int(*number),
+        PolicyValue::Unknown(UnknownPolicyValue::Other(value)) => value.clone(),
+    };
+    Setting::One { value, operator_set: source.level != PolicyLevel::Builtin }
+}
+
 /// What a policy would enforce, setting by setting. Locks, sources and refused values are left out (`PF-8`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Values(BTreeMap<SettingName, Setting>);
@@ -381,6 +397,7 @@ impl Values {
         for family in document.families.values() {
             match family {
                 CompiledFamily::Defender { schema_version: _, settings } => values.read_defender(settings),
+                CompiledFamily::WindowsUpdate { schema_version: _, settings } => values.read_updates(settings),
             }
         }
         values
@@ -403,14 +420,7 @@ impl Values {
     }
 
     fn scalar<T>(&mut self, setting: &str, merged: &MergedScalar<PolicyValue<T>>, write: impl Fn(&T) -> Value) {
-        let MergedScalar { value, source, lock: _, refused: _ } = merged;
-        let value = match value {
-            PolicyValue::Known(value) => write(value),
-            PolicyValue::Unknown(UnknownPolicyValue::String(text)) => Value::Str(text.clone()),
-            PolicyValue::Unknown(UnknownPolicyValue::Int(number)) => Value::Int(*number),
-        };
-        let operator_set = source.level != PolicyLevel::Builtin;
-        self.set(DEFENDER_FAMILY, setting, Setting::One { value, operator_set });
+        self.set(DEFENDER_FAMILY, setting, one(merged, write));
     }
 
     fn members(&mut self, setting: &str, merged: Option<&MergedSet>) {
@@ -419,6 +429,97 @@ impl Values {
             members.iter().map(|member| member.value.clone()).collect()
         });
         self.set(DEFENDER_FAMILY, setting, Setting::List(members));
+    }
+
+    /// Windows Update, by [`UPDATE_SETTINGS`].
+    fn read_updates(&mut self, settings: &CompiledWindowsUpdateSettings) {
+        let CompiledWindowsUpdateSettings {
+            ring,
+            enforcement_mode,
+            scan_interval_hours,
+            windows_automatic_updates,
+            optional_updates,
+            maintenance_windows,
+            restart_policy,
+            notice_minutes,
+            snooze_minutes,
+            snooze_limit,
+            notice_message,
+            away_sessions,
+            metered_downloads,
+            minimum_free_disk_mb,
+            licence_terms,
+            classifications,
+            ring_wait_days,
+            ring_approval,
+            update_decisions,
+            unknown_settings: _,
+        } = settings;
+        let text = |value: &str| Value::Str(value.to_owned());
+        let number = |value: &u64| Value::Int(i64::try_from(*value).unwrap_or(i64::MAX));
+
+        let plan = [
+            ("away_sessions", one(away_sessions, |v| text(v.as_str()))),
+            ("enforcement_mode", one(enforcement_mode, |v| text(v.as_str()))),
+            ("maintenance_windows", one(maintenance_windows, |v| MaintenanceWindow::write_list(v))),
+            ("notice_message", one(notice_message, |v| text(v))),
+            ("notice_minutes", one(notice_minutes, number)),
+            ("restart_policy", one(restart_policy, |v| text(v.as_str()))),
+            ("snooze_limit", one(snooze_limit, number)),
+            ("snooze_minutes", one(snooze_minutes, number)),
+            ("windows_automatic_updates", one(windows_automatic_updates, |v| text(v.as_str()))),
+        ];
+        let mut operators = false;
+        let mut members = BTreeMap::new();
+        for (name, setting) in plan {
+            if let Setting::One { value, operator_set } = setting {
+                operators |= operator_set;
+                members.insert(name.to_owned(), value);
+            }
+        }
+        let plan = Setting::One { value: Value::Object(members), operator_set: operators };
+        self.set(WINDOWS_UPDATE_FAMILY, "update_plan", plan);
+
+        for (name, merged) in classifications {
+            // A classification that nobody here knows changes nothing: no update is ever read as one (`WU-8`).
+            if classified(WINDOWS_UPDATE_FAMILY, &format!("classifications.{name}")).is_some() {
+                let included = one(merged, |v| text(v.as_str()));
+                self.set(WINDOWS_UPDATE_FAMILY, &format!("classifications.{name}"), included);
+            }
+        }
+
+        // A PC sees only its own ring (`PF-11`). One that is not known counts as `manual` (`WU-55`).
+        let own = ring.as_known().map(|ring| ring_name(*ring));
+        let approval = own.and_then(|own| ring_approval.get(own)).map(|merged| one(merged, |v| text(v.as_str())));
+        let manual = Setting::One { value: text("manual"), operator_set: true };
+        self.set(WINDOWS_UPDATE_FAMILY, "own_ring_approval", approval.unwrap_or(manual));
+        if let Some(wait) = own.and_then(|own| ring_wait_days.get(own)) {
+            self.set(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days", one(wait, number));
+        }
+
+        let mut held = BTreeSet::new();
+        let mut approved = BTreeSet::new();
+        for (key, decision) in update_decisions {
+            // An approval can have a hold behind it, for what it does not reach (`WU-61`). Then the key is in both lists.
+            let known = UpdateKey::parse(key).is_ok();
+            for (value, _) in decision.in_order() {
+                let approves = if known {
+                    matches!(value.as_known(), Some(UpdateDecision::Approve(_)))
+                } else {
+                    says_approve(value)
+                };
+                let list = if approves { &mut approved } else { &mut held };
+                list.insert(key.clone());
+            }
+        }
+        self.set(WINDOWS_UPDATE_FAMILY, "held_updates", Setting::List(held));
+        self.set(WINDOWS_UPDATE_FAMILY, "approved_updates", Setting::List(approved));
+
+        self.set(WINDOWS_UPDATE_FAMILY, "metered_downloads", one(metered_downloads, |v| text(v.as_str())));
+        self.set(WINDOWS_UPDATE_FAMILY, "minimum_free_disk_mb", one(minimum_free_disk_mb, number));
+        self.set(WINDOWS_UPDATE_FAMILY, "licence_terms", one(licence_terms, |v| text(v.as_str())));
+        self.set(WINDOWS_UPDATE_FAMILY, "optional_updates", one(optional_updates, |v| text(v.as_str())));
+        self.set(WINDOWS_UPDATE_FAMILY, "scan_interval_hours", one(scan_interval_hours, number));
     }
 
     fn read_defender(&mut self, settings: &CompiledDefenderSettings) {

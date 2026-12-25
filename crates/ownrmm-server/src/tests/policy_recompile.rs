@@ -304,7 +304,9 @@ fn mt_86_mt_122_global_policy_change_sweeps_two_tenants_and_weakening_requires_s
             assert_ne!(set.sha256, dev.current_set.sha256, "device {} hash must change", dev.device_id);
             assert!(set.version > dev.current_set.version, "compiled version must increase");
             let doc = decode_set(&set, &dev.device_id);
-            let CompiledFamily::Defender { settings, .. } = doc.families.get(DEFENDER_FAMILY).expect("defender");
+            let CompiledFamily::Defender { settings, .. } = doc.families.get(DEFENDER_FAMILY).expect("defender") else {
+                panic!("the defender family")
+            };
             assert_eq!(settings.pua_protection.value, PolicyValue::Known(ProtectionMode::Block));
             assert_eq!(settings.pua_protection.source.level, PolicyLevel::Global);
             assert_eq!(settings.pua_protection.source.policy_version, 1);
@@ -371,7 +373,9 @@ fn mt_86_mt_122_global_policy_change_sweeps_two_tenants_and_weakening_requires_s
             assert_ne!(set.sha256, dev.current_set.sha256);
             assert!(set.version > dev.current_set.version);
             let doc = decode_set(&set, &dev.device_id);
-            let CompiledFamily::Defender { settings, .. } = doc.families.get(DEFENDER_FAMILY).expect("defender");
+            let CompiledFamily::Defender { settings, .. } = doc.families.get(DEFENDER_FAMILY).expect("defender") else {
+                panic!("the defender family")
+            };
             assert_eq!(settings.pua_protection.value, PolicyValue::Known(ProtectionMode::Audit));
             assert_eq!(settings.pua_protection.source.level, PolicyLevel::Global);
             assert_eq!(settings.pua_protection.source.policy_version, 2);
@@ -482,7 +486,10 @@ fn mt_86_mt_121_df_61_builtin_defaults_change_sweeps_two_tenants_and_guards_down
 
         // Verify v1 compiled provenance on Dev B1.
         let doc_b_v1 = decode_set(&dev_b1.current_set, &dev_b1.device_id);
-        let CompiledFamily::Defender { settings: sb1, .. } = doc_b_v1.families.get(DEFENDER_FAMILY).expect("defender");
+        let CompiledFamily::Defender { settings: sb1, .. } = doc_b_v1.families.get(DEFENDER_FAMILY).expect("defender")
+        else {
+            panic!("the defender family")
+        };
         assert_eq!(sb1.network_protection.value, PolicyValue::Known(ProtectionMode::Audit));
         assert_eq!(sb1.network_protection.source.level, PolicyLevel::Builtin);
         assert_eq!(sb1.network_protection.source.policy_version, 1);
@@ -524,7 +531,10 @@ fn mt_86_mt_121_df_61_builtin_defaults_change_sweeps_two_tenants_and_guards_down
 
         // Dev B1 carries upgraded v2 values with `source.level = builtin, policy_version = 2` (`DF-61` floor!).
         let doc_b_v2 = decode_set(&dev_b1_v2.current_set, &dev_b1_id);
-        let CompiledFamily::Defender { settings: sb2, .. } = doc_b_v2.families.get(DEFENDER_FAMILY).expect("defender");
+        let CompiledFamily::Defender { settings: sb2, .. } = doc_b_v2.families.get(DEFENDER_FAMILY).expect("defender")
+        else {
+            panic!("the defender family")
+        };
         assert_eq!(sb2.network_protection.value, PolicyValue::Known(ProtectionMode::Block));
         assert_eq!(sb2.network_protection.source.level, PolicyLevel::Builtin);
         assert_eq!(sb2.network_protection.source.policy_version, 2);
@@ -534,7 +544,10 @@ fn mt_86_mt_121_df_61_builtin_defaults_change_sweeps_two_tenants_and_guards_down
 
         // Dev A1 kept its explicit tenant override for `network_protection` and got v2 `builtin` for `signature_max_age_hours`.
         let doc_a_v2 = decode_set(&dev_a1_v2.current_set, &dev_a1_id);
-        let CompiledFamily::Defender { settings: sa2, .. } = doc_a_v2.families.get(DEFENDER_FAMILY).expect("defender");
+        let CompiledFamily::Defender { settings: sa2, .. } = doc_a_v2.families.get(DEFENDER_FAMILY).expect("defender")
+        else {
+            panic!("the defender family")
+        };
         assert_eq!(sa2.network_protection.source.level, PolicyLevel::Tenant);
         assert_eq!(sa2.signature_max_age_hours.value, PolicyValue::Known(24));
         assert_eq!(sa2.signature_max_age_hours.source.level, PolicyLevel::Builtin);
@@ -817,7 +830,9 @@ fn mt_41_mt_86_mt_122_stop_and_resume_sweep_across_two_tenants_during_concurrent
             assert_eq!(Some(connected.current_set.sha256.to_string()), eff.effective_sha256);
 
             let doc = decode_set(&connected.current_set, &dev_id);
-            let CompiledFamily::Defender { settings, .. } = doc.families.get(DEFENDER_FAMILY).expect("defender");
+            let CompiledFamily::Defender { settings, .. } = doc.families.get(DEFENDER_FAMILY).expect("defender") else {
+                panic!("the defender family")
+            };
             assert_eq!(settings.pua_protection.value, PolicyValue::Known(ProtectionMode::Block));
             assert_eq!(settings.pua_protection.source.level, PolicyLevel::Global);
             assert_eq!(settings.pua_protection.source.policy_version, 2);
@@ -1025,7 +1040,10 @@ fn mt_55_mt_123_global_overflow_preserves_existing_policy_alerts_deduplicated_an
         let set_a_recov = recv_policy_set(&mut ws_back).await;
         ack_policy_set(&mut ws_back, &mut seq_back, &set_a_recov).await;
         let doc_recov = decode_set(&set_a_recov, &dev_a1.device_id);
-        let CompiledFamily::Defender { settings: sr, .. } = doc_recov.families.get(DEFENDER_FAMILY).expect("defender");
+        let CompiledFamily::Defender { settings: sr, .. } = doc_recov.families.get(DEFENDER_FAMILY).expect("defender")
+        else {
+            panic!("the defender family")
+        };
         assert_eq!(sr.exclusion_paths.members.len(), 50);
 
         let alerts_resolved =

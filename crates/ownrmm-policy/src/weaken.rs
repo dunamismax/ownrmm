@@ -553,7 +553,7 @@ pub fn compare_defender_global_policy_with_builtins(
 }
 
 fn extract_defender_settings(doc: &ownrmm_proto::policy::CompiledPolicyDocument) -> Option<&CompiledDefenderSettings> {
-    doc.families.get(DEFENDER_FAMILY).map(|CompiledFamily::Defender { settings, .. }| settings.as_ref())
+    doc.families.get(DEFENDER_FAMILY).and_then(CompiledFamily::as_defender).map(|(_, settings)| settings)
 }
 
 fn compare_settings_into(

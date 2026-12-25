@@ -34,7 +34,7 @@ The few settings that are not named here are in section 3. One signature covers 
   - A PC that refuses a policy and holds none, as a new one may, holds Defender to its floor until it accepts one. A PC that was sent nothing changes nothing (PR-93).
 - **PF-4.** *What the PC does not know.*
   1. **A value of a known setting that is not classified, or that this version of the agent does not know, is below every floor.** Taking it would switch the setting off.
-  2. A whole setting, or a key of a map, that the agent does not know changes nothing on the PC. So it is accepted and reported as MT-61 says. When a later version of the agent learns it, its floor starts at the value of section 3.
+  2. A whole setting, or a key of a map, that the agent does not know changes nothing on the PC. So it is accepted and reported as MT-61 says. The keys of `update_decisions` are the exception, because one of an unknown form may be meant for any update: section 3 has them. When a later version of the agent learns it, its floor starts at the value of section 3.
   3. A setting or a family that is *missing*, although the agent reads it, is at the floor: a server that is older than the agent leaves it out (PR-95). The PC goes on with what it held there, the floor does not move, and the report says so. Leaving something out therefore switches nothing off.
 - **PF-5.** *What is enforced is never below the floor.* The agent raises the policy it holds to the floor each time it uses it. The two can differ when an exception has ended (PF-16), after a crash (PF-7) or after an update of the agent (PF-4). A value that was raised in this way is reported.
 - **PF-6.** *Stronger on the machine stays.* DF-61 lets a value that an operator set lower a stronger one that is on the machine, and the policy itself says whether an operator set it. In the mode that is the server's word. So there the agent leaves a stronger value alone, whatever level the policy names. The exception is a value that needed an item of section 5, or that an item names exactly: it is written as it stands, for as long as the item is good. The PC remembers that beside the floor.
@@ -75,7 +75,7 @@ The few settings that are not named here are in section 3. One signature covers 
 
 *Scope.* For three settings the policy does more when a level other than the built-in one set the value. Once such a value was accepted, every value from the built-in level is below the floor, a stronger one too, because it may not be applied at all. An item of section 5 covers its value from either source.
 
-**Windows Update** (`windows_update`, WU-53). Nothing on a PC reads this family before `P3.2a`. The floor starts at the values in the last column.
+**Windows Update** (`windows_update`, WU-53). Nothing on a PC reads this family before `P3.2d`. The floor starts at the values in the last column.
 
 | Setting | Rule | Weakens | Starts at |
 | --- | --- | --- | --- |
@@ -83,18 +83,18 @@ The few settings that are not named here are in section 3. One signature covers 
 | `classifications`, each | graded: `exclude`, `include` | leaving a kind of update out | WU-53 |
 | `own_ring_approval`: `ring_approval` of the PC's own ring | graded: `manual`, `automatic` | updates that wait for a person | `automatic` |
 | `own_ring_wait_days`: `ring_wait_days` of the PC's own ring | up to 14 days | waiting longer than that | 14 |
-| `held_updates`: the keys of `update_decisions` with `hold` or `decline` | list | one more key. A `hold` that becomes a `decline`, or the reverse, is the same | none |
+| `held_updates`: the keys of `update_decisions` with `hold` or `decline`, or with a decision that the PC does not know, and a key of a form it does not know unless it is an `approve` (WU-54). A hold behind an approval counts too (WU-61) | list | one more key. A `hold` that becomes a `decline`, or the reverse, is the same | none |
 | `approved_updates`: the keys of `update_decisions` with `approve` | free | | |
 | `metered_downloads` | graded: `pause`, `allow` | pausing | `pause` |
 | `minimum_free_disk_mb` | graded: less is stronger | asking for more free space, so that a small disk is never updated | 10,240 |
 | `licence_terms` | graded: `needs_attention`, `accept` | going back to asking | `needs_attention` |
 | `optional_updates`, `scan_interval_hours` | free | a preview is no protection, and a scan is at most a day away | |
 
-*The update plan.* Each of the nine can hurt in both directions. `observe` stops installing, and `enforce` with a window stops Windows' own updating (WU-16). A window at a time when the PC is off installs nothing, and more windows allow more restarts. A shorter notice restarts people sooner, and one that is longer than the window never restarts at all. People take what the message says for the word of their IT department. Together they decide more than each alone: `enforce` with a window and without a restart holds Windows back and never finishes an update. So an operator signs the nine as one plan, and a tenant whose sites have different windows has one item for each plan.
+*The update plan.* Each of the nine can hurt in both directions. `observe` stops installing, and `enforce` with a window stops Windows' own updating (WU-16). A window at a time when the PC is off installs nothing, and more windows allow more restarts. A shorter notice restarts people sooner, and one that is longer than the window never restarts at all. People take what the message says for the word of their IT department. A plan with a window that the PC cannot read is unknown as a whole (PF-4). Together they decide more than each alone: `enforce` with a window and without a restart holds Windows back and never finishes an update. So an operator signs the nine as one plan, and a tenant whose sites have different windows has one item for each plan.
 
 - **PF-11.** *A ring is an ordinary place to be.* A PC sees only the wait and the approval of its own ring. Its floor is about that effect and not about a ring's name, so it stays when the ring changes. Moving a PC between the rings as they are built in needs no signature: its updates wait at most 14 days from their release evidence (WU-48, WU-56). *Decided by the owner (Q-157).* A ring that is missing or unknown counts as `manual` (WU-55).
 - **PF-12.** *The start is fixed.* The floor of a new PC starts at the values above and not at whatever a later agent or server builds in. Otherwise an agent that is newer than its server would refuse the server's built-in policy, and no PC could be added. Changing a start value is a change of this document.
-- **PF-27.** *A window by two clocks.* The time in a window comes from the server (WU-57), so a server could say on Tuesday at eleven that it is Sunday at two. In the mode a window is open only while it is open by the machine's own wall clock as well. The same goes for every restart by policy that needs a window (WU-74, WU-79). A wall clock that is wrong then costs an update its window, and is reported.
+- **PF-27.** *A window by two clocks.* The time in a window comes from the server (WU-57), so a server could say on Tuesday at eleven that it is Sunday at two. In the mode a slot (WU-69) counts only while it is open by the machine's own wall clock as well. If several do, the one that began first is in use, and the time that is left is the smaller of the two. The same goes for every restart by policy that needs a window (WU-74, WU-79). A wall clock that is wrong then costs an update its window, and is reported.
 
 ## 4. What a PC compares with
 
@@ -181,7 +181,7 @@ The few settings that are not named here are in section 3. One signature covers 
 
 | Step | Takes | Still has to decide |
 | --- | --- | --- |
-| `P3.2a`, `P3.2d` | section 3, PF-27 | The compiled type of `windows_update`. `floor.rs` does not compile with a new family until it is classified there: read every setting of PR-194 into the rules of section 3, taken apart member by member. `floor.rs` checks the nine values of a plan, but not what is inside a window: a window it cannot read has to make the plan unknown (PF-4) |
+| `P3.2d` | PF-27 | Asking both clocks at each check of a window. `P3.2a` has built the question (`ownrmm_policy::windows::open` takes both), and reads every setting of PR-194 into the rules of section 3 |
 | `P4.6b1` | SI-9, PF-1 | Room in the record for the floor and the exceptions list. A record without them has to stay readable (PF-20) |
 | `P4.7b` | PF-1 to PF-9, PF-14 to PF-21, PF-23 to PF-27 | How the list travels, and a statement together with its policy, with a feature name (PR-122). `Floor::judge` takes plain items, so nothing in the types makes the caller use up a statement before it keeps the new floor: let the new floor out only against the write to the ledger. A new reason in `policy.ack` with the names of PF-3. How the floor is written without rewriting a large record every hour. The report of a value that was raised (PF-5) |
 | `P4.7` | section 1, PF-13, PF-17, PF-22 | An honest server sends a policy that needs a signature only once there is one, and says which PCs still refuse theirs. The tool's commands and what they show: the whole list, with what is added and removed. What the console says before a change that weakens. How it finds the PCs that a statement of their own is for |

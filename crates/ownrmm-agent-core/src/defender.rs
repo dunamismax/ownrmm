@@ -1556,10 +1556,11 @@ pub fn observe_with_builtin_policy(
         layers: Vec::new(),
     })
     .map_err(|e| format!("failed to compile built-in Defender policy: {e}"))?;
-    let CompiledFamily::Defender { schema_version, settings: defender_settings } = compiled
+    let (schema_version, defender_settings) = compiled
         .document
         .families
         .get(DEFENDER_FAMILY)
+        .and_then(CompiledFamily::as_defender)
         .ok_or_else(|| "compiled built-in policy missing defender family".to_owned())?;
     let profile = DeviceProfile::from_hello(os_info, capabilities);
     let ctx = DefenderObservationContext::read_only(
@@ -1573,7 +1574,7 @@ pub fn observe_with_builtin_policy(
         snapshot,
         Some(defender_settings),
         Some(compiled.sha256),
-        *schema_version,
+        schema_version,
         &profile,
         &ctx,
     )
@@ -1695,6 +1696,7 @@ fn policy_value_to_json<T>(pv: &PolicyValue<T>, encode: impl Fn(&T) -> Value) ->
         PolicyValue::Known(v) => encode(v),
         PolicyValue::Unknown(UnknownPolicyValue::String(text)) => sanitize_json_no_nul(Value::Str(text.clone())),
         PolicyValue::Unknown(UnknownPolicyValue::Int(n)) => Value::Int(*n),
+        PolicyValue::Unknown(UnknownPolicyValue::Other(value)) => sanitize_json_no_nul(value.clone()),
     }
 }
 
@@ -5056,16 +5058,13 @@ pub fn compile_local_defender_policy(override_json: Option<&[u8]>) -> Result<Loc
         layers,
     })
     .map_err(|e| format!("failed to compile Defender policy: {e}"))?;
-    let CompiledFamily::Defender { schema_version, settings } = compiled
+    let (schema_version, settings) = compiled
         .document
         .families
         .get(DEFENDER_FAMILY)
+        .and_then(CompiledFamily::as_defender)
         .ok_or_else(|| "compiled policy missing defender family".to_owned())?;
-    Ok(LocalCompiledDefenderPolicy {
-        settings: (**settings).clone(),
-        sha256: compiled.sha256,
-        schema_version: *schema_version,
-    })
+    Ok(LocalCompiledDefenderPolicy { settings: settings.clone(), sha256: compiled.sha256, schema_version })
 }
 
 /// Portable self-check exercising Defender observation decoding, `diff_defender`, and `DF-55` enforcement

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ownrmm_proto::DecodeError;
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::channel::PolicySet;
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex};
@@ -16,11 +17,12 @@ use ownrmm_proto::policy::{
     DRIFT_INTERVAL_MAX_MINUTES, DRIFT_INTERVAL_MIN_MINUTES, DefenderPolicyDocument, EnforcementMode,
     MAX_EFFECTIVE_EXCLUSIONS, POLICY_DOCUMENT_FORMAT_V1, PolicyLevel, PolicySource, ProtectionMode, ProvenanceSource,
     SIGNATURE_MAX_AGE_BUILTIN_HOURS, SIGNATURE_MAX_AGE_MAX_HOURS, SIGNATURE_MAX_AGE_MIN_HOURS, SampleSubmission,
-    ScalarOverride, ServerPrimaryAntivirus, SetOverride, Toggle,
+    ScalarOverride, ServerPrimaryAntivirus, SetOverride, Toggle, WINDOWS_UPDATE_FAMILY, WINDOWS_UPDATE_SCHEMA_V1_0,
 };
 
 use crate::CompileError;
 use crate::fold::{FoldMode, SetGrowth, fold_choice, fold_graded, fold_map_graded, fold_map_set, fold_set};
+use crate::updates::{WindowsUpdateInput, compile_windows_update};
 
 /// Compiled-in Defender built-in defaults for one baseline version (`MT-86`, `MT-121`, `DF-61`).
 ///
@@ -134,55 +136,68 @@ impl Default for DefenderBuiltins {
     }
 }
 
-/// One assigned Defender policy layer at a specific cascade level (`MT-50` to `MT-52`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DefenderLayer {
-    /// Cascade level, target, optional tag priority, policy ID and version.
-    pub source: ProvenanceSource,
-    /// The source policy document (`PR-170`).
-    pub document: DefenderPolicyDocument,
+/// A policy document that can check itself.
+pub trait SourceDocument {
+    /// Checks a document that was made in memory.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`] if the family's rules do not allow it.
+    fn check(&self) -> Result<(), DecodeError>;
 }
 
-impl DefenderLayer {
+impl SourceDocument for DefenderPolicyDocument {
+    fn check(&self) -> Result<(), DecodeError> {
+        self.validate()
+    }
+}
+
+/// One assigned policy layer at a specific cascade level (`MT-50` to `MT-52`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyLayer<D> {
+    /// Cascade level, target, optional tag priority, policy ID and version.
+    pub source: ProvenanceSource,
+    /// The source policy document.
+    pub document: D,
+}
+
+/// One assigned Defender policy layer (`PR-170`).
+pub type DefenderLayer = PolicyLayer<DefenderPolicyDocument>;
+
+impl<D> PolicyLayer<D> {
     /// Builds a `global` policy layer.
     #[must_use]
-    pub const fn global(policy_id: Id, policy_version: u64, document: DefenderPolicyDocument) -> Self {
+    pub const fn global(policy_id: Id, policy_version: u64, document: D) -> Self {
         Self { source: ProvenanceSource::global(policy_id, policy_version), document }
     }
 
     /// Builds a `tenant` policy layer.
     #[must_use]
-    pub fn tenant(tenant_id: &Id, policy_id: Id, policy_version: u64, document: DefenderPolicyDocument) -> Self {
+    pub fn tenant(tenant_id: &Id, policy_id: Id, policy_version: u64, document: D) -> Self {
         Self { source: ProvenanceSource::tenant(tenant_id, policy_id, policy_version), document }
     }
 
     /// Builds a `site` policy layer.
     #[must_use]
-    pub fn site(site_id: &Id, policy_id: Id, policy_version: u64, document: DefenderPolicyDocument) -> Self {
+    pub fn site(site_id: &Id, policy_id: Id, policy_version: u64, document: D) -> Self {
         Self { source: ProvenanceSource::site(site_id, policy_id, policy_version), document }
     }
 
     /// Builds a `ring` policy layer.
     #[must_use]
-    pub fn ring(ring: DeviceRing, policy_id: Id, policy_version: u64, document: DefenderPolicyDocument) -> Self {
+    pub fn ring(ring: DeviceRing, policy_id: Id, policy_version: u64, document: D) -> Self {
         Self { source: ProvenanceSource::ring(ring, policy_id, policy_version), document }
     }
 
     /// Builds a `tag` policy layer with its unique tenant tag priority (`MT-52`).
     #[must_use]
-    pub fn tag(
-        tag_id: &Id,
-        tag_priority: i32,
-        policy_id: Id,
-        policy_version: u64,
-        document: DefenderPolicyDocument,
-    ) -> Self {
+    pub fn tag(tag_id: &Id, tag_priority: i32, policy_id: Id, policy_version: u64, document: D) -> Self {
         Self { source: ProvenanceSource::tag(tag_id, tag_priority, policy_id, policy_version), document }
     }
 
     /// Builds a `device` policy layer.
     #[must_use]
-    pub fn device(device_id: &Id, policy_id: Id, policy_version: u64, document: DefenderPolicyDocument) -> Self {
+    pub fn device(device_id: &Id, policy_id: Id, policy_version: u64, document: D) -> Self {
         Self { source: ProvenanceSource::device(device_id, policy_id, policy_version), document }
     }
 }
@@ -288,6 +303,21 @@ pub fn compile_for_device_with_builtins(
     supported_schemas: &BTreeMap<String, u16>,
     builtins: &DefenderBuiltins,
 ) -> Result<CompiledPolicy, CompileError> {
+    compile_families(input, None, supported_schemas, builtins)
+}
+
+/// Compiles every family of one device's policy (`PR-95`, `PR-168`, `PR-194`). A family that the agent did not list is
+/// left out, and its input is still checked.
+///
+/// # Errors
+///
+/// [`CompileError`], as [`compile_for_device_with_builtins`], for either family.
+pub fn compile_families(
+    input: &DefenderCompileInput,
+    updates: Option<&WindowsUpdateInput>,
+    supported_schemas: &BTreeMap<String, u16>,
+    builtins: &DefenderBuiltins,
+) -> Result<CompiledPolicy, CompileError> {
     let (builtin_source, ordered) = validate_and_order_layers(input, builtins)?;
 
     let include_defender = supported_schemas.get(DEFENDER_FAMILY).copied().unwrap_or(0) >= DEFENDER_SCHEMA_V1_0.major;
@@ -305,6 +335,17 @@ pub fn compile_for_device_with_builtins(
             DEFENDER_FAMILY.to_owned(),
             CompiledFamily::Defender { schema_version: DEFENDER_SCHEMA_V1_0, settings },
         );
+    }
+
+    if let Some(updates) = updates {
+        let (settings, provenance) = compile_windows_update(&input.device_id, updates, FoldMode::EnforceLocks)?;
+        let wanted = WINDOWS_UPDATE_SCHEMA_V1_0;
+        if supported_schemas.get(WINDOWS_UPDATE_FAMILY).is_some_and(|major| *major >= wanted.major) {
+            let family = WINDOWS_UPDATE_FAMILY.to_owned();
+            sources
+                .extend(provenance.into_iter().map(|provenance| PolicySource { family: family.clone(), provenance }));
+            families.insert(family, CompiledFamily::WindowsUpdate { schema_version: wanted, settings });
+        }
     }
 
     let document = CompiledPolicyDocument {
@@ -356,36 +397,36 @@ fn validate_and_order_layers<'a>(
     if input.builtin_version != builtins.version {
         return Err(CompileError::InvalidBuiltinVersion);
     }
-    let builtin_source = ProvenanceSource::builtin(builtins.version);
+    Ok((ProvenanceSource::builtin(builtins.version), order_layers(&input.layers, &input.device_id)?))
+}
 
+/// Checks the layers of one family and puts them in the order of the cascade (`MT-51`, `MT-52`).
+pub(crate) fn order_layers<'a, D: SourceDocument>(
+    layers: &'a [PolicyLayer<D>],
+    device_id: &Id,
+) -> Result<Vec<&'a PolicyLayer<D>>, CompileError> {
     let mut seen_non_tag: BTreeSet<PolicyLevel> = BTreeSet::new();
     let mut seen_tag_priorities: BTreeSet<i32> = BTreeSet::new();
     let mut seen_tag_ids: BTreeSet<&str> = BTreeSet::new();
-    let mut ordered: Vec<&DefenderLayer> = Vec::with_capacity(input.layers.len());
+    let mut ordered = Vec::with_capacity(layers.len());
 
-    for layer in &input.layers {
+    for layer in layers {
         if layer.source.level == PolicyLevel::Builtin {
-            return Err(CompileError::InvalidLayerSource(ownrmm_proto::DecodeError::Invalid));
+            return Err(CompileError::InvalidLayerSource(DecodeError::Invalid));
         }
-        layer.source.validate(Some(&input.device_id)).map_err(CompileError::InvalidLayerSource)?;
+        layer.source.validate(Some(device_id)).map_err(CompileError::InvalidLayerSource)?;
         layer
             .document
-            .validate()
+            .check()
             .map_err(|error| CompileError::InvalidSourceDocument { source: layer.source.clone(), error })?;
 
         if layer.source.level == PolicyLevel::Tag {
-            let priority = layer
-                .source
-                .tag_priority
-                .ok_or(CompileError::InvalidLayerSource(ownrmm_proto::DecodeError::Invalid))?;
+            let priority = layer.source.tag_priority.ok_or(CompileError::InvalidLayerSource(DecodeError::Invalid))?;
             if !seen_tag_priorities.insert(priority) {
                 return Err(CompileError::DuplicateTagPriority(priority));
             }
-            let tag_id = layer
-                .source
-                .target
-                .as_deref()
-                .ok_or(CompileError::InvalidLayerSource(ownrmm_proto::DecodeError::Invalid))?;
+            let tag_id =
+                layer.source.target.as_deref().ok_or(CompileError::InvalidLayerSource(DecodeError::Invalid))?;
             if !seen_tag_ids.insert(tag_id) {
                 return Err(CompileError::DuplicateTagId(tag_id.to_owned()));
             }
@@ -397,12 +438,12 @@ fn validate_and_order_layers<'a>(
     }
 
     ordered.sort_by_key(|layer| layer.source.cascade_key());
-    Ok((builtin_source, ordered))
+    Ok(ordered)
 }
 
-fn collect_scalar<T: Copy>(
-    ordered: &[&DefenderLayer],
-    extract: impl Fn(&DefenderPolicyDocument) -> Option<&ScalarOverride<T>>,
+pub(crate) fn collect_scalar<D, T: Clone>(
+    ordered: &[&PolicyLayer<D>],
+    extract: impl Fn(&D) -> Option<&ScalarOverride<T>>,
 ) -> Vec<(ProvenanceSource, ScalarOverride<T>)> {
     ordered
         .iter()

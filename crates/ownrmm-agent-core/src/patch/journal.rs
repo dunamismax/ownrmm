@@ -59,6 +59,14 @@ pub(super) struct Entry {
 /// Updates, each with the source that offered it.
 pub(super) type Watched = BTreeMap<UpdateIdentity, PatchSource>;
 
+/// Of how many revisions that failed three times the approvals are kept, and how many of each. A machine in order has
+/// none, and the journal has to fit whole.
+const MAX_FAILED: usize = 128;
+const MAX_OLD_APPROVALS: usize = 32;
+
+/// Approvals, each by the identifier and the version of its decision (`WU-61`).
+pub(super) type Approvals = BTreeSet<(Id, u64)>;
+
 /// How often a revision was tried (`WU-36`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Tries {
@@ -78,6 +86,9 @@ pub(super) struct Tries {
 pub(super) struct Journal {
     entries: BTreeMap<Id, Entry>,
     tries: BTreeMap<UpdateIdentity, Tries>,
+    /// For each revision that has used up its attempts, the approvals that covered it at the last one. One that is not
+    /// among them is new, and gives it new attempts (`WU-36`).
+    old_approvals: BTreeMap<UpdateIdentity, Approvals>,
     /// An install runs, or ran when the agent ended, in this boot (`WU-31`). It says nothing about whose it is, so it
     /// outlives a new enrollment.
     installing_in: Option<Id>,
@@ -167,7 +178,7 @@ impl Journal {
                 id_or_null(source.service_id.as_ref()),
             ])
         });
-        let members = BTreeMap::from([
+        let mut members = BTreeMap::from([
             ("entries".to_owned(), Value::Array(entries)),
             ("tries".to_owned(), Value::Array(tries.collect())),
             ("installing_in".to_owned(), id_or_null(self.installing_in.as_ref())),
@@ -175,6 +186,20 @@ impl Journal {
             ("floor".to_owned(), number(u64::from(self.floor))),
             ("next_order".to_owned(), number(self.next_order)),
         ]);
+        // Written only when there is something to say. An agent that does not know the member reads past it.
+        if !self.old_approvals.is_empty() {
+            let rows = self.old_approvals.iter().map(|(identity, approvals)| {
+                let approvals = approvals
+                    .iter()
+                    .map(|(id, version)| Value::Array(vec![Value::Str(id.as_str().to_owned()), number(*version)]));
+                Value::Array(vec![
+                    Value::Str(identity.update_id().as_str().to_owned()),
+                    number(u64::from(identity.revision())),
+                    Value::Array(approvals.collect()),
+                ])
+            });
+            members.insert("old_approvals".to_owned(), Value::Array(rows.collect()));
+        }
         seal_record(KIND_PATCH_JOURNAL, &json::to_canonical(&Value::Object(members)), MAX_JOURNAL_BYTES)
     }
 
@@ -224,6 +249,23 @@ impl Journal {
             };
             tries.insert(identity, read);
         }
+        let mut old_approvals = BTreeMap::new();
+        let rows = match members.remove("old_approvals") {
+            None => Vec::new(),
+            Some(Value::Array(rows)) => rows,
+            Some(_) => return None,
+        };
+        for row in rows {
+            let Value::Array(row) = row else { return None };
+            let [update_id, revision, Value::Array(approvals)] = row.as_slice() else { return None };
+            let identity = UpdateIdentity::new(id(update_id)?, u32::try_from(uint(revision)?).ok()?).ok()?;
+            let approval = |value: &Value| {
+                let Value::Array(pair) = value else { return None };
+                let [decision, version] = pair.as_slice() else { return None };
+                Some((id(decision)?, uint(version)?))
+            };
+            old_approvals.insert(identity, approvals.iter().map(approval).collect::<Option<Approvals>>()?);
+        }
         let Some(Value::Array(rows)) = members.remove("watched") else { return None };
         let mut watched = BTreeMap::new();
         for row in rows {
@@ -235,6 +277,7 @@ impl Journal {
         Some(Self {
             entries,
             tries,
+            old_approvals,
             watched,
             installing_in: maybe(members.get("installing_in")?, id)?,
             floor: small(members.get("floor")?)?,
@@ -256,8 +299,15 @@ impl Journal {
         self.entries.len().saturating_add(more) > MAX_JOURNAL_ENTRIES
     }
 
-    /// Writes down what is about to start.
-    pub fn intend(&mut self, outcome: PatchOutcome, boot: Option<&Id>, policy: Sha256Hex, slot: Option<u64>) {
+    /// Writes down what is about to start. `approvals` are those that cover the update now.
+    pub fn intend(
+        &mut self,
+        outcome: PatchOutcome,
+        boot: Option<&Id>,
+        policy: Sha256Hex,
+        slot: Option<u64>,
+        approvals: &Approvals,
+    ) {
         self.next_order = self.next_order.saturating_add(1);
         let (install, identity) = (outcome.operation == OutcomeOperation::Install, outcome.identity.clone());
         let entry = Entry {
@@ -276,6 +326,12 @@ impl Journal {
             let tries = self.tries_mut(&identity);
             tries.used_slot = slot;
             tries.installs = tries.installs.saturating_add(1);
+            if tries.installs >= MAX_INSTALL_TRIES {
+                self.old_approvals.remove(&identity);
+                if self.old_approvals.len() < MAX_FAILED && approvals.len() <= MAX_OLD_APPROVALS {
+                    self.old_approvals.insert(identity.clone(), approvals.clone());
+                }
+            }
             self.installing_in = boot.cloned();
         }
         self.entries.insert(entry.outcome.outcome_id.clone(), entry);
@@ -349,6 +405,19 @@ impl Journal {
     pub fn tries_mut(&mut self, identity: &UpdateIdentity) -> &mut Tries {
         let new = self.tries(identity);
         self.tries.entry(identity.clone()).or_insert(new)
+    }
+
+    /// Gives a revision that has used up its attempts new ones, if one of these approvals was not there at the last
+    /// (`WU-36`). `true` if it did. The slot in which it was tried stays used. Without a note of what was there nobody can
+    /// say that one is new, and the update waits for its next revision.
+    pub fn renew(&mut self, identity: &UpdateIdentity, approvals: &Approvals) -> bool {
+        let is_new = self.old_approvals.get(identity).is_some_and(|old| !approvals.is_subset(old));
+        let renewed = is_new && self.tries(identity).installs >= MAX_INSTALL_TRIES;
+        if renewed {
+            self.tries_mut(identity).installs = 0;
+            self.old_approvals.remove(identity);
+        }
+        renewed
     }
 
     /// Whether an install of this revision, by whomever, still has to be checked. It is not tried again before that.
@@ -539,6 +608,8 @@ impl Journal {
         while self.tries.len() > MAX_JOURNAL_ENTRIES {
             self.tries.pop_first();
         }
+        let tries = &self.tries;
+        self.old_approvals.retain(|identity, _| tries.contains_key(identity));
     }
 }
 
@@ -571,4 +642,64 @@ const _: () = assert!(MAX_PATCH_OUTCOMES <= MAX_JOURNAL_ENTRIES);
 
 pub(crate) fn can_read_patch_journal(storage: &dyn Storage) -> Result<(), StoreError> {
     can_read(storage, PATCH_JOURNAL_PATH, MAX_JOURNAL_BYTES, |raw| Journal::decode(raw).ok_or(StoreError::Corrupt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::SimulatedDriver;
+    use crate::{clock::MonotonicClock as _, os::AgentDriver as _};
+    use ownrmm_proto::inventory::InventoryTimeSource;
+    use ownrmm_proto::json::MAX_INT;
+    use ownrmm_proto::patch::Moment;
+
+    fn id_of(n: usize) -> Id {
+        let mut bytes = [0xab; 16];
+        bytes[..8].copy_from_slice(&u64::try_from(n).expect("small").to_be_bytes());
+        Id::from_bytes(bytes)
+    }
+
+    #[test]
+    fn wu_116_a_journal_with_everything_at_its_limit_is_written_and_read_back() {
+        let driver = SimulatedDriver::new(3);
+        let _ = driver.clock.now_ms();
+        let latest = u64::try_from(MAX_INT).expect("positive");
+        let at = Moment { at_ms: latest, time_source: InventoryTimeSource::DeviceWallClock };
+        let identity = |n| UpdateIdentity::new(id_of(n), i32::MAX.unsigned_abs()).expect("an identity");
+        let approvals = |n: usize| -> Approvals { (0..n).map(|n| (id_of(n), latest)).collect() };
+        let mut journal = Journal::default();
+        for n in 0..MAX_JOURNAL_ENTRIES {
+            let outcome = PatchOutcome {
+                outcome_id: id_of(n),
+                operation: OutcomeOperation::Install,
+                identity: identity(n),
+                state: OutcomeState::InstalledUnverified,
+                started: at,
+                changed: at,
+                licence_accepted: true,
+                hresult: Some(u32::MAX),
+            };
+            journal.tries_mut(&identity(n)).installs = MAX_INSTALL_TRIES - 1;
+            let (policy, boot) = (Sha256Hex([0xff; 32]), id_of(1));
+            journal.intend(outcome, Some(&boot), policy, Some(latest), &approvals(MAX_OLD_APPROVALS));
+            journal.tries_mut(&identity(n)).refused_slot = Some(latest);
+            journal.tries_mut(&identity(n)).redone_slot = Some(latest);
+        }
+        let source = PatchSource { kind: SourceKind::MicrosoftUpdate, service_id: Some(id_of(2)) };
+        let unsettled = (0..MAX_WATCHED + 1).map(|n| (identity(n), source.clone())).collect();
+        journal.watch(&BTreeSet::new(), &source, unsettled);
+        assert_eq!((journal.old_approvals.len(), journal.watched.len()), (MAX_FAILED, MAX_WATCHED));
+        assert_eq!(journal.save(driver.storage(), driver.rng()), Ok(()));
+        assert_eq!(Journal::open(driver.storage()).0, journal);
+
+        // What is not remembered gives nothing new, and neither do more approvals than are kept.
+        assert!(!journal.renew(&identity(MAX_FAILED), &approvals(1)));
+        assert!(journal.renew(&identity(0), &approvals(MAX_OLD_APPROVALS + 1)));
+        assert_eq!(journal.tries(&identity(0)).used_slot, Some(latest), "the slot stays used");
+        // The approvals go with the tries.
+        journal.tries_mut(&identity(MAX_JOURNAL_ENTRIES));
+        journal.entries.clear();
+        journal.forget_tries(|offered| *offered == identity(5));
+        assert_eq!(journal.old_approvals.keys().collect::<Vec<_>>(), [&identity(5)]);
+    }
 }
