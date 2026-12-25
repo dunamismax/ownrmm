@@ -1280,6 +1280,7 @@ async fn try_preview_policy_change(state: &Shared, granted: Granted, request_bod
     let mut after = before.clone();
     let mut policy_version = None;
     let mut moved = None;
+    let mut ended_tag = None;
     let mut placed = None;
 
     let (kind, targets) = match req {
@@ -1344,12 +1345,23 @@ async fn try_preview_policy_change(state: &Shared, granted: Granted, request_bod
         PolicyPreviewRequest::DeleteTag { tag_id } => {
             let _existing = rows.tags.get(&tag_id).ok_or(Refusal::NotFound)?;
             after.remove_tag(&tag_id);
-            (Kind::Place, targets_of_tag(&before, &tag_id))
+            let targets = targets_of_tag(&before, &tag_id);
+            ended_tag = Some(tag_id);
+            (Kind::Place, targets)
         }
     };
     let (devices, tags) = match placed {
         Some(placed) => placed,
         None => reached(&mut reading.tx, &targets, true, state).await?,
+    };
+    // WU-124: the end of a tag is the end of what was decided for it.
+    let ended_decision_count = match ended_tag {
+        Some(tag_id) => {
+            let target = PolicyTarget::Tag(tag_id);
+            let decisions = reading.tx.update_decisions().await.map_err(failed)?;
+            u64::try_from(decisions.iter().filter(|one| one.target == target).count()).unwrap_or(u64::MAX)
+        }
+        None => 0,
     };
     // Nothing more is read, and the connection need not wait for the judging.
     drop(reading);
@@ -1372,6 +1384,7 @@ async fn try_preview_policy_change(state: &Shared, granted: Granted, request_bod
             weakened_device_count: eval.weakened_device_count,
             patching_device_count: eval.patching_device_count,
             kept_device_count: eval.kept_device_count,
+            ended_decision_count,
             empty_target_evaluated: eval.empty_target_evaluated,
             empty_target_weakened: eval.empty_target_weakened,
             findings: eval.findings,

@@ -523,6 +523,76 @@ export class SimulatedAgent {
 		return await this.waitForFrame((f) => f.t === 'remote_access.report_ack' && f.re === reqSeq);
 	}
 
+	/** What a scan for Windows updates found (PR-192). `connect` has to announce the feature `patch.v1`. */
+	async sendPatchReport(report: {
+		sequence: number;
+		observedMs: number;
+		updates: Array<{
+			updateId: string;
+			revision: number;
+			title: string;
+			kb: number;
+			releasedMs: number;
+			decision: 'waiting' | 'eligible' | 'excluded' | 'held' | 'declined' | 'awaiting_approval';
+		}>;
+		policySha256?: string;
+	}): Promise<Record<string, unknown>> {
+		this.#seq += 1;
+		const seq = this.#seq;
+		const observed = { at_ms: report.observedMs, time_source: 'server_estimate' };
+		const source = { kind: 'microsoft_update' };
+		this.#sendText(
+			JSON.stringify({
+				t: 'patch.report',
+				seq,
+				report_id: randomUUID(),
+				sequence: report.sequence,
+				collected_at_ms: report.observedMs,
+				time_source: 'server_estimate',
+				...(report.policySha256 === undefined ? {} : { policy_sha256: report.policySha256 }),
+				control: { state: 'observe' },
+				manager: 'none',
+				source,
+				automatic_updates: 'left',
+				unknown_settings: [],
+				attempt: {
+					trigger: 'schedule',
+					started: observed,
+					finished: observed,
+					result: 'succeeded',
+					source
+				},
+				snapshot: {
+					observed,
+					source,
+					incomplete: [],
+					offered: report.updates.length,
+					last_complete: observed,
+					updates: report.updates.map((update) => ({
+						update_id: update.updateId,
+						revision: update.revision,
+						kbs: [update.kb],
+						kb_truncated: false,
+						title: update.title,
+						classification: 'security_updates',
+						severity: 'critical',
+						optional: false,
+						beta: false,
+						hidden: false,
+						downloaded: false,
+						evidence: { kind: 'published', at_ms: update.releasedMs },
+						evidence_changed: false,
+						supersedes: [],
+						decision: update.decision
+					}))
+				},
+				outcomes: [],
+				restart: { state: 'none' }
+			})
+		);
+		return await this.waitForFrame((f) => f.t === 'patch.report_ack' && f.re === seq);
+	}
+
 	async sendPolicyReport(report: {
 		sequence: number;
 		policy_sha256: string | null;

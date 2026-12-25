@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { badgeClass } from '../format.ts';
 	import {
+		DEFENDER_FAMILY,
 		flattenCompiledDefenderSettings,
 		formatProvenance,
 		policyLevelLabel,
@@ -26,6 +27,8 @@
 	let filterText = $state('');
 	let overriddenOnly = $derived(defaultOverriddenOnly);
 
+	// A document can carry the levels of other families too.
+	const sources = $derived(policy.sources.filter((source) => source.family === DEFENDER_FAMILY));
 	const allRows = $derived(flattenCompiledDefenderSettings(policy));
 	const overriddenCount = $derived(allRows.filter((row) => row.isOverridden).length);
 
@@ -58,7 +61,7 @@
 	<div class="sources-block">
 		<p class="kv-label">Cascade layers applied (widest to narrowest)</p>
 		<ol class="source-list">
-			{#each policy.sources as source, idx (`${source.family}-${source.level}-${source.target ?? ''}-${idx}`)}
+			{#each sources as source, idx (`${source.family}-${source.level}-${source.target ?? ''}-${idx}`)}
 				<li class="source-item">
 					<span class={badgeClass(policyLevelTone(source.level))}>
 						{policyLevelLabel(source.level)}

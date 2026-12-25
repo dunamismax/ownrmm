@@ -4884,6 +4884,10 @@ patching_device_count: number,
  */
 kept_device_count: number, 
 /**
+ * Decisions about Windows updates that end with a tag that is deleted (`WU-124`). 0 for every other change.
+ */
+ended_decision_count: number, 
+/**
  * `true` when at least one affected target currently reaches zero active devices.
  */
 empty_target_evaluated: boolean, 

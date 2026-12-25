@@ -417,6 +417,7 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 				weakened_device_count: 0,
 				patching_device_count: 0,
 				kept_device_count: 0,
+				ended_decision_count: 0,
 				empty_target_evaluated: true,
 				empty_target_weakened: true,
 				findings: [
@@ -651,6 +652,7 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 					weakened_device_count: 0,
 					patching_device_count: 0,
 					kept_device_count: 0,
+					ended_decision_count: 0,
 					empty_target_evaluated: true,
 					empty_target_weakened: true,
 					findings: [

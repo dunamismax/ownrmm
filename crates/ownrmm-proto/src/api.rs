@@ -4454,6 +4454,8 @@ pub struct PolicyPreviewResponse {
     pub patching_device_count: u64,
     /// Active devices that go on with the policy they have: more is set for them than a limit allows, already before the change.
     pub kept_device_count: u64,
+    /// Decisions about Windows updates that end with a tag that is deleted (`WU-124`). 0 for every other change.
+    pub ended_decision_count: u64,
     /// `true` when at least one affected target currently reaches zero active devices.
     pub empty_target_evaluated: bool,
     /// `true` when at least one empty target weakened.

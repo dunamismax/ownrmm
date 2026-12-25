@@ -451,6 +451,7 @@ fn mt_186_a_change_of_a_tag_with_only_a_decision_compiles_its_devices() {
 
         let preview = desk.preview(json!({ "kind": "update_tag", "tag_id": held.id.as_str(), "priority": 30 })).await;
         assert_eq!((preview.affected_device_count, preview.changed_device_count), (1, 1));
+        assert_eq!(preview.ended_decision_count, 0);
         let body = json!({ "name": "Held", "priority": 30, "base_tenant_revision": null, "base_global_version": null });
         let raised: TagUpdateResponse = desk.ok("PUT", &format!("tags/{}", held.id), &body).await;
         assert_eq!((raised.compiled_devices, raised.changed_devices), (1, 1));
@@ -459,6 +460,7 @@ fn mt_186_a_change_of_a_tag_with_only_a_decision_compiles_its_devices() {
 
         let preview = desk.preview(json!({ "kind": "delete_tag", "tag_id": held.id.as_str() })).await;
         assert_eq!((preview.affected_device_count, preview.changed_device_count), (1, 1));
+        assert_eq!(preview.ended_decision_count, 1, "WU-124: of the two tags' decisions, its own");
         assert_eq!(desk.send("DELETE", &format!("tags/{}", held.id), &desk.cookie, None).await.status, 204);
         assert_eq!(says().await.as_deref(), Some("approve"));
         assert_eq!(desk.send("DELETE", &format!("tags/{}", approved.id), &desk.cookie, None).await.status, 204);

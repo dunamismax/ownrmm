@@ -48,6 +48,7 @@ import {
 	toHex
 } from '../src/lib/design/contrast.ts';
 import { seedSignedMode } from './lib/signed-mode.ts';
+import { seedUpdates } from './lib/updates-mock.ts';
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
 // Comprehensive P1.8 WCAG 2.2 AA verification across every console route, both themes,
@@ -966,6 +967,24 @@ async function mountConsoleFixtures(page: Page) {
 			} satisfies GlobalPolicyInfo)
 		})
 	);
+	await page.route('**/api/v1/policies/global/windows_update', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				id: null,
+				family: 'windows_update',
+				version: 0,
+				global_policy_version: 0,
+				builtin_policy_version: 1,
+				document: {},
+				updated_by: null,
+				updated_ms: null,
+				warnings: []
+			} satisfies GlobalPolicyInfo)
+		})
+	);
+	await seedUpdates(page, TENANT_A);
 	const complianceMatrixFixture: DefenderComplianceMatrixResponse = {
 		evaluated_at_ms: RECEIVED_MS,
 		totals: {
@@ -1551,6 +1570,30 @@ test.describe('P1.8 WCAG 2.2 AA sweep across every console route and interactive
 				await expectAccessibleNoOverflow(page, `/policies ${tabName} (${scheme})`);
 			}
 
+			await page.goto(`/devices/${TENANT_A}/${DEV_A1}?tab=updates`, { waitUntil: 'networkidle' });
+			await expect(page.getByText('The wait of its ring')).toBeVisible();
+			await expectAccessibleNoOverflow(page, `/devices/detail Updates (${scheme})`);
+			await page.getByRole('button', { name: 'Decide about Update for the removal tool' }).click();
+			await expect(page.getByText('alone.')).toBeVisible();
+			await page.getByRole('radio', { name: scheme === 'light' ? 'Hold' : 'Decline' }).check();
+			await page.getByRole('button', { name: 'Preview', exact: true }).click();
+			await page.getByLabel('Reason').fill('Not on this PC');
+			await expectAccessibleNoOverflow(page, `/devices/detail a decision (${scheme})`);
+			await page
+				.getByRole('button', { name: scheme === 'light' ? 'Hold it' : 'Decline it' })
+				.click();
+			await expect(page.getByText(/0 PCs got another policy/)).toBeVisible();
+
+			await page.goto('/policies?family=windows_update', { waitUntil: 'networkidle' });
+			await expect(
+				page.getByRole('heading', { level: 1, name: 'Windows Update policies' })
+			).toBeVisible();
+			await page.getByRole('tab', { name: 'Global default' }).click();
+			await expect(page.getByRole('heading', { name: 'Maintenance windows' })).toBeVisible();
+			await page.getByLabel('Set the windows in this policy').check();
+			await page.getByLabel('Set your own words for the notice').check();
+			await expectAccessibleNoOverflow(page, `/policies Windows Update (${scheme})`);
+
 			await page.goto('/compliance', { waitUntil: 'networkidle' });
 			await expect(
 				page.getByRole('heading', { level: 1, name: 'Defender compliance' })
@@ -1701,7 +1744,7 @@ test.describe('P1.8 keyboard-only operation, focus visibility, and inline error 
 			'true'
 		);
 		await page.keyboard.press('End');
-		await expect(page.getByRole('tab', { name: 'Policy' })).toHaveAttribute(
+		await expect(page.getByRole('tab', { name: 'Updates' })).toHaveAttribute(
 			'aria-selected',
 			'true'
 		);
@@ -1771,6 +1814,10 @@ test.describe('P1.8 zoom and reflow (WCAG 2.2 SC 1.4.4 200% and SC 1.4.10 320px/
 				'/alerts?tab=routes',
 				'/compliance',
 				'/policies',
+				'/policies?family=windows_update',
+				'/updates',
+				'/updates?tab=decisions',
+				`/devices/${TENANT_A}/${DEV_A1}?tab=updates`,
 				'/software',
 				'/scripts',
 				'/rules',

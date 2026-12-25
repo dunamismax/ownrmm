@@ -263,6 +263,20 @@ export function canManagePolicies(
 	return role === 'super_admin' || role === 'tenant_admin';
 }
 
+/**
+ * WU-94, Q-122, MT-183: approving, holding, declining and withdrawing, and recording an exception, are Action::DecideUpdate:
+ * every role but the auditor, on an active tenant. A locked decision also needs `canManagePolicies` (WU-123).
+ */
+export function canDecideUpdates(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin' || role === 'technician';
+}
+
 /** MT-116: creating, editing, or deleting tags requires admin role on an active tenant. */
 export function canManageTags(
 	session: SessionInfo | null,

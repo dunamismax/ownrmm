@@ -24,6 +24,7 @@
 		| '/alerts'
 		| '/compliance'
 		| '/policies'
+		| '/updates'
 		| '/software'
 		| '/scripts'
 		| '/rules'
@@ -147,6 +148,13 @@
 							aria-current={current === '/policies' ? 'page' : undefined}
 						>
 							Policies
+						</a>
+						<a
+							href={resolve('/updates')}
+							class="nav-link"
+							aria-current={current === '/updates' ? 'page' : undefined}
+						>
+							Updates
 						</a>
 					{/if}
 					<a

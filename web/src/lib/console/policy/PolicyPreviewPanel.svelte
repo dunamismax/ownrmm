@@ -2,6 +2,7 @@
 	import type { GlobalPolicyPreviewResponse, PolicyPreviewResponse } from '#lib/api/types.ts';
 	import { shortId } from '../format.ts';
 	import {
+		DEFENDER_FAMILY,
 		formatApiTarget,
 		parseCompiledDefenderDocument,
 		settingPathLabel,
@@ -9,10 +10,16 @@
 		weakeningPassLabel,
 		type PolicyNameResolvers
 	} from '../policy.ts';
+	import type { PolicyFamily } from '../policy-family.ts';
+	import { parseCompiledUpdatePolicy, WINDOWS_UPDATE_FAMILY } from '../update-policy.ts';
 	import EffectivePolicyView from './EffectivePolicyView.svelte';
+	import UpdatePolicyView from './UpdatePolicyView.svelte';
+	import UpdateWarnings from './UpdateWarnings.svelte';
 
 	let {
 		actionTitle,
+		family = 'defender',
+		showsBoth = false,
 		confirmLabel = 'Confirm & save',
 		destructive = false,
 		tenantPreview = null,
@@ -29,6 +36,10 @@
 		ondismiss
 	}: {
 		actionTitle: string;
+		/** The family whose predicted settings are shown. */
+		family?: PolicyFamily;
+		/** For a change of a tag or of a PC's place, which can alter the policies of both families. */
+		showsBoth?: boolean;
 		confirmLabel?: string;
 		destructive?: boolean;
 		tenantPreview?: PolicyPreviewResponse | null;
@@ -66,6 +77,13 @@
 	const requiresStepUp = $derived(
 		tenantPreview?.requires_step_up ?? globalPreview?.requires_step_up ?? false
 	);
+	const weakens = $derived(
+		tenantPreview?.weakens_defender ?? globalPreview?.weakens_defender ?? false
+	);
+	const changesPatching = $derived(
+		tenantPreview?.changes_patching ?? globalPreview?.changes_patching ?? false
+	);
+	const warnings = $derived(tenantPreview?.warnings ?? globalPreview?.warnings ?? []);
 	const canConfirm = $derived(!stale && conflictMessage === null && !committing && !refreshing);
 
 	const selectedSampleDevice = $derived.by(() => {
@@ -80,15 +98,11 @@
 		return Number.isInteger(idx) ? (tenantPreview.target_previews[idx] ?? null) : null;
 	});
 
-	const inspectedParsedDoc = $derived.by(() => {
-		if (selectedSampleDevice) {
-			return parseCompiledDefenderDocument(selectedSampleDevice.after_document);
-		}
-		if (selectedTargetPreview) {
-			return parseCompiledDefenderDocument(selectedTargetPreview.after_document);
-		}
-		return null;
-	});
+	const inspectedDocument = $derived(
+		selectedSampleDevice?.after_document ?? selectedTargetPreview?.after_document ?? null
+	);
+	const inspectedParsedDoc = $derived(parseCompiledDefenderDocument(inspectedDocument));
+	const inspectedUpdatePolicy = $derived(parseCompiledUpdatePolicy(inspectedDocument));
 
 	const inspectedTitle = $derived.by(() => {
 		if (selectedSampleDevice) {
@@ -153,16 +167,40 @@
 	{#if requiresStepUp}
 		<div class="notice notice-warn" role="status" data-testid={`${idPrefix}-step-up-notice`}>
 			<strong>Step-up verification required (D-14, MT-63 / MT-96):</strong>
-			This change weakens Defender protection or alters enforcement/antivirus ownership. Saving will prompt
-			for a fresh passkey or authenticator code if your last check is more than five minutes old.
+			{#if weakens}
+				This change weakens Defender protection or alters enforcement/antivirus ownership.
+			{/if}
+			{#if changesPatching}
+				<span data-testid={`${idPrefix}-changes-patching`}>
+					This change turns patching by policy on or off for some PCs, or for PCs that join later
+					(WU-58).
+				</span>
+			{/if}
+			Saving will prompt for a fresh passkey or authenticator code if your last check is more than five
+			minutes old.
 		</div>
 	{:else}
 		<div class="notice notice-ok" role="status" data-testid={`${idPrefix}-no-weaken-notice`}>
-			No Defender weakening detected. Saving does not require a new step-up check.
+			No Defender weakening detected, and patching by policy is turned on or off nowhere. Saving
+			does not require a new step-up check.
 		</div>
 	{/if}
 
+	<UpdateWarnings
+		{warnings}
+		title="What to know about Windows updates after this change:"
+		testId={`${idPrefix}-warnings`}
+	/>
+
 	{#if tenantPreview}
+		{#if tenantPreview.ended_decision_count > 0}
+			<div class="notice notice-warn" data-testid={`${idPrefix}-ended-decisions`}>
+				{tenantPreview.ended_decision_count === 1
+					? 'One decision about a Windows update is made for this tag, and ends with it.'
+					: `${tenantPreview.ended_decision_count} decisions about Windows updates are made for this tag, and end with it.`}
+				A hold among them holds nothing back any more.
+			</div>
+		{/if}
 		{#if tenantPreview.empty_target_evaluated}
 			<div
 				class="notice {tenantPreview.empty_target_weakened ? 'notice-warn' : 'notice-info'}"
@@ -196,6 +234,26 @@
 					{tenantPreview.weakened_device_count}
 				</dd>
 			</div>
+			{#if family === WINDOWS_UPDATE_FAMILY || tenantPreview.patching_device_count > 0}
+				<div class="kv-item">
+					<dt class="kv-label">Devices where patching is turned on or off</dt>
+					<dd class="kv-value" data-testid={`${idPrefix}-patching-count`}>
+						{tenantPreview.patching_device_count}
+					</dd>
+				</div>
+			{/if}
+			{#if tenantPreview.kept_device_count > 0}
+				<div class="kv-item">
+					<dt class="kv-label">Devices this change does not reach yet</dt>
+					<dd class="kv-value" data-testid={`${idPrefix}-kept-count`}>
+						{tenantPreview.kept_device_count}
+						<span class="field-hint">
+							They keep their present policy: more is set there than a policy holds, or part of it
+							cannot be read.
+						</span>
+					</dd>
+				</div>
+			{/if}
 			<div class="kv-item">
 				<dt class="kv-label">Snapshot revisions</dt>
 				<dd class="kv-value">
@@ -333,13 +391,26 @@
 					</dl>
 				{/if}
 
-				{#if inspectedParsedDoc}
+				{#if inspectedParsedDoc && (family === DEFENDER_FAMILY || showsBoth)}
 					<EffectivePolicyView
 						policy={inspectedParsedDoc}
 						{resolvers}
 						title={inspectedTitle}
 						idPrefix={`${idPrefix}-effective`}
 					/>
+				{/if}
+				{#if inspectedUpdatePolicy && (family === WINDOWS_UPDATE_FAMILY || showsBoth)}
+					<UpdatePolicyView
+						policy={inspectedUpdatePolicy}
+						{resolvers}
+						title={`${inspectedTitle} · Windows Update`}
+						idPrefix={`${idPrefix}-effective-updates`}
+					/>
+				{:else if family === WINDOWS_UPDATE_FAMILY && !showsBoth && inspectedDocument}
+					<p class="notice notice-info" data-testid={`${idPrefix}-no-update-policy`}>
+						This PC’s agent takes no Windows Update policy yet, so nothing of this change is sent
+						there.
+					</p>
 				{/if}
 			</div>
 		{/if}

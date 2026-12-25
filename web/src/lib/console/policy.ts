@@ -1096,7 +1096,7 @@ const VALID_LEVELS = new Set<PolicyLevel>([
 	'device'
 ]);
 
-function parseProvenance(raw: unknown): ProvenanceSource | null {
+export function parseProvenance(raw: unknown): ProvenanceSource | null {
 	const obj = asRecord(raw);
 	if (!obj) return null;
 	if (typeof obj.level !== 'string' || !VALID_LEVELS.has(obj.level as PolicyLevel)) return null;

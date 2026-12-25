@@ -33,6 +33,9 @@ import type {
 	CreateSiteRequest,
 	CreateTagRequest,
 	CreateTenantRequest,
+	CreateUpdateExceptionRequest,
+	DecideGlobalUpdateRequest,
+	DecideUpdateRequest,
 	DefenderComplianceMatrixResponse,
 	DeviceDefenderComplianceDetail,
 	DeviceEffectivePolicy,
@@ -45,12 +48,17 @@ import type {
 	DeviceSummary,
 	DeviceUninstallHistoryResponse,
 	DeviceUninstallRequestResponse,
+	DeviceUpdatesResponse,
 	EnableRuleRequest,
+	EndedUpdateDecisionInfo,
 	EnrollmentTokenInfo,
 	FleetDeviceInfo,
 	GlobalPolicyInfo,
 	GlobalPolicyPreviewResponse,
 	GlobalPolicyUpdateResponse,
+	GlobalUpdateDecisionPreviewResponse,
+	GlobalUpdateDecisionResponse,
+	GlobalUpdateDecisionWithdrawalResponse,
 	InventoryHistoryEntry,
 	InventorySection,
 	IssuedSetupToken,
@@ -76,6 +84,8 @@ import type {
 	PolicyUpdateResponse,
 	PrepareRuleSigningRequest,
 	PreviewGlobalPolicyRequest,
+	PreviewGlobalUpdateDecisionRequest,
+	PreviewUpdateDecisionRequest,
 	RenameSiteRequest,
 	RequireSignaturesRequest,
 	RuleInfo,
@@ -114,20 +124,28 @@ import type {
 	TenantSignedModeInfo,
 	TenantSigningInfo,
 	TenantSummary,
+	TenantUpdateInfo,
 	TestAlertRouteResponse,
 	TrustChangesPage,
 	TrustChangeState,
 	TrustPcsDownload,
 	UninstallSource,
 	UpdateAlertRouteRequest,
+	UpdateDecisionInfo,
+	UpdateDecisionPreviewResponse,
+	UpdateDecisionResponse,
+	UpdateDecisionWithdrawalResponse,
 	UpdateDevicePlacementRequest,
+	UpdateExceptionInfo,
 	UpdateGlobalPolicyRequest,
 	UpdatePolicyRequest,
 	UpdateTagRequest,
 	UpdateTenantRemoteAccessPolicyRequest,
 	UpdateTenantSigningRequest,
+	WithdrawGlobalUpdateDecisionRequest,
 	WithdrawnSignatures,
-	WithdrawSignaturesRequest
+	WithdrawSignaturesRequest,
+	WithdrawUpdateDecisionRequest
 } from '#lib/api/types.ts';
 
 /**
@@ -222,6 +240,13 @@ function buildQuery(params: Record<string, string | boolean | undefined>): strin
 		}
 	}
 	return parts.length > 0 ? `?${parts.join('&')}` : '';
+}
+
+/** Where decisions about Windows updates are, for one tenant or for all of them (MT-183). */
+function decisionsPath(tenantId: string | null): string {
+	return tenantId === null
+		? '/api/v1/update-decisions/global'
+		: `/api/v1/tenants/${encodeURIComponent(tenantId)}/update-decisions`;
 }
 
 async function parseError(response: Response): Promise<ConsoleApiError> {
@@ -1587,8 +1612,148 @@ export class ApiClient {
 			body,
 			authenticated: true,
 			allowStepUp: true,
-			actionLabel: 'save the global Defender policy',
+			actionLabel: 'save the global policy',
 			submissionKey: `update-global-policy:${family}`
+		});
+	}
+
+	// ---- Windows updates: what PCs were offered, decisions and exceptions (MT-183, MT-188) ----
+
+	listUpdates(tenantId: string, after?: string): Promise<Page<TenantUpdateInfo>> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/updates${buildQuery({ after })}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	getDeviceUpdates(tenantId: string, deviceId: string): Promise<DeviceUpdatesResponse> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/updates`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** `null` as the tenant asks for the decisions for every tenant. */
+	listUpdateDecisions(tenantId: string | null, after?: string): Promise<Page<UpdateDecisionInfo>> {
+		return this.#send({
+			method: 'GET',
+			path: `${decisionsPath(tenantId)}${buildQuery({ after })}`,
+			authenticated: true,
+			tenantScoped: tenantId !== null
+		});
+	}
+
+	listEndedUpdateDecisions(
+		tenantId: string | null,
+		after?: string
+	): Promise<Page<EndedUpdateDecisionInfo>> {
+		return this.#send({
+			method: 'GET',
+			path: `${decisionsPath(tenantId)}${buildQuery({ ended: true, after })}`,
+			authenticated: true,
+			tenantScoped: tenantId !== null
+		});
+	}
+
+	previewUpdateDecision(
+		tenantId: string,
+		body: PreviewUpdateDecisionRequest
+	): Promise<UpdateDecisionPreviewResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `${decisionsPath(tenantId)}/preview`,
+			body,
+			authenticated: true,
+			submissionKey: `preview-update-decision:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	decideUpdate(tenantId: string, body: DecideUpdateRequest): Promise<UpdateDecisionResponse> {
+		return this.#send({
+			method: 'POST',
+			path: decisionsPath(tenantId),
+			body,
+			authenticated: true,
+			submissionKey: `decide-update:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	withdrawUpdateDecision(
+		tenantId: string,
+		decisionId: string,
+		body: WithdrawUpdateDecisionRequest
+	): Promise<UpdateDecisionWithdrawalResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `${decisionsPath(tenantId)}/${encodeURIComponent(decisionId)}/withdraw`,
+			body,
+			authenticated: true,
+			submissionKey: `decide-update:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	previewGlobalUpdateDecision(
+		body: PreviewGlobalUpdateDecisionRequest
+	): Promise<GlobalUpdateDecisionPreviewResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `${decisionsPath(null)}/preview`,
+			body,
+			authenticated: true,
+			submissionKey: 'preview-update-decision:global'
+		});
+	}
+
+	decideGlobalUpdate(body: DecideGlobalUpdateRequest): Promise<GlobalUpdateDecisionResponse> {
+		return this.#send({
+			method: 'POST',
+			path: decisionsPath(null),
+			body,
+			authenticated: true,
+			submissionKey: 'decide-update:global'
+		});
+	}
+
+	withdrawGlobalUpdateDecision(
+		decisionId: string,
+		body: WithdrawGlobalUpdateDecisionRequest
+	): Promise<GlobalUpdateDecisionWithdrawalResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `${decisionsPath(null)}/${encodeURIComponent(decisionId)}/withdraw`,
+			body,
+			authenticated: true,
+			submissionKey: 'decide-update:global'
+		});
+	}
+
+	listUpdateExceptions(tenantId: string, after?: string): Promise<Page<UpdateExceptionInfo>> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/update-exceptions${buildQuery({ after })}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	createUpdateException(
+		tenantId: string,
+		body: CreateUpdateExceptionRequest
+	): Promise<UpdateExceptionInfo> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/update-exceptions`,
+			body,
+			authenticated: true,
+			submissionKey: `create-update-exception:${tenantId}`,
+			tenantScoped: true
 		});
 	}
 

@@ -70,6 +70,8 @@
 		uninstallSourceLabel
 	} from '#lib/console/format.ts';
 	import {
+		canDecideUpdates,
+		canManagePolicies,
 		canPlaceDevice,
 		canRevokeDevice,
 		canRunLibraryScript,
@@ -93,8 +95,11 @@
 	import EffectivePolicyView from '#lib/console/policy/EffectivePolicyView.svelte';
 	import DeviceSignedModePanel from '#lib/console/signing/DeviceSignedModePanel.svelte';
 	import PolicyPreviewPanel from '#lib/console/policy/PolicyPreviewPanel.svelte';
+	import UpdatePolicyView from '#lib/console/policy/UpdatePolicyView.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
+	import { parseCompiledUpdatePolicy } from '#lib/console/update-policy.ts';
+	import DeviceUpdates from '#lib/console/updates/DeviceUpdates.svelte';
 
 	const LIVE_POLL_MS = 2_500;
 
@@ -106,7 +111,8 @@
 		| 'services'
 		| 'accounts'
 		| 'capabilities'
-		| 'policy';
+		| 'policy'
+		| 'updates';
 
 	const TABS: ReadonlyArray<{ id: TabId; label: string }> = [
 		{ id: 'hardware', label: 'Hardware' },
@@ -116,7 +122,8 @@
 		{ id: 'services', label: 'Services' },
 		{ id: 'accounts', label: 'Accounts' },
 		{ id: 'capabilities', label: 'Capabilities' },
-		{ id: 'policy', label: 'Policy' }
+		{ id: 'policy', label: 'Policy' },
+		{ id: 'updates', label: 'Updates' }
 	];
 
 	let ready = $state(false);
@@ -225,6 +232,9 @@
 	const parsedEffectivePolicy = $derived(
 		parseCompiledDefenderDocument(effectivePolicy?.effective_document ?? null)
 	);
+	const parsedUpdatePolicy = $derived(
+		parseCompiledUpdatePolicy(effectivePolicy?.effective_document ?? null)
+	);
 	const policyNameResolvers = $derived.by((): PolicyNameResolvers => ({
 		tenantName: tenantInfo?.name,
 		policyNames: new Map(tenantPolicies.map((p) => [p.id, p.name])),
@@ -305,7 +315,8 @@
 			tabParam === 'services' ||
 			tabParam === 'accounts' ||
 			tabParam === 'capabilities' ||
-			tabParam === 'policy'
+			tabParam === 'policy' ||
+			tabParam === 'updates'
 		) {
 			activeTab = tabParam;
 		}
@@ -567,7 +578,7 @@
 			}
 			policyNotice = res.hash_changed
 				? `Device placement saved. Effective policy recompiled (v${res.compiled_version ?? '?'}).`
-				: 'Device placement saved. Effective Defender policy was unchanged.';
+				: 'Device placement saved. Effective policy was unchanged.';
 			await loadDevicePolicyData(tenantId, deviceId);
 		} catch (error) {
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
@@ -2247,9 +2258,9 @@
 															if (placementPreview) placementPreviewStale = true;
 														}}
 													>
-														<option value="canary">Canary (+0 days)</option>
-														<option value="standard">Standard (+7 days)</option>
-														<option value="critical">Critical (+14 days)</option>
+														<option value="canary">Canary</option>
+														<option value="standard">Standard</option>
+														<option value="critical">Critical</option>
 													</select>
 												</div>
 											</div>
@@ -2309,6 +2320,7 @@
 
 							{#if placementPreview}
 								<PolicyPreviewPanel
+									showsBoth
 									actionTitle={`Update placement for ${device.hostname ?? shortId(device.id)}`}
 									confirmLabel="Confirm placement"
 									tenantPreview={placementPreview}
@@ -2339,6 +2351,34 @@
 									/>
 								</div>
 							{/if}
+							{#if parsedUpdatePolicy}
+								<div class="subpanel">
+									<UpdatePolicyView
+										policy={parsedUpdatePolicy}
+										resolvers={policyNameResolvers}
+										title="Compiled Windows Update settings & provenance"
+										idPrefix="device-effective-updates"
+									/>
+								</div>
+							{/if}
+						{/if}
+					</div>
+				{:else if activeTab === 'updates'}
+					<div
+						id="device-tabpanel-updates"
+						role="tabpanel"
+						aria-labelledby="device-tab-updates"
+						class="panel"
+					>
+						{#if addressedTenant.ready(routeTenantId)}
+							<DeviceUpdates
+								tenantId={routeTenantId}
+								deviceId={routeDeviceId}
+								deviceName={device.hostname ?? `Unnamed (${shortId(device.id)})`}
+								canDecide={device.revoked_ms === null &&
+									canDecideUpdates(session, routeTenantId, tenantInfo?.archived ?? false)}
+								canLock={canManagePolicies(session, routeTenantId, tenantInfo?.archived ?? false)}
+							/>
 						{/if}
 					</div>
 				{/if}

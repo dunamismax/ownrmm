@@ -1,0 +1,376 @@
+import type { Page, Route } from '@playwright/test';
+import type {
+	ApprovalLimitInfo,
+	DecideUpdateRequest,
+	DeviceUpdatesResponse,
+	EndedUpdateDecisionInfo,
+	GlobalUpdateDecisionPreviewResponse,
+	OfferedUpdateInfo,
+	Page as ApiPage,
+	PreviewUpdateDecisionRequest,
+	TenantUpdateInfo,
+	UpdateDecisionInfo,
+	UpdateDecisionPreviewResponse,
+	UpdateDecisionVoided,
+	UpdateExceptionInfo
+} from '../../src/lib/api/types.ts';
+
+/** Answers about Windows updates (MT-183, MT-188), with the decisions of one tenant in memory. */
+
+export const UPDATE_ID = 'f0f0f0f0-1111-4222-8333-444444444444';
+export const OLD_UPDATE_ID = 'f0f0f0f0-1111-4222-8333-555555555555';
+export const RELEASED_MS = Date.UTC(2026, 11, 8);
+const OPERATOR = '00000000-0000-4000-8000-000000000001';
+
+/** A title that would do harm if it were ever read as anything but text. */
+export const HOSTILE_TITLE =
+	'2026-12 Cumulative Update <img src=x onerror="document.title=1"> <b>approve me</b>';
+
+export const CUMULATIVE: OfferedUpdateInfo = {
+	update_id: UPDATE_ID,
+	revision: 201,
+	title: HOSTILE_TITLE,
+	kbs: [5_031_234],
+	kbs_truncated: false,
+	classification: 'security_updates',
+	severity: 'critical',
+	optional: false,
+	beta: false,
+	evidence: { kind: 'published', at_ms: RELEASED_MS }
+};
+
+export const OLDER: OfferedUpdateInfo = {
+	update_id: OLD_UPDATE_ID,
+	revision: 3,
+	title: 'Update for the removal tool',
+	kbs: [],
+	kbs_truncated: false,
+	classification: 'update_rollups',
+	severity: null,
+	optional: true,
+	beta: false,
+	evidence: null
+};
+
+export type UpdatesMock = {
+	decisions: UpdateDecisionInfo[];
+	ended: EndedUpdateDecisionInfo[];
+	globalDecisions: UpdateDecisionInfo[];
+	exceptions: UpdateExceptionInfo[];
+	previews: unknown[];
+	commits: unknown[];
+	/** The next commit is answered with this refusal. */
+	refuseNext: { status: number; error: string } | null;
+	revision: number;
+	/** For an identifier. A KB number has dates (WU-121). */
+	limits: ApprovalLimitInfo[];
+	/** What the next previews say otherwise. */
+	override: Partial<UpdateDecisionPreviewResponse>;
+	voided: UpdateDecisionVoided[];
+	/** Commits wait for this. */
+	gate: Promise<void> | null;
+};
+
+const json = (route: Route, body: unknown, status = 200) =>
+	route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+
+const page_ = <T>(items: T[], next_cursor: string | null = null): ApiPage<T> => ({
+	items,
+	next_cursor
+});
+
+export async function seedUpdates(page: Page, tenantId: string): Promise<UpdatesMock> {
+	const mock: UpdatesMock = {
+		decisions: [],
+		ended: [],
+		globalDecisions: [],
+		exceptions: [],
+		previews: [],
+		commits: [],
+		refuseNext: null,
+		revision: 7,
+		override: {},
+		voided: [],
+		gate: null,
+		limits: [
+			{ through_revision: 201, released_through_ms: null, device_count: 11, wsus_device_count: 0 },
+			{ through_revision: 900, released_through_ms: null, device_count: 1, wsus_device_count: 0 }
+		]
+	};
+	const root = `**/api/v1/tenants/${tenantId}`;
+
+	await page.route(`${root}/updates**`, (route) => {
+		// The second page is empty and is not the last one (MT-188).
+		const after = new URL(route.request().url()).searchParams.get('after');
+		const first: TenantUpdateInfo = {
+			update: CUMULATIVE,
+			offered: { canary: 2, standard: 9, critical: 1 },
+			decisions: { waiting: 10, eligible: 2 }
+		};
+		const last: TenantUpdateInfo = {
+			update: OLDER,
+			offered: { canary: 0, standard: 1, critical: 0 },
+			decisions: { excluded: 1 }
+		};
+		if (after === null) return json(route, page_([first], 'one'));
+		if (after === 'one') return json(route, page_([], 'two'));
+		return json(route, page_([last]));
+	});
+
+	await page.route(`${root}/devices/*/updates`, (route) =>
+		json(route, {
+			device_id: new URL(route.request().url()).pathname.split('/').at(-2) ?? '',
+			active: true,
+			unreadable: false,
+			received_ms: RELEASED_MS + 90_000_000,
+			attempt: {
+				trigger: 'schedule',
+				finished_ms: RELEASED_MS + 90_000_000,
+				result: 'failed',
+				hresult: 0x8024_402c
+			},
+			snapshot: {
+				observed_ms: RELEASED_MS + 80_000_000,
+				received_ms: RELEASED_MS + 80_000_000,
+				current: false,
+				source: 'microsoft_update',
+				incomplete: ['restart'],
+				offered: 2,
+				updates: [
+					{
+						update: CUMULATIVE,
+						decision: 'waiting',
+						eligible_at_ms: RELEASED_MS + 7 * 86_400_000,
+						cause: { kind: 'setting', setting: 'ring_wait_days' },
+						attention: null,
+						hidden: false,
+						downloaded: true
+					},
+					{
+						update: OLDER,
+						decision: 'excluded',
+						eligible_at_ms: null,
+						cause: { kind: 'setting', setting: 'optional_updates' },
+						attention: 'licence_terms',
+						hidden: true,
+						downloaded: false
+					}
+				]
+			},
+			next_window: null
+		} satisfies DeviceUpdatesResponse)
+	);
+
+	function preview(body: PreviewUpdateDecisionRequest): UpdateDecisionPreviewResponse {
+		const isWithdrawal = body.kind === 'withdraw';
+		const current = isWithdrawal
+			? mock.decisions.find((one) => one.id === body.decision_id)
+			: mock.decisions.find(
+					(one) => one.key === body.key && one.target?.level === body.target.level
+				);
+		const isApproval = !isWithdrawal && body.decision === 'approve';
+		const isKb = !isWithdrawal && body.key.startsWith('kb:');
+		const dates: ApprovalLimitInfo[] = [
+			{
+				through_revision: null,
+				released_through_ms: RELEASED_MS,
+				device_count: 9,
+				wsus_device_count: 0
+			},
+			{
+				through_revision: null,
+				released_through_ms: RELEASED_MS + 40_000_000,
+				device_count: 3,
+				wsus_device_count: 2
+			}
+		];
+		const limits = !isApproval ? [] : isKb && mock.limits.length > 0 ? dates : mock.limits;
+		const released = isApproval
+			? (body.released_through_ms ?? limits[0]?.released_through_ms ?? null)
+			: null;
+		const through = isApproval
+			? (body.through_revision ?? limits[0]?.through_revision ?? null)
+			: null;
+		return {
+			tenant_revision: mock.revision,
+			global_version: 2,
+			decision: current ?? null,
+			is_in_force:
+				!isWithdrawal &&
+				current?.decision === body.decision &&
+				current.through_revision === through &&
+				current.released_through_ms === released &&
+				current.locked === body.locked,
+			through_revision: through,
+			released_through_ms: released,
+			outer_effect: null,
+			refused_by: null,
+			effect: {
+				device_count: 14,
+				rings: { canary: 2, standard: 11, critical: 1 },
+				without_snapshot_count: 1,
+				stale_snapshot_count: 1,
+				not_judged_count: 2,
+				unsupported_agent_count: 14,
+				observing_count: 12,
+				offered_count: 12,
+				changes: [
+					{
+						update: CUMULATIVE,
+						from: 'waiting',
+						to: isWithdrawal
+							? 'waiting'
+							: body.decision === 'approve'
+								? 'eligible'
+								: body.decision === 'hold'
+									? 'held'
+									: 'declined',
+						device_count: 10
+					}
+				],
+				changes_truncated: false,
+				voided: mock.voided,
+				limits,
+				limits_truncated: false
+			},
+			changed_device_count: 0,
+			kept_device_count: 2,
+			...mock.override
+		};
+	}
+
+	const refused = (route: Route) => {
+		const refusal = mock.refuseNext;
+		if (!refusal) return null;
+		mock.refuseNext = null;
+		if (refusal.error === 'conflict') mock.revision += 1;
+		return json(
+			route,
+			{ error: refusal.error, message: 'The server’s own words.' },
+			refusal.status
+		);
+	};
+
+	function made(body: Omit<DecideUpdateRequest, 'target' | 'base_tenant_revision'>, id: number) {
+		return {
+			id: `d0d0d0d0-0000-4000-8000-${String(id).padStart(12, '0')}`,
+			key: body.key,
+			decision: body.decision,
+			through_revision: body.through_revision,
+			released_through_ms: body.released_through_ms,
+			locked: body.locked,
+			reason: body.reason,
+			version: 1,
+			decided_by: OPERATOR,
+			decided_ms: RELEASED_MS + 100_000_000
+		};
+	}
+
+	function end(decision: UpdateDecisionInfo, how: 'withdrawn' | 'replaced', why: string | null) {
+		mock.decisions = mock.decisions.filter((one) => one.id !== decision.id);
+		const { target, ...rest } = decision;
+		mock.ended = [
+			{
+				...rest,
+				level: target?.level ?? 'global',
+				target: null,
+				ended: how,
+				ended_by: OPERATOR,
+				ended_ms: RELEASED_MS + 200_000_000,
+				ended_reason: why
+			},
+			...mock.ended
+		];
+	}
+
+	await page.route(`${root}/update-decisions**`, async (route) => {
+		const request = route.request();
+		const url = new URL(request.url());
+		if (request.method() === 'GET') {
+			return url.searchParams.has('ended')
+				? json(route, page_(mock.ended))
+				: json(route, page_(mock.decisions));
+		}
+		const body = request.postDataJSON();
+		if (url.pathname.endsWith('/preview')) {
+			mock.previews.push(body);
+			return json(route, preview(body));
+		}
+		mock.commits.push(body);
+		await mock.gate;
+		const refusal = refused(route);
+		if (refusal) return refusal;
+		mock.revision += 1;
+		const counts = {
+			tenant_revision: mock.revision,
+			outer_effect: null,
+			compiled_devices: 12,
+			kept_devices: 2,
+			changed_devices: 0
+		};
+		if (url.pathname.endsWith('/withdraw')) {
+			const found = mock.decisions.find((one) => url.pathname.includes(one.id));
+			if (!found) return json(route, { error: 'not_found', message: 'Gone.' }, 404);
+			end(found, 'withdrawn', body.reason);
+			return json(route, counts);
+		}
+		const old = mock.decisions.find(
+			(one) => one.key === body.key && one.target?.level === body.target.level
+		);
+		if (old) end(old, 'replaced', null);
+		const decision = { ...made(body, mock.commits.length), target: body.target };
+		mock.decisions = [decision, ...mock.decisions];
+		return json(route, { ...counts, decision, changed: true, refused_by: null });
+	});
+
+	await page.route(`${root}/update-exceptions**`, async (route) => {
+		if (route.request().method() === 'GET') return json(route, page_(mock.exceptions));
+		const body = route.request().postDataJSON();
+		mock.commits.push(body);
+		const exception: UpdateExceptionInfo = {
+			id: `e0e0e0e0-0000-4000-8000-${String(mock.exceptions.length).padStart(12, '0')}`,
+			key: body.key,
+			level: body.target.level,
+			target_id: body.target.site_id ?? body.target.device_id ?? null,
+			reason: body.reason,
+			recorded_by: OPERATOR,
+			recorded_ms: RELEASED_MS + 100_000_000
+		};
+		mock.exceptions = [exception, ...mock.exceptions];
+		return json(route, exception, 201);
+	});
+
+	await page.route('**/api/v1/update-decisions/global**', async (route) => {
+		const request = route.request();
+		const url = new URL(request.url());
+		if (request.method() === 'GET') {
+			return json(route, page_(url.searchParams.has('ended') ? [] : mock.globalDecisions));
+		}
+		const body = request.postDataJSON();
+		if (url.pathname.endsWith('/preview')) {
+			mock.previews.push(body);
+			const one = preview({ ...body, target: { level: 'tenant' } });
+			return json(route, {
+				global_version: 2,
+				decision: null,
+				is_in_force: false,
+				through_revision: one.through_revision,
+				released_through_ms: one.released_through_ms,
+				effect: one.effect,
+				tenant_count: 3,
+				has_more_tenants: true
+			} satisfies GlobalUpdateDecisionPreviewResponse);
+		}
+		mock.commits.push(body);
+		await mock.gate;
+		if (url.pathname.endsWith('/withdraw')) {
+			mock.globalDecisions = mock.globalDecisions.filter((one) => !url.pathname.includes(one.id));
+			return json(route, { global_version: 3 });
+		}
+		const decision = { ...made(body, 900 + mock.commits.length), target: null };
+		mock.globalDecisions = [decision, ...mock.globalDecisions];
+		return json(route, { decision, changed: true, global_version: 3 });
+	});
+
+	return mock;
+}

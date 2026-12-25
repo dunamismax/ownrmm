@@ -6,6 +6,7 @@ import {
 	canArchiveTenant,
 	canCancelJob,
 	canCreateTenant,
+	canDecideUpdates,
 	canEditGlobalLibrary,
 	canEditGlobalPolicy,
 	canEditTenantLibrary,
@@ -450,5 +451,23 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(canManageRules(sa, 't-admin', false)).toBe(true);
 		expect(canManageRules(sa, 't-admin', true)).toBe(false);
 		expect(canManageRules(multi, 't-admin', true)).toBe(false);
+	});
+
+	it('lets every role but the auditor decide about updates in an active tenant (WU-94, MT-183)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+		expect(canDecideUpdates(sa, 't-admin')).toBe(true);
+		expect(canDecideUpdates(multi, 't-admin')).toBe(true);
+		expect(canDecideUpdates(multi, 't-tech')).toBe(true);
+		expect(canDecideUpdates(multi, 't-audit')).toBe(false);
+		expect(canDecideUpdates(multi, 't-foreign')).toBe(false);
+		expect(canDecideUpdates(null, 't-admin')).toBe(false);
+		expect(canDecideUpdates(sa, null)).toBe(false);
+		for (const session of [sa, multi])
+			expect(canDecideUpdates(session, 't-admin', true)).toBe(false);
 	});
 });

@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P3.2b4` closed on 2026-12-25
+
+- [x] **P3.2b4 · Decide in the console** · Track W · Depends on: P3.2b3 (closed)
+  - Spec: WU-52 to WU-56, WU-59 to WU-64, WU-95, WU-119, WU-121, WU-125 in `spec/patching.md`. Touches: policies page, updates page, device page.
+  - [x] Rings, policy editing and decisions work in the console with keyboard, both themes, the Content-Security-Policy and a run against a real server. *Evidence:* `web/e2e/updates-flows.e2e.ts` (11 flows, by keyboard where it matters, axe in both themes), the sweeps of `accessibility.e2e.ts` (updates page, Windows Update policies, a PC's Updates tab, 320 px), and `web/e2e/updates-server.e2e.ts`: a policy with a ring's wait and a window, an approval, a conflict, a hold and a withdrawal against the real server, and what a simulated PC is sent.
+  - Note (from `P3.2b2`): the preview panel names only a weaker Defender as the reason for a fresh proof. `changes_patching` is one too, and `kept_device_count`, `kept_devices` and `warnings` are shown nowhere yet.
+  - Note (from `P3.2b3`): the first preview of an approval leaves the limit open and proposes one (`WU-129`), and the request that decides names it. A page of updates can be empty and still have a next one: go by `next_cursor`. Refusals have codes of their own (MT-189). A preview can be `429`. `not_judged_count` and `kept_device_count` are PCs that a decision does not reach: say so beside the counts.
+  - Evidence: an independent reading and a short re-check by the same reader (Q-87): 0 critical, 9 major and 13 minor faults, for example that an approval stood beside a newer revision that it does not cover. The major ones are confirmed as corrected. **The corrections of the last few minor ones were tested and not read again.** Seven faults made on purpose were each caught.
+  - Evidence: gate on a Mac, on a copy of `65cd622` with only this step's files: 2,012 workspace tests passed, 0 failed, 12 ignored; 325 of `ownrmm-proto` with all features; 219 web tests; in Chromium 99 without a server and 114 with the real server, 0 failed; clippy, the Windows clippy check, the workspace rules, the stored queries and `types.ts` pass. All five browsers ran before that on `d2b9fd6`, with 495 and 570 passed and 0 failed; nothing under `web/` has changed on `main` since.
+  - The preview of a tag's end says how many decisions end with it (`ended_decision_count`, WU-124, MT-186): the API had left it out.
+  - **Nothing ran on Windows.** No agent that ships takes a policy for updates, so the PC that was sent one is simulated. `Deploy: N/A`.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P3.2b4`)
+
+**2026-12-25 · Tracks P, A · Closed `P3.2c · Prove notice isolation`.** Nothing asks for a notice before `P3.2d`, and nothing here restarts a PC.
+
+- Each person who is signed in gets a notice before a restart, with the policy's message, Snooze and Restart now. It is the agent's own program, running as that person, and it holds one pipe handle that can only write. If anything goes wrong with it, nothing restarts.
+- In the lab the attacker was the person at the PC, with every right to that process: forged, malformed and oversized messages, a flood, a frozen and a killed process, a stolen handle. Each ended in a deferral or was dropped, on Windows 10, Windows 11 and Server 2019, with two people signed in and Defender on ([lab matrix, section 27](windows-lab-matrix.md)).
+- Two readings found 1 critical and 12 major faults, all corrected and tested. One of them let a user stop the thread that listens. **The corrections of the second reading were not read again by an independent reader;** the coordinating session read the code.
+- **Not tried on Server 2019:** the imitation security alert, the program without its service, and the 15-minute snooze. A notice that something covers counts as shown (`Q-195`). Raised `Q-195` and `Q-196`.
+- Gate on a Mac, on a copy with only this commit's files: 1,958 Rust tests passed, 0 failed, 12 ignored; clippy, the Windows check and the workspace rules pass. `Deploy: N/A`. **Next:** `P4.3b`, the part inside the agent.
+
 ## `P4.3b2` closed on 2026-12-25
 
 - [x] **P4.3b2 · Contain the terminal's processes** · Track A · Depends on: P4.3b1 (closed)

@@ -35,21 +35,30 @@
 		canSeePolicies
 	} from '#lib/console/permissions.ts';
 	import {
-		countDocumentOverrides,
-		createEmptyDefenderDraft,
+		countFamilyOverrides,
+		documentToFamilyDraft,
+		emptyFamilyDraft,
+		familyDraftToDocument,
+		parsePolicyFamily,
+		POLICY_FAMILIES,
+		policyFamilyName,
+		type FamilyDraft,
+		type PolicyFamily
+	} from '#lib/console/policy-family.ts';
+	import {
 		DEFENDER_FAMILY,
-		documentToDraft,
-		draftToDocument,
 		formatApiTarget,
 		policyLevelLabel,
 		policyLevelTone,
-		type DefenderPolicyDraft,
 		type PolicyNameResolvers
 	} from '#lib/console/policy.ts';
-	import DefenderPolicyForm from '#lib/console/policy/DefenderPolicyForm.svelte';
+	import PolicyFamilyForm from '#lib/console/policy/PolicyFamilyForm.svelte';
 	import PolicyPreviewPanel from '#lib/console/policy/PolicyPreviewPanel.svelte';
+	import UpdateWarnings from '#lib/console/policy/UpdateWarnings.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
+	import { WINDOWS_UPDATE_FAMILY } from '#lib/console/update-policy.ts';
+	import { NOT_YET } from '#lib/console/updates.ts';
 
 	type TabId = 'policies' | 'assignments' | 'tags' | 'global';
 
@@ -112,6 +121,7 @@
 
 	let ready = $state(false);
 	let activeTab = $state<TabId>('policies');
+	let family = $state<PolicyFamily>(DEFENDER_FAMILY);
 
 	// Tenant data
 	let policies = $state<PolicySummary[]>([]);
@@ -133,7 +143,7 @@
 	let selectedPolicy = $state<PolicyInfo | null>(null);
 	let loadingSelectedPolicy = $state(false);
 	let editPolicyName = $state('');
-	let editPolicyDraft = $state<DefenderPolicyDraft>(createEmptyDefenderDraft());
+	let editPolicyDraft = $state<FamilyDraft>(emptyFamilyDraft());
 	let editPolicyErrors = $state<Record<string, string>>({});
 	let editPolicyNameError = $state<string | null>(null);
 
@@ -141,7 +151,7 @@
 	let showCreatePolicy = $state(false);
 	let newPolicyName = $state('');
 	let newPolicyNameError = $state<string | null>(null);
-	let newPolicyDraft = $state<DefenderPolicyDraft>(createEmptyDefenderDraft());
+	let newPolicyDraft = $state<FamilyDraft>(emptyFamilyDraft());
 	let newPolicyErrors = $state<Record<string, string>>({});
 	let creatingPolicy = $state(false);
 
@@ -178,7 +188,7 @@
 	let globalPolicy = $state<GlobalPolicyInfo | null>(null);
 	let loadingGlobal = $state(false);
 	let globalError = $state<string | null>(null);
-	let globalDraft = $state<DefenderPolicyDraft>(createEmptyDefenderDraft());
+	let globalDraft = $state<FamilyDraft>(emptyFamilyDraft());
 	let globalDraftErrors = $state<Record<string, string>>({});
 	let globalPreview = $state<GlobalPolicyPreviewResponse | null>(null);
 	let globalPreviewDocument = $state<Record<string, unknown> | null>(null);
@@ -255,24 +265,55 @@
 		) {
 			activeTab = tabParam;
 		}
+		family = parsePolicyFamily(new URLSearchParams(window.location.search).get('family'));
 		void consoleStore.ensureLoaded({ forceCheck: true });
 	});
 
-	// Reload tenant data whenever the signed-in session or selected tenant changes.
+	const familyName = $derived(policyFamilyName(family));
+	const isBusy = $derived(
+		loadingTenantPreview ||
+			committingTenantPreview ||
+			creatingPolicy ||
+			loadingGlobalPreview ||
+			committingGlobalPreview
+	);
+
+	/** Shows the policies of the other family. What was loading or open for this one is dropped. */
+	function switchFamily(next: PolicyFamily) {
+		if (next === family || isBusy) return;
+		family = next;
+		globalLoadSeq += 1;
+		loadingGlobal = false;
+		clearGlobalState();
+	}
+
+	function clearGlobalState() {
+		globalPolicy = null;
+		globalDraft = emptyFamilyDraft();
+		globalDraftErrors = {};
+		globalPreview = null;
+		globalPreviewDocument = null;
+		globalPreviewStale = false;
+		globalPreviewConflict = null;
+		globalPreviewCommitError = null;
+		globalError = null;
+	}
+
+	// Reload tenant data whenever the signed-in session, the selected tenant or the family changes.
 	$effect(() => {
 		if (consoleStore.status !== 'signed_in') {
 			tenantLoadSeq += 1;
 			policyLoadSeq += 1;
 			globalLoadSeq += 1;
 			clearTenantState();
-			globalPolicy = null;
-			globalDraft = createEmptyDefenderDraft();
-			globalPreview = null;
-			globalPreviewDocument = null;
-			globalError = null;
+			clearGlobalState();
 			return;
 		}
 		const tenantId = selectedTenantId;
+		// `loadTenantPolicyWorkspace` reads it: name it here, so that this also runs without a tenant.
+		void family;
+		policyLoadSeq += 1;
+		loadingSelectedPolicy = false;
 		clearTenantState();
 		if (tenantId && canSeePolicies(consoleStore.session, tenantId)) {
 			void loadTenantPolicyWorkspace(tenantId);
@@ -282,7 +323,7 @@
 	// Load global policy when a super_admin opens the Global default tab.
 	$effect(() => {
 		if (consoleStore.status !== 'signed_in' || !canEditGlobal || effectiveTab !== 'global') return;
-		if (globalPolicy === null && !loadingGlobal) {
+		if (globalPolicy === null && !loadingGlobal && globalError === null) {
 			void loadGlobalPolicy();
 		}
 	});
@@ -298,13 +339,13 @@
 		devices = [];
 		selectedPolicy = null;
 		editPolicyName = '';
-		editPolicyDraft = createEmptyDefenderDraft();
+		editPolicyDraft = emptyFamilyDraft();
 		editPolicyErrors = {};
 		editPolicyNameError = null;
 		showCreatePolicy = false;
 		newPolicyName = '';
 		newPolicyNameError = null;
-		newPolicyDraft = createEmptyDefenderDraft();
+		newPolicyDraft = emptyFamilyDraft();
 		newPolicyErrors = {};
 		assignSiteId = '';
 		assignTagId = '';
@@ -335,8 +376,8 @@
 		tenantError = null;
 		try {
 			const [policyPage, assignPage, tagPage, sitePage, devicePage] = await Promise.all([
-				consoleStore.api.listPolicies(tenantId, { family: DEFENDER_FAMILY }),
-				consoleStore.api.listPolicyAssignments(tenantId, { family: DEFENDER_FAMILY }),
+				consoleStore.api.listPolicies(tenantId, { family }),
+				consoleStore.api.listPolicyAssignments(tenantId, { family }),
 				consoleStore.api.listTags(tenantId),
 				consoleStore.api.listSites(tenantId).catch(() => ({ items: [], next_cursor: null })),
 				consoleStore.api
@@ -402,7 +443,7 @@
 			if (seq !== policyLoadSeq || consoleStore.selectedTenantId !== tenantId) return;
 			selectedPolicy = info;
 			editPolicyName = info.name;
-			editPolicyDraft = documentToDraft(info.document);
+			editPolicyDraft = documentToFamilyDraft(family, info.document);
 			editPolicyErrors = {};
 			editPolicyNameError = null;
 		} catch (error) {
@@ -418,13 +459,14 @@
 
 	async function loadMorePolicies() {
 		const tenantId = selectedTenantId;
+		const wanted = family;
 		if (!tenantId || !policiesNextCursor) return;
 		try {
 			const page = await consoleStore.api.listPolicies(tenantId, {
-				family: DEFENDER_FAMILY,
+				family: wanted,
 				after: policiesNextCursor
 			});
-			if (consoleStore.selectedTenantId !== tenantId) return;
+			if (consoleStore.selectedTenantId !== tenantId || family !== wanted) return;
 			const seen = new Set(policies.map((p) => p.id));
 			policies = [...policies, ...page.items.filter((p) => !seen.has(p.id))];
 			policiesNextCursor = page.next_cursor;
@@ -438,13 +480,14 @@
 
 	async function loadMoreAssignments() {
 		const tenantId = selectedTenantId;
+		const wanted = family;
 		if (!tenantId || !assignmentsNextCursor) return;
 		try {
 			const page = await consoleStore.api.listPolicyAssignments(tenantId, {
-				family: DEFENDER_FAMILY,
+				family: wanted,
 				after: assignmentsNextCursor
 			});
-			if (consoleStore.selectedTenantId !== tenantId) return;
+			if (consoleStore.selectedTenantId !== tenantId || family !== wanted) return;
 			const seen = new Set(assignments.map((a) => a.id));
 			assignments = [...assignments, ...page.items.filter((a) => !seen.has(a.id))];
 			assignmentsNextCursor = page.next_cursor;
@@ -497,21 +540,21 @@
 
 		const nameErr = validateName(newPolicyName, 128, 'Policy name');
 		newPolicyNameError = nameErr;
-		const built = draftToDocument(newPolicyDraft);
+		const built = familyDraftToDocument(family, newPolicyDraft);
 		newPolicyErrors = built.ok ? {} : built.errors;
 		if (nameErr !== null || !built.ok) return;
 
 		creatingPolicy = true;
 		try {
 			const created = await consoleStore.api.createPolicy(tenantId, {
-				family: DEFENDER_FAMILY,
+				family,
 				name: newPolicyName.trim(),
 				document: built.document
 			});
 			if (consoleStore.selectedTenantId !== tenantId) return;
 			showCreatePolicy = false;
 			newPolicyName = '';
-			newPolicyDraft = createEmptyDefenderDraft();
+			newPolicyDraft = emptyFamilyDraft();
 			newPolicyErrors = {};
 			newPolicyNameError = null;
 			actionNotice = `Policy "${created.name}" (v${created.version}) created. Assign it to a cascade level to apply it.`;
@@ -524,6 +567,13 @@
 		} finally {
 			creatingPolicy = false;
 		}
+	}
+
+	/** PCs that a change does not reach for now (`MT-186`, item 8). */
+	function keptText(count: number): string {
+		return count === 0
+			? ''
+			: ` ${count} ${count === 1 ? 'keeps its' : 'keep their'} present policy for now: more is set there than a policy holds, or part of it cannot be read.`;
 	}
 
 	function buildPreviewRequest(action: PendingTenantAction): PolicyPreviewRequest {
@@ -575,7 +625,7 @@
 		if (!selectedPolicy || !canEditTenant) return;
 		const nameErr = validateName(editPolicyName, 128, 'Policy name');
 		editPolicyNameError = nameErr;
-		const built = draftToDocument(editPolicyDraft);
+		const built = familyDraftToDocument(family, editPolicyDraft);
 		editPolicyErrors = built.ok ? {} : built.errors;
 		if (nameErr !== null || !built.ok) return;
 
@@ -609,7 +659,7 @@
 		if (!canEditTenant) return;
 		const policy = policies.find((p) => p.id === assignPolicyId);
 		if (!policy) {
-			assignFormError = 'Create and select a Defender policy first.';
+			assignFormError = `Create and select a ${familyName} policy first.`;
 			return;
 		}
 		let target: ApiPolicyTarget;
@@ -765,7 +815,7 @@
 		if (pendingTenantAction.kind === 'update_policy' && selectedPolicy) {
 			const nameErr = validateName(editPolicyName, 128, 'Policy name');
 			editPolicyNameError = nameErr;
-			const built = draftToDocument(editPolicyDraft);
+			const built = familyDraftToDocument(family, editPolicyDraft);
 			editPolicyErrors = built.ok ? {} : built.errors;
 			if (nameErr !== null || !built.ok) return;
 			await runTenantPreview({
@@ -820,7 +870,7 @@
 				});
 				if (consoleStore.selectedTenantId !== tenantId) return;
 				dismissTenantPreview();
-				actionNotice = `Saved "${res.policy.name}" (v${res.policy.version}). Recompiled ${res.compiled_devices} active device(s); ${res.changed_devices} changed.`;
+				actionNotice = `Saved "${res.policy.name}" (v${res.policy.version}). Recompiled ${res.compiled_devices} active device(s); ${res.changed_devices} changed.${keptText(res.kept_devices)}`;
 				await loadTenantPolicyWorkspace(tenantId, res.policy.id);
 			} else if (action.kind === 'delete_policy') {
 				await consoleStore.api.deletePolicy(tenantId, action.policyId, {
@@ -843,7 +893,7 @@
 				});
 				if (consoleStore.selectedTenantId !== tenantId) return;
 				dismissTenantPreview();
-				actionNotice = `Assigned policy to ${formatApiTarget(res.assignment.target, nameResolvers)}. Recompiled ${res.compiled_devices} active device(s); ${res.changed_devices} changed.`;
+				actionNotice = `Assigned policy to ${formatApiTarget(res.assignment.target, nameResolvers)}. Recompiled ${res.compiled_devices} active device(s); ${res.changed_devices} changed.${keptText(res.kept_devices)}`;
 				await loadTenantPolicyWorkspace(tenantId);
 			} else if (action.kind === 'unassign_policy') {
 				await consoleStore.api.unassignPolicy(tenantId, action.assignmentId, {
@@ -864,7 +914,7 @@
 				if (consoleStore.selectedTenantId !== tenantId) return;
 				editingTagId = null;
 				dismissTenantPreview();
-				actionNotice = `Updated tag "${res.tag.name}" (priority ${res.tag.priority}). Recompiled ${res.compiled_devices} active device(s); ${res.changed_devices} changed.`;
+				actionNotice = `Updated tag "${res.tag.name}" (priority ${res.tag.priority}). Recompiled ${res.compiled_devices} active device(s); ${res.changed_devices} changed.${keptText(res.kept_devices)}`;
 				await loadTenantPolicyWorkspace(tenantId);
 			} else if (action.kind === 'delete_tag') {
 				await consoleStore.api.deleteTag(tenantId, action.tagId, {
@@ -899,17 +949,19 @@
 		loadingGlobal = true;
 		globalError = null;
 		try {
-			const info = await consoleStore.api.getGlobalPolicy(DEFENDER_FAMILY);
+			const info = await consoleStore.api.getGlobalPolicy(family);
 			if (seq !== globalLoadSeq) return;
 			globalPolicy = info;
-			globalDraft = documentToDraft(info.document);
+			globalDraft = documentToFamilyDraft(family, info.document);
 			globalDraftErrors = {};
 		} catch (error) {
 			if (error instanceof RequestCancelledError) return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
 			if (seq !== globalLoadSeq) return;
 			globalError =
-				error instanceof ConsoleApiError ? error.message : 'Could not load global Defender policy.';
+				error instanceof ConsoleApiError
+					? error.message
+					: `Could not load global ${familyName} policy.`;
 		} finally {
 			if (seq === globalLoadSeq) loadingGlobal = false;
 		}
@@ -923,13 +975,13 @@
 		globalPreviewCommitError = null;
 		actionNotice = null;
 
-		const built = draftToDocument(globalDraft);
+		const built = familyDraftToDocument(family, globalDraft);
 		globalDraftErrors = built.ok ? {} : built.errors;
 		if (!built.ok) return;
 
 		loadingGlobalPreview = true;
 		try {
-			const preview = await consoleStore.api.previewGlobalPolicy(DEFENDER_FAMILY, {
+			const preview = await consoleStore.api.previewGlobalPolicy(family, {
 				document: built.document
 			});
 			globalPreview = preview;
@@ -955,15 +1007,15 @@
 		globalPreviewCommitError = null;
 		actionNotice = null;
 		try {
-			const res = await consoleStore.api.updateGlobalPolicy(DEFENDER_FAMILY, {
+			const res = await consoleStore.api.updateGlobalPolicy(family, {
 				base_version: globalPreview.current_version,
 				document: globalPreviewDocument
 			});
 			globalPolicy = res.policy;
-			globalDraft = documentToDraft(res.policy.document);
+			globalDraft = documentToFamilyDraft(family, res.policy.document);
 			globalPreview = null;
 			globalPreviewDocument = null;
-			actionNotice = `Saved global Defender policy (v${res.policy.version}, platform global revision v${res.policy.global_policy_version}). Cross-tenant recompilation will update devices automatically.`;
+			actionNotice = `Saved global ${familyName} policy (v${res.policy.version}, platform global revision v${res.policy.global_policy_version}). Cross-tenant recompilation will update devices automatically.`;
 		} catch (error) {
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
 				return;
@@ -1004,14 +1056,29 @@
 	<ConsoleShell current="/policies">
 		<div class="heading-row">
 			<div>
-				<h1>Defender policies</h1>
+				<h1>{familyName} policies</h1>
 				<p class="text-muted">
 					Edit policy at each cascade level (global, tenant, site, ring, tag, device), manage tenant
 					tags, and preview every change with full provenance before saving.
 				</p>
 			</div>
-			{#if selectedTenantId && canViewTenant}
-				<div class="row-actions">
+			<div class="row-actions heading-controls">
+				{#if visibleTabs.length > 0}
+					<div class="field compact-select">
+						<label for="policy-family">Policy family</label>
+						<select
+							id="policy-family"
+							value={family}
+							disabled={isBusy}
+							onchange={(event) => switchFamily(parsePolicyFamily(event.currentTarget.value))}
+						>
+							{#each POLICY_FAMILIES as known (known.id)}
+								<option value={known.id}>{known.name}</option>
+							{/each}
+						</select>
+					</div>
+				{/if}
+				{#if selectedTenantId && canViewTenant}
 					<button
 						type="button"
 						class="button"
@@ -1020,9 +1087,16 @@
 					>
 						Refresh
 					</button>
-				</div>
-			{/if}
+				{/if}
+			</div>
 		</div>
+
+		{#if family === WINDOWS_UPDATE_FAMILY}
+			<div class="notice notice-warn" data-testid="updates-not-yet">
+				{NOT_YET} To approve, hold or decline a single update, open
+				<a href={resolve('/updates')}>Updates</a>.
+			</div>
+		{/if}
 
 		{#if isTenantArchived && effectiveTab !== 'global'}
 			<div class="notice notice-info" role="status">
@@ -1042,9 +1116,7 @@
 
 		{#if visibleTabs.length === 0}
 			<section class="panel">
-				<p class="text-muted">
-					Select a tenant from the top bar to view or manage Defender policies.
-				</p>
+				<p class="text-muted">Select a tenant from the top bar to view or manage policies.</p>
 			</section>
 		{:else}
 			<div class="tabs" role="tablist" aria-label="Policy sections">
@@ -1073,6 +1145,9 @@
 					confirmLabel={pendingTenantAction.confirmLabel}
 					destructive={pendingTenantAction.destructive}
 					{tenantPreview}
+					{family}
+					showsBoth={pendingTenantAction.kind === 'update_tag' ||
+						pendingTenantAction.kind === 'delete_tag'}
 					resolvers={nameResolvers}
 					stale={tenantPreviewStale}
 					conflictMessage={tenantPreviewConflict}
@@ -1096,7 +1171,7 @@
 					<section class="panel section-grid" aria-labelledby="tenant-policies-list-heading">
 						<div class="heading-row">
 							<div>
-								<h2 id="tenant-policies-list-heading">Tenant Defender policies</h2>
+								<h2 id="tenant-policies-list-heading">Tenant {familyName} policies</h2>
 								<p class="field-hint">
 									A policy document becomes active once assigned to a tenant, site, ring, tag, or
 									device slot in the Assignments tab.
@@ -1124,7 +1199,7 @@
 								novalidate
 								aria-labelledby="create-policy-heading"
 							>
-								<h3 id="create-policy-heading">Create Defender policy</h3>
+								<h3 id="create-policy-heading">Create {familyName} policy</h3>
 								<div class="field narrow-field">
 									<label for="new-policy-name">Policy name</label>
 									<input
@@ -1143,7 +1218,8 @@
 									{/if}
 								</div>
 
-								<DefenderPolicyForm
+								<PolicyFamilyForm
+									{family}
 									bind:draft={newPolicyDraft}
 									errors={newPolicyErrors}
 									disabled={creatingPolicy}
@@ -1172,7 +1248,7 @@
 							<p class="text-muted" role="status">Loading policies…</p>
 						{:else if policies.length === 0}
 							<p class="text-muted">
-								No custom Defender policies exist in this tenant yet. All devices currently inherit
+								No custom {familyName} policies exist in this tenant yet. All devices currently inherit
 								built-in floors and any global default policy.
 							</p>
 						{:else}
@@ -1242,7 +1318,8 @@
 										<span class="badge badge-info">v{selectedPolicy.version}</span>
 									</h2>
 									<p class="field-hint">
-										Policy ID <code>{selectedPolicy.id}</code> · {countDocumentOverrides(
+										Policy ID <code>{selectedPolicy.id}</code> · {countFamilyOverrides(
+											family,
 											selectedPolicy.document
 										)} configured override(s) · Tenant revision
 										<code>r{selectedPolicy.tenant_revision}</code>
@@ -1261,6 +1338,12 @@
 									</div>
 								{/if}
 							</div>
+
+							<UpdateWarnings
+								warnings={selectedPolicy.warnings}
+								title="What to know about this policy as it is saved:"
+								testId="selected-policy-warnings"
+							/>
 
 							{#if selectedPolicyAssignments.length > 0}
 								<div class="notice notice-info">
@@ -1285,7 +1368,7 @@
 										id="edit-policy-name"
 										type="text"
 										maxlength="128"
-										disabled={!canEditTenant}
+										disabled={!canEditTenant || loadingTenantPreview}
 										aria-invalid={editPolicyNameError ? 'true' : undefined}
 										aria-describedby={editPolicyNameError ? 'edit-policy-name-error' : undefined}
 										bind:value={editPolicyName}
@@ -1302,10 +1385,11 @@
 									{/if}
 								</div>
 
-								<DefenderPolicyForm
+								<PolicyFamilyForm
+									{family}
 									bind:draft={editPolicyDraft}
 									errors={editPolicyErrors}
-									disabled={!canEditTenant}
+									disabled={!canEditTenant || loadingTenantPreview}
 									idPrefix="edit-policy"
 									onchange={() => {
 										if (pendingTenantAction?.kind === 'update_policy') {
@@ -1345,7 +1429,7 @@
 								<p class="field-hint">
 									Cascade order: Built-in &rarr; Global &rarr; Tenant &rarr; Site &rarr; Ring &rarr;
 									Tags (ascending priority) &rarr; Device (MT-50, MT-52). Each target holds at most
-									one Defender policy (MT-51).
+									one {familyName} policy (MT-51).
 								</p>
 							</div>
 
@@ -1382,9 +1466,9 @@
 									<div class="field">
 										<label for="assign-ring-target">Target ring</label>
 										<select id="assign-ring-target" bind:value={assignRing}>
-											<option value="canary">Canary (+0 days)</option>
-											<option value="standard">Standard (+7 days)</option>
-											<option value="critical">Critical (+14 days)</option>
+											<option value="canary">Canary</option>
+											<option value="standard">Standard</option>
+											<option value="critical">Critical</option>
 										</select>
 									</div>
 								{:else if assignLevel === 'tag'}
@@ -1462,7 +1546,7 @@
 						</div>
 
 						{#if filteredAssignments.length === 0}
-							<p class="text-muted">No Defender policy assignments match the current filter.</p>
+							<p class="text-muted">No {familyName} policy assignments match the current filter.</p>
 						{:else}
 							<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 							<div
@@ -1734,7 +1818,8 @@
 
 					{#if globalPreview}
 						<PolicyPreviewPanel
-							actionTitle="Save global Defender default policy"
+							actionTitle={`Save global ${familyName} default policy`}
+							{family}
 							confirmLabel="Confirm & save global policy"
 							{globalPreview}
 							stale={globalPreviewStale}
@@ -1757,7 +1842,7 @@
 					<section class="panel section-grid" aria-labelledby="global-policy-heading">
 						<div class="heading-row">
 							<div>
-								<h2 id="global-policy-heading">Global default Defender policy</h2>
+								<h2 id="global-policy-heading">Global default {familyName} policy</h2>
 								<p class="text-muted">
 									Applies to every device across every tenant above built-in floors (MT-50). Changes
 									are judged setting-by-setting for weakening (MT-63) and recompiled asynchronously
@@ -1775,7 +1860,7 @@
 						</div>
 
 						{#if loadingGlobal && !globalPolicy}
-							<p class="text-muted" role="status">Loading global Defender policy…</p>
+							<p class="text-muted" role="status">Loading global {familyName} policy…</p>
 						{:else if globalPolicy}
 							<dl class="kv-grid">
 								<div class="kv-item">
@@ -1800,8 +1885,14 @@
 								</div>
 							</dl>
 
+							<UpdateWarnings
+								warnings={globalPolicy.warnings}
+								title="What to know about the global policy as it is saved:"
+							/>
+
 							<form class="section-grid" onsubmit={handlePreviewGlobal} novalidate>
-								<DefenderPolicyForm
+								<PolicyFamilyForm
+									{family}
 									bind:draft={globalDraft}
 									errors={globalDraftErrors}
 									disabled={loadingGlobalPreview || committingGlobalPreview}
@@ -1885,6 +1976,10 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.5rem;
+	}
+
+	.heading-controls {
+		align-items: end;
 	}
 
 	.narrow-field {
