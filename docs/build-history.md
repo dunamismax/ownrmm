@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (deployed `e6391b2`)
+
+**2026-12-25 · Tracks O, S · Deployed `ownrmm-server` `a347c6d` with migrations `0028` to `0030`, and the public site `530c911`.** They replaced `6c0b2d5` and `56a93f2`.
+
+- Live now: decisions about Windows updates with their page in the console (`P3.2b`), and rollouts of the agent (`P4.5d1`), which only the API shows so far. The server holds no release key, so nothing can be rolled out. The site no longer announces a signed installer. Its files are those of `a347c6d`; its script takes only the newest commit of `main`. [The runbook](../deploy/README.md#upgrade-candidate-and-fencing-flow) has the record.
+- Checked: the health page, 30 migrations, `lz4` for compiled policies, 3 audit chains without a break, the console with its Updates page and the new routes through the proxy, 40 release requests in a row, and the first frame on the agent channel. No error in the log and no restart. All 22 names on the host answer as before, and the backup's coverage check finds no gap.
+- The CI run of `a347c6d` was red in one job, for a timing test of the agent on Windows (**Background run**). The deploy brings no agent.
+- The owner signed in to the live console on 2026-12-25 and says that it works. **Not seen live:** an agent that reconnects, because the four lab PCs have been offline since 2026-12-16, so nobody has seen the Updates page with data there. Tests prove both.
+- Raised no question. **Next:** `P3.2b5`.
+
 ## `P3.4` closed on 2026-12-25
 
 - [x] **P3.4 · Rest between two attempts to end a job** · Track A · Depends on: P3.2b5 (closed)

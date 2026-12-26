@@ -152,6 +152,14 @@ Built and rehearsed on disposable PostgreSQL 18 clusters (`P1.9c`, `deploy/rehea
   - Through Caddy: the answers of the last deploy again, the console's `/updates` `200`, and `agent-releases`, `agent-rollouts` and `update-decisions/global` `401` without a session. For the first frame of the channel a probe has to name the subprotocol `ownrmm.agent.v1`, and the frame's kind is in the member `t`.
   - All 22 names on the host answered as before, Caddy and PostgreSQL were not restarted, and `bin/coverage` passes.
   - The owner signed in to the console the same day and says that it works. Not seen: an agent that reconnects.
+- **Deploy of 2026-12-26 (`a347c6d` -> `e6391b2`, migration `0031`):**
+  - **The way back to `a347c6d` is open only as long as no job of the kind `install_updates` exists.** `0031` adds that kind and lifts `NOT NULL` from what only a script has, and an older server cannot read a job without a script. None can come about before an agent ships that announces the feature. Look before going back: `SELECT count(*) FROM app.jobs WHERE kind = 'install_updates'`.
+  - Before it: the live version's own server tests ran against the new schema (522 passed, 0 failed). Of its 301 database tests one failed, `tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_readiness`, which counts the migrations. `rehearse-upgrade.sh` passed from the real `a347c6d`. No rollout existed, so nothing was paused.
+  - The cutover ran at 00:57 UTC and took about a second: dump and audit anchor (3 chains, 0 broken), migration, candidate and switch. Unit and Caddy fragment were unchanged, so Caddy was not reloaded.
+  - After it: 31 migrations applied, 6 jobs, all of the kind `script`, both listeners, `audit verify` 0 broken, no restart and no error in the log. `releases_off` is the one warning, as before.
+  - Through Caddy: the answers of the last deploy again, the console's `/updates` and `/rollouts` `200`, and `POST .../devices/{device_id}/updates/install` `401` without a session. The console answers `200` for an unknown address too, so look for the page's file in the release (`build/rollouts.html`).
+  - All 22 names on the host answered as before, Caddy and PostgreSQL were not restarted, and `bin/coverage` passes.
+  - Not seen: an agent that reconnects, and an operator on the new pages.
 
 ## First-time private owner bootstrap (`P1.9d`)
 
