@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P3.2c`)
+
+**2026-12-26 · Track A · Check both sides of a notice change (`P3.2c`, WU-89, WU-91, WU-133, WU-134).**
+
+- Two tests now hold the simulated PC until they have checked what the agent knows before the thread looks. The agent is unchanged.
+- One test shows a notice and checks that its replacement waits for the first process to leave. The other checks that the update hold ends after the thread finds nobody or one person who is away.
+- Evidence: Letting the thread finish its look first reproduced both failures on `995e257` in the simulator. With the correction, both tests and five related checks passed on macOS.
+- Remaining: Check the Linux and Windows Rust jobs on the correction. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.6`)
 
 **2026-12-26 · Track O · Keep the signing tool's target check open for 1.0 (`P4.6`, Q-244).**
