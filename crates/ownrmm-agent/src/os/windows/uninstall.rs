@@ -299,6 +299,10 @@ pub fn run_local_uninstall(
 
     // Always stop & delete the SCM service regardless of whether the server was reachable (`PR-185.7`).
     uninstall_service(service_name)?;
+    // After the service, which could take it again (`WU-162`). What stays, the scheduled task removes.
+    if service_name == crate::DEFAULT_SERVICE_NAME {
+        let _ = super::hold::release_for_good();
+    }
     Ok(report_status)
 }
 
@@ -490,6 +494,11 @@ pub fn begin_windows_remote_uninstall(
     let _ = keys.erase_seed(KeySlot::Active);
     let _ = keys.erase_seed(KeySlot::Pending);
     let _ = keys.erase_policy_record();
+
+    // After the keys, because it can take a while. This process ends right after this, and takes no hold any more (`WU-162`).
+    if service_name == Some(crate::DEFAULT_SERVICE_NAME) {
+        let _ = super::hold::release_for_good();
+    }
 
     // The disk may be full. Without the mark the cleanup deletes nothing, so what would look like a living device goes
     // here. A folder and a program without a service stay (`PK-19`).

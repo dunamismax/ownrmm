@@ -191,7 +191,7 @@ pub use update_decisions::{
     TargetedDecision, UPDATE_DECISIONS_PAGE, UPDATE_DECISIONS_PER_TENANT, UPDATE_EXCEPTIONS_PER_TENANT,
     UpdateException,
 };
-pub use update_offers::{DeviceOffers, OfferCursor, OfferPage, Offers, TenantOffer};
+pub use update_offers::{DeviceContact, DeviceOffers, HoldRow, OfferCursor, OfferPage, Offers, TenantOffer};
 pub use updates::{CommitUpdateStatusOutcome, DeviceUpdate, UpdateNews, UpdateOutcome};
 pub use withdrawal::{OwedCancel, WithdrawnJobs};
 

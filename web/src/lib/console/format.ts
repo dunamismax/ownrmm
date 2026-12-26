@@ -57,6 +57,15 @@ export function formatTime(ms: number): string {
 	return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+/** A day in the browser's own time, written so that no one can mistake the month for the day. */
+export function formatDay(ms: number): string {
+	return new Date(ms).toLocaleDateString(undefined, {
+		day: 'numeric',
+		month: 'long',
+		year: 'numeric'
+	});
+}
+
 export function formatUtcDate(ms: number | null | undefined): string {
 	if (ms === null || ms === undefined) return '—';
 	const date = new Date(ms);

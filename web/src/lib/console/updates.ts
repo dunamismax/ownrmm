@@ -18,10 +18,11 @@ import type {
 	UpdateDecisionInfo,
 	UpdateDecisionKind,
 	UpdateDecisionPreviewResponse,
-	UpdateOuterEffect
+	UpdateOuterEffect,
+	WindowsHoldInfo
 } from '#lib/api/types.ts';
 import type { ConsoleApiError } from './api.ts';
-import { formatDateTime, formatUtcDate, shortId, type BadgeTone } from './format.ts';
+import { formatDateTime, formatDay, formatUtcDate, shortId, type BadgeTone } from './format.ts';
 import { policyLevelLabel } from './policy.ts';
 import { CLASSIFICATIONS, updateSettingLabel } from './update-policy.ts';
 
@@ -69,6 +70,116 @@ export function reasonError(text: string): string | null {
 	});
 	return hasControl ? 'Write it on one line.' : null;
 }
+
+// -------------------------------------------------------------------- Windows' own updating (`WU-169`)
+
+/** What brings the hold back, wherever it is said that it has gone (`WU-165`). */
+const BACK_AGAIN =
+	'OwnRMM goes on installing as the policy says. The hold comes back once OwnRMM has installed an update successfully on this PC. A new policy or a new connection does not bring it back.';
+
+/** What Windows does by itself once nobody holds it. */
+const BY_ITSELF =
+	'Windows then installs updates by itself, also held and declined ones, and may restart the PC';
+
+/** Why the days count, and what to do about it. */
+function countingText(reason: string | null): string {
+	return reason === 'no_complete_scan'
+		? 'For weeks no search for updates on it has been complete. Look at its last search below.'
+		: 'For weeks an update has been missing on it that OwnRMM has not installed. Look at the list below: is it held or declined, does it need a person, or is there no maintenance window that it can use?';
+}
+
+function goneText(reason: string | null): string {
+	switch (reason) {
+		case 'limit':
+			return 'OwnRMM had installed nothing on it for 45 days.';
+		case 'removed':
+			return 'Somebody or something on the PC took it away, such as a changed setting, a deleted task or a clock that was set ahead.';
+		default:
+			return 'The agent could no longer read its own note about it.';
+	}
+}
+
+/** The hold is against what Windows does on its own (`WU-16`). */
+const ASKED_FOR =
+	'Whoever uses this PC can still install updates from Windows’ Settings (“Check for updates”), also held and declined ones, and Windows may then restart the PC.';
+
+/** Who keeps Windows on this PC up to date, for its Updates tab. A day is a day in the browser's own time. */
+export function holdText(hold: WindowsHoldInfo): { tone: BadgeTone; label: string; text: string } {
+	const day = hold.at_ms === null ? 'a day that is not known' : formatDay(hold.at_ms);
+	switch (hold.state) {
+		case 'none':
+			return {
+				tone: 'neutral',
+				label: 'Windows updates itself',
+				text: 'OwnRMM does not hold it. Windows installs and restarts as it is set up on this PC.'
+			};
+		case 'held':
+			return {
+				tone: 'ok',
+				label: 'Held by OwnRMM',
+				text: `Windows does not install or restart by itself. OwnRMM does, as the policy says. ${ASKED_FOR}`
+			};
+		case 'ending':
+			return {
+				tone: 'warn',
+				label: `Held by OwnRMM until ${day}`,
+				text: `${countingText(hold.reason)} If that does not change, this PC goes back to Windows’ own updating on ${day}. ${BY_ITSELF}.`
+			};
+		case 'gone':
+			// Nothing could show which values were OwnRMM's own, so one can still be there.
+			if (hold.reason === 'record_lost')
+				return {
+					tone: 'critical',
+					label: 'Look at this PC',
+					text: `Since ${day} OwnRMM no longer holds Windows’ own updating here. ${goneText(hold.reason)} Windows may install updates by itself now, and restart the PC. If the policy value AUOptions is still 2 on it, Windows only tells people about updates: delete it then, unless somebody else has set it. ${BACK_AGAIN}`
+				};
+			return {
+				tone: 'critical',
+				label: 'Windows may restart this PC by itself',
+				text: `Since ${day} OwnRMM no longer holds Windows’ own updating here. ${goneText(hold.reason)} Windows may install updates by itself now, also held and declined ones, and restart the PC. ${BACK_AGAIN}`
+			};
+		case 'unheard':
+			return {
+				tone: 'warn',
+				label: 'Not heard from',
+				text: `When this PC was last heard from, OwnRMM held Windows’ own updating on it until ${day}. If it has been running since, also without its agent, the hold ends then, unless OwnRMM has installed an update on it meanwhile. ${BY_ITSELF}. A time in which it is switched off counts as a day at most.`
+			};
+		case 'overdue':
+			return {
+				tone: 'critical',
+				label: 'Windows may restart this PC by itself',
+				text: `By what this PC last said, OwnRMM’s hold on Windows’ own updating ended on ${day}. The PC has not said so itself, so its agent may be stuck or gone. Windows may install updates by itself, also held and declined ones, and restart the PC.`
+			};
+		// A server that is newer than this page can say more.
+		default:
+			return {
+				tone: 'warn',
+				label: 'Not known',
+				text: 'This page does not know what the server says about Windows’ own updating on this PC. Load it again.'
+			};
+	}
+}
+
+/** The same in a few words, for a list of PCs. */
+export function holdLine(hold: WindowsHoldInfo): string {
+	const day = hold.at_ms === null ? 'a day that is not known' : formatDay(hold.at_ms);
+	switch (hold.state) {
+		case 'gone':
+			return `Windows may restart it by itself since ${day}. ${goneText(hold.reason)}`;
+		case 'ending':
+			return `Goes back to Windows on ${day}: ${hold.reason === 'no_complete_scan' ? 'no search for updates has been complete' : 'an update is missing that OwnRMM has not installed'}.`;
+		case 'unheard':
+			return `Not heard from. If it has been running since, it goes back to Windows on ${day}.`;
+		case 'overdue':
+			return `Windows may restart it by itself since ${day}. The PC has not said so itself: its agent may be stuck or gone.`;
+		default:
+			return '';
+	}
+}
+
+/** Said before an update is held or declined (`WU-169`, item 4). */
+export const HOLD_WARNING =
+	'A PC on which nothing else is missing goes back to Windows’ own updating after 45 days in which OwnRMM installed nothing. Windows then installs just this update by itself, and may restart the PC for it.';
 
 // ------------------------------------------------------------------------------------------ words
 

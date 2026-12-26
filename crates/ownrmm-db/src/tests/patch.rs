@@ -63,6 +63,7 @@ fn report(n: u32, sequence: u64) -> PatchReport {
         manager: UpdateManager::None,
         source: source(),
         automatic_updates: AutomaticUpdates::Left,
+        hold: None,
         blocked: None,
         unknown_settings: Vec::new(),
         attempt: None,
@@ -503,6 +504,60 @@ fn mt_188_an_update_that_cannot_be_read_hides_no_other() {
         let _ = admin.close().await;
         // The first cannot be read either, because its decision is one of its members.
         assert_eq!(pages().await.len(), 3);
+        world.stop().await;
+    });
+}
+
+/// `MT-250`: who goes back to Windows' own updating: those whose hold ends or has gone, and those that held it and were not
+/// heard from. Nobody else, no other tenant's, and none that this server cannot read.
+#[test]
+fn mt_250_the_devices_whose_hold_ends_has_gone_or_was_not_heard_of() {
+    const DAY: u64 = 86_400_000;
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        let held =
+            |at_ms| HoldReport { state: HoldState::Held, ends: Some((at_ms, HoldWait::UpdateMissing)), gone: None };
+        let gone = Some((HoldGone::Limit, at(T0)));
+        let mut admin = world.database.connect_as_superuser(true).await;
+        let device = format!("devices SET last_seen_at = 'epoch'::timestamptz + {T0} * interval '1 millisecond'");
+        let device = format!("UPDATE app.{device} WHERE id = '{}'", world.device);
+        super::must(&mut admin, &device).await;
+        let cases = [
+            (None, T0 + DAY, false),
+            (Some(HoldReport { state: HoldState::None, ends: None, gone: None }), T0 + DAY, false),
+            (Some(held(T0 + DAY + 1)), T0 + DAY, false),
+            (Some(held(T0 + DAY)), T0 + DAY, true),
+            (Some(held(T0)), T0 + DAY, true),
+            (Some(HoldReport { state: HoldState::Gone, gone, ends: None }), 0, true),
+        ];
+        for (n, (hold, until, is_named)) in (1_u32..).zip(cases) {
+            let mut told = report(n, u64::from(n));
+            told.hold = hold;
+            if hold.is_some_and(|hold| hold.state == HoldState::Held) {
+                told.automatic_updates = AutomaticUpdates::Held;
+            }
+            assert_eq!(world.send(&told, T0 + u64::from(n)).await, ACCEPTED);
+            let mut tx = world.scope.begin_read(&world.db).await.expect("begin");
+            let found = tx.devices_with_ending_hold(until).await.expect("read");
+            assert_eq!(found.len(), usize::from(is_named), "{hold:?}");
+            if let Some(row) = found.first() {
+                assert_eq!((&row.device_id, row.contact.last_seen_ms), (&world.device, Some(T0)));
+                assert_eq!(row.hold, hold.map(|hold| (hold, InventoryTimeSource::ServerEstimate)));
+                assert_eq!((row.collected_ms, row.received_ms), (T0, T0 + u64::from(n)));
+            }
+        }
+        let read = async || {
+            let mut tx = world.scope.begin_read(&world.db).await.expect("begin");
+            tx.devices_with_ending_hold(0).await.expect("read")
+        };
+        let of = format!("device_id = '{}'", world.device);
+        let later = "report = jsonb_set(report, '{hold,reason}', '\"later\"')";
+        super::must(&mut admin, &format!("UPDATE app.device_patch_reports SET {later} WHERE {of}")).await;
+        assert_eq!(read().await.first().map(|row| row.hold), Some(None), "a word of a newer server");
+        let removed = format!("UPDATE app.devices SET agent_removed_at = now() WHERE id = '{}'", world.device);
+        super::must(&mut admin, &removed).await;
+        assert!(read().await.is_empty());
+        let _ = admin.close().await;
         world.stop().await;
     });
 }

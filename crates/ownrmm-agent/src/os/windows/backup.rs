@@ -169,13 +169,13 @@ fn open_folder(path: &Path) -> Opened {
 }
 
 /// Whether `SYSTEM` or Administrators own a folder or a file (`BK-3`).
-fn is_the_machines(folder: &OwnedHandle) -> bool {
+pub(super) fn is_the_machines(handle: HANDLE) -> bool {
     let mut owner: PSID = ptr::null_mut();
     let mut raw: PSECURITY_DESCRIPTOR = ptr::null_mut();
-    // SAFETY: `folder` is open with `READ_CONTROL`, and what the call allocates is freed by `OwnedLocalAlloc`.
+    // SAFETY: the caller has `handle` open with `READ_CONTROL`, and what the call allocates is freed by `OwnedLocalAlloc`.
     let code = unsafe {
         GetSecurityInfo(
-            folder.raw(),
+            handle,
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
             &mut owner,
@@ -222,7 +222,7 @@ impl Folder for DataFolder {
         if unsafe { GetFileType(handle.raw()) } != FILE_TYPE_DISK {
             return Err(BackupUnknown::Unavailable);
         }
-        if has_other_names(&handle) || (self.of_the_machine && !is_the_machines(&handle)) {
+        if has_other_names(&handle) || (self.of_the_machine && !is_the_machines(handle.raw())) {
             return Err(BackupUnknown::UntrustedPlace);
         }
         let raw = handle.raw();
@@ -243,7 +243,7 @@ fn found(place: BackupPlace, parent: &Path) -> Result<Option<FoundFolder>, Backu
         match open_in(&parent_folder, DATA_FOLDER, FOLDER_ACCESS, FILE_DIRECTORY_FILE) {
             Opened::There(folder) => {
                 let of_the_machine = matches!(place, BackupPlace::ProgramData | BackupPlace::SystemProfile);
-                if of_the_machine && !is_the_machines(&folder) {
+                if of_the_machine && !is_the_machines(folder.raw()) {
                     Err(BackupUnknown::UntrustedPlace)
                 } else {
                     Ok(Box::new(DataFolder { folder, of_the_machine }))
@@ -443,7 +443,7 @@ mod tests {
         let Opened::There(system) = open_folder(Path::new(r"C:\Windows\System32\config")) else { panic!("System32") };
         // TrustedInstaller owns the most of Windows, and is neither of the two.
         let Opened::There(windows) = open_folder(Path::new(r"C:\Windows")) else { panic!("Windows") };
-        assert!(!is_the_machines(&windows));
+        assert!(!is_the_machines(windows.raw()));
         drop(system);
         let scratch = Scratch::new("owner");
         let owner = |sid: &str| {

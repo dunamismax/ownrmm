@@ -831,6 +831,8 @@ fn finish_removal(user_sid: &str, version: Version) -> Result<(), Stopped> {
         .and_then(Path::parent)
         .map_or(Ok(()), |program| clear_update(&program.join(PROGRAM_FILE), Some(DEFAULT_SERVICE_NAME)));
     let erased = erase_state(user_sid, version);
+    // Windows updates this PC by itself again (`WU-162`). What cannot be taken back now, its scheduled task does later.
+    let _ = super::hold::release_for_good();
     // Windows Installer leaves files that were held open once. They may be free by now. Not this program: it runs. What is
     // held open longer goes at the next restart, and msiexec says so (PK-21).
     if let Some(program) = exe.parent().and_then(Path::parent)

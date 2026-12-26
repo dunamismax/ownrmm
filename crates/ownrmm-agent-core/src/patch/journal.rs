@@ -887,6 +887,14 @@ impl Journal {
         self.entries.values().any(|entry| entry.outcome.identity == *identity && entry.outcome.state.is_open())
     }
 
+    /// Whether an install of OwnRMM's own of this revision has no final result yet (`WU-164`).
+    pub fn has_open_own_install(&self, identity: &UpdateIdentity) -> bool {
+        let ours = |entry: &Entry| entry.outcome.operation == OutcomeOperation::Install;
+        self.entries
+            .values()
+            .any(|entry| ours(entry) && entry.outcome.identity == *identity && entry.outcome.state.is_open())
+    }
+
     /// Whether the machine waits for a restart of its own accord in this boot because of an install of ours (`WU-74`).
     pub fn waits_for_restart(&self) -> bool {
         let ours = |entry: &Entry| entry.outcome.operation == OutcomeOperation::Install;

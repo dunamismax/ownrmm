@@ -151,7 +151,8 @@ import type {
 	WithdrawGlobalUpdateDecisionRequest,
 	WithdrawnSignatures,
 	WithdrawSignaturesRequest,
-	WithdrawUpdateDecisionRequest
+	WithdrawUpdateDecisionRequest,
+	WindowsHoldResponse
 } from '#lib/api/types.ts';
 
 /**
@@ -1634,6 +1635,16 @@ export class ApiClient {
 		return this.#send({
 			method: 'GET',
 			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/updates${buildQuery({ after })}`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** The PCs that go back to Windows' own updating, or have (`MT-250`). */
+	getWindowsHolds(tenantId: string): Promise<WindowsHoldResponse> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/updates/hold`,
 			authenticated: true,
 			tenantScoped: true
 		});

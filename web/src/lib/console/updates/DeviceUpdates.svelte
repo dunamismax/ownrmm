@@ -17,6 +17,7 @@
 		causeText,
 		classificationLabel,
 		evidenceText,
+		holdText,
 		hresultText,
 		incompleteText,
 		kbList,
@@ -287,6 +288,21 @@
 		{:else if answer.received_ms === null}
 			<p class="text-muted">This PC has not reported anything about Windows updates yet.</p>
 		{:else}
+			{#if answer.hold}
+				{const hold = $derived(holdText(answer.hold))}
+				{const isAlarm = $derived(hold.tone === 'critical' || hold.tone === 'warn')}
+				<div
+					class={isAlarm ? `notice notice-${hold.tone}` : 'stack'}
+					data-testid="windows-hold"
+					data-state={answer.hold.state}
+				>
+					<p>
+						Windows’ own updating:
+						<span class={badgeClass(hold.tone)}>{hold.label}</span>
+					</p>
+					<p class={isAlarm ? undefined : 'field-hint'}>{hold.text}</p>
+				</div>
+			{/if}
 			<dl class="kv-grid">
 				<div class="kv-item">
 					<dt class="kv-label">Last report</dt>

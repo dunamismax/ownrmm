@@ -928,6 +928,34 @@ fn pr_112_a_device_that_leaves_drops_the_request() {
 }
 
 #[test]
+fn wu_16_a_revoked_agent_gives_windows_its_updating_back_before_it_waits_for_its_next_try() {
+    let mut pc = Pc::new(&[]);
+    pc.windows.0.lock().expect("machine").hold = Some(crate::sim::SimulatedHoldStore {
+        group_policy: Some(BTreeMap::new()),
+        ..crate::sim::SimulatedHoldStore::default()
+    });
+    let policy = pc.policy_of(super::patch_plan::enforcing_document(), Vec::new());
+    pc.session(vec![policy]);
+    let is_held = |pc: &Pc| {
+        let machine = pc.windows.0.lock().expect("machine");
+        machine.hold.as_ref().is_some_and(crate::sim::SimulatedHoldStore::holds_windows)
+    };
+    assert!(is_held(&pc));
+    // The wait after this close is an hour, in parts. The agent ends after two of them: a moment for the look, and one until
+    // the policy of another family is due.
+    let gone = IdleAction::Recv(ScriptedRecv::Closed { code: Some(4403), reason: String::new() });
+    pc.machine.driver.total_waited_ms = 0;
+    pc.machine.driver.stops_after_waits = Some(2);
+    pc.session_then(Vec::new(), vec![gone]);
+    let waited_ms = pc.machine.driver.total_waited_ms;
+    assert!(waited_ms < 15 * 60_000, "{waited_ms} ms: nobody woke for the look");
+    assert!(!is_held(&pc));
+    let machine = pc.windows.0.lock().expect("machine");
+    let store = machine.hold.as_ref().expect("a store");
+    assert!(store.values.is_empty() && store.net.is_none());
+}
+
+#[test]
 fn pr_154_any_error_but_not_allowed_lets_it_ask_again() {
     let mut pc = Pc::new(&[1]);
     let frame = pc.asks(1, &[who(1, 1)]);

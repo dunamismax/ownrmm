@@ -2076,7 +2076,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 161] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 162] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2136,6 +2136,7 @@ mod integration {
                 (Verb::Post, "/api/v1/policies/global/{family}/preview"),
                 (Verb::Put, "/api/v1/policies/global/{family}"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/updates"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/updates/hold"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/updates"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/updates/install"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/restart"),
@@ -5065,7 +5066,7 @@ mod integration {
             ))
             .await;
 
-            // 7b. Decisions on Windows updates and exceptions (`P3.2b3`: 12 routes).
+            // 7b. Decisions on Windows updates and exceptions (`P3.2b3`: 12 routes, `P3.2d4`: one).
             Box::pin(walk_update_routes(
                 world,
                 &cast,
@@ -6582,6 +6583,7 @@ mod integration {
                 // --- What is only read.
                 for (tenant_wide, path) in [
                     (true, "updates"),
+                    (true, "updates/hold"),
                     (true, "devices/{device_id}/updates"),
                     (true, "update-decisions"),
                     (true, "update-exceptions"),

@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import type {
 	OfferedUpdateInfo,
 	UpdateDecisionEffect,
-	UpdateDecisionInfo
+	UpdateDecisionInfo,
+	WindowsHoldInfo
 } from '#lib/api/types.ts';
 import { ConsoleApiError } from './api.ts';
 import {
@@ -11,6 +12,9 @@ import {
 	coversUpdate,
 	decisionsAbout,
 	evidenceText,
+	HOLD_WARNING,
+	holdLine,
+	holdText,
 	hresultText,
 	kbList,
 	keyLabel,
@@ -252,5 +256,73 @@ describe('a preview (WU-95, WU-125)', () => {
 			expect(makeTarget(level, '')).toBeNull();
 			expect(makeTarget(level, UPDATE_ID)).not.toBeNull();
 		}
+	});
+});
+
+describe("Windows' own updating (WU-169)", () => {
+	const at_ms = new Date(2027, 1, 9, 12).getTime();
+	const day = /February|2027/;
+	const hold = (
+		state: WindowsHoldInfo['state'],
+		reason: string | null = null
+	): WindowsHoldInfo => ({
+		state,
+		reason,
+		at_ms: state === 'none' || state === 'held' ? null : at_ms
+	});
+
+	it('says plainly that Windows may restart the PC now, since when, why, and what brings the hold back', () => {
+		for (const [reason, why] of [
+			['limit', 'installed nothing on it for 45 days'],
+			['removed', 'took it away'],
+			['a_later_word', 'no longer read']
+		] as const) {
+			const { tone, label, text } = holdText(hold('gone', reason));
+			expect(tone).toBe('critical');
+			expect(label).toBe('Windows may restart this PC by itself');
+			expect(text).toMatch(day);
+			expect(text).toContain(why);
+			expect(text).toContain('once OwnRMM has installed an update successfully on this PC');
+			expect(text).toContain('A new policy or a new connection does not bring it back');
+			expect(holdLine(hold('gone', reason))).toMatch(day);
+		}
+	});
+
+	it('warns before that, with the day and the reason', () => {
+		const missing = holdText(hold('ending', 'update_missing'));
+		expect(missing.tone).toBe('warn');
+		expect(missing.label).toMatch(day);
+		expect(missing.text).toContain('held or declined');
+		expect(missing.text).toContain('may restart the PC');
+		expect(holdText(hold('ending', 'no_complete_scan')).text).toContain('no search for updates');
+		expect(holdLine(hold('ending', 'no_complete_scan'))).toContain('no search');
+		const unheard = holdText(hold('unheard'));
+		expect(unheard.text).toContain('also without its agent');
+		expect(unheard.tone).toBe('warn');
+		const overdue = holdText(hold('overdue'));
+		expect(overdue.tone).toBe('critical');
+		expect(overdue.text).toContain('has not said so itself');
+		expect(holdLine(hold('overdue'))).toMatch(day);
+		// Nobody knows whose values are left there.
+		expect(holdText(hold('gone', 'record_lost')).text).toContain('AUOptions');
+	});
+
+	it('does not break on a word of a newer server', () => {
+		const later = holdText(hold('a_later_state' as WindowsHoldInfo['state']));
+		expect(later.label).toBe('Not known');
+	});
+
+	it('is quiet while nothing is near', () => {
+		// The hold is against Windows itself, and not against a person who asks for updates.
+		expect(holdText(hold('held')).text).toContain('Check for updates');
+		expect(holdText(hold('held')).tone).toBe('ok');
+		expect(holdText(hold('none')).tone).toBe('neutral');
+		expect(holdLine(hold('held'))).toBe('');
+	});
+
+	it('says before a hold or a decline what Windows does after 45 days', () => {
+		expect(HOLD_WARNING).toContain('45 days');
+		expect(HOLD_WARNING).toContain('just this update');
+		expect(HOLD_WARNING).toContain('may restart');
 	});
 });

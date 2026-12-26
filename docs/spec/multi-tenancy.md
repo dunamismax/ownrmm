@@ -2341,6 +2341,7 @@ Paired with [patching.md](patching.md#9-which-updates-may-install) (WU-59 to WU-
   | Route | Permission row | Beside it |
   | --- | --- | --- |
   | `GET T/updates`, `GET T/devices/{device_id}/updates` | See devices, inventory, metrics, alerts, compliance and patch state | MT-188 |
+  | `GET T/updates/hold` | See devices, inventory, metrics, alerts, compliance and patch state | MT-250 |
   | `GET T/update-decisions` | the same | `?ended=true` reads the history |
   | `POST T/update-decisions/preview` | Approve, decline or hold an update | reads only |
   | `POST T/update-decisions` | the same | also "Create, edit or assign a policy" where WU-123 says so |
@@ -2379,6 +2380,10 @@ Paired with [patching.md](patching.md#9-which-updates-may-install) (WU-59 to WU-
 - **MT-188.** *The two reads of patch reports.* An operator has to see what to decide about. Both read the latest report of active devices alone and show it as the device's word.
   1. `GET T/updates` gives each identity in the last snapshots of the tenant's devices: title, KB numbers, classification, severity, evidence, on how many devices of each ring it is offered, and how many of these report each decision of WU-63. Where devices disagree about a text, the one of the lowest device identifier is shown. The newest release comes first, and what has no evidence last. A page goes on after the release date, the identifier and the revision of its last row. The database counts, and reads the text for the rows of a page alone. An update whose description this server cannot read, as after a step back to an older one, is left out and hides no other, and so is a decision that it does not know. A page can therefore have fewer rows than 100, or none, and still be followed by another: only the cursor says where the list ends.
   2. `GET T/devices/{device_id}/updates` gives one device's last snapshot, its last attempt and its window, and for each update the decision that the device reported and what caused it (WU-64). The server judges with the time of the report. Of a device that is revoked, or whose agent was removed, it shows only that it is not active. Of a report that it cannot read it says so and nothing else.
+- **MT-250.** *Who goes back to Windows' own updating* (WU-169, `P3.2d4`). Both reads use the device's last report and the last contact with it, by the server's clock.
+  1. `GET T/devices/{device_id}/updates` has `hold`: `null` from an agent that says nothing of it (PR-290), and else one state. `none` and `held` are the device's word. `gone` has when and why. A hold whose day is 15 days ahead or fewer is `ending`, with the day and why, or `unheard`, with the day, if the device is not connected and was not heard from for more than two days, also after the day. Two hours after the day any other is `overdue`.
+  2. `GET T/updates/hold` lists the active devices of a tenant that are `gone`, `overdue`, `ending` or `unheard`: the first two before the others, and then the earliest day. `total` counts all of them, and at most 500 are named. A hold that this server cannot read is left out.
+  3. A time by the device's own clock is moved by what that clock was off when the report arrived. Nothing is stored for this, and no migration is needed.
 - **MT-189.** *What the routes of MT-183 answer.*
   1. A decision is answered `200` with what is in force and `changed`, which is `false` if the same was in force already (WU-124). An exception is `201`.
   2. A list has 100 rows a page, those that were made, ended or recorded last first, and goes on after the time and the identifier of its last row.

@@ -1328,6 +1328,77 @@ The real agent, enrolled at a real server through a TLS proxy, sent two reports.
 
 **State of the machines.** The three are back on their clean checkpoint and passed `check-clean`.
 
+## 36. The hold on Windows' own updating (`P3.2d4`, 2026-12-26)
+
+A lab build of the agent, enrolled at a real server through a TLS proxy, with Defender on and its real policy. No detection on any machine.
+
+### Windows 10 Pro 22H2 (19045)
+
+| What was done | Rule | Result |
+| --- | --- | --- |
+| The agent starts under a policy that enforces, with a window | `WU-161`, `WU-171` | held within 1 s of the start of its service; the values `NoAutoUpdate` 0 and `AUOptions` 2, and the task 45 days ahead. A look takes 3 to 8 ms, taking the hold about 30 ms |
+| The policy says `leave`, or loses its last window | `WU-16` | given back within a minute, which is what the policy takes to be in force, and the same for the way back |
+| `AUOptions` changed to 3 by hand | `WU-167` | the 3 stays, and what was the agent's goes |
+| The same two values from a real local Group Policy, seen in both files, and in `ntuser.pol` alone | `WU-166` | recognised as the policy's, never taken or removed |
+| The agent killed 40 times at a random moment while it took the hold | `WU-162` | 35 times the whole hold and its task, once one value and the task, 4 times nothing. **Never a value without the task** |
+| The agent's service is disabled, and the task's time passed 2 s before a start of the PC | `WU-163` | Windows ran the task 243 s after the start; both values and the task are gone |
+| The same with a living agent | `WU-163` | the agent had moved the time 25 s after the start |
+| Day 44, and day 45, by a count written into the record | `WU-164`, `PR-290`, `MT-250` | the server says `ending`, the next day and `no_complete_scan`; then `gone`, `limit`. A complete scan with nothing missing brings no hold back |
+| A build that ships finds the hold of a lab build | `WU-4`, `WU-16` | it gives it back 1 s after its start, and under a policy that enforces it writes nothing |
+| The package is removed; the console removes the agent; the old script removes it | `PK-19`, `PK-21` | values, task, its folder, record, service, state and program are gone |
+| The device is revoked | `WU-167`, 22 | the first build gave the hold back only at its next look, up to a quarter of an hour later. The corrected one on Server 2019, below |
+| The task's time in eight time zones, from UTC-12 to UTC+14, and around the change to and from summer time in three | `WU-163` | read back to the second |
+
+*What an ordinary, signed-in user could do to the way back* (`WU-163`):
+
+| What the user did | Before the correction | After it |
+| --- | --- | --- |
+| Made the folder `OwnRMM` and a task with the net's name in the scheduler | Windows allowed both, and refused a task that runs as `SYSTEM` | the same. The agent does not take them for its own, clears them away and makes its own |
+| Then switched the task off, deleted it, renamed the folder | possible, although `SYSTEM` had written its own task over the user's: Windows had kept the user as the owner. **The hold was then without a way back** | *Access is denied*, each time, and so is making them again |
+| Held the folder open while the agent took a hold | not tried | no value is written, and no hold is there. It is taken once the folder is let go |
+
+**Found here and in no test before:** the task scheduler gives a time back in the zone of the PC, so the first build could not read its own task and took no hold at all. The linker dropped the text by which `agent-cannot-install.sh` knows a build that can take the hold. A revoked agent waited too long. A task that had removed itself left its empty folder.
+
+### Windows Server 2019 (17763)
+
+| What was done | Rule | Result |
+| --- | --- | --- |
+| The policy enforces, and the `AUOptions` 3 that this server ships with is there | `WU-14`, `WU-161` | no hold, and the 3 stays, also through restarts of the agent |
+| An administrator deletes the 3 | `WU-161` | held within a second of the agent's start |
+| An administrator writes the 3 again | `WU-167` | the hold is given back within a second, and the 3 stays |
+| `gone` after 45 days; OwnRMM installs a .NET update that needs a restart | `WU-165` | `restart_pending`: still `gone`. After the restart the scan says `verified`, and the hold is back 0.7 s after it |
+| The device is revoked, and the agent waits an hour for its next try | `WU-167`, 22 | values and task are gone within 1 s |
+| The build that is fitted onto `P3.2d2`: held, `leave`, held again, replaced by the build that ships, back, removed from the console | all of these | as above; no detection |
+
+### Does Windows obey it?
+
+Each run from the clean checkpoint, with one .NET update taken off so that Windows offers it, the clock set 25 hours ahead, and `IAutomaticUpdates::DetectNow` once a minute. Nobody was signed in. "Level" is what Windows says that it read.
+
+| Windows | Value | Level | What Windows did by itself |
+| --- | --- | --- | --- |
+| 10 Enterprise LTSC 21H2 | none | 4 | downloaded after 14 s, installed after 188 s. An earlier run of only 3 minutes downloaded and had not installed yet. Before that, without a new checkpoint: installed after 43 s |
+| 10 Enterprise LTSC 21H2 | the hold, there before the start of the PC | 2 | searched; no download and no install in 7 minutes |
+| 10 Enterprise LTSC 21H2 | the hold, written while the PC ran | 2 | searched; no download and no install in 3 and in 15 minutes |
+| 10 Enterprise LTSC 21H2 | `NoAutoUpdate` 1 | 1 | no download and no install in 11 minutes |
+| 11 Pro 26H2 | none | 4 | installed after 570 s. Before that, without a new checkpoint: after 32 s |
+| 11 Pro 26H2 | the hold, written while the PC ran | 2 | searched after about 10 minutes; no download and no install in 15 minutes, in each of two runs |
+| Server 2019 | none (its own 3 deleted) | 4 | downloaded after 8 s, installed after 422 s |
+| Server 2019 | the hold, written while the PC ran | 2 | searched; no download and no install of the update in 15 minutes. **Defender fetched a new definition of its own meanwhile** and installed it |
+
+Not counted: three runs of 3 and 7 minutes on Windows 11, with the hold and without it, in which Windows had not searched yet.
+
+### "Check for updates"
+
+The button itself, pressed in Settings by UI automation, with the hold in place. Settings said that some settings are managed by the organization, and that it asks before it downloads.
+
+| Windows | Who | Result |
+| --- | --- | --- |
+| 10 Pro 22H2 | an administrator | installed after 9 s; *Restart required*; a restart planned for 04:04, moved to 04:19. **Windows restarted the PC at 04:19,** 25 minutes after the click, with that person signed in (event 1074, `SYSTEM`, planned) |
+| 10 Pro 22H2 | an ordinary user | installed after 8 s; a restart planned for 10 minutes later, not waited for |
+| 11 Pro 26H2 | an ordinary user | the update is shown as *pending download*, with the button *Download & install all*. Pressed as well, it downloaded and installed the update after 21 s, and Settings then asked for a restart |
+
+**Not tried:** Windows Home, a battery, a real 45th day (the count was written into the record), and a PC in a domain or under MDM. The machines went back to their clean checkpoint and passed `check-clean`.
+
 ## 37. A restart that an operator asks for (`P3.2d3`, 2026-12-26)
 
 - **How it was run.** As in section 35: a lab build (`dev-ca,lab-install`) as a service with Defender on, at a real `ownrmm-server` with PostgreSQL 18 behind a TLS 1.3 proxy. Each PC had a policy of its own with `enforce` and **`suppress`**, so the agent restarts nothing by itself, with a notice of 5 minutes and two snoozes of 15. No PC needed a restart.

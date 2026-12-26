@@ -668,3 +668,69 @@ test.describe('P3.2b4 deciding about Windows updates', () => {
 		expect(seen.foreign(baseURL)).toEqual([]);
 	});
 });
+
+test.describe("P3.2d4 who holds Windows' own updating (WU-169)", () => {
+	const DAY_MS = 86_400_000;
+
+	test('names the PCs that go back to Windows before everything else, and says so where an update is held', async ({
+		page,
+		baseURL
+	}) => {
+		const mock = await mount(page, 'tenant_admin');
+		mock.holds = {
+			total: 3,
+			devices: [
+				{
+					device_id: DEVICE,
+					hostname: '<b>HARBOUR</b>-DESK-01',
+					hold: { state: 'gone', at_ms: NOW_MS - DAY_MS, reason: 'limit' }
+				},
+				{
+					device_id: OTHER_TENANT,
+					hostname: null,
+					hold: { state: 'ending', at_ms: NOW_MS + 9 * DAY_MS, reason: 'update_missing' }
+				}
+			]
+		};
+		const seen = watch(page);
+		await page.goto('/updates', { waitUntil: 'networkidle' });
+		const holds = page.getByTestId('windows-holds');
+		await expect(
+			holds.getByRole('heading', { name: 'Windows may restart 1 PC by itself' })
+		).toBeVisible();
+		await expect(holds.getByRole('listitem')).toHaveCount(2);
+		await expect(holds.getByRole('listitem').first()).toContainText('<b>HARBOUR</b>-DESK-01');
+		await expect(holds.getByRole('listitem').first()).toContainText('nothing on it for 45 days');
+		await expect(holds.getByRole('listitem').last()).toContainText('Goes back to Windows on');
+		await expect(holds).toContainText('And 1 PC more');
+		expect((await new AxeBuilder({ page }).withTags([...WCAG_TAGS]).analyze()).violations).toEqual(
+			[]
+		);
+
+		await page.getByRole('button', { name: `Decide about ${HOSTILE_TITLE}` }).click();
+		for (const [choice, isWarned] of [
+			['Approve', false],
+			['Hold', true],
+			['Decline', true]
+		] as const) {
+			await page.getByLabel(choice, { exact: true }).check();
+			await page.getByRole('button', { name: 'Preview', exact: true }).click();
+			await expect(page.getByRole('heading', { name: 'What it would do' })).toBeVisible();
+			const warning = page.getByTestId('update-decision-takes-over');
+			await expect(warning).toHaveCount(isWarned ? 1 : 0);
+			if (isWarned) await expect(warning).toContainText('after 45 days');
+		}
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+
+	test('says it when that cannot be read, and still shows the updates', async ({ page }) => {
+		const mock = await mount(page, 'tenant_admin');
+		mock.holds = 503;
+		await page.goto('/updates', { waitUntil: 'networkidle' });
+		await expect(page.getByTestId('windows-holds-problem')).toContainText(
+			'Could not read which PCs'
+		);
+		await expect(page.getByRole('rowheader', { name: '<b>approve me</b>' })).toBeVisible();
+	});
+});

@@ -1430,6 +1430,7 @@ Paired with [patching.md](patching.md) (`WU-1` to `WU-118`), which says what eve
   | `manager` | `none`, `source_only`, `elsewhere` or `unknown` (`WU-14`) |
   | `source` | where updates come from now (`WU-98`), in the form below |
   | `automatic_updates` | `held` while the values of `WU-16` are in place, otherwise `left` |
+  | `hold` | optional: more about it (PR-290) |
   | `blocked` | optional: the check of `WU-41` or `WU-45` that stops the next eligible update: `rescan_required`, `clock_uncertain`, `no_window`, `busy`, `restart_first`, `metered`, `journal`, `boot_unknown`, `script_running`, `not_downloaded`, `paused` or `on_battery` |
   | `unknown_settings` | at most 32 names of settings that `WU-54` treats as unknown, ascending, none twice, each a lowercase letter and then at most 63 lowercase letters, digits and underscores. The agent leaves out a name that does not fit and keeps the first 32, so that the report is never lost for it |
   | `attempt` | optional: the latest scan attempt |
@@ -1471,6 +1472,16 @@ Paired with [patching.md](patching.md) (`WU-1` to `WU-118`), which says what eve
   *What is not checked.* No order is required between two moments. A device's wall clock can move back between them, and refusing the report would lose what it says.
 
   *A snapshot that is sent again* has the same `observed` and `source`. The server then keeps its first receipt (`WU-25`) and takes the newer `decision`, `eligible_at_ms` and `attention` of each update.
+
+- **PR-290.** *`hold` of `patch.report`* (`WU-168`, `P3.2d4`) says where OwnRMM's hold on Windows' own updating is. It is an optional member, so it needs no feature: a server that does not know it reads past it, and one that does takes its absence for an older agent and says nothing about the hold.
+
+  | Member | Value |
+  | --- | --- |
+  | `state` | `none`, `held` or `gone`. It is `held` exactly when `automatic_updates` is |
+  | `ends_at_ms`, `waits_for` | both, exactly while `held`: the day on which it will go if nothing changes, by the clock of `time_source`, and what holds the days up, `update_missing` or `no_complete_scan`. |
+  | `reason`, `gone_at` | both exactly when it is `gone`: `limit`, `removed` or `record_lost`, and a moment |
+
+  A report that breaks one of these is refused like any other (PR-192).
 
 - **PR-193.** *`patch.report_ack` (server to agent, `re` required and set to the report's `seq`).* It has the members of `policy.report_ack` (`PR-174`) without `family`: `report_id`, `sequence`, `status`, `accepted_sequence`, `accepted_report_id` and `reason`, present under the same conditions. The reasons are `archived_tenant` and `invalid_report`.
   1. The order of processing, inside one tenant's transaction, is that of `PR-174`: archived tenant, revoked device, new, duplicate, stale. Everything the report changes is stored in that transaction or not at all. `MT-158` says what is stored.

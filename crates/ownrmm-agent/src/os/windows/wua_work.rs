@@ -337,7 +337,8 @@ pub(super) fn run(
             // Left over from an earlier operation.
             Ok(Command::Go(_) | Command::StandDown(_)) => {}
             // Anything else means that the engine has moved on. Nothing was started, and nothing is.
-            Ok(Command::Scan(..) | Command::Look(_) | Command::Work(_) | Command::NameBoot) | Err(_) => return false,
+            Ok(Command::Scan(..) | Command::Look(_) | Command::Hold(_) | Command::Work(_) | Command::NameBoot)
+            | Err(_) => return false,
         }
     };
     let mut licences_accepted = Vec::new();

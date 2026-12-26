@@ -4801,7 +4801,52 @@ snapshot: DeviceSnapshotInfo | null,
 /**
  * The next maintenance window.
  */
-next_window: DeviceUpdateWindow | null, };
+next_window: DeviceUpdateWindow | null, 
+/**
+ * The hold on Windows' own updating, or `null` from an agent that says nothing of it.
+ */
+hold: WindowsHoldInfo | null, };
+
+export type WindowsHoldState = "none" | "held" | "ending" | "gone" | "unheard" | "overdue";
+
+export type WindowsHoldInfo = { 
+/**
+ * How it stands.
+ */
+state: WindowsHoldState, 
+/**
+ * When it ends (`ending`, `unheard`), when it went (`gone`), or when it should have ended (`overdue`).
+ */
+at_ms: number | null, 
+/**
+ * Why, in the words of `PR-290`: `update_missing` or `no_complete_scan` for `ending`, and `limit`, `removed` or
+ * `record_lost` for `gone`.
+ */
+reason: string | null, };
+
+export type WindowsHoldDevice = { 
+/**
+ * The device.
+ */
+device_id: string, 
+/**
+ * Its name, as it said.
+ */
+hostname: string | null, 
+/**
+ * How its hold stands. Never `none` or `held`.
+ */
+hold: WindowsHoldInfo, };
+
+export type WindowsHoldResponse = { 
+/**
+ * How many devices there are, also beyond the list.
+ */
+total: number, 
+/**
+ * The first of them, those that are `gone` or `overdue` before the others, and the earliest day first.
+ */
+devices: Array<WindowsHoldDevice>, };
 
 export type TagInfo = { 
 /**

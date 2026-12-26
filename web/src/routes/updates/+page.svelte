@@ -7,7 +7,8 @@
 		SiteInfo,
 		TagInfo,
 		TenantUpdateInfo,
-		UpdateDecisionInfo
+		UpdateDecisionInfo,
+		WindowsHoldResponse
 	} from '#lib/api/types.ts';
 	import { ConsoleApiError, RequestCancelledError } from '#lib/console/api.ts';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
@@ -43,6 +44,7 @@
 		type ListNotes
 	} from '#lib/console/updates.ts';
 	import DecisionList from '#lib/console/updates/DecisionList.svelte';
+	import WindowsHolds from '#lib/console/updates/WindowsHolds.svelte';
 	import DecisionPanel from '#lib/console/updates/DecisionPanel.svelte';
 	import ExceptionsPanel from '#lib/console/updates/ExceptionsPanel.svelte';
 
@@ -85,6 +87,9 @@
 	let offeredEl = $state<HTMLHeadingElement | null>(null);
 	let openedBy: HTMLElement | null = null;
 	let turn = 0;
+	let holds = $state.raw<WindowsHoldResponse | null>(null);
+	let holdsProblem = $state<string | null>(null);
+	let holdsTurn = 0;
 	let placesTurn = 0;
 	let globalTurn = 0;
 
@@ -147,6 +152,9 @@
 		const wanted = tenantId;
 		turn += 1;
 		updates = [];
+		holdsTurn += 1;
+		holds = null;
+		holdsProblem = null;
 		updatesCursor = null;
 		decisions = [];
 		isDecisionsCut = false;
@@ -207,7 +215,21 @@
 		);
 	}
 
+	/** Apart from the list: if one of the two cannot be read, the other still says what it knows. */
+	async function loadHolds(of: string) {
+		const mine = ++holdsTurn;
+		holdsProblem = null;
+		try {
+			const next = await consoleStore.api.getWindowsHolds(of);
+			if (mine === holdsTurn) holds = next;
+		} catch (error) {
+			if (mine !== holdsTurn || isSilent(error)) return;
+			holdsProblem = error instanceof ConsoleApiError ? error.message : 'no answer.';
+		}
+	}
+
 	async function loadTenant(of: string) {
+		void loadHolds(of);
 		const mine = ++turn;
 		loading = true;
 		loadingMore = false;
@@ -401,6 +423,9 @@
 		</div>
 
 		<div class="notice notice-warn" data-testid="updates-not-yet">{NOT_YET}</div>
+		{#if tenantId && canView && tab !== 'global'}
+			<WindowsHolds {tenantId} {holds} problem={holdsProblem} />
+		{/if}
 
 		{#if isArchived && tab !== 'global'}
 			<div class="notice notice-info" role="status">

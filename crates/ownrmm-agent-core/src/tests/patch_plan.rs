@@ -33,11 +33,11 @@ const DAY: u64 = 24 * HOUR;
 const SUNDAY: u64 = PATCH_TUESDAY + 19 * DAY;
 const RECORD: usize = 2 * 1024 * 1024;
 
-fn window(day: Weekday, start: u16, length: u16) -> MaintenanceWindow {
+pub(super) fn window(day: Weekday, start: u16, length: u16) -> MaintenanceWindow {
     MaintenanceWindow::new([day], start, length).expect("a window")
 }
 
-fn enforcing_document() -> WindowsUpdatePolicyDocument {
+pub(super) fn enforcing_document() -> WindowsUpdatePolicyDocument {
     WindowsUpdatePolicyDocument {
         enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Enforce)),
         maintenance_windows: Some(ScalarOverride::unlocked(vec![window(Weekday::Sunday, 120, 180)])),
@@ -45,7 +45,10 @@ fn enforcing_document() -> WindowsUpdatePolicyDocument {
     }
 }
 
-fn compiled(document: WindowsUpdatePolicyDocument, decisions: Vec<DecisionLayer>) -> CompiledWindowsUpdateSettings {
+pub(super) fn compiled(
+    document: WindowsUpdatePolicyDocument,
+    decisions: Vec<DecisionLayer>,
+) -> CompiledWindowsUpdateSettings {
     let layers = vec![WindowsUpdateLayer::tenant(&Id::from_bytes([2; 16]), Id::from_bytes([3; 16]), 1, document)];
     let input = WindowsUpdateInput { ring: DeviceRing::Standard, layers, decisions };
     *compile_windows_update(&Id::from_bytes([1; 16]), &input, FoldMode::EnforceLocks).expect("compiles").0
@@ -59,13 +62,17 @@ fn sha(n: u8) -> Sha256Hex {
 pub(super) struct Pc {
     pub(super) site: Site,
     pub(super) policy: Option<(u8, CompiledWindowsUpdateSettings)>,
+    /// A verified policy is there and does not speak of updates.
+    pub(super) is_absent: bool,
+    /// The program is still being tried.
+    pub(super) is_candidate: bool,
     in_signed_mode: bool,
 }
 
 impl Pc {
     pub(super) fn new(updates: Vec<RawUpdate>) -> Self {
         let policy = Some((1, compiled(enforcing_document(), Vec::new())));
-        Self { site: Site::new(updates), policy, in_signed_mode: false }
+        Self { site: Site::new(updates), policy, is_absent: false, is_candidate: false, in_signed_mode: false }
     }
 
     /// The next policy.
@@ -81,6 +88,8 @@ impl Pc {
         let local = site.driver.local_clock();
         let input = PolicyInput {
             family: self.policy.as_ref().map(|(n, settings)| (sha(*n), settings)),
+            is_absent: self.is_absent,
+            is_candidate: self.is_candidate,
             local: local.as_ref(),
             wall_ms: self.in_signed_mode.then(|| site.driver.clock.unix_ms()),
         };

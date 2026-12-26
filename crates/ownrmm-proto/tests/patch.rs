@@ -61,6 +61,11 @@ fn report() -> PatchReport {
         manager: UpdateManager::Elsewhere,
         source: PatchSource { kind: SourceKind::Wsus, service_id: Some(id(0x3d)) },
         automatic_updates: AutomaticUpdates::Held,
+        hold: Some(HoldReport {
+            state: HoldState::Held,
+            ends: Some((NOW + 86_400_000, HoldWait::UpdateMissing)),
+            gone: None,
+        }),
         blocked: Some(BlockedReason::NoWindow),
         unknown_settings: vec!["a_new_setting".to_owned(), "b2".to_owned()],
         attempt: Some(ScanAttempt {
@@ -111,6 +116,7 @@ fn smallest() -> PatchReport {
         control: PatchControl::Observe,
         manager: UpdateManager::None,
         automatic_updates: AutomaticUpdates::Left,
+        hold: None,
         blocked: None,
         unknown_settings: Vec::new(),
         attempt: None,
@@ -528,6 +534,7 @@ fn pr_192_a_report_round_trips_and_ignores_what_it_does_not_know() {
 fn pr_192_every_known_member_is_required_or_refuses_null() {
     let good = report().to_value().expect("a valid report");
     let optional = [
+        "hold",
         "policy_sha256",
         "attempt",
         "snapshot",
@@ -547,8 +554,9 @@ fn pr_192_every_known_member_is_required_or_refuses_null() {
         "people",
         "restarts_left",
     ];
-    let paths: [&[&str]; 16] = [
+    let paths: [&[&str]; 17] = [
         &[],
+        &["hold"],
         &["source"],
         &["control"],
         &["attempt"],
@@ -822,4 +830,62 @@ fn pr_191_pr_192_pr_193_the_two_frames_belong_to_the_feature_and_round_trip() {
 fn print_the_patch_report_seed() {
     let bytes = json::to_canonical(&report().to_value().expect("a valid report"));
     println!("{}", String::from_utf8_lossy(&bytes));
+}
+
+#[test]
+fn pr_290_the_members_of_the_hold_go_together() {
+    let gone = Some((HoldGone::Limit, at(NOW - 5)));
+    let ends = Some((NOW + 5, HoldWait::NoCompleteScan));
+    let with = |automatic_updates, state, ends, gone| PatchReport {
+        automatic_updates,
+        hold: Some(HoldReport { state, ends, gone }),
+        ..report()
+    };
+    use AutomaticUpdates::{Held, Left};
+    for good in [
+        with(Left, HoldState::None, None, None),
+        with(Held, HoldState::Held, ends, None),
+        with(Left, HoldState::Gone, None, gone),
+    ] {
+        let value = good.to_value().expect("writes");
+        assert_eq!(PatchReport::from_value(value), Ok(good));
+    }
+    for bad in [
+        with(Left, HoldState::Held, ends, None),
+        with(Held, HoldState::Held, None, None),
+        with(Held, HoldState::None, None, None),
+        with(Held, HoldState::Gone, None, gone),
+        with(Left, HoldState::Gone, None, None),
+        with(Left, HoldState::None, ends, None),
+        with(Left, HoldState::Gone, ends, gone),
+        with(Held, HoldState::Held, None, gone),
+        with(Held, HoldState::Held, Some((u64::MAX, HoldWait::UpdateMissing)), None),
+    ] {
+        assert!(bad.validate().is_err(), "{bad:?}");
+    }
+    // Half of a pair is refused, and so is a name that nobody knows.
+    for (name, value) in [("ends_at_ms", None), ("waits_for", None), ("state", Some("lost")), ("waits_for", Some("x"))]
+    {
+        let mut broken = report().to_value().expect("writes");
+        let members = member(&mut broken, &["hold"]);
+        match value {
+            None => drop(members.remove(name)),
+            Some(text) => drop(members.insert(name.to_owned(), Value::Str(text.to_owned()))),
+        }
+        assert!(PatchReport::from_value(broken).is_err(), "{name}");
+    }
+    // An agent that knows nothing of it says nothing.
+    assert!(!smallest().to_value().is_ok_and(|value| matches!(value, Value::Object(all) if all.contains_key("hold"))));
+}
+
+#[test]
+fn wu_103_what_counts_for_compliance() {
+    use Classification::*;
+    let named = [CriticalUpdates, SecurityUpdates, UpdateRollups, Updates, ServicePacks, Unknown];
+    for one in Classification::ALL.iter().copied() {
+        assert_eq!(is_in_scope(one, None, false, false), named.contains(&one), "{one:?}");
+        assert_eq!(is_in_scope(one, Some(PatchSeverity::Low), false, false), one != Upgrades, "{one:?}");
+        assert!(!is_in_scope(one, Some(PatchSeverity::Critical), true, false));
+        assert!(!is_in_scope(one, Some(PatchSeverity::Critical), false, true));
+    }
 }

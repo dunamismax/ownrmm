@@ -19,6 +19,7 @@ mod journal_and_grant;
 mod notice;
 mod offline_policy;
 mod patch;
+mod patch_hold;
 mod patch_plan;
 mod patch_request;
 mod patch_work;

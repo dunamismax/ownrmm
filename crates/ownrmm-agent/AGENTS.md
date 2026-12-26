@@ -261,3 +261,11 @@ It trusts the development release key, whose seed is public, so never use such a
 - **The reader of Duplicati's databases has a fuzzer of its own** (`crates/ownrmm-agent-core/fuzz/`; its `Cargo.toml` says how to run it). After a change of `backup/sqlite.rs` or `backup/duplicati.rs` run it for some minutes.
 - **`cargo fuzz` needs `fuzz/corpus/decode` to exist,** and a clean copy has none.
 - `fixtures/duplicati/make.mjs` makes the databases of the tests again (Node 26, nothing to install).
+- **The task scheduler gives a time back in the PC's own zone** (`P3.2d4`), whatever it was given: `…Z` in, `…-05:00` out. Compare moments and never the text.
+- **`#[used]` does not keep a text in a Windows program** (`P3.2d4`): the linker drops what no code uses. A text that a check looks for has to be used by the code that it stands for, and a build that has to fail the check shows that it does (`agent-cannot-install.sh --can`).
+- **A PC on which Windows installs nothing for a while proves nothing** (`P3.2d4`). Windows installs by itself only once a search is due, 22 hours after the last. Set the clock 25 hours ahead (with `vmictimesync` and `w32time` off), call `IAutomaticUpdates::DetectNow` once a minute, wait 15 minutes, and see it happen without your change first.
+- **`UsoClient StartInteractiveScan` stands for a person, not for Windows** (`P3.2d4`). It installs whatever `AUOptions` says.
+- **Any user can make a folder and a task in the task scheduler, and stays the owner when `SYSTEM` writes over them** (`P3.2d4`). The access list given to `RegisterTask` then does nothing. Check owner and rights (`is_the_systems` in `os/hold_net.rs`), delete what is not ours, and make it anew.
+- **A missed scheduled task ran 4 minutes after the start on Windows 10** (`WU-163`), not after the 10 that Microsoft's page names.
+- **PowerShell's names have no case.** `$k` is `$K`, and `H` is `Get-History` before it is a function of yours. Three lab scripts of `P3.2d4` tested nothing because of it.
+- **A service that crashed three times within five minutes starts late** (`os/throttle.rs`). A test that kills it in a loop deletes `restart.state` first.

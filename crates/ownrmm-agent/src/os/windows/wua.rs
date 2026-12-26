@@ -23,8 +23,8 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use ownrmm_agent_core::patch::{
-    MAX_SEARCH_UPDATES, PatchBackend, PatchEvent, RawBoot, RawEnvironment, RawPause, RawPolicyValue, RawScan,
-    RawSearch, RawUpdate, RawUpdateService, ScanRequest,
+    HoldOrder, MAX_SEARCH_UPDATES, PatchBackend, PatchEvent, RawBoot, RawEnvironment, RawHold, RawPause,
+    RawPolicyValue, RawScan, RawSearch, RawUpdate, RawUpdateService, ScanRequest,
 };
 #[cfg(feature = "lab-install")]
 use ownrmm_agent_core::patch::{WorkOrder, WorkRequest};
@@ -42,6 +42,7 @@ use windows_sys::Win32::System::Variant::{VARIANT, VT_DATE, VT_DECIMAL, VT_DISPA
 use windows_sys::core::{GUID, HRESULT, PCWSTR};
 
 use super::handle::to_wide_null;
+use super::hold::{WindowsHoldStore, read_domain};
 use super::registry::{
     RegReadError, enum_key_value_names, hklm_key_exists, open_hklm_readonly, query_raw_value, read_key_u32,
 };
@@ -76,7 +77,7 @@ pub(super) const BOOT_KEY: &str = r"SOFTWARE\OwnRMMAgentBoot";
 pub(super) const BOOT_VALUE: &str = "Id";
 
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
-const POLICY_AU_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
+pub(super) const POLICY_AU_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
 const MDM_POLICY_KEY: &str = r"SOFTWARE\Microsoft\PolicyManager\current\device\Update";
 const CCM_KEY: &str = r"SOFTWARE\Microsoft\CCM";
 const CCM_SERVICE_KEY: &str = r"SYSTEM\CurrentControlSet\Services\CcmExec";
@@ -256,7 +257,7 @@ impl Object {
         Self::from_variant(&self.property(name)?)
     }
 
-    fn text(&self, name: &str) -> Option<String> {
+    pub(super) fn text(&self, name: &str) -> Option<String> {
         match self.property(name).ok()?.extract() {
             WmiValue::String(text) => Some(text),
             _ => None,
@@ -273,6 +274,11 @@ impl Object {
             WmiValue::U64(number) => i32::try_from(number).ok(),
             _ => None,
         }
+    }
+
+    /// The item with this number of a collection.
+    pub(super) fn item(&self, index: i32) -> Result<Self, Fault> {
+        Self::from_variant(&self.invoke("Item", DISPATCH_PROPERTYGET, vec![OwnedVariant::from_i32(index)])?)
     }
 
     /// The items of a collection, at most `most`, and how many it says it has.
@@ -569,6 +575,8 @@ pub(super) fn read_environment(busy: bool) -> RawEnvironment {
             .ok()
             .and_then(|system| system.flag("RebootRequired")),
         pause: read_pause(),
+        domain: read_domain(),
+        hold: RawHold::read(&WindowsHoldStore),
     }
 }
 
@@ -744,6 +752,7 @@ pub(super) enum Command {
     /// Gives this boot a name if it has none, and looks (`WU-152`).
     #[cfg(feature = "lab-install")]
     NameBoot,
+    Hold(HoldOrder),
     #[cfg(feature = "lab-install")]
     Work(WorkRequest),
     #[cfg(feature = "lab-install")]
@@ -765,6 +774,8 @@ fn run(command: Command, abort: &AtomicU64, inbox: &Receiver<Command>, outbox: &
             super::wua_work::name_boot();
             PatchEvent::Look(apartment.map(|_apartment| Box::new(read_environment(false))).unwrap_or_default())
         }
+        (Command::Hold(order), Ok(_apartment)) => PatchEvent::Hold(Box::new(super::hold::follow(order))),
+        (Command::Hold(_), Err(_)) => PatchEvent::Hold(Box::default()),
         (Command::Scan(request), Ok(_apartment)) => PatchEvent::Scan(Box::new(scan(&request, abort))),
         (Command::Scan(request), Err(error)) => PatchEvent::Scan(Box::new(RawScan {
             number: request.number,
@@ -837,6 +848,10 @@ impl PatchBackend for WuaBackend {
 
     fn start_look(&mut self, busy: bool) -> bool {
         self.send(Command::Look(busy))
+    }
+
+    fn start_hold(&mut self, order: HoldOrder) -> bool {
+        self.send(Command::Hold(order))
     }
 
     // Without the feature the trait's own answers stand: it cannot (`WU-4`).

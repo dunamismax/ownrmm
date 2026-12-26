@@ -7,7 +7,9 @@ use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, Value};
-use ownrmm_proto::patch::{Moment, OfferedUpdate, PatchDecision, PatchReport, SourceKind, UpdateIdentity};
+use ownrmm_proto::patch::{
+    HoldReport, Moment, OfferedUpdate, PatchDecision, PatchReport, SourceKind, UpdateIdentity, read_hold,
+};
 use ownrmm_proto::policy::{ApprovalLimit, UpdateKey};
 use sqlx::types::Uuid;
 use std::collections::BTreeMap;
@@ -68,6 +70,32 @@ pub struct OfferCursor {
     pub released_ms: Option<u64>,
     /// The update.
     pub identity: UpdateIdentity,
+}
+
+/// When a device was heard from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceContact {
+    /// It is connected.
+    pub connected: bool,
+    /// The last sign of life, by the server's clock.
+    pub last_seen_ms: Option<u64>,
+}
+
+/// What a device last said about its hold on Windows' own updating (`MT-250`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldRow {
+    /// The device.
+    pub device_id: Id,
+    /// Its name.
+    pub hostname: Option<String>,
+    /// When it was heard from.
+    pub contact: DeviceContact,
+    /// What it said and by which clock. `None` if this server cannot read it.
+    pub hold: Option<(HoldReport, InventoryTimeSource)>,
+    /// When it made the report, by that clock.
+    pub collected_ms: u64,
+    /// When the server received it.
+    pub received_ms: u64,
 }
 
 fn invalid(what: &'static str) -> Error {
@@ -241,6 +269,74 @@ impl TenantTx {
             });
         }
         Ok(OfferPage { offers, next: next.transpose()? })
+    }
+
+    /// The active devices of this tenant whose hold on Windows' own updating has gone, or ends at `until_ms` or before
+    /// (`MT-250`). A time by a device's own clock is moved by what that clock was off when its report came.
+    ///
+    /// # Errors
+    ///
+    /// A database error, or [`ErrorKind::Invalid`] for a stored value that is not one.
+    pub async fn devices_with_ending_hold(&mut self, until_ms: u64) -> Result<Vec<HoldRow>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT d.id, d.hostname, d.connected,
+                      round(extract(epoch FROM d.last_seen_at) * 1000)::bigint AS last_seen_ms,
+                      (r.report -> 'hold')::text AS "hold!",
+                      round(extract(epoch FROM r.collected_at) * 1000)::bigint AS "collected_ms!",
+                      r.time_source,
+                      round(extract(epoch FROM r.received_at) * 1000)::bigint AS "received_ms!"
+               FROM app.devices AS d
+               JOIN app.device_patch_reports AS r ON r.tenant_id = d.tenant_id AND r.device_id = d.id
+               WHERE d.tenant_id = $1 AND d.revoked_at IS NULL AND d.agent_removed_at IS NULL
+                 AND (r.report #>> '{hold,state}' = 'gone'
+                      OR (r.report #>> '{hold,ends_at_ms}')::bigint
+                         + CASE WHEN r.time_source = 'server_estimate' THEN 0
+                                ELSE round(extract(epoch FROM r.received_at - r.collected_at) * 1000)::bigint END
+                         <= $2::bigint)
+               ORDER BY d.id"#,
+            self.tenant,
+            convert::ms(until_ms)?,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                let hold = json::parse(row.hold.as_bytes(), 4_096).ok().and_then(|hold| read_hold(hold).ok());
+                Ok(HoldRow {
+                    device_id: convert::id(row.id),
+                    hostname: row.hostname,
+                    contact: DeviceContact {
+                        connected: row.connected,
+                        last_seen_ms: row.last_seen_ms.map(convert::unsigned).transpose()?,
+                    },
+                    // Checked when it was stored. What a newer server stored is left out.
+                    hold: hold.zip(InventoryTimeSource::parse(&row.time_source)),
+                    collected_ms: convert::unsigned(row.collected_ms)?,
+                    received_ms: convert::unsigned(row.received_ms)?,
+                })
+            })
+            .collect()
+    }
+
+    /// When a device was heard from last. `None` if there is no such device.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn device_contact(&mut self, device: &Id) -> Result<Option<DeviceContact>, Error> {
+        let row = sqlx::query!(
+            r#"SELECT connected, round(extract(epoch FROM last_seen_at) * 1000)::bigint AS last_seen_ms
+               FROM app.devices WHERE tenant_id = $1 AND id = $2"#,
+            self.tenant,
+            convert::uuid(device)?,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        row.map(|row| {
+            let last_seen_ms = row.last_seen_ms.map(convert::unsigned).transpose()?;
+            Ok(DeviceContact { connected: row.connected, last_seen_ms })
+        })
+        .transpose()
     }
 
     /// Whether a device of this tenant is active. `None` if there is no such device.

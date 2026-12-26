@@ -44,6 +44,8 @@ pub(super) fn plain() -> RawEnvironment {
         pause: RawPause::Absent,
         boot: RawBoot::Absent,
         busy: None,
+        domain: Some(false),
+        hold: RawHold::Unreadable,
     }
 }
 

@@ -9,6 +9,7 @@
 //! values. This module decides what they mean, so all of it is tested without Windows. A value that could not be
 //! read never makes a machine look better than it is (`WU-37`).
 
+mod hold;
 pub(crate) mod journal;
 mod plan;
 mod request;
@@ -30,7 +31,7 @@ use ownrmm_proto::patch::{
     PatchRejectReason, PatchReport, PatchReportAck, PatchRestart, PatchSeverity, PatchSnapshot, PatchSource,
     ReleaseEvidence, RestartCause, RestartReport, RestartState, ScanAttempt, ScanResult, ScanTrigger, SearchFinding,
     SearchQuality, SourceKind, UpdateIdentity, UpdateManager, WARNING_RESTART_REQUIRED, Worker, WorkerAction,
-    WorkerState, clean_title, collect_kbs, telling_warning,
+    WorkerState, clean_title, collect_kbs, is_in_scope, telling_warning,
 };
 
 use crate::agent::ChannelSession;
@@ -40,9 +41,14 @@ use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
 use crate::store::{StoreError, can_read, open_record, seal_record, write_atomic};
 use crate::transport::TransportError;
 
+use hold::{HoldFacts, SaidOf, UpdatingHold};
 use journal::{Journal, Watched};
 use work::{INHERITED_LOOK_MS, INHERITED_SCAN_MS, Rest, RunningWork};
 
+pub use hold::{
+    GroupPolicyValue, HOLD_LIMIT_MS, HeldValue, HoldEnd, HoldFault, HoldOrder, HoldRecord, HoldStore, HoldWish,
+    RawHold, RawNet, Wrote, carry_out, remove_for_good,
+};
 pub use journal::RestartNotes;
 pub use journal::{MAX_INSTALL_TRIES, MAX_JOURNAL_ENTRIES, PATCH_JOURNAL_PATH};
 pub use plan::{ACTS_ON_POLICY, PolicyInput};
@@ -73,6 +79,8 @@ const SETTLE_MS: u64 = HOUR_MS / 2;
 const SLEEP_GAP_MS: u64 = 120_000;
 /// How soon to look again for the end of what the worker does.
 const POLL_WAKE_MS: u64 = 500;
+/// How often a PC that is nobody's is looked at while there is something to give back.
+const LOOK_WHILE_NOBODYS_MS: u64 = HOUR_MS / 4;
 /// Longest time a look may take. It is a handful of local reads.
 const LOOK_LIMIT_MS: u64 = HOUR_MS / 6;
 /// How soon to look again for something to do while a policy allows it.
@@ -172,6 +180,10 @@ pub struct RawEnvironment {
     pub boot: RawBoot,
     /// `IUpdateInstaller::IsBusy`, if it was asked for.
     pub busy: Option<bool>,
+    /// Whether the PC is in a domain (`WU-166`).
+    pub domain: Option<bool>,
+    /// The hold on Windows' own updating (`WU-171`).
+    pub hold: RawHold,
 }
 
 /// The identity of the present boot (`WU-114`).
@@ -237,6 +249,13 @@ impl RawUpdate {
     }
 
     /// Whether a property that decides about an install or about compliance is missing (`WU-37`).
+    /// Whether it is in scope (`WU-103`).
+    fn is_in_scope(&self) -> bool {
+        let classification = Classification::from_category_ids(self.category_ids.iter().map(String::as_str));
+        let severity = self.severity.as_deref().and_then(PatchSeverity::from_msrc);
+        is_in_scope(classification, severity, self.optional(), self.beta != Some(false))
+    }
+
     const fn unreadable(&self) -> bool {
         self.browse_only.is_none()
             || self.deployment_action.is_none()
@@ -325,6 +344,8 @@ pub enum PatchEvent {
     Worked(Box<RawWork>),
     /// The connection costs money now, and operation `.0` asked to be told (`WU-45`).
     Metered(u64),
+    /// What is there of the hold after an order (`WU-161`).
+    Hold(Box<RawHold>),
 }
 
 /// The operating system's update interface, on a thread of its own (`WU-26`). No method waits for it.
@@ -358,6 +379,12 @@ pub trait PatchBackend: fmt::Debug {
 
     /// Goes on with the prepared operation. `false` if it no longer can, and then nothing starts.
     fn go_on(&mut self, _order: WorkOrder) -> bool {
+        false
+    }
+
+    /// Does something with the hold (`WU-161`), and answers with [`PatchEvent::Hold`]. `false` if the thread could not take
+    /// it.
+    fn start_hold(&mut self, _order: HoldOrder) -> bool {
         false
     }
 
@@ -510,6 +537,10 @@ pub fn judge_manager(env: &RawEnvironment) -> UpdateManager {
         return UpdateManager::Elsewhere;
     }
     let Some(policy) = &env.policy else { return UpdateManager::Unknown };
+    // What the agent wrote itself is nobody else's (`WU-14`).
+    let not_ours =
+        |(name, value): (&String, &RawPolicyValue)| (!env.hold.is_ours(name)).then(|| (name.clone(), value.clone()));
+    let policy: &BTreeMap<String, RawPolicyValue> = &policy.iter().filter_map(not_ours).collect();
     if policy.iter().any(|(name, value)| is_deciding(name) && value.is_set()) {
         return UpdateManager::Elsewhere;
     }
@@ -942,6 +973,14 @@ pub struct PatchEngine {
     last_scan_mono_ms: Option<u64>,
     /// What passes between this engine and the restart (`WU-152`, `WU-154`).
     restart: restart_side::RestartSide,
+    /// The hold on Windows' own updating (`WU-16`).
+    hold: UpdatingHold,
+    /// What the thread is doing about it.
+    hold_order: Option<HoldOrder>,
+    /// Somebody else was positively identified at the last look (`WU-166`).
+    has_other_owner: bool,
+    /// This program is still being tried (`WU-161`).
+    is_candidate: bool,
 }
 
 /// Whether an outcome made the server refuse a report, and which (`PR-193`, item 3).
@@ -1032,6 +1071,10 @@ impl PatchEngine {
             plan: plan::Plan::default(),
             last_scan_mono_ms: None,
             restart: restart_side::RestartSide::default(),
+            hold: UpdatingHold::default(),
+            hold_order: None,
+            has_other_owner: false,
+            is_candidate: false,
         }
     }
 
@@ -1051,6 +1094,10 @@ impl PatchEngine {
             settled: self.settled,
             settles_at_ms: self.settles_at_ms,
             looked_after_boot: self.looked_after_boot,
+            // It belongs to the PC, and not to the tenant (`WU-171`).
+            hold: std::mem::take(&mut self.hold),
+            hold_order: self.hold_order,
+            has_other_owner: self.has_other_owner,
             journal,
             ..Self::with_state(PatchState::default())
         };
@@ -1098,9 +1145,24 @@ impl PatchEngine {
         if driver.patch_backend().is_none() {
             return;
         }
+        let slept = self.attend(driver, estimator, timing, inputs, now);
+        self.go_on(driver, estimator, timing, inputs, slept, now);
+    }
+
+    /// Takes what the thread has to say, and sees to its limits. Begins nothing. Says whether the machine slept.
+    fn attend(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        estimator: &ServerTimeEstimator,
+        timing: &PatchTiming,
+        inputs: PatchInputs<'_>,
+        now: u64,
+    ) -> bool {
         let passed = self.last_tick_mono_ms.map_or(0, |last| now.saturating_sub(last));
         let slept = passed > SLEEP_GAP_MS;
         self.last_tick_mono_ms = Some(now);
+        // Also while the thread is busy or stuck for days (`WU-164`).
+        self.hold.pass(driver.wall_clock().unix_ms(), now);
         if !slept {
             self.awake_ms = self.awake_ms.saturating_add(passed);
         }
@@ -1136,6 +1198,18 @@ impl PatchEngine {
                     self.look_hangs = false;
                     self.look_ended(driver, estimator, &env, now);
                 }
+                PatchEvent::Hold(raw) => {
+                    self.looking = false;
+                    self.look_hangs = false;
+                    if let Some(order) = self.hold_order.take() {
+                        self.hold.done(order, *raw, driver.wall_clock().unix_ms(), now);
+                        if order == HoldOrder::Clear && self.hold.is_cleared() {
+                            // `WU-165`: an install has brought it back. It is taken now, not at the next look that is due.
+                            self.next_look_mono_ms = now;
+                        }
+                    }
+                    self.refresh_control(driver, estimator, now);
+                }
                 PatchEvent::Ready(raw) => self.work_ready(driver, estimator, inputs, *raw, now),
                 PatchEvent::Worked(raw) => self.work_ended(driver, estimator, *raw, now),
                 PatchEvent::Metered(number) => self.metered(driver, estimator, number, now),
@@ -1149,6 +1223,19 @@ impl PatchEngine {
         }
         // A cancel, the end of its time or a hang end a request also while something runs (`WU-143`).
         let _ = self.meet_request(driver, estimator, inputs.request, now);
+        slept
+    }
+
+    /// Begins what is due: a look, a scan, a download or an install.
+    fn go_on(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        estimator: &ServerTimeEstimator,
+        timing: &PatchTiming,
+        inputs: PatchInputs<'_>,
+        slept: bool,
+        now: u64,
+    ) {
         if self.worker.is_inheriting() && self.worker.current_number().is_none() {
             // `WU-31`: until it is known what came of an earlier process's install, only looks and scans.
             if self.looking {
@@ -1392,6 +1479,12 @@ impl PatchEngine {
             if !(partial && report.snapshot.as_ref().is_some_and(PatchSnapshot::is_complete)) {
                 let last = report.snapshot.take().and_then(|old| old.last_complete);
                 let last_complete = if snapshot.is_complete() { Some(snapshot.observed) } else { last };
+                if result == ScanResult::Succeeded
+                    && snapshot.is_complete()
+                    && !snapshot.updates.iter().any(OfferedUpdate::is_in_scope)
+                {
+                    self.hold.nothing_is_missing();
+                }
                 report.snapshot = Some(PatchSnapshot { last_complete, ..snapshot });
                 self.state.unreadable = unreadable;
             }
@@ -1404,6 +1497,9 @@ impl PatchEngine {
         });
         self.after_attempt(driver, timing, result, only_restart, now);
         report.control = self.control(&report);
+        // At once: what an install has just earned must not be lost with this process (`WU-165`).
+        self.meet_hold(driver, &raw.after, report.manager, now);
+        self.say_hold(driver, &mut report);
         self.complete(&mut report, estimator.estimate_ms(now));
         self.keep(driver, report);
     }
@@ -1422,7 +1518,20 @@ impl PatchEngine {
         self.look_again |= !running.settled && !raw.checks.is_empty();
         for (identity, own) in &raw.checks {
             if let Some((quality, finding)) = work::finding(identity, own, raw.installed.as_ref()) {
+                let was_ours = self.journal.has_open_own_install(identity);
                 changed |= self.journal.on_search(identity, quality, finding, running.settled, raw.after.boot.id(), at);
+                // `WU-164`, 2: ours, verified just now, and in scope by what the search says of it.
+                if was_ours
+                    && finding == SearchFinding::Installed
+                    && !self.journal.has_open_own_install(identity)
+                    && own
+                        .updates
+                        .iter()
+                        .filter(|raw| self::identity(raw).as_ref() == Some(identity))
+                        .any(RawUpdate::is_in_scope)
+                {
+                    self.hold.has_installed();
+                }
                 let there = matches!(finding, SearchFinding::Installed | SearchFinding::ReplacedByInstalled);
                 if quality == SearchQuality::Clean && there && !self.journal.has_open_install(identity) {
                     // An outcome says so already.
@@ -1697,7 +1806,70 @@ impl PatchEngine {
         let mut report = self.draft(driver, estimator, now);
         self.apply_environment(&mut report, env);
         report.control = self.control(&report);
+        self.meet_hold(driver, env, report.manager, now);
+        self.say_hold(driver, &mut report);
         self.keep_if_changed(driver, report);
+    }
+
+    /// Decides about the hold on what a look has found, and lets the thread do it (`WU-16`).
+    fn meet_hold(&mut self, driver: &mut dyn AgentDriver, env: &RawEnvironment, manager: UpdateManager, now: u64) {
+        let wall_ms = driver.wall_clock().unix_ms();
+        self.hold.found(env.hold.clone(), wall_ms, now);
+        self.hold.settle();
+        self.has_other_owner = manager == UpdateManager::Elsewhere || env.domain == Some(true);
+        let facts = HoldFacts {
+            wish: self.plan.wish,
+            is_alone: manager == UpdateManager::None,
+            has_owner: self.has_other_owner,
+            is_free: env.domain == Some(false) && env.mdm_registered == Some(false),
+            is_candidate: self.is_candidate,
+            wall_ms,
+            now,
+        };
+        let Some(order) = self.hold.order(&facts) else { return };
+        if driver.patch_backend().is_some_and(|backend| backend.start_hold(order)) {
+            // Like a look: nothing else is asked of the thread meanwhile, and one that hangs is noticed.
+            (self.looking, self.look_began_ms, self.hold_order) = (true, self.awake_ms, Some(order));
+        }
+    }
+
+    /// This PC is nobody's now: its agent was revoked, or is not enrolled. So nobody patches it, and Windows does again
+    /// (`WU-16`). What still runs is brought to its end as always. Nothing new is begun, and nothing is asked of Windows once
+    /// there is nothing to give back.
+    pub fn let_go(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        estimator: &ServerTimeEstimator,
+        timing: &PatchTiming,
+        now: u64,
+    ) {
+        if driver.patch_backend().is_none() {
+            return;
+        }
+        if std::mem::replace(&mut self.plan.wish, HoldWish::No) != HoldWish::No {
+            // As with a policy that says so: at once, and not at the next look that was due anyway.
+            self.next_look_mono_ms = now;
+        }
+        let inputs = PatchInputs { permission: None, request: None, machine_in_use: true };
+        self.attend(driver, estimator, timing, inputs, now);
+        let is_idle = matches!(self.worker.state(), WorkerState::Idle | WorkerState::RescanRequired);
+        if is_idle && !self.looking && self.hold.may_hold() && now >= self.next_look_mono_ms {
+            self.next_look_mono_ms = now.saturating_add(LOOK_WHILE_NOBODYS_MS);
+            self.start_look(driver, false);
+        }
+    }
+
+    fn say_hold(&self, driver: &dyn AgentDriver, report: &mut PatchReport) {
+        let updates = report.snapshot.iter().flat_map(|snapshot| &snapshot.updates);
+        let is_missing = updates.into_iter().any(OfferedUpdate::is_in_scope);
+        let wall_ms = driver.wall_clock().unix_ms();
+        let is_missed = self.plan.wish != HoldWish::No && !self.has_other_owner;
+        let of = SaidOf { is_missed, is_missing };
+        if let Some(said) = self.hold.say(report.hold, of, report.collected, wall_ms) {
+            report.hold = Some(said);
+            report.automatic_updates =
+                if self.hold.is_held() { AutomaticUpdates::Held } else { AutomaticUpdates::Left };
+        }
     }
 
     fn refresh_control(&mut self, driver: &dyn AgentDriver, estimator: &ServerTimeEstimator, now: u64) {
@@ -1824,6 +1996,7 @@ impl PatchEngine {
             manager: UpdateManager::Unknown,
             source: UNKNOWN_SOURCE,
             automatic_updates: AutomaticUpdates::Left,
+            hold: None,
             blocked: None,
             unknown_settings: Vec::new(),
             attempt: None,
@@ -1836,6 +2009,7 @@ impl PatchEngine {
         });
         report.collected = collected;
         report.control = self.control(&report);
+        self.say_hold(driver, &mut report);
         self.complete(&mut report, estimator.estimate_ms(now));
         report
     }
@@ -2045,6 +2219,18 @@ impl PatchEngine {
             self.save(driver);
         } else {
             self.paused_for_session = true;
+        }
+    }
+
+    /// When the next [`Self::let_go`] has something to do, or `None`.
+    #[must_use]
+    pub fn next_wake_while_nobodys(&self, now: u64) -> Option<u64> {
+        if self.look_hangs {
+            Some(now.saturating_add(ALLOWED_WAKE_MS))
+        } else if self.looking || self.running.is_some() || self.work.is_some() || self.verify_due {
+            Some(now.saturating_add(POLL_WAKE_MS))
+        } else {
+            self.hold.may_hold().then_some(self.next_look_mono_ms)
         }
     }
 

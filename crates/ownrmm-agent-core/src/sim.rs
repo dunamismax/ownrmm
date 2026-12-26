@@ -53,8 +53,9 @@ use crate::os::{
     validate_relative_dir, validate_relative_path,
 };
 use crate::patch::{
-    PatchBackend, PatchEvent, RawBoot, RawEnvironment, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawScan,
-    RawSearch, RawWork, ScanRequest, WorkOrder, WorkRequest,
+    GroupPolicyValue, HeldValue, HoldFault, HoldOrder, HoldStore, PatchBackend, PatchEvent, RawBoot, RawEnvironment,
+    RawFault, RawHold, RawItem, RawMachine, RawOperation, RawPolicyValue, RawReady, RawScan, RawSearch, RawWork,
+    ScanRequest, WorkOrder, WorkRequest, Wrote, carry_out,
 };
 use crate::policy_engine::PolicyMachine;
 use crate::retry::MeteredState;
@@ -1429,7 +1430,140 @@ pub struct SimulatedPatchMachine {
     pub next_boot: Option<Id>,
     /// Preparing fails with this error.
     pub prepare_fails: Option<u32>,
+    /// The registry and the task scheduler, as far as the hold needs them. Without it nothing is known of a hold.
+    pub hold: Option<SimulatedHoldStore>,
+    /// What was ordered about the hold.
+    pub hold_orders: Vec<HoldOrder>,
     events: VecDeque<PatchEvent>,
+}
+
+impl SimulatedPatchMachine {
+    /// What surrounds a search now, with what the hold makes of it.
+    fn surroundings(&self) -> RawEnvironment {
+        let mut environment = self.environment.clone();
+        if let Some(store) = &self.hold {
+            environment.hold = RawHold::read(store);
+            if let Some(policy) = &mut environment.policy {
+                policy.extend(
+                    store.values.iter().map(|(which, value)| (which.name().to_ascii_lowercase(), value.clone())),
+                );
+            }
+        }
+        environment
+    }
+}
+
+/// The registry and the task scheduler of a simulated PC (`WU-171` to `WU-163`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SimulatedHoldStore {
+    /// The text of the record.
+    pub record: Option<String>,
+    /// The two policy values.
+    pub values: BTreeMap<HeldValue, RawPolicyValue>,
+    /// The safety net: when it goes off, and what it gives back.
+    pub net: Option<(u64, Wrote)>,
+    /// What Group Policy says of the values. `None` if that cannot be read.
+    pub group_policy: Option<BTreeMap<HeldValue, GroupPolicyValue>>,
+    /// How many changes are made before the agent dies. Each one after that fails and changes nothing.
+    pub steps_left: Option<u32>,
+    /// The changes that were made, by name.
+    pub steps: Vec<&'static str>,
+    /// The task scheduler refuses everything.
+    pub has_no_net: bool,
+}
+
+impl SimulatedHoldStore {
+    fn step(&mut self, name: &'static str) -> Result<(), HoldFault> {
+        if let Some(left) = &mut self.steps_left {
+            *left = left.checked_sub(1).ok_or(HoldFault)?;
+        }
+        self.steps.push(name);
+        Ok(())
+    }
+
+    /// Windows runs the net if its time has come, without anything of the agent's.
+    pub fn windows_at(&mut self, wall_ms: u64) {
+        if self.net.as_ref().is_some_and(|(at, _)| *at <= wall_ms) {
+            self.go_off();
+        }
+    }
+
+    fn go_off(&mut self) {
+        let Some((_, wrote)) = self.net.take() else { return };
+        self.values.retain(|which, value| !(wrote.contains(which) && *value == RawPolicyValue::Number(which.data())));
+    }
+
+    /// Whether Windows is kept from updating by itself.
+    #[must_use]
+    pub fn holds_windows(&self) -> bool {
+        self.values.get(&HeldValue::AuOptions) == Some(&RawPolicyValue::Number(2))
+    }
+}
+
+impl HoldStore for SimulatedHoldStore {
+    fn record(&self) -> Result<Option<String>, HoldFault> {
+        Ok(self.record.clone())
+    }
+
+    fn set_record(&mut self, text: &str) -> Result<(), HoldFault> {
+        self.step("record")?;
+        self.record = Some(text.to_owned());
+        Ok(())
+    }
+
+    fn delete_record(&mut self) -> Result<(), HoldFault> {
+        self.step("no record")?;
+        self.record = None;
+        Ok(())
+    }
+
+    fn value(&self, which: HeldValue) -> Result<Option<RawPolicyValue>, HoldFault> {
+        Ok(self.values.get(&which).cloned())
+    }
+
+    fn set_value(&mut self, which: HeldValue) -> Result<(), HoldFault> {
+        self.step(which.name())?;
+        self.values.insert(which, RawPolicyValue::Number(which.data()));
+        Ok(())
+    }
+
+    fn delete_value(&mut self, which: HeldValue) -> Result<(), HoldFault> {
+        self.step("no value")?;
+        self.values.remove(&which);
+        Ok(())
+    }
+
+    fn net(&self) -> Result<Option<u64>, HoldFault> {
+        if self.has_no_net { Err(HoldFault) } else { Ok(self.net.as_ref().map(|(at, _)| *at / 1_000 * 1_000)) }
+    }
+
+    fn set_net(&mut self, at_ms: u64, wrote: &Wrote) -> Result<(), HoldFault> {
+        if self.has_no_net {
+            return Err(HoldFault);
+        }
+        self.step("net")?;
+        self.net = Some((at_ms, wrote.clone()));
+        Ok(())
+    }
+
+    fn run_net(&mut self) -> Result<(), HoldFault> {
+        self.step("run net")?;
+        self.go_off();
+        Ok(())
+    }
+
+    fn delete_net(&mut self) -> Result<(), HoldFault> {
+        if self.has_no_net {
+            return Err(HoldFault);
+        }
+        self.step("no net")?;
+        self.net = None;
+        Ok(())
+    }
+
+    fn group_policy(&self, which: HeldValue) -> Result<Option<GroupPolicyValue>, HoldFault> {
+        self.group_policy.as_ref().map(|says| says.get(&which).copied()).ok_or(HoldFault)
+    }
 }
 
 /// An update interface without Windows (`WU-26`).
@@ -1444,7 +1578,7 @@ impl SimulatedPatchBackend {
     /// Ends operation `number` with what the machine answers now, however late.
     pub fn end_scan(&self, number: u64) {
         self.with(|machine| {
-            let environment = machine.environment.clone();
+            let environment = machine.surroundings();
             let search = machine.search.clone().unwrap_or(Err(None));
             let answer = |id: &UpdateIdentity| Some((id.clone(), machine.checks.get(id)?.clone()));
             // Nothing else is asked after a search that failed.
@@ -1467,7 +1601,7 @@ impl SimulatedPatchBackend {
             let items = vec![good; order.updates.len()];
             let worked = RawOperation { code: Some(2), restart_required: Some(false), items };
             let result = machine.outcome.clone().unwrap_or(Ok(worked));
-            let environment = machine.environment.clone();
+            let environment = machine.surroundings();
             let licences_accepted = order.updates.clone();
             let raw = RawWork { number: order.number, result, licences_accepted, environment };
             machine.events.push_back(PatchEvent::Worked(Box::new(raw)));
@@ -1521,7 +1655,7 @@ impl PatchBackend for SimulatedPatchBackend {
                 return;
             }
             let busy = if busy { machine.machine.busy } else { None };
-            let environment = RawEnvironment { busy, ..machine.environment.clone() };
+            let environment = RawEnvironment { busy, ..machine.surroundings() };
             machine.events.push_back(PatchEvent::Look(Box::new(environment)));
         });
         true
@@ -1532,7 +1666,7 @@ impl PatchBackend for SimulatedPatchBackend {
             if !machine.works {
                 return false;
             }
-            let mut ready = RawMachine { environment: machine.environment.clone(), ..machine.machine.clone() };
+            let mut ready = RawMachine { environment: machine.surroundings(), ..machine.machine.clone() };
             if ready.found.is_empty() {
                 let offered = machine.search.clone().and_then(Result::ok).unwrap_or_default();
                 for wanted in &request.updates {
@@ -1567,6 +1701,16 @@ impl PatchBackend for SimulatedPatchBackend {
 
     fn stand_down(&mut self, number: u64) {
         self.with(|machine| machine.stood_down.push(number));
+    }
+
+    fn start_hold(&mut self, order: HoldOrder) -> bool {
+        self.with(|machine| {
+            let Some(store) = &mut machine.hold else { return false };
+            let raw = carry_out(store, order);
+            machine.hold_orders.push(order);
+            machine.events.push_back(PatchEvent::Hold(Box::new(raw)));
+            true
+        })
     }
 
     fn thread_died(&mut self) -> bool {

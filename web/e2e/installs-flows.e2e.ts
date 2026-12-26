@@ -284,3 +284,30 @@ test.describe('P3.2b5 installing updates by name', () => {
 		expect(seen.foreign(baseURL)).toEqual([]);
 	});
 });
+
+test.describe("P3.2d4 who holds Windows' own updating (WU-169)", () => {
+	test('says on the page of a PC who keeps it up to date', async ({ page, baseURL }) => {
+		const mock = await mount(page, 'tenant_admin');
+		const seen = watch(page);
+		for (const [state, reason, words] of [
+			['held', null, 'Held by OwnRMM'],
+			['ending', 'update_missing', 'Held by OwnRMM until'],
+			['overdue', null, 'Windows may restart this PC by itself'],
+			['gone', 'limit', 'A new policy or a new connection does not bring it back']
+		] as const) {
+			mock.hold = { state, reason, at_ms: state === 'held' ? null : NOW_MS };
+			await page.goto(PC, { waitUntil: 'networkidle' });
+			const hold = page.getByTestId('windows-hold');
+			await expect(hold).toHaveAttribute('data-state', state);
+			await expect(hold).toContainText(words);
+		}
+		expect((await new AxeBuilder({ page }).withTags(WCAG_TAGS).analyze()).violations).toEqual([]);
+		// An agent that says nothing of it.
+		mock.hold = null;
+		await page.reload({ waitUntil: 'networkidle' });
+		await expect(page.getByText('Last report')).toBeVisible();
+		await expect(page.getByTestId('windows-hold')).toHaveCount(0);
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+});

@@ -11,6 +11,7 @@ pub mod dpapi;
 pub mod driver;
 pub mod event_log;
 pub mod handle;
+pub mod hold;
 pub mod inspect;
 pub mod inventory;
 pub mod inventory_net_accounts;

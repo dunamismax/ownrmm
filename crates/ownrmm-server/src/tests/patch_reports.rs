@@ -34,6 +34,7 @@ pub(super) fn report(byte: u8, sequence: u64, now: u64) -> PatchReport {
         manager: UpdateManager::None,
         source: source.clone(),
         automatic_updates: AutomaticUpdates::Left,
+        hold: None,
         blocked: None,
         unknown_settings: Vec::new(),
         attempt: Some(ScanAttempt {

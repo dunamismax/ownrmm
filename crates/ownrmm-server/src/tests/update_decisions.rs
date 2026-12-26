@@ -1103,6 +1103,8 @@ fn tm_24_what_another_tenant_has_is_not_found() {
         let path = format!("update-decisions/{}/withdraw", made.id);
         assert_eq!(call("POST", path, Some(end)).await.status, 404);
         assert_eq!(call("GET", format!("devices/{device}/updates"), None).await.status, 404);
+        let other = call("GET", "updates/hold".to_owned(), None).await;
+        assert_eq!(serde_json::from_slice::<Json>(&other.body).expect("a list"), json!({ "total": 0, "devices": [] }));
         for list in ["updates", "update-decisions", "update-decisions?ended=true", "update-exceptions"] {
             let reply = call("GET", list.to_owned(), None).await;
             let page: Json = serde_json::from_slice(&reply.body).expect("a page");
@@ -1158,6 +1160,58 @@ fn mt_188_the_updates_of_a_tenant_come_newest_first_with_their_counts() {
         assert_eq!((shown.active, shown.snapshot), (false, None));
         assert_eq!(office.desk.send("GET", "updates?after=1", &office.desk.cookie, None).await.status, 400);
         let _ = first;
+        office.close().await;
+    });
+}
+
+/// `MT-250`, `WU-169`: a PC whose hold ends or has gone is named on its own page and on the tenant's.
+#[test]
+fn mt_250_the_pcs_that_go_back_to_windows_are_named_for_the_tenant_and_for_each() {
+    use ownrmm_proto::api::{WindowsHoldResponse, WindowsHoldState};
+    use ownrmm_proto::patch::{AutomaticUpdates, HoldGone, HoldReport, HoldState, HoldWait, Moment};
+    ownrmm_db::testing::run(async {
+        let Some(mut office) = Office::open(roomy_bounds()).await else { return };
+        let now = office.desk.world.now_ms();
+        let at = |at_ms| Moment { at_ms, time_source: InventoryTimeSource::ServerEstimate };
+        let none: WindowsHoldResponse = office.get("updates/hold").await;
+        assert_eq!((none.total, none.devices), (0, Vec::new()));
+        let held = |days, wait| HoldReport { state: HoldState::Held, ends: Some((now + days * DAY, wait)), gone: None };
+        let gone = |days| HoldReport {
+            state: HoldState::Gone,
+            gone: Some((HoldGone::Limit, at(now - days * DAY))),
+            ends: None,
+        };
+        let holds = [
+            (Some(held(3, HoldWait::NoCompleteScan)), WindowsHoldState::Ending),
+            (Some(gone(1)), WindowsHoldState::Gone),
+            (Some(held(16, HoldWait::UpdateMissing)), WindowsHoldState::Held),
+            (Some(gone(2)), WindowsHoldState::Gone),
+            (None, WindowsHoldState::None),
+        ];
+        let mut devices = Vec::new();
+        for (n, (hold, state)) in (1_u8..).zip(holds) {
+            let (device, _) = office.device().await;
+            let mut told = report(n, 1, now);
+            told.hold = hold;
+            if hold.is_some_and(|hold| hold.state == HoldState::Held) {
+                told.automatic_updates = AutomaticUpdates::Held;
+            }
+            office.store(&office.desk.scope().await, &device, &told).await;
+            let shown: DeviceUpdatesResponse = office.get(&format!("devices/{device}/updates")).await;
+            assert_eq!(shown.hold.map(|hold| hold.state), hold.map(|_| state));
+            devices.push(device);
+        }
+        let named: WindowsHoldResponse = office.get("updates/hold").await;
+        assert_eq!(named.total, 3);
+        let order: Vec<_> = named.devices.iter().map(|device| device.device_id.clone()).collect();
+        assert_eq!(
+            order,
+            [devices[3].clone(), devices[1].clone(), devices[0].clone()],
+            "gone first, the earliest first"
+        );
+        assert_eq!(named.devices[2].hold.at_ms, Some(now + 3 * DAY));
+        assert_eq!(named.devices[2].hold.reason.as_deref(), Some("no_complete_scan"));
+        assert_eq!(named.devices[0].hostname.as_deref(), Some("office-4"));
         office.close().await;
     });
 }

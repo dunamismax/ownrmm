@@ -984,6 +984,66 @@ names! {
 }
 
 names! {
+    /// Where OwnRMM's hold on Windows' own automatic updating is (`WU-168`).
+    HoldState {
+        /// There is none. Windows updates itself as it is set up.
+        None = "none",
+        /// It is there.
+        Held = "held",
+        /// It has gone, and only an install of OwnRMM's brings it back (`WU-165`).
+        Gone = "gone",
+    }
+}
+
+names! {
+    /// Why the 45 days count (`WU-164`).
+    HoldWait {
+        /// An update in scope is missing.
+        UpdateMissing = "update_missing",
+        /// No scan was complete.
+        NoCompleteScan = "no_complete_scan",
+    }
+}
+
+names! {
+    /// Why the hold has gone (`WU-165`).
+    HoldGone {
+        /// OwnRMM installed nothing for 45 days.
+        Limit = "limit",
+        /// Somebody or something else took it away.
+        Removed = "removed",
+        /// Its record could not be read.
+        RecordLost = "record_lost",
+    }
+}
+
+/// What a report says about the hold (`PR-290`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoldReport {
+    /// Where it is.
+    pub state: HoldState,
+    /// The day on which it will go if nothing changes, by the clock of the report, and what holds the days up. Exactly while
+    /// it is held.
+    pub ends: Option<(u64, HoldWait)>,
+    /// Why it has gone, and when. Exactly while it is gone.
+    pub gone: Option<(HoldGone, Moment)>,
+}
+
+/// Whether an update counts for the compliance of a device (`WU-103`), whatever a policy says of it.
+#[must_use]
+pub const fn is_in_scope(
+    classification: Classification,
+    severity: Option<PatchSeverity>,
+    optional: bool,
+    beta: bool,
+) -> bool {
+    use Classification::{CriticalUpdates, SecurityUpdates, ServicePacks, Unknown, UpdateRollups, Updates, Upgrades};
+    let is_named =
+        matches!(classification, CriticalUpdates | SecurityUpdates | UpdateRollups | Updates | ServicePacks | Unknown);
+    !optional && !beta && !matches!(classification, Upgrades) && (is_named || severity.is_some())
+}
+
+names! {
     /// The check that stops the next eligible update (`WU-41`, `WU-45`).
     BlockedReason {
         /// A complete scan has to come first.
@@ -1290,6 +1350,8 @@ pub struct PatchReport {
     pub source: PatchSource,
     /// Whether the hold of `WU-16` is in place.
     pub automatic_updates: AutomaticUpdates,
+    /// More about it. `None` from an agent that knows nothing of it.
+    pub hold: Option<HoldReport>,
     /// What stops the next eligible update.
     pub blocked: Option<BlockedReason>,
     /// Settings the agent does not know or whose value it does not know (`WU-54`): ascending, none twice.
@@ -1367,6 +1429,12 @@ fn ascending<T: Ord>(items: &[T]) -> bool {
 }
 
 impl OfferedUpdate {
+    /// Whether it counts for the compliance of a device (`WU-103`).
+    #[must_use]
+    pub const fn is_in_scope(&self) -> bool {
+        is_in_scope(self.classification, self.severity, self.optional, self.beta)
+    }
+
     /// Checks the bounds of `PR-192`.
     ///
     /// # Errors
@@ -1448,6 +1516,13 @@ impl PatchReport {
                     && people.signed_in <= MAX_PEOPLE
             }))?;
         }
+        if let Some(hold) = &self.hold {
+            require((hold.state == HoldState::Held) == (self.automatic_updates == AutomaticUpdates::Held))?;
+            require((hold.state == HoldState::Gone) == hold.gone.is_some())?;
+            require((hold.state == HoldState::Held) == hold.ends.is_some())?;
+            time_in_range(hold.ends.map_or(0, |(at_ms, _)| at_ms))?;
+            time_in_range(hold.gone.map_or(0, |(_, at)| at.at_ms))?;
+        }
         require(self.unknown_settings.len() <= MAX_UNKNOWN_SETTINGS && ascending(&self.unknown_settings))?;
         require(self.unknown_settings.iter().all(|name| is_setting_name(name)))?;
         require(self.restarts_left.is_none_or(|left| left <= crate::restart::MAX_RESTARTS_A_DAY))?;
@@ -1477,6 +1552,7 @@ impl PatchReport {
             manager: members.name("manager", UpdateManager::parse)?,
             source: read_source(members.take("source")?)?,
             automatic_updates: members.name("automatic_updates", AutomaticUpdates::parse)?,
+            hold: members.optional("hold", read_hold)?,
             blocked: members.optional_name("blocked", BlockedReason::parse)?,
             unknown_settings: members.list("unknown_settings", MAX_UNKNOWN_SETTINGS, text)?,
             attempt: members.optional("attempt", read_attempt)?,
@@ -1520,6 +1596,9 @@ impl PatchReport {
         out.str("manager", self.manager.as_str());
         out.put("source", write_source(&self.source));
         out.str("automatic_updates", self.automatic_updates.as_str());
+        if let Some(hold) = &self.hold {
+            out.put("hold", write_hold(hold)?);
+        }
         if let Some(blocked) = self.blocked {
             out.str("blocked", blocked.as_str());
         }
@@ -1620,6 +1699,35 @@ fn write_moment(moment: &Moment) -> Result<Value, DecodeError> {
     let mut out = Writer::default();
     out.uint("at_ms", moment.at_ms)?;
     out.str("time_source", moment.time_source.as_str());
+    Ok(out.done())
+}
+
+/// Reads the member `hold` of a report (`PR-290`).
+///
+/// # Errors
+///
+/// [`DecodeError`] if it is none.
+pub fn read_hold(value: Value) -> Result<HoldReport, DecodeError> {
+    let mut members = Members::read(value)?;
+    let state = members.name("state", HoldState::parse)?;
+    let ends = (members.optional("ends_at_ms", uint)?, members.optional_name("waits_for", HoldWait::parse)?);
+    let gone = (members.optional_name("reason", HoldGone::parse)?, members.optional("gone_at", read_moment)?);
+    // What belongs together comes together.
+    require(ends.0.is_some() == ends.1.is_some() && gone.0.is_some() == gone.1.is_some())?;
+    Ok(HoldReport { state, ends: ends.0.zip(ends.1), gone: gone.0.zip(gone.1) })
+}
+
+fn write_hold(hold: &HoldReport) -> Result<Value, DecodeError> {
+    let mut out = Writer::default();
+    out.str("state", hold.state.as_str());
+    if let Some((at_ms, wait)) = hold.ends {
+        out.uint("ends_at_ms", at_ms)?;
+        out.str("waits_for", wait.as_str());
+    }
+    if let Some((reason, at)) = hold.gone {
+        out.str("reason", reason.as_str());
+        out.put("gone_at", write_moment(&at)?);
+    }
     Ok(out.done())
 }
 

@@ -7,15 +7,18 @@ use axum::Extension;
 use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use ownrmm_db::{CompiledPolicyRow, ErrorKind, OfferCursor, TenantOffer};
+use ownrmm_db::{CompiledPolicyRow, DeviceContact, ErrorKind, OfferCursor, TenantOffer};
 use ownrmm_policy::{Cause, Decided, Evidence, Offer, UpdateSettings, decide, is_snapshot_current};
 use ownrmm_proto::api::{
     DeviceScanAttempt, DeviceSnapshotInfo, DeviceUpdateInfo, DeviceUpdateWindow, DeviceUpdatesResponse,
     IncompleteReason, Page, PatchDecision, RequestedRestartInfo, RingCounts, TenantUpdateInfo, UpdateCause,
+    WindowsHoldDevice, WindowsHoldInfo, WindowsHoldResponse, WindowsHoldState,
 };
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::inventory::InventoryTimeSource;
-use ownrmm_proto::patch::{OfferedUpdate, PatchReport, PatchSnapshot, RestartCause, RestartReport, UpdateIdentity};
+use ownrmm_proto::patch::{
+    HoldReport, Moment, OfferedUpdate, PatchReport, PatchSnapshot, RestartCause, RestartReport, UpdateIdentity,
+};
 use ownrmm_proto::policy::{
     CompiledPolicyDocument, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, WINDOWS_UPDATE_FAMILY, WINDOWS_UPDATE_SCHEMA_V1_0,
 };
@@ -92,6 +95,78 @@ pub async fn device(
     parameters: RawPathParams,
 ) -> Response {
     answer(try_device(&state.0, granted, &parameters).await)
+}
+
+/// How near the end of a hold is when a device is named: from the 30th of its 45 days on (`WU-168`).
+const NEAR_MS: u64 = 15 * 86_400_000;
+/// After how long without a word the day that a device named may be out of date.
+const SILENT_MS: u64 = 2 * 86_400_000;
+/// How long after its day a device has to say that the hold has gone.
+const LATE_MS: u64 = 2 * 3_600_000;
+/// Most devices that are named.
+const HOLD_DEVICES: usize = 500;
+
+/// How the hold of a device stands (`WU-169`).
+fn hold_info(
+    hold: &HoldReport,
+    collected: Moment,
+    received_ms: u64,
+    contact: DeviceContact,
+    now_ms: u64,
+) -> WindowsHoldInfo {
+    // A time by the device's own clock is moved by what that clock was off when the report came.
+    let ours = |at_ms: u64, source: InventoryTimeSource| match source {
+        InventoryTimeSource::ServerEstimate => at_ms,
+        InventoryTimeSource::DeviceWallClock => (received_ms.saturating_add(at_ms)).saturating_sub(collected.at_ms),
+    };
+    let info = |state, at_ms, reason: Option<&str>| WindowsHoldInfo { state, at_ms, reason: reason.map(str::to_owned) };
+    if let Some((reason, at)) = hold.gone {
+        return info(WindowsHoldState::Gone, Some(ours(at.at_ms, at.time_source)), Some(reason.as_str()));
+    }
+    let Some((ends_at_ms, wait)) = hold.ends else { return info(WindowsHoldState::None, None, None) };
+    let ends_at_ms = ours(ends_at_ms, collected.time_source);
+    let heard_ms = contact.last_seen_ms.unwrap_or(received_ms).max(received_ms);
+    let is_silent = !contact.connected && now_ms.saturating_sub(heard_ms) > SILENT_MS;
+    if ends_at_ms.saturating_sub(now_ms) > NEAR_MS {
+        info(WindowsHoldState::Held, None, None)
+    } else if is_silent {
+        // It may be switched off, and then hardly a day has passed for it.
+        info(WindowsHoldState::Unheard, Some(ends_at_ms), None)
+    } else if now_ms > ends_at_ms.saturating_add(LATE_MS) {
+        info(WindowsHoldState::Overdue, Some(ends_at_ms), None)
+    } else {
+        info(WindowsHoldState::Ending, Some(ends_at_ms), Some(wait.as_str()))
+    }
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/updates/hold` (`MT-250`).
+pub async fn holds(State(state): State<AppState>, Extension(granted): Extension<Granted>) -> Response {
+    answer(try_holds(&state.0, granted).await)
+}
+
+async fn try_holds(state: &Shared, granted: Granted) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    let now_ms = state.wall.now_ms();
+    let mut reading = cleared.tenant_read(state).await?;
+    let rows = reading.tx.devices_with_ending_hold(now_ms.saturating_add(NEAR_MS)).await;
+    let rows = rows.map_err(|error| database_refusal(state, &error))?;
+    drop(reading);
+    let mut devices: Vec<WindowsHoldDevice> = rows
+        .into_iter()
+        .filter_map(|row| {
+            let (hold, time_source) = row.hold?;
+            let collected = Moment { at_ms: row.collected_ms, time_source };
+            let hold = hold_info(&hold, collected, row.received_ms, row.contact, now_ms);
+            let is_named = !matches!(hold.state, WindowsHoldState::None | WindowsHoldState::Held);
+            is_named.then_some(WindowsHoldDevice { device_id: row.device_id, hostname: row.hostname, hold })
+        })
+        .collect();
+    let total = u64::try_from(devices.len()).unwrap_or(u64::MAX);
+    // Those on which it may happen now come first.
+    let is_now = |state| matches!(state, WindowsHoldState::Gone | WindowsHoldState::Overdue);
+    devices.sort_by_key(|device| (!is_now(device.hold.state), device.hold.at_ms));
+    devices.truncate(HOLD_DEVICES);
+    Ok(respond::body(StatusCode::OK, &WindowsHoldResponse { total, devices }))
 }
 
 /// The settings that a device judged by, if the server still has them: those of the policy that its report names, or the
@@ -175,6 +250,7 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
         attempt: None,
         snapshot: None,
         next_window: None,
+        hold: None,
     };
     if active {
         shown.can_install = reading.tx.device_installs(&device_id).await.map_err(failed)?.unwrap_or(false);
@@ -190,6 +266,7 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
         stored => stored.map_err(failed)?,
     };
     let Some(stored) = stored else { return Ok(respond::body(StatusCode::OK, &shown)) };
+    let contact = reading.tx.device_contact(&device_id).await.map_err(failed)?;
     let delivery = reading.tx.device_policy_delivery_state(&device_id).await.map_err(failed)?;
     drop(reading);
 
@@ -204,6 +281,11 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
     }
     let refusals = refusals(report, &settings_in_force(&device_id, compiled.as_ref()), now_ms);
     shown.received_ms = Some(stored.received_at_ms);
+    shown.hold = report
+        .hold
+        .as_ref()
+        .zip(contact)
+        .map(|(hold, contact)| hold_info(hold, report.collected, stored.received_at_ms, contact, now_ms));
     shown.attempt = report.attempt.as_ref().map(|attempt| DeviceScanAttempt {
         trigger: attempt.trigger,
         finished_ms: attempt.finished.at_ms,
@@ -256,7 +338,47 @@ fn requested_restart(report: &PatchReport) -> Option<RequestedRestartInfo> {
 
 #[cfg(test)]
 mod tests {
+    use ownrmm_proto::patch::{HoldGone, HoldState, HoldWait};
+
     use super::*;
+
+    #[test]
+    fn mt_250_how_a_hold_stands_is_told_by_the_server_s_clock_and_the_last_contact() {
+        const DAY: u64 = 86_400_000;
+        const NOW: u64 = 1_800_000_000_000;
+        let server = |at_ms| Moment { at_ms, time_source: InventoryTimeSource::ServerEstimate };
+        let ends =
+            |at_ms| HoldReport { state: HoldState::Held, ends: Some((at_ms, HoldWait::UpdateMissing)), gone: None };
+        let heard = |days: u64| DeviceContact { connected: false, last_seen_ms: Some(NOW - days * DAY) };
+        let online = DeviceContact { connected: true, last_seen_ms: None };
+        let told = |hold: HoldReport, contact| {
+            let info = hold_info(&hold, server(NOW - 40 * DAY), NOW - 40 * DAY, contact, NOW);
+            (info.state, info.at_ms, info.reason)
+        };
+        use WindowsHoldState::{Ending, Gone, Held, None as Nobody, Overdue, Unheard};
+        let because = |reason: &str| Some(reason.to_owned());
+        // 15 of the 45 days are left. One that is silent is warned about in time as well.
+        assert_eq!(told(ends(NOW + 15 * DAY + 1), heard(40)), (Held, None, None));
+        assert_eq!(told(ends(NOW + 15 * DAY), online), (Ending, Some(NOW + 15 * DAY), because("update_missing")));
+        assert_eq!(told(ends(NOW + 15 * DAY), heard(2)), (Ending, Some(NOW + 15 * DAY), because("update_missing")));
+        assert_eq!(told(ends(NOW + 15 * DAY), heard(3)), (Unheard, Some(NOW + 15 * DAY), None));
+        assert_eq!(told(ends(NOW - 9 * DAY), heard(30)), (Unheard, Some(NOW - 9 * DAY), None), "it may be off");
+        // The day is over, and it is there and has not said so.
+        for contact in [online, heard(0)] {
+            assert_eq!(told(ends(NOW - LATE_MS - 1), contact), (Overdue, Some(NOW - LATE_MS - 1), None));
+        }
+        assert_eq!(told(ends(NOW - LATE_MS), online).0, Ending);
+        let gone = |at| HoldReport { state: HoldState::Gone, ends: None, gone: Some((HoldGone::Limit, at)) };
+        assert_eq!(told(gone(server(NOW - 3 * DAY)), heard(90)), (Gone, Some(NOW - 3 * DAY), because("limit")));
+        let none = HoldReport { state: HoldState::None, ends: None, gone: None };
+        assert_eq!(told(none, heard(90)), (Nobody, None, None));
+
+        // The device's own clock is a year ahead, and the report took no time.
+        let own = Moment { at_ms: NOW + 365 * DAY, time_source: InventoryTimeSource::DeviceWallClock };
+        assert_eq!(hold_info(&ends(own.at_ms + 5 * DAY), own, NOW, online, NOW).at_ms, Some(NOW + 5 * DAY));
+        let went = Moment { at_ms: own.at_ms - DAY, ..own };
+        assert_eq!(hold_info(&gone(went), own, NOW, online, NOW).at_ms, Some(NOW - DAY));
+    }
 
     #[test]
     fn mt_188_a_page_of_updates_goes_on_after_a_row_that_is_named_in_one_way() {

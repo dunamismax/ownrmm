@@ -16,8 +16,9 @@ use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPTION_VOLATILE, REG_SZ,
-    RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetKeySecurity, RegSetValueExW,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_OPEN_CREATE_OPTIONS,
+    REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ, RegCreateKeyExW, RegDeleteKeyExW, RegDeleteValueW,
+    RegOpenKeyExW, RegSetKeySecurity, RegSetValueExW,
 };
 
 use super::acl::{OwnedSecurityDescriptor, map_win32_error};
@@ -53,7 +54,12 @@ pub fn say(trust: &TrustAnchor) -> Result<(), StorageError> {
 }
 
 pub(super) fn say_in(key: &str, text: &str) -> Result<(), StorageError> {
-    write(&open_protected(key)?, text)
+    write(&open_protected(key, REG_OPTION_VOLATILE)?, AGENT_STATE_VALUE, text)
+}
+
+/// Writes a text that is still there after a restart, under a key with the same protection (`WU-171`).
+pub(super) fn write_kept(key: &str, name: &str, text: &str) -> Result<(), StorageError> {
+    write(&open_protected(key, REG_OPTION_NON_VOLATILE)?, name, text)
 }
 
 /// Takes the word back, whoever gave it.
@@ -93,13 +99,13 @@ pub(super) fn take_back_in(key: &str) -> Result<(), StorageError> {
     match unsafe { RegDeleteValueW(key.raw(), name.as_ptr()) } {
         ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => Ok(()),
         // A value that says nothing is as good as none.
-        _ => write(&key, ""),
+        _ => write(&key, AGENT_STATE_VALUE, ""),
     }
 }
 
-/// Opens a key, or makes it so that it does not outlive this boot. What is there already is protected again: whoever made
+/// Opens a key, or makes it with these `options`. What is there already is protected again: whoever made
 /// it may have left it open.
-fn open_protected(key: &str) -> Result<OwnedHkey, StorageError> {
+fn open_protected(key: &str, options: REG_OPEN_CREATE_OPTIONS) -> Result<OwnedHkey, StorageError> {
     let name = wide(key)?;
     let denied = |_| StorageError::Io(std::io::ErrorKind::Other);
     let descriptor = OwnedSecurityDescriptor::from_sddl(KEY_SDDL).map_err(denied)?;
@@ -113,7 +119,7 @@ fn open_protected(key: &str) -> Result<OwnedHkey, StorageError> {
             name.as_ptr(),
             0,
             ptr::null(),
-            REG_OPTION_VOLATILE,
+            options,
             KEY_ALL_ACCESS | KEY_WOW64_64KEY,
             &attributes,
             &mut raw,
@@ -130,8 +136,8 @@ fn open_protected(key: &str) -> Result<OwnedHkey, StorageError> {
     if code == ERROR_SUCCESS { Ok(key) } else { Err(failure(code)) }
 }
 
-fn write(key: &OwnedHkey, text: &str) -> Result<(), StorageError> {
-    let (name, text) = (wide(AGENT_STATE_VALUE)?, wide(text)?);
+fn write(key: &OwnedHkey, name: &str, text: &str) -> Result<(), StorageError> {
+    let (name, text) = (wide(name)?, wide(text)?);
     let size = u32::try_from(text.len() * 2).map_err(|_| StorageError::Io(std::io::ErrorKind::InvalidInput))?;
     // SAFETY: `key` is open for writing, `name` is NUL-terminated, and `text` is valid for `size` bytes with its zero.
     let code = unsafe { RegSetValueExW(key.raw(), name.as_ptr(), 0, REG_SZ, text.as_ptr().cast(), size) };

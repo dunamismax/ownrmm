@@ -101,7 +101,8 @@ if [[ "$fixture" == yes ]]; then
   [[ "$windows" == yes ]] || fail "--dynamic-crt is for a Windows target, and this build is for $built_for"
   echo "Building ownrmm-agent for $built_for against the C runtime's DLLs..."
   # RUSTFLAGS replaces the flags of .cargo/config.toml, which link it statically.
-  RUSTFLAGS="-C target-feature=-crt-static" "${build[@]}"
+  # With the lab feature, so that the same build shows a second check that it can fail (below).
+  RUSTFLAGS="-C target-feature=-crt-static" "${build[@]}" --features lab-install
   if output="$(./scripts/pe-imports.sh --no-c-runtime "$exe" 2>&1)"; then
     echo "$output"
     fail "the import check passed an executable that was linked against the C runtime's DLLs"
@@ -111,6 +112,10 @@ if [[ "$fixture" == yes ]]; then
     || fail "the import check failed on that executable, but not for importing vcruntime"
   refused="$(sed -n 's/.*imports the C runtime from a DLL: \(.*\)\. The agent.*/\1/p' <<< "$output" | tr ' ' ',')"
   echo "The import check refused it, as it must."
+  ./scripts/agent-cannot-install.sh --can "$exe"
+  if ./scripts/agent-cannot-install.sh --windows "$exe" > /dev/null 2>&1; then
+    fail "an executable that can install updates passed as one that cannot"
+  fi
   echo "agent-build fixture=dynamic-crt target=$built_for host=$host check=refused runtime_imports=$refused"
   exit 0
 fi

@@ -15,6 +15,31 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P3.2d4` closed on 2026-12-26
+
+- [x] **P3.2d4 · Hold Windows' own updating** · Track A, S, W · Depends on: P3.2d1 (closed)
+  - Spec: WU-14 to WU-16, WU-161 to WU-171; PR-290; MT-250. Until `P3.2d5` it works in tests and in lab builds only.
+  - [x] The hold is there only under the conditions of WU-16, is recorded before it is written, and goes with the policy, with another owner, with the uninstaller and with a removed agent. A PC is never left with neither OwnRMM nor Windows updating it, and after 45 days in which OwnRMM installed nothing the hold goes too (Q-158).
+  - Note (from `P3.1c`): this step also builds the hold on Windows' own automatic updating (`WU-16`, `Q-119`), with its record and its removal by the uninstaller. In the lab Windows planned no restart after an install through this interface, with the hold and without it (`patching.md`, section 16, item 1). The hold is still needed against what Windows installs by itself.
+  - Note (owner, 2026-12-23, Q-158): **a PC goes back to Windows' own updating after 45 days in which OwnRMM installed nothing.** This step writes the rule beside `WU-16` and tests it. Settle what counts as nothing (a PC with no update on offer is not stuck), which clock counts the 45 days when the server gives no time, what the report and the console say, and when the hold comes back.
+  - [x] Nobody finds out from a restart that the hold has gone. From day 30 on, the report and the console say that the end is near, on which day, and why. Where an operator declines or holds an update, the console says that a PC on which nothing else is missing goes back to Windows' own updating after 45 days, and that Windows then installs just that update. For a PC whose hold is gone, the console says plainly that Windows may restart it by itself now, and what brings the hold back.
+  - Note: Q-224 to Q-226 say what counts, which clock counts it and when the hold comes back. The owner decided them on 2026-12-25 on the promise that the criterion above keeps.
+  - Evidence: real runs on Windows 10 Pro, 10 LTSC, 11 Pro and Server 2019 with Defender on ([lab matrix, section 36](windows-lab-matrix.md)). The agent was killed 40 times at random moments and never left a value without its way back. With a dead agent Windows gave the values back 4 minutes after a start. The policy, a revocation, the console, the package and the old script each ended the hold. Day 44 and day 45 reached the server as `ending` and `gone`, and a verified install brought the hold back 0.7 s later.
+  - Evidence: Windows installed a waiting update by itself without the hold and not with it, on three versions (section 16 of the spec, item 18).
+  - Evidence: each row of the table in `WU-167` that a test can reach has one (`tests/patch_hold.rs`, `os/hold_net.rs`, `os/windows/hold.rs`). An agent that ships takes no hold: `wu_170_a_build_that_ships_writes_neither_value`, and `scripts/agent-cannot-install.sh`, which CI now also runs on a program that has to be refused.
+  - Read independently (Q-87): 4 critical, 7 major points and smaller ones, and in the re-check of the corrections 1 critical, 2 major ones and smaller ones. The coordinating session found two more: a hold of an agent on probation, and a way back that an ordinary user could take away (section 20 of the spec).
+  - **Not proven:** a real 45th day, a battery, Windows Home, and a PC in a domain or under MDM. The last corrections were read by nobody but their author.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P3.2d4`)
+
+**2026-12-26 · Tracks O, S, W · Deployed `ownrmm-server` `48ccb83` with the migrations `0032` and `0033`.** It replaced `e6391b2`. The public site did not change.
+
+- Live now: the signing tool sends what an operator takes back by itself, with a code from the console (`P4.6s3`). Uploading its file by hand still works. Also live, and visible to nobody yet: the server's parts of backup results (`P4.2a`) and of terminals (`P4.3b`, `P4.3c`). Terminals stay off.
+- **`deploy/update.sh` cannot go back to an older release,** because an older version's `migrate` refuses a schema that it does not know. The old server itself runs on the new schema. [The runbook](../deploy/README.md#upgrade-candidate-and-fencing-flow) now says how to go back.
+- The server was away for about 0.3 seconds. Checked: the health page, 33 migrations, one new presence epoch, the owner and the row security of both new tables, 3 audit chains without a break, both terminal routes `401` without a session, and the operator's name refused from outside the tailnet. No error in the log and no restart. All 22 names on the host answer as before, and the backup's coverage check finds no gap.
+- **Not seen live:** an operator who signs in, a withdrawal that the tool sends, an agent that reconnects (the lab PCs were last seen on 2026-12-16), and a terminal.
+- `fb091d8` was prepared first and not deployed, because its CI run was red. Raised no question. **Next:** `P4.3`.
+
 ## `P3.2d3` closed on 2026-12-26
 
 - [x] **P3.2d3 · Restart as an operator's job** · Track P, D, S, A, W · Depends on: P3.2d2 (closed)

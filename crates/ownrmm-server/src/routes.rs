@@ -369,6 +369,7 @@ pub fn operator_routes() -> Vec<Route> {
         ),
         // Decisions on Windows updates, exceptions, and what devices were offered (MT-183, MT-188).
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/updates", action(Action::SeeDevices), update_views::tenant),
+        route(Verb::Get, "/api/v1/tenants/{tenant_id}/updates/hold", action(Action::SeeDevices), update_views::holds),
         route(
             Verb::Get,
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/updates",

@@ -4422,6 +4422,61 @@ pub struct DeviceUpdateWindow {
     pub end_ms: u64,
 }
 
+/// Whose work Windows' own updating is on a device (`WU-169`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum WindowsHoldState {
+    /// Windows updates itself as it is set up.
+    None,
+    /// OwnRMM holds it.
+    Held,
+    /// OwnRMM holds it, and that ends on a day that is near.
+    Ending,
+    /// The hold has gone. Windows may install and restart by itself.
+    Gone,
+    /// The day is near or over by the last word of a device that was not heard from since. It may be switched off.
+    Unheard,
+    /// The day that the device named is over, and it is there and has not said what became of it.
+    Overdue,
+}
+
+/// OwnRMM's hold on Windows' own updating (`WU-168`, `WU-169`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct WindowsHoldInfo {
+    /// How it stands.
+    pub state: WindowsHoldState,
+    /// When it ends (`ending`, `unheard`), when it went (`gone`), or when it should have ended (`overdue`).
+    pub at_ms: Option<u64>,
+    /// Why, in the words of `PR-290`: `update_missing` or `no_complete_scan` for `ending`, and `limit`, `removed` or
+    /// `record_lost` for `gone`.
+    pub reason: Option<String>,
+}
+
+/// A device that goes back to Windows' own updating, or has (`MT-250`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct WindowsHoldDevice {
+    /// The device.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Its name, as it said.
+    pub hostname: Option<String>,
+    /// How its hold stands. Never `none` or `held`.
+    pub hold: WindowsHoldInfo,
+}
+
+/// Answer to `GET /api/v1/tenants/{tenant_id}/updates/hold` (`MT-250`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct WindowsHoldResponse {
+    /// How many devices there are, also beyond the list.
+    pub total: u64,
+    /// The first of them, those that are `gone` or `overdue` before the others, and the earliest day first.
+    pub devices: Vec<WindowsHoldDevice>,
+}
+
 /// Answer to `GET /api/v1/tenants/{tenant_id}/devices/{device_id}/updates` (`MT-188`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -4451,6 +4506,8 @@ pub struct DeviceUpdatesResponse {
     pub snapshot: Option<DeviceSnapshotInfo>,
     /// The next maintenance window.
     pub next_window: Option<DeviceUpdateWindow>,
+    /// The hold on Windows' own updating, or `null` from an agent that says nothing of it.
+    pub hold: Option<WindowsHoldInfo>,
 }
 
 /// One tag of a tenant (`MT-4`, `MT-52`, `MT-118`).
@@ -6346,6 +6403,10 @@ pub fn typescript() -> String {
         DeviceUpdateWindow::decl(&config),
         RequestedRestartInfo::decl(&config),
         DeviceUpdatesResponse::decl(&config),
+        WindowsHoldState::decl(&config),
+        WindowsHoldInfo::decl(&config),
+        WindowsHoldDevice::decl(&config),
+        WindowsHoldResponse::decl(&config),
         TagInfo::decl(&config),
         CreateTagRequest::decl(&config),
         UpdateTagRequest::decl(&config),

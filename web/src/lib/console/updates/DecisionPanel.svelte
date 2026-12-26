@@ -18,6 +18,7 @@
 		blockedText,
 		decisionKindLabel,
 		globalPreview,
+		HOLD_WARNING,
 		kbKey,
 		kbList,
 		keyLabel,
@@ -544,6 +545,9 @@
 						preview.current.decision
 					)}{preview.current.locked ? ', locked' : ''}. That one moves to the history.
 				</div>
+			{/if}
+			{#if mode === 'hold' || mode === 'decline'}
+				<div class="notice notice-warn" data-testid={`${ID}-takes-over`}>{HOLD_WARNING}</div>
 			{/if}
 			{#if preview.outerEffect}
 				<p>{outerEffectText(preview.outerEffect, mode === 'withdraw')}</p>

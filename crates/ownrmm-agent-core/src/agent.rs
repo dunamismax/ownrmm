@@ -1385,6 +1385,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             let local = driver.local_clock();
             let input = PolicyInput {
                 family: policy.and_then(|policy| Some((policy.sha256, policy.windows_update()?))),
+                // `PF-4`: in signed-script mode a family that is missing is a doubt.
+                is_absent: self.trust.allows_unsigned()
+                    && policy.is_some_and(|policy| policy.windows_update().is_none()),
+                is_candidate: self.updates.phase().on_probation(),
                 local: local.as_ref(),
                 // `PF-27`: whoever has the server also has the time that it says.
                 wall_ms: (!self.trust.allows_unsigned()).then(|| driver.wall_clock().unix_ms()),
@@ -1418,6 +1422,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
             // `WU-39`: one operation that changes the machine at a time.
             self.hold_starts();
+        } else {
+            let now = driver.mono_clock().now_ms();
+            self.patch_engine.let_go(driver, &self.time_estimator, &self.config.patch, now);
         }
     }
 
@@ -1801,11 +1808,16 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 let until_inv = inv_wake.saturating_sub(now).max(1);
                 slice = slice.min(until_inv);
             }
-            if matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. })
-                && driver.patch_backend().is_some()
-            {
-                let wake = self.patch_engine.next_wake_mono_ms(now, false, &self.config.patch);
-                slice = slice.min(wake.saturating_sub(now).max(1));
+            if driver.patch_backend().is_some() {
+                let wake = if matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. }) {
+                    Some(self.patch_engine.next_wake_mono_ms(now, false, &self.config.patch))
+                } else {
+                    // `WU-16`: a PC that is nobody's gets its updates back now, and not when the wait is over.
+                    self.patch_engine.next_wake_while_nobodys(now)
+                };
+                if let Some(wake) = wake {
+                    slice = slice.min(wake.saturating_sub(now).max(1));
+                }
             }
             if let Some(notice_ms) = self.restart.looks_again_in() {
                 slice = slice.min(notice_ms);

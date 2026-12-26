@@ -16,8 +16,9 @@ use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::patch::{
     AttentionReason, OfferedUpdate, PatchDecision, PatchReport, PatchSnapshot, PatchWindow, ScanTrigger, UpdateIdentity,
 };
-use ownrmm_proto::policy::{CompiledWindowsUpdateSettings, MaintenanceWindow};
+use ownrmm_proto::policy::{AutomaticUpdating, CompiledWindowsUpdateSettings, MaintenanceWindow};
 
+use super::hold::HoldWish;
 use super::work::{OpenSlot, PatchPermission, among_installed, may_ever_install};
 use super::{HOUR_MS, MAX_INT_U64, MINUTE_MS, PatchEngine, PatchTiming, RawSearch, with_jitter};
 use crate::clock::ServerTimeEstimator;
@@ -30,6 +31,10 @@ pub const ACTS_ON_POLICY: bool = cfg!(any(test, feature = "lab-install"));
 pub struct PolicyInput<'a> {
     /// The policy that is in force and what it says about updates, if it says anything.
     pub family: Option<(Sha256Hex, &'a CompiledWindowsUpdateSettings)>,
+    /// A verified policy is in force and says nothing about updates, and that is no doubt (`WU-16`, `PF-4`).
+    pub is_absent: bool,
+    /// This program is still being tried (`UP-19`), and can be exchanged for one that knows nothing of a hold.
+    pub is_candidate: bool,
     /// How far the machine's local clock is from UTC (`WU-68`).
     pub local: &'a dyn LocalClock,
     /// The machine's own wall clock, in signed-script mode only (`PF-27`).
@@ -46,6 +51,8 @@ impl std::fmt::Debug for PolicyInput<'_> {
 #[derive(Debug, Default)]
 pub(super) struct Plan {
     policy: Option<(Sha256Hex, UpdateSettings)>,
+    /// What it says of Windows' own updating (`WU-16`).
+    pub wish: HoldWish,
     open: Option<Open>,
     next: Option<Slot>,
     /// `None` while nobody can tell, and then the report keeps what it says.
@@ -105,6 +112,25 @@ impl Plan {
     }
 }
 
+/// What the policy says of Windows' own updating. Doubt is neither yes nor no (`WU-16`, `WU-54`).
+fn wish(settings: Option<&UpdateSettings>, is_absent: bool) -> HoldWish {
+    // A build that installs nothing must not keep Windows from it either.
+    if !ACTS_ON_POLICY {
+        return HoldWish::No;
+    }
+    let Some(settings) = settings else { return if is_absent { HoldWish::No } else { HoldWish::Unknown } };
+    let is_unknown = |name: &str| settings.unknown_settings.iter().any(|unknown| unknown == name);
+    match settings.automatic_updates {
+        _ if is_unknown("enforcement_mode") => HoldWish::Unknown,
+        _ if !settings.enforce => HoldWish::No,
+        None => HoldWish::Unknown,
+        Some(AutomaticUpdating::Leave) => HoldWish::No,
+        Some(AutomaticUpdating::Hold) if !settings.windows.is_empty() => HoldWish::Yes,
+        Some(AutomaticUpdating::Hold) if is_unknown("maintenance_windows") => HoldWish::Unknown,
+        Some(AutomaticUpdating::Hold) => HoldWish::No,
+    }
+}
+
 /// Names a set of windows, to see when it changes. A compiled policy has them in one order (`WU-120`).
 fn hash_of(windows: &[MaintenanceWindow]) -> Sha256Hex {
     let mut text = String::new();
@@ -133,6 +159,15 @@ impl PatchEngine {
         // Taken out for as long as it is read.
         let policy = self.plan.policy.take();
         let settings = policy.as_ref().map(|(_, settings)| settings);
+        let wish = wish(settings, input.is_absent);
+        if std::mem::replace(&mut self.plan.wish, wish) != wish {
+            // The next look acts on it.
+            self.next_look_mono_ms = now;
+        }
+        if std::mem::replace(&mut self.is_candidate, input.is_candidate) && !input.is_candidate {
+            // It stays, and may take a hold from now on.
+            self.next_look_mono_ms = now;
+        }
         let own_ms = timing.scan_interval_ms;
         let interval_ms = settings.map_or(own_ms, |settings| settings.scan_interval_hours.saturating_mul(HOUR_MS));
         self.follow_interval(driver, timing, interval_ms, now);

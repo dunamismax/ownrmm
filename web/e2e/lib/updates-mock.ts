@@ -16,7 +16,9 @@ import type {
 	UpdateDecisionInfo,
 	UpdateDecisionPreviewResponse,
 	UpdateDecisionVoided,
-	UpdateExceptionInfo
+	UpdateExceptionInfo,
+	WindowsHoldInfo,
+	WindowsHoldResponse
 } from '../../src/lib/api/types.ts';
 
 /** Answers about Windows updates (MT-183, MT-188), with the decisions of one tenant in memory. */
@@ -89,6 +91,9 @@ export type UpdatesMock = {
 	/** Requests to restart, as they came, and what the next is answered with. */
 	restarts: RestartDeviceRequest[];
 	restartAnswer: 'made' | 'lost' | { status: number; error: string };
+	/** The hold on Windows' own updating (MT-250): of the one PC, and the list of the tenant. */
+	hold: WindowsHoldInfo | null;
+	holds: WindowsHoldResponse | 503;
 };
 
 const json = (route: Route, body: unknown, status = 200) =>
@@ -191,6 +196,8 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 		requestedRestart: null,
 		restarts: [],
 		restartAnswer: 'made',
+		hold: null,
+		holds: { total: 0, devices: [] },
 		limits: [
 			{ through_revision: 201, released_through_ms: null, device_count: 11, wsus_device_count: 0 },
 			{ through_revision: 900, released_through_ms: null, device_count: 1, wsus_device_count: 0 }
@@ -215,6 +222,12 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 		if (after === 'one') return json(route, page_([], 'two'));
 		return json(route, page_([last]));
 	});
+
+	await page.route(`${root}/updates/hold`, (route) =>
+		mock.holds === 503
+			? json(route, { error: 'busy', message: 'The server is busy.' }, 503)
+			: json(route, mock.holds)
+	);
 
 	await page.route(`${root}/devices/*/updates`, (route) =>
 		json(route, {
@@ -263,7 +276,8 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 					}
 				]
 			},
-			next_window: null
+			next_window: null,
+			hold: mock.hold
 		} satisfies DeviceUpdatesResponse)
 	);
 
