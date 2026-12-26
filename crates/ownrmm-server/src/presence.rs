@@ -464,4 +464,26 @@ mod tests {
         let next = tracker.collect_due(5_001);
         assert_eq!(next, vec![Presence { tenant, device, seen_ms: 7_000, connected: true }]);
     }
+
+    #[test]
+    fn mt_40_a_clock_that_goes_back_takes_no_time_from_a_pc_that_the_server_still_remembers() {
+        let tracker = PresenceTracker::new(Duration::from_secs(60), 5_000);
+        let (tenant, device) = (id(1), id(2));
+        let written =
+            |connected| Presence { tenant: tenant.clone(), device: device.clone(), seen_ms: 9_000, connected };
+        tracker.note_connected(tenant.clone(), device.clone(), id(10), 1, 9_000);
+        let first = tracker.collect_due(0);
+        assert_eq!(first, vec![written(true)]);
+        tracker.mark_flushed(&first, 0);
+
+        // The clock is put back by 8 seconds. The PC goes on, a second connection replaces the first, and it drops.
+        tracker.note_seen(&device, &id(10), 1_000);
+        tracker.note_connected(tenant.clone(), device.clone(), id(11), 2, 1_100);
+        tracker.note_seen(&device, &id(11), 1_200);
+        assert_eq!(tracker.collect_due(60_000), vec![]);
+        tracker.note_disconnected(&device, &id(10), 1_300);
+        assert_eq!(tracker.collect_due(60_000), vec![]);
+        tracker.note_disconnected(&device, &id(11), 1_400);
+        assert_eq!(tracker.collect_due(60_000), vec![written(false)]);
+    }
 }

@@ -271,8 +271,12 @@ async fn enroll_device_at_site(world: &World, cookie: &str, tenant: &Id, site_id
     (enrolled.device_id, key)
 }
 
+/// Writes these rows, and first what the server itself has still to write: a disconnect that its own flusher wrote later
+/// would put the time back to now.
 async fn flush_presence_rows(world: &World, rows: &[Presence]) {
-    let epoch = world.state().0.presence.epoch().expect("active server holds presence epoch");
+    let state = &world.state().0;
+    state.presence.flush_once(&world.db, state.clock.monotonic_ms()).await.expect("the server's own flush");
+    let epoch = state.presence.epoch().expect("active server holds presence epoch");
     let _ = cross_tenant::presence_flush(&world.db, epoch, rows).await.expect("presence_flush");
 }
 

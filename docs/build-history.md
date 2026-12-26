@@ -15,6 +15,10 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Two server tests no longer depend on when the server writes down a PC's last contact, 2026-12-25 (`P4.5d1`)
+
+- `q_16_up_33_up_41_the_rings_follow_each_other_and_a_restart_forgets_nothing` was red once in CI (`51876266171`). It wrote a PC's last contact into the database itself while the PC stayed connected. The server's own flusher then wrote the time that it knew, and the PC had not passed. A flush put between the two made it fail 10 times out of 10, always with "not proven". The simulated PC now really says something, the server writes that down when the test asks for it, and a failure names which of the three conditions was wrong. The test of a PC that loses power during its removal (`pr_185_al_17_al_42_...`) had the same fault, 3 times out of 3 with a pause in it, and is corrected too. The server itself is unchanged: while it remembers a PC, that PC's time never goes back, also with a second connection or a clock that is put back (a new test), and an older server's late write is refused by the presence epoch. After a restart or a new connection it follows its clock, also back. That is meant: a stored time in the future would make a PC that is off look seen.
+
 ## `P4.3b` closed on 2026-12-25
 
 - [x] **P4.3b · Contain terminal processes** · Track P, S, A · Depends on: P4.3b2 (closed)

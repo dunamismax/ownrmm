@@ -46,13 +46,23 @@ fn read<T: serde::de::DeserializeOwned>(reply: &Reply) -> T {
     serde_json::from_slice(&reply.body).unwrap_or_else(|_| panic!("{} {}", reply.status, reply.text()))
 }
 
+/// The server writes down when it saw a PC only when a test asks for it (`Scene::seen`). Its own flusher does it at any
+/// moment, so whether a PC has passed would depend on how fast the machine is.
+fn quiet(bounds: Bounds) -> Bounds {
+    Bounds {
+        // `Agent::hears` asks for an error each time.
+        channel_errors_per_minute: 1_000,
+        presence_batch_interval: Duration::from_secs(3_600),
+        presence_flush_interval: Duration::ZERO,
+        ..bounds
+    }
+}
+
 impl Scene {
     async fn start(bounds: Bounds) -> Option<Self> {
         let store = Store::new();
         store.add(NEW, v(0, 0), b"the agent, version 1.5");
-        // `Agent::hears` asks for an error each time.
-        let bounds = Bounds { channel_errors_per_minute: 1_000, ..bounds };
-        let world = World::start_with_releases(bounds, store.path(), release_keys()).await?;
+        let world = World::start_with_releases(quiet(bounds), store.path(), release_keys()).await?;
         until("the look", || world.state().0.releases.count() == 1).await;
         let admin = world.operator("rollouts", true).await;
         let cookie = world.session(&admin).await;
@@ -100,16 +110,17 @@ impl Scene {
         (row.state, row.reason, row.offers)
     }
 
-    /// The server saw this PC a moment ago.
-    async fn seen(&self, pc: &SimPc) {
-        let at_ms = self.world.now_ms();
-        let set = format!("last_seen_at = 'epoch'::timestamptz + {at_ms} * interval '1 millisecond'");
-        self.world.database.change_device(&pc.key.0, &set).await;
+    /// The PC says something, and the server writes down when it saw it, as its own flusher does.
+    async fn seen(&self, pc: &mut SimPc) {
+        assert_eq!(pc.agent.hears().await, []);
+        let state = &self.world.state().0;
+        let report = state.presence.flush_once(&state.db, state.clock.monotonic_ms()).await.expect("a flush");
+        assert_eq!(report.updated, report.attempted as u64, "no write is dropped");
     }
 
     async fn restart(self, bounds: Bounds) -> Self {
         let Self { world, store, admin, tenants } = self;
-        let world = world.restart_with_releases(bounds, store.path(), release_keys()).await;
+        let world = world.restart_with_releases(quiet(bounds), store.path(), release_keys()).await;
         until("the look", || world.state().0.releases.count() == 1).await;
         Self { world, store, admin, tenants }
     }
@@ -184,10 +195,11 @@ fn q_16_up_33_up_41_the_rings_follow_each_other_and_a_restart_forgets_nothing() 
 
         // One PC that went back holds everything up, however long the other works well.
         scene.world.wall().advance_ms(48 * HOUR);
-        scene.seen(&good).await;
+        scene.seen(&mut good).await;
         scene.look().await;
         let detail = scene.detail(&rollout).await;
-        assert!(detail.is_stopped && detail.is_proven && !detail.is_program_missing);
+        let (stopped, proven, missing) = (detail.is_stopped, detail.is_proven, detail.is_program_missing);
+        assert_eq!((stopped, proven, missing), (true, true, false), "stopped, proven, program missing");
         assert_eq!(detail.rings[0].blocking, 1);
         assert_eq!(detail.rings[1].opened_ms, None);
 
@@ -209,7 +221,7 @@ fn q_16_up_33_up_41_the_rings_follow_each_other_and_a_restart_forgets_nothing() 
         let word = json!({ "pcs": [bad.aside("rolled_back", Some("timeout_connect"))], "reason": "a firewall, and not the release" });
         let reply = scene.call("POST", &format!("{ROLLOUTS}/{rollout}/set-aside"), Some(&word)).await;
         assert_eq!(reply.status, 200, "{}", reply.text());
-        scene.seen(&good).await;
+        scene.seen(&mut good).await;
         scene.look().await;
         assert!(scene.detail(&rollout).await.rings[1].opened_ms.is_some());
         assert_eq!((good.offers().await, bad.offers().await, critical.offers().await), (0, 0, 0));
@@ -219,15 +231,15 @@ fn q_16_up_33_up_41_the_rings_follow_each_other_and_a_restart_forgets_nothing() 
 
         // The last ring waits for the whole of the one before, and then the rollout ends by itself.
         scene.world.wall().advance_ms(24 * HOUR);
-        scene.seen(&good).await;
-        scene.seen(&standard[0]).await;
+        scene.seen(&mut good).await;
+        scene.seen(&mut standard[0]).await;
         scene.look().await;
         assert_eq!(scene.detail(&rollout).await.rings[2].opened_ms, None);
-        scene.seen(&standard[1]).await;
+        scene.seen(&mut standard[1]).await;
         scene.look().await;
         critical.updates(&scene).await;
         scene.world.wall().advance_ms(24 * HOUR);
-        for pc in [&good, &standard[0], &standard[1], &critical] {
+        for pc in [&mut good, &mut critical].into_iter().chain(&mut standard) {
             scene.seen(pc).await;
         }
         scene.look().await;
@@ -487,13 +499,13 @@ fn up_19_up_34_a_heartbeat_on_probation_is_no_proof() {
         let beat = super::channel::sample_heartbeat(scene.world.now_ms());
         canary.agent.send(AgentFrame::Heartbeat(beat)).await;
         assert!(matches!(canary.agent.hears().await[..], [ServerFrame::HeartbeatAck(_)]));
-        scene.seen(&canary).await;
+        scene.seen(&mut canary).await;
         scene.world.wall().advance_ms(60_000);
         scene.look().await;
         assert_eq!(scene.state(&rollout, &canary).await.0, RolloutTargetState::Offered);
         assert_eq!(scene.detail(&rollout).await.rings[1].opened_ms, None);
         canary.answers(UpdateState::Installed, None).await;
-        scene.seen(&canary).await;
+        scene.seen(&mut canary).await;
         scene.look().await;
         assert!(scene.detail(&rollout).await.rings[1].opened_ms.is_some());
         scene.world.stop().await;
