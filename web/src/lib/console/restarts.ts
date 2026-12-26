@@ -34,7 +34,7 @@ export function restartReasonText(reason: string): string {
 		case 'observe':
 			return 'The policy of this PC only observes updates, so OwnRMM does not restart it either';
 		case 'no_policy':
-			return 'No policy for Windows updates is in force for this PC, so nothing says how much notice people get';
+			return 'No policy for Windows updates reaches this PC, and OwnRMM restarts only a PC that has one';
 		case 'managed_elsewhere':
 			return 'Something else manages the updates of this PC, or it cannot tell';
 		case 'unknown_setting':

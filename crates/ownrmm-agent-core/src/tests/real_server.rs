@@ -3883,22 +3883,93 @@ fn wu_92_mt_197_pr_231_a_real_server_and_a_real_agent_install_by_name_once() {
     assert!(text(&refused.body).contains("install_refused"), "{}", text(&refused.body));
 }
 
+/// An agent that takes requests to restart, on a PC with nobody signed in and nothing to install.
+struct LonePc {
+    agent: AgentLoop,
+    driver: RealFsSimDriver,
+    device: Id,
+    windows: crate::sim::SimulatedPatchBackend,
+    _state: TempDir,
+}
+
+fn restarting_config() -> AgentLoopConfig {
+    let mut config = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0)).with_installs(true);
+    config.poll_slice_ms = 20;
+    config.patch.start_spread_ms = 0;
+    config.patch.report_interval_ms = 0;
+    config
+}
+
+fn lone_pc(harness: &RealServerHarness, tenant: &Id, name: &str) -> LonePc {
+    use super::patch::{found, plain};
+    use super::patch_work::boot;
+    use crate::patch::{RawEnvironment, RawMachine};
+    use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
+
+    let site = harness.create_site(tenant, "Lab Site");
+    let token = harness.create_enrollment_token(tenant, &site.id, 1);
+    let windows = crate::sim::SimulatedPatchBackend::default();
+    {
+        let mut inside = windows.0.lock().expect("machine");
+        inside.environment = RawEnvironment { boot: boot(1), ..plain() };
+        inside.search = Some(found(2, &[], Vec::new()));
+        inside.machine = RawMachine { busy: Some(false), restart_first: Some(false), ..RawMachine::default() };
+    }
+    let room = super::restart::Room::with(super::notice::SimDesk::with(&[]));
+    let state = TempDir::new("ownrmm-restart-real");
+    let mut driver = RealFsSimDriver::new(state.path.clone(), name);
+    room.lives_by(&driver.inner.clock);
+    driver.inner.notices = Some(Box::new(room));
+    driver.inner.patch = Some(Box::new(windows.clone()));
+    driver.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&token.token).expect("an enrollment token"));
+    let mut agent = AgentLoop::open(restarting_config(), &driver).expect("an agent");
+    let LoopStep::Enrolled(device) = agent.step(&mut driver, &mut harness.agent_transport()) else {
+        panic!("enrolled")
+    };
+    LonePc { agent, driver, device, windows, _state: state }
+}
+
+/// `WU-93`: where nobody has made a policy, the real server compiles the built-in values, and both it and the real agent that
+/// holds them say that there is no policy, and not that one observes.
+#[test]
+fn wu_93_a_real_server_and_a_real_agent_know_a_pc_that_no_policy_reaches() {
+    use crate::patch::RestartJudgement;
+    use ownrmm_proto::api::DeviceUpdatesResponse;
+    use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
+    use ownrmm_proto::restart::RestartReason;
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+    let tenant = harness.create_tenant("P32d5 No Policy").id;
+    let LonePc { agent, driver, device, _state, .. } = lone_pc(&harness, &tenant, "p32d5-agent");
+    let path = format!("/api/v1/tenants/{tenant}/devices/{device}/updates");
+    let updates_of = || -> DeviceUpdatesResponse {
+        let reply = operator_request(harness.operator_addr, "GET", &path, Some(&harness.session_cookie), None);
+        assert_eq!(reply.status, 200);
+        json::decode(&reply.body, 1 << 20).expect("its updates")
+    };
+    // The report comes after the policy, and says how many requests are left.
+    let is_told = || updates_of().restarts_left == Some(4);
+    let (agent, _) = run_agent_until(&harness, agent, driver, "a report", &is_told);
+    let held = agent.store().policy().expect("a policy");
+    assert!(held.windows_update().is_some() && !held.compiled.has_policy_for(WINDOWS_UPDATE_FAMILY));
+    assert_eq!(agent.patch_engine().judge_restart(), RestartJudgement::Refused(RestartReason::NoPolicy));
+    assert_eq!(updates_of().restart_refusal.as_deref(), Some("no_policy"));
+}
+
 /// `P3.2d3`: from the operator's request to the call of Windows and, after the boot, back to the job, with the real server, its
 /// database and the real agent loop. Nobody is signed in on this PC, and its policy restarts nothing by itself.
 #[test]
 fn wu_172_mt_261_pr_300_a_real_server_and_a_real_agent_restart_once() {
-    use super::patch::{found, plain};
-    use super::patch_work::boot;
-    use crate::patch::{RawBoot, RawEnvironment, RawMachine};
+    use crate::patch::RawBoot;
     use ownrmm_proto::api::{DeviceUpdatesResponse, JobKind, JobState, RestartDeviceResponse};
-    use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
 
     let Some(harness) = RealServerHarness::start() else {
         return;
     };
     let tenant = harness.create_tenant("P32d3 Restart").id;
-    let site = harness.create_site(&tenant, "Lab Site");
-    let token = harness.create_enrollment_token(&tenant, &site.id, 1);
     let call = |method: &str, path: &str, body: &str| {
         let body = (method != "GET").then_some(body.as_bytes());
         let path = format!("/api/v1/tenants/{tenant}/{path}");
@@ -3915,33 +3986,7 @@ fn wu_172_mt_261_pr_300_a_real_server_and_a_real_agent_restart_once() {
     let Some(Value::Str(policy)) = policy.get("id") else { panic!("no identifier") };
     harness.assign_tenant_policy(&tenant, &Id::parse(policy).expect("an identifier"), 1);
 
-    let windows = crate::sim::SimulatedPatchBackend::default();
-    {
-        let mut inside = windows.0.lock().expect("machine");
-        inside.environment = RawEnvironment { boot: boot(1), ..plain() };
-        inside.search = Some(found(2, &[], Vec::new()));
-        inside.machine = RawMachine { busy: Some(false), restart_first: Some(false), ..RawMachine::default() };
-    }
-    let desk = super::notice::SimDesk::with(&[]);
-    let room = super::restart::Room::with(desk);
-    let state_dir = TempDir::new("ownrmm-p32d3-real");
-    let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "p32d3-agent");
-    room.lives_by(&driver.inner.clock);
-    driver.inner.notices = Some(Box::new(room));
-    driver.inner.patch = Some(Box::new(windows.clone()));
-    driver.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
-    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&token.token).expect("an enrollment token"));
-    let config = || {
-        let mut config = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0)).with_installs(true);
-        config.poll_slice_ms = 20;
-        config.patch.start_spread_ms = 0;
-        config.patch.report_interval_ms = 0;
-        config
-    };
-    let mut agent = AgentLoop::open(config(), &driver).expect("an agent");
-    let LoopStep::Enrolled(device) = agent.step(&mut driver, &mut harness.agent_transport()) else {
-        panic!("enrolled")
-    };
+    let LonePc { agent, driver, device, windows, _state } = lone_pc(&harness, &tenant, "p32d3-agent");
     let updates_of = || -> DeviceUpdatesResponse {
         let reply = call("GET", &format!("devices/{device}/updates"), "");
         assert_eq!(reply.status, 200, "{}", text(&reply.body));
@@ -3976,7 +4021,7 @@ fn wu_172_mt_261_pr_300_a_real_server_and_a_real_agent_restart_once() {
     // The PC boots, and the next agent says what came of it.
     windows.0.lock().expect("machine").environment.boot = RawBoot::Absent;
     driver.inner.enrollment_token = None;
-    let agent = AgentLoop::open(config(), &driver).expect("an agent");
+    let agent = AgentLoop::open(restarting_config(), &driver).expect("an agent");
     let is_done = || harness.get_job(&tenant, &first).summary.state == JobState::Finished;
     let (_, driver) = run_agent_until(&harness, agent, driver, "an answer", &is_done);
     let summary = harness.get_job(&tenant, &first).summary;

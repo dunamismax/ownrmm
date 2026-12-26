@@ -188,7 +188,9 @@ impl PatchEngine {
             return RestartJudgement::Refused(RestartReason::NoPolicy);
         };
         if !settings.enforce {
-            return RestartJudgement::Refused(RestartReason::Observe);
+            // Without a policy the server sends the built-in values, and those only observe as well.
+            let why = if self.has_policy() { RestartReason::Observe } else { RestartReason::NoPolicy };
+            return RestartJudgement::Refused(why);
         }
         let Some(report) = self.state.report.as_ref() else { return RestartJudgement::NotYet };
         // The manager itself, and not `control`: that says first that Windows Update is off or hangs, which hides this.

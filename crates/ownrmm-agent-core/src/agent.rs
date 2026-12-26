@@ -39,6 +39,7 @@ use ownrmm_proto::json::MAX_INT;
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::manifest::trusted_release_keys;
 use ownrmm_proto::patch::{PATCH_FEATURE, patch_negotiated};
+use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
 use ownrmm_proto::policy_report::{POLICY_REPORT_FEATURE, policy_report_negotiated};
 use ownrmm_proto::remote_access::{
     DEFAULT_REMOTE_ACCESS_POLL_INTERVAL_MS, REMOTE_ACCESS_FEATURE, remote_access_negotiated,
@@ -1389,6 +1390,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 is_absent: self.trust.allows_unsigned()
                     && policy.is_some_and(|policy| policy.windows_update().is_none()),
                 is_candidate: self.updates.phase().on_probation(),
+                has_policy: policy.is_some_and(|policy| policy.compiled.has_policy_for(WINDOWS_UPDATE_FAMILY)),
                 local: local.as_ref(),
                 // `PF-27`: whoever has the server also has the time that it says.
                 wall_ms: (!self.trust.allows_unsigned()).then(|| driver.wall_clock().unix_ms()),

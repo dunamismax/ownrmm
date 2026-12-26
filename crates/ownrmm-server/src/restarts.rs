@@ -20,13 +20,13 @@ use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{Id, sha256};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::patch::UpdateManager;
-use ownrmm_proto::policy::AwaySessions;
+use ownrmm_proto::policy::{AwaySessions, WINDOWS_UPDATE_FAMILY};
 use ownrmm_proto::restart::{RESTART_LIFE_MS, RestartReason, notice_fits};
 
 use crate::access::Granted;
 use crate::authz::Facts;
 use crate::entropy::new_id;
-use crate::installs::family_in_force;
+use crate::installs::{document_in_force, family_in_force, updates_of};
 use crate::jobs::job_summary;
 use crate::policy_api::DEVICE_PARAMETER;
 use crate::respond::{self, Refusal, UpdateProblem};
@@ -47,10 +47,13 @@ pub(crate) fn refusal(
     stored: Option<&StoredPatchReport>,
     now_ms: u64,
 ) -> Option<RestartReason> {
-    let Some(settings) = family_in_force(device, compiled) else { return Some(RestartReason::NoPolicy) };
+    let Some(document) = document_in_force(device, compiled) else { return Some(RestartReason::NoPolicy) };
+    let Some(settings) = updates_of(&document) else { return Some(RestartReason::NoPolicy) };
     let settings = UpdateSettings::of(Some(&settings));
     if !settings.enforce {
-        return Some(RestartReason::Observe);
+        // Without a policy the family is compiled from the built-in values, and those only observe as well (`WU-93`).
+        let has_policy = document.has_policy_for(WINDOWS_UPDATE_FAMILY);
+        return Some(if has_policy { RestartReason::Observe } else { RestartReason::NoPolicy });
     }
     // The manager itself: `control` says first that Windows Update is off or hangs, which hides this.
     let manager = stored.map(|stored| stored.report.manager);

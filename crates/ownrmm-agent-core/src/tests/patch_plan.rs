@@ -67,12 +67,21 @@ pub(super) struct Pc {
     /// The program is still being tried.
     pub(super) is_candidate: bool,
     in_signed_mode: bool,
+    /// Somebody made the policy. Otherwise it is what the server sends without one.
+    pub(super) is_made: bool,
 }
 
 impl Pc {
     pub(super) fn new(updates: Vec<RawUpdate>) -> Self {
         let policy = Some((1, compiled(enforcing_document(), Vec::new())));
-        Self { site: Site::new(updates), policy, is_absent: false, is_candidate: false, in_signed_mode: false }
+        Self {
+            site: Site::new(updates),
+            policy,
+            is_absent: false,
+            is_candidate: false,
+            in_signed_mode: false,
+            is_made: true,
+        }
     }
 
     /// The next policy.
@@ -90,6 +99,7 @@ impl Pc {
             family: self.policy.as_ref().map(|(n, settings)| (sha(*n), settings)),
             is_absent: self.is_absent,
             is_candidate: self.is_candidate,
+            has_policy: self.is_made,
             local: local.as_ref(),
             wall_ms: self.in_signed_mode.then(|| site.driver.clock.unix_ms()),
         };

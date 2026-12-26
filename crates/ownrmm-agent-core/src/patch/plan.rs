@@ -35,6 +35,8 @@ pub struct PolicyInput<'a> {
     pub is_absent: bool,
     /// This program is still being tried (`UP-19`), and can be exchanged for one that knows nothing of a hold.
     pub is_candidate: bool,
+    /// Somebody's policy is in it, and not the built-in values alone (`WU-93`).
+    pub has_policy: bool,
     /// How far the machine's local clock is from UTC (`WU-68`).
     pub local: &'a dyn LocalClock,
     /// The machine's own wall clock, in signed-script mode only (`PF-27`).
@@ -53,6 +55,8 @@ pub(super) struct Plan {
     policy: Option<(Sha256Hex, UpdateSettings)>,
     /// What it says of Windows' own updating (`WU-16`).
     pub wish: HoldWish,
+    /// Somebody made it. The built-in values alone are no policy (`WU-93`).
+    is_made: bool,
     open: Option<Open>,
     next: Option<Slot>,
     /// `None` while nobody can tell, and then the report keeps what it says.
@@ -154,6 +158,7 @@ impl PatchEngine {
         let family = input.family.filter(|_| ACTS_ON_POLICY);
         if self.plan.policy.as_ref().map(|(sha256, _)| *sha256) != family.map(|(sha256, _)| sha256) {
             self.plan.policy = family.map(|(sha256, settings)| (sha256, UpdateSettings::of(Some(settings))));
+            self.plan.is_made = input.has_policy;
             (self.plan.is_new, self.plan.look_mono_ms) = (true, now);
         }
         // Taken out for as long as it is read.
@@ -221,6 +226,11 @@ impl PatchEngine {
     /// The settings of the policy in force, whatever it says, if there is one for this family.
     pub(super) fn policy_settings(&self) -> Option<&UpdateSettings> {
         self.plan.policy.as_ref().map(|(_, settings)| settings)
+    }
+
+    /// Whether somebody's policy for this family reaches the machine, and not the built-in values alone (`WU-93`).
+    pub(super) fn has_policy(&self) -> bool {
+        self.plan.policy.is_some() && self.plan.is_made
     }
 
     /// The window that is open now, by every clock that counts (`WU-71`, `PF-27`).

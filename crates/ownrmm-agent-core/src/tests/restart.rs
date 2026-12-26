@@ -1871,6 +1871,15 @@ fn wu_93_what_the_policy_does_not_let_happen_is_refused_and_shows_nothing() {
     house.pc.take(observing, Vec::new());
     house.ask(AwaySessions::Wait);
     assert_eq!(house.until_end(MINUTE), not(RestartReason::Observe));
+    // Where no policy reaches, the server sends the built-in values.
+    house.pc.is_made = false;
+    house.pc.take(WindowsUpdatePolicyDocument::default(), Vec::new());
+    house.ask(AwaySessions::Wait);
+    assert_eq!(house.until_end(MINUTE), not(RestartReason::NoPolicy));
+    house.pc.is_made = true;
+    house.pc.take(WindowsUpdatePolicyDocument::default(), Vec::new());
+    house.ask(AwaySessions::Wait);
+    assert_eq!(house.until_end(MINUTE), not(RestartReason::Observe), "somebody made one that does not say enforce");
     let policy = house.pc.policy.take();
     house.ask(AwaySessions::Wait);
     assert_eq!(house.until_end(MINUTE), not(RestartReason::NoPolicy));

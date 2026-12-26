@@ -1764,6 +1764,14 @@ pub struct CompiledPolicyDocument {
 }
 
 impl CompiledPolicyDocument {
+    /// Whether somebody's policy entered this family (`PR-168`). A family is compiled for every agent that lists it, from the
+    /// built-in values if there is no policy, and then only those are among its sources.
+    #[must_use]
+    pub fn has_policy_for(&self, family: &str) -> bool {
+        let is_set = |source: &PolicySource| source.family == family && source.provenance.level != PolicyLevel::Builtin;
+        self.sources.iter().any(is_set)
+    }
+
     /// Converts to its canonical JSON [`Value`].
     #[must_use]
     pub fn to_json_value(&self) -> Value {

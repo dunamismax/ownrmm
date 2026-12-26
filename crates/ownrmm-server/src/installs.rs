@@ -50,16 +50,24 @@ pub(crate) fn family_in_force(
     device: &Id,
     compiled: Option<&CompiledPolicyRow>,
 ) -> Option<CompiledWindowsUpdateSettings> {
+    updates_of(&document_in_force(device, compiled)?)
+}
+
+/// What a compiled policy says about Windows updates.
+pub(crate) fn updates_of(document: &CompiledPolicyDocument) -> Option<CompiledWindowsUpdateSettings> {
+    let family = document.families.get(WINDOWS_UPDATE_FAMILY)?;
+    family.as_windows_update().map(|(_, settings)| settings.clone())
+}
+
+/// The policy that is in force for a device, if this server can read it.
+pub(crate) fn document_in_force(device: &Id, compiled: Option<&CompiledPolicyRow>) -> Option<CompiledPolicyDocument> {
     let families = BTreeMap::from([
         (DEFENDER_FAMILY.to_owned(), DEFENDER_SCHEMA_V1_0.major),
         (WINDOWS_UPDATE_FAMILY.to_owned(), WINDOWS_UPDATE_SCHEMA_V1_0.major),
     ]);
-    let document = compiled.and_then(|stored| {
-        let hash = Sha256Hex(stored.sha256);
-        CompiledPolicyDocument::decode_canonical_bytes(&stored.document, &hash, device, &families).ok()
-    });
-    let family = document.as_ref().and_then(|document| document.families.get(WINDOWS_UPDATE_FAMILY));
-    family.and_then(|family| family.as_windows_update()).map(|(_, settings)| settings.clone())
+    let stored = compiled?;
+    let hash = Sha256Hex(stored.sha256);
+    CompiledPolicyDocument::decode_canonical_bytes(&stored.document, &hash, device, &families).ok()
 }
 
 /// Which updates of a device's last report a request to install would be refused for, and why (`WU-141`), by the policy that

@@ -268,6 +268,32 @@ fn mt_261_an_operator_hears_at_once_why_the_pc_would_refuse() {
 }
 
 #[test]
+fn wu_93_a_pc_that_no_policy_reaches_says_so_and_not_that_a_policy_observes() {
+    ownrmm_db::testing::run(async {
+        let Some(mut office) = Office::open(roomy_bounds()).await else { return };
+        let (device, _, _pc) = office.restartable().await;
+        let refused = (409, "restart_refused".to_owned());
+        let ask = async |byte: u8| code(&office.restart(&office.desk.cookie, &device, &asks(byte)).await);
+        assert_eq!(office.restart_refusal(&device).await.as_deref(), Some("no_policy"));
+        assert_eq!(ask(1).await, refused);
+        // A decision about an update is no policy.
+        office.decide(&hold(&format!("update:{}", update_id(1)), at_device(&device))).await;
+        assert_eq!(office.restart_refusal(&device).await.as_deref(), Some("no_policy"));
+        // One of another family is none for this one.
+        let defender = office.desk.policy("defender", "Defender", json!({})).await;
+        office.desk.assign(&defender, json!({ "level": "tenant" })).await;
+        assert_eq!(office.restart_refusal(&device).await.as_deref(), Some("no_policy"));
+        // Whoever made one and did not say `enforce` has one that observes.
+        let notice = json!({ "notice_minutes": { "value": 60, "locked": false } });
+        let policy = office.desk.policy(WINDOWS_UPDATE_FAMILY, "Notice only", notice).await;
+        office.desk.assign(&policy, json!({ "level": "tenant" })).await;
+        assert_eq!(office.restart_refusal(&device).await.as_deref(), Some("observe"));
+        assert_eq!(ask(2).await, refused);
+        office.close().await;
+    });
+}
+
+#[test]
 fn mt_262_each_role_goes_through_the_row_of_the_table() {
     ownrmm_db::testing::run(async {
         let Some(mut office) = Office::patched().await else { return };
