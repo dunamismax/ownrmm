@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (Windows folder test diagnostics, `P4.1a`)
+
+**2026-12-26 · Track A · Diagnose the Windows folder test (`P4.1a`, `PR-312`).**
+
+- The test now reports which checks pass on each part of its fixture immediately after an unexpected refusal. It prints no paths, account names or access lists.
+- Every assertion stands. The installed agent is unchanged.
+- Evidence: On Windows Server 2025 the runs of `be56959` and `aa6a871` each had 235 agent tests pass, one fail and five ignored. On Windows 11 Enterprise LTSC 2024 x64 (26100), the folder test passed ten times on `aa6a871` and ten times with the diagnostics.
+- Remaining: Read the Windows job's diagnostic output, reproduce the cause and verify the correction. A separate test of `PR-190` counted extra handles when run beside the folder test.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (withdrawal on the wire, `P4.6s2`)
 
 **2026-12-26 · Track S · Check a withdrawal on the wire (`P4.6s2`).**

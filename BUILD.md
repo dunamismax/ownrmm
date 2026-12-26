@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-244`; `Q-178` to `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-205` to `Q-207` and `Q-218` to `Q-220` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
+`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-245`; `Q-178` to `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-205` to `Q-207` and `Q-218` to `Q-220` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -370,6 +370,9 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
   - [ ] MT-156 requires `P4.6d2`'s signature of every rule in such a tenant (since `P4.6d2`). What writes `signed_script_mode` holds the tenant's row exclusively. A test sets off each of the three triggers and counts the jobs made, and shows what becomes of unsigned jobs that were queued before the mode was set.
   - [ ] List every path by which the agent starts a process, including repair and terminal input. On each path, show that a hostile server is refused, that a correctly signed request runs, and that revocation is enforced. Count the processes actually launched. PR-152 bars a terminal that is authorized only when it opens.
   - [ ] The interactive shell is refused by the server and by the agent (Q-133). `P4.1`, `P4.3` and every later step that starts a process add their paths to this list when they land.
+  - [ ] If the server swaps a script's target, the signing tool catches the swap or the agent refuses the script. This includes the first time the tool signs for a name that two PCs in one tenant share (`P4.6s`, Q-244).
+  - Evidence: `8e700b6` marked this check complete under `P4.6s1`, but [section 13, item 11](docs/spec/signed-intent.md#13-what-remains) records the same-name limitation (SI-31, SI-49).
+  - Remaining: Design and verify this case for 1.0 under the original `P4.6s` criterion in `74f8695` (Q-244).
   - Note (from `P4.6c1`): `PUT .../signed-mode` writes the setting, under the tenant's row, and needs a key list in force (MT-166). So a new tenant that starts in the mode has no list yet, and this step decides what the setting means until it has one. While it is on, no unsigned job is made or sent, and what waits stays `queued`: say here what becomes of it. `JobEngine::create_process` is the one place that starts a script, and its `Leave` (SI-70) is what other paths on the list need too.
   - Note (from `P4.6d2`): what makes a rule run in the mode is built, and MT-156 says what is left to this step: the default, and the unsigned jobs that wait. `crates/ownrmm-server/src/tests/signed_rules.rs` and `crates/ownrmm-db/src/tests/signed_rules.rs` have the pieces for the test of the three triggers. When a new tenant starts in the mode, its rules cannot be made on before there is a list of keys, and the console says so.
   - Note (from `P4.6s1`): a job's page does not say that its run was signed, or by whom. `JobInfo` has no field for it, and the audit entry has the key's identifier.
@@ -598,6 +601,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Track O · Keep the signing tool's target check open for 1.0 (`P4.6`, Q-244).**
+
+- The owner kept the original `P4.6s` requirement. The signing tool must catch a swapped target or the agent must refuse the script.
+- Evidence: `8e700b6` checked off the criterion from `74f8695`, but the same revision recorded a gap for two PCs with the same name in one tenant (SI-31, SI-49).
+- Remaining: Design and verify the first use of that name. Only the tracker and decision record changed. Feature work remains paused.
+
 **2026-12-26 · Track A · Set the full access list in the Windows folder test (`P4.1a`, `PR-312`).**
 
 - Removing inherited grants and replacing three accounts' permissions could leave an explicit grant for another account. The test now sets the whole access list on a fresh folder. The agent is unchanged.
@@ -611,10 +620,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - A hidden or failed read can no longer be masked by an earlier repair. A clean global list alone cannot resolve the incident while a reported rule list is unreadable.
 - Evidence: On `060e16f`, a simulated rule-only exclusion produced no incident. With the correction, the same report path opened one high incident, repeated without a second notification and resolved after a clean read. On macOS, 53 Defender tests and 134 policy tests passed. The policy seed printer stayed ignored.
 - Remaining: Both agent and server must be updated for the full correction. These checks used simulated observations. No native Windows run or deployment was made. Feature work remains paused.
-
-**2026-12-26 · Track A · Diagnose the Windows folder test (`P4.1a`, `PR-312`).**
-
-- The test now reports which checks pass on each part of its fixture immediately after an unexpected refusal. It prints no paths, account names or access lists.
-- Every assertion stands. The installed agent is unchanged.
-- Evidence: On Windows Server 2025 the runs of `be56959` and `aa6a871` each had 235 agent tests pass, one fail and five ignored. On Windows 11 Enterprise LTSC 2024 x64 (26100), the folder test passed ten times on `aa6a871` and ten times with the diagnostics.
-- Remaining: Read the Windows job's diagnostic output, reproduce the cause and verify the correction. A separate test of `PR-190` counted extra handles when run beside the folder test.
