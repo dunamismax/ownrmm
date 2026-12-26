@@ -56,6 +56,7 @@ pub(super) fn report(byte: u8, sequence: u64, now: u64) -> PatchReport {
         restart: RestartReport::None,
         next_window: None,
         missed_window: None,
+        restarts_left: None,
     }
 }
 

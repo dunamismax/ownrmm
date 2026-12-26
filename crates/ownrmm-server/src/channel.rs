@@ -17,6 +17,7 @@ use axum::extract::{Request, State};
 use axum::http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE};
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
+use ownrmm_db::TakenRequests;
 use ownrmm_db::{
     ClaimedOffer, CommitBackupReportInput, CommitBackupReportOutcome, CommitInventoryInput, CommitInventoryOutcome,
     CommitPatchReportInput, CommitPatchReportOutcome, CommitPolicyReportInput, CommitPolicyReportOutcome,
@@ -60,6 +61,7 @@ use ownrmm_proto::policy_report::{
 use ownrmm_proto::remote_access::{
     RemoteAccessReport, RemoteAccessReportAck, RemoteAccessReportAckStatus, RemoteAccessReportRejectReason,
 };
+use ownrmm_proto::restart::{RESTART_FEATURE, RestartOffer};
 use ownrmm_proto::sign::{KeyFamily, PublicKey};
 use ownrmm_proto::uninstall::{
     AgentUninstall, AgentUninstallAck, AgentUninstallReport, UNINSTALL_FEATURE, UninstallAckStatus,
@@ -2773,8 +2775,9 @@ async fn handle_hello(
     // PR-66, SI-31: an operator signs for the name that the PC has now. A PC that was renamed says so here. So does one that
     // has another version of the agent (MT-180), and what it announced counts whether or not this server does (MT-191).
     let speaks_updates = hello.features.iter().any(|feature| feature == UPDATE_FEATURE);
-    let installs = hello.features.iter().any(|feature| feature == INSTALL_FEATURE);
-    let recorded = tx.record_hello_name(&ctx.device_id, &hello.hostname, &hello.agent, speaks_updates, installs).await;
+    let has = |name: &str| hello.features.iter().any(|feature| feature == name);
+    let takes = TakenRequests { installs: has(INSTALL_FEATURE), restarts: has(RESTART_FEATURE) };
+    let recorded = tx.record_hello_name(&ctx.device_id, &hello.hostname, &hello.agent, speaks_updates, takes).await;
     if let Err(err) = recorded {
         let _ = tx.rollback().await;
         state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
@@ -4476,6 +4479,15 @@ fn install_frame(offer: InstallOffer, features: &BTreeSet<String>) -> ServerFram
     })
 }
 
+/// The same for a request to restart (`PR-300`, item 2).
+fn restart_frame(offer: RestartOffer, features: &BTreeSet<String>) -> ServerFrame {
+    ServerFrame::JobOffer(if features.contains(RESTART_FEATURE) {
+        JobOffer::Restart(Box::new(offer))
+    } else {
+        JobOffer::Reminder(Reminder { job_id: offer.job_id, expires_ms: offer.expires_ms, received: 0 })
+    })
+}
+
 /// A claimed job as this connection's agent may read it (`PR-203`, item 1): with what was signed only where both sides
 /// speak the feature, so that no agent is given a signature that it would not look at.
 fn full_offer(claimed: ClaimedOffer, features: &BTreeSet<String>) -> ServerFrame {
@@ -4578,7 +4590,11 @@ async fn replay_after_hello(
             let job_id = offer.job_id.clone();
             (job_id, install_frame(offer, negotiated_features))
         });
-        for (_job_id, frame) in scripts.chain(installs) {
+        let restarts = work.sent_restarts.into_iter().map(|offer| {
+            let job_id = offer.job_id.clone();
+            (job_id, restart_frame(offer, negotiated_features))
+        });
+        for (_job_id, frame) in scripts.chain(installs).chain(restarts) {
             #[cfg(test)]
             fire_job_hook(state, JobHookPoint::BeforeReconnectOfferSend, &_job_id).await;
             if ctx.signal.current().is_some() || pending.is_closing() {
@@ -4635,7 +4651,8 @@ async fn replay_sent_offers_only(
     let reminders = work.reminders.into_iter().map(|one| ServerFrame::JobOffer(JobOffer::Reminder(one)));
     let offers = work.sent_offers.into_iter().map(|claimed| full_offer(claimed, features));
     let installs = work.sent_installs.into_iter().map(|offer| install_frame(offer, features));
-    for frame in reminders.chain(offers).chain(installs) {
+    let restarts = work.sent_restarts.into_iter().map(|offer| restart_frame(offer, features));
+    for frame in reminders.chain(offers).chain(installs).chain(restarts) {
         if ctx.signal.current().is_some() || pending.is_closing() {
             state.channels.request_sent_replay(&ctx.device_id);
             return JobStep::Continue;
@@ -4725,7 +4742,10 @@ async fn dispatch_device_jobs(
             DEVICE_MAX_ACTIVE_JOBS,
             state.wall.now_ms(),
             &state.sealing_keys,
-            features.contains(INSTALL_FEATURE),
+            TakenRequests {
+                installs: features.contains(INSTALL_FEATURE),
+                restarts: features.contains(RESTART_FEATURE),
+            },
         )
         .await
     {
@@ -4738,7 +4758,7 @@ async fn dispatch_device_jobs(
         }
     };
 
-    if claimed.claimed.is_empty() && claimed.installs.is_empty() {
+    if claimed.claimed.is_empty() && claimed.installs.is_empty() && claimed.restarts.is_empty() {
         let _ = tx.rollback().await;
         drop(permit);
         if !claimed.unreadable.is_empty() {
@@ -4768,7 +4788,8 @@ async fn dispatch_device_jobs(
 
     let scripts = claimed.claimed.into_iter().map(|item| (item.job_id.clone(), full_offer(item, features)));
     let installs = claimed.installs.into_iter().map(|offer| (offer.job_id.clone(), install_frame(offer, features)));
-    for (_job_id, frame) in scripts.chain(installs) {
+    let restarts = claimed.restarts.into_iter().map(|offer| (offer.job_id.clone(), restart_frame(offer, features)));
+    for (_job_id, frame) in scripts.chain(installs).chain(restarts) {
         #[cfg(test)]
         fire_job_hook(state, JobHookPoint::AfterClaimBeforeOfferSend, &_job_id).await;
         if ctx.signal.current().is_some() || pending.is_closing() {

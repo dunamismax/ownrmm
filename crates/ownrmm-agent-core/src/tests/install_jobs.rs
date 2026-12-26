@@ -13,9 +13,10 @@ use ownrmm_proto::job::{
 };
 use ownrmm_proto::patch::{PATCH_FEATURE, UpdateIdentity};
 use ownrmm_proto::policy::{
-    ApprovalLimit, DEFENDER_FAMILY, EnforcementMode, LicenceTerms, MaintenanceWindow, PolicyLevel, ScalarOverride,
-    UpdateDecision, WINDOWS_UPDATE_FAMILY, Weekday, WindowsUpdatePolicyDocument,
+    ApprovalLimit, AwaySessions, DEFENDER_FAMILY, EnforcementMode, LicenceTerms, MaintenanceWindow, PolicyLevel,
+    ScalarOverride, UpdateDecision, WINDOWS_UPDATE_FAMILY, Weekday, WindowsUpdatePolicyDocument,
 };
+use ownrmm_proto::restart::{RESTART_FEATURE, RestartEnd, RestartOffer, RestartReason};
 use ownrmm_proto::update::Phase;
 
 use super::journal_and_grant::{IdleAction, make_offer};
@@ -69,7 +70,7 @@ impl Pc {
         machine.driver.patch = Some(Box::new(windows.clone()));
         machine.driver.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
         machine.agent = open(&machine.driver, true);
-        machine.features.extend([INSTALL_FEATURE, PATCH_FEATURE]);
+        machine.features.extend([INSTALL_FEATURE, RESTART_FEATURE, PATCH_FEATURE]);
         let mut pc = Self { machine, windows, policies: 0 };
         let policy = pc.policy(EnforcementMode::Enforce, Vec::new());
         pc.session(vec![policy]);
@@ -651,6 +652,167 @@ fn wu_73_both_loops_of_the_agent_go_on_with_a_restart() {
         );
         assert_eq!(asked < ended, is_connected, "while the connection was there");
     }
+}
+
+/// The offer of a restart (`PR-300`).
+fn restart(pc: &Pc, byte: u8) -> ServerFrame {
+    let now = pc.machine.wall();
+    let offer = RestartOffer {
+        job_id: job(byte),
+        created_ms: now,
+        expires_ms: now + 4 * SERVER_HOUR,
+        away_sessions: AwaySessions::Wait,
+    };
+    ServerFrame::JobOffer(JobOffer::Restart(Box::new(offer)))
+}
+
+/// An agent whose policy lets it restart nothing by itself, with one person at the desk.
+fn with_somebody_at_the_desk() -> (Pc, super::notice::SimDesk, super::restart::Room) {
+    with_somebody_and(&[])
+}
+
+fn with_somebody_and(offered: &[u32]) -> (Pc, super::notice::SimDesk, super::restart::Room) {
+    let desk = super::notice::SimDesk::with(&[1]);
+    let room = super::restart::Room::with(desk.clone());
+    let mut pc = Pc::new(offered);
+    pc.machine.driver.notices = Some(Box::new(room.clone()));
+    let document = super::restart::document(ownrmm_proto::policy::RestartPolicy::Suppress);
+    let policy = pc.policy_of(document, Vec::new());
+    pc.session(vec![policy]);
+    (pc, desk, room)
+}
+
+#[test]
+fn pr_300_to_pr_302_the_whole_agent_takes_a_request_asks_restarts_and_says_so_after_the_boot() {
+    let (mut pc, desk, room) = with_somebody_at_the_desk();
+    let frame = restart(&pc, 1);
+    pc.session(vec![frame]);
+    assert_eq!(pc.machine.state(1), Some(AgentJobState::Running));
+    assert!(pc.result(1).is_none(), "nothing has come of it yet");
+    let took = until_restart(&mut pc, &desk, &room, 3_600).expect("a restart");
+    // During the connection nobody at the desk was simulated, so the first notice was lost. After the wait of 15 minutes
+    // the next one has the whole half hour of the policy.
+    assert!((1_800..2_800).contains(&took), "{took}");
+    // The PC boots.
+    pc.windows.0.lock().expect("machine").environment.boot = crate::patch::RawBoot::Absent;
+    let mut pc = pc.restarted(true);
+    pc.session(Vec::new());
+    let result = pc.result(1).expect("a result");
+    assert_eq!((result.state, result.restart), (AgentJobState::Finished, Some(RestartEnd::Restarted)));
+    assert_eq!(pc.machine.driver.restarts.len(), 1);
+    assert_eq!(pc.machine.agent.patch_engine().restart_notes().request, None, "and the note of it is gone");
+    // The same offer again starts nothing (`TM-15`).
+    let frame = restart(&pc, 1);
+    pc.session(vec![frame]);
+    assert_eq!(until_restart(&mut pc, &desk, &room, 2 * 3_600), None);
+}
+
+#[test]
+fn wu_177_the_note_of_a_request_stays_until_its_end_is_on_the_disk() {
+    let (mut pc, desk, room) = with_somebody_at_the_desk();
+    let frame = restart(&pc, 1);
+    pc.session(vec![frame]);
+    until_restart(&mut pc, &desk, &room, 3_600).expect("a restart");
+    pc.windows.0.lock().expect("machine").environment.boot = crate::patch::RawBoot::Absent;
+    let mut pc = pc.restarted(true);
+    // The disk is full while the next agent finds out, and that agent ends too.
+    let full = crate::sim::WriteFault::CreateTemp(crate::os::StorageError::NoSpace);
+    pc.machine.driver.storage.inject_fault(crate::sim::FaultRule::persistent(crate::journal::JOURNAL_PATH, full));
+    until_restart(&mut pc, &desk, &room, 5 * 60);
+    assert!(
+        pc.machine.agent.patch_engine().restart_notes().request.is_some(),
+        "nothing else says what the boot was for"
+    );
+    pc.machine.driver.storage.clear_faults();
+    let mut pc = pc.restarted(true);
+    pc.session(Vec::new());
+    assert_eq!(pc.result(1).expect("a result").restart, Some(RestartEnd::Restarted));
+    assert_eq!(pc.machine.agent.patch_engine().restart_notes().request, None);
+}
+
+#[test]
+fn wu_177_a_cancel_reaches_the_whole_agent() {
+    let (mut pc, desk, room) = with_somebody_at_the_desk();
+    let frame = restart(&pc, 1);
+    pc.session(vec![frame]);
+    assert_eq!(until_restart(&mut pc, &desk, &room, 10 * 60), None);
+    pc.session(vec![ServerFrame::JobCancel(ownrmm_proto::job::JobRef { job_id: job(1) })]);
+    let result = pc.result(1).expect("a result");
+    let cancelled = RestartEnd::not_restarted(RestartReason::Cancelled);
+    assert_eq!((result.state, result.restart), (AgentJobState::Cancelled, Some(cancelled)));
+    assert_eq!(until_restart(&mut pc, &desk, &room, 3 * 3_600), None);
+}
+
+#[test]
+fn wu_177_a_revoked_device_ends_its_request_in_the_whole_agent() {
+    let (mut pc, desk, room) = with_somebody_at_the_desk();
+    let frame = restart(&pc, 1);
+    pc.session(vec![frame]);
+    assert_eq!(until_restart(&mut pc, &desk, &room, 16 * 60), None);
+    assert!(desk.pc().processes.iter().any(|process| !process.was_ended), "it is on the screen");
+    pc.machine.agent.handle_revoked(&mut pc.machine.driver);
+    assert_eq!(pc.machine.state(1), Some(AgentJobState::Cancelled));
+    assert!(pc.machine.agent.job_handler().restart_request().is_none(), "nothing goes on with it");
+    assert_eq!(until_restart(&mut pc, &desk, &room, 3 * 3_600), None);
+    assert!(desk.pc().processes.iter().all(|process| process.was_ended));
+}
+
+#[test]
+fn wu_29_the_whole_agent_restarts_on_request_when_what_an_operator_installs_hangs() {
+    let (mut pc, desk, room) = with_somebody_and(&[1]);
+    pc.windows.0.lock().expect("machine").work_hangs = true;
+    let frame = pc.asks(2, &[who(1, 1)]);
+    pc.session(vec![frame]);
+    assert_eq!(pc.installs().len(), 1);
+    // 3 hours of its limit, and 15 minutes after the request to stop.
+    assert_eq!(until_restart(&mut pc, &desk, &room, 4 * 3_600), None);
+    let engine = pc.machine.agent.patch_engine();
+    let by_an_operator = Some((ownrmm_proto::patch::OperationKind::Install, true));
+    assert_eq!((engine.is_stuck(), engine.runs()), (true, by_an_operator));
+    pc.session(Vec::new());
+    let frame = restart(&pc, 1);
+    pc.session(vec![frame]);
+    assert_eq!(pc.machine.state(1), Some(AgentJobState::Running));
+    until_restart(&mut pc, &desk, &room, 3_600).expect("a restart");
+}
+
+#[test]
+fn wu_144_an_install_waits_for_a_restart_that_an_operator_asked_for() {
+    let (mut pc, _desk, _room) = with_somebody_at_the_desk();
+    let (first, second) = (restart(&pc, 1), pc.asks(2, &[who(2, 1)]));
+    pc.session(vec![first, second]);
+    assert_eq!(pc.machine.state(1), Some(AgentJobState::Running));
+    assert_eq!(pc.machine.state(2), Some(AgentJobState::Accepted), "one at a time");
+}
+
+#[test]
+fn wu_79_the_whole_agent_lets_a_script_end_before_a_requested_restart() {
+    let (mut pc, desk, room) = with_somebody_at_the_desk();
+    pc.machine.driver.processes.clear_plans();
+    pc.machine.driver.processes.push_plan(SimulatedProcessPlan::Run {
+        output: Vec::new(),
+        exit_after_ms: Some(3 * 3_600_000),
+        exit: ProcessExit::Exited(0),
+    });
+    let now = pc.machine.wall();
+    let mut offer = make_offer(job(9), now, now + 4 * SERVER_HOUR);
+    offer.timeout_s = 4 * 3_600;
+    pc.session(vec![unsigned(offer)]);
+    let frame = restart(&pc, 1);
+    pc.session(vec![frame]);
+    assert_eq!(pc.machine.state(1), Some(AgentJobState::Running), "it is taken up, and waits");
+    assert_eq!(until_restart(&mut pc, &desk, &room, 2 * 3_600), None);
+    assert!(desk.pc().processes.is_empty(), "nobody is asked for nothing");
+}
+
+#[test]
+fn pr_300_an_agent_without_the_feature_restarts_nothing() {
+    let (pc, desk, room) = with_somebody_at_the_desk();
+    let mut pc = pc.restarted(false);
+    let frame = restart(&pc, 1);
+    pc.session(vec![frame]);
+    assert_eq!(pc.machine.state(1), None, "it is not in the journal");
+    assert_eq!(until_restart(&mut pc, &desk, &room, 3 * 3_600), None);
 }
 
 #[test]

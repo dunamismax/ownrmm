@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,\n                      request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,\n                              interpreter, body_sha256, secret_env,\n                      secret_env_sealed IS NOT NULL AS \"has_sealed_secret!\",\n                      secret_key_version,\n                      timeout_s, output_cap_bytes,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                      (extract(epoch FROM sent_at) * 1000)::bigint AS \"sent_ms?\",\n                      (extract(epoch FROM acknowledged_at) * 1000)::bigint AS \"acknowledged_ms?\",\n                      (extract(epoch FROM granted_at) * 1000)::bigint AS \"granted_ms?\",\n                      start_nonce_sha256,\n                      (extract(epoch FROM started_at) * 1000)::bigint AS \"started_ms?\",\n                      (extract(epoch FROM finished_at) * 1000)::bigint AS \"finished_ms?\",\n                      cancelled_by,\n                      (extract(epoch FROM cancelled_at) * 1000)::bigint AS \"cancelled_ms?\",\n                      (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS \"cancel_resolved_ms?\",\n                      (extract(epoch FROM result_received_at) * 1000)::bigint AS \"result_received_ms?\",\n                      (extract(epoch FROM restore_lost_at) * 1000)::bigint AS \"restore_lost_ms?\",\n                      restore_reconcile_needed,\n                      exit_code, refusal_reason, check_reason, check_detail, output_bytes, output_kept_bytes,\n                      output_sha256, agent_output_sha256, output_mismatch\n               FROM app.jobs\n               WHERE tenant_id = $1 AND id = ANY($2)\n               ORDER BY device_id ASC, id ASC",
+  "query": "SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,\n                              request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,\n                      away_sessions, restart_result::text AS restart_json,\n                              interpreter, body_sha256, secret_env,\n                              secret_env_sealed IS NOT NULL AS \"has_sealed_secret!\",\n                              secret_key_version,\n                              timeout_s, output_cap_bytes,\n                              (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                              (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                              (extract(epoch FROM sent_at) * 1000)::bigint AS \"sent_ms?\",\n                              (extract(epoch FROM acknowledged_at) * 1000)::bigint AS \"acknowledged_ms?\",\n                              (extract(epoch FROM granted_at) * 1000)::bigint AS \"granted_ms?\",\n                              start_nonce_sha256,\n                              (extract(epoch FROM started_at) * 1000)::bigint AS \"started_ms?\",\n                              (extract(epoch FROM finished_at) * 1000)::bigint AS \"finished_ms?\",\n                              cancelled_by,\n                              (extract(epoch FROM cancelled_at) * 1000)::bigint AS \"cancelled_ms?\",\n                              (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS \"cancel_resolved_ms?\",\n                              (extract(epoch FROM result_received_at) * 1000)::bigint AS \"result_received_ms?\",\n                              (extract(epoch FROM restore_lost_at) * 1000)::bigint AS \"restore_lost_ms?\",\n                              restore_reconcile_needed,\n                              exit_code, refusal_reason, check_reason, check_detail, output_bytes, output_kept_bytes,\n                              output_sha256, agent_output_sha256, output_mismatch\n                       FROM app.jobs\n                       WHERE tenant_id = $1\n                         AND ($2::uuid IS NULL OR device_id = $2)\n                         AND (created_at, id) < ('epoch'::timestamptz + $3::bigint * interval '1 microsecond', $4)\n                       ORDER BY created_at DESC, id DESC\n                       LIMIT $5",
   "describe": {
     "columns": [
       {
@@ -105,6 +105,23 @@
       },
       {
         "ordinal": 10,
+        "name": "away_sessions",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "away_sessions"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "restart_json",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
         "name": "interpreter",
         "type_info": "Text",
         "origin": {
@@ -115,7 +132,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 13,
         "name": "body_sha256",
         "type_info": "Bytea",
         "origin": {
@@ -126,7 +143,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 14,
         "name": "secret_env",
         "type_info": "TextArray",
         "origin": {
@@ -137,13 +154,13 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 15,
         "name": "has_sealed_secret!",
         "type_info": "Bool",
         "origin": "Expression"
       },
       {
-        "ordinal": 14,
+        "ordinal": 16,
         "name": "secret_key_version",
         "type_info": "Int4",
         "origin": {
@@ -154,7 +171,7 @@
         }
       },
       {
-        "ordinal": 15,
+        "ordinal": 17,
         "name": "timeout_s",
         "type_info": "Int4",
         "origin": {
@@ -165,7 +182,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 18,
         "name": "output_cap_bytes",
         "type_info": "Int4",
         "origin": {
@@ -176,37 +193,37 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 19,
         "name": "created_ms!",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 18,
+        "ordinal": 20,
         "name": "expires_ms!",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 19,
+        "ordinal": 21,
         "name": "sent_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 20,
+        "ordinal": 22,
         "name": "acknowledged_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 21,
+        "ordinal": 23,
         "name": "granted_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 22,
+        "ordinal": 24,
         "name": "start_nonce_sha256",
         "type_info": "Bytea",
         "origin": {
@@ -217,19 +234,19 @@
         }
       },
       {
-        "ordinal": 23,
+        "ordinal": 25,
         "name": "started_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 24,
+        "ordinal": 26,
         "name": "finished_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 25,
+        "ordinal": 27,
         "name": "cancelled_by",
         "type_info": "Uuid",
         "origin": {
@@ -240,31 +257,31 @@
         }
       },
       {
-        "ordinal": 26,
+        "ordinal": 28,
         "name": "cancelled_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 27,
+        "ordinal": 29,
         "name": "cancel_resolved_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 28,
+        "ordinal": 30,
         "name": "result_received_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 29,
+        "ordinal": 31,
         "name": "restore_lost_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 30,
+        "ordinal": 32,
         "name": "restore_reconcile_needed",
         "type_info": "Bool",
         "origin": {
@@ -275,7 +292,7 @@
         }
       },
       {
-        "ordinal": 31,
+        "ordinal": 33,
         "name": "exit_code",
         "type_info": "Int8",
         "origin": {
@@ -286,7 +303,7 @@
         }
       },
       {
-        "ordinal": 32,
+        "ordinal": 34,
         "name": "refusal_reason",
         "type_info": "Text",
         "origin": {
@@ -297,7 +314,7 @@
         }
       },
       {
-        "ordinal": 33,
+        "ordinal": 35,
         "name": "check_reason",
         "type_info": "Text",
         "origin": {
@@ -308,7 +325,7 @@
         }
       },
       {
-        "ordinal": 34,
+        "ordinal": 36,
         "name": "check_detail",
         "type_info": "Text",
         "origin": {
@@ -319,7 +336,7 @@
         }
       },
       {
-        "ordinal": 35,
+        "ordinal": 37,
         "name": "output_bytes",
         "type_info": "Int8",
         "origin": {
@@ -330,7 +347,7 @@
         }
       },
       {
-        "ordinal": 36,
+        "ordinal": 38,
         "name": "output_kept_bytes",
         "type_info": "Int8",
         "origin": {
@@ -341,7 +358,7 @@
         }
       },
       {
-        "ordinal": 37,
+        "ordinal": 39,
         "name": "output_sha256",
         "type_info": "Bytea",
         "origin": {
@@ -352,7 +369,7 @@
         }
       },
       {
-        "ordinal": 38,
+        "ordinal": 40,
         "name": "agent_output_sha256",
         "type_info": "Bytea",
         "origin": {
@@ -363,7 +380,7 @@
         }
       },
       {
-        "ordinal": 39,
+        "ordinal": 41,
         "name": "output_mismatch",
         "type_info": "Bool",
         "origin": {
@@ -377,7 +394,10 @@
     "parameters": {
       "Left": [
         "Uuid",
-        "UuidArray"
+        "Uuid",
+        "Int8",
+        "Uuid",
+        "Int8"
       ]
     },
     "nullable": [
@@ -390,6 +410,8 @@
       true,
       false,
       null,
+      null,
+      true,
       null,
       true,
       true,
@@ -423,5 +445,5 @@
       false
     ]
   },
-  "hash": "9955679179dd671a6930bb366ab1b1a9809c9a3ed0f1b8eb1ef695995d77c65f"
+  "hash": "da0a6e75d1c36384164b230031dee3db7280eca443ac8b2d1913708205352eb0"
 }

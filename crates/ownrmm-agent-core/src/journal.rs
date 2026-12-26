@@ -20,6 +20,8 @@ use ownrmm_proto::job::{AgentJobState, FullOffer, Interpreter, JobResult, JobSig
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::{JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
 use ownrmm_proto::patch::UpdateIdentity;
+use ownrmm_proto::policy::AwaySessions;
+use ownrmm_proto::restart::RestartOffer;
 
 use crate::clock::RandomSource;
 use crate::os::{Storage, StorageError};
@@ -96,6 +98,11 @@ pub enum EntryWork {
         /// SHA-256 of the names in `jobs/<job_id>/install`.
         names_sha256: Sha256Hex,
     },
+    /// A restart of the machine (`PR-300`).
+    Restart {
+        /// What somebody who is away does to it.
+        away_sessions: AwaySessions,
+    },
 }
 
 /// One durable job entry stored in `journal.cache` (`PR-73`, `PR-81`, `PR-144`).
@@ -129,6 +136,7 @@ impl JournalEntry {
         match self.work {
             EntryWork::Script { output_cap_bytes, .. } => output_cap_bytes,
             EntryWork::Install { .. } => MAX_RESULT_RECORD_BYTES as u64,
+            EntryWork::Restart { .. } => 0,
         }
     }
 
@@ -136,6 +144,18 @@ impl JournalEntry {
     #[must_use]
     pub const fn is_install(&self) -> bool {
         matches!(self.work, EntryWork::Install { .. })
+    }
+
+    /// Whether it asks for a restart, and what becomes of somebody who is away.
+    #[must_use]
+    pub const fn restart(&self) -> Option<AwaySessions> {
+        if let EntryWork::Restart { away_sessions } = self.work { Some(away_sessions) } else { None }
+    }
+
+    /// Whether it is a request to the agent itself, and no script (`WU-144`).
+    #[must_use]
+    pub const fn is_request(&self) -> bool {
+        !matches!(self.work, EntryWork::Script { .. })
     }
 }
 
@@ -428,6 +448,45 @@ impl JobJournal {
             return Err(err);
         }
 
+        self.next_accepted_seq = next_seq;
+        self.entries = next_entries;
+        Ok(())
+    }
+
+    /// Durably takes a request to restart (`PR-301`): the journal alone, because there is nothing else to keep.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the journal is full, the job already exists, or the write fails.
+    pub fn accept_restart(
+        &mut self,
+        storage: &dyn Storage,
+        offer: &RestartOffer,
+        rng: &dyn RandomSource,
+    ) -> Result<(), StoreError> {
+        if self.entries.contains_key(&offer.job_id) {
+            return Err(StoreError::Corrupt);
+        }
+        if self.entries.len() >= JOURNAL_ENTRIES {
+            return Err(StoreError::SpoolFull(crate::store::SpoolFullReason::MaxEntries));
+        }
+        let accepted_seq = self.next_accepted_seq;
+        let next_seq = accepted_seq.checked_add(1).ok_or(StoreError::Corrupt)?;
+        let entry = JournalEntry {
+            job_id: offer.job_id.clone(),
+            state: AgentJobState::Accepted,
+            created_ms: offer.created_ms,
+            expires_ms: offer.expires_ms,
+            work: EntryWork::Restart { away_sessions: offer.away_sessions },
+            result: None,
+            result_acked: false,
+            accepted_seq,
+        };
+        let mut next_entries = self.entries.clone();
+        next_entries.insert(offer.job_id.clone(), entry);
+        let encoded = encode_journal(&self.journal_id, next_seq, &next_entries)
+            .map_err(|_| StoreError::SpoolFull(crate::store::SpoolFullReason::MaxEntries))?;
+        write_atomic(storage, JOURNAL_PATH, &encoded, rng)?;
         self.next_accepted_seq = next_seq;
         self.entries = next_entries;
         Ok(())
@@ -940,6 +999,9 @@ fn encode_journal(
             EntryWork::Install { names_sha256 } => {
                 item.insert("install_sha256".to_owned(), Value::Str(names_sha256.to_string()));
             }
+            EntryWork::Restart { away_sessions } => {
+                item.insert("restart_away".to_owned(), Value::Str(away_sessions.as_str().to_owned()));
+            }
         }
         if let Some(res) = &entry.result {
             let res_bytes = json::encode(res, 4096).map_err(|_| StoreError::EncodeFailed)?;
@@ -1030,12 +1092,15 @@ fn decode_journal(raw: &[u8]) -> Result<JobJournal, StoreError> {
         if expires_ms <= created_ms {
             return Err(StoreError::Corrupt);
         }
-        let work = match c.remove("install_sha256") {
-            Some(Value::Str(sha)) => {
+        let work = match (c.remove("install_sha256"), c.remove("restart_away")) {
+            (Some(Value::Str(sha)), None) => {
                 EntryWork::Install { names_sha256: Sha256Hex::parse(&sha).map_err(|_| StoreError::Corrupt)? }
             }
-            Some(_) => return Err(StoreError::Corrupt),
-            None => decode_script_work(&mut c)?,
+            (None, Some(Value::Str(away))) => {
+                EntryWork::Restart { away_sessions: AwaySessions::parse(&away).map_err(|_| StoreError::Corrupt)? }
+            }
+            (None, None) => decode_script_work(&mut c)?,
+            _ => return Err(StoreError::Corrupt),
         };
         let Some(Value::Bool(result_acked)) = c.remove("result_acked") else {
             return Err(StoreError::Corrupt);

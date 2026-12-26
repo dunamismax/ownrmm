@@ -71,6 +71,7 @@ fn report(n: u32, sequence: u64) -> PatchReport {
         restart: RestartReport::Unknown,
         next_window: None,
         missed_window: None,
+        restarts_left: None,
     }
 }
 

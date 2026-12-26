@@ -25,7 +25,8 @@ use ownrmm_proto::event_log::{
     DEFAULT_EVENT_LOG_POLL_INTERVAL_MS, DEFAULT_EVENT_LOG_SCAN_CAP, EVENT_LOG_FEATURE, EventLogWatchSpec,
     default_event_log_watch_specs, event_log_negotiated,
 };
-use ownrmm_proto::install::{INSTALL_FEATURE, InstallAnswer, InstallOffer, install_negotiated};
+use ownrmm_proto::install::InstallOffer;
+use ownrmm_proto::install::{INSTALL_FEATURE, InstallAnswer, install_negotiated};
 use ownrmm_proto::intent::{
     Asked, Refusal, SIGNED_MODE_FEATURE, TakenBack, TrustAck, TrustRefusal, WithdrawnRule, signed_mode_negotiated,
 };
@@ -42,6 +43,8 @@ use ownrmm_proto::policy_report::{POLICY_REPORT_FEATURE, policy_report_negotiate
 use ownrmm_proto::remote_access::{
     DEFAULT_REMOTE_ACCESS_POLL_INTERVAL_MS, REMOTE_ACCESS_FEATURE, remote_access_negotiated,
 };
+use ownrmm_proto::restart::RestartOffer;
+use ownrmm_proto::restart::{RESTART_FEATURE, restart_negotiated};
 use ownrmm_proto::sign::{KeyFamily, PublicKey, SigningKey};
 use ownrmm_proto::terminal::{TERMINAL_FEATURE, TerminalEnd};
 use ownrmm_proto::uninstall::{
@@ -72,7 +75,7 @@ use crate::remote_access::{
     DEFAULT_REMOTE_ACCESS_ACK_TIMEOUT_MS, DEFAULT_REMOTE_ACCESS_CHANGE_CHECK_INTERVAL_MS, RemoteAccessEngine,
     RemoteAccessSessionCtx,
 };
-use crate::restart::{Moment as RestartMoment, RestartEngine};
+use crate::restart::{Moment as RestartMoment, RESTARTS_BY_REQUEST, RequestOutcome, RestartEngine, RestartRequest};
 use crate::retry::{ConnectionEnding, EnrollRetryDecision, ReconnectBackoff};
 use crate::store::{
     AgentStore, IdentityState, MIN_RESULT_RESERVATION_BYTES, PendingAttempt, SpoolLimits, StoragePolicyCache,
@@ -505,6 +508,34 @@ pub trait JobOfferHandler: fmt::Debug {
         JobAck::Refused { job_id: offer.job_id, reason: AckReason::Unsupported }
     }
 
+    /// Takes or refuses a request to restart the machine, which the loop has checked (`PR-300`).
+    fn on_restart_offer(
+        &mut self,
+        offer: RestartOffer,
+        _server_now_ms: u64,
+        _limits: &EffectiveLimits,
+        _driver: &mut dyn AgentDriver,
+        _store: &mut AgentStore,
+    ) -> JobAck {
+        JobAck::Refused { job_id: offer.job_id, reason: AckReason::Unsupported }
+    }
+
+    /// Says whether this agent restarts the machine by request (`PR-300`). Said once, before [`Self::on_startup`].
+    fn take_restarts(&mut self, _takes: bool) {}
+
+    /// The request to restart that runs (`PR-301`).
+    fn restart_request(&self) -> Option<&RestartRequest> {
+        None
+    }
+
+    /// The request that runs has come to its end (`PR-302`).
+    fn on_restart_ended(&mut self, _outcome: RequestOutcome, _driver: &dyn AgentDriver, _store: &mut AgentStore) {}
+
+    /// Whether anything runs, or may start, but the request to restart itself (`WU-79`).
+    fn works_beside_restart(&self) -> bool {
+        self.is_busy_for_update()
+    }
+
     /// Says whether this agent installs updates by name (`PR-230`). Said once, before [`Self::on_startup`].
     fn take_installs(&mut self, _takes: bool) {}
 
@@ -743,6 +774,19 @@ impl JobOfferHandler for DeferringJobHandler {
     }
 }
 
+/// Which requests a connection carries (`PR-230`, `PR-300`).
+#[derive(Debug, Clone, Copy)]
+struct Requests {
+    installs: bool,
+    restarts: bool,
+}
+
+/// A request to the agent itself.
+enum Requested {
+    Install(InstallOffer),
+    Restart(RestartOffer),
+}
+
 /// What runs and speaks against a restart by policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Running {
@@ -848,6 +892,7 @@ impl AgentLoopConfig {
     pub fn with_installs(mut self, can: bool) -> Self {
         if can {
             self.features.push(INSTALL_FEATURE.to_owned());
+            self.features.push(RESTART_FEATURE.to_owned());
         }
         self
     }
@@ -1003,6 +1048,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
         // `WU-147`: a build that ships never announces it, whatever its configuration says.
         config.features.retain(|feature| INSTALLS_BY_NAME || feature != INSTALL_FEATURE);
+        config.features.retain(|feature| RESTARTS_BY_REQUEST || feature != RESTART_FEATURE);
+        job_handler.take_restarts(config.features.iter().any(|feature| feature == RESTART_FEATURE));
         job_handler.take_installs(config.features.iter().any(|feature| feature == INSTALL_FEATURE));
         let updates = UpdateEngine::open(driver);
         let mut trust = TrustKeeper::open(driver, updates.phase());
@@ -1197,9 +1244,16 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     pub(crate) fn what_runs(&self) -> Running {
         // `WU-134`: a notice runs the program that an update is about to exchange.
         let is_changing = self.updates.holds_work() || self.updates.phase().on_probation();
-        let runs_for_somebody = self.patch_engine.runs().is_some_and(|(_, by_request)| by_request);
+        // One that hangs gives the machine up (`WU-39`), and an operator may restart then (`WU-29`). The policy may not, and
+        // asks for itself.
+        let runs_for_somebody =
+            !self.patch_engine.is_stuck() && self.patch_engine.runs().is_some_and(|(_, by_request)| by_request);
         Running {
-            is_at_work: self.works_for_somebody() || runs_for_somebody || is_changing,
+            is_at_work: self.job_handler.works_beside_restart()
+                || self.pending_remote_uninstall.is_some()
+                || self.terminals.is_open()
+                || runs_for_somebody
+                || is_changing,
             is_briefly_at_work: self.policy_engine.is_asking(),
             is_changing,
         }
@@ -1375,6 +1429,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             return;
         }
         let rules = self.patch_engine.restart_rules().cloned();
+        let request = self.job_handler.restart_request().cloned();
         let Running { is_at_work, is_briefly_at_work, is_changing } = self.what_runs();
         let moment = RestartMoment {
             rules: rules.as_ref(),
@@ -1385,8 +1440,19 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             is_changing,
             on_battery: driver.is_on_battery(),
             is_connected,
+            request: request.as_ref(),
+            takes_requests: self.config.features.iter().any(|feature| feature == RESTART_FEATURE),
         };
         self.restart.tick(driver, &self.time_estimator, &mut self.patch_engine, &moment);
+        if let Some(outcome) = request.as_ref().and_then(|request| self.restart.take_outcome(&request.job_id)) {
+            self.job_handler.on_restart_ended(outcome, driver, &mut self.store);
+        }
+        // Only once its end is on the disk, or an agent that starts meanwhile would not know what the boot was for (`WU-177`).
+        let noted = self.patch_engine.restart_notes().request.as_ref().map(|(job, _)| job);
+        let is_over = |job| self.store.journal().get(job).is_none_or(|entry| entry.state.is_final());
+        if noted.is_some_and(is_over) {
+            self.patch_engine.forget_request(driver);
+        }
         self.hold_starts();
     }
 
@@ -2097,7 +2163,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             .collect();
         let has_start_grant = start_grant_negotiated(&self.config.features, &opened.welcome.features);
         let has_signed_job = signed_job_negotiated(&self.config.features, &opened.welcome.features);
-        let has_installs = install_negotiated(&self.config.features, &opened.welcome.features);
+        let kinds = Requests {
+            installs: install_negotiated(&self.config.features, &opened.welcome.features),
+            restarts: restart_negotiated(&self.config.features, &opened.welcome.features),
+        };
         let has_inventory = inventory_negotiated(&self.config.features, &opened.welcome.features);
         let has_policy_report = policy_report_negotiated(&self.config.features, &opened.welcome.features);
         let has_event_log = event_log_negotiated(&self.config.features, &opened.welcome.features);
@@ -2521,7 +2590,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     connection_id,
                     has_start_grant,
                     has_signed_job,
-                    has_installs,
+                    kinds,
                     has_inventory,
                     has_policy_report,
                     last_server_frame_mono_ms,
@@ -2917,7 +2986,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 connection_id,
                                 has_start_grant,
                                 has_signed_job,
-                                has_installs,
+                                kinds,
                                 has_inventory,
                                 has_policy_report,
                                 last_server_frame_mono_ms,
@@ -3030,7 +3099,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         connection_id: u64,
         has_start_grant: bool,
         has_signed_job: bool,
-        has_installs: bool,
+        kinds: Requests,
         has_inventory: bool,
         has_policy_report: bool,
         last_server_frame_mono_ms: u64,
@@ -3148,17 +3217,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             ServerFrame::JobOffer(offer) => {
                 let reminder_received = match &offer {
                     JobOffer::Reminder(rem) => Some(rem.received),
-                    JobOffer::Full(_) | JobOffer::Signed(_) | JobOffer::Install(_) => None,
+                    JobOffer::Full(_) | JobOffer::Signed(_) | JobOffer::Install(_) | JobOffer::Restart(_) => None,
                 };
-                let (ack, is_known_dup) = self.evaluate_job_offer(
-                    driver,
-                    offer,
-                    limits,
-                    has_start_grant,
-                    has_installs,
-                    frame_mono_ms,
-                    flush_states,
-                );
+                let (ack, is_known_dup) =
+                    self.evaluate_job_offer(driver, offer, limits, has_start_grant, kinds, frame_mono_ms, flush_states);
                 let ack = if has_signed_job { ack } else { without_the_feature(ack) };
                 let job_id_for_known = match &ack {
                     JobAck::Duplicate { job_id, .. } if is_known_dup => Some(job_id.clone()),
@@ -3462,18 +3524,21 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
     }
 
-    /// The same questions in the same order for a request to install updates (`PR-74`, `PR-230`, `PR-231`). Nothing is
-    /// judged here: that is for the moment in which the request would do something (`WU-141`).
-    fn evaluate_install_offer(
+    /// The same questions in the same order for a request to install updates or to restart (`PR-74`, `PR-230`, `PR-231`,
+    /// `PR-300`). Nothing is judged here: that is for the moment in which it would do something (`WU-141`, `WU-172`).
+    fn evaluate_request(
         &mut self,
         driver: &mut dyn AgentDriver,
-        offer: InstallOffer,
+        offer: Requested,
         limits: &EffectiveLimits,
         is_in_force: bool,
         frame_mono_ms: u64,
         flush_states: &mut BTreeMap<Id, JobFlushState>,
     ) -> (JobAck, bool) {
-        let job_id = offer.job_id.clone();
+        let job_id = match &offer {
+            Requested::Install(offer) => offer.job_id.clone(),
+            Requested::Restart(offer) => offer.job_id.clone(),
+        };
         if let Some(state) = self.job_handler.lookup_known_job(&self.store, &job_id) {
             return (JobAck::Duplicate { job_id, state }, true);
         }
@@ -3491,7 +3556,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let Some(server_now_ms) = self.time_estimator.estimate_ms(frame_mono_ms) else {
             return refused(AckReason::Busy);
         };
-        if let Err(reason) = offer.check_times(server_now_ms) {
+        let times = match &offer {
+            Requested::Install(offer) => offer.check_times(server_now_ms),
+            Requested::Restart(offer) => offer.check_times(server_now_ms),
+        };
+        if let Err(reason) = times {
             return refused(reason);
         }
         // `UP-12`, `UP-19`: as for a script. At `committed` it is taken and does not ask for its start (`WU-144`): a refusal
@@ -3499,7 +3568,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         if self.updates.holds_work() {
             return refused(AckReason::Busy);
         }
-        (self.job_handler.on_install_offer(offer, server_now_ms, limits, driver, &mut self.store), false)
+        let (handler, store) = (&mut self.job_handler, &mut self.store);
+        let ack = match offer {
+            Requested::Install(offer) => handler.on_install_offer(offer, server_now_ms, limits, driver, store),
+            Requested::Restart(offer) => handler.on_restart_offer(offer, server_now_ms, limits, driver, store),
+        };
+        (ack, false)
     }
 
     #[expect(clippy::too_many_arguments, reason = "what the connection carries, beside the offer")]
@@ -3509,17 +3583,27 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         offer: JobOffer,
         limits: &EffectiveLimits,
         has_start_grant: bool,
-        has_installs: bool,
+        kinds: Requests,
         frame_mono_ms: u64,
         flush_states: &mut BTreeMap<Id, JobFlushState>,
     ) -> (JobAck, bool) {
         let (full, signature) = match offer {
             JobOffer::Install(offer) => {
-                return self.evaluate_install_offer(
+                return self.evaluate_request(
                     driver,
-                    *offer,
+                    Requested::Install(*offer),
                     limits,
-                    has_start_grant && has_installs,
+                    has_start_grant && kinds.installs,
+                    frame_mono_ms,
+                    flush_states,
+                );
+            }
+            JobOffer::Restart(offer) => {
+                return self.evaluate_request(
+                    driver,
+                    Requested::Restart(*offer),
+                    limits,
+                    has_start_grant && kinds.restarts,
                     frame_mono_ms,
                     flush_states,
                 );

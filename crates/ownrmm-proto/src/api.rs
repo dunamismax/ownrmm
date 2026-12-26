@@ -2198,6 +2198,51 @@ pub enum JobKind {
     Script,
     /// It installs Windows updates by name (`WU-92`).
     InstallUpdates,
+    /// It restarts the PC (`WU-93`).
+    Restart,
+}
+
+/// What a request to restart came to (`PR-302`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct JobRestart {
+    /// What becomes of somebody who is signed in and away: `wait` or `after_notice` (`WU-77`).
+    pub away_sessions: String,
+    /// `restarted`, `not_observed` or `not_restarted`. `null` while there is no end. **Only `restarted` says that the PC was
+    /// restarted**, and the state of the job never does.
+    pub result: Option<String>,
+    /// Why it was not restarted, or `null`.
+    pub reason: Option<String>,
+    /// What stood in the way last, for `out_of_time`, or `null`.
+    pub blocked: Option<String>,
+    /// Windows' last refusal, or `null`.
+    pub error: Option<u32>,
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/restart` (`MT-261`). There is no member that shortens the notice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RestartDeviceRequest {
+    /// Made once for one decision, and sent again unchanged with a repeat (`PR-158`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub request_id: Id,
+    /// `wait`, which is what counts if it is left out, or `after_notice` (`WU-77`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub away_sessions: Option<String>,
+    /// How long the request lives: 900 to 86,400 seconds, and 14,400 if it is left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub expires_in_s: Option<u64>,
+}
+
+/// The job that restarts it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RestartDeviceResponse {
+    /// The job.
+    pub job: JobSummary,
 }
 
 /// One update that a job installs by name, and what the device says became of it (`PR-232`).
@@ -2302,6 +2347,8 @@ pub struct JobSummary {
     pub kind: JobKind,
     /// The updates that it installs, and what became of each. `null` for a script.
     pub updates: Option<Vec<JobUpdate>>,
+    /// What a request to restart says, and what it came to. `null` for any other kind.
+    pub restart: Option<JobRestart>,
     /// Interpreter, or `null`.
     pub interpreter: Option<Interpreter>,
     /// Lowercase hex SHA-256 of the script body, or `null`.
@@ -4347,6 +4394,24 @@ pub struct DeviceScanAttempt {
     pub hresult: Option<u32>,
 }
 
+/// How the restart stands that an operator asked for, by the last report of the PC (`PR-303`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RequestedRestartInfo {
+    /// `pending`, `noticing`, `snoozed` or `restarting` (`WU-75`).
+    pub state: String,
+    /// When the notice or the snooze ends, or `null`.
+    pub until_ms: Option<u64>,
+    /// How often somebody asked for more time.
+    pub snoozes_used: u32,
+    /// What went wrong last, or `null`.
+    pub problem: Option<String>,
+    /// How many people are signed in, or `null` while the PC does not know.
+    pub signed_in: Option<u32>,
+    /// How many of them are away.
+    pub away: Option<u32>,
+}
+
 /// A maintenance window on a device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -4368,6 +4433,14 @@ pub struct DeviceUpdatesResponse {
     pub active: bool,
     /// Whether its agent installs updates by name (`MT-195`). No agent that ships does yet.
     pub can_install: bool,
+    /// Whether its agent restarts by request (`MT-260`). No agent that ships does yet.
+    pub can_restart: bool,
+    /// Why a request to restart would be refused now (`MT-261`, item 3), or `null`.
+    pub restart_refusal: Option<String>,
+    /// How many requests the PC would take up, by its last report (`WU-176`), or `null` if it has said nothing of it.
+    pub restarts_left: Option<u8>,
+    /// The restart that an operator asked for and that runs now, or `null`.
+    pub requested_restart: Option<RequestedRestartInfo>,
     /// Whether there is a report that this server cannot read. Nothing of it is shown.
     pub unreadable: bool,
     /// When the last report was received, or `null` if there is none.
@@ -6257,6 +6330,9 @@ pub fn typescript() -> String {
         UpdateName::decl(&config),
         InstallUpdatesRequest::decl(&config),
         InstallUpdatesResponse::decl(&config),
+        JobRestart::decl(&config),
+        RestartDeviceRequest::decl(&config),
+        RestartDeviceResponse::decl(&config),
         UpdateDecisionWithdrawalResponse::decl(&config),
         GlobalUpdateDecisionResponse::decl(&config),
         GlobalUpdateDecisionWithdrawalResponse::decl(&config),
@@ -6268,6 +6344,7 @@ pub fn typescript() -> String {
         DeviceSnapshotInfo::decl(&config),
         DeviceScanAttempt::decl(&config),
         DeviceUpdateWindow::decl(&config),
+        RequestedRestartInfo::decl(&config),
         DeviceUpdatesResponse::decl(&config),
         TagInfo::decl(&config),
         CreateTagRequest::decl(&config),

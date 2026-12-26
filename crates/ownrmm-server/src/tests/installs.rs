@@ -29,7 +29,7 @@ const DAY: u64 = 86_400_000;
 const FEATURES: [&str; 2] = [START_GRANT_FEATURE, INSTALL_FEATURE];
 
 /// The agent of one PC, as a test plays it.
-struct Pc {
+pub(super) struct Pc {
     ws: TestWsClient,
     seq: u64,
     /// The policies that came and were not looked at.
@@ -37,7 +37,7 @@ struct Pc {
 }
 
 impl Pc {
-    async fn connect(office: &Office, device: &Id, key: &SigningKey, features: &[&str]) -> Self {
+    pub(super) async fn connect(office: &Office, device: &Id, key: &SigningKey, features: &[&str]) -> Self {
         let world = &office.desk.world;
         let mut ws = TestWsClient::connect(world.server.address(Listener::Agent), CLIENT, SUBPROTOCOL_V1).await;
         let _welcome = ws.authenticate(device, key, world.now_ms()).await;
@@ -48,14 +48,14 @@ impl Pc {
         Self { ws, seq: 1, policies: Vec::new() }
     }
 
-    async fn send(&mut self, frame: AgentFrame) -> u64 {
+    pub(super) async fn send(&mut self, frame: AgentFrame) -> u64 {
         self.seq += 1;
         self.ws.send_agent_frame(self.seq, None, frame).await;
         self.seq
     }
 
     /// The next frame that is no policy.
-    async fn next(&mut self) -> Framed<ServerFrame> {
+    pub(super) async fn next(&mut self) -> Framed<ServerFrame> {
         loop {
             let framed = self.ws.recv_server_frame().await;
             match framed.frame {
@@ -65,7 +65,7 @@ impl Pc {
         }
     }
 
-    async fn next_policy(&mut self) -> PolicySet {
+    pub(super) async fn next_policy(&mut self) -> PolicySet {
         if !self.policies.is_empty() {
             return self.policies.remove(0);
         }
@@ -76,7 +76,7 @@ impl Pc {
     }
 
     /// Says that it holds a policy. The server has read it when this returns.
-    async fn confirm(&mut self, set: &PolicySet) {
+    pub(super) async fn confirm(&mut self, set: &PolicySet) {
         let ack = PolicyAck { sha256: set.sha256, accepted: true, reason: None };
         self.send(AgentFrame::PolicyAck(ack)).await;
         self.settle().await;
@@ -84,7 +84,7 @@ impl Pc {
 
     /// Waits until the server has read everything: the next thing that comes is its answer to a frame that this PC may not
     /// send.
-    async fn settle(&mut self) {
+    pub(super) async fn settle(&mut self) {
         let sent = self.send(AgentFrame::PatchReport(Box::new(super::patch_reports::report(1, 1, 1_000)))).await;
         let answer = self.next().await;
         let refused = matches!(&answer.frame, ServerFrame::Error(error) if error.code == ErrorFrame::NOT_ALLOWED);
@@ -98,11 +98,11 @@ impl Pc {
         }
     }
 
-    async fn accept(&mut self, job: &Id) {
+    pub(super) async fn accept(&mut self, job: &Id) {
         self.send(AgentFrame::JobAck(JobAck::Accepted { job_id: job.clone() })).await;
     }
 
-    async fn asks_to_start(&mut self, job: &Id, nonce: u8) -> ServerFrame {
+    pub(super) async fn asks_to_start(&mut self, job: &Id, nonce: u8) -> ServerFrame {
         let nonce = StartNonce(ownrmm_proto::encoding::FixedBytes([nonce; 32]));
         let sent = self.send(AgentFrame::JobStartRequest(StartRequest { job_id: job.clone(), nonce })).await;
         let answer = self.next().await;
@@ -122,30 +122,31 @@ impl Pc {
             output_sha256: Sha256Hex::of(b""),
             check: None,
             updates,
+            restart: None,
         };
         self.send(AgentFrame::JobResult(result)).await;
         assert!(matches!(self.next().await.frame, ServerFrame::JobResultAck(_)));
     }
 }
 
-fn is_not_ready(frame: &ServerFrame) -> bool {
+pub(super) fn is_not_ready(frame: &ServerFrame) -> bool {
     matches!(frame, ServerFrame::Error(error) if error.code == "not_ready" && error.code != ErrorFrame::NOT_ALLOWED)
 }
 
-fn name(byte: u8, revision: u32) -> Json {
+pub(super) fn name(byte: u8, revision: u32) -> Json {
     json!({ "update_id": update_id(byte), "revision": revision })
 }
 
-fn asks(byte: u8, updates: &[Json]) -> Json {
+pub(super) fn asks(byte: u8, updates: &[Json]) -> Json {
     json!({ "request_id": Id::from_bytes([byte; 16]), "updates": updates })
 }
 
-fn kb_offer(byte: u8, office: &Office) -> OfferedUpdate {
+pub(super) fn kb_offer(byte: u8, office: &Office) -> OfferedUpdate {
     offered(byte, 1, 5_000_000 + u32::from(byte), office.desk.world.now_ms() - DAY)
 }
 
 impl Office {
-    async fn patched() -> Option<Self> {
+    pub(super) async fn patched() -> Option<Self> {
         let office = Self::open(roomy_bounds()).await?;
         let policy = office.desk.policy(WINDOWS_UPDATE_FAMILY, "Patching", mode("enforce")).await;
         office.desk.assign(&policy, json!({ "level": "tenant" })).await;
@@ -167,17 +168,17 @@ impl Office {
         self.post(&format!("devices/{device}/updates/install"), cookie, body).await
     }
 
-    async fn installs(&self, device: &Id, body: &Json) -> JobSummary {
+    pub(super) async fn installs(&self, device: &Id, body: &Json) -> JobSummary {
         let reply = self.install(&self.desk.cookie, device, body).await;
         assert_eq!(reply.status, 201, "{}", reply.text());
         serde_json::from_slice::<InstallUpdatesResponse>(&reply.body).expect("a job").job
     }
 
-    async fn job(&self, id: &Id) -> JobInfo {
+    pub(super) async fn job(&self, id: &Id) -> JobInfo {
         self.get(&format!("jobs/{id}")).await
     }
 
-    async fn updates_of(&self, device: &Id) -> DeviceUpdatesResponse {
+    pub(super) async fn updates_of(&self, device: &Id) -> DeviceUpdatesResponse {
         self.get(&format!("devices/{device}/updates")).await
     }
 }
@@ -382,7 +383,7 @@ fn mt_197_a_request_that_is_none_and_a_pc_that_cannot() {
 }
 
 /// Until the server has stored what the last `hello` of a device said.
-async fn until_stored(office: &Office, device: &Id) {
+pub(super) async fn until_stored(office: &Office, device: &Id) {
     for _ in 0..200 {
         let mut tx = office.desk.scope().await.begin_read(&office.desk.world.db).await.expect("a read");
         if tx.agent_of(device).await.expect("read").is_some_and(|(_, speaks)| speaks.is_some()) {

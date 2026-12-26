@@ -1246,7 +1246,21 @@ pub struct PatchRestart {
     pub snoozes_used: u32,
     /// What went wrong.
     pub problem: Option<RestartProblem>,
+    /// How many people are at the machine. Only with [`RestartCause::Operator`] (`PR-303`).
+    pub people: Option<PeopleCount>,
 }
+
+/// How many people are signed in, and how many of them are away (`PR-303`). Numbers and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeopleCount {
+    /// At most [`MAX_PEOPLE`].
+    pub signed_in: u32,
+    /// Those of them whose session is locked or disconnected.
+    pub away: u32,
+}
+
+/// Most people that a report counts.
+pub const MAX_PEOPLE: u32 = 256;
 
 /// One slot of a maintenance window (`WU-65`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1292,6 +1306,9 @@ pub struct PatchReport {
     pub next_window: Option<PatchWindow>,
     /// The latest window that passed unused while an update was eligible (`WU-70`).
     pub missed_window: Option<PatchWindow>,
+    /// How many requests to restart the agent would take up now, 0 to
+    /// [`MAX_RESTARTS_A_DAY`](crate::restart::MAX_RESTARTS_A_DAY). Only from an agent with that feature (`PR-303`).
+    pub restarts_left: Option<u8>,
 }
 
 names! {
@@ -1425,9 +1442,15 @@ impl PatchReport {
             require(restart.cause != RestartCause::Other || restart.state == RestartState::Pending)?;
             let timed = matches!(restart.state, RestartState::Noticing | RestartState::Snoozed);
             require(timed || restart.until_ms.is_none())?;
+            require(restart.people.is_none_or(|people| {
+                restart.cause == RestartCause::Operator
+                    && people.away <= people.signed_in
+                    && people.signed_in <= MAX_PEOPLE
+            }))?;
         }
         require(self.unknown_settings.len() <= MAX_UNKNOWN_SETTINGS && ascending(&self.unknown_settings))?;
         require(self.unknown_settings.iter().all(|name| is_setting_name(name)))?;
+        require(self.restarts_left.is_none_or(|left| left <= crate::restart::MAX_RESTARTS_A_DAY))?;
         for window in [&self.next_window, &self.missed_window].into_iter().flatten() {
             time_in_range(window.end_ms)?;
             require(window.start_ms < window.end_ms)?;
@@ -1462,6 +1485,8 @@ impl PatchReport {
             restart: read_restart(members.take("restart")?)?,
             next_window: members.optional("next_window", read_window)?,
             missed_window: members.optional("missed_window", read_window)?,
+            restarts_left: members
+                .optional("restarts_left", |value| u8::try_from(uint(value)?).map_err(|_| DecodeError::Invalid))?,
         };
         out.validate()?;
         Ok(out)
@@ -1512,6 +1537,9 @@ impl PatchReport {
         }
         if let Some(window) = &self.missed_window {
             out.put("missed_window", write_window(window)?);
+        }
+        if let Some(left) = self.restarts_left {
+            out.uint("restarts_left", u64::from(left))?;
         }
         Ok(out.done())
     }
@@ -1808,7 +1836,7 @@ fn read_restart(value: Value) -> Result<RestartReport, DecodeError> {
     let mut members = Members::read(value)?;
     let state = members.name("state", RestartState::parse)?;
     if matches!(state, RestartState::None | RestartState::Unknown) {
-        let known = ["cause", "since", "until_ms", "snoozes_used", "problem"];
+        let known = ["cause", "since", "until_ms", "snoozes_used", "problem", "people"];
         require(known.iter().all(|key| !members.0.contains_key(*key)))?;
         return Ok(if state == RestartState::None { RestartReport::None } else { RestartReport::Unknown });
     }
@@ -1823,6 +1851,7 @@ fn read_restart(value: Value) -> Result<RestartReport, DecodeError> {
             used => used.unwrap_or(0),
         },
         problem: members.optional_name("problem", RestartProblem::parse)?,
+        people: members.optional("people", read_people)?,
     }))
 }
 
@@ -1848,7 +1877,19 @@ fn write_restart(restart: &RestartReport) -> Result<Value, DecodeError> {
     if let Some(problem) = restart.problem {
         out.str("problem", problem.as_str());
     }
+    if let Some(people) = restart.people {
+        let mut count = Writer::default();
+        count.uint("signed_in", u64::from(people.signed_in))?;
+        count.uint("away", u64::from(people.away))?;
+        out.put("people", count.done());
+    }
     Ok(out.done())
+}
+
+fn read_people(value: Value) -> Result<PeopleCount, DecodeError> {
+    let mut members = Members::read(value)?;
+    let mut count = |name: &str| u32::try_from(members.uint(name)?).map_err(|_| DecodeError::Invalid);
+    Ok(PeopleCount { signed_in: count("signed_in")?, away: count("away")? })
 }
 
 fn text(value: Value) -> Result<String, DecodeError> {

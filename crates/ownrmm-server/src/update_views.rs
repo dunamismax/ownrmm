@@ -11,11 +11,11 @@ use ownrmm_db::{CompiledPolicyRow, ErrorKind, OfferCursor, TenantOffer};
 use ownrmm_policy::{Cause, Decided, Evidence, Offer, UpdateSettings, decide, is_snapshot_current};
 use ownrmm_proto::api::{
     DeviceScanAttempt, DeviceSnapshotInfo, DeviceUpdateInfo, DeviceUpdateWindow, DeviceUpdatesResponse,
-    IncompleteReason, Page, PatchDecision, RingCounts, TenantUpdateInfo, UpdateCause,
+    IncompleteReason, Page, PatchDecision, RequestedRestartInfo, RingCounts, TenantUpdateInfo, UpdateCause,
 };
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::inventory::InventoryTimeSource;
-use ownrmm_proto::patch::{OfferedUpdate, PatchReport, PatchSnapshot, UpdateIdentity};
+use ownrmm_proto::patch::{OfferedUpdate, PatchReport, PatchSnapshot, RestartCause, RestartReport, UpdateIdentity};
 use ownrmm_proto::policy::{
     CompiledPolicyDocument, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, WINDOWS_UPDATE_FAMILY, WINDOWS_UPDATE_SCHEMA_V1_0,
 };
@@ -25,6 +25,7 @@ use crate::authz::Facts;
 use crate::installs::{refusals, settings_in_force};
 use crate::policy_api::DEVICE_PARAMETER;
 use crate::respond::{self, Refusal};
+use crate::restarts;
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
 use crate::update_decisions::read_ms;
@@ -165,6 +166,10 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
         device_id: device_id.clone(),
         active,
         can_install: false,
+        can_restart: false,
+        restart_refusal: None,
+        restarts_left: None,
+        requested_restart: None,
         unreadable: false,
         received_ms: None,
         attempt: None,
@@ -173,6 +178,7 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
     };
     if active {
         shown.can_install = reading.tx.device_installs(&device_id).await.map_err(failed)?.unwrap_or(false);
+        shown.can_restart = reading.tx.device_restarts(&device_id).await.map_err(failed)?.unwrap_or(false);
     }
     let stored = match reading.tx.device_patch_report(&device_id).await {
         _ if !active => None,
@@ -190,6 +196,12 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
     let report = &stored.report;
     let compiled = delivery.and_then(|delivery| delivery.compiled);
     let settings = settings_of(report, &device_id, compiled.as_ref());
+    if shown.can_restart {
+        shown.restarts_left = report.restarts_left;
+        let refusal = restarts::refusal(&device_id, compiled.as_ref(), Some(&stored), now_ms);
+        shown.restart_refusal = refusal.map(|why| why.as_str().to_owned());
+        shown.requested_restart = requested_restart(report);
+    }
     let refusals = refusals(report, &settings_in_force(&device_id, compiled.as_ref()), now_ms);
     shown.received_ms = Some(stored.received_at_ms);
     shown.attempt = report.attempt.as_ref().map(|attempt| DeviceScanAttempt {
@@ -227,6 +239,19 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
         });
     }
     Ok(respond::body(StatusCode::OK, &shown))
+}
+
+/// The restart that an operator asked for, as the device's last report has it (`PR-303`).
+fn requested_restart(report: &PatchReport) -> Option<RequestedRestartInfo> {
+    let RestartReport::Needed(needed) = &report.restart else { return None };
+    (needed.cause == RestartCause::Operator).then(|| RequestedRestartInfo {
+        state: needed.state.as_str().to_owned(),
+        until_ms: needed.until_ms,
+        snoozes_used: needed.snoozes_used,
+        problem: needed.problem.map(|problem| problem.as_str().to_owned()),
+        signed_in: needed.people.map(|people| people.signed_in),
+        away: needed.people.map(|people| people.away),
+    })
 }
 
 #[cfg(test)]

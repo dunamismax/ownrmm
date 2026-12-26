@@ -13,6 +13,7 @@ use ownrmm_proto::policy::{
     ApprovalLimit, AwaySessions, EnforcementMode, MaintenanceWindow, RestartPolicy, ScalarOverride, UpdateDecision,
     Weekday, WindowsUpdatePolicyDocument,
 };
+use ownrmm_proto::restart::{MAX_RESTARTS_A_DAY, RestartBlocked, RestartEnd, RestartReason};
 
 use super::notice::{SimDesk, person};
 use super::patch::*;
@@ -23,9 +24,9 @@ use crate::notice::{
     Answer, Kept, Listener, NoticeBackend, NoticeContent, NoticeEngine, NoticeFacts, NoticeFault, NoticeKind, Round,
     Said,
 };
-use crate::os::{AgentDriver, LogEvent, StorageError};
+use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
 use crate::patch::*;
-use crate::restart::{Moment, RestartEngine};
+use crate::restart::{Moment, RequestOutcome, RestartEngine, RestartRequest};
 use crate::sim::{FaultRule, SimulatedClock, WriteFault};
 use ownrmm_policy::UpdateSettings;
 
@@ -140,6 +141,10 @@ struct House {
     is_briefly_at_work: bool,
     is_changing: bool,
     is_connected: bool,
+    /// What an operator asked for.
+    request: Option<RestartRequest>,
+    /// What came of the requests, in their order.
+    ends: Vec<RequestOutcome>,
     boots: u8,
 }
 
@@ -190,6 +195,8 @@ impl House {
             is_briefly_at_work: false,
             is_changing: false,
             is_connected: false,
+            request: None,
+            ends: Vec::new(),
             boots: 1,
         }
     }
@@ -217,6 +224,8 @@ impl House {
             is_changing: self.is_changing,
             on_battery: site.driver.on_battery,
             is_connected: self.is_connected,
+            request: self.request.as_ref(),
+            takes_requests: true,
         };
         let before = site.driver.restarts.len();
         // What is on the screens when the call comes. A call that Windows refuses takes it away in the same turn.
@@ -225,6 +234,11 @@ impl House {
             pc.processes.iter().map(|process| !process.was_ended && !process.is_gone).collect()
         };
         self.engine.tick(&mut site.driver, &site.estimator, &mut site.engine, &moment);
+        if let Some(outcome) = self.request.as_ref().and_then(|request| self.engine.take_outcome(&request.job_id)) {
+            site.engine.forget_request(&site.driver);
+            self.ends.push(outcome);
+            self.request = None;
+        }
         if site.driver.restarts.len() > before {
             self.check_the_promise(&on_screens);
         }
@@ -1745,4 +1759,696 @@ fn wu_153_a_used_sign_of_an_earlier_boot_is_no_need() {
     });
     house.run(30 * HOUR);
     assert_eq!(house.restart(), RestartReport::None);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// What an operator asks for (WU-93, WU-172 to WU-179)
+// ---------------------------------------------------------------------------------------------------------
+
+const REQUEST: u64 = 4 * HOUR;
+
+/// A PC that needs no restart, under this policy. The agent has just started.
+fn at_rest(people: &[u64], document: WindowsUpdatePolicyDocument) -> House {
+    let mut house = House::before(people, document);
+    house.pc.site.set(|machine| machine.search = Some(found(2, &[], Vec::new())));
+    house.run(MINUTE);
+    assert_eq!((house.restart(), house.shows().len()), (RestartReport::None, 0));
+    house
+}
+
+impl House {
+    /// An operator asks, and the agent takes it up.
+    fn ask(&mut self, away_sessions: AwaySessions) {
+        let expires_ms =
+            self.pc.site.estimator.estimate_ms(self.pc.site.driver.clock.now_ms()).expect("a time") + REQUEST;
+        let n = u8::try_from(self.ends.len()).expect("few");
+        self.request = Some(RestartRequest {
+            job_id: Id::from_bytes([100 + n; 16]),
+            expires_ms,
+            away_sessions,
+            is_cancelled: false,
+            is_recovered: false,
+        });
+    }
+
+    fn cancel(&mut self) {
+        self.request.as_mut().expect("a request").is_cancelled = true;
+    }
+
+    /// Runs until the request has an end.
+    fn until_end(&mut self, at_most: u64) -> RequestOutcome {
+        let (count, began) = (self.ends.len(), self.pc.site.driver.clock.now_ms());
+        while self.ends.len() == count {
+            self.step(1_000);
+            assert!(self.pc.site.driver.clock.now_ms() - began <= at_most, "no end: {:?}", self.restart());
+        }
+        self.ends.last().cloned().expect("an end")
+    }
+
+    /// The agent's process ends. The next one finds the request in the journal of the jobs.
+    fn restart_agent_with_request(&mut self) {
+        self.restart_agent();
+        if let Some(request) = &mut self.request {
+            request.is_recovered = true;
+        }
+    }
+}
+
+fn not(reason: RestartReason) -> RequestOutcome {
+    RequestOutcome::Ended(RestartEnd::not_restarted(reason))
+}
+
+fn too_late(what: RestartBlocked) -> RequestOutcome {
+    RequestOutcome::Ended(RestartEnd::NotRestarted {
+        reason: RestartReason::OutOfTime.as_str().to_owned(),
+        blocked: Some(what.as_str().to_owned()),
+        error: None,
+    })
+}
+
+#[test]
+fn wu_172_a_request_gives_everybody_the_whole_notice_whatever_the_policy_says_of_restarts() {
+    for policy in [RestartPolicy::Suppress, RestartPolicy::Notify, RestartPolicy::WindowOnly] {
+        let mut house = at_rest(&[1, 2], document(policy));
+        house.pc.site.driver.on_battery = true;
+        house.ask(AwaySessions::Wait);
+        house.run(MINUTE);
+        assert_eq!(house.shows().last().map(|(_, kind)| *kind), Some(NoticeKind::Operator), "{policy:?}");
+        let RestartReport::Needed(needed) = house.restart() else { panic!("needed") };
+        assert_eq!((needed.cause, needed.state), (RestartCause::Operator, RestartState::Noticing));
+        assert_eq!(needed.people, Some(PeopleCount { signed_in: 2, away: 0 }));
+        let took = house.until_restart(HOUR);
+        assert!((NOTICE - 2 * MINUTE..NOTICE + MINUTE).contains(&took), "{policy:?}: {took}");
+        // Windows does it, and the next agent says so.
+        house.pc.site.set(|machine| machine.environment.boot = RawBoot::Absent);
+        house.restart_agent_with_request();
+        assert_eq!(house.until_end(HOUR), RequestOutcome::Ended(RestartEnd::Restarted));
+        house.run(2 * MINUTE);
+        assert_eq!(house.restart(), RestartReport::None);
+    }
+}
+
+#[test]
+fn wu_93_with_nobody_there_a_request_restarts_at_once_and_needs_no_window() {
+    let sunday = MaintenanceWindow::new([Weekday::Sunday], 120, 180).expect("a window");
+    let closed = WindowsUpdatePolicyDocument {
+        maintenance_windows: Some(ScalarOverride::unlocked(vec![sunday])),
+        ..document(RestartPolicy::WindowOnly)
+    };
+    let mut house = at_rest(&[], closed);
+    house.ask(AwaySessions::Wait);
+    assert!(house.until_restart(HOUR) < MINUTE);
+    assert_eq!(house.pc.site.driver.restarts, [false], "so Windows refuses if somebody is there after all");
+}
+
+#[test]
+fn wu_93_what_the_policy_does_not_let_happen_is_refused_and_shows_nothing() {
+    let observing = WindowsUpdatePolicyDocument {
+        enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+        ..document(RestartPolicy::Notify)
+    };
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.pc.take(observing, Vec::new());
+    house.ask(AwaySessions::Wait);
+    assert_eq!(house.until_end(MINUTE), not(RestartReason::Observe));
+    let policy = house.pc.policy.take();
+    house.ask(AwaySessions::Wait);
+    assert_eq!(house.until_end(MINUTE), not(RestartReason::NoPolicy));
+    house.pc.policy = policy;
+    house.pc.take(document(RestartPolicy::Notify), Vec::new());
+    // Another product looks after its updates, and so after its restarts.
+    let mut elsewhere = with_policy(&wsus_policy());
+    elsewhere.services = Some(vec![service(WSUS, true, true)]);
+    house.pc.site.set(|machine| machine.environment = elsewhere);
+    house.run(20 * MINUTE);
+    house.ask(AwaySessions::Wait);
+    assert_eq!(house.until_end(MINUTE), not(RestartReason::ManagedElsewhere));
+    assert_eq!((house.shows().len(), house.restarts()), (0, 0));
+    // None of them has used one of the four.
+    assert_eq!(house.pc.site.report().restarts_left, Some(MAX_RESTARTS_A_DAY));
+}
+
+#[test]
+fn wu_172_a_policy_that_changes_its_mind_during_the_notice_ends_the_request() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.run(LAST_SECOND);
+    let observing = WindowsUpdatePolicyDocument {
+        enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+        ..document(RestartPolicy::Notify)
+    };
+    house.pc.take(observing, Vec::new());
+    assert_eq!(house.until_end(MINUTE), not(RestartReason::Observe));
+    house.room.look();
+    assert!(house.desk.pc().processes.iter().all(|process| process.was_ended));
+    assert_eq!(house.restarts(), 0);
+}
+
+#[test]
+fn wu_172_a_longer_time_in_the_policy_counts_for_a_request_that_runs() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.run(LAST_SECOND);
+    let longer = WindowsUpdatePolicyDocument {
+        notice_minutes: Some(ScalarOverride::unlocked(2 * NOTICE / MINUTE)),
+        ..document(RestartPolicy::Notify)
+    };
+    house.pc.take(longer, Vec::new());
+    assert!(house.until_restart(3 * HOUR) >= 2 * NOTICE);
+}
+
+#[test]
+fn wu_176_a_pc_takes_four_requests_a_day_whatever_becomes_of_them() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    for left in (0..MAX_RESTARTS_A_DAY).rev() {
+        house.ask(AwaySessions::Wait);
+        house.run(MINUTE);
+        house.cancel();
+        assert_eq!(house.until_end(2_000), not(RestartReason::Cancelled), "within a second or two");
+        house.room.look();
+        assert!(house.desk.pc().processes.iter().all(|process| process.was_ended));
+        house.run(2 * MINUTE);
+        assert_eq!(house.pc.site.report().restarts_left, Some(left));
+    }
+    let shown = house.shows().len();
+    // Neither a new process, nor a new enrollment, nor a clock that is set back gives another one.
+    let nothing: Change = |_| {};
+    let again: Change = House::restart_agent;
+    let anew: Change = |house| {
+        house.pc.site.engine.reset(&house.pc.site.driver);
+        house.engine.stand_down(&mut house.pc.site.driver, &house.pc.site.engine);
+    };
+    let back: Change = |house| {
+        let now = house.pc.site.driver.clock.unix_ms();
+        house.pc.site.driver.clock.set_wall_ms(now - 40 * DAY);
+    };
+    for (name, change) in [("the fifth", nothing), ("a new agent", again), ("a new device", anew), ("a clock", back)] {
+        change(&mut house);
+        house.run(MINUTE);
+        house.ask(AwaySessions::Wait);
+        assert_eq!(house.until_end(MINUTE), not(RestartReason::TooMany), "{name}");
+    }
+    assert_eq!((house.shows().len(), house.restarts()), (shown, 0));
+    house.run(DAY);
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+}
+
+#[test]
+fn wu_176_a_damaged_journal_counts_as_a_full_day() {
+    let mut house = at_rest(&[], document(RestartPolicy::Notify));
+    house.pc.site.driver.storage.overwrite_raw(PATCH_JOURNAL_PATH, b"damaged".to_vec());
+    house.restart_agent();
+    house.run(MINUTE);
+    house.ask(AwaySessions::Wait);
+    assert_eq!(house.until_end(MINUTE), not(RestartReason::TooMany));
+    house.run(DAY);
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+}
+
+#[test]
+fn wu_176_nothing_is_shown_before_it_is_written_that_the_request_counts() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house
+        .pc
+        .site
+        .driver
+        .storage
+        .inject_fault(FaultRule::persistent(PATCH_JOURNAL_PATH, WriteFault::CreateTemp(StorageError::NoSpace)));
+    house.ask(AwaySessions::Wait);
+    house.run(HOUR);
+    assert_eq!((house.shows().len(), house.restarts()), (0, 0));
+    house.pc.site.driver.storage.clear_faults();
+    house.until_restart(HOUR);
+}
+
+#[test]
+fn wu_174_no_request_restarts_a_pc_at_or_after_its_end() {
+    // Everybody asks for more time, until there is none.
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    let patient = WindowsUpdatePolicyDocument {
+        snooze_limit: Some(ScalarOverride::unlocked(20)),
+        ..document(RestartPolicy::Notify)
+    };
+    house.pc.take(patient, Vec::new());
+    house.ask(AwaySessions::Wait);
+    let expires_ms = house.request.as_ref().expect("asked").expires_ms;
+    while house.ends.is_empty() {
+        house.run(MINUTE);
+        if house.ends.is_empty() && house.stands().0 == RestartState::Noticing {
+            house.answer(1, Answer::Snooze);
+        }
+    }
+    assert_eq!(house.ends, [too_late(RestartBlocked::Snoozed)]);
+    assert!(house.pc.site.driver.clock.unix_ms() <= expires_ms + MINUTE);
+    // A server that turns its clock back keeps nothing alive.
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.desk.pc().people[0].is_away = true;
+    house.ask(AwaySessions::Wait);
+    house.run(HOUR);
+    let clock = Arc::clone(&house.pc.site.driver.clock);
+    house.pc.site.estimator = ServerTimeEstimator::new();
+    house.pc.site.estimator.on_welcome(clock.unix_ms() - 20 * HOUR, clock.now_ms(), true).expect("a time");
+    assert_eq!(house.until_end(REQUEST), too_late(RestartBlocked::SessionAway));
+    assert_eq!(house.restarts(), 0);
+    // One that turns it forward ends the request at once: its end has come.
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.run(MINUTE);
+    let clock = clock_of(&house);
+    house.pc.site.estimator = ServerTimeEstimator::new();
+    house.pc.site.estimator.on_welcome(clock.unix_ms() + REQUEST, clock.now_ms(), true).expect("a time");
+    assert_eq!(house.until_end(MINUTE), too_late(RestartBlocked::TooLittleTime));
+    // Where the whole notice has no room any more, nobody sees one.
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.request.as_mut().expect("asked").expires_ms -= REQUEST - NOTICE;
+    assert_eq!(house.until_end(MINUTE), too_late(RestartBlocked::TooLittleTime));
+    assert_eq!((house.shows().len(), house.restarts()), (0, 0));
+    // And a sleep counts.
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.desk.pc().people[0].is_away = true;
+    house.ask(AwaySessions::Wait);
+    house.run(MINUTE);
+    house.pc.site.estimator = ServerTimeEstimator::new();
+    clock_of(&house).sleep_ms(REQUEST);
+    assert_eq!(house.until_end(MINUTE), too_late(RestartBlocked::SessionAway));
+}
+
+fn clock_of(house: &House) -> Arc<SimulatedClock> {
+    Arc::clone(&house.pc.site.driver.clock)
+}
+
+#[test]
+fn wu_77_the_operator_decides_about_people_who_are_away() {
+    for (away, restarts) in [(AwaySessions::Wait, 0), (AwaySessions::AfterNotice, 1)] {
+        let mut house = at_rest(&[1, 2], document(RestartPolicy::Notify));
+        house.desk.pc().people[0].is_away = true;
+        house.ask(away);
+        house.run(MINUTE);
+        let RestartReport::Needed(needed) = house.restart() else { panic!("needed") };
+        assert_eq!(needed.people, Some(PeopleCount { signed_in: 2, away: 1 }));
+        house.run(NOTICE + 5 * MINUTE);
+        assert_eq!(house.restarts(), restarts, "{away:?}");
+    }
+}
+
+#[test]
+fn wu_173_the_policys_own_snooze_and_wait_are_untouched_by_a_request() {
+    let mut house = House::new(&[1], document(RestartPolicy::Notify));
+    house.run(MINUTE);
+    house.answer(1, Answer::Snooze);
+    house.run(MINUTE);
+    let kept = house.pc.site.engine.restart_notes().clone();
+    assert!(kept.snooze.is_some());
+    house.ask(AwaySessions::Wait);
+    house.run(MINUTE);
+    assert_eq!(house.shows().last().map(|(_, kind)| *kind), Some(NoticeKind::Operator));
+    house.answer(1, Answer::Snooze);
+    house.run(MINUTE);
+    // Also in the journal, and while the request runs: the agent can end at any time.
+    let during = house.pc.site.engine.restart_notes().clone();
+    assert_eq!((during.snoozes_used, during.snooze, during.lost), (kept.snoozes_used, kept.snooze, kept.lost));
+    house.cancel();
+    house.until_end(MINUTE);
+    let after = house.pc.site.engine.restart_notes().clone();
+    assert_eq!((after.snoozes_used, after.snooze, after.lost), (kept.snoozes_used, kept.snooze, kept.lost));
+    assert_eq!(house.stands().0, RestartState::Snoozed);
+    let RestartReport::Needed(needed) = house.restart() else { panic!("needed") };
+    assert_eq!(needed.cause, RestartCause::Ownrmm, "the update still waits for its restart");
+    house.until_restart(3 * HOUR);
+    assert_eq!(house.shows().last().map(|(_, kind)| *kind), Some(NoticeKind::Policy));
+}
+
+#[test]
+fn wu_177_an_agent_that_starts_anew_restarts_nothing_for_an_old_request() {
+    // It ended before the call.
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.run(LAST_SECOND);
+    house.restart_agent_with_request();
+    assert_eq!(house.until_end(MINUTE), RequestOutcome::Interrupted);
+    house.run(DAY);
+    assert_eq!(house.restarts(), 0);
+    // It ended after the call, and Windows did nothing yet.
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+    house.restart_agent_with_request();
+    let began = clock_of(&house).now_ms();
+    assert_eq!(house.until_end(HOUR), RequestOutcome::Ended(RestartEnd::NotObserved));
+    assert!(clock_of(&house).now_ms() - began >= 10 * MINUTE);
+    house.run(MINUTE);
+    assert_eq!(house.shows().last().map(|(_, kind)| *kind), Some(NoticeKind::Accepted), "and people are told");
+    // Only an operator can try again in this boot.
+    house.run(DAY);
+    assert_eq!(house.restarts(), 1);
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+}
+
+#[test]
+fn wu_177_a_refusal_of_windows_is_tried_again_with_a_new_notice_and_reported() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.pc.site.driver.restart_error = Some(1190);
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+    assert!(house.until_restart(HOUR) >= NOTICE + 15 * MINUTE, "after the wait of WU-90");
+    let RequestOutcome::Ended(RestartEnd::NotRestarted { reason, blocked, error }) = house.until_end(REQUEST) else {
+        panic!("not restarted")
+    };
+    assert_eq!((reason.as_str(), blocked.as_deref(), error), ("out_of_time", Some("restart_refused"), Some(1190)));
+}
+
+#[test]
+fn wu_177_a_cancel_after_the_call_changes_nothing() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+    house.cancel();
+    assert_eq!(house.until_end(HOUR), RequestOutcome::Ended(RestartEnd::NotObserved));
+}
+
+#[test]
+fn wu_177_a_revoked_device_ends_its_request_and_shows_nothing_more() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.run(MINUTE);
+    house.engine.pause(&mut house.pc.site.driver, &mut house.pc.site.engine);
+    house.request = None;
+    house.room.look();
+    assert!(house.desk.pc().processes.iter().all(|process| process.was_ended));
+    house.run(DAY);
+    assert_eq!(house.restarts(), 0);
+}
+
+#[test]
+fn wu_178_a_policy_that_changes_all_the_time_shows_ten_notices_a_day_at_most() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    let texts = ["one", "two"].map(|text| WindowsUpdatePolicyDocument {
+        notice_message: Some(ScalarOverride::unlocked(text.to_owned())),
+        ..document(RestartPolicy::Notify)
+    });
+    house.ask(AwaySessions::Wait);
+    house.request.as_mut().expect("asked").expires_ms += DAY - REQUEST;
+    let mut turn = 0;
+    while house.ends.is_empty() {
+        house.pc.take(texts[turn % 2].clone(), Vec::new());
+        house.step(10_000);
+        turn += 1;
+    }
+    let shown = house.shows().len();
+    assert!((8..=10).contains(&shown), "{shown}");
+    assert_eq!(house.restarts(), 0);
+}
+
+/// A PC whose Windows Update hangs: in a search that neither ends nor stops, or in a look at the machine.
+fn hanging(people: &[u64], in_a_look: bool) -> House {
+    let mut house = House::before(people, document(RestartPolicy::Notify));
+    // It has no name for its boot yet, and nothing of its own that would need one.
+    house.pc.site.set(|machine| {
+        machine.search = Some(found(2, &[], Vec::new()));
+        machine.environment.boot = RawBoot::Absent;
+        machine.next_boot = Some(Id::from_bytes([77; 16]));
+    });
+    house.run(5 * MINUTE);
+    house.pc.site.set(|machine| (machine.hangs, machine.looks_hang) = (!in_a_look, in_a_look));
+    let stuck = PatchControl::Held(HeldReason::WuaStuck);
+    for _ in 0..40 * 60 {
+        if house.pc.site.report().control == stuck {
+            return house;
+        }
+        house.run(MINUTE);
+    }
+    panic!("it never hung: {:?}", house.pc.site.report().control)
+}
+
+#[test]
+fn wu_29_an_operator_restarts_a_pc_whose_windows_update_hangs() {
+    for in_a_look in [false, true] {
+        let mut house = hanging(&[1], in_a_look);
+        assert_eq!((house.restarts(), house.shows().len()), (0, 0));
+        house.ask(AwaySessions::Wait);
+        let took = house.until_restart(HOUR);
+        assert!(took >= NOTICE, "in a look: {in_a_look}: everybody had the whole notice, {took}");
+        assert_eq!(house.shows().len(), 1, "and one was enough");
+        house.pc.site.set(|machine| {
+            (machine.hangs, machine.looks_hang) = (false, false);
+            machine.environment.boot = RawBoot::Absent;
+        });
+        house.restart_agent_with_request();
+        assert_eq!(house.until_end(HOUR), RequestOutcome::Ended(RestartEnd::Restarted));
+        // An agent that starts while it hangs knows its boot all the same.
+        let mut house = hanging(&[], in_a_look);
+        house.pc.site.set(|machine| (machine.hangs, machine.looks_hang) = (true, true));
+        house.restart_agent();
+        house.run(20 * MINUTE);
+        house.ask(AwaySessions::Wait);
+        house.until_restart(30 * MINUTE);
+        house.restart_agent_with_request();
+        assert_eq!(house.until_end(HOUR), RequestOutcome::Ended(RestartEnd::NotObserved));
+        // And it knows that the PC has booted, although no look has ever ended.
+        house.ask(AwaySessions::Wait);
+        house.until_restart(HOUR);
+        house.pc.site.set(|machine| machine.environment.boot = RawBoot::Absent);
+        house.restart_agent_with_request();
+        assert_eq!(house.until_end(5 * MINUTE), RequestOutcome::Ended(RestartEnd::Restarted));
+        // A script still counts, and so does everything else.
+        let mut house = hanging(&[1], in_a_look);
+        house.is_at_work = true;
+        house.ask(AwaySessions::Wait);
+        assert_eq!(house.until_end(REQUEST + MINUTE), too_late(RestartBlocked::WorkRunning));
+        assert_eq!((house.restarts(), house.shows().len()), (0, 0));
+    }
+}
+
+#[test]
+fn wu_158_windows_update_that_answers_again_in_the_last_steps_is_asked() {
+    let mut house = hanging(&[1], true);
+    house.ask(AwaySessions::Wait);
+    house.run(LAST_SECOND);
+    let RestartReport::Needed(before) = house.restart() else { panic!("needed") };
+    // It answers again right after the last steps have begun, and is installing something.
+    for _ in 0..200 {
+        house.step(100);
+        if house.stands().0 == RestartState::Restarting {
+            break;
+        }
+    }
+    // It is still the same restart, of the same people.
+    let RestartReport::Needed(now) = house.restart() else { panic!("needed") };
+    assert_eq!((now.state, now.cause), (RestartState::Restarting, RestartCause::Operator));
+    assert_eq!((now.since, now.people), (before.since, Some(PeopleCount { signed_in: 1, away: 0 })));
+    house.step(100);
+    house.pc.site.set(|machine| {
+        machine.looks_hang = false;
+        machine.machine.busy = Some(true);
+    });
+    house.pc.site.driver.patch_backend().expect("Windows Update").start_look(false);
+    house.run(5 * MINUTE);
+    assert_eq!(house.restarts(), 0, "Windows is busy, and says so");
+}
+
+#[test]
+fn wu_31_a_look_that_hangs_does_not_hide_an_install_of_an_earlier_process() {
+    let mut house = House::before(&[1], document(RestartPolicy::Notify));
+    house.pc.site.set(|machine| machine.work_hangs = true);
+    house.run(40 * MINUTE);
+    assert_eq!(house.pc.site.see(|machine| machine.orders.len()), 1, "an install runs");
+    house.restart_agent();
+    house.pc.site.set(|machine| machine.looks_hang = true);
+    house.run(20 * MINUTE);
+    assert_eq!(house.pc.site.report().control, PatchControl::Held(HeldReason::WuaStuck));
+    assert!(!house.pc.site.engine.is_stuck(), "nobody knows that the install hangs");
+    house.ask(AwaySessions::Wait);
+    house.run(HOUR);
+    assert_eq!((house.restarts(), house.shows().len()), (0, 0));
+}
+
+#[test]
+fn wu_172_who_manages_updates_counts_also_while_windows_update_is_off_or_hangs() {
+    for hangs in [false, true] {
+        let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+        let mut elsewhere = with_policy(&wsus_policy());
+        elsewhere.services = Some(vec![service(WSUS, true, true)]);
+        house.pc.site.set(|machine| {
+            machine.environment = elsewhere;
+            machine.search = Some(Err(Some(0x8007_0422)));
+        });
+        house.run(30 * HOUR);
+        assert_eq!(house.pc.site.report().control, PatchControl::Held(HeldReason::WuaUnavailable));
+        if hangs {
+            house.pc.site.set(|machine| machine.looks_hang = true);
+            house.run(HOUR);
+            assert_eq!(house.pc.site.report().control, PatchControl::Held(HeldReason::WuaStuck));
+        }
+        house.ask(AwaySessions::Wait);
+        assert_eq!(house.until_end(MINUTE), not(RestartReason::ManagedElsewhere), "hangs: {hangs}");
+        assert!(house.shows().is_empty());
+    }
+}
+
+#[test]
+fn wu_177_an_agent_that_cannot_tell_which_boot_it_is_ends_the_request_all_the_same() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+    house.pc.site.set(|machine| machine.environment.boot = RawBoot::Unreadable);
+    house.restart_agent_with_request();
+    assert_eq!(house.until_end(12 * MINUTE), RequestOutcome::Ended(RestartEnd::NotObserved));
+    // So does one that never hears the server's time.
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.pc.site.estimator = ServerTimeEstimator::new();
+    assert_eq!(house.until_end(DAY + MINUTE), too_late(RestartBlocked::TooLittleTime));
+    assert_eq!((house.restarts(), house.shows().len()), (0, 0));
+}
+
+#[test]
+fn wu_157_while_windows_may_restart_at_any_moment_a_request_that_waits_lets_nothing_be_installed() {
+    // Without a need of its own, which would keep the policy from installing anyway.
+    let mut house = at_rest(&[1], document(RestartPolicy::Suppress));
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+    // Windows does not do it, and offers an update.
+    assert_eq!(house.until_end(HOUR), RequestOutcome::Ended(RestartEnd::NotObserved));
+    house.pc.site.set(|machine| machine.search = Some(found(2, &[], vec![downloaded(1)])));
+    house.run(DAY);
+    let installs = |house: &House| house.pc.site.see(|machine| machine.requests.len());
+    let before = installs(&house);
+    house.desk.pc().people[0].is_away = true;
+    house.ask(AwaySessions::Wait);
+    house.run(HOUR);
+    house.desk.pc().people[0].is_away = false;
+    house.run(MINUTE);
+    house.answer(1, Answer::Snooze);
+    house.run(10 * MINUTE);
+    house.is_at_work = true;
+    house.run(HOUR);
+    house.is_at_work = false;
+    assert_eq!(installs(&house), before, "nothing in all that time");
+    house.until_restart(3 * HOUR);
+    // After the boot it is installed.
+    house.pc.site.set(|machine| machine.environment.boot = boot(9));
+    house.restart_agent_with_request();
+    house.run(DAY + 6 * HOUR);
+    assert!(installs(&house) > before);
+}
+
+#[test]
+fn wu_174_no_second_notice_opens_for_a_moment_when_there_is_no_room_for_it() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.request.as_mut().expect("asked").expires_ms -= REQUEST - NOTICE - 20 * MINUTE;
+    // Somebody was away first. That is over, and not what is in the way at the end.
+    house.desk.pc().people[0].is_away = true;
+    house.run(2 * MINUTE);
+    house.desk.pc().people[0].is_away = false;
+    house.run(LAST_SECOND);
+    house.answer(1, Answer::Snooze);
+    assert_eq!(house.until_end(HOUR), too_late(RestartBlocked::Snoozed));
+    assert_eq!(house.shows().len(), 1);
+}
+
+#[test]
+fn wu_174_a_request_without_room_for_the_notice_is_not_counted() {
+    for people in [&[1][..], &[]] {
+        let mut house = at_rest(people, document(RestartPolicy::Notify));
+        for _ in 0..6 {
+            house.ask(AwaySessions::Wait);
+            house.request.as_mut().expect("asked").expires_ms -= REQUEST - NOTICE;
+            assert_eq!(house.until_end(MINUTE), too_late(RestartBlocked::TooLittleTime));
+        }
+        house.run(MINUTE);
+        assert_eq!(house.pc.site.report().restarts_left, Some(MAX_RESTARTS_A_DAY));
+        let longest = WindowsUpdatePolicyDocument {
+            notice_minutes: Some(ScalarOverride::unlocked(1_440)),
+            ..document(RestartPolicy::Notify)
+        };
+        house.pc.take(longest, Vec::new());
+        house.ask(AwaySessions::Wait);
+        assert_eq!(house.until_end(MINUTE), not(RestartReason::NoticeTooLong));
+        assert_eq!((house.restarts(), house.shows().len()), (0, 0));
+    }
+}
+
+#[test]
+fn pr_302_what_was_in_the_way_last_is_named_and_not_what_was_before() {
+    // Windows refuses once. After that somebody closes each notice.
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.pc.site.driver.restart_error = Some(1190);
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+    while house.ends.is_empty() {
+        house.run(MINUTE);
+        house.desk.pc().processes.iter_mut().for_each(|process| process.is_gone = true);
+    }
+    let RequestOutcome::Ended(RestartEnd::NotRestarted { blocked, error, .. }) = &house.ends[0] else {
+        panic!("an end")
+    };
+    assert_eq!((blocked.as_deref(), *error), (Some("notice_failed"), Some(1190)));
+    // A script at the end of the notice, and the time is over before the next one.
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.request.as_mut().expect("asked").expires_ms -= REQUEST - NOTICE - 5 * MINUTE;
+    house.run(NOTICE - MINUTE);
+    house.is_at_work = true;
+    house.run(MINUTE + 10_000);
+    assert_eq!(house.ends, [too_late(RestartBlocked::WorkRunning)]);
+}
+
+#[test]
+fn wu_176_the_journal_says_nothing_of_requests_while_there_are_none() {
+    let row = |house: &House| {
+        use ownrmm_proto::json::{Value, parse};
+        let members = |bytes: &[u8]| match parse(bytes, 1 << 20) {
+            Ok(Value::Object(members)) => members,
+            other => panic!("{other:?}"),
+        };
+        let kept = house.pc.site.driver.storage.read_file(PATCH_JOURNAL_PATH, 1 << 20).expect("a journal");
+        let record = members(&kept);
+        let Some(Value::Str(payload)) = record.get("payload") else { panic!("no payload") };
+        let journal = members(&ownrmm_proto::encoding::b64_decode(payload, 1 << 20).expect("base64"));
+        let Some(Value::Array(row)) = journal.get("restart") else { panic!("{journal:?}") };
+        row.len()
+    };
+    let mut house = House::new(&[1], document(RestartPolicy::Notify));
+    house.run(MINUTE);
+    house.answer(1, Answer::Snooze);
+    house.run(MINUTE);
+    assert_eq!(row(&house), 9, "as an agent from before them reads it");
+    house.ask(AwaySessions::Wait);
+    house.run(MINUTE);
+    assert_eq!(row(&house), 11);
+}
+
+#[test]
+fn wu_175_windows_finishes_its_updates_after_a_boot_before_a_request_restarts_it_again() {
+    let mut house = House::new(&[1], document(RestartPolicy::Suppress));
+    house.boot(false);
+    // The look after the boot has no answer yet, so nobody knows whether Windows is done.
+    house.pc.site.set(|machine| machine.search = None);
+    house.run(MINUTE);
+    house.ask(AwaySessions::Wait);
+    house.run(20 * MINUTE);
+    assert_eq!((house.restarts(), house.ends.len()), (0, 0), "it waits, and has no end");
+    // After half an hour it does not wait for that any more.
+    house.until_restart(15 * MINUTE);
+}
+
+#[test]
+fn wu_79_a_request_cuts_nothing_off_either() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.is_at_work = true;
+    house.ask(AwaySessions::Wait);
+    house.run(HOUR);
+    assert_eq!((house.shows().len(), house.restarts()), (0, 0), "nobody is asked while a script runs");
+    house.is_at_work = false;
+    house.run(LAST_SECOND);
+    house.is_at_work = true;
+    house.run(HOUR);
+    assert_eq!(house.restarts(), 0);
+    house.is_at_work = false;
+    house.until_restart(2 * HOUR);
 }

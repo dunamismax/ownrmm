@@ -14,6 +14,7 @@ use crate::limits::{
     JOB_LIFE_LAG_MS, JOB_LIFE_MS, OUTPUT_CAP_BYTES, OUTPUT_PIECE_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES,
     START_ANSWER_MS,
 };
+use crate::restart::{KIND_RESTART, RestartEnd, RestartOffer, RestartOfferWire};
 use crate::sign::Envelope;
 
 /// Whether a job that expires at `expires_ms` is expired at `now_ms` (PR-146). At `expires_ms` itself it is,
@@ -321,6 +322,8 @@ pub enum JobOffer {
     Signed(Box<SignedOffer>),
     /// A request to install named updates, of the feature `install-updates.v1` (`PR-230`).
     Install(Box<InstallOffer>),
+    /// A request to restart the machine, of the feature `restart.v1` (`PR-300`).
+    Restart(Box<RestartOffer>),
     /// A reminder. The agent never starts a job from one.
     Reminder(Reminder),
 }
@@ -434,6 +437,7 @@ impl JobOffer {
             Self::Full(offer) => &offer.job_id,
             Self::Signed(signed) => &signed.offer.job_id,
             Self::Install(offer) => &offer.job_id,
+            Self::Restart(offer) => &offer.job_id,
             Self::Reminder(reminder) => &reminder.job_id,
         }
     }
@@ -443,6 +447,7 @@ impl JobOffer {
             Self::Full(offer) => offer.validate(),
             Self::Signed(signed) => signed.offer.validate(),
             Self::Install(offer) => offer.validate(),
+            Self::Restart(offer) => offer.validate(),
             Self::Reminder(_) => Ok(()),
         }
     }
@@ -462,6 +467,9 @@ impl JobOffer {
             }
             Self::Install(offer) => {
                 serde_json::to_value(InstallOfferWire::from(offer.as_ref())).map_err(|_| DecodeError::Invalid)
+            }
+            Self::Restart(offer) => {
+                serde_json::to_value(RestartOfferWire::from(offer.as_ref())).map_err(|_| DecodeError::Invalid)
             }
             Self::Reminder(reminder) => {
                 serde_json::to_value(ReminderWire { reminder, flag: true }).map_err(|_| DecodeError::Invalid)
@@ -508,6 +516,17 @@ impl JobOffer {
                 let offer = InstallOffer::from(wire);
                 offer.validate().map_err(|_| problem(AckReason::Invalid))?;
                 return Ok(Self::Install(Box::new(offer)));
+            }
+            Some(Value::Str(kind)) if kind == KIND_RESTART => {
+                // PR-300, item 1: nothing of a script or an install, and nothing that was signed.
+                let foreign = ["script", "statement", "salt", "timeout_s", "output_cap_bytes", "updates"];
+                if foreign.iter().any(|name| members.contains_key(*name)) {
+                    return Err(problem(AckReason::Invalid));
+                }
+                let wire: RestartOfferWire = json::from_value(value).map_err(|_| problem(AckReason::Invalid))?;
+                let offer = RestartOffer::try_from(wire).map_err(|_| problem(AckReason::Invalid))?;
+                offer.validate().map_err(|_| problem(AckReason::Invalid))?;
+                return Ok(Self::Restart(Box::new(offer)));
             }
             Some(Value::Str(_)) => return Err(problem(AckReason::Unsupported)),
             _ => return Err(problem(AckReason::Invalid)),
@@ -855,6 +874,9 @@ pub struct JobResult {
     /// What a request to install named updates came to, one answer for each name (`PR-232`). Only for a job of that kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updates: Option<Vec<InstallAnswer>>,
+    /// What a request to restart the machine came to (`PR-302`). Only for a job of that kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<RestartEnd>,
 }
 
 impl JobResult {
@@ -862,6 +884,8 @@ impl JobResult {
         require(self.state.is_final())?;
         require(self.check.as_ref().is_none_or(|check| check.is_valid() && self.started_ms.is_none()))?;
         require(self.updates.as_ref().is_none_or(|updates| are_answers(updates) && self.check.is_none()))?;
+        let is_alone = self.updates.is_none() && self.check.is_none();
+        require(self.restart.as_ref().is_none_or(|end| end.is_valid() && is_alone))?;
         require(self.exit_code.is_none_or(|code| (-2_147_483_648..=4_294_967_295).contains(&code)))?;
         require(self.output_kept_bytes <= self.output_bytes && self.output_kept_bytes <= OUTPUT_CAP_BYTES)
     }

@@ -183,6 +183,11 @@ impl PatchEngine {
         self.plan.policy.as_ref().filter(|(_, settings)| settings.enforce).map(|(_, settings)| &settings.restarts)
     }
 
+    /// The settings of the policy in force, whatever it says, if there is one for this family.
+    pub(super) fn policy_settings(&self) -> Option<&UpdateSettings> {
+        self.plan.policy.as_ref().map(|(_, settings)| settings)
+    }
+
     /// The window that is open now, by every clock that counts (`WU-71`, `PF-27`).
     #[must_use]
     pub const fn open_window(&self) -> Option<Open> {

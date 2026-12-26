@@ -9,6 +9,7 @@ use ownrmm_proto::patch::{OutcomeState, UpdateIdentity};
 use sqlx::postgres::PgConnection;
 
 use super::{ADMIN, ADMIN_SESSION, T0, exec, fixture_id, id, must, new_id, sqlstate, two_tenants};
+use crate::TakenRequests;
 use crate::credentials::SealingKeys;
 use crate::testing::{TestDatabase, run};
 use crate::{Db, EnqueueRequestOutcome, ErrorKind, Hold, NewInstallJob, StartGrantOutcome, TenantScope, TenantTx};
@@ -158,7 +159,16 @@ fn mt_196_a_device_has_one_request_at_a_time_and_an_agent_that_cannot_has_none()
         let claim = async |takes_installs| {
             let mut tx = bench.scope.begin(&bench.db).await.expect("begin");
             assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("the tenant"), Some(false));
-            let claimed = tx.claim_jobs_for(&bench.device, 32, T0 + 100, &keys, takes_installs).await.expect("a claim");
+            let claimed = tx
+                .claim_jobs_for(
+                    &bench.device,
+                    32,
+                    T0 + 100,
+                    &keys,
+                    TakenRequests { installs: takes_installs, restarts: false },
+                )
+                .await
+                .expect("a claim");
             tx.commit().await.expect("commit");
             assert!(claimed.claimed.is_empty() && claimed.unreadable.is_empty());
             claimed.installs
@@ -265,7 +275,11 @@ fn wu_145_a_grant_needs_the_policy_in_force_and_the_newest_global_one() {
         let mut tx = bench.scope.begin(&bench.db).await.expect("begin");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("the tenant"), Some(false));
         assert_eq!(
-            tx.claim_jobs_for(&bench.device, 4, T0 + 100, &keys, true).await.expect("a claim").installs.len(),
+            tx.claim_jobs_for(&bench.device, 4, T0 + 100, &keys, TakenRequests { installs: true, restarts: false })
+                .await
+                .expect("a claim")
+                .installs
+                .len(),
             1
         );
         tx.commit().await.expect("commit");

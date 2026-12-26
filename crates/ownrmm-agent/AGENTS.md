@@ -126,6 +126,8 @@ The same build also takes requests from an operator (`P3.2b5`): it announces `in
 
 The same build follows the policy of the updates from a server, restarts included: a `restart_policy` of `notify` or `window_only`, with `enforce`. **It restarts the machine it runs on.** It needs an update of its own that waits for a restart, and it does nothing in its first 30 minutes. `logs\agent.log` has an event `notice` for each change of a round and `restart` for the answer of Windows, and the PC's Updates tab shows the state. A policy with `suppress` stops it at once.
 
+It also restarts because an operator asks (`P3.2d3`, `WU-172` to `WU-179`): it announces `restart.v1`, and *Restart this PC* stands on the PC's Updates tab, or `POST .../devices/{id}/restart`. The policy has to say `enforce`, and may say `suppress`. **With nobody signed in, and that counts a person at the console or over Remote Desktop and not one over SSH, it restarts at once.** It takes up 4 requests in 24 hours, and a new enrollment does not change that: restore the snapshot for more.
+
 #### Try the agent's own update in the lab (`P4.5b`, `P4.5c1`)
 
 ```sh

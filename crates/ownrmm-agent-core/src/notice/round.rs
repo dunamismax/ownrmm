@@ -187,6 +187,8 @@ pub struct NoticeFacts {
     pub is_away: bool,
     /// Everybody who is signed in, unless somebody is away.
     pub seats: Vec<SeatFacts>,
+    /// How many people are signed in, and how many of them are away (`PR-303`).
+    pub people: (u32, u32),
 }
 
 impl NoticeFacts {
@@ -225,6 +227,7 @@ pub struct Round<D: Desk> {
     listed_ms: Option<u64>,
     is_listed: bool,
     is_away: bool,
+    people: (u32, u32),
 }
 
 impl<D: Desk> fmt::Debug for Round<D> {
@@ -235,7 +238,15 @@ impl<D: Desk> fmt::Debug for Round<D> {
 
 impl<D: Desk> Default for Round<D> {
     fn default() -> Self {
-        Self { order: None, seats: Vec::new(), leaving: Vec::new(), listed_ms: None, is_listed: false, is_away: false }
+        Self {
+            order: None,
+            seats: Vec::new(),
+            leaving: Vec::new(),
+            listed_ms: None,
+            is_listed: false,
+            is_away: false,
+            people: (0, 0),
+        }
     }
 }
 
@@ -274,6 +285,8 @@ impl<D: Desk> Round<D> {
         let people = desk.people().filter(|people| people.len() <= MAX_PEOPLE);
         self.is_listed = people.is_some();
         let Some(people) = people else { return };
+        let count = |number: usize| u32::try_from(number).unwrap_or(u32::MAX);
+        self.people = (count(people.len()), count(people.iter().filter(|person| person.is_away).count()));
         // `WU-90`: whoever is gone is no longer waited for, and their notice has not failed.
         let is_here = |logon: Logon| people.iter().any(|person| person.logon == logon);
         let (stay, gone): (Vec<_>, Vec<_>) = self.seats.drain(..).partition(|seat| is_here(seat.person.logon));
@@ -391,6 +404,7 @@ impl<D: Desk> Round<D> {
             looked_ms: now_ms,
             is_listed: self.is_listed && self.listed_ms.is_some(),
             is_away: self.is_away,
+            people: self.people,
             seats: self.seats.iter().map(|seat| SeatFacts { logon: seat.person.logon, state: seat.state }).collect(),
         }
     }

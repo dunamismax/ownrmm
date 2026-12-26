@@ -411,8 +411,8 @@ export function canCancelJob(
 	const role = effectiveTenantRole(session, tenantId);
 	if (role === 'super_admin' || role === 'tenant_admin') return true;
 	if (role === 'technician') {
-		// A technician may ask for updates, so they may take that back (`MT-198`).
-		if (!job || job.kind === 'install_updates') return true;
+		// A technician may ask for updates and for a restart, so they may take that back (`MT-198`, `MT-262`).
+		if (!job || job.kind === 'install_updates' || job.kind === 'restart') return true;
 		return job.tenant_script_version_id !== null || job.global_script_version_id !== null;
 	}
 	return false;

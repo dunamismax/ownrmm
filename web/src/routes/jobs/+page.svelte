@@ -31,6 +31,7 @@
 		type NumericInputValue
 	} from '#lib/console/format.ts';
 	import { installSourceLabel, installStateBadge, isInstall } from '#lib/console/installs.ts';
+	import { isRestart, restartBadge } from '#lib/console/restarts.ts';
 	import {
 		canReadScriptLibrary,
 		canRunUnapprovedOrAdHoc,
@@ -246,6 +247,7 @@
 
 	function jobSourceLabel(job: JobSummary): string {
 		if (isInstall(job)) return installSourceLabel(job);
+		if (isRestart(job)) return 'Restart of the PC';
 		if (job.tenant_script_version_id)
 			return `Tenant script (${shortId(job.tenant_script_version_id)})`;
 		if (job.global_script_version_id)
@@ -734,7 +736,9 @@
 								{const st = $derived(
 									isInstall(job)
 										? installStateBadge(job.state)
-										: jobStateBadge(job.state, job.exit_code)
+										: isRestart(job)
+											? restartBadge(job.state, job.restart)
+											: jobStateBadge(job.state, job.exit_code)
 								)}
 								<tr>
 									<th scope="row">

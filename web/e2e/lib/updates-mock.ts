@@ -10,6 +10,8 @@ import type {
 	OfferedUpdateInfo,
 	Page as ApiPage,
 	PreviewUpdateDecisionRequest,
+	RequestedRestartInfo,
+	RestartDeviceRequest,
 	TenantUpdateInfo,
 	UpdateDecisionInfo,
 	UpdateDecisionPreviewResponse,
@@ -79,6 +81,14 @@ export type UpdatesMock = {
 	installAnswer: 'made' | 'lost' | { status: number; error: string };
 	/** The job that the last request made. */
 	job: JobInfo | null;
+	/** Whether the agent restarts by request, why it would refuse, and how many it takes up (MT-264). */
+	canRestart: boolean;
+	restartRefusal: string | null;
+	restartsLeft: number | null;
+	requestedRestart: RequestedRestartInfo | null;
+	/** Requests to restart, as they came, and what the next is answered with. */
+	restarts: RestartDeviceRequest[];
+	restartAnswer: 'made' | 'lost' | { status: number; error: string };
 };
 
 const json = (route: Route, body: unknown, status = 200) =>
@@ -111,6 +121,7 @@ function installJob(deviceId: string, body: InstallUpdatesRequest): JobInfo {
 			blocked: null,
 			outcome: null
 		})),
+		restart: null,
 		interpreter: null,
 		body_sha256: null,
 		timeout_s: null,
@@ -140,6 +151,22 @@ function installJob(deviceId: string, body: InstallUpdatesRequest): JobInfo {
 	};
 }
 
+/** The job that a request to restart makes. It is at the same address in this mock. */
+function restartJob(deviceId: string, body: RestartDeviceRequest): JobInfo {
+	return {
+		...installJob(deviceId, { request_id: body.request_id, updates: [] }),
+		kind: 'restart',
+		updates: null,
+		restart: {
+			away_sessions: body.away_sessions ?? 'wait',
+			result: null,
+			reason: null,
+			blocked: null,
+			error: null
+		}
+	};
+}
+
 export async function seedUpdates(page: Page, tenantId: string): Promise<UpdatesMock> {
 	const mock: UpdatesMock = {
 		decisions: [],
@@ -158,6 +185,12 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 		installs: [],
 		installAnswer: 'made',
 		job: null,
+		canRestart: false,
+		restartRefusal: null,
+		restartsLeft: 4,
+		requestedRestart: null,
+		restarts: [],
+		restartAnswer: 'made',
 		limits: [
 			{ through_revision: 201, released_through_ms: null, device_count: 11, wsus_device_count: 0 },
 			{ through_revision: 900, released_through_ms: null, device_count: 1, wsus_device_count: 0 }
@@ -189,6 +222,10 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 			active: true,
 			unreadable: false,
 			can_install: mock.canInstall,
+			can_restart: mock.canRestart,
+			restart_refusal: mock.canRestart ? mock.restartRefusal : null,
+			restarts_left: mock.canRestart ? mock.restartsLeft : null,
+			requested_restart: mock.requestedRestart,
 			received_ms: RELEASED_MS + 90_000_000,
 			attempt: {
 				trigger: 'schedule',
@@ -244,6 +281,22 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 		}
 		const deviceId = new URL(route.request().url()).pathname.split('/').at(-3) ?? '';
 		mock.job ??= installJob(deviceId, body);
+		return answer === 'lost' ? route.abort() : json(route, { job: mock.job }, 201);
+	});
+	await page.route(`${root}/devices/*/restart`, (route) => {
+		const body = route.request().postDataJSON() as RestartDeviceRequest;
+		mock.restarts.push(body);
+		const answer = mock.restartAnswer;
+		mock.restartAnswer = 'made';
+		if (typeof answer === 'object') {
+			return json(
+				route,
+				{ error: answer.error, message: 'The server’s own words.' },
+				answer.status
+			);
+		}
+		const deviceId = new URL(route.request().url()).pathname.split('/').at(-2) ?? '';
+		mock.job ??= restartJob(deviceId, body);
 		return answer === 'lost' ? route.abort() : json(route, { job: mock.job }, 201);
 	});
 	await page.route(`${root}/jobs`, (route) => json(route, page_(mock.job ? [mock.job] : [])));

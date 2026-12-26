@@ -443,7 +443,14 @@ fn wu_131_in_doubt_nothing_restarts() {
 #[test]
 fn wu_133_old_facts_are_no_facts() {
     let seat = SeatFacts { logon: person(1).logon, state: SeatState::RestartNow };
-    let facts = NoticeFacts { answers: 0, looked_ms: 10_000, is_listed: true, is_away: false, seats: vec![seat] };
+    let facts = NoticeFacts {
+        answers: 0,
+        looked_ms: 10_000,
+        is_listed: true,
+        is_away: false,
+        seats: vec![seat],
+        people: (1, 0),
+    };
     assert_eq!(verdict(Some(&facts), 600, 15_000), Verdict::Agreed);
     assert_eq!(verdict(Some(&facts), 600, 15_001), Verdict::Unknown, "the thread hangs");
     assert_eq!(verdict(None, 600, 15_000), Verdict::Unknown);
@@ -963,7 +970,14 @@ impl Engine {
         let seats = states.iter().map(|state| SeatFacts { logon: person(1).logon, state: *state }).collect();
         let looked_ms = self.driver.awake_ms();
         let mut hand = self.hand.0.lock().expect("the hand");
-        hand.facts = Some(NoticeFacts { answers: hand.asked, looked_ms, is_listed: true, is_away: false, seats });
+        hand.facts = Some(NoticeFacts {
+            answers: hand.asked,
+            looked_ms,
+            is_listed: true,
+            is_away: false,
+            seats,
+            people: (1, 0),
+        });
     }
 
     fn withdrawn(&self) -> usize {
@@ -1145,7 +1159,8 @@ fn wu_76_whoever_is_not_served_yet_or_no_more_holds_up_the_end() {
     for other in [SeatState::Starting, SeatState::Ending] {
         for first in [shown, SeatState::RestartNow] {
             let seats = [first, other].map(|state| SeatFacts { logon: person(1).logon, state }).to_vec();
-            let facts = NoticeFacts { answers: 0, looked_ms: 900_000, is_listed: true, is_away: false, seats };
+            let facts =
+                NoticeFacts { answers: 0, looked_ms: 900_000, is_listed: true, is_away: false, seats, people: (1, 0) };
             assert_eq!(verdict(Some(&facts), 600, 900_000), Verdict::Waiting, "{first:?} beside {other:?}");
         }
     }

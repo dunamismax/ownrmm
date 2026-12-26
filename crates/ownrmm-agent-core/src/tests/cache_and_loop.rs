@@ -138,6 +138,7 @@ fn make_result(job_id: Id, output: &[u8]) -> (JobResult, Vec<SpooledOutputChunk>
         output_sha256: Sha256Hex::of(output),
         check: None,
         updates: None,
+        restart: None,
     };
     (result, chunks)
 }
@@ -554,6 +555,7 @@ fn pr_80_spool_byte_limit_rejects_new_work_before_discarding_unacked_results() {
         output_sha256: Sha256Hex::of(b""),
         check: None,
         updates: None,
+        restart: None,
     };
     let encoded_worst = json::encode(&worst_zero_out, 4096).expect("encode worst zero-output result");
     assert!(
@@ -1557,6 +1559,7 @@ fn tm_40_pr_137_pr_148_corrupt_output_identity_journal_sync_dir_and_many_small_c
         output_sha256: Sha256Hex::of(&full_bytes),
         check: None,
         updates: None,
+        restart: None,
     };
     store.spool_result(&storage, big_res.clone(), &many_chunks, &rng).expect("coalesced 240 KiB chunks must fit");
     let read_back = store.read_spooled_output(&storage, &big_res.job_id).expect("read back");

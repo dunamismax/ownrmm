@@ -92,6 +92,7 @@ pub mod registry;
 pub mod releases;
 pub mod remote_access;
 pub mod respond;
+pub mod restarts;
 pub mod rollout_worker;
 pub mod rollouts;
 pub mod room;

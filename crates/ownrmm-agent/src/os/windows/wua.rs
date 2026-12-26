@@ -846,6 +846,12 @@ impl PatchBackend for WuaBackend {
     }
 
     #[cfg(feature = "lab-install")]
+    fn name_boot_apart(&mut self) -> RawBoot {
+        super::wua_work::name_boot();
+        read_boot()
+    }
+
+    #[cfg(feature = "lab-install")]
     fn start_work(&mut self, request: WorkRequest) -> bool {
         self.send(Command::Work(request))
     }

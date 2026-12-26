@@ -1327,3 +1327,29 @@ The real agent, enrolled at a real server through a TLS proxy, sent two reports.
 **Not tried on real Windows:** a machine on its battery, a shutdown with Fast Startup, sleep during a notice, fast user switching, and a server that lies (the simulated PCs have all of them).
 
 **State of the machines.** The three are back on their clean checkpoint and passed `check-clean`.
+
+## 37. A restart that an operator asks for (`P3.2d3`, 2026-12-26)
+
+- **How it was run.** As in section 35: a lab build (`dev-ca,lab-install`) as a service with Defender on, at a real `ownrmm-server` with PostgreSQL 18 behind a TLS 1.3 proxy. Each PC had a policy of its own with `enforce` and **`suppress`**, so the agent restarts nothing by itself, with a notice of 5 minutes and two snoozes of 15. No PC needed a restart.
+- **Builds.** The program is the one of the step, but for one case that says so. The build without the lab's features passed `agent-cannot-install.sh`.
+
+| Case | Rule | Machine | Result |
+| --- | --- | --- | --- |
+| Nobody is signed in | `WU-93`, `WU-172` | Windows 10 LTSC 21H2 | Windows accepted 1.9 s after the request and was back 13 s later; the job says `restarted` |
+| Somebody is signed in and presses *Snooze* | `WU-172` | Windows 10 | the notice says that their administrator has asked; the next one came after 15 min 0 s, stood 5 min 0 s, and Windows accepted 1.6 s later |
+| Somebody is away, `wait` | `WU-77` | Windows 10 | no notice and no restart; the operator saw `session_away`, 1 signed in and 1 away. A notice with its whole time came 3 s after the return |
+| The operator cancels during the notice | `WU-177` 5 | Windows 10 | the window was gone at the next look, 3 s later; the job says `cancelled`, and the PC stayed on |
+| Somebody is away, `after_notice` | `WU-77` | Windows 10 | the restart came after 5 min 0 s |
+| A fifth request in 24 hours, across three boots | `WU-176` | Windows 10 | the server refused it, because the PC had said that none is left. The cancelled one had counted |
+| **Windows Update hangs** (the process of its service was frozen, and the agent started anew) | `WU-29`, `WU-172` | Windows 10 | the agent said so after 10 min. A request then gave the notice its 5 min 0 s and restarted the PC, once |
+| A script runs when the operator asks | `WU-79` | Server 2019 | nobody saw a notice before it had ended |
+| The agent is killed during the notice | `WU-177` 1 | Server 2019 | the window went with it; the next agent said `interrupted` and restarted nothing |
+| Somebody presses *Restart now*, and Windows accepts and does nothing (a build whose call does nothing) | `WU-177` 2, `WU-157` | Server 2019 | after 10 min the third notice stood, and the job says `not_observed` |
+| Nobody is signed in; then one person, who does nothing | `WU-93`, `WU-172` | Windows 11 Pro 26H2 | Windows accepted 1.5 s after the PC had confirmed its policy; with the person after 5 min 0 s, and was back 12 s later |
+| Asked again in the same boot | `WU-82`, `WU-172` | Server 2019 | a new notice, *Restart now*, the restart, `restarted` |
+
+**Seen beside it.** The connection of both PCs to the server was gone for some minutes in the middle. The two results of that time arrived when it was back.
+
+**Not tried on real Windows:** a lying server, a second person (the attempt on Windows 11 failed, because no second one could sign in there; section 35 has one for a restart by policy), a restart that Windows itself has planned, and what section 35 names.
+
+**State of the machines.** They are back on their clean checkpoint and passed `check-clean`.

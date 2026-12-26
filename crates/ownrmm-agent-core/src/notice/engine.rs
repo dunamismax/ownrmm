@@ -406,7 +406,7 @@ impl NoticeEngine {
         }
         self.state = next;
         (self.unknown_since_ms, self.asked, self.said) = (None, None, None);
-        (self.was_shown, self.last) = (false, (Verdict::Unknown, None));
+        (self.was_shown, self.last, self.ends_ms) = (false, (Verdict::Unknown, None), None);
     }
 
     fn follow(

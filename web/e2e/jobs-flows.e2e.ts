@@ -209,6 +209,7 @@ function makeJobInfo(overrides: Partial<JobInfo> = {}): JobInfo {
 		state: 'running',
 		kind: 'script',
 		updates: null,
+		restart: null,
 		interpreter: 'powershell',
 		body_sha256: BODY_SHA,
 		timeout_s: 120,

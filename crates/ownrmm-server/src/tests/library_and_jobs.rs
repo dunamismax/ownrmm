@@ -1191,6 +1191,7 @@ fn p14d_mt_91_exact_65536_byte_audit_boundary_refused_without_truncation() {
                         output_sha256: Sha256Hex::of(b"wrong"),
                         check: None,
                         updates: None,
+                        restart: None,
                     },
                     world.now_ms(),
                 )

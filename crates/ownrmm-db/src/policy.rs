@@ -22,6 +22,7 @@ use ownrmm_proto::policy_report::{ComplianceState, PolicyOwner, PolicyReport};
 use crate::authority::{Hold, Place};
 use crate::convert;
 use crate::error::{Error, ErrorKind};
+use crate::jobs::TakenRequests;
 use crate::scope::TenantTx;
 
 /// Target slot for a tenant policy assignment (`MT-50`, `MT-51`).
@@ -804,8 +805,8 @@ impl TenantTx {
     }
 
     /// Stores what a device said of itself and its agent in its `hello`, when some of it is another than before: the name
-    /// (`PR-66`, `SI-31`), the version (`MT-180`), the target, and whether it announced `update.v1` (`MT-191`) and `install-updates.v1` (`MT-195`). A name of no
-    /// characters is none. The caller holds the device's row exclusively.
+    /// (`PR-66`, `SI-31`), the version (`MT-180`), the target, and whether it announced `update.v1` (`MT-191`),
+    /// `install-updates.v1` (`MT-195`) and `restart.v1` (`MT-260`). A name of no characters is none. The caller holds the device's row exclusively.
     ///
     /// # Errors
     ///
@@ -816,24 +817,26 @@ impl TenantTx {
         hostname: &str,
         agent: &AgentInfo,
         speaks_updates: bool,
-        installs: bool,
+        takes: TakenRequests,
     ) -> Result<(), Error> {
         let device = convert::uuid(device_id)?;
         self.held.require_exclusive(Place::Device, device)?;
         sqlx::query!(
             "UPDATE app.devices
              SET hostname = nullif($3, ''), agent_version = $4, agent_target = nullif($5, ''), agent_updates = $6,
-                 agent_installs = $7
+                 agent_installs = $7, agent_restarts = $8
              WHERE tenant_id = $1 AND id = $2
-               AND (hostname, agent_version, agent_target, agent_updates, agent_installs)
-                   IS DISTINCT FROM (nullif($3, ''), $4::text, nullif($5, ''), $6::boolean, $7::boolean)",
+               AND (hostname, agent_version, agent_target, agent_updates, agent_installs, agent_restarts)
+                   IS DISTINCT FROM (nullif($3, ''), $4::text, nullif($5, ''), $6::boolean, $7::boolean,
+                                     $8::boolean)",
             self.tenant,
             device,
             hostname,
             agent.version.to_string(),
             agent.target,
             speaks_updates,
-            installs,
+            takes.installs,
+            takes.restarts,
         )
         .execute(&mut *self.tx)
         .await?;

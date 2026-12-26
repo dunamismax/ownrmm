@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, state, updates::text AS updates_json, interpreter, body, body_sha256,\n                      args::text AS \"args_json!\",\n                      env::text AS \"env_json!\",\n                      stdin, secret_env, secret_env_sealed, secret_key_version, statement, statement_salt_sealed,\n                      NOT EXISTS (\n                          SELECT 1 FROM app.tenant_settings AS s\n                          WHERE s.tenant_id = $1 AND NOT s.signed_script_mode\n                      ) AS \"signed_only!\",\n                      timeout_s, output_cap_bytes,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                      cancelled_at IS NOT NULL AS \"cancelled!\",\n                      cancel_resolved_at IS NOT NULL AS \"cancel_resolved!\",\n                      restore_reconcile_needed,\n                      output_kept_bytes\n               FROM app.jobs\n               WHERE tenant_id = $1 AND device_id = $2\n                 AND (\n                     state IN ('sent', 'acknowledged', 'granted', 'running')\n                     OR (cancelled_at IS NOT NULL AND cancel_resolved_at IS NULL)\n                     OR restore_reconcile_needed\n                 )\n               ORDER BY created_at, id",
+  "query": "SELECT id, state, updates::text AS updates_json, away_sessions, interpreter, body, body_sha256,\n                      args::text AS \"args_json!\",\n                      env::text AS \"env_json!\",\n                      stdin, secret_env, secret_env_sealed, secret_key_version, statement, statement_salt_sealed,\n                      NOT EXISTS (\n                          SELECT 1 FROM app.tenant_settings AS s\n                          WHERE s.tenant_id = $1 AND NOT s.signed_script_mode\n                      ) AS \"signed_only!\",\n                      timeout_s, output_cap_bytes,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                      cancelled_at IS NOT NULL AS \"cancelled!\",\n                      cancel_resolved_at IS NOT NULL AS \"cancel_resolved!\",\n                      restore_reconcile_needed,\n                      output_kept_bytes\n               FROM app.jobs\n               WHERE tenant_id = $1 AND device_id = $2\n                 AND (\n                     state IN ('sent', 'acknowledged', 'granted', 'running')\n                     OR (cancelled_at IS NOT NULL AND cancel_resolved_at IS NULL)\n                     OR restore_reconcile_needed\n                 )\n               ORDER BY created_at, id",
   "describe": {
     "columns": [
       {
@@ -33,6 +33,17 @@
       },
       {
         "ordinal": 3,
+        "name": "away_sessions",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "away_sessions"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
         "name": "interpreter",
         "type_info": "Text",
         "origin": {
@@ -43,7 +54,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 5,
         "name": "body",
         "type_info": "Text",
         "origin": {
@@ -54,7 +65,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "body_sha256",
         "type_info": "Bytea",
         "origin": {
@@ -65,19 +76,19 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "args_json!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "env_json!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "stdin",
         "type_info": "Bytea",
         "origin": {
@@ -88,7 +99,7 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "secret_env",
         "type_info": "TextArray",
         "origin": {
@@ -99,7 +110,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "secret_env_sealed",
         "type_info": "Bytea",
         "origin": {
@@ -110,7 +121,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "secret_key_version",
         "type_info": "Int4",
         "origin": {
@@ -121,7 +132,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "statement",
         "type_info": "Text",
         "origin": {
@@ -132,7 +143,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "statement_salt_sealed",
         "type_info": "Bytea",
         "origin": {
@@ -143,13 +154,13 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "signed_only!",
         "type_info": "Bool",
         "origin": "Expression"
       },
       {
-        "ordinal": 15,
+        "ordinal": 16,
         "name": "timeout_s",
         "type_info": "Int4",
         "origin": {
@@ -160,7 +171,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 17,
         "name": "output_cap_bytes",
         "type_info": "Int4",
         "origin": {
@@ -171,31 +182,31 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 18,
         "name": "created_ms!",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 18,
+        "ordinal": 19,
         "name": "expires_ms!",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 19,
+        "ordinal": 20,
         "name": "cancelled!",
         "type_info": "Bool",
         "origin": "Expression"
       },
       {
-        "ordinal": 20,
+        "ordinal": 21,
         "name": "cancel_resolved!",
         "type_info": "Bool",
         "origin": "Expression"
       },
       {
-        "ordinal": 21,
+        "ordinal": 22,
         "name": "restore_reconcile_needed",
         "type_info": "Bool",
         "origin": {
@@ -206,7 +217,7 @@
         }
       },
       {
-        "ordinal": 22,
+        "ordinal": 23,
         "name": "output_kept_bytes",
         "type_info": "Int8",
         "origin": {
@@ -230,6 +241,7 @@
       true,
       true,
       true,
+      true,
       null,
       null,
       true,
@@ -249,5 +261,5 @@
       false
     ]
   },
-  "hash": "8dd5c2b1608c635379e9e75c36d1901c886657fc23ab7bdcde58ed17072e6cbd"
+  "hash": "5a9fb5c237f6979b44e715a66e8a6acac240106948e16f0e7c0f7bc46d06035f"
 }

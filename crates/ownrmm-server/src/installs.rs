@@ -22,7 +22,8 @@ use ownrmm_proto::install::{InstallReason, are_install_names};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::patch::{HeldReason, PatchControl, PatchReport, UpdateIdentity};
 use ownrmm_proto::policy::{
-    CompiledPolicyDocument, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, WINDOWS_UPDATE_FAMILY, WINDOWS_UPDATE_SCHEMA_V1_0,
+    CompiledPolicyDocument, CompiledWindowsUpdateSettings, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0,
+    WINDOWS_UPDATE_FAMILY, WINDOWS_UPDATE_SCHEMA_V1_0,
 };
 
 use crate::access::Granted;
@@ -41,6 +42,14 @@ const LIFE_S: std::ops::RangeInclusive<u64> = 300..=86_400;
 /// What the policy that is in force for a device says about updates. One without this family, or one that cannot be read,
 /// only observes (`WU-53`).
 pub(crate) fn settings_in_force(device: &Id, compiled: Option<&CompiledPolicyRow>) -> UpdateSettings {
+    UpdateSettings::of(family_in_force(device, compiled).as_ref())
+}
+
+/// The settings of this family in the policy that is in force for a device, if it has one that this server can read.
+pub(crate) fn family_in_force(
+    device: &Id,
+    compiled: Option<&CompiledPolicyRow>,
+) -> Option<CompiledWindowsUpdateSettings> {
     let families = BTreeMap::from([
         (DEFENDER_FAMILY.to_owned(), DEFENDER_SCHEMA_V1_0.major),
         (WINDOWS_UPDATE_FAMILY.to_owned(), WINDOWS_UPDATE_SCHEMA_V1_0.major),
@@ -50,7 +59,7 @@ pub(crate) fn settings_in_force(device: &Id, compiled: Option<&CompiledPolicyRow
         CompiledPolicyDocument::decode_canonical_bytes(&stored.document, &hash, device, &families).ok()
     });
     let family = document.as_ref().and_then(|document| document.families.get(WINDOWS_UPDATE_FAMILY));
-    UpdateSettings::of(family.and_then(|family| family.as_windows_update()).map(|(_, settings)| settings))
+    family.and_then(|family| family.as_windows_update()).map(|(_, settings)| settings.clone())
 }
 
 /// Which updates of a device's last report a request to install would be refused for, and why (`WU-141`), by the policy that

@@ -1370,6 +1370,12 @@ impl AgentDriver for RealFsSimDriver {
             thread::sleep(Duration::from_millis(duration_ms.min(50)));
         }
     }
+    fn notice_backend(&mut self) -> Option<&mut dyn crate::notice::NoticeBackend> {
+        self.inner.notice_backend()
+    }
+    fn restart_machine(&mut self, has_people: bool) -> Result<(), u32> {
+        self.inner.restart_machine(has_people)
+    }
     fn patch_backend(&mut self) -> Option<&mut dyn crate::patch::PatchBackend> {
         self.inner.patch_backend()
     }
@@ -3875,6 +3881,109 @@ fn wu_92_mt_197_pr_231_a_real_server_and_a_real_agent_install_by_name_once() {
     let refused = ask(2, 2);
     assert_eq!(refused.status, 409);
     assert!(text(&refused.body).contains("install_refused"), "{}", text(&refused.body));
+}
+
+/// `P3.2d3`: from the operator's request to the call of Windows and, after the boot, back to the job, with the real server, its
+/// database and the real agent loop. Nobody is signed in on this PC, and its policy restarts nothing by itself.
+#[test]
+fn wu_172_mt_261_pr_300_a_real_server_and_a_real_agent_restart_once() {
+    use super::patch::{found, plain};
+    use super::patch_work::boot;
+    use crate::patch::{RawBoot, RawEnvironment, RawMachine};
+    use ownrmm_proto::api::{DeviceUpdatesResponse, JobKind, JobState, RestartDeviceResponse};
+    use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+    let tenant = harness.create_tenant("P32d3 Restart").id;
+    let site = harness.create_site(&tenant, "Lab Site");
+    let token = harness.create_enrollment_token(&tenant, &site.id, 1);
+    let call = |method: &str, path: &str, body: &str| {
+        let body = (method != "GET").then_some(body.as_bytes());
+        let path = format!("/api/v1/tenants/{tenant}/{path}");
+        operator_request(harness.operator_addr, method, &path, Some(&harness.session_cookie), body)
+    };
+    let text = |body: &[u8]| String::from_utf8_lossy(body).into_owned();
+    let made = call(
+        "POST",
+        "policies",
+        r#"{"family":"windows_update","name":"Patching","document":{"enforcement_mode":{"value":"enforce","locked":false},"restart_policy":{"value":"suppress","locked":false}}}"#,
+    );
+    assert_eq!(made.status, 201, "{}", text(&made.body));
+    let Value::Object(policy) = json::parse(&made.body, 65_536).expect("a policy") else { panic!("no object") };
+    let Some(Value::Str(policy)) = policy.get("id") else { panic!("no identifier") };
+    harness.assign_tenant_policy(&tenant, &Id::parse(policy).expect("an identifier"), 1);
+
+    let windows = crate::sim::SimulatedPatchBackend::default();
+    {
+        let mut inside = windows.0.lock().expect("machine");
+        inside.environment = RawEnvironment { boot: boot(1), ..plain() };
+        inside.search = Some(found(2, &[], Vec::new()));
+        inside.machine = RawMachine { busy: Some(false), restart_first: Some(false), ..RawMachine::default() };
+    }
+    let desk = super::notice::SimDesk::with(&[]);
+    let room = super::restart::Room::with(desk);
+    let state_dir = TempDir::new("ownrmm-p32d3-real");
+    let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "p32d3-agent");
+    room.lives_by(&driver.inner.clock);
+    driver.inner.notices = Some(Box::new(room));
+    driver.inner.patch = Some(Box::new(windows.clone()));
+    driver.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&token.token).expect("an enrollment token"));
+    let config = || {
+        let mut config = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0)).with_installs(true);
+        config.poll_slice_ms = 20;
+        config.patch.start_spread_ms = 0;
+        config.patch.report_interval_ms = 0;
+        config
+    };
+    let mut agent = AgentLoop::open(config(), &driver).expect("an agent");
+    let LoopStep::Enrolled(device) = agent.step(&mut driver, &mut harness.agent_transport()) else {
+        panic!("enrolled")
+    };
+    let updates_of = || -> DeviceUpdatesResponse {
+        let reply = call("GET", &format!("devices/{device}/updates"), "");
+        assert_eq!(reply.status, 200, "{}", text(&reply.body));
+        json::decode(&reply.body, 1 << 20).expect("its updates")
+    };
+    let is_ready = || {
+        let seen = updates_of();
+        seen.can_restart && seen.restart_refusal.is_none() && seen.restarts_left == Some(4)
+    };
+    let (agent, driver) = run_agent_until(&harness, agent, driver, "a policy and a report", &is_ready);
+
+    // The agent is away. The same request comes twice, and then another one.
+    let ask = |byte: u8| {
+        let body = format!(r#"{{"request_id":"{}"}}"#, Id::from_bytes([byte; 16]));
+        call("POST", &format!("devices/{device}/restart"), &body)
+    };
+    let [first, again] = [ask(1), ask(1)].map(|reply| {
+        assert_eq!(reply.status, 201, "{}", text(&reply.body));
+        json::decode::<RestartDeviceResponse>(&reply.body, 65_536).expect("a job").job.id
+    });
+    assert_eq!(first, again);
+    let second = ask(2);
+    assert!(second.status == 409 && text(&second.body).contains("restart_open"), "{}", text(&second.body));
+
+    let log = driver.inner.log.clone();
+    let is_asked = || log.events().iter().any(|event| matches!(event, LogEvent::Restart { .. }));
+    let (agent, mut driver) = run_agent_until(&harness, agent, driver, "the call of Windows", &is_asked);
+    assert_eq!(driver.inner.restarts, [false], "{:?}", driver.inner.log.events());
+    assert_eq!(harness.get_job(&tenant, &first).summary.state, JobState::Running, "nobody has seen a boot yet");
+    drop(agent);
+
+    // The PC boots, and the next agent says what came of it.
+    windows.0.lock().expect("machine").environment.boot = RawBoot::Absent;
+    driver.inner.enrollment_token = None;
+    let agent = AgentLoop::open(config(), &driver).expect("an agent");
+    let is_done = || harness.get_job(&tenant, &first).summary.state == JobState::Finished;
+    let (_, driver) = run_agent_until(&harness, agent, driver, "an answer", &is_done);
+    let summary = harness.get_job(&tenant, &first).summary;
+    assert_eq!(summary.kind, JobKind::Restart);
+    let end = summary.restart.expect("an end");
+    assert_eq!((end.result.as_deref(), end.reason), (Some("restarted"), None));
+    assert_eq!(driver.inner.restarts, [false], "once");
 }
 
 /// `P4.6c1`: from the operator's signature to the result, with the real server, its database and the real agent loop.

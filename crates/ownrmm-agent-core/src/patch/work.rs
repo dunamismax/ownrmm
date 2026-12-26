@@ -701,7 +701,7 @@ impl PatchEngine {
 
     /// Whether an earlier install has crossed a boot, and no scan has said yet what became of it. Windows may still finish
     /// it, or take it back and restart by itself (`WU-34`, `WU-83`).
-    fn has_to_look_after_boot(&self) -> bool {
+    pub(super) fn has_to_look_after_boot(&self) -> bool {
         !self.looked_after_boot && self.journal.has_crossed()
     }
 

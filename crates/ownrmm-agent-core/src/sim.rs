@@ -1499,14 +1499,19 @@ impl PatchBackend for SimulatedPatchBackend {
     }
 
     fn name_boot(&mut self) -> bool {
+        let _ = self.name_boot_apart();
+        self.start_look(false)
+    }
+
+    fn name_boot_apart(&mut self) -> RawBoot {
         self.with(|machine| {
             if machine.environment.boot == RawBoot::Absent
                 && let Some(id) = machine.next_boot.take()
             {
                 machine.environment.boot = RawBoot::Is(id);
             }
-        });
-        self.start_look(false)
+            machine.environment.boot.clone()
+        })
     }
 
     fn start_look(&mut self, busy: bool) -> bool {

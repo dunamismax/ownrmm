@@ -3,7 +3,13 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import type { DeviceInfo, JobInfo, OfferedUpdateInfo, TenantInfo } from '#lib/api/types.ts';
+	import type {
+		DeviceInfo,
+		JobInfo,
+		OfferedUpdateInfo,
+		RequestedRestartInfo,
+		TenantInfo
+	} from '#lib/api/types.ts';
 	import { AddressedTenant } from '#lib/console/addressed-tenant.svelte.ts';
 	import {
 		ConsoleApiError,
@@ -34,6 +40,13 @@
 		installStateBadge,
 		isInstall
 	} from '#lib/console/installs.ts';
+	import {
+		awaySessionsText,
+		isRestart,
+		restartBadge,
+		restartJobDescription,
+		restartNowText
+	} from '#lib/console/restarts.ts';
 	import { canCancelJob, canReadJobOutput, canReadTenantAudit } from '#lib/console/permissions.ts';
 	import { describeCheck } from '#lib/console/signing.ts';
 	import { kbList, updateTitle } from '#lib/console/updates.ts';
@@ -46,6 +59,10 @@
 	let device = $state<DeviceInfo | null>(null);
 	/** What the PC says that Windows offers it, for the names of the updates. */
 	let offered = $state.raw<OfferedUpdateInfo[]>([]);
+	/** How a restart stands that runs, by the last report of the PC. */
+	let restartNow = $state.raw<RequestedRestartInfo | null>(null);
+	/** When that report came. */
+	let reportedMs = $state<number | null>(null);
 	let loading = $state(false);
 	let errorMessage = $state<string | null>(null);
 	let cancelNotice = $state<string | null>(null);
@@ -66,8 +83,12 @@
 	const session = $derived(consoleStore.session);
 	const isTenantArchived = $derived(tenantInfo?.archived ?? false);
 	const forUpdates = $derived(job !== null && isInstall(job));
+	const forRestart = $derived(job !== null && isRestart(job));
 	const allowOutput = $derived(
-		job !== null && !isInstall(job) && canReadJobOutput(session, routeTenantId, job)
+		job !== null &&
+			!isInstall(job) &&
+			!isRestart(job) &&
+			canReadJobOutput(session, routeTenantId, job)
 	);
 	const allowCancel = $derived(
 		job !== null && canCancelJob(session, routeTenantId, isTenantArchived, job)
@@ -218,6 +239,7 @@
 			job = loadedJob;
 			errorMessage = null;
 			if (isInstall(loadedJob) && !quiet) void loadNames(tenantId, loadedJob.device_id, seq);
+			if (isRestart(loadedJob)) void loadRestart(tenantId, loadedJob, seq);
 			if (loadedTenant) tenantInfo = loadedTenant;
 			if (!quiet || device?.id !== loadedJob.device_id) {
 				try {
@@ -250,10 +272,27 @@
 		}
 	}
 
+	/** The PC has one request at a time, so what it says of one is about the job that runs. */
+	async function loadRestart(tenantId: string, ofJob: JobInfo, seq: number) {
+		if (ofJob.state !== 'running') {
+			restartNow = null;
+			return;
+		}
+		try {
+			const answer = await consoleStore.api.getDeviceUpdates(tenantId, ofJob.device_id);
+			if (!destroyed && seq === loadSeq) {
+				restartNow = answer.requested_restart;
+				reportedMs = answer.received_ms;
+			}
+		} catch {
+			// The state of the job is shown.
+		}
+	}
+
 	// A job of this kind has no output to follow, so the page looks again: until it has ended, and then, less often, until the
 	// PC has said what became of each update.
 	$effect(() => {
-		if (!forUpdates || !job) return;
+		if (!(forUpdates || forRestart) || !job) return;
 		const isOver = isFinalJobState(job.state);
 		if (isOver && !awaitsReports(job.updates ?? [])) return;
 		const [tenantId, jobId] = [routeTenantId, job.id];
@@ -370,18 +409,22 @@
 			{const badge = $derived(
 				isInstall(job)
 					? installStateBadge(effectiveState)
-					: jobStateBadge(effectiveState, effectiveExitCode)
+					: isRestart(job)
+						? restartBadge(effectiveState, job.restart)
+						: jobStateBadge(effectiveState, effectiveExitCode)
 			)}
 			{const explanation = $derived(
 				isInstall(job)
 					? installJobDescription(effectiveState, job)
-					: jobStateDescription(effectiveState, {
-							refusal_reason: job.refusal_reason,
-							check_reason: job.check_reason,
-							restore_lost_ms: job.restore_lost_ms,
-							cancelled_ms: job.cancelled_ms,
-							cancel_resolved_ms: job.cancel_resolved_ms
-						})
+					: isRestart(job)
+						? restartJobDescription(effectiveState, job)
+						: jobStateDescription(effectiveState, {
+								refusal_reason: job.refusal_reason,
+								check_reason: job.check_reason,
+								restore_lost_ms: job.restore_lost_ms,
+								cancelled_ms: job.cancelled_ms,
+								cancel_resolved_ms: job.cancel_resolved_ms
+							})
 			)}
 			<section class="panel section-grid" aria-labelledby="job-heading">
 				<div class="heading-row">
@@ -463,6 +506,23 @@
 							<dt class="kv-label">What it does</dt>
 							<dd class="kv-value">Installs Windows updates by name</dd>
 						</div>
+					{:else if job.restart}
+						<div class="kv-item">
+							<dt class="kv-label">What it does</dt>
+							<dd class="kv-value">
+								Restarts the PC, with notice for the people who are signed in
+							</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Somebody who is away</dt>
+							<dd class="kv-value">{awaySessionsText(job.restart.away_sessions)}</dd>
+						</div>
+						{#if restartNow && effectiveState === 'running'}
+							<div class="kv-item">
+								<dt class="kv-label">By the PC’s report of {formatDateTime(reportedMs)}</dt>
+								<dd class="kv-value" data-testid="restart-now">{restartNowText(restartNow)}</dd>
+							</div>
+						{/if}
 					{:else}
 						<div class="kv-item">
 							<dt class="kv-label">Script version</dt>
@@ -623,7 +683,7 @@
 						</table>
 					</div>
 				</section>
-			{:else}
+			{:else if !isRestart(job)}
 				<section class="panel section-grid" aria-labelledby="output-heading">
 					<div class="heading-row">
 						<div class="title-row">

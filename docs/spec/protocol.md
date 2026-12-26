@@ -659,7 +659,7 @@ An agent updates on its own schedule, and a laptop can be off for months. An old
 
 - **PR-120.** The protocol version is the number in the WebSocket subprotocol (PR-42). It changes only when a peer that follows this document could no longer talk to a peer that follows the new one.
 - **PR-121.** Within a version, a change is compatible when an older peer still works: a new optional member, a new frame type sent only to a peer that announced the feature, a new capability name, a new `error` code that an older peer may treat as `internal`, a limit that only the server lowers.
-- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines these features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187), `patch.v1` (PR-191), `terminal.v1` (PR-196), `signed-mode.v1` (PR-200), `update.v1` (PR-209), `install-updates.v1` (PR-230) and `backup.v1` (PR-260).
+- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines these features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187), `patch.v1` (PR-191), `terminal.v1` (PR-196), `signed-mode.v1` (PR-200), `update.v1` (PR-209), `install-updates.v1` (PR-230), `backup.v1` (PR-260) and `restart.v1` (PR-300).
 - **PR-123.** The server speaks every protocol version that any enrolled, unrevoked device last connected with. Ending support for a version is the owner's decision, and the console shows which devices it would strand before it is made.
 - **PR-124.** Enrollment (`POST /v1/agent/enroll`) is versioned by its path and its purpose string. A change that an older agent could not follow gets a new path.
 
@@ -1712,6 +1712,32 @@ Paired with [patching.md](patching.md#13-what-an-operator-does) (WU-92, WU-140 t
   2. A result with `updates` for a job of another kind, with another number of names or with other names, is taken without them, and the audit entry says so (`updates_mismatch`). A reason that the server does not know is stored as it is, because the agent may be newer.
   3. An agent sends the member only for a job of this kind. A server that is older than this rule passes over it (PR-12).
   4. With 64 answers the result has less than 16 KiB. The agent keeps room for that when it takes the offer. The answers are in the spool until the result is acknowledged and not in the journal of jobs, whose 4,096 entries have to fit one file. So a result that is sent once more after that (PR-148) comes without them.
+- **PR-300.** *Feature `restart.v1`, and the offer of a restart* (WU-93, WU-172). It depends on `job.start-grant`, as PR-230 item 1 says of its feature. A `job.offer` with the kind `restart` has:
+
+  | Member | Value |
+  | --- | --- |
+  | `job_id`, `kind` | as for any job |
+  | `created_ms`, `expires_ms` | as in PR-230: at most 24 hours apart |
+  | `away_sessions` | `wait` or `after_notice` (WU-77). Anything else is `invalid` |
+
+  1. `script`, `statement`, `salt`, `timeout_s`, `output_cap_bytes` or `updates` beside this kind makes the offer `invalid`. Any other member is passed over (PR-12). **No member shortens or skips the notice, and none carries a text. A later version may add one only under a feature of another name,** so that an agent never passes over something that somebody relied on.
+  2. PR-230, items 4 and 5, hold here too: the reminder, and the room for a signature.
+- **PR-301.** *Its life is a job's.* PR-231 holds as it stands but for item 4: an agent that ends while the request runs reports it as `interrupted`, unless the journal's note says that Windows was asked (WU-177, item 2). There is no `job.output`.
+- **PR-302.** *The result.* `job.result` of this kind has the member `restart` if the agent took the request up and lived to end it, or judged it and refused.
+
+  | Member | Value |
+  | --- | --- |
+  | `result` | `restarted`: Windows was asked, and the machine has booted since. `not_observed`: Windows was asked, or was about to be when the agent ended, and for 10 minutes nobody saw the machine boot. It may still do it. `not_restarted`: Windows was not asked, or refused each time |
+  | `reason` | only with `not_restarted`, and always there: `observe`, `no_policy`, `managed_elsewhere`, `unknown_setting`, `too_many`, `cancelled`, `out_of_time` or `notice_too_long`, or a word of that form that a newer agent knows |
+  | `blocked` | only with `out_of_time`: what was in the way last: `settling`, `boot_unnamed`, `work_running`, `windows_busy`, `session_away`, `snoozed`, `notice_failed`, `restart_refused`, or `too_little_time` when a whole notice no longer fitted, or a word of that form that a newer agent knows |
+  | `error` | only with `not_restarted`: Windows' last refusal of the call, as an unsigned 32-bit number, if there was one |
+
+  1. The state is `finished` whenever the agent ended the request by itself, and `cancelled` for a cancel. `exit_code` is `null`. **`finished` never says that the machine was restarted.** `result` does.
+  2. A result with `restart` for a job of another kind is taken without it, and the audit entry says so (`restart_mismatch`).
+  3. Another word in `result` makes the frame invalid, because nobody could say what it means for the machine. One that is added later needs a feature of its own.
+- **PR-303.** *What the report says while a request runs, and before.* `patch.report` (PR-192) has two optional members more. An older server passes over them.
+  1. `restart.people`, `{ "signed_in": n, "away": n }`, each 0 to 256, only with the cause `operator` and only while a notice is due or on the screen. They are numbers. No name, no session and no time is in them.
+  2. `restarts_left`, 0 to 4: how many requests the agent would take up now (WU-176). Only an agent with the feature sends it. It can be out of date by the time that has passed since: it only grows until the next request.
 
 ## Backup results · 2026-12-26 (`P4.2a`)
 

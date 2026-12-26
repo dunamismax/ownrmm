@@ -4,18 +4,23 @@
 //! This engine knows the needs, the boot and whether Windows is at work. It decides nothing about a restart: that is
 //! [`crate::restart`].
 
+use ownrmm_policy::NoticeRules;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::patch::{
-    OperationKind, PatchControl, PatchReport, RestartCause, RestartProblem, RestartReport, RestartState,
+    OperationKind, PatchControl, PatchReport, PeopleCount, RestartCause, RestartProblem, RestartReport, RestartState,
+    UpdateManager, WorkerState,
 };
+use ownrmm_proto::restart::{MAX_RESTARTS_A_DAY, RestartReason, notice_fits};
 
 use super::journal::RestartNotes;
-use super::{MINUTE_MS, PatchEngine, RawBoot, RawEnvironment};
+use super::{MAX_INT_U64, MINUTE_MS, PatchEngine, RawBoot, RawEnvironment};
 use crate::clock::ServerTimeEstimator;
 use crate::os::AgentDriver;
 
 /// How long a look that names the boot is not asked for again.
 const NAME_AGAIN_MS: u64 = 15 * MINUTE_MS;
+/// How long a request that was taken up counts (`WU-176`).
+const DAY_MS: u64 = 24 * 60 * MINUTE_MS;
 
 /// What the policy's part of the updates may still begin (`WU-154`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -59,11 +64,36 @@ pub struct RestartView {
     pub snoozes_used: u32,
     /// What went wrong.
     pub problem: Option<RestartProblem>,
+    /// It is the restart that an operator asked for.
+    pub by_request: bool,
+    /// How many people are there, signed in and away. Only for a request (`PR-303`).
+    pub people: Option<PeopleCount>,
+    /// How many requests this agent would take up now, if it takes any (`WU-176`).
+    pub left: Option<u8>,
+}
+
+/// What the policy in force says of a request to restart (`WU-172`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestartJudgement {
+    /// Nobody knows yet who manages updates here.
+    NotYet,
+    /// It is refused.
+    Refused(RestartReason),
+    /// It may go on, with this notice.
+    Allowed(NoticeRules),
 }
 
 impl Default for RestartView {
     fn default() -> Self {
-        Self { state: RestartState::Pending, until_ms: None, snoozes_used: 0, problem: None }
+        Self {
+            state: RestartState::Pending,
+            until_ms: None,
+            snoozes_used: 0,
+            problem: None,
+            by_request: false,
+            people: None,
+            left: None,
+        }
     }
 }
 
@@ -87,6 +117,10 @@ pub(super) struct RestartSide {
     unnamed_sign: (Option<bool>, Option<bool>),
     wanted: Option<Look>,
     asked: Option<Look>,
+    /// A look has said something of the boot since this process started.
+    has_looked: bool,
+    /// Whether the machine itself wants a restart, as it was read last.
+    pub(super) machine_wants: Option<bool>,
     /// What the last look for it found.
     is_busy: Option<Option<bool>>,
     name_again_mono_ms: u64,
@@ -97,16 +131,27 @@ impl RestartSide {
         self.wanted.is_some()
     }
 
+    /// Whether a request of an operator runs, as it was told last.
+    pub(super) const fn is_requested(&self) -> bool {
+        self.view.by_request
+    }
+
+    /// How many requests are left, as it was told last.
+    pub(super) const fn left(&self) -> Option<u8> {
+        self.view.left
+    }
+
     /// Whether the report must not wait for its minute (`WU-98`).
     pub(super) const fn is_urgent(&self) -> bool {
         matches!(self.view.state, RestartState::Restarting)
     }
 
     /// Puts how the restart stands into a report. A need of somebody else's is always `pending` (`WU-74`).
-    pub(super) const fn say(&self, report: &mut RestartReport) {
+    pub(super) fn say(&self, report: &mut RestartReport) {
         if let RestartReport::Needed(needed) = report {
             let is_ours = matches!(needed.cause, RestartCause::Ownrmm | RestartCause::Operator);
-            let view = if is_ours { self.view } else { NOTHING };
+            let view = if is_ours { self.view } else { RestartView::default() };
+            needed.people = if matches!(needed.cause, RestartCause::Operator) { view.people } else { None };
             needed.state = view.state;
             needed.until_ms = view.until_ms;
             needed.snoozes_used = view.snoozes_used;
@@ -114,9 +159,6 @@ impl RestartSide {
         }
     }
 }
-
-const NOTHING: RestartView =
-    RestartView { state: RestartState::Pending, until_ms: None, snoozes_used: 0, problem: None };
 
 impl PatchEngine {
     /// What this engine knows of the need for a restart now.
@@ -135,6 +177,115 @@ impl PatchEngine {
             is_closed: boot.as_ref().is_none_or(|boot| self.journal.is_closed(boot)),
             boot,
             is_in_control: self.enforces() && control == Some(PatchControl::Enforce),
+        }
+    }
+
+    /// What the policy says of a request to restart now (`WU-93`, `WU-172`). `suppress`, the windows and the battery do not
+    /// count, and neither does an operation that hangs.
+    #[must_use]
+    pub fn judge_restart(&self) -> RestartJudgement {
+        let Some(settings) = self.policy_settings() else {
+            return RestartJudgement::Refused(RestartReason::NoPolicy);
+        };
+        if !settings.enforce {
+            return RestartJudgement::Refused(RestartReason::Observe);
+        }
+        let Some(report) = self.state.report.as_ref() else { return RestartJudgement::NotYet };
+        // The manager itself, and not `control`: that says first that Windows Update is off or hangs, which hides this.
+        if matches!(report.manager, UpdateManager::Elsewhere | UpdateManager::Unknown) {
+            return RestartJudgement::Refused(RestartReason::ManagedElsewhere);
+        }
+        match &settings.restarts.notice {
+            // The longest life of a request has no room for it (`WU-174`).
+            Some(notice) if !notice_fits(notice.minutes) => RestartJudgement::Refused(RestartReason::NoticeTooLong),
+            Some(notice) => RestartJudgement::Allowed(notice.clone()),
+            None => RestartJudgement::Refused(RestartReason::UnknownSetting),
+        }
+    }
+
+    /// How the restart stands, as it was told last.
+    #[must_use]
+    pub const fn restart_view(&self) -> RestartView {
+        self.restart.view
+    }
+
+    /// Windows Update hangs: an operation neither ended nor stopped, or a look has no answer (`WU-28`, `WU-29`). While an
+    /// install of an earlier process may still run, a look that hangs proves nothing about it (`WU-31`).
+    #[must_use]
+    pub fn is_stuck(&self) -> bool {
+        self.worker.state() == WorkerState::Stuck || (self.look_hangs && !self.worker.is_inheriting())
+    }
+
+    /// Whether Windows may still finish or take back an install of before the boot (`WU-175`).
+    #[must_use]
+    pub fn is_settling(&self) -> bool {
+        self.has_to_look_after_boot()
+    }
+
+    /// Whether the machine has booted since this boot, if a look has said that yet. A boot without a name is a new one.
+    #[must_use]
+    pub fn has_booted_since(&self, boot: &Id) -> Option<bool> {
+        self.restart.has_looked.then(|| self.restart.boot.as_ref() != Some(boot))
+    }
+
+    /// Reads the name of the boot, and gives it one, without the thread of Windows Update, because that one hangs or has said
+    /// nothing yet (`WU-114`).
+    pub fn name_boot_apart(&mut self, driver: &mut dyn AgentDriver) {
+        if let Some(boot) = driver.patch_backend().map(super::PatchBackend::name_boot_apart) {
+            self.take_boot(&boot);
+        }
+    }
+
+    fn take_boot(&mut self, boot: &RawBoot) {
+        self.restart.has_looked |= !matches!(boot, RawBoot::Unreadable);
+        match boot {
+            RawBoot::Is(boot) => self.restart.boot = Some(boot.clone()),
+            RawBoot::Absent => self.restart.boot = None,
+            // What could not be read says nothing new.
+            RawBoot::Unreadable => {}
+        }
+    }
+
+    /// Has the boot named, because a request waits for that (`WU-114`).
+    pub fn want_boot_name(&mut self, now: u64) {
+        if self.restart.has_looked && self.restart.boot.is_none() && now >= self.restart.name_again_mono_ms {
+            self.restart.name_again_mono_ms = now.saturating_add(NAME_AGAIN_MS);
+            self.restart.wanted = Some(Look::Name);
+        }
+    }
+
+    /// How many requests may still be taken up now, by the machine's own clock (`WU-176`). What lies in the future after a
+    /// change of that clock becomes now, and is written down so.
+    pub fn restarts_left(&mut self, driver: &dyn AgentDriver) -> u8 {
+        let now_ms = driver.wall_clock().unix_ms().min(MAX_INT_U64);
+        if self.journal.restart.taken_ms.iter().any(|at| *at > now_ms) {
+            let mut notes = self.journal.restart.clone();
+            notes.taken_ms.iter_mut().for_each(|at| *at = (*at).min(now_ms));
+            self.keep_restart_notes(driver, notes);
+        }
+        let taken = self.journal.restart.taken_ms.iter().filter(|at| now_ms.saturating_sub(**at) < DAY_MS).count();
+        MAX_RESTARTS_A_DAY.saturating_sub(u8::try_from(taken).unwrap_or(u8::MAX))
+    }
+
+    /// Writes down that one more is taken up. `false` if it cannot be, and then it is not.
+    pub fn take_restart(&mut self, driver: &dyn AgentDriver) -> bool {
+        let now_ms = driver.wall_clock().unix_ms().min(MAX_INT_U64);
+        let before = self.journal.restart.clone();
+        let mut notes = before.clone();
+        notes.taken_ms.retain(|at| now_ms.saturating_sub(*at) < DAY_MS);
+        notes.taken_ms.push(now_ms);
+        if self.keep_restart_notes(driver, notes) {
+            return true;
+        }
+        self.keep_restart_notes(driver, before);
+        false
+    }
+
+    /// The end of the request is written down, so the note of it can go (`WU-177`).
+    pub fn forget_request(&mut self, driver: &dyn AgentDriver) {
+        if self.journal.restart.request.is_some() {
+            let notes = RestartNotes { request: None, ..self.journal.restart.clone() };
+            self.keep_restart_notes(driver, notes);
         }
     }
 
@@ -190,7 +341,9 @@ impl PatchEngine {
             let RestartReport::Needed(needed) = &report.restart else { return false };
             matches!(needed.cause, RestartCause::Ownrmm | RestartCause::Operator)
         };
-        self.state.report.as_ref().is_some_and(|report| !says_ours(report)) && self.has_own_need()
+        self.state.report.as_ref().is_some_and(|report| !says_ours(report))
+            && !self.restart.view.by_request
+            && self.has_own_need()
     }
 
     /// Tells how the restart stands. A change makes a new report (`WU-98`).
@@ -246,12 +399,7 @@ impl PatchEngine {
         if self.restart.asked.take() == Some(Look::Busy) {
             self.restart.is_busy = Some(env.busy);
         }
-        match &env.boot {
-            RawBoot::Is(boot) => self.restart.boot = Some(boot.clone()),
-            RawBoot::Absent => self.restart.boot = None,
-            // What could not be read says nothing new.
-            RawBoot::Unreadable => {}
-        }
+        self.take_boot(&env.boot);
         let (by_search, by_property) = std::mem::take(&mut self.restart.unnamed_sign);
         if by_search.is_some() || by_property.is_some() {
             self.see_sign(driver, by_search, by_property);

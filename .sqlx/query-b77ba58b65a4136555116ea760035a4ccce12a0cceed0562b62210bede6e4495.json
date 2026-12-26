@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                   SELECT 1\n                   FROM app.jobs\n                   WHERE tenant_id = $1\n                     AND device_id = $2\n                     AND kind = 'restart'\n                     AND cancelled_at IS NULL\n                     AND CASE state\n                             WHEN 'queued' THEN expires_at > 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n                             ELSE state IN ('sent', 'acknowledged', 'granted', 'running')\n                         END\n               ) AS \"open!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "open!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b77ba58b65a4136555116ea760035a4ccce12a0cceed0562b62210bede6e4495"
+}

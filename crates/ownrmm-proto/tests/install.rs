@@ -91,7 +91,7 @@ fn pr_230_nothing_of_a_script_and_nothing_signed_is_beside_it() {
     // PR-12: what nobody knows yet is passed over.
     assert!(with("later", json!(1)).is_ok());
     // A kind that this version does not know stays apart from one that is broken.
-    assert_eq!(with("kind", json!("restart")), Err(AckReason::Unsupported));
+    assert_eq!(with("kind", json!("something_later")), Err(AckReason::Unsupported));
     assert_eq!(
         with("reminder", json!(true)).map(|offer| matches!(offer, JobOffer::Reminder(_))),
         Err(AckReason::Invalid)
@@ -166,6 +166,7 @@ fn result(updates: Option<Vec<InstallAnswer>>) -> JobResult {
         output_sha256: Sha256Hex::of(b""),
         check: None,
         updates,
+        restart: None,
     }
 }
 

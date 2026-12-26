@@ -427,6 +427,7 @@ fn mt_167_what_the_check_said_is_kept_when_it_is_final_and_only_then() {
             output_sha256: Sha256Hex::of(b""),
             check: Some(check("unknown_signer", None)),
             updates: None,
+            restart: None,
         };
         let status = JobStatus { job_id: new_id(4), state: AgentJobState::Running, started_ms: T0 + 3 };
         // An answer that was lost: what the PC says next takes the reason of the wait away as well (MT-172).

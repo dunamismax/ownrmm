@@ -8,6 +8,7 @@ use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
 use sqlx::PgConnection;
 
 use super::{ADMIN, ADMIN_SESSION, T0, count, fixture_id, id, must, new_id, sqlstate, two_tenants};
+use crate::TakenRequests;
 use crate::cross_tenant::Claimed;
 use crate::testing::{TestDatabase, run, waiting_for_a_lock};
 use crate::{
@@ -133,7 +134,9 @@ impl World {
         tx.lock_tenant(Hold::Shared).await.expect("tenant");
         tx.record_hello_policy(&pc(n), &BTreeMap::new(), None, [0; 32]).await.expect("held");
         let agent = AgentInfo { version, target: X64.to_owned() };
-        tx.record_hello_name(&pc(n), &format!("pc-{n}"), &agent, speaks, false).await.expect("stored");
+        tx.record_hello_name(&pc(n), &format!("pc-{n}"), &agent, speaks, TakenRequests::default())
+            .await
+            .expect("stored");
         tx.rollout_heard_hello(&pc(n), version, speaks).await.expect("heard");
         tx.commit().await.expect("commit");
     }

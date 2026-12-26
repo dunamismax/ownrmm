@@ -16,6 +16,8 @@ use ownrmm_proto::job::{
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{JOB_LIFE_MS, OUTPUT_CAP_BYTES, OUTPUT_PIECE_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
 use ownrmm_proto::patch::UpdateIdentity;
+use ownrmm_proto::policy::AwaySessions;
+use ownrmm_proto::restart::{self, RestartEnd, RestartOffer};
 use sqlx::types::Uuid;
 
 use crate::audit::AuditRecord;
@@ -24,6 +26,7 @@ use crate::convert;
 use crate::credentials::{CredentialError, Sealed, SealedPlace, SealingKeys};
 use crate::error::{Error, ErrorKind};
 use crate::install_jobs::{answers_value, names_value};
+use crate::restart_jobs::end_value;
 use crate::scope::TenantTx;
 use crate::signing::JobSignatures;
 
@@ -480,6 +483,10 @@ pub struct JobRecord {
     pub updates: Option<Vec<UpdateIdentity>>,
     /// What the device says became of each of them.
     pub update_results: Option<Vec<InstallAnswer>>,
+    /// What becomes of somebody who is away, if it is a request to restart (`MT-260`). It has nothing of the other kinds.
+    pub away_sessions: Option<AwaySessions>,
+    /// What the device says came of it.
+    pub restart_result: Option<RestartEnd>,
     /// Interpreter, for a script.
     pub interpreter: Option<Interpreter>,
     /// SHA-256 of the script body, for a script.
@@ -566,6 +573,15 @@ pub struct ClaimedOffer {
     pub signature: Option<JobSignature>,
 }
 
+/// Which requests an agent carries out itself, beside scripts, as its last `hello` said (`MT-195`, `MT-260`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TakenRequests {
+    /// It installs updates by name.
+    pub installs: bool,
+    /// It restarts the machine.
+    pub restarts: bool,
+}
+
 /// Result of [`TenantTx::claim_queued_jobs`] (MT-42, PR-145, PR-148).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedJobs {
@@ -573,6 +589,8 @@ pub struct ClaimedJobs {
     pub claimed: Vec<ClaimedOffer>,
     /// Requests to install updates, taken in the same way (`MT-196`).
     pub installs: Vec<InstallOffer>,
+    /// Requests to restart, likewise (`MT-260`).
+    pub restarts: Vec<RestartOffer>,
     /// Jobs whose sealed secret values could not be opened: left `queued`, never offered, never consuming a
     /// slot, so the caller can raise an alert and let them expire under PR-84 (PR-148).
     pub unreadable: Vec<Id>,
@@ -592,6 +610,8 @@ pub struct ReconnectWork {
     /// The same for requests to install updates. For an agent without the feature each is a reminder instead (`PR-230`,
     /// item 4), which the caller writes.
     pub sent_installs: Vec<InstallOffer>,
+    /// The same for requests to restart (`PR-300`, item 2).
+    pub sent_restarts: Vec<RestartOffer>,
     /// `sent` jobs whose sealed secret values could not be opened and are withheld (PR-148).
     pub unreadable_sent: Vec<Id>,
 }
@@ -793,6 +813,8 @@ struct JobRecordRow {
     rule_id: Option<Uuid>,
     state: String,
     updates_json: Option<String>,
+    away_sessions: Option<String>,
+    restart_json: Option<String>,
     results_json: Option<String>,
     interpreter: Option<String>,
     body_sha256: Option<Vec<u8>>,
@@ -838,6 +860,8 @@ fn build_job_record(r: JobRecordRow) -> Result<JobRecord, Error> {
         state: JobState::parse(&r.state)?,
         updates: r.updates_json.as_deref().map(read_names).transpose()?,
         update_results: r.results_json.as_deref().map(read_answers).transpose()?,
+        away_sessions: r.away_sessions.as_deref().map(read_away).transpose()?,
+        restart_result: r.restart_json.as_deref().map(read_end).transpose()?,
         interpreter: r.interpreter.as_deref().map(parse_interpreter).transpose()?,
         body_sha256: bytes32(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
         secret_env: r.secret_env,
@@ -882,6 +906,8 @@ struct LockedJobRow {
     state: JobState,
     /// The names, for a job that installs updates (`MT-195`).
     updates: Option<Vec<UpdateIdentity>>,
+    /// What becomes of somebody who is away, for a request to restart (`MT-260`).
+    away_sessions: Option<AwaySessions>,
     body_sha256: Option<[u8; 32]>,
     args_json: String,
     env_json: String,
@@ -1004,6 +1030,21 @@ fn install_offer(job_id: Id, created_ms: i64, expires_ms: i64, updates_json: &st
 
 pub(crate) fn read_names(text: &str) -> Result<Vec<UpdateIdentity>, Error> {
     stored::read_names(text).map_err(|_| Error::new(ErrorKind::Invalid, "stored names of updates are not valid"))
+}
+
+/// The offer of a request to restart (`PR-300`).
+fn restart_offer(job_id: Id, created_ms: i64, expires_ms: i64, away: &str) -> Result<RestartOffer, Error> {
+    let (created_ms, expires_ms) = (convert::unsigned(created_ms)?, convert::unsigned(expires_ms)?);
+    Ok(RestartOffer { job_id, created_ms, expires_ms, away_sessions: read_away(away)? })
+}
+
+fn read_away(text: &str) -> Result<AwaySessions, Error> {
+    AwaySessions::parse(text).map_err(|_| Error::new(ErrorKind::Invalid, "a stored word about people is unknown"))
+}
+
+fn read_end(text: &str) -> Result<RestartEnd, Error> {
+    restart::stored::read_end(text)
+        .map_err(|_| Error::new(ErrorKind::Invalid, "a stored end of a restart is not valid"))
 }
 
 fn read_answers(text: &str) -> Result<Vec<InstallAnswer>, Error> {
@@ -1181,6 +1222,7 @@ impl TenantTx {
         let row = sqlx::query!(
             r#"SELECT state, body_sha256,
                       updates::text AS updates_json,
+                      away_sessions,
                       args::text AS "args_json!",
                       env::text AS "env_json!",
                       secret_env,
@@ -1207,6 +1249,7 @@ impl TenantTx {
             Ok(LockedJobRow {
                 state: JobState::parse(&r.state)?,
                 updates: r.updates_json.as_deref().map(read_names).transpose()?,
+                away_sessions: r.away_sessions.as_deref().map(read_away).transpose()?,
                 body_sha256: bytes32(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
                 args_json: r.args_json,
                 env_json: r.env_json,
@@ -1492,11 +1535,11 @@ impl TenantTx {
         now_ms: u64,
         keys: &SealingKeys,
     ) -> Result<ClaimedJobs, Error> {
-        self.claim_jobs_for(device, limit, now_ms, keys, false).await
+        self.claim_jobs_for(device, limit, now_ms, keys, TakenRequests::default()).await
     }
 
-    /// [`TenantTx::claim_queued_jobs`], with the requests to install updates too if the connection `takes_installs`. One for
-    /// an agent that does not stays `queued`, and so does one while another holds a place: a device carries them out one at a
+    /// [`TenantTx::claim_queued_jobs`], with the requests of each kind too that the connection `takes`. One for an agent
+    /// that does not stays `queued`, and so does one while another request of either kind holds a place: a device carries them out one at a
     /// time, and scripts would find no place beside several that wait (`MT-196`).
     ///
     /// # Errors
@@ -1508,16 +1551,26 @@ impl TenantTx {
         limit: u32,
         now_ms: u64,
         keys: &SealingKeys,
-        takes_installs: bool,
+        takes: TakenRequests,
     ) -> Result<ClaimedJobs, Error> {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
         let device_uuid = convert::uuid(device)?;
         self.held.check_batch(Place::Job)?;
         if limit == 0 {
-            return Ok(ClaimedJobs { claimed: Vec::new(), installs: Vec::new(), unreadable: Vec::new() });
+            return Ok(ClaimedJobs {
+                claimed: Vec::new(),
+                installs: Vec::new(),
+                restarts: Vec::new(),
+                unreadable: Vec::new(),
+            });
         }
         if !self.lock_active_unremoved_device(device_uuid).await? {
-            return Ok(ClaimedJobs { claimed: Vec::new(), installs: Vec::new(), unreadable: Vec::new() });
+            return Ok(ClaimedJobs {
+                claimed: Vec::new(),
+                installs: Vec::new(),
+                restarts: Vec::new(),
+                unreadable: Vec::new(),
+            });
         }
 
         let occupied = sqlx::query_scalar!(
@@ -1533,7 +1586,12 @@ impl TenantTx {
         let occupied = u32::try_from(occupied).unwrap_or(DEVICE_MAX_ACTIVE_JOBS);
         let target = DEVICE_MAX_ACTIVE_JOBS.saturating_sub(occupied).min(limit);
         if target == 0 {
-            return Ok(ClaimedJobs { claimed: Vec::new(), installs: Vec::new(), unreadable: Vec::new() });
+            return Ok(ClaimedJobs {
+                claimed: Vec::new(),
+                installs: Vec::new(),
+                restarts: Vec::new(),
+                unreadable: Vec::new(),
+            });
         }
 
         self.held.take_batch(Place::Job, Hold::Exclusive)?;
@@ -1543,6 +1601,7 @@ impl TenantTx {
 
         let mut claimed_offers: Vec<(i64, Uuid, ClaimedOffer)> = Vec::new();
         let mut installs: Vec<InstallOffer> = Vec::new();
+        let mut restarts: Vec<RestartOffer> = Vec::new();
         let mut unreadable: Vec<Id> = Vec::new();
         let mut skip_ids: Vec<Uuid> = Vec::new();
 
@@ -1551,7 +1610,7 @@ impl TenantTx {
         // slots so an unreadable job never starves eligible jobs behind it.
         const MAX_PASSES: usize = 64;
         for _ in 0..MAX_PASSES {
-            let taken = claimed_offers.len().saturating_add(installs.len());
+            let taken = claimed_offers.len().saturating_add(installs.len()).saturating_add(restarts.len());
             let remaining = target.saturating_sub(u32::try_from(taken).unwrap_or(target));
             if remaining == 0 {
                 break;
@@ -1567,12 +1626,13 @@ impl TenantTx {
                          AND q.expires_at > 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
                          AND NOT (q.id = ANY($5))
                          AND CASE q.kind
-                                 WHEN 'install_updates' THEN $7::boolean AND NOT EXISTS (
+                                 WHEN 'script' THEN q.statement IS NOT NULL OR NOT $6::boolean
+                                 ELSE CASE q.kind WHEN 'restart' THEN $8::boolean ELSE $7::boolean END AND NOT EXISTS (
                                      SELECT 1
                                      FROM app.jobs AS o
                                      WHERE o.tenant_id = $1
                                        AND o.device_id = $2
-                                       AND o.kind = 'install_updates'
+                                       AND o.kind <> 'script'
                                        AND CASE o.state
                                                WHEN 'queued' THEN
                                                    o.cancelled_at IS NULL
@@ -1582,7 +1642,6 @@ impl TenantTx {
                                                ELSE o.state IN ('sent', 'acknowledged', 'granted', 'running')
                                            END
                                  )
-                                 ELSE q.statement IS NOT NULL OR NOT $6::boolean
                              END
                        ORDER BY q.created_at, q.id
                        LIMIT $3
@@ -1595,6 +1654,7 @@ impl TenantTx {
                    WHERE j.tenant_id = $1 AND j.id = claimed.id
                    RETURNING j.id,
                              j.updates::text AS updates_json,
+                             j.away_sessions,
                              j.interpreter,
                              j.body,
                              j.body_sha256,
@@ -1617,7 +1677,8 @@ impl TenantTx {
                 now,
                 &skip_ids,
                 signed_only,
-                takes_installs,
+                takes.installs,
+                takes.restarts,
             )
             .fetch_all(&mut *self.tx)
             .await?;
@@ -1631,6 +1692,10 @@ impl TenantTx {
                 let job_id = convert::id(row.id);
                 if let Some(updates) = &row.updates_json {
                     installs.push(install_offer(job_id, row.created_ms, row.expires_ms, updates)?);
+                    continue;
+                }
+                if let Some(away) = &row.away_sessions {
+                    restarts.push(restart_offer(job_id, row.created_ms, row.expires_ms, away)?);
                     continue;
                 }
                 let assembled = assemble_offer(
@@ -1682,7 +1747,8 @@ impl TenantTx {
         claimed_offers.sort_by_key(|(created_us, id, _)| (*created_us, *id));
         let claimed = claimed_offers.into_iter().map(|(_, _, offer)| offer).collect();
         installs.sort_by(|a, b| (a.created_ms, &a.job_id).cmp(&(b.created_ms, &b.job_id)));
-        Ok(ClaimedJobs { claimed, installs, unreadable })
+        restarts.sort_by(|a, b| (a.created_ms, &a.job_id).cmp(&(b.created_ms, &b.job_id)));
+        Ok(ClaimedJobs { claimed, installs, restarts, unreadable })
     }
 
     /// Records a deduplicated high-severity `job_secret_unreadable` alert for a job whose sealed secret
@@ -1893,6 +1959,7 @@ impl TenantTx {
                      AND j.device_id = ANY($3)
                      AND CASE j.kind
                              WHEN 'install_updates' THEN d.agent_installs
+                             WHEN 'restart' THEN d.agent_restarts
                              ELSE j.statement IS NOT NULL OR EXISTS (
                                  SELECT 1 FROM app.tenant_settings AS s
                                  WHERE s.tenant_id = $1 AND NOT s.signed_script_mode
@@ -1933,7 +2000,7 @@ impl TenantTx {
     ) -> Result<ReconnectWork, Error> {
         let device_uuid = convert::uuid(device)?;
         let rows = sqlx::query!(
-            r#"SELECT id, state, updates::text AS updates_json, interpreter, body, body_sha256,
+            r#"SELECT id, state, updates::text AS updates_json, away_sessions, interpreter, body, body_sha256,
                       args::text AS "args_json!",
                       env::text AS "env_json!",
                       stdin, secret_env, secret_env_sealed, secret_key_version, statement, statement_salt_sealed,
@@ -1966,6 +2033,7 @@ impl TenantTx {
         let mut reminders = Vec::new();
         let mut sent_offers = Vec::new();
         let mut sent_installs = Vec::new();
+        let mut sent_restarts = Vec::new();
         let mut unreadable_sent = Vec::new();
 
         for row in rows {
@@ -1979,7 +2047,7 @@ impl TenantTx {
                 owed_cancels.push(job_id.clone());
             }
             // `MT-166`, item 5: it is not offered again, and must not hold a place on the device until its end.
-            let is_script = row.updates_json.is_none();
+            let is_script = row.updates_json.is_none() && row.away_sessions.is_none();
             let not_offered = state == JobState::Sent && is_script && row.signed_only && row.statement.is_none();
             if matches!(state, JobState::Acknowledged | JobState::Granted | JobState::Running)
                 || cancel_owed
@@ -1991,6 +2059,10 @@ impl TenantTx {
             if state == JobState::Sent && !not_offered && !row.cancelled && !expired_at(expires_ms, now_ms) {
                 if let Some(updates) = &row.updates_json {
                     sent_installs.push(install_offer(job_id, row.created_ms, row.expires_ms, updates)?);
+                    continue;
+                }
+                if let Some(away) = &row.away_sessions {
+                    sent_restarts.push(restart_offer(job_id, row.created_ms, row.expires_ms, away)?);
                     continue;
                 }
                 match assemble_offer(
@@ -2020,7 +2092,7 @@ impl TenantTx {
             }
         }
 
-        Ok(ReconnectWork { owed_cancels, reminders, sent_offers, sent_installs, unreadable_sent })
+        Ok(ReconnectWork { owed_cancels, reminders, sent_offers, sent_installs, sent_restarts, unreadable_sent })
     }
 
     /// Records a `job.ack` from `device` under `(Tenant Shared, Device Exclusive, Job Exclusive)`
@@ -2425,7 +2497,8 @@ impl TenantTx {
         let verdict = judge_start(&facts, &request.nonce, now_ms);
         // `WU-145`, `MT-197`, item 5: also before a grant is repeated, as long as nothing says that the job started.
         let would_start = matches!(verdict, StartVerdict::Grant | StartVerdict::GrantAgain);
-        if would_start && row.updates.is_some() && !self.has_confirmed_its_policy(device_uuid).await? {
+        let is_request = row.updates.is_some() || row.away_sessions.is_some();
+        if would_start && is_request && !self.has_confirmed_its_policy(device_uuid).await? {
             return Ok(StartGrantOutcome::NotReady);
         }
         match verdict {
@@ -2683,6 +2756,10 @@ impl TenantTx {
         };
         let answers = result.updates.as_deref().filter(|answers| named(answers));
         let updates_mismatch = result.updates.is_some() && answers.is_none();
+        // `PR-302`, item 2: only a job of that kind has an end of a restart.
+        let end = result.restart.as_ref().filter(|_| row.away_sessions.is_some());
+        let end_json = end.map(restart::stored::write_end).transpose();
+        let end_json = end_json.map_err(|_| Error::new(ErrorKind::Invalid, "no result can have this end"))?;
         let answers_json = answers.map(stored::write_answers).transpose();
         let answers_json = answers_json.map_err(|_| Error::new(ErrorKind::Invalid, "job.result breaks PR-232"))?;
 
@@ -2751,6 +2828,7 @@ impl TenantTx {
                  check_reason = $11,
                  check_detail = $12,
                  update_results = $13::text::jsonb,
+                 restart_result = $14::text::jsonb,
                  result_received_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
                  secret_env_sealed = NULL,
                  secret_key_version = NULL,
@@ -2774,6 +2852,7 @@ impl TenantTx {
             check.map(|check| check.reason.as_str()),
             check.and_then(|check| check.detail.as_deref()),
             answers_json,
+            end_json,
         )
         .execute(&mut *self.tx)
         .await?;
@@ -2792,6 +2871,10 @@ impl TenantTx {
         if let Some(names) = &row.updates {
             detail.insert("kind".to_owned(), Value::Str("install_updates".to_owned()));
             detail.insert("updates".to_owned(), answers.map_or_else(|| names_value(names), answers_value));
+        } else if let Some(away) = row.away_sessions {
+            detail.insert("kind".to_owned(), Value::Str("restart".to_owned()));
+            detail.insert("away_sessions".to_owned(), Value::Str(away.as_str().to_owned()));
+            detail.insert("restart".to_owned(), end.map_or(Value::Null, end_value));
         } else {
             let env_val = json::parse(row.env_json.as_bytes(), 524_288)
                 .map_err(|_| Error::new(ErrorKind::Invalid, "stored job env is not valid JSON"))?;
@@ -2804,6 +2887,9 @@ impl TenantTx {
         }
         if updates_mismatch {
             detail.insert("updates_mismatch".to_owned(), Value::Bool(true));
+        }
+        if result.restart.is_some() && end.is_none() {
+            detail.insert("restart_mismatch".to_owned(), Value::Bool(true));
         }
         if let Some(check) = check {
             note_check(&mut detail, check);
@@ -3374,6 +3460,7 @@ impl TenantTx {
             JobRecordRow,
             r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
                       request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,
+                      away_sessions, restart_result::text AS restart_json,
                               interpreter, body_sha256, secret_env,
                       secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                       secret_key_version,
@@ -3418,6 +3505,7 @@ impl TenantTx {
             JobRecordRow,
             r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
                       request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,
+                      away_sessions, restart_result::text AS restart_json,
                               interpreter, body_sha256, secret_env,
                       secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                       secret_key_version,
@@ -3470,6 +3558,7 @@ impl TenantTx {
                     JobRecordRow,
                     r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
                               request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,
+                      away_sessions, restart_result::text AS restart_json,
                               interpreter, body_sha256, secret_env,
                               secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                               secret_key_version,
@@ -3519,6 +3608,7 @@ impl TenantTx {
                     JobRecordRow,
                     r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
                               request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,
+                      away_sessions, restart_result::text AS restart_json,
                               interpreter, body_sha256, secret_env,
                               secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                               secret_key_version,

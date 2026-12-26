@@ -34,6 +34,7 @@ use ownrmm_proto::metrics::METRIC_SAMPLE_BATCH_MAX;
 use ownrmm_proto::patch::PATCH_FEATURE;
 use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::remote_access::REMOTE_ACCESS_FEATURE;
+use ownrmm_proto::restart::RESTART_FEATURE;
 use ownrmm_proto::sign::PublicKey;
 use ownrmm_proto::terminal::TERMINAL_FEATURE;
 use ownrmm_proto::uninstall::UNINSTALL_FEATURE;
@@ -653,6 +654,7 @@ const CHANNEL_FEATURES: &[&str] = &[
     SIGNED_MODE_FEATURE,
     SIGNED_JOB_FEATURE,
     INSTALL_FEATURE,
+    RESTART_FEATURE,
     #[cfg(feature = "dev-terminals")]
     TERMINAL_FEATURE,
 ];
@@ -1443,6 +1445,7 @@ mod tests {
                 SIGNED_MODE_FEATURE,
                 SIGNED_JOB_FEATURE,
                 INSTALL_FEATURE,
+                RESTART_FEATURE,
                 #[cfg(feature = "dev-terminals")]
                 TERMINAL_FEATURE,
             ]

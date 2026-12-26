@@ -202,6 +202,7 @@ impl Machine {
                     JobOffer::Full(offer) => offer.expires_ms,
                     JobOffer::Signed(signed) => signed.offer.expires_ms,
                     JobOffer::Install(offer) => offer.expires_ms,
+                    JobOffer::Restart(offer) => offer.expires_ms,
                     JobOffer::Reminder(reminder) => reminder.expires_ms,
                 };
                 let id = offer.job_id().clone();

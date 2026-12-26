@@ -31,6 +31,7 @@
 	} from '../updates.ts';
 	import DecisionPanel from './DecisionPanel.svelte';
 	import InstallPanel from './InstallPanel.svelte';
+	import RestartSection from './RestartSection.svelte';
 
 	let {
 		tenantId,
@@ -218,6 +219,20 @@
 	{#if problem}
 		<div class="notice notice-critical" role="alert">{problem}</div>
 	{/if}
+
+	<!-- Whoever may decide about updates may ask for a restart: the two rows name the same roles (MT-69). -->
+	{#if canDecide && answer?.can_restart}
+		{#key deviceId}
+			<RestartSection
+				{tenantId}
+				{deviceId}
+				{deviceName}
+				{answer}
+				onreload={() => void load(tenantId, deviceId)}
+			/>
+		{/key}
+	{/if}
+
 	{#if notice}
 		<div class="notice notice-ok" role="status" tabindex="-1" bind:this={noticeEl}>
 			{notice}

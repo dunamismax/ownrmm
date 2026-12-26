@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P3.2d3` closed on 2026-12-26
+
+- [x] **P3.2d3 · Restart as an operator's job** · Track P, D, S, A, W · Depends on: P3.2d2 (closed)
+  - Spec: WU-93, WU-172 to WU-179; PR-300 to PR-303; MT-69, MT-95, MT-260 to MT-264. Until `P3.2d5` it works in tests and in lab builds only.
+  - [x] A test takes every reboot action through its row of the permission table. *Evidence:* `mt_262_each_role_goes_through_the_row_of_the_table` takes each role, an operator of no tenant and nobody at all through the request and the cancel, `mt_262_whoever_loses_the_role_or_the_session_has_no_more_say_in_a_request_that_waits` a role and a session that end meanwhile, and the walk over all routes (`mt_80_…`) has the new one.
+  - Evidence: `wu_172_mt_261_pr_300_a_real_server_and_a_real_agent_restart_once` goes from the operator's request to the call and back, with a real server and its database. Each call in the bench of `tests/restart.rs` is checked against what everybody had on the screen.
+  - Evidence: gate on a Mac with PostgreSQL 18, on `4cc5799`: 2,505 workspace tests passed, 0 failed, 13 ignored; 368 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries and the scripts' checks pass; `web/`: check, lint, 339 tests, build and 154 tests in Chromium, and the pages of this step in all five browsers. Three minutes of fuzzing found nothing. Migration `0035`.
+  - Evidence: real restarts by request on Windows 10 LTSC 21H2, Windows 11 Pro 26H2 and Server 2019 ([lab matrix, section 37](windows-lab-matrix.md)).
+  - Read independently (Q-87): 4 major and 10 smaller points, and in the re-check of the corrections 1 major one and smaller ones (section 20 of the spec). The last corrections were read by nobody but their author.
+  - **Not proven:** on real Windows a second person, a lying server, and a restart that Windows itself has planned.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P3.2d3`)
+
+**2026-12-26 · Track A · Closed `P3.2d2 · Restart by policy`.** In tests and lab builds only: an agent that ships restarts nothing.
+
+- **Nobody who is signed in is restarted without the notice that their policy promises.** One place in the agent asks Windows for a restart, and five steps lead to it (`WU-158`). Whatever is lost or unclear leads to a new notice or a later one, and never to a restart (`WU-160`, 35 rows).
+- One revision of an update restarts a PC by policy once, also when Windows takes it back at the boot. A server that lies cannot shorten a notice, and gets at most 10 of them on the first day (`WU-159`).
+- An independent reader found no way past the promise, and 6 major and 6 minor faults. Their re-check found 1 more major fault, which a correction had made, and 4 small ones. The coordinating session read the last corrections with the code and found one more: a PC that slept right before the call could restart on what it knew before. All are corrected but one point that errs on the side of no restart.
+- **On real Windows** 11, 10 and Server 2019 the agent restarted by policy, with a snooze, a second person, somebody who went away, a killed agent and a call that Windows refused. Windows' own cumulative update was complete after a plain restart (Windows 11). One that did not stay was installed again, and did not restart the PC a second time. **The lab found one fault that no test could:** the third notice opened behind the window in use. It is corrected and was seen again.
+- **Not proven:** a machine on its battery, a shutdown with Fast Startup, the same cumulative update on Windows 10 and Server 2019.
+- Gate on a Mac with PostgreSQL 18, on `48ccb83`: 2,453 workspace tests passed, 0 failed; 362 of `ownrmm-proto`; clippy, the Windows check and the workspace rules pass. No migration, and nothing to deploy. No new question: Q-223 stays at its default. **Next:** `P3.2d3`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (the page of `P4.3`)
 
 **2026-12-26 · Tracks D, S · Closed `P4.3c · Enforce the session lease`.** Nobody can open a terminal before `P4.3` brings the page.

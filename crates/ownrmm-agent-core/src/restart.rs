@@ -7,15 +7,17 @@
 //!
 //! A build that ships has no policy to act on ([`crate::patch::ACTS_ON_POLICY`]) and so never comes here (`WU-136`).
 
-use ownrmm_policy::RestartRules;
 use ownrmm_policy::windows::Open;
-use ownrmm_proto::patch::{MAX_SNOOZES, RestartProblem, RestartState};
+use ownrmm_policy::{NoticeRules, RestartRules};
+use ownrmm_proto::encoding::Id;
+use ownrmm_proto::patch::{MAX_PEOPLE, MAX_SNOOZES, PeopleCount, RestartProblem, RestartState};
 use ownrmm_proto::policy::{AwaySessions, RestartPolicy};
+use ownrmm_proto::restart::{RESTART_LIFE_MS, RestartBlocked, RestartEnd, RestartReason};
 
 use crate::clock::ServerTimeEstimator;
 use crate::notice::{Kept, NoticeContent, NoticeEngine, NoticeKind, NoticeOrder, Verdict, Withdrawn, verdict};
 use crate::os::{AgentDriver, LogEvent};
-use crate::patch::{Hold, PatchEngine, RestartNeed, RestartNotes, RestartView};
+use crate::patch::{Hold, PatchEngine, RestartJudgement, RestartNeed, RestartNotes, RestartView};
 
 const MINUTE_MS: u64 = 60_000;
 /// None restarts by policy so soon after the agent's start (`WU-79`): Windows may still finish what it does after a boot.
@@ -38,6 +40,51 @@ const MAX_QUESTIONS: u8 = 3;
 /// How long an accepted restart has until it counts as not seen (`WU-82`).
 const UNSEEN_MS: u64 = 10 * MINUTE_MS;
 
+/// Whether this build restarts the machine when an operator asks for it (`WU-179`).
+pub const RESTARTS_BY_REQUEST: bool = cfg!(any(test, feature = "lab-install"));
+
+/// A request of an operator that the agent has taken up (`WU-93`, `PR-300`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartRequest {
+    /// The job.
+    pub job_id: Id,
+    /// Its end, by the server's time.
+    pub expires_ms: u64,
+    /// What somebody who is signed in and away does to it.
+    pub away_sessions: AwaySessions,
+    /// Somebody took it back.
+    pub is_cancelled: bool,
+    /// An earlier process took it up. This one restarts nothing for it, and only says what came of it (`WU-177`).
+    pub is_recovered: bool,
+}
+
+/// How a request ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestOutcome {
+    /// It has an end.
+    Ended(RestartEnd),
+    /// The agent that carried it out ended before it asked Windows.
+    Interrupted,
+}
+
+/// What serves the request that runs.
+#[derive(Debug)]
+struct Service {
+    job_id: Id,
+    /// The notices of the policy, set aside with their snoozes and waits (`WU-173`).
+    own: NoticeEngine,
+    /// When it began here, by the monotonic clock and in awake time.
+    began: (u64, u64),
+    /// How long it had left then, once that is known (`WU-174`).
+    left_ms: Option<u64>,
+    /// It is one of the few that a day has room for (`WU-176`).
+    is_taken: bool,
+    /// What was in the way last.
+    blocked: Option<RestartBlocked>,
+    /// Windows' last refusal.
+    error: Option<u32>,
+}
+
 /// What the agent's loop knows at this moment. All of it is read in the turn in which it is used.
 #[derive(Debug)]
 pub struct Moment<'a> {
@@ -57,6 +104,10 @@ pub struct Moment<'a> {
     pub on_battery: bool,
     /// There is a connection on which the report can go.
     pub is_connected: bool,
+    /// The request of an operator that runs.
+    pub request: Option<&'a RestartRequest>,
+    /// Whether this agent takes any.
+    pub takes_requests: bool,
 }
 
 /// The last question (`WU-158`, step 3).
@@ -70,6 +121,8 @@ struct Asked {
     since: (u64, u64),
     /// How often it was asked.
     times: u8,
+    /// Windows Update hung, so nobody was asked whether it installs something.
+    is_blind: bool,
 }
 
 /// Where the last steps are (`WU-158`).
@@ -104,6 +157,12 @@ pub struct RestartEngine {
     was_refused: bool,
     /// The third notice was given to the thread (`WU-157`).
     is_warning: bool,
+    /// What took the last notice away or ended the last steps, until the next notice.
+    lost_by: Option<RestartBlocked>,
+    /// The request that is served.
+    service: Option<Service>,
+    /// How the last one ended, until the loop has taken it.
+    outcome: Option<(Id, RequestOutcome)>,
 }
 
 /// What stands in the way of a notice now.
@@ -135,12 +194,25 @@ impl RestartEngine {
             until: None,
             was_refused: false,
             is_warning: false,
+            lost_by: None,
+            service: None,
+            outcome: None,
         }
+    }
+
+    /// How this request ended, once.
+    pub fn take_outcome(&mut self, job_id: &Id) -> Option<RequestOutcome> {
+        self.outcome.take_if(|(job, _)| job == job_id).map(|(_, outcome)| outcome)
     }
 
     /// The device is revoked, and nothing restarts by policy. Its notice is lost like any other, and the snooze and the wait
     /// go on, so that whoever revokes it and takes it back gains nothing (`WU-159`).
     pub fn pause(&mut self, driver: &mut dyn AgentDriver, patch: &mut PatchEngine) {
+        // The request ended with the enrollment (`WU-177`, item 6).
+        if !matches!(self.step, Step::Accepted { .. }) {
+            self.end_service(driver);
+        }
+        self.outcome = None;
         match self.step {
             Step::Accepted { at_ms } if driver.awake_ms().saturating_sub(at_ms) < UNSEEN_MS => return,
             Step::Accepted { .. } => self.notices.withdraw(driver, Withdrawn::Slept),
@@ -203,14 +275,34 @@ impl RestartEngine {
             // `WU-82`: it was accepted and not seen. From here on the note in the journal speaks.
             self.notices.withdraw(driver, Withdrawn::Slept);
             self.step = Step::None;
+            if self.service.is_some() {
+                self.finish(driver, RequestOutcome::Ended(RestartEnd::NotObserved));
+            }
         }
+        if moment.takes_requests && moment.rules.is_some() {
+            // Now, so that a request need not wait for the name (`WU-172`).
+            patch.want_boot_name(now);
+        }
+        if let Some(request) = moment.request.filter(|request| !self.has_outcome(request)) {
+            if let Some(outcome) = self.serve(driver, estimator, patch, moment, request, (now, awake, started)) {
+                self.finish(driver, outcome);
+            }
+            let left = moment.takes_requests.then(|| patch.restarts_left(driver));
+            let people = self.people(driver);
+            let is_open = self.service.is_some();
+            let view = self.view(&RestartNeed::default(), awake, server_now_ms);
+            patch.tell_restart(driver, estimator, RestartView { by_request: is_open, people, left, ..view }, now);
+            return self.keep(driver, patch);
+        }
+        self.end_service(driver);
+        let left = moment.takes_requests.then(|| patch.restarts_left(driver));
         let asked_in = &patch.restart_notes().asked_in;
         if asked_in.is_some() && *asked_in == moment.need.boot {
             self.warn(driver, moment.is_changing);
             // Windows may restart at any moment, so the policy changes nothing before the next boot (`WU-157`).
             patch.hold(Hold::Work);
             let problem = Some(RestartProblem::RestartNotObserved);
-            patch.tell_restart(driver, estimator, RestartView { problem, ..RestartView::default() }, now);
+            patch.tell_restart(driver, estimator, RestartView { problem, left, ..RestartView::default() }, now);
             return;
         }
         self.is_warning = false;
@@ -265,7 +357,264 @@ impl RestartEngine {
         }
         self.keep(driver, patch);
         let view = self.view(&moment.need, awake, server_now_ms);
-        patch.tell_restart(driver, estimator, view, now);
+        patch.tell_restart(driver, estimator, RestartView { left, ..view }, now);
+    }
+
+    fn has_outcome(&self, request: &RestartRequest) -> bool {
+        self.outcome.as_ref().is_some_and(|(job, _)| *job == request.job_id)
+    }
+
+    /// The request is over. The policy's notices go on where they were (`WU-173`).
+    fn finish(&mut self, driver: &mut dyn AgentDriver, outcome: RequestOutcome) {
+        if let Some(service) = &self.service {
+            self.outcome = Some((service.job_id.clone(), outcome));
+        }
+        self.end_service(driver);
+    }
+
+    fn end_service(&mut self, driver: &mut dyn AgentDriver) {
+        let Some(service) = self.service.take() else { return };
+        self.notices.withdraw(driver, Withdrawn::Slept);
+        self.notices = service.own;
+        (self.step, self.until, self.was_refused, self.lost_by) = (Step::None, None, false, None);
+    }
+
+    /// How many people are at the machine, while the notice thread knows (`PR-303`).
+    fn people(&self, driver: &mut dyn AgentDriver) -> Option<PeopleCount> {
+        self.service.as_ref()?;
+        let facts = driver.notice_backend()?.facts().filter(|facts| facts.is_listed)?;
+        let (signed_in, away) = facts.people;
+        Some(PeopleCount { signed_in: signed_in.min(MAX_PEOPLE), away: away.min(signed_in).min(MAX_PEOPLE) })
+    }
+
+    /// Carries out the request of an operator (`WU-172` to `WU-177`). Gives its end, once there is one. `at` is now by the
+    /// monotonic clock and in awake time, and when this process first looked.
+    fn serve(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        estimator: &ServerTimeEstimator,
+        patch: &mut PatchEngine,
+        moment: &Moment<'_>,
+        request: &RestartRequest,
+        at: (u64, u64, u64),
+    ) -> Option<RequestOutcome> {
+        let (now, awake, started) = at;
+        if self.service.as_ref().is_none_or(|service| service.job_id != request.job_id) {
+            self.end_service(driver);
+            // Nobody's time gets shorter: the policy's notice goes, and the request's comes whole (`WU-173`).
+            self.notices.withdraw(driver, Withdrawn::Slept);
+            self.take_warning_away(driver);
+            let own = std::mem::take(&mut self.notices);
+            let began = (now, awake);
+            let job_id = request.job_id.clone();
+            let service = Service { job_id, own, began, left_ms: None, is_taken: false, blocked: None, error: None };
+            (self.service, self.step, self.until) = (Some(service), Step::None, None);
+            (self.was_refused, self.lost_by) = (false, None);
+        }
+        if request.is_recovered {
+            return self.recover(driver, patch, request, now, awake);
+        }
+        let over = |reason| Some(RequestOutcome::Ended(RestartEnd::not_restarted(reason)));
+        if request.is_cancelled {
+            return over(RestartReason::Cancelled);
+        }
+        let notice = match patch.judge_restart() {
+            RestartJudgement::Refused(reason) => return over(reason),
+            RestartJudgement::NotYet => None,
+            RestartJudgement::Allowed(notice) => Some(notice),
+        };
+        let server_now_ms = estimator.estimate_ms(now);
+        let remaining_ms = self.remaining_ms(request, now, awake, server_now_ms)?;
+        if remaining_ms == 0 {
+            return Some(self.out_of_time(RestartBlocked::TooLittleTime));
+        }
+        let order = notice.as_ref().and_then(|notice| Self::requested_order(notice, request));
+        // The notice has to end before the request does, and the call has to come before that too (`WU-174`).
+        let needed_ms = order.as_ref().map(|order| {
+            let whole_ms = u64::from(order.seconds).saturating_mul(1_000);
+            if self.notices.is_over() { 0 } else { self.notices.left_ms(awake).unwrap_or(whole_ms) }
+        });
+        if needed_ms.is_some_and(|needed_ms| remaining_ms <= needed_ms.saturating_add(STEP_MS)) {
+            // Before it counts as one of the few of a day: nobody has seen anything of it (`WU-176`).
+            return Some(self.out_of_time(RestartBlocked::TooLittleTime));
+        }
+        if !self.service.as_ref().is_some_and(|service| service.is_taken) {
+            if patch.restarts_left(driver) == 0 {
+                return over(RestartReason::TooMany);
+            }
+            // Before anybody sees anything. If it cannot be written, it is tried again at the next look.
+            if !patch.take_restart(driver) {
+                return None;
+            }
+            if let Some(service) = &mut self.service {
+                service.is_taken = true;
+            }
+        }
+        let Some(order) = order else { return self.wait(driver, patch, moment, RestartBlocked::Settling) };
+        let is_free = !moment.is_at_work && !moment.is_briefly_at_work && !self.is_updating(patch);
+        if moment.need.boot.is_none() {
+            if patch.is_stuck() {
+                patch.name_boot_apart(driver);
+            } else {
+                patch.want_boot_name(now);
+            }
+            return self.wait(driver, patch, moment, RestartBlocked::BootUnnamed);
+        }
+        if patch.is_settling() && awake.saturating_sub(started) < SETTLE_MS {
+            return self.wait(driver, patch, moment, RestartBlocked::Settling);
+        }
+        if moment.is_changing || (!self.notices.is_noticing() && !is_free) {
+            return self.wait(driver, patch, moment, RestartBlocked::WorkRunning);
+        }
+        if self.notices.rests(now, server_now_ms) {
+            let blocked = match self.notices.snooze() {
+                Some(_) => RestartBlocked::Snoozed,
+                None => self.lost_by.unwrap_or(RestartBlocked::NoticeFailed),
+            };
+            self.note_blocked(blocked);
+            Self::hold(patch, moment, Hold::Nothing);
+            return None;
+        }
+        if !self.notices.is_noticing() {
+            (self.was_refused, self.lost_by) = (false, None);
+        }
+        self.notices.tick(driver, order.clone(), true, server_now_ms);
+        if self.notices.is_over() {
+            self.last_steps(driver, estimator, patch, moment, &order, now);
+        } else {
+            self.step = Step::None;
+        }
+        let is_away = self.notices.stands().0 == Verdict::Away;
+        if is_away {
+            self.note_blocked(RestartBlocked::SessionAway);
+        } else if self.notices.is_shown()
+            && let Some(service) = &mut self.service
+        {
+            // Whatever it was, it is over.
+            service.blocked = None;
+        }
+        Self::hold(patch, moment, if is_away { Hold::Nothing } else { Hold::All });
+        None
+    }
+
+    /// Says what the policy's part may begin beside a request. While a restart that Windows accepted in this boot can still
+    /// come, that is nothing that changes the machine (`WU-157`).
+    fn hold(patch: &mut PatchEngine, moment: &Moment<'_>, hold: Hold) {
+        let asked_in = &patch.restart_notes().asked_in;
+        let may_restart = asked_in.is_some() && *asked_in == moment.need.boot;
+        patch.hold(if may_restart && hold != Hold::All { Hold::Work } else { hold });
+    }
+
+    /// Whether an operation of Windows Update stands in the way. One that hangs does not hold a request up: a restart is what
+    /// helps then (`WU-29`, `WU-79`, item 1).
+    fn is_updating(&self, patch: &PatchEngine) -> bool {
+        patch.runs().is_some() && !self.is_the_cure(patch)
+    }
+
+    /// An operator asks, and Windows Update does not answer any more.
+    fn is_the_cure(&self, patch: &PatchEngine) -> bool {
+        self.service.is_some() && patch.is_stuck()
+    }
+
+    /// What came of a request that an earlier process took up (`WU-177`, items 1 and 2).
+    fn recover(
+        &self,
+        driver: &mut dyn AgentDriver,
+        patch: &mut PatchEngine,
+        request: &RestartRequest,
+        now: u64,
+        awake: u64,
+    ) -> Option<RequestOutcome> {
+        let Some((_, boot)) = patch.restart_notes().request.clone().filter(|(job, _)| *job == request.job_id) else {
+            return Some(RequestOutcome::Interrupted);
+        };
+        let began = self.service.as_ref().map_or((now, awake), |service| service.began);
+        if patch.has_booted_since(&boot).is_none() {
+            // The first look can hang.
+            patch.name_boot_apart(driver);
+        }
+        if patch.has_booted_since(&boot) == Some(true) {
+            return Some(RequestOutcome::Ended(RestartEnd::Restarted));
+        }
+        // The same boot, or nobody can tell. Neither waits for ever.
+        patch.hold(Hold::Work);
+        let is_late = awake.saturating_sub(began.1) >= UNSEEN_MS;
+        is_late.then_some(RequestOutcome::Ended(RestartEnd::NotObserved))
+    }
+
+    /// How long the request still has, by the server's time and by the length that it had when it was taken up, whichever is
+    /// less (`WU-174`). `None` while neither is known.
+    fn remaining_ms(
+        &mut self,
+        request: &RestartRequest,
+        now: u64,
+        awake: u64,
+        server_now_ms: Option<u64>,
+    ) -> Option<u64> {
+        let service = self.service.as_mut()?;
+        let passed = now.saturating_sub(service.began.0).max(awake.saturating_sub(service.began.1));
+        let by_server = server_now_ms.map(|at| request.expires_ms.saturating_sub(at));
+        if service.left_ms.is_none() {
+            service.left_ms = by_server.map(|left| left.saturating_add(passed));
+        }
+        // Without the server's time nobody is told anything. No request lives longer than this, and then it is over.
+        if service.left_ms.is_none() && passed >= RESTART_LIFE_MS {
+            return Some(0);
+        }
+        let by_length = service.left_ms.map(|left| left.saturating_sub(passed));
+        by_length.map(|left| by_server.map_or(left, |by_server| by_server.min(left)))
+    }
+
+    /// Something is in the way that is no person. A notice that was there is lost.
+    fn wait(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        patch: &mut PatchEngine,
+        moment: &Moment<'_>,
+        blocked: RestartBlocked,
+    ) -> Option<RequestOutcome> {
+        if self.notices.is_noticing() {
+            self.lost_by = Some(blocked);
+        }
+        self.notices.withdraw(driver, Withdrawn::Lost);
+        self.step = Step::None;
+        self.note_blocked(blocked);
+        // What runs may end, and no new download begins.
+        Self::hold(patch, moment, Hold::Downloads);
+        None
+    }
+
+    const fn note_blocked(&mut self, blocked: RestartBlocked) {
+        if let Some(service) = &mut self.service {
+            service.blocked = Some(blocked);
+        }
+    }
+
+    fn out_of_time(&self, otherwise: RestartBlocked) -> RequestOutcome {
+        // It ends in the turn in which somebody asked for more time or the notice was lost, if no other has room.
+        let rest = match self.notices.snooze() {
+            Some(_) => Some(RestartBlocked::Snoozed),
+            None if self.notices.has_lost() => self.lost_by.or(Some(RestartBlocked::NoticeFailed)),
+            None => None,
+        };
+        let (blocked, error) = self.service.as_ref().map_or((None, None), |service| (service.blocked, service.error));
+        RequestOutcome::Ended(RestartEnd::NotRestarted {
+            reason: RestartReason::OutOfTime.as_str().to_owned(),
+            blocked: Some(blocked.or(rest).unwrap_or(otherwise).as_str().to_owned()),
+            error,
+        })
+    }
+
+    /// The notice of a request: the policy's, with the operator's words, and nothing that the request says of it (`WU-172`).
+    fn requested_order(notice: &NoticeRules, request: &RestartRequest) -> Option<NoticeOrder> {
+        Some(NoticeOrder {
+            kind: NoticeKind::Operator,
+            message: notice.message.clone(),
+            seconds: u32::try_from(notice.minutes.saturating_mul(60)).ok()?,
+            snooze_minutes: u32::try_from(notice.snooze_minutes).ok()?,
+            snooze_limit: u32::try_from(notice.snooze_limit).ok()?,
+            waits_for_away: request.away_sessions == AwaySessions::Wait,
+        })
     }
 
     /// The notice that the policy promises, if it allows a restart now but for the people and the work (`WU-74`, `WU-79`).
@@ -343,27 +692,38 @@ impl RestartEngine {
         now: u64,
     ) {
         if moment.is_at_work {
-            return self.fail(driver);
+            return self.fail(driver, RestartBlocked::WorkRunning);
         }
+        let is_short_work = moment.is_briefly_at_work || self.is_updating(patch);
         match self.step {
             Step::None => {
                 self.step = Step::Telling { began_ms: now, has_asked: false };
-                let view = RestartView { state: RestartState::Restarting, ..self.plain_view() };
+                // What the report says of a request stays in it.
+                let RestartView { people, left, .. } = patch.restart_view();
+                let by_request = self.service.is_some();
+                let state = RestartState::Restarting;
+                let view = RestartView { state, by_request, people, left, ..self.plain_view() };
                 patch.tell_restart(driver, estimator, view, now);
             }
             Step::Telling { began_ms, has_asked } => {
                 let waited = now.saturating_sub(began_ms);
                 if waited >= SHORT_MS {
-                    return self.fail(driver);
+                    let was_busy = has_asked && !is_short_work;
+                    let why = if was_busy { RestartBlocked::WindowsBusy } else { RestartBlocked::WorkRunning };
+                    return self.fail(driver, why);
                 }
                 let is_told = !moment.is_connected || patch.is_told() || waited >= STEP_MS;
-                if !is_told || moment.is_briefly_at_work || patch.runs().is_some() {
+                if !is_told || is_short_work {
                     // Whatever Windows says before this is over is old by then.
                     self.step = Step::Telling { began_ms, has_asked: false };
                     return;
                 }
+                if self.is_the_cure(patch) {
+                    // Nobody is there who could answer the question.
+                    return self.ask(driver, (began_ms, true), 1);
+                }
                 match patch.is_windows_busy().filter(|_| has_asked) {
-                    Some(false) => self.ask(driver, began_ms, 1),
+                    Some(false) => self.ask(driver, (began_ms, false), 1),
                     None if has_asked => {}
                     _ => {
                         patch.ask_whether_busy();
@@ -372,8 +732,8 @@ impl RestartEngine {
                 }
             }
             Step::Asking(asked) => {
-                let Asked { question, began_ms, since: (since_ms, _), .. } = asked;
-                if moment.is_briefly_at_work || patch.runs().is_some() {
+                let Asked { question, began_ms, since: (since_ms, _), is_blind, .. } = asked;
+                if is_short_work || (is_blind && !self.is_the_cure(patch)) {
                     // It is over soon. Everything is asked again then.
                     self.step = Step::Telling { began_ms, has_asked: false };
                     return;
@@ -383,11 +743,13 @@ impl RestartEngine {
                 let facts = facts.filter(|facts| facts.answers >= question);
                 match verdict(facts.as_ref(), order.seconds, awake) {
                     Verdict::Unknown if now.saturating_sub(since_ms) < STEP_MS => {}
-                    Verdict::Unknown => self.fail(driver),
+                    Verdict::Unknown => self.fail(driver, RestartBlocked::NoticeFailed),
                     end @ (Verdict::Agreed | Verdict::RanOut | Verdict::Nobody) => {
                         let is_alone = end == Verdict::Nobody;
-                        let Some(facts) = facts.filter(|_| !is_alone || moment.window.is_some()) else {
-                            return self.fail(driver);
+                        // With nobody there a restart by policy needs a window (`WU-74`), and a request needs none.
+                        let may_be_alone = moment.window.is_some() || self.service.is_some();
+                        let Some(facts) = facts.filter(|_| !is_alone || may_be_alone) else {
+                            return self.fail(driver, RestartBlocked::NoticeFailed);
                         };
                         self.call(driver, patch, moment, (facts.looked_ms, is_alone), asked);
                     }
@@ -402,11 +764,11 @@ impl RestartEngine {
         }
     }
 
-    fn ask(&mut self, driver: &mut dyn AgentDriver, began_ms: u64, times: u8) {
+    fn ask(&mut self, driver: &mut dyn AgentDriver, (began_ms, is_blind): (u64, bool), times: u8) {
         let question = driver.notice_backend().map_or(u64::MAX, |backend| backend.ask());
         // Read here, because writing the note may have taken long since this turn began.
         let since = (driver.mono_clock().now_ms(), driver.awake_ms());
-        self.step = Step::Asking(Asked { question, began_ms, since, times });
+        self.step = Step::Asking(Asked { question, began_ms, since, times, is_blind });
     }
 
     /// The end of step 4, and step 5. **The one place that restarts the machine.** Everything that `Moment` holds was read in
@@ -422,11 +784,13 @@ impl RestartEngine {
     ) {
         let (looked_ms, is_alone) = looked;
         let notes = patch.restart_notes().clone();
-        let asked = RestartNotes { asked_in: moment.need.boot.clone(), ..notes.clone() };
+        let job = self.service.as_ref().map(|service| service.job_id.clone());
+        let request = job.zip(moment.need.boot.clone()).or_else(|| notes.request.clone());
+        let asked = RestartNotes { asked_in: moment.need.boot.clone(), request, ..notes.clone() };
         // `WU-153`, item 3: without the note a crash could restart the machine twice.
         if asked.asked_in.is_none() || !patch.keep_restart_notes(driver, asked) {
             patch.keep_restart_notes(driver, notes);
-            return self.fail(driver);
+            return self.fail(driver, RestartBlocked::NoticeFailed);
         }
         // The age of the look by the clock that counts sleep: what the machine slept since the question comes on top.
         let (awake, (asked_ms, asked_awake_ms)) = (driver.awake_ms(), last.since);
@@ -436,9 +800,9 @@ impl RestartEngine {
             // Writing took long, or the machine slept, and somebody can have signed in meanwhile.
             patch.keep_restart_notes(driver, notes);
             if last.times < MAX_QUESTIONS {
-                self.ask(driver, last.began_ms, last.times + 1);
+                self.ask(driver, (last.began_ms, last.is_blind), last.times + 1);
             } else {
-                self.fail(driver);
+                self.fail(driver, RestartBlocked::NoticeFailed);
             }
             return;
         }
@@ -451,15 +815,20 @@ impl RestartEngine {
             Err(error) => {
                 driver.log().record(LogEvent::Restart { result: "refused", error: Some(error) });
                 patch.keep_restart_notes(driver, notes);
-                self.fail(driver);
+                self.fail(driver, RestartBlocked::RestartRefused);
                 self.was_refused = true;
+                if let Some(service) = &mut self.service {
+                    service.error = Some(error);
+                }
             }
         }
     }
 
     /// Nothing restarts, the notices go, and the next one waits (`WU-158`, `WU-90`).
-    fn fail(&mut self, driver: &mut dyn AgentDriver) {
+    fn fail(&mut self, driver: &mut dyn AgentDriver, why: RestartBlocked) {
         self.step = Step::None;
+        self.lost_by = Some(why);
+        self.note_blocked(why);
         self.notices.lose(driver);
     }
 
@@ -484,7 +853,9 @@ impl RestartEngine {
 
     /// Writes down what has to outlive this process (`WU-80`).
     fn keep(&self, driver: &dyn AgentDriver, patch: &mut PatchEngine) {
-        let Kept { snoozes_used, snooze, lost } = self.notices.kept();
+        // Those of a request belong to it alone, and end with it.
+        let of_policy = self.service.as_ref().map_or(&self.notices, |service| &service.own);
+        let Kept { snoozes_used, snooze, lost } = of_policy.kept();
         let notes = RestartNotes { snoozes_used, snooze, lost, ..patch.restart_notes().clone() };
         if *patch.restart_notes() != notes {
             patch.keep_restart_notes(driver, notes);

@@ -260,6 +260,12 @@ pub enum UpdateProblem {
     InstallUnsupported,
     /// `install_refused`: the device would refuse one of the names (`WU-141`, `WU-145`).
     InstallRefused,
+    /// `restart_unsupported`: the agent of the device does not restart by request (`MT-261`).
+    RestartUnsupported,
+    /// `restart_open`: a request to restart this device is open already.
+    RestartOpen,
+    /// `restart_refused`: the device would refuse it. Its updates say why (`MT-264`).
+    RestartRefused,
 }
 
 /// What is wrong with a request about a rollout of the agent (`MT-193`).
@@ -311,7 +317,10 @@ impl UpdateProblem {
             | Self::NoRoom
             | Self::ExceptionsFull
             | Self::InstallUnsupported
-            | Self::InstallRefused => StatusCode::CONFLICT,
+            | Self::InstallRefused
+            | Self::RestartUnsupported
+            | Self::RestartOpen
+            | Self::RestartRefused => StatusCode::CONFLICT,
         }
     }
 
@@ -325,6 +334,9 @@ impl UpdateProblem {
             Self::ExceptionsFull => "update_exceptions_full",
             Self::InstallUnsupported => "install_unsupported",
             Self::InstallRefused => "install_refused",
+            Self::RestartUnsupported => "restart_unsupported",
+            Self::RestartOpen => "restart_open",
+            Self::RestartRefused => "restart_refused",
         }
     }
 
@@ -338,6 +350,9 @@ impl UpdateProblem {
             Self::ExceptionsFull => "This tenant has too many exceptions already.",
             Self::InstallUnsupported => "The agent on this PC does not install updates by name.",
             Self::InstallRefused => "This PC would refuse one of these updates. Look at its updates again.",
+            Self::RestartUnsupported => "The agent on this PC does not restart it on request.",
+            Self::RestartOpen => "A restart of this PC was asked for already. Cancel it first.",
+            Self::RestartRefused => "This PC would refuse a restart now. Its page says why.",
         }
     }
 }

@@ -14,7 +14,9 @@ use ownrmm_proto::patch::{
     SourceKind, UpdateIdentity, VerifyingSearch, read_outcome, write_outcome,
 };
 
-use super::{RawBoot, number};
+use super::{MAX_INT_U64, RawBoot, number};
+use ownrmm_proto::restart::MAX_RESTARTS_A_DAY;
+
 use crate::clock::RandomSource;
 use crate::os::{Storage, StorageError};
 use crate::store::{StoreError, can_read, open_record, seal_record, write_atomic};
@@ -148,6 +150,11 @@ pub struct RestartNotes {
     pub doubted_in: Option<Id>,
     /// The boot that was seen last.
     pub boot: Option<Id>,
+    /// The request of an operator for which Windows was asked to restart, and in which boot (`WU-177`). Until its end is
+    /// written down.
+    pub request: Option<(Id, Id)>,
+    /// When requests to restart were taken up, by the machine's own clock (`WU-176`).
+    pub taken_ms: Vec<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -219,7 +226,10 @@ impl Journal {
     /// Opens the journal. One that is there and cannot be used is set aside, and then every revision has one attempt
     /// left (`WU-116`). The caller always starts in doubt, whatever this answers (`WU-31`).
     pub fn open(storage: &dyn Storage) -> (Self, Option<StorageError>) {
-        let restart = RestartNotes { in_doubt: true, ..RestartNotes::default() };
+        // Nobody knows how many requests were taken up, so there is room for none (`WU-176`). A time that lies in the future
+        // counts as now.
+        let taken_ms = vec![MAX_INT_U64; usize::from(MAX_RESTARTS_A_DAY)];
+        let restart = RestartNotes { in_doubt: true, taken_ms, ..RestartNotes::default() };
         let damaged = || Self { floor: MAX_INSTALL_TRIES - 1, restart: restart.clone(), ..Self::default() };
         match storage.read_file(PATCH_JOURNAL_PATH, MAX_JOURNAL_BYTES) {
             Ok(raw) => (Self::decode(&raw).unwrap_or_else(damaged), None),
@@ -364,7 +374,8 @@ impl Journal {
 
     /// One member for everything about restarts, and none while there is nothing to say.
     fn encode_restart(&self, members: &mut BTreeMap<String, Value>) {
-        let RestartNotes { snoozes_used, snooze, lost, asked_in, in_doubt, doubted_in, boot } = &self.restart;
+        let RestartNotes { snoozes_used, snooze, lost, asked_in, in_doubt, doubted_in, boot, request, taken_ms } =
+            &self.restart;
         let without_boot = RestartNotes { boot: boot.clone(), ..RestartNotes::default() };
         if self.restart == without_boot && self.booted.is_empty() && self.sign.is_none() {
             return;
@@ -375,7 +386,7 @@ impl Journal {
             let first = [id_or_null(Some(&sign.boot)), Value::Bool(sign.used)];
             Value::Array(first.into_iter().chain(seen).collect())
         });
-        let restart = vec![
+        let mut restart = vec![
             number(u64::from(*snoozes_used)),
             snooze,
             number(u64::from(*lost)),
@@ -386,16 +397,45 @@ impl Journal {
             id_or_null(doubted_in.as_ref()),
             id_or_null(boot.as_ref()),
         ];
+        // Without a request there is no more to say, and an agent from before them reads it.
+        if request.is_some() || !taken_ms.is_empty() {
+            let request = request.as_ref().map(|(job, boot)| vec![id_or_null(Some(job)), id_or_null(Some(boot))]);
+            restart.push(request.map_or(Value::Null, Value::Array));
+            restart.push(Value::Array(taken_ms.iter().map(|at| number(*at)).collect()));
+        }
         members.insert("restart".to_owned(), Value::Array(restart));
     }
 
     fn decode_restart(&mut self, members: &mut BTreeMap<String, Value>) -> Option<()> {
         let Some(restart) = members.remove("restart") else { return Some(()) };
         let Value::Array(row) = restart else { return None };
-        let [used, snooze, lost, asked_in, Value::Bool(in_doubt), Value::Array(booted), sign, doubted_in, boot] =
-            row.as_slice()
+        let [
+            used,
+            snooze,
+            lost,
+            asked_in,
+            Value::Bool(in_doubt),
+            Value::Array(booted),
+            sign,
+            doubted_in,
+            boot,
+            later @ ..,
+        ] = row.as_slice()
         else {
             return None;
+        };
+        // What `P3.2d3` added. A journal of before has neither.
+        let (request, taken_ms) = match later {
+            [] => (None, Vec::new()),
+            [request, Value::Array(taken)] if taken.len() <= usize::from(MAX_RESTARTS_A_DAY) => {
+                let pair = |value: &Value| {
+                    let Value::Array(pair) = value else { return None };
+                    let [job, boot] = pair.as_slice() else { return None };
+                    Some((id(job)?, id(boot)?))
+                };
+                (maybe(request, pair)?, taken.iter().map(uint).collect::<Option<_>>()?)
+            }
+            _ => return None,
         };
         self.restart = RestartNotes {
             snoozes_used: u32::try_from(uint(used)?).ok()?,
@@ -409,6 +449,8 @@ impl Journal {
             in_doubt: *in_doubt,
             doubted_in: maybe(doubted_in, id)?,
             boot: maybe(boot, id)?,
+            request,
+            taken_ms,
         };
         self.booted = booted.iter().map(read_revision).collect::<Option<_>>()?;
         self.sign = maybe(sign, |value| {
@@ -555,6 +597,7 @@ impl Journal {
             in_doubt: self.restart.in_doubt,
             doubted_in: self.restart.doubted_in.take(),
             boot: self.restart.boot.take(),
+            taken_ms: std::mem::take(&mut self.restart.taken_ms),
             ..RestartNotes::default()
         };
         let (installing_in, sign) = (self.installing_in.take(), self.sign.take());

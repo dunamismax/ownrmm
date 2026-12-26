@@ -40,6 +40,7 @@ mod policy_inputs;
 pub mod recovery;
 pub mod releases;
 mod remote_access;
+mod restart_jobs;
 mod roles;
 mod rollout;
 mod rollouts;
@@ -105,7 +106,7 @@ pub use jobs::{
     CancelJobOutcome, ClaimedJobs, ClaimedOffer, DEVICE_MAX_ACTIVE_JOBS, EnqueueRequestOutcome, JOB_OUTPUT_PAGE,
     JOBS_PAGE, Job, JobAckOutcome, JobOutputChunk, JobOutputOutcome, JobRecord, JobResultOutcome, JobState,
     JobStatusOutcome, JobSweepOutcome, JournalIdOutcome, MAX_JOB_AUDIT_PARAMS_BYTES, NewJob, ReconnectWork,
-    StartGrantOutcome, open_job_secret_env, seal_job_secret_env, secret_env_fits_sealed_bound,
+    StartGrantOutcome, TakenRequests, open_job_secret_env, seal_job_secret_env, secret_env_fits_sealed_bound,
     worst_case_result_audit_bytes,
 };
 pub use library::{
@@ -143,6 +144,7 @@ pub use remote_access::{
     ACTIVE_DEVICES_REEVAL_PAGE_MAX, DeviceRemoteAccessObservation, RecordRemoteAccessObservationInput,
     RecordRemoteAccessObservationOutcome, TenantRemoteAccessPolicy, UpdatedTenantRemoteAccessPolicy,
 };
+pub use restart_jobs::NewRestartJob;
 pub use rollout::{
     Answer, Moment, PassedOver, Pc, ROLLOUT_OFFERS, ROLLOUT_WAITING_MAX_MS, RolloutProgram, RolloutTimes, Step, Target,
     TargetState,

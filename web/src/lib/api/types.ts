@@ -2236,7 +2236,7 @@ output_cap_bytes: number,
  */
 expires_in_s: number | null, };
 
-export type JobKind = "script" | "install_updates";
+export type JobKind = "script" | "install_updates" | "restart";
 
 export type JobUpdate = { 
 /**
@@ -2328,6 +2328,10 @@ kind: JobKind,
  * The updates that it installs, and what became of each. `null` for a script.
  */
 updates: Array<JobUpdate> | null, 
+/**
+ * What a request to restart says, and what it came to. `null` for any other kind.
+ */
+restart: JobRestart | null, 
 /**
  * Interpreter, or `null`.
  */
@@ -2475,6 +2479,10 @@ kind: JobKind,
  * The updates that it installs, and what became of each. `null` for a script.
  */
 updates: Array<JobUpdate> | null, 
+/**
+ * What a request to restart says, and what it came to. `null` for any other kind.
+ */
+restart: JobRestart | null, 
 /**
  * Interpreter, or `null`.
  */
@@ -4462,6 +4470,49 @@ export type InstallUpdatesResponse = {
  */
 job: JobSummary, };
 
+export type JobRestart = { 
+/**
+ * What becomes of somebody who is signed in and away: `wait` or `after_notice` (`WU-77`).
+ */
+away_sessions: string, 
+/**
+ * `restarted`, `not_observed` or `not_restarted`. `null` while there is no end. **Only `restarted` says that the PC was
+ * restarted**, and the state of the job never does.
+ */
+result: string | null, 
+/**
+ * Why it was not restarted, or `null`.
+ */
+reason: string | null, 
+/**
+ * What stood in the way last, for `out_of_time`, or `null`.
+ */
+blocked: string | null, 
+/**
+ * Windows' last refusal, or `null`.
+ */
+error: number | null, };
+
+export type RestartDeviceRequest = { 
+/**
+ * Made once for one decision, and sent again unchanged with a repeat (`PR-158`).
+ */
+request_id: string, 
+/**
+ * `wait`, which is what counts if it is left out, or `after_notice` (`WU-77`).
+ */
+away_sessions?: string, 
+/**
+ * How long the request lives: 900 to 86,400 seconds, and 14,400 if it is left out.
+ */
+expires_in_s?: number, };
+
+export type RestartDeviceResponse = { 
+/**
+ * The job.
+ */
+job: JobSummary, };
+
 export type UpdateDecisionWithdrawalResponse = { 
 /**
  * The tenant's `policy_revision` now.
@@ -4676,6 +4727,32 @@ start_ms: number,
  */
 end_ms: number, };
 
+export type RequestedRestartInfo = { 
+/**
+ * `pending`, `noticing`, `snoozed` or `restarting` (`WU-75`).
+ */
+state: string, 
+/**
+ * When the notice or the snooze ends, or `null`.
+ */
+until_ms: number | null, 
+/**
+ * How often somebody asked for more time.
+ */
+snoozes_used: number, 
+/**
+ * What went wrong last, or `null`.
+ */
+problem: string | null, 
+/**
+ * How many people are signed in, or `null` while the PC does not know.
+ */
+signed_in: number | null, 
+/**
+ * How many of them are away.
+ */
+away: number | null, };
+
 export type DeviceUpdatesResponse = { 
 /**
  * The device.
@@ -4689,6 +4766,22 @@ active: boolean,
  * Whether its agent installs updates by name (`MT-195`). No agent that ships does yet.
  */
 can_install: boolean, 
+/**
+ * Whether its agent restarts by request (`MT-260`). No agent that ships does yet.
+ */
+can_restart: boolean, 
+/**
+ * Why a request to restart would be refused now (`MT-261`, item 3), or `null`.
+ */
+restart_refusal: string | null, 
+/**
+ * How many requests the PC would take up, by its last report (`WU-176`), or `null` if it has said nothing of it.
+ */
+restarts_left: number | null, 
+/**
+ * The restart that an operator asked for and that runs now, or `null`.
+ */
+requested_restart: RequestedRestartInfo | null, 
 /**
  * Whether there is a report that this server cannot read. Nothing of it is shown.
  */

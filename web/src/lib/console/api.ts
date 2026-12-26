@@ -90,6 +90,8 @@ import type {
 	PreviewUpdateDecisionRequest,
 	RenameSiteRequest,
 	RequireSignaturesRequest,
+	RestartDeviceRequest,
+	RestartDeviceResponse,
 	SetTerminalPolicyRequest,
 	RuleInfo,
 	RuleInput,
@@ -1658,6 +1660,22 @@ export class ApiClient {
 			body,
 			authenticated: true,
 			submissionKey: `install-updates:${body.request_id}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Asks one PC to restart, with the notice that its policy promises (`MT-261`). It needs no fresh proof (`Q-239`). */
+	restartDevice(
+		tenantId: string,
+		deviceId: string,
+		body: RestartDeviceRequest
+	): Promise<RestartDeviceResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/restart`,
+			body,
+			authenticated: true,
+			submissionKey: `restart-device:${body.request_id}`,
 			tenantScoped: true
 		});
 	}

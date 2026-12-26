@@ -97,9 +97,11 @@ fn report() -> PatchReport {
             until_ms: Some(NOW + 60_000),
             snoozes_used: 2,
             problem: Some(RestartProblem::NoticeFailed),
+            people: None,
         }),
         next_window: Some(PatchWindow { start_ms: NOW + 5, end_ms: NOW + 6 }),
         missed_window: Some(PatchWindow { start_ms: NOW - 6, end_ms: NOW - 5 }),
+        restarts_left: Some(3),
     }
 }
 
@@ -117,6 +119,7 @@ fn smallest() -> PatchReport {
         restart: RestartReport::None,
         next_window: None,
         missed_window: None,
+        restarts_left: None,
         ..report()
     }
 }
@@ -541,6 +544,8 @@ fn pr_192_every_known_member_is_required_or_refuses_null() {
         "until_ms",
         "snoozes_used",
         "problem",
+        "people",
+        "restarts_left",
     ];
     let paths: [&[&str]; 16] = [
         &[],

@@ -20,8 +20,8 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    installs, inventory, jobs, library, operators, policy_api, releases, remote_access, rollouts, rules, setup,
-    signature_withdrawals, signed_mode, signin, signing, signing_rules, sites, stream, tenants, terminal_policy,
+    installs, inventory, jobs, library, operators, policy_api, releases, remote_access, restarts, rollouts, rules,
+    setup, signature_withdrawals, signed_mode, signin, signing, signing_rules, sites, stream, tenants, terminal_policy,
     terminal_route, trust_changes, update_decisions, update_views,
 };
 
@@ -380,6 +380,12 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/updates/install",
             action(Action::DecideUpdate),
             installs::install,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/restart",
+            action(Action::RequestReboot),
+            restarts::restart,
         ),
         route(
             Verb::Get,

@@ -260,6 +260,7 @@ async fn send_result_and_wait_ack(
                 output_sha256: Sha256Hex(output_sha256),
                 check: None,
                 updates: None,
+                restart: None,
             }),
         )
         .await;
@@ -1204,6 +1205,7 @@ fn p14f_restart_catchup_and_from_offset_semantics() {
                         output_sha256: Sha256Hex(old_sha),
                         check: None,
                         updates: None,
+                        restart: None,
                     },
                     aged_ms + 10,
                 )

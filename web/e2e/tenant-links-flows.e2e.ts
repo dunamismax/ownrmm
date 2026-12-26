@@ -67,6 +67,7 @@ const JOB: JobInfo = {
 	state: 'expired',
 	kind: 'script',
 	updates: null,
+	restart: null,
 	interpreter: 'powershell',
 	body_sha256: 'a'.repeat(64),
 	timeout_s: 120,

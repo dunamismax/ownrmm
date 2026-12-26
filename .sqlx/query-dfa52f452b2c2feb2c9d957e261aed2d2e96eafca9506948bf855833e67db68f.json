@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.jobs\n                 (id, tenant_id, device_id, author_operator_id, kind, away_sessions, output_cap_bytes, created_at,\n                  expires_at, request_id, request_fingerprint)\n             VALUES ($1, $2, $3, $4, 'restart', $5, 0,\n                     'epoch'::timestamptz + $6::bigint * interval '1 millisecond',\n                     'epoch'::timestamptz + $7::bigint * interval '1 millisecond', $8, $9)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int8",
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "dfa52f452b2c2feb2c9d957e261aed2d2e96eafca9506948bf855833e67db68f"
+}

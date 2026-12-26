@@ -655,6 +655,7 @@ async function mountConsoleFixtures(page: Page) {
 		state: 'finished',
 		kind: 'script',
 		updates: null,
+		restart: null,
 		interpreter: 'powershell',
 		body_sha256: '1'.repeat(64),
 		timeout_s: 120,

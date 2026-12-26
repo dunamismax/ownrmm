@@ -47,7 +47,7 @@ pub use journal::RestartNotes;
 pub use journal::{MAX_INSTALL_TRIES, MAX_JOURNAL_ENTRIES, PATCH_JOURNAL_PATH};
 pub use plan::{ACTS_ON_POLICY, PolicyInput};
 pub use request::{INSTALLS_BY_NAME, InstallRequest, RequestInput};
-pub use restart_side::{Hold, RestartNeed, RestartView};
+pub use restart_side::{Hold, RestartJudgement, RestartNeed, RestartView};
 pub use work::{
     OpenSlot, PatchInputs, PatchPermission, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawWork, WorkOrder,
     WorkRequest, chosen_entry, lives_on_battery,
@@ -342,6 +342,12 @@ pub trait PatchBackend: fmt::Debug {
     /// Gives this boot a name if it has none (`WU-114`), and then looks as [`Self::start_look`] does. `false` if it cannot.
     fn name_boot(&mut self) -> bool {
         false
+    }
+
+    /// The same in the thread of the caller, without Windows Update, for when that hangs. It reads and writes the registry
+    /// alone, and gives what the boot is called then.
+    fn name_boot_apart(&mut self) -> RawBoot {
+        RawBoot::Unreadable
     }
 
     /// Prepares a download or an install and starts nothing (`WU-117`). A backend that cannot do either, as every
@@ -1704,7 +1710,8 @@ impl PatchEngine {
         self.keep_if_changed(driver, report);
     }
 
-    fn apply_environment(&self, report: &mut PatchReport, env: &RawEnvironment) {
+    fn apply_environment(&mut self, report: &mut PatchReport, env: &RawEnvironment) {
+        self.restart.machine_wants = env.restart_required;
         report.manager = judge_manager(env);
         report.source = judge_source(env);
         // An update of ours that waits for a restart is a need of its own, whatever the machine says of itself.
@@ -1716,15 +1723,24 @@ impl PatchEngine {
             (_, RestartReport::Needed(needed)) if ours => RestartReport::Needed(PatchRestart { cause, ..needed }),
             (None, _) if !ours => RestartReport::Unknown,
             (Some(false), _) if !ours => RestartReport::None,
-            _ => RestartReport::Needed(PatchRestart {
-                state: RestartState::Pending,
-                cause,
-                since: report.collected,
-                until_ms: None,
-                snoozes_used: 0,
-                problem: None,
-            }),
+            _ => RestartReport::Needed(pending(cause, report.collected)),
         };
+        if self.restart.is_requested() {
+            return self.say_request(report);
+        }
+        self.restart.say(&mut report.restart);
+    }
+
+    /// While an operator's request runs, the report speaks of that one (`WU-173`).
+    fn say_request(&self, report: &mut PatchReport) {
+        let since = match report.restart {
+            RestartReport::Needed(needed) if needed.cause == RestartCause::Operator => needed.since,
+            _ => match self.state.report.as_ref().map(|last| last.restart) {
+                Some(RestartReport::Needed(last)) if last.cause == RestartCause::Operator => last.since,
+                _ => report.collected,
+            },
+        };
+        report.restart = RestartReport::Needed(pending(RestartCause::Operator, since));
         self.restart.say(&mut report.restart);
     }
 
@@ -1732,7 +1748,7 @@ impl PatchEngine {
         let missing = report.attempt.as_ref().is_some_and(|attempt| {
             attempt.result == ScanResult::Failed && attempt.hresult.is_some_and(|code| UNAVAILABLE.contains(&code))
         });
-        if self.worker.state() == WorkerState::Stuck || self.look_hangs {
+        if self.is_stuck() || self.look_hangs {
             PatchControl::Held(HeldReason::WuaStuck)
         } else if missing {
             PatchControl::Held(HeldReason::WuaUnavailable)
@@ -1749,16 +1765,21 @@ impl PatchEngine {
 
     /// Fills in what the engine knows and a scan does not.
     fn complete(&self, report: &mut PatchReport, server_now_ms: Option<u64>) {
+        report.restarts_left = self.restart.left();
+        if self.restart.is_requested() {
+            return self.say_request(report);
+        }
+        if let RestartReport::Needed(PatchRestart { cause: RestartCause::Operator, since, .. }) = report.restart {
+            // The request is over. What is left is what the machine wants by itself.
+            report.restart = match self.restart.machine_wants {
+                Some(true) => RestartReport::Needed(pending(RestartCause::Other, since)),
+                Some(false) => RestartReport::None,
+                None => RestartReport::Unknown,
+            };
+        }
         if self.has_own_need() {
             // Known since the last look at the machine, which said nothing of it or took it for somebody else's.
-            let own = |since| PatchRestart {
-                state: RestartState::Pending,
-                cause: RestartCause::Ownrmm,
-                since,
-                until_ms: None,
-                snoozes_used: 0,
-                problem: None,
-            };
+            let own = |since| pending(RestartCause::Ownrmm, since);
             report.restart = match report.restart {
                 RestartReport::Needed(needed) if needed.cause != RestartCause::Other => RestartReport::Needed(needed),
                 RestartReport::Needed(needed) => RestartReport::Needed(own(needed.since)),
@@ -1811,6 +1832,7 @@ impl PatchEngine {
             restart: RestartReport::Unknown,
             next_window: None,
             missed_window: None,
+            restarts_left: None,
         });
         report.collected = collected;
         report.control = self.control(&report);
@@ -2057,6 +2079,19 @@ impl PatchEngine {
             wake = wake.min(send);
         }
         wake
+    }
+}
+
+/// A restart that somebody needs and that has not begun.
+const fn pending(cause: RestartCause, since: Moment) -> PatchRestart {
+    PatchRestart {
+        state: RestartState::Pending,
+        cause,
+        since,
+        until_ms: None,
+        snoozes_used: 0,
+        problem: None,
+        people: None,
     }
 }
 

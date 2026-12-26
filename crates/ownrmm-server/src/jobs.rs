@@ -25,6 +25,7 @@ use ownrmm_db::{
     JobState as DbJobState, LockedRunDevice, NewJob, Role, ScriptVersionRecord, SealedSignature, TenantTx,
     seal_job_secret_env, seal_statement_salt, secret_env_fits_sealed_bound, worst_case_result_audit_bytes,
 };
+use ownrmm_proto::api::JobRestart;
 use ownrmm_proto::api::{
     CancelJobResponse, CreatedJobs, EmptyRequest, Interpreter, JOB_REQUEST_BYTES, JobInfo, JobKind, JobOutputPage,
     JobOutputPiece, JobState, JobSummary, JobUpdate, JobUpdateOutcome, OsFamily, Page, ResolvedParameters,
@@ -41,6 +42,8 @@ use ownrmm_proto::job::{FullOffer, JobOffer, JobRef, Reminder, Script};
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, JOB_LIFE_MS, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
 use ownrmm_proto::patch::UpdateIdentity;
+use ownrmm_proto::policy::AwaySessions;
+use ownrmm_proto::restart::RestartEnd;
 
 use crate::access::{Change, Cleared, Granted};
 use crate::authz::{Action, Condition, Facts};
@@ -113,7 +116,12 @@ pub(crate) fn job_summary(rec: &JobRecord) -> JobSummary {
         request_id: rec.request_id.clone(),
         rule_id: rec.rule.clone(),
         state: map_job_state(rec.state),
-        kind: if rec.updates.is_some() { JobKind::InstallUpdates } else { JobKind::Script },
+        kind: match (&rec.updates, rec.away_sessions) {
+            (Some(_), _) => JobKind::InstallUpdates,
+            (None, Some(_)) => JobKind::Restart,
+            (None, None) => JobKind::Script,
+        },
+        restart: rec.away_sessions.map(|away| job_restart(away, rec.restart_result.as_ref())),
         updates: rec.updates.as_deref().map(|names| job_updates(names, rec.update_results.as_deref())),
         interpreter: rec.interpreter,
         body_sha256: rec.body_sha256.as_ref().map(|hash| hex_encode(hash)),
@@ -128,6 +136,28 @@ pub(crate) fn job_summary(rec: &JobRecord) -> JobSummary {
         output_kept_bytes: rec.output_kept_bytes,
         output_sha256: rec.output_sha256.as_ref().map(|h| hex_encode(h)),
         output_mismatch: rec.output_mismatch,
+    }
+}
+
+/// What a request to restart says, and what the device said came of it (`MT-264`).
+fn job_restart(away: AwaySessions, end: Option<&RestartEnd>) -> JobRestart {
+    let plain = |result: Option<&str>| JobRestart {
+        away_sessions: away.as_str().to_owned(),
+        result: result.map(str::to_owned),
+        reason: None,
+        blocked: None,
+        error: None,
+    };
+    match end {
+        None => plain(None),
+        Some(RestartEnd::Restarted) => plain(Some("restarted")),
+        Some(RestartEnd::NotObserved) => plain(Some("not_observed")),
+        Some(RestartEnd::NotRestarted { reason, blocked, error }) => JobRestart {
+            reason: Some(reason.clone()),
+            blocked: blocked.clone(),
+            error: *error,
+            ..plain(Some("not_restarted"))
+        },
     }
 }
 
@@ -384,8 +414,8 @@ fn fingerprint_ad_hoc_run(
 /// Determines whether a technician could have started `job`: must reference a tenant or global script
 /// version that is approved for technicians (MT-70, MT-88).
 pub(crate) async fn technician_could_start_job(tx: &mut TenantTx, job: &JobRecord) -> Result<bool, ownrmm_db::Error> {
-    // MT-198: whoever may decide about an update may ask for one, a technician too.
-    if job.updates.is_some() {
+    // MT-198, MT-262: whoever may decide about an update may ask for one, and a technician may restart a PC (MT-69).
+    if job.updates.is_some() || job.away_sessions.is_some() {
         return Ok(true);
     }
     if let Some(version_id) = &job.tenant_script_version {
@@ -1135,7 +1165,7 @@ async fn try_cancel(
         match (existing.tenant_script_version, existing.global_script_version) {
             (Some(vid), None) => Some((ScriptLibrary::Tenant, vid)),
             (None, Some(vid)) => Some((ScriptLibrary::Global, vid)),
-            (None, None) if existing.updates.is_some() => None,
+            (None, None) if existing.updates.is_some() || existing.away_sessions.is_some() => None,
             _ => return Err(Refusal::PermissionDenied),
         }
     } else {

@@ -2076,7 +2076,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 160] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 161] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2138,6 +2138,7 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/updates"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/updates"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/updates/install"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/restart"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/update-decisions"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/update-decisions/preview"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/update-decisions"),
@@ -6602,29 +6603,36 @@ mod integration {
                     assert!(p.is_empty() && t.is_empty(), "{path} {who}");
                 }
 
-                // --- Installing by name (`MT-197`). The agent of this device never said that it can, so whoever may ask hears
-                // that, and nothing is made. `tests/installs.rs` has the requests that make a job.
-                {
-                    let path = format!("{T}/devices/{{device_id}}/updates/install");
+                // --- Installing by name (`MT-197`) and restarting (`MT-261`). The agent of this device never said that it can,
+                // so whoever may ask hears that, and nothing is made. `tests/installs.rs` and `tests/restarts.rs` have the
+                // requests that make a job.
+                let named = super::super::update_decisions::update_id(9);
+                let updates = json!([{ "update_id": named.as_str(), "revision": 200 }]);
+                for (last, more, refusal) in [
+                    ("updates/install", Some(("updates", updates)), "install_unsupported"),
+                    ("restart", None, "restart_unsupported"),
+                ] {
+                    let path = format!("{T}/devices/{{device_id}}/{last}");
                     walked_seen.insert((Verb::Post, template(Verb::Post, &path)));
                     let filled =
                         path.replace("{tenant_id}", cast.tenant_a.as_str()).replace("{device_id}", device.as_str());
-                    let named = super::super::update_decisions::update_id(9);
-                    let body = json!({ "request_id": new_id().expect("an id").as_str(),
-                                       "updates": [{ "update_id": named.as_str(), "revision": 200 }] })
-                    .to_string();
+                    let mut body = json!({ "request_id": new_id().expect("an id").as_str() });
+                    if let Some((member, value)) = more {
+                        body[member] = value;
+                    }
+                    let body = body.to_string();
                     assert_eq!(world.call("POST", &filled, None, Some(&body)).await.status, 401);
                     let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
                     let reply = world.call("POST", &filled, Some(&s), Some(&body)).await;
                     match gate_expect(access_of(Verb::Post, &path), m, proof) {
                         GateExpect::Allow => {
                             let heard = super::super::update_decisions::code(&reply);
-                            assert_eq!(heard, (409, "install_unsupported".to_owned()), "{who}");
+                            assert_eq!(heard, (409, refusal.to_owned()), "{who}");
                         }
-                        other => assert_gate_refusal(&reply, other, &format!("install {who}")),
+                        other => assert_gate_refusal(&reply, other, &format!("{last} {who}")),
                     }
                     let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
-                    assert!(p.is_empty() && t.is_empty(), "install {who}");
+                    assert!(p.is_empty() && t.is_empty(), "{last} {who}");
                 }
 
                 // --- Deciding in the tenant: an approval, a hold and a decline, open and locked, and each withdrawn again.
