@@ -10,7 +10,7 @@ use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::install::{InstallAnswer, InstallEnd, InstallReason};
 use ownrmm_proto::job::expired_at;
 use ownrmm_proto::patch::{
-    BlockedReason, OperationKind, PatchDecision, PatchReport, PatchSnapshot, UpdateIdentity, WorkerAction, WorkerState,
+    BlockedReason, OperationKind, PatchReport, PatchSnapshot, UpdateIdentity, WorkerAction, WorkerState,
 };
 
 use super::work::{FRESH_SCAN_MS, PatchPermission, RunningWork};
@@ -74,6 +74,10 @@ struct Machine<'a> {
     interface: Option<InstallReason>,
     waiting_for_restart: &'a BTreeSet<UpdateIdentity>,
     unsettled: &'a BTreeSet<Id>,
+    /// Of these something could not be read (`WU-64`).
+    unreadable: &'a BTreeSet<UpdateIdentity>,
+    replaces: &'a BTreeMap<Id, BTreeSet<Id>>,
+    verified: &'a BTreeSet<Id>,
     restart_first: bool,
     now_ms: u64,
 }
@@ -90,18 +94,15 @@ struct Judged {
 ///
 /// **A signature would be asked for here,** if a request ever needs one: the offer has room for it (`PR-230`, item 5).
 fn judge_request(names: &[UpdateIdentity], input: &RequestInput<'_>, machine: &Machine<'_>) -> Judged {
-    // Until the snapshot keeps it apart (`P3.2d`, `WU-64`), a decision of `held` says that something could not be read:
-    // no policy makes the decisions of a report yet.
     let offered: Option<Vec<Offer<'_>>> = machine.offered.map(|snapshot| {
         let updates = snapshot.updates.iter();
-        updates.map(|update| Offer { update, unreadable: update.decision == PatchDecision::Held }).collect()
+        updates.map(|update| Offer { update, unreadable: machine.unreadable.contains(&update.identity) }).collect()
     });
-    let (replaces, verified) = (BTreeMap::new(), BTreeSet::new());
     let evidence = offered.as_ref().zip(machine.offered).map(|(offered, snapshot)| Evidence {
         offered,
         source: snapshot.source.kind,
-        replaces: &replaces,
-        verified: &verified,
+        replaces: machine.replaces,
+        verified: machine.verified,
         unsettled: machine.unsettled,
         now_ms: Some(machine.now_ms),
     });
@@ -219,7 +220,7 @@ impl PatchEngine {
         let fresh = self.has_fresh_scan(now);
         let mut waiting_for_restart = self.waiting_for_restart.clone();
         waiting_for_restart.extend(self.journal.restart_pending());
-        let unsettled = self.journal.unsettled();
+        let (unsettled, verified) = (self.journal.unsettled(), self.journal.verified());
         let report = self.state.report.as_ref();
         let machine = Machine {
             report,
@@ -227,6 +228,9 @@ impl PatchEngine {
             interface: self.interface_problem(),
             waiting_for_restart: &waiting_for_restart,
             unsettled: &unsettled,
+            unreadable: &self.state.unreadable,
+            replaces: self.journal.replaces(),
+            verified: &verified,
             restart_first: self.restart_only || self.asked.as_ref().is_some_and(|asked| asked.restart_first),
             now_ms: server_now_ms,
         };

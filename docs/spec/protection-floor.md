@@ -182,7 +182,7 @@ The few settings that are not named here are in section 3. One signature covers 
 
 | Step | Takes | Still has to decide |
 | --- | --- | --- |
-| `P3.2d` | PF-27 | Asking both clocks at each check of a window. `P3.2a` has built the question (`ownrmm_policy::windows::open` takes both), and reads every setting of PR-194 into the rules of section 3 |
+| `P3.2d1` | PF-27 | Asking both clocks at each check of a window. `P3.2a` has built the question (`ownrmm_policy::windows::open` takes both), and reads every setting of PR-194 into the rules of section 3 |
 | `P4.6b1` | SI-9, PF-1 | Room in the record for the floor and the exceptions list. A record without them has to stay readable (PF-20) |
 | `P4.7b` | PF-1 to PF-9, PF-14 to PF-21, PF-23 to PF-27 | How the list travels, and a statement together with its policy, with a feature name (PR-122). `Floor::judge` takes plain items, so nothing in the types makes the caller use up a statement before it keeps the new floor: let the new floor out only against the write to the ledger. A new reason in `policy.ack` with the names of PF-3. How the floor is written without rewriting a large record every hour. The report of a value that was raised (PF-5) |
 | `P4.7` | section 1, PF-13, PF-17, PF-22 | An honest server sends a policy that needs a signature only once there is one, and says which PCs still refuse theirs. The tool's commands and what they show: the whole list, with what is added and removed. What the console says before a change that weakens. How it finds the PCs that a statement of their own is for |

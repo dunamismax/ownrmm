@@ -15,6 +15,29 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P3.2d1`)
+
+**2026-12-25 · Tracks P, D, S, W · Closed `P4.6s3 · Send a withdrawal from the tool`.** The `P4.6s` family is closed again, and `P4.6` waits only for `P4.5`.
+
+- `ownrmm-cli signing take-back` writes its file as before, and then sends it with a code from the console. Nobody uploads anything. **If anything goes wrong, the tool says that nothing is known to be stopped, and where the file is** (`SI-110`).
+- **The route without a session takes no more than the upload does** (`MT-210`, `MT-211`): the code stands for the operator's own request, which is judged again under the locks. A sign-out, a lost role, a disabled operator and an archived tenant end it.
+- An independent reader found no critical and 2 major faults. The worse one: a tool that hung up during the commit could have used its code twice. All are corrected, and one sentence in the console was not read again.
+- **Not proven:** nobody has typed a code into the tool on Windows. No migration, no new question.
+- Gate on a Mac with PostgreSQL 18, on `e6391b2` with only this step's files, from a clean build: 2,160 Rust tests passed, 0 failed, 13 ignored; 344 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries, the generated types and the scripts' own tests pass; `web/`: check, lint, 240 tests and build, and 124 browser tests in Chromium. `Deploy:` the server and the console together. **Next:** `P3.2d`; `P4.5` waits for the owner.
+
+## `P3.2d` split and `P3.2d1` closed on 2026-12-25
+
+- [x] **P3.2d1 · Act on the policy** · Track A · Depends on: P3.2b (closed), P3.2c (closed)
+  - Spec: WU-18, WU-50, WU-54, WU-57, WU-63 to WU-71, WU-98, WU-150, WU-151; PF-27; PR-192. In tests and in lab builds only: an agent that ships installs nothing before `P3.2d5`.
+  - [x] The agent enforces the cached approvals and the window while it is disconnected, including through its own restart. While the time is uncertain, it starts no newly approved work. `P3.2d5` proves it again with an agent that ships.
+  - [x] A policy that only observes installs nothing. The agent checks the policy and the window again immediately before an install, never interrupts one when the window closes, and never catches up a missed window.
+  - [x] A `LocalClock` for Windows, checked on Windows 10, 11 and Server 2019 against both changes of clock. In signed-script mode a window counts only by the machine's own clock as well.
+  - [x] The journal keeps the slots that were seen open, what replaces what, which updates were verified, and since when an update could be installed and the windows are what they are. The snapshot marks what could not be read apart from its decision. The report takes `decision`, `eligible_at_ms`, `next_window`, `missed_window` and `unknown_settings` from the policy.
+  - [x] No install by policy starts on battery (Q-127). The agent scans as often as its policy says, which no agent did before.
+  - Evidence: `tests/patch_plan.rs` has 25 tests, and `tests/install_jobs.rs` six through the whole agent, one with a server that lies about the day. On Windows 10 LTSC 21H2, Windows 11 24H2 and Server 2019 the agent's clock agreed with Windows in 35 of 35 comparisons each ([lab matrix, section 33](windows-lab-matrix.md)).
+  - Evidence: gate on a Mac with PostgreSQL 18: 2,313 workspace tests passed, 0 failed, 13 ignored, and 360 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules and the generated types pass. No migration.
+  - **Not proven:** an install by a real policy on Windows, which `P3.2d5` does as a whole; a machine that really lives on its battery, because no lab machine has one.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.2a`)
 
 **2026-12-26 · Tracks O, S · Deployed `ownrmm-server` `e6391b2` with migration `0031`.** It replaced `a347c6d`. The public site did not change.

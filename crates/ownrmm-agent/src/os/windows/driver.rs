@@ -1481,6 +1481,10 @@ impl AgentDriver for WindowsAgentDriver {
         Some(&mut self.updates)
     }
 
+    fn local_clock(&self) -> Box<dyn ownrmm_agent_core::os::LocalClock> {
+        Box::new(super::local_clock::ZoneClock::read())
+    }
+
     /// Only the service can start a process in somebody's session, so only it has this (`WU-85`).
     fn notice_backend(&mut self) -> Option<&mut dyn NoticeBackend> {
         if self.speaks { Some(&mut self.notices) } else { None }

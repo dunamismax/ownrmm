@@ -275,7 +275,9 @@ fn wu_70_nothing_is_caught_up_and_a_missed_window_is_named() {
     assert_eq!(missed(&sunday, &zone, end, start, &none, &seen), Some(slot));
     assert_eq!(missed(&sunday, &zone, end - 1, start, &none, &seen), None);
     assert_eq!(missed(&sunday, &zone, late, start + 1, &none, &seen), None);
-    assert_eq!(missed(&sunday, &zone, late, start, &BTreeSet::from([slot.name]), &seen), None);
+    for (began, expected) in [(start - 1, Some(slot)), (start, None), (end - 1, None), (end, Some(slot))] {
+        assert_eq!(missed(&sunday, &zone, late, start, &BTreeSet::from([began]), &seen), expected);
+    }
     // The latest one is named.
     let two_weeks = late + 7 * DAY;
     assert_eq!(missed(&sunday, &zone, two_weeks, 0, &none, &seen).expect("missed").start_ms, start + 7 * DAY);

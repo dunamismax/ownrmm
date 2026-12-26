@@ -1430,7 +1430,7 @@ Paired with [patching.md](patching.md) (`WU-1` to `WU-118`), which says what eve
   | `manager` | `none`, `source_only`, `elsewhere` or `unknown` (`WU-14`) |
   | `source` | where updates come from now (`WU-98`), in the form below |
   | `automatic_updates` | `held` while the values of `WU-16` are in place, otherwise `left` |
-  | `blocked` | optional: the check of `WU-41` or `WU-45` that stops the next eligible update: `rescan_required`, `clock_uncertain`, `no_window`, `busy`, `restart_first`, `metered`, `journal`, `boot_unknown`, `script_running`, `not_downloaded` or `paused` |
+  | `blocked` | optional: the check of `WU-41` or `WU-45` that stops the next eligible update: `rescan_required`, `clock_uncertain`, `no_window`, `busy`, `restart_first`, `metered`, `journal`, `boot_unknown`, `script_running`, `not_downloaded`, `paused` or `on_battery` |
   | `unknown_settings` | at most 32 names of settings that `WU-54` treats as unknown, ascending, none twice, each a lowercase letter and then at most 63 lowercase letters, digits and underscores. The agent leaves out a name that does not fit and keeps the first 32, so that the report is never lost for it |
   | `attempt` | optional: the latest scan attempt |
   | `snapshot` | optional: the snapshot of `WU-21` |
@@ -1466,7 +1466,7 @@ Paired with [patching.md](patching.md) (`WU-1` to `WU-118`), which says what eve
 
   *`restart`:* `state`, one of `none`, `unknown` (it could not be read), `pending`, `noticing`, `snoozed` and `restarting`; and, only when it is neither `none` nor `unknown`, a required `cause` (`ownrmm`, `operator` or `other`), a required `since` (a moment), an optional `until_ms` (the end of the notice or the snooze, and only while `noticing` or `snoozed`), `snoozes_used` (0 to 20, absent for 0) and an optional `problem` (`session_away`, `notice_failed`, `restart_not_observed`, `restart_refused` or `still_required`). With the cause `other` the state is `pending`.
 
-  *A new name.* The reader refuses a report with a name it does not know, so a name added to any list of this rule after the first release that reports needs a feature of its own (`PR-149`). The last five of `blocked` were added by `P3.1c`, before any.
+  *A new name.* The reader refuses a report with a name it does not know, so a name added to any list of this rule after the first release that reports needs a feature of its own (`PR-149`). The last six of `blocked` were added by `P3.1c` and `P3.2d1`, before any that can say them ships.
 
   *What is not checked.* No order is required between two moments. A device's wall clock can move back between them, and refusing the report would lose what it says.
 

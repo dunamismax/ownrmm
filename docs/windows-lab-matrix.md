@@ -1253,3 +1253,15 @@ A lab build of the agent as the installed service, enrolled at a real `ownrmm-se
 No typed and no printed text was in the agent's log or in the server's (`RT-40`). The lines about a terminal hold its name and a word.
 **Not tried:** a real sleep (`RT-49`), Windows 10 1809 as a client, ARM64, a slow or lossy network, and a terminal beside a real installation of updates (`RT-38`, only with stand-ins).
 All four went back to their clean checkpoint and passed `check-clean`.
+
+## 33. The local clock (`P3.2d1`, 2026-12-25)
+
+A test program of the agent ran as `SYSTEM`. The time zone was set with `tzutil`, and put back. What the agent's `LocalClock` said was compared with .NET on both sides of four changes of clock, 2026-03-29 and 2026-10-25 in Berlin and 2026-04-05 and 2026-10-04 in Sydney, and with the clock on the wall at that moment.
+
+| Zone | Rule | Windows 10 LTSC 21H2 | Windows 11 24H2 | Server 2019 |
+| --- | --- | --- | --- | --- |
+| Berlin, Sydney, India, Newfoundland, UTC | `WU-68` | 25 of 25 the same | 25 of 25 | 25 of 25 |
+| Berlin and Sydney with the automatic summer time turned off | `WU-68` | 10 of 10 the same | 10 of 10 | 10 of 10 |
+| `GetSystemPowerStatus` on a machine without a battery | `WU-151` | `1`, `128` | the same | the same |
+
+**With the automatic summer time turned off, `SystemTimeToTzSpecificLocalTimeEx` still adds the summer hour,** on all three. The first build relied on it and would have opened a window an hour off. With the flag `DynamicDaylightTimeDisabled` the agent now asks `SystemTimeToTzSpecificLocalTime`, which goes by the dates and biases of the zone itself, as Microsoft's page says of the system (S-61). A test on each of the three pins what Windows makes of fixed dates, of no dates and of a standard time with a bias of its own. No machine has a battery, so the other half of `WU-151` was tested with made-up values only.

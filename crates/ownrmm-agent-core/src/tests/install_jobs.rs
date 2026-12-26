@@ -13,14 +13,14 @@ use ownrmm_proto::job::{
 };
 use ownrmm_proto::patch::{PATCH_FEATURE, UpdateIdentity};
 use ownrmm_proto::policy::{
-    DEFENDER_FAMILY, EnforcementMode, LicenceTerms, PolicyLevel, ScalarOverride, UpdateDecision, WINDOWS_UPDATE_FAMILY,
-    WindowsUpdatePolicyDocument,
+    ApprovalLimit, DEFENDER_FAMILY, EnforcementMode, LicenceTerms, MaintenanceWindow, PolicyLevel, ScalarOverride,
+    UpdateDecision, WINDOWS_UPDATE_FAMILY, Weekday, WindowsUpdatePolicyDocument,
 };
 use ownrmm_proto::update::Phase;
 
 use super::journal_and_grant::{IdleAction, make_offer};
 use super::patch::*;
-use super::patch_work::{boot, downloaded, tenant_decides, who};
+use super::patch_work::{allow, boot, downloaded, tenant_decides, who};
 use super::signed_jobs::{DEVICE, HOUR as SERVER_HOUR, Machine, job, unsigned};
 use crate::agent::{AgentLoop, AgentLoopConfig, JobOfferHandler};
 use crate::journal::{JOURNAL_PATH, job_dir_path, job_install_path};
@@ -466,6 +466,123 @@ fn wu_140_signed_script_mode_stops_scripts_and_not_a_request() {
         assert_eq!(pc.machine.spawned(), 0, "nobody signed the script");
         assert_eq!((pc.told(1), pc.installs()), (finished(&["began"]), vec![who(1, 1)]), "lists: {lists}");
     }
+}
+
+/// A policy with a window on these days, from midnight to midnight, and an approval of the first update.
+fn with_window(pc: &mut Pc, mode: EnforcementMode, days: &[Weekday]) -> ServerFrame {
+    let window = MaintenanceWindow::new(days.iter().copied(), 0, 1_440).expect("a window");
+    let document = WindowsUpdatePolicyDocument {
+        enforcement_mode: Some(ScalarOverride::unlocked(mode)),
+        maintenance_windows: Some(ScalarOverride::unlocked(vec![window])),
+        ..WindowsUpdatePolicyDocument::default()
+    };
+    let approve = UpdateDecision::Approve(ApprovalLimit::ThroughRevision(1));
+    pc.policy_of(document, vec![tenant_decides(1, approve, 7)])
+}
+
+#[test]
+fn wu_150_a_policy_from_the_server_works_through_the_whole_agent_and_from_its_cache() {
+    // `Machine` lives on a Thursday.
+    let all = [Weekday::Thursday, Weekday::Friday];
+    for (mode, days, expected) in [
+        (EnforcementMode::Enforce, &all[..], vec![who(1, 1)]),
+        (EnforcementMode::Enforce, &all[1..], vec![]),
+        (EnforcementMode::Observe, &all[..], vec![]),
+    ] {
+        let mut pc = Pc::new(&[1, 2]);
+        let policy = with_window(&mut pc, mode, days);
+        pc.session(vec![policy]);
+        assert_eq!(pc.installs(), expected, "{mode:?} {days:?}");
+        // The next process has the policy from the disk, and nothing for the first time that it is connected.
+        let mut pc = pc.restarted(true);
+        pc.session(Vec::new());
+        assert_eq!(pc.installs(), expected, "{mode:?} {days:?}");
+        let report = pc.machine.agent.patch_engine().report().expect("a report");
+        assert_eq!(report.policy_sha256, pc.machine.agent.store().policy().map(|policy| policy.sha256));
+        assert_eq!(report.next_window.is_some(), mode == EnforcementMode::Enforce);
+    }
+}
+
+#[test]
+fn wu_18_the_agent_scans_as_often_as_its_policy_says() {
+    let mut pc = Pc::new(&[]);
+    let document = WindowsUpdatePolicyDocument {
+        scan_interval_hours: Some(ScalarOverride::unlocked(4)),
+        ..WindowsUpdatePolicyDocument::default()
+    };
+    let policy = pc.policy_of(document, Vec::new());
+    pc.session(vec![policy]);
+    let before = pc.windows.0.lock().expect("machine").started.len();
+    for _ in 0..24 * 60 {
+        pc.machine.driver.clock.advance_both_ms(60_000);
+        pc.machine.agent.tick_patch(&mut pc.machine.driver);
+    }
+    let scans = pc.windows.0.lock().expect("machine").started.len() - before;
+    assert!((5..=6).contains(&scans), "{scans}");
+}
+
+#[test]
+fn wu_54_what_a_person_allows_by_hand_does_not_count_beside_a_policy_that_enforces() {
+    let mut pc = Pc::new(&[1]);
+    pc.machine.driver.patch_permission = Some(allow(&[who(1, 1)], Some(24 * HOUR)));
+    pc.session(Vec::new());
+    assert_eq!(pc.installs(), [], "the policy has no window");
+    let policy = pc.policy(EnforcementMode::Observe, Vec::new());
+    pc.session(vec![policy]);
+    assert_eq!(pc.installs(), [who(1, 1)]);
+}
+
+#[test]
+fn wu_57_an_agent_that_starts_without_a_connection_installs_nothing_from_its_cache() {
+    let mut pc = Pc::new(&[1]);
+    pc.windows.0.lock().expect("machine").machine.busy = Some(true);
+    let policy = with_window(&mut pc, EnforcementMode::Enforce, &[Weekday::Thursday]);
+    pc.session(vec![policy]);
+    pc.windows.0.lock().expect("machine").machine.busy = Some(false);
+    let mut pc = pc.restarted(true);
+    let ticks = |pc: &mut Pc| {
+        for _ in 0..200 {
+            pc.machine.driver.clock.advance_both_ms(10_000);
+            pc.machine.agent.tick_patch(&mut pc.machine.driver);
+        }
+    };
+    ticks(&mut pc);
+    assert_eq!(pc.installs(), []);
+    assert!(pc.machine.agent.store().policy().is_some_and(|policy| policy.windows_update().is_some()));
+    // Once it was connected it goes on alone.
+    pc.windows.0.lock().expect("machine").machine.busy = Some(true);
+    pc.session(Vec::new());
+    pc.windows.0.lock().expect("machine").machine.busy = Some(false);
+    ticks(&mut pc);
+    assert_eq!(pc.installs(), [who(1, 1)]);
+}
+
+#[test]
+fn pf_27_a_server_that_lies_about_the_day_opens_no_window_in_the_mode() {
+    for (machine, expected) in [(Machine::outside(), vec![who(1, 1)]), (Machine::in_mode(), vec![])] {
+        let mut pc = Pc::with(machine, &[1]);
+        let policy = with_window(&mut pc, EnforcementMode::Enforce, &[Weekday::Friday]);
+        pc.machine.lie_ms = 24 * 3_600_000;
+        pc.session(vec![policy]);
+        assert_eq!(pc.installs(), expected);
+    }
+    // In the mode an honest server opens it.
+    let mut pc = Pc::with(Machine::in_mode(), &[1]);
+    let policy = with_window(&mut pc, EnforcementMode::Enforce, &[Weekday::Thursday]);
+    pc.session(vec![policy]);
+    assert_eq!(pc.installs(), [who(1, 1)]);
+}
+
+#[test]
+fn wu_151_an_operators_request_does_not_wait_for_the_mains() {
+    let mut pc = Pc::new(&[1]);
+    pc.windows.0.lock().expect("machine").machine.on_battery = true;
+    let policy = with_window(&mut pc, EnforcementMode::Enforce, &[Weekday::Thursday]);
+    pc.session(vec![policy]);
+    assert_eq!(pc.installs(), []);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![frame]);
+    assert_eq!((pc.told(1), pc.installs()), (finished(&["began"]), vec![who(1, 1)]));
 }
 
 #[test]

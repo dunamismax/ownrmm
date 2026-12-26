@@ -1101,6 +1101,8 @@ pub struct SimulatedDriver {
     pub event_log_reader: Option<MakesEventLogReader>,
     /// What shows a notice to whoever is signed in (`WU-84`).
     pub notices: Option<Box<dyn NoticeBackend + Send>>,
+    /// The time zone: from each instant on, how many minutes the local clock is ahead of UTC. Empty: nobody can tell.
+    pub zone: SimulatedZone,
     /// The terminals of this PC (`RT-29`).
     pub terminals: Option<Box<dyn crate::terminal::TerminalBackend + Send>>,
     /// What [`AgentDriver::lab_notice`] answers.
@@ -1109,6 +1111,16 @@ pub struct SimulatedDriver {
     /// What [`AgentDriver::lab_patch_permission`] answers.
     #[cfg(any(test, feature = "lab-install"))]
     pub patch_permission: Option<crate::patch::PatchPermission>,
+}
+
+/// A time zone, by its changes in ascending order.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SimulatedZone(pub Vec<(u64, i32)>);
+
+impl ownrmm_policy::windows::LocalClock for SimulatedZone {
+    fn offset_minutes(&self, utc_ms: u64) -> Option<i32> {
+        self.0.iter().rev().find(|(from_ms, _)| *from_ms <= utc_ms).map(|(_, minutes)| *minutes)
+    }
 }
 
 impl fmt::Debug for SimulatedDriver {
@@ -1229,6 +1241,7 @@ impl SimulatedDriver {
             machine: None,
             event_log_reader: None,
             notices: None,
+            zone: SimulatedZone(vec![(0, 0)]),
             terminals: None,
             #[cfg(any(test, feature = "lab-install"))]
             notice_order: None,
@@ -1802,6 +1815,10 @@ impl AgentDriver for SimulatedDriver {
 
     fn answer_new_record_request(&mut self, _request_id: &Id, outcome: NewRecordOutcome) {
         self.new_record_answers.push(outcome);
+    }
+
+    fn local_clock(&self) -> Box<dyn ownrmm_policy::windows::LocalClock> {
+        Box::new(self.zone.clone())
     }
 
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {

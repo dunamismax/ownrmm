@@ -16,6 +16,7 @@ pub mod inventory;
 pub mod inventory_net_accounts;
 pub mod inventory_readiness;
 pub mod inventory_software_services;
+mod local_clock;
 pub mod msi;
 mod notice;
 mod notice_window;

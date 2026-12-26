@@ -5,7 +5,7 @@
 //! [`decide`] says for each update that a scan offered whether it may install, and what decided that. The agent acts on
 //! the answer and the server explains it with the same function.
 //!
-//! **Nothing on a PC calls this yet** (`WU-4`). An eligible update still has to pass every check of `WU-41`.
+//! **An agent that ships acts on none of it before `P3.2d5`** (`WU-4`). An eligible update still has to pass every check of `WU-41`.
 
 use std::collections::{BTreeMap, BTreeSet};
 

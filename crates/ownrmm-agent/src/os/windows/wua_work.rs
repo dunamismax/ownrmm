@@ -18,12 +18,14 @@ use std::time::{Duration, Instant};
 use ownrmm_agent_core::clock::{OsRandom, RandomSource};
 use ownrmm_agent_core::patch::{
     PatchEvent, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawWork, WorkOrder, WorkRequest, chosen_entry,
+    lives_on_battery,
 };
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::patch::{OperationKind, UpdateIdentity};
 use windows_sys::Win32::Foundation::{E_NOINTERFACE, E_POINTER, ERROR_CHILD_MUST_BE_VOLATILE, ERROR_SUCCESS};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
+use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegSetValueExW,
@@ -180,6 +182,15 @@ fn read_free_bytes() -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
+/// Whether the machine lives on its battery (`WU-151`). One that cannot be asked is not held back.
+fn read_on_battery() -> bool {
+    // SAFETY: plain data, for which zeroes are a valid value.
+    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // SAFETY: `status` is a valid place for the answer.
+    let is_read = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    is_read && lives_on_battery(status.ACLineStatus, status.BatteryFlag)
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // The operation
 // ---------------------------------------------------------------------------------------------------------
@@ -216,6 +227,7 @@ fn prepare(request: &WorkRequest, abort: &AtomicU64) -> Result<(RawMachine, Prep
         restart_first: installer.flag("RebootRequiredBeforeInstallation"),
         free_bytes: read_free_bytes(),
         metered: if install { None } else { read_metered() },
+        on_battery: read_on_battery(),
         found,
     };
     Ok((machine, Prepared { session, updates }))

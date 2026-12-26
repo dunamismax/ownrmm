@@ -6,6 +6,7 @@
 //! every trait in memory so the entire agent loop and fault-injection suite run on any host without
 //! privilege.
 
+pub use ownrmm_policy::windows::LocalClock;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -896,6 +897,16 @@ pub trait EventLog: fmt::Debug + Send + Sync {
     fn record(&self, event: LogEvent);
 }
 
+/// The local clock of a system that has none to ask.
+#[derive(Debug)]
+struct NoLocalClock;
+
+impl LocalClock for NoLocalClock {
+    fn offset_minutes(&self, _utc_ms: u64) -> Option<i32> {
+        None
+    }
+}
+
 /// Complete operating-system interface required by [`crate::agent::AgentLoop`].
 ///
 /// Every call into the host operating system — clocks, randomness, protected storage, key custody,
@@ -1145,6 +1156,12 @@ pub trait AgentDriver: fmt::Debug {
     /// scanned and nothing reported (`WU-1`).
     fn patch_backend(&mut self) -> Option<&mut dyn PatchBackend> {
         None
+    }
+
+    /// How far the machine's local clock is from UTC, by the time zone that is set now (`WU-68`). Whoever cannot tell has no
+    /// maintenance window.
+    fn local_clock(&self) -> Box<dyn LocalClock> {
+        Box::new(NoLocalClock)
     }
 
     /// What shows a notice to whoever is signed in (`WU-84`). `None` where there is nothing that can.

@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ownrmm_policy::windows::SeenSlots;
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::patch::{
@@ -32,6 +33,14 @@ const LEFT_BY_REQUESTS: usize = 128;
 const MAX_WITH_OBSERVED: usize = MAX_JOURNAL_ENTRIES / 2;
 /// Most updates whose disappearance is followed up: everything one scan can offer, and as many again that are gone.
 const MAX_WATCHED: usize = 2 * super::MAX_SEARCH_UPDATES;
+/// Most relations that are remembered, and most updates that are known to be installed (`WU-150`). One update can name up to
+/// as many as this machine remembers to have been offered, and there is room for two of these beside the others.
+const MAX_RELATIONS: usize = 5_000;
+const MAX_REPLACING: usize = 1_024;
+const MAX_VERIFIED: usize = 256;
+/// Most times at which an install began, and for how long they are kept: as long as a missed window is looked for (`WU-70`).
+const MAX_BEGAN: usize = 256;
+const BEGAN_FOR_MS: u64 = 17 * 86_400_000;
 /// Most installs of one revision that the policy starts (`WU-36`).
 pub const MAX_INSTALL_TRIES: u8 = 3;
 
@@ -83,6 +92,19 @@ pub(super) struct Tries {
     pub redone_slot: Option<u64>,
 }
 
+/// What the policy's part of the agent remembers (`WU-150`). Each member is left out of the file while it is empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Notes {
+    /// The slots that were seen open (`WU-69`).
+    pub seen: SeenSlots,
+    /// When an install began, whoever wanted it, by the server's time (`WU-70`).
+    pub began: BTreeSet<u64>,
+    /// Since when some update could have been installed, without a break, by the server's time (`WU-70`).
+    pub ready_since_ms: Option<u64>,
+    /// The windows of the policy, as a hash, and since when they are these.
+    pub windows: Option<(Sha256Hex, u64)>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Journal {
     entries: BTreeMap<Id, Entry>,
@@ -99,6 +121,13 @@ pub(super) struct Journal {
     /// What a revision without an entry in `tries` has used up. Above 0 only after a journal was damaged.
     floor: u8,
     next_order: u64,
+    pub notes: Notes,
+    /// What each update replaces, by identifier, as far as this machine was offered both (`WU-50`).
+    replaces: BTreeMap<Id, BTreeSet<Id>>,
+    /// When each row of `replaces` last changed. Older ones have smaller numbers.
+    learned: BTreeMap<Id, u64>,
+    /// The updates whose install was verified here and that replace something. Older ones have smaller numbers.
+    verified: BTreeMap<UpdateIdentity, u64>,
 }
 
 fn uint(value: &Value) -> Option<u64> {
@@ -204,7 +233,71 @@ impl Journal {
             });
             members.insert("old_approvals".to_owned(), Value::Array(rows.collect()));
         }
+        self.encode_notes(&mut members);
         seal_record(KIND_PATCH_JOURNAL, &json::to_canonical(&Value::Object(members)), MAX_JOURNAL_BYTES)
+    }
+
+    /// The members of `WU-150`. An older agent reads past them, and one that is empty is not written.
+    fn encode_notes(&self, members: &mut BTreeMap<String, Value>) {
+        let mut put = |name: &str, value: Vec<Value>| {
+            if !value.is_empty() {
+                members.insert(name.to_owned(), Value::Array(value));
+            }
+        };
+        let text = |id: &Id| Value::Str(id.as_str().to_owned());
+        let Notes { seen, began, ready_since_ms, windows } = &self.notes;
+        put("seen_slots", seen.pairs().map(|(name, at)| Value::Array(vec![number(name), number(at)])).collect());
+        put("installs_began", began.iter().map(|at| number(*at)).collect());
+        put("ready_since", ready_since_ms.iter().map(|at| number(*at)).collect());
+        let windows = windows.iter().flat_map(|(hash, since)| [Value::Str(hash.to_string()), number(*since)]);
+        put("windows", windows.collect());
+        let relations = self.replaces.iter().map(|(newer, older)| {
+            let order = self.learned.get(newer).copied().unwrap_or(0);
+            Value::Array(vec![text(newer), Value::Array(older.iter().map(text).collect()), number(order)])
+        });
+        put("replaces", relations.collect());
+        let verified = self.verified.iter().map(|(identity, order)| {
+            Value::Array(vec![text(identity.update_id()), number(u64::from(identity.revision())), number(*order)])
+        });
+        put("verified", verified.collect());
+    }
+
+    fn decode_notes(&mut self, members: &mut BTreeMap<String, Value>) -> Option<()> {
+        let mut take = |name: &str| match members.remove(name) {
+            None => Some(Vec::new()),
+            Some(Value::Array(rows)) => Some(rows),
+            Some(_) => None,
+        };
+        let pair = |value: &Value| {
+            let Value::Array(pair) = value else { return None };
+            let [name, at] = pair.as_slice() else { return None };
+            Some((uint(name)?, uint(at)?))
+        };
+        self.notes.seen = SeenSlots::from_pairs(take("seen_slots")?.iter().map(pair).collect::<Option<Vec<_>>>()?);
+        self.notes.began = take("installs_began")?.iter().map(uint).collect::<Option<_>>()?;
+        self.notes.ready_since_ms = match take("ready_since")?.as_slice() {
+            [] => None,
+            [at] => Some(uint(at)?),
+            _ => return None,
+        };
+        self.notes.windows = match take("windows")?.as_slice() {
+            [] => None,
+            [Value::Str(hash), since] => Some((Sha256Hex::parse(hash).ok()?, uint(since)?)),
+            _ => return None,
+        };
+        for row in take("replaces")? {
+            let Value::Array(row) = row else { return None };
+            let [newer, Value::Array(older), order] = row.as_slice() else { return None };
+            self.replaces.insert(id(newer)?, older.iter().map(id).collect::<Option<_>>()?);
+            self.learned.insert(id(newer)?, uint(order)?);
+        }
+        let verified = |value: &Value| {
+            let Value::Array(row) = value else { return None };
+            let [update_id, revision, order] = row.as_slice() else { return None };
+            Some((UpdateIdentity::new(id(update_id)?, u32::try_from(uint(revision)?).ok()?).ok()?, uint(order)?))
+        };
+        self.verified = take("verified")?.iter().map(verified).collect::<Option<_>>()?;
+        Some(())
     }
 
     fn decode(raw: &[u8]) -> Option<Self> {
@@ -276,7 +369,7 @@ impl Journal {
             let identity = UpdateIdentity::new(id(update_id)?, u32::try_from(uint(revision)?).ok()?).ok()?;
             watched.insert(identity, PatchSource { kind: SourceKind::parse(kind)?, service_id: maybe(service, id)? });
         }
-        Some(Self {
+        let mut journal = Self {
             entries,
             tries,
             old_approvals,
@@ -284,7 +377,10 @@ impl Journal {
             installing_in: maybe(members.get("installing_in")?, id)?,
             floor: small(members.get("floor")?)?,
             next_order: uint(members.get("next_order")?)?,
-        })
+            ..Self::default()
+        };
+        journal.decode_notes(&mut members)?;
+        Some(journal)
     }
 
     /// Forgets the device this agent was. What belongs to the machine stays (`WU-116`).
@@ -369,6 +465,121 @@ impl Journal {
         self.entries.values().filter(is_open).map(|entry| entry.outcome.identity.update_id().clone()).collect()
     }
 
+    /// What each update replaces, as far as it is remembered (`WU-50`).
+    pub const fn replaces(&self) -> &BTreeMap<Id, BTreeSet<Id>> {
+        &self.replaces
+    }
+
+    /// The updates whose install was verified here, and that still count (`WU-50`).
+    pub fn verified(&self) -> BTreeSet<Id> {
+        self.verified.keys().map(|identity| identity.update_id().clone()).collect()
+    }
+
+    fn note_verified(&mut self, identity: &UpdateIdentity) {
+        self.next_order = self.next_order.saturating_add(1);
+        self.verified.insert(identity.clone(), self.next_order);
+    }
+
+    /// The revisions that count as verified, and everything that they stand for.
+    pub fn verified_and_replaced(&self) -> (Vec<UpdateIdentity>, BTreeSet<Id>) {
+        (self.verified.keys().cloned().collect(), self.reached_from(&self.verified()))
+    }
+
+    /// Everything that these replace, directly or through others.
+    fn reached_from(&self, newer: &BTreeSet<Id>) -> BTreeSet<Id> {
+        let mut reached = BTreeSet::new();
+        let mut open: Vec<&Id> = newer.iter().collect();
+        while let Some(newer) = open.pop() {
+            for older in self.replaces.get(newer).into_iter().flatten() {
+                if reached.insert(older.clone()) {
+                    open.push(older);
+                }
+            }
+        }
+        reached
+    }
+
+    /// Learns what a search says about what replaces what (`WU-50`). `offered` are the updates that it returned as missing,
+    /// so none of them counts as verified any more, and neither do those that are `gone`. `true` if anything changed.
+    ///
+    /// **Nothing is forgotten because a search does not name it:** updates may be paused, or a server may offer nothing for a
+    /// moment.
+    pub fn learn(&mut self, offered: &BTreeMap<Id, BTreeSet<Id>>, gone: &BTreeSet<UpdateIdentity>) -> bool {
+        let before = (self.replaces.clone(), self.verified.clone());
+        for (newer, older) in offered.iter().filter(|(_, older)| !older.is_empty()) {
+            let row = self.replaces.entry(newer.clone()).or_default();
+            if !older.is_subset(row) {
+                row.extend(older.iter().cloned());
+                self.next_order = self.next_order.saturating_add(1);
+                self.learned.insert(newer.clone(), self.next_order);
+            }
+        }
+        self.verified.retain(|identity, _| !offered.contains_key(identity.update_id()) && !gone.contains(identity));
+
+        let standing: BTreeSet<Id> = offered.keys().cloned().chain(self.unsettled()).collect();
+        self.forget_what_is_covered(&standing);
+        self.make_room(&standing);
+        let (replaces, learned) = (&self.replaces, &mut self.learned);
+        // One that replaces nothing stands for nothing.
+        self.verified.retain(|identity, _| replaces.contains_key(identity.update_id()));
+        learned.retain(|newer, _| replaces.contains_key(newer));
+        before != (self.replaces.clone(), self.verified.clone())
+    }
+
+    /// Forgets the row of an update when everybody who replaces it names all that it replaces as well: each definition of
+    /// Defender names every earlier one. The row of one that stands for itself is needed, unless it is verified and one that
+    /// covers it is too.
+    fn forget_what_is_covered(&mut self, standing: &BTreeSet<Id>) {
+        let verified = self.verified();
+        let is_covered = |(update, older): &(&Id, &BTreeSet<Id>)| {
+            let mut namers = self.replaces.iter().filter(|(_, olds)| olds.contains(*update)).peekable();
+            let is_needed = namers.peek().is_none() || standing.contains(*update);
+            let mut by_verified = !verified.contains(*update);
+            !is_needed
+                && namers.all(|(newer, olds)| {
+                    by_verified |= verified.contains(newer);
+                    older.is_subset(olds)
+                })
+                && by_verified
+        };
+        let covered: Vec<Id> = self.replaces.iter().filter(is_covered).map(|(update, _)| update.clone()).collect();
+        for update in covered {
+            self.replaces.remove(&update);
+        }
+    }
+
+    /// Lets rows go while there are more than there is room for: the oldest first, and those that a verified, an open
+    /// or an offered update needs after all others.
+    fn make_room(&mut self, standing: &BTreeSet<Id>) {
+        let mut left: usize = self.replaces.values().map(BTreeSet::len).sum();
+        if left > MAX_RELATIONS || self.replaces.len() > MAX_REPLACING {
+            let mut needed: BTreeSet<Id> = standing.iter().cloned().chain(self.verified()).collect();
+            needed.extend(self.reached_from(&needed));
+            let age = |newer: &Id| (needed.contains(newer), self.learned.get(newer).copied().unwrap_or(0));
+            let mut rows: Vec<Id> = self.replaces.keys().cloned().collect();
+            rows.sort_by_key(age);
+            for newer in rows {
+                if left <= MAX_RELATIONS && self.replaces.len() <= MAX_REPLACING {
+                    break;
+                }
+                left -= self.replaces.remove(&newer).map_or(0, |older| older.len());
+            }
+        }
+        while self.verified.len() > MAX_VERIFIED {
+            let oldest = self.verified.iter().min_by_key(|(_, order)| **order).map(|(identity, _)| identity.clone());
+            let _ = oldest.and_then(|identity| self.verified.remove(&identity));
+        }
+    }
+
+    /// An install begins now. Those that are too old to matter go (`WU-70`).
+    pub fn install_began(&mut self, at_ms: u64) {
+        self.notes.began.retain(|began| began.saturating_add(BEGAN_FOR_MS) >= at_ms);
+        self.notes.began.insert(at_ms);
+        while self.notes.began.len() > MAX_BEGAN {
+            self.notes.began.pop_first();
+        }
+    }
+
     /// The updates whose disappearance from the offer is to be followed up (`WU-34`).
     pub const fn watched(&self) -> &Watched {
         &self.watched
@@ -398,6 +609,9 @@ impl Journal {
             return false;
         }
         self.next_order = self.next_order.saturating_add(1);
+        if outcome.state == OutcomeState::Verified {
+            self.note_verified(&outcome.identity);
+        }
         let entry = Entry {
             outcome,
             boot: None,
@@ -554,7 +768,7 @@ impl Journal {
         now: ownrmm_proto::patch::Moment,
     ) -> bool {
         let still_running = self.installing_in.is_some();
-        let (mut changed, mut worked) = (false, false);
+        let (mut changed, mut worked, mut verified) = (false, false, false);
         for entry in self.entries.values_mut() {
             if entry.outcome.identity != *identity || !entry.can_be_checked() {
                 continue;
@@ -584,6 +798,7 @@ impl Journal {
             if next != entry.outcome.state {
                 entry.set(next, now);
                 changed = true;
+                verified |= next == OutcomeState::Verified;
                 worked |= next == OutcomeState::Verified && !entry.was_observed();
                 if entry.crossed {
                     // The boot that is named there is over. If nothing names this one (`WU-114`), no boot can end the
@@ -592,6 +807,9 @@ impl Journal {
                     entry.crossed = present.is_none();
                 }
             }
+        }
+        if verified {
+            self.note_verified(identity);
         }
         if worked {
             // It worked. If somebody removes it and it is offered again, that is a new beginning (`WU-36`).
@@ -720,6 +938,15 @@ mod tests {
         let unsettled = (0..MAX_WATCHED + 1).map(|n| (identity(n), source.clone())).collect();
         journal.watch(&BTreeSet::new(), &source, unsettled);
         assert_eq!((journal.old_approvals.len(), journal.watched.len()), (MAX_FAILED, MAX_WATCHED));
+        journal.notes.seen = SeenSlots::from_pairs((0..200).map(|n| (latest - n, latest)));
+        journal.notes.began = (0..256).map(|n| latest - n).collect();
+        journal.notes.ready_since_ms = Some(latest);
+        journal.notes.windows = Some((Sha256Hex([0xff; 32]), latest));
+        for n in 0..MAX_RELATIONS {
+            journal.replaces.entry(id_of(n % MAX_REPLACING)).or_default().insert(id_of(10_000 + n));
+        }
+        journal.learned = (0..MAX_REPLACING).map(|n| (id_of(n), latest)).collect();
+        journal.verified = (0..MAX_VERIFIED).map(|n| (identity(n), latest)).collect();
         assert_eq!(journal.save(driver.storage(), driver.rng()), Ok(()));
         assert_eq!(Journal::open(driver.storage()).0, journal);
 
@@ -732,6 +959,146 @@ mod tests {
         journal.entries.clear();
         journal.forget_tries(|offered| *offered == identity(5));
         assert_eq!(journal.old_approvals.keys().collect::<Vec<_>>(), [&identity(5)]);
+    }
+
+    /// What a search found: each update with those that it replaces.
+    fn search(rows: &[(usize, &[usize])]) -> BTreeMap<Id, BTreeSet<Id>> {
+        rows.iter().map(|(newer, older)| (id_of(*newer), older.iter().map(|n| id_of(*n)).collect())).collect()
+    }
+
+    fn revision(n: usize) -> UpdateIdentity {
+        UpdateIdentity::new(id_of(n), 1).expect("a name")
+    }
+
+    #[test]
+    fn wu_150_nothing_is_forgotten_because_a_search_does_not_name_it() {
+        let (mut journal, none) = (Journal::default(), BTreeSet::new());
+        assert!(journal.learn(&search(&[(1, &[]), (2, &[1]), (3, &[2])]), &none));
+        journal.note_verified(&revision(3));
+        for offered in [&[][..], &[(1, &[][..])], &[(7, &[])]] {
+            assert!(!journal.learn(&search(offered), &none), "nothing new, nothing to write");
+        }
+        assert_eq!(journal.replaces(), &search(&[(2, &[1]), (3, &[2])]));
+        assert_eq!(journal.verified_and_replaced(), (vec![revision(3)], BTreeSet::from([id_of(1), id_of(2)])));
+        // One that is offered again is not there, also after it has gone from the offer.
+        assert!(journal.learn(&search(&[(3, &[2])]), &none));
+        assert!(!journal.learn(&search(&[(1, &[])]), &none));
+        assert!(journal.verified().is_empty());
+        // Neither is one that is no longer among what is installed.
+        journal.note_verified(&revision(3));
+        assert!(!journal.learn(&search(&[]), &BTreeSet::from([revision(4)])));
+        assert!(journal.learn(&search(&[]), &BTreeSet::from([revision(3)])));
+        assert!(journal.verified().is_empty());
+        // One that replaces nothing is not kept.
+        journal.note_verified(&revision(1));
+        assert!(journal.learn(&search(&[]), &none));
+        assert!(journal.verified().is_empty());
+    }
+
+    #[test]
+    fn wu_150_a_new_definition_every_day_for_years_crowds_nothing_out() {
+        let (mut journal, none) = (Journal::default(), BTreeSet::new());
+        journal.learn(&search(&[(1, &[]), (3, &[1])]), &none);
+        journal.note_verified(&revision(3));
+        // Each names every earlier one, is installed by Windows, and is gone from the offer the next day.
+        for day in 0..1_500 {
+            let earlier: Vec<usize> = (10_000..10_000 + day).collect();
+            journal.learn(&search(&[(1, &[]), (10_000 + day, &earlier)]), &none);
+            journal.note_verified(&revision(10_000 + day));
+        }
+        journal.learn(&search(&[(1, &[])]), &none);
+        assert_eq!(journal.replaces().len(), 2, "the newest definition stands for all of them");
+        assert_eq!(journal.verified(), BTreeSet::from([id_of(3), id_of(11_499)]));
+        assert_eq!(journal.reached_from(&BTreeSet::from([id_of(3)])), BTreeSet::from([id_of(1)]));
+    }
+
+    #[test]
+    fn wu_150_a_row_that_somebody_needs_is_not_covered() {
+        let (rows, none) = ([(2, &[1][..]), (3, &[1, 2])], BTreeSet::new());
+        // Nobody needs the second: the third names all that it replaces.
+        let mut journal = Journal::default();
+        journal.learn(&search(&rows), &none);
+        assert_eq!(journal.replaces().len(), 2, "both are on offer");
+        journal.learn(&search(&[]), &none);
+        assert_eq!(journal.replaces(), &search(&rows[1..]));
+        // The second is there, and the third is not.
+        let mut journal = Journal::default();
+        journal.learn(&search(&rows), &none);
+        journal.note_verified(&revision(2));
+        journal.learn(&search(&[]), &none);
+        assert_eq!((journal.replaces().len(), journal.verified()), (2, BTreeSet::from([id_of(2)])));
+        // The fourth names the second alone, and reaches the first through it.
+        let mut journal = Journal::default();
+        journal.learn(&search(&[rows[0], rows[1], (4, &[2])]), &none);
+        journal.learn(&search(&[]), &none);
+        assert_eq!(journal.replaces().len(), 3);
+        // Two that replace each other cover nobody, and nobody looks for ever.
+        let mut journal = Journal::default();
+        journal.learn(&search(&[(7, &[8]), (8, &[7])]), &none);
+        journal.learn(&search(&[]), &none);
+        assert_eq!((journal.replaces().len(), journal.reached_from(&BTreeSet::from([id_of(7)])).len()), (2, 2));
+    }
+
+    #[test]
+    fn wu_150_when_there_is_no_room_the_oldest_that_nobody_needs_goes_first() {
+        let (mut journal, none) = (Journal::default(), BTreeSet::new());
+        journal.learn(&search(&[(3, &[2]), (2, &[1])]), &none);
+        journal.note_verified(&revision(3));
+        let many = |from: usize, count: usize| -> BTreeSet<Id> { (from..from + count).map(id_of).collect() };
+        for (newer, from) in [(50_000, 10_000), (50_001, 20_000), (50_002, 30_000)] {
+            journal.learn(&BTreeMap::from([(id_of(newer), many(from, 2_000))]), &none);
+        }
+        let kept: Vec<_> = journal.replaces().keys().cloned().collect();
+        assert_eq!(kept, [id_of(2), id_of(3), id_of(50_001), id_of(50_002)]);
+
+        let mut journal = Journal::default();
+        let rows = (0..MAX_REPLACING + 5).map(|n| (id_of(1_000 + n), BTreeSet::from([id_of(90_000 + n)])));
+        for row in rows {
+            journal.learn(&BTreeMap::from([row]), &none);
+        }
+        assert_eq!(journal.replaces().len(), MAX_REPLACING);
+        assert!(!journal.replaces().contains_key(&id_of(1_004)) && journal.replaces().contains_key(&id_of(1_005)));
+
+        let mut journal = Journal::default();
+        for n in 0..MAX_VERIFIED + 3 {
+            journal.learn(&search(&[(1_000 + n, &[90_000 + n])]), &none);
+            journal.note_verified(&revision(1_000 + n));
+        }
+        journal.learn(&search(&[]), &none);
+        assert_eq!(journal.verified().len(), MAX_VERIFIED);
+        assert!(!journal.verified().contains(&id_of(1_002)) && journal.verified().contains(&id_of(1_003)));
+    }
+
+    #[test]
+    fn wu_150_what_somebody_else_installed_counts_as_verified_and_old_installs_go() {
+        let mut journal = Journal::default();
+        let at = Moment { at_ms: 1, time_source: InventoryTimeSource::ServerEstimate };
+        let observed = |n, state| PatchOutcome {
+            outcome_id: id_of(n),
+            operation: OutcomeOperation::Observed,
+            identity: UpdateIdentity::new(id_of(n), 1).expect("a name"),
+            state,
+            started: at,
+            changed: at,
+            licence_accepted: false,
+            hresult: None,
+            policy_sha256: None,
+        };
+        assert!(journal.observe(observed(1, OutcomeState::Verified)));
+        assert!(journal.observe(observed(2, OutcomeState::RestartPending)));
+        assert_eq!(journal.verified(), BTreeSet::from([id_of(1)]));
+
+        let day = 86_400_000;
+        for at in [100 * day, 110 * day, 117 * day] {
+            journal.install_began(at);
+        }
+        assert_eq!(journal.notes.began.len(), 3, "seventeen days");
+        journal.install_began(118 * day);
+        assert_eq!(journal.notes.began, BTreeSet::from([110 * day, 117 * day, 118 * day]));
+        for n in 0..1_000 {
+            journal.install_began(118 * day + n);
+        }
+        assert_eq!(journal.notes.began.len(), MAX_BEGAN);
     }
 
     #[test]

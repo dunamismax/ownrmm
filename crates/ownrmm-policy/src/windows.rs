@@ -185,20 +185,21 @@ pub fn next(windows: &[MaintenanceWindow], clock: &dyn LocalClock, now_ms: u64, 
 }
 
 /// The latest slot that passed unused (`WU-70`). From `since_ms` on some update was eligible without a break and the
-/// windows were these, so a slot that began earlier does not count. `used` has the names of the slots in which an install
-/// began, of whatever update.
+/// windows were these, so a slot that began earlier does not count. `began` has the times at which an install began, of
+/// whatever update. Every slot that was open then was used.
 #[must_use]
 pub fn missed(
     windows: &[MaintenanceWindow],
     clock: &dyn LocalClock,
     now_ms: u64,
     since_ms: u64,
-    used: &BTreeSet<u64>,
+    began: &BTreeSet<u64>,
     seen: &SeenSlots,
 ) -> Option<Slot> {
     let today = local_day(clock, now_ms)?;
     slots(windows, clock, today - LOOK_DAYS, today + NEAR_DAYS).into_iter().rfind(|slot| {
-        slot.end_ms <= now_ms && slot.start_ms >= since_ms && !used.contains(&slot.name) && !seen.used_elsewhere(slot)
+        let is_used = began.range(slot.start_ms..slot.end_ms).next().is_some();
+        slot.end_ms <= now_ms && slot.start_ms >= since_ms && !is_used && !seen.used_elsewhere(slot)
     })
 }
 

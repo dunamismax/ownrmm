@@ -10,6 +10,7 @@
 //! read never makes a machine look better than it is (`WU-37`).
 
 pub(crate) mod journal;
+mod plan;
 mod request;
 mod work;
 
@@ -42,10 +43,11 @@ use journal::{Journal, Watched};
 use work::{INHERITED_LOOK_MS, INHERITED_SCAN_MS, Rest, RunningWork};
 
 pub use journal::{MAX_INSTALL_TRIES, MAX_JOURNAL_ENTRIES, PATCH_JOURNAL_PATH};
+pub use plan::{ACTS_ON_POLICY, PolicyInput};
 pub use request::{INSTALLS_BY_NAME, InstallRequest, RequestInput};
 pub use work::{
     OpenSlot, PatchInputs, PatchPermission, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawWork, WorkOrder,
-    WorkRequest, chosen_entry,
+    WorkRequest, chosen_entry, lives_on_battery,
 };
 
 /// The record of the report and the evidence (`WU-116`). The journal is another one.
@@ -280,6 +282,9 @@ pub struct ScanRequest {
     pub checks: Vec<UpdateIdentity>,
     /// The updates that earlier complete scans offered. If one is gone, somebody may have installed it (`WU-34`).
     pub watched: BTreeSet<UpdateIdentity>,
+    /// What an installed update has replaced, as far as the agent knows. If one of these is on offer, that one may have been
+    /// removed (`WU-50`).
+    pub replaced: BTreeSet<Id>,
 }
 
 impl ScanRequest {
@@ -289,7 +294,8 @@ impl ScanRequest {
         let offered: BTreeSet<_> = search.updates.iter().filter_map(identity).collect();
         // A search that is not whole denies nothing.
         let gone = is_whole(search) && !self.watched.is_subset(&offered);
-        gone || checks.iter().any(|(_, answer)| answer.returned == 0)
+        let is_back = offered.iter().any(|identity| self.replaced.contains(identity.update_id()));
+        gone || is_back || checks.iter().any(|(_, answer)| answer.returned == 0)
     }
 }
 
@@ -673,30 +679,6 @@ impl<'a> Merged<'a> {
     }
 }
 
-/// What the built-in policy makes of an update that nothing rules out, for an agent that has no policy of this family
-/// (`WU-63`).
-const fn built_in_decision(optional: bool, classification: Classification) -> PatchDecision {
-    let wanted = matches!(
-        classification,
-        Classification::CriticalUpdates
-            | Classification::SecurityUpdates
-            | Classification::UpdateRollups
-            | Classification::Updates
-            | Classification::ServicePacks
-    );
-    if optional || !wanted { PatchDecision::Excluded } else { PatchDecision::AwaitingApproval }
-}
-
-const fn decide_without_policy(update: &Merged<'_>, classification: Classification, unmatched: bool) -> PatchDecision {
-    if update.beta || matches!(classification, Classification::Upgrades | Classification::Unknown) {
-        PatchDecision::Excluded
-    } else if unmatched || update.unreadable {
-        PatchDecision::Held
-    } else {
-        built_in_decision(update.optional, classification)
-    }
-}
-
 /// Cuts a list to `keep` updates, those that are not optional first (`WU-22`).
 fn cut(updates: &mut Vec<OfferedUpdate>, keep: usize) {
     if updates.len() > keep {
@@ -718,11 +700,20 @@ struct PatchState {
     report: Option<PatchReport>,
     scans: u64,
     seen: BTreeMap<SeenKey, Seen>,
+    /// The updates of the report's snapshot of which something could not be read (`WU-64`).
+    unreadable: BTreeSet<UpdateIdentity>,
 }
 
 impl Default for PatchState {
     fn default() -> Self {
-        Self { next_sequence: 1, confirmed: true, report: None, scans: 0, seen: BTreeMap::new() }
+        Self {
+            next_sequence: 1,
+            confirmed: true,
+            report: None,
+            scans: 0,
+            seen: BTreeMap::new(),
+            unreadable: BTreeSet::new(),
+        }
     }
 }
 
@@ -751,6 +742,12 @@ impl PatchState {
             ])
         });
         members.insert("seen".to_owned(), Value::Array(seen.collect()));
+        let unreadable = self.unreadable.iter().map(|identity| {
+            let update_id = Value::Str(identity.update_id().as_str().to_owned());
+            Value::Array(vec![update_id, number(u64::from(identity.revision()))])
+        });
+        // Also when it is empty: a record without it is from an agent that did not know the mark.
+        members.insert("unreadable".to_owned(), Value::Array(unreadable.collect()));
         seal_record(KIND_PATCH_STATE, &json::to_canonical(&Value::Object(members)), MAX_STATE_BYTES)
     }
 
@@ -780,12 +777,32 @@ impl PatchState {
             let key = SeenKey { identity, kind: SourceKind::parse(kind)?, service_id };
             seen.insert(key, Seen { first_ms, scan: uint(scan)? });
         }
+        let report = members.remove("report").map(PatchReport::from_value).transpose().ok()?;
+        let unreadable = match members.remove("unreadable") {
+            Some(Value::Array(rows)) => rows
+                .iter()
+                .map(|row| {
+                    let Value::Array(row) = row else { return None };
+                    let [update_id, revision] = row.as_slice() else { return None };
+                    UpdateIdentity::new(id(update_id)?, u32::try_from(uint(revision)?).ok()?).ok()
+                })
+                .collect::<Option<_>>()?,
+            Some(_) => return None,
+            // An older agent held an update for no other reason.
+            None => report
+                .iter()
+                .flat_map(|report: &PatchReport| report.snapshot.iter().flat_map(|snapshot| &snapshot.updates))
+                .filter(|update| update.decision == PatchDecision::Held)
+                .map(|update| update.identity.clone())
+                .collect(),
+        };
         Some(Self {
             next_sequence: uint(members.get("next_sequence")?).filter(|next| *next >= 1)?,
             confirmed,
-            report: members.remove("report").map(PatchReport::from_value).transpose().ok()?,
+            report,
             scans: uint(members.get("scans")?)?,
             seen,
+            unreadable,
         })
     }
 }
@@ -905,6 +922,10 @@ pub struct PatchEngine {
     suspicion: Suspicion,
     /// The request that runs, and how far it has come (`WU-92`).
     asked: Option<request::Asked>,
+    /// What the policy in force comes to (`WU-150`).
+    plan: plan::Plan,
+    /// When the last scan that the schedule counts from began.
+    last_scan_mono_ms: Option<u64>,
 }
 
 /// Whether an outcome made the server refuse a report, and which (`PR-193`, item 3).
@@ -939,7 +960,7 @@ impl PatchEngine {
         let changed = journal.on_start(moment(driver, &ServerTimeEstimator::new(), now));
         // `WU-31`: Windows may still work on what an earlier process asked for.
         let worker = if journal.installing_in().is_some() { Worker::inheriting(0) } else { Worker::new() };
-        let engine = Self { journal, worker, ..Self::with_state(state) };
+        let mut engine = Self { journal, worker, ..Self::with_state(state) };
         if changed {
             engine.save_journal(driver);
         }
@@ -992,6 +1013,8 @@ impl PatchEngine {
             metered_until_ms: 0,
             suspicion: Suspicion::None,
             asked: None,
+            plan: plan::Plan::default(),
+            last_scan_mono_ms: None,
         }
     }
 
@@ -1198,6 +1221,7 @@ impl PatchEngine {
         now: u64,
     ) {
         if trigger != ScanTrigger::Retry {
+            self.last_scan_mono_ms = Some(now);
             self.next_regular_mono_ms = now.saturating_add(with_jitter(driver, timing.scan_interval_ms));
         }
         self.next_scan = Some((self.next_regular_mono_ms, ScanTrigger::Schedule));
@@ -1208,6 +1232,7 @@ impl PatchEngine {
             number: op,
             checks: self.journal.to_check(),
             watched: self.journal.watched().keys().cloned().collect(),
+            replaced: self.journal.verified_and_replaced().1,
         };
         if driver.patch_backend().is_some_and(|backend| backend.start_scan(request)) {
             self.running = Some(RunningScan {
@@ -1328,7 +1353,9 @@ impl PatchEngine {
         let mut only_restart = false;
         if let (true, Ok(search)) = (result.makes_snapshot(), &raw.search) {
             let paused = is_paused(&raw.after.pause, driver.wall_clock().unix_ms());
-            let snapshot = self.snapshot(search, &source, paused, running.started, report.collected.at_ms);
+            let (snapshot, unreadable) =
+                self.snapshot(search, &source, paused, running.started, report.collected.at_ms);
+            self.learn(driver, search, raw.installed.as_ref().filter(|_| running.settled));
             only_restart = snapshot.incomplete == [IncompleteReason::Restart];
             let nothing_read = snapshot.updates.is_empty() && search.returned > 0;
             let partial = snapshot.incomplete.contains(&IncompleteReason::Source) || nothing_read;
@@ -1337,6 +1364,7 @@ impl PatchEngine {
                 let last = report.snapshot.take().and_then(|old| old.last_complete);
                 let last_complete = if snapshot.is_complete() { Some(snapshot.observed) } else { last };
                 report.snapshot = Some(PatchSnapshot { last_complete, ..snapshot });
+                self.state.unreadable = unreadable;
             }
         }
         driver.log().record(LogEvent::PatchScanFinished {
@@ -1347,7 +1375,7 @@ impl PatchEngine {
         });
         self.after_attempt(driver, timing, result, only_restart, now);
         report.control = self.control(&report);
-        self.complete(&mut report);
+        self.complete(&mut report, estimator.estimate_ms(now));
         self.keep(driver, report);
     }
 
@@ -1492,7 +1520,7 @@ impl PatchEngine {
         paused: bool,
         observed: Moment,
         server_now_ms: u64,
-    ) -> PatchSnapshot {
+    ) -> (PatchSnapshot, BTreeSet<UpdateIdentity>) {
         let mut incomplete = BTreeSet::new();
         let mut merged: BTreeMap<UpdateIdentity, Merged<'_>> = BTreeMap::new();
         for raw in &search.updates {
@@ -1565,7 +1593,8 @@ impl PatchEngine {
                 // Compared only when both are there: a time that could not be read has not changed.
                 evidence_changed: raw.changed_ms.is_some_and(|at| first_ms.is_some_and(|first| first != at)),
                 supersedes: supersedes.into_iter().take(MAX_SUPERSEDES).collect(),
-                decision: decide_without_policy(update, classification, kbs.truncated),
+                // Said by [`Self::complete`], which every report passes.
+                decision: PatchDecision::AwaitingApproval,
                 eligible_at_ms: None,
                 attention,
                 kbs,
@@ -1592,14 +1621,17 @@ impl PatchEngine {
             incomplete.insert(IncompleteReason::Cut);
         }
         cut(&mut updates, MAX_PATCH_UPDATES);
-        PatchSnapshot {
+        let is_unreadable = |update: &&OfferedUpdate| merged.get(&update.identity).is_some_and(|from| from.unreadable);
+        let unreadable = updates.iter().filter(is_unreadable).map(|update| update.identity.clone()).collect();
+        let snapshot = PatchSnapshot {
             observed,
             source: source.clone(),
             incomplete: incomplete.into_iter().collect(),
             offered,
             last_complete: None,
             updates,
-        }
+        };
+        (snapshot, unreadable)
     }
 
     fn forget_oldest(&mut self) {
@@ -1672,7 +1704,7 @@ impl PatchEngine {
             PatchControl::Held(HeldReason::WuaStuck)
         } else if missing {
             PatchControl::Held(HeldReason::WuaUnavailable)
-        } else if self.allowed.is_none() {
+        } else if self.allowed.is_none() && !self.plan.enforces() {
             PatchControl::Observe
         } else {
             match report.manager {
@@ -1684,12 +1716,15 @@ impl PatchEngine {
     }
 
     /// Fills in what the engine knows and a scan does not.
-    fn complete(&self, report: &mut PatchReport) {
-        report.policy_sha256 = self.allowed.as_ref().map(|(policy, _)| *policy);
+    fn complete(&self, report: &mut PatchReport, server_now_ms: Option<u64>) {
+        self.plan.say(report);
+        if let Some((policy, _)) = &self.allowed {
+            report.policy_sha256 = Some(*policy);
+        }
         report.blocked = if report.control == PatchControl::Enforce { self.blocked } else { None };
         report.outcomes = self.outcomes_to_send();
         if let Some(snapshot) = &mut report.snapshot {
-            self.judge_updates(&mut snapshot.updates);
+            self.judge_updates(snapshot, server_now_ms);
         }
     }
 
@@ -1730,7 +1765,7 @@ impl PatchEngine {
         });
         report.collected = collected;
         report.control = self.control(&report);
-        self.complete(&mut report);
+        self.complete(&mut report, estimator.estimate_ms(now));
         report
     }
 

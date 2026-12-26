@@ -1,9 +1,9 @@
 //! Downloading and installing (`docs/spec/patching.md`, `WU-26` to `WU-47`, `WU-114`, `WU-117`, `WU-118`; `P3.1c`).
 //!
 //! **Nothing here starts without a [`PatchPermission`],** and nothing outside a test or a build with the feature
-//! `lab-install` can make one: `P3.2a` built what a policy allows, and `P3.2d` lets it into the agent, once the hold on
-//! Windows' own updating is there (`WU-16`). So a shipped agent has no way to download or install, whatever a policy, a
-//! frame, a command line or a file says (`WU-4`).
+//! `lab-install` can make one. `P3.2d1` works out what a policy allows (`plan`), and `P3.2d5` lets it into the agent that
+//! ships, once the hold on Windows' own updating is there (`WU-16`). So a shipped agent has no way to download or install,
+//! whatever a policy, a frame, a command line or a file says (`WU-4`).
 //!
 //! An operation has three parts. The backend finds the live update and reads the machine ([`RawReady`]); this module
 //! makes every check on that, writes the intent and says *go on* in one step (`WU-41`); the backend does it and hands
@@ -57,6 +57,20 @@ const NOT_ALLOWED: u32 = 0x8024_0016;
 /// published list, and until then it still called the update downloaded.
 const fn content_is_gone(hresult: u32) -> bool {
     hresult == 0x8024_200D || hresult & 0xFFFF_F000 == 0x8024_6000
+}
+
+/// Whether a machine lives on its battery, by the two values that Windows gives (`WU-151`): `ACLineStatus` is 0 without the
+/// mains, 1 with them and 255 if that is not known, and `BatteryFlag` is 128 without a battery and 255 if that is not known.
+#[must_use]
+pub const fn lives_on_battery(ac_line: u8, battery_flag: u8) -> bool {
+    const UNKNOWN: u8 = 255;
+    let has_none = battery_flag != UNKNOWN && battery_flag & 128 != 0;
+    match ac_line {
+        0 => !has_none,
+        1 => false,
+        // Then a battery that is there counts as in use, and one that nobody knows of holds nothing back.
+        _ => !has_none && battery_flag != UNKNOWN,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -144,12 +158,24 @@ impl PatchPermission {
         evidence: &ownrmm_policy::Evidence<'_>,
         window: Option<ownrmm_policy::windows::Open>,
     ) -> Option<Self> {
-        let free_mb = settings.minimum_free_disk_mb.filter(|_| settings.enforce)?;
         let decided = ownrmm_policy::decide(settings, evidence);
+        let slot = window.map(|open| OpenSlot { id: open.slot.name, left_ms: open.left_ms });
+        Some(Self::by_decisions(policy_sha256, settings, evidence, &decided)?.in_slot(slot))
+    }
+
+    /// The same from decisions that were made already, and without a window.
+    #[cfg(any(test, feature = "lab-install"))]
+    pub(super) fn by_decisions(
+        policy_sha256: Sha256Hex,
+        settings: &ownrmm_policy::UpdateSettings,
+        evidence: &ownrmm_policy::Evidence<'_>,
+        decided: &BTreeMap<UpdateIdentity, ownrmm_policy::Decided>,
+    ) -> Option<Self> {
+        let free_mb = settings.minimum_free_disk_mb.filter(|_| settings.enforce)?;
         let eligible = decided
-            .into_iter()
+            .iter()
             .filter(|(_, decided)| decided.decision == PatchDecision::Eligible)
-            .map(|(identity, _)| identity)
+            .map(|(identity, _)| identity.clone())
             .collect();
         let approvals = evidence.offered.iter().filter_map(|offer| {
             let approvals = settings.approvals(offer.update, evidence.source, evidence.now_ms);
@@ -159,12 +185,19 @@ impl PatchPermission {
             policy_sha256,
             eligible,
             approvals: approvals.collect(),
-            slot: window.map(|open| OpenSlot { id: open.slot.name, left_ms: open.left_ms }),
+            slot: None,
             accept_licences: settings.accept_licences,
             minimum_free_bytes: free_mb.saturating_mul(1024 * 1024),
             pause_on_metered: !settings.metered_downloads,
             by_request: false,
         })
+    }
+
+    /// The same permission in this slot, or without one.
+    #[must_use]
+    pub(super) const fn in_slot(mut self, slot: Option<OpenSlot>) -> Self {
+        self.slot = slot;
+        self
     }
 
     /// The slot this is for, if a window is open.
@@ -314,6 +347,8 @@ pub struct RawMachine {
     /// Whether the connection costs money. `None` if it could not be read, and `Some(false)` on a Windows that has no
     /// such notion (`WU-45`).
     pub metered: Option<bool>,
+    /// Whether it lives on its battery (`WU-151`).
+    pub on_battery: bool,
     /// The search for each update that was asked for, in the same order (`WU-117`).
     pub found: Vec<RawSearch>,
 }
@@ -433,7 +468,7 @@ struct Live {
     licence_open: bool,
 }
 
-fn may_ever_install(classification: Classification, beta: bool) -> bool {
+pub(super) const fn may_ever_install(classification: Classification, beta: bool) -> bool {
     // `WU-2` and `WU-63`, lines 1 and 2: no permission changes this.
     !beta && !matches!(classification, Classification::Upgrades | Classification::Unknown)
 }
@@ -495,9 +530,15 @@ impl PatchEngine {
         if matches!(self.worker.current_kind(), Some(OperationKind::Install)) { self.awake_ms } else { now }
     }
 
-    pub(super) fn save_journal(&self, driver: &dyn AgentDriver) -> bool {
+    /// Writes the journal. On a full disk what is in memory goes on, and [`Self::meet_policy`] tries again (`WU-150`).
+    pub(super) fn save_journal(&mut self, driver: &dyn AgentDriver) -> bool {
+        self.plan.journal_changes = self.plan.journal_changes.wrapping_add(1);
+        self.plan.save_mono_ms = Some(driver.mono_clock().now_ms().saturating_add(MINUTE_MS / 2));
         match self.journal.save(driver.storage(), driver.rng()) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.plan.save_mono_ms = None;
+                true
+            }
             Err(StoreError::Storage(error)) => {
                 driver.log().record(LogEvent::StoreFailure { area: "patch_journal", error });
                 false
@@ -521,7 +562,8 @@ impl PatchEngine {
         if renewed {
             self.save_journal(driver);
         }
-        if self.allowed != eligible || renewed {
+        let is_new = std::mem::take(&mut self.plan.is_new);
+        if self.allowed != eligible || renewed || is_new {
             self.allowed = eligible;
             if self.state.report.is_some() {
                 self.publish(driver, estimator, now);
@@ -574,17 +616,10 @@ impl PatchEngine {
         }
     }
 
-    /// Sets `decision` and `attention` of each update as they are now (`WU-42`, `WU-63`).
-    pub(super) fn judge_updates(&self, updates: &mut [OfferedUpdate]) {
+    /// Sets the `attention` of each update as it is now (`WU-42`). What the policy says of it follows
+    /// ([`PatchEngine::judge_updates`]).
+    pub(super) fn judge_attention(&self, updates: &mut [OfferedUpdate]) {
         for update in updates {
-            let eligible = self.allowed.as_ref().is_some_and(|(_, eligible)| eligible.contains(&update.identity))
-                && update.decision != PatchDecision::Held
-                && may_ever_install(update.classification, update.beta);
-            if eligible {
-                update.decision = PatchDecision::Eligible;
-            } else if update.decision == PatchDecision::Eligible {
-                update.decision = super::built_in_decision(update.optional, update.classification);
-            }
             let passing = [AttentionReason::RepeatedFailure, AttentionReason::LowDisk];
             if update.attention.is_none_or(|attention| passing.contains(&attention)) {
                 update.attention = if self.journal.tries(&update.identity).installs >= MAX_INSTALL_TRIES {
@@ -732,7 +767,11 @@ impl PatchEngine {
         if !certain {
             return Step::Wait(Some(BlockedReason::ClockUncertain));
         }
-        if let Some(rest) = self.rest.filter(|rest| now < rest.until_ms) {
+        // What stopped the policy alone does not hold up what an operator asked for (`WU-151`).
+        let rest = self.rest.filter(|rest| now < rest.until_ms);
+        let on_battery = rest.is_some_and(|rest| rest.reason == Some(BlockedReason::OnBattery));
+        let is_policys = on_battery || rest.is_some_and(|rest| rest.reason == Some(BlockedReason::NoWindow));
+        if let Some(rest) = rest.filter(|_| !on_battery && !(by_request && is_policys)) {
             return Step::Wait(rest.reason);
         }
 
@@ -760,6 +799,8 @@ impl PatchEngine {
                     }
                     return Step::Start(OperationKind::Install, vec![first.identity.clone()], None);
                 }
+                // Downloads go on meanwhile (`WU-45`).
+                Some(_) if on_battery => blocked = Some(BlockedReason::OnBattery),
                 Some(slot) if slot.left_ms >= LEAST_WINDOW_MS => {
                     if in_use {
                         return Step::Wait(Some(BlockedReason::ScriptRunning));
@@ -884,6 +925,9 @@ impl PatchEngine {
                 self.journal.intend(outcome, boot, work.slot, approvals);
             }
         }
+        if let Some(at_ms) = estimator.estimate_ms(now).filter(|_| work.kind == OperationKind::Install) {
+            self.journal.install_began(at_ms);
+        }
         // `WU-38`: the intent is on disk, or nothing starts.
         if started.len() < order.len() || !self.save_journal(driver) {
             self.journal = before;
@@ -964,6 +1008,10 @@ impl PatchEngine {
                 Some(false) => {}
                 Some(true) => return blocked(BlockedReason::RestartFirst),
                 None => return (None, Some(Stop::Unreadable)),
+            }
+            // `Q-127`: what an operator asks for does not wait for the mains.
+            if machine.on_battery && work.for_job.is_none() {
+                return blocked(BlockedReason::OnBattery);
             }
             if machine.environment.boot.id().is_none() {
                 return blocked(BlockedReason::BootUnknown);
@@ -1050,7 +1098,11 @@ impl PatchEngine {
             }
             Some(Stop::Blocked(BlockedReason::Metered)) => {
                 self.metered_until_ms = until_ms;
-                self.set_blocked(work.for_job.is_some(), Some(BlockedReason::Metered));
+                // On battery the report goes on saying that, or it would change with each try.
+                let rests = self.rest.is_some_and(|rest| now < rest.until_ms);
+                if work.for_job.is_some() || !rests {
+                    self.set_blocked(work.for_job.is_some(), Some(BlockedReason::Metered));
+                }
             }
             // The next step is the download.
             Some(Stop::Blocked(reason @ BlockedReason::NotDownloaded)) => {
@@ -1086,7 +1138,7 @@ impl PatchEngine {
             // Somebody else may decide here since the last look, and the report has to say so.
             self.apply_environment(&mut report, environment);
             report.control = self.control(&report);
-            self.complete(&mut report);
+            self.complete(&mut report, estimator.estimate_ms(now));
         }
         self.keep_if_changed(driver, report);
     }

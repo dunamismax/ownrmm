@@ -63,8 +63,7 @@ use crate::journal::{KeptSignature, orphaned_statements};
 use crate::notice::{NoticeEngine, NoticeOrder};
 use crate::os::{AgentDriver, KeySlot, LogEvent};
 use crate::patch::{
-    INSTALLS_BY_NAME, InstallRequest, PatchEngine, PatchInputs, PatchPermission, PatchSessionCtx, PatchTiming,
-    RequestInput,
+    INSTALLS_BY_NAME, InstallRequest, PatchEngine, PatchInputs, PatchSessionCtx, PatchTiming, PolicyInput, RequestInput,
 };
 use crate::policy_engine::{
     DEFAULT_POLICY_REPORT_ACK_TIMEOUT_MS, DEFAULT_STARTUP_GRACE_MS, PolicyEnforcementEngine, PolicySessionCtx,
@@ -1290,10 +1289,19 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     pub(crate) fn tick_patch(&mut self, driver: &mut dyn AgentDriver) {
         if matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. }) {
             let now = driver.mono_clock().now_ms();
-            // `WU-4`: no policy allows anything yet, so outside a lab build this is always `None`.
-            let permission = PatchPermission::from_policy(self.store.policy());
+            // `WU-4`: a build that ships acts on no policy yet, so there this is always `None`.
+            let mut timing = self.config.patch;
+            let policy = self.store.policy();
+            let local = driver.local_clock();
+            let input = PolicyInput {
+                family: policy.and_then(|policy| Some((policy.sha256, policy.windows_update()?))),
+                local: local.as_ref(),
+                // `PF-27`: whoever has the server also has the time that it says.
+                wall_ms: (!self.trust.allows_unsigned()).then(|| driver.wall_clock().unix_ms()),
+            };
+            let permission = self.patch_engine.meet_policy(driver, &self.time_estimator, &mut timing, &input, now);
             #[cfg(any(test, feature = "lab-install"))]
-            let permission = permission.or_else(|| driver.lab_patch_permission());
+            let permission = if self.patch_engine.enforces() { permission } else { driver.lab_patch_permission() };
             // A remote uninstall that waits goes before the next install, as a script does (`WU-39`).
             // So does all that belongs to the agent's own update: a policy that comes before it is over is not in force yet
             // (`UP-19`).
@@ -1313,7 +1321,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             let asked = request.as_ref().zip(settings.as_ref());
             let request_input = asked.map(|(request, settings)| RequestInput { request, policy_sha256, settings });
             let inputs = PatchInputs { permission: permission.as_ref(), request: request_input, machine_in_use };
-            self.patch_engine.tick(driver, &self.time_estimator, &self.config.patch, inputs, now);
+            self.patch_engine.tick(driver, &self.time_estimator, &timing, inputs, now);
             if let Some(answers) = request.and_then(|request| self.patch_engine.request_answers(&request)) {
                 self.job_handler.on_install_ended(answers, driver, &mut self.store);
             }

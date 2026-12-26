@@ -1008,6 +1008,8 @@ names! {
         NotDownloaded = "not_downloaded",
         /// Somebody paused updates in Settings (`Q-126`).
         Paused = "paused",
+        /// The machine lives on its battery (`Q-127`).
+        OnBattery = "on_battery",
     }
 }
 
