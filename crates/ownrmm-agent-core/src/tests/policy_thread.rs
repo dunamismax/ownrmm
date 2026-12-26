@@ -74,6 +74,8 @@ struct Machine {
 
 impl Drop for Machine {
     fn drop(&mut self) {
+        // On a busy machine this takes a while, and nobody may go on before it.
+        thread::sleep(Duration::from_millis(5));
         *self.pc.defender.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = self.defender.clone();
         self.pc.at_once.fetch_sub(1, Ordering::SeqCst);
     }
@@ -230,6 +232,16 @@ impl Scene {
 
     fn answer(&self) {
         self.say.send(Say::Answer).expect("the thread listens");
+    }
+
+    /// Waits until no thread has a part of the driver any more. Only for one that the agent has given up: every other is gone
+    /// before its answer is in.
+    fn is_left_alone(&self) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while self.pc.at_once.load(Ordering::SeqCst) > 0 {
+            assert!(Instant::now() < end, "a thread never ended");
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// Ticks until the answer is in.
@@ -473,6 +485,7 @@ fn rt_51_a_cycle_that_never_answers_is_given_up() {
     assert!(lost(&scene));
     // If Windows does answer in the end, the old cycle finds that it has to stand down.
     scene.answer();
+    scene.is_left_alone();
     scene.driver.clock.advance_both_ms(35 * 60_000);
     scene.tick_until_asked();
     assert_eq!(scene.timeout_s(), Some(5));

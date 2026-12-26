@@ -1058,7 +1058,7 @@ impl PolicyEnforcementEngine {
                 .map_or(0, |since| began_mono_ms.saturating_sub(since)),
             question,
         };
-        if let Some(mut machine) = driver.detached_machine() {
+        if let Some(machine) = driver.detached_machine() {
             let what = asked.question.what();
             let interval_ms = store
                 .policy()
@@ -1075,7 +1075,12 @@ impl PolicyEnforcementEngine {
             });
             let is_there = Arc::clone(&self.threads);
             let asks = move || {
-                let _ = sender.send(asked.ask(&mut *machine, stands_down));
+                // Its part of the driver is gone before anybody has the answer, and before anybody learns that the thread died:
+                // whoever goes on then may ask the next question, or forget the identity that this one was for.
+                let mut machine = machine;
+                let answer = asked.ask(&mut *machine, stands_down);
+                drop(machine);
+                let _ = sender.send(answer);
                 drop(is_there);
             };
             if Arc::strong_count(&self.threads) > MOST_THREADS + 1
