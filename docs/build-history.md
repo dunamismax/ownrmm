@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (deployed `48ccb83`)
+
+**2026-12-26 · Tracks A, P · Closed `P4.2a · Read backup results`,** after a run with a real Duplicati 2.4.1.2, which the owner allowed. `P4.2` is ready.
+
+- **The real one proved the reader wrong in two things, and both are corrected.** Every job was `elsewhere`, because this version notes the bare name of its database. And a backup that hung or was killed after a good one was still a success, because Duplicati moves its times only at the end of a run. Its table `Operation` says that a run began, and the agent reads that now.
+- 13 made-up jobs, the service and a user's own Duplicati, and that user's tricks: each kind of run got the right word, and no secret was in a frame, a log or the server's database. A reader found two more contrived ways to a wrong good word, closed as well; the last corrections were not read again.
+- **What no file shows:** a job that waits behind another, or whose own script hangs, keeps its good word. `P4.2` has to alert on "late".
+- **Not proven:** another version, Windows 10 and Server 2019, a cloud destination, a partial backup by a time limit.
+- Gate on a Mac with PostgreSQL 18, on a copy of `533825e` with only this step's files: 2,316 workspace tests passed, 0 failed; 360 of `ownrmm-proto`; clippy, the Windows check and the other checks pass. No migration, no question. `Deploy:` nothing for the server. **Next:** `P4.2`.
+
 ## `P3.2d2` closed on 2026-12-26
 
 - [x] **P3.2d2 · Restart by policy** · Track A · Depends on: P3.2d1 (closed)
