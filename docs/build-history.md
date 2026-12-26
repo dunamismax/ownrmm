@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.5`, Q-180)
+
+**2026-12-26 · Track O · Keep the rollout stop after a connectivity rollback (`P4.5`, Q-180).**
+
+- The owner retained R-5 even for an unrelated outage. A higher version must pass on canaries before distribution resumes.
+- Evidence: The server test in `77e2a1f` permits the same release to continue after an operator sets the affected PC aside.
+- Remaining: Correct and verify the rollout behavior. This records the decision only. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.4`, Q-245, Q-246)
 
 **2026-12-26 · Track O · Record the two installer decisions (`P4.4`, Q-245, Q-246).**

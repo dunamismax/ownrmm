@@ -8,7 +8,7 @@ use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::Value;
 use serde_json::json;
 
-use super::authority::{flight, until, until_waiting_at};
+use super::authority::{flight, until, until_waiting_behind};
 use super::client::Reply;
 use super::output_stream::step_up;
 use super::signature_withdrawals::{file, page, rule_back, run_back};
@@ -235,7 +235,8 @@ fn mt_211_a_code_is_judged_again_after_every_wait_and_used_by_one_request_at_a_t
             let mut held = scope.await.expect("read").expect("a role").begin(&locks).await.expect("a transaction");
             held.lock_tenant(ownrmm_db::Hold::Exclusive).await.expect("the tenant");
             let (sent, ()) = tokio::join!(send(world, &made.code, &good), async {
-                until_waiting_at(&locks, "app.tenants").await;
+                // The policy worker can wait for the same row FOR SHARE. Only the withdrawal needs it exclusively.
+                until_waiting_behind(&locks, &mut held, "app.tenants WHERE id = $1 FOR NO KEY UPDATE").await;
                 assert_eq!(refused(world, &made.code, &good).await, over(), "it is being used");
                 assert_eq!(shop.cancel(world, &tech, &made.id).await, 409, "and not cancelled meanwhile");
                 match ends {
