@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (the start of a rollout, `P4.5d`)
+
+**2026-12-26 · Tracks D, S · A rollout hears what a PC says while it starts (`P4.5d`).** Two tests that a reading had asked for were written, and the first found a fault. No release exists yet, so no PC was ever at risk.
+
+- **The fault:** a PC that went back from a version at the very moment in which a rollout of it started was not heard. Another PC still got the offer, and if the first had gone offline, nothing stopped the rollout. A start and a PC's report both held the tenant's row shared, so neither waited for the other. The start holds it exclusively now (MT-192, item 2).
+- **What it costs:** PCs and operators wait while a start runs. Beside a start over 10,000 PCs the longest wait was 0.36 seconds, and no connection was closed ([schema.md](schema.md)). A start that cannot have everything at once gives up after 3 seconds with `503` and leaves nothing, because it would hold up every other tenant meanwhile.
+- **The second test found nothing wrong:** an offer that is committed and cannot be sent keeps its place, and the PC hears it after it has connected anew (UP-38).
+- An independent reader found no deadlock and nothing major. Their six smaller points are corrected and tested, and were not read again. Setting a PC aside, a pause, a resume and an end do not have this fault: each holds the rollout's own row.
+- Gate on a Mac with PostgreSQL 18: 2,552 workspace tests passed, 0 failed; clippy, the workspace rules and the stored queries pass. The new tests passed 30 times in a row on a machine with a load of up to 200. **They did not run on Linux before this was pushed;** CI's Linux job is the first to do that. No migration, no question. `Deploy:` the server, with its next one. **Next:** that deploy.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (two commits of `P3.2d5`)
 
 **2026-12-26 · Tracks W, S · Closed `P4.3 · The interactive shell`.** An administrator can open PowerShell or CMD on a PC, in the browser.

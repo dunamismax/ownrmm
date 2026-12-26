@@ -142,22 +142,28 @@ fn mt_178_a_run_is_taken_back_here_and_on_its_pcs() {
             let ended = job(world, &shop, &admin, id).await;
             assert_eq!(ended.summary.state, JobState::Cancelled, "PR-156: nothing was granted yet");
         }
-        // The PC is told of the cancel, and gets the withdrawal. What it says about it is what the console shows.
+        // PR-208: the lookup prompted by the PC's report can see the withdrawal before the channel
+        // drains the cancel and reminder queued at commit. Only those two have a required order.
         let (mut told, mut reminded) = (Vec::new(), Vec::new());
-        let seq = loop {
+        let mut withdrawal_seq = None;
+        for _ in 0..3 {
             let framed = pc.next().await;
             match framed.frame {
                 ServerFrame::JobCancel(cancel) => told.push(cancel.job_id),
-                ServerFrame::JobOffer(JobOffer::Reminder(reminder)) => reminded.push(reminder.job_id),
+                ServerFrame::JobOffer(JobOffer::Reminder(reminder)) => {
+                    assert_eq!(told.first(), Some(&reminder.job_id), "PR-156, item 4: cancel before reminder");
+                    reminded.push(reminder.job_id);
+                }
                 ServerFrame::TrustWithdraw(sent) => {
                     let read = SignedWithdrawal::read(sent.withdrawal).expect("a withdrawal");
                     assert!(read.is_signed_by(&key(KeyFamily::Operator, 3).public_key()), "as it was signed");
                     assert_eq!(id_of(&read.withdrawal.withdrawn), jobs[0]);
-                    break framed.seq;
+                    assert!(withdrawal_seq.replace(framed.seq).is_none(), "only one withdrawal");
                 }
                 other => panic!("{other:?}"),
             }
-        };
+        }
+        let seq = withdrawal_seq.expect("PR-208: the signed withdrawal");
         // PR-156, item 4: the job's offer is still unanswered, so the PC is reminded of it.
         assert_eq!((told, reminded), (vec![jobs[0].clone()], vec![jobs[0].clone()]));
         let listed = page(world, &shop, &admin).await;
