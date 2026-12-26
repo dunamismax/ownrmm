@@ -15,6 +15,31 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.2a` closed)
+
+**2026-12-25 · Tracks P, S, A · Closed `P4.3b · Contain terminal processes`.** Nobody can open a terminal before `P4.3c`.
+
+- A server and an agent carry a terminal between them, over a real connection on Windows 10, 11 and Server 2019. A cut line, a frozen or killed server, a limit of time, a stop, a removal: in the middle of a flood each ends every process of it, and nothing typed reaches a later terminal.
+- **What was allowed no longer waits in a queue.** The rules had judged keystrokes wait behind a slow database, with a way to take them back. Now the terminal keeps them until the moment of the write, so an end always stops them.
+- The reading found that a call of Windows that never returns would have held up an uninstall and every update. It is given up after 6 seconds now.
+- **Not proven:** a real sleep, Windows 10 1809 as a client, ARM64, a slow network, and a terminal beside a real installation of updates.
+- Gate on a Mac, on a copy of `49e279f` with only this step's files: 2,219 Rust tests passed, 0 failed; clippy, the Windows check, the workspace rules and the web checks but the browsers pass. No migration, no question. `Deploy:` with the server's next one; nobody can see a change. **Next:** `P4.3c`.
+
+## `P4.2a` closed on 2026-12-26
+
+- [x] **P4.2a · Read backup results** · Track P, D, A, S · Depends on: P2.6 (closed)
+  - Spec: [backup-monitoring.md](spec/backup-monitoring.md) (BK-1 to BK-18); PR-260 to PR-262; MT-220; TM-24, TM-34, TM-37, TM-38; PR-149; MT-80, MT-95. Verified on Windows lab machines and in CI. Touches: Windows monitors, observations.
+  - [x] The agent reads each Duplicati backup job's last run, result, duration and last error on the machine itself. No backup passphrase or storage key ever reaches the server. *Evidence:* Duplicati 2.4.1.2 on Windows 11 Pro with Defender on, as a service and as a user's own, 13 jobs with made-up files: the agent's word was right for each kind of run ([lab matrix, section 34](windows-lab-matrix.md#34-backup-results-of-a-real-duplicati-p42a-2026-12-26)). The made-up passphrase, password, address and folders were in no raw frame, in no log and not in a dump of the server's database.
+  - [x] The agent sends only fields on an allowlist, and redacts diagnostic strings before it sends them. A test inspects synthetic raw frames and the logs for the secrets in its fixtures, and finds none. *Evidence:* `bk_11_no_secret_of_the_databases_is_in_a_frame_or_in_the_log` looks through the raw frames, the log and `Debug`, also after each database was damaged; `bk_13_an_agent_that_was_changed_cannot_store_a_secret` does it on the server.
+  - Evidence: gate on a Mac with PostgreSQL 18.7, on a copy of `273a560` with only this commit's files: 2,277 Rust tests passed, 0 failed, 13 ignored; 360 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries, the generated types (unchanged), the fixtures and the scripts' own tests pass; `web/`: check, lint, 240 tests and build. On Windows 11, native: 6 tests of the agent and 39 of the core.
+  - Evidence: the reader takes no lock. Against Windows' own SQLite writing at full speed (Windows 11, native) and SQLite on the Mac, in all four journal modes, no torn read and no commit that failed. 11,952,680 fuzz runs of the reader and 414,547 of the wire decoders without a finding.
+  - Read independently (Q-87): 2 critical, 9 major and 16 minor points, and in a re-check of the corrections 1 critical, 1 major and 9 minor ones, all taken up (section 9 of the spec). **The last corrections, and the rewrite that forbids unchecked indexes and sums, were tested and not read again by an independent reader.** The coordinating session read the code and the rules.
+  - **What the real one showed:** the names and times of the forum hold. Two things were different and are corrected: the server's database has the bare name of a job's database and no path, so every job was `elsewhere`; and the times in the metadata move only when a run ends, so a backup that hung or was killed after a good one was still called a success. The table `Operation` says that one began (BK-8, line 6).
+  - Read independently again (Q-87), for what changed: 1 critical, 1 contrived critical, 1 major and 5 minor points, all taken up. These corrections were tested, also against the real databases, and not read again.
+  - Evidence: gate for the second commit on a Mac with PostgreSQL 18, on a copy of `533825e` with only this step's files: 2,316 workspace tests passed, 0 failed; 360 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules and the other checks pass. On Windows 11, native: 6 tests of the agent and 42 of the core. 358,481 more fuzz runs of the reader without a finding, before the last corrections.
+  - **Not seen by any file, and so for `P4.2`:** a job that waits behind another, and one whose own script hangs before the backup, keep the good word of the run before. Only "late" finds them (BK-18, item 5).
+  - **Not proven:** another version of Duplicati, Windows 10 and Server 2019, a cloud destination, and a partial backup by `--max-backup-runtime`, which this version does not know.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P3.2d1`)
 
 **2026-12-25 · Tracks P, D, S, W · Closed `P4.6s3 · Send a withdrawal from the tool`.** The `P4.6s` family is closed again, and `P4.6` waits only for `P4.5`.

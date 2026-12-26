@@ -1265,3 +1265,39 @@ A test program of the agent ran as `SYSTEM`. The time zone was set with `tzutil`
 | `GetSystemPowerStatus` on a machine without a battery | `WU-151` | `1`, `128` | the same | the same |
 
 **With the automatic summer time turned off, `SystemTimeToTzSpecificLocalTimeEx` still adds the summer hour,** on all three. The first build relied on it and would have opened a window an hour off. With the flag `DynamicDaylightTimeDisabled` the agent now asks `SystemTimeToTzSpecificLocalTime`, which goes by the dates and biases of the zone itself, as Microsoft's page says of the system (S-61). A test on each of the three pins what Windows makes of fixed dates, of no dates and of a standard time with a bias of its own. No machine has a battery, so the other half of `WU-151` was tested with made-up values only.
+
+## 34. Backup results of a real Duplicati (`P4.2a`, 2026-12-26)
+
+Duplicati 2.4.1.2 (stable, x64 with its window), the maker's own installer: size and SHA-256 as its release names them, and a valid signature of Duplicati Inc. as Windows sees it. One disposable VM with Windows 11 Pro and Defender on. The files were made up, the destination was a folder on the same VM, the passphrases were random. Usage reports and the update check were off before the first start. It ran as the service (`SYSTEM`), and a second time under an account without rights. "Reported" is what the agent said in the same look.
+
+| Job | Rule | What Duplicati left | Reported |
+| --- | --- | --- | --- |
+| Works, and once more without a change | `BK-8` 7 | result `Success`; its begin and end are `S` and `F` without the fraction of a second | `success` |
+| An option that this version does not know | `BK-9` | result `Warning` | `warning` |
+| The source is missing; the server of the destination does not answer | `BK-8` 4 | an error and its text, no operation, no result | `failed` |
+| Dry run | `BK-9` | an operation, no result; `S` and `F` are its own | `unknown`, `result_missing` |
+| Never run | `BK-8` 9 | nothing | `never` |
+| A backup runs, after a good one | `BK-8` 6 | a new operation; **`S` and `F` still name the good one** | `not_finished`, before the change `success` |
+| The same, and the service was killed | `BK-8` 6 | the same | `not_finished`, before the change `success` |
+| A script of the job hangs before the backup; the job waits behind another | `BK-8` (a) | nothing | **the word of the run before, `success`.** Only "late" finds it (`BK-18`, item 5) |
+| Stopped gently by hand | `BK-8` 3 | result `Success` with `Interrupted`; `S` and `F` name the run before | `interrupted` |
+| Aborted by hand | `BK-8` 3 | result `Error` with `PartialBackup` and `Interrupted`, and an error | `interrupted` |
+| Afterwards a check and a compaction | `BK-9` | more operations and results, none of them a backup | the backup before them |
+| The job of an ordinary user in their own folder | `BK-2` | the same as the service | `success`, in `user_local` |
+
+Before the run the reader called every job of this version `elsewhere`, because it writes the bare name of a job's database and no path (`BK-6`).
+
+A look took 4 to 44 ms with 11 jobs. None failed while a backup ran, with the server's database in a rollback journal and the job's in a write-ahead log.
+
+| What the ordinary user tried | Rule | Result |
+| --- | --- | --- |
+| Open, list or rename the machine's folder; give the server's or a job's database a second name; write a file there | `BK-3` | refused by Windows: the folder is open to `SYSTEM` and Administrators alone |
+| Hold the own database with no sharing; hold it with an oplock that is never answered | `BK-3`, `BK-4` | `busy` after 0.6 s |
+| Put a junction to the machine's folder in place of the own | `BK-3` | `untrusted_place` |
+| Junk in the own job's database of 200 MB; junk in the own server's database | `BK-5` | `damaged` |
+
+In each of them the machine's own jobs were reported as before.
+
+The real agent, enrolled at a real server through a TLS proxy, sent two reports. The made-up passphrase, the password and the account in an address, the folders, the names of the files and Duplicati's encrypted fields were searched in the raw frames, in a dump of the whole server database, in the logs and in every file that the agent keeps. None was there (`BK-11`, `BK-13`).
+
+**Not tried:** another version, Windows 10 and Server 2019, a cloud destination, a partial backup by `--max-backup-runtime` (this version does not know the option), and a user with the right to change the machine's folder. The VM went back to its clean checkpoint and passed `check-clean`, and the installer was deleted.

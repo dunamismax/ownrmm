@@ -81,7 +81,8 @@ make('Duplicati-server.sqlite', ['page_size=4096', 'journal_mode=DELETE'], (db) 
 		for (const [name, value] of Object.entries(of)) meta.run(id, name, value);
 	};
 	// 1: a good run, and an old error beside it. The address is long, so that the row has a page of its own.
-	job.run(1, 'Office to B2', 'zebra description', '', url + '&x=' + 'Zebra'.repeat(1200), `${folder}\\GOODGOOD.sqlite`);
+	// Version 2.4 notes the bare name of the database, and older ones the whole path.
+	job.run(1, 'Office to B2', 'zebra description', '', url + '&x=' + 'Zebra'.repeat(1200), 'GOODGOOD.sqlite');
 	all(1, {
 		LastBackupStarted: '20261220T010000Z',
 		LastBackupFinished: '20261220T010307Z',
@@ -111,10 +112,20 @@ make('Duplicati-server.sqlite', ['page_size=4096', 'journal_mode=DELETE'], (db) 
 	db.prepare('INSERT INTO "ErrorLog" VALUES (2, ?, ?, 1)').run('zebra-hunter2', 'zebra-hunter2');
 });
 
-const LOG_TABLE = `CREATE TABLE "LogData" ("ID" INTEGER PRIMARY KEY, "OperationID" INTEGER NOT NULL,
+// The tables as version 2.4.1.2 makes them (seen on a lab PC, 2026-12-26). A run notes that it begins, and its result
+// names it.
+const LOG_TABLE = `CREATE TABLE "Operation" ("ID" INTEGER PRIMARY KEY, "Description" TEXT NOT NULL,
+	"Timestamp" INTEGER NOT NULL);
+	CREATE TABLE "LogData" ("ID" INTEGER PRIMARY KEY, "OperationID" INTEGER NOT NULL,
 	"Timestamp" INTEGER NOT NULL, "Type" TEXT NOT NULL, "Message" TEXT NOT NULL, "Exception" TEXT NULL)`;
-const log = (db, message, type = 'Result') =>
-	db.prepare('INSERT INTO "LogData" ("OperationID","Timestamp","Type","Message") VALUES (1,1,?,?)').run(type, message);
+const begin = (db, operation, at) =>
+	db.prepare('INSERT INTO "Operation" ("Description","Timestamp") VALUES (?,?)').run(operation, Date.parse(at) / 1000)
+		.lastInsertRowid;
+const log = (db, message, type = 'Result') => {
+	const { MainOperation, BeginTime } = type === 'Result' ? JSON.parse(message) : {};
+	const run = MainOperation ? begin(db, MainOperation, (BeginTime ?? '2026-12-20T06:00:00Z').slice(0, 19) + 'Z') : 1;
+	db.prepare('INSERT INTO "LogData" ("OperationID","Timestamp","Type","Message") VALUES (?,1,?,?)').run(run, type, message);
+};
 
 make('GOODGOOD.sqlite', ['page_size=1024', 'journal_mode=DELETE'], (db) => {
 	db.exec(LOG_TABLE);
@@ -152,6 +163,30 @@ make('RESTORES.sqlite', ['page_size=1024', 'journal_mode=DELETE'], (db) => {
 	log(db, good);
 	for (let n = 0; n < 64; n++) log(db, '{"MainOperation":"Restore"}');
 	db.exec('COMMIT');
+});
+
+// A good run, and after it one that began and never ended. The metadata of such a job stay those of the good one.
+make('BEGUN.sqlite', ['page_size=4096', 'journal_mode=WAL', 'wal_autocheckpoint=0'], (db) => {
+	db.exec(LOG_TABLE);
+	log(db, result('Backup', 'Success', '2026-12-20T01:00:00.1Z', '2026-12-20T01:03:07.4835855Z'));
+	db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+	begin(db, 'Backup', '2026-12-20T02:00:00Z');
+});
+// A dry run: it began, and has no result. The metadata say that it ended.
+make('DRYDRY.sqlite', ['page_size=4096', 'journal_mode=DELETE'], (db) => {
+	db.exec(LOG_TABLE);
+	log(db, result('Backup', 'Success', '2026-12-19T01:00:00Z', '2026-12-19T01:03:00Z'));
+	begin(db, 'Backup', '2026-12-20T01:00:00Z');
+});
+
+// A result of another operation, and an old one of a backup, that name the number of a backup that goes on.
+make('MISLED.sqlite', ['page_size=4096', 'journal_mode=DELETE'], (db) => {
+	db.exec(LOG_TABLE);
+	log(db, result('Backup', 'Success', '2026-12-20T01:00:00.1Z', '2026-12-20T01:03:07.4835855Z'));
+	const run = begin(db, 'Backup', '2026-12-20T02:00:00Z');
+	const row = db.prepare('INSERT INTO "LogData" ("OperationID","Timestamp","Type","Message") VALUES (?,1,?,?)');
+	row.run(run, 'Result', result('Compact', 'Success', '2026-12-20T02:00:01Z', '2026-12-20T02:00:02Z'));
+	row.run(run, 'Result', result('Backup', 'Success', '2026-12-20T01:00:00.1Z', '2026-12-20T01:03:07.4835855Z'));
 });
 
 // Many rows on small pages: a tree of several levels, rows on more pages than one, a column that came later.

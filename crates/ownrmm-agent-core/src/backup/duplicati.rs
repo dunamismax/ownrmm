@@ -138,24 +138,21 @@ pub fn read_jobs(folder: &dyn Folder, pace: &dyn Pace) -> Result<Option<Jobs>> {
     })
 }
 
-/// The name of a job's own database, if it lies directly in the installation's folder (`BK-6`).
+/// The name of a job's own database, if it lies directly in the installation's folder (`BK-6`). Version 2.4 notes the bare
+/// name, and older ones the whole path.
 ///
 /// # Errors
 ///
 /// [`BackupUnknown::Elsewhere`].
 pub fn database_name(path: &str, folder: &str) -> Result<String> {
     let plain = |path: &str| path.strip_prefix(r"\\?\").unwrap_or(path).replace('/', r"\").to_lowercase();
-    let (parent, _) =
-        plain(path).rsplit_once('\\').map(|(a, b)| (a.to_owned(), b.to_owned())).ok_or(BackupUnknown::Elsewhere)?;
+    let is_here = !path.contains(['\\', '/'])
+        || plain(path).rsplit_once('\\').is_some_and(|(parent, _)| parent == plain(folder).trim_end_matches('\\'));
     let name = path.rsplit(['\\', '/']).next().unwrap_or_default();
     let stem = name.strip_suffix(".sqlite").unwrap_or_default();
     let is_plain =
         (1..=64).contains(&stem.len()) && stem.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-    if is_plain && parent == plain(folder).trim_end_matches('\\') {
-        Ok(name.to_owned())
-    } else {
-        Err(BackupUnknown::Elsewhere)
-    }
+    if is_plain && is_here { Ok(name.to_owned()) } else { Err(BackupUnknown::Elsewhere) }
 }
 
 /// One result of a backup.
@@ -176,6 +173,10 @@ pub struct Results {
     pub newest: Option<Result<Finished>>,
     /// The end of the newest one that made a backup (`BK-10`).
     pub completed_ms: Option<u64>,
+    /// When the newest backup began, if no result that was read is its own.
+    pub unfinished_ms: Option<u64>,
+    /// The database notes that a backup began. Without it nobody can tell whether a newer one goes on.
+    pub has_begun: bool,
     /// There are no older rows than those that were read.
     pub is_all: bool,
 }
@@ -187,10 +188,28 @@ pub struct Results {
 /// Why they cannot be read (`BK-15`).
 pub fn read_results(folder: &dyn Folder, name: &str, pace: &dyn Pace) -> Result<Option<Results>> {
     read(folder, name, pace, |database| {
-        let table = database.table("LogData", ["Type", "Message"])?;
-        let mut results = Results::default();
+        // Each run notes that it begins, and its result names it.
+        let table = database.table("Operation", ["ID", "Description", "Timestamp"])?;
+        let mut begun = None;
+        let is_all = database.newest(&table, MAX_ROWS, |row: &Fields<'_, 3>| {
+            if row.get(1)? != Value::Text("Backup".to_owned()) {
+                return Ok(true);
+            }
+            let (Value::Int(id), Value::Int(at)) = (row.get(0)?, row.get(2)?) else {
+                return Err(BackupUnknown::NotUnderstood);
+            };
+            let at_ms =
+                u64::try_from(at).ok().and_then(|at| at.checked_mul(1_000)).ok_or(BackupUnknown::NotUnderstood)?;
+            begun = Some((id, at_ms));
+            Ok(false)
+        })?;
+        if begun.is_none() && !is_all {
+            return Err(BackupUnknown::TooLarge);
+        }
+        let table = database.table("LogData", ["Type", "Message", "OperationID"])?;
+        let mut results = Results { has_begun: begun.is_some(), ..Results::default() };
         let mut looked_at = 0usize;
-        results.is_all = database.newest(&table, MAX_ROWS, |row: &Fields<'_, 2>| {
+        results.is_all = database.newest(&table, MAX_ROWS, |row: &Fields<'_, 3>| {
             if row.get(0)? != Value::Text("Result".to_owned()) {
                 return Ok(true);
             }
@@ -198,12 +217,17 @@ pub fn read_results(folder: &dyn Folder, name: &str, pace: &dyn Pace) -> Result<
             if looked_at > NEWEST {
                 return Ok(false);
             }
+            let of = row.get(2)?;
             let Value::Text(message) = row.get(1)? else { return Err(BackupUnknown::NotUnderstood) };
             let result = match backup_result(&message) {
                 Ok(Some(result)) => Ok(result),
                 Ok(None) => return Ok(true),
                 Err(why) => Err(why),
             };
+            // Its own result is one of a backup, and does not end before it began: a number can be given twice.
+            if let Ok(Finished { ended_ms, .. }) = result {
+                begun = begun.filter(|&(id, at_ms)| of != Value::Int(id) || ended_ms.saturating_add(SAME_MS) <= at_ms);
+            }
             if let Ok(Finished { outcome: Some(BackupOutcome::Success | BackupOutcome::Warning), ended_ms, .. }) =
                 result
             {
@@ -212,6 +236,7 @@ pub fn read_results(folder: &dyn Folder, name: &str, pace: &dyn Pace) -> Result<
             results.newest.get_or_insert(result);
             Ok(results.completed_ms.is_none())
         })?;
+        results.unfinished_ms = begun.map(|(_, at_ms)| at_ms);
         Ok(results)
     })
 }
@@ -492,9 +517,9 @@ pub fn judge(job: &Job, results: &Result<Option<Results>>, now_ms: u64) -> Verdi
     let error_at_ms = error.and_then(std::result::Result::ok).filter(|&at| at <= latest);
     let verdict = |run| Verdict { run, error_at_ms };
     let known = |outcome| BackupRun { outcome, reason: None, ..BackupRun::unknown(BackupUnknown::Busy) };
-    let found = match results {
-        Ok(Some(results)) => results.newest,
-        Ok(None) | Err(_) => None,
+    let (found, begun) = match results {
+        Ok(Some(results)) => (results.newest, results.unfinished_ms),
+        Ok(None) | Err(_) => (None, None),
     };
 
     // 1.
@@ -504,7 +529,7 @@ pub fn judge(job: &Job, results: &Result<Option<Results>>, now_ms: u64) -> Verdi
         return verdict(BackupRun::unknown(BackupUnknown::NotUnderstood));
     };
     // 2.
-    let times = [started, finished, error, found.map(|run| run.ended_ms), found.and_then(|run| run.started_ms)];
+    let times = [started, finished, error, found.map(|run| run.ended_ms), found.and_then(|run| run.started_ms), begun];
     if times.iter().flatten().any(|&at| at > latest) {
         return verdict(BackupRun::unknown(BackupUnknown::TimeInFuture));
     }
@@ -524,6 +549,7 @@ pub fn judge(job: &Job, results: &Result<Option<Results>>, now_ms: u64) -> Verdi
     // 3. Bad news needs less proof than good: it is enough that nothing is newer.
     if let Some((run, outcome)) = found.and_then(|run| run.outcome.map(|outcome| (run, outcome)))
         && matches!(outcome, Error | Failed | Interrupted)
+        && begun.is_none()
         && finished.is_none_or(|at| at < run.ended_ms.saturating_add(SAME_MS))
         && started.is_none_or(|at| at < run.ended_ms.saturating_add(SAME_MS))
         && error.is_none_or(|at| at <= run.ended_ms.saturating_add(NOTED_MS))
@@ -545,14 +571,22 @@ pub fn judge(job: &Job, results: &Result<Option<Results>>, now_ms: u64) -> Verdi
     {
         return verdict(BackupRun { started_ms: Some(started), ..BackupRun::unknown(BackupUnknown::NotFinished) });
     }
-    // 6. The only way to a good word.
+    // 6. A run began and has no result. If the metadata are those of the result before it, or older than it, nothing says that
+    // it ended. A dry run has no result either, and the metadata say when it ended.
+    if let Some(begun) = begun
+        && (is_this_run || finished.is_none_or(|at| at < begun))
+    {
+        return verdict(BackupRun { started_ms: Some(begun), ..BackupRun::unknown(BackupUnknown::NotFinished) });
+    }
+    // 7. The only way to a good word.
     if let Some((run, outcome)) = found.and_then(|run| run.outcome.map(|outcome| (run, outcome)))
         && matches!(outcome, Success | Warning)
         && is_this_run
+        && matches!(results, Ok(Some(Results { has_begun: true, .. })))
     {
         return verdict(as_it_says(run, outcome));
     }
-    // 7.
+    // 8.
     let why = match (results, found) {
         (Err(why), _) => *why,
         (Ok(_), Some(run)) if run.outcome.is_none() => BackupUnknown::NotUnderstood,
@@ -562,16 +596,18 @@ pub fn judge(job: &Job, results: &Result<Option<Results>>, now_ms: u64) -> Verdi
         let run = BackupRun::unknown(why);
         return verdict(BackupRun { started_ms: started, ended_ms: finished, duration_ms, ..run });
     }
-    // 8.
+    // 9.
     let nothing_ran = match results {
         Ok(None) => true,
-        Ok(Some(results)) => results.is_all && results.newest.is_none() && results.completed_ms.is_none(),
+        Ok(Some(results)) => {
+            results.is_all && results.newest.is_none() && results.completed_ms.is_none() && begun.is_none()
+        }
         Err(_) => false,
     };
     if nothing_ran {
         return verdict(known(Never));
     }
-    // 9.
+    // 10.
     verdict(BackupRun { outcome: Unknown, ..BackupRun::unknown(why) })
 }
 
@@ -667,6 +703,7 @@ mod tests {
         let folder = r"C:\ProgramData\Duplicati";
         assert_eq!(database_name(r"C:\ProgramData\Duplicati\ABCDEF.sqlite", folder), Ok("ABCDEF.sqlite".to_owned()));
         assert_eq!(database_name(r"\\?\c:\programdata\duplicati/ab-1.sqlite", folder), Ok("ab-1.sqlite".to_owned()));
+        assert_eq!(database_name("GRBUWALCVB.sqlite", folder), Ok("GRBUWALCVB.sqlite".to_owned()), "as 2.4 has it");
         for path in [
             r"C:\ProgramData\Duplicati\sub\ABCDEF.sqlite",
             r"\\server\share\ABCDEF.sqlite",
@@ -674,7 +711,11 @@ mod tests {
             r"C:\ProgramData\Duplicati\a.b.sqlite",
             r"C:\ProgramData\Duplicati\ABCDEF.sqlite:stream",
             r"C:\ProgramData\Duplicati\.sqlite",
-            "ABCDEF.sqlite",
+            r"..\ABCDEF.sqlite",
+            r"\\?\ABCDEF.sqlite",
+            "/ABCDEF.sqlite",
+            "C:ABCDEF.sqlite",
+            "AB CD.sqlite",
             "",
         ] {
             assert_eq!(database_name(path, folder), Err(BackupUnknown::Elsewhere), "{path}");
@@ -701,7 +742,12 @@ mod tests {
         let newest = case.3.map(|(outcome, from, to)| {
             Ok(Finished { outcome, started_ms: Some(ms(from) + 480), ended_ms: ms(to) + 990 })
         });
-        judge(&job, &Ok(Some(Results { newest, completed_ms: None, is_all: true })), ms(1_000)).run
+        judge(
+            &job,
+            &Ok(Some(Results { newest, completed_ms: None, unfinished_ms: None, has_begun: true, is_all: true })),
+            ms(1_000),
+        )
+        .run
     }
 
     #[test]
@@ -734,6 +780,64 @@ mod tests {
             let run = run_of(&case);
             assert_eq!((run.outcome, run.reason), (outcome, reason), "line {line}");
         }
+    }
+
+    /// What version 2.4.1.2 wrote on a lab PC. Only the lines of its log are replaced.
+    #[test]
+    fn bk_9_a_result_of_a_real_duplicati_is_understood() {
+        let result = backup_result(include_str!("../../fixtures/duplicati/result-2.4.1.2.json")).expect("understood");
+        let run = result.expect("a backup");
+        assert_eq!(run.outcome, Some(BackupOutcome::Success));
+        assert_eq!((run.started_ms, run.ended_ms), (Some(1_798_257_435_534), 1_798_257_437_125));
+        // The metadata of that run, as the server's database had them.
+        let job = Job {
+            started: Some("20261226T035715Z".to_owned()),
+            finished: Some("20261226T035717Z".to_owned()),
+            duration: Some("00:00:01.5914622".to_owned()),
+            ..Job::default()
+        };
+        let results = Results { newest: Some(Ok(run)), has_begun: true, ..Results::default() };
+        let verdict = judge(&job, &Ok(Some(results)), 1_798_257_500_000).run;
+        assert_eq!((verdict.outcome, verdict.duration_ms), (BackupOutcome::Success, Some(1_591)));
+    }
+
+    /// As a real Duplicati leaves it: the metadata and the last result are those of the good run before.
+    #[test]
+    fn bk_8_a_run_that_began_and_has_no_result_is_not_finished() {
+        let ms = |m: u32| at(&minute(m));
+        let good = |from, to| {
+            let outcome = Some(BackupOutcome::Success);
+            Some(Ok(Finished { outcome, started_ms: Some(ms(from) + 480), ended_ms: ms(to) + 990 }))
+        };
+        let of = |s: Option<u32>, f: Option<u32>, x: Option<u32>, newest, begun: u64| {
+            let (started, finished, error_at) = (s.map(minute), f.map(minute), x.map(minute));
+            let job = Job { started, finished, error_at, ..Job::default() };
+            let unfinished_ms = Some(begun);
+            let results = Results { newest, completed_ms: None, unfinished_ms, has_begun: true, is_all: true };
+            let run = judge(&job, &Ok(Some(results)), ms(1_000)).run;
+            (run.outcome, run.reason)
+        };
+        let not_finished = (BackupOutcome::Unknown, Some(BackupUnknown::NotFinished));
+        assert_eq!(of(Some(1), Some(2), None, good(1, 2), ms(5)), not_finished, "it runs, hangs or was killed");
+        assert_eq!(
+            of(Some(1), Some(2), None, good(1, 2), ms(2)),
+            not_finished,
+            "it began in the second of the last end"
+        );
+        assert_eq!(of(None, None, None, None, ms(5)), not_finished, "the first run ever");
+        let stopped =
+            Some(Ok(Finished { outcome: Some(BackupOutcome::Interrupted), started_ms: Some(ms(3)), ended_ms: ms(4) }));
+        assert_eq!(of(Some(1), Some(2), None, stopped, ms(5)), not_finished, "after one that was stopped");
+        // A dry run: the metadata are its own, and it has no result.
+        let missing = (BackupOutcome::Unknown, Some(BackupUnknown::ResultMissing));
+        assert_eq!(of(Some(5), Some(5), None, good(1, 2), ms(5)), missing);
+        // It failed, and said so.
+        assert_eq!(of(Some(1), Some(2), Some(6), good(1, 2), ms(5)).0, BackupOutcome::Failed);
+        // A database that notes no backup at all cannot say that none goes on.
+        let job = Job { started: Some(minute(1)), finished: Some(minute(2)), ..Job::default() };
+        let alone =
+            Results { newest: good(1, 2), completed_ms: None, unfinished_ms: None, has_begun: false, is_all: true };
+        assert_eq!(judge(&job, &Ok(Some(alone)), ms(1_000)).run.outcome, BackupOutcome::Unknown);
     }
 
     /// What the independent reading found: a good result that belongs to another run.
@@ -794,7 +898,7 @@ mod tests {
             let run = judge(&Job::default(), &Err(why), at(&minute(5))).run;
             assert_eq!(run.reason, Some(why), "`never` needs proof");
         }
-        let some = Results { newest: None, completed_ms: None, is_all: false };
+        let some = Results { newest: None, completed_ms: None, unfinished_ms: None, has_begun: true, is_all: false };
         let run = judge(&Job::default(), &Ok(Some(some)), at(&minute(5))).run;
         assert_eq!(run.reason, Some(BackupUnknown::ResultMissing), "older rows were not read");
     }
@@ -806,7 +910,13 @@ mod tests {
             started_ms: Some(at(&minute(1))),
             ended_ms: at(&minute(2)),
         };
-        let results = Ok(Some(Results { newest: Some(Ok(ran)), completed_ms: None, is_all: true }));
+        let results = Ok(Some(Results {
+            newest: Some(Ok(ran)),
+            completed_ms: None,
+            unfinished_ms: None,
+            has_begun: true,
+            is_all: true,
+        }));
         let job = Job { started: Some(minute(1)), finished: Some(minute(2)), ..Job::default() };
         assert_eq!(judge(&job, &results, at(&minute(2))).run.outcome, BackupOutcome::Success);
         assert_eq!(judge(&job, &results, at(&minute(2)) - AHEAD_MS).run.outcome, BackupOutcome::Success);

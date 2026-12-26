@@ -261,6 +261,7 @@ It trusts the development release key, whose seed is public, so never use such a
 - **Open what a user can change relative to an open folder** (`open_in` in `os/windows/backup.rs`), one bare name at a time. `FILE_COMPLETE_IF_OPLOCKED` keeps a user from holding `SYSTEM` up at the open.
 - **An error text of another program goes through `ownrmm_proto::backup::error_text`.** A new word in `WORDS` is a decision that it may leave every PC.
 - **What an agent repeats has to carry the clock of its making.** A result that is said again with an old clock never gets late (`P4.2a`, found by the reading).
+- **What a file format means is seen only while the program works.** Every name in Duplicati's databases was known from its forum, and still a backup that hung was called a success: the times move only when a run ends (`P4.2a`). Try a run that goes on, one that is killed and one that waits, not only finished ones.
 - **The reader of Duplicati's databases has a fuzzer of its own** (`crates/ownrmm-agent-core/fuzz/`; its `Cargo.toml` says how to run it). After a change of `backup/sqlite.rs` or `backup/duplicati.rs` run it for some minutes.
 - **`cargo fuzz` needs `fuzz/corpus/decode` to exist,** and a clean copy has none.
 - `fixtures/duplicati/make.mjs` makes the databases of the tests again (Node 26, nothing to install).

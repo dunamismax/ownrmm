@@ -459,6 +459,40 @@ fn bk_5_only_results_count_among_the_newest_rows() {
     assert_eq!((restores.newest, restores.is_all), (None, false));
 }
 
+/// The same metadata, of a run from 01:00:00 to 01:03:07, beside three databases.
+#[test]
+fn bk_8_what_the_metadata_do_not_say_is_in_the_operations() {
+    let mut server = fixture("Duplicati-server.sqlite");
+    let at = server.windows(15).position(|window| window == b"GOODGOOD.sqlite").expect("the name");
+    let mut with = |name: &str| {
+        server[at..at + 15].copy_from_slice(format!("{name}.sqlite").replace("..", ".").as_bytes());
+        let disk = Memory::with(&["BEGUN.sqlite", "BEGUN.sqlite-wal", "GOODGOOD.sqlite"]);
+        for end in ["", "-wal"] {
+            let bytes = disk.0.lock().expect("disk").files.get(&format!("BEGUN.sqlite{end}")).cloned();
+            disk.set(&format!("BEGUNxxx.sqlite{end}"), bytes.expect("a fixture"));
+        }
+        disk.set("DRYDRYxx.sqlite", fixture("DRYDRY.sqlite"));
+        disk.set("MISLEDxx.sqlite", fixture("MISLED.sqlite"));
+        disk.set("Duplicati-server.sqlite", server.clone());
+        look_at(&disk, &mut Completed::new()).installations.remove(0).jobs.remove(0)
+    };
+    assert_eq!(with("GOODGOOD").last_run.outcome, BackupOutcome::Success);
+    let begun = with("BEGUNxxx");
+    assert_eq!(
+        (begun.last_run.outcome, begun.last_run.reason),
+        (BackupOutcome::Unknown, Some(BackupUnknown::NotFinished))
+    );
+    assert_eq!(begun.last_run.started_ms, Some(NOW - 22 * HOUR));
+    assert!(begun.last_completed_ms.is_some(), "the good one before it is still known");
+    let misled = with("MISLEDxx").last_run;
+    assert_eq!((misled.outcome, misled.reason), (BackupOutcome::Unknown, Some(BackupUnknown::NotFinished)));
+    let dry = with("DRYDRYxx");
+    assert_eq!(
+        (dry.last_run.outcome, dry.last_run.reason),
+        (BackupOutcome::Unknown, Some(BackupUnknown::ResultMissing))
+    );
+}
+
 #[test]
 fn bk_5_a_journal_that_somebody_left_costs_no_time_that_is_over() {
     struct Count(std::cell::Cell<u32>, u32);
