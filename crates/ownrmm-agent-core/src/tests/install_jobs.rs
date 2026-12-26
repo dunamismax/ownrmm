@@ -20,7 +20,7 @@ use ownrmm_proto::update::Phase;
 
 use super::journal_and_grant::{IdleAction, make_offer};
 use super::patch::*;
-use super::patch_work::{allow, boot, downloaded, tenant_decides, who};
+use super::patch_work::{allow, boot, downloaded, item, operation, tenant_decides, who};
 use super::signed_jobs::{DEVICE, HOUR as SERVER_HOUR, Machine, job, unsigned};
 use crate::agent::{AgentLoop, AgentLoopConfig, JobOfferHandler};
 use crate::journal::{JOURNAL_PATH, job_dir_path, job_install_path};
@@ -500,6 +500,156 @@ fn wu_150_a_policy_from_the_server_works_through_the_whole_agent_and_from_its_ca
         let report = pc.machine.agent.patch_engine().report().expect("a report");
         assert_eq!(report.policy_sha256, pc.machine.agent.store().policy().map(|policy| policy.sha256));
         assert_eq!(report.next_window.is_some(), mode == EnforcementMode::Enforce);
+    }
+}
+
+/// The whole agent, second by second, with somebody at the desk who answers nothing. Gives how long it took until the PC was
+/// told to restart, or nothing within `at_most` seconds.
+fn until_restart(pc: &mut Pc, desk: &super::notice::SimDesk, room: &super::restart::Room, at_most: u64) -> Option<u64> {
+    let before = pc.machine.driver.restarts.len();
+    for second in 1..=at_most {
+        pc.machine.driver.clock.advance_both_ms(1_000);
+        let starting: Vec<usize> = {
+            let mut desk = desk.pc();
+            desk.now_ms = pc.machine.driver.awake_ms();
+            let is_new = |(index, process): (usize, &mut super::notice::Process)| {
+                (!process.was_ended && !std::mem::replace(&mut process.is_seen, true)).then_some(index)
+            };
+            desk.processes.iter_mut().enumerate().filter_map(is_new).collect()
+        };
+        starting.into_iter().for_each(|index| desk.say(index, crate::notice::Said::Shown));
+        room.look();
+        pc.machine.agent.tick_patch(&mut pc.machine.driver);
+        pc.machine.agent.tick_restart(&mut pc.machine.driver, false);
+        if pc.machine.driver.restarts.len() > before {
+            return Some(second);
+        }
+    }
+    None
+}
+
+#[test]
+fn wu_73_the_whole_agent_installs_by_policy_asks_and_restarts() {
+    let desk = super::notice::SimDesk::with(&[1]);
+    let room = super::restart::Room::with(desk.clone());
+    let mut pc = Pc::new(&[1, 2]);
+    pc.machine.driver.notices = Some(Box::new(room.clone()));
+    pc.windows.0.lock().expect("machine").outcome = operation(2, true, vec![item(2, 0, true)]);
+    let approve = UpdateDecision::Approve(ApprovalLimit::ThroughRevision(1));
+    let document = super::restart::document(ownrmm_proto::policy::RestartPolicy::Notify);
+    let policy = pc.policy_of(document, vec![tenant_decides(1, approve, 7)]);
+    pc.session(vec![policy]);
+    assert_eq!(pc.installs(), [who(1, 1)]);
+    // Half an hour after the start of the agent comes the notice, and half an hour later the restart.
+    let took = until_restart(&mut pc, &desk, &room, 2 * 3_600).expect("a restart");
+    assert!((3_300..3_800).contains(&took), "{took}");
+    assert!(pc.machine.agent.restart().holds_machine(), "nothing begins any more");
+    let now = pc.machine.wall();
+    pc.session(vec![unsigned(make_offer(job(8), now, now + SERVER_HOUR))]);
+    assert_eq!(pc.machine.spawned(), 0, "a script would be cut off");
+    let frame = pc.asks(1, &[who(2, 1)]);
+    pc.session(vec![frame]);
+    assert_eq!(pc.installs(), [who(1, 1)], "and so would what an operator asks for");
+    desk.pc().people.clear();
+    pc.machine.driver.notices = None;
+    assert!(pc.machine.agent.is_at_work(&mut pc.machine.driver), "and so does the agent's own update (UP-13)");
+}
+
+/// An agent whose first update waits for a restart, with one person at the desk, a moment before the first notice.
+fn waiting_for_a_restart() -> (Pc, super::notice::SimDesk, super::restart::Room) {
+    let desk = super::notice::SimDesk::with(&[1]);
+    let room = super::restart::Room::with(desk.clone());
+    let mut pc = Pc::new(&[1, 2]);
+    pc.machine.driver.notices = Some(Box::new(room.clone()));
+    pc.windows.0.lock().expect("machine").outcome = operation(2, true, vec![item(2, 0, true)]);
+    let approve = UpdateDecision::Approve(ApprovalLimit::ThroughRevision(1));
+    let document = super::restart::document(ownrmm_proto::policy::RestartPolicy::Notify);
+    let policy = pc.policy_of(document, vec![tenant_decides(1, approve, 7)]);
+    pc.session(vec![policy]);
+    assert_eq!(until_restart(&mut pc, &desk, &room, 20 * 60), None);
+    (pc, desk, room)
+}
+
+#[test]
+fn wu_155_the_whole_agent_reads_the_battery() {
+    let (mut pc, desk, room) = waiting_for_a_restart();
+    pc.machine.driver.on_battery = true;
+    assert_eq!(until_restart(&mut pc, &desk, &room, 3 * 3_600), None);
+    assert!(desk.pc().processes.is_empty());
+    pc.machine.driver.on_battery = false;
+    assert!(until_restart(&mut pc, &desk, &room, 3_600).is_some());
+}
+
+#[test]
+fn wu_79_the_whole_agent_does_not_cut_off_what_an_operator_installs() {
+    let (mut pc, desk, room) = waiting_for_a_restart();
+    // The second update never comes to an end.
+    pc.windows.0.lock().expect("machine").work_hangs = true;
+    let frame = pc.asks(1, &[who(2, 1)]);
+    pc.session(vec![frame]);
+    assert_eq!(pc.machine.agent.patch_engine().runs().map(|(_, by_request)| by_request), Some(true));
+    assert_eq!(until_restart(&mut pc, &desk, &room, 3 * 3_600), None);
+}
+
+#[test]
+fn wu_79_the_whole_agent_restarts_under_no_script() {
+    let (mut pc, desk, room) = waiting_for_a_restart();
+    pc.machine.driver.processes.clear_plans();
+    pc.machine.driver.processes.push_plan(SimulatedProcessPlan::Run {
+        output: Vec::new(),
+        exit_after_ms: Some(3 * 3_600_000),
+        exit: ProcessExit::Exited(0),
+    });
+    let now = pc.machine.wall();
+    let mut offer = make_offer(job(9), now, now + 4 * SERVER_HOUR);
+    offer.timeout_s = 4 * 3_600;
+    pc.session(vec![unsigned(offer)]);
+    assert_eq!(pc.machine.state(9), Some(AgentJobState::Running));
+    assert_eq!(until_restart(&mut pc, &desk, &room, 2 * 3_600), None);
+    assert!(pc.machine.agent.what_runs().is_at_work);
+}
+
+#[test]
+fn wu_116_a_device_that_is_revoked_loses_its_notice() {
+    let (mut pc, desk, room) = waiting_for_a_restart();
+    assert_eq!(until_restart(&mut pc, &desk, &room, 12 * 60), None);
+    assert!(desk.pc().processes.iter().any(|process| !process.was_ended));
+    pc.machine.agent.handle_revoked(&mut pc.machine.driver);
+    assert_eq!(until_restart(&mut pc, &desk, &room, 3 * 3_600), None);
+    assert!(desk.pc().processes.iter().all(|process| process.was_ended));
+}
+
+#[test]
+fn wu_116_the_whole_agent_takes_the_notice_away_with_the_identity() {
+    let (mut pc, desk, room) = waiting_for_a_restart();
+    assert_eq!(until_restart(&mut pc, &desk, &room, 12 * 60), None);
+    assert!(desk.pc().processes.iter().any(|process| !process.was_ended), "it is on the screen");
+    pc.machine.agent.local_reset_identity(&mut pc.machine.driver).expect("a reset");
+    room.look();
+    assert!(desk.pc().processes.iter().all(|process| process.was_ended));
+}
+
+#[test]
+fn wu_73_both_loops_of_the_agent_go_on_with_a_restart() {
+    // With a connection, and without one. Nobody is signed in, and the window is open.
+    for is_connected in [true, false] {
+        let (mut pc, desk, room) = waiting_for_a_restart();
+        desk.pc().people.clear();
+        room.lives_by(&pc.machine.driver.clock);
+        pc.machine.driver.clock.advance_both_ms(12 * 60_000);
+        if is_connected {
+            pc.session(Vec::new());
+        } else {
+            pc.machine.agent.wait_offline(&mut pc.machine.driver, 90_000);
+        }
+        assert_eq!(pc.machine.driver.restarts, [false], "connected: {is_connected}");
+        let events = pc.machine.driver.log.events();
+        let last = |is: fn(&LogEvent) -> bool| events.iter().rposition(is).expect("an event");
+        let (asked, ended) = (
+            last(|event| matches!(event, LogEvent::Restart { .. })),
+            last(|event| matches!(event, LogEvent::ChannelEnded { .. })),
+        );
+        assert_eq!(asked < ended, is_connected, "while the connection was there");
     }
 }
 

@@ -741,6 +741,9 @@ pub(super) enum Command {
     Scan(ScanRequest),
     /// With `IsBusy` or without.
     Look(bool),
+    /// Gives this boot a name if it has none, and looks (`WU-152`).
+    #[cfg(feature = "lab-install")]
+    NameBoot,
     #[cfg(feature = "lab-install")]
     Work(WorkRequest),
     #[cfg(feature = "lab-install")]
@@ -757,6 +760,11 @@ fn run(command: Command, abort: &AtomicU64, inbox: &Receiver<Command>, outbox: &
     let event = match (command, ComApartmentGuard::init_mta()) {
         (Command::Look(busy), Ok(_apartment)) => PatchEvent::Look(Box::new(read_environment(busy))),
         (Command::Look(_), Err(_)) => PatchEvent::Look(Box::default()),
+        #[cfg(feature = "lab-install")]
+        (Command::NameBoot, apartment) => {
+            super::wua_work::name_boot();
+            PatchEvent::Look(apartment.map(|_apartment| Box::new(read_environment(false))).unwrap_or_default())
+        }
         (Command::Scan(request), Ok(_apartment)) => PatchEvent::Scan(Box::new(scan(&request, abort))),
         (Command::Scan(request), Err(error)) => PatchEvent::Scan(Box::new(RawScan {
             number: request.number,
@@ -832,6 +840,11 @@ impl PatchBackend for WuaBackend {
     }
 
     // Without the feature the trait's own answers stand: it cannot (`WU-4`).
+    #[cfg(feature = "lab-install")]
+    fn name_boot(&mut self) -> bool {
+        self.send(Command::NameBoot)
+    }
+
     #[cfg(feature = "lab-install")]
     fn start_work(&mut self, request: WorkRequest) -> bool {
         self.send(Command::Work(request))

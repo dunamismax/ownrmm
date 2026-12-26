@@ -15,6 +15,29 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P3.2d2` closed on 2026-12-26
+
+- [x] **P3.2d2 · Restart by policy** · Track A · Depends on: P3.2d1 (closed)
+  - Spec: WU-72 to WU-83, WU-90, WU-91, WU-133, WU-114, WU-152 to WU-160; TM-19, TM-54. Until `P3.2d5` it works in tests and in lab builds only.
+  - [x] Reboot policy is one of suppress, notify with snooze, or only inside a window. A test shows a signed-in user is never rebooted without the notice the policy promises. *Evidence:* the bench of `tests/restart.rs` (66 tests) looks at each call at what everybody had on the screen, and not at what the agent thinks.
+  - [x] The agent enforces the reboot limits of the cached policy while it is disconnected, including through a restart. *Evidence:* `wu_73_both_loops_of_the_agent_go_on_with_a_restart` goes through the whole agent with and without a connection; `P3.2d5` proves it again with an agent that ships.
+  - [x] A policy that only observes never starts a reboot. Immediately before a restart, the agent checks the policy, the user sessions and the window again. Snoozes survive a reboot. Tests cover conflicting replies, a locked user, a newly connected user, a stale reply and a lost notice. The agent never catches up a missed reboot. *Evidence:* a test for each of the 35 rows of WU-160 that a test can make.
+  - `IUpdateInstaller4::Commit` is withdrawn from 1.0 (WU-82), because cumulative updates are complete without it. `P7.4` brings it with the feature updates.
+  - Evidence: real restarts by policy on Windows 11 Pro 26H2, Windows 10 LTSC 21H2 and Server 2019 ([lab matrix, section 35](windows-lab-matrix.md)).
+  - Evidence: gate on a Mac with PostgreSQL 18, on `48ccb83`: 2,453 workspace tests passed, 0 failed, 13 ignored; 362 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules and the scripts' checks pass. No migration.
+  - Read independently (Q-87): 6 major and 6 minor points, and in the re-check of the corrections 1 major and 4 minor ones (section 20 of the spec). The coordinating session read the code and the last corrections and found one more point, which is corrected with a test.
+  - **Not proven:** a machine that lives on its battery, a shutdown with Fast Startup, and a cumulative update of Windows itself after a plain restart on Windows 10 and Server 2019, which `P3.2d5` looks at.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P3.2d2`)
+
+**2026-12-25 · Track A · Split `P3.2d`, closed `P3.2d1 · Act on the policy`.** In tests and lab builds only: an agent that ships still installs nothing.
+
+- **The agent works out what its policy allows at each moment** (`WU-150`): which update, in which window, by which clock. It keeps that through its own restart, starts nothing while the time is uncertain, and reports what it makes of the policy. In signed-script mode a server that lies about the time opens no window.
+- No install by policy starts on battery (`WU-151`), and the agent scans as often as its policy says, which none did before.
+- An independent reader found 2 major and 6 minor faults, and in the corrections 1 major and 4 minor ones. All that can matter are corrected; nobody but the author has read the last corrections. **On real Windows one more came out:** where the automatic summer time is turned off, a Windows function adds the hour all the same.
+- **Not proven:** a machine that lives on its battery, and a real policy that installs on Windows (`P3.2d5`).
+- Gate on a Mac with PostgreSQL 18: 2,313 workspace tests passed, 0 failed; 360 of `ownrmm-proto`; clippy, the Windows check and the workspace rules pass. No migration, and nothing to deploy but with the server's next one. Q-223 has a default; the owner decided Q-224 to Q-226. **Next:** `P3.2d2`.
+
 ## `P4.3c` closed on 2026-12-26
 
 - [x] **P4.3c · Enforce the session lease** · Track D, S · Depends on: P4.3b (closed)

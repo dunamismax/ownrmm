@@ -899,7 +899,7 @@ fn rt_38_updates_wait_until_a_terminal_is_over() {
     pc.connect(&[PATCH_FEATURE], vec![wait(1_000); 8]);
     assert!(!pc.agent.is_at_work(&mut pc.driver));
     drive(&mut pc.agent, &mut pc.driver, true);
-    assert!(pc.agent.is_at_work(&mut pc.driver));
+    assert!(pc.agent.is_at_work(&mut pc.driver) && pc.agent.what_runs().is_at_work);
     pc.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));
     let machine = pc.machine.clone();
     let begins = |agent: &mut AgentLoop, driver: &mut SimulatedDriver| {

@@ -1,21 +1,19 @@
 //! The notice before a restart, with a user who does whatever they like (`WU-84` to `WU-91`, `WU-130` to `WU-136`).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::agent::{AgentLoop, AgentLoopConfig};
 use crate::notice::{
     Answer, Countdown, Desk, Heard, Listener, Logon, Malformed, NoStart, NoticeBackend, NoticeContent, NoticeEngine,
     NoticeFacts, NoticeFault, NoticeId, NoticeKind, NoticeOrder, NoticeThread, Person, Round, Said, SeatFacts,
-    SeatState, Verdict, handle_description, handle_from_description, plain_message, verdict,
+    SeatState, Verdict, Withdrawn, handle_description, handle_from_description, plain_message, verdict,
 };
 use crate::os::{AgentDriver as _, LogEvent};
 use crate::sim::SimulatedDriver;
-use ownrmm_proto::encoding::{Version, b64_encode};
-use ownrmm_proto::update::Phase;
+use ownrmm_proto::encoding::b64_encode;
 
 const ID: NoticeId = NoticeId([7; 16]);
 
@@ -177,56 +175,58 @@ fn wu_132_the_countdown_says_what_is_true() {
 
 /// What one started process did. The tests are the user, who controls all of it.
 #[derive(Debug, Default)]
-struct Process {
-    logon: u64,
-    id: Option<NoticeId>,
+pub(super) struct Process {
+    pub(super) logon: u64,
+    pub(super) id: Option<NoticeId>,
     /// What waits in the pipe.
-    pipe: Vec<u8>,
-    is_pipe_broken: bool,
-    is_gone: bool,
+    pub(super) pipe: Vec<u8>,
+    pub(super) is_pipe_broken: bool,
+    pub(super) is_gone: bool,
     /// Windows takes its time to end it.
-    is_stubborn: bool,
-    pointed: u32,
-    was_ended: bool,
+    pub(super) is_stubborn: bool,
+    pub(super) pointed: u32,
+    pub(super) was_ended: bool,
+    /// Somebody has seen it, and it has said so.
+    pub(super) is_seen: bool,
     /// Reads after it was ended would be a fault of the service.
-    reads_after_the_end: u32,
+    pub(super) reads_after_the_end: u32,
 }
 
 #[derive(Debug, Default)]
-struct Pc {
-    now_ms: u64,
-    people: Vec<Person>,
-    cannot_list: bool,
-    fault: Option<NoticeFault>,
-    has_no_randomness: bool,
-    processes: Vec<Process>,
-    ids: u8,
-    lists: u32,
-    listing_takes_ms: u64,
+pub(super) struct Pc {
+    pub(super) now_ms: u64,
+    pub(super) people: Vec<Person>,
+    pub(super) cannot_list: bool,
+    pub(super) fault: Option<NoticeFault>,
+    pub(super) has_no_randomness: bool,
+    pub(super) processes: Vec<Process>,
+    pub(super) ids: u8,
+    pub(super) lists: u32,
+    pub(super) listing_takes_ms: u64,
     /// Tries to start something.
-    starts: u32,
+    pub(super) starts: u32,
     /// Logons that are listed and not there any more.
-    gone: Vec<u64>,
+    pub(super) gone: Vec<u64>,
     /// Each of the next lists says that it was asked for, and waits until it is let go.
-    gates: VecDeque<(Sender<()>, Receiver<()>)>,
+    pub(super) gates: VecDeque<(Sender<()>, Receiver<()>)>,
 }
 
 #[derive(Debug, Clone, Default)]
-struct SimDesk(Arc<Mutex<Pc>>);
+pub(super) struct SimDesk(pub(super) Arc<Mutex<Pc>>);
 
 impl SimDesk {
-    fn pc(&self) -> MutexGuard<'_, Pc> {
+    pub(super) fn pc(&self) -> MutexGuard<'_, Pc> {
         self.0.lock().expect("the PC")
     }
 
-    fn with(logons: &[u64]) -> Self {
+    pub(super) fn with(logons: &[u64]) -> Self {
         let desk = Self::default();
         desk.pc().now_ms = 1_000_000;
         desk.pc().people = logons.iter().map(|id| person(*id)).collect();
         desk
     }
 
-    fn say(&self, process: usize, said: Said) {
+    pub(super) fn say(&self, process: usize, said: Said) {
         let mut pc = self.pc();
         let process = &mut pc.processes[process];
         let id = process.id.expect("an identifier");
@@ -234,7 +234,7 @@ impl SimDesk {
     }
 }
 
-const fn person(id: u64) -> Person {
+pub(super) const fn person(id: u64) -> Person {
     Person { logon: Logon { session: id as u32, id: 100 + id }, is_away: false, is_reachable: true }
 }
 
@@ -845,6 +845,43 @@ fn wu_134_a_round_without_a_process_keeps_no_update_back() {
 }
 
 #[test]
+fn wu_157_the_third_notice_keeps_no_update_back_once_it_is_there() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let desk = SimDesk::with(&[1]);
+    *DUE.lock().expect("due") = Some(desk.clone());
+    let mut notices = NoticeThread::new(due_desk);
+    notices.show(&NoticeContent::accepted(), false);
+    until("a process", || desk.pc().processes.len() == 1);
+    assert!(notices.is_open(desk.awake_ms()));
+    desk.say(0, Said::Shown);
+    let is_shown = |facts: &NoticeFacts| facts.seats.iter().all(|seat| matches!(seat.state, SeatState::Shown { .. }));
+    until("shown", || notices.facts().as_ref().is_some_and(is_shown));
+    for wait_ms in [600_000, 5_000] {
+        // Another look of the thread, at the later time.
+        let looks = desk.pc().lists;
+        desk.pc().now_ms += wait_ms;
+        until("a look", || desk.pc().lists > looks);
+    }
+    assert!(!notices.is_open(desk.awake_ms()), "an update may begin");
+    assert!(!desk.pc().processes[0].was_ended, "and it stays on the screen");
+}
+
+#[test]
+fn wu_157_a_third_notice_that_could_not_be_shown_comes_later() {
+    let desk = SimDesk::with(&[1]);
+    desk.pc().fault = Some(NoticeFault::NotStarted);
+    let mut scene = Scene { desk, round: Round::default() };
+    scene.round.begin(&mut scene.desk, Some((NoticeContent::accepted(), false)));
+    scene.after(60_000);
+    assert_eq!((scene.started(), scene.desk.pc().starts), (0, 1), "it is not tried again and again");
+    scene.desk.pc().fault = None;
+    scene.after(13 * 60_000);
+    assert_eq!(scene.started(), 0);
+    scene.after(3 * 60_000);
+    assert_eq!(scene.started(), 1);
+}
+
+#[test]
 fn wu_133_a_thread_that_panics_leaves_no_facts_and_makes_room_for_another() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut notices = NoticeThread::<SimDesk>::new(|| panic!("a test's panic"));
@@ -916,7 +953,10 @@ impl Engine {
     }
 
     fn tick(&mut self, order: Option<NoticeOrder>) {
-        self.engine.tick(&mut self.driver, order, false);
+        match order {
+            Some(order) => self.engine.tick(&mut self.driver, order, false, None),
+            None => self.engine.withdraw(&mut self.driver, Withdrawn::NoNeed),
+        }
     }
 
     fn states(&self, states: &[SeatState]) {
@@ -1008,7 +1048,7 @@ fn wu_133_a_round_of_which_nobody_knows_anything_has_failed_after_a_minute() {
 }
 
 #[test]
-fn wu_133_wu_136_when_it_is_over_nothing_follows() {
+fn wu_133_wu_91_when_it_is_over_the_notices_stay_and_nothing_follows_by_itself() {
     let mut engine = Engine::new();
     engine.tick(Some(order()));
     engine.states(&[SeatState::RestartNow]);
@@ -1018,7 +1058,7 @@ fn wu_133_wu_136_when_it_is_over_nothing_follows() {
     // Meanwhile somebody snoozed: the round has not ended after all.
     engine.states(&[SeatState::Shown { at_ms: engine.driver.awake_ms() }]);
     engine.tick(Some(order()));
-    assert_eq!(engine.withdrawn(), 0);
+    assert!(!engine.engine.is_over());
     engine.states(&[SeatState::RestartNow]);
     engine.tick(Some(order()));
     engine.states(&[SeatState::RestartNow]);
@@ -1026,7 +1066,12 @@ fn wu_133_wu_136_when_it_is_over_nothing_follows() {
         engine.tick(Some(order()));
         engine.driver.clock.advance_both_ms(600 * MINUTE);
     }
-    assert_eq!((engine.shown(), engine.hand.0.lock().expect("the hand").withdrawn), (1, 1));
+    assert!(engine.engine.is_over());
+    assert_eq!((engine.shown(), engine.withdrawn()), (1, 0));
+    // Something went wrong afterwards. The notices go, and the next one waits.
+    engine.engine.lose(&mut engine.driver);
+    engine.tick(Some(order()));
+    assert_eq!((engine.shown(), engine.withdrawn()), (1, 1));
 }
 
 #[test]
@@ -1089,6 +1134,7 @@ fn wu_133_a_minute_of_not_knowing_is_a_minute_in_one_piece() {
 fn wu_76_wu_77_the_round_gets_what_the_policy_says() {
     let mut engine = Engine::new();
     engine.tick(Some(order()));
+    engine.engine.withdraw(&mut engine.driver, Withdrawn::Slept);
     engine.tick(Some(NoticeOrder { waits_for_away: false, ..order() }));
     assert_eq!(engine.hand.0.lock().expect("the hand").waits_for_away, [true, false]);
 }
@@ -1103,72 +1149,4 @@ fn wu_76_whoever_is_not_served_yet_or_no_more_holds_up_the_end() {
             assert_eq!(verdict(Some(&facts), 600, 900_000), Verdict::Waiting, "{first:?} beside {other:?}");
         }
     }
-}
-
-#[test]
-fn wu_134_an_update_and_a_notice_exclude_each_other() {
-    let mut engine = Engine::new();
-    engine.engine.tick(&mut engine.driver, Some(order()), true);
-    assert_eq!(engine.shown(), 0);
-    engine.tick(Some(order()));
-    assert!(NoticeEngine::is_open(&mut engine.driver));
-    engine.engine.tick(&mut engine.driver, Some(order()), true);
-    assert!(!NoticeEngine::is_open(&mut engine.driver));
-    engine.tick(Some(order()));
-    assert_eq!(engine.shown(), 2);
-}
-
-#[test]
-fn wu_136_the_loop_shows_only_what_the_lab_asks_for() {
-    let hand = Hand::default();
-    let mut driver = SimulatedDriver::new(1);
-    driver.notices = Some(Box::new(hand.clone()));
-    let config = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
-    let mut agent = AgentLoop::open(config, &driver).expect("open");
-    agent.tick_notices(&mut driver);
-    assert!(hand.0.lock().expect("the hand").shown.is_empty());
-    assert_eq!(NoticeOrder::from_policy(None), None);
-    driver.notice_order = Some(order());
-    agent.tick_notices(&mut driver);
-    assert_eq!(hand.0.lock().expect("the hand").shown.len(), 1);
-}
-
-/// `UP-13`: an update waits for the notice, and a notice for the update.
-#[test]
-fn wu_134_no_notice_begins_beside_a_candidate() {
-    let hand = Hand::default();
-    let mut driver = SimulatedDriver::new(1);
-    driver.notices = Some(Box::new(hand.clone()));
-    driver.notice_order = Some(order());
-    *driver.update_phase.lock().expect("the phase") = Phase::Probation;
-    let config = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
-    let mut agent = AgentLoop::open(config, &driver).expect("open");
-    agent.tick_notices(&mut driver);
-    assert!(hand.0.lock().expect("the hand").shown.is_empty());
-}
-
-#[test]
-fn wu_136_the_file_of_the_lab_is_read_strictly() {
-    let good = BTreeMap::from([
-        ("seconds", "600"),
-        ("snooze_minutes", "60"),
-        ("snooze_limit", "2"),
-        ("message", "\"\""),
-        ("waits_for_away", "true"),
-    ]);
-    let file = |members: &BTreeMap<&str, &str>| {
-        let members: Vec<String> = members.iter().map(|(name, value)| format!("\"{name}\":{value}")).collect();
-        format!("{{{}}}", members.join(","))
-    };
-    assert_eq!(NoticeOrder::from_lab_file(file(&good).as_bytes()), Some(order()));
-    for name in good.keys() {
-        let mut bad = good.clone();
-        bad.remove(name);
-        assert_eq!(NoticeOrder::from_lab_file(file(&bad).as_bytes()), None, "{name}");
-    }
-    let more = BTreeMap::from([("more", "1")]).into_iter().chain(good.clone()).collect();
-    assert_eq!(NoticeOrder::from_lab_file(file(&more).as_bytes()), None);
-    let mut bad = good;
-    bad.insert("seconds", "0");
-    assert_eq!(NoticeOrder::from_lab_file(file(&bad).as_bytes()), None);
 }

@@ -4,7 +4,8 @@ set -euo pipefail
 # Fails if an agent executable could download or install a Windows update
 # (docs/spec/patching.md, WU-4; P3.1c).
 #
-# Until P3.2d opens the door, only a build with the feature `lab-install` may.
+# Until P3.2d5 opens the door, only a build with the feature `lab-install` may.
+# The same goes for restarting the machine (WU-136): that call is imported by name.
 # The agent calls the Windows Update Agent by the names of its methods, so a
 # program that can start a download or an install holds those names as text, and
 # one that cannot does not. The name of the search is the counter-check: a
@@ -13,7 +14,7 @@ set -euo pipefail
 #   scripts/agent-cannot-install.sh [--windows] EXE
 #   scripts/agent-cannot-install.sh --self-test
 
-FORBIDDEN=(BeginDownload EndDownload BeginInstall EndInstall AcceptEula CreateUpdateDownloader lab-install.json)
+FORBIDDEN=(BeginDownload EndDownload BeginInstall EndInstall AcceptEula CreateUpdateDownloader lab-install.json InitiateShutdownW)
 COUNTER_CHECK=BeginSearch
 
 holds() {
@@ -31,10 +32,10 @@ check() {
     if holds "$exe" "$name"; then found+=("$name"); fi
   done
   if [[ ${#found[@]} -gt 0 ]]; then
-    echo "ERROR: $exe can download or install updates: it holds ${found[*]}" >&2
+    echo "ERROR: $exe can install updates or restart the machine: it holds ${found[*]}" >&2
     return 1
   fi
-  echo "$exe cannot download or install updates"
+  echo "$exe cannot download or install updates, or restart the machine"
 }
 
 self_test() {

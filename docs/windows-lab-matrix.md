@@ -1301,3 +1301,29 @@ In each of them the machine's own jobs were reported as before.
 The real agent, enrolled at a real server through a TLS proxy, sent two reports. The made-up passphrase, the password and the account in an address, the folders, the names of the files and Duplicati's encrypted fields were searched in the raw frames, in a dump of the whole server database, in the logs and in every file that the agent keeps. None was there (`BK-11`, `BK-13`).
 
 **Not tried:** another version, Windows 10 and Server 2019, a cloud destination, a partial backup by `--max-backup-runtime` (this version does not know the option), and a user with the right to change the machine's folder. The VM went back to its clean checkpoint and passed `check-clean`, and the installer was deleted.
+
+## 35. A restart by policy (`P3.2d2`, 2026-12-26)
+
+- **How it was run.** The agent was a lab build (`dev-ca,lab-install`), installed as a service with Defender on, and enrolled at a real `ownrmm-server` with PostgreSQL 18 behind a TLS 1.3 proxy. Each PC had a policy of its own: `enforce`, `notify`, a notice of 5 minutes, two snoozes of 15 minutes, a window that is always open, and one update approved by name. A newest cumulative update was taken off by hand and offered again: Windows' own on Windows 11, and .NET's on the other two, where a program kept .NET in use. A throwaway user was signed in at the console.
+- **Builds.** Windows 10 ran the program as it is, with its half hour after the start. The other two ran one in which that half hour is a minute, and nothing else is changed. The first two cases ran an agent from before the corrections of the first reading, the others one from after it, and the third notice was seen again in the final one. No case rests on what changed after it.
+
+| Case | Rule | Machine | Result |
+| --- | --- | --- | --- |
+| Download, install, notice, restart, with nobody touching anything | `WU-73`, `WU-158` | Windows 11 Pro 26H2 | the notice stood 5 min 0 s; the server had the report `restarting` before the call; Windows accepted 1.0 s after the end and was back 14 s later |
+| Windows' own cumulative update after that plain restart, without `Commit` | `WU-82` | Windows 11 | complete: build 26300.10253, the package `Installed`, code 2 in Windows' own history |
+| The first notice after the agent's start | `WU-79` | Windows 10 LTSC 21H2 | 30 min after it, to the second |
+| The person goes away 13 s before the end, and is back 90 s later | `WU-77` | Windows 10 | the notice went within a second, `session_away`; after the return a new one with its 5 minutes |
+| Another program has scheduled a shutdown | `WU-82` | Windows 10 | Windows refused with 1190; `restart_refused`; the next notice came 15 min later |
+| *Snooze* pressed in the window | `WU-76` | Windows 10 | the notice went; the next one came after 15 min 0 s and offered one snooze less |
+| A second person signs in 30 s before the end | `WU-78` | Server 2019 | both got a new notice with 5 minutes, both at once |
+| The agent killed during the notice | `WU-80`, `WU-85` | Server 2019 | no window was left; the next agent began the promise anew |
+| Both people sign out during the notice | `WU-74`, section 16 item 15 | Server 2019 | the restart came 4 s later; Windows accepted the call without force |
+| After the snooze: the end of the last notice | `WU-73` | Windows 10 | 5 min 0 s; Windows accepted 1.6 s later and was back 15 s after that; the .NET update is `Installed`, code 2 in the history |
+| Windows says "installed" after 3.5 s, and after the restart the update is not there | `WU-153` 1 | Windows 11 | it was offered again and installed again in the next window, again in 3.6 s. **No notice and no restart followed** in 8 min of watching; the server heard `pending` with `still_required` |
+| Windows accepts and does not restart (a build whose call does nothing) | `WU-157` | Server 2019 | after 10 min the state was `pending`, and the third notice opened, **behind the window in which somebody worked**. Corrected: it stays above the others until it is clicked, does not take the keyboard, and does not come back once it is closed. An agent that starts anew shows it at once |
+
+**Seen beside it.** When Windows' own cumulative update was taken off Windows 10 and Server 2019 by hand, their SSH service did not come back after the boot. The two were put back to their checkpoint, and nothing here depends on it.
+
+**Not tried on real Windows:** a machine on its battery, a shutdown with Fast Startup, sleep during a notice, fast user switching, and a server that lies (the simulated PCs have all of them).
+
+**State of the machines.** The three are back on their clean checkpoint and passed `check-clean`.

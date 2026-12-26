@@ -1351,6 +1351,10 @@ impl EventLog for StderrEventLog {
             LogEvent::PatchScanStuck => {
                 eprintln!("{{\"event\":\"patch_scan_stuck\"}}");
             }
+            LogEvent::Restart { result, error } => {
+                let error = error.map_or_else(|| "null".to_owned(), |code| code.to_string());
+                eprintln!("{{\"event\":\"restart\",\"result\":\"{result}\",\"error\":{error}}}");
+            }
             LogEvent::Notice { state, people, shown, agreed, snoozes_used, fault } => {
                 eprintln!(
                     "{{\"event\":\"notice\",\"state\":\"{state}\",\"people\":{people},\"shown\":{shown},\"agreed\":{agreed},\"snoozes_used\":{snoozes_used},\"fault\":\"{}\"}}",

@@ -12,6 +12,7 @@
 pub(crate) mod journal;
 mod plan;
 mod request;
+mod restart_side;
 mod work;
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -42,9 +43,11 @@ use crate::transport::TransportError;
 use journal::{Journal, Watched};
 use work::{INHERITED_LOOK_MS, INHERITED_SCAN_MS, Rest, RunningWork};
 
+pub use journal::RestartNotes;
 pub use journal::{MAX_INSTALL_TRIES, MAX_JOURNAL_ENTRIES, PATCH_JOURNAL_PATH};
 pub use plan::{ACTS_ON_POLICY, PolicyInput};
 pub use request::{INSTALLS_BY_NAME, InstallRequest, RequestInput};
+pub use restart_side::{Hold, RestartNeed, RestartView};
 pub use work::{
     OpenSlot, PatchInputs, PatchPermission, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawWork, WorkOrder,
     WorkRequest, chosen_entry, lives_on_battery,
@@ -335,6 +338,11 @@ pub trait PatchBackend: fmt::Debug {
 
     /// Starts a look at the environment, with or without `IsBusy`. `false` if the thread could not take it.
     fn start_look(&mut self, busy: bool) -> bool;
+
+    /// Gives this boot a name if it has none (`WU-114`), and then looks as [`Self::start_look`] does. `false` if it cannot.
+    fn name_boot(&mut self) -> bool {
+        false
+    }
 
     /// Prepares a download or an install and starts nothing (`WU-117`). A backend that cannot do either, as every
     /// one in a shipped agent, answers `false`.
@@ -926,6 +934,8 @@ pub struct PatchEngine {
     plan: plan::Plan,
     /// When the last scan that the schedule counts from began.
     last_scan_mono_ms: Option<u64>,
+    /// What passes between this engine and the restart (`WU-152`, `WU-154`).
+    restart: restart_side::RestartSide,
 }
 
 /// Whether an outcome made the server refuse a report, and which (`PR-193`, item 3).
@@ -1015,6 +1025,7 @@ impl PatchEngine {
             asked: None,
             plan: plan::Plan::default(),
             last_scan_mono_ms: None,
+            restart: restart_side::RestartSide::default(),
         }
     }
 
@@ -1061,6 +1072,12 @@ impl PatchEngine {
     #[must_use]
     pub const fn worker_state(&self) -> WorkerState {
         self.worker.state()
+    }
+
+    /// Lets a scan be due now, for a test.
+    #[cfg(test)]
+    pub(crate) fn rescan(&mut self) {
+        self.next_scan = Some((0, ScanTrigger::Schedule));
     }
 
     /// Starts and finishes scans, looks, downloads and installs. Never waits, and works with or without a connection.
@@ -1151,9 +1168,14 @@ impl PatchEngine {
         if self.looking || !matches!(self.worker.state(), WorkerState::Idle | WorkerState::RescanRequired) {
             return;
         }
-        if now >= self.next_look_mono_ms {
+        self.restart.has_scan_due = now >= due || self.verify_due;
+        if self.restart.wants_look() {
+            self.begin_restart_look(driver);
+        } else if now >= self.next_look_mono_ms {
             self.next_look_mono_ms = now.saturating_add(timing.look_interval_ms);
             self.start_look(driver, false);
+        } else if self.restart.hold == Hold::All && inputs.request.is_none() {
+            // `WU-154`: a notice is on the screen, or the restart has waited long enough. What is due waits.
         } else if now >= due {
             self.start_scan(driver, estimator, timing, trigger, now);
         } else {
@@ -1320,6 +1342,7 @@ impl PatchEngine {
         now: u64,
     ) {
         self.meet_boot(driver, estimator, &raw.after, now);
+        self.see_environment(driver, &raw.after);
         self.settle(driver, estimator, &raw, &running, now);
         self.observe(driver, estimator, &raw, &running, now);
         self.close_inherited(driver);
@@ -1410,6 +1433,12 @@ impl PatchEngine {
         };
         self.restart_only = SearchQuality::of(search.code, search.warnings.as_deref()) == SearchQuality::RestartWarning;
         self.restart_scan_ms = running.started_mono_ms;
+        let warns = match SearchQuality::of(search.code, search.warnings.as_deref()) {
+            SearchQuality::RestartWarning => Some(true),
+            SearchQuality::Clean => Some(false),
+            SearchQuality::Unusable => None,
+        };
+        self.see_sign(driver, warns, None);
         self.looked_after_boot |= running.settled && is_whole(search);
         if self.worker.state() == WorkerState::Idle && search.code == 2 && search.warnings == Some(Vec::new()) {
             self.last_full_scan_ms = Some(running.started_mono_ms);
@@ -1655,6 +1684,7 @@ impl PatchEngine {
     ) {
         self.inherited_is_quiet = env.busy == Some(false);
         self.meet_boot(driver, estimator, env, now);
+        self.see_environment(driver, env);
         if self.worker.is_inheriting() {
             self.look_at_inherited(driver, env.busy);
         }
@@ -1678,7 +1708,8 @@ impl PatchEngine {
         report.manager = judge_manager(env);
         report.source = judge_source(env);
         // An update of ours that waits for a restart is a need of its own, whatever the machine says of itself.
-        let ours = self.journal.waits_for_restart();
+        // So is one without which Windows installs nothing more for us (`WU-74`).
+        let ours = self.has_own_need();
         let cause = if ours { RestartCause::Ownrmm } else { RestartCause::Other };
         report.restart = match (env.restart_required, report.restart) {
             (Some(true), RestartReport::Needed(needed)) => RestartReport::Needed(PatchRestart { cause, ..needed }),
@@ -1694,6 +1725,7 @@ impl PatchEngine {
                 problem: None,
             }),
         };
+        self.restart.say(&mut report.restart);
     }
 
     fn control(&self, report: &PatchReport) -> PatchControl {
@@ -1717,6 +1749,23 @@ impl PatchEngine {
 
     /// Fills in what the engine knows and a scan does not.
     fn complete(&self, report: &mut PatchReport, server_now_ms: Option<u64>) {
+        if self.has_own_need() {
+            // Known since the last look at the machine, which said nothing of it or took it for somebody else's.
+            let own = |since| PatchRestart {
+                state: RestartState::Pending,
+                cause: RestartCause::Ownrmm,
+                since,
+                until_ms: None,
+                snoozes_used: 0,
+                problem: None,
+            };
+            report.restart = match report.restart {
+                RestartReport::Needed(needed) if needed.cause != RestartCause::Other => RestartReport::Needed(needed),
+                RestartReport::Needed(needed) => RestartReport::Needed(own(needed.since)),
+                _ => RestartReport::Needed(own(report.collected)),
+            };
+        }
+        self.restart.say(&mut report.restart);
         self.plan.say(report);
         if let Some((policy, _)) = &self.allowed {
             report.policy_sha256 = Some(*policy);
@@ -1866,12 +1915,21 @@ impl PatchEngine {
         true
     }
 
-    fn may_send(&self, timing: &PatchTiming, now: u64) -> bool {
+    /// As if another report had gone just now.
+    #[cfg(test)]
+    pub(crate) const fn sent_just_now(&mut self, now: u64) {
+        (self.last_new_report_mono_ms, self.last_sent_sequence, self.in_flight) = (Some(now), None, None);
+    }
+
+    /// Whether the latest report may go now.
+    pub(crate) fn may_send(&self, timing: &PatchTiming, now: u64) -> bool {
         if let Some(sent) = &self.in_flight {
             return now.saturating_sub(sent.sent_mono_ms) >= timing.ack_timeout_ms;
         }
         let resend = self.state.report.as_ref().map(|report| report.sequence) == self.last_sent_sequence;
-        resend || self.last_new_report_mono_ms.is_none_or(|at| now.saturating_sub(at) >= timing.report_interval_ms)
+        resend
+            || self.restart.is_urgent()
+            || self.last_new_report_mono_ms.is_none_or(|at| now.saturating_sub(at) >= timing.report_interval_ms)
     }
 
     /// The server's answer (`PR-193`).
@@ -1971,7 +2029,10 @@ impl PatchEngine {
     /// When the next tick or flush has something to do.
     #[must_use]
     pub fn next_wake_mono_ms(&self, now: u64, has_patch: bool, timing: &PatchTiming) -> u64 {
-        let mut wake = self.next_look_mono_ms.min(self.next_scan.map_or(now, |(due, _)| due));
+        let due = self.next_scan.map_or(now, |(due, _)| due);
+        // What is held back must not keep the loop turning.
+        let due = if self.restart.hold == Hold::All { due.max(now.saturating_add(POLL_WAKE_MS)) } else { due };
+        let mut wake = self.next_look_mono_ms.min(due);
         if self.worker.is_inheriting() {
             // The ordinary times do not count meanwhile, and may lie in the past.
             let scan = if self.inherited_is_quiet { self.next_inherited_scan_ms } else { u64::MAX };
@@ -1989,6 +2050,7 @@ impl PatchEngine {
         if has_patch && !self.paused_for_session && !self.state.confirmed {
             let send = match (&self.in_flight, self.last_new_report_mono_ms) {
                 (Some(sent), _) => sent.sent_mono_ms.saturating_add(timing.ack_timeout_ms),
+                (None, Some(_)) if self.restart.is_urgent() => now,
                 (None, Some(at)) => at.saturating_add(timing.report_interval_ms),
                 (None, None) => now,
             };

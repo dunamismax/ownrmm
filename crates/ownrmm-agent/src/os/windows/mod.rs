@@ -38,6 +38,8 @@ pub mod wua;
 
 pub use notice_window::run as run_notice;
 #[cfg(feature = "lab-install")]
+mod restarting;
+#[cfg(feature = "lab-install")]
 mod wua_work;
 
 #[cfg(test)]

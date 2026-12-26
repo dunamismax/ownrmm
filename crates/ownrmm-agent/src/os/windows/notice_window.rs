@@ -38,13 +38,13 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BS_OWNERDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, ES_AUTOVSCROLL, ES_MULTILINE,
-    ES_READONLY, EnableMenuItem, GWLP_USERDATA, GetMessageW, GetSystemMenu, GetWindowLongPtrW, HMENU, HWND_TOPMOST,
-    IDC_ARROW, IsDialogMessageW, IsWindowVisible, LoadCursorW, MF_BYCOMMAND, MF_GRAYED, MSG, NONCLIENTMETRICSW,
-    RegisterClassExW, SC_CLOSE, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_SETFONT, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST,
-    WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    ES_READONLY, EnableMenuItem, GWLP_USERDATA, GetMessageW, GetSystemMenu, GetWindowLongPtrW, HMENU, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IsDialogMessageW, IsWindowVisible, LoadCursorW, MF_BYCOMMAND, MF_GRAYED, MSG,
+    NONCLIENTMETRICSW, PostQuitMessage, RegisterClassExW, SC_CLOSE, SPI_GETNONCLIENTMETRICS, SPI_GETWORKAREA,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_SETFONT, WM_TIMER, WNDCLASSEXW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 use super::acl::SidBuf;
@@ -151,6 +151,14 @@ fn set_text(window: HWND, text: &str) {
     }
 }
 
+/// The heading: the time that is left, or what the third notice says instead (`WU-157`).
+fn heading(content: &NoticeContent) -> String {
+    match content.kind {
+        NoticeKind::Accepted => "This PC may restart at any moment.".to_owned(),
+        NoticeKind::Policy | NoticeKind::Operator => Countdown::words(content.seconds),
+    }
+}
+
 /// A length of time as a button says it.
 fn length(minutes: u32) -> String {
     match (minutes / 60, minutes % 60) {
@@ -202,6 +210,13 @@ impl Window {
             ShowWindow(window, SW_SHOWNOACTIVATE);
             SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
+    }
+
+    /// The third notice was clicked, so it was seen. From now on it is a window like any other (`WU-157`). Doing that at
+    /// once would put it behind the window in which somebody works, where nobody sees it.
+    fn was_touched(window: HWND) {
+        // SAFETY: our own window.
+        unsafe { SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) };
     }
 
     fn tick(&self, window: HWND) {
@@ -380,7 +395,7 @@ fn show(notice: &Window) -> Option<()> {
         kind.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
     }
     let (style, above): (WINDOW_STYLE, WINDOW_EX_STYLE) = (WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, WS_EX_TOPMOST);
-    let title = to_wide_null(&Countdown::words(notice.content.seconds)).ok()?;
+    let title = to_wide_null(&heading(&notice.content)).ok()?;
     // SAFETY: the class and the title end with a zero and live for the calls. `notice` outlives the window: this function
     // does not return while there is one.
     let window = unsafe {
@@ -409,11 +424,14 @@ fn show(notice: &Window) -> Option<()> {
     unsafe { SetWindowLongPtrW(window, GWLP_USERDATA, ptr::from_ref(notice).expose_provenance().cast_signed()) };
     let height = build(notice, window)?;
     place(window, height, style, above)?;
-    notice.countdown.set(Some(Countdown::new(notice.content.seconds, now_ms())));
+    let has_time = notice.content.kind != NoticeKind::Accepted;
+    notice.countdown.set(has_time.then(|| Countdown::new(notice.content.seconds, now_ms())));
     notice.come_up(window);
     // SAFETY: our own window.
     unsafe {
-        EnableMenuItem(GetSystemMenu(window, 0), SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+        if has_time {
+            EnableMenuItem(GetSystemMenu(window, 0), SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+        }
         if IsWindowVisible(window) == 0 || SetTimer(window, 1, TICK_MS, None) == 0 {
             return None;
         }
@@ -441,10 +459,11 @@ fn build(notice: &Window, window: HWND) -> Option<i32> {
     // SAFETY: only asks.
     let dpi = unsafe { GetDpiForSystem() };
     let mut layout = Layout { window, dpi: i32::try_from(dpi).ok()?, y: MARGIN, font: plain };
-    let time = layout.text(&Countdown::words(notice.content.seconds), 28, large)?;
+    let time = layout.text(&heading(&notice.content), 28, large)?;
     let why = match notice.content.kind {
         NoticeKind::Policy => "Windows updates need a restart to finish.",
         NoticeKind::Operator => "Your administrator has asked for a restart of this PC.",
+        NoticeKind::Accepted => "Windows was asked to restart this PC and has not done it yet.",
     };
     layout.text(&format!("{why} Save your work and close your programs."), 36, plain)?;
     if !notice.message.is_empty() {
@@ -455,6 +474,11 @@ fn build(notice: &Window, window: HWND) -> Option<i32> {
         layout.y += 84 + 12;
     }
     layout.text("This notice never asks for a password.", 18, plain)?;
+    if notice.content.kind == NoticeKind::Accepted {
+        // It has no button, and whoever has read it can close it.
+        notice.parts.set(Parts { time, ..Parts::default() });
+        return Some(layout.scale(layout.y + MARGIN));
+    }
     let status = layout.text("", 52, plain)?;
     let style = WS_TABSTOP | BS_OWNERDRAW.cast_unsigned();
     let restart = [WIDTH - MARGIN - 130, layout.y, 130, 32];
@@ -510,7 +534,14 @@ unsafe extern "system" fn on_message(window: HWND, message: u32, first: WPARAM, 
         // Another program of this user can send these too. Then it is that user's answer (`WU-135`).
         WM_COMMAND => notice.press(first & 0xFFFF),
         WM_TIMER => notice.tick(window),
-        // `WU-132`: it goes when the service says so.
+        // The low half is 0 when it loses the keyboard. It never takes it by itself.
+        WM_ACTIVATE if notice.content.kind == NoticeKind::Accepted && first & 0xFFFF != 0 => {
+            Window::was_touched(window)
+        }
+        // `WU-157`: whoever has read the third notice can close it.
+        // SAFETY: ends the loop of this thread, and with it the process.
+        WM_CLOSE if notice.content.kind == NoticeKind::Accepted => unsafe { PostQuitMessage(0) },
+        // `WU-132`: any other goes when the service says so.
         WM_CLOSE => {}
         WM_DRAWITEM => {
             // The pointer is only good in a message of Windows itself, which comes from this thread's own button.

@@ -18,14 +18,12 @@ use std::time::{Duration, Instant};
 use ownrmm_agent_core::clock::{OsRandom, RandomSource};
 use ownrmm_agent_core::patch::{
     PatchEvent, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawWork, WorkOrder, WorkRequest, chosen_entry,
-    lives_on_battery,
 };
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::patch::{OperationKind, UpdateIdentity};
 use windows_sys::Win32::Foundation::{E_NOINTERFACE, E_POINTER, ERROR_CHILD_MUST_BE_VOLATILE, ERROR_SUCCESS};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegSetValueExW,
@@ -35,6 +33,7 @@ use windows_sys::core::{GUID, HRESULT};
 
 use super::acl::OwnedSecurityDescriptor;
 use super::handle::to_wide_null;
+use super::local_clock::is_on_battery;
 use super::wmi::{
     CLSID_NETWORK_LIST_MANAGER, ComApartmentGuard, ComPtr, IID_INETWORK_LIST_MANAGER, IUnknownVtbl, OwnedVariant,
     WmiError,
@@ -97,7 +96,7 @@ fn create_key(parent: HKEY, name: &str, options: u32) -> Result<OwnKey, u32> {
 }
 
 /// Names this boot, if nothing has yet (`WU-114`). The caller reads the name back, and a failure leaves none to read.
-fn name_boot() {
+pub(super) fn name_boot() {
     const PROBE: &str = "lasting";
     let Ok(key) = create_key(HKEY_LOCAL_MACHINE, BOOT_KEY, REG_OPTION_VOLATILE) else { return };
     // Windows ignores the option for a key that is there already, and a lasting one would make every boot look like the
@@ -182,15 +181,6 @@ fn read_free_bytes() -> Option<u64> {
     (ok != 0).then_some(free)
 }
 
-/// Whether the machine lives on its battery (`WU-151`). One that cannot be asked is not held back.
-fn read_on_battery() -> bool {
-    // SAFETY: plain data, for which zeroes are a valid value.
-    let mut status: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
-    // SAFETY: `status` is a valid place for the answer.
-    let is_read = unsafe { GetSystemPowerStatus(&mut status) } != 0;
-    is_read && lives_on_battery(status.ACLineStatus, status.BatteryFlag)
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // The operation
 // ---------------------------------------------------------------------------------------------------------
@@ -227,7 +217,7 @@ fn prepare(request: &WorkRequest, abort: &AtomicU64) -> Result<(RawMachine, Prep
         restart_first: installer.flag("RebootRequiredBeforeInstallation"),
         free_bytes: read_free_bytes(),
         metered: if install { None } else { read_metered() },
-        on_battery: read_on_battery(),
+        on_battery: is_on_battery(),
         found,
     };
     Ok((machine, Prepared { session, updates }))
@@ -347,7 +337,7 @@ pub(super) fn run(
             // Left over from an earlier operation.
             Ok(Command::Go(_) | Command::StandDown(_)) => {}
             // Anything else means that the engine has moved on. Nothing was started, and nothing is.
-            Ok(Command::Scan(..) | Command::Look(_) | Command::Work(_)) | Err(_) => return false,
+            Ok(Command::Scan(..) | Command::Look(_) | Command::Work(_) | Command::NameBoot) | Err(_) => return false,
         }
     };
     let mut licences_accepted = Vec::new();

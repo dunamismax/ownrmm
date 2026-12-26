@@ -60,7 +60,7 @@ use crate::inventory::{
 };
 use crate::jobs::JobEngine;
 use crate::journal::{KeptSignature, orphaned_statements};
-use crate::notice::{NoticeEngine, NoticeOrder};
+use crate::notice::NoticeEngine;
 use crate::os::{AgentDriver, KeySlot, LogEvent};
 use crate::patch::{
     INSTALLS_BY_NAME, InstallRequest, PatchEngine, PatchInputs, PatchSessionCtx, PatchTiming, PolicyInput, RequestInput,
@@ -72,6 +72,7 @@ use crate::remote_access::{
     DEFAULT_REMOTE_ACCESS_ACK_TIMEOUT_MS, DEFAULT_REMOTE_ACCESS_CHANGE_CHECK_INTERVAL_MS, RemoteAccessEngine,
     RemoteAccessSessionCtx,
 };
+use crate::restart::{Moment as RestartMoment, RestartEngine};
 use crate::retry::{ConnectionEnding, EnrollRetryDecision, ReconnectBackoff};
 use crate::store::{
     AgentStore, IdentityState, MIN_RESULT_RESERVATION_BYTES, PendingAttempt, SpoolLimits, StoragePolicyCache,
@@ -742,6 +743,17 @@ impl JobOfferHandler for DeferringJobHandler {
     }
 }
 
+/// What runs and speaks against a restart by policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Running {
+    /// A script, a terminal, an operator's install, a removal or the agent's own update.
+    pub(crate) is_at_work: bool,
+    /// A policy cycle, which is over soon.
+    pub(crate) is_briefly_at_work: bool,
+    /// The agent's own update alone.
+    pub(crate) is_changing: bool,
+}
+
 /// Configuration for [`AgentLoop`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentLoopConfig {
@@ -895,7 +907,7 @@ pub struct AgentLoop<H = JobEngine> {
     remote_access_engine: RemoteAccessEngine,
     backup_engine: BackupEngine,
     patch_engine: PatchEngine,
-    notices: NoticeEngine,
+    restart: RestartEngine,
     pending_remote_uninstall: Option<PendingRemoteUninstall>,
     trust: TrustKeeper,
     updates: UpdateEngine,
@@ -1017,6 +1029,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             report.policy_corrupt,
         );
         let patch_engine = PatchEngine::open(driver);
+        let restart = RestartEngine::open(patch_engine.restart_notes(), driver.mono_clock().now_ms());
         // `WU-31`: an install of an earlier process may still run, and no script starts beside it.
         let held = patch_engine.holds_machine() || updates.holds_work();
         job_handler.hold_starts(held, held || updates.phase().on_probation());
@@ -1035,7 +1048,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             remote_access_engine: RemoteAccessEngine::new(),
             backup_engine: BackupEngine::new(),
             patch_engine,
-            notices: NoticeEngine::new(),
+            restart,
             pending_remote_uninstall: None,
             trust,
             updates,
@@ -1142,6 +1155,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.job_handler.hold_starts(held, held || self.updates.phase().on_probation());
     }
 
+    /// The restart by policy.
+    #[cfg(test)]
+    pub(crate) const fn restart(&self) -> &RestartEngine {
+        &self.restart
+    }
+
     /// The terminals of the connection.
     #[cfg(test)]
     pub(crate) const fn terminals_mut(&mut self) -> &mut TerminalEngine {
@@ -1151,7 +1170,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     /// Whether nothing may begin that changes the machine: Windows updates are being installed (`WU-39`), or the agent is
     /// about to be replaced or was just now (`UP-12`, `UP-19`).
     const fn machine_is_held(&self) -> bool {
-        self.patch_engine.holds_machine() || self.updates.holds_work()
+        self.patch_engine.holds_machine() || self.updates.holds_work() || self.restart.holds_machine()
     }
 
     /// Whether a remote uninstall waits: for the machine (`WU-39`), or for a policy cycle, which writes no more from now on
@@ -1167,12 +1186,29 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
     /// Whether something runs that the agent's own update waits for (`UP-13`).
     pub(crate) fn is_at_work(&self, driver: &mut dyn AgentDriver) -> bool {
-        self.job_handler.is_busy_for_update()
+        self.works_for_somebody()
             || self.patch_engine.holds_machine()
-            || self.pending_remote_uninstall.is_some()
+            || self.restart.holds_machine()
             || NoticeEngine::is_open(driver)
             || self.policy_engine.is_asking()
-            || self.terminals.is_open()
+    }
+
+    /// What runs beside a restart by policy (`WU-79`, `WU-154`).
+    pub(crate) fn what_runs(&self) -> Running {
+        // `WU-134`: a notice runs the program that an update is about to exchange.
+        let is_changing = self.updates.holds_work() || self.updates.phase().on_probation();
+        let runs_for_somebody = self.patch_engine.runs().is_some_and(|(_, by_request)| by_request);
+        Running {
+            is_at_work: self.works_for_somebody() || runs_for_somebody || is_changing,
+            is_briefly_at_work: self.policy_engine.is_asking(),
+            is_changing,
+        }
+    }
+
+    /// Whether a script, a terminal or a removal runs, which neither the agent's own update nor a restart cuts off (`UP-13`,
+    /// `WU-79`).
+    fn works_for_somebody(&self) -> bool {
+        self.job_handler.is_busy_for_update() || self.pending_remote_uninstall.is_some() || self.terminals.is_open()
     }
 
     /// Lets the agent's own update go on. `acknowledged_ms` is when the server last acknowledged a heartbeat of this
@@ -1309,7 +1345,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 || self.pending_remote_uninstall.is_some()
                 || self.updates.holds_work()
                 || self.updates.phase().on_probation()
-                || self.terminals.is_open();
+                || self.terminals.is_open()
+                || self.restart.holds_machine();
             // `UP-19`: a candidate installs nothing until the update is over.
             let permission = permission.filter(|_| !self.updates.phase().on_probation());
             // `WU-140`: a request is judged by the policy that is in force now. Nothing is read of it while none runs.
@@ -1330,15 +1367,27 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
     }
 
-    /// Goes on with the notices before a restart (`WU-84` to `WU-91`). Never waits, and restarts nothing.
-    pub(crate) fn tick_notices(&mut self, driver: &mut dyn AgentDriver) {
-        // `WU-136`: no policy asks for one yet, so outside a lab build this is always `None`.
-        let order = NoticeOrder::from_policy(self.store.policy());
-        #[cfg(any(test, feature = "lab-install"))]
-        let order = order.or_else(|| driver.lab_notice());
-        // `WU-134`: a notice runs the program that an update is about to exchange.
-        let is_held = self.updates.holds_work() || self.updates.phase().on_probation();
-        self.notices.tick(driver, order, is_held);
+    /// Goes on with a restart by policy (`WU-72` to `WU-83`, `WU-152` to `WU-160`). Never waits. Everything that the last
+    /// checks need is read here, in the turn in which they are made.
+    pub(crate) fn tick_restart(&mut self, driver: &mut dyn AgentDriver, is_connected: bool) {
+        if !matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. }) {
+            self.restart.pause(driver, &mut self.patch_engine);
+            return;
+        }
+        let rules = self.patch_engine.restart_rules().cloned();
+        let Running { is_at_work, is_briefly_at_work, is_changing } = self.what_runs();
+        let moment = RestartMoment {
+            rules: rules.as_ref(),
+            window: self.patch_engine.open_window(),
+            need: self.patch_engine.restart_need(),
+            is_at_work,
+            is_briefly_at_work,
+            is_changing,
+            on_battery: driver.is_on_battery(),
+            is_connected,
+        };
+        self.restart.tick(driver, &self.time_estimator, &mut self.patch_engine, &moment);
+        self.hold_starts();
     }
 
     /// Executes one local policy enforcement tick (offline) without opening a network channel (`P2.4b`).
@@ -1413,6 +1462,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.remote_access_engine.reset();
         self.backup_engine.reset();
         self.patch_engine.reset(driver);
+        self.restart.stand_down(driver, &self.patch_engine);
         self.pending_remote_uninstall = None;
         self.backoff.reset();
         self.time_estimator = ServerTimeEstimator::new();
@@ -1623,6 +1673,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             .unwrap_or(fallback_ms)
     }
 
+    /// [`Self::wait_offline_enforcing`] for tests of other modules.
+    #[cfg(test)]
+    pub(crate) fn wait_offline(&mut self, driver: &mut dyn AgentDriver, total_wait_ms: u64) {
+        self.wait_offline_enforcing(driver, total_wait_ms);
+    }
+
     /// Waits for `total_wait_ms` while continuing offline policy enforcement (`PR-108`, `PR-112`), scheduled
     /// offline inventory coalescing (`IN-9`, `P1.6f`), and polling already-running jobs without starting any
     /// waiting job (`PR-78`, `TM-15`), waking promptly on shutdown.
@@ -1649,7 +1705,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             self.poll_inventory_offline(driver);
             self.maybe_enforce_policy(driver, false);
             self.tick_patch(driver);
-            self.tick_notices(driver);
+            self.tick_restart(driver, false);
             self.tick_update(driver, None, None);
             let now = driver.mono_clock().now_ms();
             if now >= target {
@@ -1685,7 +1741,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 let wake = self.patch_engine.next_wake_mono_ms(now, false, &self.config.patch);
                 slice = slice.min(wake.saturating_sub(now).max(1));
             }
-            if let Some(notice_ms) = self.notices.looks_again_in() {
+            if let Some(notice_ms) = self.restart.looks_again_in() {
                 slice = slice.min(notice_ms);
             }
             if let Some(update_ms) = self.updates.looks_again_in(self.config.poll_slice_ms) {
@@ -1792,6 +1848,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     self.remote_access_engine.reset();
                     self.backup_engine.reset();
                     self.patch_engine.reset(driver);
+                    self.restart.stand_down(driver, &self.patch_engine);
                     self.pending_remote_uninstall = None;
                 }
                 driver.erase_enrollment_token();
@@ -1998,7 +2055,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         LoopStep::SessionEnded { ending, wait_ms }
     }
 
-    fn handle_revoked(&mut self, driver: &mut dyn AgentDriver) {
+    /// The server has revoked this device.
+    pub(crate) fn handle_revoked(&mut self, driver: &mut dyn AgentDriver) {
         // PR-112: kill running processes, notify job handler, mark revoked, KEEP last verified policy!
         driver.processes().kill_all();
         self.job_handler.on_device_revoked(driver, &mut self.store, &mut self.trust);
@@ -2442,7 +2500,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
             // Scan for updates on schedule and send what changed (`WU-18`, `WU-98`, `PR-191` to `PR-193`).
             self.tick_patch(driver);
-            self.tick_notices(driver);
+            self.tick_restart(driver, true);
             self.tick_update(driver, Some(&mut *transport), acknowledged_ms);
             if has_update
                 && let Err(err) =

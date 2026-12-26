@@ -3,7 +3,7 @@
 //!
 //! That process belongs to the user, who can replace everything it does. So the service takes 24 bytes of a fixed form
 //! from it and nothing else ([`Listener`]), and what it can hear is that the notice is shown, *snooze* and *restart now*
-//! (`WU-87`, `WU-89`). Nothing here restarts anything (`WU-136`).
+//! (`WU-87`, `WU-89`). Nothing here restarts anything: that is [`crate::restart`].
 
 mod engine;
 mod round;
@@ -14,7 +14,7 @@ use std::fmt;
 use ownrmm_proto::encoding::{b64_decode, b64_encode};
 use ownrmm_proto::json::{self, Value};
 
-pub use engine::{NoticeEngine, NoticeOrder, Verdict, verdict};
+pub use engine::{Kept, NoticeEngine, NoticeOrder, Verdict, Withdrawn, verdict};
 pub use round::{
     Desk, Heard, Logon, NoStart, NoticeBackend, NoticeFacts, NoticeFault, NoticeThread, Person, Round, SeatFacts,
     SeatState,
@@ -50,15 +50,18 @@ pub enum NoticeKind {
     Policy,
     /// An operator asked for it (`WU-93`).
     Operator,
+    /// Windows accepted it and has not done it (`WU-157`). This one has no time and no answer.
+    Accepted,
 }
 
 impl NoticeKind {
-    const ALL: [Self; 2] = [Self::Policy, Self::Operator];
+    const ALL: [Self; 3] = [Self::Policy, Self::Operator, Self::Accepted];
 
     const fn name(self) -> &'static str {
         match self {
             Self::Policy => "policy",
             Self::Operator => "operator",
+            Self::Accepted => "accepted",
         }
     }
 }
@@ -70,7 +73,7 @@ pub struct NoticeContent {
     pub kind: NoticeKind,
     /// The policy's text. Empty: the standard text alone.
     pub message: String,
-    /// The time that the person has, from 1 second to a day.
+    /// The time that the person has, from 1 second to a day. 0 for one that has none.
     pub seconds: u32,
     /// How long a snooze lasts. 0: none is left, and the button is not there.
     pub snooze_minutes: u32,
@@ -81,8 +84,17 @@ pub struct NoticeContent {
 pub struct NotANotice;
 
 impl NoticeContent {
+    /// The third notice (`WU-157`). Its text is the program's own.
+    #[must_use]
+    pub const fn accepted() -> Self {
+        Self { kind: NoticeKind::Accepted, message: String::new(), seconds: 0, snooze_minutes: 0 }
+    }
+
     /// Whether everything is within its limits.
     fn is_valid(&self) -> bool {
+        if self.kind == NoticeKind::Accepted {
+            return *self == Self::accepted();
+        }
         (1..=86_400).contains(&self.seconds)
             && (self.snooze_minutes == 0 || (15..=1_440).contains(&self.snooze_minutes))
             && self.message.len() <= MAX_MESSAGE_TEXT_BYTES
@@ -94,7 +106,7 @@ impl NoticeContent {
     pub const fn offers(&self, answer: Answer) -> bool {
         match answer {
             Answer::Snooze => self.snooze_minutes > 0,
-            Answer::RestartNow => true,
+            Answer::RestartNow => !matches!(self.kind, NoticeKind::Accepted),
         }
     }
 

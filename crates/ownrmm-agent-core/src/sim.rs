@@ -53,7 +53,7 @@ use crate::os::{
     validate_relative_dir, validate_relative_path,
 };
 use crate::patch::{
-    PatchBackend, PatchEvent, RawEnvironment, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawScan,
+    PatchBackend, PatchEvent, RawBoot, RawEnvironment, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawScan,
     RawSearch, RawWork, ScanRequest, WorkOrder, WorkRequest,
 };
 use crate::policy_engine::PolicyMachine;
@@ -75,6 +75,8 @@ pub struct SimulatedClock {
     mono_ms: AtomicU64,
     wall_ms: AtomicU64,
     counts_sleep: AtomicBool,
+    /// How much of it the machine has slept.
+    slept_ms: AtomicU64,
 }
 
 impl SimulatedClock {
@@ -85,7 +87,20 @@ impl SimulatedClock {
             mono_ms: AtomicU64::new(mono_ms),
             wall_ms: AtomicU64::new(wall_ms),
             counts_sleep: AtomicBool::new(counts_sleep),
+            slept_ms: AtomicU64::new(0),
         }
+    }
+
+    /// The machine sleeps. The monotonic clock and the one on the wall go on, and the time awake does not.
+    pub fn sleep_ms(&self, delta_ms: u64) {
+        self.slept_ms.fetch_add(delta_ms, Ordering::SeqCst);
+        self.advance_both_ms(delta_ms);
+    }
+
+    /// Time since the start without sleep.
+    #[must_use]
+    pub fn awake_ms(&self) -> u64 {
+        self.mono_ms.load(Ordering::SeqCst).saturating_sub(self.slept_ms.load(Ordering::SeqCst))
     }
 
     /// Advances the monotonic clock by `delta_ms` without sleeping.
@@ -1105,9 +1120,12 @@ pub struct SimulatedDriver {
     pub zone: SimulatedZone,
     /// The terminals of this PC (`RT-29`).
     pub terminals: Option<Box<dyn crate::terminal::TerminalBackend + Send>>,
-    /// What [`AgentDriver::lab_notice`] answers.
-    #[cfg(any(test, feature = "lab-install"))]
-    pub notice_order: Option<crate::notice::NoticeOrder>,
+    /// The calls to restart the machine, each with whether somebody was said to be signed in.
+    pub restarts: Vec<bool>,
+    /// What such a call answers. `None` accepts it.
+    pub restart_error: Option<u32>,
+    /// The machine lives on its battery.
+    pub on_battery: bool,
     /// What [`AgentDriver::lab_patch_permission`] answers.
     #[cfg(any(test, feature = "lab-install"))]
     pub patch_permission: Option<crate::patch::PatchPermission>,
@@ -1243,8 +1261,9 @@ impl SimulatedDriver {
             notices: None,
             zone: SimulatedZone(vec![(0, 0)]),
             terminals: None,
-            #[cfg(any(test, feature = "lab-install"))]
-            notice_order: None,
+            restarts: Vec::new(),
+            restart_error: None,
+            on_battery: false,
             #[cfg(any(test, feature = "lab-install"))]
             patch_permission: None,
         }
@@ -1406,6 +1425,8 @@ pub struct SimulatedPatchMachine {
     pub died: bool,
     /// Looks hang.
     pub looks_hang: bool,
+    /// The name that a boot without one gets.
+    pub next_boot: Option<Id>,
     /// Preparing fails with this error.
     pub prepare_fails: Option<u32>,
     events: VecDeque<PatchEvent>,
@@ -1477,6 +1498,17 @@ impl PatchBackend for SimulatedPatchBackend {
         self.with(|machine| machine.aborted.push(number));
     }
 
+    fn name_boot(&mut self) -> bool {
+        self.with(|machine| {
+            if machine.environment.boot == RawBoot::Absent
+                && let Some(id) = machine.next_boot.take()
+            {
+                machine.environment.boot = RawBoot::Is(id);
+            }
+        });
+        self.start_look(false)
+    }
+
     fn start_look(&mut self, busy: bool) -> bool {
         self.with(|machine| {
             machine.looks += 1;
@@ -1542,6 +1574,10 @@ impl PatchBackend for SimulatedPatchBackend {
 }
 
 impl AgentDriver for SimulatedDriver {
+    fn awake_ms(&self) -> u64 {
+        self.clock.awake_ms()
+    }
+
     fn storage(&self) -> &dyn Storage {
         &self.storage
     }
@@ -1841,9 +1877,13 @@ impl AgentDriver for SimulatedDriver {
         self.notices.as_mut().map(|backend| &mut **backend as &mut dyn NoticeBackend)
     }
 
-    #[cfg(any(test, feature = "lab-install"))]
-    fn lab_notice(&mut self) -> Option<crate::notice::NoticeOrder> {
-        self.notice_order.clone()
+    fn restart_machine(&mut self, has_people: bool) -> Result<(), u32> {
+        self.restarts.push(has_people);
+        self.restart_error.map_or(Ok(()), Err)
+    }
+
+    fn is_on_battery(&self) -> bool {
+        self.on_battery
     }
 
     #[cfg(any(test, feature = "lab-install"))]

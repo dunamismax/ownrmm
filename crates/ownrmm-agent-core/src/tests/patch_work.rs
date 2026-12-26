@@ -2313,6 +2313,9 @@ fn up_12_no_windows_update_begins_while_a_candidate_is_asked() {
     let script = vec![server(1, offer(1, &release(6, b"file"))), wait(1), ScriptedRecv::Text(ack), wait(1), wait(1)];
     agent.connect(&[PATCH_FEATURE, "update.v1"], script);
     assert!(agent.agent.updates().holds_work(), "the candidate has not answered yet");
+    // `WU-79`, `WU-134`: no notice and no restart either.
+    let runs = agent.agent.what_runs();
+    assert!(runs.is_changing && runs.is_at_work && !runs.is_briefly_at_work);
     // Now an update of Windows may be installed.
     agent.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));
     let begins = |agent: &mut Loop| {

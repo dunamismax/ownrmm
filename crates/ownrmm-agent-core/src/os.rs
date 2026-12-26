@@ -805,6 +805,13 @@ pub enum LogEvent {
     },
     /// A scan neither ended nor stopped when it was cancelled (`WU-28`).
     PatchScanStuck,
+    /// Windows was asked to restart the machine by policy (`WU-82`): `accepted`, or `refused` with its error.
+    Restart {
+        /// What came of it.
+        result: &'static str,
+        /// The error, as Windows gave it.
+        error: Option<u32>,
+    },
     /// How the notices before a restart stand (`WU-133`). Names nobody, and nothing that a user's process sent.
     Notice {
         /// The state's name.
@@ -1169,11 +1176,20 @@ pub trait AgentDriver: fmt::Debug {
         None
     }
 
-    /// The notice that a person at a lab machine asks for, in a build made for that (`WU-136`). A shipped agent does not
-    /// have this function.
-    #[cfg(any(test, feature = "lab-install"))]
-    fn lab_notice(&mut self) -> Option<crate::notice::NoticeOrder> {
-        None
+    /// Asks the operating system to restart the machine now (`WU-82`). `has_people` says that somebody is signed in, whose
+    /// programs may be ended because they had their notice. Only [`crate::restart`] calls it, and a shipped agent cannot
+    /// (`WU-136`).
+    ///
+    /// # Errors
+    ///
+    /// The error of the operating system, or 0 if it was not asked.
+    fn restart_machine(&mut self, _has_people: bool) -> Result<(), u32> {
+        Err(0)
+    }
+
+    /// Whether the machine lives on its battery (`WU-151`, `WU-155`). `false` if nobody can tell.
+    fn is_on_battery(&self) -> bool {
+        false
     }
 
     /// A clock that nobody can set and that stands still while the machine sleeps (`UP-7`, `W-9`). By default the monotonic

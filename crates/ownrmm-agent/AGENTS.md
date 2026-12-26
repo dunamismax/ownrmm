@@ -106,13 +106,13 @@ If a VM is off the tailnet but running, look for its address on the host's virtu
 
 #### Install updates on a lab VM (`WU-4`)
 
-No agent that ships can download or install an update before `P3.2d` opens the door: the calls are not in the program, and `scripts/agent-cannot-install.sh` proves it for each build in CI. A lab build has them:
+No agent that ships can download or install an update, or restart the machine, before `P3.2d5` opens the door: the calls are not in the program, and `scripts/agent-cannot-install.sh` proves it for each build in CI. A lab build has them:
 
 ```sh
 cargo build --release --locked -p ownrmm-agent --features dev-ca,lab-install
 ```
 
-It does nothing by itself either. It installs what `C:\ProgramData\OwnRMM\lab-install.json` names, by identity, under every check of `WU-41`, and it never restarts the machine. Get the identities from `ownrmm-agent observe-updates`:
+It does nothing by itself either. It installs what `C:\ProgramData\OwnRMM\lab-install.json` names, by identity, under every check of `WU-41`, as long as no policy enforces. Get the identities from `ownrmm-agent observe-updates`:
 
 ```json
 {"updates": [["<UpdateID>", 200]], "slot": 1, "window_minutes": 240, "accept_licences": false, "minimum_free_mb": 10240}
@@ -122,15 +122,9 @@ Without `window_minutes` it only downloads. A revision is tried once in each `sl
 
 The same build also takes requests from an operator (`P3.2b5`): it announces `install-updates.v1` and reads the policy of the updates, so *Install now* works on the PC's Updates tab, or `POST .../devices/{id}/updates/install`. The policy has to say `enforce`, and a hold counts. An agent scans for the first time up to 30 minutes after its start, and the console offers nothing before that. After a change of the policy the PC gets it within a minute, and the job waits for that.
 
-#### Show a notice on a lab VM (`WU-136`)
+#### Restart a lab VM by policy (`WU-72` to `WU-83`, `WU-152` to `WU-160`)
 
-A build with `lab-install` shows the notice that `C:\ProgramData\OwnRMM\lab-notice.json` asks for, writes what comes of it to `logs\agent.log` (event `notice`), and restarts nothing:
-
-```json
-{"seconds": 600, "snooze_minutes": 60, "snooze_limit": 2, "waits_for_away": false, "message": "Please save your work."}
-```
-
-The file needs the DACL of the agent's own files. Deleting it ends the notice and forgets the snoozes. It works without a server.
+The same build follows the policy of the updates from a server, restarts included: a `restart_policy` of `notify` or `window_only`, with `enforce`. **It restarts the machine it runs on.** It needs an update of its own that waits for a restart, and it does nothing in its first 30 minutes. `logs\agent.log` has an event `notice` for each change of a round and `restart` for the answer of Windows, and the PC's Updates tab shows the state. A policy with `suppress` stops it at once.
 
 #### Try the agent's own update in the lab (`P4.5b`, `P4.5c1`)
 

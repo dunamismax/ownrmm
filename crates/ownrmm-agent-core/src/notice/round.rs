@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use super::{Answer, Listener, NoticeContent, NoticeId, Said};
+use super::{Answer, Listener, NoticeContent, NoticeId, NoticeKind, Said};
 
 /// How long a process has to say *shown* (`WU-87`).
 const SHOWN_WITHIN_MS: u64 = 30_000;
@@ -18,6 +18,8 @@ const PART_WAITS_MS: u64 = 2_000;
 const LIST_EVERY_MS: u64 = 2_000;
 /// How long after its process ended a notice may still belong to somebody who is signing out (`WU-90`).
 const SIGNING_OUT_MS: u64 = 10_000;
+/// How long a third notice that could not be shown waits until it is tried again (`WU-157`).
+const WARN_AGAIN_MS: u64 = 15 * 60_000;
 /// How long somebody may take to sign in before a person without a token counts as a failure (`WU-131`).
 const SIGNING_IN_MS: u64 = 60_000;
 /// How long a process that was ended may keep the next one of the same person from starting (`WU-134`).
@@ -250,12 +252,13 @@ impl<D: Desk> Round<D> {
     pub fn look(&mut self, desk: &mut D) -> bool {
         self.leaving.retain_mut(|(_, notice)| !desk.has_ended(notice));
         let Some((content, waits_for_away)) = self.order.clone() else { return false };
+        let is_warning = content.kind == NoticeKind::Accepted;
         for seat in &mut self.seats {
             seat.look(desk, &content, &mut self.leaving);
         }
         let now = desk.awake_ms();
         if self.listed_ms.is_none_or(|listed| now.saturating_sub(listed) >= LIST_EVERY_MS) {
-            self.list(desk, waits_for_away);
+            self.list(desk, waits_for_away, is_warning);
         }
         self.start_one(desk, &content)
     }
@@ -265,7 +268,7 @@ impl<D: Desk> Round<D> {
         self.listed_ms = None;
     }
 
-    fn list(&mut self, desk: &mut D, waits_for_away: bool) {
+    fn list(&mut self, desk: &mut D, waits_for_away: bool, is_warning: bool) {
         // The time before the question: an answer that took long is old when it comes (`WU-133`).
         self.listed_ms = Some(desk.awake_ms());
         let people = desk.people().filter(|people| people.len() <= MAX_PEOPLE);
@@ -279,6 +282,18 @@ impl<D: Desk> Round<D> {
             seat.leave(desk, &mut self.leaving);
         }
         let now = desk.awake_ms();
+        if is_warning {
+            // `WU-157`: each logon gets it once. Whoever has closed it is served, and whoever could not get it gets it later.
+            for seat in self.seats.iter_mut().filter(|seat| matches!(seat.state, SeatState::Failed(_))) {
+                if now.saturating_sub(seat.since_ms) >= WARN_AGAIN_MS {
+                    *seat = Seat::new(seat.person, now);
+                }
+            }
+            let is_known = |person: &Person| self.seats.iter().any(|seat| seat.person.logon == person.logon);
+            let new: Vec<_> = people.into_iter().filter(|person| !is_known(person)).collect();
+            self.seats.extend(new.into_iter().map(|person| Seat::new(person, now)));
+            return;
+        }
         for seat in &mut self.seats {
             if seat.state == SeatState::Ending
                 && seat.gone_since_ms.is_some_and(|gone| now.saturating_sub(gone) >= SIGNING_OUT_MS)
@@ -354,8 +369,12 @@ impl<D: Desk> Round<D> {
         !self.leaving.is_empty() || self.seats.iter().any(|seat| seat.notice.is_some())
     }
 
-    /// Whether somebody has a process or is about to get one.
+    /// Whether somebody has a process or is about to get one. The third notice counts only until it is shown: it can stay
+    /// for days, and keeps no update back for so long (`WU-157`).
     fn is_in_use(&self) -> bool {
+        if self.order.as_ref().is_some_and(|(content, _)| content.kind == NoticeKind::Accepted) {
+            return self.is_starting();
+        }
         self.seats.iter().any(|seat| seat.notice.is_some() || seat.due.is_some())
     }
 

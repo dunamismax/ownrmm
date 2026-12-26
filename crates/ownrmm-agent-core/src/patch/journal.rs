@@ -105,6 +105,51 @@ pub(super) struct Notes {
     pub windows: Option<(Sha256Hex, u64)>,
 }
 
+/// A sign that Windows wants a restart before it goes on (`WU-152`, `WU-153`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Sign {
+    /// The boot in which it was seen last.
+    boot: Id,
+    /// It outlived a boot, so a restart does not help.
+    used: bool,
+    /// Whether the last search carried the warning. `None` if none has said anything since this is known.
+    by_search: Option<bool>,
+    /// `RebootRequiredBeforeInstallation` as it was read last. `None` if it was not read since this is known.
+    by_property: Option<bool>,
+}
+
+impl Sign {
+    /// Whether Windows says so now.
+    fn is_there(&self) -> bool {
+        self.by_search == Some(true) || self.by_property == Some(true)
+    }
+
+    /// Whether both have said that there is nothing. What was not read says nothing.
+    fn is_gone(&self) -> bool {
+        self.by_search == Some(false) && self.by_property == Some(false)
+    }
+}
+
+/// What is kept of restarts (`WU-80`, `WU-153`). It belongs to the machine, and outlives a new enrollment but for the
+/// snoozes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestartNotes {
+    /// Snoozes that were used for this need.
+    pub snoozes_used: u32,
+    /// The end of the snooze that runs, by the server's time if it was known, and its length.
+    pub snooze: Option<(Option<u64>, u64)>,
+    /// Notices in a row that were lost (`WU-90`).
+    pub lost: u32,
+    /// The boot in which Windows was asked to restart. Nothing restarts by policy in it again.
+    pub asked_in: Option<Id>,
+    /// The journal was damaged, and nobody knows whether Windows was asked in this boot (`WU-116`).
+    pub in_doubt: bool,
+    /// That boot, once it has a name.
+    pub doubted_in: Option<Id>,
+    /// The boot that was seen last.
+    pub boot: Option<Id>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Journal {
     entries: BTreeMap<Id, Entry>,
@@ -122,6 +167,11 @@ pub(super) struct Journal {
     floor: u8,
     next_order: u64,
     pub notes: Notes,
+    pub restart: RestartNotes,
+    /// The updates of whose installs one waited for a restart when the machine booted (`WU-153`, item 1). A later install of
+    /// the same revision does not get a restart by policy again, until one has been verified.
+    booted: BTreeSet<UpdateIdentity>,
+    sign: Option<Sign>,
     /// What each update replaces, by identifier, as far as this machine was offered both (`WU-50`).
     replaces: BTreeMap<Id, BTreeSet<Id>>,
     /// When each row of `replaces` last changed. Older ones have smaller numbers.
@@ -151,6 +201,16 @@ fn or_null(value: Option<u64>) -> Value {
     value.map_or(Value::Null, number)
 }
 
+fn revision_value(identity: &UpdateIdentity) -> Value {
+    Value::Array(vec![id_or_null(Some(identity.update_id())), number(u64::from(identity.revision()))])
+}
+
+fn read_revision(value: &Value) -> Option<UpdateIdentity> {
+    let Value::Array(pair) = value else { return None };
+    let [update_id, revision] = pair.as_slice() else { return None };
+    UpdateIdentity::new(id(update_id)?, u32::try_from(uint(revision)?).ok()?).ok()
+}
+
 fn id_or_null(value: Option<&Id>) -> Value {
     value.map_or(Value::Null, |id| Value::Str(id.as_str().to_owned()))
 }
@@ -159,7 +219,8 @@ impl Journal {
     /// Opens the journal. One that is there and cannot be used is set aside, and then every revision has one attempt
     /// left (`WU-116`). The caller always starts in doubt, whatever this answers (`WU-31`).
     pub fn open(storage: &dyn Storage) -> (Self, Option<StorageError>) {
-        let damaged = || Self { floor: MAX_INSTALL_TRIES - 1, ..Self::default() };
+        let restart = RestartNotes { in_doubt: true, ..RestartNotes::default() };
+        let damaged = || Self { floor: MAX_INSTALL_TRIES - 1, restart: restart.clone(), ..Self::default() };
         match storage.read_file(PATCH_JOURNAL_PATH, MAX_JOURNAL_BYTES) {
             Ok(raw) => (Self::decode(&raw).unwrap_or_else(damaged), None),
             Err(StorageError::NotFound) => (Self::default(), None),
@@ -234,6 +295,7 @@ impl Journal {
             members.insert("old_approvals".to_owned(), Value::Array(rows.collect()));
         }
         self.encode_notes(&mut members);
+        self.encode_restart(&mut members);
         seal_record(KIND_PATCH_JOURNAL, &json::to_canonical(&Value::Object(members)), MAX_JOURNAL_BYTES)
     }
 
@@ -298,6 +360,108 @@ impl Journal {
         };
         self.verified = take("verified")?.iter().map(verified).collect::<Option<_>>()?;
         Some(())
+    }
+
+    /// One member for everything about restarts, and none while there is nothing to say.
+    fn encode_restart(&self, members: &mut BTreeMap<String, Value>) {
+        let RestartNotes { snoozes_used, snooze, lost, asked_in, in_doubt, doubted_in, boot } = &self.restart;
+        let without_boot = RestartNotes { boot: boot.clone(), ..RestartNotes::default() };
+        if self.restart == without_boot && self.booted.is_empty() && self.sign.is_none() {
+            return;
+        }
+        let snooze = snooze.map_or(Value::Null, |(until, length)| Value::Array(vec![or_null(until), number(length)]));
+        let sign = self.sign.as_ref().map_or(Value::Null, |sign| {
+            let seen = [sign.by_search, sign.by_property].map(|seen| seen.map_or(Value::Null, Value::Bool));
+            let first = [id_or_null(Some(&sign.boot)), Value::Bool(sign.used)];
+            Value::Array(first.into_iter().chain(seen).collect())
+        });
+        let restart = vec![
+            number(u64::from(*snoozes_used)),
+            snooze,
+            number(u64::from(*lost)),
+            id_or_null(asked_in.as_ref()),
+            Value::Bool(*in_doubt),
+            Value::Array(self.booted.iter().map(revision_value).collect()),
+            sign,
+            id_or_null(doubted_in.as_ref()),
+            id_or_null(boot.as_ref()),
+        ];
+        members.insert("restart".to_owned(), Value::Array(restart));
+    }
+
+    fn decode_restart(&mut self, members: &mut BTreeMap<String, Value>) -> Option<()> {
+        let Some(restart) = members.remove("restart") else { return Some(()) };
+        let Value::Array(row) = restart else { return None };
+        let [used, snooze, lost, asked_in, Value::Bool(in_doubt), Value::Array(booted), sign, doubted_in, boot] =
+            row.as_slice()
+        else {
+            return None;
+        };
+        self.restart = RestartNotes {
+            snoozes_used: u32::try_from(uint(used)?).ok()?,
+            snooze: maybe(snooze, |value| {
+                let Value::Array(pair) = value else { return None };
+                let [until, length] = pair.as_slice() else { return None };
+                Some((maybe(until, uint)?, uint(length)?))
+            })?,
+            lost: u32::try_from(uint(lost)?).ok()?,
+            asked_in: maybe(asked_in, id)?,
+            in_doubt: *in_doubt,
+            doubted_in: maybe(doubted_in, id)?,
+            boot: maybe(boot, id)?,
+        };
+        self.booted = booted.iter().map(read_revision).collect::<Option<_>>()?;
+        self.sign = maybe(sign, |value| {
+            let Value::Array(row) = value else { return None };
+            let [boot, Value::Bool(used), by_search, by_property] = row.as_slice() else { return None };
+            let seen = |value: &Value| maybe(value, |value| if let Value::Bool(is) = value { Some(*is) } else { None });
+            Some(Sign { boot: id(boot)?, used: *used, by_search: seen(by_search)?, by_property: seen(by_property)? })
+        })?;
+        Some(())
+    }
+
+    /// An install of ours waits for a restart in this boot, and none of this revision has waited through one already
+    /// (`WU-152`, item 1).
+    pub fn needs_restart(&self, present: &Id) -> bool {
+        self.waiting()
+            .any(|entry| entry.boot.as_ref() == Some(present) && !self.booted.contains(&entry.outcome.identity))
+    }
+
+    /// An install of ours, or a sign that was seen in this boot, still asks for a restart after a boot (`WU-153`, items 1
+    /// and 2).
+    pub fn is_still_required(&self, present: Option<&Id>) -> bool {
+        self.waiting().any(|entry| self.booted.contains(&entry.outcome.identity))
+            || self.sign.as_ref().is_some_and(|sign| sign.used && sign.is_there() && Some(&sign.boot) == present)
+    }
+
+    fn waiting(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values().filter(|entry| {
+            entry.outcome.operation == OutcomeOperation::Install && entry.outcome.state == OutcomeState::RestartPending
+        })
+    }
+
+    /// Windows wants a restart first, and none has come since it says so (`WU-152`, item 2).
+    pub fn has_sign(&self, present: &Id) -> bool {
+        self.sign.as_ref().is_some_and(|sign| !sign.used && sign.boot == *present && sign.is_there())
+    }
+
+    /// Takes what a search or the property says. `None` for what was not read this time. `true` if anything changed.
+    pub fn see_sign(&mut self, present: &Id, by_search: Option<bool>, by_property: Option<bool>) -> bool {
+        let before = self.sign.clone();
+        if by_search == Some(true) || by_property == Some(true) {
+            let new = || Sign { boot: present.clone(), used: false, by_search: None, by_property: None };
+            let sign = self.sign.get_or_insert_with(new);
+            // It was there before the boot, and is there after it.
+            sign.used |= sign.boot != *present;
+            sign.boot = present.clone();
+        }
+        if let Some(sign) = &mut self.sign {
+            sign.by_search = by_search.or(sign.by_search);
+            sign.by_property = by_property.or(sign.by_property);
+        }
+        // Until both were read as false it is remembered that a restart did not help (`WU-153`, item 2).
+        self.sign.take_if(|sign| sign.is_gone());
+        before != self.sign
     }
 
     fn decode(raw: &[u8]) -> Option<Self> {
@@ -380,12 +544,22 @@ impl Journal {
             ..Self::default()
         };
         journal.decode_notes(&mut members)?;
+        journal.decode_restart(&mut members)?;
         Some(journal)
     }
 
     /// Forgets the device this agent was. What belongs to the machine stays (`WU-116`).
     pub fn forget_device(&mut self) {
-        *self = Self { installing_in: self.installing_in.take(), floor: self.floor, ..Self::default() };
+        let restart = RestartNotes {
+            asked_in: self.restart.asked_in.take(),
+            in_doubt: self.restart.in_doubt,
+            doubted_in: self.restart.doubted_in.take(),
+            boot: self.restart.boot.take(),
+            ..RestartNotes::default()
+        };
+        let (installing_in, sign) = (self.installing_in.take(), self.sign.take());
+        let booted = std::mem::take(&mut self.booted);
+        *self = Self { installing_in, sign, booted, restart, floor: self.floor, ..Self::default() };
     }
 
     /// Whether nothing would be lost by not having a file.
@@ -736,6 +910,9 @@ impl Journal {
             RawBoot::Is(present) => boot == Some(present),
         };
         let mut changed = false;
+        if let RawBoot::Is(present) = present {
+            changed |= self.restart_in(present);
+        }
         // Where no boot is named, a search said that a restart is due, and a search says when it no longer is.
         let ours = |entry: &&mut Entry| entry.outcome.operation == OutcomeOperation::Install && entry.boot.is_some();
         for entry in self.entries.values_mut().filter(ours) {
@@ -744,6 +921,12 @@ impl Journal {
             }
             entry.crossed = true;
             changed = true;
+            if entry.outcome.state == OutcomeState::RestartPending {
+                self.booted.insert(entry.outcome.identity.clone());
+                while self.booted.len() > MAX_JOURNAL_ENTRIES {
+                    self.booted.pop_first();
+                }
+            }
             let next = entry.outcome.state.after_boot();
             if next != entry.outcome.state {
                 entry.set(next, now);
@@ -754,6 +937,33 @@ impl Journal {
             changed = true;
         }
         changed
+    }
+
+    /// What is kept of a restart belongs to the boot in which Windows was asked, and the count of lost notices starts again
+    /// (`WU-90`, `WU-153`).
+    fn restart_in(&mut self, present: &Id) -> bool {
+        let before = self.restart.clone();
+        let notes = &mut self.restart;
+        if std::mem::take(&mut notes.in_doubt) {
+            // Whatever this boot is, Windows may have been asked in it.
+            notes.doubted_in = Some(present.clone());
+        }
+        if notes.boot.as_ref().is_some_and(|boot| boot != present) {
+            notes.lost = 0;
+        }
+        notes.boot = Some(present.clone());
+        for asked in [&mut notes.asked_in, &mut notes.doubted_in] {
+            asked.take_if(|asked| asked != present);
+        }
+        before != *notes
+    }
+
+    /// Whether nothing restarts by policy in this boot any more (`WU-82`, `WU-116`).
+    pub fn is_closed(&self, present: &Id) -> bool {
+        self.restart.in_doubt
+            || [&self.restart.asked_in, &self.restart.doubted_in]
+                .into_iter()
+                .any(|closed| closed.as_ref() == Some(present))
     }
 
     /// Takes what a search found for one revision (`WU-34`). `true` if anything changed. `settled` is false if Windows
@@ -814,6 +1024,7 @@ impl Journal {
         if worked {
             // It worked. If somebody removes it and it is offered again, that is a new beginning (`WU-36`).
             self.tries_mut(identity).installs = 0;
+            self.booted.remove(identity);
         }
         changed
     }

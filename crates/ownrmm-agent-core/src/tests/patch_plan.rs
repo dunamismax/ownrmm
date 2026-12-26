@@ -56,25 +56,25 @@ fn sha(n: u8) -> Sha256Hex {
 }
 
 /// A machine that follows a compiled policy, as the agent's loop does it.
-struct Pc {
-    site: Site,
-    policy: Option<(u8, CompiledWindowsUpdateSettings)>,
+pub(super) struct Pc {
+    pub(super) site: Site,
+    pub(super) policy: Option<(u8, CompiledWindowsUpdateSettings)>,
     in_signed_mode: bool,
 }
 
 impl Pc {
-    fn new(updates: Vec<RawUpdate>) -> Self {
+    pub(super) fn new(updates: Vec<RawUpdate>) -> Self {
         let policy = Some((1, compiled(enforcing_document(), Vec::new())));
         Self { site: Site::new(updates), policy, in_signed_mode: false }
     }
 
     /// The next policy.
-    fn take(&mut self, document: WindowsUpdatePolicyDocument, decisions: Vec<DecisionLayer>) {
-        let next = self.policy.as_ref().map_or(1, |(n, _)| n + 1);
+    pub(super) fn take(&mut self, document: WindowsUpdatePolicyDocument, decisions: Vec<DecisionLayer>) {
+        let next = self.policy.as_ref().map_or(1, |(n, _)| n.wrapping_add(1));
         self.policy = Some((next, compiled(document, decisions)));
     }
 
-    fn tick(&mut self) {
+    pub(super) fn tick(&mut self) {
         let site = &mut self.site;
         let now = site.driver.clock.now_ms();
         let own = site.timing;
@@ -121,12 +121,12 @@ impl Pc {
     }
 
     /// The agent's process ends, and the next one has no connection yet.
-    fn restart_offline(&mut self) {
+    pub(super) fn restart_offline(&mut self) {
         self.site.restart_agent();
         self.site.estimator = ServerTimeEstimator::new();
     }
 
-    fn connect(&mut self) {
+    pub(super) fn connect(&mut self) {
         let (wall, now) = (self.site.driver.clock.unix_ms(), self.site.driver.clock.now_ms());
         self.site.estimator.on_welcome(wall, now, true).expect("a time");
     }

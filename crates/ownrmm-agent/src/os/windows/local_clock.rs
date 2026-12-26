@@ -1,4 +1,5 @@
-//! How far the machine's local clock is from UTC (`docs/spec/patching.md`, `WU-68`; `P3.2d1`).
+//! How far the machine's local clock is from UTC (`docs/spec/patching.md`, `WU-68`; `P3.2d1`), and whether it lives on its
+//! battery (`WU-151`, `WU-155`).
 //!
 //! Only one question is put to Windows: what the local clock shows at an instant. The zone is read once for each look at the
 //! windows and never kept, so a change of zone counts at the next look.
@@ -8,7 +9,9 @@
 use std::mem;
 
 use ownrmm_agent_core::os::LocalClock;
+use ownrmm_agent_core::patch::lives_on_battery;
 use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::System::Time::{
     DYNAMIC_TIME_ZONE_INFORMATION, FileTimeToSystemTime, GetDynamicTimeZoneInformation, SystemTimeToFileTime,
     SystemTimeToTzSpecificLocalTime, SystemTimeToTzSpecificLocalTimeEx, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
@@ -74,6 +77,15 @@ impl LocalClock for ZoneClock {
         // Every zone of Windows differs by whole minutes. Anything else is no answer.
         (ahead % MINUTE_MS == 0).then(|| i32::try_from(ahead / MINUTE_MS).ok()).flatten()
     }
+}
+
+/// Whether the machine lives on its battery (`WU-151`). One that cannot be asked is not held back.
+pub(super) fn is_on_battery() -> bool {
+    // SAFETY: plain data, for which zeroes are a valid value.
+    let mut status: SYSTEM_POWER_STATUS = unsafe { mem::zeroed() };
+    // SAFETY: `status` is a valid place for the answer.
+    let is_read = unsafe { GetSystemPowerStatus(&mut status) } != 0;
+    is_read && lives_on_battery(status.ACLineStatus, status.BatteryFlag)
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_policy::windows::{self, LocalClock, Open, Slot};
-use ownrmm_policy::{Decided, Evidence, Offer, UpdateSettings, decide};
+use ownrmm_policy::{Decided, Evidence, Offer, RestartRules, UpdateSettings, decide};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::patch::{
     AttentionReason, OfferedUpdate, PatchDecision, PatchReport, PatchSnapshot, PatchWindow, ScanTrigger, UpdateIdentity,
@@ -175,6 +175,18 @@ impl PatchEngine {
     #[cfg(test)]
     pub(crate) const fn decided(&self) -> u64 {
         self.plan.count
+    }
+
+    /// What the policy says of restarts, if one is in force that the agent acts on.
+    #[must_use]
+    pub fn restart_rules(&self) -> Option<&RestartRules> {
+        self.plan.policy.as_ref().filter(|(_, settings)| settings.enforce).map(|(_, settings)| &settings.restarts)
+    }
+
+    /// The window that is open now, by every clock that counts (`WU-71`, `PF-27`).
+    #[must_use]
+    pub const fn open_window(&self) -> Option<Open> {
+        self.plan.open
     }
 
     /// Whether a policy is in force that says `enforce`.

@@ -537,6 +537,10 @@ impl EventLog for ServiceFileEventLog {
                 terminal_id.as_str()
             ),
             LogEvent::PatchScanStuck => format!("{{\"ts_ms\":{ts},\"event\":\"patch_scan_stuck\"}}\n"),
+            LogEvent::Restart { result, error } => {
+                let error = error.map_or_else(|| "null".to_owned(), |code| code.to_string());
+                format!("{{\"ts_ms\":{ts},\"event\":\"restart\",\"result\":\"{result}\",\"error\":{error}}}\n")
+            }
             LogEvent::Notice { state, people, shown, agreed, snoozes_used, fault } => format!(
                 "{{\"ts_ms\":{ts},\"event\":\"notice\",\"state\":\"{state}\",\"people\":{people},\"shown\":{shown},\"agreed\":{agreed},\"snoozes_used\":{snoozes_used},\"fault\":\"{}\"}}\n",
                 fault.unwrap_or("none")
@@ -1490,12 +1494,14 @@ impl AgentDriver for WindowsAgentDriver {
         if self.speaks { Some(&mut self.notices) } else { None }
     }
 
-    /// `lab-notice.json` in the agent's own state directory, which only `SYSTEM` can write (`WU-136`).
+    // Without the feature the trait's own answer stands: it cannot (`WU-136`).
     #[cfg(feature = "lab-install")]
-    fn lab_notice(&mut self) -> Option<ownrmm_agent_core::notice::NoticeOrder> {
-        ownrmm_agent_core::notice::NoticeOrder::from_lab_file(
-            &self.storage.read_file("lab-notice.json", 4 * 1024).ok()?,
-        )
+    fn restart_machine(&mut self, has_people: bool) -> Result<(), u32> {
+        super::restarting::restart_machine(has_people)
+    }
+
+    fn is_on_battery(&self) -> bool {
+        super::local_clock::is_on_battery()
     }
 
     /// `lab-install.json` in the agent's own state directory, which only `SYSTEM` can write.

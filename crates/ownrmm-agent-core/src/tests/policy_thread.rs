@@ -733,7 +733,7 @@ fn rt_51_a_running_cycle_counts_as_work() {
     assert!(!scene.agent.is_at_work(&mut scene.driver));
     scene.tick();
     scene.is_asked();
-    assert!(scene.agent.is_at_work(&mut scene.driver));
+    assert!(scene.agent.is_at_work(&mut scene.driver) && scene.agent.what_runs().is_briefly_at_work);
     scene.answer();
     scene.tick_until_answered();
     assert!(!scene.agent.is_at_work(&mut scene.driver));

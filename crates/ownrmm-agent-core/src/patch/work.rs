@@ -21,6 +21,7 @@ use ownrmm_proto::patch::{
 
 use super::journal::{Approvals, MAX_INSTALL_TRIES};
 use super::request::RequestInput;
+use super::restart_side::Hold;
 use super::{
     HOUR_MS, MINUTE_MS, Merged, PatchEngine, PatchTiming, RawBoot, RawEnvironment, RawSearch, RawUpdate, identity,
     judge_manager, moment,
@@ -654,9 +655,18 @@ impl PatchEngine {
             }
         }
         let step = match inputs.permission {
+            Some(_) if self.restart.hold == Hold::All => return,
+            // Nothing begins that changes the machine. What was installed is still looked for.
+            Some(_) if self.restart.hold == Hold::Work => Step::Wait(self.blocked),
             Some(permission) => self.next_step(permission, inputs.machine_in_use, certain, now),
             None => Step::Wait(None),
         };
+        // `WU-154`: a notice waits for what can be installed now, and not for a download.
+        self.restart.has_ready_work =
+            matches!(step, Step::Yield | Step::Scan | Step::Start(OperationKind::Install, ..));
+        let is_held = self.restart.hold == Hold::Downloads && matches!(step, Step::Start(OperationKind::Download, ..));
+        // Another scan that is due goes on, or the notice would wait for it and it for the download.
+        let step = if is_held { Step::Wait(self.blocked) } else { step };
         match (step, inputs.permission) {
             (Step::Start(kind, updates, slot), Some(permission)) => {
                 self.prepare(driver, permission, kind, updates, slot, now);
@@ -882,6 +892,10 @@ impl PatchEngine {
         let environment = raw.machine.as_ref().ok().map(|machine| &machine.environment);
         if let Some(environment) = environment {
             self.meet_boot(driver, estimator, environment, now);
+        }
+        if let (Ok(machine), OperationKind::Install) = (&raw.machine, work.kind) {
+            self.see_environment(driver, &machine.environment);
+            self.see_sign(driver, None, machine.restart_first);
         }
         let wall_ms = driver.wall_clock().unix_ms();
         // `WU-141`: a request is judged once more now, by the policy that is in force at this moment.

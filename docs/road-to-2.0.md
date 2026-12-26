@@ -132,6 +132,7 @@ Phases and steps keep the numbers they had, because specs, code and history name
   - [ ] A failed upgrade leaves the device on its previous version and reports why. After the restart, the version that is actually running is verified.
   - [ ] The campaign stops on a device whose readiness check fails or whose recovery cannot be verified. A test verifies that a pause takes effect before the next device starts.
   - Note: driver and firmware updates were part of this step and are [not planned](#not-planned) (Q-138).
+  - Note (from `P3.2d2`): a feature update needs `IUpdateInstaller4::Commit` before the restart. Microsoft requires it there and warns against calling it twice. It can take 10 minutes, so it belongs before the notice ends, and nothing may install after it before the next boot (`WU-82`).
 
 ### Phase 10 · Sysadmin tools and incident response
 

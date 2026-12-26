@@ -16,6 +16,7 @@ pub mod os;
 pub mod patch;
 pub mod policy_engine;
 pub mod remote_access;
+pub mod restart;
 pub mod retry;
 pub mod sim;
 pub mod store;
