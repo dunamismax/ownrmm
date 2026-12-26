@@ -10,6 +10,7 @@
 //! read never makes a machine look better than it is (`WU-37`).
 
 pub(crate) mod journal;
+mod request;
 mod work;
 
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
@@ -41,6 +42,7 @@ use journal::{Journal, Watched};
 use work::{INHERITED_LOOK_MS, INHERITED_SCAN_MS, Rest, RunningWork};
 
 pub use journal::{MAX_INSTALL_TRIES, MAX_JOURNAL_ENTRIES, PATCH_JOURNAL_PATH};
+pub use request::{INSTALLS_BY_NAME, InstallRequest, RequestInput};
 pub use work::{
     OpenSlot, PatchInputs, PatchPermission, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawWork, WorkOrder,
     WorkRequest, chosen_entry,
@@ -881,6 +883,8 @@ pub struct PatchEngine {
     verify_due: bool,
     /// The last scan of this process was incomplete only because of a restart (`WU-41`).
     restart_only: bool,
+    /// When that scan began.
+    restart_scan_ms: u64,
     /// When the last scan began that says what the machine needs (`WU-18`).
     last_full_scan_ms: Option<u64>,
     /// The slot for which a scan was made, and the last one in which an install began.
@@ -899,6 +903,8 @@ pub struct PatchEngine {
     rest: Option<Rest>,
     metered_until_ms: u64,
     suspicion: Suspicion,
+    /// The request that runs, and how far it has come (`WU-92`).
+    asked: Option<request::Asked>,
 }
 
 /// Whether an outcome made the server refuse a report, and which (`PR-193`, item 3).
@@ -971,6 +977,7 @@ impl PatchEngine {
             blocked: None,
             verify_due: false,
             restart_only: false,
+            restart_scan_ms: 0,
             last_full_scan_ms: None,
             scanned_slot: None,
             begun_slot: None,
@@ -984,6 +991,7 @@ impl PatchEngine {
             rest: None,
             metered_until_ms: 0,
             suspicion: Suspicion::None,
+            asked: None,
         }
     }
 
@@ -1093,6 +1101,8 @@ impl PatchEngine {
         if self.looking && self.awake_ms.saturating_sub(self.look_began_ms) >= LOOK_LIMIT_MS {
             self.look_hung(driver, estimator, now);
         }
+        // A cancel, the end of its time or a hang end a request also while something runs (`WU-143`).
+        let _ = self.meet_request(driver, estimator, inputs.request, now);
         if self.worker.is_inheriting() && self.worker.current_number().is_none() {
             // `WU-31`: until it is known what came of an earlier process's install, only looks and scans.
             if self.looking {
@@ -1371,6 +1381,7 @@ impl PatchEngine {
             return;
         };
         self.restart_only = SearchQuality::of(search.code, search.warnings.as_deref()) == SearchQuality::RestartWarning;
+        self.restart_scan_ms = running.started_mono_ms;
         self.looked_after_boot |= running.settled && is_whole(search);
         if self.worker.state() == WorkerState::Idle && search.code == 2 && search.warnings == Some(Vec::new()) {
             self.last_full_scan_ms = Some(running.started_mono_ms);
@@ -1935,6 +1946,8 @@ impl PatchEngine {
             wake = now.saturating_add(ALLOWED_WAKE_MS);
         } else if self.looking || self.running.is_some() || self.work.is_some() || self.verify_due {
             wake = now.saturating_add(POLL_WAKE_MS);
+        } else if self.asked.is_some() {
+            wake = wake.min(now.saturating_add(POLL_WAKE_MS));
         } else if self.allowed.is_some() {
             wake = wake.min(now.saturating_add(ALLOWED_WAKE_MS));
         }

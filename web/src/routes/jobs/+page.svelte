@@ -30,6 +30,7 @@
 		shortId,
 		type NumericInputValue
 	} from '#lib/console/format.ts';
+	import { installSourceLabel, installStateBadge, isInstall } from '#lib/console/installs.ts';
 	import {
 		canReadScriptLibrary,
 		canRunUnapprovedOrAdHoc,
@@ -244,6 +245,7 @@
 	}
 
 	function jobSourceLabel(job: JobSummary): string {
+		if (isInstall(job)) return installSourceLabel(job);
 		if (job.tenant_script_version_id)
 			return `Tenant script (${shortId(job.tenant_script_version_id)})`;
 		if (job.global_script_version_id)
@@ -729,7 +731,11 @@
 						</thead>
 						<tbody>
 							{#each jobs as job (job.id)}
-								{const st = $derived(jobStateBadge(job.state, job.exit_code))}
+								{const st = $derived(
+									isInstall(job)
+										? installStateBadge(job.state)
+										: jobStateBadge(job.state, job.exit_code)
+								)}
 								<tr>
 									<th scope="row">
 										<a
@@ -749,10 +755,12 @@
 											<a href="{resolve('/rules')}?rule={encodeURIComponent(job.rule_id)}">Rule</a>
 										{/if}
 									</td>
-									<td>{interpreterLabel(job.interpreter)}</td>
+									<td>{job.interpreter === null ? '—' : interpreterLabel(job.interpreter)}</td>
 									<td><span class={badgeClass(st.tone)}>{st.label}</span></td>
 									<td class="numeric">{job.exit_code ?? '—'}</td>
-									<td class="numeric">{formatBytes(job.output_kept_bytes)}</td>
+									<td class="numeric">
+										{isInstall(job) ? '—' : formatBytes(job.output_kept_bytes)}
+									</td>
 									<td class="numeric">{formatDateTime(job.created_ms)}</td>
 								</tr>
 							{:else}

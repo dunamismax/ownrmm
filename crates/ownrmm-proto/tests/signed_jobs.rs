@@ -168,6 +168,7 @@ fn pr_205_a_result_says_why_the_check_ended_a_job_that_never_started() {
         output_kept_bytes: 0,
         output_sha256: Sha256Hex::of(b""),
         check: Some(Refusal::Expired(Clock::Wall).into()),
+        updates: None,
     };
     let encode =
         |result: &JobResult| Framed { seq: 1, re: None, frame: AgentFrame::JobResult(result.clone()) }.encode(LIMITS);

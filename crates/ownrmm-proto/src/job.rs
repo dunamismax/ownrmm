@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::{Bytes, FixedBytes, Id, OsFamily, Sha256Hex, is_name, require};
 use crate::error::DecodeError;
+use crate::install::{InstallAnswer, InstallOffer, InstallOfferWire, KIND_INSTALL, are_answers};
 use crate::intent::{Refusal, SecretSalt, TrustRefusal};
 use crate::json::{self, Value};
 use crate::limits::{
@@ -318,6 +319,8 @@ pub enum JobOffer {
     Full(Box<FullOffer>),
     /// The whole job with its statement, of the feature [`SIGNED_JOB_FEATURE`] (`PR-203`).
     Signed(Box<SignedOffer>),
+    /// A request to install named updates, of the feature `install-updates.v1` (`PR-230`).
+    Install(Box<InstallOffer>),
     /// A reminder. The agent never starts a job from one.
     Reminder(Reminder),
 }
@@ -430,6 +433,7 @@ impl JobOffer {
         match self {
             Self::Full(offer) => &offer.job_id,
             Self::Signed(signed) => &signed.offer.job_id,
+            Self::Install(offer) => &offer.job_id,
             Self::Reminder(reminder) => &reminder.job_id,
         }
     }
@@ -438,6 +442,7 @@ impl JobOffer {
         match self {
             Self::Full(offer) => offer.validate(),
             Self::Signed(signed) => signed.offer.validate(),
+            Self::Install(offer) => offer.validate(),
             Self::Reminder(_) => Ok(()),
         }
     }
@@ -454,6 +459,9 @@ impl JobOffer {
                     members.insert("salt".to_owned(), member(serde_json::to_value(salt))?);
                 }
                 Ok(value)
+            }
+            Self::Install(offer) => {
+                serde_json::to_value(InstallOfferWire::from(offer.as_ref())).map_err(|_| DecodeError::Invalid)
             }
             Self::Reminder(reminder) => {
                 serde_json::to_value(ReminderWire { reminder, flag: true }).map_err(|_| DecodeError::Invalid)
@@ -490,6 +498,17 @@ impl JobOffer {
         }
         match members.get("kind") {
             Some(Value::Str(kind)) if kind == KIND_SCRIPT => {}
+            Some(Value::Str(kind)) if kind == KIND_INSTALL => {
+                // PR-230, item 3: nothing of a script, and nothing that was signed.
+                let foreign = ["script", "statement", "salt", "timeout_s", "output_cap_bytes"];
+                if foreign.iter().any(|name| members.contains_key(*name)) {
+                    return Err(problem(AckReason::Invalid));
+                }
+                let wire: InstallOfferWire = json::from_value(value).map_err(|_| problem(AckReason::Invalid))?;
+                let offer = InstallOffer::from(wire);
+                offer.validate().map_err(|_| problem(AckReason::Invalid))?;
+                return Ok(Self::Install(Box::new(offer)));
+            }
             Some(Value::Str(_)) => return Err(problem(AckReason::Unsupported)),
             _ => return Err(problem(AckReason::Invalid)),
         }
@@ -833,12 +852,16 @@ pub struct JobResult {
     /// Why the check of the signature ended the job before it started, if that did (`PR-205`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckRefusal>,
+    /// What a request to install named updates came to, one answer for each name (`PR-232`). Only for a job of that kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<Vec<InstallAnswer>>,
 }
 
 impl JobResult {
     pub(crate) fn validate(&self) -> Result<(), DecodeError> {
         require(self.state.is_final())?;
         require(self.check.as_ref().is_none_or(|check| check.is_valid() && self.started_ms.is_none()))?;
+        require(self.updates.as_ref().is_none_or(|updates| are_answers(updates) && self.check.is_none()))?;
         require(self.exit_code.is_none_or(|code| (-2_147_483_648..=4_294_967_295).contains(&code)))?;
         require(self.output_kept_bytes <= self.output_bytes && self.output_kept_bytes <= OUTPUT_CAP_BYTES)
     }

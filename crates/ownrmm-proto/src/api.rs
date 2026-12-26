@@ -44,8 +44,8 @@ pub use crate::job::{
 };
 use crate::limits::KIB;
 pub use crate::patch::{
-    AttentionReason, Classification, EvidenceKind, IncompleteReason, PatchDecision, PatchSeverity, ScanResult,
-    ScanTrigger, SourceKind,
+    AttentionReason, Classification, EvidenceKind, IncompleteReason, OutcomeOperation, OutcomeState, PatchDecision,
+    PatchSeverity, ScanResult, ScanTrigger, SourceKind,
 };
 pub use crate::policy::{ExclusionKind, PolicyLevel};
 pub use crate::policy_report::{
@@ -2185,6 +2185,88 @@ impl fmt::Debug for RunAdHocScriptRequest {
     }
 }
 
+/// What a job does (`MT-195`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    /// It runs a script.
+    Script,
+    /// It installs Windows updates by name (`WU-92`).
+    InstallUpdates,
+}
+
+/// One update that a job installs by name, and what the device says became of it (`PR-232`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct JobUpdate {
+    /// `UpdateID`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub update_id: Id,
+    /// The revision.
+    pub revision: u32,
+    /// The outcome that the request began. A report says what became of it. `null` if nothing began, or nothing is known.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string | null"))]
+    pub outcome_id: Option<Id>,
+    /// Why nothing was tried (`WU-141`, `WU-143`), or `null`.
+    pub reason: Option<String>,
+    /// What stood in the way last, for `out_of_time`, or `null`.
+    pub blocked: Option<String>,
+    /// How the outcome stands by the device's last report. Only the view of one job has it (`MT-198`), and `null` there means
+    /// that no report has named it.
+    pub outcome: Option<JobUpdateOutcome>,
+}
+
+/// How a download or an install stands that a job began (`WU-33` to `WU-35`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct JobUpdateOutcome {
+    /// What was done.
+    pub operation: OutcomeOperation,
+    /// What became of it. Only `verified` says that the update is installed.
+    pub state: OutcomeState,
+    /// The error, as Windows gave it, or `null`.
+    pub hresult: Option<u32>,
+    /// When the state last changed, by the device's report.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "number"))]
+    pub changed_ms: u64,
+}
+
+/// One update by name (`WU-92`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UpdateName {
+    /// `UpdateID`.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub update_id: Id,
+    /// The revision.
+    pub revision: u32,
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/updates/install` (`MT-197`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct InstallUpdatesRequest {
+    /// Made once for one decision, and sent again unchanged with a repeat (`PR-158`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub request_id: Id,
+    /// 1 to 64 updates, none twice.
+    pub updates: Vec<UpdateName>,
+    /// How long the request lives: 300 to 86,400 seconds, and 14,400 if it is left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub expires_in_s: Option<u64>,
+}
+
+/// The job that installs them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct InstallUpdatesResponse {
+    /// The job.
+    pub job: JobSummary,
+}
+
 /// One job row in `GET /api/v1/tenants/{tenant_id}/jobs` and `CreatedJobs` (PR-155, MT-88).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -2212,12 +2294,16 @@ pub struct JobSummary {
     pub rule_id: Option<Id>,
     /// Current job state (`PR-155`).
     pub state: JobState,
-    /// Interpreter.
-    pub interpreter: Interpreter,
-    /// Lowercase hex SHA-256 of the script body.
-    pub body_sha256: String,
-    /// Timeout in seconds.
-    pub timeout_s: u32,
+    /// What it does. What only a script has is `null` in a job of another kind (`MT-198`).
+    pub kind: JobKind,
+    /// The updates that it installs, and what became of each. `null` for a script.
+    pub updates: Option<Vec<JobUpdate>>,
+    /// Interpreter, or `null`.
+    pub interpreter: Option<Interpreter>,
+    /// Lowercase hex SHA-256 of the script body, or `null`.
+    pub body_sha256: Option<String>,
+    /// Timeout in seconds, or `null`.
+    pub timeout_s: Option<u32>,
     /// Output cap in bytes.
     pub output_cap_bytes: u32,
     /// Creation timestamp (Unix ms).
@@ -4073,6 +4159,8 @@ pub struct DeviceUpdateInfo {
     pub hidden: bool,
     /// Whether it is downloaded.
     pub downloaded: bool,
+    /// Why a request to install it now would be refused (`WU-141`), judged on the policy in force, or `null`.
+    pub install_refusal: Option<String>,
 }
 
 /// What a device was offered last (`WU-22`, `WU-25`).
@@ -4128,6 +4216,8 @@ pub struct DeviceUpdatesResponse {
     pub device_id: Id,
     /// Whether the device is active. Nothing is shown of one that is revoked or whose agent was removed.
     pub active: bool,
+    /// Whether its agent installs updates by name (`MT-195`). No agent that ships does yet.
+    pub can_install: bool,
     /// Whether there is a report that this server cannot read. Nothing of it is shown.
     pub unreadable: bool,
     /// When the last report was received, or `null` if there is none.
@@ -5906,6 +5996,11 @@ pub fn typescript() -> String {
         RunLibraryScriptRequest::decl(&config),
         RunAdHocScriptRequest::decl(&config),
         SignAdHocScriptRequest::decl(&config),
+        JobKind::decl(&config),
+        JobUpdate::decl(&config),
+        JobUpdateOutcome::decl(&config),
+        OutcomeOperation::decl(&config),
+        OutcomeState::decl(&config),
         JobSummary::decl(&config),
         JobInfo::decl(&config),
         CreatedJobs::decl(&config),
@@ -6003,6 +6098,9 @@ pub fn typescript() -> String {
         UpdateDecisionPreviewResponse::decl(&config),
         GlobalUpdateDecisionPreviewResponse::decl(&config),
         UpdateDecisionResponse::decl(&config),
+        UpdateName::decl(&config),
+        InstallUpdatesRequest::decl(&config),
+        InstallUpdatesResponse::decl(&config),
         UpdateDecisionWithdrawalResponse::decl(&config),
         GlobalUpdateDecisionResponse::decl(&config),
         GlobalUpdateDecisionWithdrawalResponse::decl(&config),

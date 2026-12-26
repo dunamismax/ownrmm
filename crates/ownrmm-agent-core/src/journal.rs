@@ -14,10 +14,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use ownrmm_proto::encoding::{Bytes, Id, OsFamily, Sha256Hex, b64_decode, b64_encode};
+use ownrmm_proto::install::{InstallOffer, are_install_names};
 use ownrmm_proto::intent::{Asked, KEPT_STATEMENT_BYTES, KeptStatement, Over};
 use ownrmm_proto::job::{AgentJobState, FullOffer, Interpreter, JobResult, JobSignature, Script, expired_at};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::{JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
+use ownrmm_proto::patch::UpdateIdentity;
 
 use crate::clock::RandomSource;
 use crate::os::{Storage, StorageError};
@@ -41,6 +43,10 @@ const MAX_JOURNAL_RECORD_BYTES: usize = 8 * 1024 * 1024;
 const MAX_JOB_PARAMS_RECORD_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum size of `jobs/<job_id>/script` (`SCRIPT_BODY_BYTES` + optional 3-byte UTF-8 BOM).
 const MAX_SCRIPT_FILE_BYTES: usize = SCRIPT_BODY_BYTES + 3;
+/// Largest `jobs/<job_id>/install`: 64 names.
+const MAX_NAMES_FILE_BYTES: usize = 16 * 1024;
+/// Largest result that is stored, with an answer for each of 64 names (`PR-232`).
+pub(crate) const MAX_RESULT_RECORD_BYTES: usize = 16 * 1024;
 
 /// UTF-8 byte-order mark prepended to PowerShell script files on Windows (`PR-135`).
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
@@ -63,6 +69,35 @@ pub fn job_params_path(job_id: &Id) -> String {
     format!("jobs/{job_id}/params.bin")
 }
 
+/// Relative path of the names that a request to install updates has (`PR-231`).
+#[must_use]
+pub fn job_install_path(job_id: &Id) -> String {
+    format!("jobs/{job_id}/install")
+}
+
+/// What a job is about, as far as the journal keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryWork {
+    /// A script.
+    Script {
+        /// Execution timeout in seconds (`PR-70`, `PR-146`).
+        timeout_s: u32,
+        /// Maximum output bytes kept (`PR-70`, `PR-85`, clamped to effective limits).
+        output_cap_bytes: u64,
+        /// Interpreter to invoke (`PR-71`, `PR-138`).
+        interpreter: Interpreter,
+        /// SHA-256 of the UTF-8 script body (`PR-71`), re-verified before launch (`TM-40`).
+        body_sha256: Sha256Hex,
+        /// Whether a 3-byte UTF-8 BOM was prepended when writing `jobs/<job_id>/script` (`PR-135`).
+        bom_prepended: bool,
+    },
+    /// Windows updates by name (`PR-230`).
+    Install {
+        /// SHA-256 of the names in `jobs/<job_id>/install`.
+        names_sha256: Sha256Hex,
+    },
+}
+
 /// One durable job entry stored in `journal.cache` (`PR-73`, `PR-81`, `PR-144`).
 ///
 /// Never holds script text, arguments, environment values, stdin, or start-grant nonces (`PR-144`, `PR-153`).
@@ -76,22 +111,32 @@ pub struct JournalEntry {
     pub created_ms: u64,
     /// Server expiry timestamp (`PR-73`, `PR-81`, `PR-146`).
     pub expires_ms: u64,
-    /// Execution timeout in seconds (`PR-70`, `PR-146`).
-    pub timeout_s: u32,
-    /// Maximum output bytes kept (`PR-70`, `PR-85`, clamped to effective limits).
-    pub output_cap_bytes: u64,
-    /// Interpreter to invoke (`PR-71`, `PR-138`).
-    pub interpreter: Interpreter,
-    /// SHA-256 of the UTF-8 script body (`PR-71`), re-verified before launch (`TM-40`).
-    pub body_sha256: Sha256Hex,
-    /// Whether a 3-byte UTF-8 BOM was prepended when writing `jobs/<job_id>/script` (`PR-135`).
-    pub bom_prepended: bool,
+    /// What it is about.
+    pub work: EntryWork,
     /// Final result once the job has ended (`PR-73`).
     pub result: Option<JobResult>,
     /// Whether the server has acknowledged the final result via `job.result_ack` (`PR-80`, `PR-81`).
     pub result_acked: bool,
     /// Monotonic acceptance sequence for deterministic FIFO start ordering.
     pub accepted_seq: u64,
+}
+
+impl JournalEntry {
+    /// The most that its result can take in the spool beside the result itself (`Q-98`): a script's output, or the answers
+    /// of a request to install updates.
+    #[must_use]
+    pub const fn reserved_bytes(&self) -> u64 {
+        match self.work {
+            EntryWork::Script { output_cap_bytes, .. } => output_cap_bytes,
+            EntryWork::Install { .. } => MAX_RESULT_RECORD_BYTES as u64,
+        }
+    }
+
+    /// Whether it asks for updates to be installed.
+    #[must_use]
+    pub const fn is_install(&self) -> bool {
+        matches!(self.work, EntryWork::Install { .. })
+    }
 }
 
 /// Parameters held in `jobs/<job_id>/params.bin` until process creation (`PR-144` item 4).
@@ -247,7 +292,7 @@ impl JobJournal {
     #[must_use]
     pub fn active_reserved_bytes(&self) -> usize {
         self.entries.values().filter(|e| !e.state.is_final()).fold(0usize, |acc, e| {
-            let cap = usize::try_from(e.output_cap_bytes).unwrap_or(usize::MAX);
+            let cap = usize::try_from(e.reserved_bytes()).unwrap_or(usize::MAX);
             acc.saturating_add(MIN_RESULT_RESERVATION_BYTES.saturating_add(cap))
         })
     }
@@ -345,11 +390,13 @@ impl JobJournal {
             state: AgentJobState::Accepted,
             created_ms: offer.created_ms,
             expires_ms: offer.expires_ms,
-            timeout_s: offer.timeout_s,
-            output_cap_bytes: effective_output_cap.min(OUTPUT_CAP_BYTES),
-            interpreter: offer.script.interpreter,
-            body_sha256: offer.script.body_sha256,
-            bom_prepended,
+            work: EntryWork::Script {
+                timeout_s: offer.timeout_s,
+                output_cap_bytes: effective_output_cap.min(OUTPUT_CAP_BYTES),
+                interpreter: offer.script.interpreter,
+                body_sha256: offer.script.body_sha256,
+                bom_prepended,
+            },
             result: None,
             result_acked: false,
             accepted_seq,
@@ -381,6 +428,54 @@ impl JobJournal {
             return Err(err);
         }
 
+        self.next_accepted_seq = next_seq;
+        self.entries = next_entries;
+        Ok(())
+    }
+
+    /// Durably writes the names of a request to install updates and its `Accepted` entry, in this order (`PR-231`, item 1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] if the journal is full, the job already exists, or a write fails.
+    pub fn accept_install(
+        &mut self,
+        storage: &dyn Storage,
+        offer: &InstallOffer,
+        rng: &dyn RandomSource,
+    ) -> Result<(), StoreError> {
+        if self.entries.contains_key(&offer.job_id) {
+            return Err(StoreError::Corrupt);
+        }
+        if self.entries.len() >= JOURNAL_ENTRIES {
+            return Err(StoreError::SpoolFull(crate::store::SpoolFullReason::MaxEntries));
+        }
+        let job_id = &offer.job_id;
+        let names = encode_names(&offer.updates);
+        let accepted_seq = self.next_accepted_seq;
+        let next_seq = accepted_seq.checked_add(1).ok_or(StoreError::Corrupt)?;
+        let entry = JournalEntry {
+            job_id: job_id.clone(),
+            state: AgentJobState::Accepted,
+            created_ms: offer.created_ms,
+            expires_ms: offer.expires_ms,
+            work: EntryWork::Install { names_sha256: Sha256Hex::of(&names) },
+            result: None,
+            result_acked: false,
+            accepted_seq,
+        };
+        let mut next_entries = self.entries.clone();
+        next_entries.insert(job_id.clone(), entry);
+        let encoded = encode_journal(&self.journal_id, next_seq, &next_entries)
+            .map_err(|_| StoreError::SpoolFull(crate::store::SpoolFullReason::MaxEntries))?;
+        write_atomic(storage, &job_install_path(job_id), &names, rng)?;
+        if let Err((stage, error)) = write_atomic_staged(storage, JOURNAL_PATH, &encoded, rng) {
+            // As for a script: once the journal may have been replaced, its file stays.
+            if stage == AtomicWriteStage::PreReplace {
+                let _ = storage.remove_dir(&job_dir_path(job_id));
+            }
+            return Err(error);
+        }
         self.next_accepted_seq = next_seq;
         self.entries = next_entries;
         Ok(())
@@ -421,6 +516,9 @@ impl JobJournal {
 
     /// Durably transitions a non-final job to its final state with `result` (`PR-73`, `PR-77`, `PR-78`).
     ///
+    /// What became of each name of an install is not kept here but in the spool: 4,096 entries have to fit one file. A
+    /// result that is sent again after it was acknowledged comes without it (`PR-232`, item 4).
+    ///
     /// Idempotent if the journal already holds the exact same final `result`. Refuses to overwrite a
     /// different existing final result.
     ///
@@ -433,6 +531,7 @@ impl JobJournal {
         result: JobResult,
         rng: &dyn RandomSource,
     ) -> Result<(), StoreError> {
+        let result = JobResult { updates: None, ..result };
         if !result.state.is_final() {
             return Err(StoreError::Corrupt);
         }
@@ -579,11 +678,16 @@ impl JobJournal {
 ///
 /// Returns [`StoreError`] if either file is missing, unreadable, tampered, or fails integrity checks.
 pub fn read_and_verify_job_inputs(storage: &dyn Storage, entry: &JournalEntry) -> Result<KeptJob, StoreError> {
+    let EntryWork::Script { timeout_s, output_cap_bytes: kept_cap_bytes, interpreter, body_sha256, bom_prepended } =
+        entry.work
+    else {
+        return Err(StoreError::Corrupt);
+    };
     let params_raw = storage.read_file(&job_params_path(&entry.job_id), MAX_JOB_PARAMS_RECORD_BYTES)?;
     let params = decode_job_params(&entry.job_id, &params_raw)?;
 
     let script_raw = storage.read_file(&job_script_path(&entry.job_id), MAX_SCRIPT_FILE_BYTES)?;
-    let body_bytes = if entry.bom_prepended {
+    let body_bytes = if bom_prepended {
         script_raw.strip_prefix(&UTF8_BOM).ok_or(StoreError::IntegrityMismatch)?
     } else {
         script_raw.as_slice()
@@ -591,36 +695,59 @@ pub fn read_and_verify_job_inputs(storage: &dyn Storage, entry: &JournalEntry) -
     if body_bytes.len() > SCRIPT_BODY_BYTES || body_bytes.contains(&0) {
         return Err(StoreError::Corrupt);
     }
-    if Sha256Hex::of(body_bytes) != entry.body_sha256 {
+    if Sha256Hex::of(body_bytes) != body_sha256 {
         return Err(StoreError::IntegrityMismatch);
     }
     let body = String::from_utf8(body_bytes.to_vec()).map_err(|_| StoreError::Corrupt)?;
 
     let JobParams { job_id, args, env, stdin, signed } = params;
-    let (secret_env, output_cap_bytes) = signed
-        .as_ref()
-        .map_or((Vec::new(), entry.output_cap_bytes), |part| (part.secret_env.clone(), part.output_cap_bytes));
+    let (secret_env, output_cap_bytes) =
+        signed.as_ref().map_or((Vec::new(), kept_cap_bytes), |part| (part.secret_env.clone(), part.output_cap_bytes));
     let offer = FullOffer {
         job_id,
         created_ms: entry.created_ms,
         expires_ms: entry.expires_ms,
-        timeout_s: entry.timeout_s,
+        timeout_s,
         output_cap_bytes,
-        script: Script {
-            interpreter: entry.interpreter,
-            body,
-            body_sha256: entry.body_sha256,
-            args,
-            env,
-            stdin: stdin.map(Bytes),
-            secret_env,
-        },
+        script: Script { interpreter, body, body_sha256, args, env, stdin: stdin.map(Bytes), secret_env },
     };
     let signed = signed.map(|part| KeptSignature {
         signature: JobSignature { statement: part.statement, salt: part.salt },
         takes_back: part.takes_back,
     });
     Ok(KeptJob { offer, signed })
+}
+
+fn encode_names(updates: &[UpdateIdentity]) -> Vec<u8> {
+    let name = |update: &UpdateIdentity| {
+        Value::Array(vec![Value::Str(update.update_id().as_str().to_owned()), Value::Int(i64::from(update.revision()))])
+    };
+    json::to_canonical(&Value::Object(BTreeMap::from([(
+        "updates".to_owned(),
+        Value::Array(updates.iter().map(name).collect()),
+    )])))
+}
+
+/// The names of a request to install updates, as they were offered (`PR-231`, item 1).
+///
+/// # Errors
+///
+/// [`StoreError`] if this is no such job, or its file is missing, damaged or another one.
+pub fn read_install_names(storage: &dyn Storage, entry: &JournalEntry) -> Result<Vec<UpdateIdentity>, StoreError> {
+    let EntryWork::Install { names_sha256 } = entry.work else { return Err(StoreError::Corrupt) };
+    let raw = storage.read_file(&job_install_path(&entry.job_id), MAX_NAMES_FILE_BYTES)?;
+    if Sha256Hex::of(&raw) != names_sha256 {
+        return Err(StoreError::IntegrityMismatch);
+    }
+    let read = |value: &Value| {
+        let Value::Array(name) = value else { return None };
+        let [Value::Str(update_id), Value::Int(revision)] = name.as_slice() else { return None };
+        UpdateIdentity::new(Id::parse(update_id).ok()?, u32::try_from(*revision).ok()?).ok()
+    };
+    let Ok(Value::Object(members)) = json::parse(&raw, MAX_NAMES_FILE_BYTES) else { return Err(StoreError::Corrupt) };
+    let Some(Value::Array(names)) = members.get("updates") else { return Err(StoreError::Corrupt) };
+    let updates = names.iter().map(read).collect::<Option<Vec<_>>>().ok_or(StoreError::Corrupt)?;
+    if are_install_names(&updates) { Ok(updates) } else { Err(StoreError::Corrupt) }
 }
 
 /// What a waiting job uses up when it ends without a process (`SI-71`). `None` when that was not kept, or cannot be read.
@@ -659,6 +786,7 @@ pub fn delete_params_file(storage: &dyn Storage, job_id: &Id) {
 pub fn delete_script_file(storage: &dyn Storage, job_id: &Id) {
     let dir = job_dir_path(job_id);
     let _ = storage.remove_file(&job_script_path(job_id));
+    let _ = storage.remove_file(&job_install_path(job_id));
     let _ = storage.remove_file(&format!("{dir}/run.ps1"));
     let _ = storage.remove_file(&format!("{dir}/run.cmd"));
     let _ = storage.remove_dir(&format!("{dir}/tmp"));
@@ -684,6 +812,9 @@ pub fn sweep_orphan_job_files(storage: &dyn Storage, journal: &JobJournal, spool
                 cleaned = cleaned.saturating_add(1);
             }
             if storage.remove_file(&format!("{dir_rel}/script")).is_ok() {
+                cleaned = cleaned.saturating_add(1);
+            }
+            if storage.remove_file(&format!("{dir_rel}/install")).is_ok() {
                 cleaned = cleaned.saturating_add(1);
             }
             if storage.remove_file(&format!("{dir_rel}/run.ps1")).is_ok() {
@@ -785,8 +916,6 @@ fn encode_journal(
             "accepted_seq".to_owned(),
             Value::Int(i64::try_from(entry.accepted_seq).map_err(|_| StoreError::EncodeFailed)?),
         );
-        item.insert("body_sha256".to_owned(), Value::Str(entry.body_sha256.to_string()));
-        item.insert("bom_prepended".to_owned(), Value::Bool(entry.bom_prepended));
         item.insert(
             "created_ms".to_owned(),
             Value::Int(i64::try_from(entry.created_ms).map_err(|_| StoreError::EncodeFailed)?),
@@ -795,12 +924,23 @@ fn encode_journal(
             "expires_ms".to_owned(),
             Value::Int(i64::try_from(entry.expires_ms).map_err(|_| StoreError::EncodeFailed)?),
         );
-        item.insert("interpreter".to_owned(), Value::Str(interpreter_to_str(entry.interpreter).to_owned()));
         item.insert("job_id".to_owned(), Value::Str(entry.job_id.to_string()));
-        item.insert(
-            "output_cap_bytes".to_owned(),
-            Value::Int(i64::try_from(entry.output_cap_bytes).map_err(|_| StoreError::EncodeFailed)?),
-        );
+        match &entry.work {
+            EntryWork::Script { timeout_s, output_cap_bytes, interpreter, body_sha256, bom_prepended } => {
+                item.insert("body_sha256".to_owned(), Value::Str(body_sha256.to_string()));
+                item.insert("bom_prepended".to_owned(), Value::Bool(*bom_prepended));
+                item.insert("interpreter".to_owned(), Value::Str(interpreter_to_str(*interpreter).to_owned()));
+                item.insert(
+                    "output_cap_bytes".to_owned(),
+                    Value::Int(i64::try_from(*output_cap_bytes).map_err(|_| StoreError::EncodeFailed)?),
+                );
+                item.insert("timeout_s".to_owned(), Value::Int(i64::from(*timeout_s)));
+            }
+            // Only an entry of this kind has the member: a script's looks as it always did.
+            EntryWork::Install { names_sha256 } => {
+                item.insert("install_sha256".to_owned(), Value::Str(names_sha256.to_string()));
+            }
+        }
         if let Some(res) = &entry.result {
             let res_bytes = json::encode(res, 4096).map_err(|_| StoreError::EncodeFailed)?;
             let res_val = json::parse(&res_bytes, 4096).map_err(|_| StoreError::EncodeFailed)?;
@@ -808,7 +948,6 @@ fn encode_journal(
         }
         item.insert("result_acked".to_owned(), Value::Bool(entry.result_acked));
         item.insert("state".to_owned(), Value::Str(state_to_str(entry.state).to_owned()));
-        item.insert("timeout_s".to_owned(), Value::Int(i64::from(entry.timeout_s)));
         arr.push(Value::Object(item));
     }
 
@@ -821,6 +960,29 @@ fn encode_journal(
     );
     let inner = json::to_canonical(&Value::Object(obj));
     seal_record(KIND_JOURNAL, &inner, MAX_JOURNAL_RECORD_BYTES)
+}
+
+fn decode_script_work(c: &mut BTreeMap<String, Value>) -> Result<EntryWork, StoreError> {
+    let timeout_s = match c.remove("timeout_s") {
+        Some(Value::Int(v)) if (1..=86_400).contains(&v) => u32::try_from(v).map_err(|_| StoreError::Corrupt)?,
+        _ => return Err(StoreError::Corrupt),
+    };
+    let output_cap_bytes = match c.remove("output_cap_bytes") {
+        Some(Value::Int(v)) if v >= 0 && v.unsigned_abs() <= OUTPUT_CAP_BYTES => v.unsigned_abs(),
+        _ => return Err(StoreError::Corrupt),
+    };
+    let Some(Value::Str(interp_str)) = c.remove("interpreter") else {
+        return Err(StoreError::Corrupt);
+    };
+    let interpreter = interpreter_from_str(&interp_str)?;
+    let Some(Value::Str(sha_str)) = c.remove("body_sha256") else {
+        return Err(StoreError::Corrupt);
+    };
+    let body_sha256 = Sha256Hex::parse(&sha_str).map_err(|_| StoreError::Corrupt)?;
+    let Some(Value::Bool(bom_prepended)) = c.remove("bom_prepended") else {
+        return Err(StoreError::Corrupt);
+    };
+    Ok(EntryWork::Script { timeout_s, output_cap_bytes, interpreter, body_sha256, bom_prepended })
 }
 
 fn decode_journal(raw: &[u8]) -> Result<JobJournal, StoreError> {
@@ -868,30 +1030,12 @@ fn decode_journal(raw: &[u8]) -> Result<JobJournal, StoreError> {
         if expires_ms <= created_ms {
             return Err(StoreError::Corrupt);
         }
-        let timeout_s = match c.remove("timeout_s") {
-            Some(Value::Int(v)) if (1..=86_400).contains(&v) => u32::try_from(v).map_err(|_| StoreError::Corrupt)?,
-            _ => return Err(StoreError::Corrupt),
-        };
-        let output_cap_bytes = match c.remove("output_cap_bytes") {
-            Some(Value::Int(v)) if v >= 0 => {
-                let cap = v.unsigned_abs();
-                if cap > OUTPUT_CAP_BYTES {
-                    return Err(StoreError::Corrupt);
-                }
-                cap
+        let work = match c.remove("install_sha256") {
+            Some(Value::Str(sha)) => {
+                EntryWork::Install { names_sha256: Sha256Hex::parse(&sha).map_err(|_| StoreError::Corrupt)? }
             }
-            _ => return Err(StoreError::Corrupt),
-        };
-        let Some(Value::Str(interp_str)) = c.remove("interpreter") else {
-            return Err(StoreError::Corrupt);
-        };
-        let interpreter = interpreter_from_str(&interp_str)?;
-        let Some(Value::Str(sha_str)) = c.remove("body_sha256") else {
-            return Err(StoreError::Corrupt);
-        };
-        let body_sha256 = Sha256Hex::parse(&sha_str).map_err(|_| StoreError::Corrupt)?;
-        let Some(Value::Bool(bom_prepended)) = c.remove("bom_prepended") else {
-            return Err(StoreError::Corrupt);
+            Some(_) => return Err(StoreError::Corrupt),
+            None => decode_script_work(&mut c)?,
         };
         let Some(Value::Bool(result_acked)) = c.remove("result_acked") else {
             return Err(StoreError::Corrupt);
@@ -934,20 +1078,7 @@ fn decode_journal(raw: &[u8]) -> Result<JobJournal, StoreError> {
         }
         entries.insert(
             job_id.clone(),
-            JournalEntry {
-                job_id,
-                state,
-                created_ms,
-                expires_ms,
-                timeout_s,
-                output_cap_bytes,
-                interpreter,
-                body_sha256,
-                bom_prepended,
-                result,
-                result_acked,
-                accepted_seq,
-            },
+            JournalEntry { job_id, state, created_ms, expires_ms, work, result, result_acked, accepted_seq },
         );
     }
 

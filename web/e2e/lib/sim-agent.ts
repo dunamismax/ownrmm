@@ -721,6 +721,8 @@ export class SimulatedAgent {
 			outputBytes: number;
 			outputKeptBytes: number;
 			outputSha256: string;
+			/** What became of each update of a request to install (PR-232). */
+			updates?: ReadonlyArray<Record<string, unknown>>;
 		}
 	): Promise<void> {
 		this.#seq += 1;
@@ -736,7 +738,8 @@ export class SimulatedAgent {
 				finished_ms: result.finishedMs,
 				output_bytes: result.outputBytes,
 				output_kept_bytes: result.outputKeptBytes,
-				output_sha256: result.outputSha256
+				output_sha256: result.outputSha256,
+				...(result.updates ? { updates: result.updates } : {})
 			})
 		);
 		await this.waitForFrame((f) => f.t === 'job.result_ack' && f.job_id === jobId);

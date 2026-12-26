@@ -13,6 +13,7 @@ use std::fmt;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ownrmm_policy::UpdateSettings;
 use ownrmm_proto::channel::{
     AgentFrame, AgentInfo, Bye, ErrorFrame, FrameError, Framed, Heartbeat, Hello, PolicyAck, SeqCheck, ServerFrame,
     Welcome, close, decode_server_frame,
@@ -23,6 +24,7 @@ use ownrmm_proto::event_log::{
     DEFAULT_EVENT_LOG_POLL_INTERVAL_MS, DEFAULT_EVENT_LOG_SCAN_CAP, EVENT_LOG_FEATURE, EventLogWatchSpec,
     default_event_log_watch_specs, event_log_negotiated,
 };
+use ownrmm_proto::install::{INSTALL_FEATURE, InstallAnswer, InstallOffer, install_negotiated};
 use ownrmm_proto::intent::{
     Asked, Refusal, SIGNED_MODE_FEATURE, TakenBack, TrustAck, TrustRefusal, WithdrawnRule, signed_mode_negotiated,
 };
@@ -57,7 +59,10 @@ use crate::jobs::JobEngine;
 use crate::journal::{KeptSignature, orphaned_statements};
 use crate::notice::{NoticeEngine, NoticeOrder};
 use crate::os::{AgentDriver, KeySlot, LogEvent};
-use crate::patch::{PatchEngine, PatchInputs, PatchPermission, PatchSessionCtx, PatchTiming};
+use crate::patch::{
+    INSTALLS_BY_NAME, InstallRequest, PatchEngine, PatchInputs, PatchPermission, PatchSessionCtx, PatchTiming,
+    RequestInput,
+};
 use crate::policy_engine::{
     DEFAULT_POLICY_REPORT_ACK_TIMEOUT_MS, DEFAULT_STARTUP_GRACE_MS, PolicyEnforcementEngine, PolicySessionCtx,
 };
@@ -68,7 +73,7 @@ use crate::remote_access::{
 use crate::retry::{ConnectionEnding, EnrollRetryDecision, ReconnectBackoff};
 use crate::store::{
     AgentStore, IdentityState, MIN_RESULT_RESERVATION_BYTES, PendingAttempt, SpoolLimits, StoragePolicyCache,
-    StoreError, validate_policy_set,
+    StoreError, VerifiedPolicy, validate_policy_set,
 };
 use crate::transport::{
     EnrollResult, TlsStream, TransportConfig, TransportError, download_release, enroll, open_channel,
@@ -483,6 +488,30 @@ pub trait JobOfferHandler: fmt::Debug {
         self.on_valid_offer(offer, server_now_ms)
     }
 
+    /// Takes or refuses a request to install updates by name, which the loop has checked (`PR-230`). `unsupported` for a
+    /// handler that has no such jobs.
+    fn on_install_offer(
+        &mut self,
+        offer: InstallOffer,
+        _server_now_ms: u64,
+        _limits: &EffectiveLimits,
+        _driver: &mut dyn AgentDriver,
+        _store: &mut AgentStore,
+    ) -> JobAck {
+        JobAck::Refused { job_id: offer.job_id, reason: AckReason::Unsupported }
+    }
+
+    /// Says whether this agent installs updates by name (`PR-230`). Said once, before [`Self::on_startup`].
+    fn take_installs(&mut self, _takes: bool) {}
+
+    /// The request to install updates that runs (`PR-231`).
+    fn install_request(&self) -> Option<&InstallRequest> {
+        None
+    }
+
+    /// The request that runs has an answer for each of its names (`PR-232`).
+    fn on_install_ended(&mut self, _answers: Vec<InstallAnswer>, _driver: &dyn AgentDriver, _store: &mut AgentStore) {}
+
     /// Called after sending `JobAck::Duplicate` for a known job (`PR-74` rule 1, `PR-89`, `PR-136`, `PR-148`).
     ///
     /// # Errors
@@ -650,7 +679,8 @@ pub trait JobOfferHandler: fmt::Debug {
 
     /// Whether to ask for no new start for now, because an update is being installed (`WU-39`). A job that waits
     /// keeps its expiry.
-    fn hold_starts(&mut self, _held: bool) {}
+    /// Requests to install updates can be held back for longer (`UP-19`).
+    fn hold_starts(&mut self, _held: bool, _held_installs: bool) {}
 
     /// The scripts that run now under this rule's statement or an older one of the rule (`SI-86`). Those that wait are judged
     /// again before they start.
@@ -793,6 +823,16 @@ impl AgentLoopConfig {
             ],
             release_keys: trusted_release_keys(),
         }
+        .with_installs(cfg!(feature = "lab-install"))
+    }
+
+    /// Adds the feature by which updates are installed by name, for a build that can (`PR-230`, `WU-147`).
+    #[must_use]
+    pub fn with_installs(mut self, can: bool) -> Self {
+        if can {
+            self.features.push(INSTALL_FEATURE.to_owned());
+        }
+        self
     }
 }
 
@@ -942,6 +982,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         if announces {
             config.features.push(UPDATE_FEATURE.to_owned());
         }
+        // `WU-147`: a build that ships never announces it, whatever its configuration says.
+        config.features.retain(|feature| INSTALLS_BY_NAME || feature != INSTALL_FEATURE);
+        job_handler.take_installs(config.features.iter().any(|feature| feature == INSTALL_FEATURE));
         let updates = UpdateEngine::open(driver);
         let mut trust = TrustKeeper::open(driver, updates.phase());
         if report.journal_id_regenerated {
@@ -968,7 +1011,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         );
         let patch_engine = PatchEngine::open(driver);
         // `WU-31`: an install of an earlier process may still run, and no script starts beside it.
-        job_handler.hold_starts(patch_engine.holds_machine() || updates.holds_work());
+        let held = patch_engine.holds_machine() || updates.holds_work();
+        job_handler.hold_starts(held, held || updates.phase().on_probation());
         let mut backoff = ReconnectBackoff::new();
         backoff.set_on_probation(updates.phase().on_probation());
         Ok(Self {
@@ -1077,6 +1121,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         &self.updates
     }
 
+    /// Tells the jobs what may begin now. A request to install updates waits longer than a script (`WU-144`).
+    fn hold_starts(&mut self) {
+        let held = self.machine_is_held();
+        self.job_handler.hold_starts(held, held || self.updates.phase().on_probation());
+    }
+
     /// Whether nothing may begin that changes the machine: Windows updates are being installed (`WU-39`), or the agent is
     /// about to be replaced or was just now (`UP-12`, `UP-19`).
     const fn machine_is_held(&self) -> bool {
@@ -1133,7 +1183,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             self.trust.set_phase(phase);
             self.backoff.set_on_probation(phase.on_probation());
         }
-        self.job_handler.hold_starts(self.machine_is_held());
+        self.hold_starts();
     }
 
     /// Sends what there is to say about the agent's own update (`PR-102`, `UP-30`).
@@ -1221,15 +1271,29 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             #[cfg(any(test, feature = "lab-install"))]
             let permission = permission.or_else(|| driver.lab_patch_permission());
             // A remote uninstall that waits goes before the next install, as a script does (`WU-39`).
+            // So does all that belongs to the agent's own update: a policy that comes before it is over is not in force yet
+            // (`UP-19`).
             let machine_in_use = self.job_handler.holds_machine()
                 || self.pending_remote_uninstall.is_some()
-                || self.updates.holds_work();
+                || self.updates.holds_work()
+                || self.updates.phase().on_probation();
             // `UP-19`: a candidate installs nothing until the update is over.
             let permission = permission.filter(|_| !self.updates.phase().on_probation());
-            let inputs = PatchInputs { permission: permission.as_ref(), machine_in_use };
+            // `WU-140`: a request is judged by the policy that is in force now. Nothing is read of it while none runs.
+            let request = self.job_handler.install_request().cloned();
+            let policy = self.store.policy().filter(|_| request.is_some());
+            let settings =
+                request.is_some().then(|| UpdateSettings::of(policy.and_then(VerifiedPolicy::windows_update)));
+            let policy_sha256 = policy.map(|policy| policy.sha256);
+            let asked = request.as_ref().zip(settings.as_ref());
+            let request_input = asked.map(|(request, settings)| RequestInput { request, policy_sha256, settings });
+            let inputs = PatchInputs { permission: permission.as_ref(), request: request_input, machine_in_use };
             self.patch_engine.tick(driver, &self.time_estimator, &self.config.patch, inputs, now);
+            if let Some(answers) = request.and_then(|request| self.patch_engine.request_answers(&request)) {
+                self.job_handler.on_install_ended(answers, driver, &mut self.store);
+            }
             // `WU-39`: one operation that changes the machine at a time.
-            self.job_handler.hold_starts(self.machine_is_held());
+            self.hold_starts();
         }
     }
 
@@ -1939,6 +2003,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             .collect();
         let has_start_grant = start_grant_negotiated(&self.config.features, &opened.welcome.features);
         let has_signed_job = signed_job_negotiated(&self.config.features, &opened.welcome.features);
+        let has_installs = install_negotiated(&self.config.features, &opened.welcome.features);
         let has_inventory = inventory_negotiated(&self.config.features, &opened.welcome.features);
         let has_policy_report = policy_report_negotiated(&self.config.features, &opened.welcome.features);
         let has_event_log = event_log_negotiated(&self.config.features, &opened.welcome.features);
@@ -2318,6 +2383,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     connection_id,
                     has_start_grant,
                     has_signed_job,
+                    has_installs,
                     has_inventory,
                     has_policy_report,
                     last_server_frame_mono_ms,
@@ -2705,6 +2771,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 connection_id,
                                 has_start_grant,
                                 has_signed_job,
+                                has_installs,
                                 has_inventory,
                                 has_policy_report,
                                 last_server_frame_mono_ms,
@@ -2817,6 +2884,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         connection_id: u64,
         has_start_grant: bool,
         has_signed_job: bool,
+        has_installs: bool,
         has_inventory: bool,
         has_policy_report: bool,
         last_server_frame_mono_ms: u64,
@@ -2919,10 +2987,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             ServerFrame::JobOffer(offer) => {
                 let reminder_received = match &offer {
                     JobOffer::Reminder(rem) => Some(rem.received),
-                    JobOffer::Full(_) | JobOffer::Signed(_) => None,
+                    JobOffer::Full(_) | JobOffer::Signed(_) | JobOffer::Install(_) => None,
                 };
-                let (ack, is_known_dup) =
-                    self.evaluate_job_offer(driver, offer, limits, has_start_grant, frame_mono_ms, flush_states);
+                let (ack, is_known_dup) = self.evaluate_job_offer(
+                    driver,
+                    offer,
+                    limits,
+                    has_start_grant,
+                    has_installs,
+                    frame_mono_ms,
+                    flush_states,
+                );
                 let ack = if has_signed_job { ack } else { without_the_feature(ack) };
                 let job_id_for_known = match &ack {
                     JobAck::Duplicate { job_id, .. } if is_known_dup => Some(job_id.clone()),
@@ -3221,16 +3296,68 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
     }
 
+    /// The same questions in the same order for a request to install updates (`PR-74`, `PR-230`, `PR-231`). Nothing is
+    /// judged here: that is for the moment in which the request would do something (`WU-141`).
+    fn evaluate_install_offer(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        offer: InstallOffer,
+        limits: &EffectiveLimits,
+        is_in_force: bool,
+        frame_mono_ms: u64,
+        flush_states: &mut BTreeMap<Id, JobFlushState>,
+    ) -> (JobAck, bool) {
+        let job_id = offer.job_id.clone();
+        if let Some(state) = self.job_handler.lookup_known_job(&self.store, &job_id) {
+            return (JobAck::Duplicate { job_id, state }, true);
+        }
+        // The journal can be lost while the result still waits (`PR-74`, rule 1).
+        if let Some(entry) = self.store.spooled_result(&job_id) {
+            let state = entry.result.state;
+            flush_states.entry(job_id.clone()).or_default().result_sent = false;
+            return (JobAck::Duplicate { job_id, state }, false);
+        }
+        let refused = |reason| (JobAck::Refused { job_id: job_id.clone(), reason }, false);
+        if !is_in_force || driver.patch_backend().is_none() {
+            return refused(AckReason::Unsupported);
+        }
+        // PR-53, PR-146: without an idea of the server's time no work is taken.
+        let Some(server_now_ms) = self.time_estimator.estimate_ms(frame_mono_ms) else {
+            return refused(AckReason::Busy);
+        };
+        if let Err(reason) = offer.check_times(server_now_ms) {
+            return refused(reason);
+        }
+        // `UP-12`, `UP-19`: as for a script. At `committed` it is taken and does not ask for its start (`WU-144`): a refusal
+        // would hold the scripts behind it up as well.
+        if self.updates.holds_work() {
+            return refused(AckReason::Busy);
+        }
+        (self.job_handler.on_install_offer(offer, server_now_ms, limits, driver, &mut self.store), false)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "what the connection carries, beside the offer")]
     fn evaluate_job_offer(
         &mut self,
         driver: &mut dyn AgentDriver,
         offer: JobOffer,
         limits: &EffectiveLimits,
         has_start_grant: bool,
+        has_installs: bool,
         frame_mono_ms: u64,
         flush_states: &mut BTreeMap<Id, JobFlushState>,
     ) -> (JobAck, bool) {
         let (full, signature) = match offer {
+            JobOffer::Install(offer) => {
+                return self.evaluate_install_offer(
+                    driver,
+                    *offer,
+                    limits,
+                    has_start_grant && has_installs,
+                    frame_mono_ms,
+                    flush_states,
+                );
+            }
             JobOffer::Full(full) => (*full, None),
             JobOffer::Signed(signed) => (signed.offer, Some(signed.signature)),
             JobOffer::Reminder(rem) => {

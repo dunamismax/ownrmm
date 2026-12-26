@@ -207,6 +207,8 @@ function makeJobInfo(overrides: Partial<JobInfo> = {}): JobInfo {
 		global_script_version_id: null,
 		request_id: '88888888-8888-4888-8888-888888888881',
 		state: 'running',
+		kind: 'script',
+		updates: null,
 		interpreter: 'powershell',
 		body_sha256: BODY_SHA,
 		timeout_s: 120,

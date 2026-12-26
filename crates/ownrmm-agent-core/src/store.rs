@@ -16,14 +16,14 @@ use ownrmm_proto::job::{JobResult, Stream};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::{JOURNAL_ENTRIES, OUTPUT_CAP_BYTES, POLICY_BYTES};
 use ownrmm_proto::policy::{
-    CompiledDefenderSettings, CompiledFamily, CompiledPolicyDocument, DEFENDER_FAMILY, EnforcementMode, PolicyValue,
-    SchemaVersion,
+    CompiledDefenderSettings, CompiledFamily, CompiledPolicyDocument, CompiledWindowsUpdateSettings, DEFENDER_FAMILY,
+    EnforcementMode, PolicyValue, SchemaVersion, WINDOWS_UPDATE_FAMILY,
 };
 use sha2::{Digest, Sha256};
 
 use crate::clock::RandomSource;
 use crate::inventory::InventoryStore;
-use crate::journal::JobJournal;
+use crate::journal::{JobJournal, MAX_RESULT_RECORD_BYTES};
 use crate::os::{KeyCustody, KeySlot, PolicyCacheCustody, Storage, StorageError};
 use crate::policy_engine::{DEFAULT_DRIFT_INTERVAL_MS, PolicyStore};
 
@@ -405,6 +405,13 @@ impl VerifiedPolicy {
     #[must_use]
     pub fn defender_policy(&self) -> Option<(SchemaVersion, &CompiledDefenderSettings)> {
         self.compiled.families.get(DEFENDER_FAMILY).and_then(CompiledFamily::as_defender)
+    }
+
+    /// What this document says about Windows updates, if it has that family (`PR-194`).
+    #[must_use]
+    pub fn windows_update(&self) -> Option<&CompiledWindowsUpdateSettings> {
+        let family = self.compiled.families.get(WINDOWS_UPDATE_FAMILY)?;
+        family.as_windows_update().map(|(_, settings)| settings)
     }
 
     /// Returns the Defender drift interval in milliseconds from `drift_interval_minutes` (`15..=60` min,
@@ -879,8 +886,8 @@ pub(crate) fn read_raw_output_spool(
 fn encode_results_spool(next_seq: u64, entries: &BTreeMap<Id, SpooledResult>) -> Result<Vec<u8>, StoreError> {
     let mut arr = Vec::with_capacity(entries.len());
     for entry in entries.values() {
-        let res_bytes = json::encode(&entry.result, 4096).map_err(|_| StoreError::EncodeFailed)?;
-        let res_val = json::parse(&res_bytes, 4096).map_err(|_| StoreError::EncodeFailed)?;
+        let res_bytes = json::encode(&entry.result, MAX_RESULT_RECORD_BYTES).map_err(|_| StoreError::EncodeFailed)?;
+        let res_val = json::parse(&res_bytes, MAX_RESULT_RECORD_BYTES).map_err(|_| StoreError::EncodeFailed)?;
         let mut item = BTreeMap::new();
         item.insert(
             "accounted_bytes".to_owned(),
@@ -1384,7 +1391,7 @@ impl AgentStore {
             return Err(StoreError::SpoolFull(SpoolFullReason::MaxEntries));
         }
 
-        let res_json = json::encode(&result, 4096).map_err(|_| StoreError::EncodeFailed)?;
+        let res_json = json::encode(&result, MAX_RESULT_RECORD_BYTES).map_err(|_| StoreError::EncodeFailed)?;
         let accounted_bytes =
             res_json.len().checked_add(raw_output_bytes).ok_or(StoreError::SpoolFull(SpoolFullReason::MaxBytes))?;
         let new_total = self

@@ -1,8 +1,16 @@
 <script lang="ts">
 	import { tick } from 'svelte';
-	import type { DeviceUpdatesResponse, OfferedUpdateInfo } from '#lib/api/types.ts';
+	import { SvelteSet } from 'svelte/reactivity';
+	import { resolve } from '$app/paths';
+	import type {
+		DeviceUpdateInfo,
+		DeviceUpdatesResponse,
+		JobSummary,
+		OfferedUpdateInfo
+	} from '#lib/api/types.ts';
 	import { ConsoleApiError, RequestCancelledError } from '../api.ts';
 	import { badgeClass, formatDateTime } from '../format.ts';
+	import { installReasonText, MAX_INSTALL_UPDATES } from '../installs.ts';
 	import { consoleStore } from '../store.svelte.ts';
 	import {
 		attentionText,
@@ -22,6 +30,7 @@
 		updateTitle
 	} from '../updates.ts';
 	import DecisionPanel from './DecisionPanel.svelte';
+	import InstallPanel from './InstallPanel.svelte';
 
 	let {
 		tenantId,
@@ -46,10 +55,24 @@
 	let notice = $state<string | null>(null);
 	let noticeEl = $state<HTMLDivElement | null>(null);
 	let deciding = $state.raw<Deciding | null>(null);
+	/** The updates that are ticked, by name. */
+	const chosen = new SvelteSet<string>();
+	/** What the open request names. */
+	type Installing = { deviceId: string; updates: DeviceUpdateInfo[] };
+	let installing = $state.raw<Installing | null>(null);
+	/** Its request is on its way, so nothing else may take its place. */
+	let sendingInstall = $state(false);
+	let askedJob = $state.raw<JobSummary | null>(null);
 	let openedBy: HTMLElement | null = null;
 	let turn = 0;
 
 	const snapshot = $derived(answer?.snapshot ?? null);
+	/** Only an agent that says so, and no agent that ships does yet (`WU-147`). */
+	const canInstall = $derived(canDecide && (answer?.can_install ?? false));
+	const ticked = $derived(
+		snapshot?.updates.filter((item) => item.install_refusal === null && chosen.has(nameOf(item))) ??
+			[]
+	);
 	const target = $derived({ level: 'device' as const, device_id: deviceId });
 	const resolvers = $derived({ deviceNames: new Map([[deviceId, deviceName]]) });
 
@@ -57,6 +80,10 @@
 		answer = null;
 		notice = null;
 		deciding = null;
+		installing = null;
+		sendingInstall = false;
+		askedJob = null;
+		chosen.clear();
 		void load(tenantId, deviceId);
 	});
 
@@ -76,12 +103,49 @@
 		}
 	}
 
+	function nameOf({ update }: DeviceUpdateInfo): string {
+		return `${update.update_id}:${update.revision}`;
+	}
+
+	function choose(item: DeviceUpdateInfo, isChosen: boolean) {
+		if (isChosen) chosen.add(nameOf(item));
+		else chosen.delete(nameOf(item));
+	}
+
+	function openInstall(by: HTMLElement) {
+		openedBy = by;
+		notice = null;
+		askedJob = null;
+		deciding = null;
+		installing = { deviceId, updates: ticked };
+	}
+
+	async function asked(saved: Installing, job: JobSummary) {
+		if (installing !== saved) return;
+		installing = null;
+		sendingInstall = false;
+		askedJob = job;
+		chosen.clear();
+		notice = 'The PC is asked to install. What becomes of it is on the page of the job.';
+		void load(tenantId, deviceId);
+		await tick();
+		noticeEl?.focus();
+	}
+
+	/** A panel that is gone says nothing about the one that is open now. */
+	const teller = (saved: Installing) => (isSending: boolean) => {
+		if (installing === saved) sendingInstall = isSending;
+	};
+
+	const asker = (saved: Installing) => (job: JobSummary) => void asked(saved, job);
+
 	const finisher = (saved: Deciding) => (text: string) => void finish(saved, text);
 
 	/** Another update can have been opened while this one was saved, and that one stays. */
 	async function finish(saved: Deciding, text: string) {
 		if (saved.deviceId !== deviceId) return;
 		notice = text;
+		askedJob = null;
 		void load(tenantId, deviceId);
 		if (deciding !== saved) return;
 		deciding = null;
@@ -92,11 +156,13 @@
 	function open(update: OfferedUpdateInfo | null, by: HTMLElement) {
 		openedBy = by;
 		notice = null;
+		installing = null;
 		deciding = { deviceId, update };
 	}
 
 	async function close() {
 		deciding = null;
+		installing = null;
 		await tick();
 		openedBy?.focus();
 	}
@@ -109,8 +175,23 @@
 			<p class="field-hint">What Windows offered this PC, and what its policy says about it.</p>
 		</div>
 		<div class="actions">
+			{#if canInstall}
+				<button
+					type="button"
+					class="button"
+					disabled={sendingInstall || ticked.length === 0 || ticked.length > MAX_INSTALL_UPDATES}
+					onclick={(event) => openInstall(event.currentTarget)}
+				>
+					Install chosen now…
+				</button>
+			{/if}
 			{#if canDecide}
-				<button type="button" class="button" onclick={(event) => open(null, event.currentTarget)}>
+				<button
+					type="button"
+					class="button"
+					disabled={sendingInstall}
+					onclick={(event) => open(null, event.currentTarget)}
+				>
 					Decide by number…
 				</button>
 			{/if}
@@ -125,13 +206,27 @@
 		</div>
 	</div>
 
-	<div class="notice notice-warn" data-testid="updates-not-yet">{NOT_YET}</div>
+	{#if answer?.can_install}
+		<div class="notice notice-info" data-testid="updates-on-request">
+			The agent on this PC is a build for a lab. It installs the updates that somebody asks for
+			here, and none by itself.
+		</div>
+	{:else}
+		<div class="notice notice-warn" data-testid="updates-not-yet">{NOT_YET}</div>
+	{/if}
 
 	{#if problem}
 		<div class="notice notice-critical" role="alert">{problem}</div>
 	{/if}
 	{#if notice}
-		<div class="notice notice-ok" role="status" tabindex="-1" bind:this={noticeEl}>{notice}</div>
+		<div class="notice notice-ok" role="status" tabindex="-1" bind:this={noticeEl}>
+			{notice}
+			{#if askedJob}
+				<a href={resolve('/jobs/[tenantId]/[jobId]', { tenantId, jobId: askedJob.id })}>
+					Open the job
+				</a>
+			{/if}
+		</div>
 	{/if}
 
 	{#if deciding}
@@ -143,6 +238,21 @@
 				{canLock}
 				{resolvers}
 				ondone={finisher(deciding)}
+				onclose={() => void close()}
+			/>
+		{/key}
+	{/if}
+
+	{#if installing}
+		{#key installing}
+			<InstallPanel
+				{tenantId}
+				{deviceId}
+				{deviceName}
+				updates={installing.updates}
+				onsending={teller(installing)}
+				ondone={asker(installing)}
+				onrefused={() => void load(tenantId, deviceId)}
 				onclose={() => void close()}
 			/>
 		{/key}
@@ -239,6 +349,7 @@
 								<th scope="col">Kind</th>
 								<th scope="col">By policy</th>
 								<th scope="col">Why</th>
+								{#if canInstall}<th scope="col">Install</th>{/if}
 								{#if canDecide}<th scope="col">Action</th>{/if}
 							</tr>
 						</thead>
@@ -282,12 +393,30 @@
 											</span>
 										{/if}
 									</td>
+									{#if canInstall}
+										<td class={{ 'reason-cell': item.install_refusal !== null }}>
+											{#if item.install_refusal === null}
+												<label class="check">
+													<input
+														type="checkbox"
+														checked={chosen.has(nameOf(item))}
+														aria-label={`Choose ${updateTitle(item.update)}`}
+														onchange={(event) => choose(item, event.currentTarget.checked)}
+													/>
+													Choose
+												</label>
+											{:else}
+												{installReasonText(item.install_refusal)}
+											{/if}
+										</td>
+									{/if}
 									{#if canDecide}
 										<td>
 											<button
 												type="button"
 												class="button"
 												aria-label={`Decide about ${updateTitle(item.update)}`}
+												disabled={sendingInstall}
 												onclick={(event) => open(item.update, event.currentTarget)}
 											>
 												Decide…
@@ -340,6 +469,11 @@
 
 	.block {
 		display: block;
+	}
+
+	.reason-cell {
+		min-width: 12rem;
+		white-space: normal;
 	}
 
 	.text-cell {

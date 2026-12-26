@@ -97,6 +97,7 @@ fn mt_42_competing_workers_respect_four_slot_cap_take_every_job_once_and_lose_no
                                         output_kept_bytes: 0,
                                         output_sha256: ownrmm_proto::encoding::Sha256Hex::of(&[]),
                                         check: None,
+                                        updates: None,
                                     },
                                     T0 + 1_000_002,
                                 )

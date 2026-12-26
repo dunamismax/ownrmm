@@ -22,6 +22,7 @@ use ownrmm_proto::policy::{
 
 use crate::access::Granted;
 use crate::authz::Facts;
+use crate::installs::{refusals, settings_in_force};
 use crate::policy_api::DEVICE_PARAMETER;
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
@@ -163,12 +164,16 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
     let mut shown = DeviceUpdatesResponse {
         device_id: device_id.clone(),
         active,
+        can_install: false,
         unreadable: false,
         received_ms: None,
         attempt: None,
         snapshot: None,
         next_window: None,
     };
+    if active {
+        shown.can_install = reading.tx.device_installs(&device_id).await.map_err(failed)?.unwrap_or(false);
+    }
     let stored = match reading.tx.device_patch_report(&device_id).await {
         _ if !active => None,
         // A report that a newer server stored, for example.
@@ -185,6 +190,7 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
     let report = &stored.report;
     let compiled = delivery.and_then(|delivery| delivery.compiled);
     let settings = settings_of(report, &device_id, compiled.as_ref());
+    let refusals = refusals(report, &settings_in_force(&device_id, compiled.as_ref()), now_ms);
     shown.received_ms = Some(stored.received_at_ms);
     shown.attempt = report.attempt.as_ref().map(|attempt| DeviceScanAttempt {
         trigger: attempt.trigger,
@@ -215,6 +221,7 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
                     attention: update.attention,
                     hidden: update.hidden,
                     downloaded: update.downloaded,
+                    install_refusal: refusals.get(&update.identity).map(|reason| reason.as_str().to_owned()),
                 })
                 .collect(),
         });

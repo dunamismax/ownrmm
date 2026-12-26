@@ -25,6 +25,9 @@ const KIND_PATCH_JOURNAL: &str = "patch_journal.v1";
 const MAX_JOURNAL_BYTES: usize = 2 * 1024 * 1024;
 /// Most outcomes, and most revisions whose tries are remembered (`WU-116`).
 pub const MAX_JOURNAL_ENTRIES: usize = 1_024;
+/// How many entries a request leaves to what the policy installs (`WU-146`, item 8). A server that asks again and again, and
+/// confirms no report, cannot fill the journal.
+const LEFT_BY_REQUESTS: usize = 128;
 /// Outcomes `observed` leave this much of the journal to installs, which do not start when it is full (`WU-41`).
 const MAX_WITH_OBSERVED: usize = MAX_JOURNAL_ENTRIES / 2;
 /// Most updates whose disappearance is followed up: everything one scan can offer, and as many again that are gone.
@@ -298,6 +301,11 @@ impl Journal {
         self.entries.len().saturating_add(more) > MAX_JOURNAL_ENTRIES
     }
 
+    /// Whether one more operation can be written down. What an operator asks for leaves some room to the policy.
+    pub fn has_room(&self, by_request: bool) -> bool {
+        !self.is_full(if by_request { LEFT_BY_REQUESTS.saturating_add(1) } else { 1 })
+    }
+
     /// Writes down what is about to start. `approvals` are those that cover the update now.
     pub fn intend(&mut self, outcome: PatchOutcome, boot: Option<&Id>, slot: Option<u64>, approvals: &Approvals) {
         self.next_order = self.next_order.saturating_add(1);
@@ -326,6 +334,39 @@ impl Journal {
             self.installing_in = boot.cloned();
         }
         self.entries.insert(entry.outcome.outcome_id.clone(), entry);
+    }
+
+    /// Writes down an install or a download that an operator asked for. It uses up no attempt and no slot (`WU-142`).
+    pub fn intend_asked(&mut self, outcome: PatchOutcome, boot: Option<&Id>) {
+        let identity = outcome.identity.clone();
+        let tries = self.tries.get(&identity).copied();
+        let old = self.old_approvals.get(&identity).cloned();
+        self.intend(outcome, boot, None, &Approvals::new());
+        match tries {
+            Some(tries) => self.tries.insert(identity.clone(), tries),
+            None => self.tries.remove(&identity),
+        };
+        match old {
+            Some(old) => self.old_approvals.insert(identity, old),
+            None => self.old_approvals.remove(&identity),
+        };
+    }
+
+    /// The installs of ours that wait for a restart.
+    pub fn restart_pending(&self) -> impl Iterator<Item = UpdateIdentity> {
+        let waits = |entry: &&Entry| {
+            entry.outcome.operation == OutcomeOperation::Install && entry.outcome.state == OutcomeState::RestartPending
+        };
+        self.entries.values().filter(waits).map(|entry| entry.outcome.identity.clone())
+    }
+
+    /// The updates of which it is not settled yet whether they are installed. One that is being installed now may still fail,
+    /// and a download says nothing of that.
+    pub fn unsettled(&self) -> BTreeSet<Id> {
+        let is_open = |entry: &&Entry| {
+            entry.outcome.operation == OutcomeOperation::Install && !entry.running && entry.outcome.state.is_open()
+        };
+        self.entries.values().filter(is_open).map(|entry| entry.outcome.identity.update_id().clone()).collect()
     }
 
     /// The updates whose disappearance from the offer is to be followed up (`WU-34`).
@@ -691,5 +732,36 @@ mod tests {
         journal.entries.clear();
         journal.forget_tries(|offered| *offered == identity(5));
         assert_eq!(journal.old_approvals.keys().collect::<Vec<_>>(), [&identity(5)]);
+    }
+
+    #[test]
+    fn wu_146_a_server_that_asks_without_end_leaves_the_journal_to_the_policy() {
+        let mut journal = Journal::default();
+        let at = Moment { at_ms: 1, time_source: InventoryTimeSource::ServerEstimate };
+        let mut counts = (0, 0);
+        for n in 0..MAX_JOURNAL_ENTRIES {
+            assert!(journal.has_room(false), "{n}");
+            counts.0 += usize::from(journal.has_room(true));
+            let id = |high: u8| {
+                let mut bytes = [high; 16];
+                bytes[..8].copy_from_slice(&(n as u64).to_be_bytes());
+                Id::from_bytes(bytes)
+            };
+            let outcome = PatchOutcome {
+                outcome_id: id(1),
+                operation: OutcomeOperation::Install,
+                identity: UpdateIdentity::new(id(2), 1).expect("a name"),
+                state: OutcomeState::Failed,
+                started: at,
+                changed: at,
+                licence_accepted: false,
+                hresult: None,
+                policy_sha256: None,
+            };
+            journal.intend_asked(outcome, None);
+            counts.1 += 1;
+        }
+        assert_eq!(counts, (MAX_JOURNAL_ENTRIES - LEFT_BY_REQUESTS, MAX_JOURNAL_ENTRIES));
+        assert!(!journal.has_room(false));
     }
 }

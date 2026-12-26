@@ -26,18 +26,21 @@ use ownrmm_db::{
     seal_job_secret_env, seal_statement_salt, secret_env_fits_sealed_bound, worst_case_result_audit_bytes,
 };
 use ownrmm_proto::api::{
-    CancelJobResponse, CreatedJobs, EmptyRequest, Interpreter, JOB_REQUEST_BYTES, JobInfo, JobOutputPage,
-    JobOutputPiece, JobState, JobSummary, OsFamily, Page, ResolvedParameters, RunAdHocScriptRequest,
-    RunLibraryScriptRequest, SMALL_REQUEST_BYTES, ScriptLibrary, ScriptParameter, has_case_insensitive_env_collision,
-    interpreter_supports_os, is_reserved_env_name, is_valid_env_name, resolve_library_parameters,
+    CancelJobResponse, CreatedJobs, EmptyRequest, Interpreter, JOB_REQUEST_BYTES, JobInfo, JobKind, JobOutputPage,
+    JobOutputPiece, JobState, JobSummary, JobUpdate, JobUpdateOutcome, OsFamily, Page, ResolvedParameters,
+    RunAdHocScriptRequest, RunLibraryScriptRequest, SMALL_REQUEST_BYTES, ScriptLibrary, ScriptParameter,
+    has_case_insensitive_env_collision, interpreter_supports_os, is_reserved_env_name, is_valid_env_name,
+    resolve_library_parameters,
 };
 use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::channel::{Framed, ServerFrame};
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, b64_decode, b64_encode, hex_encode, sha256};
+use ownrmm_proto::install::{InstallAnswer, InstallEnd};
 use ownrmm_proto::intent::{AcceptedStatement, Action as SignedAction, SIGNED_OFFER_BYTES, SecretAsked};
 use ownrmm_proto::job::{FullOffer, JobOffer, JobRef, Reminder, Script};
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, JOB_LIFE_MS, OUTPUT_CAP_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
+use ownrmm_proto::patch::UpdateIdentity;
 
 use crate::access::{Change, Cleared, Granted};
 use crate::authz::{Action, Condition, Facts};
@@ -110,8 +113,10 @@ pub(crate) fn job_summary(rec: &JobRecord) -> JobSummary {
         request_id: rec.request_id.clone(),
         rule_id: rec.rule.clone(),
         state: map_job_state(rec.state),
+        kind: if rec.updates.is_some() { JobKind::InstallUpdates } else { JobKind::Script },
+        updates: rec.updates.as_deref().map(|names| job_updates(names, rec.update_results.as_deref())),
         interpreter: rec.interpreter,
-        body_sha256: hex_encode(&rec.body_sha256),
+        body_sha256: rec.body_sha256.as_ref().map(|hash| hex_encode(hash)),
         timeout_s: rec.timeout_s,
         output_cap_bytes: rec.output_cap_bytes,
         created_ms: rec.created_ms,
@@ -124,6 +129,27 @@ pub(crate) fn job_summary(rec: &JobRecord) -> JobSummary {
         output_sha256: rec.output_sha256.as_ref().map(|h| hex_encode(h)),
         output_mismatch: rec.output_mismatch,
     }
+}
+
+/// The names of a request to install updates, each with what the device said became of it.
+fn job_updates(names: &[UpdateIdentity], answers: Option<&[InstallAnswer]>) -> Vec<JobUpdate> {
+    let row = |name: &UpdateIdentity| {
+        let answer = answers.and_then(|answers| answers.iter().find(|answer| answer.update == *name));
+        let (outcome_id, reason, blocked) = match answer.map(|answer| &answer.end) {
+            None => (None, None, None),
+            Some(InstallEnd::Began(outcome_id)) => (Some(outcome_id.clone()), None, None),
+            Some(InstallEnd::NotTried { reason, blocked }) => (None, Some(reason.clone()), blocked.clone()),
+        };
+        JobUpdate {
+            update_id: name.update_id().clone(),
+            revision: name.revision(),
+            outcome_id,
+            reason,
+            blocked,
+            outcome: None,
+        }
+    };
+    names.iter().map(row).collect()
 }
 
 fn job_info(rec: JobRecord) -> JobInfo {
@@ -358,6 +384,10 @@ fn fingerprint_ad_hoc_run(
 /// Determines whether a technician could have started `job`: must reference a tenant or global script
 /// version that is approved for technicians (MT-70, MT-88).
 pub(crate) async fn technician_could_start_job(tx: &mut TenantTx, job: &JobRecord) -> Result<bool, ownrmm_db::Error> {
+    // MT-198: whoever may decide about an update may ask for one, a technician too.
+    if job.updates.is_some() {
+        return Ok(true);
+    }
     if let Some(version_id) = &job.tenant_script_version {
         return Ok(tx.tenant_script_version(version_id).await?.is_some_and(|v| v.approved_for_technicians));
     }
@@ -1055,7 +1085,21 @@ async fn try_show(state: &Shared, granted: Granted, parameters: &RawPathParams) 
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut reading = cleared.tenant_read(state).await?;
     let found = reading.tx.job_record(&job_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
-    Ok(respond::body(StatusCode::OK, &job_info(found)))
+    let begun = match &found.update_results {
+        Some(answers) => reading.tx.begun_outcomes(&found.device, answers).await.map_err(failed)?,
+        None => BTreeMap::new(),
+    };
+    let mut shown = job_info(found);
+    for update in shown.summary.updates.iter_mut().flatten() {
+        let name = UpdateIdentity::new(update.update_id.clone(), update.revision).ok();
+        update.outcome = name.and_then(|name| begun.get(&name)).map(|outcome| JobUpdateOutcome {
+            operation: outcome.operation,
+            state: outcome.state,
+            hresult: outcome.hresult,
+            changed_ms: outcome.changed_ms,
+        });
+    }
+    Ok(respond::body(StatusCode::OK, &shown))
 }
 
 /// `POST /api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel`: cancels a job (`Action::CancelJob`, PR-82,
@@ -1091,6 +1135,7 @@ async fn try_cancel(
         match (existing.tenant_script_version, existing.global_script_version) {
             (Some(vid), None) => Some((ScriptLibrary::Tenant, vid)),
             (None, Some(vid)) => Some((ScriptLibrary::Global, vid)),
+            (None, None) if existing.updates.is_some() => None,
             _ => return Err(Refusal::PermissionDenied),
         }
     } else {

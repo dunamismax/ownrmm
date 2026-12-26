@@ -237,6 +237,7 @@ fn p14e_mt_23_pr_145_single_listener_wakeup_dropped_listener_reconcile_and_four_
             output_kept_bytes: 0,
             output_sha256: Sha256Hex::of(b""),
             check: None,
+            updates: None,
         };
         // Spend the 3-error budget on ws3 (foreign tenant) via foreign `job.result`: 1..=3 get `job.result_ack`,
         // 4th closes `4400` (`PR-80`).
@@ -316,6 +317,7 @@ fn p14e_mt_23_pr_145_single_listener_wakeup_dropped_listener_reconcile_and_four_
                 output_kept_bytes: 3,
                 output_sha256: Sha256Hex::of(b"hi\n"),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -360,6 +362,7 @@ fn p14e_mt_23_pr_145_single_listener_wakeup_dropped_listener_reconcile_and_four_
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(b""),
                     check: None,
+                    updates: None,
                 }),
             )
             .await;
@@ -420,6 +423,7 @@ fn p14e_mt_23_pr_145_single_listener_wakeup_dropped_listener_reconcile_and_four_
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -560,6 +564,7 @@ fn p14e_pr_76_pr_81_pr_145_busy_and_journal_full_backoff_five_minute_retry_and_a
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -630,6 +635,7 @@ fn p14e_pr_76_pr_81_pr_145_busy_and_journal_full_backoff_five_minute_retry_and_a
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -1029,6 +1035,7 @@ fn p14e_tm_15_pr_147_pr_153_pr_156_lost_acks_cancel_vs_grant_races_and_server_re
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -1117,6 +1124,7 @@ fn p14e_tm_15_pr_147_pr_153_pr_156_lost_acks_cancel_vs_grant_races_and_server_re
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -1339,6 +1347,7 @@ fn p14e_tm_15_pr_147_pr_153_pr_156_lost_acks_cancel_vs_grant_races_and_server_re
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -1369,6 +1378,7 @@ fn p14e_tm_15_pr_147_pr_153_pr_156_lost_acks_cancel_vs_grant_races_and_server_re
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -1539,6 +1549,7 @@ fn p14e_pr_148_pr_69_pr_154_tm_50_unreadable_secret_second_hello_drop_revoked_st
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -1786,6 +1797,7 @@ fn p14e_pr_76_busy_survives_cancel_and_displaced_dispatch_does_not_strand_sent_j
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -1823,6 +1835,7 @@ fn p14e_pr_76_busy_survives_cancel_and_displaced_dispatch_does_not_strand_sent_j
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -1897,6 +1910,7 @@ fn p14e_pr_76_busy_survives_cancel_and_displaced_dispatch_does_not_strand_sent_j
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex::of(b""),
                 check: None,
+                updates: None,
             }),
         )
         .await;

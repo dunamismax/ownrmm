@@ -356,6 +356,7 @@ fn job_result() -> JobResult {
         output_kept_bytes: 7,
         output_sha256: Sha256Hex::of(b"hello\r\n"),
         check: None,
+        updates: None,
     }
 }
 
@@ -1566,6 +1567,7 @@ fn any_agent_frame() -> impl Strategy<Value = AgentFrame> {
                 output_kept_bytes,
                 output_sha256,
                 check: None,
+                updates: None,
             },
         );
     let refusals = vec![PolicyRefusal::HashMismatch, PolicyRefusal::Invalid, PolicyRefusal::UnsupportedSchema];

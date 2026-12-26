@@ -1,0 +1,97 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT outcome_id, operation, update_id, revision, state, hresult,\n                      round(extract(epoch FROM changed_at) * 1000)::bigint AS \"changed_ms!\"\n               FROM app.device_patch_outcomes\n               WHERE tenant_id = $1 AND device_id = $2 AND outcome_id = ANY($3)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "outcome_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "outcome_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "operation",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "operation"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "update_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "update_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "revision",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "revision"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "hresult",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_patch_outcomes",
+            "name": "hresult"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "changed_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "2461d9e5056b2734e8d79166842c7badc762eeb2faf9400ff45ba761187e6693"
+}

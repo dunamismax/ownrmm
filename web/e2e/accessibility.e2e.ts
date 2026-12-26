@@ -653,6 +653,8 @@ async function mountConsoleFixtures(page: Page) {
 		global_script_version_id: null,
 		request_id: '88888888-8888-4888-8888-888888888881',
 		state: 'finished',
+		kind: 'script',
+		updates: null,
 		interpreter: 'powershell',
 		body_sha256: '1'.repeat(64),
 		timeout_s: 120,

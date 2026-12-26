@@ -256,6 +256,10 @@ pub enum UpdateProblem {
     NoRoom,
     /// `update_exceptions_full` (`MT-187`).
     ExceptionsFull,
+    /// `install_unsupported`: the agent of the device does not install updates by name (`MT-197`).
+    InstallUnsupported,
+    /// `install_refused`: the device would refuse one of the names (`WU-141`, `WU-145`).
+    InstallRefused,
 }
 
 /// What is wrong with a request about a rollout of the agent (`MT-193`).
@@ -302,7 +306,12 @@ impl UpdateProblem {
     fn status(self) -> StatusCode {
         match self {
             Self::Reason | Self::Limit => StatusCode::BAD_REQUEST,
-            Self::NotReported | Self::Full | Self::NoRoom | Self::ExceptionsFull => StatusCode::CONFLICT,
+            Self::NotReported
+            | Self::Full
+            | Self::NoRoom
+            | Self::ExceptionsFull
+            | Self::InstallUnsupported
+            | Self::InstallRefused => StatusCode::CONFLICT,
         }
     }
 
@@ -314,6 +323,8 @@ impl UpdateProblem {
             Self::Full => "update_decisions_full",
             Self::NoRoom => "update_policy_full",
             Self::ExceptionsFull => "update_exceptions_full",
+            Self::InstallUnsupported => "install_unsupported",
+            Self::InstallRefused => "install_refused",
         }
     }
 
@@ -325,6 +336,8 @@ impl UpdateProblem {
             Self::Full => "There are too many decisions already. Withdraw some first.",
             Self::NoRoom => "Some PC would get more decisions than its policy has room for. Withdraw some first.",
             Self::ExceptionsFull => "This tenant has too many exceptions already.",
+            Self::InstallUnsupported => "The agent on this PC does not install updates by name.",
+            Self::InstallRefused => "This PC would refuse one of these updates. Look at its updates again.",
         }
     }
 }
@@ -548,13 +561,15 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 51] = [
+    const ALL: [Refusal; 53] = [
         Refusal::Update(UpdateProblem::Reason),
         Refusal::Update(UpdateProblem::Limit),
         Refusal::Update(UpdateProblem::NotReported),
         Refusal::Update(UpdateProblem::Full),
         Refusal::Update(UpdateProblem::NoRoom),
         Refusal::Update(UpdateProblem::ExceptionsFull),
+        Refusal::Update(UpdateProblem::InstallUnsupported),
+        Refusal::Update(UpdateProblem::InstallRefused),
         Refusal::Rollout(RolloutProblem::Reason),
         Refusal::Rollout(RolloutProblem::Open),
         Refusal::Rollout(RolloutProblem::NoRelease),

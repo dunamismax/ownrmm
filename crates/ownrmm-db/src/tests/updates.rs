@@ -266,13 +266,13 @@ fn mt_180_a_hello_stores_the_version_that_runs() {
         {
             let mut tx = world.scope.begin(&world.db).await.expect("begin");
             let agent = AgentInfo { version, target: "x86_64-pc-windows-msvc".to_owned() };
-            let refused = tx.record_hello_name(&world.device, name, &agent, true).await;
+            let refused = tx.record_hello_name(&world.device, name, &agent, true, false).await;
             assert_eq!(refused.expect_err("without the device's row").kind(), ErrorKind::LockOrder);
             tx.lock_tenant(Hold::Shared).await.expect("tenant");
             tx.record_hello_policy(&world.device, &std::collections::BTreeMap::new(), None, [0; 32])
                 .await
                 .expect("held");
-            tx.record_hello_name(&world.device, name, &agent, true).await.expect("stored");
+            tx.record_hello_name(&world.device, name, &agent, true, false).await.expect("stored");
             tx.commit().await.expect("commit");
             let now: String = sqlx::query_scalar(sqlx::AssertSqlSafe(read.clone()))
                 .fetch_one(&mut world.admin)

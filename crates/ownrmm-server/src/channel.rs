@@ -36,6 +36,7 @@ use ownrmm_proto::channel::{
 use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex, Version, b64_encode};
 use ownrmm_proto::enroll::ErrorBody;
 use ownrmm_proto::event_log::{EventLogReport, EventLogReportAck, EventLogReportAckStatus, EventLogReportRejectReason};
+use ownrmm_proto::install::{INSTALL_FEATURE, InstallOffer};
 use ownrmm_proto::intent::{
     SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustReportFrame, TrustWithdraw, stored_trust_change,
     stored_withdrawal,
@@ -45,7 +46,7 @@ use ownrmm_proto::inventory::{
     InventoryRejectReason, InventorySection, InventorySectionData, SectionAssembler,
 };
 use ownrmm_proto::job::{
-    AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, SIGNED_JOB_FEATURE,
+    AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, Reminder, SIGNED_JOB_FEATURE,
     START_GRANT_FEATURE, SignedOffer, StartRequest,
 };
 use ownrmm_proto::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES};
@@ -2704,7 +2705,9 @@ async fn handle_hello(
     // PR-66, SI-31: an operator signs for the name that the PC has now. A PC that was renamed says so here. So does one that
     // has another version of the agent (MT-180), and what it announced counts whether or not this server does (MT-191).
     let speaks_updates = hello.features.iter().any(|feature| feature == UPDATE_FEATURE);
-    if let Err(err) = tx.record_hello_name(&ctx.device_id, &hello.hostname, &hello.agent, speaks_updates).await {
+    let installs = hello.features.iter().any(|feature| feature == INSTALL_FEATURE);
+    let recorded = tx.record_hello_name(&ctx.device_id, &hello.hostname, &hello.agent, speaks_updates, installs).await;
+    if let Err(err) = recorded {
         let _ = tx.rollback().await;
         state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
         return JobStep::CloseGoingAway;
@@ -4314,6 +4317,19 @@ async fn await_startup_expiry(state: &Arc<Shared>, ctx: &AuthenticatedCtx, pendi
     }
 }
 
+/// The code of an answer that means "not now" (`PR-231`, item 2). It is not `not_allowed`, so it ends nothing (`PR-154`).
+const NOT_READY: &str = "not_ready";
+
+/// The frame for a request to install updates that is waiting for its acknowledgement: the offer, or its reminder for an
+/// agent that has lost the feature, so that its answer ends the job (`PR-230`, item 4).
+fn install_frame(offer: InstallOffer, features: &BTreeSet<String>) -> ServerFrame {
+    ServerFrame::JobOffer(if features.contains(INSTALL_FEATURE) {
+        JobOffer::Install(Box::new(offer))
+    } else {
+        JobOffer::Reminder(Reminder { job_id: offer.job_id, expires_ms: offer.expires_ms, received: 0 })
+    })
+}
+
 /// A claimed job as this connection's agent may read it (`PR-203`, item 1): with what was signed only where both sides
 /// speak the feature, so that no agent is given a signature that it would not look at.
 fn full_offer(claimed: ClaimedOffer, features: &BTreeSet<String>) -> ServerFrame {
@@ -4408,23 +4424,24 @@ async fn replay_after_hello(
 
     // 3. Unexpired, uncancelled `sent` full offers third, strictly gated on `job.start-grant` (PR-75, PR-149).
     if can_full_offer {
-        for claimed in work.sent_offers {
+        let scripts = work.sent_offers.into_iter().map(|claimed| {
+            let job_id = claimed.job_id.clone();
+            (job_id, full_offer(claimed, negotiated_features))
+        });
+        let installs = work.sent_installs.into_iter().map(|offer| {
+            let job_id = offer.job_id.clone();
+            (job_id, install_frame(offer, negotiated_features))
+        });
+        for (_job_id, frame) in scripts.chain(installs) {
             #[cfg(test)]
-            fire_job_hook(state, JobHookPoint::BeforeReconnectOfferSend, &claimed.job_id).await;
+            fire_job_hook(state, JobHookPoint::BeforeReconnectOfferSend, &_job_id).await;
             if ctx.signal.current().is_some() || pending.is_closing() {
                 state.channels.request_sent_replay(&ctx.device_id);
                 return JobStep::Continue;
             }
-            if send_server_frame(
-                ws,
-                &ctx.effective_limits,
-                send_seq,
-                None,
-                full_offer(claimed, negotiated_features),
-                state.bounds.channel_write_timeout,
-            )
-            .await
-            .is_err()
+            if send_server_frame(ws, &ctx.effective_limits, send_seq, None, frame, state.bounds.channel_write_timeout)
+                .await
+                .is_err()
             {
                 state.channels.request_sent_replay(&ctx.device_id);
                 return JobStep::Closed;
@@ -4471,7 +4488,8 @@ async fn replay_sent_offers_only(
     // MT-166, item 5: the reminders too, or a job that is not offered any more would keep its place on the device.
     let reminders = work.reminders.into_iter().map(|one| ServerFrame::JobOffer(JobOffer::Reminder(one)));
     let offers = work.sent_offers.into_iter().map(|claimed| full_offer(claimed, features));
-    for frame in reminders.chain(offers) {
+    let installs = work.sent_installs.into_iter().map(|offer| install_frame(offer, features));
+    for frame in reminders.chain(offers).chain(installs) {
         if ctx.signal.current().is_some() || pending.is_closing() {
             state.channels.request_sent_replay(&ctx.device_id);
             return JobStep::Continue;
@@ -4556,7 +4574,13 @@ async fn dispatch_device_jobs(
     }
 
     let claimed = match tx
-        .claim_queued_jobs(&ctx.device_id, DEVICE_MAX_ACTIVE_JOBS, state.wall.now_ms(), &state.sealing_keys)
+        .claim_jobs_for(
+            &ctx.device_id,
+            DEVICE_MAX_ACTIVE_JOBS,
+            state.wall.now_ms(),
+            &state.sealing_keys,
+            features.contains(INSTALL_FEATURE),
+        )
         .await
     {
         Ok(claimed) => claimed,
@@ -4568,7 +4592,7 @@ async fn dispatch_device_jobs(
         }
     };
 
-    if claimed.claimed.is_empty() {
+    if claimed.claimed.is_empty() && claimed.installs.is_empty() {
         let _ = tx.rollback().await;
         drop(permit);
         if !claimed.unreadable.is_empty() {
@@ -4596,25 +4620,20 @@ async fn dispatch_device_jobs(
         scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &claimed.unreadable).await;
     }
 
-    for item in claimed.claimed {
+    let scripts = claimed.claimed.into_iter().map(|item| (item.job_id.clone(), full_offer(item, features)));
+    let installs = claimed.installs.into_iter().map(|offer| (offer.job_id.clone(), install_frame(offer, features)));
+    for (_job_id, frame) in scripts.chain(installs) {
         #[cfg(test)]
-        fire_job_hook(state, JobHookPoint::AfterClaimBeforeOfferSend, &item.job_id).await;
+        fire_job_hook(state, JobHookPoint::AfterClaimBeforeOfferSend, &_job_id).await;
         if ctx.signal.current().is_some() || pending.is_closing() {
             // A replacement connection may have already completed `replay_after_hello` before our commit;
             // ask it to replay unacknowledged `sent` offers so this job is never stranded.
             state.channels.request_sent_replay(&ctx.device_id);
             return JobStep::Continue;
         }
-        if send_server_frame(
-            ws,
-            &ctx.effective_limits,
-            send_seq,
-            None,
-            full_offer(item, features),
-            state.bounds.channel_write_timeout,
-        )
-        .await
-        .is_err()
+        if send_server_frame(ws, &ctx.effective_limits, send_seq, None, frame, state.bounds.channel_write_timeout)
+            .await
+            .is_err()
         {
             state.channels.request_sent_replay(&ctx.device_id);
             return JobStep::Closed;
@@ -4813,6 +4832,24 @@ async fn handle_job_start_request(
         StartGrantOutcome::DeviceRevoked => {
             let _ = tx.rollback().await;
             JobStep::CloseRevoked
+        }
+        // PR-231, item 2: the agent asks again in 30 seconds, and by then the policy is there or on its way.
+        StartGrantOutcome::NotReady => {
+            let _ = tx.rollback().await;
+            let answered = send_error_bounded(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                errors_sent,
+                max_errors_per_minute,
+                now_mono,
+                re_seq,
+                NOT_READY,
+                "the device has not confirmed its policy yet",
+                state.bounds.channel_write_timeout,
+            )
+            .await;
+            if answered { JobStep::Continue } else { JobStep::Closed }
         }
         StartGrantOutcome::NotAllowed => {
             let _ = tx.rollback().await;

@@ -11,6 +11,7 @@ mod catalog;
 mod ceremonies;
 mod deliveries;
 mod incidents;
+mod install_jobs;
 mod inventory;
 mod isolation;
 mod job_transitions;

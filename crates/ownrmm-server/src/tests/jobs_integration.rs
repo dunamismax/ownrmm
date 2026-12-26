@@ -804,6 +804,7 @@ impl<'a> SimulatedAgent<'a> {
                     output_kept_bytes: spooled.output_kept_bytes,
                     output_sha256: Sha256Hex(spooled.output_sha256),
                     check: None,
+                    updates: None,
                 }),
             )
             .await;
@@ -1059,7 +1060,7 @@ fn p14_c1_script_library_typed_params_os_filter_and_full_job_state_timestamps() 
         let j_queued = get_job(world, &tech_cookie, &tenant, &job_id).await;
         assert_eq!(j_queued.summary.state, JobState::Queued);
         assert_eq!(j_queued.summary.created_ms, t_queued);
-        assert_eq!(j_queued.summary.timeout_s, 120);
+        assert_eq!(j_queued.summary.timeout_s, Some(120));
         assert_eq!(j_queued.summary.output_cap_bytes, 256);
         assert_eq!(j_queued.summary.tenant_script_version_id.as_ref(), Some(&v2.id));
         assert_eq!(j_queued.secret_env, vec!["DIAG_SECRET".to_owned()]);
@@ -1223,6 +1224,7 @@ fn p14_c1_script_library_typed_params_os_filter_and_full_job_state_timestamps() 
                 output_kept_bytes: combined.len() as u64,
                 output_sha256: Sha256Hex(combined_sha),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -1635,6 +1637,7 @@ fn p14_c2_c4_offline_queue_delivery_expiry_and_process_launch_counter_across_eve
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(b""),
                     check: None,
+                    updates: None,
                 }),
             )
             .await;
@@ -1698,6 +1701,7 @@ fn p14_c2_c4_offline_queue_delivery_expiry_and_process_launch_counter_across_eve
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(b""),
                     check: None,
+                    updates: None,
                 }),
             )
             .await;
@@ -2000,6 +2004,7 @@ fn p14_c2_c4_offline_queue_delivery_expiry_and_process_launch_counter_across_eve
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(b""),
                     check: None,
+                    updates: None,
                 }),
             )
             .await;
@@ -2188,6 +2193,7 @@ fn p14_c3_ad_hoc_step_up_and_audit_entry_verification_with_output_cap_and_hash()
                 output_kept_bytes: 32,
                 output_sha256: Sha256Hex(kept_sha),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -2318,6 +2324,7 @@ fn p14_c3_ad_hoc_step_up_and_audit_entry_verification_with_output_cap_and_hash()
                 output_kept_bytes: real_bytes.len() as u64,
                 output_sha256: Sha256Hex(bogus_sha),
                 check: None,
+                updates: None,
             }),
         )
         .await;
@@ -2500,6 +2507,7 @@ fn p14_c4_revoke_device_and_archive_tenant_with_live_queued_jobs_and_open_stream
                     output_kept_bytes: 10,
                     output_sha256: Sha256Hex::of(b"done-bytes"),
                     check: None,
+                    updates: None,
                 }),
             )
             .await;
@@ -2996,6 +3004,7 @@ fn p14_c4_revoke_device_and_archive_tenant_with_live_queued_jobs_and_open_stream
                     output_kept_bytes: 16,
                     output_sha256: Sha256Hex::of(b"tenant-b-intact\n"),
                     check: None,
+                    updates: None,
                 }),
             )
             .await;
@@ -3241,6 +3250,7 @@ fn p14_c4_tm_50_secret_custody_and_erasure_before_and_after_delivery_cancel_expi
                     output_kept_bytes: delivered_out.len() as u64,
                     output_sha256: Sha256Hex(delivered_sha),
                     check: None,
+                    updates: None,
                 }),
             )
             .await;
@@ -3559,6 +3569,7 @@ fn mt_99_pr_156_a_withdrawn_approval_cancels_an_offered_job_on_the_wire_and_leav
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(b""),
                     check: None,
+                    updates: None,
                 };
                 ws.send_agent_frame(seq, None, AgentFrame::JobResult(result)).await;
                 assert!(matches!(ws.recv_server_frame().await.frame, ServerFrame::JobResultAck(_)));

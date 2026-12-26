@@ -144,3 +144,4 @@ It is the trust boundary of signed scripts: the server is hostile there, also in
 - **A dead setup token with two faults gets the first word of OA-27's order.** Moving the clock to make one token expire expires every token issued before it, and `expired` comes before `disabled`: give the others a longer life.
 - **A software authenticator signs for the server's own challenge** (`tests/authenticator.rs`, with `ownrmm_db::credentials::SoftwareKey`, which exists only with `test-support`). A socket test of a route that takes a WebAuthn response uses it; the fixtures of `cases.json` have fixed challenges and are the verifier's, not a route's.
 - **A port that is free on the Mac is not free on the server.** Check the host before choosing one.
+- **A test in which a PC gets a second policy takes a minute,** because the server sends one device at most one policy a minute, also in `real_server.rs` (`P3.2b5`). Make the change before the PC connects.

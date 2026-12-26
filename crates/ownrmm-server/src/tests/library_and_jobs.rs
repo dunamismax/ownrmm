@@ -814,7 +814,7 @@ fn p14d_mt_70_mt_71_mt_99_approval_pinning_global_library_and_race_against_withd
         assert_eq!(t_ok.status, 201, "{}", t_ok.text());
         let t_created: CreatedJobs = serde_json::from_slice(&t_ok.body).expect("CreatedJobs");
         assert_eq!(t_created.jobs[0].tenant_script_version_id.as_ref(), Some(&t_ver_id));
-        assert_eq!(t_created.jobs[0].body_sha256, hex_encode(&sha256(b"echo pinned-v1")));
+        assert_eq!(t_created.jobs[0].body_sha256, Some(hex_encode(&sha256(b"echo pinned-v1"))));
 
         // 2. MT-99 Place-13 concurrency race on TENANT script version: withdraw approval while technician's run waits on Place 13!
         let before_audit = world.tenant_audit(&tenant, &admin).await.len();
@@ -1190,6 +1190,7 @@ fn p14d_mt_91_exact_65536_byte_audit_boundary_refused_without_truncation() {
                         output_kept_bytes: 262_144,
                         output_sha256: Sha256Hex::of(b"wrong"),
                         check: None,
+                        updates: None,
                     },
                     world.now_ms(),
                 )

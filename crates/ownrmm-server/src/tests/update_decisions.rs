@@ -30,7 +30,7 @@ use crate::recompiler::run_recompile_sweep_once;
 const DAY: u64 = 86_400_000;
 const PATCH: u32 = 5_031_234;
 
-fn update_id(byte: u8) -> Id {
+pub(super) fn update_id(byte: u8) -> Id {
     Id::from_bytes([byte; 16])
 }
 
@@ -58,37 +58,43 @@ pub(super) fn offered(byte: u8, revision: u32, number: u32, released: u64) -> Of
 }
 
 /// A tenant with one site.
-struct Office {
-    desk: Desk,
-    site: SiteInfo,
+pub(super) struct Office {
+    pub(super) desk: Desk,
+    pub(super) site: SiteInfo,
     devices: u8,
 }
 
 impl Office {
-    async fn open(bounds: Bounds) -> Option<Self> {
+    pub(super) async fn open(bounds: Bounds) -> Option<Self> {
         let desk = Desk::open_with(bounds).await?;
         let site = create_site(&desk.world, &desk.cookie, &desk.tenant, "Main").await;
         Some(Self { desk, site, devices: 0 })
     }
 
-    async fn device(&mut self) -> (Id, SigningKey) {
+    pub(super) async fn device(&mut self) -> (Id, SigningKey) {
         self.devices += 1;
         let (name, seed) = (format!("office-{}", self.devices), 100 + self.devices);
         enroll_via_api(&self.desk.world, &self.desk.cookie, &self.desk.tenant, &self.site.id, &name, seed).await
     }
 
     /// A device that is not connected and was offered `updates`.
-    async fn offered(&mut self, updates: Vec<OfferedUpdate>) -> Id {
+    pub(super) async fn offered(&mut self, updates: Vec<OfferedUpdate>) -> Id {
         let (device, _) = self.device().await;
         self.report(&device, updates, SourceKind::WindowsUpdate).await;
         device
     }
 
-    async fn report(&self, device: &Id, updates: Vec<OfferedUpdate>, source: SourceKind) {
+    pub(super) async fn report(&self, device: &Id, updates: Vec<OfferedUpdate>, source: SourceKind) {
         self.report_in(&self.desk.scope().await, device, updates, source).await;
     }
 
-    async fn report_in(&self, scope: &TenantScope, device: &Id, mut updates: Vec<OfferedUpdate>, source: SourceKind) {
+    pub(super) async fn report_in(
+        &self,
+        scope: &TenantScope,
+        device: &Id,
+        mut updates: Vec<OfferedUpdate>,
+        source: SourceKind,
+    ) {
         // An agent sends them in this order (`PR-192`).
         updates.sort_by(|a, b| a.identity.cmp(&b.identity));
         let now = self.desk.world.now_ms();
@@ -102,12 +108,13 @@ impl Office {
         self.store(scope, device, &told).await;
     }
 
-    async fn store(&self, scope: &TenantScope, device: &Id, told: &ownrmm_proto::patch::PatchReport) {
+    pub(super) async fn store(&self, scope: &TenantScope, device: &Id, told: &ownrmm_proto::patch::PatchReport) {
         let mut tx = scope.begin(&self.desk.world.db).await.expect("begin");
         tx.lock_tenant(Hold::Shared).await.expect("the tenant");
+        let rows: Vec<Id> = told.outcomes.iter().map(|_| new_id().expect("an identifier")).collect();
         let input = CommitPatchReportInput {
             row_id: &new_id().expect("an identifier"),
-            outcome_row_ids: &[],
+            outcome_row_ids: &rows,
             device_id: device,
             report: told,
             received_at_ms: self.desk.world.now_ms(),
@@ -117,18 +124,18 @@ impl Office {
         tx.commit().await.expect("commit");
     }
 
-    async fn post(&self, path: &str, cookie: &str, body: &Json) -> Reply {
+    pub(super) async fn post(&self, path: &str, cookie: &str, body: &Json) -> Reply {
         self.desk.send("POST", path, cookie, Some(body)).await
     }
 
-    async fn preview(&self, body: &Json) -> UpdateDecisionPreviewResponse {
+    pub(super) async fn preview(&self, body: &Json) -> UpdateDecisionPreviewResponse {
         let mut body = body.clone();
         body["kind"] = json!("decide");
         self.desk.ok("POST", "update-decisions/preview", &body).await
     }
 
     /// Looks at a preview and decides what it showed.
-    async fn decide(&self, body: &Json) -> UpdateDecisionResponse {
+    pub(super) async fn decide(&self, body: &Json) -> UpdateDecisionResponse {
         let seen = self.preview(body).await;
         let done: UpdateDecisionResponse = self.desk.ok("POST", "update-decisions", &after_seeing(body, &seen)).await;
         assert_eq!(seen.kept_device_count, done.kept_devices, "a preview says what the commit does");
@@ -136,7 +143,7 @@ impl Office {
         done
     }
 
-    async fn withdraw(&self, id: &Id, reason: &str) -> UpdateDecisionWithdrawalResponse {
+    pub(super) async fn withdraw(&self, id: &Id, reason: &str) -> UpdateDecisionWithdrawalResponse {
         let seen: UpdateDecisionPreviewResponse = self
             .desk
             .ok("POST", "update-decisions/preview", &json!({ "kind": "withdraw", "decision_id": id.as_str() }))
@@ -153,49 +160,49 @@ impl Office {
         done
     }
 
-    async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> T {
+    pub(super) async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> T {
         let reply = self.desk.send("GET", path, &self.desk.cookie, None).await;
         assert_eq!(reply.status, 200, "{path}: {}", reply.text());
         serde_json::from_slice(&reply.body).expect("the answer")
     }
 
-    async fn in_force(&self) -> Vec<UpdateDecisionInfo> {
+    pub(super) async fn in_force(&self) -> Vec<UpdateDecisionInfo> {
         self.get::<Page<UpdateDecisionInfo>>("update-decisions").await.items
     }
 
-    async fn revision(&self) -> (u64, u64) {
+    pub(super) async fn revision(&self) -> (u64, u64) {
         let seen = self.preview(&hold("kb:1", json!({ "level": "tenant" }))).await;
         (seen.tenant_revision, seen.global_version)
     }
 
-    async fn audit(&self) -> Vec<StoredEntry> {
+    pub(super) async fn audit(&self) -> Vec<StoredEntry> {
         self.desk.world.tenant_audit(&self.desk.tenant, &self.desk.admin).await
     }
 
-    async fn global(&self, path: &str, body: &Json) -> Reply {
+    pub(super) async fn global(&self, path: &str, body: &Json) -> Reply {
         let path = format!("/api/v1/update-decisions/global{path}");
         self.desk.world.call("POST", &path, Some(&self.desk.admin_cookie), Some(&body.to_string())).await
     }
 
-    async fn close(self) {
+    pub(super) async fn close(self) {
         self.desk.close().await;
     }
 }
 
-fn decision(kind: &str, key: &str, target: Json) -> Json {
+pub(super) fn decision(kind: &str, key: &str, target: Json) -> Json {
     json!({ "key": key, "target": target, "decision": kind, "through_revision": null, "released_through_ms": null,
             "locked": false })
 }
 
-fn hold(key: &str, target: Json) -> Json {
+pub(super) fn hold(key: &str, target: Json) -> Json {
     decision("hold", key, target)
 }
 
-fn everywhere() -> Json {
+pub(super) fn everywhere() -> Json {
     json!({ "level": "tenant" })
 }
 
-fn at_device(device: &Id) -> Json {
+pub(super) fn at_device(device: &Id) -> Json {
     json!({ "level": "device", "device_id": device.as_str() })
 }
 
@@ -212,20 +219,20 @@ fn after_seeing(body: &Json, seen: &UpdateDecisionPreviewResponse) -> Json {
     body
 }
 
-fn code(reply: &Reply) -> (u16, String) {
+pub(super) fn code(reply: &Reply) -> (u16, String) {
     let body: Json = serde_json::from_slice(&reply.body).unwrap_or(Json::Null);
     (reply.status, body["error"].as_str().unwrap_or_default().to_owned())
 }
 
-fn detail(entry: &StoredEntry) -> Json {
+pub(super) fn detail(entry: &StoredEntry) -> Json {
     ownrmm_proto::json::Value::Object(entry.entry.detail.clone()).into()
 }
 
-fn conflict() -> (u16, String) {
+pub(super) fn conflict() -> (u16, String) {
     (409, "conflict".to_owned())
 }
 
-fn denied() -> (u16, String) {
+pub(super) fn denied() -> (u16, String) {
     (403, "permission_denied".to_owned())
 }
 

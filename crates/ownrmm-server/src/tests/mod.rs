@@ -26,6 +26,7 @@ mod enroll;
 mod event_log_alerts;
 mod factors;
 mod health;
+mod installs;
 mod inventory;
 mod jobs_integration;
 mod library_and_jobs;

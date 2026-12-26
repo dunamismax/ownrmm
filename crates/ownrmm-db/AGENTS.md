@@ -84,3 +84,4 @@ cargo test -p ownrmm-db --locked --lib credentials::passkey    # every case thro
 - **A changed query does not compile offline.** `SQLX_OFFLINE=true`, or no `DATABASE_URL`, compiles only the queries in `.sqlx/`. After editing SQL, run `./scripts/sqlx-prepare.sh`, or compile against `--keep`'s database.
 - **Unoptimised Argon2 takes seconds for one hash.** The root `Cargo.toml` optimises `argon2` and `blake2` in every profile, and the server's tests use small parameters through `Bounds`; `ownrmm-db` tests the real ones.
 - **`psql -c` with multiple statements runs inside an implicit transaction block,** which refuses `DROP DATABASE`. Pass each `DROP DATABASE` / `DROP ROLE` statement in its own `-c` flag (or on stdin) so cleanup runs outside a transaction (`P1.5`).
+- **A new migration needs a line in `check_candidate_readiness`** (`ownrmm-db/src/db.rs`), or the test of every old schema version fails: a new server would call itself ready on the old schema (`P3.2b5`).

@@ -1672,3 +1672,41 @@ Paired with [patching.md](patching.md) (`WU-100`, `WU-121` to `WU-128`) and [mul
   2. It says what was in force at the start and never changes. The server keeps the first one it was given for an `outcome_id`. A later report can add it to an outcome that had none, and not change it: the rest of that outcome is then stored as always.
   3. A server that is older ignores the member (`PR-12`), so it needs no feature of its own. That an old server confirms such an outcome loses the hash, and nothing else.
   4. It is the device's own word, like the rest of the report. The server keeps a device's current document alone (`MT-62`), so an older hash says that the policy was another one and not what it held. The decisions that were in force then are found by their times (`MT-181`).
+
+## Install by name · 2026-12-25 (`P3.2b5`)
+
+Paired with [patching.md](patching.md#13-what-an-operator-does) (WU-92, WU-140 to WU-147) and MT-195 to MT-198. No agent that ships announces the feature before `P3.2d`.
+
+- **PR-230.** *Feature `install-updates.v1`, and the offer* (PR-70, PR-122, PR-149, PR-191 item 4).
+  1. It depends on `job.start-grant`. A server never sends such an offer on a connection without both, and an agent that has not announced it answers one with `job.ack` and the reason `unsupported`, as for any kind it does not know.
+  2. A `job.offer` with the kind `install_updates` has `job_id`, `kind`, `created_ms`, `expires_ms` and `updates`, and nothing of a script:
+
+     | Member | Value |
+     | --- | --- |
+     | `created_ms`, `expires_ms` | server times. `expires_ms` is after `created_ms` and at most 86,400,000 ms (24 hours) after it, and at most 24 hours and 60 seconds after the agent's estimate. Otherwise the offer is `invalid` |
+     | `updates` | 1 to 64 objects with `update_id` (canonical lowercase) and `revision`, ascending by both, none twice |
+
+  3. `script`, `statement`, `salt`, `timeout_s` or `output_cap_bytes` beside this kind makes the offer `invalid`. Any other member is passed over (PR-12).
+  4. A reminder is the one of PR-136. It does not name the kind. A job of this kind that was `sent` and is not acknowledged gets one in place of the full offer when its device comes back without the feature, as MT-166, item 5, does for a script that may not be sent any more.
+  5. *Room for a signature.* `statement` is refused today. A later feature can allow it here, as PR-203 did for a script, without a new frame.
+- **PR-231.** *Its life is a job's.* PR-73 to PR-85, PR-136, PR-137, PR-139, PR-145 to PR-149 and PR-153 to PR-158 hold as they stand, read with "takes the request up" for "creates the process":
+  1. The agent journals the request before it answers `accepted`, asks for a start when it could take it up at once, and takes it up only as PR-153, item 4, says: the journal says `running` first, durably, and the nonce is used up before anything is done. It then sends `job.status`. There is no `job.output`: the three output members of the result are 0, 0 and the hash of nothing.
+  2. *Not now.* If the device has not confirmed the policy that is in force for it (WU-145), the server grants nothing and answers the request with `error` and the code `not_ready`. By PR-154 the agent then asks again after 30 seconds, and starts nothing meanwhile. The attempt keeps its nonce and gives its running place up until then (WU-144). A grant that is recorded already is repeated only after the same check, as long as no start was seen.
+  3. *A cancel* after the start ends the request at once: nothing more begins, and names without an answer get `cancelled`. A download that runs is asked to stop. An install that runs is not stopped, because Windows does not say what a cancelled install leaves behind (WU-33). Its `outcome_id` is in the result, and what becomes of it is in the reports.
+  4. *An agent that ends* while the request runs reports it as `interrupted` when it comes back (PR-78), without `updates`, and never goes on with it. Installs that had begun are in the journal of WU-38 and in the reports.
+  5. An agent that finds a request in its journal and may not carry it out, because it is a build without the feature, ends it as `failed_to_start`. One that cannot read the entry at all makes a new journal, as PR-137 says, and every open job becomes `lost`. No agent that can meet such an entry was ever released without this rule.
+  6. A device that leaves the tenant (`4403`) drops the request. An operation that is only prepared is given up.
+  7. An end that the agent can write neither into its journal nor into the spool is tried again every 30 seconds, and until then the request counts as running. Otherwise the journal would say later that it had never begun.
+- **PR-232.** *The result.* `job.result` of this kind has the member `updates` if the agent took the request up and lived to end it: one object for each name of the offer, in its order.
+
+  | Member | Value |
+  | --- | --- |
+  | `update_id`, `revision` | the name |
+  | `outcome_id` | the outcome of WU-38 that this request began. What became of it is in `patch.report` |
+  | `reason` | instead of `outcome_id`: why nothing was tried. One of WU-141 and WU-143, or `cancelled`: 1 to 48 characters of `a-z`, `0-9` and `_` |
+  | `blocked` | only with `out_of_time`: what was in the way, in the words of `blocked` in PR-192 |
+
+  1. The state is `finished` whenever the agent took the request up and ended it by itself, also if every name was refused. `finished` says that the request is done and never that something is installed: the outcomes say that (WU-35). `exit_code` is `null`.
+  2. A result with `updates` for a job of another kind, with another number of names or with other names, is taken without them, and the audit entry says so (`updates_mismatch`). A reason that the server does not know is stored as it is, because the agent may be newer.
+  3. An agent sends the member only for a job of this kind. A server that is older than this rule passes over it (PR-12).
+  4. With 64 answers the result has less than 16 KiB. The agent keeps room for that when it takes the offer. The answers are in the spool until the result is acknowledged and not in the journal of jobs, whose 4,096 entries have to fit one file. So a result that is sent once more after that (PR-148) comes without them.

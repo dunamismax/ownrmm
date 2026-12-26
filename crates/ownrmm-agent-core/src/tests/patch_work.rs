@@ -28,54 +28,55 @@ use crate::patch::*;
 use crate::sim::{FaultRule, ScriptedRecv, SimulatedDriver, SimulatedPatchBackend, SimulatedPatchMachine, WriteFault};
 use crate::store::open_record;
 
-const MINUTE: u64 = 60_000;
+pub(super) const MINUTE: u64 = 60_000;
 const GIB: u64 = 1024 * 1024 * 1024;
 const RESTART: u32 = WARNING_RESTART_REQUIRED;
 
-fn boot(n: u8) -> RawBoot {
+pub(super) fn boot(n: u8) -> RawBoot {
     RawBoot::Is(Id::from_bytes([n; 16]))
 }
 
-fn who(n: u32, revision: u32) -> UpdateIdentity {
+pub(super) fn who(n: u32, revision: u32) -> UpdateIdentity {
     UpdateIdentity::from_windows(&update_id(n), i32::try_from(revision).expect("small")).expect("an identity")
 }
 
-fn policy() -> Sha256Hex {
+pub(super) fn policy() -> Sha256Hex {
     Sha256Hex::of(b"a policy that says enforce")
 }
 
 /// Allows these, in a window that stays open for `left_ms`.
-fn allow(updates: &[UpdateIdentity], left_ms: Option<u64>) -> PatchPermission {
+pub(super) fn allow(updates: &[UpdateIdentity], left_ms: Option<u64>) -> PatchPermission {
     let slot = left_ms.map(|left_ms| OpenSlot { id: 1, left_ms });
     PatchPermission::by_hand(policy(), updates.iter().cloned().collect::<BTreeSet<_>>(), slot)
 }
 
-fn downloaded(n: u32) -> RawUpdate {
+pub(super) fn downloaded(n: u32) -> RawUpdate {
     RawUpdate { downloaded: Some(true), ..update(n, 1) }
 }
 
-fn item(code: i32, hresult: u32, restart: bool) -> RawItem {
+pub(super) fn item(code: i32, hresult: u32, restart: bool) -> RawItem {
     RawItem { code: Some(code), hresult: Some(hresult), restart_required: Some(restart) }
 }
 
-fn operation(code: i32, restart: bool, items: Vec<RawItem>) -> Option<Result<RawOperation, RawFault>> {
+pub(super) fn operation(code: i32, restart: bool, items: Vec<RawItem>) -> Option<Result<RawOperation, RawFault>> {
     Some(Ok(RawOperation { code: Some(code), restart_required: Some(restart), items }))
 }
 
 /// A machine whose policy allows installing, ticked by hand.
-struct Site {
-    driver: SimulatedDriver,
-    machine: SimulatedPatchBackend,
-    engine: PatchEngine,
-    estimator: ServerTimeEstimator,
-    timing: PatchTiming,
-    permission: Option<PatchPermission>,
-    script_runs: bool,
+pub(super) struct Site {
+    pub(super) driver: SimulatedDriver,
+    pub(super) machine: SimulatedPatchBackend,
+    pub(super) engine: PatchEngine,
+    pub(super) estimator: ServerTimeEstimator,
+    pub(super) timing: PatchTiming,
+    pub(super) permission: Option<PatchPermission>,
+    pub(super) request: Option<(InstallRequest, UpdateSettings)>,
+    pub(super) script_runs: bool,
 }
 
 impl Site {
     /// A good machine that offers `updates`.
-    fn new(updates: Vec<RawUpdate>) -> Self {
+    pub(super) fn new(updates: Vec<RawUpdate>) -> Self {
         let mut driver = SimulatedDriver::new(11);
         driver.clock.set_wall_ms(NOW_MS);
         let machine = SimulatedPatchBackend::default();
@@ -97,25 +98,33 @@ impl Site {
         let timing = PatchTiming { start_spread_ms: 0, ..PatchTiming::default() };
         let mut estimator = ServerTimeEstimator::new();
         estimator.on_welcome(NOW_MS, driver.clock.now_ms(), true).expect("a time");
-        Self { driver, machine, engine, estimator, timing, permission: None, script_runs: false }
+        Self { driver, machine, engine, estimator, timing, permission: None, request: None, script_runs: false }
     }
 
-    fn set(&self, change: impl FnOnce(&mut SimulatedPatchMachine)) {
+    pub(super) fn set(&self, change: impl FnOnce(&mut SimulatedPatchMachine)) {
         change(&mut self.machine.0.lock().expect("machine"));
     }
 
-    fn see<T>(&self, read: impl FnOnce(&SimulatedPatchMachine) -> T) -> T {
+    pub(super) fn see<T>(&self, read: impl FnOnce(&SimulatedPatchMachine) -> T) -> T {
         read(&self.machine.0.lock().expect("machine"))
     }
 
-    fn tick(&mut self) {
+    pub(super) fn tick(&mut self) {
         let now = self.driver.clock.now_ms();
-        let inputs = PatchInputs { permission: self.permission.as_ref(), machine_in_use: self.script_runs };
+        let inputs = PatchInputs {
+            permission: self.permission.as_ref(),
+            request: self.request.as_ref().map(|(request, settings)| RequestInput {
+                request,
+                policy_sha256: Some(policy()),
+                settings,
+            }),
+            machine_in_use: self.script_runs,
+        };
         self.engine.tick(&mut self.driver, &self.estimator, &self.timing, inputs, now);
     }
 
     /// Lets it do whatever it wants to do at this moment.
-    fn settle(&mut self) {
+    pub(super) fn settle(&mut self) {
         for _ in 0..40 {
             self.driver.clock.advance_both_ms(250);
             self.tick();
@@ -123,7 +132,7 @@ impl Site {
     }
 
     /// Passes time as a machine that is awake does.
-    fn run(&mut self, ms: u64) {
+    pub(super) fn run(&mut self, ms: u64) {
         for _ in 0..ms / MINUTE {
             self.driver.clock.advance_both_ms(MINUTE);
             self.tick();
@@ -131,32 +140,32 @@ impl Site {
         self.settle();
     }
 
-    fn sleep(&mut self, ms: u64) {
+    pub(super) fn sleep(&mut self, ms: u64) {
         self.driver.clock.advance_both_ms(ms);
         self.tick();
     }
 
-    fn orders(&self) -> Vec<Vec<UpdateIdentity>> {
+    pub(super) fn orders(&self) -> Vec<Vec<UpdateIdentity>> {
         self.see(|machine| machine.orders.iter().map(|order| order.updates.clone()).collect())
     }
 
     /// The operations that were ordered, by what was asked of the backend.
-    fn kinds(&self) -> Vec<OperationKind> {
+    pub(super) fn kinds(&self) -> Vec<OperationKind> {
         self.see(|machine| {
             let kind = |number| machine.requests.iter().find(|request| request.number == number).map(|r| r.kind);
             machine.orders.iter().filter_map(|order| kind(order.number)).collect()
         })
     }
 
-    fn scans(&self) -> usize {
+    pub(super) fn scans(&self) -> usize {
         self.see(|machine| machine.started.len())
     }
 
-    fn report(&self) -> PatchReport {
+    pub(super) fn report(&self) -> PatchReport {
         self.engine.report().expect("a report").clone()
     }
 
-    fn states(&self) -> Vec<(UpdateIdentity, OutcomeState)> {
+    pub(super) fn states(&self) -> Vec<(UpdateIdentity, OutcomeState)> {
         let mut states: Vec<_> =
             self.report().outcomes.iter().map(|outcome| (outcome.identity.clone(), outcome.state)).collect();
         states.sort();
@@ -164,14 +173,14 @@ impl Site {
     }
 
     /// The server takes whatever is waiting.
-    fn confirm(&mut self) {
+    pub(super) fn confirm(&mut self) {
         let report = self.report();
         let now = self.driver.clock.now_ms();
         self.engine.on_report_ack(&self.driver, &self.estimator, &answer(&report, PatchAckStatus::Accepted), now);
     }
 
     /// The agent's process ends and another one starts, on the same disk and the same machine.
-    fn restart_agent(&mut self) {
+    pub(super) fn restart_agent(&mut self) {
         self.engine = PatchEngine::open(&self.driver);
     }
 }
@@ -443,7 +452,7 @@ fn wu_33_an_install_that_fails_is_reported_and_tried_three_times_in_three_slots(
 }
 
 /// A policy of one tenant that enforces, for a PC in the ring `standard` with a window on Sunday from two to five.
-fn enforcing(decisions: Vec<DecisionLayer>) -> UpdateSettings {
+pub(super) fn enforcing(decisions: Vec<DecisionLayer>) -> UpdateSettings {
     let window = MaintenanceWindow::new([Weekday::Sunday], 120, 180).expect("a window");
     let document = WindowsUpdatePolicyDocument {
         enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Enforce)),
@@ -457,7 +466,7 @@ fn enforcing(decisions: Vec<DecisionLayer>) -> UpdateSettings {
     UpdateSettings::of(Some(&compiled))
 }
 
-fn tenant_decides(n: u32, value: UpdateDecision, decision: u8) -> DecisionLayer {
+pub(super) fn tenant_decides(n: u32, value: UpdateDecision, decision: u8) -> DecisionLayer {
     let key = UpdateKey::Update(who(n, 1).update_id().clone());
     let source = DecisionSource {
         level: PolicyLevel::Tenant,

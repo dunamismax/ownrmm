@@ -120,6 +120,8 @@ It does nothing by itself either. It installs what `C:\ProgramData\OwnRMM\lab-in
 
 Without `window_minutes` it only downloads. A revision is tried once in each `slot`, so a new number means a new window. The file needs the same protected DACL as the agent's own files, or the agent refuses to read it: copy the ACL of `patch_state.cache` with `Set-Acl`. Never use such a build on a machine that is not a disposable lab VM, and never on the build VM.
 
+The same build also takes requests from an operator (`P3.2b5`): it announces `install-updates.v1` and reads the policy of the updates, so *Install now* works on the PC's Updates tab, or `POST .../devices/{id}/updates/install`. The policy has to say `enforce`, and a hold counts. An agent scans for the first time up to 30 minutes after its start, and the console offers nothing before that. After a change of the policy the PC gets it within a minute, and the job waits for that.
+
 #### Show a notice on a lab VM (`WU-136`)
 
 A build with `lab-install` shows the notice that `C:\ProgramData\OwnRMM\lab-notice.json` asks for, writes what comes of it to `logs\agent.log` (event `notice`), and restarts nothing:

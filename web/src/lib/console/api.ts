@@ -63,6 +63,8 @@ import type {
 	InventorySection,
 	IssuedSetupToken,
 	IssueSetupTokenRequest,
+	InstallUpdatesRequest,
+	InstallUpdatesResponse,
 	JobInfo,
 	JobOutputPage,
 	JobSummary,
@@ -1638,6 +1640,22 @@ export class ApiClient {
 			method: 'GET',
 			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/updates`,
 			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** Asks one PC to install updates by name (`MT-197`). It needs no fresh proof. */
+	installUpdates(
+		tenantId: string,
+		deviceId: string,
+		body: InstallUpdatesRequest
+	): Promise<InstallUpdatesResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/updates/install`,
+			body,
+			authenticated: true,
+			submissionKey: `install-updates:${body.request_id}`,
 			tenantScoped: true
 		});
 	}

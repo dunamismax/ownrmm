@@ -62,6 +62,7 @@ pub mod fleet;
 pub mod guard;
 pub mod headers;
 pub mod health;
+pub mod installs;
 pub mod inventory;
 pub mod jobs;
 pub mod library;

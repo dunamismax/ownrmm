@@ -1,0 +1,665 @@
+//! The job by which an operator installs updates by name, against a server that lies (`docs/spec/patching.md`, `WU-140` to
+//! `WU-147`; `docs/spec/protocol.md`, `PR-230` to `PR-232`). What counts is what was ordered of Windows.
+
+use std::collections::BTreeMap;
+
+use ownrmm_policy::{DefenderBuiltins, DefenderCompileInput, WindowsUpdateInput, WindowsUpdateLayer, compile_families};
+use ownrmm_proto::api::DeviceRing;
+use ownrmm_proto::channel::{AgentFrame, ErrorFrame, ServerFrame};
+use ownrmm_proto::encoding::{Id, Version};
+use ownrmm_proto::install::{INSTALL_FEATURE, INSTALL_LIFE_MS, InstallEnd, InstallOffer};
+use ownrmm_proto::job::{
+    AckReason, AgentJobState, JobAck, JobOffer, JobRef, JobResult, Reminder, StartGrant, StartNonce,
+};
+use ownrmm_proto::patch::{PATCH_FEATURE, UpdateIdentity};
+use ownrmm_proto::policy::{
+    DEFENDER_FAMILY, EnforcementMode, LicenceTerms, PolicyLevel, ScalarOverride, UpdateDecision, WINDOWS_UPDATE_FAMILY,
+    WindowsUpdatePolicyDocument,
+};
+use ownrmm_proto::update::Phase;
+
+use super::journal_and_grant::{IdleAction, make_offer};
+use super::patch::*;
+use super::patch_work::{boot, downloaded, tenant_decides, who};
+use super::signed_jobs::{DEVICE, HOUR as SERVER_HOUR, Machine, job, unsigned};
+use crate::agent::{AgentLoop, AgentLoopConfig, JobOfferHandler};
+use crate::journal::{JOURNAL_PATH, job_dir_path, job_install_path};
+use crate::os::{AgentDriver, Storage, StorageError};
+use crate::patch::*;
+use crate::sim::{FaultRule, ScriptedRecv, SimulatedPatchBackend, WriteFault};
+use crate::store::RESULTS_SPOOL_PATH;
+use crate::trust::LocalTrustAction;
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// One PC that installs by name, beside what Windows does there.
+struct Pc {
+    machine: Machine,
+    windows: SimulatedPatchBackend,
+    policies: u64,
+}
+
+fn open(driver: &crate::sim::SimulatedDriver, installs: bool) -> AgentLoop {
+    let mut config = AgentLoopConfig::new("agent.test.invalid", Version::new(0, 1, 0)).with_installs(installs);
+    config.patch.start_spread_ms = 0;
+    AgentLoop::open(config, driver).expect("an agent")
+}
+
+impl Pc {
+    /// A PC in order, whose policy says `enforce` and which is offered these, downloaded already.
+    fn new(offered: &[u32]) -> Self {
+        Self::with(Machine::outside(), offered)
+    }
+
+    fn with(mut machine: Machine, offered: &[u32]) -> Self {
+        let windows = SimulatedPatchBackend::default();
+        {
+            let mut inside = windows.0.lock().expect("machine");
+            inside.environment = RawEnvironment { boot: boot(1), ..plain() };
+            inside.search = Some(found(2, &[], offered.iter().map(|n| downloaded(*n)).collect()));
+            inside.works = true;
+            inside.machine = RawMachine {
+                busy: Some(false),
+                restart_first: Some(false),
+                free_bytes: Some(100 * GIB),
+                metered: Some(false),
+                ..RawMachine::default()
+            };
+        }
+        machine.driver.patch = Some(Box::new(windows.clone()));
+        machine.driver.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+        machine.agent = open(&machine.driver, true);
+        machine.features.extend([INSTALL_FEATURE, PATCH_FEATURE]);
+        let mut pc = Self { machine, windows, policies: 0 };
+        let policy = pc.policy(EnforcementMode::Enforce, Vec::new());
+        pc.session(vec![policy]);
+        pc
+    }
+
+    fn restarted(mut self, installs: bool) -> Self {
+        self.machine.agent = open(&self.machine.driver, installs);
+        self
+    }
+
+    /// The next policy of this PC, as a server compiles it.
+    fn policy(&mut self, mode: EnforcementMode, decisions: Vec<ownrmm_policy::DecisionLayer>) -> ServerFrame {
+        let document = WindowsUpdatePolicyDocument {
+            enforcement_mode: Some(ScalarOverride::unlocked(mode)),
+            ..WindowsUpdatePolicyDocument::default()
+        };
+        self.policy_of(document, decisions)
+    }
+
+    fn policy_of(
+        &mut self,
+        document: WindowsUpdatePolicyDocument,
+        decisions: Vec<ownrmm_policy::DecisionLayer>,
+    ) -> ServerFrame {
+        let layers = vec![WindowsUpdateLayer::tenant(&Id::from_bytes([2; 16]), Id::from_bytes([3; 16]), 1, document)];
+        let updates = WindowsUpdateInput { ring: DeviceRing::Standard, layers, decisions };
+        let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1), (WINDOWS_UPDATE_FAMILY.to_owned(), 1)]);
+        let defender = DefenderCompileInput::new(Id::from_bytes(DEVICE));
+        let compiled =
+            compile_families(&defender, Some(&updates), &schemas, &DefenderBuiltins::v1()).expect("a document");
+        self.policies += 1;
+        ServerFrame::PolicySet(compiled.to_policy_set(self.policies))
+    }
+
+    fn offer(&self, byte: u8, updates: &[UpdateIdentity]) -> InstallOffer {
+        let mut updates = updates.to_vec();
+        updates.sort();
+        let now = self.machine.wall();
+        InstallOffer { job_id: job(byte), created_ms: now, expires_ms: now + 4 * SERVER_HOUR, updates }
+    }
+
+    fn asks(&self, byte: u8, updates: &[UpdateIdentity]) -> ServerFrame {
+        install(self.offer(byte, updates))
+    }
+
+    /// One connection with these frames. It stays long enough for a scan and an install.
+    fn session(&mut self, frames: Vec<ServerFrame>) {
+        self.session_then(frames, Vec::new());
+    }
+
+    fn session_then(&mut self, frames: Vec<ServerFrame>, then: Vec<IdleAction>) {
+        let wait = || IdleAction::Recv(ScriptedRecv::Tick { advance_ms: 1_000 });
+        let mut idle: Vec<IdleAction> = (0..60).map(|_| wait()).collect();
+        idle.extend(then);
+        idle.extend((0..30).map(|_| wait()));
+        self.machine.session_then(frames, idle);
+    }
+
+    /// What was installed, in this order.
+    fn installs(&self) -> Vec<UpdateIdentity> {
+        let machine = self.windows.0.lock().expect("machine");
+        let is_install = |number| {
+            machine.requests.iter().any(|r| r.number == number && r.kind == ownrmm_proto::patch::OperationKind::Install)
+        };
+        let orders = machine.orders.iter().filter(|order| is_install(order.number));
+        orders.flat_map(|order| order.updates.clone()).collect()
+    }
+
+    fn result(&self, byte: u8) -> Option<JobResult> {
+        self.machine.core.lock().expect("the server").jobs.get(&job(byte))?.results.first().cloned()
+    }
+
+    /// How the job ended and what became of each name.
+    fn told(&self, byte: u8) -> (AgentJobState, Vec<String>) {
+        let result = self.result(byte).expect("a result");
+        assert_eq!((result.exit_code, result.output_bytes, result.check), (None, 0, None));
+        let tell = |end: InstallEnd| match end {
+            InstallEnd::Began(_) => "began".to_owned(),
+            InstallEnd::NotTried { reason, .. } => reason,
+        };
+        let updates = result.updates.unwrap_or_default();
+        (result.state, updates.into_iter().map(|answer| tell(answer.end)).collect())
+    }
+
+    fn statuses(&self) -> usize {
+        let core = self.machine.core.lock().expect("the server");
+        core.all_agent_frames.iter().filter(|framed| matches!(framed.frame, AgentFrame::JobStatus(_))).count()
+    }
+}
+
+fn install(offer: InstallOffer) -> ServerFrame {
+    ServerFrame::JobOffer(JobOffer::Install(Box::new(offer)))
+}
+
+fn finished(told: &[&str]) -> (AgentJobState, Vec<String>) {
+    (AgentJobState::Finished, told.iter().map(|one| (*one).to_owned()).collect())
+}
+
+fn refusal(byte: u8, reason: AckReason) -> JobAck {
+    JobAck::Refused { job_id: job(byte), reason }
+}
+
+#[test]
+fn pr_231_a_request_is_accepted_granted_carried_out_and_answered_once() {
+    let mut pc = Pc::new(&[1, 2]);
+    let frame = pc.asks(1, &[who(1, 1), who(2, 1)]);
+    pc.session(vec![frame.clone()]);
+    assert_eq!(pc.machine.acks(1), [JobAck::Accepted { job_id: job(1) }]);
+    assert_eq!(pc.told(1), finished(&["began", "began"]));
+    assert_eq!(pc.installs(), [who(1, 1), who(2, 1)]);
+    assert_eq!(pc.statuses(), 1, "PR-79");
+    assert_eq!(pc.machine.spawned(), 0, "no process was created for it");
+    let outcomes = pc.machine.agent.patch_engine().report().expect("a report").outcomes.clone();
+    let named: Vec<_> = pc.result(1).and_then(|result| result.updates).expect("answers");
+    for answer in named {
+        let InstallEnd::Began(outcome_id) = answer.end else { panic!("it began") };
+        assert!(outcomes.iter().any(|one| one.outcome_id == outcome_id && one.identity == answer.update));
+    }
+    // Nothing of it stays behind but the entry that makes the same offer a duplicate.
+    assert!(pc.machine.driver.storage.raw_file(&job_install_path(&job(1))).is_none());
+
+    // The same offer again, on this connection, on another one, and after a restart of the agent.
+    pc.session(vec![frame.clone(), frame.clone()]);
+    let mut pc = pc.restarted(true);
+    pc.session(vec![frame]);
+    let duplicate = JobAck::Duplicate { job_id: job(1), state: AgentJobState::Finished };
+    assert_eq!(pc.machine.acks(1).last(), Some(&duplicate));
+    assert_eq!(pc.installs().len(), 2, "TM-15: each was installed once");
+}
+
+#[test]
+fn pr_231_a_result_that_was_acknowledged_comes_again_without_its_answers() {
+    let mut pc = Pc::new(&[1]);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![frame]);
+    assert_eq!(pc.told(1), finished(&["began"]));
+    // The server was restored from a backup and knows nothing of the result.
+    let reminder = Reminder { job_id: job(1), expires_ms: pc.machine.wall() + SERVER_HOUR, received: 0 };
+    pc.session(vec![ServerFrame::JobOffer(JobOffer::Reminder(reminder))]);
+    let result = pc.result(1).expect("it comes again");
+    assert_eq!((result.state, result.updates), (AgentJobState::Finished, None));
+}
+
+#[test]
+fn wu_146_a_server_that_lies_gets_only_what_windows_offers_and_the_policy_allows() {
+    // Step by step, as `WU-146` lists it. Update 9 is offered nowhere, 2 is held, 3 is a feature update.
+    let mut pc = Pc::new(&[1, 2]);
+    let feature = RawUpdate { category_ids: vec!["3689bdc8-b205-4af4-8d4a-a63924c5e9d5".to_owned()], ..downloaded(3) };
+    pc.windows.0.lock().expect("machine").search = Some(found(2, &[], vec![downloaded(1), downloaded(2), feature]));
+    // By now the list that the PC made at its start is too old to go by.
+    pc.machine.driver.clock.advance_both_ms(5 * HOUR);
+    let hold = pc.policy(EnforcementMode::Enforce, vec![tenant_decides(2, UpdateDecision::Hold, 7)]);
+    // 1 and 2: names of its own choosing, and of every kind.
+    let frame = pc.asks(1, &[who(2, 1), who(3, 1), who(9, 1), who(1, 7)]);
+    pc.session(vec![hold, frame]);
+    let (state, told) = pc.told(1);
+    assert_eq!(state, AgentJobState::Finished);
+    assert_eq!(told, ["not_offered", "held", "excluded", "not_offered"], "1 has another revision");
+    assert_eq!(pc.installs(), []);
+
+    // 4: a hold is no protection against the server, because it can take it away first. The rule says so, and so does this.
+    let lifted = pc.policy(EnforcementMode::Enforce, Vec::new());
+    let frame = pc.asks(2, &[who(2, 1)]);
+    pc.session(vec![lifted, frame]);
+    assert_eq!((pc.told(2), pc.installs()), (finished(&["began"]), vec![who(2, 1)]));
+
+    // 5: a policy that observes stops it, and one that was refused changes nothing.
+    let observes = pc.policy(EnforcementMode::Observe, Vec::new());
+    let frame = pc.asks(3, &[who(1, 1)]);
+    pc.session(vec![observes, frame]);
+    assert_eq!(pc.told(3), finished(&["observe"]));
+    let ServerFrame::PolicySet(mut forged) = pc.policy(EnforcementMode::Enforce, Vec::new()) else {
+        panic!("a policy")
+    };
+    forged.sha256 = ownrmm_proto::encoding::Sha256Hex::of(b"another");
+    let frame = pc.asks(4, &[who(1, 1)]);
+    pc.session(vec![ServerFrame::PolicySet(forged), frame]);
+    assert_eq!(pc.told(4), finished(&["observe"]));
+    assert_eq!(pc.installs(), [who(2, 1)]);
+
+    // 6: it can accept licence terms in the operator's name.
+    let terms = RawUpdate { licence_accepted: Some(false), ..downloaded(5) };
+    pc.windows.0.lock().expect("machine").search = Some(found(2, &[], vec![terms]));
+    let enforces = pc.policy(EnforcementMode::Enforce, Vec::new());
+    pc.machine.driver.clock.advance_both_ms(5 * HOUR);
+    let frame = pc.asks(5, &[who(5, 1)]);
+    pc.session(vec![enforces, frame]);
+    assert_eq!(pc.told(5), finished(&["needs_attention"]));
+    let accepts = pc.policy_of(
+        WindowsUpdatePolicyDocument {
+            enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Enforce)),
+            licence_terms: Some(ScalarOverride::unlocked(LicenceTerms::Accept)),
+            ..WindowsUpdatePolicyDocument::default()
+        },
+        Vec::new(),
+    );
+    let frame = pc.asks(6, &[who(5, 1)]);
+    pc.session(vec![accepts, frame]);
+    assert_eq!((pc.told(6), pc.installs()), (finished(&["began"]), vec![who(2, 1), who(5, 1)]));
+    // 7: nothing of this restarted anything, and no process was created.
+    assert_eq!(pc.machine.spawned(), 0);
+}
+
+#[test]
+fn wu_146_what_is_wrong_with_an_offer_ends_it_before_it_is_kept() {
+    let mut pc = Pc::new(&[1]);
+    let good = pc.offer(1, &[who(1, 1)]);
+    let now = pc.machine.wall();
+    // A life of 24 hours that lies in the future, and one that is over.
+    let ahead = InstallOffer {
+        job_id: job(2),
+        created_ms: now + SERVER_HOUR,
+        expires_ms: now + SERVER_HOUR + INSTALL_LIFE_MS,
+        ..good.clone()
+    };
+    let over = InstallOffer { job_id: job(3), created_ms: now - 2, expires_ms: now - 1, ..good.clone() };
+    pc.session(vec![install(ahead), install(over)]);
+    assert_eq!(pc.machine.acks(2), [refusal(2, AckReason::Invalid)]);
+    assert_eq!(pc.machine.acks(3), [refusal(3, AckReason::Expired)]);
+
+    // A grant that answers nothing, one for another job, and one with another nonce.
+    let grant = |byte: u8| {
+        ServerFrame::JobStartGrant(StartGrant {
+            job_id: job(byte),
+            nonce: StartNonce(ownrmm_proto::encoding::FixedBytes([7; 32])),
+        })
+    };
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = false;
+    let then = (1..=4).map(|seq| IdleAction::SendFrame(Some(seq), grant(1))).collect();
+    pc.session_then(vec![install(good.clone())], then);
+    assert_eq!((pc.installs(), pc.machine.state(1)), (Vec::new(), Some(AgentJobState::Accepted)));
+    // It started nothing until a real grant came, and then once.
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = true;
+    pc.session(vec![install(good)]);
+    assert_eq!(pc.installs(), [who(1, 1)]);
+}
+
+#[test]
+fn wu_145_not_now_starts_nothing_and_holds_nobody_up() {
+    let mut pc = Pc::new(&[1]);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.machine.core.lock().expect("the server").error_next_start_request = Some("not_ready".to_owned());
+    let agent_is_free = |pc: &Pc| {
+        let jobs = pc.machine.agent.job_handler();
+        (jobs.active_attempt_count(), jobs.holds_machine(), jobs.is_busy_for_update())
+    };
+    let now = pc.machine.wall();
+    pc.machine.session(vec![frame]);
+    assert_eq!((pc.installs(), pc.result(1)), (Vec::new(), None));
+    assert_eq!(pc.machine.asked_to_start(1), 1);
+    assert_eq!(agent_is_free(&pc), (0, false, false), "WU-144: it holds no place, no machine and no update up");
+    // It asks again on its own, and then it is time.
+    pc.session(Vec::new());
+    assert!(pc.machine.wall() - now < 4 * SERVER_HOUR);
+    assert_eq!((pc.told(1), pc.installs()), (finished(&["began"]), vec![who(1, 1)]));
+}
+
+#[test]
+fn wu_144_a_script_runs_beside_a_request_that_only_waits_and_a_second_request_after_it() {
+    let mut pc = Pc::new(&[1, 2]);
+    pc.windows.0.lock().expect("machine").machine.busy = Some(true);
+    let (first, second) = (pc.asks(1, &[who(1, 1)]), pc.asks(2, &[who(2, 1)]));
+    let script = unsigned(make_offer(job(3), pc.machine.wall(), pc.machine.wall() + SERVER_HOUR));
+    pc.session(vec![first, second, script]);
+    assert_eq!(pc.machine.state(1), Some(AgentJobState::Running));
+    assert_eq!(pc.machine.state(2), Some(AgentJobState::Accepted), "one at a time");
+    assert_eq!((pc.machine.spawned(), pc.installs()), (1, Vec::new()), "the script did not wait for it");
+    assert_eq!(pc.machine.agent.job_handler().running_count(), 1);
+    pc.windows.0.lock().expect("machine").machine.busy = Some(false);
+    pc.machine.driver.clock.advance_both_ms(HOUR);
+    pc.session(Vec::new());
+    pc.session(Vec::new());
+    assert_eq!((pc.told(1), pc.told(2)), (finished(&["began"]), finished(&["began"])));
+    assert_eq!(pc.installs(), [who(1, 1), who(2, 1)]);
+}
+
+#[test]
+fn pr_231_an_agent_that_ends_in_the_middle_never_goes_on_with_it() {
+    let mut pc = Pc::new(&[1, 2]);
+    pc.windows.0.lock().expect("machine").work_hangs = true;
+    let frame = pc.asks(1, &[who(1, 1), who(2, 1)]);
+    pc.session(vec![frame.clone()]);
+    assert_eq!((pc.installs().len(), pc.machine.state(1)), (1, Some(AgentJobState::Running)));
+    let mut pc = pc.restarted(true);
+    pc.windows.0.lock().expect("machine").work_hangs = false;
+    pc.session(Vec::new());
+    let result = pc.result(1).expect("a result");
+    assert_eq!((result.state, result.updates), (AgentJobState::Interrupted, None));
+    // The same offer again, soon, and after everything that Windows was at is over (`WU-31`).
+    pc.session(vec![frame.clone()]);
+    pc.machine.driver.clock.advance_both_ms(3 * HOUR);
+    pc.session(vec![frame]);
+    let duplicate = JobAck::Duplicate { job_id: job(1), state: AgentJobState::Interrupted };
+    assert_eq!(pc.machine.acks(1), [duplicate]);
+    assert_eq!(pc.installs().len(), 1, "nothing of it begins again");
+}
+
+#[test]
+fn pr_231_a_grant_that_was_written_down_and_never_used_starts_nothing_later() {
+    // The connection goes away between the grant and its arrival. The same process may go on with it, another one may not.
+    let mut pc = Pc::new(&[1]);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.machine.core.lock().expect("the server").drop_conn_after_recording_grant = true;
+    pc.session(vec![frame]);
+    assert_eq!((pc.installs(), pc.machine.state(1)), (Vec::new(), Some(AgentJobState::Accepted)));
+    let mut pc = pc.restarted(true);
+    pc.session(Vec::new());
+    assert_eq!(pc.result(1).map(|result| result.state), Some(AgentJobState::Interrupted), "PR-154");
+    assert_eq!(pc.installs(), []);
+}
+
+#[test]
+fn pr_231_a_cancel_before_the_start_and_one_after_it() {
+    let mut pc = Pc::new(&[1, 2]);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.machine.core.lock().expect("the server").cancel_before_grant_job = Some(job(1));
+    pc.session(vec![frame]);
+    assert_eq!(pc.told(1), (AgentJobState::Cancelled, Vec::new()));
+    pc.windows.0.lock().expect("machine").work_hangs = true;
+    let frame = pc.asks(2, &[who(1, 1), who(2, 1)]);
+    let cancel = IdleAction::SendFrame(None, ServerFrame::JobCancel(JobRef { job_id: job(2) }));
+    pc.session_then(vec![frame], vec![cancel]);
+    assert_eq!(pc.told(2), (AgentJobState::Cancelled, vec!["began".to_owned(), "cancelled".to_owned()]));
+    pc.windows.end_work();
+    pc.session(Vec::new());
+    assert_eq!(pc.installs(), [who(1, 1)], "what ran went on, and nothing follows it");
+}
+
+#[test]
+fn pr_230_without_the_feature_on_both_sides_an_offer_is_unsupported() {
+    // The server does not announce it.
+    let mut pc = Pc::new(&[1]);
+    pc.machine.features.retain(|feature| *feature != INSTALL_FEATURE);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![frame]);
+    assert_eq!(pc.machine.acks(1), [refusal(1, AckReason::Unsupported)]);
+    // The agent does not, as none that ships.
+    let mut pc = Pc::new(&[1]).restarted(false);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![frame]);
+    assert_eq!(pc.machine.acks(1), [refusal(1, AckReason::Unsupported)]);
+    assert_eq!(pc.installs(), []);
+}
+
+#[test]
+fn pr_231_a_build_without_the_feature_ends_what_another_one_has_accepted() {
+    let mut pc = Pc::new(&[1]);
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = false;
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![frame]);
+    assert_eq!(pc.machine.state(1), Some(AgentJobState::Accepted));
+    let mut pc = pc.restarted(false);
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = true;
+    let asked = pc.machine.asked_to_start(1);
+    pc.session(Vec::new());
+    assert_eq!(pc.told(1), (AgentJobState::FailedToStart, Vec::new()));
+    assert_eq!(pc.machine.asked_to_start(1), asked, "it does not even ask");
+}
+
+#[test]
+fn pr_231_names_that_somebody_changed_on_the_disk_are_not_used() {
+    let mut pc = Pc::new(&[1, 2]);
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = false;
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![frame]);
+    let path = job_install_path(&job(1));
+    let names = pc.machine.driver.storage.raw_file(&path).expect("the names");
+    let other = String::from_utf8(names).expect("text").replace("00000001", "00000002");
+    pc.machine.driver.storage.overwrite_raw(path, other.into_bytes());
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = true;
+    let mut pc = pc.restarted(true);
+    pc.session(Vec::new());
+    assert_eq!((pc.told(1), pc.installs()), ((AgentJobState::FailedToStart, Vec::new()), Vec::new()));
+    assert!(!pc.machine.driver.storage.list_dir("jobs").unwrap_or_default().contains(&job_dir_path(&job(1))));
+}
+
+#[test]
+fn wu_140_signed_script_mode_stops_scripts_and_not_a_request() {
+    // A PC in the mode, with a list. Then one that has joined and has none, where no script can be judged.
+    for lists in [true, false] {
+        let machine = if lists { Machine::in_mode() } else { Machine::outside() };
+        let mut pc = Pc::with(machine, &[1, 2]);
+        if !lists {
+            let line = super::signed_jobs::anchor(1).to_string();
+            pc.machine.driver.set_trust_text(&crate::trust::TrustText::Line(line)).expect("a configuration");
+            let record = crate::trust::TrustRecord::joining(super::signed_jobs::anchor(1), None, None, 0);
+            record.write(pc.machine.driver.storage(), pc.machine.driver.rng(), 0).expect("a record");
+            pc = pc.restarted(true);
+        }
+        let script = unsigned(make_offer(job(3), pc.machine.wall(), pc.machine.wall() + SERVER_HOUR));
+        let frame = pc.asks(1, &[who(1, 1)]);
+        pc.session(vec![script, frame]);
+        assert_eq!(pc.machine.spawned(), 0, "nobody signed the script");
+        assert_eq!((pc.told(1), pc.installs()), (finished(&["began"]), vec![who(1, 1)]), "lists: {lists}");
+    }
+}
+
+#[test]
+fn wu_140_joining_the_mode_ends_waiting_scripts_and_not_a_waiting_request() {
+    let mut pc = Pc::new(&[1]);
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = false;
+    let script = unsigned(make_offer(job(3), pc.machine.wall(), pc.machine.wall() + SERVER_HOUR));
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![script, frame]);
+    pc.machine.ask(LocalTrustAction::Join(super::signed_jobs::anchor(1)));
+    assert_eq!(pc.machine.state(3), Some(AgentJobState::FailedToStart));
+    assert_eq!(pc.machine.state(1), Some(AgentJobState::Accepted));
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = true;
+    pc.session(Vec::new());
+    assert_eq!(pc.told(1), finished(&["began"]));
+}
+
+#[test]
+fn pr_112_a_device_that_leaves_drops_the_request() {
+    let mut pc = Pc::new(&[1, 2]);
+    pc.windows.0.lock().expect("machine").machine.busy = Some(true);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    let gone = IdleAction::Recv(ScriptedRecv::Closed { code: Some(4403), reason: String::new() });
+    pc.session_then(vec![frame], vec![gone]);
+    assert_eq!(pc.machine.state(1), Some(AgentJobState::Cancelled));
+    pc.windows.0.lock().expect("machine").machine.busy = Some(false);
+    pc.session(Vec::new());
+    pc.machine.driver.clock.advance_both_ms(HOUR);
+    pc.session(Vec::new());
+    assert_eq!(pc.installs(), []);
+}
+
+#[test]
+fn pr_154_any_error_but_not_allowed_lets_it_ask_again() {
+    let mut pc = Pc::new(&[1]);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.machine.core.lock().expect("the server").error_next_start_request = Some(ErrorFrame::NOT_ALLOWED.to_owned());
+    pc.session(vec![frame]);
+    assert_eq!((pc.told(1), pc.installs()), ((AgentJobState::Cancelled, Vec::new()), Vec::new()));
+}
+
+#[test]
+fn wu_94_a_hold_from_the_policy_level_of_one_device_counts_as_well() {
+    let mut pc = Pc::new(&[1]);
+    let mut own = tenant_decides(1, UpdateDecision::Hold, 9);
+    own.source.level = PolicyLevel::Device;
+    own.source.target = Some(Id::from_bytes(DEVICE).as_str().to_owned());
+    let hold = pc.policy(EnforcementMode::Enforce, vec![own]);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![hold, frame]);
+    assert_eq!((pc.told(1), pc.installs()), (finished(&["held"]), Vec::new()));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// What the disk, the agent's own update and other jobs do to it
+// ---------------------------------------------------------------------------------------------------------
+
+#[test]
+fn up_19_a_candidate_takes_and_begins_no_request_until_its_update_is_over() {
+    for (phase, begins) in [(Phase::Probation, false), (Phase::Committed, false), (Phase::NoUpdate, true)] {
+        let mut pc = Pc::new(&[1, 2]);
+        // The version before it has accepted one, and was replaced before that began.
+        pc.machine.core.lock().expect("the server").error_next_start_request = Some("not_ready".to_owned());
+        let frame = pc.asks(1, &[who(1, 1)]);
+        pc.machine.session(vec![frame]);
+        assert_eq!(pc.machine.state(1), Some(AgentJobState::Accepted));
+        *pc.machine.driver.update_phase.lock().expect("a phase") = phase;
+        let mut pc = pc.restarted(true);
+        let frame = pc.asks(2, &[who(2, 1)]);
+        pc.session(vec![frame]);
+        assert_eq!(!pc.installs().is_empty(), begins, "{phase:?}");
+        assert_eq!(pc.machine.state(1) != Some(AgentJobState::Accepted), begins, "{phase:?}: it still waits");
+        // At `committed` it is taken, because a refusal would hold up the scripts behind it. It waits like the first one.
+        let expected = match phase {
+            Phase::Probation => refusal(2, AckReason::Busy),
+            _ => JobAck::Accepted { job_id: job(2) },
+        };
+        assert_eq!(pc.machine.acks(2), [expected], "{phase:?}");
+        assert_eq!(pc.machine.agent.job_handler().active_attempt_count(), 0, "{phase:?}: it holds nothing up");
+    }
+}
+
+#[test]
+fn pr_74_a_result_that_waits_answers_the_same_offer_also_when_the_journal_is_gone() {
+    let mut pc = Pc::new(&[1]);
+    pc.machine.core.lock().expect("the server").auto_ack_results = false;
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![frame.clone()]);
+    assert_eq!(pc.installs(), [who(1, 1)]);
+    pc.machine.driver.storage.remove_file(JOURNAL_PATH).expect("the journal is lost");
+    let mut pc = pc.restarted(true);
+    pc.session(vec![frame]);
+    assert_eq!(pc.machine.acks(1), [JobAck::Duplicate { job_id: job(1), state: AgentJobState::Finished }]);
+    assert_eq!(pc.installs().len(), 1, "TM-15");
+}
+
+#[test]
+fn pr_141_nothing_begins_unless_the_journal_says_so_first() {
+    let mut pc = Pc::new(&[1]);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    let storage = pc.machine.driver.storage.clone();
+    // It is accepted, and from then on the journal cannot be written.
+    pc.machine.driver.storage.on_commit_once(JOURNAL_PATH, move || {
+        storage.inject_fault(FaultRule::persistent(JOURNAL_PATH, WriteFault::CreateTemp(StorageError::NoSpace)));
+    });
+    pc.session(vec![frame]);
+    assert_eq!((pc.installs(), pc.statuses(), pc.result(1)), (Vec::new(), 0, None));
+    pc.machine.driver.storage.clear_faults();
+    pc.session(Vec::new());
+    assert_eq!((pc.told(1), pc.installs()), (finished(&["began"]), vec![who(1, 1)]));
+}
+
+#[test]
+fn pr_153_a_grant_that_is_too_old_once_the_journal_is_written_starts_nothing() {
+    let mut pc = Pc::new(&[1]);
+    let frame = pc.asks(1, &[who(1, 1)]);
+    let clock = std::sync::Arc::clone(&pc.machine.driver.clock);
+    // The disk takes five hours for the entry that says `running`.
+    pc.machine.driver.storage.on_commit_once(JOURNAL_PATH, || {});
+    pc.machine.driver.storage.on_commit_once(JOURNAL_PATH, move || clock.advance_both_ms(5 * HOUR));
+    pc.session(vec![frame]);
+    assert_eq!(pc.result(1).map(|result| result.state), Some(AgentJobState::Expired));
+    assert_eq!((pc.installs(), pc.statuses()), (Vec::new(), 0));
+}
+
+#[test]
+fn pr_232_an_end_that_cannot_be_written_is_told_later_and_never_as_if_nothing_had_begun() {
+    let mut pc = Pc::new(&[1]);
+    pc.windows.0.lock().expect("machine").work_hangs = true;
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![frame]);
+    assert_eq!(pc.machine.state(1), Some(AgentJobState::Running));
+    for path in [JOURNAL_PATH, RESULTS_SPOOL_PATH] {
+        let full = WriteFault::CreateTemp(StorageError::NoSpace);
+        pc.machine.driver.storage.inject_fault(FaultRule::persistent(path, full));
+    }
+    pc.windows.end_work();
+    pc.session(Vec::new());
+    // Its time passes as well.
+    pc.machine.driver.clock.advance_both_ms(5 * HOUR);
+    pc.session(Vec::new());
+    assert_eq!(pc.result(1), None);
+    pc.machine.driver.storage.clear_faults();
+    pc.session(Vec::new());
+    assert_eq!((pc.told(1), pc.installs().len()), (finished(&["began"]), 1));
+}
+
+#[test]
+fn wu_144_a_running_request_holds_one_of_two_places_and_the_agents_own_update() {
+    let mut pc = Pc::new(&[1]);
+    pc.windows.0.lock().expect("machine").machine.busy = Some(true);
+    let request = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![request]);
+    let jobs = pc.machine.agent.job_handler();
+    assert_eq!((jobs.running_count(), jobs.is_busy_for_update(), jobs.holds_machine()), (1, true, false));
+    // Two scripts that go on for an hour: one finds a place beside it, and the other waits.
+    pc.machine.driver.processes.clear_plans();
+    for _ in 0..2 {
+        pc.machine.driver.processes.push_plan(crate::sim::SimulatedProcessPlan::Run {
+            output: Vec::new(),
+            exit_after_ms: Some(HOUR),
+            exit: crate::os::ProcessExit::Exited(0),
+        });
+    }
+    let now = pc.machine.wall();
+    let script = |byte: u8| {
+        let offer = make_offer(job(byte), now, now + 9 * SERVER_HOUR);
+        unsigned(ownrmm_proto::job::FullOffer { timeout_s: 3_600, ..offer })
+    };
+    pc.session(vec![script(2), script(3)]);
+    assert_eq!(pc.machine.spawned(), 1, "PR-76");
+
+    // One that has asked and has no answer yet is no script that waits for the machine (`WU-39`), and holds an update up.
+    let mut pc = Pc::new(&[1]);
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = false;
+    let request = pc.asks(1, &[who(1, 1)]);
+    pc.machine.session(vec![request]);
+    let jobs = pc.machine.agent.job_handler();
+    assert_eq!((jobs.active_attempt_count(), jobs.is_busy_for_update(), jobs.holds_machine()), (1, true, false));
+}
+
+#[test]
+fn pr_232_the_longest_result_arrives_whole_and_has_its_room_before_the_request_is_accepted() {
+    let mut pc = Pc::new(&[]);
+    let names: Vec<_> = (1..=64).map(|n| who(n, 1)).collect();
+    let frame = pc.asks(1, &names);
+    pc.session(vec![frame]);
+    assert_eq!(pc.told(1), finished(&["not_offered"; 64]));
+    let reserved = pc.machine.agent.store().journal().active_reserved_bytes();
+    assert_eq!(reserved, 0);
+    // One that is accepted and waits keeps the room for its answers.
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = false;
+    let frame = pc.asks(2, &names);
+    pc.machine.session(vec![frame]);
+    let reserved = pc.machine.agent.store().journal().active_reserved_bytes();
+    assert!(reserved >= 16 * 1024, "{reserved}");
+}

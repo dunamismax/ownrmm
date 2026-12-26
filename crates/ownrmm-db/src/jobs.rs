@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ownrmm_proto::alert::{AlertKind, alert_event_id};
 use ownrmm_proto::audit::{AuditActor, AuditChain, AuditEntry};
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, Sha256Hex, hex_encode, sha256};
+use ownrmm_proto::install::{InstallAnswer, InstallOffer, stored};
 use ownrmm_proto::intent::{SIGNED_OFFER_BYTES, SecretSalt};
 use ownrmm_proto::job::{
     AckReason, AgentJobState, CheckRefusal, FullOffer, Interpreter, JobAck, JobOutput, JobResult, JobSignature,
@@ -14,6 +15,7 @@ use ownrmm_proto::job::{
 };
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{JOB_LIFE_MS, OUTPUT_CAP_BYTES, OUTPUT_PIECE_BYTES, SCRIPT_BODY_BYTES, SCRIPT_STDIN_BYTES};
+use ownrmm_proto::patch::UpdateIdentity;
 use sqlx::types::Uuid;
 
 use crate::audit::AuditRecord;
@@ -21,6 +23,7 @@ use crate::authority::{Hold, Place};
 use crate::convert;
 use crate::credentials::{CredentialError, Sealed, SealedPlace, SealingKeys};
 use crate::error::{Error, ErrorKind};
+use crate::install_jobs::{answers_value, names_value};
 use crate::scope::TenantTx;
 use crate::signing::JobSignatures;
 
@@ -473,18 +476,22 @@ pub struct JobRecord {
     pub rule: Option<Id>,
     /// Current state.
     pub state: JobState,
-    /// Interpreter.
-    pub interpreter: Interpreter,
-    /// SHA-256 of the script body.
-    pub body_sha256: [u8; 32],
+    /// The updates that it installs by name, if it is such a job (`MT-195`). It has then nothing that only a script has.
+    pub updates: Option<Vec<UpdateIdentity>>,
+    /// What the device says became of each of them.
+    pub update_results: Option<Vec<InstallAnswer>>,
+    /// Interpreter, for a script.
+    pub interpreter: Option<Interpreter>,
+    /// SHA-256 of the script body, for a script.
+    pub body_sha256: Option<[u8; 32]>,
     /// Declared secret parameter names (PR-144).
     pub secret_env: Vec<String>,
     /// Whether `secret_env_sealed` is currently non-null (never exposes bytes, TM-50).
     pub has_sealed_secret: bool,
     /// Key version of `secret_env_sealed`, if present.
     pub secret_key_version: Option<u32>,
-    /// Timeout in seconds.
-    pub timeout_s: u32,
+    /// Timeout in seconds, for a script.
+    pub timeout_s: Option<u32>,
     /// Output cap in bytes.
     pub output_cap_bytes: u32,
     /// Creation timestamp (ms).
@@ -564,6 +571,8 @@ pub struct ClaimedOffer {
 pub struct ClaimedJobs {
     /// Jobs durably transitioned from `queued` to `sent` and ready to send once the transaction commits.
     pub claimed: Vec<ClaimedOffer>,
+    /// Requests to install updates, taken in the same way (`MT-196`).
+    pub installs: Vec<InstallOffer>,
     /// Jobs whose sealed secret values could not be opened: left `queued`, never offered, never consuming a
     /// slot, so the caller can raise an alert and let them expire under PR-84 (PR-148).
     pub unreadable: Vec<Id>,
@@ -580,6 +589,9 @@ pub struct ReconnectWork {
     /// Unexpired, uncancelled `sent` jobs ready to re-offer in full (PR-75, PR-145). In a tenant that requires signatures, one
     /// without is among the reminders instead (`MT-166`, item 5).
     pub sent_offers: Vec<ClaimedOffer>,
+    /// The same for requests to install updates. For an agent without the feature each is a reminder instead (`PR-230`,
+    /// item 4), which the caller writes.
+    pub sent_installs: Vec<InstallOffer>,
     /// `sent` jobs whose sealed secret values could not be opened and are withheld (PR-148).
     pub unreadable_sent: Vec<Id>,
 }
@@ -632,6 +644,9 @@ pub enum StartGrantOutcome {
     GrantedAgain(StartGrant),
     /// Refused per `judge_start`; nothing changed in the database.
     Refused(StartRefusal),
+    /// Not now: the device has not confirmed the policy that is in force for it, and what it would install is judged by that
+    /// policy (`WU-145`). The agent asks again.
+    NotReady,
 }
 
 /// Result of [`TenantTx::record_job_status`] (PR-79, PR-154, PR-155).
@@ -777,12 +792,14 @@ struct JobRecordRow {
     request_id: Option<Uuid>,
     rule_id: Option<Uuid>,
     state: String,
-    interpreter: String,
-    body_sha256: Vec<u8>,
+    updates_json: Option<String>,
+    results_json: Option<String>,
+    interpreter: Option<String>,
+    body_sha256: Option<Vec<u8>>,
     secret_env: Vec<String>,
     has_sealed_secret: bool,
     secret_key_version: Option<i32>,
-    timeout_s: i32,
+    timeout_s: Option<i32>,
     output_cap_bytes: i32,
     created_ms: i64,
     expires_ms: i64,
@@ -819,15 +836,20 @@ fn build_job_record(r: JobRecordRow) -> Result<JobRecord, Error> {
         request_id: r.request_id.map(convert::id),
         rule: r.rule_id.map(convert::id),
         state: JobState::parse(&r.state)?,
-        interpreter: parse_interpreter(&r.interpreter)?,
-        body_sha256: bytes32_req(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
+        updates: r.updates_json.as_deref().map(read_names).transpose()?,
+        update_results: r.results_json.as_deref().map(read_answers).transpose()?,
+        interpreter: r.interpreter.as_deref().map(parse_interpreter).transpose()?,
+        body_sha256: bytes32(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
         secret_env: r.secret_env,
         has_sealed_secret: r.has_sealed_secret,
         secret_key_version: r
             .secret_key_version
             .map(|v| u32::try_from(v).map_err(|_| Error::new(ErrorKind::Invalid, "negative key version")))
             .transpose()?,
-        timeout_s: u32::try_from(r.timeout_s).map_err(|_| Error::new(ErrorKind::Invalid, "negative timeout"))?,
+        timeout_s: r
+            .timeout_s
+            .map(|timeout_s| u32::try_from(timeout_s).map_err(|_| Error::new(ErrorKind::Invalid, "negative timeout")))
+            .transpose()?,
         output_cap_bytes: u32::try_from(r.output_cap_bytes)
             .map_err(|_| Error::new(ErrorKind::Invalid, "negative output cap"))?,
         created_ms: convert::unsigned(r.created_ms)?,
@@ -858,7 +880,9 @@ fn build_job_record(r: JobRecordRow) -> Result<JobRecord, Error> {
 /// Internal locked row read for single-job transitions.
 struct LockedJobRow {
     state: JobState,
-    body_sha256: [u8; 32],
+    /// The names, for a job that installs updates (`MT-195`).
+    updates: Option<Vec<UpdateIdentity>>,
+    body_sha256: Option<[u8; 32]>,
     args_json: String,
     env_json: String,
     secret_env: Vec<String>,
@@ -935,9 +959,9 @@ fn parse_env_json(text: &str) -> Result<BTreeMap<String, String>, Error> {
 
 struct OfferRow {
     id: Id,
-    interpreter: String,
-    body: String,
-    body_sha256: Vec<u8>,
+    interpreter: Option<String>,
+    body: Option<String>,
+    body_sha256: Option<Vec<u8>>,
     args_json: String,
     env_json: String,
     stdin: Option<Vec<u8>>,
@@ -946,7 +970,7 @@ struct OfferRow {
     secret_key_version: Option<i32>,
     statement: Option<String>,
     statement_salt_sealed: Option<Vec<u8>>,
-    timeout_s: i32,
+    timeout_s: Option<i32>,
     output_cap_bytes: i32,
     created_ms: i64,
     expires_ms: i64,
@@ -972,7 +996,27 @@ fn read_signature(row: &OfferRow, keys: &SealingKeys) -> Result<Option<JobSignat
     Ok(Some(JobSignature { statement, salt }))
 }
 
-fn assemble_offer(row: OfferRow, keys: &SealingKeys) -> Result<Option<ClaimedOffer>, Error> {
+/// The offer of a job that installs updates by name (`PR-230`).
+fn install_offer(job_id: Id, created_ms: i64, expires_ms: i64, updates_json: &str) -> Result<InstallOffer, Error> {
+    let (created_ms, expires_ms) = (convert::unsigned(created_ms)?, convert::unsigned(expires_ms)?);
+    Ok(InstallOffer { job_id, created_ms, expires_ms, updates: read_names(updates_json)? })
+}
+
+pub(crate) fn read_names(text: &str) -> Result<Vec<UpdateIdentity>, Error> {
+    stored::read_names(text).map_err(|_| Error::new(ErrorKind::Invalid, "stored names of updates are not valid"))
+}
+
+fn read_answers(text: &str) -> Result<Vec<InstallAnswer>, Error> {
+    stored::read_answers(text).map_err(|_| Error::new(ErrorKind::Invalid, "stored answers of an install are not valid"))
+}
+
+fn assemble_offer(mut row: OfferRow, keys: &SealingKeys) -> Result<Option<ClaimedOffer>, Error> {
+    // The database lets no script be without these (`MT-195`).
+    let (Some(interpreter), Some(body), Some(body_sha256), Some(timeout_s)) =
+        (row.interpreter.take(), row.body.take(), row.body_sha256.take(), row.timeout_s)
+    else {
+        return Err(Error::new(ErrorKind::Invalid, "a stored job has no script"));
+    };
     let mut env = parse_env_json(&row.env_json)?;
     let Ok(signature) = read_signature(&row, keys) else {
         return Ok(None);
@@ -1000,16 +1044,16 @@ fn assemble_offer(row: OfferRow, keys: &SealingKeys) -> Result<Option<ClaimedOff
     }
 
     let script = Script {
-        interpreter: parse_interpreter(&row.interpreter)?,
-        body: row.body,
-        body_sha256: Sha256Hex(bytes32_req(row.body_sha256, "a stored body_sha256 is not 32 bytes")?),
+        interpreter: parse_interpreter(&interpreter)?,
+        body,
+        body_sha256: Sha256Hex(bytes32_req(body_sha256, "a stored body_sha256 is not 32 bytes")?),
         args: parse_args_json(&row.args_json)?,
         env,
         stdin: row.stdin.map(Bytes),
         secret_env: row.secret_env,
     };
     let timeout_s =
-        u32::try_from(row.timeout_s).map_err(|_| Error::new(ErrorKind::Invalid, "a stored timeout is negative"))?;
+        u32::try_from(timeout_s).map_err(|_| Error::new(ErrorKind::Invalid, "a stored timeout is negative"))?;
     let output_cap_bytes = convert::unsigned(i64::from(row.output_cap_bytes))?;
     let offer = FullOffer {
         job_id: row.id.clone(),
@@ -1136,6 +1180,7 @@ impl TenantTx {
         self.held.take(Place::Job, job_uuid, Hold::Exclusive)?;
         let row = sqlx::query!(
             r#"SELECT state, body_sha256,
+                      updates::text AS updates_json,
                       args::text AS "args_json!",
                       env::text AS "env_json!",
                       secret_env,
@@ -1161,7 +1206,8 @@ impl TenantTx {
         row.map(|r| {
             Ok(LockedJobRow {
                 state: JobState::parse(&r.state)?,
-                body_sha256: bytes32_req(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
+                updates: r.updates_json.as_deref().map(read_names).transpose()?,
+                body_sha256: bytes32(r.body_sha256, "a stored body_sha256 is not 32 bytes")?,
                 args_json: r.args_json,
                 env_json: r.env_json,
                 secret_env: r.secret_env,
@@ -1446,14 +1492,32 @@ impl TenantTx {
         now_ms: u64,
         keys: &SealingKeys,
     ) -> Result<ClaimedJobs, Error> {
+        self.claim_jobs_for(device, limit, now_ms, keys, false).await
+    }
+
+    /// [`TenantTx::claim_queued_jobs`], with the requests to install updates too if the connection `takes_installs`. One for
+    /// an agent that does not stays `queued`, and so does one while another holds a place: a device carries them out one at a
+    /// time, and scripts would find no place beside several that wait (`MT-196`).
+    ///
+    /// # Errors
+    ///
+    /// As [`TenantTx::claim_queued_jobs`].
+    pub async fn claim_jobs_for(
+        &mut self,
+        device: &Id,
+        limit: u32,
+        now_ms: u64,
+        keys: &SealingKeys,
+        takes_installs: bool,
+    ) -> Result<ClaimedJobs, Error> {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
         let device_uuid = convert::uuid(device)?;
         self.held.check_batch(Place::Job)?;
         if limit == 0 {
-            return Ok(ClaimedJobs { claimed: Vec::new(), unreadable: Vec::new() });
+            return Ok(ClaimedJobs { claimed: Vec::new(), installs: Vec::new(), unreadable: Vec::new() });
         }
         if !self.lock_active_unremoved_device(device_uuid).await? {
-            return Ok(ClaimedJobs { claimed: Vec::new(), unreadable: Vec::new() });
+            return Ok(ClaimedJobs { claimed: Vec::new(), installs: Vec::new(), unreadable: Vec::new() });
         }
 
         let occupied = sqlx::query_scalar!(
@@ -1469,7 +1533,7 @@ impl TenantTx {
         let occupied = u32::try_from(occupied).unwrap_or(DEVICE_MAX_ACTIVE_JOBS);
         let target = DEVICE_MAX_ACTIVE_JOBS.saturating_sub(occupied).min(limit);
         if target == 0 {
-            return Ok(ClaimedJobs { claimed: Vec::new(), unreadable: Vec::new() });
+            return Ok(ClaimedJobs { claimed: Vec::new(), installs: Vec::new(), unreadable: Vec::new() });
         }
 
         self.held.take_batch(Place::Job, Hold::Exclusive)?;
@@ -1478,6 +1542,7 @@ impl TenantTx {
         let signed_only = self.signed_script_mode().await?;
 
         let mut claimed_offers: Vec<(i64, Uuid, ClaimedOffer)> = Vec::new();
+        let mut installs: Vec<InstallOffer> = Vec::new();
         let mut unreadable: Vec<Id> = Vec::new();
         let mut skip_ids: Vec<Uuid> = Vec::new();
 
@@ -1486,7 +1551,8 @@ impl TenantTx {
         // slots so an unreadable job never starves eligible jobs behind it.
         const MAX_PASSES: usize = 64;
         for _ in 0..MAX_PASSES {
-            let remaining = target.saturating_sub(u32::try_from(claimed_offers.len()).unwrap_or(target));
+            let taken = claimed_offers.len().saturating_add(installs.len());
+            let remaining = target.saturating_sub(u32::try_from(taken).unwrap_or(target));
             if remaining == 0 {
                 break;
             }
@@ -1500,7 +1566,24 @@ impl TenantTx {
                          AND q.cancelled_at IS NULL
                          AND q.expires_at > 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
                          AND NOT (q.id = ANY($5))
-                         AND (q.statement IS NOT NULL OR NOT $6::boolean)
+                         AND CASE q.kind
+                                 WHEN 'install_updates' THEN $7::boolean AND NOT EXISTS (
+                                     SELECT 1
+                                     FROM app.jobs AS o
+                                     WHERE o.tenant_id = $1
+                                       AND o.device_id = $2
+                                       AND o.kind = 'install_updates'
+                                       AND CASE o.state
+                                               WHEN 'queued' THEN
+                                                   o.cancelled_at IS NULL
+                                                   AND o.expires_at
+                                                       > 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
+                                                   AND (o.created_at, o.id) < (q.created_at, q.id)
+                                               ELSE o.state IN ('sent', 'acknowledged', 'granted', 'running')
+                                           END
+                                 )
+                                 ELSE q.statement IS NOT NULL OR NOT $6::boolean
+                             END
                        ORDER BY q.created_at, q.id
                        LIMIT $3
                        FOR NO KEY UPDATE SKIP LOCKED
@@ -1511,6 +1594,7 @@ impl TenantTx {
                    FROM claimed
                    WHERE j.tenant_id = $1 AND j.id = claimed.id
                    RETURNING j.id,
+                             j.updates::text AS updates_json,
                              j.interpreter,
                              j.body,
                              j.body_sha256,
@@ -1533,6 +1617,7 @@ impl TenantTx {
                 now,
                 &skip_ids,
                 signed_only,
+                takes_installs,
             )
             .fetch_all(&mut *self.tx)
             .await?;
@@ -1544,6 +1629,10 @@ impl TenantTx {
             let mut reverted_any = false;
             for row in rows {
                 let job_id = convert::id(row.id);
+                if let Some(updates) = &row.updates_json {
+                    installs.push(install_offer(job_id, row.created_ms, row.expires_ms, updates)?);
+                    continue;
+                }
                 let assembled = assemble_offer(
                     OfferRow {
                         id: job_id.clone(),
@@ -1591,7 +1680,9 @@ impl TenantTx {
         }
 
         claimed_offers.sort_by_key(|(created_us, id, _)| (*created_us, *id));
-        Ok(ClaimedJobs { claimed: claimed_offers.into_iter().map(|(_, _, offer)| offer).collect(), unreadable })
+        let claimed = claimed_offers.into_iter().map(|(_, _, offer)| offer).collect();
+        installs.sort_by(|a, b| (a.created_ms, &a.job_id).cmp(&(b.created_ms, &b.job_id)));
+        Ok(ClaimedJobs { claimed, installs, unreadable })
     }
 
     /// Records a deduplicated high-severity `job_secret_unreadable` alert for a job whose sealed secret
@@ -1800,13 +1891,13 @@ impl TenantTx {
                      AND j.cancelled_at IS NULL
                      AND j.expires_at > 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
                      AND j.device_id = ANY($3)
-                     AND (
-                         j.statement IS NOT NULL
-                         OR EXISTS (
-                             SELECT 1 FROM app.tenant_settings AS s
-                             WHERE s.tenant_id = $1 AND NOT s.signed_script_mode
-                         )
-                     )
+                     AND CASE j.kind
+                             WHEN 'install_updates' THEN d.agent_installs
+                             ELSE j.statement IS NOT NULL OR EXISTS (
+                                 SELECT 1 FROM app.tenant_settings AS s
+                                 WHERE s.tenant_id = $1 AND NOT s.signed_script_mode
+                             )
+                         END
                ) AS q
                WHERE (
                    SELECT count(*)
@@ -1842,7 +1933,7 @@ impl TenantTx {
     ) -> Result<ReconnectWork, Error> {
         let device_uuid = convert::uuid(device)?;
         let rows = sqlx::query!(
-            r#"SELECT id, state, interpreter, body, body_sha256,
+            r#"SELECT id, state, updates::text AS updates_json, interpreter, body, body_sha256,
                       args::text AS "args_json!",
                       env::text AS "env_json!",
                       stdin, secret_env, secret_env_sealed, secret_key_version, statement, statement_salt_sealed,
@@ -1874,6 +1965,7 @@ impl TenantTx {
         let mut owed_cancels = Vec::new();
         let mut reminders = Vec::new();
         let mut sent_offers = Vec::new();
+        let mut sent_installs = Vec::new();
         let mut unreadable_sent = Vec::new();
 
         for row in rows {
@@ -1887,7 +1979,8 @@ impl TenantTx {
                 owed_cancels.push(job_id.clone());
             }
             // `MT-166`, item 5: it is not offered again, and must not hold a place on the device until its end.
-            let not_offered = state == JobState::Sent && row.signed_only && row.statement.is_none();
+            let is_script = row.updates_json.is_none();
+            let not_offered = state == JobState::Sent && is_script && row.signed_only && row.statement.is_none();
             if matches!(state, JobState::Acknowledged | JobState::Granted | JobState::Running)
                 || cancel_owed
                 || row.restore_reconcile_needed
@@ -1896,6 +1989,10 @@ impl TenantTx {
                 reminders.push(Reminder { job_id: job_id.clone(), expires_ms, received });
             }
             if state == JobState::Sent && !not_offered && !row.cancelled && !expired_at(expires_ms, now_ms) {
+                if let Some(updates) = &row.updates_json {
+                    sent_installs.push(install_offer(job_id, row.created_ms, row.expires_ms, updates)?);
+                    continue;
+                }
                 match assemble_offer(
                     OfferRow {
                         id: job_id.clone(),
@@ -1923,7 +2020,7 @@ impl TenantTx {
             }
         }
 
-        Ok(ReconnectWork { owed_cancels, reminders, sent_offers, unreadable_sent })
+        Ok(ReconnectWork { owed_cancels, reminders, sent_offers, sent_installs, unreadable_sent })
     }
 
     /// Records a `job.ack` from `device` under `(Tenant Shared, Device Exclusive, Job Exclusive)`
@@ -2325,7 +2422,13 @@ impl TenantTx {
                 || row.result_received_ms.is_some(),
         };
 
-        match judge_start(&facts, &request.nonce, now_ms) {
+        let verdict = judge_start(&facts, &request.nonce, now_ms);
+        // `WU-145`, `MT-197`, item 5: also before a grant is repeated, as long as nothing says that the job started.
+        let would_start = matches!(verdict, StartVerdict::Grant | StartVerdict::GrantAgain);
+        if would_start && row.updates.is_some() && !self.has_confirmed_its_policy(device_uuid).await? {
+            return Ok(StartGrantOutcome::NotReady);
+        }
+        match verdict {
             StartVerdict::Grant => {
                 let nonce_hash = request.nonce.sha256();
                 let now = convert::ms(now_ms)?;
@@ -2574,6 +2677,15 @@ impl TenantTx {
             return Ok(JobResultOutcome::IgnoredNotEligible { state: row.state });
         }
 
+        // PR-232, item 2: answers count only for a job that has just these names.
+        let named = |answers: &[InstallAnswer]| {
+            row.updates.as_ref().is_some_and(|names| answers.iter().map(|answer| &answer.update).eq(names))
+        };
+        let answers = result.updates.as_deref().filter(|answers| named(answers));
+        let updates_mismatch = result.updates.is_some() && answers.is_none();
+        let answers_json = answers.map(stored::write_answers).transpose();
+        let answers_json = answers_json.map_err(|_| Error::new(ErrorKind::Invalid, "job.result breaks PR-232"))?;
+
         // PR-129: compute the server's own hash over all stored chunks in offset order.
         let chunks = sqlx::query!(
             "SELECT offset_bytes, data
@@ -2638,6 +2750,7 @@ impl TenantTx {
                  output_mismatch = $10,
                  check_reason = $11,
                  check_detail = $12,
+                 update_results = $13::text::jsonb,
                  result_received_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
                  secret_env_sealed = NULL,
                  secret_key_version = NULL,
@@ -2660,28 +2773,38 @@ impl TenantTx {
             output_mismatch,
             check.map(|check| check.reason.as_str()),
             check.and_then(|check| check.detail.as_deref()),
+            answers_json,
         )
         .execute(&mut *self.tx)
         .await?;
 
         // Build D-15 / PR-129 / PR-144 item 5 / TM-50 audit entry: public parameters and secret_env NAMES
         // only (never a secret value or hash of one), server-computed output_sha256, and any correction flags.
-        let args_val = parse_args_json_value(&row.args_json)?;
-        let env_val = json::parse(row.env_json.as_bytes(), 524_288)
-            .map_err(|_| Error::new(ErrorKind::Invalid, "stored job env is not valid JSON"))?;
         let mut detail = BTreeMap::from([
-            ("args".to_owned(), args_val),
-            ("body_sha256".to_owned(), Value::Str(hex_encode(&row.body_sha256))),
             ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
-            ("env".to_owned(), env_val),
             ("exit_code".to_owned(), result.exit_code.map_or(Value::Null, Value::Int)),
             ("output_bytes".to_owned(), Value::Int(convert::ms(stored_output_bytes)?)),
             ("output_kept_bytes".to_owned(), Value::Int(convert::ms(stored_kept_bytes)?)),
             ("output_mismatch".to_owned(), Value::Bool(output_mismatch)),
             ("output_sha256".to_owned(), Value::Str(hex_encode(&server_output_sha256))),
-            ("secret_env".to_owned(), Value::Array(row.secret_env.iter().cloned().map(Value::Str).collect())),
             ("state".to_owned(), Value::Str(new_state.as_str().to_owned())),
         ]);
+        if let Some(names) = &row.updates {
+            detail.insert("kind".to_owned(), Value::Str("install_updates".to_owned()));
+            detail.insert("updates".to_owned(), answers.map_or_else(|| names_value(names), answers_value));
+        } else {
+            let env_val = json::parse(row.env_json.as_bytes(), 524_288)
+                .map_err(|_| Error::new(ErrorKind::Invalid, "stored job env is not valid JSON"))?;
+            let hash = row.body_sha256.map_or(Value::Null, |hash| Value::Str(hex_encode(&hash)));
+            detail.insert("args".to_owned(), parse_args_json_value(&row.args_json)?);
+            detail.insert("body_sha256".to_owned(), hash);
+            detail.insert("env".to_owned(), env_val);
+            let secret_env = row.secret_env.iter().cloned().map(Value::Str).collect();
+            detail.insert("secret_env".to_owned(), Value::Array(secret_env));
+        }
+        if updates_mismatch {
+            detail.insert("updates_mismatch".to_owned(), Value::Bool(true));
+        }
         if let Some(check) = check {
             note_check(&mut detail, check);
         }
@@ -3250,7 +3373,8 @@ impl TenantTx {
         let row = sqlx::query_as!(
             JobRecordRow,
             r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
-                      request_id, rule_id, state, interpreter, body_sha256, secret_env,
+                      request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,
+                              interpreter, body_sha256, secret_env,
                       secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                       secret_key_version,
                       timeout_s, output_cap_bytes,
@@ -3293,7 +3417,8 @@ impl TenantTx {
         let rows = sqlx::query_as!(
             JobRecordRow,
             r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
-                      request_id, rule_id, state, interpreter, body_sha256, secret_env,
+                      request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,
+                              interpreter, body_sha256, secret_env,
                       secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                       secret_key_version,
                       timeout_s, output_cap_bytes,
@@ -3344,7 +3469,8 @@ impl TenantTx {
                 sqlx::query_as!(
                     JobRecordRow,
                     r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
-                              request_id, rule_id, state, interpreter, body_sha256, secret_env,
+                              request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,
+                              interpreter, body_sha256, secret_env,
                               secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                               secret_key_version,
                               timeout_s, output_cap_bytes,
@@ -3392,7 +3518,8 @@ impl TenantTx {
                 sqlx::query_as!(
                     JobRecordRow,
                     r#"SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,
-                              request_id, rule_id, state, interpreter, body_sha256, secret_env,
+                              request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,
+                              interpreter, body_sha256, secret_env,
                               secret_env_sealed IS NOT NULL AS "has_sealed_secret!",
                               secret_key_version,
                               timeout_s, output_cap_bytes,

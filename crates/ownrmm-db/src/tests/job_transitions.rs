@@ -236,6 +236,7 @@ fn mt_42_mt_93_mt_95_pr_145_racing_claims_enforce_four_total_slots_and_no_key_up
                     output_kept_bytes: 1,
                     output_sha256: Sha256Hex::of(b"a"),
                     check: None,
+                    updates: None,
                 },
                 T0 + 4_000
             )
@@ -563,6 +564,7 @@ fn pr_139_pr_155_pr_83_every_transition_duplicate_ack_journal_change_and_ungrant
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
                     check: None,
+                    updates: None,
                 },
                 T0 + 26,
             )
@@ -690,6 +692,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
                     check: None,
+                    updates: None,
                 },
                 T0 + 102
             )
@@ -796,6 +799,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
                     check: None,
+                    updates: None,
                 },
                 T0 + 225
             )
@@ -823,6 +827,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
                     check: None,
+                    updates: None,
                 },
                 T0 + 230
             )
@@ -915,6 +920,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
                     check: None,
+                    updates: None,
                 },
                 rec4_exp + 51
             )
@@ -986,6 +992,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
                     check: None,
+                    updates: None,
                 },
                 T0 + 320
             )
@@ -1178,6 +1185,7 @@ fn tm_50_pr_144_pr_148_secret_custody_erasure_unreadable_secret_and_failed_audit
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
                     check: None,
+                    updates: None,
                 },
                 T0 + 325
             )
@@ -1352,6 +1360,7 @@ fn pr_148_q_56_restored_server_quarantines_every_unfinished_job_and_reconciles_b
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
                     check: None,
+                    updates: None,
                 },
                 T0 + 1_020
             )
@@ -1515,6 +1524,7 @@ fn pr_86_pr_87_pr_129_output_chunks_monotonic_cap_and_server_computed_hash() {
                     output_kept_bytes: 12,
                     output_sha256: Sha256Hex(expected_hash),
                     check: None,
+                    updates: None,
                 },
                 now + 7
             )
@@ -1580,6 +1590,7 @@ fn pr_86_pr_87_pr_129_output_chunks_monotonic_cap_and_server_computed_hash() {
                     output_kept_bytes: 3,
                     output_sha256: Sha256Hex(bogus_hash),
                     check: None,
+                    updates: None,
                 },
                 now + 10
             )
@@ -2073,6 +2084,7 @@ fn review_edge_cases_restore_cancel_race_reconnect_order_late_correction_and_aud
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
                     check: None,
+                    updates: None,
                 },
                 T0 + 6,
             )
@@ -2237,6 +2249,7 @@ fn review_edge_cases_restore_cancel_race_reconnect_order_late_correction_and_aud
                     output_kept_bytes: 50,
                     output_sha256: Sha256Hex::of(b"spool was cleared before restore"),
                     check: None,
+                    updates: None,
                 },
                 T0 + 70,
             )
@@ -2310,6 +2323,7 @@ fn review_edge_cases_restore_cancel_race_reconnect_order_late_correction_and_aud
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
                     check: None,
+                    updates: None,
                 },
                 T0 + 94,
             )

@@ -23,6 +23,7 @@ mod deliveries;
 mod devices;
 mod enrollment;
 mod error;
+mod install_jobs;
 mod inventory;
 mod jobs;
 mod library;
@@ -91,6 +92,7 @@ pub use enrollment::{
     EnrollmentTokenRecord, LockedEnrollmentToken, NewEnrollmentToken, RevokedEnrollmentToken,
 };
 pub use error::{Error, ErrorKind};
+pub use install_jobs::{BegunOutcome, NewInstallJob, names_value};
 pub use inventory::{
     CommitInventoryInput, CommitInventoryOutcome, DeviceInventoryHeader, INVENTORY_HISTORY_PAGE,
     INVENTORY_HISTORY_PER_SECTION, InventoryHistoryRow, SOFTWARE_SEARCH_PAGE, SectionCheck, SoftwareSearchFilter,

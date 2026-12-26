@@ -241,7 +241,7 @@ fn mt_168_a_one_off_script_arrives_whole() {
                     kinds.push("signed");
                     signed.offer
                 }
-                JobOffer::Reminder(_) => panic!("a reminder"),
+                other => panic!("neither: {other:?}"),
             };
             let script = offer.script;
             assert_eq!((script.body.as_str(), script.args.as_slice()), ("cat; echo \"$2\"", view.args.as_slice()));

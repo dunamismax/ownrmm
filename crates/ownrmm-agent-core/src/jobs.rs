@@ -18,6 +18,7 @@ use std::fmt;
 
 use ownrmm_proto::channel::{AgentFrame, ErrorFrame};
 use ownrmm_proto::encoding::{Bytes, FixedBytes, Id, Sha256Hex};
+use ownrmm_proto::install::{InstallAnswer, InstallOffer};
 use ownrmm_proto::intent::{Over, Refusal, Started, TrustRefusal, WALL_CLOCK_MS, Withdrawn, WithdrawnRule};
 use ownrmm_proto::job::{
     AckReason, AgentJobState, CheckRefusal, FullOffer, JobAck, JobOutput, JobResult, JobStatus, StartGrant, StartNonce,
@@ -29,10 +30,12 @@ use sha2::{Digest, Sha256};
 
 use crate::agent::{JobFlushState, JobOfferHandler, JobSessionCtx};
 use crate::journal::{
-    JournalEntry, KeptJob, KeptSignature, came_unsigned, delete_params_file, delete_script_file, job_script_path,
-    read_and_verify_job_inputs, read_takes_back, sweep_orphan_job_files,
+    JournalEntry, KeptJob, KeptSignature, MAX_RESULT_RECORD_BYTES, came_unsigned, delete_params_file,
+    delete_script_file, job_script_path, read_and_verify_job_inputs, read_install_names, read_takes_back,
+    sweep_orphan_job_files,
 };
 use crate::os::{AgentDriver, LogEvent, ProcessError, ProcessExit, ProcessHandle, ProcessSpec};
+use crate::patch::InstallRequest;
 use crate::store::{
     AgentStore, MIN_RESULT_RESERVATION_BYTES, SpooledOutputChunk, StoreError, read_raw_output_spool,
     write_live_output_spool,
@@ -65,6 +68,8 @@ struct StartAttempt {
     started: Option<Started>,
     /// It met a refusal that can pass, and has no running place until it asks again (`SI-68`).
     parked: bool,
+    /// It is a request to install updates, and no script (`WU-144`).
+    for_install: bool,
 }
 
 impl fmt::Debug for StartAttempt {
@@ -186,6 +191,7 @@ impl RunningProcess {
             output_kept_bytes: self.output_kept_bytes,
             output_sha256: Sha256Hex(digest),
             check: None,
+            updates: None,
         }
     }
 
@@ -196,6 +202,16 @@ impl RunningProcess {
 
 /// How long a job that has asked for its start keeps its place without a connection (`WU-39`). Most breaks are shorter.
 const PLACE_KEPT_OFFLINE_MS: u64 = 15 * 60_000;
+
+/// A request to install updates that the agent has taken up (`PR-231`). The update engine carries it out.
+#[derive(Debug)]
+struct RunningInstall {
+    request: InstallRequest,
+    started_ms: u64,
+    status_sent: bool,
+    /// When its end is tried again, if it could not be written anywhere.
+    end_again_mono_ms: u64,
+}
 
 /// How long an end that could not be written into the ledger waits until it is tried again (`SI-71`, item 2).
 const END_AGAIN_MS: u64 = 30_000;
@@ -211,11 +227,17 @@ pub struct JobEngine {
     attempts: BTreeMap<Id, StartAttempt>,
     /// Currently running contained child processes.
     running: BTreeMap<Id, RunningProcess>,
+    /// The request to install updates that runs. One at a time (`WU-144`).
+    install: Option<RunningInstall>,
+    /// Whether this agent installs updates by name (`PR-230`).
+    takes_installs: bool,
     /// Final unacknowledged journal results that were not in `results.spool` and have already been sent on
     /// the current connection (cleared on session end so they retry on reconnect).
     unspooled_sent: BTreeSet<Id>,
     /// An update is being installed: nothing new starts (`WU-39`).
     held: bool,
+    /// The same for requests to install updates, also while the agent's own update is not over (`UP-19`).
+    held_installs: bool,
     /// Since when there has been no connection, and whether that is long enough for a job that has asked for its start to
     /// give its place up to an update (`WU-39`).
     offline_since_ms: Option<u64>,
@@ -238,10 +260,10 @@ impl JobEngine {
         Self::default()
     }
 
-    /// Number of currently running child processes (`PR-60`).
+    /// Number of currently running jobs (`PR-60`).
     #[must_use]
     pub fn running_count(&self) -> u32 {
-        u32::try_from(self.running.len()).unwrap_or(u32::MAX)
+        u32::try_from(self.running.len().saturating_add(usize::from(self.install.is_some()))).unwrap_or(u32::MAX)
     }
 
     /// Number of unspent in-memory start attempts currently holding a running place (`PR-76`, `PR-153`).
@@ -262,9 +284,23 @@ impl JobEngine {
         self.running.contains_key(job_id)
     }
 
+    /// Whether the job was started and has not ended: it has a process, or its updates are being installed.
+    fn is_live(&self, job_id: &Id) -> bool {
+        self.running.contains_key(job_id)
+            || self.install.as_ref().is_some_and(|install| install.request.job_id == *job_id)
+    }
+
+    /// Whether a script has a process, or has asked for its start and may get it (`WU-39`). A request to install updates is
+    /// none (`WU-144`).
+    fn has_script_at_work(&self) -> bool {
+        let may_start = |attempt: &StartAttempt| !attempt.spent && !attempt.parked && !attempt.for_install;
+        !self.running.is_empty() || (!self.cut_off && self.attempts.values().any(may_start))
+    }
+
     /// Total running places occupied (`running` processes + unspent `StartAttempt`s, `PR-76`, `PR-153`).
     fn running_places_used(&self) -> usize {
-        self.running.len().saturating_add(self.active_attempt_count())
+        let installs = usize::from(self.install.is_some());
+        self.running.len().saturating_add(installs).saturating_add(self.active_attempt_count())
     }
 
     /// Runs `PR-153` item 4's exact start-grant verification check.
@@ -356,6 +392,7 @@ impl JobEngine {
                 output_kept_bytes,
                 output_sha256,
                 check: None,
+                updates: None,
             };
 
             match store.journal_mut().mark_final(storage, result.clone(), rng) {
@@ -473,6 +510,8 @@ impl JobEngine {
         // `SI-86`: a start that has recorded its run of a rule is not counted twice.
         let counted = attempt.and_then(|attempt| attempt.started).is_some_and(|started| started.is_of_rule());
         // Whatever the outcome: what was kept may be unreadable only now, or say nothing because the PC joined later.
+        // A request to install updates has no statement and nothing in the ledger (`WU-140`).
+        let is_install = store.journal().get(job_id).is_some_and(JournalEntry::is_install);
         let takes_back = read_takes_back(storage, job_id).or_else(|| {
             let entry = store.journal().get(job_id)?;
             // No signature that a PC accepts is dated later (`SI-25`).
@@ -483,7 +522,7 @@ impl JobEngine {
                 expires_ms: entry.expires_ms,
             }))
         });
-        if let Some(over) = takes_back.filter(|_| !counted)
+        if let Some(over) = takes_back.filter(|_| !counted && !is_install)
             && trust.over(&over, driver).is_err()
         {
             self.ending.insert(job_id.clone(), (final_state, check));
@@ -505,6 +544,7 @@ impl JobEngine {
             output_kept_bytes: 0,
             output_sha256: Sha256Hex::of(b""),
             check,
+            updates: None,
         };
 
         if let Err(StoreError::Storage(se)) = store.journal_mut().mark_final(storage, result.clone(), rng) {
@@ -716,7 +756,7 @@ impl JobEngine {
             .values()
             .filter(|e| {
                 !e.state.is_final()
-                    && !self.running.contains_key(&e.job_id)
+                    && !self.is_live(&e.job_id)
                     && !self.ending.contains_key(&e.job_id)
                     && expired_at(e.expires_ms, server_now_ms)
             })
@@ -766,11 +806,13 @@ impl JobEngine {
         }
 
         // `SI-68`: with no list, no time or no record nothing can be judged, and nothing is asked for. The jobs wait.
-        if ctx.with_own(|trust, own, driver, time| trust.can_judge(own, driver, time)).is_err() {
-            for attempt in self.attempts.values_mut().filter(|attempt| attempt.binding.is_none()) {
+        // That is about scripts, and no request to install updates waits for it (`WU-140`).
+        let may_judge = ctx.with_own(|trust, own, driver, time| trust.can_judge(own, driver, time)).is_ok();
+        if !may_judge {
+            let of_scripts = |attempt: &&mut StartAttempt| attempt.binding.is_none() && !attempt.for_install;
+            for attempt in self.attempts.values_mut().filter(of_scripts) {
                 attempt.parked = true;
             }
-            return Ok(());
         }
 
         // PR-76, PR-140: respect effective `jobs_running` ceiling for both resumed attempts and new attempts.
@@ -778,15 +820,16 @@ impl JobEngine {
 
         // 3. Re-ask for any existing unbound unspent attempt (`PR-153` item 5: same nonce, at most once in
         //    30 s on one connection, immediately on a fresh connection, only while it could start at once).
+        let is_due = |a: &StartAttempt| !a.spent && a.binding.is_none() && (may_judge || a.for_install);
         let existing_unbound: Vec<Id> =
-            self.attempts.iter().filter(|(_, a)| !a.spent && a.binding.is_none()).map(|(id, _)| id.clone()).collect();
+            self.attempts.iter().filter(|(_, a)| is_due(a)).map(|(id, _)| id.clone()).collect();
 
         for job_id in existing_unbound {
             let Some(entry) = ctx.store.journal().get(&job_id).cloned() else {
                 self.attempts.remove(&job_id);
                 continue;
             };
-            if entry.state.is_final() || self.running.contains_key(&job_id) {
+            if entry.state.is_final() || self.is_live(&job_id) {
                 self.attempts.remove(&job_id);
                 continue;
             }
@@ -798,7 +841,8 @@ impl JobEngine {
             // PR-153 item 5: check capacity with this attempt's own running place counted as free.
             let other_bound =
                 self.attempts.iter().filter(|(id, a)| *id != &job_id && !a.spent && a.binding.is_some()).count();
-            if self.running.len().saturating_add(other_bound) >= max_running {
+            let started = self.running.len().saturating_add(usize::from(self.install.is_some()));
+            if started.saturating_add(other_bound) >= max_running {
                 continue;
             }
 
@@ -838,10 +882,10 @@ impl JobEngine {
                 break;
             }
             let job_id = entry.job_id.clone();
-            if self.attempts.contains_key(&job_id)
-                || self.running.contains_key(&job_id)
-                || self.ending.contains_key(&job_id)
-            {
+            if !may_judge && !entry.is_install() {
+                continue;
+            }
+            if self.attempts.contains_key(&job_id) || self.is_live(&job_id) || self.ending.contains_key(&job_id) {
                 continue;
             }
             if expired_at(entry.expires_ms, server_now_ms) {
@@ -872,6 +916,7 @@ impl JobEngine {
                     last_request: Some((ctx.connection_id, mono_now)),
                     started: None,
                     parked: false,
+                    for_install: entry.is_install(),
                 },
             );
         }
@@ -882,6 +927,19 @@ impl JobEngine {
     /// Whether a start may be asked for this waiting job (`PR-144`, item 4; `SI-68`): its files are there, and in
     /// signed-script mode it is judged. A job that never can start ends here.
     fn may_ask(&mut self, ctx: &mut JobSessionCtx<'_>, entry: &JournalEntry) -> Result<bool, TransportError> {
+        if entry.is_install() {
+            // `PR-231`, item 5: a build without the feature ends what another one has accepted.
+            if !self.takes_installs || read_install_names(ctx.driver.storage(), entry).is_err() {
+                self.finish_unstarted_online(ctx, &entry.job_id, AgentJobState::FailedToStart, None)?;
+                return Ok(false);
+            }
+            if self.held_installs {
+                return Ok(false);
+            }
+            // One at a time (`WU-144`).
+            let other = self.attempts.iter().any(|(id, attempt)| attempt.for_install && *id != entry.job_id);
+            return Ok(!other && self.install.is_none());
+        }
         if self.judge_again.get(&entry.job_id).is_some_and(|again_ms| ctx.driver.mono_clock().now_ms() < *again_ms) {
             return Ok(false);
         }
@@ -938,6 +996,166 @@ impl JobEngine {
             timeout_s: job.timeout_s,
             output_cap_bytes,
         })
+    }
+
+    /// Takes a request to install updates up (`PR-231`, item 1): the journal says `running` first, and the nonce is used up
+    /// before anything is done, as for a script.
+    fn start_install(
+        &mut self,
+        ctx: &mut JobSessionCtx<'_>,
+        grant: &StartGrant,
+        re: Option<u64>,
+        entry: &JournalEntry,
+    ) -> Result<(), TransportError> {
+        if self.install.is_some() {
+            self.unbind(&grant.job_id);
+            return Ok(());
+        }
+        let updates = match read_install_names(ctx.driver.storage(), entry) {
+            Ok(updates) if self.takes_installs => updates,
+            _ => return self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::FailedToStart, None),
+        };
+        if !self.journal_says_running(ctx, &grant.job_id) || !self.is_still_granted(ctx, grant, re, entry)? {
+            return Ok(());
+        }
+        let _ = self.attempts.remove(&grant.job_id);
+        delete_script_file(ctx.driver.storage(), &grant.job_id);
+        let request =
+            InstallRequest { job_id: grant.job_id.clone(), updates, expires_ms: entry.expires_ms, cancelled: false };
+        let started_ms = ctx.driver.wall_clock().unix_ms().min(MAX_JSON_U64);
+        self.install = Some(RunningInstall { request, started_ms, status_sent: false, end_again_mono_ms: 0 });
+        self.send_install_status(ctx)
+    }
+
+    /// Writes `running` into the journal, durably (`PR-141`). Without that nothing starts, and the attempt asks again.
+    fn journal_says_running(&mut self, ctx: &mut JobSessionCtx<'_>, job_id: &Id) -> bool {
+        let written = ctx.store.journal_mut().mark_running(ctx.driver.storage(), job_id, ctx.driver.rng());
+        if let Err(StoreError::Storage(error)) = &written {
+            ctx.driver.log().record(LogEvent::StoreFailure { area: "journal", error: *error });
+        }
+        if written.is_err() {
+            self.unbind(job_id);
+        }
+        written.is_ok()
+    }
+
+    /// `PR-153`, item 4, the second check, right after the journal was written. If it fails the job starts nothing: it is
+    /// over, or its attempt asks again.
+    fn is_still_granted(
+        &mut self,
+        ctx: &mut JobSessionCtx<'_>,
+        grant: &StartGrant,
+        re: Option<u64>,
+        entry: &JournalEntry,
+    ) -> Result<bool, TransportError> {
+        let mono_ms = ctx.driver.mono_clock().now_ms();
+        let _ = ctx.poll_resume(mono_ms);
+        let server_now_ms = ctx.server_now_ms(mono_ms);
+        let alive = ctx.is_connection_alive(mono_ms);
+        let attempt = self.attempts.get(&grant.job_id);
+        let (connection_id, expires_ms) = (ctx.connection_id, entry.expires_ms);
+        if Self::check_start_grant(attempt, grant, re, connection_id, alive, mono_ms, server_now_ms, expires_ms) {
+            return Ok(true);
+        }
+        if server_now_ms.is_some_and(|now| expired_at(expires_ms, now)) {
+            self.finish_unstarted_online(ctx, &grant.job_id, AgentJobState::Expired, None)?;
+        } else {
+            self.unbind(&grant.job_id);
+        }
+        Ok(false)
+    }
+
+    /// Says that the request runs, once (`PR-79`).
+    fn send_install_status(&mut self, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        let Some(install) = self.install.as_mut().filter(|install| !install.status_sent) else { return Ok(()) };
+        let (job_id, started_ms) = (install.request.job_id.clone(), install.started_ms);
+        let _ = ctx
+            .send_frame(None, AgentFrame::JobStatus(JobStatus { job_id, state: AgentJobState::Running, started_ms }))?;
+        install.status_sent = true;
+        Ok(())
+    }
+
+    /// Ends the request that runs.
+    fn end_install(
+        &mut self,
+        state: AgentJobState,
+        answers: Option<Vec<InstallAnswer>>,
+        driver: &dyn AgentDriver,
+        store: &mut AgentStore,
+    ) {
+        let now = driver.mono_clock().now_ms();
+        let Some(mut install) = self.install.take() else { return };
+        if now < install.end_again_mono_ms {
+            self.install = Some(install);
+            return;
+        }
+        let result = JobResult {
+            job_id: install.request.job_id.clone(),
+            state,
+            exit_code: None,
+            started_ms: Some(install.started_ms),
+            finished_ms: driver.wall_clock().unix_ms().min(MAX_JSON_U64),
+            output_bytes: 0,
+            output_kept_bytes: 0,
+            output_sha256: Sha256Hex::of(b""),
+            check: None,
+            updates: answers,
+        };
+        let (storage, rng) = (driver.storage(), driver.rng());
+        let mut is_kept = true;
+        if let Err(error) = store.journal_mut().mark_final(storage, result.clone(), rng) {
+            is_kept = false;
+            if let StoreError::Storage(error) = error {
+                driver.log().record(LogEvent::StoreFailure { area: "journal", error });
+            }
+        }
+        match store.spool_result(storage, result, &[], rng) {
+            Ok(()) => is_kept = true,
+            Err(StoreError::SpoolFull(_)) => {
+                driver.log().record(LogEvent::SpoolFull { entries: store.spool_len(), bytes: store.spool_bytes() });
+            }
+            Err(StoreError::Storage(error)) => {
+                driver.log().record(LogEvent::StoreFailure { area: "spool", error });
+            }
+            Err(_) => {}
+        }
+        // An end that is written nowhere would later read as if the request had never begun. It is tried again.
+        if !is_kept {
+            install.end_again_mono_ms = now.saturating_add(END_AGAIN_MS);
+            self.install = Some(install);
+        }
+    }
+
+    /// Whether the agent has room for one more job whose result can take `reserved` bytes (`PR-76`, `PR-81`, `Q-98`).
+    fn has_room(
+        reserved: usize,
+        server_now_ms: u64,
+        limits: &EffectiveLimits,
+        driver: &dyn AgentDriver,
+        store: &mut AgentStore,
+    ) -> Result<(), AckReason> {
+        // PR-81: prune any already-acked expired entries before checking journal capacity.
+        let _ = store.journal_mut().prune_expired(driver.storage(), server_now_ms, driver.rng());
+
+        // PR-76, PR-140: enforce maximum held unfinished jobs (`<= 4`).
+        let max_held = usize::try_from(limits.jobs_held).unwrap_or(4).min(4);
+        if store.journal().active_count() >= max_held {
+            return Err(AckReason::Busy);
+        }
+
+        // PR-81: enforce 4,096-entry journal ceiling; never evict an existing entry.
+        if store.journal().len() >= JOURNAL_ENTRIES {
+            return Err(AckReason::JournalFull);
+        }
+
+        // Q-98 / P1.5c: ensure offline spool has room for all already-active jobs PLUS this offer.
+        let (active, active_bytes) = (store.journal().active_count(), store.journal().active_reserved_bytes());
+        let needed_bytes = MIN_RESULT_RESERVATION_BYTES.saturating_add(reserved);
+        if store.can_accept_new_work_with_reserved(active, active_bytes, needed_bytes) {
+            return Ok(());
+        }
+        driver.log().record(LogEvent::SpoolFull { entries: store.spool_len(), bytes: store.spool_bytes() });
+        Err(AckReason::JournalFull)
     }
 
     /// Sends any unacknowledged final journal result that is not held in `results.spool` (fallback if spool
@@ -1004,31 +1222,10 @@ impl JobOfferHandler for JobEngine {
         driver: &mut dyn AgentDriver,
         store: &mut AgentStore,
     ) -> JobAck {
-        // PR-81: prune any already-acked expired entries before checking journal capacity.
-        let _ = store.journal_mut().prune_expired(driver.storage(), server_now_ms, driver.rng());
-
-        // PR-76, PR-140: enforce maximum held unfinished jobs (`<= 4`).
-        let max_held = usize::try_from(limits.jobs_held).unwrap_or(4).min(4);
-        if store.journal().active_count() >= max_held {
-            return JobAck::Refused { job_id: offer.job_id, reason: AckReason::Busy };
-        }
-
-        // PR-81: enforce 4,096-entry journal ceiling; never evict an existing entry.
-        if store.journal().len() >= JOURNAL_ENTRIES {
-            return JobAck::Refused { job_id: offer.job_id, reason: AckReason::JournalFull };
-        }
-
-        // Q-98 / P1.5c: ensure offline spool has room for all already-active jobs PLUS this offer.
         let effective_cap = offer.output_cap_bytes.min(limits.output_cap_bytes).min(OUTPUT_CAP_BYTES);
-        let needed_bytes =
-            MIN_RESULT_RESERVATION_BYTES.saturating_add(usize::try_from(effective_cap).unwrap_or(usize::MAX));
-        if !store.can_accept_new_work_with_reserved(
-            store.journal().active_count(),
-            store.journal().active_reserved_bytes(),
-            needed_bytes,
-        ) {
-            driver.log().record(LogEvent::SpoolFull { entries: store.spool_len(), bytes: store.spool_bytes() });
-            return JobAck::Refused { job_id: offer.job_id, reason: AckReason::JournalFull };
+        let reserved = usize::try_from(effective_cap).unwrap_or(usize::MAX);
+        if let Err(reason) = Self::has_room(reserved, server_now_ms, limits, driver, store) {
+            return JobAck::Refused { job_id: offer.job_id, reason };
         }
 
         // PR-74 rule 4, PR-135, PR-138, PR-144 item 4: durably write script -> params.bin -> journal.cache.
@@ -1044,6 +1241,47 @@ impl JobOfferHandler for JobEngine {
             Err(StoreError::EncodeFailed) => JobAck::Refused { job_id: offer.job_id, reason: AckReason::Invalid },
             Err(_) => JobAck::Refused { job_id: offer.job_id, reason: AckReason::JournalFull },
         }
+    }
+
+    fn on_install_offer(
+        &mut self,
+        offer: InstallOffer,
+        server_now_ms: u64,
+        limits: &EffectiveLimits,
+        driver: &mut dyn AgentDriver,
+        store: &mut AgentStore,
+    ) -> JobAck {
+        let job_id = offer.job_id.clone();
+        let refused = |reason| JobAck::Refused { job_id: job_id.clone(), reason };
+        if !self.takes_installs {
+            return refused(AckReason::Unsupported);
+        }
+        if let Err(reason) = Self::has_room(MAX_RESULT_RECORD_BYTES, server_now_ms, limits, driver, store) {
+            return refused(reason);
+        }
+        match store.journal_mut().accept_install(driver.storage(), &offer, driver.rng()) {
+            Ok(()) => JobAck::Accepted { job_id },
+            Err(error) => {
+                if let StoreError::Storage(error) = error {
+                    driver.log().record(LogEvent::StoreFailure { area: "journal", error });
+                }
+                refused(AckReason::JournalFull)
+            }
+        }
+    }
+
+    fn take_installs(&mut self, takes: bool) {
+        self.takes_installs = takes;
+    }
+
+    fn install_request(&self) -> Option<&InstallRequest> {
+        self.install.as_ref().map(|install| &install.request)
+    }
+
+    fn on_install_ended(&mut self, answers: Vec<InstallAnswer>, driver: &dyn AgentDriver, store: &mut AgentStore) {
+        let cancelled = self.install.as_ref().is_some_and(|install| install.request.cancelled);
+        let state = if cancelled { AgentJobState::Cancelled } else { AgentJobState::Finished };
+        self.end_install(state, Some(answers), driver, store);
     }
 
     fn on_known_offer(
@@ -1109,6 +1347,7 @@ impl JobOfferHandler for JobEngine {
         }
         self.poll_running_processes(ctx.driver, ctx.store, Some(ctx.flush_states));
         self.stream_live_outputs(ctx)?;
+        self.send_install_status(ctx)?;
         self.flush_unspooled_journal_results(ctx)?;
         self.drive_start_requests(ctx)?;
         Ok(())
@@ -1153,7 +1392,7 @@ impl JobOfferHandler for JobEngine {
             // PR-153 item 7: grant for unknown job does nothing and sends no error.
             return Ok(());
         };
-        if entry_snapshot.state.is_final() || self.running.contains_key(&grant.job_id) {
+        if entry_snapshot.state.is_final() || self.is_live(&grant.job_id) {
             return Ok(());
         }
 
@@ -1173,10 +1412,14 @@ impl JobOfferHandler for JobEngine {
             // PR-153 item 5 & 7: a frame failing the first check changes nothing (does not unbind!).
             return Ok(());
         }
-        if self.held {
+        if self.held || (entry_snapshot.is_install() && self.held_installs) {
             // `WU-39`: an update is being installed. The attempt keeps its nonce and asks again afterwards.
             self.unbind(&grant.job_id);
             return Ok(());
+        }
+
+        if entry_snapshot.is_install() {
+            return self.start_install(ctx, &grant, re, &entry_snapshot);
         }
 
         // PR-144 item 4: verify parameter file & script file integrity before committing `running`. They are read once:
@@ -1241,7 +1484,7 @@ impl JobOfferHandler for JobEngine {
 
         let timeout_s = job.offer.timeout_s;
         let rule = leave.rule();
-        match Self::create_process(ctx.driver, leave, job.offer, entry_snapshot.output_cap_bytes) {
+        match Self::create_process(ctx.driver, leave, job.offer, entry_snapshot.reserved_bytes()) {
             Ok(handle) => {
                 let started_ms = ctx.driver.wall_clock().unix_ms().min(MAX_JSON_U64);
                 let started_mono_ms = ctx.driver.mono_clock().now_ms();
@@ -1256,7 +1499,7 @@ impl JobOfferHandler for JobEngine {
                     started_ms,
                     started_mono_ms,
                     timeout_s,
-                    entry_snapshot.output_cap_bytes,
+                    entry_snapshot.reserved_bytes(),
                 );
                 self.running.insert(grant.job_id.clone(), proc);
 
@@ -1331,6 +1574,12 @@ impl JobOfferHandler for JobEngine {
                 let _ = ctx.send_frame(None, AgentFrame::JobResult(res))?;
                 self.unspooled_sent.insert(job_id.clone());
             }
+            return Ok(());
+        }
+
+        // `PR-231`, item 3: the update engine ends the request with its next tick, and says what became of each name.
+        if let Some(install) = self.install.as_mut().filter(|install| install.request.job_id == *job_id) {
+            install.request.cancelled = true;
             return Ok(());
         }
 
@@ -1428,6 +1677,8 @@ impl JobOfferHandler for JobEngine {
             // or on reconnect, starting nothing meanwhile).
             if let Some(attempt) = self.attempts.get_mut(&job_id) {
                 attempt.binding = None;
+                // `WU-144`: a request that is told "not now" holds no place until it asks again.
+                attempt.parked = attempt.for_install;
             }
             Ok(())
         }
@@ -1444,6 +1695,10 @@ impl JobOfferHandler for JobEngine {
             let _ = Self::record_running_final(driver, store, None, &job_id, &proc, AgentJobState::Cancelled, None);
         }
 
+        self.end_install(AgentJobState::Cancelled, None, driver, store);
+        // Written down or not: nothing of this device's goes on under another identity.
+        self.install = None;
+
         let unstarted_ids: Vec<Id> =
             store.journal().entries().values().filter(|e| !e.state.is_final()).map(|e| e.job_id.clone()).collect();
         for job_id in unstarted_ids {
@@ -1454,6 +1709,7 @@ impl JobOfferHandler for JobEngine {
     fn on_new_device_reset(&mut self) {
         self.attempts.clear();
         self.running.clear();
+        self.install = None;
         self.ending.clear();
         self.unspooled_sent.clear();
     }
@@ -1494,7 +1750,7 @@ impl JobOfferHandler for JobEngine {
             }
 
             for entry in store.journal().entries().values() {
-                if !entry.state.is_final() && !self.running.contains_key(&entry.job_id) {
+                if !entry.state.is_final() && !self.is_live(&entry.job_id) {
                     let rem = entry.expires_ms.saturating_sub(now_ms);
                     if rem > 0 {
                         consider(mono_now_ms.saturating_add(rem));
@@ -1513,15 +1769,16 @@ impl JobOfferHandler for JobEngine {
     fn is_busy_for_update(&self) -> bool {
         // PR-130, PR-153 item 1: a job with an attempt counts as running for PR-130 so no update installs
         // between a grant and its process.
-        !self.running.is_empty() || self.active_attempt_count() > 0
+        !self.running.is_empty() || self.install.is_some() || self.active_attempt_count() > 0
     }
 
     fn holds_machine(&self) -> bool {
-        !self.running.is_empty() || (self.active_attempt_count() > 0 && !self.cut_off)
+        self.has_script_at_work()
     }
 
-    fn hold_starts(&mut self, held: bool) {
+    fn hold_starts(&mut self, held: bool, held_installs: bool) {
         self.held = held;
+        self.held_installs = held_installs;
     }
 
     fn running_of_rule(&self, withdrawn: &WithdrawnRule) -> Vec<Id> {
@@ -1542,7 +1799,7 @@ impl JobOfferHandler for JobEngine {
             .journal()
             .entries()
             .values()
-            .filter(|entry| !entry.state.is_final() && !self.running.contains_key(&entry.job_id))
+            .filter(|entry| !entry.state.is_final() && !self.is_live(&entry.job_id))
             .map(|entry| entry.job_id.clone())
             .filter(|job_id| came_unsigned(driver.storage(), job_id))
             .collect();

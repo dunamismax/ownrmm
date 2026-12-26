@@ -224,6 +224,7 @@ async fn seed_jobs_in_all_states(world: &World, tenant: &Id, device: &Id, author
                 output_kept_bytes: 0,
                 output_sha256: Sha256Hex(sha256(b"")),
                 check: None,
+                updates: None,
             },
             now_ms + 5,
         )

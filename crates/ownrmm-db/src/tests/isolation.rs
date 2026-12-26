@@ -309,6 +309,7 @@ async fn the_api_reaches_only_its_own_tenant(db: &Db, admin: &mut PgConnection) 
                 output_kept_bytes: 0,
                 output_sha256: ownrmm_proto::encoding::Sha256Hex::of(&[]),
                 check: None,
+                updates: None,
             },
             T0 + 1,
         )

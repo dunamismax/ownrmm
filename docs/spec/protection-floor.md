@@ -174,6 +174,7 @@ The few settings that are not named here are in section 3. One signature covers 
 9. **What the server says.** It can show that a PC is protected when it is not, and hold back an alert. The PC's event log and its local command say the truth.
 10. **Everything D-13 already says:** none of this holds against somebody with `SYSTEM` on the PC, a stolen operator key together with the server, or a changed signing tool. It also holds only in the mode.
 11. **Restarts.** A server can restart any PC, again and again. Somebody who is signed in gets the notice and the snoozes of WU-73. On a server with nobody signed in, nothing holds it up. The owner accepted that (Q-156).
+12. **Installing at any hour.** A server can have a PC install an update that Windows offers there, outside every window (WU-146). The job restarts nothing; the restart that the policy allows can follow, with its notice. A hold or a decline does not stop it, because taking one away needs no signature (section 3): it sends a policy without the hold and then the job. A feature update stays out, and so does a PC whose signed plan says `observe`.
 
 ## 9. What each later step takes from here
 

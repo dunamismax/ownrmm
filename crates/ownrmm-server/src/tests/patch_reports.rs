@@ -59,7 +59,7 @@ pub(super) fn report(byte: u8, sequence: u64, now: u64) -> PatchReport {
     }
 }
 
-fn outcome(byte: u8, now: u64) -> PatchOutcome {
+pub(super) fn outcome(byte: u8, now: u64) -> PatchOutcome {
     PatchOutcome {
         outcome_id: Id::from_bytes([byte; 16]),
         operation: OutcomeOperation::Install,

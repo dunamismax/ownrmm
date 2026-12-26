@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                   SELECT 1\n                   FROM app.devices AS d\n                   JOIN app.compiled_policies AS c ON c.tenant_id = d.tenant_id AND c.device_id = d.id\n                   CROSS JOIN app.platform_state AS s\n                   WHERE d.tenant_id = $1\n                     AND d.id = $2\n                     AND d.reported_policy_sha256 = c.sha256\n                     AND c.global_policy_version >= s.global_policy_version\n                     AND c.builtin_policy_version >= s.builtin_policy_version\n               ) AS \"confirmed!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "confirmed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "2ea9fc2cb3cfb4f1396bdef772eede2e454ae3f7a2ea2deb7afd958bafe061ed"
+}

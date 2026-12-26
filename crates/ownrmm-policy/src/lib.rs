@@ -18,6 +18,7 @@ pub mod floor;
 pub mod fold;
 pub mod monitor;
 pub mod remote_access;
+pub mod request;
 pub mod updates;
 pub mod weaken;
 pub mod windows;
@@ -80,6 +81,7 @@ pub use remote_access::{
     evaluate_unapproved_remote_access, extract_tracked_sources, find_remote_access_product, match_installed_software,
     match_running_processes, match_services, remote_access_catalog, validate_allowed_remote_access_products,
 };
+pub use request::{NameVerdict, RequestFacts, judge_names};
 pub use updates::{
     Cause, Decided, DecisionLayer, Evidence, NoticeRules, Offer, OuterEffect, RestartRules, RingRule,
     UpdatePolicyWarning, UpdateSettings, WindowsUpdateInput, WindowsUpdateLayer, compile_windows_update, decide,

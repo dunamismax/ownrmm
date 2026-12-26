@@ -13,10 +13,13 @@ import { settleBeforeNavigating } from './lib/watch.ts';
 // P3.2b4 against a real ownrmm-server, PostgreSQL 18 and two simulated PCs: one whose agent takes
 // policies for Windows updates, as one will from P3.2d on, and one whose agent does not, as today.
 // A policy with rings and a window, an approval, a conflict, a hold and a withdrawal, each seen in what
-// the first PC is sent.
+// the first PC is sent. The first PC also installs by name, as a lab build does (P3.2b5).
 
 const UPDATE_ID = 'f0f0f0f0-1111-4222-8333-444444444444';
 const TITLE = '2026-12 Cumulative Update <script>alert(1)</script>';
+const OTHER_ID = 'f0f0f0f0-1111-4222-8333-555555555555';
+const OTHER_TITLE = 'Update for the removal tool';
+const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 const DAY_MS = 86_400_000;
 
 function policyOf(frame: Record<string, unknown>): Record<string, unknown> {
@@ -121,7 +124,10 @@ test.describe(
 				await expect(page.getByText(/Assigned policy to Tenant/)).toBeVisible();
 				// The PCs connect now, because a PC is sent at most one policy a minute (PR-95).
 				const features = ['inventory.v1', 'job.start-grant', 'patch.v1'];
-				await taking.connect({ features, policySchemas: { defender: 1, windows_update: 1 } });
+				await taking.connect({
+					features: [...features, 'install-updates.v1'],
+					policySchemas: { defender: 1, windows_update: 1 }
+				});
 				const settings = await takePolicyThat(taking, (one) =>
 					JSON.stringify(one.enforcement_mode ?? null).includes('"enforce"')
 				);
@@ -214,12 +220,61 @@ test.describe(
 				await takePolicyThat(taking, (one) =>
 					JSON.stringify(one.update_decisions ?? null).includes('"hold"')
 				);
+				const both = await taking.sendPatchReport({
+					sequence: 2,
+					observedMs: Date.now(),
+					updates: [
+						{ ...offered, revision: 201, decision: 'held' },
+						{
+							...offered,
+							updateId: OTHER_ID,
+							title: OTHER_TITLE,
+							kb: 890_830,
+							revision: 3,
+							decision: 'waiting'
+						}
+					]
+				});
+				expect(both.status).toBe('accepted');
 
 				await page.goto(`${stack.origin}/devices/${tenantId}/${taking.deviceId}?tab=updates`, {
 					waitUntil: 'networkidle'
 				});
 				await expect(page.getByRole('rowheader', { name: TITLE })).toBeVisible();
 				await expect(page.getByText('Microsoft Update', { exact: true })).toBeVisible();
+
+				// What is held cannot be asked for. The other is asked for, tried, and shown as the PC tells it.
+				await expect(page.getByRole('cell', { name: /^It is on hold/ })).toBeVisible();
+				await page.getByRole('checkbox', { name: `Choose ${OTHER_TITLE}` }).check();
+				await page.getByRole('button', { name: 'Install chosen now…' }).click();
+				await page.getByRole('button', { name: 'Install now', exact: true }).click();
+				await page.getByRole('link', { name: 'Open the job' }).click();
+				const offer = await taking.waitForFrame((one) => one.t === 'job.offer');
+				expect(offer).toMatchObject({
+					kind: 'install_updates',
+					updates: [{ update_id: OTHER_ID, revision: 3 }]
+				});
+				const jobId = String(offer.job_id);
+				taking.sendJobAckAccepted(jobId);
+				expect((await taking.requestJobStart(jobId)).granted).toBe(true);
+				const startedMs = Date.now();
+				taking.sendJobStatusRunning(jobId, startedMs);
+				await taking.sendJobResult(jobId, {
+					state: 'finished',
+					exitCode: null,
+					startedMs,
+					finishedMs: startedMs + 1,
+					outputBytes: 0,
+					outputKeptBytes: 0,
+					outputSha256: EMPTY_SHA256,
+					updates: [{ update_id: OTHER_ID, revision: 3, reason: 'restart_first' }]
+				});
+				await expect(page.getByTestId('job-state-badge')).toHaveText('Finished', {
+					timeout: 15_000
+				});
+				await expect(page.getByRole('row', { name: new RegExp(OTHER_TITLE) })).toContainText(
+					'The PC has to restart first'
+				);
 
 				await nav.getByRole('link', { name: 'Updates' }).click();
 				await page.getByRole('tab', { name: 'Decisions' }).click();

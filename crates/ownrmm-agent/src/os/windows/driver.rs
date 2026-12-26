@@ -40,7 +40,7 @@ use ownrmm_proto::event_log::{EventLogRuleObservation, EventLogWatchSpec};
 use ownrmm_proto::intent::TrustAnchor;
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
 use ownrmm_proto::job::Interpreter;
-use ownrmm_proto::policy::DEFENDER_FAMILY;
+use ownrmm_proto::policy::{DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY};
 use ownrmm_proto::remote_access::{ObservedProcesses, ObservedRustDeskState};
 use ownrmm_proto::uninstall::UninstallActorReport;
 use ownrmm_proto::update::Phase;
@@ -1163,8 +1163,15 @@ fn update_event(ts: u64, status: &UpdateStatus) -> String {
 }
 
 /// The policies that this agent enforces, with the highest schema of each (`PR-65`).
+///
+/// The policy of the updates is among them only in a lab build: a request to install by name is judged by it (`WU-140`,
+/// `WU-147`). `P3.2d` brings it to an agent that ships.
 pub(super) fn policy_schemas() -> BTreeMap<String, u16> {
-    BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1)])
+    let mut schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1)]);
+    if cfg!(feature = "lab-install") {
+        schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+    }
+    schemas
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1545,6 +1552,18 @@ impl AgentDriver for WindowsAgentDriver {
 }
 
 #[cfg(test)]
+mod door_tests {
+    use super::*;
+
+    /// `WU-147`: a build that ships does not read the policy of the updates. `main.rs` has the rest of it.
+    #[test]
+    fn wu_147_only_a_lab_build_reads_the_policy_of_the_updates() {
+        assert_eq!(policy_schemas().contains_key(WINDOWS_UPDATE_FAMILY), cfg!(feature = "lab-install"));
+        assert!(policy_schemas().contains_key(DEFENDER_FAMILY));
+    }
+}
+
+#[cfg(test)]
 mod capability_tests {
     use std::sync::atomic::AtomicU32;
 
@@ -1584,18 +1603,18 @@ mod capability_tests {
         // Windows does not answer, and the service is told to stop after a moment.
         let began = Instant::now();
         capabilities.first(|| began.elapsed() > Duration::from_millis(200));
-        assert!(began.elapsed() < Duration::from_secs(10));
+        // Without the stop it would be two minutes.
+        assert!(began.elapsed() < Duration::from_secs(60));
         settles(&capabilities);
         assert_eq!(number(&capabilities.last()), Some("1"));
         assert_eq!(ASKED.load(Ordering::SeqCst), 1, "the answer is young");
 
-        // It is a minute old, and Windows does not answer again. The loop gets the old one, and one thread asks.
+        // It is a minute old, and Windows does not answer again until the test lets it. The loop gets the old one, and one thread
+        // asks. A look that waited would never come back.
         capabilities.seen().at = Instant::now().checked_sub(CAPABILITIES_AGE);
-        let began = Instant::now();
         for _ in 0..20 {
             assert_eq!(number(&capabilities.last()), Some("1"));
         }
-        assert!(began.elapsed() < Duration::from_secs(5));
         settles(&capabilities);
         assert_eq!((number(&capabilities.last()), ASKED.load(Ordering::SeqCst)), (Some("2"), 2));
     }

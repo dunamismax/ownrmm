@@ -1,4 +1,11 @@
-import type { AccountFactors, AlertState, JobState, Role, SessionInfo } from '#lib/api/types.ts';
+import type {
+	AccountFactors,
+	AlertState,
+	JobKind,
+	JobState,
+	Role,
+	SessionInfo
+} from '#lib/api/types.ts';
 
 /**
  * UI control gating derived from the permission table (docs/spec/multi-tenancy.md, section 10,
@@ -327,6 +334,7 @@ export function canRunUnapprovedOrAdHoc(
 }
 
 type JobRefShape = {
+	kind?: JobKind;
 	tenant_script_version_id: string | null;
 	global_script_version_id: string | null;
 };
@@ -373,7 +381,8 @@ export function canCancelJob(
 	const role = effectiveTenantRole(session, tenantId);
 	if (role === 'super_admin' || role === 'tenant_admin') return true;
 	if (role === 'technician') {
-		if (!job) return true;
+		// A technician may ask for updates, so they may take that back (`MT-198`).
+		if (!job || job.kind === 'install_updates') return true;
 		return job.tenant_script_version_id !== null || job.global_script_version_id !== null;
 	}
 	return false;

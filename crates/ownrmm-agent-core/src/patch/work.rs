@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_proto::encoding::{Id, Sha256Hex};
+use ownrmm_proto::install::{InstallEnd, InstallReason};
 use ownrmm_proto::patch::{
     AttentionReason, BlockedReason, Classification, Completion, OfferedUpdate, OperationKind, OutcomeOperation,
     OutcomeState, PatchControl, PatchDecision, PatchOutcome, ScanTrigger, SearchFinding, SearchQuality, UpdateIdentity,
@@ -19,6 +20,7 @@ use ownrmm_proto::patch::{
 };
 
 use super::journal::{Approvals, MAX_INSTALL_TRIES};
+use super::request::RequestInput;
 use super::{
     HOUR_MS, MINUTE_MS, Merged, PatchEngine, PatchTiming, RawBoot, RawEnvironment, RawSearch, RawUpdate, identity,
     judge_manager, moment,
@@ -30,7 +32,7 @@ use crate::store::{StoreError, VerifiedPolicy};
 /// The least that must be left of a window when an install starts (`WU-41`).
 const LEAST_WINDOW_MS: u64 = HOUR_MS / 2;
 /// How old a complete scan may be for the first install of a window (`WU-18`).
-const FRESH_SCAN_MS: u64 = 4 * HOUR_MS;
+pub(super) const FRESH_SCAN_MS: u64 = 4 * HOUR_MS;
 /// The pause after something stopped an operation that was about to start (`WU-36`, `WU-45`).
 const REST_MS: u64 = HOUR_MS / 4;
 /// How long whatever waits for the machine has to take it between two installs (`WU-39`). A script needs one tick to ask.
@@ -82,6 +84,8 @@ pub struct PatchPermission {
     accept_licences: bool,
     minimum_free_bytes: u64,
     pause_on_metered: bool,
+    /// An operator asked for these by name (`WU-92`). It stands in for the window and the attempts of the policy.
+    by_request: bool,
 }
 
 impl PatchPermission {
@@ -105,6 +109,27 @@ impl PatchPermission {
             accept_licences: false,
             minimum_free_bytes: 10_240 * 1024 * 1024,
             pause_on_metered: true,
+            by_request: false,
+        }
+    }
+
+    /// What an operator's request may do now, for the names that nothing refuses. Only
+    /// [`judge_request`](super::request) makes one, and only in a build that can install by name (`WU-140`, `WU-147`).
+    pub(super) fn by_request(
+        policy_sha256: Sha256Hex,
+        settings: &ownrmm_policy::UpdateSettings,
+        free_mb: u64,
+        may: BTreeSet<UpdateIdentity>,
+    ) -> Self {
+        Self {
+            policy_sha256,
+            eligible: may,
+            approvals: BTreeMap::new(),
+            slot: None,
+            accept_licences: settings.accept_licences,
+            minimum_free_bytes: free_mb.saturating_mul(1024 * 1024),
+            pause_on_metered: !settings.metered_downloads,
+            by_request: true,
         }
     }
 
@@ -138,6 +163,7 @@ impl PatchPermission {
             accept_licences: settings.accept_licences,
             minimum_free_bytes: free_mb.saturating_mul(1024 * 1024),
             pause_on_metered: !settings.metered_downloads,
+            by_request: false,
         })
     }
 
@@ -240,6 +266,8 @@ impl PatchPermission {
 pub struct PatchInputs<'a> {
     /// What the policy allows now. `None` is no permission (`WU-4`).
     pub permission: Option<&'a PatchPermission>,
+    /// What an operator has asked for by name, if a request runs (`WU-92`).
+    pub request: Option<RequestInput<'a>>,
     /// Whether a script runs or is about to (`WU-39`).
     pub machine_in_use: bool,
 }
@@ -354,16 +382,18 @@ pub struct RawWork {
 /// The operation under way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RunningWork {
-    number: u64,
-    kind: OperationKind,
+    pub(super) number: u64,
+    pub(super) kind: OperationKind,
     slot: Option<u64>,
+    /// The job of the operator's request that it is done for. `None` for the policy.
+    pub(super) for_job: Option<Id>,
     /// What the backend was asked to find, in the order of its answer, and when.
     asked: Vec<UpdateIdentity>,
     asked_ms: u64,
     /// Empty until the intent is on disk. In the order of the [`WorkOrder`].
-    started: Vec<(UpdateIdentity, Id)>,
+    pub(super) started: Vec<(UpdateIdentity, Id)>,
     /// The agent itself asked for a download to stop.
-    cancelled: bool,
+    pub(super) cancelled: bool,
     /// The device was enrolled anew meanwhile, so the result is nobody's (`WU-116`).
     orphaned: bool,
 }
@@ -578,13 +608,39 @@ impl PatchEngine {
         now: u64,
     ) {
         let certain = estimator.estimate_ms(now).is_some();
+        // What an operator asked for is looked at first, and the policy whenever that has to wait (`WU-144`).
+        let asked = self.meet_request(driver, estimator, inputs.request, now);
+        if let Some(asked) = &asked {
+            match self.next_step(asked, inputs.machine_in_use, certain, now) {
+                Step::Yield => return,
+                Step::Start(kind, updates, slot) => return self.prepare(driver, asked, kind, updates, slot, now),
+                Step::Scan => return self.start_scan(driver, estimator, timing, ScanTrigger::Window, now),
+                Step::Wait(blocked) => self.note_blocked_request(blocked),
+            }
+        }
         let step = match inputs.permission {
             Some(permission) => self.next_step(permission, inputs.machine_in_use, certain, now),
             None => Step::Wait(None),
         };
+        match (step, inputs.permission) {
+            (Step::Start(kind, updates, slot), Some(permission)) => {
+                self.prepare(driver, permission, kind, updates, slot, now);
+            }
+            (step, _) => self.do_next(driver, estimator, timing, step, now),
+        }
+    }
+
+    /// What there is to do beside starting an operation.
+    fn do_next(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        estimator: &ServerTimeEstimator,
+        timing: &PatchTiming,
+        step: Step,
+        now: u64,
+    ) {
         match step {
-            Step::Yield => {}
-            Step::Start(kind, updates, slot) => self.prepare(driver, inputs.permission, kind, updates, slot, now),
+            Step::Yield | Step::Start(..) => {}
             Step::Scan => self.start_scan(driver, estimator, timing, ScanTrigger::Window, now),
             Step::Wait(blocked) => {
                 if self.blocked != blocked {
@@ -606,14 +662,37 @@ impl PatchEngine {
 
     /// Chooses by what the last scan said. The checks that count are made again on the live update (`WU-41`).
     fn next_step(&mut self, permission: &PatchPermission, in_use: bool, certain: bool, now: u64) -> Step {
+        let by_request = permission.by_request;
+        if by_request {
+            let fresh = self.has_fresh_scan(now);
+            // Names are looked for in a scan that is new enough, and the request makes one if there is none (`WU-141`).
+            let may_scan = certain && matches!(self.worker.state(), WorkerState::Idle | WorkerState::RescanRequired);
+            if let Some(asked) = &mut self.asked {
+                if fresh {
+                    asked.scanned = false;
+                } else if may_scan && !std::mem::replace(&mut asked.scanned, true) {
+                    return Step::Scan;
+                }
+            }
+            if !fresh {
+                return Step::Wait(Some(BlockedReason::RescanRequired));
+            }
+        }
+        if by_request && self.asked.as_ref().is_some_and(|asked| now < asked.rest_until_ms) {
+            return Step::Wait(Some(BlockedReason::Journal));
+        }
         let Some(report) = &self.state.report else { return Step::Wait(None) };
         let Some(snapshot) = &report.snapshot else { return Step::Wait(None) };
-        if report.control != PatchControl::Enforce {
+        // For a request this has been judged already, by the policy that is in force (`WU-141`).
+        if report.control != PatchControl::Enforce && !by_request {
             return Step::Wait(None);
         }
         let slot = permission.slot;
         let usable = |update: &&OfferedUpdate| {
             let tries = self.journal.tries(&update.identity);
+            if by_request {
+                return permission.eligible.contains(&update.identity);
+            }
             let attention = match update.attention {
                 None | Some(AttentionReason::LowDisk) => true,
                 Some(AttentionReason::LicenceTerms) => permission.accept_licences,
@@ -629,6 +708,13 @@ impl PatchEngine {
         };
         // `WU-40`: what is not optional first, then by identity, which is the snapshot's order.
         let mut updates: Vec<&OfferedUpdate> = snapshot.updates.iter().filter(usable).collect();
+        if by_request && !updates.is_empty() {
+            // A scan has to say first what became of the last one of these. The others go on.
+            updates.retain(|update| !self.journal.has_open_install(&update.identity));
+            if updates.is_empty() {
+                return Step::Wait(Some(BlockedReason::RescanRequired));
+            }
+        }
         if updates.is_empty() {
             return Step::Wait(None);
         }
@@ -665,6 +751,15 @@ impl PatchEngine {
 
         if let Some(first) = ready.first() {
             match slot {
+                _ if by_request => {
+                    if in_use {
+                        return Step::Wait(Some(BlockedReason::ScriptRunning));
+                    }
+                    if now < self.turn_until_ms {
+                        return Step::Yield;
+                    }
+                    return Step::Start(OperationKind::Install, vec![first.identity.clone()], None);
+                }
                 Some(slot) if slot.left_ms >= LEAST_WINDOW_MS => {
                     if in_use {
                         return Step::Wait(Some(BlockedReason::ScriptRunning));
@@ -701,7 +796,7 @@ impl PatchEngine {
     fn prepare(
         &mut self,
         driver: &mut dyn AgentDriver,
-        permission: Option<&PatchPermission>,
+        permission: &PatchPermission,
         kind: OperationKind,
         updates: Vec<UpdateIdentity>,
         slot: Option<u64>,
@@ -709,14 +804,14 @@ impl PatchEngine {
     ) {
         let clock = if kind == OperationKind::Install { self.awake_ms } else { now };
         let Ok(number) = self.worker.start(kind, clock) else { return };
-        let watch_cost =
-            kind == OperationKind::Download && permission.is_some_and(|permission| permission.pause_on_metered);
+        let watch_cost = kind == OperationKind::Download && permission.pause_on_metered;
         let request = WorkRequest { number, kind, updates: updates.clone(), watch_cost };
         if driver.patch_backend().is_some_and(|backend| backend.start_work(request)) {
             self.work = Some(RunningWork {
                 number,
                 kind,
                 slot,
+                for_job: self.asked.as_ref().filter(|_| permission.by_request).map(|asked| asked.job_id().clone()),
                 asked: updates,
                 asked_ms: now,
                 started: Vec::new(),
@@ -748,8 +843,13 @@ impl PatchEngine {
             self.meet_boot(driver, estimator, environment, now);
         }
         let wall_ms = driver.wall_clock().unix_ms();
-        let (order, stop) = self.check(estimator, inputs, &work, &raw, wall_ms, now);
-        let (Some(order), Some(permission)) = (order, inputs.permission) else {
+        // `WU-141`: a request is judged once more now, by the policy that is in force at this moment.
+        let by_request = work.for_job.is_some();
+        let asked = if by_request { self.meet_request(driver, estimator, inputs.request, now) } else { None };
+        let asked = asked.filter(|_| self.is_for_request(&work));
+        let permission = if by_request { asked.as_ref() } else { inputs.permission };
+        let (order, stop) = self.check(estimator, permission, inputs.machine_in_use, &work, &raw, wall_ms, now);
+        let (Some(order), Some(permission)) = (order, permission) else {
             self.stand_down(driver, estimator, &work, stop, environment, now);
             return;
         };
@@ -760,7 +860,7 @@ impl PatchEngine {
         let mut started = Vec::new();
         for (update, licence_accepted) in &order {
             let mut id = [0; 16];
-            if self.journal.is_full(1) || driver.rng().fill_bytes(&mut id).is_err() {
+            if !self.journal.has_room(by_request) || driver.rng().fill_bytes(&mut id).is_err() {
                 break;
             }
             let install = work.kind == OperationKind::Install;
@@ -778,7 +878,11 @@ impl PatchEngine {
             started.push((update.clone(), outcome.outcome_id.clone()));
             let none = Approvals::new();
             let approvals = permission.approvals.get(update).unwrap_or(&none);
-            self.journal.intend(outcome, boot, work.slot, approvals);
+            if by_request {
+                self.journal.intend_asked(outcome, boot);
+            } else {
+                self.journal.intend(outcome, boot, work.slot, approvals);
+            }
         }
         // `WU-38`: the intent is on disk, or nothing starts.
         if started.len() < order.len() || !self.save_journal(driver) {
@@ -787,13 +891,13 @@ impl PatchEngine {
             return;
         }
         let updates: Vec<_> = order.into_iter().map(|(update, _)| update).collect();
-        self.blocked = None;
+        self.set_blocked(by_request, None);
         self.rests.retain(|identity, _| !updates.contains(identity));
         self.no_room.retain(|identity| !updates.contains(identity));
         if let Some(work) = &mut self.work {
             work.started = started;
         }
-        if work.kind == OperationKind::Install {
+        if work.kind == OperationKind::Install && !by_request {
             self.begun_slot = work.slot;
         }
         let order = WorkOrder { number: work.number, updates, accept_licences: permission.accept_licences };
@@ -811,10 +915,12 @@ impl PatchEngine {
 
     /// The updates that may go on, each with whether its licence terms are to be accepted, and what stopped the first
     /// that may not.
+    #[expect(clippy::too_many_arguments, reason = "everything that WU-41 looks at, read at this moment")]
     fn check(
         &mut self,
         estimator: &ServerTimeEstimator,
-        inputs: PatchInputs<'_>,
+        permission: Option<&PatchPermission>,
+        machine_in_use: bool,
         work: &RunningWork,
         raw: &RawReady,
         wall_ms: u64,
@@ -831,7 +937,7 @@ impl PatchEngine {
         if now.saturating_sub(work.asked_ms) > if install { INSTALL_FRESH_MS } else { REST_MS } {
             return (None, Some(Stop::Unreadable));
         }
-        let Some(permission) = inputs.permission else { return (None, Some(Stop::NotAllowed)) };
+        let Some(permission) = permission else { return (None, Some(Stop::NotAllowed)) };
         let Ok(machine) = &raw.machine else { return (None, Some(Stop::Unreadable)) };
         if !matches!(judge_manager(&machine.environment), UpdateManager::None | UpdateManager::SourceOnly) {
             return (None, Some(Stop::NotAllowed));
@@ -844,10 +950,11 @@ impl PatchEngine {
         }
         if install {
             // 3. The window, which may have closed since. 4. and 5. What Windows says about itself.
-            if permission.slot.is_none_or(|slot| slot.left_ms < LEAST_WINDOW_MS || Some(slot.id) != work.slot) {
+            let is_open = |slot: OpenSlot| slot.left_ms >= LEAST_WINDOW_MS && Some(slot.id) == work.slot;
+            if work.for_job.is_none() && !permission.slot.is_some_and(is_open) {
                 return blocked(BlockedReason::NoWindow);
             }
-            if inputs.machine_in_use {
+            if machine_in_use {
                 return blocked(BlockedReason::ScriptRunning);
             }
             if machine.busy != Some(false) {
@@ -878,6 +985,9 @@ impl PatchEngine {
             let live = match live(found, update, permission) {
                 Ok(live) => live,
                 Err(stop) => {
+                    if work.for_job.is_some() && matches!(stop, Stop::Attention) {
+                        self.answer_refused(update, InstallReason::NeedsAttention);
+                    }
                     self.rests.insert(update.clone(), rest(None));
                     stopped.get_or_insert(stop);
                     continue;
@@ -898,6 +1008,9 @@ impl PatchEngine {
                 continue;
             }
             if !enough_room(found, machine.free_bytes, permission) {
+                if work.for_job.is_some() {
+                    self.answer_refused(update, InstallReason::LowDisk);
+                }
                 self.rests.insert(update.clone(), rest(None));
                 self.no_room.insert(update.clone());
                 stopped.get_or_insert(Stop::Attention);
@@ -932,21 +1045,38 @@ impl PatchEngine {
                 if matches!(stop, Some(Stop::Unreadable)) {
                     self.rest = Some(Rest { until_ms, reason });
                 }
-                self.blocked = reason;
+                self.set_blocked(work.for_job.is_some(), reason);
                 self.verify_due = true;
             }
             Some(Stop::Blocked(BlockedReason::Metered)) => {
                 self.metered_until_ms = until_ms;
-                self.blocked = Some(BlockedReason::Metered);
+                self.set_blocked(work.for_job.is_some(), Some(BlockedReason::Metered));
             }
             // The next step is the download.
-            Some(Stop::Blocked(reason @ BlockedReason::NotDownloaded)) => self.blocked = Some(reason),
+            Some(Stop::Blocked(reason @ BlockedReason::NotDownloaded)) => {
+                self.set_blocked(work.for_job.is_some(), Some(reason));
+            }
+            // What is left of the journal is for the policy, which goes on (`WU-146`, item 8).
+            Some(Stop::Blocked(reason @ BlockedReason::Journal)) if work.for_job.is_some() => {
+                if let Some(asked) = &mut self.asked {
+                    asked.rest_until_ms = until_ms;
+                }
+                self.note_blocked_request(Some(reason));
+            }
+            // The request ends with that, and does not wait for a restart (`WU-142`).
+            Some(Stop::Blocked(BlockedReason::RestartFirst)) if work.for_job.is_some() => {
+                if let Some(asked) = &mut self.asked {
+                    asked.restart_first = true;
+                }
+            }
             Some(Stop::Blocked(reason)) => {
                 self.rest = Some(Rest { until_ms, reason: Some(reason) });
-                self.blocked = Some(reason);
+                self.set_blocked(work.for_job.is_some(), Some(reason));
             }
             // Everything to be downloaded is there already. The next step is the install.
             None => {}
+            // The name that needs somebody has its answer, and a request that may do nothing more has them all.
+            Some(Stop::Attention | Stop::NotAllowed) if work.for_job.is_some() => {}
             Some(Stop::Attention | Stop::NotAllowed) => {
                 self.rest = Some(Rest { until_ms: now.saturating_add(REST_MS), reason: None });
             }
@@ -1018,8 +1148,9 @@ impl PatchEngine {
         if let Some(backend) = driver.patch_backend() {
             backend.request_abort(number);
         }
+        let by_request = work.for_job.is_some();
         self.metered_until_ms = now.saturating_add(REST_MS);
-        self.blocked = Some(BlockedReason::Metered);
+        self.set_blocked(by_request, Some(BlockedReason::Metered));
         self.publish(driver, estimator, now);
     }
 
@@ -1050,7 +1181,12 @@ impl PatchEngine {
                 entry.outlived = adrift;
                 entry.set(state, at);
             }
-            if install {
+            if self.is_for_request(&work) && (install || (state != OutcomeState::Downloaded && !work.cancelled)) {
+                self.answer(update, InstallEnd::Began(outcome_id.clone()));
+            }
+            if install && work.for_job.is_some() {
+                self.count_asked_install(update, state, hresult, now);
+            } else if install {
                 self.count_install(update, work.slot, state, hresult, &raw, now);
             } else {
                 self.count_download(driver, update, state, work.cancelled, now);
@@ -1090,6 +1226,26 @@ impl PatchEngine {
             self.keep_if_changed(driver, report);
         } else {
             self.publish(driver, estimator, now);
+        }
+    }
+
+    /// An install that an operator asked for uses up nothing of the policy's (`WU-36`, `WU-142`). What it found out about
+    /// the update holds for the policy too.
+    fn count_asked_install(&mut self, update: &UpdateIdentity, state: OutcomeState, hresult: Option<u32>, now: u64) {
+        if state == OutcomeState::Failed && hresult.is_some_and(content_is_gone) {
+            self.fetched.remove(update);
+            self.evicted.insert(update.clone());
+        } else if state == OutcomeState::NotStarted {
+            self.rests.insert(update.clone(), Rest { until_ms: now.saturating_add(REST_MS), reason: None });
+        }
+    }
+
+    /// What stands in the way: of the request, or of the policy, which the report speaks of (`PR-192`).
+    const fn set_blocked(&mut self, by_request: bool, blocked: Option<BlockedReason>) {
+        if by_request {
+            self.note_blocked_request(blocked);
+        } else {
+            self.blocked = blocked;
         }
     }
 

@@ -24,6 +24,7 @@ use ownrmm_proto::api::{
     JOB_EXPIRY_MIN_S, TAGS_PER_DEVICE_MAX,
 };
 use ownrmm_proto::event_log::{DEFAULT_EVENT_LOG_WATCH_SPECS, EVENT_LOG_FEATURE, StaticEventLogWatchSpec};
+use ownrmm_proto::install::INSTALL_FEATURE;
 use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
 use ownrmm_proto::inventory::{INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_FEATURE};
 use ownrmm_proto::job::{SIGNED_JOB_FEATURE, START_GRANT_FEATURE};
@@ -678,6 +679,7 @@ impl Default for Bounds {
                 PATCH_FEATURE,
                 SIGNED_MODE_FEATURE,
                 SIGNED_JOB_FEATURE,
+                INSTALL_FEATURE,
             ],
             agent_upgrades: 4_096,
             operator_upgrades: 32,
@@ -1372,6 +1374,7 @@ mod tests {
                 PATCH_FEATURE,
                 SIGNED_MODE_FEATURE,
                 SIGNED_JOB_FEATURE,
+                INSTALL_FEATURE,
             ]
         );
         assert_eq!(bounds.policy_set_min_interval, Duration::from_secs(60));

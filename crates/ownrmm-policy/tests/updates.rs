@@ -6,16 +6,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_policy::{
-    Cause, CompileError, Decided, DecisionLayer, DefenderBuiltins, DefenderCompileInput, Evidence, FoldMode, Offer,
-    RingRule, UpdatePolicyWarning, UpdateSettings, WindowsUpdateInput, WindowsUpdateLayer, compile_defender,
-    compile_families, compile_windows_update, decide, update_policy_warnings,
+    Cause, CompileError, Decided, DecisionLayer, DefenderBuiltins, DefenderCompileInput, Evidence, FoldMode,
+    NameVerdict, Offer, RequestFacts, RingRule, UpdatePolicyWarning, UpdateSettings, WindowsUpdateInput,
+    WindowsUpdateLayer, compile_defender, compile_families, compile_windows_update, decide, judge_names,
+    update_policy_warnings,
 };
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::install::InstallReason;
 use ownrmm_proto::json::Value;
 use ownrmm_proto::patch::{
     AttentionReason, Classification, EvidenceKind, KbNumbers, OfferedUpdate, PatchDecision, ReleaseEvidence,
-    SourceKind, UpdateIdentity,
+    SourceKind, UpdateIdentity, UpdateManager,
 };
 use ownrmm_proto::policy::*;
 
@@ -1052,4 +1054,150 @@ fn wu_25_a_snapshot_is_current_until_two_scans_were_missed() {
     let own = Moment { at_ms: now, time_source: DeviceWallClock };
     assert!(!is_snapshot_current(own, now, now, 22));
     assert!(is_snapshot_current(Moment { at_ms: now, time_source: ServerEstimate }, now, now, 1));
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// An update that an operator asks for by name (WU-92, WU-141)
+// ---------------------------------------------------------------------------------------------------------
+
+/// What refuses `asked` on a machine that is offered `updates`, with `change` made to a machine in order.
+fn asked_for(
+    settings: &UpdateSettings,
+    updates: &[OfferedUpdate],
+    asked: &OfferedUpdate,
+    change: impl FnOnce(&mut RequestFacts<'_>),
+) -> NameVerdict {
+    let offered: Vec<Offer<'_>> =
+        updates.iter().map(|update| Offer { update, unreadable: update.title == "unreadable" }).collect();
+    let Known { replaces, verified, unsettled } = &Known::default();
+    // Long before the ring's wait is over: a request does not wait for it.
+    let evidence =
+        Evidence { offered: &offered, source: SOURCE, replaces, verified, unsettled, now_ms: Some(RELEASED) };
+    let mut facts = RequestFacts {
+        settings,
+        manager: UpdateManager::None,
+        interface: None,
+        evidence: Some(&evidence),
+        waiting_for_restart: &BTreeSet::new(),
+        restart_first: false,
+    };
+    change(&mut facts);
+    let names = [asked.identity.clone()];
+    judge_names(&names, &facts).remove(&asked.identity).expect("judged")
+}
+
+fn enforcing(decisions: Vec<DecisionLayer>) -> UpdateSettings {
+    let mut settings = standard(decisions);
+    settings.enforce = true;
+    settings
+}
+
+fn refused(reason: InstallReason) -> NameVerdict {
+    NameVerdict::Refused(reason)
+}
+
+#[test]
+fn wu_92_a_request_stands_in_for_the_ring_the_window_and_an_excluded_kind() {
+    let settings = enforcing(Vec::new());
+    let mut preview = update(1, 200);
+    preview.optional = true;
+    let mut definitions = update(2, 200);
+    definitions.classification = Classification::DefinitionUpdates;
+    let mut undated = update(3, 200);
+    undated.evidence = None;
+    let mut failed_often = update(4, 200);
+    failed_often.attention = Some(AttentionReason::RepeatedFailure);
+    for asked in [update(5, 200), preview, definitions, undated, failed_often] {
+        let offered = std::slice::from_ref(&asked);
+        assert_eq!(asked_for(&settings, offered, &asked, |_| ()), NameVerdict::May, "{asked:?}");
+    }
+}
+
+#[test]
+fn wu_141_what_refuses_every_name() {
+    let settings = enforcing(Vec::new());
+    let asked = update(1, 200);
+    let judge = |settings: &UpdateSettings, change: &dyn Fn(&mut RequestFacts<'_>)| {
+        asked_for(settings, std::slice::from_ref(&asked), &asked, |facts| change(facts))
+    };
+    let mut observes = settings.clone();
+    observes.enforce = false;
+    assert_eq!(judge(&observes, &|_| ()), refused(InstallReason::Observe));
+    assert_eq!(judge(&UpdateSettings::of(None), &|_| ()), refused(InstallReason::Observe), "without a policy");
+    for manager in [UpdateManager::Elsewhere, UpdateManager::Unknown] {
+        let other = |facts: &mut RequestFacts<'_>| facts.manager = manager;
+        assert_eq!(judge(&settings, &other), refused(InstallReason::ManagedElsewhere));
+    }
+    assert_eq!(judge(&settings, &|facts| facts.manager = UpdateManager::SourceOnly), NameVerdict::May);
+    for reason in [InstallReason::WuaUnavailable, InstallReason::WuaStuck] {
+        assert_eq!(judge(&settings, &|facts| facts.interface = Some(reason)), refused(reason));
+    }
+    let mut unknown = settings.clone();
+    unknown.minimum_free_disk_mb = None;
+    assert_eq!(judge(&unknown, &|_| ()), refused(InstallReason::UnknownSetting));
+    assert_eq!(judge(&settings, &|facts| facts.restart_first = true), refused(InstallReason::RestartFirst));
+    // Before a scan nobody can say more, and what no scan can change is said already.
+    assert_eq!(judge(&settings, &|facts| facts.evidence = None), NameVerdict::NotYet);
+    assert_eq!(judge(&observes, &|facts| facts.evidence = None), refused(InstallReason::Observe));
+}
+
+#[test]
+fn wu_141_what_refuses_one_name_and_not_the_other() {
+    let good = update(9, 1);
+    let judge = |settings: &UpdateSettings, asked: &OfferedUpdate| {
+        let offered = [asked.clone(), good.clone()];
+        assert_eq!(asked_for(settings, &offered, &good, |_| ()), NameVerdict::May, "the other one goes on");
+        asked_for(settings, &offered, asked, |_| ())
+    };
+    let plain = enforcing(Vec::new());
+    let with = |change: &dyn Fn(&mut OfferedUpdate)| {
+        let mut update = update(1, 200);
+        update.kbs.numbers = vec![KB + 1];
+        change(&mut update);
+        update
+    };
+    type Change = dyn Fn(&mut OfferedUpdate);
+    let refusals: [(&Change, InstallReason); 8] = [
+        (&|update| update.classification = Classification::Upgrades, InstallReason::Excluded),
+        (&|update| update.classification = Classification::Unknown, InstallReason::Excluded),
+        (&|update| update.beta = true, InstallReason::Excluded),
+        (&|update| update.kbs.truncated = true, InstallReason::Held),
+        (&|update| update.title = "unreadable".to_owned(), InstallReason::Held),
+        (&|update| update.attention = Some(AttentionReason::LicenceTerms), InstallReason::NeedsAttention),
+        (&|update| update.attention = Some(AttentionReason::UserInput), InstallReason::NeedsAttention),
+        (&|update| update.attention = Some(AttentionReason::HiddenLocally), InstallReason::NeedsAttention),
+    ];
+    for (change, reason) in refusals {
+        let asked = with(change);
+        assert_eq!(judge(&plain, &asked), refused(reason), "{asked:?}");
+    }
+
+    let key = UpdateKey::Update(id(1));
+    let asked = with(&|_| ());
+    let hold = enforcing(vec![made(1, key.clone(), UpdateDecision::Hold, false)]);
+    assert_eq!(judge(&hold, &asked), refused(InstallReason::Held));
+    let decline = enforcing(vec![made(1, key, UpdateDecision::Decline, false)]);
+    assert_eq!(judge(&decline, &asked), refused(InstallReason::Declined));
+
+    // Another revision is another name, whatever is offered in its place.
+    let other = update(1, 201);
+    assert_eq!(asked_for(&plain, std::slice::from_ref(&asked), &other, |_| ()), refused(InstallReason::NotOffered));
+    // What waits for its restart may be gone from the offer.
+    let waits = BTreeSet::from([other.identity.clone()]);
+    let waiting = |evidence: bool| {
+        let offered: Vec<Offer<'_>> = Vec::new();
+        let Known { replaces, verified, unsettled } = &Known::default();
+        let empty = Evidence { offered: &offered, source: SOURCE, replaces, verified, unsettled, now_ms: None };
+        let facts = RequestFacts {
+            settings: &plain,
+            manager: UpdateManager::None,
+            interface: None,
+            evidence: evidence.then_some(&empty),
+            waiting_for_restart: &waits,
+            restart_first: false,
+        };
+        judge_names(std::slice::from_ref(&other.identity), &facts).remove(&other.identity)
+    };
+    assert_eq!(waiting(true), Some(refused(InstallReason::RestartFirst)));
+    assert_eq!(waiting(false), Some(refused(InstallReason::RestartFirst)));
 }

@@ -2395,6 +2395,16 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
+    /// `WU-147`: a build that ships neither says that it installs by name nor has a way to be allowed to.
+    #[test]
+    fn wu_147_only_a_lab_build_installs_by_name() {
+        let config = AgentLoopConfig::new("agent.test.invalid", AGENT_VERSION);
+        let is_lab = cfg!(feature = "lab-install");
+        let feature = ownrmm_proto::install::INSTALL_FEATURE;
+        assert_eq!(config.features.iter().any(|name| name == feature), is_lab);
+        assert_eq!(ownrmm_agent_core::patch::INSTALLS_BY_NAME, is_lab);
+    }
+
     #[test]
     fn si_58_si_59_trust_is_named_once_and_never_guessed() {
         let words = |text: &str| parse_args(text.split(' ').map(str::to_owned));

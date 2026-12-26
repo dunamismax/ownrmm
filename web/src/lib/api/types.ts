@@ -2232,6 +2232,57 @@ output_cap_bytes: number,
  */
 expires_in_s: number | null, };
 
+export type JobKind = "script" | "install_updates";
+
+export type JobUpdate = { 
+/**
+ * `UpdateID`.
+ */
+update_id: string, 
+/**
+ * The revision.
+ */
+revision: number, 
+/**
+ * The outcome that the request began. A report says what became of it. `null` if nothing began, or nothing is known.
+ */
+outcome_id: string | null, 
+/**
+ * Why nothing was tried (`WU-141`, `WU-143`), or `null`.
+ */
+reason: string | null, 
+/**
+ * What stood in the way last, for `out_of_time`, or `null`.
+ */
+blocked: string | null, 
+/**
+ * How the outcome stands by the device's last report. Only the view of one job has it (`MT-198`), and `null` there means
+ * that no report has named it.
+ */
+outcome: JobUpdateOutcome | null, };
+
+export type JobUpdateOutcome = { 
+/**
+ * What was done.
+ */
+operation: OutcomeOperation, 
+/**
+ * What became of it. Only `verified` says that the update is installed.
+ */
+state: OutcomeState, 
+/**
+ * The error, as Windows gave it, or `null`.
+ */
+hresult: number | null, 
+/**
+ * When the state last changed, by the device's report.
+ */
+changed_ms: number, };
+
+export type OutcomeOperation = "download" | "install" | "observed";
+
+export type OutcomeState = "not_started" | "downloaded" | "failed" | "unknown" | "installed_unverified" | "restart_pending" | "verified" | "not_installed" | "superseded" | "unresolved";
+
 export type JobSummary = { 
 /**
  * The job's identifier.
@@ -2266,17 +2317,25 @@ rule_id: string | null,
  */
 state: JobState, 
 /**
- * Interpreter.
+ * What it does. What only a script has is `null` in a job of another kind (`MT-198`).
  */
-interpreter: Interpreter, 
+kind: JobKind, 
 /**
- * Lowercase hex SHA-256 of the script body.
+ * The updates that it installs, and what became of each. `null` for a script.
  */
-body_sha256: string, 
+updates: Array<JobUpdate> | null, 
 /**
- * Timeout in seconds.
+ * Interpreter, or `null`.
  */
-timeout_s: number, 
+interpreter: Interpreter | null, 
+/**
+ * Lowercase hex SHA-256 of the script body, or `null`.
+ */
+body_sha256: string | null, 
+/**
+ * Timeout in seconds, or `null`.
+ */
+timeout_s: number | null, 
 /**
  * Output cap in bytes.
  */
@@ -2405,17 +2464,25 @@ rule_id: string | null,
  */
 state: JobState, 
 /**
- * Interpreter.
+ * What it does. What only a script has is `null` in a job of another kind (`MT-198`).
  */
-interpreter: Interpreter, 
+kind: JobKind, 
 /**
- * Lowercase hex SHA-256 of the script body.
+ * The updates that it installs, and what became of each. `null` for a script.
  */
-body_sha256: string, 
+updates: Array<JobUpdate> | null, 
 /**
- * Timeout in seconds.
+ * Interpreter, or `null`.
  */
-timeout_s: number, 
+interpreter: Interpreter | null, 
+/**
+ * Lowercase hex SHA-256 of the script body, or `null`.
+ */
+body_sha256: string | null, 
+/**
+ * Timeout in seconds, or `null`.
+ */
+timeout_s: number | null, 
 /**
  * Output cap in bytes.
  */
@@ -4237,6 +4304,36 @@ kept_devices: number,
  */
 changed_devices: number, };
 
+export type UpdateName = { 
+/**
+ * `UpdateID`.
+ */
+update_id: string, 
+/**
+ * The revision.
+ */
+revision: number, };
+
+export type InstallUpdatesRequest = { 
+/**
+ * Made once for one decision, and sent again unchanged with a repeat (`PR-158`).
+ */
+request_id: string, 
+/**
+ * 1 to 64 updates, none twice.
+ */
+updates: Array<UpdateName>, 
+/**
+ * How long the request lives: 300 to 86,400 seconds, and 14,400 if it is left out.
+ */
+expires_in_s?: number, };
+
+export type InstallUpdatesResponse = { 
+/**
+ * The job.
+ */
+job: JobSummary, };
+
 export type UpdateDecisionWithdrawalResponse = { 
 /**
  * The tenant's `policy_revision` now.
@@ -4387,7 +4484,11 @@ hidden: boolean,
 /**
  * Whether it is downloaded.
  */
-downloaded: boolean, };
+downloaded: boolean, 
+/**
+ * Why a request to install it now would be refused (`WU-141`), judged on the policy in force, or `null`.
+ */
+install_refusal: string | null, };
 
 export type DeviceSnapshotInfo = { 
 /**
@@ -4456,6 +4557,10 @@ device_id: string,
  * Whether the device is active. Nothing is shown of one that is revoked or whose agent was removed.
  */
 active: boolean, 
+/**
+ * Whether its agent installs updates by name (`MT-195`). No agent that ships does yet.
+ */
+can_install: boolean, 
 /**
  * Whether there is a report that this server cannot read. Nothing of it is shown.
  */

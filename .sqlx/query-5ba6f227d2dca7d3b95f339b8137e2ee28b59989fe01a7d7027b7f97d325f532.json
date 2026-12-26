@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT state, body_sha256,\n                      args::text AS \"args_json!\",\n                      env::text AS \"env_json!\",\n                      secret_env,\n                      output_cap_bytes,\n                      (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                      (extract(epoch FROM sent_at) * 1000)::bigint AS \"sent_ms?\",\n                      start_nonce_sha256,\n                      (extract(epoch FROM started_at) * 1000)::bigint AS \"started_ms?\",\n                      (extract(epoch FROM cancelled_at) * 1000)::bigint AS \"cancelled_ms?\",\n                      (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS \"cancel_resolved_ms?\",\n                      (extract(epoch FROM result_received_at) * 1000)::bigint AS \"result_received_ms?\",\n                      (extract(epoch FROM restore_lost_at) * 1000)::bigint AS \"restore_lost_ms?\",\n                      output_kept_bytes\n               FROM app.jobs\n               WHERE tenant_id = $1 AND id = $2 AND device_id = $3\n               FOR NO KEY UPDATE",
+  "query": "SELECT state, body_sha256,\n                      updates::text AS updates_json,\n                      args::text AS \"args_json!\",\n                      env::text AS \"env_json!\",\n                      secret_env,\n                      output_cap_bytes,\n                      (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                      (extract(epoch FROM sent_at) * 1000)::bigint AS \"sent_ms?\",\n                      start_nonce_sha256,\n                      (extract(epoch FROM started_at) * 1000)::bigint AS \"started_ms?\",\n                      (extract(epoch FROM cancelled_at) * 1000)::bigint AS \"cancelled_ms?\",\n                      (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS \"cancel_resolved_ms?\",\n                      (extract(epoch FROM result_received_at) * 1000)::bigint AS \"result_received_ms?\",\n                      (extract(epoch FROM restore_lost_at) * 1000)::bigint AS \"restore_lost_ms?\",\n                      output_kept_bytes\n               FROM app.jobs\n               WHERE tenant_id = $1 AND id = $2 AND device_id = $3\n               FOR NO KEY UPDATE",
   "describe": {
     "columns": [
       {
@@ -27,18 +27,24 @@
       },
       {
         "ordinal": 2,
-        "name": "args_json!",
+        "name": "updates_json",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
         "ordinal": 3,
-        "name": "env_json!",
+        "name": "args_json!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
         "ordinal": 4,
+        "name": "env_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
         "name": "secret_env",
         "type_info": "TextArray",
         "origin": {
@@ -49,7 +55,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 6,
         "name": "output_cap_bytes",
         "type_info": "Int4",
         "origin": {
@@ -60,19 +66,19 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 7,
         "name": "expires_ms!",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 7,
+        "ordinal": 8,
         "name": "sent_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 8,
+        "ordinal": 9,
         "name": "start_nonce_sha256",
         "type_info": "Bytea",
         "origin": {
@@ -83,37 +89,37 @@
         }
       },
       {
-        "ordinal": 9,
+        "ordinal": 10,
         "name": "started_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 10,
+        "ordinal": 11,
         "name": "cancelled_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "cancel_resolved_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "result_received_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "restore_lost_ms?",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "output_kept_bytes",
         "type_info": "Int8",
         "origin": {
@@ -133,7 +139,8 @@
     },
     "nullable": [
       false,
-      false,
+      true,
+      null,
       null,
       null,
       false,
@@ -149,5 +156,5 @@
       false
     ]
   },
-  "hash": "3920bc96685ce6702ae3189fa5e74bee47dbf0b743d080ce1a8429c74ecc5ac6"
+  "hash": "5ba6f227d2dca7d3b95f339b8137e2ee28b59989fe01a7d7027b7f97d325f532"
 }

@@ -1212,3 +1212,20 @@ The server was restarted twice in the middle: while the canary ran the release t
 **Not tried:** a waiting time of hours or days on real PCs, more PCs than places (both are tested with simulated PCs), AppLocker, a virus scanner that blocks the program, and Windows on ARM.
 
 **State of the machines.** All four disposable VMs are back on their clean checkpoint, and each passed `check-clean`.
+
+## 31. Installing by name (`P3.2b5`, 2026-12-25)
+
+- **How it was run.** The .NET cumulative update of December was removed by hand on three machines that came from their clean checkpoint, and Windows offered it again after a restart. The agent was a lab build (`dev-ca,lab-install`), installed as a service with Defender on, and enrolled at a real `ownrmm-server` with PostgreSQL 18 behind a TLS 1.3 proxy. The operator used the API. For the last two rows the PC's connection was turned over to a server made for this, which sends what it wants. The scan was the agent's own, with its real waiting times. Windows 11 ran the program as it was committed; the other two ran one from an hour before, without the corrections of the re-check.
+
+| Case | Rule | Windows 10 LTSC 21H2 (19044.7943) | Windows 11 Pro 26H2 (26300.10253) | Server 2019 (17763.9625) |
+| --- | --- | --- | --- | --- |
+| Asked for while the PC is offline, then held | `WU-145` | nothing tried, `held`, 6 s after it came back | the same, 16 s after, with a scan of its own first | not tried |
+| Asked for again while it is held | `MT-197` | `409`, no job | not tried | not tried |
+| Installed by name, outside any window, with an approval still missing | `WU-92` | began 61 s after the request, when the PC had confirmed the policy without the hold; downloaded and installed in 27 s; `verified` by its own scan | 58 s; 56 s for 203 MB; `verified` | through the server that lies: 34 s; Windows' own history has it, and it is no longer offered |
+| The same request sent twice by the operator | `PR-158` | one job | not tried | not tried |
+| The same job eight times: twice at once, before its start, three times while it runs, after its end, after a restart of the agent | `TM-15`, `PR-231` | not tried | not tried | accepted once, seven duplicates; one download and one install in Windows' own history |
+| A server that lies asks for what the PC's policy holds | `WU-146` | not tried | `held`, nothing downloaded | not tried |
+
+No PC restarted: the boot times are those from before. **Not tried on real Windows:** a feature update, a beta or an unknown kind by name, a decline and `observe` (simulated PCs have them), a cancel during a real install, an install that needs a restart, and signed-script mode.
+
+**State of the machines.** The three are back on their clean checkpoint and passed `check-clean`.

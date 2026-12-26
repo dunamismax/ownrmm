@@ -29,6 +29,7 @@ pub mod error;
 pub mod event_log;
 #[doc(hidden)]
 pub mod fuzz;
+pub mod install;
 pub mod intent;
 pub mod inventory;
 pub mod job;

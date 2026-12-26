@@ -3,7 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { resolve } from '$app/paths';
 	import { page } from '$app/state';
-	import type { DeviceInfo, JobInfo, TenantInfo } from '#lib/api/types.ts';
+	import type { DeviceInfo, JobInfo, OfferedUpdateInfo, TenantInfo } from '#lib/api/types.ts';
 	import { AddressedTenant } from '#lib/console/addressed-tenant.svelte.ts';
 	import {
 		ConsoleApiError,
@@ -27,8 +27,16 @@
 		type OutputBufferSnapshot,
 		type StreamPhase
 	} from '#lib/console/job-stream.ts';
+	import {
+		awaitsReports,
+		installEnding,
+		installJobDescription,
+		installStateBadge,
+		isInstall
+	} from '#lib/console/installs.ts';
 	import { canCancelJob, canReadJobOutput, canReadTenantAudit } from '#lib/console/permissions.ts';
 	import { describeCheck } from '#lib/console/signing.ts';
+	import { kbList, updateTitle } from '#lib/console/updates.ts';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -36,6 +44,8 @@
 	let tenantInfo = $state<TenantInfo | null>(null);
 	let job = $state<JobInfo | null>(null);
 	let device = $state<DeviceInfo | null>(null);
+	/** What the PC says that Windows offers it, for the names of the updates. */
+	let offered = $state.raw<OfferedUpdateInfo[]>([]);
 	let loading = $state(false);
 	let errorMessage = $state<string | null>(null);
 	let cancelNotice = $state<string | null>(null);
@@ -55,7 +65,10 @@
 	const routeJobId = $derived(page.params.jobId ?? '');
 	const session = $derived(consoleStore.session);
 	const isTenantArchived = $derived(tenantInfo?.archived ?? false);
-	const allowOutput = $derived(job !== null && canReadJobOutput(session, routeTenantId, job));
+	const forUpdates = $derived(job !== null && isInstall(job));
+	const allowOutput = $derived(
+		job !== null && !isInstall(job) && canReadJobOutput(session, routeTenantId, job)
+	);
 	const allowCancel = $derived(
 		job !== null && canCancelJob(session, routeTenantId, isTenantArchived, job)
 	);
@@ -122,6 +135,7 @@
 			streamSnap = null;
 			tenantInfo = null;
 			job = null;
+			offered = [];
 			device = null;
 			loading = false;
 			errorMessage = null;
@@ -202,6 +216,8 @@
 			if (destroyed || seq !== loadSeq || routeTenantId !== tenantId || routeJobId !== jobId)
 				return;
 			job = loadedJob;
+			errorMessage = null;
+			if (isInstall(loadedJob) && !quiet) void loadNames(tenantId, loadedJob.device_id, seq);
 			if (loadedTenant) tenantInfo = loadedTenant;
 			if (!quiet || device?.id !== loadedJob.device_id) {
 				try {
@@ -222,6 +238,33 @@
 			if (seq === loadSeq) loading = false;
 		}
 	}
+
+	/** An update that is installed is no longer offered, and then only its identifier is known. */
+	async function loadNames(tenantId: string, deviceId: string, seq: number) {
+		try {
+			const answer = await consoleStore.api.getDeviceUpdates(tenantId, deviceId);
+			if (destroyed || seq !== loadSeq) return;
+			offered = answer.snapshot?.updates.map((item) => item.update) ?? [];
+		} catch {
+			// The identifiers are shown.
+		}
+	}
+
+	// A job of this kind has no output to follow, so the page looks again: until it has ended, and then, less often, until the
+	// PC has said what became of each update.
+	$effect(() => {
+		if (!forUpdates || !job) return;
+		const isOver = isFinalJobState(job.state);
+		if (isOver && !awaitsReports(job.updates ?? [])) return;
+		const [tenantId, jobId] = [routeTenantId, job.id];
+		const timer = setInterval(
+			() => {
+				if (!loading && !cancelling) void loadJob(tenantId, jobId, true);
+			},
+			isOver ? 20_000 : 5_000
+		);
+		return () => clearInterval(timer);
+	});
 
 	async function handleCancelJob() {
 		if (!job || cancelling || !routeTenantId) return;
@@ -324,15 +367,21 @@
 		{:else if loading && !job}
 			<p class="text-muted" role="status">Loading job details…</p>
 		{:else if job && effectiveState}
-			{const badge = $derived(jobStateBadge(effectiveState, effectiveExitCode))}
+			{const badge = $derived(
+				isInstall(job)
+					? installStateBadge(effectiveState)
+					: jobStateBadge(effectiveState, effectiveExitCode)
+			)}
 			{const explanation = $derived(
-				jobStateDescription(effectiveState, {
-					refusal_reason: job.refusal_reason,
-					check_reason: job.check_reason,
-					restore_lost_ms: job.restore_lost_ms,
-					cancelled_ms: job.cancelled_ms,
-					cancel_resolved_ms: job.cancel_resolved_ms
-				})
+				isInstall(job)
+					? installJobDescription(effectiveState, job)
+					: jobStateDescription(effectiveState, {
+							refusal_reason: job.refusal_reason,
+							check_reason: job.check_reason,
+							restore_lost_ms: job.restore_lost_ms,
+							cancelled_ms: job.cancelled_ms,
+							cancel_resolved_ms: job.cancel_resolved_ms
+						})
 			)}
 			<section class="panel section-grid" aria-labelledby="job-heading">
 				<div class="heading-row">
@@ -409,58 +458,67 @@
 							{/if}
 						</dd>
 					</div>
-					<div class="kv-item">
-						<dt class="kv-label">Script version</dt>
-						<dd class="kv-value">
-							{#if job.tenant_script_version_id}
-								Tenant library · <code>{job.tenant_script_version_id}</code>
-							{:else if job.global_script_version_id}
-								Global library · <code>{job.global_script_version_id}</code>
-							{:else}
-								Ad-hoc script
-							{/if}
-						</dd>
-					</div>
-					<div class="kv-item">
-						<dt class="kv-label">Interpreter</dt>
-						<dd class="kv-value">{interpreterLabel(job.interpreter)}</dd>
-					</div>
-					<div class="kv-item">
-						<dt class="kv-label">Script body SHA-256</dt>
-						<dd class="kv-value"><code>{job.body_sha256}</code></dd>
-					</div>
-					<div class="kv-item">
-						<dt class="kv-label">Exit code</dt>
-						<dd class="kv-value" data-testid="job-exit-code">{effectiveExitCode ?? '—'}</dd>
-					</div>
-					<div class="kv-item">
-						<dt class="kv-label">Output kept / produced</dt>
-						<dd class="kv-value">
-							{formatBytes(effectiveKeptBytes)} /
-							{effectiveOutputBytes !== null ? formatBytes(effectiveOutputBytes) : '—'}
-							(cap {formatBytes(job.output_cap_bytes)})
-						</dd>
-					</div>
-					<div class="kv-item">
-						<dt class="kv-label">Server output SHA-256</dt>
-						<dd class="kv-value" data-testid="job-output-sha256">
-							{#if effectiveOutputSha}
-								<code>{effectiveOutputSha}</code>
-							{:else}
-								—
-							{/if}
-						</dd>
-					</div>
-					<div class="kv-item">
-						<dt class="kv-label">Declared secret parameters</dt>
-						<dd class="kv-value" data-testid="job-secret-names">
-							{#if job.secret_env.length > 0}
-								{job.secret_env.join(', ')} (names only; values erased)
-							{:else}
-								None
-							{/if}
-						</dd>
-					</div>
+					{#if job.updates}
+						<div class="kv-item">
+							<dt class="kv-label">What it does</dt>
+							<dd class="kv-value">Installs Windows updates by name</dd>
+						</div>
+					{:else}
+						<div class="kv-item">
+							<dt class="kv-label">Script version</dt>
+							<dd class="kv-value">
+								{#if job.tenant_script_version_id}
+									Tenant library · <code>{job.tenant_script_version_id}</code>
+								{:else if job.global_script_version_id}
+									Global library · <code>{job.global_script_version_id}</code>
+								{:else}
+									Ad-hoc script
+								{/if}
+							</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Interpreter</dt>
+							<dd class="kv-value">
+								{job.interpreter === null ? '—' : interpreterLabel(job.interpreter)}
+							</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Script body SHA-256</dt>
+							<dd class="kv-value"><code>{job.body_sha256}</code></dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Exit code</dt>
+							<dd class="kv-value" data-testid="job-exit-code">{effectiveExitCode ?? '—'}</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Output kept / produced</dt>
+							<dd class="kv-value">
+								{formatBytes(effectiveKeptBytes)} /
+								{effectiveOutputBytes !== null ? formatBytes(effectiveOutputBytes) : '—'}
+								(cap {formatBytes(job.output_cap_bytes)})
+							</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Server output SHA-256</dt>
+							<dd class="kv-value" data-testid="job-output-sha256">
+								{#if effectiveOutputSha}
+									<code>{effectiveOutputSha}</code>
+								{:else}
+									—
+								{/if}
+							</dd>
+						</div>
+						<div class="kv-item">
+							<dt class="kv-label">Declared secret parameters</dt>
+							<dd class="kv-value" data-testid="job-secret-names">
+								{#if job.secret_env.length > 0}
+									{job.secret_env.join(', ')} (names only; values erased)
+								{:else}
+									None
+								{/if}
+							</dd>
+						</div>
+					{/if}
 					<div class="kv-item">
 						<dt class="kv-label">Created</dt>
 						<dd class="kv-value">{formatDateTime(job.created_ms)}</dd>
@@ -493,10 +551,12 @@
 							{/if}
 						</dd>
 					</div>
-					<div class="kv-item">
-						<dt class="kv-label">Timeout</dt>
-						<dd class="kv-value">{job.timeout_s} s</dd>
-					</div>
+					{#if job.timeout_s !== null}
+						<div class="kv-item">
+							<dt class="kv-label">Timeout</dt>
+							<dd class="kv-value">{job.timeout_s} s</dd>
+						</div>
+					{/if}
 					{#if job.refusal_reason}
 						<div class="kv-item">
 							<dt class="kv-label">Refusal reason</dt>
@@ -521,87 +581,131 @@
 				</dl>
 			</section>
 
-			<section class="panel section-grid" aria-labelledby="output-heading">
-				<div class="heading-row">
-					<div class="title-row">
-						<h2 id="output-heading">Script output</h2>
-						{#if allowOutput && streamSnap}
-							{const stBadge = $derived(streamStatusBadge(streamSnap.phase))}
-							<span class={badgeClass(stBadge.tone)} role="status" data-testid="stream-status">
-								{stBadge.label}
-							</span>
-						{/if}
-					</div>
-					{#if allowOutput}
-						<div class="row-actions">
-							{#if streamSnap && !isFinalJobState(effectiveState) && (streamSnap.phase === 'disconnected' || streamSnap.phase === 'reconnecting')}
-								<button type="button" class="button" onclick={() => activeStream?.reconnectNow()}>
-									Reconnect stream
-								</button>
-							{/if}
-							<button
-								type="button"
-								class="button"
-								disabled={loadingStoredFallback}
-								onclick={handleReloadStoredOutput}
-							>
-								{loadingStoredFallback ? 'Loading…' : 'Reload stored output'}
-							</button>
-						</div>
-					{/if}
-				</div>
-
-				{#if !allowOutput}
-					<div class="notice notice-info" role="status" data-testid="output-restricted-notice">
-						<strong>Output restricted (MT-88):</strong> Your role can inspect job status,
-						timestamps, declared secret parameter names, and the server-computed output hash above,
-						but cannot read raw script output.
-						{#if allowAudit}
-							Inspect the immutable audit record on <a href={resolve('/audit')}>Audit log</a>.
-						{/if}
-					</div>
-				{:else}
-					{#if streamSnap?.notice}
-						<div
-							class="notice {streamSnap.phase === 'forbidden' ? 'notice-warn' : 'notice-info'}"
-							role="status"
-							data-testid="stream-notice"
-						>
-							{streamSnap.notice}
-						</div>
-					{/if}
-
-					{#if streamSnap && streamSnap.lagEvents > 0}
-						<p class="field-hint" data-testid="stream-lag-count">
-							Catch-up recoveries: {streamSnap.lagEvents} (last lagged at byte
-							{streamSnap.lastLaggedOffset ?? 0}).
-						</p>
-					{/if}
-
+			{#if job.updates}
+				<section class="panel section-grid" aria-labelledby="updates-heading">
+					<h2 id="updates-heading">Updates</h2>
 					<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-					<div
-						class="output-log"
-						role="region"
-						aria-labelledby="output-heading"
-						tabindex="0"
-						data-testid="job-output-log"
-					>
-						{#if streamSnap && streamSnap.pieces.length > 0}
-							{#each streamSnap.pieces as piece (piece.offset_bytes)}
-								{#if piece.stream === 'stderr'}<span class="output-stderr">
-										[stderr] {piece.text}
-									</span>{:else}<span>{piece.text}</span>{/if}
-							{/each}
-						{:else if streamSnap?.phase === 'forbidden'}
-							<span class="text-muted">Output unavailable for your role.</span>
-						{:else if isFinalJobState(effectiveState)}
-							<span class="text-muted">No output bytes were recorded for this job.</span>
-						{:else}
-							<span class="text-muted">Waiting for output from the device…</span>
+					<div class="table-scroll" role="region" aria-labelledby="updates-heading" tabindex="0">
+						<table class="data-table" data-testid="job-updates">
+							<thead>
+								<tr>
+									<th scope="col">Update</th>
+									<th scope="col">What became of it</th>
+									<th scope="col">Why</th>
+								</tr>
+							</thead>
+							<tbody>
+								{#each job.updates as update (`${update.update_id}:${update.revision}`)}
+									{const ending = $derived(installEnding(update, effectiveState))}
+									{const known = $derived(
+										offered.find(
+											(one) =>
+												one.update_id === update.update_id && one.revision === update.revision
+										)
+									)}
+									<tr>
+										<th scope="row" class="text-cell">
+											{#if known}
+												{updateTitle(known)}
+												<span class="field-hint block">
+													{kbList(known)} · revision {update.revision}
+												</span>
+											{:else}
+												<code>{update.update_id}</code>
+												<span class="field-hint block">revision {update.revision}</span>
+											{/if}
+										</th>
+										<td><span class={badgeClass(ending.tone)}>{ending.label}</span></td>
+										<td class="text-cell">{ending.detail ?? '—'}</td>
+									</tr>
+								{/each}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			{:else}
+				<section class="panel section-grid" aria-labelledby="output-heading">
+					<div class="heading-row">
+						<div class="title-row">
+							<h2 id="output-heading">Script output</h2>
+							{#if allowOutput && streamSnap}
+								{const stBadge = $derived(streamStatusBadge(streamSnap.phase))}
+								<span class={badgeClass(stBadge.tone)} role="status" data-testid="stream-status">
+									{stBadge.label}
+								</span>
+							{/if}
+						</div>
+						{#if allowOutput}
+							<div class="row-actions">
+								{#if streamSnap && !isFinalJobState(effectiveState) && (streamSnap.phase === 'disconnected' || streamSnap.phase === 'reconnecting')}
+									<button type="button" class="button" onclick={() => activeStream?.reconnectNow()}>
+										Reconnect stream
+									</button>
+								{/if}
+								<button
+									type="button"
+									class="button"
+									disabled={loadingStoredFallback}
+									onclick={handleReloadStoredOutput}
+								>
+									{loadingStoredFallback ? 'Loading…' : 'Reload stored output'}
+								</button>
+							</div>
 						{/if}
 					</div>
-				{/if}
-			</section>
+
+					{#if !allowOutput}
+						<div class="notice notice-info" role="status" data-testid="output-restricted-notice">
+							<strong>Output restricted (MT-88):</strong> Your role can inspect job status,
+							timestamps, declared secret parameter names, and the server-computed output hash
+							above, but cannot read raw script output.
+							{#if allowAudit}
+								Inspect the immutable audit record on <a href={resolve('/audit')}>Audit log</a>.
+							{/if}
+						</div>
+					{:else}
+						{#if streamSnap?.notice}
+							<div
+								class="notice {streamSnap.phase === 'forbidden' ? 'notice-warn' : 'notice-info'}"
+								role="status"
+								data-testid="stream-notice"
+							>
+								{streamSnap.notice}
+							</div>
+						{/if}
+
+						{#if streamSnap && streamSnap.lagEvents > 0}
+							<p class="field-hint" data-testid="stream-lag-count">
+								Catch-up recoveries: {streamSnap.lagEvents} (last lagged at byte
+								{streamSnap.lastLaggedOffset ?? 0}).
+							</p>
+						{/if}
+
+						<!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+						<div
+							class="output-log"
+							role="region"
+							aria-labelledby="output-heading"
+							tabindex="0"
+							data-testid="job-output-log"
+						>
+							{#if streamSnap && streamSnap.pieces.length > 0}
+								{#each streamSnap.pieces as piece (piece.offset_bytes)}
+									{#if piece.stream === 'stderr'}<span class="output-stderr">
+											[stderr] {piece.text}
+										</span>{:else}<span>{piece.text}</span>{/if}
+								{/each}
+							{:else if streamSnap?.phase === 'forbidden'}
+								<span class="text-muted">Output unavailable for your role.</span>
+							{:else if isFinalJobState(effectiveState)}
+								<span class="text-muted">No output bytes were recorded for this job.</span>
+							{:else}
+								<span class="text-muted">Waiting for output from the device…</span>
+							{/if}
+						</div>
+					{/if}
+				</section>
+			{/if}
 		{/if}
 	</ConsoleShell>
 {:else if consoleStore.status === 'loading'}
@@ -664,6 +768,16 @@
 	.state-summary {
 		margin: 0;
 		color: var(--ink);
+	}
+
+	.block {
+		display: block;
+	}
+
+	.text-cell {
+		min-width: 14rem;
+		white-space: normal;
+		overflow-wrap: anywhere;
 	}
 
 	h1 {

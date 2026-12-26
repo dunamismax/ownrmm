@@ -3737,6 +3737,146 @@ fn run_agent_until(
     (agent, driver)
 }
 
+/// `P3.2b5`: from the operator's request to what Windows was asked for, with the real server, its database and the real agent
+/// loop. The same request twice is one job and one install.
+#[test]
+fn wu_92_mt_197_pr_231_a_real_server_and_a_real_agent_install_by_name_once() {
+    use super::patch::{found, plain};
+    use super::patch_work::{boot, downloaded, who};
+    use crate::patch::{RawEnvironment, RawMachine};
+    use ownrmm_proto::api::{DeviceUpdatesResponse, InstallUpdatesResponse, JobKind};
+    use ownrmm_proto::patch::OperationKind;
+    use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+    let tenant = harness.create_tenant("P32b5 Install By Name").id;
+    let site = harness.create_site(&tenant, "Lab Site");
+    let token = harness.create_enrollment_token(&tenant, &site.id, 1);
+    let call = |method: &str, path: &str, body: &str| {
+        let body = (method != "GET").then_some(body.as_bytes());
+        let path = format!("/api/v1/tenants/{tenant}/{path}");
+        operator_request(harness.operator_addr, method, &path, Some(&harness.session_cookie), body)
+    };
+    let text = |body: &[u8]| String::from_utf8_lossy(body).into_owned();
+    let made = call(
+        "POST",
+        "policies",
+        r#"{"family":"windows_update","name":"Patching","document":{"enforcement_mode":{"value":"enforce","locked":false}}}"#,
+    );
+    assert_eq!(made.status, 201, "{}", text(&made.body));
+    let Value::Object(policy) = json::parse(&made.body, 65_536).expect("a policy") else { panic!("no object") };
+    let Some(Value::Str(policy)) = policy.get("id") else { panic!("no identifier") };
+    harness.assign_tenant_policy(&tenant, &Id::parse(policy).expect("an identifier"), 1);
+
+    let windows = crate::sim::SimulatedPatchBackend::default();
+    {
+        let mut inside = windows.0.lock().expect("machine");
+        inside.environment = RawEnvironment { boot: boot(1), ..plain() };
+        inside.search = Some(found(2, &[], vec![downloaded(1), downloaded(2)]));
+        inside.works = true;
+        inside.machine = RawMachine {
+            busy: Some(false),
+            restart_first: Some(false),
+            free_bytes: Some(100 << 30),
+            metered: Some(false),
+            ..RawMachine::default()
+        };
+    }
+    let installed = || {
+        let machine = windows.0.lock().expect("machine");
+        let installs: Vec<_> =
+            machine.requests.iter().filter(|r| r.kind == OperationKind::Install).map(|r| r.number).collect();
+        let orders = machine.orders.iter().filter(|order| installs.contains(&order.number));
+        orders.flat_map(|order| order.updates.clone()).collect::<Vec<_>>()
+    };
+    let state_dir = TempDir::new("ownrmm-p32b5-real");
+    let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "p32b5-agent");
+    driver.inner.patch = Some(Box::new(windows.clone()));
+    driver.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&token.token).expect("an enrollment token"));
+    let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0)).with_installs(true);
+    cfg.poll_slice_ms = 20;
+    cfg.patch.start_spread_ms = 0;
+    cfg.patch.report_interval_ms = 0;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("an agent");
+    let LoopStep::Enrolled(device) = agent.step(&mut driver, &mut harness.agent_transport()) else {
+        panic!("enrolled")
+    };
+
+    let updates_of = || -> DeviceUpdatesResponse {
+        let reply = call("GET", &format!("devices/{device}/updates"), "");
+        assert_eq!(reply.status, 200, "{}", text(&reply.body));
+        json::decode(&reply.body, 1 << 20).expect("its updates")
+    };
+    let is_ready = || {
+        let seen = updates_of();
+        let offered = seen.snapshot.map(|snapshot| snapshot.updates).unwrap_or_default();
+        seen.can_install && offered.len() == 2 && offered.iter().all(|update| update.install_refusal.is_none())
+    };
+    let (agent, driver) = run_agent_until(&harness, agent, driver, "offers and a policy", &is_ready);
+
+    let ask = |byte: u8, n: u32| {
+        let (name, request) = (who(n, 1), Id::from_bytes([byte; 16]));
+        let body =
+            format!(r#"{{"request_id":"{request}","updates":[{{"update_id":"{}","revision":1}}]}}"#, name.update_id());
+        call("POST", &format!("devices/{device}/updates/install"), &body)
+    };
+    let queued = |byte: u8, n: u32| {
+        let reply = ask(byte, n);
+        assert_eq!(reply.status, 201, "{}", text(&reply.body));
+        json::decode::<InstallUpdatesResponse>(&reply.body, 65_536).expect("a job").job.id
+    };
+    // The agent is away. The same request comes twice.
+    let job = queued(1, 1);
+    assert_eq!(queued(1, 1), job);
+    let is_done = || harness.get_job(&tenant, &job).summary.state == ownrmm_proto::api::JobState::Finished;
+    let (agent, driver) = run_agent_until(&harness, agent, driver, "an answer", &is_done);
+    assert_eq!(installed(), [who(1, 1)], "{:?}", driver.inner.log.events());
+    let summary = harness.get_job(&tenant, &job).summary;
+    assert_eq!(summary.kind, JobKind::InstallUpdates);
+    let end = summary.updates.expect("names").remove(0);
+    assert!(end.outcome_id.is_some() && end.reason.is_none());
+
+    // Once more, and the agent comes back: nothing is offered or installed again.
+    assert_eq!(queued(1, 1), job);
+    let sessions = |driver: &RealFsSimDriver| {
+        let is_one = |event: &&LogEvent| matches!(event, LogEvent::ChannelAuthenticated { .. });
+        driver.inner.log.events().iter().filter(is_one).count()
+    };
+    let (before, log) = (sessions(&driver), driver.inner.log.clone());
+    let delivered = || {
+        let events = log.events();
+        let is_new = |event: &&LogEvent| matches!(event, LogEvent::ChannelAuthenticated { .. });
+        events.iter().filter(is_new).count() > before
+    };
+    let (_, driver) = run_agent_until(&harness, agent, driver, "another connection", &delivered);
+    assert_eq!(installed(), [who(1, 1)], "{:?}", driver.inner.log.events());
+
+    // What somebody holds nobody can ask for. That the PC refuses it too, whatever a server says, is in `install_jobs.rs`.
+    let decision = format!(
+        r#""key":"update:{}","decision":"hold","through_revision":null,"released_through_ms":null,"locked":false,"target":{{"level":"device","device_id":"{device}"}}"#,
+        who(2, 1).update_id()
+    );
+    let look = call("POST", "update-decisions/preview", &format!(r#"{{"kind":"decide",{decision}}}"#));
+    assert_eq!(look.status, 200, "{}", text(&look.body));
+    let Value::Object(look) = json::parse(&look.body, 1 << 20).expect("a preview") else { panic!("no object") };
+    let base = |name: &str| match look.get(name) {
+        Some(Value::Int(version)) => *version,
+        other => panic!("{name}: {other:?}"),
+    };
+    let (tenant_base, global_base) = (base("tenant_revision"), base("global_version"));
+    let hold = format!(
+        r#"{{{decision},"reason":"A test","base_tenant_revision":{tenant_base},"base_global_version":{global_base}}}"#
+    );
+    let held = call("POST", "update-decisions", &hold);
+    assert_eq!(held.status, 200, "{}", text(&held.body));
+    let refused = ask(2, 2);
+    assert_eq!(refused.status, 409);
+    assert!(text(&refused.body).contains("install_refused"), "{}", text(&refused.body));
+}
+
 /// `P4.6c1`: from the operator's signature to the result, with the real server, its database and the real agent loop.
 #[test]
 fn si_29_si_34_mt_166_pr_203_a_real_server_delivers_what_was_signed_and_makes_nothing_unsigned() {

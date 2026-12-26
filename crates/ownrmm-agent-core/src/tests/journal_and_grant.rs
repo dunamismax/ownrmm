@@ -157,7 +157,7 @@ pub(super) struct MockServerCore {
     /// If `true`, `job.start_request` is answered with `job.start_grant` / `job.start_refusal` automatically.
     pub(super) auto_answer_start_requests: bool,
     /// If `true`, `job.result` is automatically answered with `job.result_ack`.
-    auto_ack_results: bool,
+    pub(super) auto_ack_results: bool,
     /// If `true`, `job.output` is automatically answered with `job.output_ack`.
     auto_ack_output: bool,
     /// Optional queue of server-side clock delays (ms) applied before answering successive `job.start_request`s.
@@ -167,7 +167,7 @@ pub(super) struct MockServerCore {
     /// If set, drops this many `job.start_request` answers completely (never replies).
     drop_next_start_answers: u32,
     /// If set, answers the next `job.start_request` with `error` of this code instead of granting.
-    error_next_start_request: Option<String>,
+    pub(super) error_next_start_request: Option<String>,
     /// If set, sends `job.cancel` BEFORE granting on the next `job.start_request`.
     pub(super) cancel_before_grant_job: Option<Id>,
     /// If set, sends `job.cancel` IMMEDIATELY AFTER granting on the next `job.start_request`.

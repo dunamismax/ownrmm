@@ -1,0 +1,208 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH claimed AS MATERIALIZED (\n                       SELECT q.id\n                       FROM app.jobs AS q\n                       WHERE q.tenant_id = $1\n                         AND q.device_id = $2\n                         AND q.state = 'queued'\n                         AND q.cancelled_at IS NULL\n                         AND q.expires_at > 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n                         AND NOT (q.id = ANY($5))\n                         AND CASE q.kind\n                                 WHEN 'install_updates' THEN $7::boolean AND NOT EXISTS (\n                                     SELECT 1\n                                     FROM app.jobs AS o\n                                     WHERE o.tenant_id = $1\n                                       AND o.device_id = $2\n                                       AND o.kind = 'install_updates'\n                                       AND CASE o.state\n                                               WHEN 'queued' THEN\n                                                   o.cancelled_at IS NULL\n                                                   AND o.expires_at\n                                                       > 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n                                                   AND (o.created_at, o.id) < (q.created_at, q.id)\n                                               ELSE o.state IN ('sent', 'acknowledged', 'granted', 'running')\n                                           END\n                                 )\n                                 ELSE q.statement IS NOT NULL OR NOT $6::boolean\n                             END\n                       ORDER BY q.created_at, q.id\n                       LIMIT $3\n                       FOR NO KEY UPDATE SKIP LOCKED\n                   )\n                   UPDATE app.jobs AS j\n                   SET state = 'sent',\n                       sent_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n                   FROM claimed\n                   WHERE j.tenant_id = $1 AND j.id = claimed.id\n                   RETURNING j.id,\n                             j.updates::text AS updates_json,\n                             j.interpreter,\n                             j.body,\n                             j.body_sha256,\n                             j.args::text AS \"args_json!\",\n                             j.env::text AS \"env_json!\",\n                             j.stdin,\n                             j.secret_env,\n                             j.secret_env_sealed,\n                             j.secret_key_version,\n                             j.statement,\n                             j.statement_salt_sealed,\n                             j.timeout_s,\n                             j.output_cap_bytes,\n                             (extract(epoch FROM j.created_at) * 1000)::bigint AS \"created_ms!\",\n                             (extract(epoch FROM j.created_at) * 1000000)::bigint AS \"created_us!\",\n                             (extract(epoch FROM j.expires_at) * 1000)::bigint AS \"expires_ms!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "updates_json",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "interpreter",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "interpreter"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "body",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "body"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "body_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "body_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "args_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "env_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "stdin",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "stdin"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "secret_env",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_env"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "secret_env_sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_env_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "secret_key_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "secret_key_version"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "statement",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "statement"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "statement_salt_sealed",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "statement_salt_sealed"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "timeout_s",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "timeout_s"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "output_cap_bytes",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "output_cap_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "created_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "created_us!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 17,
+        "name": "expires_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "UuidArray",
+        "Bool",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      true,
+      true,
+      true,
+      null,
+      null,
+      true,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "86a514c1344cc8eeefd724350d003a305d68779bfe61180fab5a120a234f3370"
+}

@@ -804,7 +804,7 @@ impl TenantTx {
     }
 
     /// Stores what a device said of itself and its agent in its `hello`, when some of it is another than before: the name
-    /// (`PR-66`, `SI-31`), the version (`MT-180`), the target, and whether it announced `update.v1` (`MT-191`). A name of no
+    /// (`PR-66`, `SI-31`), the version (`MT-180`), the target, and whether it announced `update.v1` (`MT-191`) and `install-updates.v1` (`MT-195`). A name of no
     /// characters is none. The caller holds the device's row exclusively.
     ///
     /// # Errors
@@ -816,21 +816,24 @@ impl TenantTx {
         hostname: &str,
         agent: &AgentInfo,
         speaks_updates: bool,
+        installs: bool,
     ) -> Result<(), Error> {
         let device = convert::uuid(device_id)?;
         self.held.require_exclusive(Place::Device, device)?;
         sqlx::query!(
             "UPDATE app.devices
-             SET hostname = nullif($3, ''), agent_version = $4, agent_target = nullif($5, ''), agent_updates = $6
+             SET hostname = nullif($3, ''), agent_version = $4, agent_target = nullif($5, ''), agent_updates = $6,
+                 agent_installs = $7
              WHERE tenant_id = $1 AND id = $2
-               AND (hostname, agent_version, agent_target, agent_updates)
-                   IS DISTINCT FROM (nullif($3, ''), $4::text, nullif($5, ''), $6::boolean)",
+               AND (hostname, agent_version, agent_target, agent_updates, agent_installs)
+                   IS DISTINCT FROM (nullif($3, ''), $4::text, nullif($5, ''), $6::boolean, $7::boolean)",
             self.tenant,
             device,
             hostname,
             agent.version.to_string(),
             agent.target,
             speaks_updates,
+            installs,
         )
         .execute(&mut *self.tx)
         .await?;

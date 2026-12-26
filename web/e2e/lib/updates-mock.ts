@@ -5,6 +5,8 @@ import type {
 	DeviceUpdatesResponse,
 	EndedUpdateDecisionInfo,
 	GlobalUpdateDecisionPreviewResponse,
+	InstallUpdatesRequest,
+	JobInfo,
 	OfferedUpdateInfo,
 	Page as ApiPage,
 	PreviewUpdateDecisionRequest,
@@ -69,6 +71,14 @@ export type UpdatesMock = {
 	voided: UpdateDecisionVoided[];
 	/** Commits wait for this. */
 	gate: Promise<void> | null;
+	/** Whether the agent installs by name (MT-195), and why not each update (MT-198). */
+	canInstall: boolean;
+	refusals: { cumulative: string | null; older: string | null };
+	/** Requests to install, as they came, and what the next is answered with. */
+	installs: InstallUpdatesRequest[];
+	installAnswer: 'made' | 'lost' | { status: number; error: string };
+	/** The job that the last request made. */
+	job: JobInfo | null;
 };
 
 const json = (route: Route, body: unknown, status = 200) =>
@@ -78,6 +88,57 @@ const page_ = <T>(items: T[], next_cursor: string | null = null): ApiPage<T> => 
 	items,
 	next_cursor
 });
+
+export const INSTALL_JOB_ID = '77777777-7777-4777-8777-777777777701';
+
+/** The job that a request makes (MT-198): what only a script has is `null`. */
+function installJob(deviceId: string, body: InstallUpdatesRequest): JobInfo {
+	const created = RELEASED_MS + 100_000_000;
+	return {
+		id: INSTALL_JOB_ID,
+		device_id: deviceId,
+		author_operator_id: OPERATOR,
+		rule_id: null,
+		tenant_script_version_id: null,
+		global_script_version_id: null,
+		request_id: body.request_id,
+		state: 'running',
+		kind: 'install_updates',
+		updates: body.updates.map((name) => ({
+			...name,
+			outcome_id: null,
+			reason: null,
+			blocked: null,
+			outcome: null
+		})),
+		interpreter: null,
+		body_sha256: null,
+		timeout_s: null,
+		output_cap_bytes: 0,
+		created_ms: created,
+		expires_ms: created + 14_400_000,
+		started_ms: created + 2_000,
+		finished_ms: null,
+		cancelled_ms: null,
+		exit_code: null,
+		output_kept_bytes: 0,
+		output_sha256: null,
+		output_mismatch: false,
+		secret_env: [],
+		sent_ms: created + 1_000,
+		acknowledged_ms: created + 1_000,
+		granted_ms: created + 2_000,
+		cancelled_by: null,
+		cancel_resolved_ms: null,
+		result_received_ms: null,
+		restore_lost_ms: null,
+		refusal_reason: null,
+		check_reason: null,
+		check_detail: null,
+		output_bytes: null,
+		agent_output_sha256: null
+	};
+}
 
 export async function seedUpdates(page: Page, tenantId: string): Promise<UpdatesMock> {
 	const mock: UpdatesMock = {
@@ -92,6 +153,11 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 		override: {},
 		voided: [],
 		gate: null,
+		canInstall: false,
+		refusals: { cumulative: 'observe', older: 'observe' },
+		installs: [],
+		installAnswer: 'made',
+		job: null,
 		limits: [
 			{ through_revision: 201, released_through_ms: null, device_count: 11, wsus_device_count: 0 },
 			{ through_revision: 900, released_through_ms: null, device_count: 1, wsus_device_count: 0 }
@@ -122,6 +188,7 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 			device_id: new URL(route.request().url()).pathname.split('/').at(-2) ?? '',
 			active: true,
 			unreadable: false,
+			can_install: mock.canInstall,
 			received_ms: RELEASED_MS + 90_000_000,
 			attempt: {
 				trigger: 'schedule',
@@ -144,7 +211,8 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 						cause: { kind: 'setting', setting: 'ring_wait_days' },
 						attention: null,
 						hidden: false,
-						downloaded: true
+						downloaded: true,
+						install_refusal: mock.refusals.cumulative
 					},
 					{
 						update: OLDER,
@@ -153,13 +221,38 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 						cause: { kind: 'setting', setting: 'optional_updates' },
 						attention: 'licence_terms',
 						hidden: true,
-						downloaded: false
+						downloaded: false,
+						install_refusal: mock.refusals.older
 					}
 				]
 			},
 			next_window: null
 		} satisfies DeviceUpdatesResponse)
 	);
+
+	await page.route(`${root}/devices/*/updates/install`, (route) => {
+		const body = route.request().postDataJSON() as InstallUpdatesRequest;
+		mock.installs.push(body);
+		const answer = mock.installAnswer;
+		mock.installAnswer = 'made';
+		if (typeof answer === 'object') {
+			return json(
+				route,
+				{ error: answer.error, message: 'The server’s own words.' },
+				answer.status
+			);
+		}
+		const deviceId = new URL(route.request().url()).pathname.split('/').at(-3) ?? '';
+		mock.job ??= installJob(deviceId, body);
+		return answer === 'lost' ? route.abort() : json(route, { job: mock.job }, 201);
+	});
+	await page.route(`${root}/jobs`, (route) => json(route, page_(mock.job ? [mock.job] : [])));
+	await page.route(`${root}/jobs?*`, (route) => json(route, page_(mock.job ? [mock.job] : [])));
+	await page.route(`${root}/jobs/${INSTALL_JOB_ID}`, (route) => json(route, mock.job));
+	await page.route(`${root}/jobs/${INSTALL_JOB_ID}/cancel`, (route) => {
+		if (mock.job) mock.job = { ...mock.job, cancelled_ms: RELEASED_MS + 100_100_000 };
+		return json(route, { job: mock.job, cancel_owed: true, changed: true });
+	});
 
 	function preview(body: PreviewUpdateDecisionRequest): UpdateDecisionPreviewResponse {
 		const isWithdrawal = body.kind === 'withdraw';
