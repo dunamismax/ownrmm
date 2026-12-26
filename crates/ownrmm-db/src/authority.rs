@@ -149,6 +149,9 @@ pub(crate) enum Place {
     AlertRoute,
     /// 13: a per-route alert delivery row (`alert_deliveries`, MT-95, MT-136; after `AlertRoute`).
     AlertDelivery,
+    /// 13: a terminal (`terminals`, MT-95, MT-160), always taken after `Device` at place 11, whose row guards it. An archive
+    /// takes all of a tenant's at once.
+    Terminal,
     /// 13: what an operator took back (`signature_withdrawals`, MT-95, MT-176; after the alerts that a stopped rule opens).
     SignatureWithdrawal,
     /// 13: what a device said about it (`signature_withdrawal_devices`, MT-95, MT-176), guarded by the row of `Device` at
@@ -227,6 +230,7 @@ impl Held {
             | Place::SiteOfflineMember
             | Place::AlertRoute
             | Place::AlertDelivery
+            | Place::Terminal
             | Place::SignatureWithdrawal
             | Place::SignatureWithdrawalDevice
             | Place::Rule

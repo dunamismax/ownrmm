@@ -46,6 +46,7 @@ impl Desk {
             idle_s: 900,
             life_s: 14_400,
             judged: self.judged(),
+            waits: false,
         }
     }
 
@@ -233,6 +234,13 @@ fn rt_8_nothing_is_typed_without_a_judgement_that_is_still_good() {
     terminal.allow(Judged { at: desk.now, session_ends_ms: desk.now.wall_ms + 10 }, desk.now);
     desk.passes(10);
     assert_eq!(typed(&desk.frames()), []);
+    // The wall clock was set back before the judgement.
+    desk.passes(100);
+    desk.grants(&terminal);
+    desk.now.wall_ms -= 1_000;
+    assert_eq!(typed(&desk.frames()), []);
+    desk.now.wall_ms += 1_000;
+    assert_eq!(typed(&desk.frames()), [], "it is void for good");
     // A judgement that did not happen allows nothing, and what waits is asked about again.
     desk.passes(100);
     assert_eq!(terminal.news(0, desk.now), Some(News::Judge));

@@ -19,6 +19,8 @@ const NO_UPDATE: &[&str] = &[
     "job_output",
     "metric_rollups",
     "metric_samples",
+    // Of the columns that name its tenant, device and operator (MT-160, item 1).
+    "terminals",
     "update_decision_history",
     "update_decisions",
     "update_exceptions",
@@ -39,6 +41,7 @@ const NO_DELETE: &[&str] = &[
     "rules",
     "tenant_script_versions",
     "tenant_settings",
+    "terminals",
     "update_decision_history",
     "update_exceptions",
     "tenants",

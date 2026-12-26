@@ -15,6 +15,33 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.3c` closed on 2026-12-26
+
+- [x] **P4.3c · Enforce the session lease** · Track D, S · Depends on: P4.3b (closed)
+  - Spec: [terminal.md](spec/terminal.md) (section 12 names each step's rules), PR-196 to PR-199, MT-159 to MT-162, TM-58, TM-59; TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Touches: terminal routes, session and audit.
+  - [x] Opening a terminal session requires the role that allows it and a fresh step-up. A session has an idle timeout and a hard maximum length. It ends when the operator's sign-in session ends. It is recorded in the audit log as Q-11 decides.
+    - Evidence: `rt_57_*` over real sockets with a simulated agent and PostgreSQL 18: the gate, the judgement of the opening under locks and the commit each ask for the role and the proof; 15 minutes without an act and 4 hours in all; the end of the sign-in session ends it at that millisecond.
+  - [x] Verify that terminals are off by default for technicians, and that turning them on in the tenant's settings requires proof and writes an audit entry. Test each way a session must end: terminals disabled, the operator's role lost, the device archived, sign-out, an abandoned browser tab, and a server restart. Count the open and end records in the audit log. Reject any reuse of an ended session, and deliver none of its buffered input or output.
+    - Evidence: `mt_162_*` (off by default, a proof to turn it on, one entry), and a test for each of the 19 rows of `RT-57`: every signal, the same changes made outside the server's process, a browser that leaves, goes silent or stops reading, a stop, and a second server on the same database. Each checks the recorded reason, one opening and one end, that late input does not reach the agent and late output does not reach the browser. No frame of the browser has a terminal's name in it, so an ended one cannot be named again.
+  - Note (from `P4.3a`), still to build here: a tenant-owned table `terminals` (MT-160), one cross-tenant function (MT-161), an entry point of the access layer that judges input without the proof's age (MT-159, item 5), and the browser's frames of RT-43 in `api.rs`. `restore quarantine-db` and `restore release` each gain a line (MT-160, item 5).
+  - Note (from `P4.3a`): **the switch for technicians' terminals is still to build.** No route writes it yet (MT-162).
+  - Note (from `P4.3a`): **a server that regains its active role takes a new presence epoch** (MT-160, item 4). Today one that gets its fence back after another server took the epoch keeps its old one. This was read in the code and not tested.
+  - Note (from `P4.3b`): `terminals.rs` in the server serves one connection of a device and knows no operator (RT-56). Still to do here: judge again at the session's limit and end the terminal then; end a device's terminals before its agent counts as removed (MT-159, item 9); and the limits for an operator and for the server (RT-26).
+  - Evidence: two readings by different people (7 major, 21 minor faults, and no way to open or to type without authority) and one short second look at the corrections (4 minor, 6 trivial). All are corrected. **Nobody has read the last corrections again;** they were tested.
+  - Evidence: 102 changes that each took out or turned round one check. Three are inside SQL and could not be built without a database. Of the other 99, 81 were noticed. The 18 that were not repeat a check that something else makes as well, only make it a moment earlier, or need a commit whose answer is lost, which no test can produce.
+  - Evidence: Gate on a Mac, on a copy of `b6e0389` with only this step's files: 2,378 Rust tests passed, 0 failed; `ownrmm-proto` with all features, clippy, the Windows check, the workspace rules and the stored queries pass; `web/`: check, lint, 240 tests, build and 124 tests in Chromium. The fuzzer did not run, because no decoder that it covers changed.
+  - **Not proven:** a killed server is a row in the database that a new server finds, and not a process that was killed; a restore is the tool's function and not a run of it; nothing ran on a lab machine, because no page can open a terminal yet; and a slow browser on a real network. `P4.3` can do these.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.3c` closed)
+
+**2026-12-26 · Tracks P, D, A, S · Built `P4.2a · Read backup results`, which stays open.** It lacks a run with a real Duplicati, for which the owner was asked. `P4.2` needs it closed.
+
+- An agent reads the last run, result, length and last error of each Duplicati job from Duplicati's own files: no password, no lock, no new crate. The server keeps the last report of each PC (migration `0032`). Nothing shows it before `P4.2`.
+- **Only a result that says `Success`, and that belongs to the last run by both its ends, is a success.** Whatever is missing, old, shared or odd is `unknown`, with a reason. An error text keeps words of our own list and nothing else, and the server applies the list again.
+- Two rounds of reading found 3 critical faults, each of them an old, foreign or dry run that looked good. All are corrected; the last corrections were tested and not read again. A live SQLite found a torn read that no reading had seen.
+- **Not proven:** a real Duplicati, Windows 10 and Server 2019, and how a backup looks while it runs. Raised `Q-218` to `Q-220`.
+- Gate on a Mac, on a copy of `273a560` with only this commit's files: 2,277 Rust tests passed, 0 failed, 13 ignored; 360 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries, the generated types (unchanged), the fixtures and the scripts' own tests pass; `web/`: check, lint, 240 tests and build. On Windows 11, native: 6 tests of the agent and 39 of the core. `Deploy:` the server with its next one. **Next:** the lab run of this step; `P3.2d` and `P4.3c` go on.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.2a` closed)
 
 **2026-12-25 · Tracks P, S, A · Closed `P4.3b · Contain terminal processes`.** Nobody can open a terminal before `P4.3c`.

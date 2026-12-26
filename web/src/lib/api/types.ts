@@ -3088,6 +3088,126 @@ state: JobState, } | { "type": "lagged",
  */
 next_offset: number, } | { "type": "end" } & JobStreamEnd;
 
+export type TerminalBytes = string;
+
+export type TerminalFromBrowser = { "type": "open", 
+/**
+ * Which shell.
+ */
+shell: TerminalShellName, 
+/**
+ * The first width, in characters.
+ */
+cols: number, 
+/**
+ * The first height.
+ */
+rows: number, } | { "type": "input", 
+/**
+ * How many bytes came before these, those of `answer` included.
+ */
+offset: number, 
+/**
+ * 1 to 4,096 bytes.
+ */
+data_b64: TerminalBytes, } | { "type": "answer", 
+/**
+ * How many bytes came before these, those of `input` included.
+ */
+offset: number, 
+/**
+ * One of the forms of `RT-28`.
+ */
+data_b64: TerminalBytes, } | { "type": "keep", } | { "type": "resize", 
+/**
+ * The width, in characters.
+ */
+cols: number, 
+/**
+ * The height.
+ */
+rows: number, } | { "type": "ack", 
+/**
+ * How many bytes in all.
+ */
+received: number, } | { "type": "close", };
+
+export type TerminalToBrowser = { "type": "refused", 
+/**
+ * A word of `RT-48`'s last list, a reason of `RT-15`, `invalid` or `no_answer`.
+ */
+reason: string, } | { "type": "opened", 
+/**
+ * The terminal's name, as the audit log has it.
+ */
+terminal_id: string, 
+/**
+ * Which shell.
+ */
+shell: TerminalShellName, 
+/**
+ * When it was opened.
+ */
+opened_ms: number, 
+/**
+ * The idle limit, in seconds (`RT-27`).
+ */
+idle_s: number, 
+/**
+ * The longest life, in seconds.
+ */
+life_s: number, } | { "type": "output", 
+/**
+ * How many bytes came before these.
+ */
+offset: number, 
+/**
+ * The bytes.
+ */
+data_b64: TerminalBytes, } | { "type": "ack", 
+/**
+ * How many bytes in all.
+ */
+received: number, } | { "type": "ending_soon", 
+/**
+ * `idle`, `life_over` or `session_expired`.
+ */
+reason: string, 
+/**
+ * When it ends.
+ */
+at_ms: number, } | { "type": "ended", 
+/**
+ * The recorded reason.
+ */
+reason: string, 
+/**
+ * How the shell exited, with `exited` only.
+ */
+exit_code: number | null, 
+/**
+ * Whether output was lost.
+ */
+output_dropped: boolean, };
+
+export type TenantTerminalPolicy = { 
+/**
+ * Whether technicians may open terminals.
+ */
+technician_terminals: boolean, 
+/**
+ * Whether the tenant runs signed scripts only. No terminal opens there at all.
+ */
+signed_script_mode: boolean, };
+
+export type TerminalShellName = "powershell" | "cmd";
+
+export type SetTerminalPolicyRequest = { 
+/**
+ * Whether technicians may open terminals. Turning it on asks for a fresh proof.
+ */
+technician_terminals: boolean, };
+
 export type PolicyRefusal = "hash_mismatch" | "invalid" | "unsupported_schema";
 
 export type ApiPolicyTarget = { "level": "tenant", } | { "level": "site", 

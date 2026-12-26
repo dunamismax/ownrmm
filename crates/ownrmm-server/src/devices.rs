@@ -39,6 +39,7 @@ use crate::remote_access::device_remote_access_summary;
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
+use crate::terminal_registry::Withdrawal;
 
 /// The name of the path parameter that names a device.
 pub const DEVICE_PARAMETER: &str = "device_id";
@@ -273,10 +274,14 @@ async fn try_revoke(
     let site_offline = state.site_offline.clone();
     let close_tenant = tenant_id.clone();
     let close_device = detail.summary.id.clone();
+    let terminals =
+        state.terminals.announce(Withdrawal::Device { tenant: tenant_id.clone(), device: detail.summary.id.clone() });
     // Run channel closure inside the commit task immediately on COMMIT so an operator disconnect mid-commit
     // can never leave a revoked device's live or superseded channel open (PR-110, PR-160, TM-6, MT-102).
     change
         .commit_then(state, move || {
+            // The terminals first, so that their end is the revocation and not a lost connection (MT-159, item 9).
+            terminals.carried_out();
             let _ = channels.revoke_device(&close_tenant, &close_device);
             output_hub.notify_device_jobs_ended(&close_tenant, &close_device);
             if newly_revoked {

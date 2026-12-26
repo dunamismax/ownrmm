@@ -48,7 +48,7 @@ use axum::http::Method;
 use axum::middleware::Next;
 use axum::response::Response;
 use ownrmm_db::platform::{self, CeremonyBinding, Operator, Session, SetupRefusal, SetupToken, judge_setup_token};
-use ownrmm_db::{AuditRecord, Hold, PlatformTx, Role, TenantScope, TenantTx};
+use ownrmm_db::{AuditRecord, Hold, PlatformTx, Role, TenantScope, TenantTx, TerminalEndReason, TerminalFacts};
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::Value;
@@ -58,6 +58,7 @@ use crate::client::ClientKey;
 use crate::respond::Refusal;
 use crate::session::{Limits, Signed, authenticate, database_refusal, renew};
 use crate::state::{AppState, Listener, Shared};
+use crate::terminals::{Judged, Moment};
 use crate::turns::{Ends, Kept, Turn};
 
 /// The name of the path parameter that names a route's tenant.
@@ -280,6 +281,16 @@ impl<T: Ends> Change<T> {
         }
         // From here the request's end cannot stop the commit, its post-commit hook or freeing the turn.
         self.tx.commit_then(state, on_commit).await
+    }
+
+    /// Waits for the chains that this change appends to, which a commit does otherwise (MT-95, "Before the commit"). The clock
+    /// and the limits of time are still judged by the commit.
+    ///
+    /// # Errors
+    ///
+    /// A database failure.
+    pub(crate) async fn wait_for_the_chain(&mut self, state: &Shared) -> Result<(), Refusal> {
+        self.tx.lock_heads().await.map_err(|error| database_refusal(state, &error))
     }
 
     /// The session as its row read under the lock.
@@ -780,6 +791,224 @@ impl Cleared {
         let now_ms = state.wall.now_ms();
         Standing::decided(session, self.action, role, self.facts, self.signed.limits())?.at(now_ms)?;
         Ok(Reading { tx, role, tenant_archived: tenant.archived })
+    }
+}
+
+/// Whom and what an open terminal rests on, for as long as it is open (`RT-9`, `RT-17`). It is made once, when the terminal is
+/// opened, and nothing in it changes.
+#[derive(Debug, Clone)]
+pub(crate) struct TerminalAuthority {
+    /// The tenant.
+    pub(crate) scope: TenantScope,
+    /// The operator.
+    pub(crate) operator: Id,
+    /// Their session.
+    pub(crate) session: Id,
+    /// The role that it was opened with (`RT-9`, item 2).
+    pub(crate) role: Role,
+    /// The device.
+    pub(crate) device: Id,
+    /// The terminal.
+    pub(crate) terminal: Id,
+    /// The epoch of this server when it was opened.
+    pub(crate) epoch: u64,
+    /// The limits of a session.
+    pub(crate) limits: Limits,
+}
+
+/// What a judgement of an open terminal found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TerminalVerdict {
+    /// It may go on.
+    Stands(Judged),
+    /// It may not, for this reason.
+    Falls(TerminalEndReason),
+    /// Another server is the active one, or it has ended this terminal's row. This one records nothing (`RT-48`).
+    NotOurs,
+    /// Nobody could say.
+    Unknown,
+}
+
+impl TerminalAuthority {
+    /// Judges the facts in the order of `MT-242`, item 1. `now_ms` is the wall clock.
+    fn judge(&self, facts: &TerminalFacts, now_ms: u64) -> Result<u64, TerminalVerdict> {
+        use TerminalEndReason as Why;
+        let falls = |why| Err(TerminalVerdict::Falls(why));
+        let Some(operator) = facts.operator else { return falls(Why::OperatorChanged) };
+        if operator.disabled || operator.is_super_admin != (self.role == Role::SuperAdmin) {
+            return falls(Why::OperatorChanged);
+        }
+        let Some(session) = facts.session.filter(|session| !session.revoked) else { return falls(Why::SignedOut) };
+        if !self.limits.is_live(session.created_ms, session.last_seen_ms, session.expires_ms, now_ms) {
+            return falls(Why::SessionExpired);
+        }
+        if facts.tenant_archived {
+            return falls(Why::TenantArchived);
+        }
+        // The role that the terminal was opened with, or a higher one: a technician who became an admin goes on.
+        let role = if operator.is_super_admin { Some(Role::SuperAdmin) } else { facts.role };
+        let still_holds = match self.role {
+            Role::SuperAdmin => role == Some(Role::SuperAdmin),
+            Role::TenantAdmin => role == Some(Role::TenantAdmin),
+            Role::Technician => matches!(role, Some(Role::TenantAdmin | Role::Technician)),
+            Role::Auditor => false,
+        };
+        if !still_holds {
+            return falls(Why::RoleLost);
+        }
+        if self.role == Role::Technician && !facts.technician_terminals {
+            return falls(Why::TerminalsDisabled);
+        }
+        if facts.signed_script_mode {
+            return falls(Why::SignedMode);
+        }
+        match facts.device {
+            Some(device) if device.revoked => return falls(Why::DeviceRevoked),
+            Some(device) if device.agent_removed => return falls(Why::AgentRemoved),
+            Some(_) => {}
+            None => return falls(Why::DeviceRevoked),
+        }
+        if facts.epoch != self.epoch {
+            return Err(TerminalVerdict::NotOurs);
+        }
+        let idle_ends = session.last_seen_ms.unwrap_or(session.created_ms).saturating_add(self.limits.idle_ms());
+        Ok(idle_ends.min(session.expires_ms))
+    }
+
+    /// `at` dates it, and `now_ms` is the wall clock as it was read after the facts. `needs_row` is false for a shell that has
+    /// exited: its row is ended while its last output is still on its way (`RT-12`, item 1).
+    fn verdict(&self, facts: &TerminalFacts, at: Moment, now_ms: u64, needs_row: bool) -> TerminalVerdict {
+        match self.judge(facts, now_ms) {
+            Ok(_) if needs_row && !facts.is_open => TerminalVerdict::NotOurs,
+            Ok(session_ends_ms) => TerminalVerdict::Stands(Judged { at, session_ends_ms }),
+            Err(verdict) => verdict,
+        }
+    }
+
+    /// What fell since the gate, for a terminal that is not opened for another reason (`RT-48`).
+    pub(crate) async fn what_fell(&self, state: &Shared) -> Option<TerminalEndReason> {
+        match tokio::time::timeout(state.bounds.stream_auth_recheck_interval, self.look(state, true)).await {
+            Ok(TerminalVerdict::Falls(why)) => Some(why),
+            _ => None,
+        }
+    }
+
+    /// Judges an open terminal on a snapshot, without a lock and without a turn (`RT-9`). It is dated before the snapshot, and
+    /// the session's limits are judged by a reading after it: a renewal in between is not a clock that went back.
+    pub(crate) async fn look(&self, state: &Shared, has_exited: bool) -> TerminalVerdict {
+        let at = Moment::now(state);
+        let read = async {
+            let mut tx = self.scope.begin_read(&state.db).await?;
+            tx.terminal_facts(&self.operator, &self.session, &self.device, Some(&self.terminal)).await
+        };
+        match read.await {
+            Ok(facts) => self.verdict(&facts, at, state.wall.now_ms(), !has_exited),
+            Err(error) => {
+                database_refusal(state, &error);
+                TerminalVerdict::Unknown
+            }
+        }
+    }
+
+    /// Judges what an operator typed, under the locks of a change (`MT-159`, item 5; `MT-242`), and never keeps anything. The
+    /// proof is not asked for: it was, for the opening (`RT-7`). `stands` is told the judgement while the locks are held, so a
+    /// withdrawal commits after it or was seen.
+    ///
+    /// The future may be dropped at any moment. A wait for the turn is then given up, and a transaction goes to a task that rolls
+    /// it back.
+    pub(crate) async fn judge_typing(&self, state: &Shared, stands: impl FnOnce(Judged) + Send) -> TerminalVerdict {
+        // The wait for the turn has a limit of its own (`RT-8`, item 3).
+        let Ok(turn) = state.turns.take(&self.operator).await else { return TerminalVerdict::Unknown };
+        let judged = async {
+            let mut tx = Kept::new(self.scope.begin(&state.db).await?, Some(turn));
+            // Whatever is not there under its lock is not there in the facts either, which say why.
+            tx.lock_actor(&self.operator, &self.session).await?;
+            if tx.lock_tenant(Hold::Shared).await?.is_some() {
+                if self.role != Role::SuperAdmin {
+                    tx.lock_role(&self.operator).await?;
+                }
+                if !tx.lock_devices_for_run(std::slice::from_ref(&self.device)).await?.is_empty() {
+                    tx.lock_terminal(&self.device, &self.terminal).await?;
+                }
+            }
+            let at = Moment::now(state);
+            let facts = tx.terminal_facts(&self.operator, &self.session, &self.device, Some(&self.terminal)).await?;
+            let verdict = self.verdict(&facts, at, at.wall_ms, true);
+            if let TerminalVerdict::Stands(judged) = verdict {
+                stands(judged);
+            }
+            // Dropped, it is rolled back by a task, and the turn is let go when that is over.
+            drop(tx);
+            Ok::<_, ownrmm_db::Error>(verdict)
+        };
+        match tokio::time::timeout(state.bounds.terminal_judgement_timeout, judged).await {
+            Ok(Ok(verdict)) => verdict,
+            Ok(Err(error)) => {
+                database_refusal(state, &error);
+                TerminalVerdict::Unknown
+            }
+            Err(_) => TerminalVerdict::Unknown,
+        }
+    }
+}
+
+/// Why a terminal was not opened, before anything was recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotJudged {
+    /// The proof is missing or too old by now.
+    ProofNeeded,
+    /// A fact of `RT-9` does not hold any more.
+    Falls(TerminalEndReason),
+    /// The database, or another server.
+    ServerError,
+}
+
+impl Cleared {
+    /// Begins the transaction that opens a terminal, and judges it under its locks (`MT-159`, item 4): the actor's rows, the
+    /// tenant's, the role's and the device's. The caller writes the row in it and commits it, which judges every limit of time
+    /// again, the age of the proof included.
+    pub(crate) async fn terminal_opening(
+        &self,
+        state: &Shared,
+        authority: &TerminalAuthority,
+    ) -> Result<(Change<TenantTx>, Judged), NotJudged> {
+        let refused = |refusal: Refusal| match refusal {
+            Refusal::StepUpRequired => NotJudged::ProofNeeded,
+            Refusal::Unauthenticated => NotJudged::Falls(TerminalEndReason::SignedOut),
+            Refusal::PermissionDenied => NotJudged::Falls(TerminalEndReason::RoleLost),
+            // An archived tenant, or no role in it any more. The snapshot says which.
+            Refusal::NotFound | Refusal::Conflict => NotJudged::Falls(TerminalEndReason::RoleLost),
+            _ => NotJudged::ServerError,
+        };
+        let failed = |error: ownrmm_db::Error| {
+            database_refusal(state, &error);
+            NotJudged::ServerError
+        };
+        let mut change = match self.tenant_change(state, Hold::Shared).await {
+            Ok(change) => change,
+            Err(refusal) => {
+                // What the gate's answer hides is told by the facts, for the code that the browser gets (`RT-48`).
+                let refused = refused(refusal);
+                return Err(match refused {
+                    NotJudged::Falls(why) => NotJudged::Falls(authority.what_fell(state).await.unwrap_or(why)),
+                    other => other,
+                });
+            }
+        };
+        if change.tx.lock_devices_for_run(std::slice::from_ref(&authority.device)).await.map_err(failed)?.is_empty() {
+            return Err(NotJudged::Falls(TerminalEndReason::DeviceRevoked));
+        }
+        let at = Moment::now(state);
+        let facts = change
+            .tx
+            .terminal_facts(&authority.operator, &authority.session, &authority.device, None)
+            .await
+            .map_err(failed)?;
+        match authority.judge(&facts, at.wall_ms) {
+            Ok(session_ends_ms) => Ok((change, Judged { at, session_ends_ms })),
+            Err(TerminalVerdict::Falls(why)) => Err(NotJudged::Falls(why)),
+            Err(_) => Err(NotJudged::ServerError),
+        }
     }
 }
 

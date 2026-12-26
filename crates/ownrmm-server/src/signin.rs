@@ -48,6 +48,7 @@ use crate::session::{Signed, Token, clear_cookie, database_refusal};
 use crate::state::{AppState, Listener, Shared};
 use crate::stream::StreamRevocation;
 use crate::tenants::api_role;
+use crate::terminal_registry::Withdrawal;
 use crate::turns::{Kept, Turn};
 
 /// The method a password and TOTP entry names.
@@ -576,8 +577,10 @@ async fn try_sign_out(state: &Shared, signed: &Signed) -> Result<Response, Refus
     }
     let output_hub = state.output_hub.clone();
     let close_session = signed.session.id.clone();
+    let terminals = state.terminals.announce(Withdrawal::Session(close_session.clone()));
     change
         .commit_then(state, move || {
+            terminals.carried_out();
             output_hub.revoke_session(&close_session, StreamRevocation::Unauthenticated);
         })
         .await?;

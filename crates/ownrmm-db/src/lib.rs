@@ -48,6 +48,7 @@ mod scope;
 mod signature_withdrawals;
 mod signing;
 mod tenants;
+mod terminals;
 mod trust;
 mod trust_changes;
 mod uninstall;
@@ -169,6 +170,10 @@ pub use signing::{
 pub use tenants::{
     ArchiveOutcome, ArchivedTenantCounts, CreatedSite, DeletedSite, RenamedSite, SITES_PAGE, SITES_PER_TENANT, Site,
     Tenant,
+};
+pub use terminals::{
+    EndedTerminal, NewTerminal, TerminalDevice, TerminalEndReason, TerminalEnding, TerminalFacts, TerminalOperator,
+    TerminalPolicy, TerminalSession,
 };
 pub use trust::{CarriedOut, CommitTrustReportOutcome, StoredTrustReport};
 pub use trust_changes::{

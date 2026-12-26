@@ -87,6 +87,7 @@ use crate::scheduler;
 use crate::signed_mode::wants_list;
 use crate::signing::list_to_send;
 use crate::state::{AppState, Listener, Shared};
+use crate::terminal_registry::Withdrawal;
 use crate::terminals::{Moment, TerminalLink};
 use crate::trust_changes::{carried_out_entry, refused_entry};
 use crate::ws::{EarlyFrame, ServerWs, WsError, WsEvent, compute_accept_key, validate_client_key};
@@ -2955,6 +2956,8 @@ async fn handle_hello(
 
     *negotiated_features = features;
     state.channels.mark_hello(&ctx.device_id, &ctx.session_id, negotiated_features.clone(), now_wall);
+    let lacks_terminals = hello.capabilities.get("conpty").is_some_and(|capability| !capability.available);
+    state.channels.note_lacks_terminals(&ctx.device_id, &ctx.session_id, lacks_terminals);
 
     // PR-201: the key list goes before any `job.offer`, and is read after `mark_hello`, so none stored since is missed.
     if negotiated_features.contains(SIGNED_MODE_FEATURE) {
@@ -3585,10 +3588,14 @@ async fn handle_uninstall_report(
 
     match outcome {
         ConfirmUninstallOutcome::Confirmed { record, alert_id: _, alert_severity: _, jobs_interrupted } => {
+            let agent = Withdrawal::Agent { tenant: ctx.scope.tenant().clone(), device: ctx.device_id.clone() };
+            let terminals = state.terminals.announce(agent);
             if let Err(err) = tx.commit().await {
                 state.log.error("uninstall_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
                 return UninstallReportStep::CloseGoingAway;
             }
+            // Before the connection knows that its agent is gone (MT-159, item 9).
+            terminals.carried_out();
             ctx.agent_removed = true;
             if jobs_interrupted > 0 {
                 state.output_hub.notify_device_jobs_ended(ctx.scope.tenant(), &ctx.device_id);

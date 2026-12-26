@@ -62,6 +62,7 @@ mod signed_rules;
 mod signin;
 mod signing;
 mod sites_tokens;
+mod terminal_authority;
 mod terminal_channel;
 mod trust_changes;
 mod turns;

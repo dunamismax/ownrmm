@@ -51,6 +51,7 @@ use crate::ratelimit::Decision;
 use crate::respond::{self, Refusal, SigningProblem};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
+use crate::terminal_registry::Withdrawal;
 
 /// The name of the path parameter that names a signing request.
 pub const REQUEST_PARAMETER: &str = "request_id";
@@ -634,7 +635,15 @@ async fn try_require(state: &Shared, granted: Granted, query: Option<&str>, body
             detail: BTreeMap::from([("required".to_owned(), Value::Bool(required))]),
         });
     }
-    change.commit(state).await?;
+    // MT-159, item 9: no terminal stays open in a tenant that runs signed scripts only.
+    let terminals = required.then(|| state.terminals.announce(Withdrawal::SignedMode(tenant.clone())));
+    change
+        .commit_then(state, move || {
+            if let Some(terminals) = terminals {
+                terminals.carried_out();
+            }
+        })
+        .await?;
     let settings = TenantSigningSettings { signed_script_mode: required, ..settings };
     Ok(respond::body(StatusCode::OK, &signing_info(&tenant, Some(settings))))
 }

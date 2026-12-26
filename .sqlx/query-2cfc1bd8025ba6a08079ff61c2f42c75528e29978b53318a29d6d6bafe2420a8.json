@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT technician_terminals, signed_script_mode FROM app.tenant_settings WHERE tenant_id = $1 AND id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "technician_terminals",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "technician_terminals"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "signed_script_mode",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "signed_script_mode"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "2cfc1bd8025ba6a08079ff61c2f42c75528e29978b53318a29d6d6bafe2420a8"
+}

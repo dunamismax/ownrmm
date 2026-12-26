@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.terminals\n             SET tree_left_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2 AND tree_left_at IS NULL\n             RETURNING operator_id, shell",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "operator_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "terminals",
+            "name": "operator_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "shell",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "terminals",
+            "name": "shell"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "1b3dd763bd01670d1cc48851ee89d4242e461654d9004da24e2755dbc5ef35ff"
+}

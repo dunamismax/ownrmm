@@ -47,6 +47,7 @@ use crate::rule_worker;
 use crate::scheduler;
 use crate::state::{AppState, Bounds, Listener, ServerMode, build_revision};
 use crate::stream::OutputHub;
+use crate::terminal_sweep;
 use crate::turns::Turns;
 
 /// Why the server did not start.
@@ -140,6 +141,7 @@ pub struct Running {
     turns: Arc<Turns>,
     preview_turns: Arc<Turns>,
     output_hub: Arc<OutputHub>,
+    terminals: Arc<crate::terminal_registry::Terminals>,
     #[cfg(test)]
     pub(crate) state: AppState,
 }
@@ -687,6 +689,7 @@ pub(crate) async fn start_candidate_with_builtins(
         turns: state.0.turns.clone(),
         preview_turns: state.0.preview_turns.clone(),
         output_hub: state.0.output_hub.clone(),
+        terminals: state.0.terminals.clone(),
         #[cfg(test)]
         state,
     })
@@ -743,7 +746,7 @@ async fn start_with_routes_and_builtins(
     // TM-56: acquire the single-active-server PostgreSQL session advisory lock BEFORE taking the presence
     // epoch, running startup sweeps, or binding listeners so an old active process is fenced off completely
     // before the new one activates.
-    let initial_listener =
+    let mut initial_listener =
         match acquire_active_fence(config.database_url.expose(), bounds.active_fence_timeout, &log).await {
             Ok(listener) => listener,
             Err(error) => {
@@ -786,16 +789,20 @@ async fn start_with_routes_and_builtins(
     let (db_ready_at_start, startup_db_err) = match tokio::time::timeout(bounds.health_timeout, db.ping()).await {
         Ok(Ok(())) => {
             log.info("database_ready", &[("pool", Value::Number(u64::from(config.pool_size)))]);
-            match tokio::time::timeout(bounds.health_timeout, cross_tenant::take_presence_epoch(&db)).await {
-                Ok(Ok(epoch)) => {
-                    state.0.presence.set_epoch(epoch);
-                    log.info("presence_epoch", &[("epoch", Value::Number(epoch))]);
-                }
-                Ok(Err(error)) => {
-                    log.warn("presence_epoch_deferred", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
-                }
-                Err(_) => {
-                    log.warn("presence_epoch_deferred", &[("kind", Value::Text("Timeout"))]);
+            // Only with the fence, and on its connection. Without it, whoever listens takes an epoch when it gets the fence
+            // (MT-241).
+            if let Some(listener) = &mut initial_listener {
+                match tokio::time::timeout(bounds.health_timeout, listener.take_presence_epoch()).await {
+                    Ok(Ok(epoch)) => {
+                        state.0.presence.begin_epoch(epoch);
+                        log.info("presence_epoch", &[("epoch", Value::Number(epoch))]);
+                    }
+                    Ok(Err(error)) => {
+                        log.warn("presence_epoch_deferred", &[("kind", Value::Text(&format!("{:?}", error.kind())))]);
+                    }
+                    Err(_) => {
+                        log.warn("presence_epoch_deferred", &[("kind", Value::Text("Timeout"))]);
+                    }
                 }
             }
             match tokio::time::timeout(bounds.health_timeout, recompiler::sync_builtin_version(&state.0)).await {
@@ -926,6 +933,7 @@ async fn start_with_routes_and_builtins(
     scheduler_tasks.push(tokio::spawn(rule_worker::run_periodic(state.clone(), scheduler_stop_seen.clone())));
     scheduler_tasks.push(tokio::spawn(rollout_worker::run_periodic(state.clone(), scheduler_stop_seen.clone())));
     scheduler_tasks.push(tokio::spawn(releases::run_periodic(state.clone(), scheduler_stop_seen.clone())));
+    scheduler_tasks.push(tokio::spawn(terminal_sweep::run_periodic(state.clone(), scheduler_stop_seen.clone())));
     scheduler_tasks.push(tokio::spawn(delivery::run_periodic(state.clone(), scheduler_stop_seen)));
 
     let (presence_stop, presence_stop_seen) = watch::channel(false);
@@ -974,6 +982,7 @@ async fn start_with_routes_and_builtins(
         turns: state.0.turns.clone(),
         preview_turns: state.0.preview_turns.clone(),
         output_hub: state.0.output_hub.clone(),
+        terminals: state.0.terminals.clone(),
         #[cfg(test)]
         state,
     })
@@ -1005,8 +1014,11 @@ impl Running {
             turns,
             preview_turns,
             output_hub,
+            terminals,
             ..
         } = self;
+        // Before anything else, so that what ends them is the stop, and their judgements are still answered (RT-42).
+        terminals.stop();
         let _ = closing.send(true);
         output_hub.stop();
         let _ = scheduler_stop.send(true);
@@ -1018,6 +1030,8 @@ impl Running {
             for listener in listeners {
                 let _ = listener.await;
             }
+            // Each end is in the record before the database is closed.
+            terminals.all_gone().await;
         };
         let drained = tokio::time::timeout(drain_timeout, all).await.is_ok();
         if !drained {

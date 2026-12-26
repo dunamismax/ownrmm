@@ -39,6 +39,7 @@ use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
 use crate::stream::StreamRevocation;
+use crate::terminal_registry::Withdrawal;
 
 /// The name of the path parameter that names a route's operator.
 pub const OPERATOR_PARAMETER: &str = "operator_id";
@@ -353,9 +354,11 @@ async fn try_change(
     let ends_sessions = changed.ends_sessions();
     let output_hub = state.output_hub.clone();
     let close_operator = id.clone();
+    let terminals = ends_sessions.then(|| state.terminals.announce(Withdrawal::Operator(id.clone())));
     change
         .commit_then(state, move || {
-            if ends_sessions {
+            if let Some(terminals) = terminals {
+                terminals.carried_out();
                 output_hub.revoke_operator(&close_operator, StreamRevocation::Unauthenticated);
             }
         })
@@ -436,10 +439,12 @@ async fn try_issue_setup_token(
     let revoke_streams = methods.any();
     let output_hub = state.output_hub.clone();
     let close_operator = id.clone();
+    let terminals = revoke_streams.then(|| state.terminals.announce(Withdrawal::Operator(id.clone())));
     tx.audit(setup_issue_record(AuditActor::Operator(actor), &token, &issued));
     change
         .commit_then(state, move || {
-            if revoke_streams {
+            if let Some(terminals) = terminals {
+                terminals.carried_out();
                 output_hub.revoke_operator(&close_operator, StreamRevocation::Unauthenticated);
             }
         })

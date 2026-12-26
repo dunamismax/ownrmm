@@ -16,6 +16,7 @@ use std::time::Duration;
 use ownrmm_proto::encoding::Id;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPool, PgPoolOptions};
 
+use crate::convert;
 use crate::error::{Error, ErrorKind};
 
 /// PostgreSQL `LISTEN`/`NOTIFY` channel name for job dispatch wakeup hints (`PR-145`).
@@ -150,6 +151,32 @@ impl JobWakeListener {
         }
     }
 
+    /// Takes a new presence epoch (`MT-40`) on the connection that holds the fence, and only while it does: a server that has
+    /// lost the fence can then never take the epoch from the one that has it now, however late its statement runs (`MT-241`).
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::Unavailable`] when this session does not hold the fence, or a database error.
+    pub async fn take_presence_epoch(&mut self) -> Result<u64, Error> {
+        let epoch = sqlx::query_scalar!(
+            r#"UPDATE app.platform_state SET presence_epoch = presence_epoch + 1
+               WHERE singleton AND EXISTS (
+                   SELECT 1 FROM pg_locks AS l
+                   WHERE l.locktype = 'advisory' AND l.granted AND l.pid = pg_backend_pid()
+                     AND l.classid = $1::bigint::oid AND l.objid = $2::bigint::oid AND l.objsubid = 2
+               )
+               RETURNING presence_epoch"#,
+            i64::from(ACTIVE_FENCE_KEY_HI),
+            i64::from(ACTIVE_FENCE_KEY_LO),
+        )
+        .fetch_optional(&mut self.listener)
+        .await?;
+        epoch
+            .map(convert::unsigned)
+            .transpose()?
+            .ok_or_else(|| Error::new(ErrorKind::Unavailable, "this session does not hold the fence"))
+    }
+
     /// Waits for the next wakeup hint or disconnect signal from PostgreSQL.
     ///
     /// Returns [`WakeEvent::Disconnected`] when the underlying connection dropped on I/O, or `Err` if
@@ -194,5 +221,27 @@ impl JobWakeListener {
             drop(conn);
         }
         let _ = tokio::time::timeout(Duration::from_secs(2), pool.close()).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{TestDatabase, run};
+
+    /// MT-241: only a session that holds the fence takes an epoch.
+    #[test]
+    fn mt_241_an_epoch_is_taken_on_the_connection_that_holds_the_fence() {
+        run(async {
+            let Some(database) = TestDatabase::create().await else { return };
+            let mut listener = JobWakeListener::connect(&database.web_url()).await.expect("the fence");
+            let first = listener.take_presence_epoch().await.expect("an epoch");
+            assert_eq!(listener.take_presence_epoch().await.expect("another"), first + 1);
+            sqlx::query("SELECT pg_advisory_unlock_all()").execute(&mut listener.listener).await.expect("unlocked");
+            let refused = listener.take_presence_epoch().await.expect_err("without the fence");
+            assert_eq!(refused.kind(), ErrorKind::Unavailable);
+            listener.close().await;
+            database.destroy().await;
+        });
     }
 }

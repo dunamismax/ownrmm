@@ -124,7 +124,7 @@ async fn operator_without_password(world: &World, name: &str) -> (Id, String) {
 
 /// Completes the three-step passkey registration for `session` and returns the stored `PasskeyInfo` and the
 /// ceremony cookie.
-async fn register_passkey(
+pub(super) async fn register_passkey(
     world: &World,
     session: &str,
     existing_ceremony: Option<&str>,
@@ -166,6 +166,17 @@ async fn register_passkey(
     assert_eq!(step3.status, 201, "confirm: {}", step3.text());
     let info: PasskeyInfo = serde_json::from_slice(&step3.body).expect("PasskeyInfo");
     (info, ceremony)
+}
+
+/// Replaces the session's operator's TOTP seed.
+pub(super) async fn replace_totp(world: &World, session: &str) {
+    let begun = world.call("POST", TOTP, Some(session), Some("{}")).await;
+    assert_eq!(begun.status, 200, "{}", begun.text());
+    let both = cookies(session, &ceremony_cookie_of(&begun));
+    let pending: PendingTotp = serde_json::from_slice(&begun.body).expect("PendingTotp");
+    let code = seed_of(&pending.totp_secret).code_text_at(TotpSeed::step_at(world.now_ms()));
+    let body = json!({ "ceremony_id": pending.ceremony_id, "totp": code }).to_string();
+    assert_eq!(world.call("PUT", TOTP, Some(&both), Some(&body)).await.status, 204);
 }
 
 async fn read_factors(world: &World, session: &str) -> AccountFactors {

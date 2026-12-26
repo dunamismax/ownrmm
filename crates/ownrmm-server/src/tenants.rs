@@ -22,6 +22,7 @@ use crate::session::database_refusal;
 use crate::signin::detail;
 use crate::state::{AppState, Listener, Shared};
 use crate::stream::StreamRevocation;
+use crate::terminal_registry::Withdrawal;
 
 /// A role as the API names it.
 pub(crate) fn api_role(role: Role) -> api::Role {
@@ -202,6 +203,10 @@ async fn try_set_role(state: &Shared, granted: Granted, request_body: Body) -> R
     let output_hub = state.output_hub.clone();
     let tenant_for_streams = cleared.scope()?.tenant().clone();
     let operator_for_streams = operator.clone();
+    let terminals = should_revoke_streams.then(|| {
+        let (tenant, operator) = (tenant_for_streams.clone(), operator.clone());
+        state.terminals.announce(Withdrawal::Role { tenant, operator })
+    });
     if let Some((action, role, previous)) = made {
         let mut pairs = vec![("role", role)];
         if let Some(previous) = previous {
@@ -217,7 +222,8 @@ async fn try_set_role(state: &Shared, granted: Granted, request_body: Body) -> R
     }
     change
         .commit_then(state, move || {
-            if should_revoke_streams {
+            if let Some(terminals) = terminals {
+                terminals.carried_out();
                 output_hub.revoke_tenant_non_super_admin(
                     &tenant_for_streams,
                     &operator_for_streams,
@@ -275,10 +281,13 @@ async fn try_archive(
     let channels = state.channels.clone();
     let output_hub = state.output_hub.clone();
     let close_tenant = tenant_id.clone();
+    let terminals = state.terminals.announce(Withdrawal::Tenant(tenant_id.clone()));
     // Run channel and stream closure inside the commit task immediately on COMMIT so an operator disconnect
     // mid-commit can never archive a tenant while leaving live channels or streams open (MT-97, MT-112, PR-110).
     change
         .commit_then(state, move || {
+            // The terminals first, so that their end is the archive and not a lost connection (MT-159, item 9).
+            terminals.carried_out();
             let _ = channels.revoke_tenant(&close_tenant);
             output_hub.revoke_tenant(&close_tenant, StreamRevocation::PermissionDenied);
         })

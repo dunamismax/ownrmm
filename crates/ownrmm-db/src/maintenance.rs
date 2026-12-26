@@ -22,6 +22,7 @@ use crate::error::{Error, ErrorKind};
 use crate::migrate::become_owner;
 use crate::platform::normalize_email;
 use crate::recovery::AuditAnchor;
+use crate::terminals::{TerminalEndReason, TerminalEnding, end_open_of};
 
 /// How many entries a verifier reads at a time.
 const PAGE: i64 = 1000;
@@ -971,6 +972,23 @@ pub struct RestoreQuarantineReport {
     pub jobs_lost: u64,
 }
 
+/// Ends every terminal that a restored database calls open, with an entry in each tenant's chain (`MT-160`, item 5).
+async fn end_restored_terminals_in_tx(tx: &mut Transaction<'_, Postgres>, now_ms: u64) -> Result<u64, Error> {
+    let ending =
+        TerminalEnding { reason: TerminalEndReason::ServerRestart, detail: None, exit_code: None, ended_ms: now_ms };
+    let tenants =
+        sqlx::query_scalar!("SELECT DISTINCT tenant_id FROM app.terminals WHERE ended_at IS NULL ORDER BY tenant_id")
+            .fetch_all(&mut **tx)
+            .await?;
+    let mut count = 0_u64;
+    for tenant in tenants {
+        let entries = end_open_of(tx, tenant, &ending, now_ms).await?;
+        count = count.saturating_add(entries.len() as u64);
+        audit::append_tenant(tx, tenant, &convert::id(tenant), &entries).await?;
+    }
+    Ok(count)
+}
+
 async fn quarantine_restored_jobs_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     now: i64,
@@ -1090,6 +1108,8 @@ pub struct RestoreDatabaseReport {
     pub signed_rules_disabled: u64,
     /// Rollouts of the agent paused (`UP-41`).
     pub rollouts_paused: u64,
+    /// Terminals that were open in the backup, ended (`MT-160`, item 5).
+    pub terminals_ended: u64,
     /// Partitions created or dropped by retention reconciliation.
     pub partitions_changed: u32,
     /// Expired `job_output` rows purged by retention reconciliation.
@@ -1105,6 +1125,7 @@ pub struct RestoreDatabaseReport {
 ///    `lost`, erases every `jobs.secret_env_sealed`, and appends `job.restore_quarantined` to each affected
 ///    tenant's audit chain.
 ///    Deletes every trust change that still waits for its PC (`MT-173`, item 3).
+///    Ends every interactive terminal that the backup calls open, with one `terminal.close` each (`MT-160`, item 5).
 /// 4. Appends one `restore.quarantined` entry to the platform audit chain when any row was sanitized.
 /// 5. Reconciles monthly partitions and purges expired `job_output` rows (`MT-111`).
 ///
@@ -1192,6 +1213,10 @@ pub(crate) async fn restore_quarantine_db_with(
     .await?
     .rows_affected();
 
+    // MT-160, item 5: whoever had one open when the backup was made has lost it long ago. As with the jobs above, these rows come
+    // after chains that are locked already, which MT-95 allows nobody else: here every tenant's row is held exclusively.
+    let terminals_ended = end_restored_terminals_in_tx(&mut tx, now_ms).await?;
+
     // UP-41: somebody may have ended it since, and PCs may have gone back from its version.
     let rollouts_paused = sqlx::query!(
         "UPDATE app.agent_rollouts
@@ -1211,6 +1236,7 @@ pub(crate) async fn restore_quarantine_db_with(
         || trust_changes_dropped > 0
         || signed_rules_disabled > 0
         || rollouts_paused > 0
+        || terminals_ended > 0
     {
         let record = AuditRecord {
             time_ms: now_ms,
@@ -1225,6 +1251,7 @@ pub(crate) async fn restore_quarantine_db_with(
                 ("setup_tokens_voided".to_owned(), Value::Int(convert::ms(setup_tokens_voided)?)),
                 ("signed_rules_disabled".to_owned(), Value::Int(convert::ms(signed_rules_disabled)?)),
                 ("tenants_with_lost_jobs".to_owned(), Value::Int(convert::ms(jobs.tenants_affected)?)),
+                ("terminals_ended".to_owned(), Value::Int(convert::ms(terminals_ended)?)),
                 ("trust_changes_dropped".to_owned(), Value::Int(convert::ms(trust_changes_dropped)?)),
             ]),
         };
@@ -1245,6 +1272,7 @@ pub(crate) async fn restore_quarantine_db_with(
         trust_changes_dropped,
         signed_rules_disabled,
         rollouts_paused,
+        terminals_ended,
         partitions_changed: retention.partitions_changed,
         expired_output_rows_deleted: retention.rows_deleted,
     })
@@ -1580,6 +1608,8 @@ pub struct RestoreReadinessReport {
     pub waiting_trust_changes: u64,
     /// Signed rules that are still enabled (must be 0; `MT-176`, item 5).
     pub enabled_signed_rules: u64,
+    /// Terminals that the database calls open (must be 0; `MT-160`, item 5).
+    pub open_terminals: u64,
 }
 
 impl RestoreReadinessReport {
@@ -1594,6 +1624,7 @@ impl RestoreReadinessReport {
             && self.sealed_job_secrets == 0
             && self.waiting_trust_changes == 0
             && self.enabled_signed_rules == 0
+            && self.open_terminals == 0
     }
 }
 
@@ -1612,7 +1643,7 @@ pub enum RestoreReleaseResult {
 }
 
 /// The rows that keep a restored server closed, in the order of [`RestoreReadinessReport`].
-async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 6], Error> {
+async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 7], Error> {
     let active_sessions =
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.sessions WHERE revoked_at IS NULL"#)
             .fetch_one(&mut *tx)
@@ -1640,6 +1671,10 @@ async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 6], Er
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.rules WHERE enabled AND signed_at IS NOT NULL"#)
             .fetch_one(&mut *tx)
             .await?;
+    let open_terminals =
+        sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.terminals WHERE ended_at IS NULL"#)
+            .fetch_one(&mut *tx)
+            .await?;
     Ok([
         convert::unsigned(active_sessions)?,
         convert::unsigned(open_ceremonies)?,
@@ -1647,12 +1682,13 @@ async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 6], Er
         convert::unsigned(sealed_job_secrets)?,
         convert::unsigned(waiting_trust_changes)?,
         convert::unsigned(enabled_signed_rules)?,
+        convert::unsigned(open_terminals)?,
     ])
 }
 
 /// Mechanically checks all TM-53 release gates (intact audit chains, optional anchor prefix-extension match,
 /// sealing-key verification across all sealed columns, 0 active sessions, 0 unfinished jobs, 0 sealed job
-/// secrets). Only when every gate passes does it append `restore.quarantine_released` to the platform audit
+/// secrets, 0 open terminals). Only when every gate passes does it append `restore.quarantine_released` to the platform audit
 /// chain and return the new [`ChainHead`] for `audit-watermark.json`.
 ///
 /// # Errors
@@ -1699,6 +1735,7 @@ pub(crate) async fn release_restore_quarantine_with(
         sealed_job_secrets,
         waiting_trust_changes,
         enabled_signed_rules,
+        open_terminals,
     ] = count_quarantine_blockers(&mut read_tx).await?;
     read_tx.rollback().await?;
 
@@ -1711,6 +1748,7 @@ pub(crate) async fn release_restore_quarantine_with(
         sealed_job_secrets,
         waiting_trust_changes,
         enabled_signed_rules,
+        open_terminals,
     };
     if !readiness.is_ready() {
         connection.close().await?;
@@ -1724,7 +1762,7 @@ pub(crate) async fn release_restore_quarantine_with(
         .await?;
     let counts = count_quarantine_blockers(&mut write_tx).await?;
     if counts.iter().any(|count| *count > 0) {
-        let [active_now, ceremonies_now, unfinished_now, secrets_now, changes_now, rules_now] = counts;
+        let [active_now, ceremonies_now, unfinished_now, secrets_now, changes_now, rules_now, terminals_now] = counts;
         write_tx.rollback().await?;
         connection.close().await?;
         readiness.active_sessions = active_now;
@@ -1733,6 +1771,7 @@ pub(crate) async fn release_restore_quarantine_with(
         readiness.sealed_job_secrets = secrets_now;
         readiness.waiting_trust_changes = changes_now;
         readiness.enabled_signed_rules = rules_now;
+        readiness.open_terminals = terminals_now;
         return Ok(RestoreReleaseResult::Blocked(readiness));
     }
 

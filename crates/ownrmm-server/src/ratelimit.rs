@@ -474,6 +474,8 @@ impl HandshakeThrottle {
 pub struct FrameRateLimiter {
     sustained_per_sec: u64,
     capacity_milli: u64,
+    /// What one frame costs.
+    frame_milli: u64,
     tokens_milli: u64,
     last_ms: u64,
 }
@@ -486,9 +488,21 @@ impl FrameRateLimiter {
         Self {
             sustained_per_sec: u64::from(sustained_per_sec.max(1)),
             capacity_milli,
+            frame_milli: 1_000,
             tokens_milli: capacity_milli,
             last_ms: now_ms,
         }
+    }
+
+    /// A bucket of `per_minute` that fills again within a minute.
+    #[must_use]
+    pub fn per_minute(per_minute: u32, now_ms: u64) -> Self {
+        // In thousandths of a frame for each millisecond, a minute's worth is a fraction, so the frame is made larger instead.
+        let mut bucket = Self::new(per_minute, per_minute, now_ms);
+        bucket.frame_milli = 60_000;
+        bucket.capacity_milli = u64::from(per_minute.max(1)).saturating_mul(60_000);
+        bucket.tokens_milli = bucket.capacity_milli;
+        bucket
     }
 
     /// Consumes one frame token at monotonic time `now_ms`. Returns `true` if allowed, `false` if exceeded.
@@ -499,8 +513,8 @@ impl FrameRateLimiter {
             self.tokens_milli = self.tokens_milli.saturating_add(refill).min(self.capacity_milli);
             self.last_ms = now_ms;
         }
-        if self.tokens_milli >= 1_000 {
-            self.tokens_milli -= 1_000;
+        if self.tokens_milli >= self.frame_milli {
+            self.tokens_milli -= self.frame_milli;
             true
         } else {
             false
@@ -750,6 +764,16 @@ mod tests {
         assert!(throttle.slow_gate(key(1), 61_000).is_none());
         // Another address is unaffected.
         assert!(throttle.slow_gate(key(2), 1_000).is_none());
+    }
+
+    #[test]
+    fn a_frame_rate_for_a_minute_is_exact() {
+        let mut limiter = FrameRateLimiter::per_minute(30, 5_000);
+        assert_eq!((0..40).filter(|_| limiter.admit(5_000)).count(), 30);
+        assert!(!limiter.admit(6_999));
+        assert!(limiter.admit(7_000), "one every two seconds");
+        assert!(!limiter.admit(7_000));
+        assert_eq!((0..40).filter(|_| limiter.admit(900_000)).count(), 30, "and never more than the minute's");
     }
 
     #[test]

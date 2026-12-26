@@ -21,8 +21,8 @@ use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
     installs, inventory, jobs, library, operators, policy_api, releases, remote_access, rollouts, rules, setup,
-    signature_withdrawals, signed_mode, signin, signing, signing_rules, sites, stream, tenants, trust_changes,
-    update_decisions, update_views,
+    signature_withdrawals, signed_mode, signin, signing, signing_rules, sites, stream, tenants, terminal_policy,
+    terminal_route, trust_changes, update_decisions, update_views,
 };
 
 /// The methods a route may take.
@@ -229,6 +229,25 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall",
             action(Action::UninstallAgent),
             devices::uninstall,
+        ),
+        // The interactive terminal (RT-43, MT-159), and who may open one (MT-162).
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/terminal",
+            action(Action::OpenTerminal),
+            terminal_route::open,
+        ),
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/terminal-policy",
+            action(Action::SeeDevices),
+            terminal_policy::show,
+        ),
+        route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/terminal-policy",
+            action(Action::ChangeTenantSettings),
+            terminal_policy::change,
         ),
         route(
             Verb::Get,

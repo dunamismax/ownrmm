@@ -642,6 +642,10 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                             };
                             assert!(!refused_by_gate, "{who}: {status} {code}");
                         }
+                        // The gate asks for the proof before the handler looks at the condition (MT-159, item 1).
+                        Grant::When(_) if stale && row.step_up == StepUp::Always => {
+                            assert_eq!((status, code.as_str()), (403, "step_up_required"), "{who}");
+                        }
                         Grant::When(_) => {
                             // Script list/metadata/approved-version-list routes return 200 (filtering out
                             // unapproved script text) for technicians, while unapproved version detail and
@@ -2072,7 +2076,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 157] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 160] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2210,6 +2214,9 @@ mod integration {
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/remote-access-policy"),
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/remote-access-policy"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/terminal"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/terminal-policy"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/terminal-policy"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/signing-requests/ad-hoc"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signing-requests/{request_id}"),
@@ -5129,6 +5136,15 @@ mod integration {
                 &mut walked_seen,
             ))
             .await;
+
+            // =========================================================================
+            // 11. The interactive terminal (P4.3c, MT-159, MT-162: 3 routes)
+            // =========================================================================
+            let machine = (&primary_site.id, &primary_token_id);
+            let who = &mut members;
+            let terminals =
+                walk_terminal_routes(world, &cast.tenant_a, &admin_account, who, machine, &mut audit, &mut walked_seen);
+            Box::pin(terminals).await;
 
             // Assert we actually executed every single one of the non-open routes.
             assert_eq!(walked_seen, non_open_set);
@@ -9007,6 +9023,106 @@ mod integration {
     }
 
     /// The six routes of `MT-163` and `MT-164`, each with resources that exist, for every member and proof.
+    /// Turns technicians' terminals on or off without the API.
+    async fn set_technicians(world: &World, tenant: &Id, admin: &Account, allowed: bool) {
+        let scope =
+            TenantScope::for_operator(&world.db, &admin.id, tenant).await.expect("the lookup").expect("a scope");
+        let mut tx = scope.begin(&world.db).await.expect("begin");
+        tx.lock_tenant(ownrmm_db::Hold::Exclusive).await.expect("the tenant");
+        tx.set_technician_terminals(allowed, world.now_ms()).await.expect("set");
+        tx.commit().await.expect("committed");
+    }
+
+    /// The three routes of the terminals (MT-159, MT-162), with technicians let in and not.
+    async fn walk_terminal_routes(
+        world: &World,
+        tenant: &Id,
+        admin_account: &Account,
+        members: &mut [Member],
+        (site, token): (&Id, &Id),
+        audit: &mut AuditCursor,
+        walked_seen: &mut BTreeSet<(Verb, &'static str)>,
+    ) {
+        let all_proofs = [Proof::Never, Proof::Stale, Proof::WrongSession, Proof::FreshTotp, Proof::FreshPasskey];
+        let device = super::super::signing::signing_device(world, admin_account, tenant, site, token, 78).await;
+        let policy = format!("/api/v1/tenants/{tenant}/terminal-policy");
+        let terminal = format!("/api/v1/tenants/{tenant}/devices/{device}/terminal");
+        let mut access_of = |verb: Verb, path: &'static str| -> Access {
+            walked_seen.insert((verb, path));
+            let routes = operator_routes();
+            let found = routes.iter().find(|r| r.verb == verb && r.path == path);
+            found.unwrap_or_else(|| panic!("missing route {verb:?} {path}")).access
+        };
+        let open = access_of(Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/terminal");
+        let see = access_of(Verb::Get, "/api/v1/tenants/{tenant_id}/terminal-policy");
+        let change = access_of(Verb::Put, "/api/v1/tenants/{tenant_id}/terminal-policy");
+        for (method, path) in [("GET", &policy), ("PUT", &policy), ("GET", &terminal)] {
+            let reply = world.call(method, path, None, (method == "PUT").then_some("{}")).await;
+            assert_eq!((reply.status, error_code(&reply).as_str()), (401, "unauthenticated"), "{method} {path}");
+        }
+        audit.sync(world, tenant, admin_account).await;
+        for allowed in [true, false] {
+            set_technicians(world, tenant, admin_account, !allowed).await;
+            for m in members.iter_mut() {
+                for proof in all_proofs {
+                    let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                    let who = format!("terminals {} {proof:?} {allowed}", m.account.email);
+                    let body = json!({ "technician_terminals": allowed }).to_string();
+                    // Turning it on asks for a proof, and turning it off does not.
+                    let expect = match gate_expect(change, m, proof) {
+                        GateExpect::Allow if allowed && !proof.is_fresh() => GateExpect::StepUpRequired,
+                        other => other,
+                    };
+                    let r = world.call("PUT", &policy, Some(&s), Some(&body)).await;
+                    let (p, t) = audit.delta(world, tenant, admin_account).await;
+                    assert!(p.is_empty(), "{who}");
+                    if expect == GateExpect::Allow {
+                        assert_eq!(r.status, 200, "{who}: {}", r.text());
+                        assert_eq!(actions(&t), ["tenant.terminal_policy_update"], "{who}");
+                    } else {
+                        assert_gate_refusal(&r, expect, &who);
+                        assert!(t.is_empty(), "{who}");
+                    }
+                    let is_admin =
+                        matches!(m.effective_role(Section::Tenant), Some(Role::SuperAdmin | Role::TenantAdmin));
+                    assert_eq!(gate_expect(change, m, Proof::FreshTotp) == GateExpect::Allow, is_admin, "{who}");
+
+                    let r = world.call("GET", &policy, Some(&s), None).await;
+                    match gate_expect(see, m, proof) {
+                        GateExpect::Allow => assert_eq!(r.status, 200, "{who}: {}", r.text()),
+                        other => assert_gate_refusal(&r, other, &who),
+                    }
+
+                    // Whoever may gets past the gate, and is told there that this is no upgrade.
+                    for technicians in [false, true] {
+                        set_technicians(world, tenant, admin_account, technicians).await;
+                        let is_technician = m.effective_role(Section::Tenant) == Some(Role::Technician);
+                        let expect = match gate_expect(open, m, proof) {
+                            // The gate asks for the proof before the handler looks at the condition (MT-159, item 1).
+                            GateExpect::PermissionDenied if is_technician && !proof.is_fresh() => {
+                                GateExpect::StepUpRequired
+                            }
+                            GateExpect::PermissionDenied if is_technician && technicians => GateExpect::Allow,
+                            other => other,
+                        };
+                        let r = world.call("GET", &terminal, Some(&s), None).await;
+                        match expect {
+                            GateExpect::Allow => {
+                                assert_eq!((r.status, error_code(&r).as_str()), (400, "bad_request"), "{who}");
+                            }
+                            other => assert_gate_refusal(&r, other, &who),
+                        }
+                    }
+                    let (p, t) = audit.delta(world, tenant, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty(), "{who}");
+                    // The next one makes a change of it again.
+                    set_technicians(world, tenant, admin_account, !allowed).await;
+                }
+            }
+        }
+        set_technicians(world, tenant, admin_account, false).await;
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn walk_signing_routes(
         world: &World,

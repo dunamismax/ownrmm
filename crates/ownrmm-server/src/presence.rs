@@ -61,7 +61,7 @@ struct DevicePresence {
 
 /// Process-wide in-memory presence table flushed to PostgreSQL in bounded batches.
 pub struct PresenceTracker {
-    /// `0` until acquired from `app.platform_state` via `take_presence_epoch`.
+    /// `0` until the server took one, on the connection that holds its fence.
     epoch: AtomicU64,
     flush_interval_ms: u64,
     batch_max: usize,
@@ -106,11 +106,18 @@ impl PresenceTracker {
         }
     }
 
-    /// Stores the presence epoch acquired at startup.
-    pub fn set_epoch(&self, epoch: u64) {
-        if epoch > 0 {
-            self.epoch.store(epoch, Ordering::Release);
-        }
+    /// Goes on under a new epoch: what was flushed under an older one counts for nothing, so every entry is due again (`MT-241`,
+    /// item 2).
+    pub fn begin_epoch(&self, epoch: u64) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        self.epoch.store(epoch, Ordering::Release);
+        entries.values_mut().for_each(|entry| entry.flushed = None);
+    }
+
+    /// The fence is lost, and the epoch with it: nothing is written until there is another one (`MT-241`, item 1).
+    pub fn end_epoch(&self) {
+        let _entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        self.epoch.store(0, Ordering::Release);
     }
 
     /// Number of devices currently tracked in memory (active connections plus disconnects awaiting flush).
@@ -220,9 +227,13 @@ impl PresenceTracker {
     }
 
     /// Records that `chunk` was durably committed at `now_mono_ms` and prunes devices that are still
-    /// disconnected with no newer activity since `chunk` was collected.
-    fn mark_flushed(&self, chunk: &[Presence], now_mono_ms: u64) {
+    /// disconnected with no newer activity since `chunk` was collected. What was written under an epoch that is not the
+    /// server's any more counts for nothing.
+    fn mark_flushed(&self, chunk: &[Presence], epoch: u64, now_mono_ms: u64) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.epoch() != Some(epoch) {
+            return;
+        }
         for item in chunk {
             let should_remove = if let Some(entry) = entries.get_mut(&item.device) {
                 entry.flushed = Some(FlushedSnapshot {
@@ -240,25 +251,20 @@ impl PresenceTracker {
         }
     }
 
-    /// Acquires the server's presence epoch if not yet acquired and flushes every due entry in batches of at
-    /// most `batch_max` (`<= 5,000`, `MT-40`, `MT-104`).
+    /// Flushes every due entry in batches of at most `batch_max` (`<= 5,000`, `MT-40`, `MT-104`), under the server's epoch, and
+    /// nothing at all while it has none.
     ///
     /// Serialized per tracker so periodic ticks, shutdown flushes and test triggers never overlap. Writes
     /// nothing to PostgreSQL when no entry is due.
     ///
     /// # Errors
     ///
-    /// A database error from `take_presence_epoch` or `presence_flush`. On error, un-flushed entries stay
+    /// A database error from `presence_flush`. On error, un-flushed entries stay
     /// dirty in memory for the next flush.
     pub async fn flush_once(&self, db: &Db, now_mono_ms: u64) -> Result<FlushReport, ownrmm_db::Error> {
         let _guard = self.flush_gate.lock().await;
-        let epoch = match self.epoch.load(Ordering::Acquire) {
-            0 => {
-                let taken = cross_tenant::take_presence_epoch(db).await?;
-                self.epoch.store(taken, Ordering::Release);
-                taken
-            }
-            existing => existing,
+        let Some(epoch) = self.epoch() else {
+            return Ok(FlushReport { epoch: 0, batches: 0, attempted: 0, updated: 0 });
         };
 
         let due = self.collect_due(now_mono_ms);
@@ -269,7 +275,7 @@ impl PresenceTracker {
         let mut report = FlushReport { epoch, batches: 0, attempted: 0, updated: 0 };
         for chunk in due.chunks(self.batch_max) {
             let updated = cross_tenant::presence_flush(db, epoch, chunk).await?;
-            self.mark_flushed(chunk, now_mono_ms);
+            self.mark_flushed(chunk, epoch, now_mono_ms);
             report.batches += 1;
             report.attempted += chunk.len();
             report.updated += updated;
@@ -302,46 +308,8 @@ pub(crate) async fn run_flusher(state: AppState, mut stop: watch::Receiver<bool>
             }
             _ = interval.tick() => {
                 let now_mono = state.0.clock.monotonic_ms();
-                if state.0.presence.epoch().is_none() && !state.0.presence.has_pending() {
-                    // Database was down at start and no device has connected yet: try acquiring the epoch so
-                    // stale rows from a crashed predecessor clear as soon as the database comes back, while
-                    // still stopping promptly if shutdown arrives while the database is unreachable.
-                    let acquire = tokio::time::timeout(
-                        state.0.bounds.health_timeout,
-                        cross_tenant::take_presence_epoch(&state.0.db),
-                    );
-                    tokio::select! {
-                        biased;
-                        changed = stop.changed() => {
-                            if changed.is_err() || *stop.borrow() {
-                                break;
-                            }
-                        }
-                        result = acquire => match result {
-                            Ok(Ok(epoch)) => {
-                                state.0.presence.set_epoch(epoch);
-                                state.0.log.info("presence_epoch", &[("epoch", Value::Number(epoch))]);
-                            }
-                            Ok(Err(error)) => {
-                                if last_error_log_ms.is_none_or(|prev| now_mono.saturating_sub(prev) >= 10_000) {
-                                    last_error_log_ms = Some(now_mono);
-                                    state.0.log.warn(
-                                        "presence_flush_failed",
-                                        &[("kind", Value::Text(&format!("{:?}", error.kind())))],
-                                    );
-                                }
-                            }
-                            Err(_) => {
-                                if last_error_log_ms.is_none_or(|prev| now_mono.saturating_sub(prev) >= 10_000) {
-                                    last_error_log_ms = Some(now_mono);
-                                    state.0.log.warn(
-                                        "presence_flush_failed",
-                                        &[("kind", Value::Text("Timeout"))],
-                                    );
-                                }
-                            }
-                        }
-                    }
+                // Without an epoch there is nothing to write under: whoever gets the fence takes one (MT-241).
+                if state.0.presence.epoch().is_none() {
                     continue;
                 }
 
@@ -374,9 +342,34 @@ mod tests {
         Id::from_bytes([tag; 16])
     }
 
+    /// MT-241, item 2: under a new epoch every device is due again, and a write that was on its way under the old one does not
+    /// change that.
+    #[test]
+    fn mt_241_a_new_epoch_makes_every_device_due_again() {
+        let tracker = PresenceTracker::new(Duration::from_secs(60), 5_000);
+        assert_eq!(tracker.epoch(), None);
+        tracker.begin_epoch(7);
+        tracker.note_connected(id(1), id(2), id(3), 1, 1_000);
+        let due = tracker.collect_due(0);
+        tracker.mark_flushed(&due, 7, 0);
+        assert_eq!(tracker.collect_due(10), []);
+        tracker.begin_epoch(8);
+        assert_eq!((tracker.epoch(), tracker.collect_due(10)), (Some(8), due.clone()));
+        tracker.mark_flushed(&due, 7, 10);
+        assert_eq!(tracker.collect_due(10), due, "that was the old epoch's");
+        // Nor is a device forgotten whose end was written under the old one.
+        tracker.note_disconnected(&id(2), &id(3), 2_000);
+        let gone = tracker.collect_due(20);
+        tracker.mark_flushed(&gone, 7, 20);
+        assert_eq!(tracker.collect_due(20), gone);
+        tracker.mark_flushed(&gone, 8, 20);
+        assert_eq!(tracker.tracked_len(), 0);
+    }
+
     #[test]
     fn mt_40_flush_writes_only_what_changed_and_throttles_steady_state_last_seen() {
         let tracker = PresenceTracker::new(Duration::from_secs(60), 5_000);
+        tracker.begin_epoch(1);
         let tenant = id(1);
         let device = id(2);
         let session = id(3);
@@ -388,7 +381,7 @@ mod tests {
             due,
             vec![Presence { tenant: tenant.clone(), device: device.clone(), seen_ms: 1_000, connected: true }]
         );
-        tracker.mark_flushed(&due, 100);
+        tracker.mark_flushed(&due, 1, 100);
 
         // Unchanged state produces zero writes even past the flush interval.
         assert!(tracker.collect_due(100).is_empty());
@@ -405,7 +398,7 @@ mod tests {
             due,
             vec![Presence { tenant: tenant.clone(), device: device.clone(), seen_ms: 59_000, connected: true }]
         );
-        tracker.mark_flushed(&due, 100 + 60_000);
+        tracker.mark_flushed(&due, 1, 100 + 60_000);
         assert!(tracker.collect_due(100 + 120_000).is_empty());
 
         // Disconnect goes into the very next batch immediately without waiting 60 seconds.
@@ -415,7 +408,7 @@ mod tests {
             due,
             vec![Presence { tenant: tenant.clone(), device: device.clone(), seen_ms: 65_000, connected: false }]
         );
-        tracker.mark_flushed(&due, 100 + 60_001);
+        tracker.mark_flushed(&due, 1, 100 + 60_001);
 
         // Disconnected entry is pruned once durably flushed.
         assert_eq!(tracker.tracked_len(), 0);
@@ -425,6 +418,7 @@ mod tests {
     #[test]
     fn mt_40_displaced_session_disconnect_does_not_overwrite_newer_session_and_reconnect_during_flush_survives() {
         let tracker = PresenceTracker::new(Duration::from_secs(60), 5_000);
+        tracker.begin_epoch(1);
         let tenant = id(1);
         let device = id(2);
         let s1 = id(10);
@@ -440,7 +434,7 @@ mod tests {
             due,
             vec![Presence { tenant: tenant.clone(), device: device.clone(), seen_ms: 2_000, connected: true }]
         );
-        tracker.mark_flushed(&due, 0);
+        tracker.mark_flushed(&due, 1, 0);
 
         // C2's subsequent heartbeat still updates seen_ms.
         tracker.note_seen(&device, &s2, 5_000);
@@ -457,7 +451,7 @@ mod tests {
 
         let s3 = id(12);
         tracker.note_connected(tenant.clone(), device.clone(), s3, 3, 7_000);
-        tracker.mark_flushed(&disconnect_batch, 5_000);
+        tracker.mark_flushed(&disconnect_batch, 1, 5_000);
 
         // Entry must NOT be pruned, and S3's connect must be due immediately on the next tick.
         assert_eq!(tracker.tracked_len(), 1);
@@ -468,13 +462,14 @@ mod tests {
     #[test]
     fn mt_40_a_clock_that_goes_back_takes_no_time_from_a_pc_that_the_server_still_remembers() {
         let tracker = PresenceTracker::new(Duration::from_secs(60), 5_000);
+        tracker.begin_epoch(1);
         let (tenant, device) = (id(1), id(2));
         let written =
             |connected| Presence { tenant: tenant.clone(), device: device.clone(), seen_ms: 9_000, connected };
         tracker.note_connected(tenant.clone(), device.clone(), id(10), 1, 9_000);
         let first = tracker.collect_due(0);
         assert_eq!(first, vec![written(true)]);
-        tracker.mark_flushed(&first, 0);
+        tracker.mark_flushed(&first, 1, 0);
 
         // The clock is put back by 8 seconds. The PC goes on, a second connection replaces the first, and it drops.
         tracker.note_seen(&device, &id(10), 1_000);

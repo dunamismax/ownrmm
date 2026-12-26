@@ -4,8 +4,8 @@
 //! what a judgement allowed, and takes out what the agent sent. The task that serves the connection takes the next frame out
 //! right before it writes it, so that nothing judged waits in a queue where an end could not reach it (`RT-8`, item 2).
 //!
-//! Nothing here waits, asks the database or knows an operator: who may type is decided by `MT-159`, which `P4.3c` builds.
-//! Until then the server does not announce the feature (`RT-45`), and only tests open a terminal.
+//! Nothing here waits, asks the database or knows an operator: who may type is decided by `MT-159`, in [`crate::access`] and
+//! `terminal_route.rs`. The server does not announce the feature before `P4.3` (`RT-45`), so only tests open a terminal.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -84,7 +84,10 @@ pub struct Judged {
 
 impl Judged {
     const fn is_good(self, now: Moment) -> bool {
-        now.mono_ms.saturating_sub(self.at.mono_ms) <= JUDGED_FOR_MS && now.wall_ms < self.session_ends_ms
+        now.mono_ms.saturating_sub(self.at.mono_ms) <= JUDGED_FOR_MS
+            && now.wall_ms < self.session_ends_ms
+            // A clock that was set back shows nothing about the session.
+            && now.wall_ms >= self.at.wall_ms
     }
 }
 
@@ -103,6 +106,8 @@ pub struct Opening {
     pub life_s: u32,
     /// The judgement of `RT-6`.
     pub judged: Judged,
+    /// It is not written before [`Terminal::let_go`]: whoever can end it has to know it first (`MT-240`, item 4).
+    pub waits: bool,
 }
 
 /// Why a connection takes no terminal.
@@ -112,6 +117,8 @@ pub enum NotOpened {
     Offline,
     /// Its agent does not speak these frames (`RT-46`).
     Outdated,
+    /// Its machine has no pseudo-terminal (`RT-47`).
+    Unsupported,
     /// It has two (`RT-26`).
     Busy,
 }
@@ -253,6 +260,8 @@ struct Held {
     is_lease_wanted: bool,
     // The browser's side.
     typed: ReceiveWindow,
+    /// How many bytes the browser has sent in all.
+    typed_bytes: u64,
     pieces: VecDeque<Piece>,
     size: Option<TerminalSize>,
     judging: Option<Covered>,
@@ -400,7 +409,7 @@ impl TerminalLink {
             Ok(())
         })?;
         self.to_write.notify_one();
-        Ok(Terminal { link: Arc::clone(self), id, news })
+        Ok(Terminal(TerminalHand { link: Arc::clone(self), id, news }))
     }
 
     /// The connection is over or replaced: its terminals end with it (`RT-56`, item 4).
@@ -635,6 +644,7 @@ impl Held {
             lease_sent_until: 0,
             is_lease_wanted: false,
             typed: ReceiveWindow::default(),
+            typed_bytes: 0,
             pieces: VecDeque::new(),
             size: None,
             judging: None,
@@ -737,7 +747,7 @@ impl Held {
             return None;
         }
         if self.phase == Phase::Waiting {
-            return self.judged.is_good(now).then(|| Plan::Open(id.clone()));
+            return (!self.opening.waits && self.judged.is_good(now)).then(|| Plan::Open(id.clone()));
         }
         // A lease goes before input, and opens the windows again.
         let passed = now.mono_ms.saturating_sub(self.lease_sent_ms);
@@ -883,6 +893,10 @@ impl Held {
         self.leave();
     }
 
+    const fn typed_offset(&self) -> u64 {
+        self.typed_bytes
+    }
+
     /// How many pieces at the front a judgement has been asked about or has allowed.
     fn covered_pieces(&self) -> usize {
         self.judging.or(self.allowed.map(|(covered, _)| covered)).map_or(0, |covered| covered.pieces)
@@ -893,6 +907,7 @@ impl Held {
             return Err(BrowserBroke);
         }
         self.typed.accept(offset, data.len(), TERMINAL_INPUT_WINDOW_BYTES).map_err(|_| BrowserBroke)?;
+        self.typed_bytes += data.len() as u64;
         if active {
             self.acted_ms = self.acted_ms.max(now.mono_ms);
         }
@@ -965,33 +980,47 @@ impl Held {
 }
 
 /// One terminal, in the hands of the task that is responsible for it (`MT-159`, item 3). Dropping it ends the terminal.
-pub struct Terminal {
+#[derive(Debug)]
+pub struct Terminal(TerminalHand);
+
+/// The same terminal for whoever is not responsible for it: the browser's connection, and what ends it. Dropping it does
+/// nothing, and it goes on for as long as the task that is.
+#[derive(Clone)]
+pub struct TerminalHand {
     link: Arc<TerminalLink>,
     id: Id,
     news: Arc<Notify>,
 }
 
-impl fmt::Debug for Terminal {
+impl fmt::Debug for TerminalHand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Terminal").field("id", &self.id).finish_non_exhaustive()
+        f.debug_struct("TerminalHand").field("id", &self.id).finish_non_exhaustive()
+    }
+}
+
+impl std::ops::Deref for Terminal {
+    type Target = TerminalHand;
+
+    fn deref(&self) -> &TerminalHand {
+        &self.0
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let mut inner = self.link.lock();
+        let mut inner = self.0.link.lock();
         let now_ms = inner.now_ms;
-        if let Some(held) = inner.held.get_mut(&self.id) {
+        if let Some(held) = inner.held.get_mut(&self.0.id) {
             held.end(EndReason::ServerError, now_ms);
             held.is_left = true;
         }
         inner.held.retain(|_, held| !(held.is_left && held.phase == Phase::Gone));
         drop(inner);
-        self.link.to_write.notify_one();
+        self.0.link.to_write.notify_one();
     }
 }
 
-impl Terminal {
+impl TerminalHand {
     /// Its name.
     #[must_use]
     pub const fn id(&self) -> &Id {
@@ -1092,6 +1121,74 @@ impl Terminal {
     /// output is given out (`RT-12`). One that is over already keeps its reason and loses what is left of its output.
     pub fn end(&self, now: Moment) {
         self.with(now, |held| held.end(EndReason::Told, now.mono_ms));
+    }
+
+    /// The operator pressed *Keep open*: an act without a byte (`RT-28`).
+    ///
+    /// # Errors
+    ///
+    /// [`BrowserBroke`] before the shell runs.
+    pub fn keep_open(&self, now: Moment) -> Result<(), BrowserBroke> {
+        self.with(now, |held| match held.over {
+            None => {
+                let offset = held.typed_offset();
+                held.take_input(offset, true, b"", now)
+            }
+            Some(_) => Ok(()),
+        })
+        .unwrap_or(Ok(()))
+    }
+
+    /// The latest judgement that it goes by.
+    #[must_use]
+    pub fn judged(&self, now: Moment) -> Judged {
+        let latest = self.link.at(now, |inner| inner.held.get(&self.id).map(|held| held.judged));
+        // One that is not there any more is judged by nobody.
+        latest.unwrap_or(Judged { at: now, session_ends_ms: now.wall_ms })
+    }
+
+    /// Whether output of it was lost, as far as this server knows.
+    #[must_use]
+    pub fn has_dropped_output(&self) -> bool {
+        self.link.lock().held.get(&self.id).is_some_and(|held| held.output_dropped)
+    }
+
+    /// How much output its task has taken for the browser, and how much of that the browser has confirmed.
+    #[cfg(test)]
+    pub(crate) fn given(&self) -> (u64, u64) {
+        self.link.lock().held.get(&self.id).map_or((0, 0), |held| (held.given.offset(), held.output_confirmed))
+    }
+
+    /// Whether the connection knows it no more.
+    #[must_use]
+    pub fn is_forgotten(&self) -> bool {
+        !self.link.lock().held.contains_key(&self.id)
+    }
+
+    /// The opening may be written from now on.
+    pub fn let_go(&self, now: Moment) {
+        self.with(now, |held| held.opening.waits = false);
+    }
+
+    /// As [`Self::end`], for a withdrawal, which has no clock at hand. It never waits (`MT-240`, item 3).
+    pub(crate) fn stop(&self) {
+        let mut inner = self.link.lock();
+        let now_ms = inner.now_ms;
+        if let Some(held) = inner.held.get_mut(&self.id) {
+            held.end(EndReason::Told, now_ms);
+        }
+        drop(inner);
+        self.link.to_write.notify_one();
+    }
+
+    /// When the idle limit and the longest life are reached, on the monotonic clock, if nothing else happens (`RT-27`).
+    #[must_use]
+    pub fn limits_at(&self, now: Moment) -> Option<(u64, u64)> {
+        self.link.at(now, |inner| {
+            let held = inner.held.get(&self.id).filter(|held| held.over.is_none())?;
+            let after = |from: u64, seconds: u32| from.saturating_add(u64::from(seconds) * 1_000);
+            Some((after(held.acted_ms, held.opening.idle_s), after(held.put_in_ms, held.opening.life_s)))
+        })
     }
 
     /// The end, as soon as it is marked, while the last output may still be on its way (`RT-12`, item 1).

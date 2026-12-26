@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.terminals\n               SET ended_at = greatest(opened_at, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'),\n                   end_reason = $4, end_detail = $5, exit_code = $6\n               WHERE tenant_id = $1 AND id = $2 AND ended_at IS NULL\n               RETURNING id, device_id, operator_id, shell,\n                         (extract(epoch FROM opened_at) * 1000)::bigint AS \"opened_ms!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "terminals",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "device_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "terminals",
+            "name": "device_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "operator_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "terminals",
+            "name": "operator_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "shell",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "terminals",
+            "name": "shell"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "opened_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "7ce5d6f46f9980325d5b4edd22d0386dfaa32b0dfe93f52a0eca31ed770a82bc"
+}

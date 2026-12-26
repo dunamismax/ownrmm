@@ -262,6 +262,12 @@ impl TestWsClient {
         self.send_raw(&frame).await;
     }
 
+    /// [`Self::send_text`] on a connection that the server may have closed. `false` when it has.
+    pub(super) async fn try_send_text(&mut self, payload: &[u8]) -> bool {
+        let frame = self.encode_masked_frame(true, 0x1, payload);
+        self.stream.write_all(&frame).await.is_ok() && self.stream.flush().await.is_ok()
+    }
+
     pub(super) async fn send_binary(&mut self, payload: &[u8]) {
         let frame = self.encode_masked_frame(true, 0x2, payload);
         self.send_raw(&frame).await;

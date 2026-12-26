@@ -2487,6 +2487,150 @@ pub enum JobOutputStreamFrame {
     End(JobStreamEnd),
 }
 
+// ------------------------------------------------ the interactive terminal (RT-43, MT-159, MT-162)
+
+/// Bytes of a terminal, base64url without padding (`PR-13`). `Debug` shows their length and never one of them (`RT-40`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS), ts(type = "string"))]
+pub struct TerminalBytes(pub crate::encoding::Bytes);
+
+impl fmt::Debug for TerminalBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} bytes", self.0.0.len())
+    }
+}
+
+/// What the browser sends on `GET /api/v1/tenants/{tenant_id}/devices/{device_id}/terminal` (`RT-43`). A frame that is unknown,
+/// malformed, out of place or over a bound ends the terminal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TerminalFromBrowser {
+    /// First, once, within 10 seconds.
+    Open {
+        /// Which shell.
+        shell: TerminalShellName,
+        /// The first width, in characters.
+        cols: u16,
+        /// The first height.
+        rows: u16,
+    },
+    /// The operator typed or pasted.
+    Input {
+        /// How many bytes came before these, those of `answer` included.
+        offset: u64,
+        /// 1 to 4,096 bytes.
+        data_b64: TerminalBytes,
+    },
+    /// The terminal in the page replied by itself (`RT-28`).
+    Answer {
+        /// How many bytes came before these, those of `input` included.
+        offset: u64,
+        /// One of the forms of `RT-28`.
+        data_b64: TerminalBytes,
+    },
+    /// *Keep open* was pressed.
+    Keep {},
+    /// The size changed.
+    Resize {
+        /// The width, in characters.
+        cols: u16,
+        /// The height.
+        rows: u16,
+    },
+    /// Output was processed.
+    Ack {
+        /// How many bytes in all.
+        received: u64,
+    },
+    /// The operator closes the terminal.
+    Close {},
+}
+
+/// What the server sends there (`RT-43`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TerminalToBrowser {
+    /// Nothing was opened, or the agent refused.
+    Refused {
+        /// A word of `RT-48`'s last list, a reason of `RT-15`, `invalid` or `no_answer`.
+        reason: String,
+    },
+    /// The shell runs.
+    Opened {
+        /// The terminal's name, as the audit log has it.
+        #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+        terminal_id: Id,
+        /// Which shell.
+        shell: TerminalShellName,
+        /// When it was opened.
+        opened_ms: u64,
+        /// The idle limit, in seconds (`RT-27`).
+        idle_s: u32,
+        /// The longest life, in seconds.
+        life_s: u32,
+    },
+    /// What the shell printed.
+    Output {
+        /// How many bytes came before these.
+        offset: u64,
+        /// The bytes.
+        data_b64: TerminalBytes,
+    },
+    /// The shell has taken input.
+    Ack {
+        /// How many bytes in all.
+        received: u64,
+    },
+    /// Two minutes before a limit.
+    EndingSoon {
+        /// `idle`, `life_over` or `session_expired`.
+        reason: String,
+        /// When it ends.
+        at_ms: u64,
+    },
+    /// The last frame, where `RT-48` says so.
+    Ended {
+        /// The recorded reason.
+        reason: String,
+        /// How the shell exited, with `exited` only.
+        exit_code: Option<i64>,
+        /// Whether output was lost.
+        output_dropped: bool,
+    },
+}
+
+/// The shells that an operator can choose (`RT-31`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalShellName {
+    /// Windows PowerShell 5.1.
+    Powershell,
+    /// `cmd.exe`.
+    Cmd,
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/terminal-policy`, and what `PUT` answers (`MT-162`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TenantTerminalPolicy {
+    /// Whether technicians may open terminals.
+    pub technician_terminals: bool,
+    /// Whether the tenant runs signed scripts only. No terminal opens there at all.
+    pub signed_script_mode: bool,
+}
+
+/// `PUT /api/v1/tenants/{tenant_id}/terminal-policy` (`MT-162`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct SetTerminalPolicyRequest {
+    /// Whether technicians may open terminals. Turning it on asks for a fresh proof.
+    pub technician_terminals: bool,
+}
+
 // ------------------------------------------------ signing requests and who may sign (MT-163, MT-164)
 
 /// One key that may sign scripts for a tenant (`MT-163`).
@@ -6038,6 +6182,12 @@ pub fn typescript() -> String {
         JobOutputPage::decl(&config),
         JobStreamEnd::decl(&config),
         JobOutputStreamFrame::decl(&config),
+        TerminalBytes::decl(&config),
+        TerminalFromBrowser::decl(&config),
+        TerminalToBrowser::decl(&config),
+        TenantTerminalPolicy::decl(&config),
+        TerminalShellName::decl(&config),
+        SetTerminalPolicyRequest::decl(&config),
         PolicyRefusal::decl(&config),
         ApiPolicyTarget::decl(&config),
         RuleWeekday::decl(&config),
@@ -6226,6 +6376,52 @@ mod tests {
             "web/src/lib/api/types.ts is stale. Regenerate it:\n\
              cargo run -p ownrmm-proto --locked --features typescript --example generate-typescript > web/src/lib/api/types.ts"
         );
+    }
+
+    /// RT-43: the forms of the browser's frames, and nothing beside them.
+    #[test]
+    fn rt_43_the_frames_of_the_browsers_connection() {
+        let read = |text: &str| crate::json::decode::<TerminalFromBrowser>(text.as_bytes(), 8 * 1024);
+        for frame in [
+            r#"{"type":"open","shell":"powershell","cols":120,"rows":30}"#,
+            r#"{"type":"input","offset":3,"data_b64":"ZGlyDQ"}"#,
+            r#"{"type":"answer","offset":7,"data_b64":"G1sxOzFS"}"#,
+            r#"{"type":"keep"}"#,
+            r#"{"type":"resize","cols":80,"rows":25}"#,
+            r#"{"type":"ack","received":16384}"#,
+            r#"{"type":"close"}"#,
+        ] {
+            let parsed = read(frame).expect(frame);
+            assert_eq!(serde_json::to_string(&parsed).expect("json"), frame);
+            assert!(read(&frame.replacen('{', r#"{"more":1,"#, 1)).is_err(), "{frame} with a member more");
+        }
+        for broken in [
+            r#"{"type":"open","shell":"bash","cols":120,"rows":30}"#,
+            r#"{"type":"open","shell":"cmd","cols":120}"#,
+            r#"{"type":"open","shell":"cmd","cols":-1,"rows":30}"#,
+            r#"{"type":"input","offset":0,"data_b64":"ZGly="}"#,
+            r#"{"type":"input","offset":0,"data_b64":null}"#,
+            r#"{"type":"input","type":"input","offset":0,"data_b64":"ZGly"}"#,
+            r#"{"type":"opened"}"#,
+            r#"{}"#,
+        ] {
+            assert!(read(broken).is_err(), "{broken}");
+        }
+    }
+
+    /// RT-40: neither what was typed nor what was printed is in debug output or in an error.
+    #[test]
+    fn rt_40_debug_and_errors_show_no_byte_of_a_terminal() {
+        let data = TerminalBytes(crate::encoding::Bytes(b"hunter2".to_vec()));
+        let typed = TerminalFromBrowser::Input { offset: 0, data_b64: data.clone() };
+        let answer = TerminalFromBrowser::Answer { offset: 0, data_b64: data.clone() };
+        let printed = TerminalToBrowser::Output { offset: 0, data_b64: data };
+        for shown in [format!("{typed:?}"), format!("{answer:?}"), format!("{printed:?}")] {
+            assert!(shown.contains("7 bytes") && !shown.contains("hunter2") && !shown.contains("104"), "{shown}");
+        }
+        let broken = r#"{"type":"input","offset":0,"data_b64":"hunter2 hunter2"}"#;
+        let error = crate::json::decode::<TerminalFromBrowser>(broken.as_bytes(), 8 * 1024).expect_err("not base64url");
+        assert!(!format!("{error} {error:?}").contains("hunter2"));
     }
 
     #[test]

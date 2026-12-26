@@ -244,6 +244,8 @@ struct LiveEntry {
     policy_wake: Arc<Notify>,
     trust_wake: Arc<Notify>,
     terminals: Arc<TerminalLink>,
+    /// The machine said that it has no pseudo-terminal (`RT-47`).
+    lacks_terminals: bool,
     busy_until: Option<Instant>,
     journal_full_until: Option<Instant>,
     replay_sent: bool,
@@ -478,6 +480,7 @@ impl ChannelRegistry {
             policy_wake: policy_wake.clone(),
             trust_wake: trust_wake.clone(),
             terminals: terminals.clone(),
+            lacks_terminals: false,
             busy_until: None,
             journal_full_until: None,
             replay_sent: false,
@@ -523,6 +526,31 @@ impl ChannelRegistry {
             entry.negotiated_features = negotiated_features;
             entry.last_seen_ms = now_wall_ms;
         }
+    }
+
+    /// Notes whether a device said that it has no pseudo-terminal (`RT-47`). One that says nothing is asked.
+    pub fn note_lacks_terminals(&self, device_id: &Id, session_id: &Id, lacks: bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = inner.active.get_mut(device_id).filter(|entry| entry.session_id == *session_id) {
+            entry.lacks_terminals = lacks;
+        }
+    }
+
+    /// The connection of a device that a terminal would be bound to (`MT-159`, item 4; `RT-17`).
+    ///
+    /// # Errors
+    ///
+    /// [`NotOpened`], when there is none that can carry one.
+    pub fn terminal_connection(&self, device_id: &Id) -> Result<Id, NotOpened> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = inner.active.get(device_id).filter(|entry| entry.hello_received).ok_or(NotOpened::Offline)?;
+        if !entry.negotiated_features.contains(TERMINAL_FEATURE) {
+            return Err(NotOpened::Outdated);
+        }
+        if entry.lacks_terminals {
+            return Err(NotOpened::Unsupported);
+        }
+        Ok(entry.session_id.clone())
     }
 
     /// Puts a terminal into the connection `session_id` of a device, in one step with the look whether it still is the device's

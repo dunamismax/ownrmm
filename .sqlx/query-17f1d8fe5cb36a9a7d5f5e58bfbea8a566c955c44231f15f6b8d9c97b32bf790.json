@@ -1,0 +1,149 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT p.presence_epoch,\n                      o.id IS NOT NULL AS \"has_operator!\",\n                      coalesce(o.disabled_at IS NOT NULL, false) AS \"operator_disabled!\",\n                      coalesce(o.is_super_admin, false) AS \"is_super_admin!\",\n                      s.id IS NOT NULL AS \"has_session!\",\n                      coalesce(s.revoked_at IS NOT NULL, false) AS \"session_revoked!\",\n                      (extract(epoch FROM s.created_at) * 1000)::bigint AS \"created_ms?\",\n                      (extract(epoch FROM s.last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                      (extract(epoch FROM s.expires_at) * 1000)::bigint AS \"expires_ms?\",\n                      r.role AS \"role?\",\n                      coalesce(t.archived_at IS NOT NULL, true) AS \"archived!\",\n                      coalesce(c.signed_script_mode, true) AS \"signed_script_mode!\",\n                      coalesce(c.technician_terminals, false) AS \"technician_terminals!\",\n                      d.id IS NOT NULL AS \"has_device!\",\n                      coalesce(d.revoked_at IS NOT NULL, false) AS \"device_revoked!\",\n                      coalesce(d.agent_removed_at IS NOT NULL, false) AS \"agent_removed!\",\n                      coalesce(x.id IS NOT NULL AND x.ended_at IS NULL, false) AS \"is_open!\"\n               FROM app.platform_state AS p\n               LEFT JOIN app.operators AS o ON o.id = $2\n               LEFT JOIN app.sessions AS s ON s.id = $3 AND s.operator_id = $2\n               LEFT JOIN app.tenants AS t ON t.id = $1\n               LEFT JOIN app.tenant_settings AS c ON c.tenant_id = $1 AND c.id = $1\n               LEFT JOIN app.operator_tenant_roles AS r ON r.tenant_id = $1 AND r.operator_id = $2\n               LEFT JOIN app.devices AS d ON d.tenant_id = $1 AND d.id = $4\n               LEFT JOIN app.terminals AS x\n                   ON x.tenant_id = $1 AND x.id = $5 AND x.device_id = $4 AND x.operator_id = $2\n               WHERE p.singleton",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "presence_epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "presence_epoch"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "has_operator!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "operator_disabled!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "is_super_admin!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "has_session!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "session_revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "created_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "last_seen_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "expires_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 9,
+        "name": "role?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "operator_tenant_roles",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "archived!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 11,
+        "name": "signed_script_mode!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 12,
+        "name": "technician_terminals!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 13,
+        "name": "has_device!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 14,
+        "name": "device_revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 15,
+        "name": "agent_removed!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 16,
+        "name": "is_open!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "17f1d8fe5cb36a9a7d5f5e58bfbea8a566c955c44231f15f6b8d9c97b32bf790"
+}

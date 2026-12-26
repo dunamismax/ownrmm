@@ -464,6 +464,9 @@ pub(crate) async fn record_unreadable_alerts(state: &Shared, scope: &TenantScope
     }
 }
 
+/// How long a new epoch may take on the fence's connection.
+const EPOCH_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Runs the server's single dedicated PostgreSQL `LISTEN` + active-fence connection outside the pool
 /// (`MT-23`, `PR-145`, `TM-56`).
 ///
@@ -483,6 +486,7 @@ pub async fn run_listener(
     let shared = &state.0;
     let mut backoff = shared.bounds.job_listen_reconnect_initial;
     let max_backoff = shared.bounds.job_listen_reconnect_max.max(backoff);
+    let mut is_first = initial_listener.is_some();
 
     while !*stop.borrow() {
         let mut listener = if let Some(existing) = initial_listener.take() {
@@ -525,7 +529,6 @@ pub async fn run_listener(
 
             match connected {
                 Ok(FenceAttempt::Acquired(listener)) => {
-                    backoff = shared.bounds.job_listen_reconnect_initial;
                     let count = shared.scheduler.listener_connects.fetch_add(1, Ordering::Release) + 1;
                     shared.log.info("job_listener_connected", &[("connects", Logged::Number(count))]);
                     shared.scheduler.request_reconcile();
@@ -568,36 +571,56 @@ pub async fn run_listener(
             }
         };
 
-        loop {
-            let next = tokio::select! {
+        // MT-241: a new epoch each time that the fence was taken, before anything else is done with it. The first one may have
+        // been taken at the start.
+        let epoch = match shared.presence.epoch().filter(|_| is_first) {
+            Some(epoch) => Some(epoch),
+            None => tokio::select! {
                 biased;
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() {
-                        // Return the fenced connection so `Running::stop` releases the active fence LAST,
-                        // after presence flush, watermark sync, and pool close have all completed.
-                        return Some(listener);
+                // The connection that has the fence is closed last, also when the stop comes now.
+                _ = stop.wait_for(|stops| *stops) => return Some(listener),
+                epoch = take_epoch(shared, &mut listener) => epoch,
+            },
+        };
+        is_first = false;
+        // Without an epoch the connection is given up at once.
+        if let Some(epoch) = epoch {
+            backoff = shared.bounds.job_listen_reconnect_initial;
+            shared.terminals.fence_is_held(epoch);
+            loop {
+                let next = tokio::select! {
+                    biased;
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            // Return the fenced connection so `Running::stop` releases the active fence LAST,
+                            // after presence flush, watermark sync, and pool close have all completed.
+                            return Some(listener);
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                ev = listener.next() => ev,
-            };
-            match next {
-                Ok(WakeEvent::Device(device_id)) => {
-                    let _ = shared.channels.wake_device(&device_id);
-                }
-                Ok(WakeEvent::Disconnected) => {
-                    shared.log.warn("job_listener_disconnected", &[("kind", Logged::Text("Io"))]);
-                    break;
-                }
-                Err(error) => {
-                    shared
-                        .log
-                        .warn("job_listener_disconnected", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
-                    break;
+                    ev = listener.next() => ev,
+                };
+                match next {
+                    Ok(WakeEvent::Device(device_id)) => {
+                        let _ = shared.channels.wake_device(&device_id);
+                    }
+                    Ok(WakeEvent::Disconnected) => {
+                        shared.log.warn("job_listener_disconnected", &[("kind", Logged::Text("Io"))]);
+                        break;
+                    }
+                    Err(error) => {
+                        shared.log.warn(
+                            "job_listener_disconnected",
+                            &[("kind", Logged::Text(&format!("{:?}", error.kind())))],
+                        );
+                        break;
+                    }
                 }
             }
         }
 
+        shared.terminals.fence_is_lost();
+        shared.presence.end_epoch();
         listener.close().await;
 
         let sleep = tokio::time::sleep(backoff);
@@ -614,6 +637,22 @@ pub async fn run_listener(
         backoff = backoff.saturating_mul(2).min(max_backoff);
     }
     initial_listener
+}
+
+/// Takes the epoch on the connection that has just got the fence. `None` when it could not: the connection is given up then.
+async fn take_epoch(shared: &Shared, listener: &mut JobWakeListener) -> Option<u64> {
+    let taken = tokio::time::timeout(EPOCH_TIMEOUT, listener.take_presence_epoch()).await;
+    let kind = match taken {
+        Ok(Ok(epoch)) => {
+            shared.presence.begin_epoch(epoch);
+            shared.log.info("presence_epoch", &[("epoch", Logged::Number(epoch))]);
+            return Some(epoch);
+        }
+        Ok(Err(error)) => format!("{:?}", error.kind()),
+        Err(_) => "Timeout".to_owned(),
+    };
+    shared.log.warn("presence_epoch_deferred", &[("kind", Logged::Text(&kind))]);
+    None
 }
 
 /// Runs the periodic 30-second per-tenant reconcile (`PR-145`) and periodic expiry sweep (`PR-84`, `PR-144`,

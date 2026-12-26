@@ -402,6 +402,14 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
             tenant.as_str(),
         );
         must(&mut admin, &signed_rule).await;
+        // MT-160, item 5: a terminal that was open when the backup was made.
+        let open_terminal = format!(
+            "INSERT INTO app.terminals (id, tenant_id, device_id, operator_id, shell, epoch, opened_at)
+             VALUES (gen_random_uuid(), '{}', '{}', '{ADMIN}', 'cmd', 1, now())",
+            tenant.as_str(),
+            device_id.as_str()
+        );
+        must(&mut admin, &open_terminal).await;
         must(&mut admin, &format!("UPDATE app.agent_rollouts SET state = 'running' WHERE id = '{ROLLOUT}'")).await;
 
         // Attempt to release quarantine BEFORE sanitizing DB: must be BLOCKED (active session + open ceremony
@@ -423,6 +431,7 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         assert_eq!(readiness.sealed_job_secrets, 1);
         assert_eq!(readiness.waiting_trust_changes, 1);
         assert_eq!(readiness.enabled_signed_rules, 1);
+        assert_eq!(readiness.open_terminals, 1);
 
         // Run restore_quarantine_db: voids sessions and ceremonies, ends jobs as lost, erases secret_env_sealed,
         // and preserves cancel_resolved_at IS NULL on the pre-backup cancelled job (PR-156).
@@ -433,6 +442,10 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         assert_eq!(sanitized.jobs_lost, 2);
         assert_eq!(sanitized.trust_changes_dropped, 1);
         assert_eq!(sanitized.signed_rules_disabled, 1);
+        assert_eq!(sanitized.terminals_ended, 1);
+        let closed = "SELECT count(*) FROM app.audit_events
+             WHERE action = 'terminal.close' AND detail ->> 'reason' = 'server_restart'";
+        assert_eq!(count(&mut admin, closed).await, 1);
         // UP-41: a person goes on with it, or ends it.
         assert_eq!(sanitized.rollouts_paused, 1);
         let paused = "SELECT count(*) FROM app.agent_rollouts WHERE state = 'paused' AND changed_by IS NULL";
@@ -533,6 +546,19 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         .expect("an enabled rule");
         assert!(matches!(blocked_rule, RestoreReleaseResult::Blocked(r) if r.enabled_signed_rules == 1));
         must(&mut admin, "UPDATE app.rules SET enabled = false WHERE name = 'signed'").await;
+
+        // And an open terminal alone (MT-160, item 5).
+        must(&mut admin, &open_terminal).await;
+        let blocked_terminal = maintenance::release_restore_quarantine_with(
+            database.migration_options(),
+            &good_keys,
+            Some(&anchor),
+            T0 + 57,
+        )
+        .await
+        .expect("an open terminal");
+        assert!(matches!(blocked_terminal, RestoreReleaseResult::Blocked(r) if r.open_terminals == 1));
+        must(&mut admin, "DELETE FROM app.terminals WHERE ended_at IS NULL").await;
 
         // Release with GOOD sealing keys and anchor (prefix-extension!) SUCCEEDS and returns the new platform head!
         let released = maintenance::release_restore_quarantine_with(

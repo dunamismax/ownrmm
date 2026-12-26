@@ -597,6 +597,9 @@ impl TenantTx {
         .execute(&mut *self.tx)
         .await?;
 
+        // MT-160, item 3: nothing can be appended to this chain afterwards, so each open terminal gets its entry now.
+        self.end_terminals_of_tenant(now_ms).await?;
+
         // MT-97, MT-148: no sweep returns an archived tenant's occurrences, so what waits ends here.
         self.held.take_batch(Place::RuleOccurrence, Hold::Exclusive)?;
         let occurrences_cancelled = sqlx::query!(

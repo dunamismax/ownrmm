@@ -33,6 +33,7 @@ mod rules;
 mod signature_withdrawals;
 mod signed_rules;
 mod signing;
+mod terminals;
 mod trust;
 mod trust_changes;
 mod uninstall;
@@ -97,6 +98,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "tenant_scripts",
     "tenant_settings",
     "tenants",
+    "terminals",
     "update_decision_history",
     "update_decisions",
     "update_exceptions",
@@ -138,6 +140,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_due_alert_delivery",
     "x_due_alert_delivery_attempts",
     "x_due_job_expiry",
+    "x_due_lost_terminals",
     "x_due_offline_sites",
     "x_due_recompile",
     "x_due_rule_occurrences",
@@ -442,6 +445,8 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                  (id, tenant_id, device_id, kind, serial, signed_at, expires_at, root_key, statement, stored_at, stored_by)
              VALUES ('{trust_change}', '{tenant}', '{device}', 'leave', 1, now(), now() + interval '1 day', sha256(''),
                      '{{}}', now(), '{ADMIN}');
+         INSERT INTO app.terminals (id, tenant_id, device_id, operator_id, shell, epoch, opened_at, ended_at, end_reason)
+             VALUES (gen_random_uuid(), '{tenant}', '{device}', '{ADMIN}', 'cmd', 1, now(), now(), 'exited');
          INSERT INTO app.signature_withdrawals
                  (id, tenant_id, device_id, statement_id, withdrawn_signed_at, ends_at, statement, key_id, signed_at,
                   stored_at, stored_by)

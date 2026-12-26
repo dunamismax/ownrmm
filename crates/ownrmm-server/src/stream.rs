@@ -546,7 +546,7 @@ fn offers_operator_subprotocol(headers: &HeaderMap) -> bool {
         .any(|val| val.to_str().is_ok_and(|s| s.split(',').any(|token| token.trim() == OPERATOR_STREAM_SUBPROTOCOL)))
 }
 
-fn validate_upgrade_headers(headers: &HeaderMap) -> Result<String, Refusal> {
+pub(crate) fn validate_upgrade_headers(headers: &HeaderMap) -> Result<String, Refusal> {
     let upgrade_ok = single_str(headers, &UPGRADE).is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
     let version_ok = single_str(headers, &SEC_WEBSOCKET_VERSION).is_some_and(|v| v.trim() == "13");
     let client_key = single_str(headers, &SEC_WEBSOCKET_KEY).map(str::trim).filter(|k| validate_client_key(k));
@@ -651,7 +651,6 @@ async fn try_job_output_stream(
     drop(reading);
 
     let accept_key = validate_upgrade_headers(request.headers())?;
-    let accept_header = HeaderValue::from_str(&accept_key).map_err(|_| Refusal::Internal)?;
 
     // MT-112: register in OutputHub behind RAII `StreamGuard` BEFORE returning `101`, so any
     // withdrawal committing during the upgrade window signals this stream and any failure drops slots.
@@ -661,7 +660,12 @@ async fn try_job_output_stream(
         run_job_output_stream(state_for_task, pending, stream, registered, ctx).await;
     })?;
 
-    // PR-126 / MT-112: never emit `Sec-WebSocket-Extensions`.
+    switching_protocols(&accept_key)
+}
+
+/// The answer that begins an operator's WebSocket (`MT-112`). It never has `Sec-WebSocket-Extensions` (`PR-126`).
+pub(crate) fn switching_protocols(accept_key: &str) -> Result<Response, Refusal> {
+    let accept_header = HeaderValue::from_str(accept_key).map_err(|_| Refusal::Internal)?;
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
         .header(CONNECTION, HeaderValue::from_static("Upgrade"))

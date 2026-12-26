@@ -417,6 +417,32 @@ pub struct Bounds {
     /// Fallback periodic `REPEATABLE READ` authority recheck interval for open operator streams
     /// (`MT-112`, `Q-100`: 5 seconds).
     pub stream_auth_recheck_interval: Duration,
+    /// Open terminals, those that are closing included, for the server and for one operator (`RT-26`: 16 and 4).
+    pub terminals_total: usize,
+    /// See `terminals_total`.
+    pub terminals_per_operator: usize,
+    /// How long a terminal stays open without an act of the operator, in seconds (`RT-27`: 900).
+    pub terminal_idle_s: u32,
+    /// How long it stays open at most, in seconds (`RT-27`: 14,400).
+    pub terminal_life_s: u32,
+    /// How long the browser may take to say `open` (`RT-43`: 10 seconds).
+    pub terminal_open_timeout: Duration,
+    /// From the browser's `open` to the begin of the commit (`MT-159`, item 2: 20 seconds).
+    pub terminal_opening_timeout: Duration,
+    /// A judgement of input, once it has the operator's turn (`RT-8`: 10 seconds).
+    pub terminal_judgement_timeout: Duration,
+    /// One frame of the browser (`RT-21`, item 4: 8 KiB), and how many a second and at once (50 and 100).
+    pub terminal_client_frame_bytes: usize,
+    /// See `terminal_client_frame_bytes`.
+    pub terminal_client_frames_per_second: u32,
+    /// See `terminal_client_frame_bytes`.
+    pub terminal_client_frames_burst: u32,
+    /// How often a terminal's browser is pinged, and after how much silence it is lost (`RT-17`: 10 and 30 seconds).
+    pub terminal_ping_interval: Duration,
+    /// See `terminal_ping_interval`.
+    pub terminal_browser_silence: Duration,
+    /// How often the server looks for terminals that nobody is responsible for (`MT-160`, item 4: 30 seconds).
+    pub terminal_sweep_interval: Duration,
     /// Policies in one page of `GET /api/v1/tenants/{tenant_id}/policies` (`MT-118`: 100).
     pub policies_page: u32,
     /// Policy assignments in one page of `GET /api/v1/tenants/{tenant_id}/policy-assignments` (`MT-118`: 100).
@@ -763,6 +789,19 @@ impl Default for Bounds {
             operator_stream_max_client_frame_bytes: 1_024,
             operator_stream_control_frames_per_minute: 30,
             stream_auth_recheck_interval: Duration::from_secs(5),
+            terminals_total: 16,
+            terminals_per_operator: 4,
+            terminal_idle_s: 900,
+            terminal_life_s: 14_400,
+            terminal_open_timeout: Duration::from_secs(10),
+            terminal_opening_timeout: Duration::from_secs(20),
+            terminal_judgement_timeout: Duration::from_secs(10),
+            terminal_client_frame_bytes: 8 * 1024,
+            terminal_client_frames_per_second: 50,
+            terminal_client_frames_burst: 100,
+            terminal_ping_interval: Duration::from_secs(10),
+            terminal_browser_silence: Duration::from_secs(30),
+            terminal_sweep_interval: Duration::from_secs(30),
             policies_page: POLICIES_PAGE,
             policy_assignments_page: POLICY_ASSIGNMENTS_PAGE,
             tags_page: TAGS_PAGE,
@@ -946,6 +985,8 @@ pub(crate) struct Shared {
     pub(crate) remote_access_reeval: Arc<RemoteAccessReevaluator>,
     /// Live operator output stream pub/sub and immediate authority-revocation hub (`MT-112`, `PR-90`).
     pub(crate) output_hub: Arc<OutputHub>,
+    /// Every terminal of this server, and what ends one from outside (`MT-240`).
+    pub(crate) terminals: Arc<crate::terminal_registry::Terminals>,
     /// Server-wide concurrency cap on per-device `claim_queued_jobs` transactions (PR-145).
     pub(crate) job_dispatch_slots: Arc<tokio::sync::Semaphore>,
     /// Test-only deterministic synchronization hook for proving `PR-134` revocation races.
@@ -957,6 +998,9 @@ pub(crate) struct Shared {
     /// Test-only deterministic synchronization hook for proving `MT-112` upgrade-window withdrawal races.
     #[cfg(test)]
     pub(crate) stream_hook: std::sync::Mutex<Option<crate::stream::StreamHook>>,
+    /// Holds a terminal's task between its commit and the device's connection (`MT-159`, item 4).
+    #[cfg(test)]
+    pub(crate) terminal_hook: std::sync::Mutex<Option<crate::terminal_route::TerminalHook>>,
     /// Test-only deterministic synchronization hook for proving enrollment vs revoke/archive races.
     #[cfg(test)]
     pub(crate) enroll_hook: std::sync::Mutex<Option<crate::enroll::EnrollHook>>,
@@ -1225,7 +1269,14 @@ impl AppState {
                 bounds.operator_streams_per_job,
                 bounds.operator_stream_queue,
             ),
+            terminals: crate::terminal_registry::Terminals::new(
+                bounds.terminals_total,
+                bounds.terminals_per_operator,
+                ownrmm_proto::terminal::TERMINALS_PER_DEVICE,
+            ),
             job_dispatch_slots: Arc::new(tokio::sync::Semaphore::new(bounds.job_dispatch_concurrency.max(1))),
+            #[cfg(test)]
+            terminal_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             handshake_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
@@ -1487,6 +1538,25 @@ mod tests {
         assert_eq!(bounds.operator_stream_max_client_frame_bytes, 1_024);
         assert_eq!(bounds.operator_stream_control_frames_per_minute, 30);
         assert_eq!(bounds.stream_auth_recheck_interval, Duration::from_secs(5));
+        // `docs/spec/terminal.md`, RT-8, RT-21, RT-26, RT-27, RT-43; `docs/spec/multi-tenancy.md`, MT-159, MT-160.
+        assert_eq!((bounds.terminals_total, bounds.terminals_per_operator), (16, 4));
+        assert_eq!((bounds.terminal_idle_s, bounds.terminal_life_s), (900, 14_400));
+        assert_eq!(
+            (bounds.terminal_open_timeout, bounds.terminal_opening_timeout, bounds.terminal_judgement_timeout),
+            (Duration::from_secs(10), Duration::from_secs(20), Duration::from_secs(10))
+        );
+        assert_eq!(
+            (
+                bounds.terminal_client_frame_bytes,
+                bounds.terminal_client_frames_per_second,
+                bounds.terminal_client_frames_burst
+            ),
+            (8_192, 50, 100)
+        );
+        assert_eq!(
+            (bounds.terminal_ping_interval, bounds.terminal_browser_silence, bounds.terminal_sweep_interval),
+            (Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(30))
+        );
         // `docs/spec/multi-tenancy.md`, MT-118; `docs/security.md`, section 6.
         assert_eq!((bounds.policies_page, bounds.policy_assignments_page, bounds.tags_page), (100, 100, 100));
         assert_eq!((bounds.policies_per_tenant, bounds.tags_per_tenant, bounds.tags_per_device), (500, 500, 64));
@@ -1630,8 +1700,9 @@ mod tests {
         // operator listener. With every queue, stream and stage full, the listener still accepts.
         let held = bounds.operator_waiting + bounds.operator_bodies + bounds.operator_upgrades + bounds.turn_waiting;
         assert_eq!(held, 352);
-        let held_with_streams = held + bounds.operator_streams_total + bounds.update_previews_waiting;
-        assert_eq!(held_with_streams, 448);
+        let held_with_streams =
+            held + bounds.operator_streams_total + bounds.update_previews_waiting + bounds.terminals_total;
+        assert_eq!(held_with_streams, 464);
         assert!(
             held_with_streams < bounds.operator_connections,
             "{held_with_streams} of {}",

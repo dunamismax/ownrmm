@@ -97,7 +97,8 @@ pub(crate) async fn device_tenant(db: &Db, device: &Id) -> Result<Option<Id>, Er
 
 /// MT-40: takes a new presence epoch, as the server does each time it starts. A device counts as connected
 /// only while its flag is set and its epoch is the current one, so a server that died leaves none looking
-/// connected. This reads and writes a platform row, not a tenant's.
+/// connected. This reads and writes a platform row, not a tenant's. The server takes its own on the connection that holds the
+/// fence, by [`crate::JobWakeListener::take_presence_epoch`].
 ///
 /// # Errors
 ///
@@ -342,6 +343,37 @@ pub async fn due_rule_signatures(db: &Db, limit: u32) -> Result<Vec<Claimed>, Er
     .fetch_all(&db.pool)
     .await?;
     Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
+}
+
+/// An open terminal that the look of `MT-160`, item 4, found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LostTerminal {
+    /// Its tenant and its name.
+    pub claimed: Claimed,
+    /// The epoch of the server that opened it.
+    pub epoch: u64,
+}
+
+/// MT-161: up to `limit` open terminals of `epoch` or a lower one, and nothing at all when `epoch` is not the platform's current
+/// one. It locks and changes nothing.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn due_lost_terminals(db: &Db, epoch: u64, limit: u32) -> Result<Vec<LostTerminal>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT tenant_id AS "tenant_id!", id AS "id!", epoch AS "epoch!" FROM app.x_due_lost_terminals($1, $2)"#,
+        convert::ms(epoch)?,
+        sweep_limit(limit)
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            let claimed = Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) };
+            Ok(LostTerminal { claimed, epoch: convert::unsigned(row.epoch)? })
+        })
+        .collect()
 }
 
 /// MT-41, MT-86: claims up to `limit` devices whose compiled policy is missing, or older than the global

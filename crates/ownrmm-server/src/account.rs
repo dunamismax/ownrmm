@@ -50,6 +50,7 @@ use crate::session::{Signed, database_refusal};
 use crate::signin::detail;
 use crate::state::{AppState, Listener, Shared};
 use crate::stream::StreamRevocation;
+use crate::terminal_registry::Withdrawal;
 
 /// The name of the path parameter that names one of an operator's passkeys.
 pub const PASSKEY_PARAMETER: &str = "passkey_id";
@@ -182,6 +183,9 @@ async fn try_change_password(state: &Shared, granted: Granted, request_body: Bod
     let output_hub = state.output_hub.clone();
     let close_operator = cleared.operator().id.clone();
     let keep_session = cleared.session_id().clone();
+    let terminals = state
+        .terminals
+        .announce(Withdrawal::OtherSessions { operator: close_operator.clone(), keep: keep_session.clone() });
     tx.audit(AuditRecord {
         time_ms: now_ms,
         actor: AuditActor::Operator(operator.clone()),
@@ -191,6 +195,7 @@ async fn try_change_password(state: &Shared, granted: Granted, request_body: Bod
     });
     change
         .commit_then(state, move || {
+            terminals.carried_out();
             output_hub.revoke_other_sessions(&close_operator, &keep_session, StreamRevocation::Unauthenticated);
         })
         .await?;
@@ -402,8 +407,12 @@ async fn try_passkey_confirm(
     let output_hub = state.output_hub.clone();
     let close_operator = operator.clone();
     let keep_session = session_id.clone();
+    let terminals = state
+        .terminals
+        .announce(Withdrawal::OtherSessions { operator: close_operator.clone(), keep: keep_session.clone() });
     change
         .commit_ceremony_then(state, consumed.begun_ms, consumed.expires_ms, Refusal::PasskeyRefused, move || {
+            terminals.carried_out();
             output_hub.revoke_other_sessions(&close_operator, &keep_session, StreamRevocation::Unauthenticated);
         })
         .await?;
@@ -463,8 +472,12 @@ async fn try_remove_passkey(state: &Shared, granted: Granted, parameters: &RawPa
     let output_hub = state.output_hub.clone();
     let close_operator = operator.clone();
     let keep_session = session_id.clone();
+    let terminals = state
+        .terminals
+        .announce(Withdrawal::OtherSessions { operator: close_operator.clone(), keep: keep_session.clone() });
     change
         .commit_then(state, move || {
+            terminals.carried_out();
             output_hub.revoke_other_sessions(&close_operator, &keep_session, StreamRevocation::Unauthenticated);
         })
         .await?;
@@ -603,8 +616,12 @@ async fn try_totp_confirm(
     let output_hub = state.output_hub.clone();
     let close_operator = cleared.operator().id.clone();
     let keep_session = session_id.clone();
+    let terminals = state
+        .terminals
+        .announce(Withdrawal::OtherSessions { operator: close_operator.clone(), keep: keep_session.clone() });
     change
         .commit_ceremony_then(state, consumed.begun_ms, consumed.expires_ms, Refusal::StepUpFailed, move || {
+            terminals.carried_out();
             output_hub.revoke_other_sessions(&close_operator, &keep_session, StreamRevocation::Unauthenticated);
         })
         .await?;

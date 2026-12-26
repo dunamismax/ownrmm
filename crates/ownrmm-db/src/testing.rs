@@ -1019,6 +1019,37 @@ impl TestDatabase {
         }
     }
 
+    /// Holds the rows that a `SELECT ... FOR UPDATE` names until the hold is given back.
+    ///
+    /// # Panics
+    ///
+    /// If they cannot be locked, or there are none.
+    pub async fn hold_rows(&self, select: &str) -> HeldLock {
+        let mut connection = self.connect_as_superuser(true).await;
+        let begun = sqlx::query("BEGIN").execute(&mut connection).await;
+        let held = sqlx::query(AssertSqlSafe(select.to_owned())).execute(&mut connection).await;
+        match begun.and(held) {
+            Ok(done) => assert!(done.rows_affected() > 0, "no such row: {select}"),
+            Err(error) => panic!("holding rows failed: {}", crate::Error::from(error)),
+        }
+        HeldLock(connection)
+    }
+
+    /// Lets nobody read or write a table of schema `app` until the hold is given back: a database that does not answer.
+    ///
+    /// # Panics
+    ///
+    /// If the table cannot be locked.
+    pub async fn hold_table(&self, table: &str) -> HeldLock {
+        let mut connection = self.connect_as_superuser(true).await;
+        for statement in ["BEGIN".to_owned(), format!("LOCK TABLE app.{table} IN ACCESS EXCLUSIVE MODE")] {
+            if let Err(error) = sqlx::query(AssertSqlSafe(statement)).execute(&mut connection).await {
+                panic!("holding a table failed: {}", crate::Error::from(error));
+            }
+        }
+        HeldLock(connection)
+    }
+
     /// Lets no audit entry be written until the hold is given back. The entries are the first thing a commit writes, so
     /// a change that has taken every lock then waits inside its commit.
     ///
@@ -1050,6 +1081,15 @@ impl TestDatabase {
             Ok(done) => assert_eq!(done.rows_affected(), 1, "the device exists"),
             Err(error) => panic!("changing a device failed: {}", crate::Error::from(error)),
         }
+    }
+
+    /// Changes an operator's row, such as `disabled_at = now()`, and nothing beside it: the way of somebody at the database.
+    ///
+    /// # Panics
+    ///
+    /// If the update fails or matches no row.
+    pub async fn change_operator(&self, operator: &ownrmm_proto::encoding::Id, set: &str) {
+        self.change_one_row(format!("UPDATE app.operators SET {set} WHERE id = '{}'", operator.as_str())).await;
     }
 
     /// Holds a device's row until the hold is given back, as the presence flush or an acknowledgement does for a
@@ -1148,6 +1188,34 @@ impl TestDatabase {
             device.as_str(),
         );
         self.change_one_row(statement).await;
+    }
+
+    /// Whether any row of any table of schema `app` contains `needle`, as text (without regard to case) or as bytes.
+    ///
+    /// # Panics
+    ///
+    /// If a query fails.
+    pub async fn any_table_contains(&self, needle: &str) -> bool {
+        let mut connection = self.connect_as_superuser(true).await;
+        let hex: String = needle.bytes().map(|byte| format!("{byte:02x}")).collect();
+        let tables: Result<Vec<String>, sqlx::Error> =
+            sqlx::query_scalar("SELECT tablename::text FROM pg_tables WHERE schemaname = 'app' ORDER BY tablename")
+                .fetch_all(&mut connection)
+                .await;
+        let tables = tables.unwrap_or_else(|error| panic!("listing the tables failed: {}", crate::Error::from(error)));
+        assert!(tables.len() > 20, "every table is looked at: {tables:?}");
+        let mut found = false;
+        for table in tables {
+            let sql = format!(
+                "SELECT EXISTS (SELECT 1 FROM app.{table} AS r
+                     WHERE position(lower($1) in lower(r::text)) > 0 OR position($2 in r::text) > 0)"
+            );
+            let answer: Result<bool, sqlx::Error> =
+                sqlx::query_scalar(AssertSqlSafe(sql)).bind(needle).bind(&hex).fetch_one(&mut connection).await;
+            found |= answer.unwrap_or_else(|error| panic!("reading {table} failed: {}", crate::Error::from(error)));
+        }
+        let _ = connection.close().await;
+        found
     }
 
     /// Returns `true` if any row in `app.audit_events` contains `needle` (case-insensitive) in its `detail`,

@@ -32,6 +32,7 @@ fn opening(world: &World, name: u8) -> Opening {
         idle_s: 900,
         life_s: 14_400,
         judged: judged(world),
+        waits: false,
     }
 }
 
