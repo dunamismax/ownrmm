@@ -15,6 +15,28 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.1a` closed on 2026-12-26
+
+- [x] **P4.1a · Observe the relay** · Track P, A, S · Depends on: P1.6 (open, waived by Q-114), P2.6 (closed)
+  - Spec: PR-310 to PR-312, AL-46, MT-270 to MT-272, SI-33; TM-18, TM-23, TM-24, TM-38; PR-149, PR-152; MT-69, MT-95. Verified on Windows lab machines and in CI. Touches: Windows inventory, relay monitor.
+  - [x] The agent reports the RustDesk ID, the state and version of the RustDesk service, and the relay server RustDesk is configured to use, with that server's public key. A monitor fails when the configured server or its key differs from the tenant's own relay.
+  - [x] The monitor never accepts a relay whose identity is unknown, a stale observation, or a mismatch in either field (the server or its key). The tests reuse the fixtures of P2.6.
+  - Note (from `P2.6`): the lab proved the relay check with a hand-written `RustDesk2.toml` and never installed RustDesk. Verify this step against the real, installed product. A portable RustDesk run once leaves a user profile file that reads as `ambiguous` beside the service's and withholds trust (`PR-190.5`).
+  - Evidence: the real RustDesk 1.5.5 on Windows 10 Pro, 11 Pro and Server 2019 at a real server ([matrix, section 38](windows-lab-matrix.md)): ID, state, version, relay and key reported; `trusted_match` on the owner's relay, one alert for another key, one for a relay that is not known, resolved when it is right. The agent's files on Windows 10 and 11 had neither the ID nor the relay nor its key, and the server's log neither the relay nor its key.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.1a` closed)
+
+The coordinating session has since read the last corrections of `P3.2d4` and found nothing to correct.
+
+**2026-12-26 · Tracks A, S, W · Closed `P3.2d4 · Hold Windows' own updating`.** In tests and lab builds only: an agent that ships takes no hold.
+
+- **A PC is never left with nobody updating it.** Before the first value is written, Windows has a task that gives it back without the agent. Each way in which the hold can stay behind or go too early is a row of a table (WU-167) and has a test. It goes after 45 days in which OwnRMM installed nothing, and only an install of its own brings it back (Q-224 to Q-226).
+- **Windows showed what no test and no reading had:** it gives a task's time back in the zone of the PC, so the first build took no hold at all; the linker dropped the text by which CI knows a build that can take one; and a revoked agent kept the hold for up to a quarter of an hour. All corrected, each with a test or a check that fails without it.
+- **The coordinating session's reading found two more.** A new agent on probation could take a hold and then be rolled back to one that knows nothing of it. And an ordinary user could take the way back away: Windows leaves a task with whoever made it first, also when `SYSTEM` writes over it. The agent now makes its own folder with its own rights, and takes no hold where it cannot.
+- **Windows obeys the value, with a limit.** It installed a waiting update by itself without the hold and not with it, on Windows 10, 11 and Server 2019. But a person who uses "Check for updates" in Settings still gets it, and Windows then restarts the PC. The console says so, and Q-233 asks whether to close that way.
+- **Not proven:** a real 45th day (the count was written into the record), a battery, Windows Home, and a PC in a domain or under MDM. Two readings and one short check by an independent reader found 5 critical and 9 major faults, all corrected; what Windows showed afterwards nobody but the author has read again.
+- Gate on a Mac with PostgreSQL 18, on `7701817`: 2,544 workspace tests passed, 0 failed; `ownrmm-proto` with all features, clippy, the Windows check, the workspace rules and the stored queries pass; `web/`: check, lint, 344 tests, build and 157 tests in Chromium. The native tests of the hold pass on Windows 11, and the last correction was tried on Windows 10 Pro. No migration, one question (Q-233). `Deploy:` the server and the console, together, with their next one. **Next:** `P3.2d5`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (the start of a rollout, `P4.5d`)
 
 **2026-12-26 · Tracks P, D, S, A, W · Closed `P3.2d3 · Restart as an operator's job`.** In lab builds only: an agent that ships takes no such request.

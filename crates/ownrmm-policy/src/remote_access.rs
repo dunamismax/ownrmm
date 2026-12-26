@@ -691,8 +691,44 @@ fn format_evidence_string(source: RemoteAccessEvidenceSource, raw_value: &str) -
     truncated
 }
 
+/// What a RustDesk that is there counts as (`AL-46`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RustDeskStanding {
+    Approved,
+    /// Its relay is not the tenant's own.
+    WrongRelay,
+    /// The tenant has named no relay and does not allow it.
+    NotAllowed,
+    /// Nobody has seen lately which relay it uses, or it could not be told.
+    NotConfirmed,
+}
+
+impl RustDeskStanding {
+    /// The word for it in an alert.
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::WrongRelay => "wrong_relay",
+            Self::NotConfirmed => "relay_not_confirmed",
+            Self::Approved | Self::NotAllowed => "not_allowed",
+        }
+    }
+}
+
+/// Whoever has named a relay means it, also for a RustDesk that is on the list of allowed products.
+const fn rustdesk_standing(is_allowed: bool, verdict: RustDeskRelayVerdict) -> RustDeskStanding {
+    match verdict {
+        RustDeskRelayVerdict::TrustedMatch => RustDeskStanding::Approved,
+        RustDeskRelayVerdict::NoTenantRelayConfigured if is_allowed => RustDeskStanding::Approved,
+        RustDeskRelayVerdict::NoTenantRelayConfigured => RustDeskStanding::NotAllowed,
+        RustDeskRelayVerdict::ObservationMissing
+        | RustDeskRelayVerdict::ObservationStale
+        | RustDeskRelayVerdict::RelayUnknown { .. } => RustDeskStanding::NotConfirmed,
+        _ => RustDeskStanding::WrongRelay,
+    }
+}
+
 /// Evaluates all three independent evidence sources (`installed_software`, `services`, `running_processes`),
-/// the tenant allowlist, and `D-19`'s RustDesk relay identity check (`AL-43`, `AL-44`).
+/// the tenant allowlist, and `D-19`'s RustDesk relay identity check (`AL-43`, `AL-44`, `AL-46`).
 ///
 /// Returns `(dedup_key, MonitorEval)`.
 #[must_use]
@@ -754,12 +790,14 @@ pub fn evaluate_unapproved_remote_access(input: &RemoteAccessMonitorInput<'_>) -
     let mut by_product: BTreeMap<&'static str, (BTreeSet<RemoteAccessEvidenceSource>, BTreeSet<String>)> =
         BTreeMap::new();
     let mut current_triggering_sources = BTreeSet::new();
+    let rustdesk = rustdesk_standing(allowlist.contains(RUSTDESK_PRODUCT_ID), rustdesk_verdict);
 
     for hit in all_hits {
-        if allowlist.contains(hit.product_id) {
-            continue;
-        }
-        if hit.product_id == RUSTDESK_PRODUCT_ID && rustdesk_verdict.is_trusted() {
+        if hit.product_id == RUSTDESK_PRODUCT_ID {
+            if rustdesk == RustDeskStanding::Approved {
+                continue;
+            }
+        } else if allowlist.contains(hit.product_id) {
             continue;
         }
         current_triggering_sources.insert(hit.source);
@@ -787,10 +825,12 @@ pub fn evaluate_unapproved_remote_access(input: &RemoteAccessMonitorInput<'_>) -
     }
 
     let unapproved_count = by_product.len();
-    let title = if unapproved_count == 1 {
-        "Unapproved remote-access product detected".to_owned()
-    } else {
-        format!("{unapproved_count} unapproved remote-access products detected")
+    let is_only_rustdesk = unapproved_count == 1 && by_product.contains_key(RUSTDESK_PRODUCT_ID);
+    let title = match rustdesk {
+        RustDeskStanding::WrongRelay if is_only_rustdesk => "RustDesk does not use the tenant's relay".to_owned(),
+        RustDeskStanding::NotConfirmed if is_only_rustdesk => "RustDesk's relay could not be confirmed".to_owned(),
+        _ if unapproved_count == 1 => "Unapproved remote-access product detected".to_owned(),
+        _ => format!("{unapproved_count} unapproved remote-access products detected"),
     };
 
     let mut products_json = Vec::with_capacity(unapproved_count.min(UNAPPROVED_REMOTE_ACCESS_DETAIL_PRODUCTS_MAX));
@@ -814,6 +854,7 @@ pub fn evaluate_unapproved_remote_access(input: &RemoteAccessMonitorInput<'_>) -
             ),
         );
         if product_id == RUSTDESK_PRODUCT_ID {
+            obj.insert("reason".to_owned(), Value::Str(rustdesk.reason().to_owned()));
             obj.insert("rustdesk_relay_verdict".to_owned(), Value::Str(rustdesk_verdict.code().as_str().to_owned()));
             if let Some((obs, _)) = input.rustdesk {
                 obj.insert("rustdesk_observation_status".to_owned(), Value::Str(obs.status.as_str().to_owned()));
@@ -895,6 +936,8 @@ mod tests {
             config_source: Some(RustDeskConfigSource::LocalService),
             client_id: Some("987654321".to_owned()),
             service_version: Some("1.3.2".to_owned()),
+            service_state: None,
+            client_id_problem: None,
         }
     }
 
@@ -1168,6 +1211,8 @@ mod tests {
                 config_source: None,
                 client_id: None,
                 service_version: None,
+                service_state: None,
+                client_id_problem: None,
             };
             let verdict = evaluate_rustdesk_relay_identity(
                 Some(&relay),
@@ -1376,5 +1421,116 @@ mod tests {
         assert!(validate_allowed_remote_access_products(&["AnyDesk".to_owned()]).is_err());
         assert!(validate_allowed_remote_access_products(&["unknown_tool".to_owned()]).is_err());
         assert!(validate_allowed_remote_access_products(&["anydesk".to_owned(), "anydesk".to_owned()]).is_err());
+    }
+
+    /// How a PC with a RustDesk in its list of software is judged. `observed` has its age.
+    fn judge(
+        allowed: &[&str],
+        relay: Option<&RustDeskRelayConfig>,
+        observed: Option<(&ObservedRustDeskState, u64)>,
+        tracked: &[RemoteAccessEvidenceSource],
+    ) -> MonitorEval {
+        let allowed: Vec<String> = allowed.iter().map(|id| (*id).to_owned()).collect();
+        let software = Observed::ok(vec![pkg("RustDesk")]);
+        evaluate_unapproved_remote_access(&RemoteAccessMonitorInput {
+            device_id: &dev_id(),
+            now_ms: NOW_MS,
+            allowed_products: &allowed,
+            tenant_rustdesk_relay: relay,
+            installed_software: Some((&software, NOW_MS)),
+            services: None,
+            running_processes: None,
+            rustdesk: observed.map(|(state, age_ms)| (state, NOW_MS - age_ms)),
+            previously_tracked_sources: &tracked.iter().copied().collect(),
+        })
+        .1
+    }
+
+    #[test]
+    fn al_46_the_tenants_own_relay_binds_a_rustdesk_that_is_allowed_as_well() {
+        let (relay, right) = (tenant_relay(), matching_rustdesk_obs());
+        let text = |text: &str| Some(text.to_owned());
+        let other_server = ObservedRustDeskState { server_host: text("other.example"), ..right.clone() };
+        let other_relay = ObservedRustDeskState { relay_host: text("other.example"), ..right.clone() };
+        let other_port = ObservedRustDeskState { server_port: Some(21216), ..right.clone() };
+        let other_key = ObservedRustDeskState { public_key: text("AnotherPubKey1234567890="), ..right.clone() };
+        let says = |eval: &MonitorEval| match eval {
+            MonitorEval::Failing { title, detail, severity, .. } => {
+                assert_eq!(*severity, AlertSeverity::High);
+                let detail =
+                    String::from_utf8(ownrmm_proto::json::to_canonical(&Value::Object(detail.clone()))).unwrap();
+                format!("{title} {detail}")
+            }
+            other => panic!("{other:?}"),
+        };
+        for allowed in [&[][..], &["rustdesk"][..]] {
+            assert_eq!(judge(allowed, Some(&relay), Some((&right, 0)), &[]), MonitorEval::Healthy, "{allowed:?}");
+            for (wrong, code) in [
+                (&other_server, "host_mismatch"),
+                (&other_relay, "host_mismatch"),
+                (&other_port, "port_mismatch"),
+                (&other_key, "key_mismatch"),
+            ] {
+                let said = says(&judge(allowed, Some(&relay), Some((wrong, 0)), &[]));
+                assert!(said.starts_with("RustDesk does not use the tenant's relay "), "{said}");
+                assert!(said.contains(code) && said.contains(r#""reason":"wrong_relay""#), "{said}");
+            }
+            // An identity that nobody knows is never accepted, whatever the reason.
+            for status in [
+                RustDeskObservationStatus::NotInstalled,
+                RustDeskObservationStatus::Unconfigured,
+                RustDeskObservationStatus::Ambiguous,
+                RustDeskObservationStatus::Unreadable,
+                RustDeskObservationStatus::ParseError,
+                RustDeskObservationStatus::Unavailable,
+            ] {
+                let unknown = ObservedRustDeskState::bare(status, None);
+                let said = says(&judge(allowed, Some(&relay), Some((&unknown, 0)), &[]));
+                assert!(said.starts_with("RustDesk's relay could not be confirmed "), "{said}");
+                assert!(said.contains("relay_unknown") && said.contains(r#""reason":"relay_not_confirmed""#), "{said}");
+            }
+        }
+
+        // Without a relay of the tenant's the list decides alone, as before.
+        assert_eq!(judge(&["rustdesk"], None, Some((&other_server, 0)), &[]), MonitorEval::Healthy);
+        let said = says(&judge(&[], None, Some((&right, 0)), &[]));
+        assert!(
+            said.starts_with("Unapproved remote-access product detected ") && said.contains("not_allowed"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn al_46_an_old_observation_or_none_confirms_nothing_also_for_an_allowed_rustdesk() {
+        let (relay, right) = (tenant_relay(), matching_rustdesk_obs());
+        for allowed in [&[][..], &["rustdesk"][..]] {
+            for old in [None, Some((&right, RUSTDESK_RELAY_STALE_AFTER_MS))] {
+                let MonitorEval::Failing { title, .. } = judge(allowed, Some(&relay), old, &[]) else {
+                    panic!("{old:?}")
+                };
+                assert_eq!(title, "RustDesk's relay could not be confirmed");
+            }
+            // The last moment at which it counts.
+            let fresh = Some((&right, RUSTDESK_RELAY_STALE_AFTER_MS - 1));
+            assert_eq!(judge(allowed, Some(&relay), fresh, &[]), MonitorEval::Healthy);
+        }
+    }
+
+    #[test]
+    fn al_46_what_a_rustdesk_that_is_gone_left_behind_is_no_rustdesk() {
+        let left = ObservedRustDeskState { server_host: Some("other.example".to_owned()), ..matching_rustdesk_obs() };
+        let nothing = Observed::ok(Vec::new());
+        let (_, eval) = evaluate_unapproved_remote_access(&RemoteAccessMonitorInput {
+            device_id: &dev_id(),
+            now_ms: NOW_MS,
+            allowed_products: &[],
+            tenant_rustdesk_relay: Some(&tenant_relay()),
+            installed_software: Some((&nothing, NOW_MS)),
+            services: None,
+            running_processes: None,
+            rustdesk: Some((&left, NOW_MS)),
+            previously_tracked_sources: &BTreeSet::new(),
+        });
+        assert_eq!(eval, MonitorEval::Healthy);
     }
 }

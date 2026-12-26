@@ -6728,6 +6728,10 @@ export type RustDeskConfigSource = "local_service" | "system_profile" | "user_pr
 
 export type RustDeskRelayVerdictCode = "trusted_match" | "no_tenant_relay_configured" | "observation_missing" | "observation_stale" | "relay_unknown" | "host_mismatch" | "port_mismatch" | "key_mismatch";
 
+export type RustDeskServiceState = "not_registered" | "running" | "stopped" | "start_pending" | "stop_pending" | "paused" | "unknown";
+
+export type RustDeskIdProblem = "no_service" | "not_trusted" | "no_answer" | "not_canonical";
+
 export type RustDeskRelayConfig = { 
 /**
  * Canonical lowercased DNS hostname or canonical IPv4/IPv6 literal (`1..=253` ASCII bytes).
@@ -6834,13 +6838,25 @@ rustdesk_public_key: string | null,
  */
 rustdesk_relay_verdict: RustDeskRelayVerdictCode, 
 /**
- * Optional canonical RustDesk client ID (`6..=16` ASCII digits, reserved for `P4.1a`).
+ * The RustDesk ID of this PC (`6..=16` ASCII digits), or `null` if it is not known or withheld.
  */
 rustdesk_client_id: string | null, 
 /**
- * Optional RustDesk service version (`1..=64` B, reserved for `P4.1a`).
+ * There is an ID, and this operator may not start a session, or nobody may any more (`MT-271`).
  */
-rustdesk_service_version: string | null, };
+rustdesk_client_id_withheld: boolean, 
+/**
+ * Why the PC could not say its ID, or `null` (`PR-312`).
+ */
+rustdesk_client_id_problem: RustDeskIdProblem | null, 
+/**
+ * The version of the service's program, or `null` (`PR-311`).
+ */
+rustdesk_service_version: string | null, 
+/**
+ * What the service does, or `null` from an agent that does not say it (`PR-311`).
+ */
+rustdesk_service_state: RustDeskServiceState | null, };
 
 export type AgentReleaseInfo = { 
 /**

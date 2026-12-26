@@ -1352,8 +1352,10 @@ Paired with [remote-access-catalog.md](remote-access-catalog.md), [alerting.md](
   | `relay_host` | optional canonical lowercased explicit `relay-server` host (`1..=253` ASCII bytes, strictly `normalize_rustdesk_host(s) == Ok(s)`, `PR-190`) present whenever `[options] relay-server` was explicitly set in `RustDesk2.toml`; allowed only when `status == "configured"`, **forbidden** otherwise |
   | `public_key` | non-empty server public key string (`1..=128` ASCII bytes matching `^[A-Za-z0-9+/=_-]+$`, non-secret `id_ed25519.pub`); **required** when `status == "configured"`, **forbidden** otherwise |
   | `config_source` | optional `RustDeskConfigSource`: `"local_service"`, `"system_profile"`, `"user_profile"`, `"multiple_consistent"`, or `"unknown"`; allowed only when `status` is not `"not_installed"` or `"unavailable"`, **forbidden** on `"not_installed"` and `"unavailable"` |
-  | `client_id` | optional canonical RustDesk client ID (`6..=16` ASCII digits, reserved for `P4.1a`); **forbidden** when `status == "not_installed"` |
-  | `service_version` | optional trimmed plain-text version string (`1..=64` UTF-8 bytes, no control chars, reserved for `P4.1a`); **forbidden** when `status == "not_installed"` |
+  | `client_id` | optional canonical RustDesk client ID (`6..=16` ASCII digits, `PR-312`); **forbidden** when `status == "not_installed"` |
+  | `client_id_problem` | optional; why there is no `client_id` (`PR-312`); **forbidden** beside `client_id` |
+  | `service_state` | optional; the state of the service `RustDesk` (`PR-311`) |
+  | `service_version` | optional trimmed plain-text version string (`1..=64` UTF-8 bytes, no control chars; an agent sends four numbers, `PR-311`); **forbidden** when `status == "not_installed"` |
 
   Any structural, normalization, sorting, uniqueness, or cross-field violation makes the frame `invalid` (`PR-57`).
 
@@ -1395,9 +1397,65 @@ Paired with [remote-access-catalog.md](remote-access-catalog.md), [alerting.md](
      - **Combining multiple config files (`merge_rustdesk_observations`):**
        - Ignores **strictly** absent files (`RustDeskObservationStatus::NotInstalled`, meaning the file does not exist). Any existing file — including a 0-byte or unconfigured file (`Unconfigured`) — participates in the merge.
        - If zero non-`NotInstalled` entries remain → `NotInstalled` (`config_source: None`).
-       - If all remaining entries have `status == Configured` and identical `(server_host, server_port, relay_host, public_key)` → `Configured`, with `config_source` preserved when `len == 1` or `Some(MultipleConsistent)` when `len >= 2` (and optional `client_id` / `service_version` preserved when consistent across entries, else `None`).
+       - If all remaining entries have `status == Configured` and identical `(server_host, server_port, relay_host, public_key)` → `Configured`, with `config_source` preserved when `len == 1` or `Some(MultipleConsistent)` when `len >= 2` (the ID and the service are never merged here: they come from no file, `PR-310`).
        - If any `Configured` entry exists alongside any differing entry (another `Configured` with different host/port/relay_host/key, or `Unconfigured`, `Ambiguous`, `ParseError`, `Unreadable`, or `Unavailable`) → `Ambiguous` (`config_source: Some(Unknown)`).
        - Otherwise (zero `Configured` entries): picks highest-precedence status in strict order `Ambiguous > ParseError > Unreadable > Unconfigured > Unavailable`, preserving the single entry's `config_source` when `len == 1` and status is not `Unavailable`, `Some(Unknown)` when `len >= 2` and status is not `Unavailable`, and `None` when `Unavailable`.
+
+### The program behind a RustDesk ID · 2026-12-26 (`P4.1a`)
+
+What `P2.6` left open: the ID, the service and its version. No frame changes. The object `rustdesk` of `PR-188` gains two optional members, and an older server ignores them (`PR-121`).
+
+- **PR-310.** *Where each value comes from.* RustDesk is integrated and never trusted: whatever a user of the PC could write is no source for it.
+
+  | Value | Source | Never |
+  | --- | --- | --- |
+  | relay, port, key | `RustDesk2.toml` (`PR-190`) | |
+  | state of the service | the service control manager, for the service `RustDesk` | a process name |
+  | version | the four numbers in the program that the service names (`PR-311`) | a text of the program, a name in the uninstall list |
+  | the ID | the program itself, asked as `PR-312` says | any file, and nothing at all from a user's profile |
+
+  **The agent never opens `RustDesk.toml`.** The file has the PC's private key, the password and its salt. The ID in it is encrypted (`enc_id`, seen in the lab on 2026-12-26 in files of the real product; the specification had assumed a plain `id`). So no secret of RustDesk is ever in the agent's memory, and none can reach a frame, a log or `Debug`.
+  **Nothing about the ID comes from a user's profile.** A user could put a foreign ID there, and a technician who presses *Connect* (`P4.1b`) would reach somebody else's computer.
+
+- **PR-311.** *The service and its program.*
+  1. `service_state`, optional: `not_registered`, `running`, `stopped`, `start_pending`, `stop_pending`, `paused` or `unknown`. A reader takes a word that it does not know for `unknown`. It may stand beside every `status`. An agent before `P4.1a` leaves it out, which is not `not_registered`.
+  2. `service_version`: the file version of the service's program as four numbers with dots (`1.5.5.0`). They are read from the fixed part of its version resource, so no text of the program comes along. It is left out if the program is not trusted (below) or has no such part, and when `status` is `not_installed`, because servers before `P4.1a` refuse it there.
+  3. *A trusted program* is a file on a local drive that the registered service names, under a service that runs as `LocalSystem`, where neither the file nor a folder above it can be changed by anybody but `SYSTEM`, Administrators and `TrustedInstaller` (`TM-39`). In its own folder nobody else may add a file either. Whoever can change it is `SYSTEM` already, through the service. A path on the network is not opened: `SYSTEM` would sign in there.
+
+- **PR-312.** *Asking for the ID* (`Q-243`, decided by the owner on 2026-12-26).
+  1. *One way.* The maker documents `rustdesk.exe --get-id` for scripts. The agent starts the program that the service names with that one fixed argument, without a shell or a window. One constant in the agent, `ASKS_FOR_THE_ID`, turns all of this off.
+  2. *Only a program that others cannot change.* Before each start the agent opens the file so that nobody can write to it, replace it or rename a folder above it, and keeps it open until the program has ended. While it is open, all of this must hold:
+     - it is still the file that `PR-311` looked at (volume, number, size and time of the last change);
+     - the file, each folder above it, its own folder and **everything in that folder**, up to 4,096 entries and 8 folders deep, can be changed only by `SYSTEM`, Administrators and `TrustedInstaller`, because a program loads libraries from there. In the lists of the file, its folder and what is in it, an entry that is neither a plain grant nor a plain denial counts as a grant to everybody. A link or a junction is refused anywhere;
+     - it has a signature that Windows takes for valid. Nobody on the network is asked, also not whether a certificate was revoked. The rule names no signer: the maker also builds clients under other names, and whoever can put a file there is `SYSTEM` through the service already. The signature is a second lock behind the folder. The report does not carry the signer.
+     - **the pipe `RustDesk\query` is RustDesk's own.** The program first asks the running RustDesk over this pipe, and reads the service's file only if it gets no answer. The lab showed that it also connects to a stand-in of an ordinary user who took the name first, and such a one could answer with a foreign ID. So the agent looks at the pipe before the program starts and after it has ended: it must belong to `SYSTEM` or Administrators, nobody else may add an instance to it, and the same process must answer on it both times. Without such a pipe the program is not started, and the next look a minute later tries again;
+     - the service has written its own file (`RustDesk.toml` of `LocalService`). Only that it is there and not empty is looked at. Without it the program would make an ID up, so it is not started either.
+  3. *The weakest rights that work.* The program runs as `LocalService`, without a privilege except the one to pass through folders, and with low integrity. So it can read what `LocalService` can, which includes RustDesk's file, and write only where every program with low integrity can. In the lab this was enough. `NetworkService` answered as well and was refused as a way: it cannot read the service's file, makes an ID up and writes files of its own. `SYSTEM` was not needed.
+  4. *A clean start.* It has the fixed environment of `PR-150` and `System32` as its folder. It inherits its output and two handles to `NUL`, and nothing else. It is in a job before its first instruction, which ends it and whatever it started. It has 10 seconds and 1 KiB.
+  5. *What counts as an answer.* The program ended with 0 and wrote one line, which is an ID in canonical form: 6 to 16 ASCII digits. RustDesk can also have a name as its ID. Such a one is not reported.
+  6. *When.* Only while the service runs, and has run at the look before as well, a minute earlier: one that has just started may have no ID yet. It is asked after the agent has started, when the program has changed, and otherwise 6 hours after the last time, whether it answered or not. It is asked on a thread of its own, so nothing else waits for it.
+  7. `client_id_problem`, optional, stands only where `client_id` is missing: `no_service`, `not_trusted`, `no_answer` (also for a service that has not run since the agent started, and where item 2 finds no pipe or no file) or `not_canonical`. Where no configuration file was found (`not_installed`), an ID is not sent, because servers before `P4.1a` refuse it there: `no_answer` stands for it, and `no_service` is left out, because most PCs have no RustDesk. A reader takes a word that it does not know for `no_answer`. What the program wrote is never said. While the first answer is still to come, both members are missing. The answer from before stands until there is a new one, and a failure replaces it. It is not repeated once the program has changed or the service is gone.
+  8. *The server has no part in it.* No frame asks for the ID, changes how often it is asked, or names the program (`SI-33`).
+
+  **What the lab showed** (2026-12-26, RustDesk 1.5.5 on Windows 10 Pro 19045 and Windows 11 Pro 26300, one of them with the network closed to it):
+  - The answer takes 0.1 to 0.9 seconds. No file in any profile changes. RustDesk's own log gets two lines each time, because the agent looks at its pipe. So the agent leaves no trace that could make the relay `ambiguous`.
+  - The ID comes from the service's own file: with a made-up ID in that file, the program answered with it.
+  - **An installation can miss the tenant's relay.** The maker's program takes the relay from its own file name. Installed at once with `--silent-install`, it left the relay in the profile of the user who installed it, and the service went to the maker's public servers. Opened by that user first and then installed, the service had the relay. The agent reports the first case as `ambiguous`, which is never trusted (`AL-44`). `P4.1b` has to say this where it explains the installation.
+  - **A profile in which RustDesk was only opened keeps a file without a relay in its options.** Beside a service with the right relay that makes the merge of `PR-190` `ambiguous` as well, so a PC that is set up correctly is a finding until that file is gone. The rule stays as strict as it is.
+  - The clean checkpoint of Windows 11 Pro has such files in one user's profile, from a run on 2026-12-15. A test there begins with them. Nobody copies them: they hold somebody's key.
+
+### Independent reading · 2026-12-26 (`P4.1a`)
+
+By a reader with a fresh context (`Q-87`), of PR-310 to PR-312, AL-46, MT-270 to MT-272, the row of SI-33 and the code. Ten findings, all taken in, and a short second look at the corrections:
+
+- *Major:* the program makes an ID up when the service has none yet, and the agent would have reported it. It now wants the service's file and two looks in a row (PR-312, items 2 and 6).
+- *Major:* a constraint forbade a problem beside an ID, so a server of before that is put back in place could not have stored a report (MT-270).
+- *Major:* an allowed RustDesk whose relay nobody had seen lately was no finding, and kept other alerts from resolving (AL-46).
+- *Minor:* the program's own folder was judged as mildly as a drive's root. Unusual entries in access lists were skipped. An alert said "does not use the tenant's relay" where nobody knew. The answer of the API showed the ID in `Debug`. An ID could vanish without a reason. Two tests did not fail when their rule was broken. Two sentences claimed too much.
+- *Asked by the reader, and shown in the lab:* a user who takes the name of RustDesk's pipe first is asked in its place. The check of the pipe came from this. Holding the pipe open, the first idea, did not keep the name once RustDesk had ended, so the agent looks before and after.
+- *Second look, all minor:* a RustDesk that is not ready is tried again after a minute and not after 6 hours. A report that waited through a long break is dropped. Two checks got their tests.
+
+What remains: whoever is `SYSTEM` or an administrator on the PC can name any ID. A certificate that was revoked is not noticed, because nobody on the network is asked. The signature is checked on the program only, and the libraries beside it are protected by the rights to their folder.
 
 ### Independent reading · 2026-12-22 (`P2.6` Session 1)
 

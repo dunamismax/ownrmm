@@ -10,7 +10,7 @@ use ownrmm_proto::channel::{
 };
 use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::enroll::{EnrollResponse, EnrollmentToken};
-use ownrmm_proto::inventory::{InventoryTimeSource, ObservationStatus};
+use ownrmm_proto::inventory::{INVENTORY_FEATURE, InventoryTimeSource, ObservationStatus};
 use ownrmm_proto::limits::{EffectiveLimits, Limits};
 use ownrmm_proto::remote_access::{
     MAX_RUNNING_PROCESS_EXECUTABLES, ObservedProcesses, ObservedRustDeskState, REMOTE_ACCESS_FEATURE,
@@ -63,6 +63,8 @@ fn sample_configured_rustdesk() -> ObservedRustDeskState {
         config_source: Some(RustDeskConfigSource::LocalService),
         client_id: None,
         service_version: None,
+        service_state: None,
+        client_id_problem: None,
     }
 }
 
@@ -484,6 +486,8 @@ fn pr_188_invalid_driver_rustdesk_state_fails_closed_to_unavailable_and_queue_st
         config_source: Some(RustDeskConfigSource::LocalService),
         client_id: None,
         service_version: None,
+        service_state: None,
+        client_id_problem: None,
     });
 
     let t = transport.push_session(
@@ -510,4 +514,34 @@ fn pr_188_invalid_driver_rustdesk_state_fails_closed_to_unavailable_and_queue_st
     assert_eq!(reports[0].rustdesk.status, RustDeskObservationStatus::Unavailable);
     assert!(reports[0].validate().is_ok());
     assert!(agent.remote_access_engine().pending_len() <= 2, "pending report queue must stay bounded at max_pending");
+}
+
+#[test]
+fn al_46_what_is_seen_of_rustdesk_goes_out_before_the_inventory() {
+    let (mut agent, mut driver, mut transport) =
+        enrolled_agent(5, AgentLoopConfig::new("agent.example", Version::new(0, 1, 0)));
+    driver.set_rustdesk_state(sample_configured_rustdesk());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let clock = Arc::clone(&driver.clock);
+    let session = AutoAckRemoteAccessSession {
+        clock: Arc::clone(&clock),
+        start_mono_ms: clock.now_ms(),
+        sent: Arc::clone(&sent),
+        steps: Vec::new(),
+        step_idx: 0,
+        next_server_seq: 1,
+        pending_acks: Vec::new(),
+    };
+    let features = vec![INVENTORY_FEATURE.to_owned(), REMOTE_ACCESS_FEATURE.to_owned()];
+    transport.push_custom_session(make_welcome(NOW_MS, features), Box::new(session));
+    let _ = agent.step(&mut driver, &mut transport);
+    let sent = sent.lock().expect("sent lock");
+    let names: Vec<_> = sent
+        .iter()
+        .filter_map(|bytes| decode_agent_frame(bytes, &EffectiveLimits::BUILT_IN).ok())
+        .map(|framed| framed.frame.type_name())
+        .collect();
+    let first =
+        |start: &str| names.iter().position(|name| name.starts_with(start)).unwrap_or_else(|| panic!("{names:?}"));
+    assert!(first("remote_access.report") < first("inventory."), "{names:?}");
 }

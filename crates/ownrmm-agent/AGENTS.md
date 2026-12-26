@@ -269,3 +269,7 @@ It trusts the development release key, whose seed is public, so never use such a
 - **A missed scheduled task ran 4 minutes after the start on Windows 10** (`WU-163`), not after the 10 that Microsoft's page names.
 - **PowerShell's names have no case.** `$k` is `$K`, and `H` is `Get-History` before it is a function of yours. Three lab scripts of `P3.2d4` tested nothing because of it.
 - **A service that crashed three times within five minutes starts late** (`os/throttle.rs`). A test that kills it in a loop deletes `restart.state` first.
+- **A program that we start may ask somebody else first** (`P4.1a`). RustDesk's connects to a named pipe, and whoever takes the name first is asked. Look at who owns the pipe and who may add an instance, before and after. An open handle to a pipe does not keep its name once its server has ended.
+- **`LocalService` cannot use our desktop** (`P4.1a`): `CreateProcessAsUserW` needs `lpDesktop` to point at an empty text, or the program ends while it loads.
+- **A test run as `SYSTEM` may write everywhere** (`P4.1a`). Give a file that should be refused an explicit grant to `Users`, and show that the same file without it is accepted.
+- **The old `uninstall.ps1` does nothing without `OWNRMM_PROOF_MACHINE=1`** (`P4.1a`). Look at what is left, and not only at the script's last line.

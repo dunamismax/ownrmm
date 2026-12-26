@@ -33,7 +33,7 @@ use ownrmm_proto::uninstall::{AgentUninstall, UNINSTALL_FEATURE, UninstallHistor
 
 use crate::access::Granted;
 use crate::alerts::{decode_cursor_param, parse_limit};
-use crate::authz::Facts;
+use crate::authz::{Action, Facts};
 use crate::entropy::new_id;
 use crate::remote_access::device_remote_access_summary;
 use crate::respond::{self, Refusal};
@@ -218,7 +218,10 @@ async fn try_show(state: &Shared, granted: Granted, parameters: &RawPathParams) 
     if let Some(obs) = reading.tx.device_remote_access_observation(&device_id).await.map_err(failed)? {
         let policy = reading.tx.tenant_remote_access_policy().await.map_err(failed)?;
         let tenant_relay = policy.as_ref().and_then(|p| p.rustdesk_relay.as_ref());
-        info.remote_access = Some(device_remote_access_summary(&obs, tenant_relay, state.wall.now_ms()));
+        // MT-271: the address at which somebody knocks is for whoever may, and for a PC that is still the tenant's.
+        let is_there = info.revoked_ms.is_none() && info.agent_removed_ms.is_none();
+        let may_start = is_there && cleared.could(Action::StartRustDesk);
+        info.remote_access = Some(device_remote_access_summary(&obs, tenant_relay, may_start, state.wall.now_ms()));
     }
     Ok(respond::body(StatusCode::OK, &info))
 }

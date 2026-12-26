@@ -83,6 +83,8 @@
 	import {
 		formatRustDeskEndpoint,
 		isRemoteAccessObservationStale,
+		rustDeskIdText,
+		rustDeskServiceLabel,
 		rustDeskStatusBadge,
 		rustDeskVerdictBadge
 	} from '#lib/console/remote-access.ts';
@@ -1184,6 +1186,19 @@
 							<div class="kv-item">
 								<dt class="kv-label">RustDesk ID</dt>
 								<dd class="kv-value"><code>{remoteAccess.rustdesk_client_id}</code></dd>
+							</div>
+						{:else if rustDeskIdText(remoteAccess)}
+							<div class="kv-item" data-testid="rustdesk-id-missing">
+								<dt class="kv-label">RustDesk ID</dt>
+								<dd class="kv-value">{rustDeskIdText(remoteAccess)}</dd>
+							</div>
+						{/if}
+						{#if remoteAccess.rustdesk_service_state}
+							<div class="kv-item" data-testid="rustdesk-service">
+								<dt class="kv-label">RustDesk service</dt>
+								<dd class="kv-value">
+									{rustDeskServiceLabel(remoteAccess.rustdesk_service_state)}
+								</dd>
 							</div>
 						{/if}
 						{#if remoteAccess.rustdesk_service_version}

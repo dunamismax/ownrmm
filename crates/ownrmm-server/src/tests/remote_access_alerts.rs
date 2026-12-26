@@ -20,7 +20,7 @@ use ownrmm_proto::json::{self as proto_json, Value as ProtoValue};
 use ownrmm_proto::remote_access::{
     ObservedProcesses, ObservedRustDeskState, REMOTE_ACCESS_FEATURE, RUSTDESK_RELAY_STALE_AFTER_MS, RemoteAccessReport,
     RemoteAccessReportAck, RemoteAccessReportAckStatus, RemoteAccessReportRejectReason, RustDeskConfigSource,
-    RustDeskObservationStatus, RustDeskRelayVerdictCode,
+    RustDeskIdProblem, RustDeskObservationStatus, RustDeskRelayVerdictCode, RustDeskServiceState,
 };
 use ownrmm_proto::sign::SigningKey;
 use ownrmm_proto::uninstall::{
@@ -608,6 +608,8 @@ fn al_44_d_19_rustdesk_trusted_relay_allowed_and_unknown_or_mismatched_always_al
             config_source: Some(RustDeskConfigSource::LocalService),
             client_id: Some("123456789".to_owned()),
             service_version: Some("1.3.2".to_owned()),
+            service_state: None,
+            client_id_problem: None,
         };
 
         let mut report_seq = 1u64;
@@ -720,6 +722,8 @@ fn al_44_d_19_rustdesk_trusted_relay_allowed_and_unknown_or_mismatched_always_al
                     config_source: Some(RustDeskConfigSource::LocalService),
                     client_id: None,
                     service_version: None,
+                    service_state: None,
+                    client_id_problem: None,
                 },
                 "relay_unknown",
                 RustDeskRelayVerdictCode::RelayUnknown,
@@ -735,6 +739,8 @@ fn al_44_d_19_rustdesk_trusted_relay_allowed_and_unknown_or_mismatched_always_al
                     config_source: Some(RustDeskConfigSource::Unknown),
                     client_id: None,
                     service_version: None,
+                    service_state: None,
+                    client_id_problem: None,
                 },
                 "relay_unknown",
                 RustDeskRelayVerdictCode::RelayUnknown,
@@ -750,6 +756,8 @@ fn al_44_d_19_rustdesk_trusted_relay_allowed_and_unknown_or_mismatched_always_al
                     config_source: Some(RustDeskConfigSource::LocalService),
                     client_id: None,
                     service_version: None,
+                    service_state: None,
+                    client_id_problem: None,
                 },
                 "relay_unknown",
                 RustDeskRelayVerdictCode::RelayUnknown,
@@ -765,6 +773,8 @@ fn al_44_d_19_rustdesk_trusted_relay_allowed_and_unknown_or_mismatched_always_al
                     config_source: Some(RustDeskConfigSource::LocalService),
                     client_id: None,
                     service_version: None,
+                    service_state: None,
+                    client_id_problem: None,
                 },
                 "relay_unknown",
                 RustDeskRelayVerdictCode::RelayUnknown,
@@ -780,6 +790,8 @@ fn al_44_d_19_rustdesk_trusted_relay_allowed_and_unknown_or_mismatched_always_al
                     config_source: None,
                     client_id: None,
                     service_version: None,
+                    service_state: None,
+                    client_id_problem: None,
                 },
                 "relay_unknown",
                 RustDeskRelayVerdictCode::RelayUnknown,
@@ -850,28 +862,22 @@ fn al_44_d_19_rustdesk_trusted_relay_allowed_and_unknown_or_mismatched_always_al
         let old_detail = fetch_alert_detail(world, &cookie, &tenant, &old_alerts.alerts[0].id).await;
         assert_eq!(old_detail.detail["products"][0]["rustdesk_relay_verdict"], sjson!("observation_missing"));
 
-        // Case J: Explicitly allowlisting `rustdesk` overrides missing/stale relay and resolves both alerts.
-        let passes = world.state().0.remote_access_reeval.passes_completed();
-        put_remote_access_policy(
-            world,
-            &cookie,
-            &tenant,
-            sjson!({
-                "allowed_products": ["rustdesk"],
-                "rustdesk_relay": {
-                    "host": "rustdesk.clinic.example",
-                    "port": 21116,
-                    "public_key": "ClinicPubKey1234567890=="
-                }
-            }),
-        )
-        .await;
-        wait_for_reeval_pass(world, passes).await;
-        assert_eq!(fetch_alert_detail(world, &cookie, &tenant, &alert_id).await.alert.state, AlertState::Resolved);
-        assert_eq!(
-            fetch_alert_detail(world, &cookie, &tenant, &old_alerts.alerts[0].id).await.alert.state,
-            AlertState::Resolved
-        );
+        // Case J: the list of allowed products does not excuse a relay that nobody has seen for a while, or never, as long as the
+        // tenant has named its own (`AL-46`; until `P4.1a` it did). Without one the list decides alone.
+        let relay = sjson!({
+            "host": "rustdesk.clinic.example",
+            "port": 21116,
+            "public_key": "ClinicPubKey1234567890=="
+        });
+        for (relay, state) in [(relay, AlertState::Open), (sjson!(null), AlertState::Resolved)] {
+            let passes = world.state().0.remote_access_reeval.passes_completed();
+            let policy = sjson!({ "allowed_products": ["rustdesk"], "rustdesk_relay": relay });
+            put_remote_access_policy(world, &cookie, &tenant, policy).await;
+            wait_for_reeval_pass(world, passes).await;
+            for alert in [&alert_id, &old_alerts.alerts[0].id] {
+                assert_eq!(fetch_alert_detail(world, &cookie, &tenant, alert).await.alert.state, state);
+            }
+        }
 
         drop(ws);
         drop(ws_old);
@@ -1101,6 +1107,120 @@ fn pr_149_pr_187_pr_189_mt_144_isolation_guards_and_compatibility() {
         drop(ws_a);
         drop(ws_b);
         drop(ws_rem2);
+        owned.stop().await;
+    });
+}
+
+/// The ID of a PC is for whoever may start a session, on the view of that one PC and nowhere else (`MT-271`). A PC on the list
+/// of allowed products that uses another relay than the tenant's opens the alert (`AL-46`).
+#[test]
+fn mt_271_al_46_who_sees_an_id_and_that_an_allowed_rustdesk_is_held_to_the_tenants_relay() {
+    const ID: &str = "918273645";
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        let admin = world.operator("rd-id-admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Clinic IDs").await;
+        let mut readers = Vec::new();
+        for (name, role) in
+            [("rd-id-tenant", Role::TenantAdmin), ("rd-id-tech", Role::Technician), ("rd-id-auditor", Role::Auditor)]
+        {
+            let account = world.operator(name, false).await;
+            world.give(&tenant, &admin, &account, role).await;
+            readers.push((role, world.session(&account).await));
+        }
+        let (device, key) = enroll_device(world, &cookie, &tenant, "Clinic-Main", 132).await;
+        let (mut ws, mut seq) =
+            connect_agent_with_features(world, &device, &key, &[INVENTORY_FEATURE, REMOTE_ACCESS_FEATURE]).await;
+        let relay = sjson!({ "host": "relay.clinic.example", "port": 21116, "public_key": "ClinicPubKey1234567890==" });
+        let policy = sjson!({ "allowed_products": ["rustdesk"], "rustdesk_relay": relay });
+        put_remote_access_policy(world, &cookie, &tenant, policy).await;
+
+        let report = |n: u8, rustdesk: ObservedRustDeskState| RemoteAccessReport {
+            report_id: Id::from_bytes([n; 16]),
+            sequence: u64::from(n),
+            collected_at_ms: world.now_ms(),
+            time_source: InventoryTimeSource::ServerEstimate,
+            processes: ObservedProcesses {
+                status: ObservationStatus::Ok,
+                executables: vec!["rustdesk.exe".to_owned()],
+            },
+            rustdesk,
+        };
+        let right = ObservedRustDeskState {
+            server_host: Some("relay.clinic.example".to_owned()),
+            server_port: Some(21116),
+            public_key: Some("ClinicPubKey1234567890==".to_owned()),
+            client_id: Some(ID.to_owned()),
+            service_version: Some("1.5.5.0".to_owned()),
+            service_state: Some(RustDeskServiceState::Stopped),
+            ..ObservedRustDeskState::bare(
+                RustDeskObservationStatus::Configured,
+                Some(RustDeskConfigSource::LocalService),
+            )
+        };
+        send_remote_access_report(&mut ws, &mut seq, report(0x41, right.clone())).await;
+        assert_eq!(fetch_alerts(world, &cookie, &tenant, "").await.alerts.len(), 0, "allowed, and on the right relay");
+
+        readers.push((Role::SuperAdmin, cookie.clone()));
+        for (role, session) in &readers {
+            let seen = fetch_device(world, session, &tenant, &device).await.remote_access.expect("a summary");
+            let may = *role != Role::Auditor;
+            assert_eq!(seen.rustdesk_client_id.as_deref(), may.then_some(ID), "{role:?}");
+            assert_eq!(seen.rustdesk_client_id_withheld, !may, "{role:?}");
+            assert_eq!(seen.rustdesk_service_state, Some(RustDeskServiceState::Stopped));
+            assert_eq!(seen.rustdesk_service_version.as_deref(), Some("1.5.5.0"));
+        }
+
+        // Another relay: the list of allowed products does not excuse it.
+        let wrong = ObservedRustDeskState { relay_host: Some("other.example".to_owned()), ..right.clone() };
+        send_remote_access_report(&mut ws, &mut seq, report(0x42, wrong)).await;
+        let open = fetch_alerts(world, &cookie, &tenant, "kind=unapproved_remote_access").await.alerts;
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            (open[0].title.as_str(), open[0].severity),
+            ("RustDesk does not use the tenant's relay", AlertSeverity::High)
+        );
+        let detail = fetch_alert_detail(world, &cookie, &tenant, &open[0].id).await;
+        assert_eq!(detail.detail["products"][0]["reason"], sjson!("wrong_relay"));
+        assert_eq!(detail.detail["products"][0]["rustdesk_relay_verdict"], sjson!("host_mismatch"));
+
+        // Nothing but the view of this PC has the ID.
+        let base = format!("/api/v1/tenants/{tenant}");
+        for path in [
+            format!("{base}/devices"),
+            format!("{base}/alerts"),
+            format!("{base}/alerts/{}", open[0].id),
+            format!("{base}/audit"),
+            format!("{base}/remote-access-policy"),
+            format!("{base}/devices/{device}/inventory"),
+        ] {
+            let reply = world.call("GET", &path, Some(&cookie), None).await;
+            assert_eq!(reply.status, 200, "{path}");
+            assert!(!reply.text().contains(ID), "{path}");
+        }
+
+        // A RustDesk that cannot say its ID any more takes it along.
+        let without = ObservedRustDeskState {
+            client_id: None,
+            client_id_problem: Some(RustDeskIdProblem::NotTrusted),
+            ..right.clone()
+        };
+        send_remote_access_report(&mut ws, &mut seq, report(0x43, without)).await;
+        let seen = fetch_device(world, &cookie, &tenant, &device).await.remote_access.expect("a summary");
+        assert_eq!((seen.rustdesk_client_id, seen.rustdesk_client_id_withheld), (None, false));
+        assert_eq!(seen.rustdesk_client_id_problem, Some(RustDeskIdProblem::NotTrusted));
+        assert_eq!(fetch_alert_detail(world, &cookie, &tenant, &open[0].id).await.alert.state, AlertState::Resolved);
+
+        // Nobody connects to a PC that was revoked.
+        send_remote_access_report(&mut ws, &mut seq, report(0x44, right)).await;
+        let path = format!("{base}/devices/{device}/revoke");
+        assert_eq!(world.call("POST", &path, Some(&cookie), Some("{}")).await.status, 200);
+        let seen = fetch_device(world, &cookie, &tenant, &device).await.remote_access.expect("a summary");
+        assert_eq!((seen.rustdesk_client_id, seen.rustdesk_client_id_withheld), (None, true));
+
+        drop(ws);
         owned.stop().await;
     });
 }

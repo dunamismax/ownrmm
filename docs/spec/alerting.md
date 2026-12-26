@@ -914,7 +914,7 @@ Paired with [remote-access-catalog.md](remote-access-catalog.md), [protocol.md](
      Each source is evaluated independently: a single fresh source present on its own (with the other two absent or unobserved) is sufficient to detect an unapproved product and open the `high`-severity alert.
   2. **Allowlist & RustDesk default exception (`D-19`, `AL-44`):**
      - A matched catalog `product_id` is **approved** iff:
-       1. `product_id` is present in the tenant's `allowed_products` allowlist (`app.tenant_settings.remote_access_allowed_products`), **or**
+       1. `product_id` is present in the tenant's `allowed_products` allowlist (`app.tenant_settings.remote_access_allowed_products`) — for RustDesk only while the tenant has named no relay (`AL-46`) —, **or**
        2. `product_id == "rustdesk"` **and** `evaluate_rustdesk_relay_identity(...)` returns `RustDeskRelayVerdict::TrustedMatch` (`AL-44`, using server `received_at_ms` as `observed_at_ms`).
      - Any matched product that is not approved is an **unapproved finding** and raises **`AlertSeverity::High`**.
   3. **Per-source freshness filtering and sticky tracked-source non-false-clear semantics (`Q-50`):**
@@ -976,6 +976,25 @@ Paired with [multi-tenancy.md](multi-tenancy.md#rules-and-their-occurrences--202
   4. **Content.** Severity `high`; title `"Automation rule stopped"`. Canonical `detail`: `reason` (one of `MT-148`, item 6, with the three that `MT-170` adds and `signature_withdrawn` of `MT-178`), `rule_id`, `rule_name` (an operator's text, at most 128 bytes, rendered as plain text like every other, `AL-2`), `rule_revision`, `trigger`, `author_operator_id`, `stopped_at_ms`; `created_by` when it is not the author; `occurrence_id` when an occurrence met the stop; `device_id` for `loop_cutoff`. No parameter, script text or operator's address.
   5. **Event and delivery.** `opened`, `seq = 1`, `actor_kind = "rule"` with the rule's identifier, the same `detail`, `notify_eligible = true`, and `notify_due_at` at once. An operator may acknowledge it (`AL-9`); that does not start the rule.
   6. **End.** Saving the rule (which enabling it is) or deleting it resolves the alert in the same transaction, with the reason `recovered`, an event whose actor is `system`, and no notification, as `MT-123` does for a policy that compiles again: the operator who did it knows. Disabling a rule that is already stopped changes nothing, and the alert stays. An archive leaves it as it is and sends no more notifications, as for the tenant's others (`MT-131`).
+
+---
+
+## 15. The tenant's own relay binds an allowed RustDesk (`AL-46`, `P4.1a`)
+
+- **AL-46.** *A relay that is not the tenant's own is a finding, also where RustDesk is allowed.* `AL-43` asked for the relay only if RustDesk was not on the list of allowed products. A tenant that had RustDesk on the list *and* had named its relay was not told when a PC used another one. This changes a case that `P2.6` had accepted: RustDesk on the list no longer excuses a wrong relay. Item 2 of `AL-43` is therefore read like this for `product_id == "rustdesk"`:
+
+  | The tenant has named its relay | RustDesk is on the list | The verdict of `AL-44` | RustDesk is |
+  | --- | --- | --- | --- |
+  | no | yes | (not asked) | approved |
+  | no | no | `no_tenant_relay_configured` | a finding |
+  | yes | either | `trusted_match` | approved |
+  | yes | either | `host_mismatch`, `port_mismatch`, `key_mismatch` | a finding: `wrong_relay` |
+  | yes | either | `relay_unknown`, `observation_missing`, `observation_stale` | a finding: `relay_not_confirmed` |
+
+  1. *Nobody knows* is a finding like *wrong*, also for a PC whose agent is too old to report a relay. A PC that was away sends what it sees of RustDesk before its inventory, so its return opens nothing. A report that waited through a break of 5 minutes or more is dropped for a new one. When the policy is saved, a PC that is switched off is judged by what is known of it, so its RustDesk is then not confirmed until it is back. That was so before for a RustDesk that is not on the list.
+  2. It stays one monitor and one alert for each PC, with the evidence, the freshness and the sticky sources of `AL-43`. RustDesk's entry in `products` gains `reason`: `wrong_relay`, `relay_not_confirmed`, or `not_allowed` where the tenant has named no relay. If RustDesk is the only product, the title says which of the first two it is: `"RustDesk does not use the tenant's relay"` or `"RustDesk's relay could not be confirmed"`.
+  3. A configuration file alone, which a RustDesk that is gone can leave behind, is no evidence that the product is there. Nothing is reported for it.
+  4. A service that is stopped opens no alert of this kind. The console shows its state (`P4.1b`), and a tenant that wants an alert watches the service (`AL-11`).
 
 ---
 

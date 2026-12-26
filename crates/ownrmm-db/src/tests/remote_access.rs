@@ -49,6 +49,8 @@ fn sample_report(report_id_n: u32, sequence: u64, collected_at_ms: u64) -> Remot
             config_source: Some(RustDeskConfigSource::LocalService),
             client_id: Some("123456789".to_owned()),
             service_version: Some("1.3.8".to_owned()),
+            service_state: None,
+            client_id_problem: None,
         },
     }
 }
@@ -364,6 +366,24 @@ fn mt_144_pr_189_record_observation_idempotency_upsert_lock_order_and_device_gua
         assert_eq!(obs2.report_id, report_2.report_id);
         assert_eq!(obs2.sequence, 2);
         tx.commit().await.expect("commit 2");
+
+        // `MT-270`: a server of before that was put back in place knows nothing of the problem and leaves it beside its ID.
+        super::must(
+            &mut admin,
+            &format!(
+                "UPDATE app.device_remote_access_observations
+                 SET rustdesk_client_id = '123456789', rustdesk_client_id_problem = 'no_answer'
+                 WHERE tenant_id = '{}' AND device_id = '{}'",
+                t1.as_str(),
+                d1.as_str()
+            ),
+        )
+        .await;
+        let mut r = scope1.begin_read(&db).await.expect("read both");
+        let both = r.device_remote_access_observation(&d1).await.expect("a row").expect("a row");
+        assert_eq!((both.rustdesk.client_id.as_deref(), both.rustdesk.client_id_problem), (Some("123456789"), None));
+        assert!(both.rustdesk.validate().is_ok());
+        drop(r);
 
         // 4. Reverse lock order (`MonitorState` before `DeviceRemoteAccessObservation`) fails `LockOrder`.
         let mut tx_bad = scope1.begin(&db).await.expect("begin bad order");

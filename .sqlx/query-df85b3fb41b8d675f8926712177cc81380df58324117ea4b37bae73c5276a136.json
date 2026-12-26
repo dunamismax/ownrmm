@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.device_remote_access_observations (\n                       id, tenant_id, device_id, report_id, sequence,\n                       processes_status, running_processes,\n                       rustdesk_status, rustdesk_server_host, rustdesk_server_port,\n                       rustdesk_relay_host, rustdesk_public_key, rustdesk_config_source,\n                       rustdesk_client_id, rustdesk_service_version,\n                       collected_at, time_source, received_at,\n                       rustdesk_service_state, rustdesk_client_id_problem\n                   ) VALUES (\n                       $1, $2, $3, $4, $5,\n                       $6, $7,\n                       $8, $9, $10,\n                       $11, $12, $13,\n                       $14, $15,\n                       timezone(\n                           'UTC',\n                           'epoch'::timestamp\n                               + make_interval(days => ($16::bigint / 86400000)::integer)\n                               + ($16::bigint % 86400000) * interval '1 millisecond'\n                       ),\n                       $17,\n                       'epoch'::timestamptz + $18::bigint * interval '1 millisecond',\n                       $19, $20\n                   )",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text",
+        "TextArray",
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Text",
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "df85b3fb41b8d675f8926712177cc81380df58324117ea4b37bae73c5276a136"
+}

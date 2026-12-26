@@ -308,6 +308,13 @@ impl Db {
                     WHERE n.nspname = 'app' AND c.relname = 'jobs'
                       AND a.attname = 'restart_result' AND NOT a.attisdropped
                 )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'device_remote_access_observations'
+                      AND a.attname = 'rustdesk_service_state' AND NOT a.attisdropped
+                )
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

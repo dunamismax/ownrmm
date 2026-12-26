@@ -487,8 +487,9 @@
 									</span>
 									{#if entry.supports_tenant_relay_exception}
 										<span class="field-hint">
-											Allowed automatically when pointing at your configured tenant relay. Select
-											only if you want to allow RustDesk on any relay.
+											Allowed automatically when pointing at your configured tenant relay. While you
+											have one configured, every other relay is reported, also with this selected.
+											Without one, selecting it allows RustDesk on any relay.
 										</span>
 									{/if}
 								</span>

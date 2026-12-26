@@ -4,7 +4,7 @@
 //! Security invariants:
 //! - Running-process collection records strictly executable basenames — never command lines or full paths
 //!   (`PR-188`, `TM-34`).
-//! - RustDesk configuration collection never executes `rustdesk.exe` or any other binary; every directory
+//! - Reading RustDesk's configuration starts no program (the ID is asked for in `rustdesk_ask.rs`); every directory
 //!   component and `RustDesk2.toml` itself is opened with `FILE_FLAG_OPEN_REPARSE_POINT`, verified as a
 //!   regular disk file (`FILE_TYPE_DISK`) with `GetFinalPathNameByHandleW` TOCTOU verification, and read
 //!   with a hard `64 KiB` (`RUSTDESK_TOML_MAX_BYTES`) cap before feeding into `ownrmm_proto::remote_access`.
@@ -38,12 +38,14 @@ use super::acl::{
 };
 use super::handle::OwnedHandle;
 use super::registry::{RegReadError, enum_hklm_subkeys, read_hklm_string};
+use super::rustdesk_ask::IdOfRustDesk;
 use crate::os::inventory_net_accounts_parse::is_user_profile_sid;
 use crate::os::inventory_software_services_parse::expand_and_validate_profile_dir;
 use crate::os::remote_access_parse::{
     MAX_RUSTDESK_USER_PROFILES, RUSTDESK_CONFIG_DIR_SEGMENTS, RUSTDESK_CONFIG_FILE_NAME, RustDeskFileRead,
     collect_rustdesk_from_candidates, interpret_rustdesk_file, normalize_os_running_processes,
 };
+use crate::os::rustdesk_service::with_service;
 
 pub(super) const PROFILE_LIST_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 
@@ -330,9 +332,10 @@ pub(crate) fn read_windows_rustdesk_config(profile_root: &Path) -> RustDeskFileR
 /// Discovers and reads all standard Windows `RustDesk2.toml` locations (`LocalService`, `SYSTEM` profile,
 /// and interactive user profiles enumerated from `HKLM\...\ProfileList`) and merges them deterministically
 /// via `ownrmm_proto::remote_access::merge_rustdesk_observations` (`PR-190`, `docs/spec/remote-access-catalog.md` §4,
-/// reused directly by `P4.1a`).
+/// reused directly by `P4.1a`), and says what the service `RustDesk` does, which version it runs and which ID it has (`PR-311`,
+/// `PR-312`).
 #[must_use]
-pub fn collect_windows_rustdesk_state() -> ObservedRustDeskState {
+pub(super) fn collect_windows_rustdesk_state(ids: &IdOfRustDesk, now_ms: u64) -> ObservedRustDeskState {
     let mut candidates: Vec<(RustDeskConfigSource, PathBuf)> = Vec::new();
     let mut extra_observations: Vec<ObservedRustDeskState> = Vec::new();
     let mut seen_paths_lower: BTreeSet<String> = BTreeSet::new();
@@ -392,5 +395,8 @@ pub fn collect_windows_rustdesk_state() -> ObservedRustDeskState {
         }
     }
 
-    collect_rustdesk_from_candidates(&candidates, &extra_observations, read_windows_rustdesk_config)
+    let files = collect_rustdesk_from_candidates(&candidates, &extra_observations, read_windows_rustdesk_config);
+    let service = super::rustdesk::look();
+    let id = ids.say(&service, now_ms);
+    with_service(files, &service, id)
 }

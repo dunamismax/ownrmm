@@ -501,6 +501,12 @@ impl Cleared {
         &self.signed.session.operator
     }
 
+    /// Whether this operator's role could do something else here as well, for a view that shows less to whoever may not. It
+    /// allows nothing: the route of that action asks again.
+    pub(crate) fn could(&self, action: Action) -> bool {
+        matches!(decide(action, self.role, Facts::none()), Verdict::Allowed { .. })
+    }
+
     /// The session's identifier.
     #[must_use]
     pub fn session_id(&self) -> &Id {

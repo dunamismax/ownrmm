@@ -524,7 +524,10 @@ test.describe('P2.6 remote-access policy, device summary, and alert UI (mocked)'
 					rustdesk_public_key: 'SyntheticPubKey123456==',
 					rustdesk_relay_verdict: 'trusted_match',
 					rustdesk_client_id: '123456789',
-					rustdesk_service_version: xssVersion
+					rustdesk_client_id_withheld: false,
+					rustdesk_client_id_problem: null,
+					rustdesk_service_version: xssVersion,
+					rustdesk_service_state: 'stopped'
 				}
 			},
 			[DEV_MISMATCH]: {
@@ -557,7 +560,10 @@ test.describe('P2.6 remote-access policy, device summary, and alert UI (mocked)'
 					rustdesk_public_key: 'RogueKey999==',
 					rustdesk_relay_verdict: 'host_mismatch',
 					rustdesk_client_id: null,
-					rustdesk_service_version: null
+					rustdesk_client_id_withheld: false,
+					rustdesk_client_id_problem: 'not_trusted',
+					rustdesk_service_version: null,
+					rustdesk_service_state: null
 				}
 			},
 			[DEV_EMPTY]: {
@@ -625,6 +631,8 @@ test.describe('P2.6 remote-access policy, device summary, and alert UI (mocked)'
 			);
 			await expect(raSection).toContainText('relay.harbour.example:21116');
 			await expect(raSection).toContainText(xssVersion);
+			await expect(raSection.getByTestId('rustdesk-service')).toContainText('Stopped');
+			await expect(raSection.getByTestId('rustdesk-id-missing')).toHaveCount(0);
 			await expectAccessible(page);
 		}
 
@@ -638,6 +646,11 @@ test.describe('P2.6 remote-access policy, device summary, and alert UI (mocked)'
 		await expect(mismatchSection.locator('[data-rustdesk-verdict-notice="true"]')).toBeVisible();
 		await expect(mismatchSection).toContainText('rogue-relay.example.net:21116');
 		await expect(mismatchSection).toContainText('rogue-hbbr.example.net');
+		// Why there is no ID, and nothing about a service that an older agent did not report.
+		await expect(mismatchSection.getByTestId('rustdesk-id-missing')).toContainText(
+			'did not start RustDesk'
+		);
+		await expect(mismatchSection.getByTestId('rustdesk-service')).toHaveCount(0);
 		await expectAccessible(page);
 
 		// Device with no remote-access observation shows clean empty state.

@@ -800,6 +800,7 @@ pub struct WindowsAgentDriver {
     terminals: Terminals<ConPtyHost>,
     updates: super::wua::WuaBackend,
     notices: NoticeThread<super::notice::WindowsDesk>,
+    rustdesk_id: super::rustdesk_ask::IdOfRustDesk,
     /// The slot of `lab-install.json`, and when this process first saw it.
     #[cfg(feature = "lab-install")]
     lab_slot: Option<(u64, u64)>,
@@ -881,6 +882,7 @@ impl WindowsAgentDriver {
             terminals,
             updates: super::wua::WuaBackend::default(),
             notices: NoticeThread::new(super::notice::WindowsDesk::new),
+            rustdesk_id: super::rustdesk_ask::IdOfRustDesk::default(),
             #[cfg(feature = "lab-install")]
             lab_slot: None,
             service_name: None,
@@ -1541,7 +1543,7 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn observe_rustdesk_state(&self) -> ObservedRustDeskState {
-        super::remote_access::collect_windows_rustdesk_state()
+        super::remote_access::collect_windows_rustdesk_state(&self.rustdesk_id, self.awake_ms())
     }
 
     fn uninstall_actor(&self) -> UninstallActorReport {

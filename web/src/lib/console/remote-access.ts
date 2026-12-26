@@ -1,7 +1,9 @@
 import type {
+	DeviceRemoteAccessSummary,
 	RustDeskObservationStatus,
 	RustDeskRelayConfig,
 	RustDeskRelayVerdictCode,
+	RustDeskServiceState,
 	TenantRemoteAccessPolicyResponse
 } from '#lib/api/types.ts';
 import type { BadgeTone } from './format.ts';
@@ -275,6 +277,44 @@ export function rustDeskVerdictBadge(verdict: RustDeskRelayVerdictCode): {
 				tone: 'critical',
 				summary: 'Observed RustDesk public key does not match this tenant’s configured relay.'
 			};
+	}
+}
+
+/** What the service does (`PR-311`). `null` is an agent that does not say it. */
+export function rustDeskServiceLabel(state: RustDeskServiceState | null | undefined): string {
+	switch (state) {
+		case 'not_registered':
+			return 'No RustDesk service';
+		case 'running':
+			return 'Running';
+		case 'stopped':
+			return 'Stopped';
+		case 'start_pending':
+			return 'Starting';
+		case 'stop_pending':
+			return 'Stopping';
+		case 'paused':
+			return 'Paused';
+		default:
+			return 'Not known';
+	}
+}
+
+/** What stands in place of an ID that is not shown (`PR-312`, `MT-271`), or `null` where there is nothing to say. */
+export function rustDeskIdText(summary: DeviceRemoteAccessSummary): string | null {
+	if (summary.rustdesk_client_id_withheld)
+		return 'Not shown: your role cannot start a session, or this PC is no longer managed.';
+	switch (summary.rustdesk_client_id_problem) {
+		case 'no_service':
+			return 'Not known: RustDesk is not installed as a service here.';
+		case 'not_trusted':
+			return 'Not known: the agent did not start RustDesk to ask. Its program has no valid signature, or others than administrators can change it.';
+		case 'no_answer':
+			return 'Not known: RustDesk did not answer when the agent asked it, or its service is not running.';
+		case 'not_canonical':
+			return 'Not known: RustDesk’s ID on this PC is not a number.';
+		default:
+			return null;
 	}
 }
 

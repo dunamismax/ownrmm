@@ -264,6 +264,11 @@ impl RemoteAccessEngine {
                 Some(last) => mono_now.saturating_sub(last) >= change_interval,
             };
 
+        if due_initial && due_periodic {
+            // What waited through a long break has been overtaken. The server would take it for what is so now.
+            self.pending.clear();
+            self.in_flight = None;
+        }
         if due_periodic || due_initial || due_change {
             self.session_initial_poll_done = true;
             self.change_hint_pending = false;

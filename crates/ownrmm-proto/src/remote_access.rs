@@ -396,6 +396,97 @@ impl RustDeskObservationStatus {
     }
 }
 
+/// What the service control manager says of the service `RustDesk` (`PR-311`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RustDeskServiceState {
+    /// There is no such service.
+    NotRegistered,
+    /// It runs.
+    Running,
+    /// It does not run.
+    Stopped,
+    /// It is starting.
+    StartPending,
+    /// It is stopping.
+    StopPending,
+    /// It is paused.
+    Paused,
+    /// Nobody could tell, or a word that this version does not know.
+    Unknown,
+}
+
+impl RustDeskServiceState {
+    /// Every state.
+    pub const ALL: [Self; 7] = [
+        Self::NotRegistered,
+        Self::Running,
+        Self::Stopped,
+        Self::StartPending,
+        Self::StopPending,
+        Self::Paused,
+        Self::Unknown,
+    ];
+
+    /// Wire and database string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRegistered => "not_registered",
+            Self::Running => "running",
+            Self::Stopped => "stopped",
+            Self::StartPending => "start_pending",
+            Self::StopPending => "stop_pending",
+            Self::Paused => "paused",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Reads the word. One that is not known here is [`Self::Unknown`].
+    #[must_use]
+    pub fn read(word: &str) -> Self {
+        Self::ALL.into_iter().find(|state| state.as_str() == word).unwrap_or(Self::Unknown)
+    }
+}
+
+/// Why a RustDesk that is there has no ID in the report (`PR-312`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(rename_all = "snake_case")]
+pub enum RustDeskIdProblem {
+    /// No service names a program that could be asked.
+    NoService,
+    /// The program is not one that only the system can change, so it was not started.
+    NotTrusted,
+    /// It did not answer as it should, or a word that this version does not know.
+    NoAnswer,
+    /// It answered with something else than 6 to 16 digits.
+    NotCanonical,
+}
+
+impl RustDeskIdProblem {
+    /// Every problem.
+    pub const ALL: [Self; 4] = [Self::NoService, Self::NotTrusted, Self::NoAnswer, Self::NotCanonical];
+
+    /// Wire and database string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoService => "no_service",
+            Self::NotTrusted => "not_trusted",
+            Self::NoAnswer => "no_answer",
+            Self::NotCanonical => "not_canonical",
+        }
+    }
+
+    /// Reads the word. One that is not known here is [`Self::NoAnswer`].
+    #[must_use]
+    pub fn read(word: &str) -> Self {
+        Self::ALL.into_iter().find(|problem| problem.as_str() == word).unwrap_or(Self::NoAnswer)
+    }
+}
+
 /// Which Windows/OS configuration location supplied the observed RustDesk configuration (`PR-188`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -582,7 +673,7 @@ impl ObservedProcesses {
 }
 
 /// Structured local RustDesk configuration observation (`PR-188`, `PR-190`, `AL-44`, reused by `P4.1a`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedRustDeskState {
     /// Observed configuration status.
     pub status: RustDeskObservationStatus,
@@ -601,43 +692,66 @@ pub struct ObservedRustDeskState {
     /// Configuration location that supplied this observation (forbidden on `NotInstalled` / `Unavailable`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_source: Option<RustDeskConfigSource>,
-    /// Optional canonical RustDesk client ID (`6..=16` ASCII digits, reserved for `P4.1a`; forbidden on `NotInstalled`).
+    /// The RustDesk ID of this PC (`6..=16` ASCII digits, `PR-312`; forbidden on `NotInstalled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    /// Optional bounded service version (`1..=64` B, reserved for `P4.1a`; forbidden on `NotInstalled`).
+    /// The version of the service's program (`PR-311`; forbidden on `NotInstalled`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_version: Option<String>,
+    /// What the service does (`PR-311`). `None` from an agent before `P4.1a`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_state: Option<RustDeskServiceState>,
+    /// Why there is no `client_id` (`PR-312`; forbidden beside one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_problem: Option<RustDeskIdProblem>,
+}
+
+/// The ID is said to be there and is not said (`MT-271`).
+impl std::fmt::Debug for ObservedRustDeskState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObservedRustDeskState")
+            .field("status", &self.status)
+            .field("server_host", &self.server_host)
+            .field("server_port", &self.server_port)
+            .field("relay_host", &self.relay_host)
+            .field("public_key", &self.public_key)
+            .field("config_source", &self.config_source)
+            .field("has_client_id", &self.client_id.is_some())
+            .field("service_version", &self.service_version)
+            .field("service_state", &self.service_state)
+            .field("client_id_problem", &self.client_id_problem)
+            .finish()
+    }
 }
 
 impl ObservedRustDeskState {
-    /// Builds a clean `NotInstalled` observation.
+    /// An observation that says only this.
     #[must_use]
-    pub const fn not_installed() -> Self {
+    pub const fn bare(status: RustDeskObservationStatus, config_source: Option<RustDeskConfigSource>) -> Self {
         Self {
-            status: RustDeskObservationStatus::NotInstalled,
+            status,
             server_host: None,
             server_port: None,
             relay_host: None,
             public_key: None,
-            config_source: None,
+            config_source,
             client_id: None,
             service_version: None,
+            service_state: None,
+            client_id_problem: None,
         }
+    }
+
+    /// Builds a clean `NotInstalled` observation.
+    #[must_use]
+    pub const fn not_installed() -> Self {
+        Self::bare(RustDeskObservationStatus::NotInstalled, None)
     }
 
     /// Builds a clean `Unavailable` observation.
     #[must_use]
     pub const fn unavailable() -> Self {
-        Self {
-            status: RustDeskObservationStatus::Unavailable,
-            server_host: None,
-            server_port: None,
-            relay_host: None,
-            public_key: None,
-            config_source: None,
-            client_id: None,
-            service_version: None,
-        }
+        Self::bare(RustDeskObservationStatus::Unavailable, None)
     }
 
     /// Validates all cross-field invariants and canonical wire forms (`PR-188`, `PR-190`).
@@ -675,7 +789,7 @@ impl ObservedRustDeskState {
             require(self.client_id.is_none() && self.service_version.is_none())?;
         }
         if let Some(client_id) = self.client_id.as_deref() {
-            require(is_valid_rustdesk_client_id(client_id))?;
+            require(is_valid_rustdesk_client_id(client_id) && self.client_id_problem.is_none())?;
         }
         if let Some(version) = self.service_version.as_deref() {
             require(is_valid_rustdesk_service_version(version))?;
@@ -711,6 +825,8 @@ impl ObservedRustDeskState {
         };
         let client_id = take_optional_str(&mut members, "client_id")?;
         let service_version = take_optional_str(&mut members, "service_version")?;
+        let service_state = take_optional_str(&mut members, "service_state")?;
+        let client_id_problem = take_optional_str(&mut members, "client_id_problem")?;
         let out = Self {
             status,
             server_host,
@@ -720,6 +836,8 @@ impl ObservedRustDeskState {
             config_source,
             client_id,
             service_version,
+            service_state: service_state.as_deref().map(RustDeskServiceState::read),
+            client_id_problem: client_id_problem.as_deref().map(RustDeskIdProblem::read),
         };
         out.validate()?;
         Ok(out)
@@ -749,6 +867,12 @@ impl ObservedRustDeskState {
         }
         if let Some(version) = &self.service_version {
             map.insert("service_version".to_owned(), serde_json::Value::String(version.clone()));
+        }
+        if let Some(state) = self.service_state {
+            map.insert("service_state".to_owned(), serde_json::Value::String(state.as_str().to_owned()));
+        }
+        if let Some(problem) = self.client_id_problem {
+            map.insert("client_id_problem".to_owned(), serde_json::Value::String(problem.as_str().to_owned()));
         }
         Ok(serde_json::Value::Object(map))
     }
@@ -1021,42 +1145,15 @@ fn strip_toml_line_comment(line: &str) -> &str {
 }
 
 fn parse_error_state(source: RustDeskConfigSource) -> ObservedRustDeskState {
-    ObservedRustDeskState {
-        status: RustDeskObservationStatus::ParseError,
-        server_host: None,
-        server_port: None,
-        relay_host: None,
-        public_key: None,
-        config_source: Some(source),
-        client_id: None,
-        service_version: None,
-    }
+    ObservedRustDeskState::bare(RustDeskObservationStatus::ParseError, Some(source))
 }
 
 fn unconfigured_state(source: RustDeskConfigSource) -> ObservedRustDeskState {
-    ObservedRustDeskState {
-        status: RustDeskObservationStatus::Unconfigured,
-        server_host: None,
-        server_port: None,
-        relay_host: None,
-        public_key: None,
-        config_source: Some(source),
-        client_id: None,
-        service_version: None,
-    }
+    ObservedRustDeskState::bare(RustDeskObservationStatus::Unconfigured, Some(source))
 }
 
 fn ambiguous_state(source: RustDeskConfigSource) -> ObservedRustDeskState {
-    ObservedRustDeskState {
-        status: RustDeskObservationStatus::Ambiguous,
-        server_host: None,
-        server_port: None,
-        relay_host: None,
-        public_key: None,
-        config_source: Some(source),
-        client_id: None,
-        service_version: None,
-    }
+    ObservedRustDeskState::bare(RustDeskObservationStatus::Ambiguous, Some(source))
 }
 
 /// Pure, bounded `RustDesk2.toml` parser shared by `P2.6` and `P4.1a` (`PR-190.5`).
@@ -1211,6 +1308,8 @@ pub fn parse_rustdesk_toml(input: &str, source: RustDeskConfigSource) -> Observe
         config_source: Some(source),
         client_id: None,
         service_version: None,
+        service_state: None,
+        client_id_problem: None,
     }
 }
 
@@ -1219,6 +1318,8 @@ pub fn parse_rustdesk_toml(input: &str, source: RustDeskConfigSource) -> Observe
 /// Ignores **strictly** absent files ([`RustDeskObservationStatus::NotInstalled`]). Any existing file —
 /// including a 0-byte or unconfigured file ([`RustDeskObservationStatus::Unconfigured`]) — participates in
 /// the merge and forces [`RustDeskObservationStatus::Ambiguous`] against any `Configured` file.
+///
+/// It says nothing about the ID or the service: neither comes from a file (`PR-310`).
 #[must_use]
 pub fn merge_rustdesk_observations(observations: &[ObservedRustDeskState]) -> ObservedRustDeskState {
     let present: Vec<&ObservedRustDeskState> =
@@ -1226,22 +1327,6 @@ pub fn merge_rustdesk_observations(observations: &[ObservedRustDeskState]) -> Ob
     if present.is_empty() {
         return ObservedRustDeskState::not_installed();
     }
-
-    let merge_optional = |extract: fn(&ObservedRustDeskState) -> Option<&str>| -> Option<String> {
-        let mut found: Option<&str> = None;
-        for obs in &present {
-            if let Some(val) = extract(obs) {
-                match found {
-                    None => found = Some(val),
-                    Some(prev) if prev == val => {}
-                    Some(_) => return None,
-                }
-            }
-        }
-        found.map(str::to_owned)
-    };
-    let merged_client_id = merge_optional(|o| o.client_id.as_deref());
-    let merged_service_version = merge_optional(|o| o.service_version.as_deref());
 
     let any_configured = present.iter().any(|o| o.status == RustDeskObservationStatus::Configured);
     if any_configured {
@@ -1266,21 +1351,14 @@ pub fn merge_rustdesk_observations(observations: &[ObservedRustDeskState]) -> Ob
                     } else {
                         Some(RustDeskConfigSource::MultipleConsistent)
                     },
-                    client_id: merged_client_id,
-                    service_version: merged_service_version,
+                    client_id: None,
+                    service_version: None,
+                    service_state: None,
+                    client_id_problem: None,
                 };
             }
         }
-        return ObservedRustDeskState {
-            status: RustDeskObservationStatus::Ambiguous,
-            server_host: None,
-            server_port: None,
-            relay_host: None,
-            public_key: None,
-            config_source: Some(RustDeskConfigSource::Unknown),
-            client_id: merged_client_id,
-            service_version: merged_service_version,
-        };
+        return ObservedRustDeskState::bare(RustDeskObservationStatus::Ambiguous, Some(RustDeskConfigSource::Unknown));
     }
 
     // Zero Configured entries: strict deterministic precedence Ambiguous > ParseError > Unreadable > Unconfigured > Unavailable.
@@ -1303,16 +1381,7 @@ pub fn merge_rustdesk_observations(observations: &[ObservedRustDeskState]) -> Ob
     } else {
         Some(RustDeskConfigSource::Unknown)
     };
-    ObservedRustDeskState {
-        status,
-        server_host: None,
-        server_port: None,
-        relay_host: None,
-        public_key: None,
-        config_source,
-        client_id: merged_client_id,
-        service_version: merged_service_version,
-    }
+    ObservedRustDeskState::bare(status, config_source)
 }
 
 // ---------------------------------------------------------------------------------------------------------

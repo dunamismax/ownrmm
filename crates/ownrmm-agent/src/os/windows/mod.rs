@@ -26,6 +26,8 @@ pub mod process;
 pub mod recovery;
 pub mod registry;
 pub mod remote_access;
+pub mod rustdesk;
+mod rustdesk_ask;
 pub mod service;
 pub mod state_value;
 pub mod storage;

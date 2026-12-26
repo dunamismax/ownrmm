@@ -96,11 +96,13 @@ fn policy_response(policy: TenantRemoteAccessPolicy) -> TenantRemoteAccessPolicy
     }
 }
 
-/// Builds the additive [`DeviceRemoteAccessSummary`] embedded on `DeviceInfo` (`MT-145.3`, `P4.1a`).
+/// Builds the additive [`DeviceRemoteAccessSummary`] embedded on `DeviceInfo` (`MT-145.3`, `P4.1a`). The ID is in it only if
+/// `may_start_a_session`: whoever asks has a role that may, and the PC is still one of the tenant's (`MT-271`).
 #[must_use]
 pub(crate) fn device_remote_access_summary(
     obs: &DeviceRemoteAccessObservation,
     tenant_relay: Option<&RustDeskRelayConfig>,
+    may_start_a_session: bool,
     now_ms: u64,
 ) -> DeviceRemoteAccessSummary {
     let verdict = evaluate_rustdesk_relay_identity(
@@ -122,8 +124,11 @@ pub(crate) fn device_remote_access_summary(
         rustdesk_relay_host: obs.rustdesk.relay_host.clone(),
         rustdesk_public_key: obs.rustdesk.public_key.clone(),
         rustdesk_relay_verdict: verdict.code(),
-        rustdesk_client_id: obs.rustdesk.client_id.clone(),
+        rustdesk_client_id: obs.rustdesk.client_id.clone().filter(|_| may_start_a_session),
+        rustdesk_client_id_withheld: obs.rustdesk.client_id.is_some() && !may_start_a_session,
+        rustdesk_client_id_problem: obs.rustdesk.client_id_problem,
         rustdesk_service_version: obs.rustdesk.service_version.clone(),
+        rustdesk_service_state: obs.rustdesk.service_state,
     }
 }
 

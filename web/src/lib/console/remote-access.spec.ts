@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type {
+	DeviceRemoteAccessSummary,
+	RustDeskIdProblem,
 	RustDeskObservationStatus,
 	RustDeskRelayVerdictCode,
+	RustDeskServiceState,
 	TenantRemoteAccessPolicyResponse
 } from '#lib/api/types.ts';
 import {
@@ -16,6 +19,8 @@ import {
 	REMOTE_ACCESS_FUTURE_SKEW_MS,
 	remoteAccessPolicyChanged,
 	RUSTDESK_RELAY_STALE_AFTER_MS,
+	rustDeskIdText,
+	rustDeskServiceLabel,
 	rustDeskStatusBadge,
 	rustDeskVerdictBadge,
 	validateRustDeskRelayDraft
@@ -230,5 +235,42 @@ describe('remote-access normalization, validation, freshness, and detail parsing
 				public_key: 'KeyA=='
 			})
 		).toBe(true);
+	});
+});
+
+describe('the RustDesk service and an ID that is not shown (P4.1a)', () => {
+	const states: Record<RustDeskServiceState, string> = {
+		not_registered: 'No RustDesk service',
+		running: 'Running',
+		stopped: 'Stopped',
+		start_pending: 'Starting',
+		stop_pending: 'Stopping',
+		paused: 'Paused',
+		unknown: 'Not known'
+	};
+
+	it('has words for every state, also for one of a newer server (PR-311)', () => {
+		for (const [state, label] of Object.entries(states))
+			expect(rustDeskServiceLabel(state as RustDeskServiceState)).toBe(label);
+		expect(rustDeskServiceLabel('later' as RustDeskServiceState)).toBe('Not known');
+		expect(rustDeskServiceLabel(undefined)).toBe('Not known');
+	});
+
+	it('says why there is no ID, and that one is withheld before anything else (PR-312, MT-271)', () => {
+		const summary = (problem: RustDeskIdProblem | null, withheld = false) =>
+			({
+				rustdesk_client_id_problem: problem,
+				rustdesk_client_id_withheld: withheld
+			}) as DeviceRemoteAccessSummary;
+		const problems: Record<RustDeskIdProblem, RegExp> = {
+			no_service: /not installed as a service/,
+			not_trusted: /did not start RustDesk/,
+			no_answer: /did not answer/,
+			not_canonical: /not a number/
+		};
+		for (const [problem, text] of Object.entries(problems))
+			expect(rustDeskIdText(summary(problem as RustDeskIdProblem))).toMatch(text);
+		expect(rustDeskIdText(summary(null))).toBeNull();
+		expect(rustDeskIdText(summary(null, true))).toMatch(/^Not shown/);
 	});
 });

@@ -96,7 +96,7 @@ const MAX_REAPED_OUTPUT_BUFFERS: usize = 8;
 
 /// Process-wide critical section serializing `HANDLE_FLAG_INHERIT` toggling and `CreateProcessW` so
 /// concurrent jobs (`PR-76`, up to 2 running) never race handle inheritance state.
-static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+pub(super) static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(target_arch = "aarch64")]
 const WINDOWS_PROCESSOR_ARCH: &str = "ARM64";
@@ -176,7 +176,7 @@ pub(super) fn base_environment(
 }
 
 /// RAII wrapper around a Win32 `PROC_THREAD_ATTRIBUTE_LIST` containing `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`.
-struct ProcThreadAttributeList {
+pub(super) struct ProcThreadAttributeList {
     backing: Vec<usize>,
     initialized: bool,
 }
@@ -186,7 +186,7 @@ impl ProcThreadAttributeList {
     ///
     /// SAFETY contract for caller: `handles` MUST remain pinned at the same memory address until
     /// `CreateProcessW` returns (Win32 stores the pointer inside the attribute list).
-    fn new_handle_list(handles: &[HANDLE]) -> Result<Self, ProcessError> {
+    pub(super) fn new_handle_list(handles: &[HANDLE]) -> Result<Self, ProcessError> {
         let mut bytes_needed: usize = 0;
         // SAFETY: size query with null attribute list pointer.
         let _ = unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut bytes_needed) };
@@ -221,7 +221,7 @@ impl ProcThreadAttributeList {
         Ok(this)
     }
 
-    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+    pub(super) fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
         self.backing.as_mut_ptr().cast::<c_void>() as LPPROC_THREAD_ATTRIBUTE_LIST
     }
 }
@@ -352,7 +352,7 @@ impl OutputChannel {
     }
 }
 
-fn create_anonymous_pipe() -> Result<(OwnedHandle, OwnedHandle), ProcessError> {
+pub(super) fn create_anonymous_pipe() -> Result<(OwnedHandle, OwnedHandle), ProcessError> {
     let sa = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: ptr::null_mut(),
@@ -371,23 +371,19 @@ fn create_anonymous_pipe() -> Result<(OwnedHandle, OwnedHandle), ProcessError> {
 }
 
 fn open_nul_read() -> Result<OwnedHandle, ProcessError> {
+    open_nul(GENERIC_READ)
+}
+
+pub(super) fn open_nul(access: u32) -> Result<OwnedHandle, ProcessError> {
     let wide = to_wide_null(r"\\.\NUL").map_err(|_| ProcessError::SpawnFailed)?;
     let sa = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: ptr::null_mut(),
         bInheritHandle: 0,
     };
-    // SAFETY: opens `\Device\Null` read-only with non-inheritable handle initially.
+    // SAFETY: opens `\Device\Null` with a handle that is not inheritable at first.
     let raw = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &sa,
-            OPEN_EXISTING,
-            0,
-            ptr::null_mut(),
-        )
+        CreateFileW(wide.as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, ptr::null_mut())
     };
     if raw == INVALID_HANDLE_VALUE {
         return Err(ProcessError::SpawnFailed);
@@ -395,7 +391,7 @@ fn open_nul_read() -> Result<OwnedHandle, ProcessError> {
     OwnedHandle::new(raw).ok_or(ProcessError::SpawnFailed)
 }
 
-fn create_contained_job() -> Result<OwnedHandle, ProcessError> {
+pub(super) fn create_contained_job() -> Result<OwnedHandle, ProcessError> {
     let sa = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).unwrap_or(0),
         lpSecurityDescriptor: ptr::null_mut(),
@@ -454,7 +450,7 @@ pub(crate) fn job_active_process_count(job: HANDLE) -> u32 {
     0
 }
 
-fn terminate_job_and_wait(job: HANDLE, process: HANDLE) {
+pub(super) fn terminate_job_and_wait(job: HANDLE, process: HANDLE) {
     // SAFETY: `job` is an open Job Object handle; kills primary child and every descendant in the tree.
     unsafe {
         let _ = TerminateJobObject(job, 1);

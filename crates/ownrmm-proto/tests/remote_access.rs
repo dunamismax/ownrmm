@@ -1,7 +1,7 @@
 //! Protocol and parser tests for `remote-access.v1` (`PR-187` to `PR-190`, `AL-43`, `AL-44`).
 
 use ownrmm_proto::alert::{AlertKind, MonitorKind};
-use ownrmm_proto::api::{RustDeskRelayConfig, UpdateTenantRemoteAccessPolicyRequest};
+use ownrmm_proto::api::{DeviceRemoteAccessSummary, RustDeskRelayConfig, UpdateTenantRemoteAccessPolicyRequest};
 use ownrmm_proto::channel::{AgentFrame, FrameError, Framed, ServerFrame, decode_agent_frame, decode_server_frame};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::{InventoryTimeSource, ObservationStatus};
@@ -10,9 +10,10 @@ use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::remote_access::{
     MAX_RUNNING_PROCESS_EXECUTABLES, ObservedProcesses, ObservedRustDeskState, REMOTE_ACCESS_FEATURE,
     RUSTDESK_DEFAULT_PORT, RUSTDESK_TOML_MAX_BYTES, RemoteAccessReport, RemoteAccessReportAck,
-    RemoteAccessReportAckStatus, RemoteAccessReportRejectReason, RustDeskConfigSource, RustDeskObservationStatus,
-    is_valid_process_executable, merge_rustdesk_observations, normalize_rustdesk_host, parse_rustdesk_endpoint,
-    parse_rustdesk_toml, remote_access_negotiated, remote_access_policy_digest_hex16, sanitize_process_executable,
+    RemoteAccessReportAckStatus, RemoteAccessReportRejectReason, RustDeskConfigSource, RustDeskIdProblem,
+    RustDeskObservationStatus, RustDeskRelayVerdictCode, RustDeskServiceState, is_valid_process_executable,
+    merge_rustdesk_observations, normalize_rustdesk_host, parse_rustdesk_endpoint, parse_rustdesk_toml,
+    remote_access_negotiated, remote_access_policy_digest_hex16, sanitize_process_executable,
     validate_rustdesk_public_key,
 };
 
@@ -51,6 +52,8 @@ fn pr_188_remote_access_report_round_trips_and_enforces_strict_bounds() {
             config_source: Some(RustDeskConfigSource::LocalService),
             client_id: Some("123456789".to_owned()),
             service_version: Some("1.3.2".to_owned()),
+            service_state: None,
+            client_id_problem: None,
         },
     };
     let framed = Framed { seq: 4, re: None, frame: AgentFrame::RemoteAccessReport(Box::new(report)) };
@@ -112,6 +115,8 @@ fn pr_188_remote_access_report_round_trips_and_enforces_strict_bounds() {
             config_source: Some(RustDeskConfigSource::LocalService),
             client_id: None,
             service_version: None,
+            service_state: None,
+            client_id_problem: None,
         };
         assert!(bad.validate().is_err(), "{bad_host}");
     }
@@ -331,4 +336,95 @@ fn al_43_process_sanitizer_alert_kinds_and_api_present_field() {
     assert_eq!(d1.len(), 16);
     assert_eq!(d1, d2);
     assert_ne!(d1, d3);
+}
+
+/// One report whose `rustdesk` is this object.
+fn report_with(rustdesk: &str) -> Result<ObservedRustDeskState, FrameError> {
+    let frame = format!(
+        r#"{{"t":"remote_access.report","seq":7,"report_id":"11111111-1111-1111-1111-111111111111","sequence":2,"collected_at_ms":1000,"time_source":"server_estimate","processes":{{"status":"ok","executables":[]}},"rustdesk":{rustdesk}}}"#
+    );
+    match decode_agent_frame(frame.as_bytes(), &EffectiveLimits::BUILT_IN)?.frame {
+        AgentFrame::RemoteAccessReport(report) => Ok(report.rustdesk),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn pr_311_pr_312_the_service_and_the_reason_without_an_id_are_optional_and_a_new_word_is_no_error() {
+    let old = report_with(r#"{"status":"unconfigured"}"#).expect("an agent before P4.1a");
+    assert_eq!((old.service_state, old.client_id_problem), (None, None));
+    for state in RustDeskServiceState::ALL {
+        let read = report_with(&format!(r#"{{"status":"not_installed","service_state":"{}"}}"#, state.as_str()));
+        assert_eq!(read.expect("beside every status").service_state, Some(state));
+    }
+    for problem in RustDeskIdProblem::ALL {
+        let read = report_with(&format!(r#"{{"status":"unconfigured","client_id_problem":"{}"}}"#, problem.as_str()));
+        assert_eq!(read.expect("a problem").client_id_problem, Some(problem));
+    }
+    let newer =
+        report_with(r#"{"status":"unconfigured","service_state":"hibernating","client_id_problem":"on_holiday"}"#);
+    let newer = newer.expect("a newer agent");
+    assert_eq!(newer.service_state, Some(RustDeskServiceState::Unknown));
+    assert_eq!(newer.client_id_problem, Some(RustDeskIdProblem::NoAnswer));
+    for bad in [
+        r#"{"status":"unconfigured","client_id":"123456789","client_id_problem":"no_answer"}"#,
+        r#"{"status":"unconfigured","service_state":null}"#,
+        r#"{"status":"unconfigured","service_state":1}"#,
+        r#"{"status":"unconfigured","client_id":"12345"}"#,
+        r#"{"status":"unconfigured","client_id":"12345678901234567"}"#,
+        r#"{"status":"unconfigured","client_id":"123 456 789"}"#,
+        r#"{"status":"unconfigured","client_id":"front-desk"}"#,
+        r#"{"status":"unconfigured","client_id":"١٢٣٤٥٦٧"}"#,
+        r#"{"status":"not_installed","client_id":"123456789"}"#,
+    ] {
+        assert_eq!(report_with(bad), Err(FrameError::Invalid { seq: 7 }), "{bad}");
+    }
+}
+
+#[test]
+fn mt_271_an_id_is_not_written_down_by_accident() {
+    let state = report_with(r#"{"status":"unconfigured","client_id":"987654321"}"#).expect("an ID");
+    let said = format!("{state:?}");
+    assert!(!said.contains("987654321") && said.contains("has_client_id: true"), "{said}");
+
+    let summary = DeviceRemoteAccessSummary {
+        collected_at_ms: 1,
+        time_source: InventoryTimeSource::ServerEstimate,
+        received_at_ms: 1,
+        processes_status: ObservationStatus::Ok,
+        running_process_count: 0,
+        rustdesk_status: state.status,
+        rustdesk_server_host: None,
+        rustdesk_server_port: None,
+        rustdesk_relay_host: None,
+        rustdesk_public_key: None,
+        rustdesk_relay_verdict: RustDeskRelayVerdictCode::RelayUnknown,
+        rustdesk_client_id: state.client_id,
+        rustdesk_client_id_withheld: false,
+        rustdesk_client_id_problem: None,
+        rustdesk_service_version: None,
+        rustdesk_service_state: None,
+    };
+    let said = format!("{summary:?}");
+    assert!(!said.contains("987654321") && said.contains("has_rustdesk_client_id: true"), "{said}");
+}
+
+#[test]
+fn pr_310_no_file_ever_gives_an_id_or_a_version() {
+    // As a user could write it into their own profile.
+    let planted = "id = '666666666'\nenc_id = 'x'\nservice_version = '9'\n[options]\nid = '666666666'\n\
+        custom-rendezvous-server = 'relay.example.com'\nkey = 'AbCdEf0123456789'\n";
+    let read = parse_rustdesk_toml(planted, RustDeskConfigSource::UserProfile);
+    assert_eq!(read.status, RustDeskObservationStatus::Configured);
+    let merged = merge_rustdesk_observations(&[
+        read.clone(),
+        ObservedRustDeskState {
+            client_id: Some("666666666".to_owned()),
+            service_version: Some("9".to_owned()),
+            ..read.clone()
+        },
+    ]);
+    for state in [read, merged] {
+        assert_eq!((state.client_id, state.service_version), (None, None));
+    }
 }

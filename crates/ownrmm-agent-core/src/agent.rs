@@ -1724,6 +1724,30 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, online);
     }
 
+    /// Sends what is seen of remote access, when it is time (`PR-188`).
+    fn tick_remote_access(
+        &mut self,
+        driver: &mut dyn AgentDriver,
+        session: &mut dyn ChannelSession,
+        limits: &EffectiveLimits,
+        send_seq: &mut u64,
+        has_remote_access: bool,
+    ) -> Result<(), TransportError> {
+        let mono_now = driver.mono_clock().now_ms();
+        let mut ctx = RemoteAccessSessionCtx {
+            driver,
+            session,
+            limits,
+            send_seq,
+            time_estimator: &self.time_estimator,
+            has_remote_access,
+            poll_interval_ms: self.config.remote_access_poll_interval_ms,
+            change_check_interval_ms: self.config.remote_access_change_check_interval_ms,
+            ack_timeout_ms: self.config.remote_access_ack_timeout_ms,
+        };
+        self.remote_access_engine.on_session_tick(&mut ctx, mono_now)
+    }
+
     fn poll_inventory_offline(&mut self, driver: &mut dyn AgentDriver) {
         let enrolled_active = matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. });
         let inventory_enabled = enrolled_active && self.config.features.iter().any(|f| f == INVENTORY_FEATURE);
@@ -2326,6 +2350,18 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             return SessionOutcome::Ended(err.to_connection_ending());
         }
 
+        // What is seen of remote access goes out before the inventory: a PC that comes back would otherwise be judged by a
+        // RustDesk that is there and by a relay that was seen days ago (`AL-46`).
+        if let Err(err) = self.tick_remote_access(
+            driver,
+            opened.session.as_mut(),
+            &opened.effective_limits,
+            &mut send_seq,
+            has_remote_access,
+        ) {
+            return SessionOutcome::Ended(err.to_connection_ending());
+        }
+
         // Start initial post-enrollment full inventory collection or resume pending snapshots (`IN-9`, `P1.6f`).
         {
             let mut inv_ctx = InventorySessionCtx {
@@ -2549,21 +2585,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
             // Drive bounded running-process and RustDesk relay observation reporting when `remote-access.v1`
             // is negotiated (`PR-187` to `PR-190`, `AL-43`, `AL-44`).
-            {
-                let mut ra_ctx = RemoteAccessSessionCtx {
-                    driver,
-                    session: opened.session.as_mut(),
-                    limits: &opened.effective_limits,
-                    send_seq: &mut send_seq,
-                    time_estimator: &self.time_estimator,
-                    has_remote_access,
-                    poll_interval_ms: self.config.remote_access_poll_interval_ms,
-                    change_check_interval_ms: self.config.remote_access_change_check_interval_ms,
-                    ack_timeout_ms: self.config.remote_access_ack_timeout_ms,
-                };
-                if let Err(err) = self.remote_access_engine.on_session_tick(&mut ra_ctx, mono_now) {
-                    return SessionOutcome::Ended(err.to_connection_ending());
-                }
+            if let Err(err) = self.tick_remote_access(
+                driver,
+                opened.session.as_mut(),
+                &opened.effective_limits,
+                &mut send_seq,
+                has_remote_access,
+            ) {
+                return SessionOutcome::Ended(err.to_connection_ending());
             }
 
             // Backup results, while `backup.v1` is in force (`BK-16`, `BK-17`).

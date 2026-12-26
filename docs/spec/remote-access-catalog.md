@@ -88,5 +88,6 @@ Per RustDesk's official self-hosted client configuration documentation (verified
   - `[options]` `custom-rendezvous-server = '<host>[:<port>]'`
   - `[options]` `relay-server = '<host>[:<port>]'` (optional; when empty/absent, RustDesk uses `custom-rendezvous-server`'s host on port `21117` / `P + 1`)
   - `[options]` `key = '<server public key>'` (the `id_ed25519.pub` public key string; not a secret)
-- **Relevant client ID file (`RustDesk.toml`, reused in `P4.1a`):**
-  - Top-level `id = '<digits>'`
+- **`RustDesk.toml` is never opened (`PR-310`).** It has `enc_id` (the client ID, encrypted), `password`, `salt` and `key_pair` (the PC's private key), as files of the real product showed in the lab on 2026-12-26. Before that this list said `id = '<digits>'`.
+- **The client ID** comes from the program: `rustdesk.exe --get-id`, which the maker's deployment scripts use ([client deployment](https://rustdesk.com/docs/en/self-host/client-deployment/), read 2026-12-26).
+- **The Windows installer** (`rustdesk-<version>-x86_64.msi`) installs to `C:\Program Files\RustDesk` by default ([MSI](https://rustdesk.com/docs/en/client/windows/msi/), read 2026-12-26).

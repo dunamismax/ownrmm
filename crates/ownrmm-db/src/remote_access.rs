@@ -6,7 +6,7 @@ use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::{InventoryTimeSource, ObservationStatus};
 use ownrmm_proto::remote_access::{
     MAX_ALLOWED_REMOTE_ACCESS_PRODUCTS, ObservedProcesses, ObservedRustDeskState, RemoteAccessReport,
-    RustDeskConfigSource, RustDeskObservationStatus, RustDeskRelayConfig,
+    RustDeskConfigSource, RustDeskIdProblem, RustDeskObservationStatus, RustDeskRelayConfig, RustDeskServiceState,
 };
 
 use crate::authority::{Hold, Place};
@@ -331,6 +331,8 @@ impl TenantTx {
                       rustdesk_config_source,
                       rustdesk_client_id,
                       rustdesk_service_version,
+                      rustdesk_service_state,
+                      rustdesk_client_id_problem,
                       round(extract(epoch FROM collected_at) * 1000)::bigint AS "collected_at_ms!",
                       time_source,
                       round(extract(epoch FROM received_at) * 1000)::bigint AS "received_at_ms!"
@@ -373,8 +375,15 @@ impl TenantTx {
             relay_host: row.rustdesk_relay_host,
             public_key: row.rustdesk_public_key,
             config_source,
+            // A server from before `P4.1a` can have written an ID and left the problem (migration 0036).
+            client_id_problem: row
+                .rustdesk_client_id_problem
+                .as_deref()
+                .filter(|_| row.rustdesk_client_id.is_none())
+                .map(RustDeskIdProblem::read),
             client_id: row.rustdesk_client_id,
             service_version: row.rustdesk_service_version,
+            service_state: row.rustdesk_service_state.as_deref().map(RustDeskServiceState::read),
         };
         rustdesk.validate().map_err(|_| Error::new(ErrorKind::Invalid, "stored rustdesk observation is invalid"))?;
 
@@ -477,6 +486,8 @@ impl TenantTx {
         let rustdesk_config_source = input.report.rustdesk.config_source.map(RustDeskConfigSource::as_str);
         let rustdesk_client_id = input.report.rustdesk.client_id.as_deref();
         let rustdesk_service_version = input.report.rustdesk.service_version.as_deref();
+        let rustdesk_service_state = input.report.rustdesk.service_state.map(RustDeskServiceState::as_str);
+        let rustdesk_client_id_problem = input.report.rustdesk.client_id_problem.map(RustDeskIdProblem::as_str);
         let time_source = time_source_str(input.report.time_source);
 
         let persisted_id = if let Some(existing) = existing {
@@ -504,7 +515,9 @@ impl TenantTx {
                                + ($15::bigint % 86400000) * interval '1 millisecond'
                        ),
                        time_source = $16,
-                       received_at = 'epoch'::timestamptz + $17::bigint * interval '1 millisecond'
+                       received_at = 'epoch'::timestamptz + $17::bigint * interval '1 millisecond',
+                       rustdesk_service_state = $18,
+                       rustdesk_client_id_problem = $19
                    WHERE tenant_id = $1 AND device_id = $2"#,
                 self.tenant,
                 device_uuid,
@@ -523,6 +536,8 @@ impl TenantTx {
                 collected_at_ms,
                 time_source,
                 now,
+                rustdesk_service_state,
+                rustdesk_client_id_problem,
             )
             .execute(&mut *self.tx)
             .await?;
@@ -535,7 +550,8 @@ impl TenantTx {
                        rustdesk_status, rustdesk_server_host, rustdesk_server_port,
                        rustdesk_relay_host, rustdesk_public_key, rustdesk_config_source,
                        rustdesk_client_id, rustdesk_service_version,
-                       collected_at, time_source, received_at
+                       collected_at, time_source, received_at,
+                       rustdesk_service_state, rustdesk_client_id_problem
                    ) VALUES (
                        $1, $2, $3, $4, $5,
                        $6, $7,
@@ -549,7 +565,8 @@ impl TenantTx {
                                + ($16::bigint % 86400000) * interval '1 millisecond'
                        ),
                        $17,
-                       'epoch'::timestamptz + $18::bigint * interval '1 millisecond'
+                       'epoch'::timestamptz + $18::bigint * interval '1 millisecond',
+                       $19, $20
                    )"#,
                 row_uuid,
                 self.tenant,
@@ -569,6 +586,8 @@ impl TenantTx {
                 collected_at_ms,
                 time_source,
                 now,
+                rustdesk_service_state,
+                rustdesk_client_id_problem,
             )
             .execute(&mut *self.tx)
             .await?;

@@ -53,7 +53,8 @@ pub use crate::policy_report::{
     RegisteredAntivirus, UnlistedExclusionBucket, UnlistedExclusionEntry,
 };
 pub use crate::remote_access::{
-    RustDeskConfigSource, RustDeskObservationStatus, RustDeskRelayConfig, RustDeskRelayVerdictCode,
+    RustDeskConfigSource, RustDeskIdProblem, RustDeskObservationStatus, RustDeskRelayConfig, RustDeskRelayVerdictCode,
+    RustDeskServiceState,
 };
 pub use crate::uninstall::{
     DeviceUninstallRequestStatus, UninstallMechanism, UninstallRecordActorKind, UninstallSource,
@@ -1157,7 +1158,7 @@ pub struct UpdateTenantRemoteAccessPolicyRequest {
 }
 
 /// Latest bounded remote-access and RustDesk relay observation for one device (`MT-145.3`, `P2.6`, `P4.1a`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct DeviceRemoteAccessSummary {
     /// Endpoint collection timestamp (`PR-15`, `PR-188`).
@@ -1182,10 +1183,40 @@ pub struct DeviceRemoteAccessSummary {
     pub rustdesk_public_key: Option<String>,
     /// Flat deterministic verdict code from `AL-44` against the tenant's configured relay.
     pub rustdesk_relay_verdict: RustDeskRelayVerdictCode,
-    /// Optional canonical RustDesk client ID (`6..=16` ASCII digits, reserved for `P4.1a`).
+    /// The RustDesk ID of this PC (`6..=16` ASCII digits), or `null` if it is not known or withheld.
     pub rustdesk_client_id: Option<String>,
-    /// Optional RustDesk service version (`1..=64` B, reserved for `P4.1a`).
+    /// There is an ID, and this operator may not start a session, or nobody may any more (`MT-271`).
+    pub rustdesk_client_id_withheld: bool,
+    /// Why the PC could not say its ID, or `null` (`PR-312`).
+    pub rustdesk_client_id_problem: Option<RustDeskIdProblem>,
+    /// The version of the service's program, or `null` (`PR-311`).
     pub rustdesk_service_version: Option<String>,
+    /// What the service does, or `null` from an agent that does not say it (`PR-311`).
+    pub rustdesk_service_state: Option<RustDeskServiceState>,
+}
+
+/// The ID is said to be there and is not said (`MT-271`).
+impl std::fmt::Debug for DeviceRemoteAccessSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceRemoteAccessSummary")
+            .field("collected_at_ms", &self.collected_at_ms)
+            .field("time_source", &self.time_source)
+            .field("received_at_ms", &self.received_at_ms)
+            .field("processes_status", &self.processes_status)
+            .field("running_process_count", &self.running_process_count)
+            .field("rustdesk_status", &self.rustdesk_status)
+            .field("rustdesk_server_host", &self.rustdesk_server_host)
+            .field("rustdesk_server_port", &self.rustdesk_server_port)
+            .field("rustdesk_relay_host", &self.rustdesk_relay_host)
+            .field("rustdesk_public_key", &self.rustdesk_public_key)
+            .field("rustdesk_relay_verdict", &self.rustdesk_relay_verdict)
+            .field("has_rustdesk_client_id", &self.rustdesk_client_id.is_some())
+            .field("rustdesk_client_id_withheld", &self.rustdesk_client_id_withheld)
+            .field("rustdesk_client_id_problem", &self.rustdesk_client_id_problem)
+            .field("rustdesk_service_version", &self.rustdesk_service_version)
+            .field("rustdesk_service_state", &self.rustdesk_service_state)
+            .finish()
+    }
 }
 
 /// One tenant in a `super_admin`'s list of all tenants (`GET /api/v1/tenants`, MT-44, MT-102).
@@ -6488,6 +6519,8 @@ pub fn typescript() -> String {
         RustDeskObservationStatus::decl(&config),
         RustDeskConfigSource::decl(&config),
         RustDeskRelayVerdictCode::decl(&config),
+        RustDeskServiceState::decl(&config),
+        RustDeskIdProblem::decl(&config),
         RustDeskRelayConfig::decl(&config),
         RemoteAccessCatalogEntry::decl(&config),
         TenantRemoteAccessPolicyResponse::decl(&config),

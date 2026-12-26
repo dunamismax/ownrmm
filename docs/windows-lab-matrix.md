@@ -1424,3 +1424,33 @@ The button itself, pressed in Settings by UI automation, with the hold in place.
 **Not tried on real Windows:** a lying server, a second person (the attempt on Windows 11 failed, because no second one could sign in there; section 35 has one for a restart by policy), a restart that Windows itself has planned, and what section 35 names.
 
 **State of the machines.** They are back on their clean checkpoint and passed `check-clean`.
+
+## 38. An installed RustDesk (`P4.1a`, 2026-12-26)
+
+- **What ran.** RustDesk 1.5.5 for x64, byte for byte the maker's own file (SHA-256 `24102101…353888cd9`), served by the owner's site under a name that carries the owner's relay and its public key. The agent ran as a service with Defender on, a release build with `dev-ca`, at a real `ownrmm-server` with PostgreSQL 18 behind a TLS 1.3 proxy. The firewall first kept RustDesk from any network, and then let it reach the owner's relay and nothing else. No session was opened. The relay's name and key are in no file of this repository.
+- **Machines.** Windows 10 Pro 22H2, Windows 11 Pro 26H2 and Windows Server 2019, from their clean checkpoints.
+
+| Case | Rule | Machine | Result |
+| --- | --- | --- | --- |
+| The signature | `PR-312` | all | valid with a time stamp, by `Purslane` over DigiCert; nobody on the network is asked |
+| Opened by the signed-in user, then installed | `PR-310`, `AL-46` | 10, Server 2019 | `configured`, `trusted_match`, version `1.5.5.73`, an ID of nine digits; no alert |
+| Installed at once with `--silent-install` | `PR-312` | 10 | the service had no relay and tried the maker's public servers; `ambiguous`, never trusted |
+| A file without a relay in another user's profile | `PR-190` | 11 | `ambiguous`, although the service had the right relay; one alert, "could not be confirmed" |
+| The tenant names another key | `AL-46` | 10, Server 2019 | an alert, "does not use the tenant's relay", with RustDesk on the list of allowed products; resolved when the right key was back |
+| The service is stopped | `PR-311` | 10 | `stopped` at the next look; the ID stays |
+| The service is gone | `PR-312` | Server 2019 | `not_registered`, no ID, `no_service` |
+| `--get-id` as `LocalService`, `NetworkService`, `SYSTEM` | `PR-312` | 10, 11 | the same ID from all three; `NetworkService` wrote files of its own |
+| `--get-id` with the agent's rights: no privileges, low integrity | `PR-312` | all | the ID in 0.1 to 1.1 s; no file changed; the service's log got two lines |
+| A made-up ID in the service's file | `PR-312` | 11 | the answer was the made-up one, so it comes from that file |
+| An ordinary user has taken the name of the pipe | `PR-312` | 11 | without the check the program connected to them; with it nobody was asked |
+| The pipe is held open and RustDesk ends | `PR-312` | 11 | an ordinary user could take the name all the same, so the agent looks before and after |
+| Somebody else's program: too slow, too much, a child left behind, exit code 3 | `PR-312` | all | ended after 10 s, refused, ended with it, reported as 3 |
+| The agent's 13 files and the server's log | `PR-310`, `MT-271` | 10, 11 | neither the ID, nor the relay's name, nor its key in the agent's files; neither name nor key in the server's log |
+
+**How to repeat it.** The two tests that need `SYSTEM` are ignored by default: run the test program of the crate as `SYSTEM` with `OWNRMM_PROOF=1` and `os::windows::rustdesk_ask --include-ignored --test-threads=1`, on a PC with RustDesk installed.
+
+**Seen beside it.** The clean checkpoint of Windows 11 Pro has files of an earlier RustDesk in one user's profile. A test there begins with them.
+
+**Not tried:** ARM64, a RustDesk with a name as its ID, the maker's MSI, a PC that has never fetched the root of the signature's chain, and six hours of waiting.
+
+**State of the machines.** They are back on their clean checkpoint and passed `check-clean`.

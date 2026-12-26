@@ -3326,8 +3326,18 @@ key = 'WinTestKeyBase64Value0123456789+/='
     fs::create_dir(&toml_path).expect("create dir in place of file");
     assert_eq!(read_windows_rustdesk_config(root.path()), RustDeskFileRead::Unreadable);
 
+    // `PR-310`: `RustDesk.toml` lies beside it with the password and the private key. Here nobody else can open it, and the
+    // reader does not miss it.
+    fs::remove_dir(&toml_path).expect("remove dir");
+    fs::write(&toml_path, valid_toml).expect("write toml");
+    let keys = std::os::windows::fs::OpenOptionsExt::share_mode(fs::OpenOptions::new().write(true).create(true), 0)
+        .open(cfg_dir.join("RustDesk.toml"))
+        .expect("held alone");
+    assert!(matches!(read_windows_rustdesk_config(root.path()), RustDeskFileRead::Bytes(_)));
+    drop(keys);
+
     // 5. Live host RustDesk scan produces a valid observation, leaks zero handles, and opens zero ports.
-    let host_obs = collect_windows_rustdesk_state();
+    let host_obs = collect_windows_rustdesk_state(&Default::default(), 0);
     assert!(host_obs.validate().is_ok());
     let ports = process_listening_ports(current_pid()).expect("listening ports");
     assert!(ports.is_empty(), "PR-190 / TM-9: agent must never open listening ports");

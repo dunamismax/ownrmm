@@ -16,6 +16,8 @@ pub mod patch_parse;
 pub mod process_env;
 pub mod recovery_command;
 pub mod remote_access_parse;
+pub mod rustdesk_id;
+pub mod rustdesk_service;
 pub mod service_path;
 pub mod throttle;
 pub mod trust_local;

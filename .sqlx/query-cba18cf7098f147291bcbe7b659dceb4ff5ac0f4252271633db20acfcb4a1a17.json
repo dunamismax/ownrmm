@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id,\n                      device_id,\n                      report_id,\n                      sequence,\n                      processes_status,\n                      running_processes,\n                      rustdesk_status,\n                      rustdesk_server_host,\n                      rustdesk_server_port,\n                      rustdesk_relay_host,\n                      rustdesk_public_key,\n                      rustdesk_config_source,\n                      rustdesk_client_id,\n                      rustdesk_service_version,\n                      round(extract(epoch FROM collected_at) * 1000)::bigint AS \"collected_at_ms!\",\n                      time_source,\n                      round(extract(epoch FROM received_at) * 1000)::bigint AS \"received_at_ms!\"\n               FROM app.device_remote_access_observations\n               WHERE tenant_id = $1 AND device_id = $2",
+  "query": "SELECT id,\n                      device_id,\n                      report_id,\n                      sequence,\n                      processes_status,\n                      running_processes,\n                      rustdesk_status,\n                      rustdesk_server_host,\n                      rustdesk_server_port,\n                      rustdesk_relay_host,\n                      rustdesk_public_key,\n                      rustdesk_config_source,\n                      rustdesk_client_id,\n                      rustdesk_service_version,\n                      rustdesk_service_state,\n                      rustdesk_client_id_problem,\n                      round(extract(epoch FROM collected_at) * 1000)::bigint AS \"collected_at_ms!\",\n                      time_source,\n                      round(extract(epoch FROM received_at) * 1000)::bigint AS \"received_at_ms!\"\n               FROM app.device_remote_access_observations\n               WHERE tenant_id = $1 AND device_id = $2",
   "describe": {
     "columns": [
       {
@@ -159,12 +159,34 @@
       },
       {
         "ordinal": 14,
+        "name": "rustdesk_service_state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_remote_access_observations",
+            "name": "rustdesk_service_state"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "rustdesk_client_id_problem",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_remote_access_observations",
+            "name": "rustdesk_client_id_problem"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
         "name": "collected_at_ms!",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 15,
+        "ordinal": 17,
         "name": "time_source",
         "type_info": "Text",
         "origin": {
@@ -175,7 +197,7 @@
         }
       },
       {
-        "ordinal": 16,
+        "ordinal": 18,
         "name": "received_at_ms!",
         "type_info": "Int8",
         "origin": "Expression"
@@ -202,10 +224,12 @@
       true,
       true,
       true,
+      true,
+      true,
       null,
       false,
       null
     ]
   },
-  "hash": "a8d1a1ccb6838e0834c013026e9177d8bc3a8b993b7a6821032a750bb71a53f4"
+  "hash": "cba18cf7098f147291bcbe7b659dceb4ff5ac0f4252271633db20acfcb4a1a17"
 }

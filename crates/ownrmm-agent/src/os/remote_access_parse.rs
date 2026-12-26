@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ownrmm_agent_core::remote_access::normalize_running_processes;
@@ -28,7 +29,7 @@ pub const MAX_RUSTDESK_USER_PROFILES: usize = 256;
 
 /// Bounded, security-checked result of attempting to read one `RustDesk2.toml` file without following
 /// symlinks or NTFS reparse points (`PR-190.5`, `TM-39`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RustDeskFileRead {
     /// Target file or one of its intermediate directories does not exist.
     NotFound,
@@ -42,58 +43,37 @@ pub enum RustDeskFileRead {
     Unavailable,
 }
 
+/// How much was read, and never what: the file can hold a PIN and options that nobody asked for (`PR-310`).
+impl fmt::Debug for RustDeskFileRead {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("NotFound"),
+            Self::Bytes(bytes) => write!(f, "Bytes({})", bytes.len()),
+            Self::TooLarge => f.write_str("TooLarge"),
+            Self::Unreadable => f.write_str("Unreadable"),
+            Self::Unavailable => f.write_str("Unavailable"),
+        }
+    }
+}
+
 /// Converts a bounded [`RustDeskFileRead`] from `source` into an [`ObservedRustDeskState`] by feeding
 /// valid UTF-8 bytes directly into [`parse_rustdesk_toml`] (`PR-190.5`).
 #[must_use]
 pub fn interpret_rustdesk_file(source: RustDeskConfigSource, read: RustDeskFileRead) -> ObservedRustDeskState {
     match read {
         RustDeskFileRead::NotFound => ObservedRustDeskState::not_installed(),
-        RustDeskFileRead::TooLarge => ObservedRustDeskState {
-            status: RustDeskObservationStatus::ParseError,
-            server_host: None,
-            server_port: None,
-            relay_host: None,
-            public_key: None,
-            config_source: Some(source),
-            client_id: None,
-            service_version: None,
-        },
-        RustDeskFileRead::Unreadable => ObservedRustDeskState {
-            status: RustDeskObservationStatus::Unreadable,
-            server_host: None,
-            server_port: None,
-            relay_host: None,
-            public_key: None,
-            config_source: Some(source),
-            client_id: None,
-            service_version: None,
-        },
+        RustDeskFileRead::TooLarge => ObservedRustDeskState::bare(RustDeskObservationStatus::ParseError, Some(source)),
+        RustDeskFileRead::Unreadable => {
+            ObservedRustDeskState::bare(RustDeskObservationStatus::Unreadable, Some(source))
+        }
         RustDeskFileRead::Unavailable => ObservedRustDeskState::unavailable(),
         RustDeskFileRead::Bytes(bytes) => {
             if bytes.len() > RUSTDESK_TOML_MAX_BYTES {
-                return ObservedRustDeskState {
-                    status: RustDeskObservationStatus::ParseError,
-                    server_host: None,
-                    server_port: None,
-                    relay_host: None,
-                    public_key: None,
-                    config_source: Some(source),
-                    client_id: None,
-                    service_version: None,
-                };
+                return ObservedRustDeskState::bare(RustDeskObservationStatus::ParseError, Some(source));
             }
             match std::str::from_utf8(&bytes) {
                 Ok(text) => parse_rustdesk_toml(text, source),
-                Err(_) => ObservedRustDeskState {
-                    status: RustDeskObservationStatus::ParseError,
-                    server_host: None,
-                    server_port: None,
-                    relay_host: None,
-                    public_key: None,
-                    config_source: Some(source),
-                    client_id: None,
-                    service_version: None,
-                },
+                Err(_) => ObservedRustDeskState::bare(RustDeskObservationStatus::ParseError, Some(source)),
             }
         }
     }
@@ -137,15 +117,20 @@ mod tests {
     use std::io::{self, Read};
     use std::path::{Path, PathBuf};
 
-    use ownrmm_proto::inventory::ObservationStatus;
+    use ownrmm_proto::channel::{AgentFrame, Framed};
+    use ownrmm_proto::encoding::Id;
+    use ownrmm_proto::inventory::{InventoryTimeSource, ObservationStatus};
+    use ownrmm_proto::limits::EffectiveLimits;
     use ownrmm_proto::remote_access::{
-        MAX_RUNNING_PROCESS_EXECUTABLES, RUSTDESK_TOML_MAX_BYTES, RustDeskConfigSource, RustDeskObservationStatus,
+        MAX_RUNNING_PROCESS_EXECUTABLES, RUSTDESK_TOML_MAX_BYTES, RemoteAccessReport, RustDeskConfigSource,
+        RustDeskObservationStatus, RustDeskServiceState,
     };
 
     use super::{
         RUSTDESK_CONFIG_DIR_SEGMENTS, RUSTDESK_CONFIG_FILE_NAME, RustDeskFileRead, collect_rustdesk_from_candidates,
         interpret_rustdesk_file, normalize_os_running_processes,
     };
+    use crate::os::rustdesk_service::{RustDeskService, with_service};
 
     const VALID_TOML_A: &str = "\
 rendezvous_server = 'relay.example.invalid:21116'
@@ -160,6 +145,62 @@ key = 'ValidKeyBase64Value0123456789+/='
 custom-rendezvous-server = 'attacker.example.invalid:21116'
 key = 'OtherKeyBase64Value0123456789+/='
 ";
+
+    /// Every place in the file where RustDesk or an administrator could have put a secret, each with the word SECRET.
+    const TOML_WITH_SECRETS: &str = "\
+rendezvous_server = 'relay.example.invalid:21116'
+nat_type = 1
+serial = 0
+unlock_pin = 'SECRET-pin'
+password = 'SECRET-password' # SECRET-comment
+enc_id = 'SECRET-id'
+key_pair = [[1, 2], [3, 4]]
+[options]
+custom-rendezvous-server = 'relay.example.invalid'
+key = 'ValidKeyBase64Value0123456789+/='
+api-server = 'https://user:SECRET-login@api.example.invalid'
+default-connect-password = 'SECRET-default'
+preset-user-name = 'SECRET-user'
+[SECRET-section]
+password = 'SECRET-other'
+";
+
+    #[test]
+    fn pr_310_no_secret_in_the_file_reaches_a_report_or_debug() {
+        // Whole, cut off anywhere, or with one of the values that are read made to hold a secret.
+        let mut texts = vec![TOML_WITH_SECRETS.to_owned()];
+        texts.extend((0..TOML_WITH_SECRETS.len()).map(|end| TOML_WITH_SECRETS[..end].to_owned()));
+        for value in ["'relay.example.invalid'", "'relay.example.invalid:21116'", "'ValidKeyBase64Value0123456789+/='"]
+        {
+            for secret in ["'user:SECRET@relay.example.invalid'", "'SECRET pass'", "'SECRET", "SECRET", "'x' SECRET"] {
+                texts.push(TOML_WITH_SECRETS.replace(value, secret));
+            }
+        }
+        let mut configured = 0;
+        for text in texts {
+            let read = RustDeskFileRead::Bytes(text.clone().into_bytes());
+            assert_eq!(format!("{read:?}"), format!("Bytes({})", text.len()));
+            let state = interpret_rustdesk_file(RustDeskConfigSource::LocalService, read);
+            configured += usize::from(state.status == RustDeskObservationStatus::Configured);
+            let state = with_service(state, &RustDeskService::only(RustDeskServiceState::Running), None);
+            let report = RemoteAccessReport {
+                report_id: Id::from_bytes([7; 16]),
+                sequence: 1,
+                collected_at_ms: 1,
+                time_source: InventoryTimeSource::ServerEstimate,
+                processes: normalize_os_running_processes(ObservationStatus::Ok, ["rustdesk.exe"]),
+                rustdesk: state,
+            };
+            assert!(report.validate().is_ok());
+            let frame = AgentFrame::RemoteAccessReport(Box::new(report));
+            let sent =
+                Framed { seq: 1, re: None, frame: frame.clone() }.encode(&EffectiveLimits::BUILT_IN).expect("encodes");
+            for shown in [String::from_utf8(sent).expect("text"), format!("{frame:?}")] {
+                assert!(!shown.contains("SECRET"), "{shown}");
+            }
+        }
+        assert!(configured > 1, "the whole file is one that counts");
+    }
 
     /// Portable symlink-refusing, bounded reader for unit-testing multi-file RustDesk collection on any OS.
     fn read_portable_profile(profile_root: &Path) -> RustDeskFileRead {

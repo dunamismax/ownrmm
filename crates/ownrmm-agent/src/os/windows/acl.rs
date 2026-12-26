@@ -149,6 +149,9 @@ pub enum AclPolicy {
     /// owner must be `SYSTEM`, `Administrators`, or `TrustedInstaller`; DACL may inherit from `System32`
     /// (`SE_DACL_PROTECTED` not required); no non-admin principal may have any write/modify access (`PR-138`, `TM-49`).
     SystemBinary,
+    /// Another maker's program that the agent starts, and everything in its folder (`PR-312`): like [`Self::SystemBinary`], and
+    /// an entry of a kind that is neither a plain grant nor a plain denial is refused.
+    InstalledProgram,
     /// Agent program binary and program directory: protected DACL, owner `SYSTEM` or `Administrators`,
     /// no non-admin write/modify access (standard users may have read/execute).
     ProgramBinary,
@@ -511,7 +514,13 @@ pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), Cu
 
     // Check `SE_DACL_PROTECTED` on all OwnRMM-owned policies (system ancestors and built-in OS binaries
     // under `C:\Windows\System32` inherit from their OS parents and need not set `SE_DACL_PROTECTED`).
-    if !matches!(policy, AclPolicy::AncestorDirectory | AclPolicy::SharedOsRootAncestor | AclPolicy::SystemBinary) {
+    if !matches!(
+        policy,
+        AclPolicy::AncestorDirectory
+            | AclPolicy::SharedOsRootAncestor
+            | AclPolicy::SystemBinary
+            | AclPolicy::InstalledProgram
+    ) {
         let mut control: u16 = 0;
         let mut revision: u32 = 0;
         // SAFETY: `sd_guard.as_ptr()` is a valid security descriptor.
@@ -530,7 +539,10 @@ pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), Cu
 
     // Verify owner SID.
     let owner_ok = match policy {
-        AclPolicy::SharedOsRootAncestor | AclPolicy::AncestorDirectory | AclPolicy::SystemBinary => {
+        AclPolicy::SharedOsRootAncestor
+        | AclPolicy::AncestorDirectory
+        | AclPolicy::SystemBinary
+        | AclPolicy::InstalledProgram => {
             system_sid.equals(owner_sid) || admins_sid.equals(owner_sid) || trusted_installer_sid.equals(owner_sid)
         }
         AclPolicy::ProgramBinary | AclPolicy::ProtectedState => {
@@ -594,7 +606,10 @@ pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), Cu
         if is_inherit_only
             && matches!(
                 policy,
-                AclPolicy::SharedOsRootAncestor | AclPolicy::AncestorDirectory | AclPolicy::SystemBinary
+                AclPolicy::SharedOsRootAncestor
+                    | AclPolicy::AncestorDirectory
+                    | AclPolicy::SystemBinary
+                    | AclPolicy::InstalledProgram
             )
         {
             continue;
@@ -615,7 +630,7 @@ pub fn verify_handle_custody(handle: HANDLE, policy: AclPolicy) -> Result<(), Cu
                     return Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed));
                 }
             }
-            AclPolicy::AncestorDirectory | AclPolicy::SystemBinary => {
+            AclPolicy::AncestorDirectory | AclPolicy::SystemBinary | AclPolicy::InstalledProgram => {
                 if !(is_system || is_admins || is_trusted_installer) && (mask & WRITE_OR_MODIFY_MASK) != 0 {
                     return Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed));
                 }
