@@ -23,7 +23,7 @@ use ownrmm_proto::uninstall::{
 use serde_json::{Value as Json, json};
 
 use super::authenticator::Authenticator;
-use super::channel::{ClientWsEvent, TestWsClient, enroll_device, sample_hello};
+use super::channel::{ClientWsEvent, Flood, TestWsClient, enroll_device, sample_hello};
 use super::client::PATIENCE;
 use super::factors::{register_passkey, replace_totp};
 use super::signing::list_file;
@@ -1937,6 +1937,92 @@ fn mt_162_turning_technicians_terminals_on_asks_for_proof_and_is_recorded() {
         assert_eq!(stage.call("POST", &archive, &mine, &json!({})).await, 200);
         assert_eq!(stage.call("PUT", &path, &mine, &off).await, 409);
         assert_eq!(stage.call("PUT", &path, &admin, &off).await, 404);
+        stage.over().await;
+    });
+}
+
+/// RT-48: the page hears why it ended, also when it was still sending and had not read everything. A socket that is dropped with
+/// unread bytes in it resets the connection, and what the server had not delivered by then is lost with it, the last word too.
+/// Linux does that and macOS does not, so these prove nothing on a Mac.
+#[test]
+fn rt_48_a_page_that_is_still_sending_hears_ended() {
+    a_page_that_is_still_sending_hears(1000);
+}
+
+#[test]
+fn rt_48_a_page_that_is_still_sending_hears_of_a_sign_out() {
+    a_page_that_is_still_sending_hears(4401);
+}
+
+#[test]
+fn rt_48_a_page_that_is_still_sending_hears_that_it_is_not_allowed() {
+    a_page_that_is_still_sending_hears(4403);
+}
+
+fn a_page_that_is_still_sending_hears(code: u16) {
+    let bounds =
+        Bounds { terminal_client_frames_per_second: 10_000_000, terminal_client_frames_burst: 10_000_000, ..bounds() };
+    on_a_stage(bounds, |mut stage| async move {
+        let mine = stage.world.session(&stage.admin).await;
+        let address = stage.world.server.running.operator;
+        let path = stage.path();
+        let mut page = Page(TestWsClient::connect_operator_taking(Some(4_096), address, CLIENT, &path, &mine).await);
+        assert!(page.says(json!({ "type": "open", "shell": "cmd", "cols": 80, "rows": 25 })).await);
+        let terminal = stage.pc.opens().await;
+        assert_eq!(page.hears().await.expect("opened")["type"], "opened");
+
+        // Most of this waits with the server's system, because the page does not read.
+        let hand = stage.world.state().0.terminals.hand(&terminal).expect("it is on the connection");
+        for piece in 0..3 {
+            stage.pc.prints(&terminal, piece * 16_384, &[b'x'; 16_384]).await;
+        }
+        until("it is passed on", || hand.given().0 == 3 * 16_384).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut flood = Flood::of(0x1, br#"{"type":"ack","received":0}"#);
+        let ends = async {
+            let reason = match code {
+                1000 => {
+                    stage.pc.closes(&terminal, TerminalEnd::Exited, true).await;
+                    "exited"
+                }
+                4401 => {
+                    assert_eq!(stage.call("DELETE", "/api/v1/session", &mine, &Json::Null).await, 204);
+                    "signed_out"
+                }
+                _ => {
+                    let path = format!("/api/v1/tenants/{}/devices/{}/revoke", stage.tenant, stage.device);
+                    assert_eq!(stage.call("POST", &path, &stage.cookie.clone(), &json!({})).await, 200);
+                    "device_revoked"
+                }
+            };
+            if code == 4401 {
+                // The agent ends the shell and says so.
+                assert!(stage.pc.typed_until_closed(&terminal).await.1);
+                stage.pc.closes(&terminal, TerminalEnd::Closed, true).await;
+            }
+            // Neither the record nor the places wait for the page, which has not read a byte yet.
+            stage.is_recorded(&terminal, reason).await;
+            until("its name is gone", || stage.world.state().0.terminals.names().is_empty()).await;
+        };
+        let pours = async {
+            loop {
+                page.0.pours(&mut flood);
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            () = ends => {}
+            () = pours => unreachable!("it has no end"),
+        }
+        let mut has_ended = false;
+        let end = loop {
+            page.0.pours(&mut flood);
+            match page.hears().await {
+                Ok(frame) => has_ended |= frame["type"] == "ended",
+                Err(end) => break end,
+            }
+        };
+        assert_eq!((end, has_ended), (Some(code), code == 1000));
         stage.over().await;
     });
 }

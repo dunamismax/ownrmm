@@ -66,6 +66,21 @@ pub(super) struct TestWsClient {
     mask_seed: u32,
 }
 
+/// The same frame again and again, faster than anybody reads it: bytes of its sender are unread at whatever moment the server
+/// ends the connection.
+pub(super) struct Flood {
+    frames: Vec<u8>,
+    at: usize,
+}
+
+impl Flood {
+    pub(super) fn of(opcode: u8, payload: &[u8]) -> Self {
+        let mut frame = vec![0x80 | opcode, 0x80 | u8::try_from(payload.len()).expect("a short one"), 0, 0, 0, 0];
+        frame.extend_from_slice(payload);
+        Self { frames: frame.repeat(500), at: 0 }
+    }
+}
+
 impl TestWsClient {
     async fn upgrade_raw(
         addr: SocketAddr,
@@ -148,8 +163,25 @@ impl TestWsClient {
         origin: Option<&str>,
         extra_headers: &[(&str, &str)],
     ) -> (Reply, Self) {
+        Self::upgrade_operator_taking(None, addr, from, path, cookie, origin, extra_headers).await
+    }
+
+    async fn upgrade_operator_taking(
+        takes: Option<u32>,
+        addr: SocketAddr,
+        from: &str,
+        path: &str,
+        cookie: Option<&str>,
+        origin: Option<&str>,
+        extra_headers: &[(&str, &str)],
+    ) -> (Reply, Self) {
+        // A small place for what arrives: a peer that does not read leaves the rest with the server, as a slow network does.
+        let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+        if let Some(bytes) = takes {
+            socket.set_recv_buffer_size(bytes).expect("a size");
+        }
         let mut stream =
-            tokio::time::timeout(PATIENCE, TcpStream::connect(addr)).await.expect("connect in time").expect("connect");
+            tokio::time::timeout(PATIENCE, socket.connect(addr)).await.expect("connect in time").expect("connect");
         let _ = stream.set_nodelay(true);
         let host = ORIGIN.strip_prefix("https://").unwrap_or(ORIGIN);
         let mut req = format!(
@@ -199,7 +231,19 @@ impl TestWsClient {
     }
 
     pub(super) async fn connect_operator(addr: SocketAddr, from: &str, path: &str, cookie: &str) -> Self {
-        let (reply, client) = Self::upgrade_operator(
+        Self::connect_operator_taking(None, addr, from, path, cookie).await
+    }
+
+    /// With a place for only `takes` bytes that it has not read.
+    pub(super) async fn connect_operator_taking(
+        takes: Option<u32>,
+        addr: SocketAddr,
+        from: &str,
+        path: &str,
+        cookie: &str,
+    ) -> Self {
+        let (reply, client) = Self::upgrade_operator_taking(
+            takes,
             addr,
             from,
             path,
@@ -220,6 +264,13 @@ impl TestWsClient {
         assert_eq!(reply.header("sec-websocket-extensions"), None, "no extensions");
         assert_baseline_headers(&reply);
         client
+    }
+
+    /// Sends as much of the flood as the connection takes now, and does not wait. Nothing else may be sent after it.
+    pub(super) fn pours(&self, flood: &mut Flood) {
+        while let Ok(written) = self.stream.try_write(&flood.frames[flood.at..]) {
+            flood.at = (flood.at + written) % flood.frames.len();
+        }
     }
 
     fn next_mask(&mut self) -> [u8; 4] {

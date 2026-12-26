@@ -963,6 +963,11 @@ async fn send_pong_raced(
     }
 }
 
+/// How long a connection of the console's is read after its Close frame, for the page's answer. What still comes is thrown away.
+/// A socket that is dropped with unread bytes in it, or that gets some afterwards, is reset by the system, and what the page had
+/// not been given by then is lost with it, the last word too (`ServerWs::finish_close`).
+pub(crate) const HEARS_THE_CLOSE: Duration = Duration::from_secs(2);
+
 async fn close_quietly(ws: &mut ServerWs<Stream>, code: u16, reason: &str, timeout: Duration) {
     let close_timeout = timeout.min(Duration::from_secs(2));
     let _ = ws.send_close(code, reason, close_timeout).await;
@@ -1091,15 +1096,26 @@ async fn run_job_output_stream(
     pending: Pending,
     stream: Stream,
     registered: RegisteredStream,
+    ctx: StreamCtx,
+) {
+    let mut ws =
+        ServerWs::new(stream, state.bounds.operator_stream_max_client_frame_bytes, OPERATOR_STREAM_MAX_SEND_BYTES);
+    ws.set_reject_client_data(true);
+    stream_job_output(&state, pending, &mut ws, registered, ctx).await;
+    // Its place is free by now. Only the socket is kept, so that the page hears why.
+    ws.finish_close(HEARS_THE_CLOSE).await;
+}
+
+async fn stream_job_output(
+    state: &Arc<Shared>,
+    pending: Pending,
+    ws: &mut ServerWs<Stream>,
+    registered: RegisteredStream,
     mut ctx: StreamCtx,
 ) {
     // Keep the RAII guard alive across the entire stream task so slots release on every exit path.
     let RegisteredStream { guard: _guard, rev_rx, queue, wake } = registered;
     let write_timeout = state.bounds.operator_stream_write_timeout;
-
-    let mut ws =
-        ServerWs::new(stream, state.bounds.operator_stream_max_client_frame_bytes, OPERATOR_STREAM_MAX_SEND_BYTES);
-    ws.set_reject_client_data(true);
 
     #[cfg(test)]
     {
@@ -1114,30 +1130,30 @@ async fn run_job_output_stream(
     // nor lost authority before calling `Pending::established()` or sending any frame.
     if let Some(reason) = revocation_of(&rev_rx) {
         let (code, text) = reason.close_code_and_reason();
-        close_quietly(&mut ws, code, text, write_timeout).await;
+        close_quietly(ws, code, text, write_timeout).await;
         return;
     }
     if pending.is_closing() {
-        close_quietly(&mut ws, stream_close::GOING_AWAY, "going_away", write_timeout).await;
+        close_quietly(ws, stream_close::GOING_AWAY, "going_away", write_timeout).await;
         return;
     }
 
     // Perform initial authority recheck before marking established (freeing Stage::Upgrade).
-    match recheck_snapshot(&state, &mut ctx, None).await {
+    match recheck_snapshot(state, &mut ctx, None).await {
         SnapshotOutcome::Authorized { .. } => {}
         SnapshotOutcome::Revoked(reason) => {
             let (code, text) = reason.close_code_and_reason();
-            close_quietly(&mut ws, code, text, write_timeout).await;
+            close_quietly(ws, code, text, write_timeout).await;
             return;
         }
         SnapshotOutcome::DbError => {
-            close_quietly(&mut ws, stream_close::GOING_AWAY, "database_unavailable", write_timeout).await;
+            close_quietly(ws, stream_close::GOING_AWAY, "database_unavailable", write_timeout).await;
             return;
         }
     }
     if let Some(reason) = revocation_of(&rev_rx) {
         let (code, text) = reason.close_code_and_reason();
-        close_quietly(&mut ws, code, text, write_timeout).await;
+        close_quietly(ws, code, text, write_timeout).await;
         return;
     }
     pending.established();
@@ -1153,12 +1169,12 @@ async fn run_job_output_stream(
 
     // Initial catch-up from PostgreSQL: emits `piece* -> end -> Close 1000` for an already-final job
     // (omitting `caught_up`), or `piece* -> caught_up` for an active job.
-    let Ok(Some(initial_job)) = drain_stored_and_maybe_end(&state, &mut ctx, &mut ws, &rev_rx, &pending).await else {
+    let Ok(Some(initial_job)) = drain_stored_and_maybe_end(state, &mut ctx, ws, &rev_rx, &pending).await else {
         return;
     };
     let caught_up =
         JobOutputStreamFrame::CaughtUp { next_offset: ctx.cursor_offset, state: map_job_state(initial_job.state) };
-    if write_stream_frame(&state, &mut ctx, &mut ws, &caught_up, &rev_rx, &pending).await.is_err() {
+    if write_stream_frame(state, &mut ctx, ws, &caught_up, &rev_rx, &pending).await.is_err() {
         return;
     }
 
@@ -1177,11 +1193,11 @@ async fn run_job_output_stream(
     loop {
         if let Some(reason) = revocation_of(&rev_rx) {
             let (code, text) = reason.close_code_and_reason();
-            close_quietly(&mut ws, code, text, write_timeout).await;
+            close_quietly(ws, code, text, write_timeout).await;
             return;
         }
         if pending.is_closing() {
-            close_quietly(&mut ws, stream_close::GOING_AWAY, "going_away", write_timeout).await;
+            close_quietly(ws, stream_close::GOING_AWAY, "going_away", write_timeout).await;
             return;
         }
 
@@ -1192,7 +1208,7 @@ async fn run_job_output_stream(
         };
 
         if !has_work {
-            let delay = next_recheck_delay(&state, &ctx);
+            let delay = next_recheck_delay(state, &ctx);
             let sleep = tokio::time::sleep(delay);
             tokio::pin!(sleep);
 
@@ -1228,29 +1244,28 @@ async fn run_job_output_stream(
             match event {
                 Event::Revoked(reason) => {
                     let (code, text) = reason.close_code_and_reason();
-                    close_quietly(&mut ws, code, text, write_timeout).await;
+                    close_quietly(ws, code, text, write_timeout).await;
                     return;
                 }
                 Event::Closing => {
-                    close_quietly(&mut ws, stream_close::GOING_AWAY, "going_away", write_timeout).await;
+                    close_quietly(ws, stream_close::GOING_AWAY, "going_away", write_timeout).await;
                     return;
                 }
                 Event::Recheck => {
-                    match recheck_snapshot(&state, &mut ctx, None).await {
+                    match recheck_snapshot(state, &mut ctx, None).await {
                         SnapshotOutcome::Authorized { job, .. } => {
                             if job.state.is_final() {
-                                let _ = drain_stored_and_maybe_end(&state, &mut ctx, &mut ws, &rev_rx, &pending).await;
+                                let _ = drain_stored_and_maybe_end(state, &mut ctx, ws, &rev_rx, &pending).await;
                                 return;
                             }
                         }
                         SnapshotOutcome::Revoked(reason) => {
                             let (code, text) = reason.close_code_and_reason();
-                            close_quietly(&mut ws, code, text, write_timeout).await;
+                            close_quietly(ws, code, text, write_timeout).await;
                             return;
                         }
                         SnapshotOutcome::DbError => {
-                            close_quietly(&mut ws, stream_close::GOING_AWAY, "database_unavailable", write_timeout)
-                                .await;
+                            close_quietly(ws, stream_close::GOING_AWAY, "database_unavailable", write_timeout).await;
                             return;
                         }
                     }
@@ -1259,13 +1274,13 @@ async fn run_job_output_stream(
                 Event::Client(Ok(WsEvent::Ping(payload))) => {
                     let now_mono = state.clock.monotonic_ms();
                     if !consume_control_budget(&mut control_window, max_controls, now_mono) {
-                        close_quietly(&mut ws, stream_close::RATE_LIMITED, "rate_limited", write_timeout).await;
+                        close_quietly(ws, stream_close::RATE_LIMITED, "rate_limited", write_timeout).await;
                         return;
                     }
-                    match send_pong_raced(&mut ws, &payload, write_timeout, &rev_rx, &pending).await {
+                    match send_pong_raced(ws, &payload, write_timeout, &rev_rx, &pending).await {
                         SendOutcome::Sent => {}
                         SendOutcome::CloseBeforeWrite(code, text) => {
-                            close_quietly(&mut ws, code, text, write_timeout).await;
+                            close_quietly(ws, code, text, write_timeout).await;
                             return;
                         }
                         SendOutcome::AbortMidWrite => return,
@@ -1275,26 +1290,26 @@ async fn run_job_output_stream(
                 Event::Client(Ok(WsEvent::Pong(_))) => {
                     let now_mono = state.clock.monotonic_ms();
                     if !consume_control_budget(&mut control_window, max_controls, now_mono) {
-                        close_quietly(&mut ws, stream_close::RATE_LIMITED, "rate_limited", write_timeout).await;
+                        close_quietly(ws, stream_close::RATE_LIMITED, "rate_limited", write_timeout).await;
                         return;
                     }
                     continue;
                 }
                 Event::Client(Ok(WsEvent::Closed { code, .. })) => {
                     let reply = code.unwrap_or(stream_close::NORMAL);
-                    close_quietly(&mut ws, reply, "", write_timeout).await;
+                    close_quietly(ws, reply, "", write_timeout).await;
                     return;
                 }
                 Event::Client(Ok(WsEvent::Text(_))) => {
-                    close_quietly(&mut ws, stream_close::PROTOCOL_ERROR, "read_only_stream", write_timeout).await;
+                    close_quietly(ws, stream_close::PROTOCOL_ERROR, "read_only_stream", write_timeout).await;
                     return;
                 }
                 Event::Client(Err(WsError::MessageTooLarge)) => {
-                    close_quietly(&mut ws, stream_close::MESSAGE_TOO_LARGE, "message_too_large", write_timeout).await;
+                    close_quietly(ws, stream_close::MESSAGE_TOO_LARGE, "message_too_large", write_timeout).await;
                     return;
                 }
                 Event::Client(Err(WsError::BinaryNotAllowed | WsError::ProtocolError | WsError::InvalidUtf8)) => {
-                    close_quietly(&mut ws, stream_close::PROTOCOL_ERROR, "protocol_error", write_timeout).await;
+                    close_quietly(ws, stream_close::PROTOCOL_ERROR, "protocol_error", write_timeout).await;
                     return;
                 }
                 Event::Client(Err(WsError::UnexpectedEof | WsError::Io(_) | WsError::WriteTimeout)) => {
@@ -1325,23 +1340,23 @@ async fn run_job_output_stream(
         if was_lagged {
             // Re-verify authority before emitting `lagged` so a revoked subscriber receives `4401`/`4403`,
             // not a spurious `lagged` frame.
-            match recheck_snapshot(&state, &mut ctx, None).await {
+            match recheck_snapshot(state, &mut ctx, None).await {
                 SnapshotOutcome::Authorized { .. } => {}
                 SnapshotOutcome::Revoked(reason) => {
                     let (code, text) = reason.close_code_and_reason();
-                    close_quietly(&mut ws, code, text, write_timeout).await;
+                    close_quietly(ws, code, text, write_timeout).await;
                     return;
                 }
                 SnapshotOutcome::DbError => {
-                    close_quietly(&mut ws, stream_close::GOING_AWAY, "database_unavailable", write_timeout).await;
+                    close_quietly(ws, stream_close::GOING_AWAY, "database_unavailable", write_timeout).await;
                     return;
                 }
             }
             let lagged_frame = JobOutputStreamFrame::Lagged { next_offset: ctx.cursor_offset };
-            if write_stream_frame(&state, &mut ctx, &mut ws, &lagged_frame, &rev_rx, &pending).await.is_err() {
+            if write_stream_frame(state, &mut ctx, ws, &lagged_frame, &rev_rx, &pending).await.is_err() {
                 return;
             }
-            match drain_stored_and_maybe_end(&state, &mut ctx, &mut ws, &rev_rx, &pending).await {
+            match drain_stored_and_maybe_end(state, &mut ctx, ws, &rev_rx, &pending).await {
                 Ok(Some(_)) => {}
                 Ok(None) | Err(()) => return,
             }
@@ -1349,7 +1364,7 @@ async fn run_job_output_stream(
         }
 
         for live in pieces {
-            if ensure_live_before_write(&state, &mut ctx, &mut ws, &rev_rx, &pending).await.is_err() {
+            if ensure_live_before_write(state, &mut ctx, ws, &rev_rx, &pending).await.is_err() {
                 return;
             }
 
@@ -1361,20 +1376,20 @@ async fn run_job_output_stream(
             }
             if live.piece.offset_bytes > ctx.cursor_offset {
                 // Gap beyond cursor (initial race or mid-chunk `?from_offset`): catch up cleanly from DB.
-                match drain_stored_and_maybe_end(&state, &mut ctx, &mut ws, &rev_rx, &pending).await {
+                match drain_stored_and_maybe_end(state, &mut ctx, ws, &rev_rx, &pending).await {
                     Ok(Some(_)) => continue,
                     Ok(None) | Err(()) => return,
                 }
             }
             let frame = JobOutputStreamFrame::Piece(live.piece.clone());
-            if write_stream_frame(&state, &mut ctx, &mut ws, &frame, &rev_rx, &pending).await.is_err() {
+            if write_stream_frame(state, &mut ctx, ws, &frame, &rev_rx, &pending).await.is_err() {
                 return;
             }
             ctx.cursor_offset = live.piece.offset_bytes.saturating_add(live.byte_len);
         }
 
         if refresh_needed {
-            match drain_stored_and_maybe_end(&state, &mut ctx, &mut ws, &rev_rx, &pending).await {
+            match drain_stored_and_maybe_end(state, &mut ctx, ws, &rev_rx, &pending).await {
                 Ok(Some(_)) => {}
                 Ok(None) | Err(()) => return,
             }

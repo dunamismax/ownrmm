@@ -24,7 +24,7 @@ use ownrmm_proto::sign::SigningKey;
 use serde_json::json as sjson;
 use tokio::sync::Notify;
 
-use super::channel::{ClientWsEvent, TestWsClient, enroll_device, sample_hello};
+use super::channel::{ClientWsEvent, Flood, TestWsClient, enroll_device, sample_hello};
 use super::world::{Account, World, actions};
 use super::*;
 use crate::entropy::new_id;
@@ -2112,5 +2112,47 @@ fn p14f_auditor_technician_refusal_origin_control_limits_and_admission_bounds() 
                 .all(|r| r.problem.is_none())
         );
         owned.stop().await;
+    });
+}
+
+/// MT-112: a page that is still sending hears why its stream was closed, though it had not read everything (`HEARS_THE_CLOSE`).
+/// Linux loses the reason without that and macOS does not, so this proves nothing on a Mac.
+#[test]
+fn mt_112_a_page_that_is_still_sending_hears_why_its_stream_was_closed() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start_with_pool(p14f_bounds(), 6).await else { return };
+        let world = &owned;
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        step_up(world, &admin, &cookie).await;
+        let tenant = world.tenant(&cookie, "Stream Tenant").await;
+        let (dev, key) = enroll_device(world, &cookie, &tenant, "Site S1", 0x31).await;
+        let mut agent =
+            connect_and_hello(world.server.running.agent, &dev, &key, world.now_ms(), Id::from_bytes([0x11; 16])).await;
+        let job_id = create_ad_hoc_job_capped(world, &cookie, &tenant, &dev, "Write-Output stream", 65_536).await;
+        let mut seq = start_job_on_agent(&world.server, &cookie, &tenant, &mut agent, &job_id, world.now_ms(), 2).await;
+        for piece in 0..4 {
+            let offset = piece * 8_192;
+            send_chunk_and_wait_ack(&mut agent, &mut seq, &job_id, offset, Stream::Stdout, &[b'x'; 8_192]).await;
+        }
+
+        let path = stream_path(&tenant, &job_id, "");
+        let address = world.server.running.operator;
+        let mut page = TestWsClient::connect_operator_taking(Some(4_096), address, CLIENT, &path, &cookie).await;
+        // Most of the output waits with the server's system now.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // It may send nothing of the kind, and is told so.
+        let mut flood = Flood::of(0x1, b"{}");
+        page.pours(&mut flood);
+        until("its place is free", || world.state().0.output_hub.active_count() == 0).await;
+        let code = loop {
+            page.pours(&mut flood);
+            match page.recv().await {
+                ClientWsEvent::Closed { code, .. } => break code,
+                ClientWsEvent::Eof => break None,
+                _ => {}
+            }
+        };
+        assert_eq!(code, Some(stream_close::PROTOCOL_ERROR));
     });
 }

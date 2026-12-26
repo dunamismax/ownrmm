@@ -41,7 +41,7 @@ use crate::ratelimit::FrameRateLimiter;
 use crate::respond::Refusal;
 use crate::session::{Limits, database_refusal};
 use crate::state::{AppState, Listener, Shared};
-use crate::stream::{stream_close, switching_protocols, validate_upgrade_headers};
+use crate::stream::{HEARS_THE_CLOSE, stream_close, switching_protocols, validate_upgrade_headers};
 use crate::terminal_registry::{NotTaken, Owner, Place};
 use crate::terminals::{EndReason, Judged, Moment, News, NotOpened, Opening, Over, Terminal, TerminalHand};
 use crate::ws::{ServerWs, WsError, WsEvent};
@@ -286,8 +286,17 @@ enum Heard {
 }
 
 async fn serve(state: Arc<Shared>, pending: Pending, stream: Stream, asked: Asked) {
+    let mut ws = ServerWs::new(stream, state.bounds.terminal_client_frame_bytes, MOST_TO_BROWSER);
+    speak(&state, pending, &mut ws, asked).await;
+    // Every end comes here. The terminal knows that its browser is gone, so neither its record nor its places wait for this. What
+    // the page still sends is read and thrown away, so that it hears the last word (RT-48). Where a write was cut off nothing was
+    // said, and the connection is just dropped.
+    ws.finish_close(HEARS_THE_CLOSE).await;
+}
+
+/// Everything that the page and the server have to say to each other, until either has the last word.
+async fn speak(state: &Arc<Shared>, pending: Pending, ws: &mut ServerWs<Stream>, asked: Asked) {
     let bounds = &state.bounds;
-    let mut ws = ServerWs::new(stream, bounds.terminal_client_frame_bytes, MOST_TO_BROWSER);
     let now = state.clock.monotonic_ms();
     let mut reads = Reads {
         data: FrameRateLimiter::new(bounds.terminal_client_frames_per_second, bounds.terminal_client_frames_burst, now),
@@ -299,12 +308,12 @@ async fn serve(state: Arc<Shared>, pending: Pending, stream: Stream, asked: Aske
     let first = tokio::select! {
         biased;
         () = pending.closing() => {
-            goodbye(&mut ws, stream_close::GOING_AWAY, "going away").await;
+            goodbye(ws, stream_close::GOING_AWAY, "going away").await;
             return;
         }
         first = tokio::time::timeout(bounds.terminal_open_timeout, async {
             loop {
-                match reads.next(&state, &mut ws).await? {
+                match reads.next(state, ws).await? {
                     Some(Heard::Frame(TerminalFromBrowser::Open { shell, cols, rows })) => {
                         return TerminalSize::new(cols, rows).map(|size| (shell, size)).map_err(|_| Fault::Rule);
                     }
@@ -319,12 +328,12 @@ async fn serve(state: Arc<Shared>, pending: Pending, stream: Stream, asked: Aske
         Ok(Ok(open)) => open,
         Ok(Err(fault)) => {
             if let Some((code, text)) = fault.close() {
-                goodbye(&mut ws, code, text).await;
+                goodbye(ws, code, text).await;
             }
             return;
         }
         Err(_) => {
-            goodbye(&mut ws, stream_close::PROTOCOL_ERROR, "timeout").await;
+            goodbye(ws, stream_close::PROTOCOL_ERROR, "timeout").await;
             return;
         }
     };
@@ -332,11 +341,11 @@ async fn serve(state: Arc<Shared>, pending: Pending, stream: Stream, asked: Aske
 
     let (says, hears) = watch::channel(Browser::There);
     let speaks = Speaks(says);
-    match begin(&state, asked, shell, size, hears).await {
-        Ok(from_task) => carry(&state, &pending, &mut ws, &mut reads, from_task, &speaks).await,
+    match begin(state, asked, shell, size, hears).await {
+        Ok(from_task) => carry(state, &pending, ws, &mut reads, from_task, &speaks).await,
         Err(reason) => {
             let farewell = not_recorded(reason);
-            say_farewell(&state, &mut ws, &farewell).await;
+            say_farewell(state, ws, &farewell).await;
         }
     }
 }
