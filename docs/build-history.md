@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.6s3`, MT-211)
+
+**2026-12-26 · Track S · Wait for the withdrawal's tenant lock (`P4.6s3`, MT-211).**
+
+- The policy worker can wait for a shared lock on the same tenant. The test now waits for the withdrawal's exclusive lock behind its own transaction.
+- Evidence: On PostgreSQL 18.7 the original test timed out with both requests waiting. All six withdrawal code tests passed after the change. Expiry and loss of role each passed with the withdrawal alone and with both requests waiting.
+- Remaining: Check the Linux Rust job on this change. The failed run on `ed195bb` did not record which locks were waiting. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.3b2`, RT-36)
 
 **2026-12-26 · Track A · Watch the same processes after the agent dies (`P4.3b2`, RT-36).**

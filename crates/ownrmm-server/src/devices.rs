@@ -31,7 +31,7 @@ use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::FRAME_BYTES_TO_SERVER;
 use ownrmm_proto::uninstall::{AgentUninstall, UNINSTALL_FEATURE, UninstallHistoryCursor, UninstallSource};
 
-use crate::access::Granted;
+use crate::access::{Cleared, Granted};
 use crate::alerts::{decode_cursor_param, parse_limit};
 use crate::authz::{Action, Facts};
 use crate::entropy::new_id;
@@ -211,19 +211,24 @@ pub async fn show(
 async fn try_show(state: &Shared, granted: Granted, parameters: &RawPathParams) -> Result<Response, Refusal> {
     let cleared = granted.confirm(Facts::none())?;
     let device_id = named(parameters)?;
+    let info = read_device(state, &cleared, &device_id).await?;
+    Ok(respond::body(StatusCode::OK, &info))
+}
+
+pub(crate) async fn read_device(state: &Shared, cleared: &Cleared, device_id: &Id) -> Result<DeviceInfo, Refusal> {
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut reading = cleared.tenant_read(state).await?;
-    let found = reading.tx.device_detail(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let found = reading.tx.device_detail(device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
     let mut info = device_info(found)?;
-    if let Some(obs) = reading.tx.device_remote_access_observation(&device_id).await.map_err(failed)? {
+    if let Some(obs) = reading.tx.device_remote_access_observation(device_id).await.map_err(failed)? {
         let policy = reading.tx.tenant_remote_access_policy().await.map_err(failed)?;
         let tenant_relay = policy.as_ref().and_then(|p| p.rustdesk_relay.as_ref());
         // MT-271: the address at which somebody knocks is for whoever may, and for a PC that is still the tenant's.
         let is_there = info.revoked_ms.is_none() && info.agent_removed_ms.is_none();
-        let may_start = is_there && cleared.could(Action::StartRustDesk);
+        let may_start = is_there && reading.could(Action::StartRustDesk);
         info.remote_access = Some(device_remote_access_summary(&obs, tenant_relay, may_start, state.wall.now_ms()));
     }
-    Ok(respond::body(StatusCode::OK, &info))
+    Ok(info)
 }
 
 /// `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/revoke`: permanently revokes a device, ends its

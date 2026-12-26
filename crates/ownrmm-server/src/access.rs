@@ -373,6 +373,14 @@ pub(crate) struct Reading<T> {
     pub(crate) tenant_archived: bool,
 }
 
+impl<T> Reading<T> {
+    /// Checks the role on this snapshot when a view shows fields only to those who may perform another action.
+    /// The route for that action checks permission again.
+    pub(crate) fn could(&self, action: Action) -> bool {
+        matches!(decide(action, self.role, Facts::none()), Verdict::Allowed { .. })
+    }
+}
+
 impl Signed {
     /// Begins the transaction of a change an operator makes to their own session: a sign-out, a step-up.
     /// It locks the operator's row and the session's row, exclusively as every change does (MT-95, Q-79),
@@ -499,12 +507,6 @@ impl Cleared {
     #[must_use]
     pub fn operator(&self) -> &Operator {
         &self.signed.session.operator
-    }
-
-    /// Whether this operator's role could do something else here as well, for a view that shows less to whoever may not. It
-    /// allows nothing: the route of that action asks again.
-    pub(crate) fn could(&self, action: Action) -> bool {
-        matches!(decide(action, self.role, Facts::none()), Verdict::Allowed { .. })
     }
 
     /// The session's identifier.

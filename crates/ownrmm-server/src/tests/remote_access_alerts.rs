@@ -1111,6 +1111,79 @@ fn pr_149_pr_187_pr_189_mt_144_isolation_guards_and_compatibility() {
     });
 }
 
+#[test]
+fn mt_271_mt_95_the_device_summary_uses_the_role_on_the_read_snapshot() {
+    use crate::authz::{Action, Facts};
+    use ownrmm_db::{RecordRemoteAccessObservationInput, RecordRemoteAccessObservationOutcome};
+
+    const ID: &str = "918273645";
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let admin = world.operator("summary-admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Summary").await;
+        let (device, _) = enroll_device(&world, &cookie, &tenant, "Summary site", 133).await;
+        let report = RemoteAccessReport {
+            report_id: Id::from_bytes([1; 16]),
+            sequence: 1,
+            collected_at_ms: world.now_ms(),
+            time_source: InventoryTimeSource::ServerEstimate,
+            processes: ObservedProcesses { status: ObservationStatus::Ok, executables: vec![] },
+            rustdesk: ObservedRustDeskState {
+                client_id: Some(ID.to_owned()),
+                service_state: Some(RustDeskServiceState::Unknown),
+                ..ObservedRustDeskState::unavailable()
+            },
+        };
+        let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("lookup").expect("scope");
+        let mut tx = scope.begin(&world.db).await.expect("transaction");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock tenant"), Some(false));
+        let stored = tx
+            .record_device_remote_access_observation(&RecordRemoteAccessObservationInput {
+                row_id: &Id::from_bytes([2; 16]),
+                device_id: &device,
+                report: &report,
+                now_ms: world.now_ms(),
+            })
+            .await
+            .expect("observation");
+        assert!(matches!(stored, RecordRemoteAccessObservationOutcome::Stored(_)));
+        tx.commit().await.expect("commit");
+
+        let reader = world.operator("summary-reader", false).await;
+        world.give(&tenant, &admin, &reader, Role::Technician).await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("cookie", world.session(&reader).await.parse().expect("a header value"));
+        let state = world.state();
+        // Both roles can see the device. Finish the role change between the gate and the read, in the same session.
+        for (before, after, visible) in
+            [(Role::Technician, Role::Auditor, false), (Role::Auditor, Role::Technician, true)]
+        {
+            let signed = crate::session::authenticate(&state.0, &headers).await.expect("live session");
+            let granted = crate::access::authorize(state, signed, Action::SeeDevices, Some(tenant.as_str()))
+                .await
+                .expect("device gate");
+            let cleared = granted.confirm(Facts::none()).expect("device view");
+            assert_eq!(cleared.role, before);
+            world.give(&tenant, &admin, &reader, after).await;
+            let entries = world.tenant_audit(&tenant, &admin).await.len();
+            let info = crate::devices::read_device(&state.0, &cleared, &device).await.expect("device read");
+            let summary = info.remote_access.as_ref().expect("summary");
+            assert_eq!(summary.rustdesk_service_state, Some(RustDeskServiceState::Unknown));
+            assert_eq!(summary.rustdesk_client_id.is_some(), visible, "{after:?}");
+            assert_eq!(summary.rustdesk_client_id.as_deref(), visible.then_some(ID));
+            assert_eq!(summary.rustdesk_client_id_withheld, !visible);
+            assert_eq!(sjson!(info).to_string().contains(&format!(r#""{ID}""#)), visible);
+            assert_eq!(world.tenant_audit(&tenant, &admin).await.len(), entries);
+        }
+
+        world.database.mark_agent_removed(&device).await;
+        let removed = fetch_device(&world, &cookie, &tenant, &device).await.remote_access.expect("summary");
+        assert_eq!((removed.rustdesk_client_id, removed.rustdesk_client_id_withheld), (None, true));
+        world.stop().await;
+    });
+}
+
 /// The ID of a PC is for whoever may start a session, on the view of that one PC and nowhere else (`MT-271`). A PC on the list
 /// of allowed products that uses another relay than the tenant's opens the alert (`AL-46`).
 #[test]
