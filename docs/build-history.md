@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.2a`, Q-247)
+
+**2026-12-26 · Track O · Keep backup secrets on the PC (`P4.2a`, Q-247).**
+
+- The owner authorized fixed error categories and stable job IDs. Operators lose free-form error text and job names on the server.
+- Evidence: `fd2c76e` introduced the filters and `b6e0389` closed `P4.2a`. BK-13 describes why filtering alone cannot guarantee secrecy.
+- Remaining: Repair and verify the report path. This records the decision only. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.6s3`, MT-211)
 
 **2026-12-26 · Track S · Wait for the withdrawal's tenant lock (`P4.6s3`, MT-211).**

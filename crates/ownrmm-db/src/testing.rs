@@ -1159,6 +1159,35 @@ impl TestDatabase {
         self.change_one_row(statement).await;
     }
 
+    /// Splits one synthetic output chunk into single bytes without changing its timestamps,
+    /// offsets or total content. Returns the chunk count for the MT-111 batch-boundary test.
+    ///
+    /// # Panics
+    ///
+    /// If the statement fails or the job has no single chunk to split.
+    pub async fn split_job_output(&self, job: &ownrmm_proto::encoding::Id) -> u64 {
+        let mut admin = self.connect_as_superuser(true).await;
+        let result = sqlx::query(
+            "WITH original AS MATERIALIZED (
+                 SELECT * FROM app.job_output WHERE job_id = $1::uuid AND offset_bytes = 0
+                   AND octet_length(data) BETWEEN 2 AND 16384
+             ), first_byte AS (
+                 UPDATE app.job_output o SET data = substring(o.data FROM 1 FOR 1)
+                 FROM original c
+                 WHERE (o.tenant_id, o.received_at, o.id) = (c.tenant_id, c.received_at, c.id)
+             )
+             INSERT INTO app.job_output (id, tenant_id, job_id, offset_bytes, stream, data, received_at)
+             SELECT gen_random_uuid(), tenant_id, job_id, n - 1, stream, substring(data FROM n FOR 1), received_at
+             FROM original, generate_series(2, octet_length(data)) AS n",
+        )
+        .bind(job.as_str())
+        .execute(&mut admin)
+        .await
+        .unwrap_or_else(|error| panic!("splitting a test chunk failed: {}", crate::Error::from(error)));
+        assert!(result.rows_affected() > 0);
+        result.rows_affected() + 1
+    }
+
     /// The agent of this device has said that it acts on policies for Windows updates (`PR-95`).
     ///
     /// # Panics

@@ -1,15 +1,17 @@
-//! End-to-end server metric partition lifecycle and rollup maintenance tests (`P2.6a`; `MT-84`,
-//! `MT-124`, `MT-125`, `MT-126`, `TM-56`, `Q-12`).
+//! End-to-end server partition, output retention and rollup maintenance tests (`P1.4b`, `P2.6a`;
+//! `MT-84`, `MT-111`, `MT-124`, `MT-125`, `MT-126`, `TM-56`, `Q-11`, `Q-12`).
 
 use std::time::{Duration, Instant};
 
 use ownrmm_db::TenantScope;
 use ownrmm_db::cross_tenant::{self, MetricSampleInput};
+use ownrmm_db::maintenance::verify_audit_chains;
 use ownrmm_db::testing::{TestDatabase, run};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::metrics::{MS_PER_DAY, MS_PER_HOUR, MetricSampleValues, compute_hourly_rollup};
 
 use super::channel::enroll_device;
+use super::output_stream::{finish_with_output, step_up};
 use super::world::World;
 use super::{TestServer, config, quick_bounds, roomy_bounds};
 use crate::log::Log;
@@ -38,6 +40,179 @@ where
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     check().await
+}
+
+#[test]
+fn mt_111_output_retention_at_active_startup_only() {
+    run(check_output_retention(true));
+}
+
+#[test]
+fn mt_111_output_retention_on_subsequent_passes() {
+    run(check_output_retention(false));
+}
+
+/// MT-111, MT-126. Inspect storage independently of the read filter. Each tenant's output
+/// arrived at the same time, inside a month the partition roller always keeps.
+async fn check_output_retention(expired_at_start: bool) {
+    let Some(world) = World::start(roomy_bounds()).await else { return };
+    let now = u64::try_from(world.database.clock_ms().await).expect("database time");
+    world.wall().set_ms(now - 3 * MS_PER_DAY);
+    let admin = world.operator("retention", true).await;
+    let cookie = world.session(&admin).await;
+    step_up(&world, &admin, &cookie).await;
+    let mut fixtures = Vec::new();
+    for (seed, marker) in [(0x31, "~"), (0x32, "short-archived"), (0x33, "long-active")] {
+        let backlog = expired_at_start && seed == 0x31;
+        let payload = marker.repeat(if backlog { 10_001 } else { 1 });
+        let (tenant, job) = finish_with_output(&world, &cookie, seed, &payload).await;
+        let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("lookup").expect("scope");
+        let mut tx = scope.begin_read(&world.db).await.expect("read");
+        let record = tx.job_record(&job).await.expect("job").expect("present");
+        let chunks = tx.job_output(&job, 0, 10).await.expect("output");
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].data == payload.as_bytes());
+        drop(tx);
+        if backlog {
+            let rows = world.database.split_job_output(&job).await;
+            assert_eq!(rows, 10_001);
+            assert!(rows > u64::from(cross_tenant::OUTPUT_PURGE_BATCH));
+        }
+        fixtures.push((tenant, job, marker, record, chunks));
+    }
+    let archive = format!("/api/v1/tenants/{}/archive", fixtures[1].0);
+    assert_eq!(world.call("POST", &archive, Some(&cookie), Some("{}")).await.status, 200);
+    assert!(world.server.stop().await);
+    let database = world.database;
+    let before = verify_audit_chains(&database.migration_url()).await.expect("chains before");
+    assert!(before.iter().all(|chain| chain.problem.is_none()));
+    database.set_output_retention_days(&fixtures[2].0, 5).await;
+    if expired_at_start {
+        database.set_output_retention_days(&fixtures[0].0, 1).await;
+        database.set_output_retention_days(&fixtures[1].0, 2).await;
+    }
+
+    let cfg = config(&database.web_url(), 4);
+    let (log, _) = Log::captured();
+    let candidate = start_candidate(&cfg, roomy_bounds(), log).await.expect("candidate");
+    assert!(candidate.stop().await);
+    for (_, _, marker, _, _) in &fixtures {
+        assert!(database.jobs_and_output_contain_substring(marker).await, "candidate changed output");
+    }
+
+    let interval = if expired_at_start { Duration::from_secs(3600) } else { Duration::from_millis(100) };
+    // In the periodic case defer the foreground partition roll to the active worker.
+    let blocked = if expired_at_start { None } else { Some(database.hold_table("metric_rollup_hours").await) };
+    let bounds = Bounds {
+        partition_roll_interval: Duration::from_secs(3600),
+        metric_rollup_interval: interval,
+        health_timeout: Duration::from_secs(1),
+        ..roomy_bounds()
+    };
+    let server = TestServer::start_configured(&cfg, bounds, Vec::new(), Vec::new()).await;
+    let worker = &server.running.state.0.metrics_maintenance;
+    if let Some(hold) = blocked {
+        assert!(!worker.is_initial_roll_done());
+        hold.give_back().await;
+    }
+    let deadline = Duration::from_secs(5);
+    assert!(wait_until(deadline, || async { worker.daily_passes_completed() > 0 }).await);
+    if !expired_at_start {
+        assert!(wait_until(deadline, || async { worker.rollup_passes_completed() > 1 }).await);
+        for (_, _, marker, _, _) in &fixtures {
+            assert!(database.jobs_and_output_contain_substring(marker).await, "startup removed fresh output");
+        }
+        let hold = database
+            .hold_rows(&format!("SELECT id FROM app.job_output WHERE tenant_id = '{}' FOR UPDATE", fixtures[1].0))
+            .await;
+        database.set_output_retention_days(&fixtures[1].0, 2).await;
+        database.set_output_retention_days(&fixtures[0].0, 1).await;
+        assert!(
+            wait_until(deadline, || async { !database.jobs_and_output_contain_substring(fixtures[0].2).await }).await
+        );
+        assert!(database.jobs_and_output_contain_substring(fixtures[1].2).await, "locked chunk must be skipped");
+        hold.give_back().await;
+    }
+    assert!(
+        wait_until(deadline, || async {
+            !database.jobs_and_output_contain_substring(fixtures[0].2).await
+                && !database.jobs_and_output_contain_substring(fixtures[1].2).await
+        })
+        .await
+    );
+    if !expired_at_start {
+        let passes = worker.rollup_passes_completed();
+        assert!(wait_until(deadline, || async { worker.rollup_passes_completed() >= passes + 2 }).await);
+    }
+    assert_eq!(worker.daily_passes_completed(), 1, "no subsequent daily roll");
+    assert!(server.stop().await);
+    assert_eq!(verify_audit_chains(&database.migration_url()).await.expect("chains after"), before);
+    let mut present = Vec::new();
+    for (tenant, job, marker, record, chunks) in &fixtures {
+        present.push(database.jobs_and_output_contain_substring(marker).await);
+        let scope = TenantScope::for_operator(&world.db, &admin.id, tenant).await.expect("lookup").expect("scope");
+        let mut tx = scope.begin_read(&world.db).await.expect("read");
+        assert!(tx.job_record(job).await.expect("job").as_ref() == Some(record), "job metadata changed");
+        if *tenant == fixtures[2].0 {
+            assert_eq!(&tx.job_output(job, 0, 10).await.expect("retained"), chunks);
+        }
+    }
+    world.db.close().await;
+    database.destroy().await;
+    assert_eq!(present, [false, false, true], "expired active and archived output must be deleted");
+}
+
+#[test]
+fn mt_111_output_retention_retries_a_failed_purge_without_stopping_rollups() {
+    run(async {
+        let bounds = Bounds {
+            partition_roll_interval: Duration::from_secs(3600),
+            metric_rollup_interval: Duration::from_millis(100),
+            health_timeout: Duration::from_secs(5),
+            ..roomy_bounds()
+        };
+        let Some(world) = World::start_limited(bounds, 4, Some(2000)).await else { return };
+        let now = u64::try_from(world.database.clock_ms().await).expect("database time");
+        world.wall().set_ms(now - 3 * MS_PER_DAY);
+        let admin = world.operator("retention", true).await;
+        let cookie = world.session(&admin).await;
+        step_up(&world, &admin, &cookie).await;
+        let marker = "retention-retry";
+        let (tenant, _) = finish_with_output(&world, &cookie, 0x34, marker).await;
+        let worker = &world.state().0.metrics_maintenance;
+        let deadline = Duration::from_secs(8);
+        assert!(wait_until(deadline, || async { worker.daily_passes_completed() > 0 }).await);
+        assert!(world.database.jobs_and_output_contain_substring(marker).await);
+        let hold = world.database.hold_table("job_output").await;
+        world.database.set_output_retention_days(&tenant, 1).await;
+        assert!(
+            wait_until(deadline, || async {
+                world.server.log.lines().iter().any(|line| line.contains("job_output_purge_failed"))
+            })
+            .await
+        );
+        let passes = worker.rollup_passes_completed();
+        hold.give_back().await;
+        assert!(
+            wait_until(deadline, || async {
+                worker.rollup_passes_completed() > passes
+                    && !world.database.jobs_and_output_contain_substring(marker).await
+            })
+            .await
+        );
+        assert_eq!(worker.daily_passes_completed(), 1);
+        // Stop while another pass is waiting in PostgreSQL. A shutdown must not report a failed purge.
+        let hold = world.database.hold_table("job_output").await;
+        super::authority::until_waiting_at(&world.db, "app.x_purge_expired_job_output").await;
+        let log = world.server.log.clone();
+        let failures = || log.lines().iter().filter(|line| line.contains("job_output_purge_failed")).count();
+        let before = failures();
+        assert!(tokio::time::timeout(deadline, world.server.stop()).await.expect("shutdown"));
+        hold.give_back().await;
+        assert_eq!(failures(), before);
+        world.db.close().await;
+        world.database.destroy().await;
+    });
 }
 
 #[test]

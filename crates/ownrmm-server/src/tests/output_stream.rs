@@ -271,6 +271,92 @@ async fn send_result_and_wait_ack(
     }
 }
 
+/// Complete a real exchange with one identifiable output chunk, independent of any cleanup pass.
+pub(super) async fn finish_with_output(world: &World, cookie: &str, seed: u8, marker: &str) -> (Id, Id) {
+    let tenant = world.tenant(cookie, &format!("Retention {seed}")).await;
+    let (device, key) = enroll_device(world, cookie, &tenant, "HQ", seed).await;
+    let now = world.now_ms();
+    let mut agent = connect_and_hello(world.server.running.agent, &device, &key, now, new_id().expect("journal")).await;
+    let job = create_ad_hoc_job_capped(world, cookie, &tenant, &device, "echo test", 16_384).await;
+    let mut seq = start_job_on_agent(&world.server, cookie, &tenant, &mut agent, &job, now, 2).await;
+    let bytes = marker.as_bytes();
+    let len = u64::try_from(bytes.len()).expect("marker size");
+    assert_eq!(send_chunk_and_wait_ack(&mut agent, &mut seq, &job, 0, Stream::Stdout, bytes).await, len);
+    send_result_and_wait_ack(
+        &mut agent,
+        &mut seq,
+        &job,
+        now,
+        world.now_ms(),
+        Some(0),
+        AgentJobState::Finished,
+        len,
+        len,
+        sha256(bytes),
+    )
+    .await;
+    (tenant, job)
+}
+
+#[test]
+fn mt_111_pr_129_late_result_hashes_the_bytes_still_in_storage() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { metric_rollup_interval: Duration::from_millis(100), ..p14f_bounds() };
+        let Some(world) = World::start(bounds).await else { return };
+        let now = u64::try_from(world.database.clock_ms().await).expect("database time");
+        world.wall().set_ms(now - 3 * 86_400_000);
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        step_up(&world, &admin, &cookie).await;
+        let tenant = world.tenant(&cookie, "Late results").await;
+        let (device, key) = enroll_device(&world, &cookie, &tenant, "HQ", 0x42).await;
+        let now = world.now_ms();
+        let mut agent =
+            connect_and_hello(world.server.running.agent, &device, &key, now, new_id().expect("journal")).await;
+        let mut seq = 2;
+        for (marker, purged) in [("still-locked", false), ("since-purged", true)] {
+            world.database.set_output_retention_days(&tenant, 5).await;
+            let job = create_ad_hoc_job_capped(&world, &cookie, &tenant, &device, "echo late", 1024).await;
+            seq = start_job_on_agent(&world.server, &cookie, &tenant, &mut agent, &job, now, seq).await;
+            let bytes = marker.as_bytes();
+            let len = u64::try_from(bytes.len()).expect("marker size");
+            assert_eq!(send_chunk_and_wait_ack(&mut agent, &mut seq, &job, 0, Stream::Stdout, bytes).await, len);
+            assert!(world.database.jobs_and_output_contain_substring(marker).await);
+            let hold = world.database.hold_rows("SELECT id FROM app.job_output FOR UPDATE").await;
+            world.database.set_output_retention_days(&tenant, 1).await;
+            if purged {
+                hold.give_back().await;
+                until_async("expired output removed", || async {
+                    !world.database.jobs_and_output_contain_substring(marker).await
+                })
+                .await;
+            }
+            send_result_and_wait_ack(
+                &mut agent,
+                &mut seq,
+                &job,
+                now,
+                now,
+                Some(0),
+                AgentJobState::Finished,
+                len,
+                len,
+                sha256(bytes),
+            )
+            .await;
+            let info = get_job(&world, &cookie, &tenant, &job).await;
+            assert_eq!(info.output_bytes, Some(len));
+            assert_eq!(info.summary.output_kept_bytes, len);
+            assert_eq!(info.summary.output_mismatch, purged);
+            assert_eq!(info.agent_output_sha256, Some(hex_encode(&sha256(bytes))));
+            let stored = if purged { &[][..] } else { bytes };
+            assert_eq!(info.summary.output_sha256, Some(hex_encode(&sha256(stored))));
+        }
+        drop(agent);
+        world.stop().await;
+    });
+}
+
 fn cookie_token_sha256(cookie: &str) -> [u8; 32] {
     let (_, val) = cookie.split_once('=').expect("cookie name=value");
     let raw = b64_decode(val, 128).expect("cookie b64");
