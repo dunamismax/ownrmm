@@ -1594,12 +1594,16 @@ fn sanitize_meta_text(raw: Option<&str>, max_bytes: usize) -> Option<String> {
     Some(truncate_utf8(trimmed, max_bytes).to_owned())
 }
 
-fn sanitize_unlisted_text(raw: &str) -> Option<String> {
-    let cleaned: String = raw.chars().filter(|&c| c != '\0').collect();
-    if cleaned.is_empty() {
-        return None;
+fn sanitize_unlisted_text(raw: &str, rule: Option<&Id>) -> Option<String> {
+    let mut value = rule.map_or_else(String::new, |guid| format!("[rule {guid}] "));
+    let label_bytes = value.len();
+    for ch in raw.chars().filter(|&c| c != '\0') {
+        if value.len() + ch.len_utf8() > MAX_REPORT_UNLISTED_ENTRY_BYTES {
+            break;
+        }
+        value.push(ch);
     }
-    Some(truncate_utf8(&cleaned, MAX_REPORT_UNLISTED_ENTRY_BYTES).to_owned())
+    (value.len() > label_bytes).then_some(value)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -1835,7 +1839,9 @@ fn set_report(
     managed_elsewhere_overrides: &BTreeMap<String, PolicyOwner>,
 ) -> PolicySettingReport {
     let desired = Some(merged_set_to_json(desired_set));
-    if let Some(pre_repair) = repaired_overrides.get(setting_key) {
+    // DF-36: another write can leave the final read incomplete after an earlier successful read-back.
+    let readable = !matches!(diff.state, ComplianceState::NotAuditable | ComplianceState::Error);
+    if readable && let Some(pre_repair) = repaired_overrides.get(setting_key) {
         return PolicySettingReport {
             state: ComplianceState::Repaired,
             reason: None,
@@ -1846,8 +1852,8 @@ fn set_report(
         };
     }
     let actual = if diff.state == ComplianceState::NotApplicable { None } else { observed_set_to_json(actual_set) };
-    if diff.state != ComplianceState::NotApplicable
-        && diff.state != ComplianceState::NotAuditable
+    if readable
+        && diff.state != ComplianceState::NotApplicable
         && let Some(&owner) = managed_elsewhere_overrides.get(setting_key)
     {
         return PolicySettingReport {
@@ -1875,27 +1881,34 @@ fn policy_only_report<T>(status: &PolicySettingStatus<T>, encode: impl Fn(&T) ->
     }
 }
 
-fn build_unlisted_bucket(
-    setting_key: &str,
+// DF-62: all ASR lists contribute to one count and share one sample budget.
+fn collect_unlisted(
+    buckets: &mut BTreeMap<ExclusionKind, UnlistedExclusionBucket>,
     kind: ExclusionKind,
+    rule: Option<&Id>,
     diff: &SetDiff,
     suppressed_unlisted_owners: &BTreeMap<(String, String), PolicyOwner>,
-) -> Option<UnlistedExclusionBucket> {
+) {
     if diff.state == ComplianceState::NotAuditable || diff.unlisted.is_empty() {
-        return None;
+        return;
     }
-    let total_count = u64::try_from(diff.unlisted.len()).unwrap_or(MAX_INT as u64).min(MAX_INT as u64);
-    let mut entries = Vec::with_capacity(diff.unlisted.len().min(MAX_REPORT_UNLISTED_PER_KIND));
-    for item in diff.unlisted.iter().take(MAX_REPORT_UNLISTED_PER_KIND) {
-        if let Some(val) = sanitize_unlisted_text(&item.value) {
-            let owner = item.owner.or_else(|| {
-                let norm = normalize_exclusion_for_compare(kind, &item.value);
-                suppressed_unlisted_owners.get(&(setting_key.to_owned(), norm)).copied()
-            });
-            entries.push(UnlistedExclusionEntry { value: val, owner });
+    let bucket = buckets.entry(kind).or_insert_with(|| UnlistedExclusionBucket {
+        total_count: 0,
+        entries: Vec::with_capacity(diff.unlisted.len().min(MAX_REPORT_UNLISTED_PER_KIND)),
+    });
+    let count = u64::try_from(diff.unlisted.len()).unwrap_or(MAX_INT as u64);
+    bucket.total_count = bucket.total_count.saturating_add(count).min(MAX_INT as u64);
+    let room = MAX_REPORT_UNLISTED_PER_KIND.saturating_sub(bucket.entries.len());
+    for item in diff.unlisted.iter().take(room) {
+        let owner = item.owner.or_else(|| {
+            let key = rule.map_or_else(|| kind.as_str().to_owned(), |id| format!("asr_rule_exclusions.{id}"));
+            let norm = normalize_exclusion_for_compare(kind, &item.value);
+            suppressed_unlisted_owners.get(&(key, norm)).copied()
+        });
+        if let Some(value) = sanitize_unlisted_text(&item.value, rule) {
+            bucket.entries.push(UnlistedExclusionEntry { value, owner });
         }
     }
-    Some(UnlistedExclusionBucket { total_count, entries })
 }
 
 fn build_defender_policy_report(
@@ -1942,17 +1955,23 @@ fn build_defender_policy_report(
 
     let mut unlisted_exclusions = BTreeMap::new();
     if let Some(d) = diff {
-        let pairs: [(&str, ExclusionKind, &SetDiff); 5] = [
-            ("exclusion_paths", ExclusionKind::Path, &d.exclusion_paths),
-            ("exclusion_extensions", ExclusionKind::Extension, &d.exclusion_extensions),
-            ("exclusion_processes", ExclusionKind::Process, &d.exclusion_processes),
-            ("exclusion_ip_addresses", ExclusionKind::IpAddress, &d.exclusion_ip_addresses),
-            ("asr_exclusions", ExclusionKind::AsrPath, &d.asr_exclusions),
-        ];
-        for (setting_key, kind, set_diff) in pairs {
-            if let Some(bucket) = build_unlisted_bucket(setting_key, kind, set_diff, &ctx.suppressed_unlisted_owners) {
-                unlisted_exclusions.insert(kind, bucket);
-            }
+        for (kind, set) in [
+            (ExclusionKind::Path, &d.exclusion_paths),
+            (ExclusionKind::Extension, &d.exclusion_extensions),
+            (ExclusionKind::Process, &d.exclusion_processes),
+            (ExclusionKind::IpAddress, &d.exclusion_ip_addresses),
+            (ExclusionKind::AsrPath, &d.asr_exclusions),
+        ] {
+            collect_unlisted(&mut unlisted_exclusions, kind, None, set, &ctx.suppressed_unlisted_owners);
+        }
+        for (guid, set) in &d.asr_rule_exclusions {
+            collect_unlisted(
+                &mut unlisted_exclusions,
+                ExclusionKind::AsrPath,
+                Some(guid),
+                set,
+                &ctx.suppressed_unlisted_owners,
+            );
         }
     }
 

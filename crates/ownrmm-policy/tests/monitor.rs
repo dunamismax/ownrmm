@@ -750,6 +750,41 @@ fn al_13_unexpected_local_admin_strict_sid_and_boundaries() {
 }
 
 #[test]
+fn al_14_2_df_62_old_and_unsupported_rule_reports_still_accept_global_recovery() {
+    let device = device_id(1);
+    let mut settings =
+        BTreeMap::from([("asr_exclusions".to_owned(), setting_row(ComplianceState::Compliant, None, None))]);
+    let rule = format!("asr_rule_exclusions.{}", ownrmm_policy::ASR_RULE_WMI_PERSISTENCE);
+    for row in [None, Some(setting_row(ComplianceState::NotApplicable, None, Some("no_local_interface")))] {
+        if let Some(row) = row {
+            settings.insert(rule.clone(), row);
+        }
+        let mut report = sample_policy_report(settings.clone(), sample_defender_obs());
+        for positive in [false, true] {
+            if positive {
+                report
+                    .defender
+                    .as_mut()
+                    .expect("defender")
+                    .unlisted_exclusions
+                    .insert(ExclusionKind::AsrPath, UnlistedExclusionBucket { total_count: 1, entries: Vec::new() });
+            }
+            report.validate().expect("older report");
+            let (_, key, verdict) = evaluate_defender_unauthorized_exclusions(&device, &report)
+                .into_iter()
+                .find(|(kind, _, _)| *kind == ExclusionKind::AsrPath)
+                .expect("ASR");
+            assert_eq!(key, format!("defender_unauthorized_exclusion:{device}:asr_exclusions"));
+            if positive {
+                assert!(matches!(verdict, MonitorEval::Failing { severity: AlertSeverity::High, .. }));
+            } else {
+                assert_eq!(verdict, MonitorEval::Healthy);
+            }
+        }
+    }
+}
+
+#[test]
 fn al_14_defender_monitors_exact_thresholds_and_fail_closed_exclusions_and_df_41() {
     let t_a = tenant_a();
     let dev = device_id(5);

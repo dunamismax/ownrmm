@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (two commits of `P3.2d5` and the pause)
+
+**2026-12-26 · Tracks A, S, W · Two commits of `P3.2d5 · Open the door`, then a pause.** An agent that ships still installs, restarts and holds nothing.
+
+- **The pages say what each PC's agent does,** and no longer one sentence for all. A PC's page also names the last restart that OwnRMM asked Windows for. What it cannot know it does not claim: an update that is finishing, a script or a person can start a PC as well.
+- **Before a rollout starts,** the page says on how many PCs a policy that somebody saved long ago would begin to install and to restart, and for how many nobody can say it.
+- **The rest is planned under `P3.2d5` and waits for the owner.** The single switch and the decisions Q-227, Q-239 and Q-240 are drafted outside the repository and were never compiled. The door is not begun.
+- **Not proven:** nothing of this ran in the lab. An independent reader found two major faults and seven smaller ones, all corrected; the corrections were tested and not read again.
+- Gate on a Mac with PostgreSQL 18, on `19eda94`: 2,556 workspace tests passed, 0 failed; clippy, the Windows check, the workspace rules and the stored queries pass; `web/`: 351 tests and 160 in Chromium. All 20 faults that were planted on purpose are noticed. On `be56959`, where it landed, ran formatting, clippy, the Windows check, the workspace rules, the stored queries, `ownrmm-proto` with all features, and 1,679 of the workspace tests, 0 failed. The rest of them and the console's checks did not run there: CI does. No migration. `Deploy:` the server and the console together.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (observing the relay, `P4.1a`)
 
 **2026-12-26 · Tracks P, A, S, W · Closed `P4.1a · Observe the relay`.** A PC says which RustDesk it has, and a tenant hears when it is not on the tenant's own relay.

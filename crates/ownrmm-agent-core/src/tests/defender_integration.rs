@@ -914,7 +914,19 @@ fn p2_2_df_63_unified_ownrmm_exclusion_removal_preserves_independent_global_and_
     assert_eq!(unlisted[&ExclusionKind::Extension].total_count, 2);
     assert_eq!(unlisted[&ExclusionKind::Process].total_count, 1);
     assert_eq!(unlisted[&ExclusionKind::IpAddress].total_count, 1);
-    assert_eq!(unlisted[&ExclusionKind::AsrPath].total_count, 1);
+    // DF-62: the global list still has one independent entry. Its bucket also covers both surviving rules.
+    assert_eq!(out4.evaluation.diff.expect("diff").asr_exclusions.unlisted.len(), 1);
+    let asr = &unlisted[&ExclusionKind::AsrPath];
+    assert_eq!(asr.total_count, 3);
+    assert_eq!(asr.entries.len(), 3);
+    assert_eq!(
+        asr.entries.iter().map(|entry| entry.value.clone()).collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            r"C:\Indep\keep_asr.exe".to_owned(),
+            format!(r"[rule {r13}] C:\Indep\keep_r13.exe"),
+            format!(r"[rule {r16}] C:\Indep\keep_r16.exe"),
+        ])
+    );
 }
 
 #[test]

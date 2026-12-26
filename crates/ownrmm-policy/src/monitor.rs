@@ -1927,6 +1927,15 @@ pub fn evaluate_defender_unauthorized_exclusions(
                     owners_digest: None,
                 }
             }
+            // AL-14.2: visible findings stand, but a partial ASR read cannot establish recovery.
+            _ if kind == ExclusionKind::AsrPath
+                && report.settings.iter().any(|(key, row)| {
+                    matches!(row.state, ComplianceState::NotAuditable | ComplianceState::Error)
+                        && key.strip_prefix("asr_rule_exclusions.").is_some_and(|guid| Id::parse(guid).is_ok())
+                }) =>
+            {
+                MonitorEval::NoOpinion
+            }
             _ => MonitorEval::Healthy,
         };
         out.push((kind, dedup_key, verdict));

@@ -941,9 +941,15 @@ pub fn diff_defender(
             }
         }
         for (guid, obs) in &actual.asr_rule_exclusions {
-            if matches!(obs, ObservedSet::Values(entries) if !entries.is_empty())
-                && asr_rule_by_guid(guid.as_str()).is_some()
-            {
+            // DF-62: a failed audit still matters when neither the policy nor the cache lists this rule.
+            let report = match obs {
+                ObservedSet::Values(entries) => !entries.is_empty(),
+                ObservedSet::Hidden | ObservedSet::ReadError(_) => {
+                    matches!(gate, MachineGate::Enforce | MachineGate::NotEnforcedObservationOnly)
+                        && evaluate_asr_rule_os_applicability(guid, profile).is_applicable()
+                }
+            };
+            if report && asr_rule_by_guid(guid.as_str()).is_some() {
                 rule_excl_guids.insert(guid.clone());
             }
         }

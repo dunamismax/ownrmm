@@ -5,26 +5,34 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use ownrmm_policy::monitor::{
+    AlertMutation, MonitorEval, MonitorEvalOutput, MonitorObservation, MonitorPolicyConfig, MonitorSnapshot,
+    evaluate_defender_unauthorized_exclusions, evaluate_monitor,
+};
 use ownrmm_policy::{
-    ASR_RULE_OFFICE_MACRO_WIN32, ASR_RULE_WEBSHELL_SERVER, ASR_RULE_WMI_PERSISTENCE, ComplianceState,
-    DefenderCompileInput, DefenderLayer, DeviceProfile, HIDDEN_EXCLUSIONS_SENTINEL, PolicyOwner,
+    ASR_RULE_OFFICE_MACRO_WIN32, ASR_RULE_WEBSHELL_SERVER, ASR_RULE_WMI_PERSISTENCE, AgentAddedExclusion,
+    ComplianceState, DefenderCompileInput, DefenderLayer, DeviceProfile, HIDDEN_EXCLUSIONS_SENTINEL, PolicyOwner,
     WMI_PARAM_ASR_RULE_EXCLUSIONS, WMI_PARAM_ASR_RULE_EXCLUSIONS_ID, compile_defender,
 };
-use ownrmm_proto::channel::{Capability, OsInfo};
+use ownrmm_proto::alert::{AlertSeverity, MonitorKind};
+use ownrmm_proto::channel::{AgentFrame, Capability, Framed, OsInfo, decode_agent_frame};
 use ownrmm_proto::encoding::{Arch, Id, OsFamily, Sha256Hex};
 use ownrmm_proto::inventory::InventoryTimeSource;
+use ownrmm_proto::json::Value;
+use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::policy::{
     ASR_RULES, AsrRuleMode, CompiledDefenderSettings, CompiledFamily, DEFENDER_BUILTIN_VERSION, DEFENDER_FAMILY,
-    DefenderPolicyDocument, ExclusionKind, ProtectionMode, ProvenanceSource, ScalarOverride, SchemaVersion,
-    ServerPrimaryAntivirus, SetOverride, Toggle,
+    DefenderPolicyDocument, EnforcementMode, ExclusionKind, ProtectionMode, ProvenanceSource, ScalarOverride,
+    SchemaVersion, ServerPrimaryAntivirus, SetOverride, Toggle,
 };
+use ownrmm_proto::policy_report::{MAX_REPORT_UNLISTED_ENTRY_BYTES, MAX_REPORT_UNLISTED_PER_KIND, PolicyReport};
 
 use crate::clock::MonotonicClock;
 use crate::defender::{
     DefenderAsrRuleWrite, DefenderEnforcementScope, DefenderEnforcementState, DefenderExclusionWrite,
-    DefenderObservationContext, DefenderObservationSnapshot, DefenderScalarWrite, DefenderWriteError,
-    RawDefenderPreferences, RawDefenderStatus, UNKNOWN_RETRY_INTERVAL_MS, enforce_defender_all,
-    enforce_defender_cycle_with_deadline, enforce_defender_family3,
+    DefenderObservationContext, DefenderObservationEvaluation, DefenderObservationSnapshot, DefenderScalarWrite,
+    DefenderWriteError, RawDefenderPreferences, RawDefenderStatus, UNKNOWN_RETRY_INTERVAL_MS, enforce_defender_all,
+    enforce_defender_cycle_with_deadline, enforce_defender_family3, evaluate_defender_observation,
 };
 use crate::os::DefenderBackend;
 use crate::sim::{SimulatedDefenderBackend, SimulatedWriteAction};
@@ -568,6 +576,367 @@ fn p2_2c_df_37_disable_local_admin_merge_zero_writes_managed_elsewhere() {
         out.evaluation.report.defender.as_ref().expect("def").unlisted_exclusions[&ExclusionKind::Path].total_count,
         1
     );
+}
+
+fn asr_cycles(
+    doc: DefenderPolicyDocument,
+) -> impl FnMut(&mut SimulatedDefenderBackend, u64, i64) -> DefenderObservationEvaluation {
+    let (desired, sha, sv) = compile_tenant_doc(doc);
+    let mut state = DefenderEnforcementState::default();
+    move |backend: &mut SimulatedDefenderBackend, seq, now| {
+        let result = enforce_defender_all(backend, &desired, sha, sv, &win11_profile(), &ctx_at(seq, now), &mut state)
+            .expect("Defender cycle");
+        assert!(backend.recorded_exclusion_writes.is_empty());
+        result.evaluation
+    }
+}
+
+fn asr_incident(report: PolicyReport, previous: &MonitorSnapshot) -> (MonitorEval, MonitorEvalOutput) {
+    let frame = Framed { seq: 1, re: None, frame: AgentFrame::PolicyReport(Box::new(report)) };
+    let wire = frame.encode(&EffectiveLimits::BUILT_IN).expect("encode PR-173");
+    let decoded = decode_agent_frame(&wire, &EffectiveLimits::BUILT_IN).expect("decode PR-173");
+    assert_eq!(decoded, frame);
+    let AgentFrame::PolicyReport(report) = decoded.frame else { panic!("policy.report") };
+    let (_, key, verdict) = evaluate_defender_unauthorized_exclusions(&id(1), &report)
+        .into_iter()
+        .find(|(kind, _, _)| *kind == ExclusionKind::AsrPath)
+        .expect("ASR monitor");
+    let observation = MonitorObservation {
+        observed_at_ms: report.collected_at_ms,
+        observation_key: Some(format!("policy_report:{}", report.report_id)),
+        verdict,
+    };
+    let config = MonitorPolicyConfig::for_kind(MonitorKind::DefenderUnauthorizedExclusion);
+    let result = evaluate_monitor(&id(0x10), &key, &config, previous, &observation, report.collected_at_ms)
+        .expect("evaluate ASR incident");
+    (observation.verdict, result)
+}
+
+#[test]
+fn tm_21_df_34_al_14_2_unlisted_per_rule_asr_exclusion_opens_a_high_incident() {
+    let rule = rule_id(13);
+    let approved = r"C:\Policy\allowed.exe";
+    let independent = r"C:\Indep\r13_keep.exe";
+    let mut cycle = asr_cycles(DefenderPolicyDocument {
+        asr_rule_exclusions: BTreeMap::from([(rule.clone(), SetOverride::unlocked([approved]))]),
+        ..Default::default()
+    });
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    backend.snapshot.available_wmi_parameters = Some(full_wmi_parameters());
+    let prefs = backend.prefs_mut().expect("prefs");
+    prefs.asr_rule_exclusion_ids = Some(vec![rule.to_string()]);
+    prefs.asr_rule_exclusions = Some(vec![approved.to_owned()]);
+    prefs.asr_exclusions = Some(vec![independent.to_owned()]);
+
+    // A global entry opens an incident. Leaving only the rule's approved entry resolves it.
+    let global = cycle(&mut backend, 1, NOW_MS);
+    let (_, opened) = asr_incident(global.report, &MonitorSnapshot::new());
+    assert!(matches!(opened.alert_mutation, AlertMutation::Open { severity: AlertSeverity::High, .. }));
+    backend.prefs_mut().expect("prefs").asr_exclusions = Some(Vec::new());
+    let allowed = cycle(&mut backend, 2, NOW_MS + 60_000);
+    let (verdict, resolved) = asr_incident(allowed.report, &opened.next);
+    assert_eq!(verdict, MonitorEval::Healthy);
+    assert!(matches!(resolved.alert_mutation, AlertMutation::Resolve { .. }));
+
+    // On a clean monitor the same independent entry under Rule 13 alone must also open an incident.
+    backend.prefs_mut().expect("prefs").asr_rule_exclusions = Some(vec![format!("{approved}|{independent}")]);
+    let local = cycle(&mut backend, 3, NOW_MS + 120_000);
+    let diff = local.diff.expect("compiled policy");
+    assert!(diff.asr_exclusions.unlisted.is_empty());
+    let unlisted = &diff.asr_rule_exclusions[&rule].unlisted;
+    assert_eq!(unlisted.len(), 1);
+    assert_eq!(unlisted[0].value, independent);
+    assert_eq!(local.report.settings["asr_exclusions"].state, ComplianceState::Compliant);
+    let (verdict, result) = asr_incident(local.report, &MonitorSnapshot::new());
+    let AlertMutation::Open { severity: AlertSeverity::High, detail, .. } = &result.alert_mutation else {
+        panic!("ASR verdict {verdict:?}, incident change {:?}", result.alert_mutation);
+    };
+    assert_eq!(detail["total_count"], Value::Int(1));
+    let expected =
+        Value::Object(BTreeMap::from([("value".to_owned(), Value::Str(format!("[rule {rule}] {independent}")))]));
+    assert_eq!(detail["entries"], Value::Array(vec![expected]));
+
+    let repeated = cycle(&mut backend, 4, NOW_MS + 180_000);
+    let (_, update) = asr_incident(repeated.report, &result.next);
+    assert!(matches!(update.alert_mutation, AlertMutation::UpdateActive { schedule_notify_at_ms: None, .. }));
+    assert_eq!(update.next.alert_id, result.next.alert_id);
+    assert!(update.events.is_empty());
+
+    backend.prefs_mut().expect("prefs").asr_rule_exclusions = Some(vec![approved.to_owned()]);
+    let clean = cycle(&mut backend, 5, NOW_MS + 240_000);
+    let (_, cleared) = asr_incident(clean.report, &update.next);
+    assert!(matches!(cleared.alert_mutation, AlertMutation::Resolve { .. }));
+    backend.prefs_mut().expect("prefs").asr_rule_exclusions = Some(vec![format!("{approved}|{independent}")]);
+    let back = cycle(&mut backend, 6, NOW_MS + 300_000);
+    let (_, reopened) = asr_incident(back.report, &cleared.next);
+    assert!(matches!(reopened.alert_mutation, AlertMutation::Reopen { severity: AlertSeverity::High, .. }));
+    assert_eq!(reopened.next.alert_id, result.next.alert_id);
+}
+
+#[test]
+fn df_36_partial_rule_list_read_must_not_clear_asr_incident() {
+    let rule = rule_id(13);
+    let mut cycle = asr_cycles(DefenderPolicyDocument::default());
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    backend.snapshot.available_wmi_parameters = Some(full_wmi_parameters());
+    let prefs = backend.prefs_mut().expect("prefs");
+    prefs.asr_rule_exclusion_ids = Some(vec![rule.to_string()]);
+    prefs.asr_rule_exclusions = Some(vec![r"C:\Indep\rule.exe".to_owned()]);
+    let positive = cycle(&mut backend, 1, NOW_MS);
+    let (_, opened) = asr_incident(positive.report, &MonitorSnapshot::new());
+    assert!(matches!(opened.alert_mutation, AlertMutation::Open { severity: AlertSeverity::High, .. }));
+    for (paths, expected, reason) in [
+        (vec![HIDDEN_EXCLUSIONS_SENTINEL.to_owned()], ComplianceState::NotAuditable, "hidden"),
+        (vec![], ComplianceState::Error, "read_error"),
+    ] {
+        let prefs = backend.prefs_mut().expect("prefs");
+        prefs.asr_rule_exclusions = Some(paths);
+        prefs.asr_exclusions = Some(Vec::new());
+        let local = cycle(&mut backend, 2, NOW_MS + 60_000);
+        assert_eq!(local.report.settings["asr_exclusions"].state, ComplianceState::Compliant);
+        let row = &local.report.settings[&format!("asr_rule_exclusions.{rule}")];
+        assert_eq!(row.state, expected);
+        assert_eq!(row.reason.as_deref(), Some(reason));
+        assert_eq!(row.actual, None);
+        let (verdict, result) = asr_incident(local.report, &opened.next);
+        assert_eq!(verdict, MonitorEval::NoOpinion);
+        assert_eq!(result.alert_mutation, AlertMutation::None);
+        assert_eq!(result.next, opened.next);
+
+        // A visible global finding still counts while the rule list cannot be read.
+        backend.prefs_mut().expect("prefs").asr_exclusions = Some(vec![r"C:\Indep\global.exe".to_owned()]);
+        let positive = cycle(&mut backend, 3, NOW_MS + 120_000);
+        let (verdict, _) = asr_incident(positive.report, &result.next);
+        assert!(matches!(verdict, MonitorEval::Failing { severity: AlertSeverity::High, .. }));
+    }
+    let prefs = backend.prefs_mut().expect("prefs");
+    prefs.asr_exclusions = Some(vec![HIDDEN_EXCLUSIONS_SENTINEL.to_owned()]);
+    prefs.asr_rule_exclusions = Some(vec![r"C:\Indep\rule.exe".to_owned()]);
+    let hidden_global = cycle(&mut backend, 4, NOW_MS + 180_000);
+    assert_eq!(asr_incident(hidden_global.report, &opened.next).0, MonitorEval::NoOpinion);
+
+    let prefs = backend.prefs_mut().expect("prefs");
+    prefs.asr_exclusions = Some(Vec::new());
+    prefs.asr_rule_exclusion_ids = Some(Vec::new());
+    prefs.asr_rule_exclusions = Some(Vec::new());
+    let clean = cycle(&mut backend, 5, NOW_MS + 240_000);
+    let (verdict, result) = asr_incident(clean.report, &opened.next);
+    assert_eq!(verdict, MonitorEval::Healthy);
+    assert!(matches!(result.alert_mutation, AlertMutation::Resolve { .. }));
+}
+
+#[test]
+fn df_36_final_unreadable_rule_list_takes_precedence_over_write_results() {
+    let rule = rule_id(13);
+    let key = format!("asr_rule_exclusions.{rule}");
+    let (desired, sha, sv) = compile_tenant_doc(DefenderPolicyDocument {
+        asr_rule_exclusions: BTreeMap::from([(rule.clone(), SetOverride::unlocked([r"C:\Policy\approved"]))]),
+        ..Default::default()
+    });
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    backend.snapshot.available_wmi_parameters = Some(full_wmi_parameters());
+    let mut results = Vec::new();
+    for paths in [vec![HIDDEN_EXCLUSIONS_SENTINEL.to_owned()], Vec::new()] {
+        let prefs = backend.prefs_mut().expect("prefs");
+        prefs.asr_rule_exclusion_ids = Some(vec![rule.to_string()]);
+        prefs.asr_rule_exclusions = Some(paths);
+        for repaired in [true, false] {
+            let mut ctx = ctx_at(1, NOW_MS);
+            if repaired {
+                ctx.repaired_overrides.insert(key.clone(), Value::Array(Vec::new()));
+            } else {
+                ctx.managed_elsewhere_overrides.insert(key.clone(), PolicyOwner::Unknown);
+            }
+            let eval =
+                evaluate_defender_observation(&backend.snapshot, Some(&desired), Some(sha), sv, &win11_profile(), &ctx)
+                    .expect("final observation");
+            assert!(!eval.diff.expect("diff").asr_rule_exclusions[&rule].needs_write());
+            let row = &eval.report.settings[&key];
+            results.push((row.state, row.owner, row.actual.clone()));
+        }
+    }
+    let hidden = (ComplianceState::NotAuditable, None, None);
+    let error = (ComplianceState::Error, None, None);
+    assert_eq!(results, [hidden.clone(), hidden, error.clone(), error]);
+}
+
+#[test]
+fn df_10_df_36_df_56_final_read_governs_each_global_exclusion_list() {
+    let (desired, sha, sv) = compile_tenant_doc(DefenderPolicyDocument::default());
+    for (hidden, failed) in [(false, false), (true, false), (false, true)] {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.available_wmi_parameters = Some(full_wmi_parameters());
+        if hidden {
+            backend.snapshot.registry.hide_exclusions_from_local_admins_gpo = Some(1);
+        } else if failed {
+            backend.snapshot.preferences = Err("preferences unavailable".to_owned());
+        }
+        for repaired in [true, false] {
+            let mut ctx = ctx_at(1, NOW_MS);
+            for kind in ExclusionKind::ALL {
+                let key = kind.as_str().to_owned();
+                if repaired {
+                    ctx.repaired_overrides.insert(key, Value::Array(Vec::new()));
+                } else {
+                    ctx.managed_elsewhere_overrides.insert(key, PolicyOwner::Unknown);
+                }
+            }
+            let eval =
+                evaluate_defender_observation(&backend.snapshot, Some(&desired), Some(sha), sv, &win11_profile(), &ctx)
+                    .expect("global observation");
+            let expected = if hidden {
+                ComplianceState::NotAuditable
+            } else if failed {
+                ComplianceState::Error
+            } else if repaired {
+                ComplianceState::Repaired
+            } else {
+                ComplianceState::ManagedElsewhere
+            };
+            let diff = eval.diff.expect("diff");
+            for set in [
+                diff.exclusion_paths,
+                diff.exclusion_processes,
+                diff.exclusion_extensions,
+                diff.exclusion_ip_addresses,
+                diff.asr_exclusions,
+            ] {
+                assert!(!set.needs_write());
+            }
+            let rows = ExclusionKind::ALL.map(|kind| eval.report.settings[kind.as_str()].state);
+            assert_eq!(rows, [expected; 5]);
+            for (kind, _, verdict) in evaluate_defender_unauthorized_exclusions(&id(1), &eval.report) {
+                let row = &eval.report.settings[kind.as_str()];
+                if hidden || failed {
+                    assert_eq!(row.actual, None);
+                    assert_eq!(row.owner, None);
+                    assert_eq!(verdict, MonitorEval::NoOpinion);
+                } else {
+                    assert_eq!(row.actual, Some(Value::Array(Vec::new())));
+                    assert_eq!(row.owner, (!repaired).then_some(PolicyOwner::Unknown));
+                    assert_eq!(verdict, MonitorEval::Healthy);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn df_59_df_63_df_64_asr_count_and_owner_follow_the_scope_without_writing() {
+    let path = r"C:\Indep\shared.exe";
+    let [r4, r13, r16, tracked] = [4, 13, 16, 3].map(rule_id);
+    let (desired, sha, sv) = compile_tenant_doc(DefenderPolicyDocument {
+        enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+        remove_unlisted_exclusions: Some(ScalarOverride::unlocked(Toggle::On)),
+        asr_rule_exclusions: BTreeMap::from([(r4.clone(), SetOverride::unlocked([path]))]),
+        ..Default::default()
+    });
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    backend.snapshot.available_wmi_parameters = Some(full_wmi_parameters());
+    backend.snapshot.registry.gpo_asr_rule_exclusions_toggle = Some(1);
+    backend.snapshot.registry.gpo_asr_rule_exclusions.insert(r16.to_string(), path.to_owned());
+    let prefs = backend.prefs_mut().expect("prefs");
+    prefs.asr_exclusions = Some(vec![path.to_owned()]);
+    prefs.asr_rule_exclusion_ids = Some(vec![r16.to_string(), tracked.to_string(), r4.to_string(), r13.to_string()]);
+    prefs.asr_rule_exclusions = Some(vec![path.to_owned(); 4]);
+    let mut state = DefenderEnforcementState::default();
+    state
+        .agent_added_asr_rule_exclusions
+        .insert(tracked, vec![AgentAddedExclusion { policy_text: path.to_owned(), readback_text: path.to_owned() }]);
+    let out = enforce_defender_all(&mut backend, &desired, sha, sv, &win11_profile(), &ctx_at(1, NOW_MS), &mut state)
+        .expect("observation-only cycle");
+    assert_eq!(out.writes_attempted, 0);
+    let report = out.evaluation.report;
+    let bucket = &report.defender.as_ref().expect("defender").unlisted_exclusions[&ExclusionKind::AsrPath];
+    assert_eq!(bucket.total_count, 3);
+    assert_eq!(bucket.entries.len(), 3);
+    assert_eq!(bucket.entries[0].value, path);
+    assert_eq!(bucket.entries[0].owner, None);
+    let mut rules = [(&r13, None), (&r16, Some(PolicyOwner::GroupPolicy))];
+    rules.sort_by_key(|(rule, _)| *rule);
+    for ((rule, owner), entry) in rules.into_iter().zip(&bucket.entries[1..]) {
+        assert_eq!(entry.value, format!("[rule {rule}] {path}"));
+        assert_eq!(entry.owner, owner);
+    }
+    let (_, result) = asr_incident(report, &MonitorSnapshot::new());
+    let AlertMutation::Open { detail, severity: AlertSeverity::High, .. } = result.alert_mutation else {
+        panic!("expected an ASR incident");
+    };
+    assert_eq!(detail["total_count"], Value::Int(3));
+    let Value::Array(samples) = &detail["entries"] else { panic!("expected samples") };
+    assert!(samples.iter().any(|sample| matches!(sample, Value::Object(fields)
+        if fields.get("owner") == Some(&Value::Str("group_policy".to_owned()))
+        && fields["value"] == Value::Str(format!("[rule {r16}] {path}")))));
+}
+
+#[test]
+fn df_59_failed_per_rule_removal_keeps_its_owner_on_repeat() {
+    let rule = rule_id(13);
+    let path = r"C:\Indep\keep.exe";
+    let (desired, sha, sv) = compile_tenant_doc(DefenderPolicyDocument {
+        remove_unlisted_exclusions: Some(ScalarOverride::unlocked(Toggle::On)),
+        ..Default::default()
+    });
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    backend.snapshot.available_wmi_parameters = Some(full_wmi_parameters());
+    backend.silent_ignore_settings.insert(format!("asr_rule_exclusions.{rule}"));
+    let prefs = backend.prefs_mut().expect("prefs");
+    prefs.asr_rule_exclusion_ids = Some(vec![rule.to_string()]);
+    prefs.asr_rule_exclusions = Some(vec![path.to_owned()]);
+    let mut state = DefenderEnforcementState::default();
+    for (seq, now, writes) in [(1, NOW_MS, 1), (2, NOW_MS + 60_000, 0)] {
+        let out =
+            enforce_defender_family3(&mut backend, &desired, sha, sv, &win11_profile(), &ctx_at(seq, now), &mut state)
+                .expect("rule removal cycle");
+        assert_eq!(out.writes_attempted, writes);
+        let buckets = out.evaluation.report.defender.expect("defender").unlisted_exclusions;
+        let entry = &buckets[&ExclusionKind::AsrPath].entries[0];
+        assert_eq!(entry.value, format!("[rule {rule}] {path}"));
+        assert_eq!(entry.owner, Some(PolicyOwner::Unknown));
+    }
+    assert_eq!(
+        backend.recorded_exclusion_writes,
+        [DefenderExclusionWrite::RemoveAsrRule { rule_id: rule, entry: path.to_owned() }]
+    );
+}
+
+#[test]
+fn df_62_pr_173_asr_global_and_rule_lists_share_one_sample_and_frame_budget() {
+    let rule = rule_id(13);
+    let (desired, sha, sv) = compile_tenant_doc(DefenderPolicyDocument::default());
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    backend.snapshot.available_wmi_parameters = Some(full_wmi_parameters());
+    let long_path = "界".repeat(400);
+    assert!(long_path.len() > MAX_REPORT_UNLISTED_ENTRY_BYTES);
+    for (count, budget) in [(64, 262_144), (65, 262_144), (65, 32_768)] {
+        let prefs = backend.prefs_mut().expect("prefs");
+        prefs.asr_exclusions = Some(vec![r"C:\Global".to_owned()]);
+        prefs.asr_rule_exclusion_ids = Some(vec![rule.to_string()]);
+        prefs.asr_rule_exclusions =
+            Some(vec![(1..count).map(|i| format!(r"C:\test\{i}{long_path}")).collect::<Vec<_>>().join("|")]);
+        let mut ctx = ctx_at(1, NOW_MS);
+        ctx.max_frame_bytes = budget;
+        let eval =
+            evaluate_defender_observation(&backend.snapshot, Some(&desired), Some(sha), sv, &win11_profile(), &ctx)
+                .expect("bounded report");
+        let bucket = &eval.report.defender.as_ref().expect("defender").unlisted_exclusions[&ExclusionKind::AsrPath];
+        assert_eq!(bucket.total_count, count);
+        if budget == 32_768 {
+            assert!(bucket.entries.is_empty());
+        } else {
+            assert_eq!(bucket.entries.len(), MAX_REPORT_UNLISTED_PER_KIND);
+            assert_eq!(bucket.entries[0].value, r"C:\Global");
+            let value = &bucket.entries[1].value;
+            assert!(value.starts_with(&format!(r"[rule {rule}] C:\test\1")));
+            assert!((1022..=1024).contains(&value.len()));
+        }
+        let framed = Framed { seq: 1, re: None, frame: AgentFrame::PolicyReport(Box::new(eval.report.clone())) };
+        assert!(framed.encode(&EffectiveLimits::BUILT_IN).expect("bounded frame").len() <= budget);
+        assert!(matches!(
+            asr_incident(eval.report, &MonitorSnapshot::new()).0,
+            MonitorEval::Failing { severity: AlertSeverity::High, .. }
+        ));
+    }
 }
 
 #[test]

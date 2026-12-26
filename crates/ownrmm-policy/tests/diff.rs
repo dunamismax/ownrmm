@@ -570,6 +570,16 @@ fn q_105_df_29_df_34_df_36_df_59_df_63_per_rule_asr_exclusions_diff() {
     assert_eq!(diff_hidden.asr_rule_exclusions[&r13].state, ComplianceState::NotAuditable);
     assert!(!diff_hidden.asr_rule_exclusions[&r13].needs_write());
 
+    // DF-62: an incomplete read matters even for a rule with no requested or tracked paths.
+    let settings = defender_settings(&compiled.document);
+    let r3 = rule_id(3);
+    actual.asr_rule_exclusions.insert(r3.clone(), ObservedSet::ReadError("read_error".to_owned()));
+    actual.asr_rule_exclusions.insert(rule_id(17), ObservedSet::Hidden);
+    let incomplete = diff_defender(settings, &actual, &profile);
+    assert_eq!(incomplete.asr_rule_exclusions[&r3].state, ComplianceState::Error);
+    assert!(!incomplete.asr_rule_exclusions[&r3].needs_write());
+    assert!(!incomplete.asr_rule_exclusions.contains_key(&rule_id(17)), "server-only rule");
+
     // Without WMI support -> falls back to `NotApplicable(NoLocalInterface)` and omits R16 (`Q-105`).
     profile.local_asr_rule_exclusions_supported = false;
     let diff_fallback = diff_defender(defender_settings(&compiled.document), &actual, &profile);
@@ -579,6 +589,7 @@ fn q_105_df_29_df_34_df_36_df_59_df_63_per_rule_asr_exclusions_diff() {
         ComplianceDetail::NotApplicable(ownrmm_policy::NotApplicableReason::NoLocalInterface)
     );
     assert!(!diff_fallback.asr_rule_exclusions.contains_key(&r16));
+    assert!(!diff_fallback.asr_rule_exclusions.contains_key(&r3));
 }
 
 #[test]
