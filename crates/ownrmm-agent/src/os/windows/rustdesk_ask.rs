@@ -458,7 +458,10 @@ mod tests {
     use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
     use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
 
-    use super::super::acl::OwnedSecurityDescriptor;
+    use super::super::acl::{
+        AclViolation, CustodyError, OwnedSecurityDescriptor, SDDL_PROGRAM_DIR, SDDL_STATE_DIR, apply_protected_dacl,
+        create_protected_dir,
+    };
     use super::super::rustdesk::look;
     use super::*;
 
@@ -478,25 +481,37 @@ mod tests {
 
     #[test]
     fn pr_312_a_folder_counts_with_everything_in_it() {
+        check_folder(true);
+        check_folder(false);
+    }
+
+    fn check_folder(extra_grant: bool) {
         let icacls = |path: &Path, change: &[&str]| {
             let icacls = Path::new(SYSTEM32).join("icacls.exe");
             let done = std::process::Command::new(icacls).arg(path).args(change).output().expect("icacls runs");
             assert!(done.status.success(), "{change:?}");
         };
-        let folder = std::env::temp_dir().join(format!("ownrmm-rustdesk-beside-{}", std::process::id()));
+        let scratch = std::env::temp_dir().join(format!("ownrmm-rustdesk-beside-{}", std::process::id()));
+        assert!(create_protected_dir(&scratch, SDDL_STATE_DIR).expect("private scratch folder"));
+        let folder = scratch.join("program");
         let child = folder.join("data");
         let library = child.join("a.dll");
-        std::fs::create_dir_all(&child).expect("a folder");
+        std::fs::create_dir(&folder).expect("new folder");
+        std::fs::create_dir(&child).expect("new child");
         std::fs::write(&library, b"x").expect("a file");
-        // As in `Program Files`: everybody may read, and only administrators and the system change anything.
-        let grants = [
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-32-544:(OI)(CI)F",
-            "*S-1-5-18:(OI)(CI)F",
-            "*S-1-5-32-545:(OI)(CI)RX",
-        ];
-        icacls(&folder, &grants);
+        let custody = |path: &Path| {
+            open_no_follow(path, READ_CONTROL)
+                .and_then(|handle| verify_handle_custody(handle.raw(), AclPolicy::InstalledProgram))
+        };
+        let writable = Err(CustodyError::InvalidAcl(AclViolation::NonAdminWriteAllowed));
+        if extra_grant {
+            // An explicit right for Guests to write attributes also reaches the children.
+            icacls(&folder, &["/grant", "*S-1-5-32-546:(OI)(CI)(WA)"]);
+            icacls(&folder, &["/setowner", "*S-1-5-32-544", "/T"]);
+            assert_eq!(custody(&folder), writable);
+        }
+        // Replace the whole list. Removing inherited grants leaves explicit rights for other accounts.
+        apply_protected_dacl(&folder, SDDL_PROGRAM_DIR).expect("program folder");
         for path in [&child, &library] {
             icacls(path, &["/reset"]);
         }
@@ -521,15 +536,16 @@ mod tests {
                     }
                 }
             }
-            trusted
+            (trusted, [&folder, &child, &library].map(|path| custody(path)))
         };
-        let before = check_trusted("before");
+        let (before, initial) = check_trusted("before");
         // One file, two folders down, that every user may change.
         icacls(&library, &["/grant", "*S-1-5-32-545:(M)"]);
         let after = all_beside_is_the_systems(&folder);
+        let modified = (custody(&child), custody(&library));
         // A grant of another kind, here under a condition, can be one for everybody.
         icacls(&library, &["/reset"]);
-        let again = check_trusted("again");
+        let (again, restored) = check_trusted("again");
         let security = OwnedSecurityDescriptor::from_sddl(
             r#"D:(A;;FA;;;BA)(A;;FA;;;SY)(XA;;FA;;;BU;(WIN://SYSAPPID Contains "x"))"#,
         )
@@ -545,9 +561,14 @@ mod tests {
         };
         assert_ne!(ok, 0);
         let conditional = all_beside_is_the_systems(&folder);
-        std::fs::remove_dir_all(&folder).expect("cleaned up");
+        let unusual = (custody(&child), custody(&library));
+        std::fs::remove_dir_all(&scratch).expect("cleaned up");
         assert_eq!((before, after, again, conditional), (true, false, true, false));
         assert!(!all_beside_is_the_systems(&folder), "no such folder");
+        assert_eq!(initial, [Ok(()); 3]);
+        assert_eq!(modified, (Ok(()), writable));
+        assert_eq!(restored, [Ok(()); 3]);
+        assert_eq!(unusual, (Ok(()), Err(CustodyError::InvalidAcl(AclViolation::UnauthorizedPrincipalAccess))));
     }
 
     #[test]

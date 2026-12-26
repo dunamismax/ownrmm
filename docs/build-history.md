@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (withdrawal on the wire, `P4.6s2`)
+
+**2026-12-26 · Track S · Check a withdrawal on the wire (`P4.6s2`).**
+
+- The server test stopped reading when the signed withdrawal arrived. A PC's report can prompt that delivery before the channel writes the cancel and reminder.
+- The test now checks all three frames for the same job and requires the cancel before the reminder (`PR-156`, item 4). The server and agent are unchanged.
+- Evidence: On `aa6a871` with PostgreSQL 18.7, holding the report lookup until the upload returned reproduced the failure. The corrected test passed in that order, then all 23 selected server tests passed without the hold.
+- Remaining: The Windows folder test failure (`P4.1a`, `PR-312`) is separate and still open. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (two commits of `P3.2d5` and the pause)
 
 **2026-12-26 · Tracks A, S, W · Two commits of `P3.2d5 · Open the door`, then a pause.** An agent that ships still installs, restarts and holds nothing.

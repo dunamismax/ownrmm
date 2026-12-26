@@ -13,7 +13,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). |
 | **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and everything around it is ready (`P4.5a1`). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. `P4.3 · The interactive shell` is closed: an administrator can open a shell in a tenant without signed scripts. Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for `P3.3`, which waits for `P3.2`. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
-| **Background run** | `Rust gate (Windows)` failed on `be56959` (51965071931) and `aa6a871` (51965879901). Both runs rejected the two cases in the `PR-312` folder test that should pass. The reason is still unknown. |
+| **Background run** | On `060e16f` (51985190065), Windows refused both trusted cases of the `PR-312` folder test because it found write access for a principal outside the trusted set. The log does not identify the grant's source. The corrected fixture passed on the Windows 11 build VM and awaits Windows CI. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). The same machine, if it is a laptop, can show for `P3.2d5` what no VM does: a restart that waits for the plug, a shutdown with Fast Startup, and sleep and a closed lid during a notice. `P4.5` needs the owner's two release keys, made on a machine without a network (Q-9, Q-27). [The guide](docs/release-signing.md) has each step and its time. `P4.4d` needs the owner's Datto account, before their fleet moves. Windows builds are not code-signed (D-22), so nothing waits for a signing account any more. |
 | **Live site** | `ownrmm-server` `48ccb83`, deployed 2026-12-26 at 08:11 UTC with the migrations `0032` and `0033`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it, no tenant on it is in signed-script mode, and it holds no release key, so it serves no release of the agent. [ownrmm.com](https://ownrmm.com) serves `530c911`, deployed 2026-12-25, and says that Windows builds carry no code signature. It leads with containment as a goal, says the checks are not built yet (D-29), and shows Defender compliance. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
@@ -598,6 +598,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Track A · Set the full access list in the Windows folder test (`P4.1a`, `PR-312`).**
+
+- Removing inherited grants and replacing three accounts' permissions could leave an explicit grant for another account. The test now sets the whole access list on a fresh folder. The agent is unchanged.
+- The test runs with and without an extra grant. It checks the refusal reasons for a writable library and a conditional grant, and still requires success before each change and refusal after removal.
+- Evidence: On Windows 11 IoT Enterprise LTSC x64 (26100), a grant to write attributes reproduced all six `NonAdminWriteAllowed` results of `060e16f` with the old setup. After the change the same test passed both cases.
+- Remaining: Check Windows CI and the clean Windows matrix. The separate `PR-190` handle count remains open. Feature work remains paused.
+
 **2026-12-26 · Tracks P, A · Report unlisted per-rule ASR exclusions (`P2.2c`, `P2.6c`).**
 
 - One ASR incident now counts unlisted paths in the global list and each rule. Sampled rule paths name the rule. The agent's writes are unchanged.
@@ -611,10 +618,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Every assertion stands. The installed agent is unchanged.
 - Evidence: On Windows Server 2025 the runs of `be56959` and `aa6a871` each had 235 agent tests pass, one fail and five ignored. On Windows 11 Enterprise LTSC 2024 x64 (26100), the folder test passed ten times on `aa6a871` and ten times with the diagnostics.
 - Remaining: Read the Windows job's diagnostic output, reproduce the cause and verify the correction. A separate test of `PR-190` counted extra handles when run beside the folder test.
-
-**2026-12-26 · Track S · Check a withdrawal on the wire (`P4.6s2`).**
-
-- The server test stopped reading when the signed withdrawal arrived. A PC's report can prompt that delivery before the channel writes the cancel and reminder.
-- The test now checks all three frames for the same job and requires the cancel before the reminder (`PR-156`, item 4). The server and agent are unchanged.
-- Evidence: On `aa6a871` with PostgreSQL 18.7, holding the report lookup until the upload returned reproduced the failure. The corrected test passed in that order, then all 23 selected server tests passed without the hold.
-- Remaining: The Windows folder test failure (`P4.1a`, `PR-312`) is separate and still open. Feature work remains paused.
