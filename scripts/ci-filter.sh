@@ -53,6 +53,7 @@ classify() {
     # call the file prose or web. scripts/test-ci-filter.sh reads the Rust
     # sources and fails while an embedded file has no rule that names rust.
     docs/spec/multi-tenancy.md) echo "rust server" ;;                # crates/ownrmm-server/src/authz.rs
+    docs/spec/terminal.md) echo "rust server" ;;                     # tests of ownrmm-db and ownrmm-server
     docs/spec/remote-access-catalog.md) echo "rust server agent" ;;  # crates/ownrmm-policy/src/remote_access.rs
     docs/deploying.md) echo rust ;;                                  # crates/ownrmm-proto/src/manifest.rs
     web/src/lib/api/types.ts) echo "rust server web" ;;              # crates/ownrmm-proto/src/api.rs

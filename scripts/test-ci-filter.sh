@@ -116,6 +116,7 @@ expect_jobs "that check's own test, which only the ops job runs" "false false fa
 # Files outside crates/ that Rust code embeds: a test in the crate compares
 # each with the code, so the Rust gate answers for them too.
 expect_jobs "the tenancy spec, whose permission table authz.rs embeds" "true true false false false" docs/spec/multi-tenancy.md
+expect_jobs "the terminal spec, whose tables two crates compare with their code" "true true false false false" docs/spec/terminal.md
 expect_jobs "the generated API types, which api.rs embeds" "true true false true false" web/src/lib/api/types.ts
 expect_jobs "the console's header list, which headers.rs embeds" "true true false true false" web/scripts/lib/security-headers.js
 expect_jobs "a spec no Rust code embeds is still prose" "$nothing" docs/spec/protocol.md
