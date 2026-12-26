@@ -3,6 +3,7 @@
 //! written, each time under the locks of `MT-192`.
 
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::channel::UpdateStatus;
@@ -27,6 +28,11 @@ use crate::withdrawal::set_tenant;
 pub const ROLLOUTS_PAGE: u32 = 100;
 /// The most PCs that one request sets aside (`MT-193`).
 pub const ROLLOUT_ASIDE_MAX: usize = 100;
+
+/// How long a start waits for the rows of all tenants together, and then for each statement up to its end (`MT-192`, item 2).
+/// It holds the tenants that it already has meanwhile, and with them every PC of theirs that has something to say. So it is
+/// well under the 10 seconds for which a request waits for a connection to the database.
+pub const ROLLOUT_START_WAIT: Duration = Duration::from_secs(3);
 
 const RINGS: [DeviceRing; 3] = [DeviceRing::Canary, DeviceRing::Standard, DeviceRing::Critical];
 
@@ -583,7 +589,8 @@ impl PlatformTx {
     /// # Errors
     ///
     /// [`ErrorKind::LockOrder`], [`ErrorKind::Denied`] when the operator is no active `super_admin`,
-    /// [`ErrorKind::Invalid`] when `new_id` gives none, or another database error.
+    /// [`ErrorKind::Invalid`] when `new_id` gives none, [`ErrorKind::Unavailable`] when something is not to be had in
+    /// [`ROLLOUT_START_WAIT`], which also holds for the rest of the transaction, or another database error.
     pub async fn start_rollout(
         &mut self,
         new: &NewRollout<'_>,
@@ -622,13 +629,7 @@ impl PlatformTx {
         let (tenants, _) = self.tenants_to_read(new.by, usize::MAX).await?;
         let mut tenants = tenants.iter().map(convert::uuid).collect::<Result<Vec<_>, _>>()?;
         tenants.sort_unstable();
-        let mut locked = Vec::with_capacity(tenants.len());
-        for tenant in tenants {
-            set_tenant(&mut self.tx, Some(tenant)).await?;
-            if authority::lock_tenant(&mut self.tx, &mut self.held, tenant, Hold::Shared).await? == Some(false) {
-                locked.push(tenant);
-            }
-        }
+        let locked = self.lock_tenants_to_start(tenants).await?;
         let mut reach = RolloutReach::default();
         for tenant in locked {
             set_tenant(&mut self.tx, Some(tenant)).await?;
@@ -644,6 +645,29 @@ impl PlatformTx {
         }
         set_tenant(&mut self.tx, None).await?;
         Ok(if reach.has_canary() { StartedRollout::Started(reach) } else { StartedRollout::NoCanary })
+    }
+
+    /// Takes the tenants' rows for a start and gives those that are not archived. They are held exclusively: what a PC says is
+    /// stored under its tenant's row held shared, so it is stored before the start reads the PC, or reads what the start
+    /// wrote (`MT-192`, item 2).
+    async fn lock_tenants_to_start(&mut self, tenants: Vec<Uuid>) -> Result<Vec<Uuid>, Error> {
+        let limit = |ms: u128| {
+            sqlx::query_scalar!(r#"SELECT set_config('statement_timeout', $1, true) AS "limit!""#, ms.to_string())
+        };
+        let since = Instant::now();
+        let mut locked = Vec::with_capacity(tenants.len());
+        for tenant in tenants {
+            set_tenant(&mut self.tx, Some(tenant)).await?;
+            // Never 0, which is no limit.
+            let left_ms = ROLLOUT_START_WAIT.saturating_sub(since.elapsed()).as_millis().max(1);
+            limit(left_ms).fetch_one(&mut *self.tx).await?;
+            if authority::lock_tenant(&mut self.tx, &mut self.held, tenant, Hold::Exclusive).await? == Some(false) {
+                locked.push(tenant);
+            }
+        }
+        // Nothing that comes after may wait for long either: every PC waits with it now.
+        limit(ROLLOUT_START_WAIT.as_millis()).fetch_one(&mut *self.tx).await?;
+        Ok(locked)
     }
 
     /// A rollout, with its row held exclusively.

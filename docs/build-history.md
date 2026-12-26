@@ -15,6 +15,19 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (the start of a rollout, `P4.5d`)
+
+**2026-12-26 · Tracks P, D, S, A, W · Closed `P3.2d3 · Restart as an operator's job`.** In lab builds only: an agent that ships takes no such request.
+
+- **An operator can ask one PC to restart, and nobody who is signed in loses the notice that the PC's policy promises** (`WU-172`). A request carries no time, no text and no force. With nobody signed in the PC restarts at once, at any hour. The dialog says so, and names first, for a server, who gets no notice: people who use it over the network, SSH or a remote PowerShell.
+- **A PC takes up 4 requests in 24 hours, whatever the server sends** (`WU-176`), because Q-156 lets a server that was taken over ask without a signature. A cancel, a new enrollment and a boot do not empty the count. The console says before anybody asks why a PC would refuse.
+- A request is judged again on the PC, ends at its time, and is answered with what came of it: `restarted`, `not_observed` or `not_restarted` with the reason. An agent that dies before the call never restarts for it afterwards.
+- An independent reader found nobody who loses their notice and no second restart, and 4 major and 10 smaller points. Their re-check found 1 major point more, and smaller ones. All are corrected and tested; nobody but the author has read the last corrections.
+- **On real Windows** 10, 11 and Server 2019: with nobody there, with a snooze, with somebody away, with a cancel, with a script that ran, with an agent that was killed, with a call that Windows took and ignored, and **with Windows Update frozen, when a restart is what helps** ([lab matrix, section 37](docs/windows-lab-matrix.md)).
+- **Changed while it was built:** a policy that changes during the notice costs the request a quarter of an hour, because the notice then counts as lost (`WU-172`). The new notice has its whole time.
+- **Not proven on Windows:** a second person, a lying server, and a restart that Windows itself has planned. The simulated PCs have the first two.
+- Gate on a Mac with PostgreSQL 18, on `4cc5799`: 2,505 workspace tests passed, 0 failed, 13 ignored; 368 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries and the scripts' checks pass; `web/`: check, lint, 339 tests, build and 154 tests in Chromium, and the pages of this step in all five browsers. Three minutes of fuzzing found nothing. Migration `0035`. `Deploy:` the server with its next one, with migration `0035`. New questions, all with a default: Q-238, Q-239 and Q-240. `P3.2d5` needs the answer to Q-240. **Next:** `P3.2d5`, once `P3.2d4` is closed.
+
 ## `P4.3` closed on 2026-12-26
 
 - [x] **P4.3 · The interactive shell** · Track W, S · Depends on: P4.3c (closed), P1.8 (closed)

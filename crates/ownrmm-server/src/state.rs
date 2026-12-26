@@ -1396,6 +1396,7 @@ mod tests {
             (Duration::from_secs(300), Duration::from_secs(10))
         );
         assert_eq!(bounds.rollout_times, RolloutTimes::default());
+        assert_eq!(ownrmm_db::ROLLOUT_START_WAIT, Duration::from_secs(3));
         // UP-29: everybody who has an offer finds a place for its download, also behind one address.
         assert!(bounds.rollout_places <= bounds.release_downloads_of_one_address as u64);
         assert_eq!(bounds.handshake_failures, LockoutRule { limit: 30, window_ms: 60_000, lockout_ms: 60_000 });

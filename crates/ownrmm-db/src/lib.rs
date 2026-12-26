@@ -150,9 +150,9 @@ pub use rollout::{
     TargetState,
 };
 pub use rollouts::{
-    AsidePc, Candidate, ListedTarget, NewRollout, Offer, Offering, ROLLOUT_ASIDE_MAX, ROLLOUTS_PAGE, Rollout,
-    RolloutReach, RolloutState, SetAside, StartedRollout, Tallied, Tally, TargetFilter, open_rollout, rollout_places,
-    rollout_tally,
+    AsidePc, Candidate, ListedTarget, NewRollout, Offer, Offering, ROLLOUT_ASIDE_MAX, ROLLOUT_START_WAIT,
+    ROLLOUTS_PAGE, Rollout, RolloutReach, RolloutState, SetAside, StartedRollout, Tallied, Tally, TargetFilter,
+    open_rollout, rollout_places, rollout_tally,
 };
 pub use rules::{
     DueScheduleOutcome, LockedRuleRun, NewRuleSignature, RULE_BATCH_DEVICES, RULE_COOLDOWN_DEFAULT_S,

@@ -496,6 +496,8 @@ Steady-state current inventory plus the software search index for 2,500 devices 
 
 **A rollout of the agent** (`P4.5d`, 2026-12-25, PostgreSQL 18.7 on a Mac with a load of 14, `measure_rollouts_at_10_000_devices`): 10,000 devices of 40 tenants. One look of the worker, every 10 seconds, reads the numbers in 12 ms, the places in 5 ms, and 250 connected devices of a tenant in 4 ms. For an operator, a start writes all 10,000 rows in 0.25 seconds, and a page of 100 devices takes 3 ms, or 8 ms for those that hold a ring up.
 
+**What a start of a rollout costs the others** (2026-12-26, PostgreSQL 18.7 on a Mac with a load of 10 to 50, `measure_a_start_beside_pcs_and_operators`, a server with 4 connections to the database): 10,000 devices of 40 tenants, and beside them 24 connected PCs in 8 more tenants that report or connect anew without a pause, and an operator who makes sites there. Ten starts took 0.17 to 0.38 seconds each. Beside one, a report waited 0.36 seconds at the longest (0.022 without a start), a new connection 0.29 (0.047), and an operator's change 0.36 (0.017). No connection was closed. Nobody held a start up here: one that has to wait for a tenant makes the others wait for up to 3 seconds more (MT-192).
+
 ## 10. Migrations
 
 Forward-only, in `crates/ownrmm-db/migrations/`, embedded in the build and applied by `ownrmm_db::migrate`, which connects as the migration role and becomes the owner for the session. **An applied migration is never edited:** sqlx stores each file's checksum and refuses to run when one has changed. A change the running release could not tolerate is split across two deploys (expand, then contract).

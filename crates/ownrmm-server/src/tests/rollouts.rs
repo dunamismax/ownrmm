@@ -4,24 +4,32 @@
 //! The PCs are simulated. What a real one does with an offer, and how it goes back by itself, is proved in
 //! `ownrmm-agent-core` (`tests/update*.rs`) and on Windows (`installer/windows/msi/lifecycle.ps1`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use ownrmm_db::testing::waiting_at;
 use ownrmm_proto::api::rollouts::{
-    AgentReleasesResponse, AgentRolloutPreviewResponse, AgentRolloutResponse, AgentRolloutStartedResponse,
-    AgentRolloutState, AgentRolloutTargetInfo, DeviceAgentUpdateResponse, RolloutTargetState,
+    AgentReleasesResponse, AgentRolloutInfo, AgentRolloutPreviewResponse, AgentRolloutResponse,
+    AgentRolloutStartedResponse, AgentRolloutState, AgentRolloutTargetInfo, DeviceAgentUpdateResponse,
+    RolloutTargetState,
 };
 use ownrmm_proto::api::{DeviceRing, Page};
-use ownrmm_proto::channel::{AgentFrame, ServerFrame, UpdateState};
-use ownrmm_proto::encoding::{Id, Version};
+use ownrmm_proto::channel::{AgentFrame, Bye, ByeReason, ServerFrame, UpdateState, close, decode_server_frame};
+use ownrmm_proto::encoding::{FixedBytes, Id, Version};
+use ownrmm_proto::job::{JobRef, START_GRANT_FEATURE, StartNonce, StartRequest};
+use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::manifest::open_manifest;
 use ownrmm_proto::sign::SigningKey;
 use ownrmm_proto::update::UPDATE_FEATURE;
 use serde_json::{Value as Json, json};
+use tokio::sync::Notify;
 
-use super::channel::enroll_device;
+use super::channel::{ClientWsEvent, enroll_device};
 use super::client::Reply;
 use super::releases::{Store, release_keys, until, v};
 use super::update_status::{Agent, status};
 use super::world::{Account, World, actions};
 use super::*;
+use crate::channel::JobHookPoint;
 use crate::rollout_worker::look;
 
 const HOUR: u64 = 3_600_000;
@@ -585,6 +593,379 @@ fn pr_226_the_answer_to_an_offer_of_an_ended_rollout_is_not_the_next_ones() {
         assert_eq!(scene.state(&second, &canary).await, (RolloutTargetState::Waiting, None, 0));
         scene.look().await;
         assert_eq!(canary.offers().await, 1);
+        scene.world.stop().await;
+    });
+}
+
+/// UP-37, UP-38: an offer is committed first and sent then. One that finds the connection's queue full (`PR-115`) is
+/// counted and keeps its place, and the PC hears it after it has connected anew.
+#[test]
+fn up_38_an_offer_that_was_committed_and_not_sent_keeps_its_place_and_is_repeated() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { rollout_places: 1, ..roomy_bounds() };
+        let room = bounds.channel_outbound_queue;
+        let Some(scene) = Scene::start(bounds).await else { return };
+        let mut pc = scene.pc(0, 249, "canary").await;
+        let features = [UPDATE_FEATURE, START_GRANT_FEATURE];
+        pc.agent = Agent::connect(&scene.world, &pc.key, v(1, 0), &features, true).await;
+        assert_eq!(pc.agent.hears().await, []);
+        // The other one is away until the only place is taken.
+        let mut other = scene.pc(0, 250, "canary").await;
+        other.agent.ws.send_close(1000, "").await;
+        until("it is away", || scene.world.state().0.channels.connection_info(&other.key.0).is_none()).await;
+        let rollout = scene.begin(0).await;
+        scene.world.wall().advance_ms(30_000);
+
+        // Its connection is held in the middle of a request, so nothing leaves its queue, and the queue is filled.
+        let state = &scene.world.state().0;
+        let (held, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let hook = (held.clone(), go_on.clone());
+        *state.job_hook.lock().expect("the hook") = Some(Arc::new(move |point, _| {
+            let (held, go_on) = hook.clone();
+            Box::pin(async move {
+                if point == JobHookPoint::BeforeStartGrantTx {
+                    held.notify_one();
+                    go_on.notified().await;
+                }
+            })
+        }));
+        let job_id = Id::from_bytes([0x61; 16]);
+        let nonce = StartNonce(FixedBytes([0x62; 32]));
+        pc.agent.send(AgentFrame::JobStartRequest(StartRequest { job_id: job_id.clone(), nonce })).await;
+        held.notified().await;
+        *state.job_hook.lock().expect("the hook") = None;
+        for n in 0..room {
+            let cancel = ServerFrame::JobCancel(JobRef { job_id: job_id.clone() });
+            assert_eq!(state.channels.send_frame(&pc.key.0, cancel), Ok(()), "frame {n} of {room}");
+        }
+        scene.look().await;
+        assert_eq!(scene.state(&rollout, &pc).await, (RolloutTargetState::Offered, None, 1), "committed");
+
+        // The connection ends, and the offer was not in it.
+        go_on.notify_one();
+        let mut last = None;
+        let code = loop {
+            match pc.agent.ws.recv().await {
+                ClientWsEvent::Text(bytes) => {
+                    let framed = decode_server_frame(&bytes, &EffectiveLimits::BUILT_IN).expect("a frame");
+                    assert!(!matches!(framed.frame, ServerFrame::UpdateOffer(_)), "it was sent");
+                    last = Some(framed.frame);
+                }
+                ClientWsEvent::Closed { code, .. } => break code,
+                _ => panic!("no close"),
+            }
+        };
+        assert_eq!(code, Some(close::RATE_LIMITED));
+        assert_eq!(last, Some(ServerFrame::Bye(Bye { reason: ByeReason::RateLimited, retry_after_s: 60 })));
+
+        // Nobody else gets the place, and the PC is asked again when the ten minutes are over.
+        other.connect(&scene, v(1, 0), None).await;
+        pc.connect(&scene, v(1, 0), None).await;
+        scene.world.wall().advance_ms(60_000);
+        scene.look().await;
+        assert_eq!((pc.offers().await, other.offers().await), (0, 0));
+        assert_eq!(scene.state(&rollout, &pc).await, (RolloutTargetState::Offered, None, 1));
+        scene.world.wall().advance_ms(600_000);
+        scene.look().await;
+        assert_eq!(scene.state(&rollout, &pc).await, (RolloutTargetState::Offered, None, 2));
+        assert_eq!(other.offers().await, 0);
+        pc.updates(&scene).await;
+        assert_eq!(scene.state(&rollout, &pc).await, (RolloutTargetState::Installed, None, 2));
+        scene.look().await;
+        assert_eq!(other.offers().await, 1, "the place is free");
+        scene.world.stop().await;
+    });
+}
+
+/// Stops the commit of the next change by an operator. The first is told when it is there, and the second lets it go on.
+fn hold_the_next_commit(scene: &Scene) -> (Arc<Notify>, Arc<Notify>) {
+    let (there, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let hook = (there.clone(), go_on.clone());
+    *scene.world.state().0.commit_hook.lock().expect("the hook") = Some(Arc::new(move || {
+        let (there, go_on) = hook.clone();
+        Box::pin(async move {
+            there.notify_one();
+            go_on.notified().await;
+        })
+    }));
+    (there, go_on)
+}
+
+const fn start_body() -> &'static str {
+    r#"{"version":"1.5.0","waiting_hours":0,"reason":"the autumn release"}"#
+}
+
+/// Starts a rollout, and a PC speaks when all of it is written and nothing of it is committed. The commit goes on once what
+/// the PC said is stored, or waits for the start.
+async fn begin_while(scene: &Scene, says: impl Future<Output = ()>) -> Id {
+    // Signing in commits as well, so it comes before the hook.
+    let cookie = scene.world.session(&scene.admin).await;
+    let (written, go_on) = hold_the_next_commit(scene);
+    let is_stored = AtomicBool::new(false);
+    let starts = scene.world.call("POST", ROLLOUTS, Some(&cookie), Some(start_body()));
+    let speaks = async {
+        written.notified().await;
+        *scene.world.state().0.commit_hook.lock().expect("the hook") = None;
+        let lets_go = async {
+            let since = std::time::Instant::now();
+            while !is_stored.load(Ordering::Relaxed) && waiting_at(&scene.world.db, "FROM app.tenants").await == 0 {
+                assert!(since.elapsed() < Duration::from_secs(20), "neither stored nor waiting");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let open = ownrmm_db::open_rollout(&scene.world.db).await.expect("a read");
+            assert!(open.is_none(), "the start is not committed");
+            go_on.notify_one();
+        };
+        tokio::join!(
+            async {
+                says.await;
+                is_stored.store(true, Ordering::Relaxed);
+            },
+            lets_go
+        );
+    };
+    let (reply, ()) = tokio::join!(starts, speaks);
+    assert_eq!(reply.status, 201, "{}", reply.text());
+    read::<AgentRolloutStartedResponse>(&reply).rollout.id
+}
+
+/// UP-32, item 4, UP-36, MT-192, item 2: what a PC says while a rollout starts is heard by that rollout. One that went back
+/// from the version stops it before anybody gets an offer, also when it is gone again.
+#[test]
+fn up_32_mt_192_a_pc_that_went_back_while_a_rollout_starts_stops_it() {
+    ownrmm_db::testing::run(async {
+        for is_gone in [false, true] {
+            let Some(scene) = Scene::start(roomy_bounds()).await else { return };
+            let [one, two] = [scene.pc(0, 201, "canary").await, scene.pc(0, 202, "canary").await];
+            // A look takes the lower identifier first, so the good one's turn comes before the other is looked at.
+            let (mut good, mut bad) = if one.key.0 < two.key.0 { (one, two) } else { (two, one) };
+            let rollout = begin_while(&scene, bad.answers(UpdateState::RolledBack, Some("exited"))).await;
+            if is_gone {
+                bad.agent.ws.send_close(1000, "").await;
+                until("it is gone", || scene.world.state().0.channels.connection_info(&bad.key.0).is_none()).await;
+            }
+            scene.world.wall().advance_ms(HOUR);
+            scene.look().await;
+            assert_eq!(good.offers().await, 0, "gone: {is_gone}");
+            assert!(scene.detail(&rollout).await.is_stopped, "gone: {is_gone}");
+            let state = scene.state(&rollout, &bad).await;
+            assert_eq!(state, (RolloutTargetState::RolledBack, Some("exited".into()), 0), "gone: {is_gone}");
+            scene.world.stop().await;
+        }
+    });
+}
+
+/// UP-32, item 3, MT-192, item 2: an agent that speaks `update.v1` from now on is no PC for its package any more.
+#[test]
+fn up_32_mt_192_a_pc_that_can_update_since_the_start_gets_its_offer() {
+    ownrmm_db::testing::run(async {
+        let Some(scene) = Scene::start(roomy_bounds()).await else { return };
+        let mut good = scene.pc(0, 203, "canary").await;
+        let mut old = scene.pc(0, 204, "canary").await;
+        old.agent = Agent::connect(&scene.world, &old.key, v(1, 0), &[], true).await;
+        assert_eq!(old.agent.hears().await, []);
+        let rollout = begin_while(&scene, old.connect(&scene, v(1, 0), None)).await;
+        assert_eq!(scene.state(&rollout, &old).await, (RolloutTargetState::Waiting, None, 0));
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        assert_eq!((good.offers().await, old.offers().await), (1, 1));
+        scene.world.stop().await;
+    });
+}
+
+/// UP-34, MT-192, item 2: one that comes back on another version while a rollout starts is judged by that version.
+#[test]
+fn up_34_mt_192_a_pc_that_changes_its_version_while_a_rollout_starts() {
+    ownrmm_db::testing::run(async {
+        let Some(scene) = Scene::start(roomy_bounds()).await else { return };
+        let mut down = scene.pc(0, 205, "canary").await;
+        let mut up = scene.pc(0, 206, "canary").await;
+        down.connect(&scene, NEW, None).await;
+        let rollout = begin_while(&scene, async {
+            tokio::join!(down.connect(&scene, v(1, 0), None), up.connect(&scene, NEW, None));
+        })
+        .await;
+        // The rollout heard both, and no look had to find it.
+        assert_eq!(scene.state(&rollout, &down).await, (RolloutTargetState::WentBack, None, 0));
+        assert_eq!(scene.state(&rollout, &up).await, (RolloutTargetState::Waiting, None, 0));
+        for wait_ms in [30_000, HOUR] {
+            scene.world.wall().advance_ms(wait_ms);
+            scene.look().await;
+            assert_eq!((down.offers().await, up.offers().await), (0, 0));
+        }
+        assert_eq!(scene.state(&rollout, &down).await, (RolloutTargetState::WentBack, None, 0));
+        assert_eq!(scene.state(&rollout, &up).await, (RolloutTargetState::Installed, None, 0));
+        assert!(scene.detail(&rollout).await.is_stopped);
+        scene.world.stop().await;
+    });
+}
+
+/// Waits until so many of the server's connections wait with a statement that has this text.
+async fn until_waiting(scene: &Scene, at: &str, count: u64) {
+    while waiting_at(&scene.world.db, at).await != count {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// MT-192, item 2: a start that waits, for a tenant or for the last row that it needs, holds the tenants it has meanwhile, and
+/// with them all that their PCs say. So it gives up soon, says so, and leaves nothing.
+#[test]
+fn mt_192_a_start_that_has_to_wait_gives_up_and_leaves_nothing() {
+    ownrmm_db::testing::run(async {
+        let Some(scene) = Scene::start(roomy_bounds()).await else { return };
+        // It takes the tenants in ascending order, and the PC is in the first.
+        let (first, last) = if scene.tenants[0] < scene.tenants[1] { (0, 1) } else { (1, 0) };
+        let mut pc = scene.pc(first, 207, "canary").await;
+        let tenant = format!("SELECT id FROM app.tenants WHERE id = '{}' FOR SHARE", scene.tenants[last]);
+        let head = "SELECT seq FROM app.platform_audit_chain_head FOR UPDATE".to_owned();
+        for (row, at, reason) in [(tenant, "FROM app.tenants", "download"), (head, "chain_head", "self_check")] {
+            let cookie = scene.world.session(&scene.admin).await;
+            let held = scene.world.database.hold_rows(&row).await;
+            let speaks = async {
+                until_waiting(&scene, at, 1).await;
+                // What it says waits for the start, and its connection lives on.
+                let waits = until_waiting(&scene, "FROM app.tenants", if at == "chain_head" { 1 } else { 2 });
+                tokio::join!(pc.answers(UpdateState::Failed, Some(reason)), waits);
+            };
+            let starts = scene.world.call("POST", ROLLOUTS, Some(&cookie), Some(start_body()));
+            // The holder does not let go, so only the start's own limit ends this.
+            let both = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(starts, speaks) });
+            let (reply, ()) = both.await.expect("the start gives up");
+            assert_eq!(reply.status, 503, "{at}: {}", reply.text());
+            held.give_back().await;
+            let page: Page<AgentRolloutInfo> = read(&scene.call("GET", ROLLOUTS, None).await);
+            assert_eq!(page.items, [], "{at}");
+            let written = scene.world.platform_audit().await;
+            assert!(!actions(&written).iter().any(|action| action.starts_with("agent_rollout")), "{at}");
+        }
+        let rollout = scene.begin(0).await;
+        assert_eq!(scene.state(&rollout, &pc).await.0, RolloutTargetState::Waiting);
+        scene.world.stop().await;
+    });
+}
+
+/// What a start costs the others (`MT-192`, item 2): 24 PCs in 8 tenants report and connect anew all the time, and another
+/// operator makes sites there, while a rollout over 10,000 more PCs of 40 tenants is started five times.
+/// `OWNRMM_MEASURE_ROLLOUTS=1 cargo test -p ownrmm-server --locked --lib measure_a_start -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement: set OWNRMM_MEASURE_ROLLOUTS=1 and pass --ignored --nocapture"]
+fn measure_a_start_beside_pcs_and_operators() {
+    if std::env::var_os("OWNRMM_MEASURE_ROLLOUTS").is_none() {
+        eprintln!("SKIPPED: OWNRMM_MEASURE_ROLLOUTS is not set");
+        return;
+    }
+    ownrmm_db::testing::run(async {
+        let Some(scene) = Scene::start(roomy_bounds()).await else { return };
+        let site = format!("SELECT id FROM app.tenants WHERE id = '{}' FOR UPDATE", scene.tenants[0]);
+        let fill = "INSERT INTO app.tenants (id, name, created_at)
+             SELECT md5('t' || n)::uuid, 'T' || n, now() FROM generate_series(1, 40) AS n;
+             INSERT INTO app.sites (id, tenant_id, name, created_at)
+             SELECT md5('s' || n)::uuid, md5('t' || n)::uuid, 'S', now() FROM generate_series(1, 40) AS n;
+             INSERT INTO app.devices (id, tenant_id, site_id, ring, enrolled_at, hostname, agent_version, agent_target,
+                                      agent_updates, last_seen_at)
+             SELECT md5('d' || n)::uuid, md5('t' || (n % 40 + 1))::uuid, md5('s' || (n % 40 + 1))::uuid, 'canary', now(),
+                    'pc-' || n, '1.0.0', 'x86_64-pc-windows-msvc', true, now()
+             FROM generate_series(1, 10000) AS n";
+        let mut hold = Some(scene.world.database.hold_rows(&site).await);
+        for statement in fill.split(';') {
+            let held = match hold.take() {
+                Some(held) => held,
+                None => scene.world.database.hold_rows(&site).await,
+            };
+            held.commit_with(statement).await;
+        }
+        let mut pcs = Vec::new();
+        let cookie = scene.world.session(&scene.admin).await;
+        let mut tenants = Vec::new();
+        for n in 0..8_u8 {
+            let tenant = scene.world.tenant(&cookie, &format!("Busy {n}")).await;
+            for m in 0..3 {
+                let seed = 100 + n * 3 + m;
+                let key = enroll_device(&scene.world, &cookie, &tenant, &format!("Site {seed}"), seed).await;
+                let agent = Agent::connect(&scene.world, &key, v(1, 0), &[UPDATE_FEATURE], true).await;
+                pcs.push(SimPc { key, tenant: tenant.clone(), agent });
+            }
+            tenants.push(tenant);
+        }
+        let other = scene.world.operator("another", true).await;
+        let other = scene.world.session(&other).await;
+        let cookie = scene.world.session(&scene.admin).await;
+        let scene = Arc::new(scene);
+        let is_over = Arc::new(AtomicBool::new(false));
+        let zero = std::time::Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        for mut pc in pcs {
+            let (scene, is_over) = (scene.clone(), is_over.clone());
+            tasks.spawn(async move {
+                let mut took = Vec::new();
+                for n in 0_u32.. {
+                    if is_over.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let since = zero.elapsed();
+                    // A connection that the server closes ends the measurement: `hears` finds no frame.
+                    let what = if n % 4 == 3 {
+                        pc.connect(&scene, v(1, 0), None).await;
+                        "a new connection"
+                    } else {
+                        let reason = if n % 2 == 0 { "download" } else { "self_check" };
+                        pc.answers(UpdateState::Failed, Some(reason)).await;
+                        "a report"
+                    };
+                    took.push((what, since, zero.elapsed()));
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                took
+            });
+        }
+        let (scene_, is_over_) = (scene.clone(), is_over.clone());
+        tasks.spawn(async move {
+            let mut took = Vec::new();
+            for n in 0_usize.. {
+                if is_over_.load(Ordering::Relaxed) {
+                    break;
+                }
+                let path = format!("/api/v1/tenants/{}/sites", tenants[n % tenants.len()]);
+                let body = json!({ "name": format!("More {n}") }).to_string();
+                let since = zero.elapsed();
+                let reply = scene_.world.call("POST", &path, Some(&other), Some(&body)).await;
+                assert_eq!(reply.status, 201, "{}", reply.text());
+                took.push(("an operator's change", since, zero.elapsed()));
+                tokio::time::sleep(Duration::from_millis(110)).await;
+            }
+            took
+        });
+        let mut starts = Vec::new();
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let since = zero.elapsed();
+            let reply = scene.world.call("POST", ROLLOUTS, Some(&cookie), Some(start_body())).await;
+            let until = zero.elapsed();
+            eprintln!("a start: {} after {:?}", reply.status, until.saturating_sub(since));
+            starts.push((since, until));
+            if reply.status == 201 {
+                let id = read::<AgentRolloutStartedResponse>(&reply).rollout.id;
+                let ended = scene.world.call("POST", &format!("{ROLLOUTS}/{id}/end"), Some(&cookie), Some("{}")).await;
+                assert_eq!(ended.status, 200);
+            }
+        }
+        is_over.store(true, Ordering::Relaxed);
+        let took: Vec<_> = tasks.join_all().await.into_iter().flatten().collect();
+        for what in ["a report", "a new connection", "an operator's change"] {
+            for beside in [false, true] {
+                let mut each: Vec<Duration> = took
+                    .iter()
+                    .filter(|(of, since, until)| {
+                        *of == what && beside == starts.iter().any(|(from, to)| since < to && until > from)
+                    })
+                    .map(|(_, since, until)| until.saturating_sub(*since))
+                    .collect();
+                each.sort_unstable();
+                let (count, middle, longest) = (each.len(), each.get(each.len() / 2), each.last());
+                eprintln!("{what}, beside a start: {beside}: {count} times, median {middle:?}, longest {longest:?}");
+            }
+        }
+        let Ok(scene) = Arc::try_unwrap(scene) else { panic!("a task still runs") };
         scene.world.stop().await;
     });
 }
