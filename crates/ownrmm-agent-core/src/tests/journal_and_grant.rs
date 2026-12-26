@@ -158,6 +158,8 @@ pub(super) struct MockServerCore {
     pub(super) auto_answer_start_requests: bool,
     /// If `true`, `job.result` is automatically answered with `job.result_ack`.
     pub(super) auto_ack_results: bool,
+    /// How many results it answers at most, if that is limited: an agent that sends without end would never stop.
+    pub(super) result_acks_left: Option<u32>,
     /// If `true`, `job.output` is automatically answered with `job.output_ack`.
     auto_ack_output: bool,
     /// Optional queue of server-side clock delays (ms) applied before answering successive `job.start_request`s.
@@ -420,7 +422,9 @@ impl ChannelSession for MockJobSession {
                         job.ended = true;
                         job.results.push(result.clone());
                     }
-                    if core.auto_ack_results {
+                    let left = core.result_acks_left.is_none_or(|left| left > 0);
+                    core.result_acks_left = core.result_acks_left.map(|left| left.saturating_sub(1));
+                    if core.auto_ack_results && left {
                         to_enqueue.push((None, ServerFrame::JobResultAck(JobRef { job_id })));
                     }
                 }

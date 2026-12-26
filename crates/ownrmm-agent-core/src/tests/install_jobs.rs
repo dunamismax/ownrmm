@@ -663,3 +663,37 @@ fn pr_232_the_longest_result_arrives_whole_and_has_its_room_before_the_request_i
     let reserved = pc.machine.agent.store().journal().active_reserved_bytes();
     assert!(reserved >= 16 * 1024, "{reserved}");
 }
+
+#[test]
+fn pr_81_a_job_that_never_began_and_whose_end_cannot_be_written_rests_between_two_tries() {
+    for is_install in [true, false] {
+        let mut pc = Pc::new(&[1]);
+        pc.machine.core.lock().expect("the server").auto_answer_start_requests = false;
+        let now = pc.machine.wall();
+        let script = unsigned(make_offer(job(1), now, now + 4 * SERVER_HOUR));
+        let frame = if is_install { pc.asks(1, &[who(1, 1)]) } else { script };
+        pc.machine.session(vec![frame]);
+        assert_eq!(pc.machine.state(1), Some(AgentJobState::Accepted));
+        for path in [JOURNAL_PATH, RESULTS_SPOOL_PATH] {
+            let full = WriteFault::CreateTemp(StorageError::NoSpace);
+            pc.machine.driver.storage.inject_fault(FaultRule::persistent(path, full));
+        }
+        pc.machine.driver.clock.advance_both_ms(5 * HOUR);
+        let results =
+            |pc: &Pc| pc.machine.core.lock().expect("the server").jobs.get(&job(1)).expect("a job").results.clone();
+        // 90 seconds with a full disk. The server takes every result, up to 50.
+        pc.machine.core.lock().expect("the server").result_acks_left = Some(50);
+        pc.session(Vec::new());
+        let told = results(&pc);
+        assert!((1..=4).contains(&told.len()), "install {is_install}: {} results in 90 seconds", told.len());
+        assert!(told.iter().all(|result| result.state == AgentJobState::Expired));
+        // There is room again: it ends for good, and nothing more is said of it.
+        pc.machine.driver.storage.clear_faults();
+        pc.session(Vec::new());
+        assert_eq!(pc.machine.agent.store().journal().active_count(), 0, "install {is_install}");
+        let told = results(&pc).len();
+        pc.session(Vec::new());
+        assert_eq!(results(&pc).len(), told, "install {is_install}");
+        assert_eq!((pc.installs(), pc.machine.spawned()), (Vec::new(), 0));
+    }
+}

@@ -1696,7 +1696,7 @@ Paired with [patching.md](patching.md#13-what-an-operator-does) (WU-92, WU-140 t
   4. *An agent that ends* while the request runs reports it as `interrupted` when it comes back (PR-78), without `updates`, and never goes on with it. Installs that had begun are in the journal of WU-38 and in the reports.
   5. An agent that finds a request in its journal and may not carry it out, because it is a build without the feature, ends it as `failed_to_start`. One that cannot read the entry at all makes a new journal, as PR-137 says, and every open job becomes `lost`. No agent that can meet such an entry was ever released without this rule.
   6. A device that leaves the tenant (`4403`) drops the request. An operation that is only prepared is given up.
-  7. An end that the agent can write neither into its journal nor into the spool is tried again every 30 seconds, and until then the request counts as running. Otherwise the journal would say later that it had never begun.
+  7. An end that the agent can write neither into its journal nor into the spool is tried again every 30 seconds, and until then the request counts as running. Otherwise the journal would say later that it had never begun. *A job of either kind that ends before it began* rests the same way (`P3.4`): it starts nothing more, its result is sent at most once with each try, and what it used up is in the ledger once (SI-71, SI-86).
 - **PR-232.** *The result.* `job.result` of this kind has the member `updates` if the agent took the request up and lived to end it: one object for each name of the offer, in its order.
 
   | Member | Value |

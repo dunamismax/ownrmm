@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P3.4` closed on 2026-12-25
+
+- [x] **P3.4 · Rest between two attempts to end a job** · Track A · Depends on: P3.2b5 (closed)
+  - Spec: PR-81, PR-141, PR-231 item 7. Touches: `crates/ownrmm-agent-core/src/jobs.rs`.
+  - [x] While neither the journal nor the spool can be written, an agent that has to end a job which expired before it started sends the result at most once in 30 seconds, for a script and for a request to install updates. Once the disk can be written again, the job ends once.
+  - Evidence: `pr_81_a_job_that_never_began_and_whose_end_cannot_be_written_rests_between_two_tries` sent 51 results in 90 seconds before the correction, which was the test's own limit, and 4 at most after it, for a script and for a request to install updates. When the disk can be written again, the job ends and nothing more is said of it. `si_86_an_end_that_is_tried_again_and_again_is_one_run` shows that the ledger gets the run of a signed rule once.
+  - Evidence: four faults made on purpose: three make a test fail, and without the rest a test never ends. Gate on a Mac with PostgreSQL 18: 2,150 workspace tests passed, 0 failed, 13 ignored; clippy, the Windows clippy check and the workspace rules pass. **No independent reader has read it, and no full disk was tried on real Windows.** `Deploy: N/A`.
+  - Note (from `P3.2b5`): today it sends the result again and again without a pause, for as long as the disk is full. That is older than `P3.2b5`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P3.2b5`)
 
 **2026-12-25 · Track O, S · Closed `P4.5a1 · Prepare the release signing`.** `P4.5` waits for the owner's two keys and for nothing else.

@@ -213,7 +213,17 @@ struct RunningInstall {
     end_again_mono_ms: u64,
 }
 
-/// How long an end that could not be written into the ledger waits until it is tried again (`SI-71`, item 2).
+/// The end of a job that never began and that is not written yet.
+#[derive(Debug, Clone)]
+struct Ending {
+    state: AgentJobState,
+    check: Option<CheckRefusal>,
+    /// The ledger has it already, and must not count it again (`SI-86`).
+    in_ledger: bool,
+}
+
+/// How long an end that could not be written waits until it is tried again: into the ledger (`SI-71`, item 2), or into the
+/// journal and the spool (`PR-231`, item 7).
 const END_AGAIN_MS: u64 = 30_000;
 
 /// How long a job waits after a refusal that can pass until it is judged again.
@@ -242,10 +252,11 @@ pub struct JobEngine {
     /// give its place up to an update (`WU-39`).
     offline_since_ms: Option<u64>,
     cut_off: bool,
-    /// Jobs that are over, but for the ledger, which could not be written or read (`SI-71`, item 2). They start nothing, and
-    /// their end is tried again. At most as many as the agent holds (`PR-76`).
-    ending: BTreeMap<Id, (AgentJobState, Option<CheckRefusal>)>,
-    /// When those that are `ending` are tried again (`SI-71`, item 2).
+    /// Jobs that are over, but for something that could not be written: the ledger, which could not be read either
+    /// (`SI-71`, item 2), or the end itself. They start nothing, and their end is tried again. At most as many as the agent
+    /// holds (`PR-76`).
+    ending: BTreeMap<Id, Ending>,
+    /// When those that are `ending` are tried again.
     end_again_mono_ms: u64,
     /// Until when a job that met a refusal that can pass is not judged again (`SI-68`): its files and its signature are read
     /// anew each time. A change of the PC's trust ends the wait.
@@ -504,7 +515,6 @@ impl JobEngine {
         check: Option<CheckRefusal>,
     ) -> Option<JobResult> {
         let storage = driver.storage();
-        let rng = driver.rng();
         let _ = self.judge_again.remove(job_id);
         let attempt = self.attempts.remove(job_id);
         // `SI-86`: a start that has recorded its run of a rule is not counted twice.
@@ -522,14 +532,13 @@ impl JobEngine {
                 expires_ms: entry.expires_ms,
             }))
         });
-        if let Some(over) = takes_back.filter(|_| !counted && !is_install)
+        let in_ledger = self.ending.remove(job_id).is_some_and(|ending| ending.in_ledger);
+        if let Some(over) = takes_back.filter(|_| !counted && !is_install && !in_ledger)
             && trust.over(&over, driver).is_err()
         {
-            self.ending.insert(job_id.clone(), (final_state, check));
-            self.end_again_mono_ms = driver.mono_clock().now_ms().saturating_add(END_AGAIN_MS);
+            self.end_later(driver, job_id, Ending { state: final_state, check, in_ledger: false });
             return None;
         }
-        self.ending.remove(job_id);
         delete_params_file(storage, job_id);
         delete_script_file(storage, job_id);
 
@@ -543,24 +552,44 @@ impl JobEngine {
             output_bytes: 0,
             output_kept_bytes: 0,
             output_sha256: Sha256Hex::of(b""),
-            check,
+            check: check.clone(),
             updates: None,
         };
 
-        if let Err(StoreError::Storage(se)) = store.journal_mut().mark_final(storage, result.clone(), rng) {
-            driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
+        if !Self::keep_end(driver, store, result.clone()) {
+            // The journal still has it as waiting. Without a rest its end would be told again as fast as the server answers.
+            self.end_later(driver, job_id, Ending { state: final_state, check, in_ledger: true });
         }
-        match store.spool_result(storage, result.clone(), &[], rng) {
-            Ok(()) => {}
+        Some(result)
+    }
+
+    /// Tries to end a job again in a while.
+    fn end_later(&mut self, driver: &dyn AgentDriver, job_id: &Id, ending: Ending) {
+        self.ending.insert(job_id.clone(), ending);
+        self.end_again_mono_ms = driver.mono_clock().now_ms().saturating_add(END_AGAIN_MS);
+    }
+
+    /// Writes the end of a job without output into the journal and the spool. `false` if neither has it now.
+    fn keep_end(driver: &dyn AgentDriver, store: &mut AgentStore, result: JobResult) -> bool {
+        let (storage, rng) = (driver.storage(), driver.rng());
+        let mut is_kept = true;
+        if let Err(error) = store.journal_mut().mark_final(storage, result.clone(), rng) {
+            is_kept = false;
+            if let StoreError::Storage(error) = error {
+                driver.log().record(LogEvent::StoreFailure { area: "journal", error });
+            }
+        }
+        match store.spool_result(storage, result, &[], rng) {
+            Ok(()) => is_kept = true,
             Err(StoreError::SpoolFull(_)) => {
                 driver.log().record(LogEvent::SpoolFull { entries: store.spool_len(), bytes: store.spool_bytes() });
             }
-            Err(StoreError::Storage(se)) => {
-                driver.log().record(LogEvent::StoreFailure { area: "spool", error: se });
+            Err(StoreError::Storage(error)) => {
+                driver.log().record(LogEvent::StoreFailure { area: "spool", error });
             }
             Err(_) => {}
         }
-        Some(result)
+        is_kept
     }
 
     /// Finalizes a live running process, cleaning up `script` (and any stray `params.bin`), persisting its
@@ -780,10 +809,10 @@ impl JobEngine {
             return Ok(());
         };
 
-        // 0. End what could not be ended before (`SI-71`, item 2).
+        // 0. End what could not be ended before.
         if mono_now >= self.end_again_mono_ms {
-            for (job_id, (state, check)) in self.ending.clone() {
-                self.finish_unstarted_online(ctx, &job_id, state, check)?;
+            for (job_id, ending) in self.ending.clone() {
+                self.finish_unstarted_online(ctx, &job_id, ending.state, ending.check)?;
             }
         }
 
@@ -1101,26 +1130,8 @@ impl JobEngine {
             check: None,
             updates: answers,
         };
-        let (storage, rng) = (driver.storage(), driver.rng());
-        let mut is_kept = true;
-        if let Err(error) = store.journal_mut().mark_final(storage, result.clone(), rng) {
-            is_kept = false;
-            if let StoreError::Storage(error) = error {
-                driver.log().record(LogEvent::StoreFailure { area: "journal", error });
-            }
-        }
-        match store.spool_result(storage, result, &[], rng) {
-            Ok(()) => is_kept = true,
-            Err(StoreError::SpoolFull(_)) => {
-                driver.log().record(LogEvent::SpoolFull { entries: store.spool_len(), bytes: store.spool_bytes() });
-            }
-            Err(StoreError::Storage(error)) => {
-                driver.log().record(LogEvent::StoreFailure { area: "spool", error });
-            }
-            Err(_) => {}
-        }
         // An end that is written nowhere would later read as if the request had never begun. It is tried again.
-        if !is_kept {
+        if !Self::keep_end(driver, store, result) {
             install.end_again_mono_ms = now.saturating_add(END_AGAIN_MS);
             self.install = Some(install);
         }
