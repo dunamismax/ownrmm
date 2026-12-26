@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.6`)
+
+**2026-12-26 · Track O · Keep the signing tool's target check open for 1.0 (`P4.6`, Q-244).**
+
+- The owner kept the original `P4.6s` requirement. The signing tool must catch a swapped target or the agent must refuse the script.
+- Evidence: `8e700b6` checked off the criterion from `74f8695`, but the same revision recorded a gap for two PCs with the same name in one tenant (SI-31, SI-49).
+- Remaining: Design and verify the first use of that name. Only the tracker and decision record changed. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.1a`)
 
 **2026-12-26 · Track A · Set the full access list in the Windows folder test (`P4.1a`, `PR-312`).**

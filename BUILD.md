@@ -11,7 +11,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Phase 4 still needs immediate MSI rollback before 1.0 (`P4.4b3`, Q-246). |
-| **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and everything around it is ready (`P4.5a1`). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. `P4.3 · The interactive shell` is closed: an administrator can open a shell in a tenant without signed scripts. Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for `P3.3`, which waits for `P3.2`. |
+| **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. `P4.3 · The interactive shell` is closed: an administrator can open a shell in a tenant without signed scripts. Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for `P3.3`, which waits for `P3.2`. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
 | **Background run** | The `PR-312` folder test passed in the Windows Rust jobs on `6baab2f` (51990951519) and `995e257` (51991344773). The Linux Rust job on `995e257` failed when the restart notice test expected no facts after ordering a replacement. The correction awaits CI. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
@@ -137,13 +137,12 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-247`; `Q-178` to `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-205` to `Q-207` and `Q-218` to `Q-220` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
+`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-247`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-205` to `Q-207` and `Q-218` to `Q-220` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
 | Q-178 | **How long does a ring wait before the next one opens?** | **Default:** a PC has passed when the server has seen it on the new version 24 hours after it was installed there. Whoever starts the rollout can choose 0 to 168 hours. **A shorter default costs** the PCs that fail only after a day. As it is, a release needs at least two days to reach the ring `critical`; 0 is for an urgent correction. | P4.5 |
 | Q-179 | **Who rolls a release of the agent out, and to whom?** | **Default:** a `super_admin`, for all tenants at once, one rollout at a time, with a fresh proof. A tenant's administrator sees their PCs and decides nothing. **A rollout for each tenant costs** places and rings for each of them, and leaves PCs on old agents. | P4.5 |
-| Q-180 | **What does one PC that went back stop?** | **Default:** every offer in every ring and tenant, until a person sets that PC aside or ends the rollout. So an ordinary outage can stop a rollout. **To hold only the next ring costs** more: a bad release goes on through a ring of hundreds of PCs. | P4.5 |
 | Q-181 | **How is an update tried beside sleep, hibernation and fast startup, which no lab VM knows?** | **Default:** the parts are tested on simulated PCs, and ordinary restarts and power cuts on VMs. The real thing joins the physical machine that `P1.6h` waits for (Q-116). **A no costs** nothing now, and holds 1.0 until such a machine is there. | P4.5 |
 | Q-187 | **May an operator approve a KB number that no PC has reported yet?** | **Default:** no. The approval is refused until a PC in its scope was offered an update with that number and a release date. **A yes costs** a rule for how far such an approval reaches: Microsoft gives a day and no time, so an approval of this morning would also cover what is released tonight under the same number, which nobody has seen. | P3.2b |
 | Q-188 | **May an operator approve a revision of an update that no PC has reported yet?** | **Default:** no, as for a KB number (Q-187). Otherwise one request could approve every revision Microsoft will ever make of it. **A yes costs** that protection, and saves waiting for the first scan. | P3.2b3 |
@@ -364,6 +363,9 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
 
 - [ ] **P4.5 · Signed self-update** · Track O, S · Depends on: P4.5a1 (closed), P4.5d2 (closed), P4.4 (closed) · **Owner gate:** owner alone creates and uses the two production keys (Q-9, Q-27)
   - Spec: [self-update.md](docs/spec/self-update.md) (section 13 names each step's rules); TM-14, TM-40, TM-42, TM-46, TM-55; PR-97 to PR-103, PR-130, PR-142, PR-149, PR-151; MT-95. Touches: docs/release-signing.md, release verification.
+  - [ ] After an agent rolls back because it cannot connect, stop offers of that version across all rings and tenants. Setting the PC aside or restarting the server must not lift the stop. Prove a higher version on canaries before resuming distribution (R-5, Q-16, Q-57, Q-180).
+  - Evidence: In `77e2a1f` the rollout test in `crates/ownrmm-server/src/tests/rollouts.rs` allows the same version into the standard ring after a canary reports `timeout_connect` and an operator sets it aside. The affected PC stays barred.
+  - Remaining: Align the server, the console and the rollout rules (UP-32 item 4, UP-33, UP-35 and UP-36) with R-5. Verify the stop across a restart and a new rollout, then prove the higher version can advance.
   - [ ] The key's creation, storage, backup and use are written in `docs/release-signing.md` and carried out by the owner.
   - [ ] The owner verifies that the build comes from the reviewed revision, compares it with an independent build before signing, and checks the SHA-256 of the final bytes against the exact manifest digest. Verify that actual release builds hold the Q-27 public keys and refuse development signatures. No production private key material enters this process.
   - Note (from `P4.5a1`): what is left is the owner's, in the order of [the guide](docs/release-signing.md): the offline laptop, two keys, their public halves in `RELEASE_PUBLIC_KEYS` and in `docs/deploying.md` (one change, a test compares the two), then a first release with a higher `AGENT_VERSION`.
@@ -608,6 +610,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Track O · Keep the rollout stop after a connectivity rollback (`P4.5`, Q-180).**
+
+- The owner retained R-5 even for an unrelated outage. A higher version must pass on canaries before distribution resumes.
+- Evidence: The server test in `77e2a1f` permits the same release to continue after an operator sets the affected PC aside.
+- Remaining: Correct and verify the rollout behavior. This records the decision only. Feature work remains paused.
+
 **2026-12-26 · Track O · Record the two installer decisions (`P4.4`, Q-245, Q-246).**
 
 - Before ARM64 support, test on real hardware and enroll with two server hosts using one binary and one MSI. Version 1.0 may support x64 alone if the ARM64 gap is documented.
@@ -620,9 +628,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - One test shows a notice and checks that its replacement waits for the first process to leave. The other checks that the update hold ends after the thread finds nobody or one person who is away.
 - Evidence: Letting the thread finish its look first reproduced both failures on `995e257` in the simulator. With the correction, both tests and five related checks passed on macOS.
 - Remaining: Check the Linux and Windows Rust jobs on the correction. Feature work remains paused.
-
-**2026-12-26 · Track O · Keep the signing tool's target check open for 1.0 (`P4.6`, Q-244).**
-
-- The owner kept the original `P4.6s` requirement. The signing tool must catch a swapped target or the agent must refuse the script.
-- Evidence: `8e700b6` checked off the criterion from `74f8695`, but the same revision recorded a gap for two PCs with the same name in one tenant (SI-31, SI-49).
-- Remaining: Design and verify the first use of that name. Only the tracker and decision record changed. Feature work remains paused.
