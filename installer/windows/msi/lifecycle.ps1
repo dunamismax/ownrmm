@@ -455,6 +455,8 @@ function Stop-Setup($Run) {
     Stop-Process -Name msiexec -Force -ErrorAction SilentlyContinue
     Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -like '*wait.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
     $null = $Run.Wait()
+    # Windows sees a moment later that its own service has gone. Whoever calls it before that waits two minutes for nobody, and gets 1601.
+    Wait-Until { (Get-Service msiserver).Status -eq 'Stopped' } 30 'the end of the Windows Installer service'
 }
 # The recovery service stays registered and rests: what a test does to the update meanwhile is seen only afterwards.
 function Stop-Recovery {
@@ -789,9 +791,7 @@ $cases = [ordered]@{
         $token = New-Token; Write-Fixed (New-Input $token)
         $run = Start-Setup $waiting "SERVERHOST=$serverHost" $false; Wait-Hold $run
         Want (Test-Path "$state\enroll.token") $true 'it was in the middle'
-        Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -like '*wait.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-        Stop-Process -Name msiexec -Force -ErrorAction SilentlyContinue
-        $null = $run.Wait()
+        Stop-Setup $run
         Want (Test-Path $fixed) $true 'the input is still there'
         Want (Invoke-Msi "/i ""$first"" /qn SERVERHOST=$serverHost") 0 'the next try'
         Test-Agent $one 'the next try'
@@ -846,8 +846,7 @@ $cases = [ordered]@{
         # Cut off between the configuration and the end. The same command brings the PC into the mode.
         $waiting = New-Variant $first 5825 'wait'
         Write-Fixed (New-Input (New-Token) $trust); $run = Start-Setup $waiting "SERVERHOST=$serverHost" $false; Wait-Hold $run
-        Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -like '*wait.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-        Stop-Process -Name msiexec -Force -ErrorAction SilentlyContinue; $null = $run.Wait()
+        Stop-Setup $run
         Want (Invoke-Msi "/i ""$first"" /qn SERVERHOST=$serverHost") 0 'the next try'; Test-Agent $one 'the next try'
         Want ((Get-Trust)[0]) 'This PC is in signed-script mode.' 'the PC'
     }
@@ -974,8 +973,7 @@ $cases = [ordered]@{
     'upgrade-killed' = {
         Install-First; $before = Get-Settings; $waiting = New-Variant $second 5825 'wait'
         $run = Start-Setup $waiting '' $false; Wait-Hold $run
-        Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -like '*wait.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-        Stop-Process -Name msiexec -Force -ErrorAction SilentlyContinue; $null = $run.Wait()
+        Stop-Setup $run
         Want (Invoke-Msi "/i ""$second"" /qn") 0 'the next try'
         Test-Agent $two 'the next try'; Want (Get-Settings) $before 'the settings'
     }
@@ -983,8 +981,7 @@ $cases = [ordered]@{
         # Cut off after Windows has put the new product on record, and before its commit actions.
         Install-First; $before = Get-Settings; $waiting = New-Variant $second 6505 'wait'; $new = Read-Package $waiting
         $run = Start-Setup $waiting '' $false; Wait-Hold $run
-        Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object { $_.CommandLine -like '*wait.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-        Stop-Process -Name msiexec -Force -ErrorAction SilentlyContinue; $null = $run.Wait()
+        Stop-Setup $run
         Continue-Setup; $tries = @(Invoke-Msi "/i ""$waiting"" /qn"); if ($tries[0] -ne 0) { $tries += Invoke-Msi "/i ""$waiting"" /qn" }
         $script:note = "got $($tries -join ', ')"; Want $tries[-1] 0 'the last try'
         Test-Agent $new 'the next try'; Want (Get-Settings) $before 'the settings'
