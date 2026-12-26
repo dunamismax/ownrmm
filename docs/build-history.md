@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.6f`, `P2.6c`)
+
+**2026-12-26 · Tracks A, D and S · Keep both daily service alert cases open (`P1.6f`, `P2.6c`, Q-250).**
+
+- A daily refresh can have the same generation and hash as a retry. The server answers `unchanged` before it evaluates the service monitor.
+- Evidence: At `8794df8`, four simulated agent delivery tests and both existing local server tests passed. In separate, matching fixtures against the real local server and PostgreSQL 18.7, a second report 24 hours later left the stopped service without an alert and the recovered service with an open alert.
+- Both transitions worked when another service's start type changed. Repeating a chunk after 15 seconds did not count twice.
+- Remaining: Await Q-250 and verify both cases before 1.0. No fix, combined agent and server run, Windows observation or deployment here. Feature work stays paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.4b`)
 
 **2026-12-26 · Track D · Count output chunks by UTC month in the retention test (`P1.4b`).**

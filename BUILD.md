@@ -10,7 +10,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases remain open for 1.0 (`P2.6c`, Q-250). Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases remain open for 1.0 (`P2.6c`, Q-250). Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), the output retention check on reads (`P1.4b`, Q-249), service paths in inventory (`P1.6d`, Q-251), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
 | **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180, Q-248). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`). The handle count check remains open (Q-205). Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for the backup secrecy check (Q-247) and `P3.3`, which waits for `P3.2`. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
 | **Background run** | Both Rust jobs passed the restart notice tests on `7ec71aa` (51997079387). The Windows test of a killed agent (`RT-36`) failed on `669fc4c` and passed on `ed195bb`, which does not explain the failure. The revised test passed on `179de6d` (52002560367). The Linux Rust job on `ed195bb` (160773888009) timed out in the withdrawal code test (`MT-211`), which passed in the Linux Rust job after the correction on `769f71c` (52004890841). |
@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-251`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207`, `Q-218` to `Q-220`, `Q-249` and `Q-250` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
+`Q-176` and `Q-177` have defaults in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-252`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207`, `Q-218` to `Q-220`, `Q-223` and `Q-238` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -157,8 +157,6 @@ The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each 
 | Q-218 | **Does the console show whose Duplicati it is?** A PC can have one for each user. | **Default:** no. It shows "a user" and a number that stays the same (BK-11). **A yes costs** the name of an account in one more place on the wire and in the database, although the inventory has the accounts already. | P4.2 |
 | Q-219 | **Is a Duplicati found whose data folder was moved?** | **Default:** no. The PC says that the program is there and its data is not, so somebody can look. **A yes costs** a setting with a path that the server sends, and with it a way for the server to tell `SYSTEM` what to open. | P4.2 |
 | Q-220 | **Does a failed restore or repair mark its job as failed?** Duplicati notes one error for each job and does not say what it was doing. | **Default:** yes, until the next backup: rather one alarm too many. **A no costs** the errors of backups that leave no result, which would then look like the last good run. | P4.2 |
-| Q-249 | **May stored output reads use PostgreSQL's transaction time for the same cutoff as the purge (MT-111)?** | **Default pending the owner:** keep the rule that callers supply time except for sweeps. A reader using the caller's clock could disagree with the purge when clocks differ. Using the database's time here would require a narrow exception to that rule. Until the read check lands, authorized readers can see expired chunks before cleanup. | P1.4b |
-| Q-250 | In local tests, a second identical daily service report neither opened the alert for a stopped service nor cleared it after recovery. P1.6f forbids all database writes for unchanged inventory. Which rule should govern? Both options keep the two-sample thresholds and prevent retries from counting twice. | **Default pending the owner (asked 2026-12-26):** Keep the current rule. When the generation and hash both match, the server writes no rows and takes no device row lock (IN-9, PR-165, MT-109). **Options:** 1. Allow a fresh daily service observation to update monitoring and alert records only. Inventory and history stay unchanged. This adds limited database work. 2. Keep unchanged inventory entirely read-only. Leave the alert fix open until a separate way to record observations is designed and verified. | P1.6f, P2.6c |
 
 ## Phase overview
 
@@ -242,7 +240,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 
 ## Phase 1 · The core slice
 
-A machine enrolls, appears in the console, and runs a script while an operator watches. This phase ends at the first usable milestone. Everything is built. What is left needs a physical Windows PC (sleep, hibernate and Windows Hello) or somebody to follow the guide. The evidence and notes of the steps below were moved to `docs/build-history.md` on 2026-12-22, and `docs/security.md` states what the finished ones enforce.
+A machine enrolls, appears in the console, and runs a script while an operator watches. This phase ends at the first usable milestone. The checks on physical Windows hardware (sleep, hibernate and Windows Hello) and the walkthrough still need to pass. Output retention and service inventory also need corrections before 1.0 (Q-249 to Q-251). The evidence and notes of the steps below were moved to `docs/build-history.md` on 2026-12-22, and `docs/security.md` states what the finished ones enforce.
 
 - [ ] **P1.2i · Sign in and confirm with passkeys** · Track S · Depends on: P1.2k (closed), P1.2x (closed), P1.2g (closed)
   - Spec: TM-22 to TM-25; MT-64 to MT-80, MT-95, MT-98; OA-41 to OA-59, OA-83, OA-90, OA-92; [security](docs/security.md). Touches: signin, session, routes.
@@ -257,6 +255,8 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [x] The existing cases of the walk stay unchanged: this step adds cases and changes or removes none. Also test the exact set of open routes, and valid request bodies for every case MT-98 lists (each conditional outcome, named resource, role and proof case). If a new case is incompatible with the existing walk, leave the incompatibility open for the owner.
   - Remaining: P1.2i criterion 3's Windows Hello check on a Windows lab machine (server-side MT-80/MT-98 proofs and P1.8b live browser discoverable-passkey checks are complete).
 
+- Remaining for 1.0 (`P1.4b`, Q-249): Correct and verify stored script output reads before cleanup. Use PostgreSQL’s transaction clock only for this exception to caller-supplied time. Hide chunks at or before the tenant’s MT-111 cutoff and keep newer chunks visible to authorized readers. The database manual and tenancy spec still need this exception.
+
 - [ ] **P1.6h · Install and reconnect** · Track A · Depends on: P1.6f (closed), P1.6g (closed)
   - Spec: TM-9, TM-16, TM-39 to TM-41, TM-45, TM-49; PR-65 to PR-81, PR-133 to PR-141, PR-150; MT-13, MT-95. Verified on Windows lab machines and in CI. Touches: installer, service configuration.
   - [x] A scripted install takes the server's address and an enrollment token, and the agent enrolls. (The MSI comes at `P4.4`.)
@@ -269,6 +269,8 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [x] The agent is verified on lab machines running Windows 10, Windows 11 and Windows Server 2019 or later, as well as on CI's Windows runners. What Defender said about the unsigned build is recorded (R-3).
   - [x] For each supported operating system, record the result of the build, the install, the inventory, one harmless script, its audit record, recovery and the uninstall. List every variant that was not tested on the step's `Remaining:` line.
   - Remaining: `P1.6h` criterion 2's native-hardware Windows ACPI sleep and hibernate reconnect (blocks ticking top-level `P1.6`); untested OS/architecture variants: Windows 10 `1809` client (Windows Server 2019 is a separate OS and does not stand in for Windows 10 `1809` client), Windows Server 2022 and Windows Server 2025 clean lab VMs (beyond CI's `windows-latest` Windows Server 2025 runner), and Windows ARM64 real hardware (beyond CI's `windows-11-arm` runner; unsupported until verified on real hardware per `D-26`).
+  - Remaining for 1.0 (`P1.6d`, Q-251): Correct the collector and the conflicting test. If the executable path is ambiguous, omit just the path. Verify on Windows CI and in the Windows 10, Windows 11 and Server 2019 or later labs that inventory keeps the service, its other details and unambiguous paths. Never collect, transmit or store arguments (IN-12).
+  - Remaining for 1.0 (`P1.6f`, `P2.6c`, Q-250): Reconcile IN-9, PR-165 and MT-109 with Q-250. Repair and verify both service alert cases in the Phase 2 overview. When generation and hash both match, only a fresh daily service observation may update monitoring and alert records. Keep inventory and history unchanged. Keep the rule against taking a device row lock and the no-write rule for retries.
   - Remaining (`P1.6f`): On Windows CI and in the Windows 10, Windows 11 and Server 2019 or later labs, verify that the inventory delivery check leaves existing directories and permissions unchanged, refuses a repeat in the same directory and succeeds with a fresh one.
 
 - [ ] **P1.9 · The first deploy** · Track O · Depends on: P1.9e (closed), P1.6, P1.8 (closed) · **Owner gate:** the hostnames and their DNS records (Q-2, Q-19), and any change to a shared service on the host (Q-7)
@@ -623,6 +625,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Tracks A, D and S · Record the owner’s decisions on output reads and service inventory (Q-249 to Q-251).**
+
+- Use the purge clock for stored output reads. Allow only fresh daily service observations to update monitoring and alerts when inventory is unchanged.
+- Omit ambiguous executable paths and keep the rest of the service record. The existing test requires a full path where the collector cannot reliably distinguish arguments.
+- Evidence: Local tests showed expired output still readable before cleanup and missed both service alert transitions on an unchanged second day. At `0f47512` the parser returned an argument as part of a path in a synthetic test that did not check transmission.
+- Remaining: Repair and verify all three issues before 1.0. No implementation or deployment here. Feature work remains paused.
+
 **2026-12-26 · Track A · Give the inventory delivery check its own directory (`P1.6f`, PR-133).**
 
 - The first run uses a dedicated default. The check keeps its protected files. For another run, supply a fresh `--state-dir`.
@@ -635,10 +644,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Evidence: At `70bb1bf` a simulated Windows Server 2019 peer with both families missed both alerts. With the correction, a 25-hour signature age raised a high alert under the tenant's 24-hour limit after the four-hour grace period. Tamper Protection off raised a warning under the tenant's explicit setting.
 - With PostgreSQL 18.7, 18 focused tests passed and one optional measurement was ignored. The new socket test also checked the built-in defaults, a Defender-only peer, stale marking at 33 minutes and recovery.
 - Remaining: Check CI and deploy separately. No Windows machine was used. Q-250 stays open and feature work remains paused.
-
-**2026-12-26 · Tracks A, D and S · Keep both daily service alert cases open (`P1.6f`, `P2.6c`, Q-250).**
-
-- A daily refresh can have the same generation and hash as a retry. The server answers `unchanged` before it evaluates the service monitor.
-- Evidence: At `8794df8`, four simulated agent delivery tests and both existing local server tests passed. In separate, matching fixtures against the real local server and PostgreSQL 18.7, a second report 24 hours later left the stopped service without an alert and the recovered service with an open alert.
-- Both transitions worked when another service's start type changed. Repeating a chunk after 15 seconds did not count twice.
-- Remaining: Await Q-250 and verify both cases before 1.0. No fix, combined agent and server run, Windows observation or deployment here. Feature work stays paused.
