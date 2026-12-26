@@ -36,8 +36,9 @@ use ownrmm_proto::limits::{EffectiveLimits, Limits};
 use ownrmm_proto::sign::SigningKey;
 
 use super::acl::{
-    AclPolicy, SDDL_STATE_DIR, ensure_protected_dir, ensure_system_only_dir_for_install,
-    is_current_process_local_system,
+    AclPolicy, CustodyError, SDDL_STATE_DIR, create_protected_dir, ensure_protected_dir,
+    ensure_system_only_dir_for_install, is_current_process_local_system, open_no_follow, verify_ancestors,
+    verify_path_custody,
 };
 use super::dpapi::WindowsDpapiKeyCustody;
 use super::driver::{ServiceSignal, WindowsAgentDriver};
@@ -323,8 +324,37 @@ pub fn verify_inventory_delivery(
     state_dir: &Path,
     check_ancestors_admin_only: bool,
 ) -> Result<InventoryDeliveryVerifyReport, String> {
-    ensure_protected_dir(state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, check_ancestors_admin_only)
-        .map_err(|e| format!("failed to secure state_dir: {e}"))?;
+    let system = is_current_process_local_system().map_err(|e| format!("cannot check verification account: {e}"))?;
+    let mut random = [0; 16];
+    OsRandom.fill_bytes(&mut random).map_err(|_| "cannot name the verification folder".to_owned())?;
+    crate::os::with_inventory_fixture(state_dir, system, u128::from_le_bytes(random), create_fixture_dir, |dir| {
+        verify_in_fixture(dir, check_ancestors_admin_only)
+    })
+}
+
+fn create_fixture_dir(path: &Path) -> Result<bool, String> {
+    // DPAPI custody requires protected ancestors even with --allow-temp-ancestors. Check before writing.
+    verify_ancestors(path, true).map_err(|e| format!("verification directory ancestry: {e}"))?;
+    for parent in path.ancestors().skip(1) {
+        // PK-9. Refuse marked service folders. Older installations may have no marker.
+        match open_no_follow(&parent.join(crate::os::msi_setup::PROOF_FILE_NAME), 0) {
+            Err(CustodyError::NotFound) => {}
+            Ok(_) => return Err("choose a fresh --state-dir outside service state".to_owned()),
+            Err(e) => return Err(format!("cannot check verification directory parent: {e}")),
+        }
+    }
+    if !create_protected_dir(path, SDDL_STATE_DIR).map_err(|e| format!("cannot create verification directory: {e}"))? {
+        return Ok(false);
+    }
+    verify_path_custody(path, AclPolicy::ProtectedState, true)
+        .map_err(|e| format!("cannot verify new directory: {e}"))?;
+    Ok(true)
+}
+
+fn verify_in_fixture(
+    state_dir: &Path,
+    check_ancestors_admin_only: bool,
+) -> Result<InventoryDeliveryVerifyReport, String> {
     let logs_dir = state_dir.join("logs");
     let keys_dir = state_dir.join("keys");
     ensure_protected_dir(&logs_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, check_ancestors_admin_only)

@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.4b`)
+
+**2026-12-26 · Track D · Count output chunks by UTC month in the retention test (`P1.4b`).**
+
+- The test places the 90-day and 60-day chunks from one timestamp. It checks separate UTC months, a shared month and a retained pair that crosses into the next month.
+- Evidence: At `28ad161` the old expectation failed for noon UTC on December 30, 2026. PostgreSQL 18.7 counted six October chunks and three eligible to stay. All five retention tests passed after the correction.
+- Remaining: Check CI. This changes only the tests. Q-249 and `P6.2` stay open and feature work stays paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P6.2`, `P15.4`)
 
 **2026-12-26 · Track O · Include TM-60 in both review plans (`P6.2`, `P15.4`).**

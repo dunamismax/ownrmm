@@ -57,6 +57,9 @@ use ownrmm_proto::uninstall::{DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UninstallAct
 /// Agent version compiled into this binary (`PR-17`).
 const AGENT_VERSION: Version = Version::new(0, 1, 0);
 
+/// A single fresh directory per inventory check. Leave the protected artifacts there for inspection.
+const INVENTORY_CHECK_DIR: &str = r"C:\ProgramData\OwnRMM-Inventory-Check";
+
 /// Environment variable supplying an enrollment token for local simulated runs (never a CLI argument,
 /// `PR-8`).
 const ENROLL_TOKEN_ENV: &str = "OWNRMM_ENROLL_TOKEN";
@@ -975,7 +978,7 @@ fn parse_verify_inventory_delivery_args<I>(mut iter: I) -> Result<Command, Strin
 where
     I: Iterator<Item = String>,
 {
-    let mut state_dir = PathBuf::from(DEFAULT_WINDOWS_STATE_DIR);
+    let mut state_dir = PathBuf::from(INVENTORY_CHECK_DIR);
     let mut allow_temp_ancestors = false;
     while let Some(flag) = iter.next() {
         match flag.as_str() {
@@ -1932,6 +1935,8 @@ fn print_usage() {
          \townrmm-agent verify-custody [--service-name <name>] [--state-dir <dir>] [--exe <path>]\n\
          \townrmm-agent verify-scripts [--state-dir <dir>] [--require-session-0] [--allow-temp-ancestors]\n\
          \townrmm-agent verify-inventory-delivery [--state-dir <dir>] [--allow-temp-ancestors]\n\
+         \t    As LocalSystem, keeps protected test files in a new directory (default {INVENTORY_CHECK_DIR}).\n\
+         \t    For another run, choose a fresh --state-dir outside service state.\n\
          \townrmm-agent collect-inventory [--section hardware|os|network|accounts|software|services|readiness|all]\n\
          \townrmm-agent observe-heartbeat [--count <1..=10>] [--interval-ms <100..=65000>]\n\
          \townrmm-agent observe-defender\n\
@@ -2543,6 +2548,50 @@ mod tests {
             "10.0.0.1:8443".to_owned(),
         ]);
         assert!(non_loopback.is_err());
+    }
+
+    fn check_inventory_default(allow_temp: bool) {
+        let mut args = vec!["verify-inventory-delivery"];
+        if allow_temp {
+            args.push("--allow-temp-ancestors");
+        }
+        let Ok(Command::VerifyInventoryDelivery { state_dir, allow_temp_ancestors }) =
+            parse_args(args.into_iter().map(str::to_owned))
+        else {
+            panic!("inventory verification accepts an omitted directory");
+        };
+        assert_eq!(allow_temp_ancestors, allow_temp);
+        assert!(state_dir != std::path::Path::new(DEFAULT_WINDOWS_STATE_DIR), "verification selected service state");
+    }
+
+    #[test]
+    fn pr_133_inventory_verification_defaults_outside_service_state() {
+        check_inventory_default(false);
+    }
+
+    #[test]
+    fn pr_133_inventory_verification_with_temp_ancestors_defaults_outside_service_state() {
+        check_inventory_default(true);
+    }
+
+    #[test]
+    fn pr_133_inventory_verification_preserves_explicit_directory_and_options() {
+        let scratch = r"X:\fixture\new check";
+        for allow_temp_ancestors in [false, true] {
+            let mut args = vec!["verify-inventory-delivery", "--state-dir", scratch];
+            if allow_temp_ancestors {
+                args.push("--allow-temp-ancestors");
+            }
+            assert_eq!(
+                parse_args(args.into_iter().map(str::to_owned)),
+                Ok(Command::VerifyInventoryDelivery { state_dir: PathBuf::from(scratch), allow_temp_ancestors })
+            );
+        }
+        let missing = vec!["verify-inventory-delivery", "--state-dir"];
+        let empty = vec!["verify-inventory-delivery", "--state-dir", ""];
+        for args in [missing, empty] {
+            assert!(parse_args(args.into_iter().map(str::to_owned)).is_err());
+        }
     }
 
     #[test]

@@ -727,6 +727,117 @@ pub fn collect_inventory(_sections: &[InventorySection]) -> Result<Vec<Finalized
     Err("`collect-inventory` is supported only on Windows".to_owned())
 }
 
+/// PR-133, TM-39. A directory's permissions never establish that its contents are disposable.
+/// Both creates must be exclusive. Keep the test identity in a private child, never at the requested root.
+#[cfg(any(windows, test))]
+fn with_inventory_fixture<T>(
+    root: &Path,
+    local_system: bool,
+    nonce: u128,
+    mut create: impl FnMut(&Path) -> Result<bool, String>,
+    run: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    if !local_system {
+        return Err("inventory verification requires LocalSystem".to_owned());
+    }
+    let path = root.to_str().ok_or_else(|| "invalid verification directory".to_owned())?;
+    service_path::validate_windows_local_path(path).map_err(|error| error.to_string())?;
+    let reserved = DEFAULT_WINDOWS_STATE_DIR.to_ascii_lowercase();
+    let lower = path.to_ascii_lowercase();
+    if lower == reserved
+        || lower.starts_with(&format!("{reserved}\\"))
+        || path.split('\\').any(|s| s.ends_with([' ', '.']))
+    {
+        return Err("choose a fresh --state-dir outside service state".to_owned());
+    }
+    let child = root.join(format!("inventory-{nonce:032x}"));
+    for directory in [root, child.as_path()] {
+        if !create(directory)? {
+            return Err("verification directory already exists. Choose a fresh --state-dir for each run".to_owned());
+        }
+    }
+    run(&child)
+}
+
+#[cfg(test)]
+mod inventory_fixture_tests {
+    use super::*;
+
+    #[test]
+    fn pr_133_inventory_verification_requires_two_fresh_directories() {
+        let root = Path::new(r"X:\fixture\check");
+        let mut folders = std::collections::BTreeSet::new();
+        let mut acquire = |path: &Path| Ok(folders.insert(path.to_owned()));
+        let child = with_inventory_fixture(root, true, 42, &mut acquire, |path| Ok(path.to_owned())).unwrap();
+        assert_eq!(child.parent(), Some(root));
+        let repeat = with_inventory_fixture::<()>(root, true, 43, &mut acquire, |_| panic!("reused the first run"));
+        assert!(repeat.unwrap_err().contains("--state-dir"));
+        assert_eq!(folders.len(), 2);
+
+        for occupied in [root, child.as_path()] {
+            let mut entries = std::collections::BTreeMap::from([(occupied.to_owned(), "untouched")]);
+            let result = with_inventory_fixture::<()>(
+                root,
+                true,
+                42,
+                |path| match entries.entry(path.to_owned()) {
+                    std::collections::btree_map::Entry::Occupied(_) => Ok(false),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert("new");
+                        Ok(true)
+                    }
+                },
+                |_| panic!("a collision reached the verification suite"),
+            );
+            assert!(result.is_err());
+            assert_eq!(entries.get(occupied), Some(&"untouched"));
+            assert_eq!(entries.len(), if occupied == root { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn pr_133_inventory_verification_keeps_a_failed_run_separate_from_the_next() {
+        let root = Path::new(r"X:\fixture\first");
+        let next = Path::new(r"X:\fixture\second");
+        let mut folders = std::collections::BTreeSet::new();
+        let mut acquire = |path: &Path| Ok(folders.insert(path.to_owned()));
+        let failure = with_inventory_fixture::<()>(root, true, 1, &mut acquire, |_| Err("stopped".to_owned()));
+        assert_eq!(failure.unwrap_err(), "stopped");
+        let repeat = with_inventory_fixture::<()>(root, true, 2, &mut acquire, |_| panic!("reused a failed run"));
+        assert!(repeat.is_err());
+        let fresh = with_inventory_fixture(next, true, 2, &mut acquire, |dir| Ok(dir.to_owned())).unwrap();
+        assert_eq!(fresh.parent(), Some(next));
+        assert_eq!(folders.len(), 4);
+    }
+
+    #[test]
+    fn pr_133_inventory_verification_refuses_before_setup() {
+        for (path, authorized) in [
+            (r"X:\fixture\new", false),
+            (DEFAULT_WINDOWS_STATE_DIR, true),
+            (r"X:\fixture\..\new", true),
+            (r"X:\fixture\new.", true),
+        ] {
+            let result = with_inventory_fixture::<()>(
+                Path::new(path),
+                authorized,
+                1,
+                |_| panic!("created a directory"),
+                |_| panic!("ran the suite"),
+            );
+            assert!(result.is_err());
+        }
+        let result = with_inventory_fixture::<()>(
+            Path::new(r"X:\fixture\new"),
+            true,
+            1,
+            |_| Err("ancestor check failed".to_owned()),
+            |_| panic!("ran the suite"),
+        );
+        assert_eq!(result.unwrap_err(), "ancestor check failed");
+    }
+}
+
 /// Runs the native Windows inventory-delivery verification suite (`P1.6f`).
 #[cfg(windows)]
 pub fn verify_inventory_delivery(
