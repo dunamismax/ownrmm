@@ -1908,12 +1908,27 @@ fn mt_241_a_server_that_gets_its_fence_back_begins_a_new_epoch() {
     });
 }
 
-/// RT-45: the door is shut until `P4.3`, for everybody, and an attempt leaves nothing behind.
-#[cfg(not(feature = "dev-terminals"))]
+/// RT-45: the door is open with the bounds that ship.
 #[test]
-fn rt_45_no_terminal_opens_with_the_bounds_that_ship() {
-    assert!(!Bounds::default().channel_features.contains(&TERMINAL_FEATURE));
-    on_a_stage(roomy_bounds(), |stage| async move {
+fn rt_45_a_terminal_opens_with_the_bounds_that_ship() {
+    on_a_stage(
+        Bounds { channel_features: Bounds::default().channel_features, ..roomy_bounds() },
+        |mut stage| async move {
+            let cookie = stage.cookie.clone();
+            let (mut page, terminal) = stage.opens(&cookie).await;
+            stage.is_open(&mut page, &terminal, 0).await;
+            let policy = format!("/api/v1/tenants/{}/terminal-policy", stage.tenant);
+            let shown = stage.world.call("GET", &policy, Some(&stage.cookie), None).await;
+            assert!(shown.text().contains(r#""offered":true"#), "{}", shown.text());
+            stage.over().await;
+        },
+    );
+}
+
+/// RT-45, MT-243: where the server does not announce the feature nobody opens one, and an attempt leaves nothing behind.
+#[test]
+fn rt_45_no_terminal_opens_without_the_feature() {
+    on_a_stage(Bounds { channel_features: &[], ..roomy_bounds() }, |stage| async move {
         let before = stage.world.tenant_audit(&stage.tenant, &stage.admin).await.len();
         let refused = vec![json!({ "type": "refused", "reason": "agent_outdated" })];
         assert_eq!(stage.asks(&stage.cookie).await.hears_to_the_end().await, (refused, Some(1000)));

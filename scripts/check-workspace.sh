@@ -185,10 +185,8 @@ for manifest in crates/*/Cargo.toml; do
 done
 
 # A `dev-` feature opens something that a build which ships keeps shut: a key
-# whose seed is public, a CA of one's own, the terminals before their step. It
-# is named on the command line of a test or a lab build and nowhere else. The
-# server also refuses to compile with dev-terminals in a release build, which
-# holds only while a release build has no debug assertions.
+# whose seed is public, a CA of one's own. It is named on the command line of a
+# test or a lab build and nowhere else.
 echo "Checking that nothing turns a dev- feature on by itself..."
 features="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '
   .packages[]
@@ -210,11 +208,7 @@ matching_lines() {
   grep -nHE -e "$pattern" "$@" || status=$?
   [[ "$status" -le 1 ]] || fail "could not search $*"
 }
-settings=(Cargo.toml)
-if [[ -f .cargo/config.toml ]]; then settings+=(.cargo/config.toml); fi
-found="$(matching_lines 'debug[-_]assertions|DEBUG_ASSERTIONS' "${settings[@]}")"
-[[ -z "$found" ]] || fail "no profile sets debug-assertions: a release build must refuse the dev- features that look at them: $found"
-found="$(matching_lines '--(all-)?features|cargo.*[[:space:]]-F|DEBUG_ASSERTIONS' deploy/*.sh)"
+found="$(matching_lines '--(all-)?features|cargo.*[[:space:]]-F' deploy/*.sh)"
 [[ -z "$found" ]] || fail "deploy/ builds what ships, with no feature named (AGENTS.md section 10): $found"
 
 echo "Checking the lint tables..."

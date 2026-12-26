@@ -15,6 +15,35 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.3` closed on 2026-12-26
+
+- [x] **P4.3 · The interactive shell** · Track W, S · Depends on: P4.3c (closed), P1.8 (closed)
+  - Spec: [terminal.md](spec/terminal.md) (section 12 names each step's rules), PR-196 to PR-199, MT-159 to MT-162, TM-58, TM-59; TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Touches: web terminal, design and e2e.
+  - [x] The browser terminal works under the strict Content-Security-Policy (Q-13), and can be used by keyboard and with a screen reader.
+    - Evidence: `terminal-flows.e2e.ts` in five browser projects with the console's policy as it is: no inline style, and `axe` finds nothing before, during and after a terminal. Windows 11's Narrator in Edge read the page, by the keyboard alone ([console-accessibility.md](console-accessibility.md), section 4).
+  - [x] Follow Q-13 first: try xterm.js under the policy before writing a terminal. Using the keyboard and a screen reader, enter and leave the terminal, send a command, and hear its output and a disconnection. The terminal ignores control sequences that ask it to navigate elsewhere or to use the clipboard. The tests include a live Windows lab machine as the endpoint.
+    - Evidence: Narrator spoke the way out, each typed letter, each output once, and after a killed server "The connection to the server was lost. The PC ends the shell by itself within 30 seconds." It had not said that at first, because the page let go of the focus for a moment; that is corrected, with a test. 23 kinds of sequences leave nothing but the text after them, and the largest number that a sequence can have does not hold up the page.
+    - Evidence, with the door open and a server built as it ships, on Windows 10 Pro with Defender on: an administrator opened a shell as `SYSTEM`; a technician got none before an administrator allowed it, one afterwards, and lost it 12 ms after that was taken back; a tenant with signed scripts got none (`409`), and the page said why.
+  - Note (from `P4.3c`): **the page and the feature come together** (RT-45). One word opens the door: `terminal.v1` in `Bounds::channel_features`. The browser's frames are in `api.rs` (`TerminalFromBrowser`, `TerminalToBrowser`), and the switch for technicians is `GET` and `PUT` on `/api/v1/tenants/{tenant_id}/terminal-policy`. The console shows `terminal.tree_left` on the device (RT-39, item 4). Try on a lab PC with the real server what `P4.3c` could not: a killed server, a sign-out in the middle of a flood, and a slow browser.
+  - Note (2026-12-26): **the page was built first, with the door shut** (`4cc5799`). `/devices/{tenant}/{device}/terminal`, RT-59 to RT-63. xterm.js 6.0.0 was tried first and does not pass the policy: its styles are refused in all three engines. Its emulator without a page, `@xterm/headless`, reads the output, and the view is OwnRMM's own. The server announces `terminal.v1` only in a debug build with the feature `dev-terminals`. A release build with it does not compile, and `scripts/check-workspace.sh` fails if something turns it on.
+    - Evidence: 2,454 Rust tests, 734 browser tests without a server and 819 with a real one passed, 0 failed, in five browser projects; on Linux 943 of the database and the server. Two readings by different people (13 major, 25 minor) and one short second look (3 major that were half corrected, 5 minor). All are corrected, and nobody has read the last corrections again.
+    - Evidence, live on Windows 10 Pro with Defender on, a real browser and the real server: a shell in 0.2 to 1.1 s, the echo of a key after 54 ms (median of 20), a flood stopped by `Ctrl+C` after 0.1 s. After a sign-out in the middle of a flood, a server killed with `SIGKILL` and a revocation over a slow link, nothing was left on the PC.
+    - Not proven: Windows 11 and Server with this page, Safari with a real input method, a phone, a PC that sleeps while a terminal is open.
+  - Note (from `P0.4`): in a tenant with signed-script mode, a terminal the server opens is code the server runs. The shell is refused there, by the server and by the agent (Q-133, RT-4).
+  - Note (owner, 2026-12-22, Q-133): signed-script mode is now the default, so this shell opens only in a tenant that was created without it. The console says why and points to a signed script or RustDesk. No signed shell is planned.
+  - Evidence: Gate on a Mac on `b2c7e5c`: 2,545 Rust tests passed, 0 failed; clippy, the Windows check and the workspace rules pass; `web/`: 869 browser tests with a real server in five projects, 0 failed.
+  - Not tried besides: NVDA, JAWS and VoiceOver.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.3` closed)
+
+**2026-12-26 · Tracks W, S · Built the page of `P4.3 · The interactive shell`, which stays open.** The door is shut: nobody can open a terminal yet.
+
+- **What a PC prints can only draw.** A reader stopped the page for minutes with twelve bytes, because the emulator repeats some sequences as often as they say. Nothing of that kind works now. What is read out from a PC begins with "Output:", so it cannot pass for the console.
+- **CI and the lab found what the tests had not.** On Linux a page that was slow to read lost the reason why its connection had ended (`48ccb83`). On a real PC the terminal did not become narrower with its window, and a timer outlived the view.
+- A PC's page says when something of a terminal may still run there, until the PC has been restarted. An administrator can let technicians open terminals, on the Scripts page.
+- **Not done:** no real screen reader has read the page. Follow-up, coming as a commit of its own: the console carries no license notices of the packages in it.
+- Gate on a Mac on `640c972`: 2,454 Rust tests passed, 0 failed; `ownrmm-proto` with all features, clippy, the Windows check, the stored queries and the workspace rules pass; `web/`: 734 browser tests without a server and 819 with one passed, 0 failed. Migration `0034`, no question. `Deploy:` the server and the console together. **Next:** Narrator, then the opening line.
+
 ## `P3.2d4` closed on 2026-12-26
 
 - [x] **P3.2d4 · Hold Windows' own updating** · Track A, S, W · Depends on: P3.2d1 (closed)

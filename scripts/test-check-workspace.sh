@@ -275,8 +275,8 @@ mv "$WORK/Cargo.toml.new" "$WORK/Cargo.toml"
 expect_fail "the workspace no longer forbidding unsafe" 'must hold unsafe_code = "forbid"'
 
 new_case
-add_dep ownrmm-server '[features]' 'default = ["dev-terminals"]'
-expect_fail "the server opening terminals by default" "its default features turn on dev-terminals"
+add_dep ownrmm-server '[features]' 'default = ["dev-release-key"]'
+expect_fail "the server trusting the development key by default" "its default features turn on dev-release-key"
 
 new_case
 add_dep ownrmm-server '[features]' 'default = ["lab"]'
@@ -289,11 +289,7 @@ mv "$WORK/crates/ownrmm-cli/Cargo.toml.new" "$WORK/crates/ownrmm-cli/Cargo.toml"
 expect_fail "a dependency that turns one on" "its dependency on ownrmm-proto turns on dev-release-key"
 
 new_case
-printf '\n[profile.release.package.ownrmm-server]\ndebug-assertions = true\n' >> "$WORK/Cargo.toml"
-expect_fail "a release build with debug assertions" "no profile sets debug-assertions"
-
-new_case
-printf 'cargo build --release -p ownrmm-server --features dev-terminals\n' >> "$WORK/deploy/update.sh"
+printf 'cargo build --release -p ownrmm-server --features dev-release-key\n' >> "$WORK/deploy/update.sh"
 expect_fail "a deploy that names a feature" "deploy/ builds what ships"
 
 new_case

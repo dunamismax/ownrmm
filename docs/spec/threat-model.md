@@ -342,7 +342,7 @@ TM-57 and section 6, item 16, were read against `docs/security.md`, sections 6 a
 
 ## The interactive terminal · 2026-12-22 (`P4.3a`)
 
-[terminal.md](terminal.md) specifies the terminal (`RT-n`). `P4.3b` built what runs on the agent and between it and the server, and nobody can open a terminal before `P4.3c` (RT-45). No terminal opens in signed-script mode, and no signed one is planned (Q-133, RT-4). The model had TM-18 for that and TM-35 (no transcript), and nothing that tied an open terminal to the authority behind it or that said what its output may do in a browser. TM-58 and TM-59 are new, and so is item 17 of section 6. The other controls keep their rows. TM-26 says that endpoint text is rendered as text. A terminal is the one place where control sequences are acted on, so TM-59 says how far.
+[terminal.md](terminal.md) specifies the terminal (`RT-n`). `P4.3b` built what runs on the agent and between it and the server, `P4.3c` the authority behind it, and `P4.3` the page. The server announces the terminal since then (RT-45). No terminal opens in signed-script mode, and no signed one is planned (Q-133, RT-4). The model had TM-18 for that and TM-35 (no transcript), and nothing that tied an open terminal to the authority behind it or that said what its output may do in a browser. TM-58 and TM-59 are new, and so is item 17 of section 6. The other controls keep their rows. TM-26 says that endpoint text is rendered as text. A terminal is the one place where control sequences are acted on, so TM-59 says how far.
 
 ## Signed intent · 2026-12-23 (`P4.6a`)
 

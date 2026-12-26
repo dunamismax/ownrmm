@@ -486,7 +486,7 @@ test.describe('P4.3 the interactive terminal', () => {
 			desk.ends(code, last);
 			await expect(outcome(page)).toContainText(words);
 			await expect(outcome(page)).toBeFocused();
-			await expect(field(page)).toBeDisabled();
+			await expect(field(page)).toHaveAttribute('tabindex', '-1');
 		}
 		// A refusal is the first frame, and no shell has run.
 		await page.getByRole('button', { name: 'Open a new terminal' }).click();
@@ -563,6 +563,36 @@ test.describe('P4.3 the interactive terminal', () => {
 		await expect(outcome(page)).toBeFocused();
 		await expect(page.getByTestId('terminal-barrier')).toContainText('signed scripts only');
 		await expect(outcome(page)).toBeFocused();
+	});
+
+	test('RT-50: at the end the focus goes from the field to the reason, and nowhere between', async ({
+		page
+	}) => {
+		const { desks } = await mount(page);
+		await page.goto(ADDRESS, { waitUntil: 'networkidle' });
+		const desk = await open(page, desks);
+		await expect(field(page)).toBeFocused();
+		await page.evaluate(() => {
+			const seen: string[] = [];
+			(window as unknown as { seen: string[] }).seen = seen;
+			const note = () => {
+				const active = document.activeElement;
+				const name = active?.getAttribute('data-testid') ?? active?.tagName ?? 'nothing';
+				if (seen.at(-1) !== name) seen.push(name);
+				requestAnimationFrame(note);
+			};
+			document.addEventListener(
+				'focusout',
+				(event) => event.relatedTarget === null && seen.push('lost'),
+				true
+			);
+			note();
+		});
+		desk.ends(1001);
+		await expect(outcome(page)).toBeFocused();
+		await page.waitForTimeout(200);
+		const seen = await page.evaluate(() => (window as unknown as { seen: string[] }).seen);
+		expect(seen).toEqual(['TEXTAREA', 'terminal-outcome']);
 	});
 
 	test('RT-50: does not take the focus from somebody who has moved on', async ({ page }) => {

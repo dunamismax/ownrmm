@@ -140,12 +140,11 @@ async fn world() -> Option<(World, String, Id)> {
     Some((world, cookie, tenant))
 }
 
-#[cfg(not(feature = "dev-terminals"))]
 #[test]
-fn rt_45_the_server_does_not_announce_the_terminal() {
-    assert!(!Bounds::default().channel_features.contains(&TERMINAL_FEATURE));
+fn rt_45_a_server_that_does_not_announce_the_terminal_opens_none() {
+    assert!(Bounds::default().channel_features.contains(&TERMINAL_FEATURE));
     ownrmm_db::testing::run(async {
-        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let Some(world) = World::start(Bounds { channel_features: &[], ..roomy_bounds() }).await else { return };
         let admin = world.operator("admin", true).await;
         let cookie = world.session(&admin).await;
         let tenant = world.tenant(&cookie, "Tenant Quiet").await;

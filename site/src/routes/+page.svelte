@@ -34,7 +34,7 @@
 		},
 		{
 			name: 'Scripts',
-			text: 'Run PowerShell or CMD from a versioned library with typed parameters and a timeout, and watch the output arrive live.'
+			text: 'Run PowerShell or CMD from a versioned library with typed parameters and a timeout, and watch the output arrive live. Where scripts need no signature, open a shell in the browser.'
 		},
 		{
 			name: 'Rules',
@@ -400,7 +400,7 @@
 						key.
 					</li>
 					<li>Machines that refuse weaker security policy unless a person signed it.</li>
-					<li>An interactive shell, RustDesk launch and backup job monitoring.</li>
+					<li>RustDesk launch and backup job monitoring.</li>
 					<li>A Docker Compose kit and documentation for self-hosters.</li>
 				</ul>
 			</section>

@@ -39,3 +39,21 @@ Verified end-to-end in a real Playwright Chromium browser against the production
 5. **Library script run & live output stream:** Created and approved a harmless PowerShell diagnostic script in `/scripts`, ran it against the real Windows 11 Pro VM, watched live `ownrmm.operator.v1` output arrive in `/jobs/[tenantId]/[jobId]` (`Finished`, `exit=0`, `NT AUTHORITY\SYSTEM`, `10.0.26300`, `output_sha256=6809fa61b966b152...`), and passed `@axe-core/playwright` WCAG 2.2 AA in both themes.
 6. **Audit log & zero errors:** Switched `/audit` to `Tenant chain`, verified `device.enroll`, `job.create`, `job.result`, and the matching `output_sha256` appeared cleanly, passed `@axe-core/playwright` WCAG 2.2 AA in both themes, and confirmed `0` browser console errors, `0` page errors, and `0` third-party requests across the entire session.
 7. **Teardown & checkpoint restore:** Uninstalled cleanly via `installer/windows/uninstall.ps1`, stopped all local server/proxy processes, dropped the disposable PostgreSQL 18 database and roles, restored the clean Hyper-V checkpoint via `./scripts/lab-windows.sh reset`, and verified `./scripts/lab-windows.sh check-clean` (`os=10.0.26300.0 defender_rtp=True svc=False prog=False state=False`).
+
+## 4. The terminal page with a real screen reader (`P4.3`, `2026-12-26`)
+
+Windows 11 Pro 26H2 (build 26300.10253) with Defender on, Narrator 10.0.26100.10075, Microsoft Edge 159.0.4402.55 with an empty profile. A real `ownrmm-server`, reached only through a tunnel; the shell was played by the agent of the browser tests. Only keys were used, no pointer, but for one click into the page to bring Edge to the front. What Narrator said is from its own *Speech recap* window (Narrator + Alt + X), which [keeps the last 500 spoken strings](https://support.microsoft.com/en-us/accessibility/windows/narrator/chapter-2-narrator-basics). Windows lets no ordinary program read or copy from that window, so the sentences were typed off a picture of it.
+
+| What was done | What Narrator said |
+| --- | --- |
+| `H`, to the next heading | "Terminal on FRONT-DESK-01, heading level 1" |
+| `Tab` | "Shell group, Windows PowerShell, radio button, selected, 1 of 2" |
+| `Tab`, `Enter` on *Open terminal* | "Type into the terminal on FRONT-DESK-01, edit, Keys go to the shell, Tab and Esc too. The browser keeps a few, such as Ctrl + W, which closes this page. Ctrl + Shift + Enter leaves the terminal.", "The shell on FRONT-DESK-01 is open.", "Output: FRONT-DESK-01 108x22 C:\>" |
+| the same where the proof is over five minutes old | "Confirm your identity dialog, Six-digit authenticator code, edit, A fresh second-factor check is required to open a terminal as SYSTEM." |
+| `whoami`, `Enter`, and the same again | each letter, then "Output: you typed whoami C:\>", once for each time |
+| `Ctrl` + `Shift` + `Enter` | "Close terminal, button" |
+| the server's process killed while the shell ran | "The connection to the server was lost. The PC ends the shell by itself within 30 seconds." |
+
+- **It found a fault that no other test had.** At the end the page disabled the text field, the browser dropped the focus, and Narrator began again at the top of the page. The reason was never said. The table is from the run after the correction, and `terminal-flows.e2e.ts` watches that the focus goes from the field to the reason with nothing between.
+- Narrator says "group" before each announcement. In its scan mode a field is entered with `Enter` before digits are typed, as everywhere on the web.
+- **Not tried:** NVDA, JAWS, VoiceOver, another browser, and the rest of the console with a real screen reader.

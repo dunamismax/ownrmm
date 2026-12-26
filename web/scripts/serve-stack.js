@@ -217,9 +217,7 @@ if (STATE !== '') {
 // 2. The programs, from this checkout.
 say('building ownrmm-server and ownrmm-cli');
 // They trust the development release key, which is public and signs the releases of the browser tests (PR-98).
-// And the server opens terminals, which one that ships does not do yet (RT-45).
-const features =
-	'ownrmm-server/dev-release-key,ownrmm-server/dev-terminals,ownrmm-cli/dev-release-key';
+const features = 'ownrmm-server/dev-release-key,ownrmm-cli/dev-release-key';
 await run(
 	'cargo',
 	['build', '--locked', '-p', 'ownrmm-server', '-p', 'ownrmm-cli', '--features', features],

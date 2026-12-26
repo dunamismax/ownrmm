@@ -342,6 +342,8 @@
 			<div bind:this={live}></div>
 		</div>
 		<div class="probe" aria-hidden="true"><div bind:this={probe}>{'0'.repeat(100)}</div></div>
+		<!-- After the end it is not disabled: the browser would drop the focus before the page can move it to the reason, and a screen
+		     reader would begin again at the top of the page (tried with Narrator on Windows 11). -->
 		<textarea
 			bind:this={field}
 			class={['field-of-keys', { composing: isComposing }]}
@@ -352,7 +354,8 @@
 			autocorrect="off"
 			spellcheck="false"
 			rows="1"
-			disabled={phase === 'over'}
+			readonly={phase === 'over'}
+			tabindex={phase === 'over' ? -1 : 0}
 			oninput={handleInput}
 			oncompositionstart={() => (isComposing = true)}
 			oncompositionend={takeField}></textarea>

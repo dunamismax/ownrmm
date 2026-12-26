@@ -89,6 +89,11 @@ machines.
 - **Run scripts.** A versioned library of PowerShell and CMD scripts with typed
   parameters, timeouts and live output. Running anything ad hoc needs a second
   proof of identity.
+- **Open a shell.** PowerShell or CMD on a machine, in the browser. It needs a
+  second proof of identity, and the audit log records who opened it and when,
+  never what was typed. What is typed cannot be signed, so it opens only for an
+  organization that chose to go without signed scripts, and there only for
+  administrators unless they allow technicians.
 - **Let approved scripts run by themselves.** A rule runs an approved script at
   set times, when a machine enrolls, or when an alert opens. Each rule has a
   cooldown, and one that keeps running on the same machine is stopped and
@@ -120,9 +125,6 @@ machines.
   time. The person at the desk is warned before a reboot and can snooze it.
   Reports show how many days each update took to install against the target a
   tenant sets, the evidence insurers now ask for.
-- **Open a shell.** An interactive terminal on a machine, recorded in the audit
-  log. What is typed cannot be signed, so it works only for an organization that
-  chose to go without signed scripts.
 - **Work with RustDesk instead of replacing it.** OwnRMM will find each
   machine's RustDesk ID, check that it points at your own relay, and put a
   one-click connect on every device.
@@ -142,7 +144,7 @@ agent is planned. The server runs on Linux.
 | **Endpoint security** | Microsoft Defender as policy, with drift repair; another antivirus is reported |
 | **Updates** | Windows Update Agent, rings, windows, reboot control (in progress) |
 | **Scripts** | PowerShell, CMD |
-| **Shell** | ConPTY (not built yet) |
+| **Shell** | ConPTY |
 
 A capability a machine does not have is reported as not applicable, never as an
 error.

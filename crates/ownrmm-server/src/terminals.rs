@@ -5,7 +5,7 @@
 //! right before it writes it, so that nothing judged waits in a queue where an end could not reach it (`RT-8`, item 2).
 //!
 //! Nothing here waits, asks the database or knows an operator: who may type is decided by `MT-159`, in [`crate::access`] and
-//! `terminal_route.rs`. The server does not announce the feature before `P4.3` (`RT-45`), so only tests open a terminal.
+//! `terminal_route.rs`. The server announces the feature since `P4.3` (`RT-45`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;

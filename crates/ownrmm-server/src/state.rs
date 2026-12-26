@@ -641,7 +641,7 @@ impl Bounds {
     }
 }
 
-/// What this server announces (`PR-122`). The terminals are not in it before `P4.3` opens the door (`RT-45`).
+/// What this server announces (`PR-122`). `TERMINAL_FEATURE` is the door of the terminals (`RT-45`).
 const CHANNEL_FEATURES: &[&str] = &[
     START_GRANT_FEATURE,
     INVENTORY_FEATURE,
@@ -655,7 +655,6 @@ const CHANNEL_FEATURES: &[&str] = &[
     SIGNED_JOB_FEATURE,
     INSTALL_FEATURE,
     RESTART_FEATURE,
-    #[cfg(feature = "dev-terminals")]
     TERMINAL_FEATURE,
 ];
 
@@ -1446,7 +1445,6 @@ mod tests {
                 SIGNED_JOB_FEATURE,
                 INSTALL_FEATURE,
                 RESTART_FEATURE,
-                #[cfg(feature = "dev-terminals")]
                 TERMINAL_FEATURE,
             ]
         );
