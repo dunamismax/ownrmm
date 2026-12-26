@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.5`, Q-248)
+
+**2026-12-26 · Track O · Match a connectivity rollback to a rollout (`P4.5`, Q-248).**
+
+- The owner requires a record of the same PC and version, even for a rollout that ended. Without it the PC still keeps its own bar.
+- Evidence: `39636fe` recorded Q-180. The rollout test still expects offers of the same version after an operator sets the PC aside.
+- Remaining: Correct and verify the rollout stop. This records the decision only. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.2a`, Q-247)
 
 **2026-12-26 · Track O · Keep backup secrets on the PC (`P4.2a`, Q-247).**

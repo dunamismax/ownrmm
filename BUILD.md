@@ -511,16 +511,16 @@ What makes v1.0.0 something anyone can install and read about. It is built while
   - Note (from `P1.11`): measure an outage in which every agent runs a script, since each then tries again every 30 to 60 seconds (PR-195). A simulation of 2,500 gives about 3,300 attempts a minute, and 76 in the busiest second when the server is back. Measure many agents behind one address too: section 16 allows 600 channel attempts a minute for each, which about 450 such agents reach. The rest get `429` and come later (2,500 took about 6.5 minutes in the simulation). The limit is unchanged, and the owner knows of it.
 
 - [ ] **P6.2a · Trace every threat control** · Track O · Depends on: P6.3, P6.1
-  - Spec: TM-1 to TM-59; PR-145 to PR-152; MT-95 to MT-98. Touches: docs/security-review.md.
-  - [ ] All of Phases 1 to 4 must be complete. Give each of TM-1 to TM-59 one row naming the file that enforces it, the step that owns it, its positive and refusal test names, the exact command, the environment, the revision and the observed result. A control with missing evidence stays open. Include the actual signed builds and the latest deployed configuration.
+  - Spec: TM-1 to TM-60; PR-145 to PR-152; MT-95 to MT-98. Touches: docs/security-review.md.
+  - [ ] All of Phases 1 to 4 must be complete. Give each of TM-1 to TM-60 one row naming the file that enforces it, the step that owns it, its positive and refusal test names, the exact command, the environment, the revision and the observed result. A control with missing evidence stays open. Include the actual signed builds and the latest deployed configuration.
 
 - [ ] **P6.2b · Review one component per session** · Track O · Depends on: P6.2a
-  - Spec: TM-1 to TM-59; PR-145 to PR-152; MT-95 to MT-98. Touches: review evidence and affected tracks.
+  - Spec: TM-1 to TM-60; PR-145 to PR-152; MT-95 to MT-98. Touches: review evidence and affected tracks.
   - [ ] An adversarial review, made by sessions other than the ones that built each part, covers signed scripts, the signing tool and the protection floor, tenant isolation, enrollment abuse, command and argument injection, the Windows service's files and permissions, WebSocket authentication, sessions and step-up, the update path, the Content-Security-Policy, the CI pipeline and a dependency audit.
   - [ ] Record how each reviewer is independent. Reproduce each finding in an isolated fixture, assign its fix to the owning track, and have the fixed revision retested independently.
 
 - [ ] **P6.2 · The security audit** · Track O · Depends on: P6.2b
-  - Spec: TM-1 to TM-59; PR-145 to PR-152; MT-95 to MT-98. Touches: review report, licenses.
+  - Spec: TM-1 to TM-60; PR-145 to PR-152; MT-95 to MT-98. Touches: review report, licenses.
   - [ ] `docs/security-review.md` lists every finding as fixed, or as accepted by the owner with the reason. Record the revision, scope, review methods, relationship of reviewers to the project, and evidence for each fix. Identify any independent third-party assessment separately so operators can judge the assurance for themselves. None is required (Q-139): without one, the report, the README and the site say so. The threat model's table is re-checked line by line against the code.
   - [ ] Reconcile the dependency trees and binaries that ship against the ledger in `licenses/`. After every later change to the release, repeat the checks it affects. No acceptance by the owner can waive a release criterion.
 
@@ -620,6 +620,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Track O · Include TM-60 in both review plans (`P6.2`, `P15.4`).**
+
+- The 1.0 and 2.0 plans now include the protection floor in every range that covers the whole control table.
+- Evidence: At `38c03d6` the table had 60 distinct controls. All five ranges stopped at TM-59 and now cover all 60.
+- Remaining: Both reviews and their outstanding prerequisites stay open. Feature work remains paused.
+
 **2026-12-26 · Tracks D and S · Purge expired script output in active service (`P1.4b`, `P2.6a`).**
 
 - After the first partition roll the active worker checks each tenant's retention, including archived tenants. It yields between full batches of 10,000 chunks and checks again every 15 minutes.
@@ -631,9 +637,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The device view now uses the same snapshot for the operator's role and the device details.
 - Evidence: On PostgreSQL 18.7 the new test failed before the change and passed after it. It checks a role change in both directions. The existing test of all four roles also passed.
 - Remaining: Check CI on this change. The server awaits deployment. This was an internal review (Q-139). `P6.2` remains open and feature work stays paused.
-
-**2026-12-26 · Track O · Match a connectivity rollback to a rollout (`P4.5`, Q-248).**
-
-- The owner requires a record of the same PC and version, even for a rollout that ended. Without it the PC still keeps its own bar.
-- Evidence: `39636fe` recorded Q-180. The rollout test still expects offers of the same version after an operator sets the PC aside.
-- Remaining: Correct and verify the rollout stop. This records the decision only. Feature work remains paused.
