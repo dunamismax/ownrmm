@@ -261,6 +261,22 @@ test.describe('P3.2d3 restarting a PC on request', () => {
 		expect(new Set(mock.restarts.map((one) => one.request_id)).size).toBe(2);
 	});
 
+	test('answers who restarted the PC, also to an auditor', async ({ page }) => {
+		const mock = await mount(page, 'auditor');
+		await page.goto(PC, { waitUntil: 'networkidle' });
+		await expect(page.getByTestId('last-restart')).toHaveText('None that its agent knows of');
+		mock.lastRestart = {
+			kind: 'policy',
+			asked_ms: NOW_MS,
+			result: 'restarted',
+			started_again: true
+		};
+		await page.getByRole('button', { name: 'Refresh updates' }).click();
+		await expect(page.getByTestId('last-restart')).toContainText(
+			/by its policy\. The PC has started again since then\. OwnRMM did not ask Windows for that/
+		);
+	});
+
 	test('says before anybody asks why the PC would refuse', async ({ page }) => {
 		const mock = await mount(page, 'super_admin');
 		for (const [refusal, left, words] of [

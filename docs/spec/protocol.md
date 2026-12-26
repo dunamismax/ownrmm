@@ -1807,6 +1807,18 @@ Paired with [patching.md](patching.md#13-what-an-operator-does) (WU-92, WU-140 t
 - **PR-303.** *What the report says while a request runs, and before.* `patch.report` (PR-192) has two optional members more. An older server passes over them.
   1. `restart.people`, `{ "signed_in": n, "away": n }`, each 0 to 256, only with the cause `operator` and only while a notice is due or on the screen. They are numbers. No name, no session and no time is in them.
   2. `restarts_left`, 0 to 4: how many requests the agent would take up now (WU-176). Only an agent with the feature sends it. It can be out of date by the time that has passed since: it only grows until the next request.
+- **PR-304.** *Which restart was OwnRMM's.* `patch.report` (PR-192) has the optional member `last_restart`: the last time that this agent had Windows restart the machine, by a policy or by request. One, and no list. It names no person and no job.
+
+  | Member | Value |
+  | --- | --- |
+  | `kind` | `policy` or `request` |
+  | `asked` | when Windows was asked, a time as PR-192 writes it |
+  | `result` | `restarted`: the machine has started since, and the agent had not seen 10 minutes go by before that. `not_observed`: it had, or the machine has not started yet. That stays so whenever it starts later |
+  | `started_again` | with `restarted`: whether the machine has started once more after the start that this led to. With `not_observed` only `true`: it has started since. OwnRMM did not ask Windows for that start. It is absent while nobody can tell |
+
+  1. `started_again` compares boots by the name that the agent gives each (WU-114) and no times: the start is by the PC's clock, and what the server knows is by its own.
+  2. The member is absent if the agent knows of no such restart, and while one is on its way, because `restart` says that. An agent that has not yet found out which boot it is in leaves the member as it was.
+  3. An older server passes over it, and an older agent does not send it. Then nobody says anything about it. Another word in `kind` or `result` makes the frame invalid, so one that is added later needs a member of its own.
 
 ## Backup results · 2026-12-26 (`P4.2a`)
 

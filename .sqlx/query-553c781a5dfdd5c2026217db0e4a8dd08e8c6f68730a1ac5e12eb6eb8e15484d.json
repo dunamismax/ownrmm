@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"pcs!\", count(*) FILTER (WHERE policy_schemas ? 'windows_update') AS \"acting!\"\n               FROM app.devices\n               WHERE tenant_id = $1 AND revoked_at IS NULL AND agent_removed_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pcs!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "acting!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "553c781a5dfdd5c2026217db0e4a8dd08e8c6f68730a1ac5e12eb6eb8e15484d"
+}

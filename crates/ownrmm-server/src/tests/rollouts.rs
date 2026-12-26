@@ -382,6 +382,94 @@ fn up_29_no_more_than_the_places_at_once() {
 }
 
 #[test]
+fn up_44_the_preview_says_on_how_many_pcs_a_saved_policy_begins_to_count() {
+    ownrmm_db::testing::run(async {
+        for (devices_at_most, known) in [(10_000, true), (0, false)] {
+            let turn_wait = std::time::Duration::from_secs(2);
+            let bounds = Bounds { update_preview_devices: devices_at_most, turn_wait, ..roomy_bounds() };
+            let Some(scene) = Scene::start(bounds).await else { return };
+            let days = json!([{ "days": ["sunday"], "start_minute": 120, "length_minutes": 180 }]);
+            let set = |value: Json| json!({ "value": value, "locked": false });
+            // The first tenant: the policy enforces, in a window, and restarts with a notice. One of its PCs only observes.
+            let first = json!({ "enforcement_mode": set(json!("enforce")), "maintenance_windows": set(days.clone()),
+                                "restart_policy": set(json!("notify")) });
+            let observes = json!({ "enforcement_mode": set(json!("observe")), "maintenance_windows": set(days),
+                                   "restart_policy": set(json!("notify")) });
+            // The second: it enforces without a window, so nothing installs, and nothing restarts, which it may in one only.
+            let second =
+                json!({ "enforcement_mode": set(json!("enforce")), "restart_policy": set(json!("window_only")) });
+            let policy = async |tenant: usize, name: &str, document: &Json, target: Json| {
+                let root = format!("/api/v1/tenants/{}", scene.tenants[tenant]);
+                let body = json!({ "family": "windows_update", "name": name, "document": document });
+                let made = scene.call("POST", &format!("{root}/policies"), Some(&body)).await;
+                assert_eq!(made.status, 201, "{}", made.text());
+                let id = read::<Json>(&made)["id"].clone();
+                let body = json!({ "policy_id": id, "target": target, "base_policy_version": 1,
+                                   "base_tenant_revision": null, "base_global_version": null });
+                let reply = scene.call("PUT", &format!("{root}/policy-assignments"), Some(&body)).await;
+                assert_eq!(reply.status, 200, "{}", reply.text());
+                Id::parse(id.as_str().expect("an identifier")).expect("an identifier")
+            };
+            let mut pcs = Vec::new();
+            for (tenant, seed) in [(0, 161), (0, 162), (0, 163), (1, 164)] {
+                pcs.push(scene.pc(tenant, seed, "canary").await);
+            }
+            policy(0, "All", &first, json!({ "level": "tenant" })).await;
+            policy(0, "One", &observes, json!({ "level": "device", "device_id": pcs[2].key.0 })).await;
+            let workshop = policy(1, "All", &second, json!({ "level": "tenant" })).await;
+            let looks = async || -> AgentRolloutPreviewResponse {
+                let asked = json!({ "version": "1.5.0" });
+                read(&scene.call("POST", &format!("{ROLLOUTS}/preview"), Some(&asked)).await)
+            };
+            let begins = looks().await.begins.expect("numbers");
+            let expected = if known { (2, 2, 0) } else { (0, 0, 4) };
+            assert_eq!((begins.install, begins.restart, begins.not_known), expected);
+            if known {
+                // One that has the version is not in it, and neither is one whose agent acts on such a policy already.
+                pcs[0].connect(&scene, NEW, Some((UpdateState::Installed, None))).await;
+                scene.seen(&mut pcs[0]).await;
+                scene.world.database.list_updates(&pcs[1].key.0).await;
+                let begins = looks().await.begins.expect("numbers");
+                assert_eq!((begins.install, begins.restart, begins.not_known), (0, 0, 0));
+                // A policy that this server cannot read is no answer. It counts for every PC of that tenant.
+                let later = r#"{"a_later_setting": {"value": 1, "locked": false}}"#;
+                scene.world.database.set_policy_document(&workshop, false, later).await;
+                let begins = looks().await.begins.expect("numbers");
+                assert_eq!((begins.install, begins.restart, begins.not_known), (0, 0, 1));
+                // Neither are the policies of a tenant that cannot be read at all.
+                scene.world.database.set_policy_document(&workshop, false, &second.to_string()).await;
+                let path = format!("/api/v1/tenants/{}/policies", scene.tenants[1]);
+                let body = json!({ "family": "defender", "name": "Strict", "document": {} });
+                let made = scene.call("POST", &path, Some(&body)).await;
+                assert_eq!(made.status, 201, "{}", made.text());
+                let strict = Id::parse(read::<Json>(&made)["id"].as_str().expect("one")).expect("an identifier");
+                scene.world.database.set_policy_document(&strict, false, r#"{"later":{"value":1}}"#).await;
+                let begins = looks().await.begins.expect("numbers");
+                assert_eq!((begins.install, begins.restart, begins.not_known), (0, 0, 1));
+                // While another look at every tenant has the place, the rest of the answer comes all the same.
+                let place = std::sync::Arc::clone(&scene.world.state().0.update_preview_of_all);
+                let place = place.acquire_owned().await.expect("the place");
+                let seen = looks().await;
+                let begins = seen.begins.expect("numbers");
+                assert_eq!((begins.install, begins.restart, begins.not_known), (0, 0, 3));
+                assert_eq!(seen.rings[0].waiting, 3);
+                drop(place);
+                // Nor does a policy for every tenant that this server cannot read hold up the rollout, as after a step back.
+                let blocks = json!({ "pua_protection": { "value": "block", "locked": false } });
+                let body = json!({ "base_version": 0, "document": blocks });
+                let made = scene.call("PUT", "/api/v1/policies/global/defender", Some(&body)).await;
+                assert_eq!(made.status, 200, "{}", made.text());
+                let broken = r#"{"later":{"value":1}}"#;
+                scene.world.database.break_global_policy("defender", broken).await;
+                let begins = looks().await.begins.expect("numbers");
+                assert_eq!((begins.install, begins.restart, begins.not_known), (0, 0, 3));
+            }
+            scene.world.stop().await;
+        }
+    });
+}
+
+#[test]
 fn up_32_mt_193_what_the_routes_refuse_and_what_they_say() {
     ownrmm_db::testing::run(async {
         let Some(scene) = Scene::start(roomy_bounds()).await else { return };

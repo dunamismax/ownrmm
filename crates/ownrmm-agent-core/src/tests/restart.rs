@@ -2446,6 +2446,85 @@ fn wu_175_windows_finishes_its_updates_after_a_boot_before_a_request_restarts_it
     house.until_restart(15 * MINUTE);
 }
 
+/// What the report says of the last restart: why, what was seen of it, and whether the PC has started again since.
+fn last(house: &mut House) -> Option<(LastRestartKind, LastRestartResult, Option<bool>)> {
+    house.run(2 * MINUTE);
+    house.pc.site.report().last_restart.map(|last| (last.kind, last.result, last.started_again))
+}
+
+#[test]
+fn pr_304_the_report_says_which_restart_was_ownrmms_and_that_a_later_start_was_not() {
+    use LastRestartKind::{Policy, Request};
+    use LastRestartResult::{NotObserved, Restarted};
+    let mut house = House::new(&[1], document(RestartPolicy::Notify));
+    assert_eq!(last(&mut house), None, "there was none");
+    house.until_restart(2 * HOUR);
+    let asked_ms = house.pc.site.driver.clock.unix_ms();
+    // Something new to report comes in between, and it is still on its way.
+    house.pc.take(document(RestartPolicy::WindowOnly), Vec::new());
+    let sent = house.pc.site.report().sequence;
+    assert_eq!(last(&mut house), None, "nobody has missed it yet");
+    assert!(house.pc.site.report().sequence > sent, "there was a report meanwhile");
+    assert!(matches!(
+        house.pc.site.report().restart,
+        RestartReport::Needed(PatchRestart { state: RestartState::Restarting, .. })
+    ));
+    house.boot(false);
+    house.pc.take(document(RestartPolicy::Notify), Vec::new());
+    assert_eq!(last(&mut house), Some((Policy, Restarted, Some(false))));
+    let at = house.pc.site.report().last_restart.expect("one").asked.at_ms;
+    assert!(asked_ms.abs_diff(at) < MINUTE, "when Windows was asked, and not when somebody saw it");
+    // Another agent process says the same, and nothing else before it knows the boot.
+    house.pc.site.set(|machine| machine.looks_hang = true);
+    house.restart_agent();
+    assert_eq!(last(&mut house), Some((Policy, Restarted, Some(false))));
+    house.pc.site.set(|machine| machine.looks_hang = false);
+    // Somebody starts the PC once more.
+    house.boot(false);
+    assert_eq!(last(&mut house), Some((Policy, Restarted, Some(true))));
+    // An operator asks, and Windows accepts and does nothing.
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+    house.until_end(HOUR);
+    assert_eq!(last(&mut house), Some((Request, NotObserved, None)));
+    // It does it hours later all the same.
+    house.run(3 * HOUR);
+    house.boot(false);
+    // Or somebody has switched the PC off and on: nobody knows, and so it is not said to be ours.
+    assert_eq!(last(&mut house), Some((Request, NotObserved, Some(true))));
+    // Another agent process says the same.
+    house.restart_agent();
+    assert_eq!(last(&mut house), Some((Request, NotObserved, Some(true))));
+    // Another tenant hears nothing of it.
+    house.pc.site.engine.reset(&house.pc.site.driver);
+    house.engine.stand_down(&mut house.pc.site.driver, &house.pc.site.engine);
+    assert_eq!(last(&mut house), None);
+}
+
+#[test]
+fn pr_304_an_agent_that_starts_anew_gives_the_restart_its_time() {
+    let mut house = House::new(&[1], document(RestartPolicy::Notify));
+    house.until_restart(2 * HOUR);
+    house.run(MINUTE);
+    house.restart_agent();
+    house.run(2 * MINUTE);
+    house.boot(false);
+    let ours = Some((LastRestartKind::Policy, LastRestartResult::Restarted, Some(false)));
+    assert_eq!(last(&mut house), ours, "nobody has missed it before the boot");
+}
+
+#[test]
+fn pr_304_a_refused_restart_does_not_take_the_place_of_the_one_before() {
+    let mut house = House::new(&[1], document(RestartPolicy::Notify));
+    house.until_restart(2 * HOUR);
+    house.boot(false);
+    let before = last(&mut house);
+    house.pc.site.driver.restart_error = Some(1190);
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+    assert_eq!(last(&mut house), before);
+}
+
 #[test]
 fn wu_79_a_request_cuts_nothing_off_either() {
     let mut house = at_rest(&[1], document(RestartPolicy::Notify));

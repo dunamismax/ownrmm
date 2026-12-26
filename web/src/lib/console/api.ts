@@ -137,6 +137,7 @@ import type {
 	TrustPcsDownload,
 	UninstallSource,
 	UpdateAlertRouteRequest,
+	UpdateAgentsResponse,
 	UpdateDecisionInfo,
 	UpdateDecisionPreviewResponse,
 	UpdateDecisionResponse,
@@ -1645,6 +1646,16 @@ export class ApiClient {
 		return this.#send({
 			method: 'GET',
 			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/updates/hold`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** On how many PCs of the tenant the agent acts on policies for Windows updates (`MT-265`). */
+	getUpdateAgents(tenantId: string): Promise<UpdateAgentsResponse> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/updates/agents`,
 			authenticated: true,
 			tenantScoped: true
 		});

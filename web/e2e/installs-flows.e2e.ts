@@ -119,7 +119,6 @@ test.describe('P3.2b5 installing updates by name', () => {
 		const mock = await mount(page, 'technician');
 		const seen = watch(page);
 		await page.goto(PC, { waitUntil: 'networkidle' });
-		await expect(page.getByTestId('updates-on-request')).toContainText('none by itself');
 		await expect(page.getByTestId('updates-not-yet')).toHaveCount(0);
 		await expect(openInstall(page)).toBeDisabled();
 		for (const title of [HOSTILE_TITLE, 'Update for the removal tool']) {
@@ -252,7 +251,7 @@ test.describe('P3.2b5 installing updates by name', () => {
 		mock.canInstall = false;
 		await page.goto(PC, { waitUntil: 'networkidle' });
 		await expect(page.getByTestId('updates-not-yet')).toContainText(
-			'does not install Windows updates yet'
+			'The agent on this PC does not install Windows updates'
 		);
 		await expect(openInstall(page)).toHaveCount(0);
 		await expect(page.getByRole('columnheader', { name: 'Install' })).toHaveCount(0);

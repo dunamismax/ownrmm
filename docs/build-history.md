@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (two commits of `P3.2d5`)
+
+**2026-12-26 · Tracks W, S · Closed `P4.3 · The interactive shell`.** An administrator can open PowerShell or CMD on a PC, in the browser.
+
+- **It opens only where a tenant runs without signed scripts,** and there only for administrators, unless they let technicians. Everywhere else the page says why, and points to a signed script or RustDesk.
+- **A real screen reader found what no test had.** At the end of a terminal Narrator never said the reason, because the page let go of the focus for a moment. That is corrected. It is the first time that a real one has read a page of the console, and it read only this one.
+- One word in one list is the door (RT-45). The feature that the tests used while it was shut is gone.
+- **Not proven:** Windows 11 and Server as the endpoint of this page, Safari with a real input method, a phone, a PC that sleeps while a terminal is open, and other screen readers.
+- Gate on a Mac on `b2c7e5c`: 2,545 Rust tests passed, 0 failed; clippy, the Windows check and the workspace rules pass; `web/`: 869 browser tests with a real server in five projects, 0 failed. No migration, no question. `Deploy:` the server and the console together. **Next:** `P5.6`. The console and the site carry the license texts of what is in them since the commit after this one (`third-party-notices.txt`).
+
 ## `P4.1a` closed on 2026-12-26
 
 - [x] **P4.1a · Observe the relay** · Track P, A, S · Depends on: P1.6 (open, waived by Q-114), P2.6 (closed)

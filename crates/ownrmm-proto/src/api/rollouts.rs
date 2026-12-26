@@ -30,6 +30,7 @@ declared!(
     PreviewAgentRolloutRequest,
     AgentRolloutReachRing,
     AgentRolloutPassedOver,
+    AgentRolloutBegins,
     AgentRolloutPreviewResponse,
     StartAgentRolloutRequest,
     AgentRolloutInfo,
@@ -155,6 +156,19 @@ pub struct AgentRolloutPassedOver {
     pub pcs: u64,
 }
 
+/// On how many PCs of a rollout a policy for Windows updates begins to count, if the version can install updates (`UP-44`).
+/// PCs whose agent acts on such a policy already are not among them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct AgentRolloutBegins {
+    /// They begin to install in their maintenance windows.
+    pub install: u64,
+    /// They begin to restart by their policy.
+    pub restart: u64,
+    /// Nobody can say it of these.
+    pub not_known: u64,
+}
+
 /// What a rollout of a version would reach now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -165,6 +179,8 @@ pub struct AgentRolloutPreviewResponse {
     pub passed_over: Vec<AgentRolloutPassedOver>,
     /// Whether there is a PC in `canary` that could prove the version. Without one it does not start.
     pub has_canary: bool,
+    /// What the policies of these PCs begin with, once their agent acts on them (`UP-44`). `null` in the answer to a start.
+    pub begins: Option<AgentRolloutBegins>,
 }
 
 /// Starts a rollout (`UP-32`). It needs a fresh proof.
@@ -415,7 +431,7 @@ mod tests {
     fn every_type_is_declared_once() {
         let config = ts_rs::Config::new().with_large_int("number");
         let all = declarations(&config);
-        assert_eq!(all.len(), 21);
+        assert_eq!(all.len(), 22);
         assert!(all.iter().all(|one| !one.contains("bigint")));
         assert!(all.iter().any(|one| one.contains("state_reason: string | null")));
     }

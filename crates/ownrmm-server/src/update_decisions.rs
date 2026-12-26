@@ -5,7 +5,7 @@
 //! A preview and a commit judge in the same order and with the same code. A commit does it again under its locks, and takes
 //! nothing from the preview but the two versions that it must send back.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::Extension;
@@ -45,7 +45,9 @@ use crate::respond::{self, Refusal, UpdateProblem};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
 use crate::turns::Turn;
-use crate::update_effect::{Limits, Scene, Tally, add_effect, add_limits, is_reported, limit_fields, proposed};
+use crate::update_effect::{
+    Beginning, Limits, Scene, Tally, add_effect, add_limits, beside, is_reported, limit_fields, proposed,
+};
 
 /// Path parameter naming a decision.
 pub const DECISION_PARAMETER: &str = "decision_id";
@@ -1031,6 +1033,8 @@ enum Step {
     Reported(UpdateKey, ApprovalLimit, bool),
     /// Counts what the decision does.
     Effect(Box<GlobalDeciding>, Tally),
+    /// Counts what another agent would begin with.
+    Begins(Beginning),
 }
 
 /// Reads one tenant after another, within the bounds of `MT-187`. Each has a snapshot of its own, on which the operator is
@@ -1089,9 +1093,43 @@ async fn walk(
                 }
                 Step::Effect(deciding, tally)
             }
+            Step::Begins(mut beginning) => {
+                let (_, rows) = tx.load_tenant_policies().await.map_err(failed)?;
+                let tags = tx.device_tags_for_devices(&ids).await.map_err(failed)?;
+                let tenant = tenant.clone();
+                let look = move || {
+                    let levels = TenantLevels::read(&tenant, &rows).ok();
+                    beginning.add(&global, levels.as_ref(), &devices, &tags);
+                    beginning
+                };
+                Step::Begins(beside(state, look).await?)
+            }
         };
     }
     Ok((step, walked))
+}
+
+/// How long the look before a rollout waits for a place. The rest of its answer is there already.
+const BEGINS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What the policies of these PCs begin with, once their agent acts on them (`UP-44`). The caller has recorded the look at
+/// every tenant (`MT-94`), and holds no transaction.
+pub(crate) async fn what_begins(cleared: &Cleared, pcs: BTreeSet<Id>, state: &Shared) -> Result<Beginning, Refusal> {
+    if pcs.is_empty() {
+        return Ok(Beginning::default());
+    }
+    let by = cleared.operator().id.clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+    let mut reading = cleared.platform_read(state).await?;
+    let version = reading.tx.global_policy_version().await.map_err(failed)?;
+    let (tenants, _) = reading.tx.tenants_to_read(&by, state.bounds.update_preview_tenants).await.map_err(failed)?;
+    drop(reading);
+    let place = tokio::time::timeout(BEGINS_WAIT, preview_place(state, &by, true)).await;
+    let _place = place.map_err(|_| Refusal::Unavailable)??;
+    let step = Step::Begins(Beginning::of(pcs));
+    let (step, _) = walk(cleared, &tenants, version, step, state.wall.now_ms(), state).await?;
+    let Step::Begins(beginning) = step else { return Err(Refusal::Internal) };
+    Ok(beginning)
 }
 
 /// `POST /api/v1/update-decisions/global/preview` (`WU-125`).

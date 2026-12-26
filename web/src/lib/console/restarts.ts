@@ -4,6 +4,7 @@ import type {
 	JobRestart,
 	JobState,
 	JobSummary,
+	LastRestartInfo,
 	RequestedRestartInfo
 } from '#lib/api/types.ts';
 import type { ConsoleApiError } from './api.ts';
@@ -169,6 +170,26 @@ function stateText({ state, problem }: RequestedRestartInfo, until: string): str
 		default:
 			return 'It waits until it may show the notice.';
 	}
+}
+
+/** Which restart of the PC was OwnRMM's, and what came after it (`PR-304`). It says nothing that nobody knows. */
+export function lastRestartText(last: LastRestartInfo | null): string {
+	if (last === null) return 'None that its agent knows of';
+	const when = formatDateTime(last.asked_ms);
+	const why =
+		last.kind === 'request'
+			? 'because an operator asked for it'
+			: last.kind === 'policy'
+				? 'by its policy'
+				: `for the reason “${last.kind}”`;
+	if (last.result !== 'restarted') {
+		const since = last.started_again ? ' It has started since, and nobody knows why.' : '';
+		return `${when}, ${why}: Windows was asked, and the agent did not see the PC restart.${since}`;
+	}
+	const after = last.started_again
+		? ' The PC has started again since then. OwnRMM did not ask Windows for that: an update that was finishing, a script or a person can have caused it.'
+		: '';
+	return `${when}, ${why}.${after}`;
 }
 
 export function awaySessionsText(away: string): string {

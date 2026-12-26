@@ -7,12 +7,12 @@
 use ownrmm_policy::NoticeRules;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::patch::{
-    OperationKind, PatchControl, PatchReport, PeopleCount, RestartCause, RestartProblem, RestartReport, RestartState,
-    UpdateManager, WorkerState,
+    LastRestart, LastRestartKind, LastRestartResult, OperationKind, PatchControl, PatchReport, PeopleCount,
+    RestartCause, RestartProblem, RestartReport, RestartState, UpdateManager, WorkerState,
 };
 use ownrmm_proto::restart::{MAX_RESTARTS_A_DAY, RestartReason, notice_fits};
 
-use super::journal::RestartNotes;
+use super::journal::{LastAsked, RestartNotes};
 use super::{MAX_INT_U64, MINUTE_MS, PatchEngine, RawBoot, RawEnvironment};
 use crate::clock::ServerTimeEstimator;
 use crate::os::AgentDriver;
@@ -289,6 +289,62 @@ impl PatchEngine {
             let notes = RestartNotes { request: None, ..self.journal.restart.clone() };
             self.keep_restart_notes(driver, notes);
         }
+    }
+
+    /// Notes which boot followed the last restart that was OwnRMM's own, once that boot has a name (`PR-304`).
+    pub fn follow_last_restart(&mut self, driver: &dyn AgentDriver) {
+        let Some(last) = &self.journal.restart.last else { return };
+        let Some(boot) = self.restart.boot.clone().filter(|boot| self.restart.has_looked && *boot != last.asked_in)
+        else {
+            return;
+        };
+        if last.led_to.is_none() {
+            let last = LastAsked { led_to: Some(boot), ..last.clone() };
+            let notes = RestartNotes { last: Some(last), ..self.journal.restart.clone() };
+            self.keep_restart_notes(driver, notes);
+        }
+    }
+
+    /// Writes down that the last restart did not come in its time, if this is still the boot in which Windows was asked.
+    pub fn miss_last_restart(&mut self, driver: &dyn AgentDriver) {
+        let Some(last) = &self.journal.restart.last else { return };
+        if !last.is_missed && self.restart.has_looked && self.restart.boot.as_ref() == Some(&last.asked_in) {
+            let last = LastAsked { is_missed: true, ..last.clone() };
+            let notes = RestartNotes { last: Some(last), ..self.journal.restart.clone() };
+            self.keep_restart_notes(driver, notes);
+        }
+    }
+
+    /// The last restart that was OwnRMM's own, as far as this agent can tell now (`PR-304`). While nobody knows the boot, the
+    /// report keeps what it says.
+    pub(super) fn say_last_restart(&self, report: &mut PatchReport) {
+        let Some(last) = &self.journal.restart.last else {
+            report.last_restart = None;
+            return;
+        };
+        if !self.restart.has_looked {
+            return;
+        }
+        let present = self.restart.boot.as_ref();
+        let is_same_boot = present == Some(&last.asked_in);
+        if is_same_boot && self.restart.view.state == RestartState::Restarting {
+            // It is on its way, and the report says that.
+            report.last_restart = None;
+            return;
+        }
+        // A boot without a name is a new one. The first one after ours gets its name soon.
+        let started_again = match &last.led_to {
+            _ if is_same_boot => None,
+            _ if last.is_missed => Some(true),
+            led_to => led_to.as_ref().map(|led_to| present != Some(led_to)),
+        };
+        let is_unseen = is_same_boot || last.is_missed;
+        report.last_restart = Some(LastRestart {
+            kind: if last.by_request { LastRestartKind::Request } else { LastRestartKind::Policy },
+            asked: last.at,
+            result: if is_unseen { LastRestartResult::NotObserved } else { LastRestartResult::Restarted },
+            started_again,
+        });
     }
 
     /// The operation that runs, and whether an operator asked for it.

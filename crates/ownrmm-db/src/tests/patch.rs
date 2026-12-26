@@ -73,6 +73,7 @@ fn report(n: u32, sequence: u64) -> PatchReport {
         next_window: None,
         missed_window: None,
         restarts_left: None,
+        last_restart: None,
     }
 }
 

@@ -176,6 +176,12 @@ Phases and steps keep the numbers they had, because specs, code and history name
   - [ ] Tests show that the agent refuses an installer whose bytes changed, one with the wrong signer, one that matches only an old pin, and a changed destination. The agent checks the installer again at the moment it runs it, and checks the RustDesk service again after a repair. Every repair path is included in `P4.6`'s list of process-start paths.
   - Note: these criteria were `P4.1`'s until 2026-12-22 (Q-136).
 
+- [ ] **P10.8 · Who planned a restart** · Track P, A, W · Depends on: P3.2
+  - Spec: WU-180, PR-304. Touches: the agent's event log reader, the PC's page.
+  - The PC's page says which restart was OwnRMM's (`P3.2d5`), and of any other only that OwnRMM did not ask Windows for it. Windows writes down which program planned a restart, for whom and why. *Why it is worth a step:* a person who presses "Check for updates" makes Windows install and restart by itself (lab, 2026-12-26), and then somebody asks who restarted this PC.
+  - [ ] For the last start of a PC the page names the program that planned the restart and the reason, as Windows' own event says it, and says it plainly when there is no such event, as after a power cut. A user's name is shown only to whoever may see the PC's accounts.
+  - [ ] What the event says is the PC's own word. It is shown as text, with a bound on its length.
+
 ### Phase 11 · Servers and backups
 
 *Release 1.4.*

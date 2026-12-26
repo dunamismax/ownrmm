@@ -11,6 +11,7 @@
 	import { ConsoleApiError, RequestCancelledError } from '../api.ts';
 	import { badgeClass, formatDateTime } from '../format.ts';
 	import { installReasonText, MAX_INSTALL_UPDATES } from '../installs.ts';
+	import { lastRestartText } from '../restarts.ts';
 	import { consoleStore } from '../store.svelte.ts';
 	import {
 		attentionText,
@@ -21,7 +22,7 @@
 		hresultText,
 		incompleteText,
 		kbList,
-		NOT_YET,
+		PC_ONLY_REPORTS,
 		patchDecisionLabel,
 		patchDecisionTone,
 		scanResultLabel,
@@ -208,13 +209,8 @@
 		</div>
 	</div>
 
-	{#if answer?.can_install}
-		<div class="notice notice-info" data-testid="updates-on-request">
-			The agent on this PC is a build for a lab. It installs the updates that somebody asks for
-			here, and none by itself.
-		</div>
-	{:else}
-		<div class="notice notice-warn" data-testid="updates-not-yet">{NOT_YET}</div>
+	{#if answer?.active && !answer.acts_on_policy}
+		<div class="notice notice-warn" data-testid="updates-not-yet">{PC_ONLY_REPORTS}</div>
 	{/if}
 
 	{#if problem}
@@ -332,6 +328,14 @@
 					<div class="kv-item">
 						<dt class="kv-label">Where it asks</dt>
 						<dd class="kv-value">{sourceLabel(snapshot.source)}</dd>
+					</div>
+				{/if}
+				{#if answer.can_restart || answer.last_restart}
+					<div class="kv-item">
+						<dt class="kv-label">Last restart by OwnRMM</dt>
+						<dd class="kv-value" data-testid="last-restart">
+							{lastRestartText(answer.last_restart)}
+						</dd>
 					</div>
 				{/if}
 				<div class="kv-item">

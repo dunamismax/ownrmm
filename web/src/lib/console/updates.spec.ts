@@ -7,6 +7,8 @@ import type {
 } from '#lib/api/types.ts';
 import { ConsoleApiError } from './api.ts';
 import {
+	agentsText,
+	DEPENDS_ON_AGENT,
 	blockedText,
 	causeText,
 	coversUpdate,
@@ -79,6 +81,13 @@ function decision(key: string): UpdateDecisionInfo {
 }
 
 describe('keys (WU-60)', () => {
+	it('says on how many PCs a policy counts, and nothing where it counts on all (MT-265)', () => {
+		expect(agentsText({ pcs: 0, acting: 0 })).toBe(DEPENDS_ON_AGENT);
+		expect(agentsText({ pcs: 12, acting: 0 })).toMatch(/^No agent in this tenant installs/);
+		expect(agentsText({ pcs: 12, acting: 5 })).toContain('count on 5 of 12 PCs');
+		expect(agentsText({ pcs: 12, acting: 12 })).toBeNull();
+	});
+
 	it('reads a number in the usual ways and an identifier in any case', () => {
 		for (const text of ['KB5031234', 'kb 5031234', ' 5031234 ', 'Kb5031234']) {
 			expect(parseUpdateKey(text)).toBe('kb:5031234');

@@ -751,6 +751,16 @@ impl TestDatabase {
         self.change_one_row(format!("UPDATE app.{table} SET document = '{document}' WHERE id = '{policy}'")).await;
     }
 
+    /// Replaces the stored document of the global policy of a family with a text that no route would store.
+    ///
+    /// # Panics
+    ///
+    /// If there is none.
+    pub async fn break_global_policy(&self, family: &str, document: &str) {
+        let change = format!("UPDATE app.global_policies SET document = '{document}' WHERE family = '{family}'");
+        self.change_one_row(change).await;
+    }
+
     /// Marks a device's agent as removed (`PR-186`), without a report about it.
     ///
     /// # Panics
@@ -1146,6 +1156,17 @@ impl TestDatabase {
             "UPDATE app.tenant_settings SET output_retention_days = {days} WHERE tenant_id = '{}'",
             tenant.as_str(),
         );
+        self.change_one_row(statement).await;
+    }
+
+    /// The agent of this device has said that it acts on policies for Windows updates (`PR-95`).
+    ///
+    /// # Panics
+    ///
+    /// If the update fails or matches no row.
+    pub async fn list_updates(&self, device: &ownrmm_proto::encoding::Id) {
+        let schemas = r#"'{"defender": 1, "windows_update": 1}'::jsonb"#;
+        let statement = format!("UPDATE app.devices SET policy_schemas = {schemas} WHERE id = '{}'", device.as_str());
         self.change_one_row(statement).await;
     }
 

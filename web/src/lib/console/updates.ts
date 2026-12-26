@@ -19,6 +19,7 @@ import type {
 	UpdateDecisionKind,
 	UpdateDecisionPreviewResponse,
 	UpdateOuterEffect,
+	UpdateAgentsResponse,
 	WindowsHoldInfo
 } from '#lib/api/types.ts';
 import type { ConsoleApiError } from './api.ts';
@@ -31,9 +32,23 @@ import { CLASSIFICATIONS, updateSettingLabel } from './update-policy.ts';
  * and the words for what the server answers. Pure. A title and everything else that a PC reports is plain text.
  */
 
-/** What is true until a release of the agent can install updates (`P3.2d`). It stands wherever somebody could expect more. */
-export const NOT_YET =
-	'OwnRMM does not install Windows updates yet. PCs report what Windows offers them, and go on updating as Windows is set up. Policies and decisions are saved, and count once PCs run an agent that can install updates.';
+/** What holds for every PC, whatever its agent can do (`MT-265`). It stands where nobody has counted. */
+export const DEPENDS_ON_AGENT =
+	'Policies and decisions for Windows updates count on a PC whose agent can install updates. Any other agent reports what Windows offers, and the PC goes on updating as Windows is set up. The Updates tab of each PC says which it is.';
+
+/** The same for one PC whose agent only reports. */
+export const PC_ONLY_REPORTS =
+	'The agent on this PC does not install Windows updates. It reports what Windows offers, and the PC goes on updating as Windows is set up. Policies and decisions count here once its agent can install updates.';
+
+/** On how many PCs of a tenant they count, or `null` where they count on every one. */
+export function agentsText({ pcs, acting }: UpdateAgentsResponse): string | null {
+	if (pcs === 0) return DEPENDS_ON_AGENT;
+	if (acting >= pcs) return null;
+	if (acting === 0) {
+		return 'No agent in this tenant installs Windows updates yet. Its PCs report what Windows offers them, and go on updating as Windows is set up. Policies and decisions are saved, and count on a PC once its agent can install updates.';
+	}
+	return `Policies and decisions for Windows updates count on ${acting.toLocaleString()} of ${pcs.toLocaleString()} PCs. The others have an agent that only reports, and go on updating as Windows is set up.`;
+}
 
 export const MAX_REASON_CHARS = 500;
 

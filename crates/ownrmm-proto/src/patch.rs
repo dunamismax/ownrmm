@@ -1319,6 +1319,41 @@ pub struct PeopleCount {
     pub away: u32,
 }
 
+names! {
+    /// Why OwnRMM restarted a machine (`PR-304`).
+    LastRestartKind {
+        /// A policy said so.
+        Policy = "policy",
+        /// An operator asked for it.
+        Request = "request",
+    }
+}
+
+names! {
+    /// What was seen of it (`PR-304`).
+    LastRestartResult {
+        /// The machine has started since.
+        Restarted = "restarted",
+        /// It has not, as far as the agent saw.
+        NotObserved = "not_observed",
+    }
+}
+
+/// The last time that OwnRMM had Windows restart the machine (`PR-304`). It names nobody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LastRestart {
+    /// Why.
+    pub kind: LastRestartKind,
+    /// When Windows was asked.
+    pub asked: Moment,
+    /// What was seen of it.
+    pub result: LastRestartResult,
+    /// Whether the machine has started once more after the start that this led to, or, if none was seen in time, at all since
+    /// then. OwnRMM did not ask Windows for that one. `None` while nobody can tell, or if there was none after a restart that
+    /// was not seen.
+    pub started_again: Option<bool>,
+}
+
 /// Most people that a report counts.
 pub const MAX_PEOPLE: u32 = 256;
 
@@ -1371,6 +1406,8 @@ pub struct PatchReport {
     /// How many requests to restart the agent would take up now, 0 to
     /// [`MAX_RESTARTS_A_DAY`](crate::restart::MAX_RESTARTS_A_DAY). Only from an agent with that feature (`PR-303`).
     pub restarts_left: Option<u8>,
+    /// The last restart that was OwnRMM's own, if this agent knows of one (`PR-304`).
+    pub last_restart: Option<LastRestart>,
 }
 
 names! {
@@ -1526,6 +1563,10 @@ impl PatchReport {
         require(self.unknown_settings.len() <= MAX_UNKNOWN_SETTINGS && ascending(&self.unknown_settings))?;
         require(self.unknown_settings.iter().all(|name| is_setting_name(name)))?;
         require(self.restarts_left.is_none_or(|left| left <= crate::restart::MAX_RESTARTS_A_DAY))?;
+        if let Some(last) = &self.last_restart {
+            time_in_range(last.asked.at_ms)?;
+            require(last.started_again != Some(false) || last.result == LastRestartResult::Restarted)?;
+        }
         for window in [&self.next_window, &self.missed_window].into_iter().flatten() {
             time_in_range(window.end_ms)?;
             require(window.start_ms < window.end_ms)?;
@@ -1563,6 +1604,7 @@ impl PatchReport {
             missed_window: members.optional("missed_window", read_window)?,
             restarts_left: members
                 .optional("restarts_left", |value| u8::try_from(uint(value)?).map_err(|_| DecodeError::Invalid))?,
+            last_restart: members.optional("last_restart", read_last_restart)?,
         };
         out.validate()?;
         Ok(out)
@@ -1619,6 +1661,9 @@ impl PatchReport {
         }
         if let Some(left) = self.restarts_left {
             out.uint("restarts_left", u64::from(left))?;
+        }
+        if let Some(last) = &self.last_restart {
+            out.put("last_restart", write_last_restart(last)?);
         }
         Ok(out.done())
     }
@@ -1961,6 +2006,28 @@ fn read_restart(value: Value) -> Result<RestartReport, DecodeError> {
         problem: members.optional_name("problem", RestartProblem::parse)?,
         people: members.optional("people", read_people)?,
     }))
+}
+
+fn read_last_restart(value: Value) -> Result<LastRestart, DecodeError> {
+    let mut members = Members::read(value)?;
+    let is_true = |value| if let Value::Bool(is) = value { Ok(is) } else { Err(DecodeError::Invalid) };
+    Ok(LastRestart {
+        kind: members.name("kind", LastRestartKind::parse)?,
+        asked: read_moment(members.take("asked")?)?,
+        result: members.name("result", LastRestartResult::parse)?,
+        started_again: members.optional("started_again", is_true)?,
+    })
+}
+
+fn write_last_restart(last: &LastRestart) -> Result<Value, DecodeError> {
+    let mut out = Writer::default();
+    out.str("kind", last.kind.as_str());
+    out.put("asked", write_moment(&last.asked)?);
+    out.str("result", last.result.as_str());
+    if let Some(again) = last.started_again {
+        out.put("started_again", Value::Bool(again));
+    }
+    Ok(out.done())
 }
 
 fn write_restart(restart: &RestartReport) -> Result<Value, DecodeError> {

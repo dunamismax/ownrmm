@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_policy::windows::SeenSlots;
 use ownrmm_proto::encoding::{Id, Sha256Hex};
+use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::patch::{
-    MAX_PATCH_OUTCOMES, OutcomeOperation, OutcomeState, PatchOutcome, PatchSource, SearchFinding, SearchQuality,
-    SourceKind, UpdateIdentity, VerifyingSearch, read_outcome, write_outcome,
+    MAX_PATCH_OUTCOMES, Moment, OutcomeOperation, OutcomeState, PatchOutcome, PatchSource, SearchFinding,
+    SearchQuality, SourceKind, UpdateIdentity, VerifyingSearch, read_outcome, write_outcome,
 };
 
 use super::{MAX_INT_U64, RawBoot, number};
@@ -155,6 +156,24 @@ pub struct RestartNotes {
     pub request: Option<(Id, Id)>,
     /// When requests to restart were taken up, by the machine's own clock (`WU-176`).
     pub taken_ms: Vec<u64>,
+    /// The last time that Windows was asked to restart (`PR-304`). It says something of the tenant, so a new enrollment
+    /// forgets it.
+    pub last: Option<LastAsked>,
+}
+
+/// The last time that this agent asked Windows to restart, and in which boot (`PR-304`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastAsked {
+    /// An operator had asked for it, and not the policy.
+    pub by_request: bool,
+    /// When.
+    pub at: Moment,
+    /// The boot in which it was.
+    pub asked_in: Id,
+    /// The first boot that was seen after that one, once it has a name.
+    pub led_to: Option<Id>,
+    /// Its time went by in the same boot (`WU-82`). Nobody knows why the machine starts after that.
+    pub is_missed: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -210,6 +229,25 @@ fn or_null(value: Option<u64>) -> Value {
 
 fn revision_value(identity: &UpdateIdentity) -> Value {
     Value::Array(vec![id_or_null(Some(identity.update_id())), number(u64::from(identity.revision()))])
+}
+
+fn read_last(value: &Value) -> Option<LastAsked> {
+    let Value::Array(row) = value else { return None };
+    let [Value::Bool(by_request), at, Value::Bool(is_estimate), asked_in, led_to, Value::Bool(is_missed)] =
+        row.as_slice()
+    else {
+        return None;
+    };
+    let time_source =
+        if *is_estimate { InventoryTimeSource::ServerEstimate } else { InventoryTimeSource::DeviceWallClock };
+    let at = Moment { at_ms: uint(at)?, time_source };
+    Some(LastAsked {
+        by_request: *by_request,
+        at,
+        asked_in: id(asked_in)?,
+        led_to: maybe(led_to, id)?,
+        is_missed: *is_missed,
+    })
 }
 
 fn read_revision(value: &Value) -> Option<UpdateIdentity> {
@@ -374,7 +412,7 @@ impl Journal {
 
     /// One member for everything about restarts, and none while there is nothing to say.
     fn encode_restart(&self, members: &mut BTreeMap<String, Value>) {
-        let RestartNotes { snoozes_used, snooze, lost, asked_in, in_doubt, doubted_in, boot, request, taken_ms } =
+        let RestartNotes { snoozes_used, snooze, lost, asked_in, in_doubt, doubted_in, boot, request, taken_ms, last } =
             &self.restart;
         let without_boot = RestartNotes { boot: boot.clone(), ..RestartNotes::default() };
         if self.restart == without_boot && self.booted.is_empty() && self.sign.is_none() {
@@ -398,10 +436,16 @@ impl Journal {
             id_or_null(boot.as_ref()),
         ];
         // Without a request there is no more to say, and an agent from before them reads it.
-        if request.is_some() || !taken_ms.is_empty() {
+        if request.is_some() || !taken_ms.is_empty() || last.is_some() {
             let request = request.as_ref().map(|(job, boot)| vec![id_or_null(Some(job)), id_or_null(Some(boot))]);
             restart.push(request.map_or(Value::Null, Value::Array));
             restart.push(Value::Array(taken_ms.iter().map(|at| number(*at)).collect()));
+        }
+        if let Some(LastAsked { by_request, at, asked_in, led_to, is_missed }) = last {
+            let is_estimate = at.time_source == InventoryTimeSource::ServerEstimate;
+            let boots = [id_or_null(Some(asked_in)), id_or_null(led_to.as_ref())];
+            let first = [Value::Bool(*by_request), number(at.at_ms), Value::Bool(is_estimate)];
+            restart.push(Value::Array(first.into_iter().chain(boots).chain([Value::Bool(*is_missed)]).collect()));
         }
         members.insert("restart".to_owned(), Value::Array(restart));
     }
@@ -425,6 +469,11 @@ impl Journal {
             return None;
         };
         // What `P3.2d3` added. A journal of before has neither.
+        // The last one came after them (`P3.2d5`).
+        let (later, last) = match later {
+            [first @ .., last] if first.len() == 2 => (first, Some(read_last(last)?)),
+            _ => (later, None),
+        };
         let (request, taken_ms) = match later {
             [] => (None, Vec::new()),
             [request, Value::Array(taken)] if taken.len() <= usize::from(MAX_RESTARTS_A_DAY) => {
@@ -451,6 +500,7 @@ impl Journal {
             boot: maybe(boot, id)?,
             request,
             taken_ms,
+            last,
         };
         self.booted = booted.iter().map(read_revision).collect::<Option<_>>()?;
         self.sign = maybe(sign, |value| {

@@ -58,7 +58,7 @@
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 	import { WINDOWS_UPDATE_FAMILY } from '#lib/console/update-policy.ts';
-	import { NOT_YET } from '#lib/console/updates.ts';
+	import AgentsNotice from '#lib/console/updates/AgentsNotice.svelte';
 
 	type TabId = 'policies' | 'assignments' | 'tags' | 'global';
 
@@ -1092,10 +1092,13 @@
 		</div>
 
 		{#if family === WINDOWS_UPDATE_FAMILY}
-			<div class="notice notice-warn" data-testid="updates-not-yet">
-				{NOT_YET} To approve, hold or decline a single update, open
-				<a href={resolve('/updates')}>Updates</a>.
-			</div>
+			<AgentsNotice tenantId={effectiveTab === 'global' ? null : selectedTenantId}>
+				{#snippet more()}
+					To approve, hold or decline a single update, open <a href={resolve('/updates')}>
+						Updates
+					</a>.
+				{/snippet}
+			</AgentsNotice>
 		{/if}
 
 		{#if isTenantArchived && effectiveTab !== 'global'}

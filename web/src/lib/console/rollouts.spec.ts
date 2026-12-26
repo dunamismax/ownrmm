@@ -19,6 +19,8 @@ import {
 import {
 	asidePc,
 	barredReason,
+	beginsText,
+	knowsBeginning,
 	CANNOT_SERVE,
 	canRollOutAgent,
 	canSetAside,
@@ -328,10 +330,13 @@ describe('agent rollouts (P4.5d3)', () => {
 				{ ring: 'standard' as const, ...ring, rolled_back: 1 }
 			],
 			passed_over: [],
-			has_canary: true
+			has_canary: true,
+			begins: null
 		};
 		expect(startBlocked(preview)).toBeNull();
-		expect(startBlocked({ ...preview, has_canary: false })).toContain('no PC of the ring Canary');
+		expect(startBlocked({ ...preview, has_canary: false, begins: null })).toContain(
+			'no PC of the ring Canary'
+		);
 		expect(startWarning(preview)).toMatch(/^1 PC went back .* until it is set aside/);
 		expect(startWarning({ ...preview, rings: [] })).toBeNull();
 		expect(passedOverText({ reason: 'by_hand', pcs: 2 })).toBe(
@@ -426,6 +431,20 @@ describe('the routes of a rollout (MT-193, MT-194)', () => {
 			expect(onStepUpRequired).not.toHaveBeenCalled();
 			expect(sent).toEqual([['POST', `/api/v1/agent-rollouts/${ID}/${to}`, {}]]);
 		}
+	});
+
+	it('says what a saved policy begins with, and names what nobody could count (UP-44)', () => {
+		expect(beginsText(null)).toBeNull();
+		expect(beginsText({ install: 0, restart: 0, not_known: 0 })).toBeNull();
+		expect(beginsText({ install: 12, restart: 1, not_known: 3 })).toEqual([
+			'At most 12 PCs would begin to install updates in the next maintenance window. Where the policy holds Windows’ own updating, Windows stops installing by itself.',
+			'At most 1 PC would begin to restart by policy, with the notice that it promises.',
+			'For 3 PCs nobody can say it now.'
+		]);
+		expect(beginsText({ install: 0, restart: 0, not_known: 1 })).toHaveLength(1);
+		expect(knowsBeginning(null)).toBe(false);
+		expect(knowsBeginning({ install: 0, restart: 0, not_known: 40 })).toBe(false);
+		expect(knowsBeginning({ install: 0, restart: 1, not_known: 0 })).toBe(true);
 	});
 
 	it('asks for the PCs as the server reads a query', async () => {

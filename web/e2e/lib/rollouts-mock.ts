@@ -166,7 +166,8 @@ export async function seedRollouts(
 				{ reason: 'by_hand', pcs: 4 },
 				{ reason: 'too_old', pcs: 1 }
 			],
-			has_canary: true
+			has_canary: true,
+			begins: { install: 0, restart: 0, not_known: 0 }
 		},
 		sent: [],
 		refusals: [],

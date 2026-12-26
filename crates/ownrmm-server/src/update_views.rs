@@ -11,8 +11,8 @@ use ownrmm_db::{CompiledPolicyRow, DeviceContact, ErrorKind, OfferCursor, Tenant
 use ownrmm_policy::{Cause, Decided, Evidence, Offer, UpdateSettings, decide, is_snapshot_current};
 use ownrmm_proto::api::{
     DeviceScanAttempt, DeviceSnapshotInfo, DeviceUpdateInfo, DeviceUpdateWindow, DeviceUpdatesResponse,
-    IncompleteReason, Page, PatchDecision, RequestedRestartInfo, RingCounts, TenantUpdateInfo, UpdateCause,
-    WindowsHoldDevice, WindowsHoldInfo, WindowsHoldResponse, WindowsHoldState,
+    IncompleteReason, LastRestartInfo, Page, PatchDecision, RequestedRestartInfo, RingCounts, TenantUpdateInfo,
+    UpdateAgentsResponse, UpdateCause, WindowsHoldDevice, WindowsHoldInfo, WindowsHoldResponse, WindowsHoldState,
 };
 use ownrmm_proto::encoding::{Id, Sha256Hex};
 use ownrmm_proto::inventory::InventoryTimeSource;
@@ -27,6 +27,7 @@ use crate::access::Granted;
 use crate::authz::Facts;
 use crate::installs::{refusals, settings_in_force};
 use crate::policy_api::DEVICE_PARAMETER;
+use crate::policy_change::takes_updates;
 use crate::respond::{self, Refusal};
 use crate::restarts;
 use crate::session::database_refusal;
@@ -66,6 +67,18 @@ pub async fn tenant(
     request: Request,
 ) -> Response {
     answer(try_tenant(&state.0, granted, request.uri().query()).await)
+}
+
+/// `GET /api/v1/tenants/{tenant_id}/updates/agents` (`MT-265`).
+pub async fn agents(State(state): State<AppState>, Extension(granted): Extension<Granted>) -> Response {
+    answer(try_agents(&state.0, granted).await)
+}
+
+async fn try_agents(state: &Shared, granted: Granted) -> Result<Response, Refusal> {
+    let mut reading = granted.confirm(Facts::none())?.tenant_read(state).await?;
+    let counted = reading.tx.update_agents().await;
+    let (pcs, acting) = counted.map_err(|error| database_refusal(state, &error))?;
+    Ok(respond::body(StatusCode::OK, &UpdateAgentsResponse { pcs, acting }))
 }
 
 fn tenant_info(offer: TenantOffer) -> TenantUpdateInfo {
@@ -240,11 +253,13 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
     let mut shown = DeviceUpdatesResponse {
         device_id: device_id.clone(),
         active,
+        acts_on_policy: false,
         can_install: false,
         can_restart: false,
         restart_refusal: None,
         restarts_left: None,
         requested_restart: None,
+        last_restart: None,
         unreadable: false,
         received_ms: None,
         attempt: None,
@@ -255,6 +270,8 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
     if active {
         shown.can_install = reading.tx.device_installs(&device_id).await.map_err(failed)?.unwrap_or(false);
         shown.can_restart = reading.tx.device_restarts(&device_id).await.map_err(failed)?.unwrap_or(false);
+        let delivery = reading.tx.device_policy_delivery_state(&device_id).await.map_err(failed)?;
+        shown.acts_on_policy = delivery.is_some_and(|delivery| takes_updates(&delivery.policy_schemas));
     }
     let stored = match reading.tx.device_patch_report(&device_id).await {
         _ if !active => None,
@@ -279,6 +296,12 @@ async fn try_device(state: &Shared, granted: Granted, parameters: &RawPathParams
         shown.restart_refusal = refusal.map(|why| why.as_str().to_owned());
         shown.requested_restart = requested_restart(report);
     }
+    shown.last_restart = report.last_restart.map(|last| LastRestartInfo {
+        kind: last.kind.as_str().to_owned(),
+        asked_ms: last.asked.at_ms,
+        result: last.result.as_str().to_owned(),
+        started_again: last.started_again,
+    });
     let refusals = refusals(report, &settings_in_force(&device_id, compiled.as_ref()), now_ms);
     shown.received_ms = Some(stored.received_at_ms);
     shown.hold = report

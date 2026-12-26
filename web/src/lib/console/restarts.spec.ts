@@ -4,6 +4,7 @@ import { ConsoleApiError } from './api.ts';
 import { canCancelJob } from './permissions.ts';
 import {
 	isServer,
+	lastRestartText,
 	restartBadge,
 	restartBlockedText,
 	restartJobDescription,
@@ -85,6 +86,23 @@ describe('restarting on request', () => {
 			'It waits for somebody who is away. 1 person is signed in, 1 of them away. More time was asked for 2 times.'
 		);
 		expect(restartNowText({ ...now, state: 'restarting' })).toBe('The PC is about to restart.');
+	});
+
+	it('says which restart was OwnRMM’s and that a later start was not (PR-304)', () => {
+		const last = { kind: 'policy', asked_ms: 0, result: 'restarted', started_again: false };
+		expect(lastRestartText(null)).toBe('None that its agent knows of');
+		expect(lastRestartText(last)).toMatch(/by its policy\.$/);
+		for (const started_again of [false, null]) {
+			expect(lastRestartText({ ...last, started_again })).not.toContain('OwnRMM did not ask');
+		}
+		expect(lastRestartText({ ...last, kind: 'request', started_again: true })).toMatch(
+			/because an operator asked for it\. The PC has started again since then\. OwnRMM did not ask Windows for that: an update that was finishing, a script or a person can have caused it\.$/
+		);
+		const unseen = { ...last, result: 'not_observed', started_again: null };
+		expect(lastRestartText(unseen)).toMatch(/did not see the PC restart\.$/);
+		expect(lastRestartText({ ...unseen, started_again: true })).toMatch(
+			/It has started since, and nobody knows why\.$/
+		);
 	});
 
 	it('has words for every reason and shows one that it does not know as it came', () => {

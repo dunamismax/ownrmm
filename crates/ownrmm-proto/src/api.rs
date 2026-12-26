@@ -4425,6 +4425,30 @@ pub struct DeviceScanAttempt {
     pub hresult: Option<u32>,
 }
 
+/// On how many PCs of a tenant the agent acts on policies for Windows updates (`MT-265`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct UpdateAgentsResponse {
+    /// The PCs with an agent that is neither revoked nor removed.
+    pub pcs: u64,
+    /// Those whose agent acts on them. The others only report.
+    pub acting: u64,
+}
+
+/// The last restart that was OwnRMM's own, by the last report of the PC (`PR-304`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct LastRestartInfo {
+    /// `policy`, or `request` if an operator asked for it.
+    pub kind: String,
+    /// When Windows was asked.
+    pub asked_ms: u64,
+    /// `restarted`, or `not_observed` if the agent did not see the PC restart.
+    pub result: String,
+    /// Whether the PC has started once more since then. OwnRMM did not ask Windows for that. `null` while nobody can tell.
+    pub started_again: Option<bool>,
+}
+
 /// How the restart stands that an operator asked for, by the last report of the PC (`PR-303`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -4517,6 +4541,8 @@ pub struct DeviceUpdatesResponse {
     pub device_id: Id,
     /// Whether the device is active. Nothing is shown of one that is revoked or whose agent was removed.
     pub active: bool,
+    /// Whether its agent acts on policies for Windows updates (`MT-265`). Otherwise it only reports.
+    pub acts_on_policy: bool,
     /// Whether its agent installs updates by name (`MT-195`). No agent that ships does yet.
     pub can_install: bool,
     /// Whether its agent restarts by request (`MT-260`). No agent that ships does yet.
@@ -4527,6 +4553,8 @@ pub struct DeviceUpdatesResponse {
     pub restarts_left: Option<u8>,
     /// The restart that an operator asked for and that runs now, or `null`.
     pub requested_restart: Option<RequestedRestartInfo>,
+    /// The last restart that was OwnRMM's own, or `null` if the agent knows of none.
+    pub last_restart: Option<LastRestartInfo>,
     /// Whether there is a report that this server cannot read. Nothing of it is shown.
     pub unreadable: bool,
     /// When the last report was received, or `null` if there is none.
@@ -6433,6 +6461,8 @@ pub fn typescript() -> String {
         DeviceScanAttempt::decl(&config),
         DeviceUpdateWindow::decl(&config),
         RequestedRestartInfo::decl(&config),
+        LastRestartInfo::decl(&config),
+        UpdateAgentsResponse::decl(&config),
         DeviceUpdatesResponse::decl(&config),
         WindowsHoldState::decl(&config),
         WindowsHoldInfo::decl(&config),

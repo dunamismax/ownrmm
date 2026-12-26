@@ -17,7 +17,9 @@ use ownrmm_proto::restart::{RESTART_LIFE_MS, RestartBlocked, RestartEnd, Restart
 use crate::clock::ServerTimeEstimator;
 use crate::notice::{Kept, NoticeContent, NoticeEngine, NoticeKind, NoticeOrder, Verdict, Withdrawn, verdict};
 use crate::os::{AgentDriver, LogEvent};
-use crate::patch::{Hold, PatchEngine, RestartJudgement, RestartNeed, RestartNotes, RestartView};
+use crate::patch::{
+    Hold, LastAsked, PatchEngine, RestartJudgement, RestartNeed, RestartNotes, RestartView, moment as moment_of,
+};
 
 const MINUTE_MS: u64 = 60_000;
 /// None restarts by policy so soon after the agent's start (`WU-79`): Windows may still finish what it does after a boot.
@@ -260,6 +262,7 @@ impl RestartEngine {
         let server_now_ms = estimator.estimate_ms(now);
         let started = *self.started_ms.get_or_insert(awake);
         self.notices.meet_time(server_now_ms);
+        patch.follow_last_restart(driver);
         let (last, last_awake) = self.looked.replace((now, awake)).unwrap_or((now, awake));
         let passed = now.saturating_sub(last);
         if passed.max(awake.saturating_sub(last_awake)) > GAP_MS && self.notices.is_noticing() {
@@ -278,6 +281,10 @@ impl RestartEngine {
             if self.service.is_some() {
                 self.finish(driver, RequestOutcome::Ended(RestartEnd::NotObserved));
             }
+        }
+        if awake.saturating_sub(started) >= UNSEEN_MS {
+            // Whatever this process or the one before asked for in this boot has had its time (`WU-180`).
+            patch.miss_last_restart(driver);
         }
         if moment.takes_requests && moment.rules.is_some() {
             // Now, so that a request need not wait for the name (`WU-172`).
@@ -751,7 +758,7 @@ impl RestartEngine {
                         let Some(facts) = facts.filter(|_| !is_alone || may_be_alone) else {
                             return self.fail(driver, RestartBlocked::NoticeFailed);
                         };
-                        self.call(driver, patch, moment, (facts.looked_ms, is_alone), asked);
+                        self.call(driver, estimator, patch, moment, (facts.looked_ms, is_alone), asked);
                     }
                     // Somebody came, left or answered in the last second. The round goes on, and sees to it.
                     _ => {
@@ -777,6 +784,7 @@ impl RestartEngine {
     fn call(
         &mut self,
         driver: &mut dyn AgentDriver,
+        estimator: &ServerTimeEstimator,
         patch: &mut PatchEngine,
         moment: &Moment<'_>,
         looked: (u64, bool),
@@ -786,7 +794,17 @@ impl RestartEngine {
         let notes = patch.restart_notes().clone();
         let job = self.service.as_ref().map(|service| service.job_id.clone());
         let request = job.zip(moment.need.boot.clone()).or_else(|| notes.request.clone());
-        let asked = RestartNotes { asked_in: moment.need.boot.clone(), request, ..notes.clone() };
+        let own = moment.need.boot.clone().map(|asked_in| {
+            let by_request = self.service.is_some();
+            LastAsked {
+                by_request,
+                at: moment_of(driver, estimator, driver.mono_clock().now_ms()),
+                asked_in,
+                led_to: None,
+                is_missed: false,
+            }
+        });
+        let asked = RestartNotes { asked_in: moment.need.boot.clone(), request, last: own, ..notes.clone() };
         // `WU-153`, item 3: without the note a crash could restart the machine twice.
         if asked.asked_in.is_none() || !patch.keep_restart_notes(driver, asked) {
             patch.keep_restart_notes(driver, notes);

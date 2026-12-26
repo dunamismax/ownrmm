@@ -10,9 +10,11 @@ import type {
 	OfferedUpdateInfo,
 	Page as ApiPage,
 	PreviewUpdateDecisionRequest,
+	LastRestartInfo,
 	RequestedRestartInfo,
 	RestartDeviceRequest,
 	TenantUpdateInfo,
+	UpdateAgentsResponse,
 	UpdateDecisionInfo,
 	UpdateDecisionPreviewResponse,
 	UpdateDecisionVoided,
@@ -75,6 +77,8 @@ export type UpdatesMock = {
 	voided: UpdateDecisionVoided[];
 	/** Commits wait for this. */
 	gate: Promise<void> | null;
+	/** On how many PCs the agent acts on policies (MT-265). */
+	agents: UpdateAgentsResponse;
 	/** Whether the agent installs by name (MT-195), and why not each update (MT-198). */
 	canInstall: boolean;
 	refusals: { cumulative: string | null; older: string | null };
@@ -88,6 +92,7 @@ export type UpdatesMock = {
 	restartRefusal: string | null;
 	restartsLeft: number | null;
 	requestedRestart: RequestedRestartInfo | null;
+	lastRestart: LastRestartInfo | null;
 	/** Requests to restart, as they came, and what the next is answered with. */
 	restarts: RestartDeviceRequest[];
 	restartAnswer: 'made' | 'lost' | { status: number; error: string };
@@ -185,6 +190,7 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 		override: {},
 		voided: [],
 		gate: null,
+		agents: { pcs: 12, acting: 0 },
 		canInstall: false,
 		refusals: { cumulative: 'observe', older: 'observe' },
 		installs: [],
@@ -194,6 +200,7 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 		restartRefusal: null,
 		restartsLeft: 4,
 		requestedRestart: null,
+		lastRestart: null,
 		restarts: [],
 		restartAnswer: 'made',
 		hold: null,
@@ -229,16 +236,20 @@ export async function seedUpdates(page: Page, tenantId: string): Promise<Updates
 			: json(route, mock.holds)
 	);
 
+	await page.route(`${root}/updates/agents`, (route) => json(route, mock.agents));
+
 	await page.route(`${root}/devices/*/updates`, (route) =>
 		json(route, {
 			device_id: new URL(route.request().url()).pathname.split('/').at(-2) ?? '',
 			active: true,
 			unreadable: false,
+			acts_on_policy: mock.canInstall,
 			can_install: mock.canInstall,
 			can_restart: mock.canRestart,
 			restart_refusal: mock.canRestart ? mock.restartRefusal : null,
 			restarts_left: mock.canRestart ? mock.restartsLeft : null,
 			requested_restart: mock.requestedRestart,
+			last_restart: mock.lastRestart,
 			received_ms: RELEASED_MS + 90_000_000,
 			attempt: {
 				trigger: 'schedule',

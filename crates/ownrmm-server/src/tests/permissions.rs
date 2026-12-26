@@ -2076,7 +2076,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 162] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 163] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2138,6 +2138,7 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/updates"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/updates/hold"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/updates"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/updates/agents"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/updates/install"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/restart"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/update-decisions"),
@@ -6585,6 +6586,7 @@ mod integration {
                     (true, "updates"),
                     (true, "updates/hold"),
                     (true, "devices/{device_id}/updates"),
+                    (true, "updates/agents"),
                     (true, "update-decisions"),
                     (true, "update-exceptions"),
                     (false, "/api/v1/update-decisions/global"),

@@ -1,6 +1,6 @@
 //! The rollouts of the agent's releases against PostgreSQL (`MT-190` to `MT-193`; `UP-29`, `UP-32` to `UP-41`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::channel::{AgentInfo, UpdateState, UpdateStatus};
@@ -249,7 +249,10 @@ fn up_32_mt_190_a_start_freezes_every_pc_of_every_tenant_with_its_ring() {
         let preview = tx.rollout_reach(&id(ADMIN), NEW, &programs()).await.expect("a preview");
         drop(tx);
         let reach = world.reach(1).await;
-        assert_eq!(preview, reach);
+        // `UP-44`: only the look before a start names the PCs that would get the version.
+        assert_eq!(preview.waiting, BTreeSet::from([pc(1), pc(5), pc(8)]));
+        assert!(reach.waiting.is_empty());
+        assert_eq!((&preview.targets, &preview.passed_over), (&reach.targets, &reach.passed_over));
         assert_eq!(reach.of(DeviceRing::Canary, TargetState::Waiting), 1);
         assert_eq!(reach.of(DeviceRing::Standard, TargetState::Installed), 1);
         assert_eq!(reach.of(DeviceRing::Standard, TargetState::RolledBack), 1);

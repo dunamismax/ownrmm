@@ -4753,6 +4753,34 @@ signed_in: number | null,
  */
 away: number | null, };
 
+export type LastRestartInfo = { 
+/**
+ * `policy`, or `request` if an operator asked for it.
+ */
+kind: string, 
+/**
+ * When Windows was asked.
+ */
+asked_ms: number, 
+/**
+ * `restarted`, or `not_observed` if the agent did not see the PC restart.
+ */
+result: string, 
+/**
+ * Whether the PC has started once more since then. OwnRMM did not ask Windows for that. `null` while nobody can tell.
+ */
+started_again: boolean | null, };
+
+export type UpdateAgentsResponse = { 
+/**
+ * The PCs with an agent that is neither revoked nor removed.
+ */
+pcs: number, 
+/**
+ * Those whose agent acts on them. The others only report.
+ */
+acting: number, };
+
 export type DeviceUpdatesResponse = { 
 /**
  * The device.
@@ -4762,6 +4790,10 @@ device_id: string,
  * Whether the device is active. Nothing is shown of one that is revoked or whose agent was removed.
  */
 active: boolean, 
+/**
+ * Whether its agent acts on policies for Windows updates (`MT-265`). Otherwise it only reports.
+ */
+acts_on_policy: boolean, 
 /**
  * Whether its agent installs updates by name (`MT-195`). No agent that ships does yet.
  */
@@ -4782,6 +4814,10 @@ restarts_left: number | null,
  * The restart that an operator asked for and that runs now, or `null`.
  */
 requested_restart: RequestedRestartInfo | null, 
+/**
+ * The last restart that was OwnRMM's own, or `null` if the agent knows of none.
+ */
+last_restart: LastRestartInfo | null, 
 /**
  * Whether there is a report that this server cannot read. Nothing of it is shown.
  */
@@ -6922,6 +6958,20 @@ reason: RolloutPassedOver,
  */
 pcs: number, };
 
+export type AgentRolloutBegins = { 
+/**
+ * They begin to install in their maintenance windows.
+ */
+install: number, 
+/**
+ * They begin to restart by their policy.
+ */
+restart: number, 
+/**
+ * Nobody can say it of these.
+ */
+not_known: number, };
+
 export type AgentRolloutPreviewResponse = { 
 /**
  * `canary`, `standard` and `critical`.
@@ -6934,7 +6984,11 @@ passed_over: Array<AgentRolloutPassedOver>,
 /**
  * Whether there is a PC in `canary` that could prove the version. Without one it does not start.
  */
-has_canary: boolean, };
+has_canary: boolean, 
+/**
+ * What the policies of these PCs begin with, once their agent acts on them (`UP-44`). `null` in the answer to a start.
+ */
+begins: AgentRolloutBegins | null, };
 
 export type StartAgentRolloutRequest = { 
 /**

@@ -14,9 +14,9 @@ use ownrmm_db::{
     TargetState,
 };
 use ownrmm_proto::api::rollouts::{
-    AgentReleaseInfo, AgentReleasesResponse, AgentRolloutAsidePc, AgentRolloutCount, AgentRolloutInfo,
-    AgentRolloutPassedOver, AgentRolloutPreviewResponse, AgentRolloutReachRing, AgentRolloutResponse, AgentRolloutRing,
-    AgentRolloutStartedResponse, AgentRolloutState, AgentRolloutTargetInfo, AgentUpdateOutcomeInfo,
+    AgentReleaseInfo, AgentReleasesResponse, AgentRolloutAsidePc, AgentRolloutBegins, AgentRolloutCount,
+    AgentRolloutInfo, AgentRolloutPassedOver, AgentRolloutPreviewResponse, AgentRolloutReachRing, AgentRolloutResponse,
+    AgentRolloutRing, AgentRolloutStartedResponse, AgentRolloutState, AgentRolloutTargetInfo, AgentUpdateOutcomeInfo,
     DeviceAgentUpdateResponse, DeviceRolloutInfo, PreviewAgentRolloutRequest, ROLLOUT_WAITING_HOURS_MAX,
     RolloutPassedOver, RolloutTargetState, SetAgentRolloutAsideRequest, StartAgentRolloutRequest,
 };
@@ -33,6 +33,7 @@ use crate::entropy::new_id;
 use crate::respond::{self, Refusal, RolloutProblem};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
+use crate::update_decisions::what_begins;
 
 /// Path parameter naming a rollout.
 pub const ROLLOUT_PARAMETER: &str = "rollout_id";
@@ -142,6 +143,7 @@ fn reach_info(reach: &RolloutReach) -> AgentRolloutPreviewResponse {
         rings: RolloutReach::rings().map(ring).to_vec(),
         passed_over: passed_over.collect(),
         has_canary: reach.has_canary(),
+        begins: None,
     }
 }
 
@@ -305,7 +307,21 @@ async fn try_preview(state: &Shared, granted: Granted, body: Body) -> Result<Res
     let mut reading = cleared.platform_read(state).await?;
     let reach = reading.tx.rollout_reach(&by, version, &programs).await;
     let reach = reach.map_err(|error| database_refusal(state, &error))?;
-    Ok(respond::body(StatusCode::OK, &reach_info(&reach)))
+    drop(reading);
+    let mut answer = reach_info(&reach);
+    let all = u64::try_from(reach.waiting.len()).unwrap_or(u64::MAX);
+    answer.begins = Some(match what_begins(&cleared, reach.waiting, state).await {
+        Ok(begins) => {
+            AgentRolloutBegins { install: begins.install, restart: begins.restart, not_known: begins.not_known() }
+        }
+        // Other looks have the place, a policy for every tenant has changed meanwhile, or this server cannot read one. That
+        // holds up no rollout, and whatever went wrong inside is in the log.
+        Err(Refusal::Unavailable | Refusal::Conflict | Refusal::RateLimited { .. } | Refusal::Internal) => {
+            AgentRolloutBegins { install: 0, restart: 0, not_known: all }
+        }
+        Err(refusal) => return Err(refusal),
+    });
+    Ok(respond::body(StatusCode::OK, &answer))
 }
 
 /// `POST /api/v1/agent-rollouts` (`UP-32`, `MT-193`).

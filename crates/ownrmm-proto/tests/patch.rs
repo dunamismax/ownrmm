@@ -107,6 +107,12 @@ fn report() -> PatchReport {
         next_window: Some(PatchWindow { start_ms: NOW + 5, end_ms: NOW + 6 }),
         missed_window: Some(PatchWindow { start_ms: NOW - 6, end_ms: NOW - 5 }),
         restarts_left: Some(3),
+        last_restart: Some(LastRestart {
+            kind: LastRestartKind::Request,
+            asked: at(NOW - 90_000),
+            result: LastRestartResult::Restarted,
+            started_again: Some(true),
+        }),
     }
 }
 
@@ -126,6 +132,7 @@ fn smallest() -> PatchReport {
         next_window: None,
         missed_window: None,
         restarts_left: None,
+        last_restart: None,
         ..report()
     }
 }
@@ -553,8 +560,10 @@ fn pr_192_every_known_member_is_required_or_refuses_null() {
         "problem",
         "people",
         "restarts_left",
+        "last_restart",
+        "started_again",
     ];
-    let paths: [&[&str]; 17] = [
+    let paths: [&[&str]; 19] = [
         &[],
         &["hold"],
         &["source"],
@@ -570,6 +579,8 @@ fn pr_192_every_known_member_is_required_or_refuses_null() {
         &["outcomes", "0", "changed"],
         &["restart"],
         &["restart", "since"],
+        &["last_restart"],
+        &["last_restart", "asked"],
         &["next_window"],
         &["missed_window"],
     ];
@@ -647,6 +658,13 @@ fn pr_192_bounds_hold_in_both_directions() {
         apply(&mut broken);
         assert!(broken.validate().is_err(), "{name} is refused");
         assert!(broken.to_value().is_err(), "{name} is not written");
+    }
+    // `PR-304`: of a restart that nobody saw in time it can say that the machine has started since, and not that it has not.
+    for (started_again, is_right) in [(None, true), (Some(true), true), (Some(false), false)] {
+        let mut unseen = report();
+        let last = unseen.last_restart.as_mut().expect("one");
+        (last.result, last.started_again) = (LastRestartResult::NotObserved, started_again);
+        assert_eq!(unseen.validate().is_ok(), is_right, "{started_again:?}");
     }
     let mut other = report();
     *restart(&mut other) = PatchRestart {

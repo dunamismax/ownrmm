@@ -2,7 +2,7 @@
 //! `docs/spec/self-update.md`, `UP-32` to `UP-41`). What happens to a target is decided in `rollout.rs`; here it is read and
 //! written, each time under the locks of `MT-192`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use ownrmm_proto::api::DeviceRing;
@@ -476,6 +476,8 @@ pub struct RolloutReach {
     pub targets: BTreeMap<(u8, TargetState), u64>,
     /// Those passed over.
     pub passed_over: BTreeMap<PassedOver, u64>,
+    /// The PCs that would get the version. Only the look before a start names them (`UP-44`).
+    pub waiting: BTreeSet<Id>,
 }
 
 impl RolloutReach {
@@ -575,8 +577,12 @@ impl PlatformTx {
         for tenant in tenants {
             let tenant = convert::uuid(&tenant)?;
             set_tenant(&mut self.tx, Some(tenant)).await?;
-            for (_, ring, pc) in pcs_of(&mut self.tx, tenant).await? {
-                reach.count(ring, pc.stands(version, programs));
+            for (device, ring, pc) in pcs_of(&mut self.tx, tenant).await? {
+                let stands = pc.stands(version, programs);
+                if stands == Ok(TargetState::Waiting) {
+                    reach.waiting.insert(convert::id(device));
+                }
+                reach.count(ring, stands);
             }
         }
         set_tenant(&mut self.tx, None).await?;

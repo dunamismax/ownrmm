@@ -216,7 +216,8 @@ test.describe('P4.5d3 rolling out the agent', () => {
 				{ ring: 'critical', waiting: 0, installed: 0, rolled_back: 0 }
 			],
 			passed_over: [],
-			has_canary: false
+			has_canary: false,
+			begins: null
 		};
 		await page.getByRole('button', { name: 'See which PCs it reaches' }).click();
 		await expect(page.getByTestId('start-rollout-blocked')).toContainText(
@@ -225,6 +226,35 @@ test.describe('P4.5d3 rolling out the agent', () => {
 		await expect(page.getByTestId('start-rollout-warning')).toContainText('1 PC went back');
 		await expect(page.getByRole('button', { name: /^Roll out/ })).toHaveCount(0);
 		expect(mock.sent.map((one) => one.body)).toEqual([{ version: '1.4.0' }, { version: '1.3.0' }]);
+	});
+
+	test('says before the button on how many PCs a saved update policy begins to count (UP-44)', async ({
+		page
+	}) => {
+		await mount(page);
+		const mock = await seedRollouts(page);
+		await page.goto('/rollouts', { waitUntil: 'networkidle' });
+		const look = page.getByRole('button', { name: /^(See which PCs it reaches|Look again)$/ });
+		await look.click();
+		await expect(page.getByRole('button', { name: /^Roll out 1\.4\.0/ })).toBeVisible();
+		await expect(page.getByTestId('start-rollout-begins')).toHaveCount(0);
+
+		mock.preview = { ...mock.preview, begins: { install: 12, restart: 7, not_known: 3 } };
+		await look.click();
+		const begins = page.getByTestId('start-rollout-begins');
+		await expect(begins).toContainText('If version 1.4.0 can install updates');
+		await expect(begins.getByRole('listitem')).toHaveText([
+			/^At most 12 PCs would begin to install/,
+			/^At most 7 PCs would begin to restart by policy/,
+			/^For 3 PCs nobody can say it now/
+		]);
+		const places = await Promise.all(
+			[begins, page.getByRole('button', { name: /^Roll out 1\.4\.0/ })].map((one) =>
+				one.boundingBox()
+			)
+		);
+		expect(places[0]?.y).toBeLessThan(places[1]?.y ?? 0);
+		await expectAccessible(page, 'what begins');
 	});
 
 	test('shows the rollout that somebody else has started meanwhile', async ({ page }) => {

@@ -1227,6 +1227,12 @@ fn wu_64_a_device_s_updates_say_what_decided_and_nothing_that_is_not_known() {
         let _ws = office.desk.connect(&device, &key, &BOTH).await;
         let empty: DeviceUpdatesResponse = office.get(&format!("devices/{device}/updates")).await;
         assert_eq!((empty.active, empty.received_ms, empty.snapshot), (true, None, None));
+        // `MT-265`: whether a policy for updates counts there is what its agent said of itself.
+        assert!(empty.acts_on_policy);
+        let (reports_only, its_key) = office.device().await;
+        let _its_ws = office.desk.connect(&reports_only, &its_key, &[DEFENDER_FAMILY]).await;
+        let seen: DeviceUpdatesResponse = office.get(&format!("devices/{reports_only}/updates")).await;
+        assert!(seen.active && !seen.acts_on_policy);
 
         let held = office.decide(&hold("kb:5031234", everywhere())).await.decision;
         let (_, sha256) = office.desk.stored_and_kept(&device).await;

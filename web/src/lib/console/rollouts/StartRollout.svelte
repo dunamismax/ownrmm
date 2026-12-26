@@ -5,6 +5,8 @@
 	import { ringLabel } from '../format.ts';
 	import { previewRollout, startRollout } from '../rollout-api.ts';
 	import {
+		beginsText,
+		knowsBeginning,
 		parseWaitingHours,
 		passedOverText,
 		reachOf,
@@ -47,6 +49,7 @@
 	const reach = $derived(preview && preview.version === release?.version ? preview.reach : null);
 	const blocked = $derived(reach ? startBlocked(reach) : null);
 	const warning = $derived(reach ? startWarning(reach) : null);
+	const begins = $derived(reach ? beginsText(reach.begins) : null);
 
 	/** The button that was pressed was disabled meanwhile, and a disabled button loses the focus. */
 	async function focusResult() {
@@ -215,6 +218,24 @@
 			{/if}
 			{#if warning}
 				<div class="notice notice-critical" data-testid={`${ID}-warning`}>{warning}</div>
+			{/if}
+			{#if begins}
+				<div class="notice notice-warn" data-testid={`${ID}-begins`}>
+					{#if knowsBeginning(reach?.begins ?? null)}
+						<strong>Saved policies for Windows updates begin to count.</strong>
+						The agents that these PCs run now do not act on them. If version {release.version} can install
+						updates:
+					{:else}
+						<strong>Saved policies for Windows updates may begin to count.</strong>
+						That happens on PCs whose agent does not act on them yet, if version {release.version} can
+						install updates:
+					{/if}
+					<ul>
+						{#each begins as line (line)}
+							<li>{line}</li>
+						{/each}
+					</ul>
+				</div>
 			{/if}
 
 			{#if blocked}

@@ -531,15 +531,16 @@ pub(crate) fn input_of(cascade: &DevicePolicyCascade, tenant: &Id) -> Result<Dev
     if input.unreadable.is_empty() { Ok(input.input) } else { Err(Unreadable) }
 }
 
-/// What a device is sent, and the families that its agent would need an update for (`PR-95`). `windows_update` is not named
-/// there before an agent exists that lists it (`MT-186`, item 7).
+/// What a device is sent, and the families that its agent does not act on (`PR-95`; `MT-186`, item 7).
 pub(crate) fn compile_for_delivery(
     input: &DeviceInput,
     listed: &BTreeMap<String, u16>,
     builtins: &DefenderBuiltins,
 ) -> Result<(CompiledPolicy, Vec<String>), CompileError> {
     let compiled = input.compile(listed, builtins)?;
-    let missing = [DEFENDER_FAMILY].into_iter().filter(|family| !compiled.document.families.contains_key(*family));
+    let missing = [DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY]
+        .into_iter()
+        .filter(|family| !compiled.document.families.contains_key(*family));
     let missing = missing.map(str::to_owned).collect();
     Ok((compiled, missing))
 }

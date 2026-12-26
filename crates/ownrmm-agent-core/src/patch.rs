@@ -49,7 +49,7 @@ pub use hold::{
     GroupPolicyValue, HOLD_LIMIT_MS, HeldValue, HoldEnd, HoldFault, HoldOrder, HoldRecord, HoldStore, HoldWish,
     RawHold, RawNet, Wrote, carry_out, remove_for_good,
 };
-pub use journal::RestartNotes;
+pub use journal::{LastAsked, RestartNotes};
 pub use journal::{MAX_INSTALL_TRIES, MAX_JOURNAL_ENTRIES, PATCH_JOURNAL_PATH};
 pub use plan::{ACTS_ON_POLICY, PolicyInput};
 pub use request::{INSTALLS_BY_NAME, InstallRequest, RequestInput};
@@ -1938,6 +1938,7 @@ impl PatchEngine {
     /// Fills in what the engine knows and a scan does not.
     fn complete(&self, report: &mut PatchReport, server_now_ms: Option<u64>) {
         report.restarts_left = self.restart.left();
+        self.say_last_restart(report);
         if self.restart.is_requested() {
             return self.say_request(report);
         }
@@ -2006,6 +2007,7 @@ impl PatchEngine {
             next_window: None,
             missed_window: None,
             restarts_left: None,
+            last_restart: None,
         });
         report.collected = collected;
         report.control = self.control(&report);
@@ -2303,7 +2305,7 @@ fn evidence(kind: SourceKind, first_ms: Option<u64>, now_ms: u64) -> Option<Rele
     believable.then_some(ReleaseEvidence { kind, at_ms })
 }
 
-fn moment(driver: &dyn AgentDriver, estimator: &ServerTimeEstimator, now: u64) -> Moment {
+pub(crate) fn moment(driver: &dyn AgentDriver, estimator: &ServerTimeEstimator, now: u64) -> Moment {
     match estimator.estimate_ms(now) {
         Some(at_ms) => Moment { at_ms: at_ms.min(MAX_INT_U64), time_source: InventoryTimeSource::ServerEstimate },
         None => Moment {

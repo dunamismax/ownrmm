@@ -32,7 +32,6 @@
 		evidenceText,
 		kbList,
 		limitText,
-		NOT_YET,
 		patchDecisionLabel,
 		patchDecisionTone,
 		PATCH_DECISIONS,
@@ -45,6 +44,7 @@
 	} from '#lib/console/updates.ts';
 	import DecisionList from '#lib/console/updates/DecisionList.svelte';
 	import WindowsHolds from '#lib/console/updates/WindowsHolds.svelte';
+	import AgentsNotice from '#lib/console/updates/AgentsNotice.svelte';
 	import DecisionPanel from '#lib/console/updates/DecisionPanel.svelte';
 	import ExceptionsPanel from '#lib/console/updates/ExceptionsPanel.svelte';
 
@@ -422,7 +422,7 @@
 			{/if}
 		</div>
 
-		<div class="notice notice-warn" data-testid="updates-not-yet">{NOT_YET}</div>
+		<AgentsNotice tenantId={tab === 'global' ? null : tenantId} />
 		{#if tenantId && canView && tab !== 'global'}
 			<WindowsHolds {tenantId} {holds} problem={holdsProblem} />
 		{/if}

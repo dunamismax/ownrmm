@@ -9,8 +9,8 @@ use ownrmm_proto::install::INSTALL_FEATURE;
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::job::{AckReason, AgentJobState, JobAck, JobOffer, JobResult, JobStatus, START_GRANT_FEATURE};
 use ownrmm_proto::patch::{
-    HeldReason, Moment, PatchControl, PatchReport, PatchRestart, PeopleCount, RestartCause, RestartReport,
-    RestartState, UpdateManager,
+    HeldReason, LastRestart, LastRestartKind, LastRestartResult, Moment, PatchControl, PatchReport, PatchRestart,
+    PeopleCount, RestartCause, RestartReport, RestartState, UpdateManager,
 };
 use ownrmm_proto::policy::{AwaySessions, WINDOWS_UPDATE_FAMILY};
 use ownrmm_proto::restart::{MAX_RESTARTS_A_DAY, RESTART_FEATURE, RestartEnd, RestartOffer, RestartReason};
@@ -148,6 +148,18 @@ fn mt_261_a_request_goes_from_the_operator_to_the_pc_and_back() {
         let seen = office.updates_of(&device).await.requested_restart.expect("it runs");
         assert_eq!((seen.state.as_str(), seen.until_ms, seen.snoozes_used), ("noticing", Some(9_000), 1));
         assert_eq!((seen.signed_in, seen.away, seen.problem), (Some(2), Some(1), None));
+        // The last one that was OwnRMM's stays in the view, whatever the present one is.
+        assert_eq!(office.updates_of(&device).await.last_restart, None);
+        let last = LastRestart {
+            kind: LastRestartKind::Policy,
+            asked: since,
+            result: LastRestartResult::Restarted,
+            started_again: Some(true),
+        };
+        office.tells(&device, |report| report.last_restart = Some(last)).await;
+        let seen = office.updates_of(&device).await.last_restart.expect("one");
+        assert_eq!((seen.kind.as_str(), seen.result.as_str()), ("policy", "restarted"));
+        assert_eq!((seen.asked_ms, seen.started_again), (job.created_ms, Some(true)));
         let other = PatchRestart { cause: RestartCause::Other, people: None, ..needed(RestartState::Pending, None) };
         office.tells(&device, |report| report.restart = RestartReport::Needed(other)).await;
         assert_eq!(office.updates_of(&device).await.requested_restart, None, "that is nobody's request");

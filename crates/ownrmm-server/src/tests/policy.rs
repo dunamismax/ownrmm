@@ -19,7 +19,7 @@ use ownrmm_proto::job::START_GRANT_FEATURE;
 use ownrmm_proto::json::Value;
 use ownrmm_proto::policy::{
     CompiledFamily, CompiledPolicyDocument, DEFENDER_FAMILY, DefenderPolicyDocument, ProtectionMode, ScalarOverride,
-    SchemaVersion,
+    SchemaVersion, WINDOWS_UPDATE_FAMILY,
 };
 use ownrmm_proto::policy_report::{
     ComplianceState, DefenderReportObservation, DefenderRunningMode, POLICY_REPORT_FEATURE, PolicyOwner, PolicyReport,
@@ -326,7 +326,7 @@ fn pr_93_pr_95_incompatible_family_omits_defender_and_refusal_suppresses_until_c
             let mut tx = scope.begin_read(&world.db).await.expect("read");
             let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
             let compiled = state.compiled.expect("compiled row recorded for incompatible family");
-            assert_eq!(compiled.unsupported_families, vec![DEFENDER_FAMILY.to_owned()]);
+            assert_eq!(compiled.unsupported_families, [DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY]);
             let _ = tx.rollback().await;
         }
         drop(ws);
@@ -345,7 +345,7 @@ fn pr_93_pr_95_incompatible_family_omits_defender_and_refusal_suppresses_until_c
         {
             let mut tx = scope.begin_read(&world.db).await.expect("read");
             let state = tx.device_policy_delivery_state(&device_id).await.expect("state").expect("row");
-            assert!(state.compiled.expect("compiled").unsupported_families.is_empty());
+            assert!(state.compiled.expect("compiled").unsupported_families == [WINDOWS_UPDATE_FAMILY]);
             let _ = tx.rollback().await;
         }
 
@@ -1493,7 +1493,10 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
         {
             let mut tx = scope.begin_read(&world.db).await.expect("read stale schema");
             let state = tx.device_policy_delivery_state(&stale_schema_dev).await.expect("state").expect("row");
-            assert_eq!(state.compiled.expect("compiled").unsupported_families, vec![DEFENDER_FAMILY.to_owned()]);
+            assert_eq!(
+                state.compiled.expect("compiled").unsupported_families,
+                [DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY]
+            );
             let _ = tx.rollback().await;
         }
 

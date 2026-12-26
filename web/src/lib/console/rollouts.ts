@@ -1,4 +1,5 @@
 import type {
+	AgentRolloutBegins,
 	AgentRolloutCount,
 	AgentRolloutPassedOver,
 	AgentRolloutPreviewResponse,
@@ -478,4 +479,28 @@ export function barredReason(answer: DeviceAgentUpdateResponse): string {
 	return words === null
 		? 'It went back from that version. The server does not know the reason any more, or was never told.'
 		: `It went back from that version: ${words}.`;
+}
+
+/** Whether something is known to begin with a rollout, and not only that nobody can say it (`UP-44`). */
+export function knowsBeginning(begins: AgentRolloutBegins | null): boolean {
+	return begins !== null && begins.install + begins.restart > 0;
+}
+
+/** What begins on these PCs with the version, if it can install Windows updates (`UP-44`). `null` where nothing does. */
+export function beginsText(begins: AgentRolloutBegins | null): string[] | null {
+	if (!begins) return null;
+	const { install, restart, not_known } = begins;
+	if (install + restart + not_known === 0) return null;
+	const lines = [];
+	if (install > 0)
+		lines.push(
+			`At most ${pcs(install)} would begin to install updates in the next maintenance window. Where the policy holds Windows’ own updating, Windows stops installing by itself.`
+		);
+	if (restart > 0) {
+		lines.push(
+			`At most ${pcs(restart)} would begin to restart by policy, with the notice that it promises.`
+		);
+	}
+	if (not_known > 0) lines.push(`For ${pcs(not_known)} nobody can say it now.`);
+	return lines;
 }

@@ -59,6 +59,24 @@ pub(crate) fn end_value(end: &RestartEnd) -> Value {
 }
 
 impl TenantTx {
+    /// How many PCs of this tenant have an agent, and on how many of them it acts on policies for Windows updates (`PR-95`,
+    /// `MT-265`).
+    ///
+    /// # Errors
+    ///
+    /// Any database error.
+    pub async fn update_agents(&mut self) -> Result<(u64, u64), Error> {
+        let row = sqlx::query!(
+            r#"SELECT count(*) AS "pcs!", count(*) FILTER (WHERE policy_schemas ? 'windows_update') AS "acting!"
+               FROM app.devices
+               WHERE tenant_id = $1 AND revoked_at IS NULL AND agent_removed_at IS NULL"#,
+            self.tenant,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok((convert::unsigned(row.pcs)?, convert::unsigned(row.acting)?))
+    }
+
     /// Whether the agent of a device announced with its last `hello` that it restarts by request (`MT-260`). `None` for a
     /// device that is not this tenant's.
     ///

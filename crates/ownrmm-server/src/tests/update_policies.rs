@@ -272,14 +272,14 @@ fn mt_186_the_intended_device_gets_the_family_and_neither_a_foreign_nor_an_old_o
         nothing_waits(&mut foreign_ws).await;
         assert_eq!(desk.stored_and_made(&old).await.0, old_before, "not one byte is another");
 
-        // The console sees for each device what that device has (`MT-117`), and nobody is told to update an agent.
-        for (device, families) in [(&new, 2), (&old, 1)] {
+        // The console sees for each device what that device has (`MT-117`), and which family its agent does not act on.
+        for (device, families, missing) in [(&new, 2, &[][..]), (&old, 1, &[WINDOWS_UPDATE_FAMILY][..])] {
             let reply = desk.send("GET", &format!("devices/{device}/policy"), &desk.cookie, None).await;
             let shown: DeviceEffectivePolicy = serde_json::from_slice(&reply.body).expect("the policy");
             assert_eq!(shown.effective_sha256, shown.compiled_sha256);
             let document = shown.effective_document.expect("a document");
             assert_eq!(document["families"].as_object().expect("families").len(), families);
-            assert!(shown.unsupported_families.is_empty());
+            assert_eq!(shown.unsupported_families, missing);
         }
         // Another tenant's administrator finds neither the policy nor the device.
         let stranger = world.operator("patch-stranger", false).await;
@@ -1014,7 +1014,7 @@ fn mt_186_an_old_agent_gets_the_bytes_that_it_got_before_the_family_existed() {
     assert_eq!(old.compiled.canonical_bytes.len(), 4_980);
     let before = "a3b4da80bb11a7aaa0dcfb82d963e735a444ebe4f3c089491e7aea816125f5ab";
     assert_eq!(old.compiled.sha256.to_string(), before);
-    assert!(old.unsupported_families.is_empty());
+    assert_eq!(old.unsupported_families, [WINDOWS_UPDATE_FAMILY]);
     cascade.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
     let new = compile_from_cascade(&cascade, &id(2)).expect("compiles");
     assert_ne!(new.compiled.sha256, old.compiled.sha256);

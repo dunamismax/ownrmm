@@ -108,7 +108,7 @@ test.describe('P3.2b4 deciding about Windows updates', () => {
 		await page.goto('/updates', { waitUntil: 'networkidle' });
 		await expect(page.getByRole('heading', { level: 1, name: 'Windows updates' })).toBeVisible();
 		await expect(page.getByTestId('updates-not-yet')).toContainText(
-			'does not install Windows updates yet'
+			'No agent in this tenant installs Windows updates yet'
 		);
 
 		// What a PC reports is text, and never markup.

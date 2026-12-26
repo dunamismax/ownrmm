@@ -4,6 +4,7 @@
 //! It reads at most `update_preview_devices_at_once` reports at a time and keeps counts alone, and it judges beside the async
 //! runtime. All that a device reports is its own word: a report that cannot be read is counted and stops nothing.
 
+use std::collections::BTreeSet;
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use ownrmm_proto::api::{
 };
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::patch::{OfferedUpdate, UpdateIdentity};
-use ownrmm_proto::policy::{ApprovalLimit, DEFENDER_FAMILY, UpdateKey};
+use ownrmm_proto::policy::{ApprovalLimit, DEFENDER_FAMILY, RestartPolicy, UpdateKey};
 
 use crate::policy_change::takes_updates;
 use crate::policy_input::{GlobalLevel, Input, Spot, TenantLevels, compile_for_delivery};
@@ -45,12 +46,17 @@ pub(crate) struct Scene {
 
 impl Scene {
     fn spot(&self, device: &ActiveDevicePolicyInput) -> Spot {
-        Spot {
-            device: device.device_id.clone(),
-            site: Some(device.site_id.clone()),
-            ring: Some(device.ring),
-            tags: self.tags.get(&device.device_id).cloned().unwrap_or_default(),
-        }
+        spot_of(device, &self.tags)
+    }
+}
+
+/// Where a device stands, for its policy.
+fn spot_of(device: &ActiveDevicePolicyInput, tags: &BTreeMap<Id, Vec<Id>>) -> Spot {
+    Spot {
+        device: device.device_id.clone(),
+        site: Some(device.site_id.clone()),
+        ring: Some(device.ring),
+        tags: tags.get(&device.device_id).cloned().unwrap_or_default(),
     }
 }
 
@@ -77,7 +83,10 @@ async fn read<T: Send + 'static>(
 }
 
 /// Runs what computes for long on a thread that may block. The permit goes with the work.
-async fn beside<T: Send + 'static>(state: &Shared, work: impl FnOnce() -> T + Send + 'static) -> Result<T, Refusal> {
+pub(crate) async fn beside<T: Send + 'static>(
+    state: &Shared,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Refusal> {
     let permit = Arc::clone(&state.policy_judges).acquire_owned().await.map_err(|_| Refusal::Unavailable)?;
     let done = tokio::task::spawn_blocking(move || {
         let done = work();
@@ -250,6 +259,73 @@ impl Judging {
             tally.compare(class, *source, updates, now_ms);
         }
     }
+}
+
+/// What another agent on some PCs would begin with (`UP-44`), while it is counted.
+#[derive(Default)]
+pub(crate) struct Beginning {
+    /// The PCs in question that nobody has looked at yet.
+    left: BTreeSet<Id>,
+    /// Those that would install by their policy.
+    pub(crate) install: u64,
+    /// Those that would also restart by it.
+    pub(crate) restart: u64,
+    /// Those of which nobody can say it.
+    unknown: u64,
+}
+
+impl Beginning {
+    pub(crate) fn of(left: BTreeSet<Id>) -> Self {
+        Self { left, ..Self::default() }
+    }
+
+    /// Looks at the PCs of one tenant. `None` for its policies if they cannot be read.
+    pub(crate) fn add(
+        &mut self,
+        global: &GlobalLevel,
+        levels: Option<&TenantLevels>,
+        devices: &[ActiveDevicePolicyInput],
+        tags: &BTreeMap<Id, Vec<Id>>,
+    ) {
+        let mut places = BTreeMap::new();
+        for device in devices.iter().filter(|device| self.left.remove(&device.device_id)) {
+            if takes_updates(&device.policy_schemas) {
+                // Its agent acts on the policy already.
+                continue;
+            }
+            let Some(levels) = levels else {
+                self.unknown += 1;
+                continue;
+            };
+            let spot = spot_of(device, tags);
+            let judge = || settings_of(&levels.input(global, &spot)).map(|settings| begins(&settings));
+            match *places.entry(levels.standing(&spot)).or_insert_with(judge) {
+                Some((installs, restarts)) => {
+                    self.install += u64::from(installs);
+                    self.restart += u64::from(restarts);
+                }
+                None => self.unknown += 1,
+            }
+        }
+    }
+
+    /// With those that the look did not reach.
+    pub(crate) fn not_known(&self) -> u64 {
+        self.unknown + u64::try_from(self.left.len()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Whether an agent that acts on this policy installs, and whether it restarts (`WU-65`, `WU-72`). It installs in a window
+/// only, and with `window_only` it restarts there only.
+fn begins(settings: &UpdateSettings) -> (bool, bool) {
+    let has_window = !settings.windows.is_empty();
+    let may_restart = match settings.restarts.policy {
+        RestartPolicy::Suppress => false,
+        RestartPolicy::Notify => true,
+        RestartPolicy::WindowOnly => has_window,
+    };
+    let restarts = may_restart && settings.restarts.notice.is_some();
+    (settings.enforce && has_window, settings.enforce && restarts)
 }
 
 impl Tally {
