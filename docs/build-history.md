@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (per-rule ASR exclusions, `P2.2c`, `P2.6c`)
+
+**2026-12-26 · Tracks P, A · Report unlisted per-rule ASR exclusions (`P2.2c`, `P2.6c`).**
+
+- One ASR incident now counts unlisted paths in the global list and each rule. Sampled rule paths name the rule. The agent's writes are unchanged.
+- A hidden or failed read can no longer be masked by an earlier repair. A clean global list alone cannot resolve the incident while a reported rule list is unreadable.
+- Evidence: On `060e16f`, a simulated rule-only exclusion produced no incident. With the correction, the same report path opened one high incident, repeated without a second notification and resolved after a clean read. On macOS, 53 Defender tests and 134 policy tests passed. The policy seed printer stayed ignored.
+- Remaining: Both agent and server must be updated for the full correction. These checks used simulated observations. No native Windows run or deployment was made. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (Windows folder test diagnostics, `P4.1a`)
 
 **2026-12-26 · Track A · Diagnose the Windows folder test (`P4.1a`, `PR-312`).**

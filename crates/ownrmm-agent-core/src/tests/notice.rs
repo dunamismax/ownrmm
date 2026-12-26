@@ -741,24 +741,30 @@ fn wu_91_wu_134_the_thread_shows_withdraws_and_goes() {
     assert!(notices.is_open(desk.awake_ms()));
     until("a process", || desk.pc().processes.len() == 1);
     desk.pc().processes[0].is_stubborn = true;
+    let shown =
+        |facts: NoticeFacts| matches!(facts.seats.as_slice(), [seat] if matches!(seat.state, SeatState::Shown { .. }));
+    desk.say(0, Said::Shown);
+    until("the first is shown", || notices.facts().is_some_and(shown));
     // `WU-89`: what an earlier notice says comes to nothing.
     let mut second = content();
     second.message = "Another".to_owned();
+    // Hold the PC so the thread cannot publish facts of the second round yet.
+    let pc = desk.pc();
     notices.show(&second, false);
     assert!(notices.facts().is_none(), "no fact of the first round is taken for one of the second");
+    drop(pc);
     // One process for each person: the second waits until the first is gone.
-    thread::sleep(Duration::from_millis(300));
+    until("facts of the second round", || desk.pc().processes[0].was_ended && notices.facts().is_some());
+    let facts = notices.facts().expect("the second round");
+    assert_eq!(facts.seats, [SeatFacts { logon: person(1).logon, state: SeatState::Starting }]);
+    assert_eq!(verdict(Some(&facts), 600, desk.awake_ms()), Verdict::Waiting);
     assert_eq!(desk.pc().processes.len(), 1);
+    assert!(!desk.pc().processes[0].is_gone);
     desk.pc().processes[0].is_gone = true;
     until("the second process", || desk.pc().processes.len() == 2);
-    desk.say(0, Said::Shown);
     desk.say(0, Said::Answer(Answer::RestartNow));
     desk.say(1, Said::Shown);
-    until("shown", || {
-        notices.facts().is_some_and(
-            |facts| matches!(facts.seats.as_slice(), [seat] if matches!(seat.state, SeatState::Shown { .. })),
-        )
-    });
+    until("the second is shown", || notices.facts().is_some_and(shown));
     assert!(desk.pc().processes[0].was_ended);
     assert_eq!(desk.pc().processes[0].reads_after_the_end, 0);
     notices.withdraw();
@@ -844,9 +850,13 @@ fn wu_134_a_round_without_a_process_keeps_no_update_back() {
         }
         *DUE.lock().expect("due") = Some(desk.clone());
         let mut notices = NoticeThread::new(due_desk);
+        // Check the hold before the thread can list the sessions.
+        let pc = desk.pc();
         notices.show(&content(), true);
-        assert!(notices.is_open(desk.awake_ms()), "the thread has not looked yet");
+        assert!(notices.is_open(pc.now_ms), "the thread has not looked yet");
+        drop(pc);
         until("facts", || notices.facts().is_some());
+        assert!(desk.pc().processes.is_empty());
         assert!(!notices.is_open(desk.awake_ms()), "nobody is there, or somebody is away");
     }
 }
