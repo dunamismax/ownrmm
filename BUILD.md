@@ -10,7 +10,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases remain open for 1.0 (`P2.6c`, Q-250). Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
 | **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180, Q-248). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`). The handle count check remains open (Q-205). Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for the backup secrecy check (Q-247) and `P3.3`, which waits for `P3.2`. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
 | **Background run** | Both Rust jobs passed the restart notice tests on `7ec71aa` (51997079387). The Windows test of a killed agent (`RT-36`) failed on `669fc4c` and passed on `ed195bb`, which does not explain the failure. The revised test passed on `179de6d` (52002560367). The Linux Rust job on `ed195bb` (160773888009) timed out in the withdrawal code test (`MT-211`), which passed in the Linux Rust job after the correction on `769f71c` (52004890841). |
@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-250`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207`, `Q-218` to `Q-220` and `Q-249` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
+`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-251`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207`, `Q-218` to `Q-220`, `Q-249` and `Q-250` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -158,12 +158,14 @@ The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each 
 | Q-219 | **Is a Duplicati found whose data folder was moved?** | **Default:** no. The PC says that the program is there and its data is not, so somebody can look. **A yes costs** a setting with a path that the server sends, and with it a way for the server to tell `SYSTEM` what to open. | P4.2 |
 | Q-220 | **Does a failed restore or repair mark its job as failed?** Duplicati notes one error for each job and does not say what it was doing. | **Default:** yes, until the next backup: rather one alarm too many. **A no costs** the errors of backups that leave no result, which would then look like the last good run. | P4.2 |
 | Q-249 | **May stored output reads use PostgreSQL's transaction time for the same cutoff as the purge (MT-111)?** | **Default pending the owner:** keep the rule that callers supply time except for sweeps. A reader using the caller's clock could disagree with the purge when clocks differ. Using the database's time here would require a narrow exception to that rule. Until the read check lands, authorized readers can see expired chunks before cleanup. | P1.4b |
+| Q-250 | In local tests, a second identical daily service report neither opened the alert for a stopped service nor cleared it after recovery. P1.6f forbids all database writes for unchanged inventory. Which rule should govern? Both options keep the two-sample thresholds and prevent retries from counting twice. | **Default pending the owner (asked 2026-12-26):** Keep the current rule. When the generation and hash both match, the server writes no rows and takes no device row lock (IN-9, PR-165, MT-109). **Options:** 1. Allow a fresh daily service observation to update monitoring and alert records only. Inventory and history stay unchanged. This adds limited database work. 2. Keep unchanged inventory entirely read-only. Leave the alert fix open until a separate way to record observations is designed and verified. | P1.6f, P2.6c |
 
 ## Phase overview
 
 - [x] **Phase 0 · Foundations.** The workspace and pinned toolchains (`P0.1`), CI on Linux, Windows and macOS (`P0.2`), the threat model and the protocol, multi-tenancy and Defender specs (`P0.4`), the wire types and signatures (`P0.5`), the tenant schema and audit log (`P0.6`), and the project site, live at https://ownrmm.com (`P0.7`). Closed on 2026-12-11; its completed steps are in `docs/build-history.md`.
 - [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`, done), operators, sessions, roles and step-up with a password and TOTP (`P1.2a`, done), passkeys and managing operators (`P1.2b`), enrollment and the agent channel (`P1.3`, done), jobs and script runs (`P1.4`, done), the agent core (`P1.5`, done), the Windows agent (`P1.6`), the console (`P1.8`, done), the first deploy (`P1.9`), the lab walkthrough (`P1.10`) and the fixes the owner scheduled on 2026-12-22 (`P1.11` to `P1.15`, done). **`P1.9` meets the first usable milestone.**
 - [x] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`). Closed on 2026-12-22; its completed steps are in `docs/build-history.md`.
+  - Remaining for 1.0 (`P2.6c`, Q-250): A watched service must raise an alert after two consecutive fresh observations that it has stopped and clear it after two consecutive fresh observations that it is running again, even if the services section is unchanged on the second day (AL-6, AL-11, Q-109). A retry or a stale, ambiguous, incomplete or offline-buffered report cannot count as a new day (AL-4, AL-8, IN-10, Q-50).
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`, done), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
 - [ ] **Phase 4 · Containment, signed distribution and support.** The installer (`P4.4`), signed self-update (`P4.5`), signed scripts (`P4.6`), the protection floor (`P4.7`), the interactive shell (`P4.3`), the RustDesk bridge (`P4.1`) and backup monitors (`P4.2`).
 - [ ] **Phase 5 · The public kit.** The license texts with every program (`P5.6`), the Docker Compose kit (`P5.3`) and the documentation site (`P5.5`). It is built while the owner's own PCs run beside Datto RMM (Q-137).
@@ -620,6 +622,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Tracks A, D and S · Keep both daily service alert cases open (`P1.6f`, `P2.6c`, Q-250).**
+
+- A daily refresh can have the same generation and hash as a retry. The server answers `unchanged` before it evaluates the service monitor.
+- Evidence: At `8794df8`, four simulated agent delivery tests and both existing local server tests passed. In separate, matching fixtures against the real local server and PostgreSQL 18.7, a second report 24 hours later left the stopped service without an alert and the recovered service with an open alert.
+- Both transitions worked when another service's start type changed. Repeating a chunk after 15 seconds did not count twice.
+- Remaining: Await Q-250 and verify both cases before 1.0. No fix, combined agent and server run, Windows observation or deployment here. Feature work stays paused.
+
 **2026-12-26 · Track D · Count output chunks by UTC month in the retention test (`P1.4b`).**
 
 - The test places the 90-day and 60-day chunks from one timestamp. It checks separate UTC months, a shared month and a retained pair that crosses into the next month.
@@ -631,9 +640,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The 1.0 and 2.0 plans now include the protection floor in every range that covers the whole control table.
 - Evidence: At `38c03d6` the table had 60 distinct controls. All five ranges stopped at TM-59 and now cover all 60.
 - Remaining: Both reviews and their outstanding prerequisites stay open. Feature work remains paused.
-
-**2026-12-26 · Tracks D and S · Purge expired script output in active service (`P1.4b`, `P2.6a`).**
-
-- After the first partition roll the active worker checks each tenant's retention, including archived tenants. It yields between full batches of 10,000 chunks and checks again every 15 minutes.
-- Evidence: Startup and periodic tests failed on `451f6a8`. On PostgreSQL 18.7 all 14 focused checks passed, including a backlog over 10,000 chunks, locked rows, a failed purge, shutdown, late results and restore.
-- Remaining: HTTP and stream reads can still return expired bytes while cleanup waits (Q-249). Check CI and deploy separately. Feature work stays paused and `P6.2` remains open.

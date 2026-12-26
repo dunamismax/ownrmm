@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.4b`, `P2.6a`)
+
+**2026-12-26 · Tracks D and S · Purge expired script output in active service (`P1.4b`, `P2.6a`).**
+
+- After the first partition roll the active worker checks each tenant's retention, including archived tenants. It yields between full batches of 10,000 chunks and checks again every 15 minutes.
+- Evidence: Startup and periodic tests failed on `451f6a8`. On PostgreSQL 18.7 all 14 focused checks passed, including a backlog over 10,000 chunks, locked rows, a failed purge, shutdown, late results and restore.
+- Remaining: HTTP and stream reads can still return expired bytes while cleanup waits (Q-249). Check CI and deploy separately. Feature work stays paused and `P6.2` remains open.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.1a`)
 
 **2026-12-26 · Track S · Read the device summary on one snapshot (`P4.1a`).**
