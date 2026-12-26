@@ -65,7 +65,7 @@
 	let {
 		tenantId,
 		rule,
-		signedOnly = false,
+		signedOnly = null,
 		onsaved,
 		oncancel,
 		onreload
@@ -73,8 +73,11 @@
 		tenantId: string;
 		/** The rule to edit as it was read, or `null` for a new one. */
 		rule: RuleInfo | null;
-		/** The tenant runs signed scripts only (MT-166): what is saved runs after it was signed. */
-		signedOnly?: boolean;
+		/**
+		 * The tenant runs signed scripts only (MT-166): what is saved runs after it was signed. `null` while the page does not
+		 * know, which can be longer than somebody needs to open this form.
+		 */
+		signedOnly?: boolean | null;
 		onsaved: (saved: RuleInfo) => void;
 		oncancel: () => void;
 		onreload: () => void;
@@ -83,8 +86,11 @@
 	// The parent makes a new editor for another rule, so what it opens with is read once.
 	const opened = untrack(() => rule);
 	let draft = $state(opened ? draftFromRule(opened) : emptyRuleDraft(browserTimeZone()));
-	untrack(() => {
-		if (signedOnly && opened === null) draft.enabled = false;
+	const mustBeSigned = $derived(signedOnly === true && opened === null);
+	// A new rule is saved switched off then (MT-170), also if the answer comes after the box was ticked. The words beside it
+	// change with it. For another tenant, and for a rule that exists, the box is the operator's.
+	$effect.pre(() => {
+		if (mustBeSigned) draft.enabled = false;
 	});
 	const zones = timeZoneNames(opened?.trigger.kind === 'schedule' ? opened.trigger.time_zone : '');
 
@@ -677,24 +683,25 @@
 		</div>
 
 		<label class="check">
-			<input
-				type="checkbox"
-				disabled={saving || (signedOnly && opened === null)}
-				bind:checked={draft.enabled}
-			/>
+			<input type="checkbox" disabled={saving || mustBeSigned} bind:checked={draft.enabled} />
 			Enabled
 		</label>
-		{#if signedOnly && opened === null}
-			<p class="field-hint">
-				This tenant runs signed scripts only. The rule is saved switched off. Sign it next, and that
-				switches it on.
-			</p>
-		{:else}
-			<p class="field-hint">
-				The rule runs with your authority from the moment you save it. It stops if you are disabled
-				or may no longer run scripts here.
-			</p>
-		{/if}
+		<div aria-live="polite" data-testid="rule-editor-enabled-hint">
+			{#if mustBeSigned}
+				<p class="field-hint">
+					This tenant runs signed scripts only. The rule is saved switched off. Sign it next, and
+					that switches it on.
+				</p>
+			{:else}
+				<p class="field-hint">
+					The rule runs with your authority from the moment you save it. It stops if you are
+					disabled or may no longer run scripts here.
+					{#if signedOnly === null}
+						If this tenant runs signed scripts only, it has to be signed first.
+					{/if}
+				</p>
+			{/if}
+		</div>
 		{#if opened?.signature}
 			<p class="field-hint" data-testid="rule-editor-signed">
 				This rule is signed as it is now. If you change anything but its name, that signature is

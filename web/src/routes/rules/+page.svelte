@@ -380,7 +380,7 @@
 					<RuleEditor
 						{tenantId}
 						rule={editor.rule}
-						{signedOnly}
+						signedOnly={signing?.signed_script_mode ?? null}
 						onsaved={(saved) => void handleSaved(saved)}
 						oncancel={() => void closeEditor()}
 						onreload={() => void reloadIntoEditor()}

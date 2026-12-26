@@ -657,6 +657,149 @@ test.describe('P2.7 rules page', () => {
 		await expect(page.getByText('The rule is saved switched off.')).toBeVisible();
 	});
 
+	/** Holds the answer about signed scripts back until the test lets it go, and makes new rules as the server does. */
+	async function lateAnswer(page: Page, rules: RuleInfo[], answer: TenantSigningInfo | null) {
+		const made: RuleInput[] = [];
+		let release = () => {};
+		const held = new Promise<void>((done) => (release = done));
+		await page.route(`${BASE}/signing`, async (route) => {
+			await held;
+			return answer === null
+				? json(route, { error: 'unavailable', message: 'The server is busy.' }, 503)
+				: json(route, answer);
+		});
+		await page.route(`${BASE}/rules`, (route) => {
+			if (route.request().method() !== 'POST') return route.fallback();
+			const input = route.request().postDataJSON() as RuleInput;
+			made.push(input);
+			if (input.enabled && answer?.signed_script_mode !== false) {
+				const message = 'Save the rule switched off, and then sign it.';
+				return json(route, { error: 'rule_needs_signature', message }, 409);
+			}
+			rules.push(saved(RULE_NEW, input, 1));
+			return json(route, rules.at(-1), 201);
+		});
+		return { made, release: () => release() };
+	}
+
+	async function fillNewRule(page: Page) {
+		await page.goto('/rules', { waitUntil: 'domcontentloaded' });
+		await page.getByRole('button', { name: 'New rule' }).click();
+		await page.getByLabel('Name', { exact: true }).fill('Nightly tidy');
+		await page.locator('#rule-script').selectOption(SCRIPT);
+		await page.getByLabel('SVC').fill('Spooler');
+	}
+
+	const enabledBox = (page: Page) => page.getByRole('checkbox', { name: 'Enabled' });
+
+	test('MT-170: a form that was opened first follows the answer that the tenant signs', async ({
+		page
+	}) => {
+		const rules: RuleInfo[] = [];
+		await mount(page, 'tenant_admin', rules);
+		const late = await lateAnswer(page, rules, { signed_script_mode: true, key_list: null });
+		await fillNewRule(page);
+		late.release();
+		await expect(page.getByText('The rule is saved switched off.')).toBeVisible();
+		await expect(enabledBox(page)).toBeDisabled();
+		await expect(enabledBox(page)).not.toBeChecked();
+		await expect(page.getByLabel('Name', { exact: true })).toHaveValue('Nightly tidy');
+		await page.getByRole('button', { name: 'Create rule' }).click();
+		await expect(page.getByText(/It is switched off until somebody signs it/)).toBeVisible();
+		expect(late.made.map((rule) => rule.enabled)).toEqual([false]);
+	});
+
+	test('MT-170: for a tenant that does not sign, the late answer leaves the box as it was chosen', async ({
+		page
+	}) => {
+		for (const wanted of [true, false]) {
+			await page.unrouteAll({ behavior: 'ignoreErrors' });
+			const rules: RuleInfo[] = [];
+			await mount(page, 'tenant_admin', rules);
+			const late = await lateAnswer(page, rules, { signed_script_mode: false, key_list: null });
+			await fillNewRule(page);
+			const hint = page.getByTestId('rule-editor-enabled-hint');
+			await expect(hint).toContainText('If this tenant runs signed scripts only');
+			await enabledBox(page).setChecked(wanted);
+			late.release();
+			await expect(hint).not.toContainText('If this tenant runs signed scripts only');
+			await expect(enabledBox(page)).toBeEnabled();
+			await expect(enabledBox(page)).toBeChecked({ checked: wanted });
+			await page.getByRole('button', { name: 'Create rule' }).click();
+			await expect(page.getByText('Created “Nightly tidy”.')).toBeVisible();
+			expect(late.made.map((rule) => rule.enabled)).toEqual([wanted]);
+		}
+	});
+
+	test('MT-170: without an answer the server decides, and the form offers the way out', async ({
+		page
+	}) => {
+		const rules: RuleInfo[] = [];
+		await mount(page, 'tenant_admin', rules);
+		const late = await lateAnswer(page, rules, null);
+		await fillNewRule(page);
+		late.release();
+		await expect(page.getByText('The server is busy.')).toBeVisible();
+		await expect(enabledBox(page)).toBeChecked();
+		await expect(enabledBox(page)).toBeEnabled();
+		await page.getByRole('button', { name: 'Create rule' }).click();
+		await expect(page.getByTestId('rule-editor-error')).toContainText('Save the rule switched off');
+		await page.getByRole('button', { name: 'Save it switched off' }).click();
+		await expect(page.getByText('Created “Nightly tidy”.')).toBeVisible();
+		expect(late.made.map((rule) => rule.enabled)).toEqual([true, false]);
+	});
+
+	test('MT-170: a rule that exists keeps its box, and another tenant’s late answer changes nothing', async ({
+		page
+	}) => {
+		const other = '22222222-2222-4222-8222-222222222222';
+		const rules: RuleInfo[] = [{ ...structuredClone(STOPPED), stop: null, enabled: true }];
+		await mount(page, 'tenant_admin', rules);
+		const late = await lateAnswer(page, rules, { signed_script_mode: true, key_list: null });
+		await page.goto(`/rules?rule=${RULE_STOPPED}`, { waitUntil: 'domcontentloaded' });
+		await page.getByRole('button', { name: 'Edit rule' }).click();
+		await expect(enabledBox(page)).toBeChecked();
+		late.release();
+		await expect(page.locator(`[data-rule-row="${RULE_STOPPED}"]`)).toContainText('Not signed');
+		await expect(enabledBox(page)).toBeChecked();
+		await expect(enabledBox(page)).toBeEnabled();
+
+		// The first tenant signs and answers late. The form that is open by then belongs to the second.
+		await page.unrouteAll({ behavior: 'ignoreErrors' });
+		await mount(page, 'tenant_admin', []);
+		await page.route('**/api/v1/session', (route) =>
+			json(route, {
+				operator: {
+					id: OPERATOR,
+					email: 'ada@example.test',
+					display_name: 'Synthetic Ada',
+					is_super_admin: false
+				},
+				tenants: [
+					{ tenant_id: TENANT, name: 'Harbour Clinic', role: 'tenant_admin' },
+					{ tenant_id: other, name: 'Quay Dental', role: 'tenant_admin' }
+				],
+				expires_ms: Date.now() + DAY,
+				step_up_until_ms: null
+			} satisfies SessionInfo)
+		);
+		await page.route(`**/api/v1/tenants/${other}/**`, (route) =>
+			route.request().url().endsWith('/signing')
+				? json(route, { signed_script_mode: false, key_list: null } satisfies TenantSigningInfo)
+				: json(route, listOf([]))
+		);
+		const first = await lateAnswer(page, [], { signed_script_mode: true, key_list: null });
+		await page.goto('/rules', { waitUntil: 'domcontentloaded' });
+		await page.getByRole('button', { name: 'New rule' }).click();
+		await page.getByLabel('Active tenant').selectOption(other);
+		await expect(enabledBox(page)).toHaveCount(0);
+		await page.getByRole('button', { name: 'New rule' }).click();
+		first.release();
+		await page.waitForLoadState('networkidle');
+		await expect(enabledBox(page)).toBeChecked();
+		await expect(enabledBox(page)).toBeEnabled();
+	});
+
 	for (const role of ['technician', 'auditor'] as const) {
 		test(`shows the rules to the role ${role}, and no way to change them`, async ({
 			page,

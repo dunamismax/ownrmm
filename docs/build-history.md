@@ -15,6 +15,10 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## The form for new rules follows a late answer, 2026-12-25 (`P4.6d2`)
+
+- The form looked only once, when it opened, whether the tenant runs signed scripts only. If the answer came later, "Enabled" stayed ticked and locked, and the server refused the rule. The box goes off now when the answer comes, and the words beside it say why; for another tenant, and for a rule that exists, it stays as chosen. A mocked test that delays the answer failed on the old form (`web/e2e/rules-flows.e2e.ts`, four new tests). `signing-server.e2e.ts` passed ten times in a row in `chromium-phone`. That this was the cause of the one failure in CI fits, but its log does not show what the page said.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.5d3`)
 
 **2026-12-25 · Tracks A, O · Closed `P4.5d2 · Prove the rings on Windows`.** `P4.5` is next, and it needs the owner's two release keys.
