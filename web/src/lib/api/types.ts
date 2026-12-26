@@ -838,6 +838,10 @@ last_protocol_version: number | null,
  */
 agent_removed_ms?: number, 
 /**
+ * When the agent last did not see every process of an interactive terminal end (`RT-39`, item 4). They may still run.
+ */
+terminal_tree_left_ms?: number, 
+/**
  * Confirmed uninstall record when this device is `agent_removed`, or `null` (`MT-141.3`).
  */
 agent_removal?: DeviceUninstallRecord, 
@@ -3198,7 +3202,11 @@ technician_terminals: boolean,
 /**
  * Whether the tenant runs signed scripts only. No terminal opens there at all.
  */
-signed_script_mode: boolean, };
+signed_script_mode: boolean, 
+/**
+ * Whether this server opens terminals at all (`MT-243`). While it does not, the console says nothing of them.
+ */
+offered: boolean, };
 
 export type TerminalShellName = "powershell" | "cmd";
 

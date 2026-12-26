@@ -9108,7 +9108,8 @@ mod integration {
                         let r = world.call("GET", &terminal, Some(&s), None).await;
                         match expect {
                             GateExpect::Allow => {
-                                assert_eq!((r.status, error_code(&r).as_str()), (400, "bad_request"), "{who}");
+                                // No upgrade: the page asks whether it may (MT-159, item 1).
+                                assert_eq!((r.status, r.body.len()), (204, 0), "{who}");
                             }
                             other => assert_gate_refusal(&r, other, &who),
                         }

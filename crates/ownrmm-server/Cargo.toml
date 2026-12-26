@@ -12,6 +12,8 @@ publish.workspace = true
 # For lab builds and never on in a release: the development release key, whose seed is public, also says what is a release
 # (`PR-98`, `PR-210`). Each PC judges for itself, and an agent that ships does not trust that key.
 dev-release-key = ["ownrmm-proto/dev-release-key"]
+# For the browser tests and lab builds until `P4.3` opens the door: the server announces the terminals (`RT-45`).
+dev-terminals = []
 
 [dependencies]
 ownrmm-proto.workspace = true

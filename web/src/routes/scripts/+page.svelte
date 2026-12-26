@@ -45,6 +45,7 @@
 		canEditTenantLibrary,
 		canCancelJob,
 		canManageSigningKeys,
+		canSetTerminalPolicy,
 		canReadGlobalScriptLibrary,
 		canReadScriptLibrary,
 		canRunLibraryScript,
@@ -52,6 +53,7 @@
 	} from '#lib/console/permissions.ts';
 	import { canSignRuns, SIGNED_EXPIRES_IN_S, withoutSecrets } from '#lib/console/signing.ts';
 	import SigningKeysPanel from '#lib/console/signing/SigningKeysPanel.svelte';
+	import TechnicianTerminals from '#lib/console/terminal/TechnicianTerminals.svelte';
 	import SignRunPanel from '#lib/console/signing/SignRunPanel.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
@@ -1732,6 +1734,16 @@
 					canTakeBack={canCancelJob(session, selectedTenantId, isTenantArchived)}
 					onchanged={setSigning}
 				/>
+			{/if}
+
+			{#if selectedTenantId}
+				{#key `${selectedTenantId}:${signing?.signed_script_mode}`}
+					<TechnicianTerminals
+						tenantId={selectedTenantId}
+						tenantName={selectedTenant?.name ?? 'this tenant'}
+						canManage={canSetTerminalPolicy(session, selectedTenantId, isTenantArchived)}
+					/>
+				{/key}
 			{/if}
 
 			<dialog bind:this={archiveDialog} class="dialog" aria-labelledby="archive-script-title">

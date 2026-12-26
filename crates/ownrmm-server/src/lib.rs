@@ -40,6 +40,11 @@
 //! `docs/security.md` states each rule and number in one place. The server holds no SQL: it reaches the
 //! database through `ownrmm-db`, and reads every message from a peer with `ownrmm-proto`.
 
+// What ships is a release build (`deploy/update.sh`), and none of those can have the door of the terminals open before `P4.3`
+// opens it for everybody (`RT-45`). `scripts/check-workspace.sh` keeps the feature out of the defaults and out of `deploy/`.
+#[cfg(all(feature = "dev-terminals", not(debug_assertions)))]
+compile_error!("dev-terminals is for the browser tests and a lab: a release build does not open terminals (RT-45)");
+
 pub mod access;
 pub mod account;
 pub mod alert_routes;

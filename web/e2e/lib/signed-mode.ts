@@ -4,6 +4,7 @@ import type {
 	SignatureWithdrawalsPage,
 	TenantSignedModeInfo,
 	TenantSigningInfo,
+	TenantTerminalPolicy,
 	TrustChangesPage
 } from '../../src/lib/api/types.ts';
 import { NOTHING_KNOWN } from './rollouts-mock.ts';
@@ -43,6 +44,13 @@ export const NO_CHANGES: TrustChangesPage = {
 
 export const NOTHING_TAKEN_BACK: SignatureWithdrawalsPage = { items: [], next_cursor: null };
 
+/** What a server says that opens no terminals (MT-243). */
+export const NO_TERMINALS: TenantTerminalPolicy = {
+	technician_terminals: false,
+	signed_script_mode: false,
+	offered: false
+};
+
 /**
  * Answers how a tenant signs (MT-163, MT-165), and what is known of the updates of a PC's agent (MT-194), on pages that
  * are about something else. A later route wins over it.
@@ -68,5 +76,8 @@ export async function seedSignedMode(page: Page) {
 	);
 	await page.route('**/api/v1/tenants/*/devices/*/agent-update', (route) =>
 		route.fulfill(answer(NOTHING_KNOWN))
+	);
+	await page.route('**/api/v1/tenants/*/terminal-policy', (route) =>
+		route.fulfill(answer(NO_TERMINALS))
 	);
 }

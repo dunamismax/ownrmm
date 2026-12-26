@@ -1,6 +1,7 @@
 import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import tailwindcss from '@tailwindcss/vite';
+import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
 import { announcerStyle } from './scripts/announcer-style.ts';
 
@@ -33,6 +34,14 @@ export default defineConfig({
 			paths: { relative: false }
 		})
 	],
+	resolve: {
+		alias: {
+			// Version 6.0.0 names a module file that it does not ship. This is the one that it does.
+			'@xterm/headless': fileURLToPath(
+				new URL('./node_modules/@xterm/headless/lib-headless/xterm-headless.mjs', import.meta.url)
+			)
+		}
+	},
 	test: {
 		include: ['src/**/*.spec.ts', 'scripts/**/*.spec.ts']
 	}

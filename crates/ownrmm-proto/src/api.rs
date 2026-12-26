@@ -1097,6 +1097,10 @@ pub struct DeviceInfo {
     #[serde(default)]
     #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
     pub agent_removed_ms: Option<u64>,
+    /// When the agent last did not see every process of an interactive terminal end (`RT-39`, item 4). They may still run.
+    #[serde(default)]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub terminal_tree_left_ms: Option<u64>,
     /// Confirmed uninstall record when this device is `agent_removed`, or `null` (`MT-141.3`).
     #[serde(default)]
     #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
@@ -2620,6 +2624,8 @@ pub struct TenantTerminalPolicy {
     pub technician_terminals: bool,
     /// Whether the tenant runs signed scripts only. No terminal opens there at all.
     pub signed_script_mode: bool,
+    /// Whether this server opens terminals at all (`MT-243`). While it does not, the console says nothing of them.
+    pub offered: bool,
 }
 
 /// `PUT /api/v1/tenants/{tenant_id}/terminal-policy` (`MT-162`).

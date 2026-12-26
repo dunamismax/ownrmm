@@ -29,14 +29,14 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33
+                29, 30, 31, 32, 33, 34
             ],
             "update test if a new migration is added"
         );
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=32) stepping forward to 33.
-        for start_version in 0..=32i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=33) stepping forward to 34.
+        for start_version in 0..=33i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();
@@ -173,7 +173,7 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             // Before upgrading, candidate readiness MUST fail cleanly.
             let db = crate::Db::connect(&web_url, 1).await.expect("connect web");
             let before = db.check_candidate_readiness(&keys).await;
-            let pre_err = before.expect_err("candidate readiness must fail on a schema older than 33");
+            let pre_err = before.expect_err("candidate readiness must fail on a schema older than 34");
             assert_eq!(pre_err.kind(), ErrorKind::Invalid, "start_version={start_version}: {pre_err}");
 
             // Migrate forward to current (10), then run again (idempotent no-op).

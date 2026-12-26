@@ -52,6 +52,11 @@ export function formatDateTime(ms: number | null | undefined): string {
 	return new Date(ms).toLocaleString();
 }
 
+/** The time of day alone, for something that happens within the hour. */
+export function formatTime(ms: number): string {
+	return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
 export function formatUtcDate(ms: number | null | undefined): string {
 	if (ms === null || ms === undefined) return '—';
 	const date = new Date(ms);

@@ -140,6 +140,7 @@ async fn world() -> Option<(World, String, Id)> {
     Some((world, cookie, tenant))
 }
 
+#[cfg(not(feature = "dev-terminals"))]
 #[test]
 fn rt_45_the_server_does_not_announce_the_terminal() {
     assert!(!Bounds::default().channel_features.contains(&TERMINAL_FEATURE));

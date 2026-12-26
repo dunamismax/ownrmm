@@ -17,6 +17,7 @@ use std::time::Duration;
 use axum::Extension;
 use axum::extract::{RawPathParams, Request, State};
 use axum::http::Method;
+use axum::http::header::UPGRADE;
 use axum::response::Response;
 use ownrmm_db::{NewTerminal, TerminalEndReason, TerminalEnding};
 use ownrmm_proto::api::{TerminalBytes, TerminalFromBrowser, TerminalShellName, TerminalToBrowser};
@@ -38,7 +39,7 @@ use crate::entropy::new_id;
 use crate::listener::{Connection, Pending, Stream};
 use crate::log::Value as Logged;
 use crate::ratelimit::FrameRateLimiter;
-use crate::respond::Refusal;
+use crate::respond::{self, Refusal};
 use crate::session::{Limits, database_refusal};
 use crate::state::{AppState, Listener, Shared};
 use crate::stream::{HEARS_THE_CLOSE, stream_close, switching_protocols, validate_upgrade_headers};
@@ -109,6 +110,10 @@ async fn try_open(
     let Some(standing) = facts.device else { return Err(Refusal::NotFound) };
     if standing.revoked || standing.agent_removed || facts.signed_script_mode {
         return Err(Refusal::Conflict);
+    }
+    if !request.headers().contains_key(UPGRADE) {
+        // The page asks first, because it cannot read why an upgrade was refused (MT-159, item 1).
+        return Ok(respond::no_content());
     }
     let limits = reading.limits();
     drop(reading);

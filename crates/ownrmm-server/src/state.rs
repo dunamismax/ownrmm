@@ -35,6 +35,7 @@ use ownrmm_proto::patch::PATCH_FEATURE;
 use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::remote_access::REMOTE_ACCESS_FEATURE;
 use ownrmm_proto::sign::PublicKey;
+use ownrmm_proto::terminal::TERMINAL_FEATURE;
 use ownrmm_proto::uninstall::UNINSTALL_FEATURE;
 use ownrmm_proto::update::{DOWNLOAD_MS, UPDATE_FEATURE};
 
@@ -639,6 +640,23 @@ impl Bounds {
     }
 }
 
+/// What this server announces (`PR-122`). The terminals are not in it before `P4.3` opens the door (`RT-45`).
+const CHANNEL_FEATURES: &[&str] = &[
+    START_GRANT_FEATURE,
+    INVENTORY_FEATURE,
+    POLICY_REPORT_FEATURE,
+    EVENT_LOG_FEATURE,
+    UNINSTALL_FEATURE,
+    REMOTE_ACCESS_FEATURE,
+    PATCH_FEATURE,
+    BACKUP_FEATURE,
+    SIGNED_MODE_FEATURE,
+    SIGNED_JOB_FEATURE,
+    INSTALL_FEATURE,
+    #[cfg(feature = "dev-terminals")]
+    TERMINAL_FEATURE,
+];
+
 impl Default for Bounds {
     fn default() -> Self {
         Self {
@@ -696,19 +714,7 @@ impl Default for Bounds {
             policy_set_min_interval: Duration::from_secs(60),
             policy_set_tracker_entries: 65_536,
             trust_list_retry: Duration::from_secs(600),
-            channel_features: &[
-                START_GRANT_FEATURE,
-                INVENTORY_FEATURE,
-                POLICY_REPORT_FEATURE,
-                EVENT_LOG_FEATURE,
-                UNINSTALL_FEATURE,
-                REMOTE_ACCESS_FEATURE,
-                PATCH_FEATURE,
-                BACKUP_FEATURE,
-                SIGNED_MODE_FEATURE,
-                SIGNED_JOB_FEATURE,
-                INSTALL_FEATURE,
-            ],
+            channel_features: CHANNEL_FEATURES,
             agent_upgrades: 4_096,
             operator_upgrades: 32,
             health_timeout: Duration::from_secs(2),
@@ -1069,6 +1075,11 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// Whether this server opens terminals at all (`RT-45`, `MT-243`).
+    pub(crate) fn offers_terminals(&self) -> bool {
+        self.bounds.channel_features.contains(&TERMINAL_FEATURE)
+    }
+
     /// The features that `welcome` lists (`PR-122`): those of the bounds, and `update.v1` if this server can serve releases
     /// (`PR-209`). Listing it offers nothing: that takes a rollout which a person has started (`UP-32`).
     pub(crate) fn channel_features(&self) -> Vec<&'static str> {
@@ -1432,6 +1443,8 @@ mod tests {
                 SIGNED_MODE_FEATURE,
                 SIGNED_JOB_FEATURE,
                 INSTALL_FEATURE,
+                #[cfg(feature = "dev-terminals")]
+                TERMINAL_FEATURE,
             ]
         );
         assert_eq!(bounds.policy_set_min_interval, Duration::from_secs(60));

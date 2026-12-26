@@ -111,6 +111,72 @@ fn mt_160_a_terminal_has_one_opening_and_one_end_in_the_record() {
     });
 }
 
+/// MT-243: the notice stays until the PC has started since. When it started is by its own clock, which may be days wrong.
+#[test]
+fn mt_243_what_a_terminal_left_is_told_until_the_pc_has_started_again() {
+    const DAY: u64 = 86_400_000;
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        must(&mut world.admin, "DELETE FROM app.device_inventory_history; DELETE FROM app.device_inventory_current")
+            .await;
+        let terminal = new_id(1);
+        world.open(&terminal, 1).await;
+        let left = T0 + 1_000_000;
+        assert!(world.end(&terminal, &ending(TerminalEndReason::Exited, left), left).await);
+        let shown = async |world: &World| {
+            let mut tx = world.scope.begin_read(&world.db).await.expect("begin");
+            tx.device_detail(&world.device).await.expect("read").expect("a device").terminal_tree_left_ms
+        };
+        assert_eq!(shown(&world).await, None);
+        let mut tx = world.begin().await;
+        assert!(tx.note_terminal_tree_left(&world.device, &terminal, left).await.expect("noted"));
+        tx.commit().await.expect("committed");
+        assert_eq!(shown(&world).await, Some(left), "nothing is known of its starts");
+
+        // What the PC says of its start, and when the server heard it. Its clock is two days ahead.
+        let device = world.device.clone();
+        let says = async |world: &mut World, generation: u64, boot: u64, received: u64| {
+            let values = format!(
+                "'{tenant}', '{device}', 'os', {generation}, '\\x{generation:064x}',
+                 '{{\"boot_time_ms\":{{\"status\":\"ok\",\"value\":{boot}}}}}',
+                 to_timestamp({received} / 1000.0), 'device_wall_clock', to_timestamp({received} / 1000.0)",
+                tenant = fixture_id(1, 1),
+                device = device.as_str(),
+            );
+            let columns = "(id, tenant_id, device_id, section, generation, section_sha256, payload, collected_at,
+                            time_source, received_at)";
+            let (row, old) =
+                (new_id(100).to_string(), new_id(100 + u32::try_from(generation).expect("small")).to_string());
+            must(
+                &mut world.admin,
+                &format!(
+                    "DELETE FROM app.device_inventory_current;
+                     INSERT INTO app.device_inventory_current {columns} VALUES ('{row}', {values});
+                     INSERT INTO app.device_inventory_history {columns} VALUES ('{old}', {values})"
+                ),
+            )
+            .await;
+        };
+        let ahead = 2 * DAY;
+        says(&mut world, 1, T0 - DAY + ahead, T0).await;
+        assert_eq!(shown(&world).await, Some(left), "its clock is ahead, and it has not started since");
+        // Another report of the same start, a little corrected.
+        says(&mut world, 2, T0 - DAY + ahead + 30_000, left + 60_000).await;
+        assert_eq!(shown(&world).await, Some(left));
+        // It starts half an hour later.
+        says(&mut world, 3, left + 1_800_000 + ahead, left + 1_860_000).await;
+        assert_eq!(shown(&world).await, None);
+        // What it had said before is not kept for ever. The oldest that is left counts then.
+        must(&mut world.admin, "DELETE FROM app.device_inventory_history WHERE generation = 1").await;
+        assert_eq!(shown(&world).await, None);
+        must(&mut world.admin, "DELETE FROM app.device_inventory_history WHERE generation = 2").await;
+        assert_eq!(shown(&world).await, Some(left), "too long is better than not at all");
+        drop(world.admin);
+        world.db.close().await;
+        world.database.destroy().await;
+    });
+}
+
 #[test]
 fn rt_48_every_reason_can_be_stored_and_no_other_word() {
     run(async {

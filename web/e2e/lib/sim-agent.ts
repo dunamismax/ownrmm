@@ -78,6 +78,16 @@ function encodeClientFrame(opcode: number, payload: Buffer): Buffer {
 
 type WsEvent = { kind: 'text'; text: string } | { kind: 'close'; code: number | null };
 
+/** What the simulated shells of a PC have seen. */
+export type ShellDesk = {
+	opened: Array<{ id: string; shell: string }>;
+	typed: string;
+	/** Terminals that the server or a lost connection ended. */
+	closes: number;
+	/** The agent did not see every process end (RT-39, item 4). */
+	leavesTree: boolean;
+};
+
 export class SimulatedAgent {
 	readonly #stack: IsolatedStack;
 	readonly #privateKey: KeyObject;
@@ -371,6 +381,88 @@ export class SimulatedAgent {
 				throw new Error(`Server returned protocol error: ${JSON.stringify(parsed)}`);
 			}
 			if (predicate(parsed)) return parsed;
+		}
+	}
+
+	/**
+	 * Is the shell of every terminal that the server opens (PR-196 to PR-199), until the connection ends. It repeats what is
+	 * typed, answers a few words, and keeps to the windows. It takes every frame, so nothing else can wait for one meanwhile.
+	 */
+	async runShells(desk: ShellDesk): Promise<void> {
+		type Shell = { printed: number; typed: number; line: string; confirmed: number; sent: number };
+		const shells = new Map<string, Shell>();
+		const say = (t: string, members: object) => {
+			this.#seq += 1;
+			this.#sendText(JSON.stringify({ t, seq: this.#seq, ...members }));
+		};
+		const print = (id: string, shell: Shell, text: string) => {
+			const data = Buffer.from(text, 'utf8');
+			say('terminal.output', {
+				terminal_id: id,
+				offset: shell.printed,
+				data: data.toString('base64url'),
+				input_received: shell.typed
+			});
+			shell.printed += data.length;
+		};
+		const end = (id: string, reason: string, exitCode?: number) => {
+			shells.delete(id);
+			say('terminal.closed', {
+				terminal_id: id,
+				reason,
+				exit_code: exitCode,
+				tree_ended: !desk.leavesTree,
+				output_dropped: false
+			});
+		};
+		for (;;) {
+			const event = await this.#nextEvent(24 * 60 * 60 * 1000);
+			if (event.kind === 'close') {
+				desk.closes += shells.size;
+				return;
+			}
+			const frame = JSON.parse(event.text) as Record<string, unknown>;
+			const id = String(frame.terminal_id);
+			if (frame.t === 'terminal.open') {
+				desk.opened.push({ id, shell: String(frame.shell) });
+				const shell = { printed: 0, typed: 0, line: '', confirmed: 0, sent: 0 };
+				shells.set(id, shell);
+				say('terminal.opened', { re: frame.seq, terminal_id: id });
+				print(id, shell, `${this.hostname} ${String(frame.cols)}x${String(frame.rows)}\r\nC:\\>`);
+			}
+			const shell = shells.get(id);
+			if (!shell) continue;
+			if (frame.t === 'terminal.close') {
+				desk.closes += 1;
+				end(id, 'closed');
+			} else if (frame.t === 'terminal.input') {
+				const data = Buffer.from(String(frame.data), 'base64url');
+				if (frame.offset !== shell.typed) throw new Error('a gap in what was typed');
+				shell.typed += data.length;
+				desk.typed += data.toString('utf8');
+				let echo = '';
+				for (const character of data.toString('utf8')) {
+					if (character !== '\r') {
+						shell.line += character;
+						echo += character;
+						continue;
+					}
+					const [word, code] = shell.line.split(' ');
+					shell.line = '';
+					if (word === 'exit') {
+						print(id, shell, `${echo}\r\nbye\r\n`);
+						end(id, 'exited', Number(code ?? 0));
+						break;
+					}
+					if (word === 'flood') {
+						// Inside the windows, and more than a page reads at once.
+						for (let piece = 0; piece < 6; piece += 1) print(id, shell, 'x'.repeat(8_192));
+						continue;
+					}
+					echo += `\r\nyou typed ${word ?? ''}\r\nC:\\>`;
+				}
+				if (shells.has(id)) print(id, shell, echo);
+			}
 		}
 	}
 

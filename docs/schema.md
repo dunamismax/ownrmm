@@ -535,6 +535,7 @@ Forward-only, in `crates/ownrmm-db/migrations/`, embedded in the build and appli
 | `0031_install_jobs.sql` | `P3.2b5` (`MT-195`, `MT-196`): `jobs.kind`, `script` in every row there is, with `jobs.updates` and `jobs.update_results`; `interpreter`, `body`, `body_sha256` and `timeout_s` may be null from now on, and `CHECK`s say that a script has them and an install has none of what a script has; and `devices.agent_installs`, null in every row there is. A server from before it cannot read an install, so it does not go back once there is one |
 | `0032_backup_reports.sql` | Additive (`P4.2a`, `MT-220`): tenant-owned `app.device_backup_reports`, one row for each device, with a composite `NO ACTION` foreign key to `app.devices` and row-level security |
 | `0033_terminals.sql` | Additive (`P4.3c`, `MT-160`, `MT-161`): tenant-owned `app.terminals` with a composite `NO ACTION` foreign key to `app.devices`, `CHECK`s, two partial indexes, RLS and an `UPDATE` for the columns of the end alone; and `app.x_due_lost_terminals`, which reads only |
+| `0034_terminal_tree_left.sql` | Additive (`P4.3`, `MT-243`): the partial index `terminals_tree_left` on `app.terminals (tenant_id, device_id, tree_left_at)` |
 
 The query macros in `ownrmm-db` are checked against this schema at build time. The answers are kept in `.sqlx/`, so a build needs no database; `scripts/sqlx-prepare.sh` rewrites them after a query or a migration changes, and CI runs it with `--check`.
 

@@ -252,6 +252,7 @@ impl Db {
                 )
                 AND to_regclass('app.device_uninstall_requests') IS NOT NULL
                 AND to_regprocedure('app.x_due_lost_terminals(bigint,integer)') IS NOT NULL
+                AND to_regclass('app.terminals_tree_left') IS NOT NULL
                 AND to_regclass('app.device_uninstall_history') IS NOT NULL
                 AND to_regprocedure('app.x_sa_fleet_devices(uuid,boolean,uuid,integer)') IS NOT NULL
                 AND EXISTS (

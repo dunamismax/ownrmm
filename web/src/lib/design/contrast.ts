@@ -72,12 +72,15 @@ const nonText = (foreground: TokenName, ...backgrounds: TokenName[]): Pair[] =>
  */
 export const PAIRS: readonly Pair[] = [
 	...text('ink', 'surface', 'surface-raised', 'surface-sunken', 'accent-soft'),
+	// What is printed in a terminal with a background, or reversed (docs/spec/terminal.md, RT-60).
+	...text('ink', 'ok-soft', 'warn-soft', 'critical-soft'),
+	...text('surface', 'ink'),
 	...text('muted', 'surface', 'surface-raised', 'surface-sunken'),
 	...text('accent', 'surface', 'surface-raised', 'surface-sunken', 'accent-soft'),
 	...text('accent-strong', 'surface', 'surface-raised'),
 	...text('on-accent', 'accent', 'accent-strong'),
-	...text('ok', 'surface', 'surface-raised', 'ok-soft'),
-	...text('warn', 'surface', 'surface-raised', 'warn-soft'),
+	...text('ok', 'surface', 'surface-raised', 'surface-sunken', 'ok-soft'),
+	...text('warn', 'surface', 'surface-raised', 'surface-sunken', 'warn-soft'),
 	...text('critical', 'surface', 'surface-raised', 'surface-sunken', 'critical-soft'),
 	...text('on-critical', 'critical'),
 	...nonText('line-strong', 'surface', 'surface-raised', 'surface-sunken')

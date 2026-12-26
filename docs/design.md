@@ -76,6 +76,10 @@ Every pairing of tokens a component may make, with its contrast ratio as WCAG 2.
 | `ink` on `surface-raised` | 16.33 | 14.97 | 4.5 |
 | `ink` on `surface-sunken` | 15.46 | 17.35 | 4.5 |
 | `ink` on `accent-soft` | 14.54 | 12.33 | 4.5 |
+| `ink` on `ok-soft` | 15.13 | 13.39 | 4.5 |
+| `ink` on `warn-soft` | 15.42 | 13.64 | 4.5 |
+| `ink` on `critical-soft` | 14.64 | 14.79 | 4.5 |
+| `surface` on `ink` | 17.22 | 16.66 | 4.5 |
 | `muted` on `surface` | 7.09 | 10.54 | 4.5 |
 | `muted` on `surface-raised` | 6.72 | 9.47 | 4.5 |
 | `muted` on `surface-sunken` | 6.37 | 10.98 | 4.5 |
@@ -89,9 +93,11 @@ Every pairing of tokens a component may make, with its contrast ratio as WCAG 2.
 | `on-accent` on `accent-strong` | 7.96 | 10.02 | 4.5 |
 | `ok` on `surface` | 6.58 | 9.75 | 4.5 |
 | `ok` on `surface-raised` | 6.24 | 8.77 | 4.5 |
+| `ok` on `surface-sunken` | 5.91 | 10.16 | 4.5 |
 | `ok` on `ok-soft` | 5.78 | 7.84 | 4.5 |
 | `warn` on `surface` | 6.38 | 10.06 | 4.5 |
 | `warn` on `surface-raised` | 6.05 | 9.04 | 4.5 |
+| `warn` on `surface-sunken` | 5.73 | 10.48 | 4.5 |
 | `warn` on `warn-soft` | 5.72 | 8.23 | 4.5 |
 | `critical` on `surface` | 6.53 | 8.24 | 4.5 |
 | `critical` on `surface-raised` | 6.19 | 7.40 | 4.5 |
@@ -140,6 +146,7 @@ Each is a class in `kit.css` and is shown on `/style`.
 | Key-value grid | `kv-grid` on `<dl>` with `kv-item`, `kv-label` (`<dt>`) and `kv-value` (`<dd>`) | Responsive structured metadata layout for device and inventory details |
 | Code block | `code-block` on `<pre>` | Read-only monospace block on `surface-sunken` for script bodies and structured text (`tabindex="0"` when scrollable) |
 | Job output log | `output-log` with `output-stderr` | Scrollable, keyboard-focusable (`tabindex="0"`) monospace plain-text viewer for live and stored script output; stderr carries an explicit text prefix beside `critical` on `surface-sunken` |
+| Terminal | `TerminalView.svelte` (`P4.3`) | The view of one interactive terminal, with styles of its own because nothing else has them: a grid of text in `--font-mono` on `surface-sunken`, in the seven kinds of text and six grounds of [terminal.md](spec/terminal.md), RT-60. It sizes itself to its place and scrolls inside itself. The text field that holds the keyboard shows the focus ring on the whole frame, and itself only while an input method composes |
 
 ## 7. Rules
 

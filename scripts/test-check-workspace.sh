@@ -26,6 +26,8 @@ new_case() {
   mkdir -p "$WORK"
   cp "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/clippy.toml" "$ROOT/rust-toolchain.toml" "$WORK/"
   cp -R "$ROOT/crates" "$WORK/crates"
+  mkdir -p "$WORK/deploy"
+  cp "$ROOT"/deploy/*.sh "$WORK/deploy/"
 }
 
 # Adds one line to a table of a crate's manifest, creating the table if needed.
@@ -271,6 +273,28 @@ new_case
 sed 's/^unsafe_code = "forbid"$/unsafe_code = "deny"/' "$WORK/Cargo.toml" > "$WORK/Cargo.toml.new"
 mv "$WORK/Cargo.toml.new" "$WORK/Cargo.toml"
 expect_fail "the workspace no longer forbidding unsafe" 'must hold unsafe_code = "forbid"'
+
+new_case
+add_dep ownrmm-server '[features]' 'default = ["dev-terminals"]'
+expect_fail "the server opening terminals by default" "its default features turn on dev-terminals"
+
+new_case
+add_dep ownrmm-server '[features]' 'default = ["lab"]'
+add_dep ownrmm-server '[features]' 'lab = ["ownrmm-proto/dev-release-key"]'
+expect_fail "a default feature that turns one on by a way round" "its default features turn on ownrmm-proto/dev-release-key"
+
+new_case
+sed 's/^ownrmm-proto\.workspace = true$/ownrmm-proto = { workspace = true, features = ["dev-release-key"] }/' "$WORK/crates/ownrmm-cli/Cargo.toml" > "$WORK/crates/ownrmm-cli/Cargo.toml.new"
+mv "$WORK/crates/ownrmm-cli/Cargo.toml.new" "$WORK/crates/ownrmm-cli/Cargo.toml"
+expect_fail "a dependency that turns one on" "its dependency on ownrmm-proto turns on dev-release-key"
+
+new_case
+printf '\n[profile.release.package.ownrmm-server]\ndebug-assertions = true\n' >> "$WORK/Cargo.toml"
+expect_fail "a release build with debug assertions" "no profile sets debug-assertions"
+
+new_case
+printf 'cargo build --release -p ownrmm-server --features dev-terminals\n' >> "$WORK/deploy/update.sh"
+expect_fail "a deploy that names a feature" "deploy/ builds what ships"
 
 new_case
 printf 'pub fn peek(p: *const u8) -> u8 {\n    unsafe { *p }\n}\n' >> "$WORK/crates/ownrmm-server/src/main.rs"

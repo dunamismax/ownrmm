@@ -19,7 +19,8 @@
 		PolicySummary,
 		SiteInfo,
 		TagInfo,
-		TenantInfo
+		TenantInfo,
+		TenantTerminalPolicy
 	} from '#lib/api/types.ts';
 	import {
 		ConsoleApiError,
@@ -72,6 +73,7 @@
 	import {
 		canDecideUpdates,
 		canManagePolicies,
+		canOpenTerminal,
 		canPlaceDevice,
 		canRevokeDevice,
 		canRunLibraryScript,
@@ -135,6 +137,7 @@
 	let sites = $state<SiteInfo[]>([]);
 	let device = $state<DeviceInfo | null>(null);
 	let inventory = $state<DeviceInventory | null>(null);
+	let terminalPolicy = $state<TenantTerminalPolicy | null>(null);
 	let loading = $state(false);
 	let errorMessage = $state<string | null>(null);
 	let actionNotice = $state<string | null>(null);
@@ -213,6 +216,24 @@
 			!agentRemoved &&
 			canRunLibraryScript(session, routeTenantId, tenantInfo?.archived ?? false)
 	);
+	/** RT-59, item 1: only where one can open. The page behind the link has the rest of the reasons. */
+	const allowTerminal = $derived(
+		device !== null &&
+			device.revoked_ms === null &&
+			!agentRemoved &&
+			terminalPolicy !== null &&
+			terminalPolicy.offered &&
+			!terminalPolicy.signed_script_mode &&
+			device.capabilities.conpty?.available !== false &&
+			canOpenTerminal(
+				session,
+				routeTenantId,
+				terminalPolicy.technician_terminals,
+				tenantInfo?.archived ?? false
+			)
+	);
+	/** RT-39, item 4, and MT-243: the server gives it until the PC has been restarted. */
+	const terminalLeftMs = $derived(device?.terminal_tree_left_ms ?? null);
 	const showDisabledRunScript = $derived(
 		device !== null &&
 			device.revoked_ms === null &&
@@ -409,13 +430,15 @@
 			errorMessage = null;
 		}
 		try {
-			const [dev, inv, tInfo, sitePage] = await Promise.all([
+			const [dev, inv, tInfo, sitePage, terminals] = await Promise.all([
 				consoleStore.api.getDevice(tenantId, deviceId),
 				consoleStore.api.getDeviceInventory(tenantId, deviceId),
 				consoleStore.api.getTenant(tenantId).catch(() => null),
-				consoleStore.api.listSites(tenantId).catch(() => ({ items: [], next_cursor: null }))
+				consoleStore.api.listSites(tenantId).catch(() => ({ items: [], next_cursor: null })),
+				consoleStore.api.getTerminalPolicy(tenantId).catch(() => null)
 			]);
 			if (seq !== loadSeq || routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
+			terminalPolicy = terminals;
 			device = dev;
 			inventory = inv;
 			if (tInfo) tenantInfo = tInfo;
@@ -783,6 +806,17 @@
 								Run script
 							</button>
 						{/if}
+						{#if allowTerminal}
+							<a
+								href={resolve('/devices/[tenantId]/[deviceId]/terminal', {
+									tenantId: routeTenantId,
+									deviceId: routeDeviceId
+								})}
+								class="button"
+							>
+								Open terminal
+							</a>
+						{/if}
 						<a href="{resolve('/jobs')}?deviceId={encodeURIComponent(device.id)}" class="button">
 							Device jobs
 						</a>
@@ -826,6 +860,14 @@
 				{/if}
 				{#if actionNotice}
 					<div class="notice notice-ok" role="status">{actionNotice}</div>
+				{/if}
+
+				{#if terminalLeftMs !== null}
+					<div class="notice notice-warn" role="status" data-testid="terminal-tree-left">
+						A terminal ended on {formatDateTime(terminalLeftMs)}, and the agent did not see all its
+						processes end. Something that was started in it may still run as <code>SYSTEM</code>.
+						Restarting the PC ends it. Shutting it down and turning it on again may not.
+					</div>
 				{/if}
 
 				{#if agentRemoved}

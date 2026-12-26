@@ -43,6 +43,7 @@ async fn try_show(state: &Shared, granted: Granted, query: Option<&str>) -> Resu
         &TenantTerminalPolicy {
             technician_terminals: policy.technician_terminals,
             signed_script_mode: policy.signed_script_mode,
+            offered: state.offers_terminals(),
         },
     ))
 }
@@ -99,6 +100,10 @@ async fn try_change(state: &Shared, granted: Granted, query: Option<&str>, body:
         .await?;
     Ok(respond::body(
         StatusCode::OK,
-        &TenantTerminalPolicy { technician_terminals, signed_script_mode: stored.signed_script_mode },
+        &TenantTerminalPolicy {
+            technician_terminals,
+            signed_script_mode: stored.signed_script_mode,
+            offered: state.offers_terminals(),
+        },
     ))
 }

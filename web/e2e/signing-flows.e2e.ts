@@ -22,7 +22,13 @@ import type {
 	WithdrawnSignatures
 } from '../src/lib/api/types.ts';
 import { NOTHING_KNOWN } from './lib/rollouts-mock.ts';
-import { NEVER_SAID, NO_CHANGES, NOTHING_TAKEN_BACK, NO_PCS } from './lib/signed-mode.ts';
+import {
+	NEVER_SAID,
+	NO_CHANGES,
+	NO_PCS,
+	NO_TERMINALS,
+	NOTHING_TAKEN_BACK
+} from './lib/signed-mode.ts';
 import { watch, WCAG_TAGS } from './lib/watch.ts';
 
 // Signing on the scripts page (P4.6s, MT-163, MT-164) against made-up answers: who may sign, a list that
@@ -163,6 +169,7 @@ async function mount(
 		fake.signing = { ...fake.signing, key_list: keyList(Date.now() + 180 * DAY, 6) };
 		return json(route, fake.signing);
 	});
+	await page.route(`${BASE}/terminal-policy`, (route) => json(route, NO_TERMINALS));
 	await page.route(`${BASE}/trust-changes`, (route) => json(route, NO_CHANGES));
 	await page.route(`${BASE}/signature-withdrawals`, (route) => json(route, NOTHING_TAKEN_BACK));
 	const prepared = (route: Route, path: string) => {

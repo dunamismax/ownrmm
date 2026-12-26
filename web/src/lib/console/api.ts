@@ -90,6 +90,7 @@ import type {
 	PreviewUpdateDecisionRequest,
 	RenameSiteRequest,
 	RequireSignaturesRequest,
+	SetTerminalPolicyRequest,
 	RuleInfo,
 	RuleInput,
 	RuleRunInfo,
@@ -125,6 +126,7 @@ import type {
 	TenantRemoteAccessPolicyResponse,
 	TenantSignedModeInfo,
 	TenantSigningInfo,
+	TenantTerminalPolicy,
 	TenantSummary,
 	TenantUpdateInfo,
 	TestAlertRouteResponse,
@@ -2248,6 +2250,46 @@ export class ApiClient {
 			method: 'GET',
 			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signed-mode`,
 			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** Who may open terminals in a tenant, and whether this server opens any (MT-162, MT-243). */
+	getTerminalPolicy(tenantId: string, signal?: AbortSignal): Promise<TenantTerminalPolicy> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/terminal-policy`,
+			authenticated: true,
+			tenantScoped: true,
+			signal
+		});
+	}
+
+	/** MT-162: turning it on asks for a fresh proof, and turning it off ends the technicians' terminals there. */
+	setTechnicianTerminals(tenantId: string, allowed: boolean): Promise<TenantTerminalPolicy> {
+		return this.#send({
+			method: 'PUT',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/terminal-policy`,
+			body: { technician_terminals: allowed } satisfies SetTerminalPolicyRequest,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'let technicians open terminals',
+			submissionKey: `terminal-policy:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	/**
+	 * Whether this operator may open a terminal on a device now (RT-59, item 3; MT-159, item 1). A page cannot read why its
+	 * WebSocket was refused, so it asks first, and this is where the fresh proof is asked for. Nothing is opened.
+	 */
+	mayOpenTerminal(tenantId: string, deviceId: string): Promise<void> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/terminal`,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'open a terminal as SYSTEM',
 			tenantScoped: true
 		});
 	}

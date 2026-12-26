@@ -4,11 +4,11 @@ Every npm package the console in [web/](../web/) is built and tested with, at it
 
 OwnRMM is MIT licensed ([LICENSE](../LICENSE)); every package here must be compatible with that.
 
-**The public site in [site/](../site/) is built and tested with exactly these packages, at these versions** (`P0.7`): its `devDependencies` and `pnpm-lock.yaml` are the console's, in files of its own, and CI fails if the two lists differ. Nothing in this ledger reaches a visitor's browser from the site as script, because the site ships none; Tailwind CSS generates its stylesheet at build time.
+**The public site in [site/](../site/) is built and tested with exactly these packages, at these versions** (`P0.7`): its `devDependencies` and `pnpm-lock.yaml` are the console's, in files of its own, and CI fails if the two lists differ. `@xterm/headless` is the console's alone: it is a `dependency` there, and the site has none. Nothing in this ledger reaches a visitor's browser from the site as script, because the site ships none; Tailwind CSS generates its stylesheet at build time.
 
-## Named in `web/package.json` (`devDependencies`)
+## Named in `web/package.json` (`dependencies` and `devDependencies`)
 
-There are no `dependencies`: nothing runs on Node in production, and what reaches the browser is compiled into static files at build time. All 22 were at the latest release on 2026-12-21 except `typescript`: `7.1.2` is out, and `typescript-eslint` `8.76.0` accepts only versions below `6.1.0`. Licenses read with `pnpm licenses list` on 2026-12-21.
+Nothing runs on Node in production, and what reaches the browser is compiled into static files at build time. The one `dependency` is a library that the page itself uses: `@xterm/headless` `6.0.0`, the latest release on 2026-12-26 (`P4.3`). It reads the output of a terminal; [terminal.md](../docs/spec/terminal.md), RT-60, says why this package and not `@xterm/xterm`. Its package holds no license file: its `package.json` and the head of its program name MIT, as the `LICENSE` of the project does. All 22 `devDependencies` were at the latest release on 2026-12-21 except `typescript`: `7.1.2` is out, and `typescript-eslint` `8.76.0` accepts only versions below `6.1.0`. Licenses read with `pnpm licenses list` on 2026-12-21.
 
 | Package | Pinned version | License | Shipped to the browser |
 | --- | --- | --- | --- |
@@ -20,6 +20,7 @@ There are no `dependencies`: nothing runs on Node in production, and what reache
 | `@sveltejs/vite-plugin-svelte` | `7.3.3` | MIT | No |
 | `@tailwindcss/vite` | `4.3.5` | MIT | No |
 | `@types/node` | `26.6.12` | MIT | No |
+| `@xterm/headless` | `6.0.0` | MIT | Yes (the page of a terminal) |
 | `eslint` | `10.17.0` | MIT | No |
 | `eslint-config-prettier` | `10.2.0` | MIT | No |
 | `eslint-plugin-svelte` | `3.24.1` | MIT | No |
@@ -39,7 +40,7 @@ There are no `dependencies`: nothing runs on Node in production, and what reache
 
 ## Shipped to the browser
 
-The built console contains code from three of the packages above and from one package they import. All four are MIT. The list was read from the bundle's source maps (`pnpm exec vite build --sourcemap`, then the `sources` of each `.map` file) on 2026-12-21:
+The built console contains code from four of the packages above and from one package they import. All five are MIT. The list was read from the bundle's source maps (`pnpm exec vite build --sourcemap`, then the `sources` of each `.map` file) on 2026-12-21:
 
 | Package | Version | License | What is shipped |
 | --- | --- | --- | --- |
@@ -47,19 +48,19 @@ The built console contains code from three of the packages above and from one pa
 | `@sveltejs/kit` | `3.5.3` | MIT | The client router and start-up code |
 | `tailwindcss` | `4.3.5` | MIT | The generated stylesheet, including its base styles |
 | `devalue` | `6.0.4` | MIT | The serialiser SvelteKit's client runtime imports |
+| `@xterm/headless` | `6.0.0` | MIT | The emulator that reads a terminal's output, in a file that only the page of a terminal loads (`P4.3`, 2026-12-26) |
 
 Check this table against the bundle whenever a package is added that the browser imports (`P6.2` re-checks it against what ships).
 
 ## Everything installed
 
-The full tree behind those 22 packages: every package pnpm installed, with the versions present and the license each declares. Generated on 2026-12-21 on macOS arm64 from `web/pnpm-lock.yaml`, with the command below; the rows for platform-specific binaries (`*-darwin-arm64`) differ by machine, and the lockfile names the variant for every platform.
+The full tree behind those 23 packages: every package pnpm installed, with the versions present and the license each declares. Generated on 2026-12-21 on macOS arm64 from `web/pnpm-lock.yaml`, with the command below; the rows for platform-specific binaries (`*-darwin-arm64`) differ by machine, and the lockfile names the variant for every platform.
 
 ```sh
 cd web && pnpm licenses list --json
 ```
 
-By license: MIT 149, Apache-2.0 21, BSD-2-Clause 8, ISC 7, MPL-2.0 4, BlueOak-1.0.0 3, BSD-3-Clause 2. Total: 194 packages.
-. Total: 188 packages.
+By license: MIT 150, Apache-2.0 21, BSD-2-Clause 8, ISC 7, MPL-2.0 4, BlueOak-1.0.0 3, BSD-3-Clause 2. Total: 195 packages under 186 names, because some are there in two versions (counted again on 2026-12-26, with `@xterm/headless`; the table agrees with the command, row for row).
 
 | Package | Version | License |
 | --- | --- | --- |
@@ -120,6 +121,7 @@ By license: MIT 149, Apache-2.0 21, BSD-2-Clause 8, ISC 7, MPL-2.0 4, BlueOak-1.
 | `@typescript-eslint/visitor-keys` | `8.76.0` | MIT |
 | `@vitest/mocker` | `5.1.2` | MIT |
 | `@vitest/spy` | `5.1.2` | MIT |
+| `@xterm/headless` | `6.0.0` | MIT |
 | `acorn` | `8.19.2` | MIT |
 | `acorn-jsx` | `5.3.2` | MIT |
 | `ajv` | `6.15.0` | MIT |

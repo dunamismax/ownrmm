@@ -162,6 +162,7 @@ pub(crate) fn device_info(detail: DeviceDetail) -> Result<DeviceInfo, Refusal> {
         last_seen_ms: detail.summary.last_seen_ms,
         revoked_ms: detail.summary.revoked_ms,
         agent_removed_ms: detail.summary.agent_removed_ms,
+        terminal_tree_left_ms: detail.terminal_tree_left_ms,
         enrollment_token_id: detail.enrollment_token,
         capabilities,
         reported_policy_sha256,
@@ -537,6 +538,7 @@ mod tests {
             last_protocol_version: Some(1),
             agent_removal: None,
             pending_uninstall_request: None,
+            terminal_tree_left_ms: None,
         }
     }
 

@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (the page of `P4.3`)
+
+**2026-12-26 · Tracks D, S · Closed `P4.3c · Enforce the session lease`.** Nobody can open a terminal before `P4.3` brings the page.
+
+- A terminal is a shell as `SYSTEM`, so the ways in which authority can end were written as a table first, and each has a test. A sign-out, a changed factor, a lost role, a disabled operator, a revoked device, an archived tenant, signed-script mode, a stop of the server: each ends it before the change is answered. Technicians cannot open one unless their tenant says so, and turning that on asks for a fresh proof.
+- **The readings found a fault older than this step.** A server that did not hold the lock of the active one could take the epoch, and every device then looked offline to the other. The epoch now belongs to that lock. **After the lock's connection breaks, devices can look offline for about a second,** until the server has the lock and a new epoch. No alert comes from that.
+- They also found that a slow browser could be shown output after a sign-out, once the shell had exited. It is held back now. Nobody has read the last corrections again.
+- **Not proven:** a server process that is really killed, a run of the restore, any of it on a lab PC, and a slow browser on a real network. `P4.3` can do these.
+- Gate on a Mac, on a copy of `b6e0389` with only this step's files: 2,378 Rust tests passed, 0 failed; `ownrmm-proto` with all features, clippy, the Windows check, the workspace rules and the stored queries pass; `web/`: check, lint, 240 tests, build and 124 tests in Chromium. The fuzzer did not run, because no decoder that it covers changed. Migration `0033`, no question. `Deploy:` the server with its next one; an older server can follow it. **Next:** `P4.3`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (deployed `48ccb83`)
 
 **2026-12-26 · Tracks A, P · Closed `P4.2a · Read backup results`,** after a run with a real Duplicati 2.4.1.2, which the owner allowed. `P4.2` is ready.

@@ -322,6 +322,36 @@ export function canRunLibraryScript(
 	return role === 'super_admin' || role === 'tenant_admin' || role === 'technician';
 }
 
+/**
+ * MT-68, MT-162: administrators, and a technician where the tenant allows it. The server asks for a fresh proof each time
+ * (D-14).
+ */
+export function canOpenTerminal(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	technicianTerminals: boolean,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return (
+		role === 'super_admin' ||
+		role === 'tenant_admin' ||
+		(role === 'technician' && technicianTerminals)
+	);
+}
+
+/** MT-162: whether technicians may open terminals is a setting of the tenant. */
+export function canSetTerminalPolicy(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin';
+}
+
 /** MT-71: ad-hoc runs and unapproved library versions are admin-only (with step-up). */
 export function canRunUnapprovedOrAdHoc(
 	session: SessionInfo | null,

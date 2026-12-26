@@ -125,6 +125,8 @@ export type IsolatedStack = {
 	 * database's administrator: the server has no such route, and its clock stays the real one.
 	 */
 	makeScheduleDue: (ruleId: string) => void;
+	/** Kills the server's process without a word, as a crash does, and starts it again on the same database and ports. */
+	crash: () => Promise<void>;
 	stop: () => Promise<void>;
 };
 
@@ -329,11 +331,13 @@ export async function startIsolatedStack(
 			throw new Error('ownrmm-cli bootstrap did not print credentials');
 		}
 
-		const server = spawn(serverProgram, ['serve'], {
-			cwd: ROOT,
-			env: cleanEnv(settings),
-			stdio: ['ignore', 'ignore', 'ignore']
-		});
+		const serve = () =>
+			spawn(serverProgram, ['serve'], {
+				cwd: ROOT,
+				env: cleanEnv(settings),
+				stdio: ['ignore', 'ignore', 'ignore']
+			});
+		let server = serve();
 		undo.push(
 			() =>
 				new Promise<void>((stopped) => {
@@ -383,6 +387,15 @@ export async function startIsolatedStack(
 				);
 				if (moved.status !== 0 || moved.stdout.trim() !== ruleId) {
 					throw new Error(`could not make the schedule due: ${moved.stderr}`);
+				}
+			},
+			crash: async () => {
+				const killed = new Promise((gone) => server.once('exit', gone));
+				server.kill('SIGKILL');
+				await killed;
+				server = serve();
+				if (!(await waitHealthy(operatorPort, operatorSecret))) {
+					throw new Error('ownrmm-server did not come back after it was killed');
 				}
 			},
 			stop: cleanup

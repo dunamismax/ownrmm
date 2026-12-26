@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id, d.site_id, d.hostname, d.os_family, d.os_version, d.arch, d.agent_version,\n                      d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS \"connected!\",\n                      (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS \"enrolled_ms!\",\n                      (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                      (extract(epoch FROM d.revoked_at) * 1000)::bigint AS \"revoked_ms?\",\n                      (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS \"agent_removed_ms?\",\n                      d.enrollment_token_id,\n                      d.capabilities::text AS \"capabilities_json!\",\n                      d.reported_policy_sha256,\n                      d.last_protocol_version\n               FROM app.devices AS d\n               CROSS JOIN app.platform_state AS s\n               WHERE d.tenant_id = $1 AND d.id = $2",
+  "query": "SELECT d.id, d.site_id, d.hostname, d.os_family, d.os_version, d.arch, d.agent_version,\n                      d.ring, (d.connected AND d.presence_epoch = s.presence_epoch) AS \"connected!\",\n                      (extract(epoch FROM d.enrolled_at) * 1000)::bigint AS \"enrolled_ms!\",\n                      (extract(epoch FROM d.last_seen_at) * 1000)::bigint AS \"last_seen_ms?\",\n                      (extract(epoch FROM d.revoked_at) * 1000)::bigint AS \"revoked_ms?\",\n                      (extract(epoch FROM d.agent_removed_at) * 1000)::bigint AS \"agent_removed_ms?\",\n                      d.enrollment_token_id,\n                      d.capabilities::text AS \"capabilities_json!\",\n                      d.reported_policy_sha256,\n                      d.last_protocol_version,\n                      CASE WHEN then_.boot IS NULL OR now_.boot IS NULL OR now_.boot <= then_.boot + 600000\n                           THEN (extract(epoch FROM t.left_at) * 1000)::bigint\n                      END AS \"terminal_tree_left_ms?\"\n               FROM app.devices AS d\n               CROSS JOIN app.platform_state AS s\n               LEFT JOIN LATERAL (\n                   SELECT max(tree_left_at) AS left_at FROM app.terminals\n                   WHERE tenant_id = d.tenant_id AND device_id = d.id AND tree_left_at IS NOT NULL\n               ) AS t ON true\n               -- When the PC had started, by its own clock, as the server knew it then: the oldest it still knows if that is gone.\n               LEFT JOIN LATERAL (\n                   SELECT (payload #>> '{boot_time_ms,value}')::bigint AS boot FROM app.device_inventory_history\n                   WHERE tenant_id = d.tenant_id AND device_id = d.id AND section = 'os' AND t.left_at IS NOT NULL\n                   ORDER BY received_at <= t.left_at DESC,\n                            CASE WHEN received_at <= t.left_at THEN generation END DESC, generation ASC\n                   LIMIT 1\n               ) AS then_ ON true\n               LEFT JOIN LATERAL (\n                   SELECT (payload #>> '{boot_time_ms,value}')::bigint AS boot FROM app.device_inventory_current\n                   WHERE tenant_id = d.tenant_id AND device_id = d.id AND section = 'os' AND t.left_at IS NOT NULL\n               ) AS now_ ON true\n               WHERE d.tenant_id = $1 AND d.id = $2",
   "describe": {
     "columns": [
       {
@@ -159,6 +159,12 @@
             "name": "last_protocol_version"
           }
         }
+      },
+      {
+        "ordinal": 17,
+        "name": "terminal_tree_left_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -184,8 +190,9 @@
       true,
       null,
       true,
-      true
+      true,
+      null
     ]
   },
-  "hash": "0ed6f1fd87b77e712070d11af7de38bef80cc06bee220533bdca69214afecf47"
+  "hash": "0cc1880e738785776c063da9409741ddf56361cded01c004b3eff64c8edc46f9"
 }

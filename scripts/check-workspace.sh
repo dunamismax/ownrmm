@@ -184,6 +184,39 @@ for manifest in crates/*/Cargo.toml; do
     --depth 1
 done
 
+# A `dev-` feature opens something that a build which ships keeps shut: a key
+# whose seed is public, a CA of one's own, the terminals before their step. It
+# is named on the command line of a test or a lab build and nowhere else. The
+# server also refuses to compile with dev-terminals in a release build, which
+# holds only while a release build has no debug assertions.
+echo "Checking that nothing turns a dev- feature on by itself..."
+features="$(cargo metadata --locked --no-deps --format-version 1 | jq -r '
+  .packages[]
+  | .name as $crate
+  | .features as $features
+  | ( { seen: [], next: ["default"] }
+      | until(.next == [];
+          (.seen + .next | unique) as $seen
+          | { seen: $seen, next: ([.next[] | $features[.] // [] | .[]] | unique | . - $seen) })
+      | .seen[] | select(test("(^|[/?])dev-")) | "\($crate): its default features turn on \(.)" ),
+    ( .dependencies[] | .name as $on | .features[] | select(startswith("dev-"))
+      | "\($crate): its dependency on \($on) turns on \(.)" )
+')" || fail "could not read the features of the workspace"
+[[ -z "$features" ]] || fail "a dev- feature is on by itself (AGENTS.md section 3): $features"
+# Prints the lines of the files that match. A file that cannot be read fails.
+matching_lines() {
+  local pattern="$1" status=0
+  shift
+  grep -nHE -e "$pattern" "$@" || status=$?
+  [[ "$status" -le 1 ]] || fail "could not search $*"
+}
+settings=(Cargo.toml)
+if [[ -f .cargo/config.toml ]]; then settings+=(.cargo/config.toml); fi
+found="$(matching_lines 'debug[-_]assertions|DEBUG_ASSERTIONS' "${settings[@]}")"
+[[ -z "$found" ]] || fail "no profile sets debug-assertions: a release build must refuse the dev- features that look at them: $found"
+found="$(matching_lines '--(all-)?features|cargo.*[[:space:]]-F|DEBUG_ASSERTIONS' deploy/*.sh)"
+[[ -z "$found" ]] || fail "deploy/ builds what ships, with no feature named (AGENTS.md section 10): $found"
+
 echo "Checking the lint tables..."
 [[ "$(toml_table Cargo.toml workspace.lints.rust | grep -c '^unsafe_code = "forbid"$')" == "1" ]] \
   || fail "Cargo.toml: [workspace.lints.rust] must hold unsafe_code = \"forbid\""

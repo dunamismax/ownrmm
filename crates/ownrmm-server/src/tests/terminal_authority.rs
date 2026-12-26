@@ -375,6 +375,28 @@ fn rt_43_a_terminal_from_the_page_to_the_shell_and_back() {
         }
         let actions: Vec<_> = stage.entries(&terminal).await.into_iter().map(|entry| entry.0).collect();
         assert_eq!(actions, ["terminal.open", "terminal.close", "terminal.tree_left"]);
+        // The page of the device shows it (MT-243), the latest one, and no other device's page does.
+        let (other, _) = enroll_device(&stage.world, &stage.cookie, &stage.tenant, "Site 2", 0x7e).await;
+        let left_on = async |stage: &Stage, device: &Id| {
+            let path = format!("/api/v1/tenants/{}/devices/{device}", stage.tenant);
+            let shown = stage.world.call("GET", &path, Some(&stage.cookie), None).await;
+            let shown: Json = serde_json::from_slice(&shown.body).expect("JSON");
+            shown.get("terminal_tree_left_ms").expect("a member").as_u64()
+        };
+        let first = left_on(&stage, &stage.device).await.expect("a time");
+        assert!((stage.world.now_ms() - 60_000..=stage.world.now_ms()).contains(&first), "{first}");
+        assert_eq!(left_on(&stage, &other).await, None);
+        stage.world.wall().advance_ms(5_000);
+        let (mut page, terminal) = stage.opens(&cookie).await;
+        stage.is_open(&mut page, &terminal, 0).await;
+        stage.pc.closes(&terminal, TerminalEnd::Exited, false).await;
+        page.hears_to_the_end().await;
+        let end = tokio::time::Instant::now() + PATIENCE;
+        while left_on(&stage, &stage.device).await.is_none_or(|left| left <= first) {
+            assert!(tokio::time::Instant::now() < end, "the later one is not shown");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(left_on(&stage, &other).await, None);
         stage.over().await;
     });
 }
@@ -1887,6 +1909,7 @@ fn mt_241_a_server_that_gets_its_fence_back_begins_a_new_epoch() {
 }
 
 /// RT-45: the door is shut until `P4.3`, for everybody, and an attempt leaves nothing behind.
+#[cfg(not(feature = "dev-terminals"))]
 #[test]
 fn rt_45_no_terminal_opens_with_the_bounds_that_ship() {
     assert!(!Bounds::default().channel_features.contains(&TERMINAL_FEATURE));
@@ -1894,6 +1917,9 @@ fn rt_45_no_terminal_opens_with_the_bounds_that_ship() {
         let before = stage.world.tenant_audit(&stage.tenant, &stage.admin).await.len();
         let refused = vec![json!({ "type": "refused", "reason": "agent_outdated" })];
         assert_eq!(stage.asks(&stage.cookie).await.hears_to_the_end().await, (refused, Some(1000)));
+        let policy = format!("/api/v1/tenants/{}/terminal-policy", stage.tenant);
+        let shown = stage.world.call("GET", &policy, Some(&stage.cookie), None).await;
+        assert!(shown.text().contains(r#""offered":false"#), "{}", shown.text());
         assert_eq!(stage.world.tenant_audit(&stage.tenant, &stage.admin).await.len(), before);
         stage.over().await;
     });
@@ -1907,7 +1933,7 @@ fn mt_162_turning_technicians_terminals_on_asks_for_proof_and_is_recorded() {
         let (_, technician) = stage.member("tess", Role::Technician).await;
         let (_, admin) = stage.member("dana", Role::TenantAdmin).await;
         let shown = stage.world.call("GET", &path, Some(&technician), None).await;
-        assert_eq!(shown.text(), r#"{"technician_terminals":false,"signed_script_mode":false}"#);
+        assert_eq!(shown.text(), r#"{"technician_terminals":false,"signed_script_mode":false,"offered":true}"#);
         let (on, off) = (json!({ "technician_terminals": true }), json!({ "technician_terminals": false }));
         assert_eq!(stage.call("PUT", &path, &technician, &on).await, 403);
         for broken in [json!({}), json!({ "technician_terminals": 1 }), json!({ "technician_terminals": true, "x": 1 })]

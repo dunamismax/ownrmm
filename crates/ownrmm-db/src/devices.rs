@@ -183,6 +183,8 @@ pub struct DeviceDetail {
     pub agent_removal: Option<DeviceUninstallRecord>,
     /// Pending operator remote uninstall request, if one is currently open (`MT-139.2`).
     pub pending_uninstall_request: Option<DeviceUninstallRequestInfo>,
+    /// When the agent last did not see every process of a terminal end (`RT-39`, item 4).
+    pub terminal_tree_left_ms: Option<u64>,
 }
 
 /// Why a known device's handshake failed (PR-127, PR-161, MT-106).
@@ -440,6 +442,9 @@ impl TenantTx {
 
     /// Full metadata for one device of this tenant (`GET .../devices/{device_id}`, MT-102).
     ///
+    /// `terminal_tree_left_ms` is there until the PC says that it has started since (MT-243). Both of its starts are by its own
+    /// clock. The ten minutes are for one that corrects its clock a little.
+    ///
     /// # Errors
     ///
     /// A database error.
@@ -454,9 +459,28 @@ impl TenantTx {
                       d.enrollment_token_id,
                       d.capabilities::text AS "capabilities_json!",
                       d.reported_policy_sha256,
-                      d.last_protocol_version
+                      d.last_protocol_version,
+                      CASE WHEN then_.boot IS NULL OR now_.boot IS NULL OR now_.boot <= then_.boot + 600000
+                           THEN (extract(epoch FROM t.left_at) * 1000)::bigint
+                      END AS "terminal_tree_left_ms?"
                FROM app.devices AS d
                CROSS JOIN app.platform_state AS s
+               LEFT JOIN LATERAL (
+                   SELECT max(tree_left_at) AS left_at FROM app.terminals
+                   WHERE tenant_id = d.tenant_id AND device_id = d.id AND tree_left_at IS NOT NULL
+               ) AS t ON true
+               -- When the PC had started, by its own clock, as the server knew it then: the oldest it still knows if that is gone.
+               LEFT JOIN LATERAL (
+                   SELECT (payload #>> '{boot_time_ms,value}')::bigint AS boot FROM app.device_inventory_history
+                   WHERE tenant_id = d.tenant_id AND device_id = d.id AND section = 'os' AND t.left_at IS NOT NULL
+                   ORDER BY received_at <= t.left_at DESC,
+                            CASE WHEN received_at <= t.left_at THEN generation END DESC, generation ASC
+                   LIMIT 1
+               ) AS then_ ON true
+               LEFT JOIN LATERAL (
+                   SELECT (payload #>> '{boot_time_ms,value}')::bigint AS boot FROM app.device_inventory_current
+                   WHERE tenant_id = d.tenant_id AND device_id = d.id AND section = 'os' AND t.left_at IS NOT NULL
+               ) AS now_ ON true
                WHERE d.tenant_id = $1 AND d.id = $2"#,
             self.tenant,
             convert::uuid(id)?,
@@ -496,6 +520,7 @@ impl TenantTx {
             last_protocol_version,
             agent_removal,
             pending_uninstall_request,
+            terminal_tree_left_ms: row.terminal_tree_left_ms.map(convert::unsigned).transpose()?,
         }))
     }
 
