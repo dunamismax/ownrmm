@@ -15,6 +15,17 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P3.4` corrected on 2026-12-25
+
+`P3.4` rested only when neither the journal nor the spool could be written. The coordinating session suspected, from reading alone, that the journal alone is enough to go wrong, and a test over each file and each end showed that and more.
+
+- With only the journal full, the server got the result again as fast as it answered, as before `P3.4`. A job that had finished was then told as `expired` as well, and a cancelled one as `failed_to_start`, because the journal still said that it ran or waited.
+- How a job ended is decided once now and stays so (PR-231, item 7). The journal is tried again every 30 seconds, also without a connection. The server is told until it has the result, and again only if it asks.
+- A script's output stays in the agent until the spool has room for it. The spool had thrown it away when it could not take the result.
+- Evidence: `pr_81_a_job_whose_end_cannot_be_written_is_told_once_and_ends_when_the_disk_has_room` has 24 cases: the journal, the spool or both; a job that expires, is cancelled, cannot start or has run; a script and an install. 12 of the 18 that existed before the correction failed. `pr_85_…`, `pr_148_…` and `si_86_…` have the output, a server that asks again, and the ledger.
+- Evidence: 11 faults made on purpose: a test fails for nine, one makes a test run for ever, and one is stopped by a second check of the same thing. Gate on a Mac with PostgreSQL 18, on `05fe502`: 2,164 workspace tests passed, 0 failed, 13 ignored; clippy, the Windows clippy check and the workspace rules pass.
+- **Not proven:** a full disk on real Windows. No independent reader has read it. An agent that restarts before the journal could be written can still tell a second end, which the server does not take (PR-139).
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.6s3`)
 
 **2026-12-25 · Track W · Closed `P4.5d3 · Show a rollout in the console`.** Nothing can be rolled out yet, because no server holds a release key before `P4.5`, and the page says so.

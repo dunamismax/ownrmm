@@ -390,30 +390,35 @@ fn si_86_one_start_is_counted_once_however_it_ends() {
 
 #[test]
 fn si_86_an_end_that_is_tried_again_and_again_is_one_run() {
-    // Two runs a day. The first job never begins, and its end cannot be written for ten minutes.
-    let mut machine = Machine::in_mode();
-    let rule = Rule::new(&machine, alert(300, 2));
-    machine.core.lock().expect("the server").auto_answer_start_requests = false;
-    machine.session(vec![rule.job(1, &machine)]);
-    assert_eq!(machine.state(1), Some(AgentJobState::Accepted));
-    for path in ["journal.cache", "results.spool"] {
-        machine.driver.storage.inject_fault(FaultRule::persistent(path, WriteFault::SyncFile(StorageError::NoSpace)));
+    for full in [&["journal.cache"][..], &["results.spool"], &["journal.cache", "results.spool"]] {
+        // Two runs a day. The first job never begins, and its end cannot be written for ten minutes.
+        let mut machine = Machine::in_mode();
+        let rule = Rule::new(&machine, alert(300, 2));
+        machine.core.lock().expect("the server").auto_answer_start_requests = false;
+        machine.session(vec![rule.job(1, &machine)]);
+        assert_eq!(machine.state(1), Some(AgentJobState::Accepted));
+        for path in full {
+            machine
+                .driver
+                .storage
+                .inject_fault(FaultRule::persistent(*path, WriteFault::SyncFile(StorageError::NoSpace)));
+        }
+        machine.session(vec![ServerFrame::JobCancel(JobRef { job_id: job(1) })]);
+        for _ in 0..10 {
+            machine.driver.clock.advance_both_ms(MINUTE);
+            machine.session(Vec::new());
+        }
+        // The ledger had the run the first time, and gets no second line for the job.
+        let record = Trust::read(machine.driver.storage(), &TrustText::Absent, 0).record().expect("a record").clone();
+        assert_eq!((record.rules(), record.taken_back()), (1, (0, Vec::new())));
+        machine.driver.storage.clear_faults();
+        machine.driver.clock.advance_both_ms(5 * MINUTE);
+        let mut core = machine.core.lock().expect("the server");
+        core.auto_answer_start_requests = true;
+        drop(core);
+        machine.session(vec![rule.job(2, &machine)]);
+        assert_eq!((machine.acks(2), machine.ended(2)), (vec![accepted(2)], FINISHED));
     }
-    machine.session(vec![ServerFrame::JobCancel(JobRef { job_id: job(1) })]);
-    for _ in 0..10 {
-        machine.driver.clock.advance_both_ms(MINUTE);
-        machine.session(Vec::new());
-    }
-    // The ledger had the run the first time, and gets no second line for the job.
-    let record = Trust::read(machine.driver.storage(), &TrustText::Absent, 0).record().expect("a record").clone();
-    assert_eq!((record.rules(), record.taken_back()), (1, (0, Vec::new())));
-    machine.driver.storage.clear_faults();
-    machine.driver.clock.advance_both_ms(5 * MINUTE);
-    let mut core = machine.core.lock().expect("the server");
-    core.auto_answer_start_requests = true;
-    drop(core);
-    machine.session(vec![rule.job(2, &machine)]);
-    assert_eq!((machine.acks(2), machine.ended(2)), (vec![accepted(2)], FINISHED));
 }
 
 #[test]

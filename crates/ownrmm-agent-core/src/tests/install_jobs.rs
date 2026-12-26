@@ -9,7 +9,7 @@ use ownrmm_proto::channel::{AgentFrame, ErrorFrame, ServerFrame};
 use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::install::{INSTALL_FEATURE, INSTALL_LIFE_MS, InstallEnd, InstallOffer};
 use ownrmm_proto::job::{
-    AckReason, AgentJobState, JobAck, JobOffer, JobRef, JobResult, Reminder, StartGrant, StartNonce,
+    AckReason, AgentJobState, JobAck, JobOffer, JobRef, JobResult, Reminder, StartGrant, StartNonce, Stream,
 };
 use ownrmm_proto::patch::{PATCH_FEATURE, UpdateIdentity};
 use ownrmm_proto::policy::{
@@ -24,10 +24,10 @@ use super::patch_work::{boot, downloaded, tenant_decides, who};
 use super::signed_jobs::{DEVICE, HOUR as SERVER_HOUR, Machine, job, unsigned};
 use crate::agent::{AgentLoop, AgentLoopConfig, JobOfferHandler};
 use crate::journal::{JOURNAL_PATH, job_dir_path, job_install_path};
-use crate::os::{AgentDriver, Storage, StorageError};
+use crate::os::{AgentDriver, LogEvent, ProcessExit, Storage, StorageError};
 use crate::patch::*;
-use crate::sim::{FaultRule, ScriptedRecv, SimulatedPatchBackend, WriteFault};
-use crate::store::RESULTS_SPOOL_PATH;
+use crate::sim::{FaultRule, ScriptedRecv, SimulatedPatchBackend, SimulatedProcessPlan, WriteFault};
+use crate::store::{RESULTS_SPOOL_PATH, SpooledOutputChunk};
 use crate::trust::LocalTrustAction;
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -592,7 +592,7 @@ fn pr_153_a_grant_that_is_too_old_once_the_journal_is_written_starts_nothing() {
 }
 
 #[test]
-fn pr_232_an_end_that_cannot_be_written_is_told_later_and_never_as_if_nothing_had_begun() {
+fn pr_232_an_end_that_cannot_be_written_is_told_with_its_answers_and_never_as_if_nothing_had_begun() {
     let mut pc = Pc::new(&[1]);
     pc.windows.0.lock().expect("machine").work_hangs = true;
     let frame = pc.asks(1, &[who(1, 1)]);
@@ -607,7 +607,7 @@ fn pr_232_an_end_that_cannot_be_written_is_told_later_and_never_as_if_nothing_ha
     // Its time passes as well.
     pc.machine.driver.clock.advance_both_ms(5 * HOUR);
     pc.session(Vec::new());
-    assert_eq!(pc.result(1), None);
+    assert_eq!(pc.told(1), finished(&["began"]), "the server hears it all the same");
     pc.machine.driver.storage.clear_faults();
     pc.session(Vec::new());
     assert_eq!((pc.told(1), pc.installs().len()), (finished(&["began"]), 1));
@@ -665,35 +665,164 @@ fn pr_232_the_longest_result_arrives_whole_and_has_its_room_before_the_request_i
 }
 
 #[test]
-fn pr_81_a_job_that_never_began_and_whose_end_cannot_be_written_rests_between_two_tries() {
-    for is_install in [true, false] {
-        let mut pc = Pc::new(&[1]);
-        pc.machine.core.lock().expect("the server").auto_answer_start_requests = false;
-        let now = pc.machine.wall();
-        let script = unsigned(make_offer(job(1), now, now + 4 * SERVER_HOUR));
-        let frame = if is_install { pc.asks(1, &[who(1, 1)]) } else { script };
-        pc.machine.session(vec![frame]);
-        assert_eq!(pc.machine.state(1), Some(AgentJobState::Accepted));
+fn pr_85_the_output_of_a_script_is_kept_until_the_spool_has_room_for_its_end() {
+    let mut pc = Pc::new(&[]);
+    pc.machine.driver.processes.clear_plans();
+    pc.machine.driver.processes.push_plan(SimulatedProcessPlan::Run {
+        output: vec![SpooledOutputChunk { stream: Stream::Stdout, data: b"done".to_vec() }],
+        exit_after_ms: Some(1),
+        exit: ProcessExit::Exited(0),
+    });
+    // The journal and the spool are full from the moment in which it runs, and no answer of the server arrives.
+    let storage = pc.machine.driver.storage.clone();
+    pc.machine.driver.processes.on_spawn_once(move |_| {
         for path in [JOURNAL_PATH, RESULTS_SPOOL_PATH] {
-            let full = WriteFault::CreateTemp(StorageError::NoSpace);
-            pc.machine.driver.storage.inject_fault(FaultRule::persistent(path, full));
+            storage.inject_fault(FaultRule::persistent(path, WriteFault::CreateTemp(StorageError::NoSpace)));
         }
-        pc.machine.driver.clock.advance_both_ms(5 * HOUR);
-        let results =
-            |pc: &Pc| pc.machine.core.lock().expect("the server").jobs.get(&job(1)).expect("a job").results.clone();
-        // 90 seconds with a full disk. The server takes every result, up to 50.
-        pc.machine.core.lock().expect("the server").result_acks_left = Some(50);
-        pc.session(Vec::new());
-        let told = results(&pc);
-        assert!((1..=4).contains(&told.len()), "install {is_install}: {} results in 90 seconds", told.len());
-        assert!(told.iter().all(|result| result.state == AgentJobState::Expired));
-        // There is room again: it ends for good, and nothing more is said of it.
-        pc.machine.driver.storage.clear_faults();
-        pc.session(Vec::new());
-        assert_eq!(pc.machine.agent.store().journal().active_count(), 0, "install {is_install}");
-        let told = results(&pc).len();
-        pc.session(Vec::new());
-        assert_eq!(results(&pc).len(), told, "install {is_install}");
-        assert_eq!((pc.installs(), pc.machine.spawned()), (Vec::new(), 0));
+    });
+    pc.machine.core.lock().expect("the server").auto_ack_results = false;
+    let now = pc.machine.wall();
+    pc.session(vec![unsigned(make_offer(job(1), now, now + 4 * SERVER_HOUR))]);
+    let seen = |pc: &Pc| {
+        let core = pc.machine.core.lock().expect("the server");
+        let job = core.jobs.get(&job(1)).expect("a job");
+        (job.results.iter().map(|result| result.state).collect::<Vec<_>>(), job.output_bytes.clone())
+    };
+    assert_eq!(seen(&pc).0, [AgentJobState::Finished]);
+    // There is room again. The spool has the end now, and what the script wrote.
+    pc.machine.driver.storage.clear_faults();
+    pc.session(Vec::new());
+    let store = pc.machine.agent.store();
+    let output = store.read_spooled_output(pc.machine.driver.storage(), &job(1)).expect("its output");
+    assert_eq!(output.iter().flat_map(|chunk| chunk.data.clone()).collect::<Vec<_>>(), b"done");
+    // And then the server answers.
+    pc.machine.core.lock().expect("the server").auto_ack_results = true;
+    pc.session(Vec::new());
+    // Without an answer it was told on each connection, and once more when it came into the spool.
+    assert_eq!(seen(&pc), (vec![AgentJobState::Finished; 4], b"done".to_vec()));
+    assert_eq!((pc.machine.agent.store().journal().active_count(), pc.machine.agent.store().spool_len()), (0, 0));
+}
+
+#[test]
+fn pr_148_a_server_that_has_forgotten_an_end_hears_it_again_while_the_journal_cannot_be_written() {
+    let mut pc = Pc::new(&[1]);
+    pc.windows.0.lock().expect("machine").work_hangs = true;
+    let frame = pc.asks(1, &[who(1, 1)]);
+    pc.session(vec![frame.clone()]);
+    pc.machine
+        .driver
+        .storage
+        .inject_fault(FaultRule::persistent(JOURNAL_PATH, WriteFault::CreateTemp(StorageError::NoSpace)));
+    pc.windows.end_work();
+    pc.session(Vec::new());
+    assert_eq!(pc.told(1), finished(&["began"]));
+    // It was restored from a backup, and asks. Or it lies, and offers the job as if it were new.
+    let reminder = Reminder { job_id: job(1), expires_ms: pc.machine.wall() + SERVER_HOUR, received: 0 };
+    for frame in [ServerFrame::JobOffer(JobOffer::Reminder(reminder)), frame] {
+        pc.session(vec![frame]);
+        let duplicate = JobAck::Duplicate { job_id: job(1), state: AgentJobState::Finished };
+        assert_eq!(pc.machine.acks(1), [duplicate]);
+        assert_eq!(pc.machine.core.lock().expect("the server").jobs[&job(1)].results.len(), 1);
     }
+    assert_eq!(pc.installs().len(), 1, "TM-15");
+}
+
+/// How a job comes to its end while a file cannot be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// It waited until its time was over.
+    Expires,
+    /// It waited, and an operator took it back.
+    IsCancelled,
+    /// It waited, and what it needs has gone from the disk.
+    CannotStart,
+    /// It had begun, and comes to an end by itself.
+    Finishes,
+}
+
+#[test]
+fn pr_81_a_job_whose_end_cannot_be_written_is_told_once_and_ends_when_the_disk_has_room() {
+    let (journal, spool): (&[&str], &[&str]) = (&[JOURNAL_PATH], &[RESULTS_SPOOL_PATH]);
+    for full in [journal, spool, &[JOURNAL_PATH, RESULTS_SPOOL_PATH]] {
+        for end in [End::Expires, End::IsCancelled, End::CannotStart, End::Finishes] {
+            for is_install in [true, false] {
+                let case = format!("{full:?} {end:?} install {is_install}");
+                ends_on_a_full_disk(full, end, is_install, &case);
+            }
+        }
+    }
+}
+
+fn ends_on_a_full_disk(full: &[&str], end: End, is_install: bool, case: &str) {
+    let mut pc = Pc::new(&[1]);
+    pc.windows.0.lock().expect("machine").work_hangs = true;
+    pc.machine.driver.processes.clear_plans();
+    pc.machine.driver.processes.push_plan(SimulatedProcessPlan::Run {
+        output: vec![SpooledOutputChunk { stream: Stream::Stdout, data: b"done".to_vec() }],
+        exit_after_ms: Some(HOUR / 2),
+        exit: ProcessExit::Exited(0),
+    });
+    let has_begun = end == End::Finishes;
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = has_begun;
+    let now = pc.machine.wall();
+    let offer = make_offer(job(1), now, now + 4 * SERVER_HOUR);
+    let script = unsigned(ownrmm_proto::job::FullOffer { timeout_s: 3_600, ..offer });
+    let frame = if is_install { pc.asks(1, &[who(1, 1)]) } else { script };
+    pc.session(vec![frame]);
+    let before = if has_begun { AgentJobState::Running } else { AgentJobState::Accepted };
+    assert_eq!(pc.machine.state(1), Some(before), "{case}");
+    for path in full {
+        let no_room = WriteFault::CreateTemp(StorageError::NoSpace);
+        pc.machine.driver.storage.inject_fault(FaultRule::persistent(*path, no_room));
+    }
+    let mut frames = Vec::new();
+    match end {
+        End::Expires => pc.machine.driver.clock.advance_both_ms(5 * HOUR),
+        End::IsCancelled => frames.push(ServerFrame::JobCancel(JobRef { job_id: job(1) })),
+        End::CannotStart => {
+            pc.machine.driver.storage.remove_dir(&job_dir_path(&job(1))).expect("removed");
+            pc.machine.driver.clock.advance_both_ms(60_000);
+        }
+        End::Finishes => {
+            pc.windows.end_work();
+            pc.machine.driver.clock.advance_both_ms(HOUR / 2);
+        }
+    }
+    let told = |pc: &Pc| {
+        let core = pc.machine.core.lock().expect("the server");
+        core.jobs.get(&job(1)).expect("a job").results.iter().map(|result| result.state).collect::<Vec<_>>()
+    };
+    // The server takes every result, up to 50. Two connections of 90 seconds, and its time passes between them.
+    pc.machine.core.lock().expect("the server").result_acks_left = Some(50);
+    pc.session(frames);
+    pc.machine.driver.clock.advance_both_ms(5 * HOUR);
+    // Nobody can give it another end now.
+    pc.session(vec![ServerFrame::JobCancel(JobRef { job_id: job(1) })]);
+    let expected = match end {
+        End::Expires => AgentJobState::Expired,
+        End::IsCancelled => AgentJobState::Cancelled,
+        End::CannotStart => AgentJobState::FailedToStart,
+        End::Finishes => AgentJobState::Finished,
+    };
+    assert_eq!(told(&pc), [expected], "{case}: told once, and as it was");
+    // It rests between two tries: once when it ends, and then every 30 seconds of the three minutes.
+    let events = pc.machine.driver.log.events();
+    let is_failure = |event: &&LogEvent| matches!(event, LogEvent::StoreFailure { area: "journal", .. });
+    let failures = events.iter().filter(is_failure).count();
+    assert!(failures <= 9, "{case}: {failures} tries");
+    assert_eq!(failures > 0, full.contains(&JOURNAL_PATH), "{case}");
+    // There is room again.
+    pc.machine.driver.storage.clear_faults();
+    pc.session(Vec::new());
+    assert_eq!(pc.machine.agent.store().journal().active_count(), 0, "{case}: it is over in the journal too");
+    assert_eq!(pc.machine.agent.store().spool_len(), 0, "{case}: and leaves nothing behind");
+    pc.session(Vec::new());
+    assert_eq!(told(&pc), [expected], "{case}: nothing more is said of it");
+    let begun = usize::from(has_begun);
+    let (installs, processes) = if is_install { (begun, 0) } else { (0, begun) };
+    assert_eq!((pc.installs().len(), pc.machine.spawned()), (installs, processes as u64), "{case}");
+    // The agent starts anew, and still knows what is over.
+    let mut pc = pc.restarted(true);
+    pc.session(Vec::new());
+    assert_eq!(told(&pc), [expected], "{case}: also not after a restart");
 }

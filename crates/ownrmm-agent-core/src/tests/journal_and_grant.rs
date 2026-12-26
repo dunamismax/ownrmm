@@ -113,7 +113,7 @@ pub(super) struct ServerJobState {
     cancel_recorded: bool,
     expired_recorded: bool,
     ended: bool,
-    output_bytes: Vec<u8>,
+    pub(super) output_bytes: Vec<u8>,
     pub(super) results: Vec<JobResult>,
     pub(super) acks: Vec<JobAck>,
     pub(super) start_requests: Vec<(u64, StartNonce)>,
