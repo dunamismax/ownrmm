@@ -620,6 +620,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Track D · Count output chunks by UTC month in the retention test (`P1.4b`).**
+
+- The test places the 90-day and 60-day chunks from one timestamp. It checks separate UTC months, a shared month and a retained pair that crosses into the next month.
+- Evidence: At `28ad161` the old expectation failed for noon UTC on December 30, 2026. PostgreSQL 18.7 counted six October chunks and three eligible to stay. All five retention tests passed after the correction.
+- Remaining: Check CI. This changes only the tests. Q-249 and `P6.2` stay open and feature work stays paused.
+
 **2026-12-26 · Track O · Include TM-60 in both review plans (`P6.2`, `P15.4`).**
 
 - The 1.0 and 2.0 plans now include the protection floor in every range that covers the whole control table.
@@ -631,9 +637,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - After the first partition roll the active worker checks each tenant's retention, including archived tenants. It yields between full batches of 10,000 chunks and checks again every 15 minutes.
 - Evidence: Startup and periodic tests failed on `451f6a8`. On PostgreSQL 18.7 all 14 focused checks passed, including a backlog over 10,000 chunks, locked rows, a failed purge, shutdown, late results and restore.
 - Remaining: HTTP and stream reads can still return expired bytes while cleanup waits (Q-249). Check CI and deploy separately. Feature work stays paused and `P6.2` remains open.
-
-**2026-12-26 · Track S · Read the device summary on one snapshot (`P4.1a`).**
-
-- The device view now uses the same snapshot for the operator's role and the device details.
-- Evidence: On PostgreSQL 18.7 the new test failed before the change and passed after it. It checks a role change in both directions. The existing test of all four roles also passed.
-- Remaining: Check CI on this change. The server awaits deployment. This was an internal review (Q-139). `P6.2` remains open and feature work stays paused.

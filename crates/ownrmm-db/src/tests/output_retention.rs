@@ -308,6 +308,82 @@ fn mt_84_job_output_partitions_roll_respecting_max_tenant_retention() {
     });
 }
 
+fn fixture_times(at: &str) -> [String; 3] {
+    let cutoff = format!("'{at}'::timestamptz - interval '2160 hours'");
+    let kept = format!("{cutoff} + interval '60 seconds'");
+    let sixty = format!("'{at}'::timestamptz - interval '1440 hours'");
+    [cutoff, kept, sixty]
+}
+
+/// Expected rows before and after purge in the UTC month containing the 90-day cutoff.
+fn boundary_rows(boundary: &str, retained: &str, sixty: &str) -> (i64, i64) {
+    // A and B each lose one chunk at the cutoff and keep one 60 seconds later, possibly next month.
+    let kept = if boundary == retained { 2 } else { 0 };
+    // In a 31-day month, both 60-day chunks can also be here. Only A keeps its chunk.
+    let sixty_here = i64::from(boundary == sixty);
+    (2 + kept + 2 * sixty_here, kept + sixty_here)
+}
+
+#[test]
+fn mt_84_mt_111_boundary_month_counts_include_every_fixture_age() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        super::seed_tenant(&mut admin, 3).await;
+        must(
+            &mut admin,
+            &format!(
+                "UPDATE app.tenant_settings SET output_retention_days = 30 WHERE tenant_id = '{}'",
+                fixture_id(3, 1)
+            ),
+        )
+        .await;
+        for (at, expected) in
+            [("2026-12-26 12:00:00Z", (4, 2)), ("2027-01-29 23:59:30Z", (2, 0)), ("2026-12-30 12:00:00Z", (6, 3))]
+        {
+            let mut tx = admin.begin().await.expect("calendar case");
+            let [cutoff, kept, sixty] = fixture_times(at);
+            let boundary = ensure_partition_for_ts(&mut tx, database.name(), &cutoff).await;
+            let retained = ensure_partition_for_ts(&mut tx, database.name(), &kept).await;
+            let sixty_partition = ensure_partition_for_ts(&mut tx, database.name(), &sixty).await;
+            for (n, offset, ts) in
+                [(1, 10, &cutoff), (2, 10, &cutoff), (1, 11, &kept), (2, 11, &kept), (1, 12, &sixty), (3, 12, &sixty)]
+            {
+                insert_output_chunk(
+                    &mut tx,
+                    &SeedChunk {
+                        id: new_id(9000 + u32::from(n) * 100 + offset),
+                        tenant: &id(&fixture_id(n, 1)),
+                        job: &id(&fixture_id(n, 0x0b)),
+                        offset_bytes: u64::from(offset),
+                        stream: "stdout",
+                        data: b"x",
+                        received_at_expr: ts,
+                    },
+                )
+                .await;
+            }
+            // Exclude the seed rows at offset zero. The real purge always uses database time,
+            // so count eligible survivors at the fixed instant without changing that clock.
+            let rows = format!(
+                "SELECT count(*) FROM app.{boundary} o JOIN app.tenant_settings ts
+                 ON ts.tenant_id = o.tenant_id WHERE o.offset_bytes > 0"
+            );
+            let before = count(&mut tx, &rows).await;
+            let survivors = count(
+                &mut tx,
+                &format!(
+                    "{rows} AND o.received_at > '{at}'::timestamptz - ts.output_retention_days * interval '24 hours'"
+                ),
+            )
+            .await;
+            tx.rollback().await.expect("rollback calendar case");
+            assert_eq!((before, survivors), expected, "{at}");
+            assert_eq!(boundary_rows(&boundary, &retained, &sixty_partition), (before, survivors), "{at}");
+        }
+        database.destroy().await;
+    });
+}
+
 #[test]
 fn mt_97_mt_111_purge_active_and_archived_tenants_preserves_hashes_and_audit_chains() {
     run(async {
@@ -342,40 +418,17 @@ fn mt_97_mt_111_purge_active_and_archived_tenants_preserves_hashes_and_audit_cha
         )
         .await;
 
-        // Establish exact partitions:
-        // 1. Whole expired month (5 months ago): dropped in O(1) by roll_partitions.
+        // Whole expired month (5 months ago): dropped in O(1) by roll_partitions.
         let expired_partition = ensure_job_output_partition(&mut admin, &db_name, 5).await;
-        // 2. Oldest remaining partition straddling the exact 90-day (2,160-hour) boundary.
-        let boundary_partition = ensure_partition_for_ts(&mut admin, &db_name, "now() - interval '2160 hours'").await;
-        // Also ensure the month after boundary_partition (in case now() is within 60s of UTC month end) and 60d ago.
-        let _after_boundary =
-            ensure_partition_for_ts(&mut admin, &db_name, "now() - interval '2160 hours' + interval '60 seconds'")
-                .await;
-        let _sixty_days_partition =
-            ensure_partition_for_ts(&mut admin, &db_name, "now() - interval '1440 hours'").await;
-
-        // Capture a single reference timestamp so all boundary calculations share one instant and format in UTC.
-        let boundary_row = sqlx::query(
-            "SELECT to_char(date_trunc('month', (now() - interval '2160 hours') AT TIME ZONE 'UTC'),
-                            'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    to_char(date_trunc('month', (now() - interval '2160 hours') AT TIME ZONE 'UTC') + interval '1 month',
-                            'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'),
-                    to_char((now() - interval '2160 hours') AT TIME ZONE 'UTC',
-                            'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
-        )
-        .fetch_one(&mut admin)
-        .await
-        .expect("boundary snapshot");
-        let boundary_start: String = boundary_row.get(0);
-        let boundary_end: String = boundary_row.get(1);
-        let cutoff_iso: String = boundary_row.get(2);
-        // Check whether cutoff + 60s stays inside the same boundary partition (true except in the last 60s of a UTC month).
-        let retained_in_same_partition = count(
-            &mut admin,
-            &format!("SELECT CASE WHEN ('{cutoff_iso}'::timestamptz + interval '60 seconds') < '{boundary_end}'::timestamptz THEN 1::bigint ELSE 0::bigint END"),
-        )
-        .await
-            == 1;
+        // Use one instant for both partition selection and inserts, even across a UTC month change.
+        let at =
+            text(&mut admin, "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')").await;
+        let [expired_boundary_expr, retained_boundary_expr, sixty_days_expr] = fixture_times(&at);
+        let boundary_partition = ensure_partition_for_ts(&mut admin, &db_name, &expired_boundary_expr).await;
+        let retained_partition = ensure_partition_for_ts(&mut admin, &db_name, &retained_boundary_expr).await;
+        let sixty_days_partition = ensure_partition_for_ts(&mut admin, &db_name, &sixty_days_expr).await;
+        let (expected_before, expected_after) =
+            boundary_rows(&boundary_partition, &retained_partition, &sixty_days_partition);
 
         // Jobs for Active Tenant A:
         let job_a_old_part = new_id(1001);
@@ -420,8 +473,6 @@ fn mt_97_mt_111_purge_active_and_archived_tenants_preserves_hashes_and_audit_cha
 
         // Insert output chunks:
         let old_ts = "date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '5 months' + interval '10 days'";
-        let expired_boundary_expr = format!("greatest('{boundary_start}'::timestamptz, '{cutoff_iso}'::timestamptz)");
-        let retained_boundary_expr = format!("'{cutoff_iso}'::timestamptz + interval '60 seconds'");
 
         for chunk in [
             SeedChunk {
@@ -458,7 +509,7 @@ fn mt_97_mt_111_purge_active_and_archived_tenants_preserves_hashes_and_audit_cha
                 offset_bytes: 0,
                 stream: "stdout",
                 data: b"sixty-days-a",
-                received_at_expr: "now() - interval '1440 hours'",
+                received_at_expr: &sixty_days_expr,
             },
             SeedChunk {
                 id: new_id(5005),
@@ -512,7 +563,7 @@ fn mt_97_mt_111_purge_active_and_archived_tenants_preserves_hashes_and_audit_cha
                 offset_bytes: 0,
                 stream: "stdout",
                 data: b"sixty-days-c-expired",
-                received_at_expr: "now() - interval '1440 hours'",
+                received_at_expr: &sixty_days_expr,
             },
             SeedChunk {
                 id: new_id(7002),
@@ -527,12 +578,8 @@ fn mt_97_mt_111_purge_active_and_archived_tenants_preserves_hashes_and_audit_cha
             insert_output_chunk(&mut admin, &chunk).await;
         }
 
-        // Confirm the expired boundary rows really live inside `boundary_partition` (the oldest remaining partition).
-        let boundary_rows_before = count(&mut admin, &format!("SELECT count(*) FROM app.{boundary_partition}")).await;
-        assert!(boundary_rows_before >= 2, "boundary partition {boundary_partition} must hold the expired rows");
-        if retained_in_same_partition {
-            assert_eq!(boundary_rows_before, 4, "all four boundary rows sit inside {boundary_partition}");
-        }
+        let boundary_count = format!("SELECT count(*) FROM app.{boundary_partition}");
+        assert_eq!(count(&mut admin, &boundary_count).await, expected_before, "{boundary_partition} before purge");
 
         // Snapshot audit chains BEFORE purge.
         let reports_before =
@@ -585,14 +632,7 @@ fn mt_97_mt_111_purge_active_and_archived_tenants_preserves_hashes_and_audit_cha
             "second purge pass must delete 0 rows"
         );
 
-        // Verify inside `boundary_partition` directly: expired rows are gone, retained rows stay!
-        if retained_in_same_partition {
-            assert_eq!(
-                count(&mut admin, &format!("SELECT count(*) FROM app.{boundary_partition}")).await,
-                2,
-                "inside oldest remaining partition {boundary_partition}, exactly the 2 unexpired rows remain"
-            );
-        }
+        assert_eq!(count(&mut admin, &boundary_count).await, expected_after, "{boundary_partition} after purge");
 
         // Verify through the real public TenantScope API:
         // Active Tenant A:

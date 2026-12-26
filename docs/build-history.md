@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.1a`)
+
+**2026-12-26 · Track S · Read the device summary on one snapshot (`P4.1a`).**
+
+- The device view now uses the same snapshot for the operator's role and the device details.
+- Evidence: On PostgreSQL 18.7 the new test failed before the change and passed after it. It checks a role change in both directions. The existing test of all four roles also passed.
+- Remaining: Check CI on this change. The server awaits deployment. This was an internal review (Q-139). `P6.2` remains open and feature work stays paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.5`, Q-248)
 
 **2026-12-26 · Track O · Match a connectivity rollback to a rollout (`P4.5`, Q-248).**
