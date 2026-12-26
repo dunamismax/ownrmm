@@ -120,6 +120,7 @@ expect_jobs "the terminal spec, whose tables two crates and the console compare 
 expect_jobs "the generated API types, which api.rs embeds" "true true false true false" web/src/lib/api/types.ts
 expect_jobs "the console's header list, which headers.rs embeds" "true true false true false" web/scripts/lib/security-headers.js
 expect_jobs "a spec no Rust code embeds is still prose" "$nothing" docs/spec/protocol.md
+expect_jobs "the ledger that the build of the console compares with its bundle" "false false false true false" licenses/web-packages.md
 # A document a web test reads: web/src/lib/design/tokens.spec.ts compares the
 # design document's tables with the console's tokens, so the web gate answers
 # for it. The scan of the Rust sources does not see a file a web test opens.

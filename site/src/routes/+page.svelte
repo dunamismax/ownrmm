@@ -463,4 +463,7 @@
 <footer class="wrap">
 	<a href="#top">OwnRMM ↑</a>
 	<p>This site uses no JavaScript, cookies or analytics. All assets load from this origin.</p>
+	<!-- A file that the build writes, and not a page. -->
+	<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+	<p><a href="/third-party-notices.txt" rel="external">Licenses of the software in this site</a></p>
 </footer>

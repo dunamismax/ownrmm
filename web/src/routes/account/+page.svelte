@@ -590,6 +590,16 @@
 				</form>
 			</section>
 		{/if}
+
+		<section class="panel section-grid" aria-labelledby="notices-heading">
+			<h2 id="notices-heading">About this console</h2>
+			<p>
+				OwnRMM is free software under the MIT License. The console contains software of others, and
+				<!-- A file beside the pages, and none of the console's own routes. -->
+				<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
+				<a href="/third-party-notices.txt" rel="external">their licenses are here</a>.
+			</p>
+		</section>
 	</ConsoleShell>
 {:else if consoleStore.status === 'loading'}
 	<main class="loading-page" data-ready={ready}>

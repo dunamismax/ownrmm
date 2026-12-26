@@ -148,6 +148,17 @@ for (const colorScheme of ['light', 'dark'] as const) {
 	});
 }
 
+test('the licenses of what the site contains are one link away', async ({ page, request }) => {
+	await page.goto('/');
+	const link = page.getByRole('link', { name: 'Licenses of the software in this site' });
+	const reply = await request.get((await link.getAttribute('href'))!);
+	expect(reply.status()).toBe(200);
+	expect(reply.headers()['content-type']).toBe('text/plain; charset=utf-8');
+	expect(await reply.text()).toMatch(
+		/tailwindcss \d+\.\d+\.\d+ \(MIT\)[^]+Permission is hereby granted/
+	);
+});
+
 test('every response carries the security headers, and a path with no file is a 404', async ({
 	request
 }) => {

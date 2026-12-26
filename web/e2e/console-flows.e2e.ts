@@ -180,6 +180,13 @@ test.describe('role-gated controls (MT-5, MT-48, MT-64, OA-76)', () => {
 			await expect(page.getByRole('heading', { name: 'Account security' })).toBeVisible();
 			await expect(page.getByText('Desk key')).toBeVisible();
 			await expectAccessible(page);
+			// The licenses of what the console contains are one link away.
+			const notices = page.getByRole('link', { name: 'their licenses are here' });
+			const text = await page.request.get((await notices.getAttribute('href'))!);
+			expect(text.headers()['content-type']).toBe('text/plain; charset=utf-8');
+			expect(await text.text()).toMatch(
+				/svelte \d+\.\d+\.\d+ \(MIT\)[^]+Permission is hereby granted/
+			);
 
 			await page.goto('/audit', { waitUntil: 'networkidle' });
 			await expect(page.getByRole('heading', { name: 'Platform audit entries' })).toBeVisible();

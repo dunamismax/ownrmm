@@ -55,6 +55,7 @@ classify() {
     docs/spec/multi-tenancy.md) echo "rust server" ;;                # crates/ownrmm-server/src/authz.rs
     docs/spec/terminal.md) echo "rust server web" ;;                 # tests of ownrmm-db, ownrmm-server and the console
     docs/spec/remote-access-catalog.md) echo "rust server agent" ;;  # crates/ownrmm-policy/src/remote_access.rs
+    licenses/web-packages.md) echo web ;;                            # web/scripts/third-party-notices.js
     docs/deploying.md) echo rust ;;                                  # crates/ownrmm-proto/src/manifest.rs
     web/src/lib/api/types.ts) echo "rust server web" ;;              # crates/ownrmm-proto/src/api.rs
     web/scripts/lib/security-headers.js) echo "rust server web" ;;   # crates/ownrmm-server/src/headers.rs

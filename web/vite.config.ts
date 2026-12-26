@@ -42,6 +42,8 @@ export default defineConfig({
 			)
 		}
 	},
+	// Which packages the browser gets, with their licenses. scripts/third-party-notices.js makes one text of it.
+	build: { license: { fileName: 'licenses.json' } },
 	test: {
 		include: ['src/**/*.spec.ts', 'scripts/**/*.spec.ts']
 	}

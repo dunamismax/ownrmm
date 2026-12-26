@@ -50,7 +50,7 @@ The built console contains code from four of the packages above and from one pac
 | `devalue` | `6.0.4` | MIT | The serialiser SvelteKit's client runtime imports |
 | `@xterm/headless` | `6.0.0` | MIT | The emulator that reads a terminal's output, in a file that only the page of a terminal loads (`P4.3`, 2026-12-26) |
 
-Check this table against the bundle whenever a package is added that the browser imports (`P6.2` re-checks it against what ships).
+The build compares this table with the bundle and fails if they differ (`web/scripts/third-party-notices.js`). It also writes `third-party-notices.txt`, with the license text of each, because MIT asks that the text goes with every copy and a browser that opens the console gets one. The page **Account** links to it. `@xterm/headless` has no license file in its package; the text is the one of `@xterm/xterm` `6.0.0`, which is the same project and version (`web/scripts/lib/license-texts/`). The public site contains only the base styles of `tailwindcss`, and has such a file and a link of its own.
 
 ## Everything installed
 
