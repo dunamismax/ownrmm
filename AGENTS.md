@@ -232,6 +232,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for area-specific pitfa
 - **`cargo metadata` without `--all-features`** omits optional crates; check licenses with `--all-features`, check compiled trees with `cargo tree`.
 - **Feature-gated deprecations under `-D warnings`:** use `#[cfg_attr(feature = "...", expect(deprecated, reason = "..."))]`.
 - **`target/` is kept under 30 GB on the owner's Mac:** `launchd` runs `scripts/trim-target.pl` every half hour (`com.ownrmm.trim-target`, log in `~/Library/Logs/`), and it deletes our own crates' oldest builds while nothing is building. Builds there keep no object files (`.cargo/config.toml`). An environment that sets `RUSTFLAGS` turns that off, and the folder then grows by gigabytes a day. Delete a build folder of your own outside the repo when you are done with it.
+- **Two copies of the repository never share one `CARGO_TARGET_DIR`** (`P3.2b5`). Cargo goes by file times, `git archive` gives every file the time of its commit, and a test program of the other copy can run in place of yours.
 - **Mac build times use `sccache`** and are never cold-build baselines; CI has no `sccache`.
 - **Removing a feature in `Cargo.toml` can change `Cargo.lock`:** update both and verify with `cargo metadata --locked` (`P1.5a`).
 

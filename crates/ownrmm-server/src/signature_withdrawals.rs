@@ -5,6 +5,7 @@
 //! nobody from another one that has the same statements.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use axum::Extension;
 use axum::body::Body;
@@ -16,26 +17,27 @@ use ownrmm_db::{
     SIGNATURE_WITHDRAWALS_PER_TENANT, StoredStatement, TenantTx, withdrawal_ends_ms,
 };
 use ownrmm_proto::api::{
-    JOB_REQUEST_BYTES, RuleWithdrawalInfo, RuleWithdrawalOutcome, ScriptLibrary, SignatureWithdrawalInfo,
-    SignatureWithdrawalsPage, SignedStatementsDownload, WithdrawSignaturesRequest, WithdrawalPendingPc,
-    WithdrawnSignatures,
+    EmptyRequest, JOB_REQUEST_BYTES, RuleWithdrawalInfo, RuleWithdrawalOutcome, SMALL_REQUEST_BYTES, ScriptLibrary,
+    SignatureWithdrawalInfo, SignatureWithdrawalsPage, SignedStatementsDownload, WithdrawSignaturesRequest,
+    WithdrawalPendingPc, WithdrawnSignatures,
 };
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::channel::ServerFrame;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::intent::{
     CALLED_BYTES, KeyList, OfferedStatement, SIGNED_OFFER_BYTES, SIGNER_CLOCK_MS, STATEMENTS, STATEMENTS_FILE_BYTES,
-    StatementsFile, TakenBack, Withdrawal, WithdrawalsFile,
+    SendWithdrawals, SigningCode, StatementsFile, TakenBack, Withdrawal, WithdrawalsFile,
 };
 use ownrmm_proto::job::{JobOffer, JobRef, Reminder};
 use ownrmm_proto::json::{self, Value};
 
-use crate::access::{Change, Granted};
+use crate::access::{Change, Cleared, Granted};
 use crate::authz::Facts;
-use crate::entropy::new_id;
+use crate::client::ClientKey;
+use crate::entropy::{new_id, random_bytes};
 use crate::respond::{self, Refusal, SigningProblem};
 use crate::session::database_refusal;
-use crate::signing::stored_list;
+use crate::signing::{NewEntry, Registry, Running, keep, limited, stored_list};
 use crate::state::{AppState, Listener, Shared};
 
 /// The entries of one page (`MT-177`, item 5).
@@ -174,17 +176,104 @@ async fn try_store(state: &Shared, granted: Granted, query: Option<&str>, body: 
     let cleared = granted.confirm(Facts::none())?;
     no_query(query)?;
     let request: WithdrawSignaturesRequest = respond::read_json(body, JOB_REQUEST_BYTES).await?;
+    store_file(state, &cleared, &request.file, None).await
+}
+
+/// The codes that the console shows for the tool (`MT-210`). What each stands for is the request that asked for it, and
+/// that is judged again when the code is used.
+pub(crate) type Codes = Registry<Cleared, ()>;
+
+/// `POST /api/v1/tenants/{tenant_id}/signature-withdrawals/code`: a code with which the signing tool hands in what this
+/// operator takes back (`MT-210`).
+pub async fn make_code(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    request: Request,
+) -> Response {
+    let query = request.uri().query().map(str::to_owned);
+    answer(try_make_code(&state.0, granted, query.as_deref(), request.into_body()).await)
+}
+
+async fn try_make_code(state: &Shared, granted: Granted, query: Option<&str>, body: Body) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    no_query(query)?;
+    let _: EmptyRequest = respond::read_json(body, SMALL_REQUEST_BYTES).await?;
+    let scope = cleared.scope()?;
+    if scope.is_read_only() {
+        return Err(Refusal::Conflict);
+    }
+    let new = NewEntry {
+        id: new_id().map_err(|_| Refusal::Internal)?,
+        operator: cleared.operator().id.clone(),
+        tenant: scope.tenant().clone(),
+        code: SigningCode::from_random(random_bytes().map_err(|_| Refusal::Internal)?),
+        devices: 0,
+        prepared: cleared,
+    };
+    keep(state, &state.withdrawal_codes, new, state.wall.now_ms())
+}
+
+/// `POST /api/v1/signing/withdraw`: the upload of [`store`], from the signing tool, in the name of whoever asked for its
+/// code (`MT-211`).
+pub async fn store_by_code(
+    State(state): State<AppState>,
+    Extension(client): Extension<ClientKey>,
+    request: Request,
+) -> Response {
+    answer(try_store_by_code(&state.0, client, request.into_body()).await)
+}
+
+async fn try_store_by_code(state: &Shared, client: ClientKey, body: Body) -> Result<Response, Refusal> {
+    limited(state, client)?;
+    let request: SendWithdrawals = respond::read_json(body, JOB_REQUEST_BYTES).await?;
+    let code = SigningCode::parse(&request.code.0).map_err(|_| Refusal::NotFound)?.sha256();
+    let codes = &state.withdrawal_codes;
+    let (found, in_use) = codes.claim(&code, state.clock.monotonic_ms()).ok_or(Refusal::NotFound)?;
+    let by_code = ByCode { id: found.id, ends_ms: found.ends_ms, in_use };
+    store_file(state, &found.prepared, &request.file, Some(by_code)).await
+}
+
+/// The code that a file came with.
+struct ByCode {
+    id: Id,
+    ends_ms: u64,
+    /// The code is in use until this is dropped. It goes with the commit, which goes on when the tool has hung up.
+    in_use: Running<Cleared, ()>,
+}
+
+/// Every way in which a code's operator can have lost the right to it is the answer for a code that nobody knows
+/// (`MT-211`, item 2).
+const fn code_is_over(refusal: Refusal) -> Refusal {
+    match refusal {
+        Refusal::Unauthenticated | Refusal::PermissionDenied | Refusal::StepUpRequired | Refusal::Conflict => {
+            Refusal::NotFound
+        }
+        other => other,
+    }
+}
+
+/// Stores a file of withdrawals, whoever brings it. `cleared` is judged again under the locks.
+async fn store_file(
+    state: &Shared,
+    cleared: &Cleared,
+    text: &str,
+    by_code: Option<ByCode>,
+) -> Result<Response, Refusal> {
     let not_a_file = Refusal::Signing(SigningProblem::WithdrawalsFile);
-    let file = WithdrawalsFile::parse(&request.file).map_err(|_| not_a_file)?;
+    let is_by_code = by_code.is_some();
+    let judged = |refusal: Refusal| if is_by_code { code_is_over(refusal) } else { refusal };
     let tenant = cleared.scope()?.tenant().clone();
     let actor = cleared.operator().id.clone();
-    if *file.tenant_id() != tenant {
+    // Read before the locks. A code that is over is said first (`MT-211`, item 2).
+    let file = WithdrawalsFile::parse(text).ok().filter(|file| *file.tenant_id() == tenant).ok_or(not_a_file);
+    if !is_by_code && file.is_err() {
         return Err(not_a_file);
     }
 
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     // Exclusive: no job is made, no rule signed and no key list stored beside it.
-    let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
+    let mut change = cleared.tenant_change(state, Hold::Exclusive).await.map_err(judged)?;
+    let file = file?;
     let now_ms = change.now_ms;
     if file.signed_ms() > now_ms.saturating_add(SIGNER_CLOCK_MS) {
         return Err(Refusal::Signing(SigningProblem::WithdrawalsTime));
@@ -247,7 +336,7 @@ async fn try_store(state: &Shared, granted: Granted, query: Option<&str>, body: 
         return Err(Refusal::Signing(SigningProblem::WithdrawalsFull));
     }
     for (new, _) in new.iter().zip(changed).filter(|(_, changed)| *changed) {
-        change.tx.audit(entry(&actor, &new.withdrawal, &new.key_id, now_ms));
+        change.tx.audit(entry(&actor, &new.withdrawal, &new.key_id, is_by_code, now_ms));
     }
 
     let answer = WithdrawnSignatures {
@@ -257,9 +346,16 @@ async fn try_store(state: &Shared, granted: Granted, query: Option<&str>, body: 
         cancelled_jobs: count(cancelled.len()),
         rules: stopped,
     };
-    let (channels, hub) = (state.channels.clone(), state.output_hub.clone());
+    let (channels, hub, codes) =
+        (state.channels.clone(), state.output_hub.clone(), Arc::clone(&state.withdrawal_codes));
+    // The code's end is judged once more when nothing is left to wait for (`MT-211`, item 3).
+    let ends_ms = by_code.as_ref().map_or(u64::MAX, |code| code.ends_ms);
     change
-        .commit_then(state, move || {
+        .commit_ceremony_then(state, 0, ends_ms, Refusal::NotFound, move || {
+            if let Some(ByCode { id, in_use, .. }) = by_code {
+                codes.ran(&id);
+                drop(in_use);
+            }
             for CancelledStatement { cancel, owed, ended } in &cancelled {
                 let OwedCancel { device, job, expires_ms, received } = cancel;
                 if *owed {
@@ -276,7 +372,8 @@ async fn try_store(state: &Shared, granted: Granted, query: Option<&str>, body: 
             // PR-208: each connected PC is sent what waits for it, whether or not this request is still there.
             channels.wake_trust_of_tenant(&tenant);
         })
-        .await?;
+        .await
+        .map_err(judged)?;
     Ok(respond::body(StatusCode::OK, &answer))
 }
 
@@ -333,23 +430,28 @@ async fn require_technicians_jobs(
 }
 
 /// The entry for one withdrawal (`MT-177`, item 3).
-fn entry(actor: &Id, withdrawal: &Withdrawal, key_id: &str, now_ms: u64) -> AuditRecord {
+fn entry(actor: &Id, withdrawal: &Withdrawal, key_id: &str, by_code: bool, now_ms: u64) -> AuditRecord {
     let number = |value: u64| Value::Int(i64::try_from(value).unwrap_or(i64::MAX));
     let (target, signed_ms) = match &withdrawal.withdrawn {
         TakenBack::Once(once) => (("job", once.statement_id.clone()), once.signed_ms),
         TakenBack::Rule(rule) => (("rule", rule.rule_id.clone()), rule.signed_ms),
     };
     let device = withdrawal.device_id.as_ref().map_or(Value::Null, |device| Value::Str(device.as_str().to_owned()));
+    let mut detail = BTreeMap::from([
+        ("device_id".to_owned(), device),
+        ("key_id".to_owned(), Value::Str(key_id.to_owned())),
+        ("signed_ms".to_owned(), number(signed_ms)),
+    ]);
+    if by_code {
+        // `MT-211`, item 4: it came from the signing tool, with a code that this operator asked for.
+        detail.insert("by_code".to_owned(), Value::Bool(true));
+    }
     AuditRecord {
         time_ms: now_ms,
         actor: AuditActor::Operator(actor.clone()),
         action: "signature.withdraw".to_owned(),
         target: Some((target.0.to_owned(), Some(target.1))),
-        detail: BTreeMap::from([
-            ("device_id".to_owned(), device),
-            ("key_id".to_owned(), Value::Str(key_id.to_owned())),
-            ("signed_ms".to_owned(), number(signed_ms)),
-        ]),
+        detail,
     }
 }
 

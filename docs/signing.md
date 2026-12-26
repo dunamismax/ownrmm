@@ -173,9 +173,11 @@ But what you signed is good until its end, for anybody who has a copy: a backup 
 
    It asks whether your PC's clock is right. Then it lists what you signed that is still good, the newest first. Type the number. For a script on several PCs, type `all`, or the names one at a time.
 2. Read what it shows, and type your passphrase. The tool writes a file, `taken-back-….json`, and prints its whole path. **Nothing is stopped yet.**
-3. In the console, open **Scripts**, go to **Take back a signature** under **Signing keys**, and upload that file. In the dialog that opens you can paste the path that the tool printed.
+3. In the console, open **Scripts**, go to **Take back a signature** under **Signing keys**, and press **Get a code for the signing tool**. Type that code into the tool. It sends the file. The code is good for 30 minutes, once, and only while you stay signed in to the console.
 4. The server cancels the job, or stops the rule, and sends the withdrawal to the PCs. The list there says which PCs have it. A PC that is off gets it when it comes back.
-5. Keep the file until the date that the tool names. If the server is ever restored from a backup, upload it again.
+5. Keep the file until the date that the tool names. If the server is ever restored from a backup, upload it again, in the same place as the code.
+
+**If the tool says `NOTHING IS KNOWN TO BE STOPPED`,** the server does not have it, or did not say so. The file is all right. Upload it in the same place: in the dialog that opens you can paste the path that the tool printed. Uploading it twice does no harm.
 
 For a **rule** you take back everything that anybody signed for it until now, on every PC, also those that join later. To run it again, sign it again.
 
@@ -203,6 +205,8 @@ The tool checks who signed each entry. What a script or a rule is called there i
 | --- | --- |
 | Nothing that was signed with this tool is still good | It ran out, or another tool signed it. For the second, use the download |
 | Left out, because nobody on the tenant's list signed them | The PCs refuse those already, once they have the newest list. If you did not expect any, find out who made them |
+| The server does not know this code | It was used, it is older than 30 minutes, you signed out of the console since, or it was mistyped. Get another one |
+| The server says that whoever asked for the code may not take this back | A technician takes back no rule, and no run that they could not have started. An administrator can |
 | This was signed on a day that has not come yet | Your clock was wrong then, or is wrong now. Look at another one |
 
 | The console says | What to do |

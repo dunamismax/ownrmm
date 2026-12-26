@@ -135,7 +135,7 @@ fn choose_server(screen: &mut dyn Screen, tenants: &[KnownTenant]) -> Result<Str
 }
 
 /// Asks the server, and listens to the keyboard meanwhile. Whoever leaves does not wait for the answer.
-fn ask_server(
+pub(super) fn ask_server(
     screen: &mut dyn Screen,
     address: &Address,
     ca: Option<&str>,
@@ -176,7 +176,7 @@ fn fetch(
 }
 
 /// The tool's own words for a failure. What the server wrote is never shown (`SI-45`, item 5).
-fn words(failure: &Failure) -> String {
+pub(super) fn words(failure: &Failure) -> String {
     match failure {
         Failure::Unreachable => "The server cannot be reached.".to_owned(),
         Failure::Tls => {
@@ -193,6 +193,12 @@ fn words(failure: &Failure) -> String {
             "signing_clock" => "The server says that this PC's clock is ahead.",
             "signing_secret" => "The server says that a secret is not one that this script takes.",
             "signing_stale" => "The server says that the request has ended.",
+            "withdrawals_file" => "The server says that the file is not one of the code's tenant.",
+            "withdrawals_time" => "The server says that this PC's clock is ahead.",
+            "withdrawals_full" => "The server says that it has no room for more that was taken back in this tenant.",
+            "permission_denied" => {
+                "The server says that whoever asked for the code may not take this back. An administrator can."
+            }
             _ => "The server gave no usable answer.",
         }
         .to_owned(),

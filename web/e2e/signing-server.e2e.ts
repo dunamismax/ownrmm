@@ -301,8 +301,7 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			const upload = async (known: string[]) => {
 				const wrote = readdirSync(own).filter((name) => name.startsWith('taken-back-'));
 				const name = wrote.find((one) => !known.includes(one)) ?? 'nothing was written';
-				await takenBack.getByLabel(/Upload what was taken back/).setInputFiles(join(own, name));
-				return wrote;
+				await takenBack.getByLabel(/upload what was taken back/).setInputFiles(join(own, name));
 			};
 			const statements = join(folder, 'signed-statements.json');
 			const offers = page.waitForEvent('download');
@@ -314,13 +313,16 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 					['Type yes or no: ', 'yes'],
 					['Enter alone: stop): ', '2'],
 					['-- Enter: go on.', ''],
-					['take this back (Enter alone: stop): ', PASSPHRASE]
+					['take this back (Enter alone: stop): ', PASSPHRASE],
+					// Without a code: the file is uploaded by hand.
+					['upload the file yourself): ', '']
 				]
 			);
 			expect(runBack.code, runBack.shown).toBe(0);
+			expect(runBack.shown).toContain('NOTHING IS KNOWN TO BE STOPPED');
 			expect(runBack.shown).toContain('server calls it a one-off script');
 			expect(runBack.shown).toContain('a script for 1 PC: RECEPTION-1');
-			const wrote = await upload([]);
+			await upload([]);
 			const done = takenBack.getByTestId('stored-withdrawals');
 			await expect(done).toContainText('1 job was cancelled here.');
 
@@ -335,30 +337,41 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			});
 			const first = await agent.waitForFrame((frame) => frame.t === 'trust.withdraw', 30_000);
 			agent.sendTrustAck(first.seq);
-			const ruleBack = await tool.run(
-				['signing', 'take-back'],
-				[
-					['Type yes or no: ', 'yes'],
-					['Enter alone: stop): ', '1'],
-					['-- Enter: go on.', ''],
-					['take this back (Enter alone: stop): ', PASSPHRASE]
-				]
+			// With a code (P4.6s3; SI-110, MT-210, MT-211). Nobody uploads anything.
+			const reaches = agent.waitForFrame(
+				(frame) => frame.t === 'trust.withdraw' && frame.seq !== first.seq,
+				60_000
 			);
+			await takenBack.getByRole('button', { name: 'Get a code for the signing tool' }).click();
+			const backCode = (await takenBack.getByTestId('signing-code').textContent())?.trim() ?? '';
+			const takeRuleBack = (codes: string[]) =>
+				tool.run(
+					['signing', 'take-back'],
+					[
+						['Type yes or no: ', 'yes'],
+						['Enter alone: stop): ', '1'],
+						['-- Enter: go on.', ''],
+						['take this back (Enter alone: stop): ', PASSPHRASE],
+						...codes.map((code) => ['upload the file yourself): ', code] as const)
+					]
+				);
+			const ruleBack = await takeRuleBack([backCode]);
 			expect(ruleBack.code, ruleBack.shown).toBe(0);
 			for (const part of [
 				'Nightly tidy',
 				'TAKE BACK A RULE, ON EVERY PC OF THE TENANT',
 				'It counts on a PC only once that PC has it.',
-				'Nothing is stopped yet: upload this file'
+				'Nothing is stopped yet.',
+				'The server says that it has it',
+				'It says that the rule is stopped.',
+				"That is the server's word"
 			]) {
 				expect(ruleBack.shown).toContain(part);
 			}
-			const reaches = agent.waitForFrame(
-				(frame) => frame.t === 'trust.withdraw' && frame.seq !== first.seq,
-				30_000
+			await expect(takenBack.getByRole('status')).toContainText(
+				'The signing tool has handed in a file'
 			);
-			await upload(wrote);
-			await expect(done).toContainText('Nightly tidy is stopped.');
+			await expect(takenBack.getByTestId('signing-code')).toHaveCount(0);
 			const withdraw = (await reaches) as { seq: number; withdrawal: { purpose: string } };
 			expect(withdraw.withdrawal.purpose).toBe('ownrmm.v1.withdrawal');
 			const row = takenBack.locator('[data-withdrawal]').filter({ hasText: 'Nightly tidy' });
@@ -368,6 +381,21 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 				await takenBack.getByRole('button', { name: 'Refresh what was taken back' }).click();
 				await expect(row).toContainText('1 PC has it', { timeout: 1_000 });
 			}).toPass({ timeout: 20_000, intervals: [500] });
+
+			// The code is used. The tool says that nothing is known to be stopped, and its file does the rest by hand.
+			const known = readdirSync(own).filter((name) => name.startsWith('taken-back-'));
+			const refused = await takeRuleBack([backCode, backCode, backCode]);
+			expect(refused.code, refused.shown).toBe(1);
+			expect(refused.shown).toContain('The server does not know this code.');
+			expect(refused.shown).toContain('NOTHING IS KNOWN TO BE STOPPED');
+			const byHand = agent.waitForFrame(
+				(frame) =>
+					frame.t === 'trust.withdraw' && frame.seq !== first.seq && frame.seq !== withdraw.seq,
+				30_000
+			);
+			await upload(known);
+			await expect(done).toContainText('Stored. Each PC gets it as soon as it is connected.');
+			agent.sendTrustAck((await byHand).seq);
 
 			// Another root key from far away (P4.6b2; SI-97, MT-174, MT-175): the PCs' file from the console, the
 			// signature from the tool, and the change on its way to the PC.

@@ -60,8 +60,8 @@ pub use protection::{
 pub use record::{KEPT_STATEMENT_BYTES, KeptStatement, StoredTrust, TRUST_RECORD_BYTES};
 pub use request::{
     AcceptedStatement, CodeText, KEY_LIST_FILE_BYTES, KeyListFile, OpenSigningRequest, RequestProblem,
-    SIGNED_REQUEST_BYTES, SIGNING_REQUEST_BYTES, SIGNING_TARGETS, SecretAsked, SignedRequest, SigningCode,
-    SigningRequest, SigningTarget, TargetSignature,
+    SIGNED_REQUEST_BYTES, SIGNING_REQUEST_BYTES, SIGNING_TARGETS, SecretAsked, SendWithdrawals, SignedRequest,
+    SigningCode, SigningRequest, SigningTarget, TargetSignature,
 };
 pub use rule::{RULE_LIFE_MS, Ran, RuleRun, RuleStatement, RuleTimes, SignedTrigger, UtcOffset, WithdrawnRule};
 pub use rule_request::{

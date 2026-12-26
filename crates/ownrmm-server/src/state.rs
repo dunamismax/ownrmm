@@ -1010,6 +1010,8 @@ pub(crate) struct Shared {
     pub(crate) signing: Arc<crate::signing::Runs>,
     /// Rules that wait for their signature (MT-169).
     pub(crate) signing_rules: Arc<crate::signing_rules::Rules>,
+    /// Codes with which the signing tool hands in what an operator took back (MT-210).
+    pub(crate) withdrawal_codes: Arc<crate::signature_withdrawals::Codes>,
     /// Requests without the proxy's mark since the last log line about them, for each listener.
     pub(crate) unmarked: [AtomicU64; 2],
     /// When the last log line about unmarked requests was written, on the monotonic clock.
@@ -1253,6 +1255,7 @@ impl AppState {
             signing_tool: Limiter::new(bounds.signing_tool, bounds.limiter_keys),
             signing: Arc::default(),
             signing_rules: Arc::default(),
+            withdrawal_codes: Arc::default(),
             unmarked: [AtomicU64::new(0), AtomicU64::new(0)],
             unmarked_logged_ms: AtomicU64::new(0),
             watermark_notify: (mode == ServerMode::Active && config.state_dir.is_some())

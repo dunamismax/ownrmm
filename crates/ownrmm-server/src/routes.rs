@@ -170,6 +170,7 @@ pub fn operator_routes() -> Vec<Route> {
         route(Verb::Post, "/api/v1/signing/open", Open, signing::open),
         route(Verb::Post, "/api/v1/signing/submit", Open, signing::submit),
         route(Verb::Post, "/api/v1/signing/submit-rule", Open, signing_rules::submit),
+        route(Verb::Post, "/api/v1/signing/withdraw", Open, signature_withdrawals::store_by_code),
         // Tenants, sites, enrollment tokens and who may open them (MT-100).
         route(Verb::Get, "/api/v1/tenants", action(Action::ReadAcrossTenants), tenants::list),
         route(Verb::Post, "/api/v1/tenants", action(Action::CreateTenant), tenants::create),
@@ -665,6 +666,12 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::CancelJob),
             signature_withdrawals::store,
         ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/signature-withdrawals/code",
+            action(Action::CancelJob),
+            signature_withdrawals::make_code,
+        ),
         route(Verb::Post, "/api/v1/tenants/{tenant_id}/jobs/{job_id}/cancel", action(Action::CancelJob), jobs::cancel),
         route(
             Verb::Get,
@@ -811,7 +818,7 @@ mod tests {
         use crate::authz::Section;
 
         /// Every open route of the operator API, and nothing else is open (OA-70, OA-87, MT-164).
-        const OPEN: [(Verb, &str); 12] = [
+        const OPEN: [(Verb, &str); 13] = [
             (Verb::Get, "/healthz"),
             (Verb::Post, "/api/v1/session"),
             (Verb::Post, "/api/v1/session/passkey/options"),
@@ -824,6 +831,7 @@ mod tests {
             (Verb::Post, "/api/v1/signing/open"),
             (Verb::Post, "/api/v1/signing/submit"),
             (Verb::Post, "/api/v1/signing/submit-rule"),
+            (Verb::Post, "/api/v1/signing/withdraw"),
         ];
         let open: Vec<_> = operator_routes()
             .iter()
@@ -848,7 +856,8 @@ mod tests {
             let names_a_tenant = route.path.contains(&tenant_segment);
             match route.access {
                 // The only routes that need no session: the health check, the sign-in itself, the five a setup
-                // token authenticates (OA-70, MT-98), and the three of the signing tool (MT-164, MT-169). The list is exact.
+                // token authenticates (OA-70, MT-98), and the four of the signing tool (MT-164, MT-169, MT-211).
+                // The list is exact.
                 Access::Open => assert!(OPEN.contains(&(route.verb, route.path)), "{route:?} is open"),
                 Access::Session => assert!(
                     route.path.starts_with("/api/v1/session")

@@ -80,8 +80,8 @@ export function withoutSecrets(
 	return Object.fromEntries(Object.entries(values).filter(([name]) => !secret.has(name)));
 }
 
-/** What waits for a signature: a run of a script, once on each device, or a rule. */
-export type SigningSubject = 'run' | 'rule';
+/** What waits for the signing tool: a run of a script, once on each device, a rule, or what an operator takes back. */
+export type SigningSubject = 'run' | 'rule' | 'withdrawal';
 
 export const SIGNING_WORDS = {
 	run: {
@@ -103,6 +103,18 @@ export const SIGNING_WORDS = {
 		notUsed: 'It is signed. You asked to cancel it, so the rule is not switched on from here.',
 		using: 'Signed. Switching the rule on…',
 		used: 'The rule was switched on.'
+	},
+	// The tool's file is judged and stored when it comes, and no session has to use it (MT-211). The tool is told what
+	// became of it, and this page is not.
+	withdrawal: {
+		heading: 'Send it from your own PC',
+		use: 'Show the list',
+		nothing: 'If the signing tool says that it sent something, look at the list first.',
+		failed: 'The list could not be read. Refresh the page.',
+		tooLate: 'It was too late to cancel: the signing tool is handing it in, or has.',
+		notUsed: 'The signing tool has handed it in.',
+		using: 'The signing tool has handed it in.',
+		used: 'The signing tool has handed it in.'
 	}
 } as const satisfies Record<SigningSubject, Record<string, string>>;
 

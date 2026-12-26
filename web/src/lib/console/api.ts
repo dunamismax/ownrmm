@@ -2365,6 +2365,18 @@ export class ApiClient {
 		});
 	}
 
+	/** A code with which the signing tool hands in what this operator takes back (MT-210). */
+	createWithdrawalCode(tenantId: string): Promise<CreatedSigningRequest> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/signature-withdrawals/code`,
+			body: {},
+			authenticated: true,
+			submissionKey: `withdrawal-code:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
 	/** Prepares a library run for the signing tool (MT-164). It starts nothing. */
 	createSigningRequest(
 		tenantId: string,

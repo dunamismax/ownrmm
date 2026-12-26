@@ -32,7 +32,7 @@ const MINUTE: u64 = 60 * 1000;
 const DAY: u64 = 24 * 60 * MINUTE;
 
 /// Takes back what was signed a moment ago for this job on this PC.
-fn run_back(tenant: &Id, device: &Id, job: &Id, now_ms: u64) -> Withdrawal {
+pub(super) fn run_back(tenant: &Id, device: &Id, job: &Id, now_ms: u64) -> Withdrawal {
     let once = Withdrawn { statement_id: job.clone(), signed_ms: now_ms, expires_ms: now_ms + 3 * DAY };
     Withdrawal {
         tenant_id: tenant.clone(),
@@ -43,7 +43,7 @@ fn run_back(tenant: &Id, device: &Id, job: &Id, now_ms: u64) -> Withdrawal {
     }
 }
 
-fn rule_back(tenant: &Id, rule: &Id, now_ms: u64) -> Withdrawal {
+pub(super) fn rule_back(tenant: &Id, rule: &Id, now_ms: u64) -> Withdrawal {
     Withdrawal {
         tenant_id: tenant.clone(),
         device_id: None,
@@ -71,7 +71,7 @@ async fn stored(world: &World, shop: &Shop, cookie: &str, file: &str) -> Withdra
     read(&reply)
 }
 
-async fn page(world: &World, shop: &Shop, cookie: &str) -> Vec<SignatureWithdrawalInfo> {
+pub(super) async fn page(world: &World, shop: &Shop, cookie: &str) -> Vec<SignatureWithdrawalInfo> {
     let reply = world.call("GET", &shop.path("signature-withdrawals"), Some(cookie), None).await;
     assert_eq!(reply.status, 200, "{}", reply.text());
     read::<SignatureWithdrawalsPage>(&reply).items

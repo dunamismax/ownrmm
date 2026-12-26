@@ -195,6 +195,8 @@ pub(crate) struct Found<P> {
     pub(crate) id: Id,
     pub(crate) operator: Id,
     pub(crate) tenant: Id,
+    /// On the wall clock.
+    pub(crate) ends_ms: u64,
     pub(crate) prepared: Arc<P>,
 }
 
@@ -239,6 +241,21 @@ impl<P, S> Registry<P, S> {
             .iter()
             .find(|entry| entry.code_sha256 == *code_sha256 && !matches!(entry.phase, Phase::Ran))
             .map(Entry::found)
+    }
+
+    /// The request that waits for this code, for one use at a time (`MT-211`, item 3). It is counted as running until what
+    /// comes with it is dropped. `None` also while somebody else is using the code.
+    pub(crate) fn claim(
+        self: &Arc<Self>,
+        code_sha256: &Sha256Hex,
+        now_mono_ms: u64,
+    ) -> Option<(Found<P>, Running<P, S>)> {
+        let mut entries = self.living(now_mono_ms);
+        let entry = entries.iter_mut().find(|entry| {
+            entry.code_sha256 == *code_sha256 && !matches!(entry.phase, Phase::Ran) && entry.running == 0
+        })?;
+        entry.running += 1;
+        Some((entry.found(), Running { registry: Arc::clone(self), id: entry.id.clone() }))
     }
 
     /// An operator's own request, under the tenant they made it in.
@@ -397,6 +414,7 @@ impl<P, S> Entry<P, S> {
             id: self.id.clone(),
             operator: self.operator.clone(),
             tenant: self.tenant.clone(),
+            ends_ms: self.ends_ms,
             prepared: Arc::clone(&self.prepared),
         }
     }
@@ -729,6 +747,7 @@ fn try_show_request(state: &Shared, granted: Granted, parameters: &RawPathParams
         .signing
         .of_operator(operator, tenant, &id, now_mono_ms, Entry::info)
         .or_else(|| state.signing_rules.of_operator(operator, tenant, &id, now_mono_ms, Entry::info))
+        .or_else(|| state.withdrawal_codes.of_operator(operator, tenant, &id, now_mono_ms, Entry::info))
         .ok_or(Refusal::NotFound)?;
     Ok(respond::body(StatusCode::OK, &info))
 }
@@ -757,9 +776,11 @@ async fn try_cancel(
     let operator = &cleared.operator().id;
     let cancelled = if state.signing.of_operator(operator, tenant, &id, now_mono_ms, |_| ()).is_some() {
         state.signing.cancel(&id)
-    } else {
-        state.signing_rules.of_operator(operator, tenant, &id, now_mono_ms, |_| ()).ok_or(Refusal::NotFound)?;
+    } else if state.signing_rules.of_operator(operator, tenant, &id, now_mono_ms, |_| ()).is_some() {
         state.signing_rules.cancel(&id)
+    } else {
+        state.withdrawal_codes.of_operator(operator, tenant, &id, now_mono_ms, |_| ()).ok_or(Refusal::NotFound)?;
+        state.withdrawal_codes.cancel(&id)
     };
     if !cancelled {
         return Err(Refusal::Conflict);

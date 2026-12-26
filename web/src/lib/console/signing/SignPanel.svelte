@@ -14,7 +14,7 @@
 	} from '#lib/console/signing.ts';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
-	// Something that waits for its signatures (MT-164, MT-169). The code is typed into the tool: the page offers
+	// Something that waits for the signing tool (MT-164, MT-169, MT-210). The code is typed into the tool: the page offers
 	// nothing to copy, because what a page puts in the clipboard is the page's choice and not the operator's (SI-45).
 	let {
 		tenantId,
@@ -142,22 +142,36 @@
 			<button type="button" class="button" onclick={onclosed}>Close</button>
 		</div>
 	{:else}
-		<ol class="sign-steps">
-			<li>On your own PC, start the signing tool: <code>ownrmm-cli sign</code></li>
-			<li>
-				Type this code there:
-				<strong class="sign-code" data-testid="signing-code">{request.code}</strong>
-			</li>
-			<li>
-				Read everything the tool shows. <strong>Trust what it shows, not this page.</strong> Then type
-				your passphrase.
-			</li>
-		</ol>
+		{#if subject === 'withdrawal'}
+			<ol class="sign-steps">
+				<li>
+					On your own PC, start the signing tool: <code>ownrmm-cli signing take-back</code>. Choose
+					there what you take back, and sign it.
+				</li>
+				<li>
+					When it asks for a code, type this one:
+					<strong class="sign-code" data-testid="signing-code">{request.code}</strong>
+				</li>
+			</ol>
+		{:else}
+			<ol class="sign-steps">
+				<li>On your own PC, start the signing tool: <code>ownrmm-cli sign</code></li>
+				<li>
+					Type this code there:
+					<strong class="sign-code" data-testid="signing-code">{request.code}</strong>
+				</li>
+				<li>
+					Read everything the tool shows. <strong>Trust what it shows, not this page.</strong> Then type
+					your passphrase.
+				</li>
+			</ol>
+		{/if}
 		<p class="field-hint">
 			Type the code by hand. Never paste anything from this page into a command line. The code is
-			good until {formatDateTime(request.ends_ms)}, for {request.devices === 0
-				? 'every device of the tenant'
-				: `${request.devices} ${request.devices === 1 ? 'device' : 'devices'}`}.
+			good until {formatDateTime(request.ends_ms)}{#if subject === 'withdrawal'}, once, and only
+				while you stay signed in.{:else}, for {request.devices === 0
+					? 'every device of the tenant'
+					: `${request.devices} ${request.devices === 1 ? 'device' : 'devices'}`}.{/if}
 		</p>
 		<p role="status" data-testid="signing-state">
 			{phase === 'signed' && askedToCancel && !running

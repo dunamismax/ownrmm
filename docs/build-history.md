@@ -15,6 +15,29 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.6s3`)
+
+**2026-12-25 · Track W · Closed `P4.5d3 · Show a rollout in the console`.** Nothing can be rolled out yet, because no server holds a release key before `P4.5`, and the page says so.
+
+- A `super_admin` sees whom a version of the agent would reach, starts the rollout, pauses it, goes on with it and ends it, sees in words what holds the next ring up, and sets PCs aside. Nobody else sees a control. The page of a PC names a version that it is barred from, the reason and the cure, and says when its package has to be installed by hand.
+- **The server that is built for the browser tests now trusts the public development release key** (`web/scripts/serve-stack.js`, `ci.yml`), so that a test can sign a release and roll it out. Nothing that ships is built that way.
+- **Not proven:** a ring that opens, in a browser against a real server; a screen reader. An independent reader found 4 major faults, sentences that were false in rare states. All are corrected; the last 5 small corrections were tested and not read again.
+- Gate on a Mac, on `34134cd`: `web/` check, lint, 234 tests and build; in all five browsers 575 tests passed and 85 that need a server were skipped, then 655 passed and 5 were skipped with a real server behind them, and each test that needs one ran in each browser; the workflow rules and the CI filter's test. The web checks but the browsers again on the commit before this one. No Rust code changed. Raised no question. **Deploy:** with the server's next one, after `P3.2b5`. **Next:** `P3.2b5`.
+
+## `P4.6s3` closed on 2026-12-25
+
+- [x] **P4.6s3 · Send a withdrawal from the tool** · Track P, D, S, W · Depends on: P4.6s2 (closed)
+  - Spec: [signed-intent.md](spec/signed-intent.md), section 25 (SI-101 to SI-103, SI-105), with SI-50 and SI-51; PR-208; MT-164, MT-169, MT-176 to MT-178; TM-22 to TM-27, TM-32, TM-34, TM-51. Touches: `crates/ownrmm-cli/src/signing/`, the signing routes, the console's **Take back a signature**, `docs/signing.md`, `docs/security.md`.
+  - [x] After it has signed a withdrawal, `ownrmm-cli signing take-back` sends it to the server with a code from the console, as signatures are sent (Q-163). The operator uploads nothing, and the server records which operator's code it was. The rules are written first: SI-101 and SI-103 say today that the command has no network and that the operator uploads the file.
+  - [x] The file is still written, before anything is sent. When the code is refused, the server cannot be reached or does not answer, the tool says that nothing is known to be stopped and where the file is, and its upload in the console works as before. After a restore from a backup the same file can be uploaded.
+  - [x] The route without a session takes no more than the upload does for the same operator (MT-177): a technician's runs only, no other tenant, nothing after the code has ended or the operator has lost the right. Used, expired, foreign and altered codes are refused, within the limits of the signing tool's other requests. Proven through real sockets with the real tool, and with a server that lies.
+  - Note (2026-12-24): the owner answered Q-163 against its default. That the file stays as a second way is the coordinating session's addition. It has to be done before `P4.6`, and fits beside a step that is on Track A only, such as `P4.5c`.
+  - Evidence for the first criterion: 2026-12-25, `web/e2e/signing-server.e2e.ts` with the real tool, server and database over TLS: the operator types the code, the rule stops and the PC is sent the withdrawal. The entries of the audit name the operator whose code it was, and have `by_code` (`mt_211_a_code_stores_what_was_taken_back_once_in_the_name_of_whoever_asked_for_it`). The rules came first: SI-110, MT-210 and MT-211 are new, SI-101 and SI-103 changed.
+  - Evidence for the second: the tests `si_110_*`, with servers over real sockets that refuse, are silent, redirect, answer nonsense or lie about numbers. In the browser test a used code is refused, and the same file is then uploaded by hand.
+  - Evidence for the third: the six tests of `crates/ownrmm-server/src/tests/withdrawal_codes.rs`: a technician's runs only, another tenant, unknown, altered, used, cancelled and ended codes, the code of a run, a sign-out, a lost role, a disabled operator and an archived tenant, also while the request waits for a lock; three uses at once, a tool that hangs up during the commit, and the shared limit of 20 requests.
+  - Evidence: gate on a Mac with PostgreSQL 18, on `e6391b2` with only this step's files, from a clean build: 2,160 Rust tests passed, 0 failed, 13 ignored; 344 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries, the generated types and the scripts' own tests pass; `web/`: check, lint, 240 tests and build, and 124 browser tests in Chromium.
+  - **Not proven:** nobody has typed a code into the tool on Windows.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (deployed `e6391b2`)
 
 **2026-12-25 · Tracks O, S · Deployed `ownrmm-server` `a347c6d` with migrations `0028` to `0030`, and the public site `530c911`.** They replaced `6c0b2d5` and `56a93f2`.

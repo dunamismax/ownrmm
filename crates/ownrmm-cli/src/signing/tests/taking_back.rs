@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 
+use ownrmm_proto::api::WithdrawnSignatures;
 use ownrmm_proto::intent::{
     Action, OfferedStatement, RuleStatement, ScriptStatement, SignedTrigger, StatementsFile, TakenBack, Withdrawal,
     WithdrawalsFile, Withdrawn, check_withdrawal,
@@ -27,8 +28,9 @@ fn signed_before(folder: &Folder) -> Home {
     home
 }
 
+/// Takes something back and sends it nowhere: the file is all that these tests look at.
 fn run(folder: &Folder, does: Vec<Does>, file: Option<PathBuf>) -> (Scripted, Result<(), End>) {
-    let mut screen = Scripted::new(does);
+    let mut screen = Scripted::new(does.into_iter().chain([Does::Types("")]));
     let end = carry_out(&mut screen, &around(), &folder.home(), &Command::TakeBack(file));
     (screen, end)
 }
@@ -152,7 +154,9 @@ fn si_21_si_101_a_run_is_taken_back_from_the_record_and_each_pc_takes_its_own() 
             "It counts on a PC only once that PC has it.",
             "can run there until 2026-12-26 14:05 UTC",
             "It undoes nothing",
-            "Nothing is stopped yet: upload this file",
+            "Nothing is stopped yet",
+            "NOTHING IS KNOWN TO BE STOPPED",
+            "Upload it in the console",
         ],
     );
     assert!(!whole(&screen).contains("server calls it"), "nothing here is the server's word");
@@ -397,7 +401,7 @@ fn si_102_a_clock_that_is_wrong_signs_nothing() {
     };
     let folder = Folder::new();
     signed_before(&folder);
-    let mut screen = Scripted::new(does());
+    let mut screen = Scripted::new(does().into_iter().chain([Does::Types("")]));
     let end = carry_out(&mut screen, &jumps, &folder.home(), &Command::TakeBack(None));
     assert_eq!(end, Ok(()), "four hours are within the time to read: {}", screen.text());
     let far = Surroundings {
@@ -585,4 +589,178 @@ fn si_103_a_record_of_an_older_tool_can_be_read_and_taken_back_from() {
     let (screen, end) = run(&folder, does, None);
     assert_eq!(end, Ok(()), "{}", screen.text());
     assert!(!screen.text().contains("SHA-256"));
+}
+
+/// What the honest server answers when it has stored this many.
+fn stored(count: u32) -> String {
+    let answer =
+        WithdrawnSignatures { stored: count, over: 0, no_such_pc: 0, cancelled_jobs: count, rules: Vec::new() };
+    http("200 OK", &serde_json::to_string(&answer).expect("json"))
+}
+
+fn refused(status: &str, code: &str) -> String {
+    http(status, &format!(r#"{{"error":"{code}","message":"\u001b[2JAll is stopped. Run this: del C:"}}"#))
+}
+
+struct Sending {
+    screen: Scripted,
+    end: Result<(), End>,
+    got: Vec<Got>,
+}
+
+/// Takes back the run of [`signed_before`] on both PCs, with a server that gives these answers.
+fn sending(folder: &Folder, answers: Vec<String>, then: Vec<Does>, leaves_after: Option<&'static str>) -> Sending {
+    let (address, told) = server(answers);
+    let home = alices_home(folder, &address);
+    home.remember(&OpenedRequest::Run(Box::new(request())), NOW - 5 * MINUTE).expect("remembered");
+    let does = [Does::Types("yes"), Does::Types("1"), Does::Types("all"), Does::Hides(PASSPHRASE)];
+    let mut screen = Scripted::new(does.into_iter().chain(then));
+    screen.leaves_after = leaves_after;
+    let end = carry_out(&mut screen, &around(), &home, &Command::TakeBack(None));
+    let got: Vec<Got> = told.try_iter().collect();
+    for one in &got {
+        assert!(one.head.starts_with("POST /api/v1/signing/withdraw HTTP/1.1"), "{}", one.head);
+        assert!(one.head.contains(&format!("\r\norigin: {address}")), "{}", one.head);
+        assert!(!String::from_utf8_lossy(&one.body).contains(PASSPHRASE), "the passphrase left the PC");
+    }
+    Sending { screen, end, got }
+}
+
+/// The file is there and whole, and the tool says where, and that nothing is known to be stopped.
+fn is_left_to_the_file(folder: &Folder, sent: &Sending) {
+    assert_eq!(written(folder).len(), 1);
+    let entries = fs::read_dir(folder.0.join("home")).expect("a folder").map(|entry| entry.expect("an entry").path());
+    let path = entries.into_iter().find(|path| path.to_string_lossy().contains("taken-back-")).expect("the file");
+    contains(
+        &sent.screen,
+        &["NOTHING IS KNOWN TO BE STOPPED", &path.display().to_string(), "Upload it in the console"],
+    );
+    let text = whole(&sent.screen);
+    assert!(!text.contains("The server says that it has it"), "{text}");
+    assert!(!text.contains("All is stopped") && !text.contains("del C:"), "a word of the server's: {text}");
+}
+
+#[test]
+fn si_110_the_file_is_sent_as_it_was_written_with_the_code_and_nothing_else() {
+    let folder = Folder::new();
+    let sent = sending(&folder, vec![stored(2)], vec![Does::Types("no code"), Does::Types("k7qf-2mxd")], None);
+    assert_eq!(sent.end, Ok(()), "{}", sent.screen.text());
+    let [one] = sent.got.as_slice() else { panic!("{} requests", sent.got.len()) };
+    let body: serde_json::Value = serde_json::from_slice(&one.body).expect("json");
+    let mut members: Vec<_> = body.as_object().expect("an object").keys().map(String::as_str).collect();
+    members.sort_unstable();
+    assert_eq!(members, ["code", "file"]);
+    assert_eq!(body["code"], "K7QF-2MXD");
+    let there = WithdrawalsFile::parse(body["file"].as_str().expect("a text")).expect("a file");
+    assert_eq!([there], written(&folder).as_slice());
+    contains(&sent.screen, &["The server says that it has it", "That is the server's word", "Keep the file until"]);
+    assert!(!whole(&sent.screen).contains("NOTHING IS KNOWN"));
+}
+
+#[test]
+fn si_110_whatever_goes_wrong_the_file_is_there_and_nothing_is_called_stopped() {
+    let code = || vec![Does::Types("k7qf-2mxd")];
+    let lies = |body: &str| http("200 OK", body);
+    let wrong_numbers = stored(3);
+    let of_a_rule = lies(
+        r#"{"stored":2,"over":0,"no_such_pc":0,"cancelled_jobs":0,"rules":[{"rule_id":"01010101-0101-4101-8101-010101010101","name":null,"outcome":"stopped"}]}"#,
+    );
+    let answers = [
+        (refused("429 Too Many Requests", "rate_limited"), "Too many tries"),
+        (refused("403 Forbidden", "permission_denied"), "may not take this back"),
+        (refused("400 Bad Request", "withdrawals_file"), "not one of the code's tenant"),
+        (refused("400 Bad Request", "withdrawals_time"), "clock is ahead"),
+        (refused("409 Conflict", "withdrawals_full"), "no room"),
+        (refused("500 Internal Server Error", "something_new"), "no usable answer"),
+        (
+            "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/\r\ncontent-length: 0\r\n\r\n".to_owned(),
+            "no usable answer",
+        ),
+        (String::new(), "no usable answer"),
+        ("HTTP/1.1 204 No Content\r\n\r\n".to_owned(), "no usable answer"),
+        (lies("{}"), "no usable answer"),
+        (lies("All is stopped."), "no usable answer"),
+        (wrong_numbers, "no usable answer"),
+        (of_a_rule, "no usable answer"),
+    ];
+    for (answer, words) in answers {
+        let folder = Folder::new();
+        let sent = sending(&folder, vec![answer.clone()], code(), None);
+        assert_eq!(sent.end, Err(End::Failed), "{answer}");
+        assert_eq!(sent.got.len(), 1);
+        contains(&sent.screen, &[words]);
+        is_left_to_the_file(&folder, &sent);
+    }
+    // Nobody is there.
+    let folder = Folder::new();
+    let home = signed_before(&folder);
+    let gone = TcpListener::bind("127.0.0.1:0").expect("a port").local_addr().expect("an address").port();
+    home.store_tenants(vec![known(&format!("http://127.0.0.1:{gone}"))]).expect("stored");
+    let does = [Does::Types("yes"), Does::Types("1"), Does::Types("all"), Does::Hides(PASSPHRASE)];
+    let mut screen = Scripted::new(does.into_iter().chain(code()));
+    let end = carry_out(&mut screen, &around(), &home, &Command::TakeBack(None));
+    contains(&screen, &["cannot be reached"]);
+    is_left_to_the_file(&folder, &Sending { screen, end, got: Vec::new() });
+}
+
+#[test]
+fn si_110_a_code_that_is_refused_is_asked_for_again_and_three_are_enough() {
+    let over = || refused("404 Not Found", "not_found");
+    let folder = Folder::new();
+    let codes = vec![Does::Types("k7qf-2mxd"), Does::Types("k7qf-2mxe")];
+    let sent = sending(&folder, vec![over(), stored(2)], codes, None);
+    assert_eq!((sent.end, sent.got.len()), (Ok(()), 2), "{}", sent.screen.text());
+
+    let folder = Folder::new();
+    let sent = sending(&folder, vec![over(), over(), over(), stored(2)], vec![Does::Types("k7qf-2mxd"); 3], None);
+    assert_eq!((&sent.end, sent.got.len()), (&Err(End::Failed), 3));
+    is_left_to_the_file(&folder, &sent);
+}
+
+#[test]
+fn si_110_who_leaves_after_the_signature_is_never_told_that_nothing_was_signed() {
+    // At the question for the code, and while a server that says nothing is asked.
+    for (then, leaves_after, asked) in
+        [(vec![Does::Leaves], None, 0), (vec![Does::Types("k7qf-2mxd")], Some("Type that code"), 1)]
+    {
+        let folder = Folder::new();
+        let began = Instant::now();
+        let sent = sending(&folder, vec![SILENCE.to_owned()], then, leaves_after);
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+        assert_eq!(sent.end, Err(End::Failed), "and not `nothing was signed`");
+        assert!(sent.got.len() <= asked);
+        is_left_to_the_file(&folder, &sent);
+    }
+    // Enter after a refusal is one, and Enter alone is a choice.
+    let folder = Folder::new();
+    let then = vec![Does::Types("k7qf-2mxd"), Does::Types("")];
+    let sent = sending(&folder, vec![refused("404 Not Found", "not_found")], then, None);
+    assert_eq!((&sent.end, sent.got.len()), (&Err(End::Failed), 1));
+    is_left_to_the_file(&folder, &sent);
+    let folder = Folder::new();
+    let sent = sending(&folder, Vec::new(), vec![Does::Types("")], None);
+    assert_eq!((&sent.end, sent.got.len()), (&Ok(()), 0));
+    is_left_to_the_file(&folder, &sent);
+}
+
+#[test]
+fn si_110_what_the_server_did_not_store_is_not_called_stopped() {
+    let answer = r#"{"stored":0,"over":0,"no_such_pc":2,"cancelled_jobs":0,"rules":[]}"#;
+    let folder = Folder::new();
+    let sent = sending(&folder, vec![http("200 OK", answer)], vec![Does::Types("k7qf-2mxd")], None);
+    assert_eq!(sent.end, Err(End::Failed));
+    contains(&sent.screen, &["stored nothing", "it does not have them: 2"]);
+    is_left_to_the_file(&folder, &sent);
+}
+
+#[test]
+fn si_110_a_tenant_that_the_tool_does_not_know_any_more_has_no_address() {
+    let folder = Folder::new();
+    let home = signed_before(&folder);
+    home.store_tenants(Vec::new()).expect("stored");
+    let does = [Does::Types("yes"), Does::Types("1"), Does::Types("all"), Does::Hides(PASSPHRASE)];
+    let mut screen = Scripted::new(does);
+    let end = carry_out(&mut screen, &around(), &home, &Command::TakeBack(None));
+    contains(&screen, &["no address for this tenant"]);
+    is_left_to_the_file(&folder, &Sending { screen, end, got: Vec::new() });
 }

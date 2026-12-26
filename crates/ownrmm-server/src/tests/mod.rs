@@ -68,6 +68,7 @@ mod update_decisions;
 mod update_policies;
 mod update_status;
 mod upgrade;
+mod withdrawal_codes;
 pub(crate) mod world;
 
 use std::net::SocketAddr;

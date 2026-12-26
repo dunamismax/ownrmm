@@ -1250,7 +1250,7 @@ mod integration {
     fn oa_70_oa_87_mt_98_open_routes_allowlist_and_authentication_protocols() {
         ownrmm_db::testing::run(async {
             // 1. Exact open-route allowlist (MT-98, OA-70, OA-87, MT-164).
-            const EXPECTED_OPEN: [(Verb, &str); 12] = [
+            const EXPECTED_OPEN: [(Verb, &str); 13] = [
                 (Verb::Get, "/healthz"),
                 (Verb::Post, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/passkey/options"),
@@ -1260,11 +1260,12 @@ mod integration {
                 (Verb::Post, "/api/v1/setup/passkey/confirm"),
                 (Verb::Post, "/api/v1/setup/password"),
                 (Verb::Post, "/api/v1/setup/password/confirm"),
-                // The signing tool's three, which its code authenticates (MT-164). `tests/signing.rs` and
-                // `tests/signed_rules.rs` test them.
+                // The signing tool's four, which its code authenticates (MT-164, MT-211). `tests/signing.rs`,
+                // `tests/signed_rules.rs` and `tests/withdrawal_codes.rs` test them.
                 (Verb::Post, "/api/v1/signing/open"),
                 (Verb::Post, "/api/v1/signing/submit"),
                 (Verb::Post, "/api/v1/signing/submit-rule"),
+                (Verb::Post, "/api/v1/signing/withdraw"),
             ];
             let all_routes = operator_routes();
             let actual_open: Vec<(Verb, &str)> =
@@ -2071,7 +2072,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 156] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 157] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2222,6 +2223,7 @@ mod integration {
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signature-withdrawals"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signature-withdrawals/statements"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/signature-withdrawals"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/signature-withdrawals/code"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/trust-changes"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/trust-changes/pcs"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/trust-changes"),
@@ -9127,6 +9129,25 @@ mod integration {
 
         let withdraw = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/signature-withdrawals");
         walk_withdrawals(world, tenant, admin_account, members, &device, audit, withdraw).await;
+
+        // A code for the signing tool (MT-210): the same row, and no entry.
+        let access = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/signature-withdrawals/code");
+        assert_eq!(access, withdraw);
+        let path = format!("/api/v1/tenants/{tenant}/signature-withdrawals/code");
+        assert_eq!(world.call("POST", &path, None, Some("{}")).await.status, 401);
+        for m in members.iter_mut() {
+            for proof in all_proofs {
+                let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                let who = format!("{path} {} {proof:?}", m.account.email);
+                let r = world.call("POST", &path, Some(&s), Some("{}")).await;
+                match gate_expect(access, m, proof) {
+                    GateExpect::Allow => assert_eq!(r.status, 201, "{who}: {}", r.text()),
+                    other => assert_gate_refusal(&r, other, &who),
+                }
+                let (p, t) = audit.delta(world, tenant, admin_account).await;
+                assert!(p.is_empty() && t.is_empty(), "{who}");
+            }
+        }
 
         // What the PCs say (MT-165, MT-174), and what was taken back (MT-177): six reads, and never an entry.
         let taken_back = format!("/api/v1/tenants/{tenant}/signature-withdrawals");

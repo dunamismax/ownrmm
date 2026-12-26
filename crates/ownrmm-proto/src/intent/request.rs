@@ -101,6 +101,16 @@ pub struct OpenSigningRequest {
     pub code: CodeText,
 }
 
+/// `POST /api/v1/signing/withdraw` (`MT-211`): what an operator took back, from the tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendWithdrawals {
+    /// The code that the console shows for this (`MT-210`).
+    pub code: CodeText,
+    /// The text of the file that the tool wrote (`SI-103`).
+    pub file: String,
+}
+
 /// The text of a code on its way. `Debug` does not show it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]

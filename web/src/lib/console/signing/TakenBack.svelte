@@ -1,5 +1,9 @@
 <script lang="ts">
-	import type { SignatureWithdrawalInfo, WithdrawnSignatures } from '#lib/api/types.ts';
+	import type {
+		CreatedSigningRequest,
+		SignatureWithdrawalInfo,
+		WithdrawnSignatures
+	} from '#lib/api/types.ts';
 	import {
 		ConsoleApiError,
 		DuplicateSubmissionError,
@@ -13,6 +17,7 @@
 		describeWithdrawn,
 		WITHDRAWALS_FILE_BYTES
 	} from '#lib/console/signing.ts';
+	import SignPanel from '#lib/console/signing/SignPanel.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
 	// Signatures that an operator took back in the signing tool (MT-177). The server carries them and each PC judges its
@@ -26,12 +31,19 @@
 	let done = $state.raw<WithdrawnSignatures | null>(null);
 	let notice = $state<string | null>(null);
 	let problem = $state<string | null>(null);
+	let code = $state.raw<CreatedSigningRequest | null>(null);
 	let latest = 0;
 
 	$effect(() => {
 		void listSerial;
 		done = null;
 		void load(tenantId, null);
+	});
+
+	$effect(() => {
+		// A code is for one tenant.
+		void tenantId;
+		code = null;
 	});
 
 	async function load(tenant: string, after: string | null) {
@@ -68,6 +80,22 @@
 		} finally {
 			busy = false;
 		}
+	}
+
+	const askForCode = () =>
+		attempt(async () => {
+			done = null;
+			code = await consoleStore.api.createWithdrawalCode(tenantId);
+		}, 'Could not make a code for the signing tool.');
+
+	/** The tool has handed in a file. Only the tool was told what the server stored of it, and the list says what is here. */
+	async function handedIn() {
+		await load(tenantId, null);
+		return () => {
+			code = null;
+			notice =
+				'The signing tool has handed in a file. What this server stored of it is listed on this page, with how many PCs have it. If nothing new is listed, nothing was stored.';
+		};
 	}
 
 	const download = () =>
@@ -110,7 +138,7 @@
 	<p class="text-muted">
 		Cancelling a job or disabling a rule stops this server. The signature itself stays good until
 		its end for anybody who has a copy, in a backup for one. An operator takes it back in the
-		signing tool, <code>signing take-back</code>, and uploads the file here.
+		signing tool, <code>signing take-back</code>, which sends it here with a code.
 		<strong>A PC refuses the script only once it has the withdrawal.</strong>
 	</p>
 	{#if notice}
@@ -151,8 +179,34 @@
 			{/if}
 		</div>
 	{/if}
+	{#if code}
+		{#key code.id}
+			<SignPanel
+				{tenantId}
+				request={code}
+				subject="withdrawal"
+				heading="h4"
+				use={handedIn}
+				onclosed={() => (code = null)}
+			/>
+		{/key}
+	{:else}
+		<div class="row-actions">
+			<button
+				type="button"
+				class="button button-primary"
+				disabled={busy}
+				onclick={() => void askForCode()}
+			>
+				Get a code for the signing tool
+			</button>
+		</div>
+	{/if}
 	<div class="field">
-		<label for="withdrawals-file">Upload what was taken back (taken-back-….json)</label>
+		<label for="withdrawals-file">
+			Or upload what was taken back (taken-back-….json): if the tool could not send it, or after
+			this server was restored from a backup
+		</label>
 		<input
 			id="withdrawals-file"
 			type="file"

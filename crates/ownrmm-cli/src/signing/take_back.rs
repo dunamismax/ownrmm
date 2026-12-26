@@ -1,5 +1,5 @@
-//! Taking back what was signed (`SI-100` to `SI-106`), without a network: the withdrawal is written to a file, and somebody
-//! uploads it in the console.
+//! Taking back what was signed (`SI-100` to `SI-106`, `SI-110`): the withdrawal is written to a file, and then sent to the
+//! server with a code from the console, or uploaded there by hand.
 //!
 //! What is taken back comes from the tool's own record, or from the statements themselves, each of which has to carry the
 //! signature of somebody on the tenant's list. What the server says beside them is shown as its word and decides nothing.
@@ -7,18 +7,21 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use ownrmm_proto::api::{RuleWithdrawalOutcome, WithdrawnSignatures};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::intent::{
-    KeyList, Refusal, SIGNER_CLOCK_MS, SignedStatement, SignedWithdrawal, StatementsFile, TakenBack, Withdrawal,
-    WithdrawalsFile, Withdrawn, WithdrawnRule,
+    CodeText, KeyList, Refusal, SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS, SendWithdrawals, SignedStatement,
+    SignedWithdrawal, SigningCode, StatementsFile, TakenBack, Withdrawal, WithdrawalsFile, Withdrawn, WithdrawnRule,
 };
+use ownrmm_proto::json;
 use ownrmm_proto::sign::SigningKey;
 
 use super::change::{right_time, still_that_time};
 use super::here::KeyUse;
 use super::home::{Good, GoodPc, Home, KnownTenant, What, create, read, same_name, trigger_kind, widen};
-use super::screen::{Screen, ask, show, show_and_wait};
-use super::sign::{field, line, pcs};
+use super::https::{Address, Failure};
+use super::screen::{Screen, Stop, ask, show, show_and_wait};
+use super::sign::{ask_server, field, line, pcs, words};
 use super::text::Row;
 use super::time::moment;
 use super::{End, Surroundings, open_key};
@@ -27,6 +30,11 @@ use super::{End, Surroundings, open_key};
 const NAMES_SHOWN: usize = 5;
 /// Where the console has what this command needs and makes.
 const PLACE: &str = "Scripts, Signing keys, Take back a signature";
+
+/// How many codes the tool takes before it leaves the rest to the upload (`SI-110`, item 4).
+const CODES: usize = 3;
+/// The largest answer to a file of withdrawals.
+const ANSWER_BYTES: usize = 16 * 1024;
 
 /// `ownrmm-cli signing take-back [<file>]`.
 pub fn take_back(screen: &mut dyn Screen, around: &Surroundings, home: &Home, file: Option<&Path>) -> Result<(), End> {
@@ -62,15 +70,162 @@ pub fn take_back(screen: &mut dyn Screen, around: &Surroundings, home: &Home, fi
     let path = home.taken_back_path(now_ms);
     create(&path, &text)?;
     if let Err(problem) = home.note_taken_back(&good.tenant_id, &good.what, now_ms) {
-        screen.print(&format!("Note: this tool could not remember that you took it back. {problem}"))?;
+        // It is signed by now. A terminal that fails here fails below as well, where that is said (`SI-110`, item 4).
+        let _ = screen.print(&format!("Note: this tool could not remember that you took it back. {problem}"));
     }
-    screen.print("Signed. Nothing is stopped yet: upload this file in the console now")?;
-    screen.print(&format!("({PLACE}):"))?;
-    screen.print(&path.display().to_string())?;
-    screen.print("The console then says which PCs have it. That is the server's word. On the PC itself,")?;
-    screen.print("ownrmm-agent trust show says it.")?;
-    screen.print(&format!("Keep the file until {}.", moment(good.ends_ms)))?;
-    Ok(())
+    // From here on it is signed, whatever happens. So nobody may read that nothing was (`SI-110`, item 4).
+    let known = tenants.iter().find(|known| known.anchor().is_some_and(|anchor| *anchor.tenant_id() == good.tenant_id));
+    let count = WithdrawalsFile::parse(&text).map_or(0, |file| file.withdrawals().len());
+    let sent = Sent { known, path: &path, text: &text, count, good: &good };
+    match sent.offer(screen) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(End::Failed),
+        Err(_) => {
+            // The terminal may be gone, or the window too small. What can still be said is said.
+            let _ = sent.by_hand(screen);
+            Err(End::Failed)
+        }
+    }
+}
+
+/// A withdrawal that is signed and written, on its way to the server (`SI-110`).
+struct Sent<'a> {
+    /// Its tenant, unless the operator has taken that out of the tool since.
+    known: Option<&'a KnownTenant>,
+    path: &'a Path,
+    text: &'a str,
+    /// How many withdrawals are in it.
+    count: usize,
+    good: &'a Good,
+}
+
+impl Sent<'_> {
+    /// Asks for a code and sends the file. `false` when the server is not known to have it although it should.
+    fn offer(&self, screen: &mut dyn Screen) -> Result<bool, Stop> {
+        screen.print("Signed. Nothing is stopped yet. This file has it:")?;
+        screen.print(&self.path.display().to_string())?;
+        let Some((known, address)) = self.known.and_then(|known| Some((known, Address::parse(&known.server)?))) else {
+            screen.print("This tool has no address for this tenant any more, so it cannot send it.")?;
+            self.by_hand(screen)?;
+            return Ok(false);
+        };
+        show(screen, &[Row::after("To send it to  ", address.to_string())])?;
+        screen.print(&format!("open {PLACE} in the console, and ask for a code there."))?;
+        for left in (0..CODES).rev() {
+            let code = loop {
+                let answer = ask(screen, "Type that code (Enter alone: send nothing, upload the file yourself): ")?;
+                if answer.is_empty() {
+                    self.by_hand(screen)?;
+                    // A choice, unless the server has refused a code before.
+                    return Ok(left == CODES - 1);
+                }
+                match SigningCode::parse(&answer) {
+                    Ok(code) => break code,
+                    Err(_) => screen.print("That is no code. It has 8 letters and digits, like K7QF-2MXD.")?,
+                }
+            };
+            let refused = match self.send(screen, known, &address, &code) {
+                Ok(answer) => return self.answered(screen, &answer),
+                Err(failure) => failure,
+            };
+            screen.print(&words(&refused))?;
+            if refused != Failure::Refused("not_found".to_owned()) {
+                break;
+            }
+            if left > 0 {
+                screen.print("The console makes another one.")?;
+            }
+        }
+        self.by_hand(screen)?;
+        Ok(false)
+    }
+
+    /// Sends it. Whoever leaves meanwhile is told what somebody is told who got no answer.
+    fn send(
+        &self,
+        screen: &mut dyn Screen,
+        known: &KnownTenant,
+        address: &Address,
+        code: &SigningCode,
+    ) -> Result<WithdrawnSignatures, Failure> {
+        let request = SendWithdrawals { code: CodeText(code.shown()), file: self.text.to_owned() };
+        // No key and no passphrase is in it, but the code is good until it is used.
+        let body = json::encode(&request, SIGNED_REQUEST_BYTES).map_err(|_| Failure::NoAnswer)?;
+        let path = "/api/v1/signing/withdraw";
+        let answer = ask_server(screen, address, known.ca.as_deref(), path, body.into(), ANSWER_BYTES)
+            .unwrap_or(Err(Failure::NoAnswer))?;
+        json::decode::<WithdrawnSignatures>(&answer, ANSWER_BYTES)
+            .ok()
+            .filter(|answer| self.is_about_this(answer))
+            .ok_or(Failure::NoAnswer)
+    }
+
+    /// Whether the numbers can be those of what was sent.
+    fn is_about_this(&self, answer: &WithdrawnSignatures) -> bool {
+        let of = [answer.stored, answer.over, answer.no_such_pc].map(u64::from).iter().sum::<u64>();
+        let of_a_rule = match &self.good.what {
+            What::Run(_) => answer.rules.is_empty(),
+            What::Rule { rule_id, .. } => matches!(answer.rules.as_slice(), [rule] if rule.rule_id == *rule_id),
+        };
+        of == self.count as u64 && of_a_rule
+    }
+
+    /// What the server says, as its word (`SI-110`, item 5). A name in its answer is not repeated.
+    fn answered(&self, screen: &mut dyn Screen, answer: &WithdrawnSignatures) -> Result<bool, Stop> {
+        if answer.stored == 0 {
+            screen.print("The server says that it stored nothing:")?;
+        } else {
+            screen.print("The server says that it has it, and sends it to the PCs.")?;
+        }
+        if answer.cancelled_jobs > 0 {
+            screen.print(&format!("It says that it cancelled this many jobs: {}.", answer.cancelled_jobs))?;
+        }
+        if answer.over > 0 {
+            screen.print(&format!("Of what you took back, this many had ended there: {}.", answer.over))?;
+        }
+        if answer.no_such_pc > 0 {
+            screen.print(&format!(
+                "For this many PCs it stored nothing, because it does not have them: {}.",
+                answer.no_such_pc
+            ))?;
+        }
+        for rule in &answer.rules {
+            screen.print(match rule.outcome {
+                RuleWithdrawalOutcome::Stopped => "It says that the rule is stopped.",
+                RuleWithdrawalOutcome::Dropped => "It says that the rule was not on. Its signature is gone there.",
+                RuleWithdrawalOutcome::Unsigned => {
+                    "It says that the rule RUNS ON: it had no signature there. Disable it in the console."
+                }
+                RuleWithdrawalOutcome::Later => {
+                    "It says that the rule RUNS ON: somebody signed it again later. Take it back again if that should stop."
+                }
+                RuleWithdrawalOutcome::Unknown => "It says that it does not have this rule.",
+            })?;
+        }
+        if answer.stored == 0 {
+            self.by_hand(screen)?;
+            return Ok(false);
+        }
+        screen.print("That is the server's word, and so is what the console says about the PCs. On the PC itself,")?;
+        screen.print("ownrmm-agent trust show says what was taken back there.")?;
+        self.keep(screen)?;
+        Ok(true)
+    }
+
+    /// What is left to do when the server does not have it, or is not known to have it.
+    fn by_hand(&self, screen: &mut dyn Screen) -> Result<(), Stop> {
+        screen.print("NOTHING IS KNOWN TO BE STOPPED. It is signed, and this file has it:")?;
+        screen.print(&self.path.display().to_string())?;
+        screen.print(&format!("Upload it in the console: {PLACE}."))?;
+        screen.print("The list there says which PCs have it. That is the server's word. On the PC itself,")?;
+        screen.print("ownrmm-agent trust show says it.")?;
+        self.keep(screen)
+    }
+
+    fn keep(&self, screen: &mut dyn Screen) -> Result<(), Stop> {
+        let until = moment(self.good.ends_ms);
+        screen.print(&format!("Keep the file until {until}. A server that is restored from a backup needs it again."))
+    }
 }
 
 /// What this tool signed and what is still good (`SI-101`, item 1).

@@ -764,7 +764,7 @@ test('MT-177, SI-105: what was taken back is stored, and only the PCs say who ha
 	);
 
 	const upload = (text: string) =>
-		panel.getByLabel('Upload what was taken back').setInputFiles({
+		panel.getByLabel(/upload what was taken back/).setInputFiles({
 			name: 'taken-back-1.json',
 			mimeType: 'application/json',
 			buffer: Buffer.from(text)
@@ -816,7 +816,7 @@ test('MT-177, SI-105: what was taken back is stored, and only the PCs say who ha
 	// A technician may take back too. Whoever only reads does not see it.
 	await mount(page, signing(keyList(Date.now() + 180 * DAY)), 'technician');
 	await page.reload({ waitUntil: 'networkidle' });
-	await expect(panel.getByLabel('Upload what was taken back')).toBeVisible();
+	await expect(panel.getByLabel(/upload what was taken back/)).toBeVisible();
 });
 
 test('MT-165, SI-38: a device page says what the PC said last, and shows no key', async ({
@@ -903,4 +903,55 @@ test('MT-165, SI-38: a device page says what the PC said last, and shows no key'
 	info = null;
 	await page.reload({ waitUntil: 'networkidle' });
 	await expect(panel).toContainText('Could not read what this PC says');
+});
+
+test('MT-210, SI-110: a code for what is taken back is shown, watched and cancelled', async ({
+	page
+}) => {
+	const seen = watch(page);
+	await mount(page, signing(keyList(Date.now() + 180 * DAY)));
+	const calls: string[] = [];
+	let state: SigningRequestState = 'waiting';
+	await page.route(`${BASE}/signature-withdrawals/code`, (route) => {
+		calls.push('code');
+		return json(
+			route,
+			{ id: REQUEST, code: 'K7QF-2MXD', ends_ms: Date.now() + 1_800_000, devices: 0 },
+			201
+		);
+	});
+	await page.route(`${BASE}/signing-requests/${REQUEST}**`, (route) => {
+		if (route.request().url().endsWith('/cancel')) {
+			calls.push('cancel');
+			return route.fulfill({ status: 204 });
+		}
+		return json(route, { id: REQUEST, state, ends_ms: Date.now() + 1_800_000, devices: 0 });
+	});
+	await page.goto('/scripts', { waitUntil: 'networkidle' });
+	const panel = page.getByTestId('taken-back');
+	const ask = panel.getByRole('button', { name: 'Get a code for the signing tool' });
+	await ask.click();
+	await expect(panel.getByTestId('signing-code')).toHaveText('K7QF-2MXD');
+	await expect(panel).toContainText('ownrmm-cli signing take-back');
+	await expect(panel).toContainText('once, and only while you stay signed in.');
+	await expect(panel.getByTestId('signing-state')).toHaveText('Waiting for the signing tool.');
+	// The upload stays beside it.
+	await expect(panel.getByLabel(/upload what was taken back/)).toBeVisible();
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `a code to take back, ${scheme}`);
+	}
+	await panel.getByRole('button', { name: 'Cancel this request' }).click();
+	await expect(ask).toBeVisible();
+
+	// The tool hands it in, and the page says so and starts nothing.
+	await ask.click();
+	await expect(panel.getByTestId('signing-code')).toBeVisible();
+	state = 'ran';
+	await expect(panel.getByRole('status')).toContainText(
+		'If nothing new is listed, nothing was stored.'
+	);
+	await expect(panel.getByTestId('signing-code')).toHaveCount(0);
+	expect(calls).toEqual(['code', 'cancel', 'code']);
+	expect(seen.errors).toEqual([]);
 });
