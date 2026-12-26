@@ -13,7 +13,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246) and a return to the original handle count after a terminal closes (`P4.3b`, Q-205). |
 | **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`). The handle count check remains open (Q-205). Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for `P3.3`, which waits for `P3.2`. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
-| **Background run** | The `PR-312` folder test passed in the Windows Rust jobs on `6baab2f` (51990951519) and `995e257` (51991344773). The Linux Rust job on `995e257` failed when the restart notice test expected no facts after ordering a replacement. The correction awaits CI. |
+| **Background run** | Both Rust jobs passed the restart notice tests on `7ec71aa` (51997079387). The Windows test of a killed agent (`RT-36`) failed on `669fc4c` and passed on `ed195bb`, which does not explain the failure. The corrected test awaits CI. The Linux Rust job on `ed195bb` (160773888009) timed out in the withdrawal code test (`MT-211`). |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Nothing that stops the next steps. Before 1.0: a physical Windows machine for `P1.6h` criterion 2 and `P1.2i` criterion 3 (Q-116). The same machine, if it is a laptop, can show for `P3.2d5` what no VM does: a restart that waits for the plug, a shutdown with Fast Startup, and sleep and a closed lid during a notice. `P4.5` needs the owner's two release keys, made on a machine without a network (Q-9, Q-27). [The guide](docs/release-signing.md) has each step and its time. `P4.4d` needs the owner's Datto account, before their fleet moves. Windows builds are not code-signed (D-22), so nothing waits for a signing account any more. |
 | **Live site** | `ownrmm-server` `48ccb83`, deployed 2026-12-26 at 08:11 UTC with the migrations `0032` and `0033`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it, no tenant on it is in signed-script mode, and it holds no release key, so it serves no release of the agent. [ownrmm.com](https://ownrmm.com) serves `530c911`, deployed 2026-12-25, and says that Windows builds carry no code signature. It leads with containment as a goal, says the checks are not built yet (D-29), and shows Defender compliance. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
@@ -613,6 +613,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Track A · Watch the same processes after the agent dies (`P4.3b2`, RT-36).**
+
+- The test now checks when each parent started and waits on the same process handles after the kill. A failed observation fails the test.
+- Evidence: On Windows 11 Enterprise x64, two tests of reused process IDs failed with the old check. Both passed with the correction, as did the incomplete observation test and the real kill and folder cleanup test.
+- Remaining: Check Windows CI and the lab systems. We cannot tell whether a process survived on `669fc4c`. The exact handle count remains open for 1.0 (Q-205). Feature work remains paused.
+
 **2026-12-26 · Track O · Keep the terminal handle check open for 1.0 (`P4.3b`, Q-205).**
 
 - The owner kept the exact baseline in section 12 of the terminal specification.
@@ -624,9 +630,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The owner retained R-5 even for an unrelated outage. A higher version must pass on canaries before distribution resumes.
 - Evidence: The server test in `77e2a1f` permits the same release to continue after an operator sets the affected PC aside.
 - Remaining: Correct and verify the rollout behavior. This records the decision only. Feature work remains paused.
-
-**2026-12-26 · Track O · Record the two installer decisions (`P4.4`, Q-245, Q-246).**
-
-- Before ARM64 support, test on real hardware and enroll with two server hosts using one binary and one MSI. Version 1.0 may support x64 alone if the ARM64 gap is documented.
-- Evidence: [Section 12](docs/windows-lab-matrix.md#12-the-installer-package-p44b1) records the x64 lab proof. ARM64 CI has no enrollment server. In `P4.4b3` a prolonged hold delayed rollback until restart.
-- Remaining: Immediate rollback remains open for 1.0. Keep the existing recovery fallback. Feature work remains paused.

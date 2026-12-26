@@ -8,8 +8,10 @@ use ownrmm_agent_core::terminal::{
     TerminalBackend as _, TerminalEnding, TerminalKey, TerminalLimits, TerminalStatus, Terminals,
 };
 use ownrmm_proto::terminal::TerminalEnd;
-use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount, PROCESS_SYNCHRONIZE};
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, FILETIME, GetLastError, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+};
 
 use super::super::tests::handle_measurement_exclusive;
 use super::*;
@@ -151,14 +153,6 @@ fn kept_by_windows() -> u32 {
     println!("Windows keeps {kept} for each console; in the list at first: {left:?}");
     assert!(kept <= 1);
     kept
-}
-
-/// Whether a process with this number is there and runs.
-fn runs(id: u32) -> bool {
-    // SAFETY: takes no pointers.
-    let process = OwnedHandle::new(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, id) });
-    // SAFETY: the handle is open.
-    process.is_some_and(|it| unsafe { WaitForSingleObject(it.raw(), 0) } != WAIT_OBJECT_0)
 }
 
 #[test]
@@ -365,7 +359,7 @@ fn rt_36_a_killed_agent_leaves_no_process() {
         let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
         seen.types("start /b ping -n 300 127.0.0.1 >nul\r");
         seen.floods();
-        println!("READY {:?}", hosts().expect("hosts"));
+        println!("READY [{}]", hosts().expect("hosts").len());
         thread::sleep(Duration::from_secs(120));
         return;
     }
@@ -382,19 +376,25 @@ fn rt_36_a_killed_agent_leaves_no_process() {
     while !said.contains(']') {
         let mut piece = [0; 256];
         let count = output.read(&mut piece).expect("read");
-        assert!(count > 0, "it ended by itself: {said}");
+        assert!(count > 0, "it ended by itself");
         said.push_str(&String::from_utf8_lossy(&piece[..count]));
     }
-    let tree = descendants(agent.id());
-    println!("{said} {tree:?}");
-    let named = |name: &str| tree.iter().any(|(_, it)| it.eq_ignore_ascii_case(name));
-    assert!(named("cmd.exe") && named("conhost.exe") && named("ping.exe"), "{tree:?}");
-    assert_eq!(state.folders(), 1);
+    let observed = descendants(agent.id(), snapshot, observe);
+    let folders = state.folders();
+    // Reap our agent even if the observation failed. Never terminate a process found in the snapshot.
     agent.kill().expect("killed");
     agent.wait().expect("ended");
     let end = Instant::now() + Duration::from_secs(10);
-    while tree.iter().any(|(id, _)| runs(*id)) {
-        assert!(Instant::now() < end, "still there: {:?}", tree.iter().filter(|(id, _)| runs(*id)).collect::<Vec<_>>());
+    let tree = observed.expect("observe the tree before the kill");
+    let named = |name: &str| tree.iter().any(|(_, it)| it.eq_ignore_ascii_case(name));
+    assert!(named("cmd.exe") && named("conhost.exe") && named("ping.exe"), "incomplete terminal tree");
+    assert_eq!(folders, 1);
+    loop {
+        let left = running(&tree, runs).expect("wait on every process");
+        if left == 0 {
+            break;
+        }
+        assert!(Instant::now() < end, "{left} terminal processes still running");
         thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(state.folders(), 1);
@@ -402,30 +402,159 @@ fn rt_36_a_killed_agent_leaves_no_process() {
     assert_eq!(state.folders(), 0);
 }
 
-/// Every process below this one, with its name.
-fn descendants(root: u32) -> Vec<(u32, String)> {
+fn observe(id: u32) -> Result<(u64, OwnedHandle), &'static str> {
+    // SAFETY: takes no pointers. The new handle cannot be inherited.
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, id) };
+    let process = OwnedHandle::new(raw).ok_or("open process")?;
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+    // SAFETY: the process is open for queries and all four outputs are writable.
+    if unsafe { GetProcessTimes(process.raw(), &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+        return Err("read creation time");
+    }
+    if !runs(&process)? {
+        return Err("process ended before the kill");
+    }
+    Ok(((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime), process))
+}
+
+fn runs(process: &OwnedHandle) -> Result<bool, &'static str> {
+    // SAFETY: the process remains open for synchronization throughout the wait.
+    match unsafe { WaitForSingleObject(process.raw(), 0) } {
+        WAIT_OBJECT_0 => Ok(false),
+        WAIT_TIMEOUT => Ok(true),
+        _ => Err("process wait failed"),
+    }
+}
+
+fn snapshot() -> Result<Snapshot, &'static str> {
     // SAFETY: takes no pointers.
-    let snapshot = OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }).expect("a snapshot");
+    let snapshot = OwnedHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }).ok_or("snapshot")?;
     // SAFETY: a plain structure for which zeros are valid.
     let mut entry: PROCESSENTRY32W = unsafe { mem::zeroed() };
     entry.dwSize = u32::try_from(size_of::<PROCESSENTRY32W>()).expect("a size");
-    let mut all = Vec::new();
+    let mut all = Snapshot::new();
     // SAFETY: `entry` has its size set and lives through every call.
-    let mut is_there = unsafe { Process32FirstW(snapshot.raw(), &mut entry) } != 0;
-    while is_there {
-        let name: Vec<u16> = entry.szExeFile.iter().copied().take_while(|unit| *unit != 0).collect();
-        all.push((entry.th32ProcessID, entry.th32ParentProcessID, String::from_utf16_lossy(&name)));
-        // SAFETY: as above.
-        is_there = unsafe { Process32NextW(snapshot.raw(), &mut entry) } != 0;
+    if unsafe { Process32FirstW(snapshot.raw(), &mut entry) } == 0 {
+        return Err("first process");
     }
-    let (mut found, mut next) = (Vec::new(), vec![root]);
-    while let Some(parent) = next.pop() {
-        for (id, _, name) in all.iter().filter(|(id, of, _)| *of == parent && *id != parent) {
-            found.push((*id, name.clone()));
-            next.push(*id);
+    for _ in 0..65_536 {
+        let name = entry.szExeFile.split(|v| *v == 0).next().unwrap_or_default();
+        all.entry(entry.th32ParentProcessID).or_default().insert((entry.th32ProcessID, String::from_utf16_lossy(name)));
+        // SAFETY: as above.
+        if unsafe { Process32NextW(snapshot.raw(), &mut entry) } == 0 {
+            // SAFETY: reads this thread's error immediately after the failed call.
+            return if unsafe { GetLastError() } == ERROR_NO_MORE_FILES { Ok(all) } else { Err("next process") };
         }
     }
-    found
+    Err("too many processes")
+}
+
+type Snapshot = BTreeMap<u32, BTreeSet<(u32, String)>>;
+
+/// A parent ID may have belonged to another process. Check every edge in creation order,
+/// then check the same child lists again while we hold handles to the whole tree.
+fn descendants<H>(
+    root: u32,
+    mut snapshot: impl FnMut() -> Result<Snapshot, &'static str>,
+    open: impl Fn(u32) -> Result<(u64, H), &'static str>,
+) -> Result<Vec<(H, String)>, &'static str> {
+    let (started, _agent) = open(root)?;
+    let all = snapshot()?;
+    let mut older = Vec::new();
+    let mut visited = BTreeSet::new();
+    let (mut found, mut next) = (Vec::new(), vec![(root, started)]);
+    while let Some((parent, since)) = next.pop() {
+        if !visited.insert(parent) {
+            return Err("repeated process");
+        }
+        for (id, name) in all.get(&parent).into_iter().flatten() {
+            let (born, handle) = open(*id)?;
+            if born >= since {
+                found.push((handle, name.clone()));
+                next.push((*id, born));
+            } else {
+                older.push(handle);
+            }
+        }
+    }
+    let again = snapshot()?;
+    if visited.iter().any(|id| all.get(id) != again.get(id)) {
+        return Err("tree changed while opening processes");
+    }
+    Ok(found)
+}
+
+/// Check every handle on every poll. A failed wait is neither a survivor nor proof of exit.
+fn running<H>(
+    tree: &[(H, String)],
+    mut runs: impl FnMut(&H) -> Result<bool, &'static str>,
+) -> Result<usize, &'static str> {
+    let mut left = 0;
+    for (process, _) in tree {
+        left += usize::from(runs(process)?);
+    }
+    Ok(left)
+}
+
+/// RT-36. The original holder of the parent ID had a child. Its entire branch is unrelated.
+/// A real child (including one born in the same clock tick) must count, whatever its name.
+#[test]
+fn rt_36_checks_the_age_of_each_parent() {
+    for parent in 10..=13 {
+        for born in [parent, 20] {
+            assert!(survives(parent, born, (14, born)));
+            assert!(survives(parent, born, (15, 21)));
+        }
+        assert!(!survives(parent, parent - 1, (14, parent - 1)), "older child of {parent}");
+        assert!(!survives(parent, parent - 1, (15, 21)), "branch of older child of {parent}");
+    }
+}
+
+/// RT-36. Even a replacement with the same name and number is not the process we watched.
+#[test]
+fn rt_36_watches_the_same_process_after_the_kill() {
+    for id in 11..=13 {
+        assert!(survives(10, 14, (id, id)));
+        assert!(!survives(10, 14, (id, 30)), "replacement of {id}");
+    }
+}
+
+// The process still there is given as (ID, birth). IDs 10 to 13 all started at their number.
+fn survives(parent: u32, born: u32, survivor: (u32, u32)) -> bool {
+    let rows = vec![
+        (11, 10, "cmd.exe".into()),
+        (12, 10, "conhost.exe".into()),
+        (13, 11, "ping.exe".into()),
+        (14, parent, "extra.exe".into()),
+        (15, 14, "child.exe".into()),
+    ];
+    let birth = |id| match id {
+        14 => born,
+        15 => 21,
+        _ => id,
+    };
+    assert!(rows.iter().any(|(id, of, _)| *of == parent && *id == 14 && birth(*id) == born));
+    let mut snapshot = Snapshot::new();
+    for (id, parent, name) in rows {
+        snapshot.entry(parent).or_default().insert((id, name));
+    }
+    let open = |id| Ok((u64::from(birth(id)), (id, birth(id))));
+    let tree = descendants(10, || Ok(snapshot.clone()), open).expect("stable tree");
+    running(&tree, |handle| Ok(*handle == survivor)).expect("observed") > 0
+}
+
+#[test]
+fn rt_36_an_incomplete_observation_fails() {
+    let children = |id| Snapshot::from([(10, BTreeSet::from([(id, "child.exe".into())]))]);
+    let open = |id| Ok((10, id));
+    assert!(descendants(10, || Ok(children(10)), open).is_err());
+    let mut snapshots = [children(11), children(12)].into_iter();
+    assert!(descendants(10, || snapshots.next().ok_or("no snapshot"), open).is_err());
+    let inaccessible = |id| if id == 11 { Err("cannot open") } else { open(id) };
+    assert!(descendants(10, || Ok(children(11)), inaccessible).is_err());
+    let mut waits = [Ok(true), Err("wait"), Ok(false)].into_iter();
+    let tree = [(11, "cmd.exe".into()), (12, "other.exe".into())];
+    assert_eq!(running(&tree, |_| waits.next().expect("one poll")), Err("wait"));
 }
 
 /// `RT-52`, item 2: two that start in the same moment each find their own console host. And everything of a terminal is given

@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.4`, Q-245, Q-246)
+
+**2026-12-26 · Track O · Record the two installer decisions (`P4.4`, Q-245, Q-246).**
+
+- Before ARM64 support, test on real hardware and enroll with two server hosts using one binary and one MSI. Version 1.0 may support x64 alone if the ARM64 gap is documented.
+- Evidence: [Section 12](windows-lab-matrix.md#12-the-installer-package-p44b1) records the x64 lab proof. ARM64 CI has no enrollment server. In `P4.4b3` a prolonged hold delayed rollback until restart.
+- Remaining: Immediate rollback remains open for 1.0. Keep the existing recovery fallback. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P3.2c`)
 
 **2026-12-26 · Track A · Check both sides of a notice change (`P3.2c`, WU-89, WU-91, WU-133, WU-134).**
