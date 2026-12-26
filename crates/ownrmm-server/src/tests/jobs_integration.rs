@@ -3190,7 +3190,9 @@ fn p14_c4_tm_50_secret_custody_and_erasure_before_and_after_delivery_cancel_expi
             serde_json::Map::from_iter([("PUB".to_owned(), sjson!("safe-public"))]),
             &[("SECRET_DELIVER", s_deliver)],
             4096,
-            Some(3600),
+            // Four days: this server's clock is three days behind PostgreSQL's. A job that PostgreSQL calls expired is held by
+            // the sweep for a moment, and an offer that finds it held waits for the reconcile, which is 30 seconds away.
+            Some(4 * 86_400),
         )
         .await;
         // Receive full offer (`sent` state): secret is sealed and non-null BEFORE ack!

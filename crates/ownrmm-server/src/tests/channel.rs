@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::panic::Location;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -66,6 +67,8 @@ pub(super) struct TestWsClient {
     buf: Vec<u8>,
     pos: usize,
     mask_seed: u32,
+    /// Where the test waits for what comes next. A read that comes to nothing says it.
+    waits_at: Option<&'static Location<'static>>,
 }
 
 /// The same frame again and again, faster than anybody reads it: bytes of its sender are unread at whatever moment the server
@@ -132,7 +135,7 @@ impl TestWsClient {
                 reply = parse(&full);
             }
         }
-        (reply, Self { stream, buf: Vec::new(), pos: 0, mask_seed: 0x1357_9bdf })
+        (reply, Self { stream, buf: Vec::new(), pos: 0, mask_seed: 0x1357_9bdf, waits_at: None })
     }
 
     pub(super) async fn connect(addr: SocketAddr, from: &str, protocols: &str) -> Self {
@@ -229,7 +232,7 @@ impl TestWsClient {
                 reply = parse(&full);
             }
         }
-        (reply, Self { stream, buf: Vec::new(), pos: 0, mask_seed: 0x2468_ace0 })
+        (reply, Self { stream, buf: Vec::new(), pos: 0, mask_seed: 0x2468_ace0, waits_at: None })
     }
 
     pub(super) async fn connect_operator(addr: SocketAddr, from: &str, path: &str, cookie: &str) -> Self {
@@ -355,7 +358,10 @@ impl TestWsClient {
                 continue;
             }
             let mut tmp = [0u8; 4096];
-            let res = tokio::time::timeout(PATIENCE, self.stream.read(&mut tmp)).await.expect("ws read in time");
+            let Ok(res) = tokio::time::timeout(PATIENCE, self.stream.read(&mut tmp)).await else {
+                let at = self.waits_at.map(ToString::to_string).unwrap_or_default();
+                panic!("the server sent nothing for {PATIENCE:?}, awaited at {at}");
+            };
             match res {
                 Ok(0) | Err(_) => return false,
                 Ok(n) => {
@@ -368,7 +374,14 @@ impl TestWsClient {
         true
     }
 
-    pub(super) async fn recv(&mut self) -> ClientWsEvent {
+    /// The next frame. This and the four below that wait as well are no `async fn`s, because only so they learn who calls them.
+    #[track_caller]
+    pub(super) fn recv(&mut self) -> impl Future<Output = ClientWsEvent> + Send {
+        self.waits_at = Some(Location::caller());
+        self.next_event()
+    }
+
+    async fn next_event(&mut self) -> ClientWsEvent {
         let mut header = [0u8; 2];
         if !self.read_exact(&mut header).await {
             return ClientWsEvent::Eof;
@@ -414,32 +427,49 @@ impl TestWsClient {
         }
     }
 
-    pub(super) async fn expect_text(&mut self) -> Vec<u8> {
-        match self.recv().await {
+    #[track_caller]
+    pub(super) fn expect_text(&mut self) -> impl Future<Output = Vec<u8>> + Send {
+        self.waits_at = Some(Location::caller());
+        self.next_text()
+    }
+
+    async fn next_text(&mut self) -> Vec<u8> {
+        match self.next_event().await {
             ClientWsEvent::Text(bytes) => bytes,
             other => panic!("expected Text frame, got {other:?}"),
         }
     }
 
-    pub(super) async fn expect_close(&mut self, expected_code: u16) -> String {
-        match self.recv().await {
-            ClientWsEvent::Closed { code, reason } => {
-                assert_eq!(code, Some(expected_code), "close reason: {reason:?}");
-                reason
+    #[track_caller]
+    pub(super) fn expect_close(&mut self, expected_code: u16) -> impl Future<Output = String> + Send {
+        self.waits_at = Some(Location::caller());
+        async move {
+            match self.next_event().await {
+                ClientWsEvent::Closed { code, reason } => {
+                    assert_eq!(code, Some(expected_code), "close reason: {reason:?}");
+                    reason
+                }
+                other => panic!("expected Close({expected_code}), got {other:?}"),
             }
-            other => panic!("expected Close({expected_code}), got {other:?}"),
         }
     }
 
-    pub(super) async fn authenticate(&mut self, device_id: &Id, key: &SigningKey, now_ms: u64) -> Welcome {
-        let challenge_bytes = self.expect_text().await;
-        let challenge = Challenge::decode(&challenge_bytes).expect("Challenge");
-        let auth_bytes =
-            Auth::build(key, device_id, &challenge, AGENT_ORIGIN, Version::parse("0.1.0").expect("v"), now_ms)
-                .expect("Auth");
-        self.send_text(&auth_bytes).await;
-        let welcome_bytes = self.expect_text().await;
-        Welcome::decode(&welcome_bytes).expect("Welcome")
+    #[track_caller]
+    pub(super) fn authenticate(
+        &mut self,
+        device_id: &Id,
+        key: &SigningKey,
+        now_ms: u64,
+    ) -> impl Future<Output = Welcome> + Send {
+        self.waits_at = Some(Location::caller());
+        async move {
+            let challenge = Challenge::decode(&self.next_text().await).expect("Challenge");
+            let auth_bytes =
+                Auth::build(key, device_id, &challenge, AGENT_ORIGIN, Version::parse("0.1.0").expect("v"), now_ms)
+                    .expect("Auth");
+            self.send_text(&auth_bytes).await;
+            Welcome::decode(&self.next_text().await).expect("Welcome")
+        }
     }
 
     pub(super) async fn send_agent_frame(&mut self, seq: u64, re: Option<u64>, frame: AgentFrame) {
@@ -447,9 +477,13 @@ impl TestWsClient {
         self.send_text(&bytes).await;
     }
 
-    pub(super) async fn recv_server_frame(&mut self) -> Framed<ServerFrame> {
-        let bytes = self.expect_text().await;
-        decode_server_frame(&bytes, &EffectiveLimits::BUILT_IN).expect("decode server frame")
+    #[track_caller]
+    pub(super) fn recv_server_frame(&mut self) -> impl Future<Output = Framed<ServerFrame>> + Send {
+        self.waits_at = Some(Location::caller());
+        async move {
+            let bytes = self.next_text().await;
+            decode_server_frame(&bytes, &EffectiveLimits::BUILT_IN).expect("decode server frame")
+        }
     }
 }
 
