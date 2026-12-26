@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P6.2`, `P15.4`)
+
+**2026-12-26 · Track O · Include TM-60 in both review plans (`P6.2`, `P15.4`).**
+
+- The 1.0 and 2.0 plans now include the protection floor in every range that covers the whole control table.
+- Evidence: At `38c03d6` the table had 60 distinct controls. All five ranges stopped at TM-59 and now cover all 60.
+- Remaining: Both reviews and their outstanding prerequisites stay open. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.4b`, `P2.6a`)
 
 **2026-12-26 · Tracks D and S · Purge expired script output in active service (`P1.4b`, `P2.6a`).**

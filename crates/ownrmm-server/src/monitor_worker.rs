@@ -60,7 +60,7 @@ use ownrmm_policy::monitor::{
 use ownrmm_policy::{DefenderBuiltins, DeviceProfile, WindowsRole};
 use ownrmm_proto::alert::{AlertActorKind, MonitorKind, MonitorPhase};
 use ownrmm_proto::channel::{Disk, OsInfo};
-use ownrmm_proto::encoding::{Id, OsFamily, Sha256Hex};
+use ownrmm_proto::encoding::{Id, OsFamily};
 use ownrmm_proto::event_log::{EventLogReport, EventLogRuleObservation, EventLogWatchSpec, StaticEventLogWatchSpec};
 use ownrmm_proto::inventory::{
     AccountSource, CompletedSection, InventorySection, InventorySectionData, InventoryTimeSource, LocalAdmin,
@@ -68,14 +68,15 @@ use ownrmm_proto::inventory::{
 };
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::policy::{
-    CompiledDefenderSettings, CompiledFamily, CompiledPolicyDocument, DEFENDER_FAMILY, MergedScalar, PolicyLevel,
-    PolicyValue, ProvenanceSource, Toggle,
+    CompiledDefenderSettings, CompiledFamily, DEFENDER_FAMILY, MergedScalar, PolicyLevel, PolicyValue,
+    ProvenanceSource, Toggle,
 };
 use ownrmm_proto::policy_report::{DefenderReportObservation, DefenderRunningMode, PolicyReport};
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio::time::Instant;
 
 use crate::entropy::new_id;
+use crate::installs::document_in_force;
 use crate::log::{Log, Value as Logged};
 use crate::state::{AppState, Shared};
 
@@ -889,14 +890,7 @@ fn decode_defender_compiled_settings(
     compiled: &CompiledPolicyRow,
     device_id: &Id,
 ) -> Option<Box<CompiledDefenderSettings>> {
-    let supported = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
-    let doc = CompiledPolicyDocument::decode_canonical_bytes(
-        &compiled.document,
-        &Sha256Hex(compiled.sha256),
-        device_id,
-        &supported,
-    )
-    .ok()?;
+    let doc = document_in_force(device_id, Some(compiled))?;
     doc.families.into_values().find_map(|family| match family {
         CompiledFamily::Defender { settings, .. } => Some(settings),
         CompiledFamily::WindowsUpdate { .. } => None,

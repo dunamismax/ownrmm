@@ -22,7 +22,8 @@ use ownrmm_proto::inventory::{
     JoinKind, LicenseChannel, Observed, OsActivation, OsDetail, OsInventory, PendingReboot, split_section,
 };
 use ownrmm_proto::policy::{
-    DEFENDER_FAMILY, DefenderPolicyDocument, ExclusionKind, ScalarOverride, SchemaVersion, Toggle,
+    CompiledPolicyDocument, DEFENDER_FAMILY, DefenderPolicyDocument, ExclusionKind, PolicyLevel, ScalarOverride,
+    SchemaVersion, Toggle, WINDOWS_UPDATE_FAMILY,
 };
 use ownrmm_proto::policy_report::{
     ComplianceState, DefenderReportObservation, DefenderRunningMode, POLICY_REPORT_FEATURE, PolicyOwner, PolicyReport,
@@ -740,6 +741,132 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
         }
 
         owned.stop().await;
+    });
+}
+
+/// AL-14, DF-14, DF-43, DF-65, MT-186. Adding Windows Update to the same document must leave Defender alerts alone.
+#[test]
+fn al_14_defender_alerts_follow_the_tenant_policy_with_both_families() {
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        world.wall().stop();
+        // PostgreSQL must also see the stale deadline as due when the test clock reaches it.
+        world.wall().set_ms(world.now_ms() - 7_200_000);
+        let admin = world.operator("def-families", true).await;
+        let cookie = world.session(&admin).await;
+        let defaults = world.tenant(&cookie, "Default settings").await;
+        let strict = world.tenant(&cookie, "Strict settings").await;
+        let policy = DefenderPolicyDocument {
+            signature_max_age_hours: Some(ScalarOverride::unlocked(24)),
+            expect_tamper_protection: Some(ScalarOverride::unlocked(Toggle::On)),
+            drift_interval_minutes: Some(ScalarOverride::unlocked(15)),
+            ..DefenderPolicyDocument::default()
+        };
+        assign_tenant_defender_policy(&world, &admin.id, &strict, "Strict", &policy).await;
+        let os = win_server_os("Windows Server 2019 Standard", "17763");
+
+        for (site, seed, tenant, both, level) in [
+            ("Built-in", 1, &defaults, true, PolicyLevel::Builtin),
+            ("Defender only", 2, &strict, false, PolicyLevel::Tenant),
+            ("Both families", 3, &strict, true, PolicyLevel::Tenant),
+        ] {
+            let (device, key) = enroll_device(&world, &cookie, tenant, site, seed).await;
+            let start = world.now_ms();
+            let boot = start - 14_399_999;
+            let mut hello = defender_hello(os.clone(), boot);
+            if both {
+                hello.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+            }
+            let schemas = hello.policy_schemas.clone();
+            let (mut ws, mut seq, sha) = connect_defender_agent(&world, &device, &key, hello).await;
+            send_os_inventory(&mut ws, &mut seq, start, &os, Observed::ok(boot), 1).await;
+
+            let report = |sequence, age, protected| PolicyReport {
+                report_id: new_id().expect("report"),
+                sequence,
+                family: DEFENDER_FAMILY.to_owned(),
+                schema_version: SchemaVersion::new(1, 0),
+                policy_sha256: Some(sha),
+                collected_at_ms: world.now_ms(),
+                time_source: InventoryTimeSource::ServerEstimate,
+                settings: clean_settings(),
+                defender: Some(DefenderReportObservation {
+                    signature_age_hours: Some(age),
+                    tamper_protected: Some(protected),
+                    ..clean_defender_obs()
+                }),
+            };
+            // One millisecond before four hours, then exactly at the age limit when the grace period ends.
+            let sig_query = format!("kind=defender_signature_age&device_id={device}");
+            for (offset, age) in [(0, 25), (1, 24)] {
+                world.wall().set_ms(start + offset);
+                let sample = report(offset + 1, age, false);
+                let ack = send_policy_report(&mut ws, &mut seq, sample.clone()).await;
+                assert_eq!(ack.status, PolicyReportAckStatus::Accepted);
+                assert_eq!(ack.accepted_report_id, Some(sample.report_id));
+                assert!(fetch_alerts(&world, &cookie, tenant, &sig_query).await.alerts.is_empty());
+            }
+            world.wall().set_ms(start + 2);
+            let sample = report(3, 25, false);
+            let ack = send_policy_report(&mut ws, &mut seq, sample.clone()).await;
+            assert_eq!(ack.status, PolicyReportAckStatus::Accepted);
+            assert_eq!(ack.accepted_report_id.as_ref(), Some(&sample.report_id));
+
+            let scope = TenantScope::for_operator(&world.db, &admin.id, tenant).await.expect("scope").expect("tenant");
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let delivery = tx.device_policy_delivery_state(&device).await.expect("delivery").expect("device");
+            let saved = delivery.compiled.expect("compiled");
+            let accepted = tx.device_policy_report(&device, DEFENDER_FAMILY).await.expect("report").expect("saved");
+            let _ = tx.rollback().await;
+            assert_eq!(accepted.report_id, sample.report_id);
+            assert_eq!(accepted.device_id, device);
+            assert_eq!(accepted.policy_sha256, Some(saved.sha256));
+            let doc = CompiledPolicyDocument::decode_canonical_bytes(&saved.document, &sha, &device, &schemas)
+                .expect("the delivered hash and the device match the compiled policy");
+            assert_eq!(doc.families.contains_key(WINDOWS_UPDATE_FAMILY), both);
+            let (_, settings) = doc.families[DEFENDER_FAMILY].as_defender().expect("Defender");
+            let explicit = level == PolicyLevel::Tenant;
+            let (max_age, drift) = if explicit { (24, 15) } else { (48, 30) };
+            assert_eq!(settings.signature_max_age_hours.value.as_known(), Some(&max_age));
+            assert_eq!(settings.drift_interval_minutes.value.as_known(), Some(&drift));
+            assert_eq!(settings.expect_tamper_protection.value.as_known(), Some(&Toggle::On));
+            assert_eq!(settings.signature_max_age_hours.source.level, level);
+            assert_eq!(settings.expect_tamper_protection.source.level, level);
+            assert_eq!(settings.drift_interval_minutes.source.level, level);
+
+            let sig = fetch_alerts(&world, &cookie, tenant, &sig_query).await.alerts;
+            let tamper_query = format!("kind=defender_tamper_protection&device_id={device}");
+            let tamper = fetch_alerts(&world, &cookie, tenant, &tamper_query).await.alerts;
+            let expected = usize::from(explicit);
+            assert_eq!((sig.len(), tamper.len()), (expected, expected), "{site}: signature and tamper alerts");
+            if !explicit {
+                continue;
+            }
+            assert_eq!(sig[0].severity, AlertSeverity::High);
+            assert_eq!(tamper[0].severity, AlertSeverity::Warning);
+            let detail = fetch_alert_detail(&world, &cookie, tenant, &sig[0].id).await;
+            assert_eq!(detail.detail["max_age_hours"], 24);
+            if both {
+                // At exactly 33 minutes the alert goes stale but stays open until a fresh observation.
+                world.wall().set_ms(sample.collected_at_ms + 1_980_000);
+                let (_stop, rx) = tokio::sync::watch::channel(false);
+                run_stale_monitor_sweep_once(&world.state().0, &rx).await.expect("sweep");
+                let detail = fetch_alert_detail(&world, &cookie, tenant, &sig[0].id).await;
+                assert_eq!(detail.alert.state, AlertState::Open);
+                assert!(detail.alert.observation_stale);
+                assert_eq!(detail.events[0].detail["stale_after_ms"], 1_980_000);
+            }
+            world.wall().advance_ms(1);
+            let ack = send_policy_report(&mut ws, &mut seq, report(4, 24, true)).await;
+            assert_eq!(ack.status, PolicyReportAckStatus::Accepted);
+            for alert in [&sig[0], &tamper[0]] {
+                let detail = fetch_alert_detail(&world, &cookie, tenant, &alert.id).await;
+                assert_eq!(detail.alert.state, AlertState::Resolved);
+                assert_eq!(detail.alert.resolved_reason, Some(AlertResolvedReason::Recovered));
+                assert!(!detail.alert.observation_stale);
+            }
+        }
+        world.stop().await;
     });
 }
 
