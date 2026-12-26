@@ -1124,6 +1124,12 @@ pub trait AgentDriver: fmt::Debug {
         ObservedRustDeskState::unavailable()
     }
 
+    /// What knows where Duplicati's databases are, to be taken to a thread of its own (`BK-16`). `None` on a system
+    /// where nobody looks, and then nothing is reported.
+    fn backup_machine(&self) -> Option<Box<dyn crate::backup::BackupMachine>> {
+        None
+    }
+
     /// The part of this driver that a policy cycle asks, to be taken to a thread of its own (`RT-51`). Without one the cycle
     /// runs on the loop, which then waits for it.
     fn detached_machine(&self) -> Option<Box<dyn PolicyMachine + Send>> {

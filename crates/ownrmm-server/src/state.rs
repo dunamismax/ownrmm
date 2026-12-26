@@ -23,6 +23,7 @@ use ownrmm_proto::api::{
     ENROLLMENT_TOKEN_USES_DEFAULT, ENROLLMENT_TOKEN_USES_MAX, JOB_DEVICES_MAX, JOB_EXPIRY_DEFAULT_S, JOB_EXPIRY_MAX_S,
     JOB_EXPIRY_MIN_S, TAGS_PER_DEVICE_MAX,
 };
+use ownrmm_proto::backup::BACKUP_FEATURE;
 use ownrmm_proto::event_log::{DEFAULT_EVENT_LOG_WATCH_SPECS, EVENT_LOG_FEATURE, StaticEventLogWatchSpec};
 use ownrmm_proto::install::INSTALL_FEATURE;
 use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
@@ -677,6 +678,7 @@ impl Default for Bounds {
                 UNINSTALL_FEATURE,
                 REMOTE_ACCESS_FEATURE,
                 PATCH_FEATURE,
+                BACKUP_FEATURE,
                 SIGNED_MODE_FEATURE,
                 SIGNED_JOB_FEATURE,
                 INSTALL_FEATURE,
@@ -1375,6 +1377,7 @@ mod tests {
                 UNINSTALL_FEATURE,
                 REMOTE_ACCESS_FEATURE,
                 PATCH_FEATURE,
+                BACKUP_FEATURE,
                 SIGNED_MODE_FEATURE,
                 SIGNED_JOB_FEATURE,
                 INSTALL_FEATURE,

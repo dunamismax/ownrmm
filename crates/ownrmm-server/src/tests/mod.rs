@@ -15,6 +15,7 @@ mod alert_webhooks;
 mod alerts;
 pub(crate) mod authenticator;
 mod authority;
+mod backup_reports;
 mod baseline;
 mod channel;
 pub(crate) mod client;

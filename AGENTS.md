@@ -92,7 +92,7 @@ ownrmm-proto          pure: wire types, Ed25519 sign/verify, manifests, WebAuthn
 
 Workspace rules checked by `scripts/check-workspace.sh`:
 
-- **Exactly seven crates** (D-3; `crates/ownrmm-proto/fuzz/` is an external fuzz package).
+- **Exactly seven crates** (D-3; `crates/ownrmm-proto/fuzz/` and `crates/ownrmm-agent-core/fuzz/` are external fuzz packages).
 - **Exact root `[workspace.dependencies]` pins** (`"=1.2.3"` from registry), inherited via `name.workspace = true`.
 - **SQL & passkey walls:** only `ownrmm-db` depends directly on `sqlx`, `p256` or `rsa`; neither `p256`/`rsa` nor their 14 transitive crates may enter agent or pure crate trees.
 - **No OS TLS in agent** (D-10): `native-tls`, `openssl`, `schannel`, `security-framework`, `rustls-native-certs`, `rustls-platform-verifier` banned in agent trees.
@@ -123,7 +123,9 @@ node crates/ownrmm-proto/fixtures/webauthn/make.mjs --check
 node crates/ownrmm-proto/fixtures/webauthn/check.mjs && node crates/ownrmm-proto/fixtures/webauthn/check.mjs --self-test
 node crates/ownrmm-proto/fixtures/intent/make.mjs --check
 node crates/ownrmm-proto/fixtures/update/make.mjs --check
-cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=180 -max_len=8192
+cargo +nightly fuzz run decode fuzz/corpus/decode fuzz/seeds -- -max_total_time=180 -max_len=8192   # after: mkdir -p fuzz/corpus/decode
+
+# The reader of Duplicati's databases (after a change of `backup/` in ownrmm-agent-core): crates/ownrmm-agent-core/fuzz/Cargo.toml says how.
 ```
 
 ### CI & ops
@@ -180,7 +182,7 @@ Every invariant below is non-negotiable. Never weaken or bypass one silently; as
 ### Clean room & spec first
 
 - **Clean room (D-1):** never read, copy or translate source from any other RMM or remote-support product. Build from primary vendor documentation (cited in specs) and OwnRMM specs. Never adopt another product’s branding or appearance.
-- **Spec first:** write numbered rules (`PR-n`, `MT-n`, `TM-n`, `DF-n`, `OA-n`, `AL-n`, `IN-n`, `WU-n`, `RT-n`, `SI-n`, `PF-n`, `PK-n`, `UP-n`) under `docs/spec/` before code; IDs are permanent (withdrawn IDs stay marked *withdrawn*). Tests include their rule ID in the test name or first comment (`git grep -iE "PR[-_]74([^0-9]|$)" -- crates`).
+- **Spec first:** write numbered rules (`PR-n`, `MT-n`, `TM-n`, `DF-n`, `OA-n`, `AL-n`, `IN-n`, `WU-n`, `RT-n`, `SI-n`, `PF-n`, `PK-n`, `UP-n`, `BK-n`) under `docs/spec/` before code; IDs are permanent (withdrawn IDs stay marked *withdrawn*). Tests include their rule ID in the test name or first comment (`git grep -iE "PR[-_]74([^0-9]|$)" -- crates`).
 - **Vendor lists** (ASR GUIDs, Defender settings, update categories) are extracted by script from fetched primary docs, compared with the page and dated — never typed from memory.
 - **Second reading (Q-87):** before coding new rules or substantive rule changes, the authoring session runs a fresh-context subagent reader (given spec, code and cases, not author reasoning), incorporates fixes, logs them at the spec's end, and proceeds in the same run.
 
@@ -284,7 +286,7 @@ See [§8](#scoped-manuals-read-before-editing-that-area) for scoped manuals.
 | `docs/build-history.md` | Finished steps/phases & older handoffs. **Do not read** during normal work; paste newest first at marker |
 | [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md) | Project overview, dev setup/testing, reporting a vulnerability. When a step ships something the README or `site/` lists as still to build, move it to the built list in the same commit |
 | [licenses/](licenses/) | `rust-crates.md`, `web-packages.md`, `agent-dependencies.md`, `brand.md` |
-| [docs/spec/](docs/spec/) | `threat-model.md` (`TM-n`), `protocol.md` (`PR-n`), `multi-tenancy.md` (`MT-n`), `operator-accounts.md` (`OA-n`), `defender-baseline.md` (`DF-n`) + sources, `inventory.md` (`IN-n`), `alerting.md` (`AL-n`), `patching.md` (`WU-n`), `terminal.md` (`RT-n`), `signed-intent.md` (`SI-n`), `protection-floor.md` (`PF-n`), `installer.md` (`PK-n`), `self-update.md` (`UP-n`), `remote-access-catalog.md`; after 1.0: `baselines.md`, `software.md`, `tools.md`, `monitoring.md`, `integrations.md`, `hardening.md` |
+| [docs/spec/](docs/spec/) | `threat-model.md` (`TM-n`), `protocol.md` (`PR-n`), `multi-tenancy.md` (`MT-n`), `operator-accounts.md` (`OA-n`), `defender-baseline.md` (`DF-n`) + sources, `inventory.md` (`IN-n`), `alerting.md` (`AL-n`), `patching.md` (`WU-n`), `terminal.md` (`RT-n`), `signed-intent.md` (`SI-n`), `protection-floor.md` (`PF-n`), `installer.md` (`PK-n`), `self-update.md` (`UP-n`), `backup-monitoring.md` (`BK-n`), `remote-access-catalog.md`; after 1.0: `baselines.md`, `software.md`, `tools.md`, `monitoring.md`, `integrations.md`, `hardening.md` |
 | [docs/schema.md](docs/schema.md), [docs/security.md](docs/security.md) | Tables/locks/plans/sizes; enforced server security bounds/routes/headers/idle budgets |
 | [docs/design.md](docs/design.md), [docs/brand/](docs/brand/README.md) | Console tokens/contrast (`tokens.spec.ts` parity) and brand generator (`node docs/brand/draw.mjs`); `node docs/brand/console.mjs` retakes the console screenshots with made-up data |
 | [docs/lab-walkthrough.md](docs/lab-walkthrough.md), [installer/windows/README.md](installer/windows/README.md), [installer/windows/msi/README.md](installer/windows/msi/README.md), [installer/windows/provisioning-proof/README.md](installer/windows/provisioning-proof/README.md) | Lab-only Windows walkthrough for evaluators (`P1.10`); the index of the Windows installer's folder; the agent's Windows Installer package: install, build, check and test (`P4.4b1`); the proof of what Windows Installer writes down (`P4.4a`) |
@@ -306,7 +308,7 @@ Write plainly in short sentences; state facts with sources and mark anything unv
 | --- | --- | --- |
 | Rust | `1.99.1`, edition 2024, resolver 3 | `rust-toolchain.toml`, root `Cargo.toml` |
 | Crates & agent TLS | Exact `=x.y.z` in `[workspace.dependencies]`; agent TLS = `rustls` + `aws-lc-rs` (D-28; Windows x64 needs NASM, Q-92) | `Cargo.toml`, `Cargo.lock`, `.cargo/config.toml` |
-| `sqlx-cli` / `cargo-fuzz` | `sqlx-cli` `0.9.1` (postgres only); `cargo-fuzz` `0.13.2` + nightly (dev only) | `scripts/ci-install-sqlx-cli.sh`, `crates/ownrmm-proto/fuzz/` |
+| `sqlx-cli` / `cargo-fuzz` | `sqlx-cli` `0.9.1` (postgres only); `cargo-fuzz` `0.13.2` + nightly (dev only) | `scripts/ci-install-sqlx-cli.sh`, `crates/ownrmm-proto/fuzz/`, `crates/ownrmm-agent-core/fuzz/` |
 | Node / pnpm | Node `26.13.1` (build-time only), pnpm `12.18.0` | `web/.node-version`, `site/.node-version`, `packageManager` |
 | Web stack | SvelteKit `3.5.3`, Svelte `5.63.0`, `adapter-static` `4.0.1`, TS `6.0.3`, Vite `8.4.4`, Tailwind `4.3.5`, Vitest `5.1.2`, Playwright `1.66.1`, ESLint `10.17.0`, Prettier `3.10.3` | `web/package.json`, `site/package.json`, lockfiles |
 | Windows targets | `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` (D-26); what ships is built with the MSVC toolset `14.44.35207`, the Windows SDK `10.0.26100.0` and, for x64, NASM `2.16.01` | `.github/workflows/ci.yml`, `scripts/agent-build.ps1` |

@@ -18,16 +18,18 @@ use axum::http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, UPGRADE
 use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use ownrmm_db::{
-    ClaimedOffer, CommitInventoryInput, CommitInventoryOutcome, CommitPatchReportInput, CommitPatchReportOutcome,
-    CommitPolicyReportInput, CommitPolicyReportOutcome, CommitTrustReportOutcome, CommitUpdateStatusOutcome,
-    ConfirmUninstallInput, ConfirmUninstallOutcome, DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState,
-    DuplicateIdentityEvent, DuplicateTrigger, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice,
-    HandshakeFailureReason, Hold, JobAckOutcome, JobOutputOutcome, JobResultOutcome, JobStatusOutcome,
-    JournalIdOutcome, RecordHelloPolicyOutcome, RecordPolicyAckOutcome, RecordRemoteAccessObservationInput,
-    RecordRemoteAccessObservationOutcome, SectionCheck, StartGrantOutcome, TenantScope, UpdateNews, WithdrawalAnswer,
+    ClaimedOffer, CommitBackupReportInput, CommitBackupReportOutcome, CommitInventoryInput, CommitInventoryOutcome,
+    CommitPatchReportInput, CommitPatchReportOutcome, CommitPolicyReportInput, CommitPolicyReportOutcome,
+    CommitTrustReportOutcome, CommitUpdateStatusOutcome, ConfirmUninstallInput, ConfirmUninstallOutcome,
+    DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState, DuplicateIdentityEvent, DuplicateTrigger,
+    HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold, JobAckOutcome,
+    JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, RecordHelloPolicyOutcome,
+    RecordPolicyAckOutcome, RecordRemoteAccessObservationInput, RecordRemoteAccessObservationOutcome, SectionCheck,
+    StartGrantOutcome, TenantScope, UpdateNews, WithdrawalAnswer,
 };
 use ownrmm_policy::DeviceProfile;
 use ownrmm_proto::api::{JobOutputPiece, TrustChangeState};
+use ownrmm_proto::backup::{BackupAckStatus, BackupRejectReason, BackupReport, BackupReportAck};
 use ownrmm_proto::channel::{
     AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
     HeartbeatAck, Hello, PROTOCOL_V1, PolicyAck, SUBPROTOCOL_V1, SeqCheck, ServerFrame, UpdateState, UpdateStatus,
@@ -2066,6 +2068,51 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                     return;
                                 }
                                 PatchReportStep::CloseGoingAway => {
+                                    close_with(ws, close::GOING_AWAY, "going away").await;
+                                    return;
+                                }
+                            }
+                        }
+                        AgentFrame::BackupReport(report) => {
+                            match handle_backup_report(state, &mut ctx, *report).await {
+                                BackupReportStep::Reply(ack) => {
+                                    if send_server_frame(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        Some(framed.seq),
+                                        ServerFrame::BackupReportAck(ack),
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                BackupReportStep::ErrorNotAllowed => {
+                                    if !send_error_bounded(
+                                        ws,
+                                        &ctx.effective_limits,
+                                        &mut send_seq,
+                                        &mut errors_sent,
+                                        max_errors_per_minute,
+                                        now_mono,
+                                        framed.seq,
+                                        ErrorFrame::NOT_ALLOWED,
+                                        "agent already removed",
+                                        state.bounds.channel_write_timeout,
+                                    )
+                                    .await
+                                    {
+                                        return;
+                                    }
+                                }
+                                BackupReportStep::CloseRevoked => {
+                                    close_with(ws, close::REVOKED, "revoked").await;
+                                    return;
+                                }
+                                BackupReportStep::CloseGoingAway => {
                                     close_with(ws, close::GOING_AWAY, "going away").await;
                                     return;
                                 }
@@ -4116,6 +4163,78 @@ async fn handle_patch_report(state: &Arc<Shared>, ctx: &mut AuthenticatedCtx, re
         state.log.warn("patch_outcomes_passed_over", &[("count", Logged::Number(count))]);
     }
     answer(PatchAckStatus::Accepted, Some((report.sequence, report.report_id.clone())), None)
+}
+
+/// Outcome of processing one `backup.report` frame (`PR-262`, `MT-220`).
+enum BackupReportStep {
+    Reply(BackupReportAck),
+    ErrorNotAllowed,
+    CloseRevoked,
+    CloseGoingAway,
+}
+
+/// Stores a `backup.report` in the place of the device's last one and answers it. `accepted` leaves only after the commit.
+async fn handle_backup_report(
+    state: &Arc<Shared>,
+    ctx: &mut AuthenticatedCtx,
+    mut report: BackupReport,
+) -> BackupReportStep {
+    // Whatever the agent did with its texts, only words of our own list are stored (`BK-13`).
+    report.clean_again();
+    let answer = |status, reason| {
+        BackupReportStep::Reply(BackupReportAck { report_id: report.report_id.clone(), status, reason })
+    };
+    let rejected = |reason| answer(BackupAckStatus::Rejected, Some(reason));
+    let failed = |err: &ownrmm_db::Error| {
+        state.log.error("backup_report_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+        match err.kind() {
+            // What the report holds is refused, and would be refused every time (`PR-262`, item 5).
+            ownrmm_db::ErrorKind::Check | ownrmm_db::ErrorKind::Invalid => rejected(BackupRejectReason::InvalidReport),
+            _ => BackupReportStep::CloseGoingAway,
+        }
+    };
+    if ctx.scope.is_read_only() {
+        return rejected(BackupRejectReason::ArchivedTenant);
+    }
+    let Ok(row_id) = new_id() else { return BackupReportStep::CloseGoingAway };
+    let mut tx = match ctx.scope.begin(&state.db).await {
+        Ok(tx) => tx,
+        Err(err) => return failed(&err),
+    };
+    match tx.lock_tenant(Hold::Shared).await {
+        Ok(Some(false)) => {}
+        Ok(Some(true) | None) => {
+            let _ = tx.rollback().await;
+            return rejected(BackupRejectReason::ArchivedTenant);
+        }
+        Err(err) => {
+            let _ = tx.rollback().await;
+            return failed(&err);
+        }
+    }
+    let outcome = tx
+        .commit_backup_report(&CommitBackupReportInput {
+            row_id: &row_id,
+            device_id: &ctx.device_id,
+            report: &report,
+            received_at_ms: state.wall.now_ms(),
+        })
+        .await;
+    if !matches!(outcome, Ok(CommitBackupReportOutcome::Accepted)) {
+        let _ = tx.rollback().await;
+    } else if let Err(err) = tx.commit().await {
+        return failed(&err);
+    }
+    match outcome {
+        Ok(CommitBackupReportOutcome::Accepted) => answer(BackupAckStatus::Accepted, None),
+        Ok(CommitBackupReportOutcome::Duplicate) => answer(BackupAckStatus::Duplicate, None),
+        Ok(CommitBackupReportOutcome::DeviceRevoked) => BackupReportStep::CloseRevoked,
+        Ok(CommitBackupReportOutcome::DeviceAgentRemoved) => {
+            ctx.agent_removed = true;
+            BackupReportStep::ErrorNotAllowed
+        }
+        Err(err) => failed(&err),
+    }
 }
 
 async fn handle_event_log_report(

@@ -1095,6 +1095,8 @@ pub struct SimulatedDriver {
     pub stops_after_waits: Option<u32>,
     /// Makes what a policy cycle asks on a thread of its own (`RT-51`). `None`: it asks this driver, on the loop.
     pub machine: Option<MakesMachine>,
+    /// Makes what knows where Duplicati's databases are (`BK-2`). `None`: nobody looks.
+    pub backups: Option<MakesBackupMachine>,
     /// Makes what reads the event log on a thread of its own (`RT-51`). `None`: this driver is asked, on the loop.
     pub event_log_reader: Option<MakesEventLogReader>,
     /// What shows a notice to whoever is signed in (`WU-84`).
@@ -1217,6 +1219,7 @@ impl SimulatedDriver {
             remote_uninstall_requests: Arc::new(Mutex::new(Vec::new())),
             remote_uninstall_action: LocalUninstallAction::Initiated,
             patch: None,
+            backups: None,
             updates: None,
             update_phase: Arc::new(Mutex::new(Phase::NoUpdate)),
             update_wake: false,
@@ -1813,6 +1816,10 @@ impl AgentDriver for SimulatedDriver {
         self.terminals.as_mut().map(|backend| &mut **backend as &mut dyn crate::terminal::TerminalBackend)
     }
 
+    fn backup_machine(&self) -> Option<Box<dyn crate::backup::BackupMachine>> {
+        self.backups.as_ref().map(|make| make())
+    }
+
     fn notice_backend(&mut self) -> Option<&mut dyn NoticeBackend> {
         self.notices.as_mut().map(|backend| &mut **backend as &mut dyn NoticeBackend)
     }
@@ -1948,6 +1955,9 @@ pub enum SimulatedWriteAction {
     /// Fail the WMI call AND immediately mark Defender `Not running` / stopped (`DF-51` mid-cycle stop).
     FailAndStopDefender(DefenderWriteError),
 }
+
+/// Makes a [`crate::backup::BackupMachine`] for one look.
+pub type MakesBackupMachine = Arc<dyn Fn() -> Box<dyn crate::backup::BackupMachine> + Send + Sync>;
 
 /// Makes the part of a PC that a policy cycle takes to its thread (`RT-51`).
 pub type MakesMachine = Arc<dyn Fn() -> Box<dyn PolicyMachine + Send> + Send + Sync>;

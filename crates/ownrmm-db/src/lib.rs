@@ -14,6 +14,7 @@
 mod alerts;
 mod audit;
 mod authority;
+mod backup;
 mod compliance;
 mod convert;
 pub mod credentials;
@@ -68,6 +69,7 @@ pub use alerts::{
 };
 pub use audit::{AuditRecord, ChainHead};
 pub use authority::{Hold, LockedSession, Renewable};
+pub use backup::{CommitBackupReportInput, CommitBackupReportOutcome, StoredBackupReport};
 pub use compliance::{
     COMPLIANCE_PAGE, COMPLIANCE_PAGE_MAX, COMPLIANCE_SUMMARY_SITES_MAX, ComplianceDeviceRow, ComplianceDevicesQuery,
     ComplianceDiffRow, ComplianceSiteRollupRow, ComplianceSummaryRows, DeviceComplianceDetailRow,

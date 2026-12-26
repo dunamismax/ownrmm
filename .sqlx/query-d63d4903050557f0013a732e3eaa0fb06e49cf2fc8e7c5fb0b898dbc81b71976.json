@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT report::text AS \"report!\",\n                      round(extract(epoch FROM received_at) * 1000)::bigint AS \"received_ms!\"\n               FROM app.device_backup_reports\n               WHERE tenant_id = $1 AND device_id = $2",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "report!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "received_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "d63d4903050557f0013a732e3eaa0fb06e49cf2fc8e7c5fb0b898dbc81b71976"
+}

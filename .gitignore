@@ -51,3 +51,8 @@ node_modules/
 /crates/ownrmm-proto/fuzz/corpus/
 /crates/ownrmm-proto/fuzz/artifacts/
 /crates/ownrmm-proto/fuzz/coverage/
+# The same for the reader of Duplicati's databases
+/crates/ownrmm-agent-core/fuzz/target/
+/crates/ownrmm-agent-core/fuzz/corpus/
+/crates/ownrmm-agent-core/fuzz/artifacts/
+/crates/ownrmm-agent-core/fuzz/coverage/

@@ -115,6 +115,8 @@ crossterm = { version = "=0.29.0", default-features = false, features = ["events
 # solely under `[target.'cfg(windows)'.dependencies]` in `ownrmm-agent`; already
 # present in Cargo.lock alongside `windows-link` (MIT OR Apache-2.0).
 windows-sys = { version = "=0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_NetworkManagement_IpHelper",

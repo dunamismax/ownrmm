@@ -224,6 +224,8 @@ Enrollment turns a short-lived token into a device record that holds the agent's
   | `remote_access.report_ack` | server → agent | acknowledgment of a remote-access observation report (PR-189). Feature `remote-access.v1` |
   | `patch.report` | agent → server | what the last scan for updates found, and what the agent does about it (PR-192). Feature `patch.v1` |
   | `patch.report_ack` | server → agent | acknowledgment of a patch report (PR-193). Feature `patch.v1` |
+  | `backup.report` | agent → server | what became of the backup jobs on the PC (PR-261). Feature `backup.v1` |
+  | `backup.report_ack` | server → agent | the answer to it (PR-262). Feature `backup.v1` |
   | `terminal.open` | server → agent | start one interactive shell (PR-197). Feature `terminal.v1` |
   | `terminal.opened`, `terminal.refused` | agent → server | the answer to it (PR-197). Feature `terminal.v1` |
   | `terminal.input`, `terminal.resize`, `terminal.lease`, `terminal.close` | server → agent | what the operator typed, a new size, the authority's new end, and the end (PR-198). Feature `terminal.v1` |
@@ -657,7 +659,7 @@ An agent updates on its own schedule, and a laptop can be off for months. An old
 
 - **PR-120.** The protocol version is the number in the WebSocket subprotocol (PR-42). It changes only when a peer that follows this document could no longer talk to a peer that follows the new one.
 - **PR-121.** Within a version, a change is compatible when an older peer still works: a new optional member, a new frame type sent only to a peer that announced the feature, a new capability name, a new `error` code that an older peer may treat as `internal`, a limit that only the server lowers.
-- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines ten features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187), `patch.v1` (PR-191), `terminal.v1` (PR-196), `signed-mode.v1` (PR-200) and `update.v1` (PR-209).
+- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines these features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187), `patch.v1` (PR-191), `terminal.v1` (PR-196), `signed-mode.v1` (PR-200), `update.v1` (PR-209), `install-updates.v1` (PR-230) and `backup.v1` (PR-260).
 - **PR-123.** The server speaks every protocol version that any enrolled, unrevoked device last connected with. Ending support for a version is the owner's decision, and the console shows which devices it would strand before it is made.
 - **PR-124.** Enrollment (`POST /v1/agent/enroll`) is versioned by its path and its purpose string. A change that an older agent could not follow gets a new path.
 
@@ -1710,3 +1712,34 @@ Paired with [patching.md](patching.md#13-what-an-operator-does) (WU-92, WU-140 t
   2. A result with `updates` for a job of another kind, with another number of names or with other names, is taken without them, and the audit entry says so (`updates_mismatch`). A reason that the server does not know is stored as it is, because the agent may be newer.
   3. An agent sends the member only for a job of this kind. A server that is older than this rule passes over it (PR-12).
   4. With 64 answers the result has less than 16 KiB. The agent keeps room for that when it takes the offer. The answers are in the spool until the result is acknowledged and not in the journal of jobs, whose 4,096 entries have to fit one file. So a result that is sent once more after that (PR-148) comes without them.
+
+## Backup results · 2026-12-26 (`P4.2a`)
+
+Paired with [backup-monitoring.md](backup-monitoring.md) (BK-1 to BK-18), which says how the agent reads them and what the words mean, and with MT-220.
+
+- **PR-260.** *Feature `backup.v1`* (PR-58, PR-120 to PR-124, PR-149). It depends on no other feature.
+  1. Neither side sends one of its two frames unless both announced it. One that reads such a frame without that answers `error` with `not_allowed`, and the connection stays open.
+  2. *An old agent with a new server* sends nothing. The server has no row for it, and that is `unknown` and never good (BK-18). *A new agent with an old server* opens no file of Duplicati and sends nothing.
+  3. No frame of version 1 changes, and nothing depends on a backup report: without one jobs, policies and updates go on.
+- **PR-261.** *`backup.report`*, from the agent, after `hello`, when BK-17 says. It answers nothing. One report is on its way at a time, the newest. It is sent again with the same `report_id` after 30 seconds without an answer.
+
+  | Member | Value |
+  | --- | --- |
+  | `report_id` | an `Id` (PR-16) |
+  | `sequence` | 1 and up. It begins again when the agent's process does, so it orders nothing between two processes |
+  | `collected_at_ms`, `time_source` | when, and by whose clock, as in PR-188 |
+  | `device_now_ms` | the PC's own clock at that moment, which is the beginning of the look |
+  | `state` | `found`, `not_found` or `unavailable`. `installations` has something exactly when it is `found` |
+  | `program_present` | `true`, or absent |
+  | `incomplete` | `true` if a place could not be looked for or did not answer, or if installations were left out. Otherwise absent |
+  | `installations` | at most 16, ascending by `place` in the order of BK-2 and then by `source_id`, none twice |
+
+  An installation has `source_id` (16 digits of `0-9a-f`), `place` (BK-2), `unreadable` (one of the first seven words of BK-15, and then no jobs), `database_version`, `jobs` (ascending by `job_id`, at most 64 over all installations) and `jobs_omitted`. A job has `job_id`, `name` (1 to 100 bytes without a control character) or `name_withheld: true`, `last_run`, `last_completed_ms`, and `last_error` with `at_ms` and `text` (at most 200 bytes, BK-13). `last_run` has `outcome` (BK-9), `reason` (BK-15) exactly when that is `unknown`, and `started_ms`, `ended_ms` and `duration_ms` as far as they are known, and none of them with `never`, which has no `last_completed_ms` either. What is optional and not known is absent. Numbers are from 0 to 2^53 − 1.
+
+  A report that breaks one of these is `invalid` (PR-57). An unknown member is passed over (PR-12), and an outcome, a place or a reason that the server does not know makes the report `invalid`: a new word needs a new feature.
+- **PR-262.** *`backup.report_ack`*, from the server, with `re`: `report_id`, `status` and, exactly when that is `rejected`, `reason`. The server judges in this order, in one transaction (MT-220):
+  1. the tenant is archived: `rejected` with `archived_tenant`. The agent is silent until its next connection.
+  2. the device is revoked: closed with `4403`. Its agent was removed (PR-186): `error` with `not_allowed`.
+  3. the stored report has this `report_id`: `duplicate`, and nothing is written.
+  4. otherwise it takes the place of the stored one: `accepted`, after the commit. Before that the server puts each name and each text through its own rules once more (BK-12, BK-13).
+  5. If the database refuses what it holds: `rejected` with `invalid_report`, and the agent drops it. After any other failure the server gives no answer and closes with `1001`.

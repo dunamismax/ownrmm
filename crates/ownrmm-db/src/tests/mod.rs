@@ -7,6 +7,7 @@
 mod admission;
 mod audit_chain;
 mod authority;
+mod backup;
 mod catalog;
 mod ceremonies;
 mod deliveries;
@@ -58,6 +59,7 @@ pub(crate) const TENANT_TABLES: &[&str] = &[
     "audit_events",
     "compiled_policies",
     "compliance",
+    "device_backup_reports",
     "device_installed_software",
     "device_inventory_current",
     "device_inventory_history",
@@ -426,6 +428,10 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
                  (id, tenant_id, device_id, report_id, sequence, collected_at, time_source, received_at, report)
              VALUES ('{patch_report}', '{tenant}', '{device}', '{patch_report_id}', 1, now(), 'server_estimate',
                      now(), '{{}}');
+         INSERT INTO app.device_backup_reports
+                 (id, tenant_id, device_id, report_id, sequence, collected_at, time_source, received_at, report)
+             VALUES ('{backup_report}', '{tenant}', '{device}', '{backup_report_id}', 1, now(), 'server_estimate',
+                     now(), jsonb_build_object('installations', '[]'::jsonb));
          INSERT INTO app.device_trust (id, tenant_id, device_id, state, change_serial, reported_at)
              VALUES ('{trust}', '{tenant}', '{device}', 'none', 0, now());
          INSERT INTO app.device_updates (id, tenant_id, device_id, state, version, reported_at)
@@ -547,6 +553,8 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         trust_change = t(0x32),
         update = t(0x35),
         rollout_target = t(0x36),
+        backup_report = t(0x37),
+        backup_report_id = t(0x38),
         withdrawal = t(0x33),
         withdrawal_device = t(0x34),
     );

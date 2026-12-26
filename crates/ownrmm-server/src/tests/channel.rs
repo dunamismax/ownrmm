@@ -12,6 +12,7 @@ use ownrmm_db::maintenance::verify_audit_chains;
 use ownrmm_db::{ArchiveOutcome, Hold, RevokedDevice, TenantScope};
 use ownrmm_proto::api::{CreatedEnrollmentToken, OPERATOR_STREAM_SUBPROTOCOL, SiteInfo};
 use ownrmm_proto::audit::AuditActor;
+use ownrmm_proto::backup::BACKUP_FEATURE;
 use ownrmm_proto::channel::{
     AgentFrame, AgentInfo, Auth, Bye, ByeReason, Challenge, ErrorFrame, Framed, HandshakePayload, Heartbeat, Hello,
     OsInfo, PROTOCOL_V1, SUBPROTOCOL_V1, ServerFrame, Timezone, Welcome, close, decode_server_frame,
@@ -572,6 +573,7 @@ fn pr_42_to_pr_50_pr_127_pr_161_channel_handshake_wrong_signatures_revoked_archi
                 UNINSTALL_FEATURE.to_owned(),
                 REMOTE_ACCESS_FEATURE.to_owned(),
                 PATCH_FEATURE.to_owned(),
+                BACKUP_FEATURE.to_owned(),
                 SIGNED_MODE_FEATURE.to_owned(),
                 SIGNED_JOB_FEATURE.to_owned(),
                 INSTALL_FEATURE.to_owned(),
@@ -1292,6 +1294,7 @@ fn pr_149_pr_122_version_pairs_feature_negotiation_and_180_day_reconnect() {
                 UNINSTALL_FEATURE.to_owned(),
                 REMOTE_ACCESS_FEATURE.to_owned(),
                 PATCH_FEATURE.to_owned(),
+                BACKUP_FEATURE.to_owned(),
                 SIGNED_MODE_FEATURE.to_owned(),
                 SIGNED_JOB_FEATURE.to_owned(),
                 INSTALL_FEATURE.to_owned(),

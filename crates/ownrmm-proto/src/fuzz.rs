@@ -10,6 +10,7 @@ use crate::api::{
     UpdateDevicePlacementRequest, UpdateGlobalPolicyRequest, UpdatePolicyRequest, UpdateTagRequest,
     UpdateTenantRemoteAccessPolicyRequest,
 };
+use crate::backup::{BackupReport, BackupReportAck, error_text, job_name};
 use crate::channel::{Auth, Challenge, Welcome, decode_agent_frame, decode_server_frame};
 use crate::encoding::{Id, Sha256Hex, Version, b64_decode, b64_encode};
 use crate::enroll::{EnrollResponse, EnrollmentToken, ErrorBody, verify_enroll_request};
@@ -59,6 +60,18 @@ pub fn decode_everything(data: &[u8]) {
             assert_eq!(ack.to_value().map(PatchReportAck::from_value), Ok(Ok(ack)), "its answer round-trips");
         }
     }
+    let text = String::from_utf8_lossy(data);
+    let cleaned = error_text(&text);
+    assert_eq!(error_text(&cleaned), cleaned, "cleaning an error text twice changes nothing");
+    let _ = job_name(&text);
+    if let Ok(mut report) = json::decode::<BackupReport>(data, FRAME_BYTES_TO_AGENT) {
+        report.clean_again();
+        if report.validate().is_ok() {
+            let again = json::encode(&report, usize::MAX).map(|bytes| json::decode(&bytes, usize::MAX));
+            assert_eq!(again, Ok(Ok(report)), "a backup report round-trips");
+        }
+    }
+    let _ = json::decode::<BackupReportAck>(data, FRAME_BYTES_TO_AGENT).map(|ack| ack.validate());
     if let Ok(value) = json::parse(data, FRAME_BYTES_TO_AGENT) {
         macro_rules! round_trips {
             ($($body:ident),*) => {$(

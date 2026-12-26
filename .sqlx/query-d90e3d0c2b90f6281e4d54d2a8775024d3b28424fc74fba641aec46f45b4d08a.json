@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.device_backup_reports AS r\n                   (id, tenant_id, device_id, report_id, sequence, collected_at, time_source, received_at, report)\n               VALUES ($1, $2, $3, $4, $5,\n                       timezone('UTC', 'epoch'::timestamp\n                           + make_interval(days => ($6::bigint / 86400000)::integer)\n                           + ($6::bigint % 86400000) * interval '1 millisecond'),\n                       $7,\n                       'epoch'::timestamptz + $8::bigint * interval '1 millisecond',\n                       $9::text::jsonb)\n               ON CONFLICT (tenant_id, device_id) DO UPDATE\n               SET report_id = EXCLUDED.report_id,\n                   sequence = EXCLUDED.sequence,\n                   collected_at = EXCLUDED.collected_at,\n                   time_source = EXCLUDED.time_source,\n                   received_at = EXCLUDED.received_at,\n                   report = EXCLUDED.report\n               WHERE r.report_id <> EXCLUDED.report_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d90e3d0c2b90f6281e4d54d2a8775024d3b28424fc74fba641aec46f45b4d08a"
+}

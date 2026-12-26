@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.2a`)
+
+**2026-12-26 · Tracks O, S · Deployed `ownrmm-server` `e6391b2` with migration `0031`.** It replaced `a347c6d`. The public site did not change.
+
+- Live now: the console's pages for rollouts of the agent (`P4.5d3`) and for installing Windows updates by name on one PC (`P3.2b5`), and the corrected form for new rules. Nothing can be rolled out, because the server holds no release key, and nothing can be installed, because no agent that ships takes such a job.
+- **The way back to `a347c6d` is open only as long as no job of the kind `install_updates` exists.** Today there is none. [The runbook](../deploy/README.md#upgrade-candidate-and-fencing-flow) has the record.
+- Checked: the health page, 31 migrations, both listeners, 3 audit chains without a break, the console with Updates and Agent rollouts, the install route `401` without a session, and the first frame on the agent channel. No error in the log and no restart. All 22 names on the host answer as before, and the backup's coverage check finds no gap.
+- **Not seen live:** an agent that reconnects, because the four lab PCs have been offline since 2026-12-16, and an operator on the new pages. Tests prove both.
+- Raised no question. **Next:** `P3.2d`.
+
 ## Two server tests no longer depend on when the server writes down a PC's last contact, 2026-12-25 (`P4.5d1`)
 
 - `q_16_up_33_up_41_the_rings_follow_each_other_and_a_restart_forgets_nothing` was red once in CI (`51876266171`). It wrote a PC's last contact into the database itself while the PC stayed connected. The server's own flusher then wrote the time that it knew, and the PC had not passed. A flush put between the two made it fail 10 times out of 10, always with "not proven". The simulated PC now really says something, the server writes that down when the test asks for it, and a failure names which of the three conditions was wrong. The test of a PC that loses power during its removal (`pr_185_al_17_al_42_...`) had the same fault, 3 times out of 3 with a pause in it, and is corrected too. The server itself is unchanged: while it remembers a PC, that PC's time never goes back, also with a second connection or a clock that is put back (a new test), and an older server's late write is refused by the presence epoch. After a restart or a new connection it follows its clock, also back. That is meant: a stored time in the future would make a PC that is off look seen.

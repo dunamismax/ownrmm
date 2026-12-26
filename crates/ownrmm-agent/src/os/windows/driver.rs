@@ -1522,6 +1522,10 @@ impl AgentDriver for WindowsAgentDriver {
         Some(Box::new(super::event_log::poll_windows_event_log_matches))
     }
 
+    fn backup_machine(&self) -> Option<Box<dyn ownrmm_agent_core::backup::BackupMachine>> {
+        Some(Box::new(super::backup::WindowsBackupMachine))
+    }
+
     fn observe_running_processes(&self) -> ObservedProcesses {
         super::remote_access::collect_windows_running_processes()
     }

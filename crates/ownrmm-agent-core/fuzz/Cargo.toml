@@ -1,0 +1,31 @@
+# The fuzz harness for the reader of Duplicati's databases (P4.2a, BK-5). Like the one of ownrmm-proto it is a test
+# harness and not an eighth crate of the product (D-3): outside the workspace, used by nothing, never shipped. cargo-fuzz
+# needs a nightly toolchain, so CI does not run it; the same entry point
+# (`ownrmm_agent_core::backup::fuzz::read_everything`) runs on every `cargo test`.
+#
+#   cd crates/ownrmm-agent-core && mkdir -p fuzz/corpus/backup
+#   cp fixtures/duplicati/*.sqlite fuzz/corpus/backup/
+#   cat fixtures/duplicati/LOGGED.sqlite fixtures/duplicati/LOGGED.sqlite-wal > fuzz/corpus/backup/with-log
+#   cargo +nightly fuzz run backup -- -max_total_time=180 -max_len=40000
+[package]
+name = "ownrmm-agent-core-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+ownrmm-agent-core = { path = ".." }
+
+[[bin]]
+name = "backup"
+path = "fuzz_targets/backup.rs"
+test = false
+doc = false
+bench = false

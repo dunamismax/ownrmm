@@ -4,6 +4,8 @@
 
 mod antivirus_handover;
 mod antivirus_ownership;
+mod backup;
+
 mod cache_and_loop;
 mod defender_enforce;
 mod defender_enforce_asr;

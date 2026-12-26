@@ -114,6 +114,8 @@ pub(crate) enum Place {
     /// 13: a device's patch rows (`device_patch_reports`, `device_patch_outcomes`), always taken after
     /// `Device` at place 11 (MT-95, MT-158).
     DevicePatch,
+    /// 13: a device's last backup report (`device_backup_reports`), always taken after `Device` at place 11 (MT-95, MT-220).
+    DeviceBackupReport,
     /// 13: what a device says about signed-script mode (`device_trust`), always taken after `Device` at place 11
     /// (MT-95, MT-165).
     DeviceTrust,
@@ -234,6 +236,7 @@ impl Held {
             | Place::DeviceInventory
             | Place::DeviceRemoteAccessObservation
             | Place::DevicePatch
+            | Place::DeviceBackupReport
             | Place::DeviceTrust
             | Place::DeviceTrustChange
             | Place::DeviceUpdate
@@ -762,6 +765,7 @@ mod tests {
             Place::DeviceInventory,
             Place::DeviceRemoteAccessObservation,
             Place::DevicePatch,
+            Place::DeviceBackupReport,
             Place::DeviceTrust,
             Place::DeviceTrustChange,
             Place::DeviceUpdate,
@@ -997,6 +1001,7 @@ mod tests {
             Place::TenantSettings,
             Place::DeviceRemoteAccessObservation,
             Place::DevicePatch,
+            Place::DeviceBackupReport,
             Place::DeviceTrust,
             Place::DeviceTrustChange,
             Place::DeviceUpdate,
@@ -1023,6 +1028,7 @@ mod tests {
             Place::TenantSettings,
             Place::DeviceRemoteAccessObservation,
             Place::DevicePatch,
+            Place::DeviceBackupReport,
             Place::DeviceTrust,
             Place::DeviceTrustChange,
             Place::DeviceUpdate,

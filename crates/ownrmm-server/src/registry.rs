@@ -1011,7 +1011,8 @@ const fn is_reply_frame(frame: &ServerFrame) -> bool {
         | ServerFrame::EventLogReportAck(_)
         | ServerFrame::AgentUninstallAck(_)
         | ServerFrame::RemoteAccessReportAck(_)
-        | ServerFrame::PatchReportAck(_) => true,
+        | ServerFrame::PatchReportAck(_)
+        | ServerFrame::BackupReportAck(_) => true,
         ServerFrame::JobOffer(_)
         | ServerFrame::JobOutputAck(_)
         | ServerFrame::JobResultAck(_)

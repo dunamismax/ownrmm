@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ownrmm_policy::UpdateSettings;
+use ownrmm_proto::backup::{BACKUP_FEATURE, backup_negotiated};
 use ownrmm_proto::channel::{
     AgentFrame, AgentInfo, Bye, ErrorFrame, FrameError, Framed, Heartbeat, Hello, PolicyAck, SeqCheck, ServerFrame,
     Welcome, close, decode_server_frame,
@@ -48,6 +49,7 @@ use ownrmm_proto::uninstall::{
 };
 use ownrmm_proto::update::UPDATE_FEATURE;
 
+use crate::backup::{BackupEngine, BackupSessionCtx};
 use crate::clock::{
     ClockInvalidReason, HeartbeatTimeOutcome, MonotonicClock, RandomSource, ResumeOutcome, ServerTimeEstimator,
 };
@@ -820,6 +822,7 @@ impl AgentLoopConfig {
                 UNINSTALL_FEATURE.to_owned(),
                 REMOTE_ACCESS_FEATURE.to_owned(),
                 PATCH_FEATURE.to_owned(),
+                BACKUP_FEATURE.to_owned(),
                 SIGNED_MODE_FEATURE.to_owned(),
                 SIGNED_JOB_FEATURE.to_owned(),
                 TERMINAL_FEATURE.to_owned(),
@@ -891,6 +894,7 @@ pub struct AgentLoop<H = JobEngine> {
     event_log_engine: EventLogEngine,
     terminals: TerminalEngine,
     remote_access_engine: RemoteAccessEngine,
+    backup_engine: BackupEngine,
     patch_engine: PatchEngine,
     notices: NoticeEngine,
     pending_remote_uninstall: Option<PendingRemoteUninstall>,
@@ -1030,6 +1034,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             event_log_engine: EventLogEngine::new(),
             terminals: TerminalEngine::new(),
             remote_access_engine: RemoteAccessEngine::new(),
+            backup_engine: BackupEngine::new(),
             patch_engine,
             notices: NoticeEngine::new(),
             pending_remote_uninstall: None,
@@ -1101,6 +1106,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     #[must_use]
     pub const fn remote_access_engine(&self) -> &RemoteAccessEngine {
         &self.remote_access_engine
+    }
+
+    /// What the agent knows of backup results (`BK-16`).
+    #[must_use]
+    pub const fn backup_engine(&self) -> &BackupEngine {
+        &self.backup_engine
     }
 
     /// Mutably borrow the remote-access observation engine (for deterministic tests).
@@ -1392,6 +1403,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.policy_engine.reset(mono_now);
         self.event_log_engine.reset();
         self.remote_access_engine.reset();
+        self.backup_engine.reset();
         self.patch_engine.reset(driver);
         self.pending_remote_uninstall = None;
         self.backoff.reset();
@@ -1770,6 +1782,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     self.policy_engine.reset(mono_now);
                     self.event_log_engine.reset();
                     self.remote_access_engine.reset();
+                    self.backup_engine.reset();
                     self.patch_engine.reset(driver);
                     self.pending_remote_uninstall = None;
                 }
@@ -2028,6 +2041,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.event_log_engine.on_session_start();
         self.terminals.on_session_start(auth_mono_ms);
         self.remote_access_engine.on_session_start();
+        let backup_device = Some(&opened.welcome.features)
+            .filter(|features| backup_negotiated(&self.config.features, features))
+            .and_then(|_| self.store.identity().device_id().cloned());
+        self.backup_engine.on_session_start();
         let has_patch = patch_negotiated(&self.config.features, &opened.welcome.features);
         self.patch_engine.on_session_start();
         let has_update = negotiated_features.contains(UPDATE_FEATURE);
@@ -2400,6 +2417,21 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 }
             }
 
+            // Backup results, while `backup.v1` is in force (`BK-16`, `BK-17`).
+            if let Some(device) = &backup_device {
+                let mut backup_ctx = BackupSessionCtx {
+                    driver,
+                    session: opened.session.as_mut(),
+                    limits: &opened.effective_limits,
+                    send_seq: &mut send_seq,
+                    time_estimator: &self.time_estimator,
+                    device,
+                };
+                if let Err(err) = self.backup_engine.on_session_tick(&mut backup_ctx, mono_now) {
+                    return SessionOutcome::Ended(err.to_connection_ending());
+                }
+            }
+
             // Scan for updates on schedule and send what changed (`WU-18`, `WU-98`, `PR-191` to `PR-193`).
             self.tick_patch(driver);
             self.tick_notices(driver);
@@ -2545,6 +2577,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.config.remote_access_ack_timeout_ms,
             ) {
                 next_wake = next_wake.min(ra_wake);
+            }
+            if backup_device.is_some() {
+                next_wake = next_wake.min(self.backup_engine.next_wake_mono_ms(mono_now));
             }
             if driver.patch_backend().is_some() {
                 next_wake = next_wake.min(self.patch_engine.next_wake_mono_ms(mono_now, has_patch, &self.config.patch));
@@ -3245,6 +3280,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.policy_engine.on_server_error(driver, &mut self.store, &code, framed.re);
                 self.event_log_engine.on_server_error(&code, framed.re);
                 self.remote_access_engine.on_server_error(&code, framed.re);
+                self.backup_engine.on_server_error(&code, framed.re);
                 self.patch_engine.on_server_error(driver, &code, framed.re);
                 {
                     let mut ctx = JobSessionCtx {
@@ -3309,6 +3345,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
             ServerFrame::RemoteAccessReportAck(ack) => {
                 self.remote_access_engine.on_report_ack(&ack, framed.re);
+                None
+            }
+            ServerFrame::BackupReportAck(ack) => {
+                self.backup_engine.on_report_ack(&ack);
                 None
             }
             ServerFrame::PatchReportAck(ack) => {

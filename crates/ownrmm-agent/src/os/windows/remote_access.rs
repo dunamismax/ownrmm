@@ -45,7 +45,7 @@ use crate::os::remote_access_parse::{
     collect_rustdesk_from_candidates, interpret_rustdesk_file, normalize_os_running_processes,
 };
 
-const PROFILE_LIST_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+pub(super) const PROFILE_LIST_SUBKEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 
 /// Hard upper bound on Win32 Toolhelp process entries iterated per snapshot to prevent pathological loops.
 const MAX_TOOLHELP_PROCESS_ENTRIES: usize = 65_536;
@@ -117,7 +117,7 @@ pub fn collect_windows_running_processes() -> ObservedProcesses {
 
 /// Reads the Windows directory (e.g. `C:\Windows`) via `GetWindowsDirectoryW`, never trusting mutable
 /// process environment variables (`PR-138`, `TM-39`).
-fn windows_directory() -> Option<PathBuf> {
+pub(super) fn windows_directory() -> Option<PathBuf> {
     let mut buf = [0u16; 260];
     // SAFETY: `buf` holds `buf.len()` UTF-16 code units.
     let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), u32::try_from(buf.len()).unwrap_or(260)) } as usize;
