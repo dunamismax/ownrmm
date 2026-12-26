@@ -484,8 +484,9 @@ mod tests {
             assert!(done.status.success(), "{change:?}");
         };
         let folder = std::env::temp_dir().join(format!("ownrmm-rustdesk-beside-{}", std::process::id()));
-        let library = folder.join("data").join("a.dll");
-        std::fs::create_dir_all(folder.join("data")).expect("a folder");
+        let child = folder.join("data");
+        let library = child.join("a.dll");
+        std::fs::create_dir_all(&child).expect("a folder");
         std::fs::write(&library, b"x").expect("a file");
         // As in `Program Files`: everybody may read, and only administrators and the system change anything.
         let grants = [
@@ -496,17 +497,39 @@ mod tests {
             "*S-1-5-32-545:(OI)(CI)RX",
         ];
         icacls(&folder, &grants);
-        for path in [folder.join("data"), library.clone()] {
-            icacls(&path, &["/reset"]);
+        for path in [&child, &library] {
+            icacls(path, &["/reset"]);
         }
         icacls(&folder, &["/setowner", "*S-1-5-32-544", "/T"]);
-        let before = all_beside_is_the_systems(&folder);
+        let check_trusted = |stage: &str| {
+            let trusted = all_beside_is_the_systems(&folder);
+            if !trusted {
+                // Report what Windows sees in the fixture, without paths, account names or access lists.
+                for (part, path) in [("root", &folder), ("child", &child), ("library", &library)] {
+                    let check = open_no_follow(path, READ_CONTROL).map(|handle| {
+                        (
+                            verify_handle_custody(handle.raw(), AclPolicy::InstalledProgram),
+                            handle_is_directory(handle.raw()),
+                        )
+                    });
+                    eprintln!("{stage} {part} open (custody, directory) = {check:?}");
+                    if path != &library {
+                        let entries = std::fs::read_dir(path)
+                            .and_then(|entries| entries.take(2).try_fold(0, |n, e| e.map(|_| n + 1)))
+                            .map_err(|error| error.raw_os_error());
+                        eprintln!("{stage} {part} entries (up to two) = {entries:?}");
+                    }
+                }
+            }
+            trusted
+        };
+        let before = check_trusted("before");
         // One file, two folders down, that every user may change.
         icacls(&library, &["/grant", "*S-1-5-32-545:(M)"]);
         let after = all_beside_is_the_systems(&folder);
         // A grant of another kind, here under a condition, can be one for everybody.
         icacls(&library, &["/reset"]);
-        let again = all_beside_is_the_systems(&folder);
+        let again = check_trusted("again");
         let security = OwnedSecurityDescriptor::from_sddl(
             r#"D:(A;;FA;;;BA)(A;;FA;;;SY)(XA;;FA;;;BU;(WIN://SYSAPPID Contains "x"))"#,
         )

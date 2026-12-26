@@ -15,6 +15,18 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (observing the relay, `P4.1a`)
+
+**2026-12-26 · Tracks P, A, S, W · Closed `P4.1a · Observe the relay`.** A PC says which RustDesk it has, and a tenant hears when it is not on the tenant's own relay.
+
+- **The ID comes from RustDesk itself.** It stands encrypted beside the password and the private key, and the agent never opens that file. It asks the installed program (Q-243, a yes with limits), as `LocalService` without privileges and with low integrity, which was enough. Which program, when and with what argument no server can say.
+- **This changes a case that `P2.6` had accepted.** With a relay named, RustDesk on the list of allowed products no longer excuses another relay, or one that nobody knows. The alert says which of the two it is.
+- **The lab found what no reading of a page would have.** RustDesk's program asks over a named pipe first, and an ordinary user who had taken that name was asked in its place. The agent now checks who answers there, before and after. And a silent installation can leave the service on the maker's public servers.
+- **Who sees the ID:** only roles that may start a session. An auditor sees that there is one, and the relay's verdict.
+- **Not proven:** ARM64, a RustDesk with a name as its ID, the maker's MSI, a PC that has never fetched the root of the signature's chain, and the wait of six hours in real time. One reading and a short second look by an independent reader found 3 major and 12 minor faults; all but one are corrected, and that one is the last note of `P4.1b`. The coordinating session has read what came after the second look and found nothing to correct.
+- Gate on a Mac with PostgreSQL 18, on `19eda94`: 2,568 workspace tests passed, 0 failed; `ownrmm-proto` with all features, clippy, the Windows check, the workspace rules and the stored queries pass; `web/`: check, lint, 350 tests, build, 158 tests in Chromium, and the tests of remote access and devices against a real server. 17 native tests of this step on Windows 11, and the two that need `SYSTEM` on Windows 10, 11 and Server 2019. On `d6c661d` the checks of the Rust code ran again, with 2,437 tests of the crates it touches. Migration 0036, no new crate, no question left open.
+- `Deploy:` the server and the console, together, with their next one. Going back to the server before it stays possible by hand; it then shows an ID to every role that sees the PC. **Next:** `P4.1b`.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (the start of a rollout, `P4.5d`)
 
 **2026-12-26 · Tracks D, S · A rollout hears what a PC says while it starts (`P4.5d`).** Two tests that a reading had asked for were written, and the first found a fault. No release exists yet, so no PC was ever at risk.

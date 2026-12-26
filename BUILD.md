@@ -598,6 +598,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Track A · Diagnose the Windows folder test (`P4.1a`, `PR-312`).**
+
+- The test now reports which checks pass on each part of its fixture immediately after an unexpected refusal. It prints no paths, account names or access lists.
+- Every assertion stands. The installed agent is unchanged.
+- Evidence: On Windows Server 2025 the runs of `be56959` and `aa6a871` each had 235 agent tests pass, one fail and five ignored. On Windows 11 Enterprise LTSC 2024 x64 (26100), the folder test passed ten times on `aa6a871` and ten times with the diagnostics.
+- Remaining: Read the Windows job's diagnostic output, reproduce the cause and verify the correction. A separate test of `PR-190` counted extra handles when run beside the folder test.
+
 **2026-12-26 · Track S · Check a withdrawal on the wire (`P4.6s2`).**
 
 - The server test stopped reading when the signed withdrawal arrived. A PC's report can prompt that delivery before the channel writes the cancel and reminder.
@@ -612,13 +619,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - **The rest is planned under `P3.2d5` and waits for the owner.** The single switch and the decisions Q-227, Q-239 and Q-240 are drafted outside the repository and were never compiled. The door is not begun.
 - **Not proven:** nothing of this ran in the lab. An independent reader found two major faults and seven smaller ones, all corrected; the corrections were tested and not read again.
 - Gate on a Mac with PostgreSQL 18, on `19eda94`: 2,556 workspace tests passed, 0 failed; clippy, the Windows check, the workspace rules and the stored queries pass; `web/`: 351 tests and 160 in Chromium. All 20 faults that were planted on purpose are noticed. On `be56959`, where it landed, ran formatting, clippy, the Windows check, the workspace rules, the stored queries, `ownrmm-proto` with all features, and 1,679 of the workspace tests, 0 failed. The rest of them and the console's checks did not run there: CI does. No migration. `Deploy:` the server and the console together.
-
-**2026-12-26 · Tracks P, A, S, W · Closed `P4.1a · Observe the relay`.** A PC says which RustDesk it has, and a tenant hears when it is not on the tenant's own relay.
-
-- **The ID comes from RustDesk itself.** It stands encrypted beside the password and the private key, and the agent never opens that file. It asks the installed program (Q-243, a yes with limits), as `LocalService` without privileges and with low integrity, which was enough. Which program, when and with what argument no server can say.
-- **This changes a case that `P2.6` had accepted.** With a relay named, RustDesk on the list of allowed products no longer excuses another relay, or one that nobody knows. The alert says which of the two it is.
-- **The lab found what no reading of a page would have.** RustDesk's program asks over a named pipe first, and an ordinary user who had taken that name was asked in its place. The agent now checks who answers there, before and after. And a silent installation can leave the service on the maker's public servers.
-- **Who sees the ID:** only roles that may start a session. An auditor sees that there is one, and the relay's verdict.
-- **Not proven:** ARM64, a RustDesk with a name as its ID, the maker's MSI, a PC that has never fetched the root of the signature's chain, and the wait of six hours in real time. One reading and a short second look by an independent reader found 3 major and 12 minor faults; all but one are corrected, and that one is the last note of `P4.1b`. The coordinating session has read what came after the second look and found nothing to correct.
-- Gate on a Mac with PostgreSQL 18, on `19eda94`: 2,568 workspace tests passed, 0 failed; `ownrmm-proto` with all features, clippy, the Windows check, the workspace rules and the stored queries pass; `web/`: check, lint, 350 tests, build, 158 tests in Chromium, and the tests of remote access and devices against a real server. 17 native tests of this step on Windows 11, and the two that need `SYSTEM` on Windows 10, 11 and Server 2019. On `d6c661d` the checks of the Rust code ran again, with 2,437 tests of the crates it touches. Migration 0036, no new crate, no question left open.
-- `Deploy:` the server and the console, together, with their next one. Going back to the server before it stays possible by hand; it then shows an ID to every role that sees the PC. **Next:** `P4.1b`.
