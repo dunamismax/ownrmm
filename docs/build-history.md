@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.1a`)
+
+**2026-12-26 · Track A · Set the full access list in the Windows folder test (`P4.1a`, `PR-312`).**
+
+- Removing inherited grants and replacing three accounts' permissions could leave an explicit grant for another account. The test now sets the whole access list on a fresh folder. The agent is unchanged.
+- The test runs with and without an extra grant. It checks the refusal reasons for a writable library and a conditional grant, and still requires success before each change and refusal after removal.
+- Evidence: On Windows 11 IoT Enterprise LTSC x64 (26100), a grant to write attributes reproduced all six `NonAdminWriteAllowed` results of `060e16f` with the old setup. After the change the same test passed both cases.
+- Remaining: Check Windows CI and the clean Windows matrix. The separate `PR-190` handle count remains open. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (per-rule ASR exclusions, `P2.2c`, `P2.6c`)
 
 **2026-12-26 · Tracks P, A · Report unlisted per-rule ASR exclusions (`P2.2c`, `P2.6c`).**
