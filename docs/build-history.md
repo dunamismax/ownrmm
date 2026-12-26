@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.3b`, Q-205)
+
+**2026-12-26 · Track O · Keep the terminal handle check open for 1.0 (`P4.3b`, Q-205).**
+
+- The owner kept the exact baseline in section 12 of the terminal specification.
+- Evidence: The lab found no surviving console host, but Windows 10 and Server 2019 retained one handle per terminal. Windows 11 retained none.
+- Remaining: Design and verify cleanup on Windows. No implementation was selected. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.5`, Q-180)
 
 **2026-12-26 · Track O · Keep the rollout stop after a connectivity rollback (`P4.5`, Q-180).**

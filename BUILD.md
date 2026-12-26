@@ -10,8 +10,8 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246) and a return to the original handle count after a terminal closes (`P4.3b`, Q-205). |
-| **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`). The handle count check remains open (Q-205). Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for `P3.3`, which waits for `P3.2`. |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
+| **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`). The handle count check remains open (Q-205). Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for the backup secrecy check (Q-247) and `P3.3`, which waits for `P3.2`. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
 | **Background run** | Both Rust jobs passed the restart notice tests on `7ec71aa` (51997079387). The Windows test of a killed agent (`RT-36`) failed on `669fc4c` and passed on `ed195bb`, which does not explain the failure. Run 52002560367 checks the revised test on `179de6d`. The Linux Rust job on `ed195bb` (160773888009) timed out in the withdrawal code test (`MT-211`), whose correction awaits CI. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-247`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207` and `Q-218` to `Q-220` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
+`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-248`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207` and `Q-218` to `Q-220` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -423,7 +423,12 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
   - [ ] OwnRMM contains no RustDesk code and redistributes no RustDesk binary ([AGENTS.md](AGENTS.md#12-repository-boundaries)).
   - Note (owner, 2026-12-22, Q-136): installing and repairing RustDesk moved to `P10.7`, after 1.0.
 
-- [ ] **P4.2 · Backup monitors** · Track S, W · Depends on: P4.2a (closed), P3.3
+- [ ] **Before 1.0 · Keep backup secrets on the PC (`P4.2a`, D-19, Q-247).** Verify the original requirement in `fd2c76e^`. No backup passphrase or storage key ever reaches the server. Keep reading each job's last run, result, duration and last error locally. Report fixed error categories and stable job IDs. Keep job names and free-form error text on the PC.
+  - Evidence: The filters in [BK-12 and BK-13](docs/spec/backup-monitoring.md#4-what-leaves-the-pc) still allow secrets made of ordinary words in reports (PR-261). The review found no evidence of an actual disclosure.
+  - Remaining: Repair the agent, protocol and server. Test synthetic passphrases and storage keys in job names and errors, including secrets made of ordinary words. Inspect raw frames, logs and stored reports. Check server validation and how existing rows are handled (MT-220). Verify legitimate results and distinguish jobs by `source_id` and `job_id` on each PC (BK-18).
+  - Test both directions with synthetic peers. A peer offering only the old `backup.v1` must not negotiate the revised report. Without a shared backup feature, neither peer sends backup frames and the agent opens no Duplicati files. A missing report means `unknown`, never good (PR-122, PR-260). PR-149 requires no support for earlier development builds.
+
+- [ ] **P4.2 · Backup monitors** · Track S, W · Depends on: P4.2a (proof open, Q-247), P3.3
   - Spec: TM-24, TM-34, TM-37, TM-38; PR-149; MT-80, MT-95. Touches: backup API, device page, alerts.
   - [ ] The console shows backup state beside patch and Defender state, and backup state feeds the same alerts.
   - [ ] The console shows the source and time of the last Duplicati result. Tests cover a failed job, a job that succeeded but is overdue, and a device that has sent no report. A backup monitor labels recovery as untested unless a restore has actually been verified.
@@ -613,6 +618,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Track O · Keep backup secrets on the PC (`P4.2a`, Q-247).**
+
+- The owner authorized fixed error categories and stable job IDs. Operators lose free-form error text and job names on the server.
+- Evidence: `fd2c76e` introduced the filters and `b6e0389` closed `P4.2a`. BK-13 describes why filtering alone cannot guarantee secrecy.
+- Remaining: Repair and verify the report path. This records the decision only. Feature work remains paused.
+
 **2026-12-26 · Track S · Wait for the withdrawal's tenant lock (`P4.6s3`, MT-211).**
 
 - The policy worker can wait for a shared lock on the same tenant. The test now waits for the withdrawal's exclusive lock behind its own transaction.
@@ -624,9 +635,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The test now checks when each parent started and waits on the same process handles after the kill. A failed observation fails the test.
 - Evidence: On Windows 11 Enterprise x64, two tests of reused process IDs failed with the old check. Both passed with the correction, as did the incomplete observation test and the real kill and folder cleanup test.
 - Remaining: Check Windows CI and the lab systems. We cannot tell whether a process survived on `669fc4c`. The exact handle count remains open for 1.0 (Q-205). Feature work remains paused.
-
-**2026-12-26 · Track O · Keep the terminal handle check open for 1.0 (`P4.3b`, Q-205).**
-
-- The owner kept the exact baseline in section 12 of the terminal specification.
-- Evidence: The lab found no surviving console host, but Windows 10 and Server 2019 retained one handle per terminal. Windows 11 retained none.
-- Remaining: Design and verify cleanup on Windows. No implementation was selected. Feature work remains paused.
