@@ -11,7 +11,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 is closed. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
-| **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`). The handle count check remains open (Q-205). Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for the backup secrecy check (Q-247) and `P3.3`, which waits for `P3.2`. |
+| **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180, Q-248). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`). The handle count check remains open (Q-205). Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for the backup secrecy check (Q-247) and `P3.3`, which waits for `P3.2`. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
 | **Background run** | Both Rust jobs passed the restart notice tests on `7ec71aa` (51997079387). The Windows test of a killed agent (`RT-36`) failed on `669fc4c` and passed on `ed195bb`, which does not explain the failure. Run 52002560367 checks the revised test on `179de6d`. The Linux Rust job on `ed195bb` (160773888009) timed out in the withdrawal code test (`MT-211`), whose correction awaits CI. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-248`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207` and `Q-218` to `Q-220` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
+`Q-176` has a default that is in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-249`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207` and `Q-218` to `Q-220` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -366,9 +366,10 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
 
 - [ ] **P4.5 · Signed self-update** · Track O, S · Depends on: P4.5a1 (closed), P4.5d2 (closed), P4.4 (closed) · **Owner gate:** owner alone creates and uses the two production keys (Q-9, Q-27)
   - Spec: [self-update.md](docs/spec/self-update.md) (section 13 names each step's rules); TM-14, TM-40, TM-42, TM-46, TM-55; PR-97 to PR-103, PR-130, PR-142, PR-149, PR-151; MT-95. Touches: docs/release-signing.md, release verification.
-  - [ ] After an agent rolls back because it cannot connect, stop offers of that version across all rings and tenants. Setting the PC aside or restarting the server must not lift the stop. Prove a higher version on canaries before resuming distribution (R-5, Q-16, Q-57, Q-180).
+  - [ ] When the server accepts a report that a PC rolled back because it could not connect (`timeout_connect`), check whether a rollout lists that PC as a target for that version. If so, stop offers of that version across all rings and tenants, even if the report arrives after the rollout ends. Setting the PC aside or restarting the server must not lift the stop. Prove a higher version on canaries before resuming distribution (R-5, Q-16, Q-180, Q-248).
+  - [ ] With or without a match, keep that version and lower versions barred on the reporting PC (Q-57, MT-179 item 2, Q-248). Verify that an unmatched report cannot stop offers to other PCs under Q-180. Silence, a rejected report or a version bar alone cannot establish a connectivity rollback. Keep all other restrictions on offers and promotion.
   - Evidence: In `77e2a1f` the rollout test in `crates/ownrmm-server/src/tests/rollouts.rs` allows the same version into the standard ring after a canary reports `timeout_connect` and an operator sets it aside. The affected PC stays barred.
-  - Remaining: Align the server, the console and the rollout rules (UP-32 item 4, UP-33, UP-35 and UP-36) with R-5. Verify the stop across a restart and a new rollout, then prove the higher version can advance.
+  - Remaining: Align the server, the console and the rollout rules (UP-32 item 4, UP-33, UP-35 and UP-36) with R-5. Verify both cases, including a late report and missing history. Verify the stop across a restart and a new rollout, then prove the higher version can advance.
   - [ ] The key's creation, storage, backup and use are written in `docs/release-signing.md` and carried out by the owner.
   - [ ] The owner verifies that the build comes from the reviewed revision, compares it with an independent build before signing, and checks the SHA-256 of the final bytes against the exact manifest digest. Verify that actual release builds hold the Q-27 public keys and refuse development signatures. No production private key material enters this process.
   - Note (from `P4.5a1`): what is left is the owner's, in the order of [the guide](docs/release-signing.md): the offline laptop, two keys, their public halves in `RELEASE_PUBLIC_KEYS` and in `docs/deploying.md` (one change, a test compares the two), then a first release with a higher `AGENT_VERSION`.
@@ -618,6 +619,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Track O · Match a connectivity rollback to a rollout (`P4.5`, Q-248).**
+
+- The owner requires a record of the same PC and version, even for a rollout that ended. Without it the PC still keeps its own bar.
+- Evidence: `39636fe` recorded Q-180. The rollout test still expects offers of the same version after an operator sets the PC aside.
+- Remaining: Correct and verify the rollout stop. This records the decision only. Feature work remains paused.
+
 **2026-12-26 · Track O · Keep backup secrets on the PC (`P4.2a`, Q-247).**
 
 - The owner authorized fixed error categories and stable job IDs. Operators lose free-form error text and job names on the server.
@@ -629,9 +636,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The policy worker can wait for a shared lock on the same tenant. The test now waits for the withdrawal's exclusive lock behind its own transaction.
 - Evidence: On PostgreSQL 18.7 the original test timed out with both requests waiting. All six withdrawal code tests passed after the change. Expiry and loss of role each passed with the withdrawal alone and with both requests waiting.
 - Remaining: Check the Linux Rust job on this change. The failed run on `ed195bb` did not record which locks were waiting. Feature work remains paused.
-
-**2026-12-26 · Track A · Watch the same processes after the agent dies (`P4.3b2`, RT-36).**
-
-- The test now checks when each parent started and waits on the same process handles after the kill. A failed observation fails the test.
-- Evidence: On Windows 11 Enterprise x64, two tests of reused process IDs failed with the old check. Both passed with the correction, as did the incomplete observation test and the real kill and folder cleanup test.
-- Remaining: Check Windows CI and the lab systems. We cannot tell whether a process survived on `669fc4c`. The exact handle count remains open for 1.0 (Q-205). Feature work remains paused.

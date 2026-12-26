@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.3b2`, RT-36)
+
+**2026-12-26 · Track A · Watch the same processes after the agent dies (`P4.3b2`, RT-36).**
+
+- The test now checks when each parent started and waits on the same process handles after the kill. A failed observation fails the test.
+- Evidence: On Windows 11 Enterprise x64, two tests of reused process IDs failed with the old check. Both passed with the correction, as did the incomplete observation test and the real kill and folder cleanup test.
+- Remaining: Check Windows CI and the lab systems. We cannot tell whether a process survived on `669fc4c`. The exact handle count remains open for 1.0 (Q-205). Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.3b`, Q-205)
 
 **2026-12-26 · Track O · Keep the terminal handle check open for 1.0 (`P4.3b`, Q-205).**
