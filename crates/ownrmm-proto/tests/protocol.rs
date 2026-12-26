@@ -576,7 +576,7 @@ fn pr_57_an_unknown_type_or_a_bad_member_is_answered_and_the_connection_stays_op
         Err(FrameError::UnknownType { seq: 4 })
     );
     assert_eq!(
-        decode_server_frame(b"{\"t\":\"terminal.open\",\"seq\":4}", &LIMITS),
+        decode_server_frame(b"{\"t\":\"terminal.replay\",\"seq\":4}", &LIMITS),
         Err(FrameError::UnknownType { seq: 4 })
     );
     let heartbeat = every_agent_frame().remove(1).encode(&LIMITS).expect("encodes");

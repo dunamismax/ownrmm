@@ -21,9 +21,12 @@ use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
 use ownrmm_proto::job::{JobOffer, START_GRANT_FEATURE};
 use ownrmm_proto::sign::Envelope;
+use ownrmm_proto::terminal::TERMINAL_FEATURE;
 use ownrmm_proto::update::UPDATE_FEATURE;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
+
+use crate::terminals::{Moment, NotOpened, Opening, Terminal, TerminalLink};
 
 /// Out-of-band control signal for one live or displaced channel connection.
 ///
@@ -158,6 +161,8 @@ pub struct RegisteredChannel {
     pub policy_wake: Arc<Notify>,
     /// Fired when the tenant has a new list of operators' keys (`MT-165`, item 5).
     pub trust_wake: Arc<Notify>,
+    /// The terminals of this connection (`RT-56`).
+    pub terminals: Arc<TerminalLink>,
     /// If a previous live connection was displaced, its `session_id` and replacement count in window.
     pub displaced: Option<DisplacedInfo>,
 }
@@ -238,6 +243,7 @@ struct LiveEntry {
     job_wake: Arc<Notify>,
     policy_wake: Arc<Notify>,
     trust_wake: Arc<Notify>,
+    terminals: Arc<TerminalLink>,
     busy_until: Option<Instant>,
     journal_full_until: Option<Instant>,
     replay_sent: bool,
@@ -454,6 +460,7 @@ impl ChannelRegistry {
         let job_wake = Arc::new(Notify::new());
         let policy_wake = Arc::new(Notify::new());
         let trust_wake = Arc::new(Notify::new());
+        let terminals = TerminalLink::new(now_mono_ms);
         let tenant_id = scope.tenant().clone();
 
         let entry = LiveEntry {
@@ -470,6 +477,7 @@ impl ChannelRegistry {
             job_wake: job_wake.clone(),
             policy_wake: policy_wake.clone(),
             trust_wake: trust_wake.clone(),
+            terminals: terminals.clone(),
             busy_until: None,
             journal_full_until: None,
             replay_sent: false,
@@ -485,6 +493,7 @@ impl ChannelRegistry {
             let (replacements_in_window, rapid_replace_triggered) = inner.replacements.record(&device_id, now_mono_ms);
             let old_session_id = old.session_id.clone();
             let old_signal = old.signal.clone();
+            old.terminals.lose();
             inner.superseded.entry(device_id).or_default().push(SupersededEntry {
                 session_id: old.session_id,
                 tenant_id: old.tenant_id,
@@ -499,7 +508,7 @@ impl ChannelRegistry {
         });
 
         drop(inner);
-        (outbound_rx, signal, job_wake, RegisteredChannel { generation, policy_wake, trust_wake, displaced })
+        (outbound_rx, signal, job_wake, RegisteredChannel { generation, policy_wake, trust_wake, terminals, displaced })
     }
 
     /// Marks `hello` as received and stores the negotiated feature intersection on the active connection
@@ -514,6 +523,28 @@ impl ChannelRegistry {
             entry.negotiated_features = negotiated_features;
             entry.last_seen_ms = now_wall_ms;
         }
+    }
+
+    /// Puts a terminal into the connection `session_id` of a device, in one step with the look whether it still is the device's
+    /// (`MT-159`, item 4; `RT-17`, `RT-46`).
+    ///
+    /// # Errors
+    ///
+    /// [`NotOpened`], and nothing is put in.
+    pub fn open_terminal(
+        &self,
+        device_id: &Id,
+        session_id: &Id,
+        opening: Opening,
+        now: Moment,
+    ) -> Result<Terminal, NotOpened> {
+        let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = inner.active.get(device_id).filter(|entry| entry.session_id == *session_id && entry.hello_received);
+        let entry = entry.ok_or(NotOpened::Offline)?;
+        if !entry.negotiated_features.contains(TERMINAL_FEATURE) {
+            return Err(NotOpened::Outdated);
+        }
+        entry.terminals.put(opening, now)
     }
 
     /// Updates the in-memory `last_seen_ms` timestamp for the active connection matching `(device_id,
@@ -535,8 +566,8 @@ impl ChannelRegistry {
     pub fn unregister(&self, tenant_id: &Id, device_id: &Id, session_id: &Id) {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let removed_active = inner.active.get(device_id).is_some_and(|entry| entry.session_id == *session_id);
-        if removed_active {
-            let _ = inner.active.remove(device_id);
+        if removed_active && let Some(entry) = inner.active.remove(device_id) {
+            entry.terminals.lose();
         }
         if let Some(list) = inner.superseded.get_mut(device_id) {
             list.retain(|entry| entry.session_id != *session_id);
@@ -564,6 +595,7 @@ impl ChannelRegistry {
             if let Some(entry) = inner.active.get(device_id)
                 && entry.tenant_id == *tenant_id
             {
+                entry.terminals.revoke();
                 out.push(entry.signal.clone());
             }
             if let Some(list) = inner.superseded.get(device_id) {
@@ -593,6 +625,7 @@ impl ChannelRegistry {
                     if let Some(entry) = inner.active.get(device_id)
                         && entry.tenant_id == *tenant_id
                     {
+                        entry.terminals.revoke();
                         out.push(entry.signal.clone());
                     }
                     if let Some(list) = inner.superseded.get(device_id) {
@@ -989,6 +1022,11 @@ const fn is_reply_frame(frame: &ServerFrame) -> bool {
         | ServerFrame::TrustKeys(_)
         | ServerFrame::TrustChange(_)
         | ServerFrame::TrustWithdraw(_)
+        | ServerFrame::TerminalOpen(_)
+        | ServerFrame::TerminalInput(_)
+        | ServerFrame::TerminalResize(_)
+        | ServerFrame::TerminalLease(_)
+        | ServerFrame::TerminalClose(_)
         | ServerFrame::Bye(_) => false,
     }
 }

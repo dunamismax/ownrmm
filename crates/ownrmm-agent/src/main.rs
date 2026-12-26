@@ -1342,6 +1342,12 @@ impl EventLog for StderrEventLog {
             LogEvent::PolicyCheckLost => {
                 eprintln!("{{\"event\":\"policy_check_lost\"}}");
             }
+            LogEvent::Terminal { terminal_id, state } => {
+                eprintln!(
+                    "{{\"event\":\"terminal\",\"terminal_id\":\"{}\",\"state\":\"{state}\"}}",
+                    terminal_id.as_str()
+                );
+            }
             LogEvent::PatchScanStuck => {
                 eprintln!("{{\"event\":\"patch_scan_stuck\"}}");
             }

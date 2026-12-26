@@ -1229,3 +1229,27 @@ The server was restarted twice in the middle: while the canary ran the release t
 No PC restarted: the boot times are those from before. **Not tried on real Windows:** a feature update, a beta or an unknown kind by name, a decline and `observe` (simulated PCs have them), a cancel during a real install, an install that needs a restart, and signed-script mode.
 
 **State of the machines.** The three are back on their clean checkpoint and passed `check-clean`.
+
+## 32. Terminals that a server opens (`P4.3b`, 2026-12-25)
+
+A lab build of the agent as the installed service, enrolled at a real `ownrmm-server` with PostgreSQL 18 behind TLS, whose lab build announces the feature and has a desk that opens terminals. Defender was on. "Flood" is a loop of `cmd` that prints without an end, with a `ping` for ten minutes beside it. After each case but the killed agent, where only the `ping` was looked for (section 29 has the rest), no process of the tree, no console host and no folder was left; a look takes 0.7 to 1.0 s, so "at once" means within that.
+
+| Case | Rule | Windows 10 Pro 22H2 (19045) | Windows 10 LTSC 21H2 (19044) | Server 2019 (17763) | Windows 11 Pro 26H2 (26300) |
+| --- | --- | --- | --- | --- | --- |
+| Two terminals at once, ten marked lines each: only its own text in each | `RT-18` | yes | yes | yes | yes |
+| A typed line until its answer is back on the server | `RT-54` | 53 to 216 ms | 48 to 201 ms | 48 to 146 ms | 63 to 202 ms |
+| Flood, 60 sizes in 2 seconds: goes on; then closed until `terminal.closed` | `RT-24`, `RT-34` | 60 ms | 40 ms | 80 ms | 40 ms |
+| Flood, nobody reads for 40 seconds: stays connected, stays open, goes on | `RT-23` | yes | yes | yes | yes |
+| Flood, the server is frozen and its connection stands: gone after | `RT-13` | 31 s | 31 s | 31 s | 31 s |
+| Awake again: that terminal is lost, a new one has nothing of the old | `RT-35` | yes | yes | yes | yes |
+| Flood, no act for a limit of 60 seconds; a life of 60 seconds | `RT-27` | 60.0 s, 60.0 s | 60.0 s, 60.0 s | 60.0 s, 60.0 s | 60.0 s, 60.0 s |
+| Flood, the connection is cut; connected again, a new one has nothing of the old | `RT-35` | at once | at once | at once | at once |
+| Flood, the service is stopped: it says `stopping`, and has stopped after | `RT-36` | 295 ms | 552 ms | 810 ms | 1,309 ms |
+| Flood, the agent is killed: the `ping` that the shell had started | `RT-36` | gone after 1 s | the same | the same | the same |
+| Flood, the server is killed | `RT-35` | at once | at once | at once | at once |
+| Flood, the server asks for the agent's removal: `stopping`, then the report, then removed | `RT-38` | 3 s | 3 s | 3 s | 1 s after the request |
+| Handles of the agent after all terminals | `RT-34` | about one more for each terminal, which Windows keeps (Q-205) | the same | the same | as before |
+
+No typed and no printed text was in the agent's log or in the server's (`RT-40`). The lines about a terminal hold its name and a word.
+**Not tried:** a real sleep (`RT-49`), Windows 10 1809 as a client, ARM64, a slow or lossy network, and a terminal beside a real installation of updates (`RT-38`, only with stand-ins).
+All four went back to their clean checkpoint and passed `check-clean`.

@@ -42,6 +42,7 @@ use ownrmm_proto::remote_access::{
     DEFAULT_REMOTE_ACCESS_POLL_INTERVAL_MS, REMOTE_ACCESS_FEATURE, remote_access_negotiated,
 };
 use ownrmm_proto::sign::{KeyFamily, PublicKey, SigningKey};
+use ownrmm_proto::terminal::{TERMINAL_FEATURE, TerminalEnd};
 use ownrmm_proto::uninstall::{
     DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UNINSTALL_FEATURE, UninstallMechanism, UninstallSource, uninstall_negotiated,
 };
@@ -75,6 +76,7 @@ use crate::store::{
     AgentStore, IdentityState, MIN_RESULT_RESERVATION_BYTES, PendingAttempt, SpoolLimits, StoragePolicyCache,
     StoreError, VerifiedPolicy, validate_policy_set,
 };
+use crate::terminal::{OpeningFacts, TerminalEngine, TerminalSessionCtx};
 use crate::transport::{
     EnrollResult, TlsStream, TransportConfig, TransportError, download_release, enroll, open_channel,
 };
@@ -820,6 +822,7 @@ impl AgentLoopConfig {
                 PATCH_FEATURE.to_owned(),
                 SIGNED_MODE_FEATURE.to_owned(),
                 SIGNED_JOB_FEATURE.to_owned(),
+                TERMINAL_FEATURE.to_owned(),
             ],
             release_keys: trusted_release_keys(),
         }
@@ -886,6 +889,7 @@ pub struct AgentLoop<H = JobEngine> {
     inventory_engine: InventoryDeliveryEngine,
     policy_engine: PolicyEnforcementEngine,
     event_log_engine: EventLogEngine,
+    terminals: TerminalEngine,
     remote_access_engine: RemoteAccessEngine,
     patch_engine: PatchEngine,
     notices: NoticeEngine,
@@ -1024,6 +1028,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             inventory_engine,
             policy_engine,
             event_log_engine: EventLogEngine::new(),
+            terminals: TerminalEngine::new(),
             remote_access_engine: RemoteAccessEngine::new(),
             patch_engine,
             notices: NoticeEngine::new(),
@@ -1127,6 +1132,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.job_handler.hold_starts(held, held || self.updates.phase().on_probation());
     }
 
+    /// The terminals of the connection.
+    #[cfg(test)]
+    pub(crate) const fn terminals_mut(&mut self) -> &mut TerminalEngine {
+        &mut self.terminals
+    }
+
     /// Whether nothing may begin that changes the machine: Windows updates are being installed (`WU-39`), or the agent is
     /// about to be replaced or was just now (`UP-12`, `UP-19`).
     const fn machine_is_held(&self) -> bool {
@@ -1140,7 +1151,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             return true;
         }
         self.policy_engine.stand_down();
-        self.policy_engine.is_asking()
+        // An open terminal was told to end when the uninstall came, and has a few seconds for it (`RT-38`).
+        self.policy_engine.is_asking() || self.terminals.is_open()
     }
 
     /// Whether something runs that the agent's own update waits for (`UP-13`).
@@ -1150,6 +1162,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             || self.pending_remote_uninstall.is_some()
             || NoticeEngine::is_open(driver)
             || self.policy_engine.is_asking()
+            || self.terminals.is_open()
     }
 
     /// Lets the agent's own update go on. `acknowledged_ms` is when the server last acknowledged a heartbeat of this
@@ -1276,7 +1289,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             let machine_in_use = self.job_handler.holds_machine()
                 || self.pending_remote_uninstall.is_some()
                 || self.updates.holds_work()
-                || self.updates.phase().on_probation();
+                || self.updates.phase().on_probation()
+                || self.terminals.is_open();
             // `UP-19`: a candidate installs nothing until the update is over.
             let permission = permission.filter(|_| !self.updates.phase().on_probation());
             // `WU-140`: a request is judged by the policy that is in force now. Nothing is read of it while none runs.
@@ -1939,6 +1953,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.job_handler.on_session_ended(driver, &mut self.store);
         self.inventory_engine.on_session_ended();
         self.event_log_engine.on_session_ended();
+        self.terminals.on_session_ended(driver);
         self.remote_access_engine.on_session_ended();
         self.patch_engine.on_session_ended();
         let ending = match outcome {
@@ -2011,6 +2026,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let has_remote_access = remote_access_negotiated(&self.config.features, &opened.welcome.features);
         self.policy_engine.on_session_start();
         self.event_log_engine.on_session_start();
+        self.terminals.on_session_start(auth_mono_ms);
         self.remote_access_engine.on_session_start();
         let has_patch = patch_negotiated(&self.config.features, &opened.welcome.features);
         self.patch_engine.on_session_start();
@@ -2165,6 +2181,16 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
         loop {
             if driver.is_shutdown_requested() {
+                let mut ctx = TerminalSessionCtx {
+                    driver,
+                    session: opened.session.as_mut(),
+                    limits: &opened.effective_limits,
+                    send_seq: &mut send_seq,
+                    time_estimator: &self.time_estimator,
+                };
+                if let Err(err) = self.terminals.say_goodbye(&mut ctx, !self.trust.allows_unsigned()) {
+                    return SessionOutcome::Ended(err.to_connection_ending());
+                }
                 if let Some(local_req) = driver.take_local_uninstall_request() {
                     if has_uninstall {
                         let outcome = send_report_and_wait_ack(
@@ -2248,6 +2274,20 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     report,
                     driver.rng(),
                 ) {
+                    return SessionOutcome::Ended(err.to_connection_ending());
+                }
+            }
+
+            // What became of the terminals, and what they print (`RT-54`).
+            {
+                let mut ctx = TerminalSessionCtx {
+                    driver,
+                    session: opened.session.as_mut(),
+                    limits: &opened.effective_limits,
+                    send_seq: &mut send_seq,
+                    time_estimator: &self.time_estimator,
+                };
+                if let Err(err) = self.terminals.on_session_tick(&mut ctx, !self.trust.allows_unsigned(), mono_now) {
                     return SessionOutcome::Ended(err.to_connection_ending());
                 }
             }
@@ -2472,6 +2512,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 self.config.policy_report_ack_timeout_ms,
             ) {
                 next_wake = next_wake.min(pol_wake);
+            }
+            if let Some(terminal_wake) = self.terminals.next_wake_mono_ms(mono_now) {
+                next_wake = next_wake.min(terminal_wake);
             }
             let est_now = self.time_estimator.estimate_ms(mono_now);
             if let Some(job_wake) = self.job_handler.next_wake_mono_ms(mono_now, est_now, &self.store) {
@@ -2737,6 +2780,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                         .as_ref()
                                         .is_some_and(|old| old.report_sent && old.report_id == report_id),
                                 });
+                                // It does not wait for a terminal, and ends it (`RT-38`).
+                                self.terminals.end_all(driver, TerminalEnd::Stopping);
                                 if self.uninstall_has_to_wait() {
                                     uninstall_waits = true;
                                     continue;
@@ -2893,6 +2938,21 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         framed: Framed<ServerFrame>,
     ) -> Option<ConnectionEnding> {
         match framed.frame {
+            ServerFrame::TerminalOpen(_)
+            | ServerFrame::TerminalInput(_)
+            | ServerFrame::TerminalResize(_)
+            | ServerFrame::TerminalLease(_)
+            | ServerFrame::TerminalClose(_) => {
+                let facts = OpeningFacts {
+                    signed_mode: !self.trust.allows_unsigned(),
+                    stopping: driver.is_shutdown_requested() || self.pending_remote_uninstall.is_some(),
+                    machine_busy: self.machine_is_held(),
+                };
+                let mut ctx =
+                    TerminalSessionCtx { driver, session, limits, send_seq, time_estimator: &self.time_estimator };
+                let done = self.terminals.on_frame(&mut ctx, facts, framed, frame_mono_ms);
+                done.err().map(|err| err.to_connection_ending())
+            }
             ServerFrame::HeartbeatAck(ack) => {
                 match self.time_estimator.on_heartbeat_ack(ack.server_time_ms, frame_mono_ms) {
                     HeartbeatTimeOutcome::Advanced { .. } | HeartbeatTimeOutcome::HeldNonDecreasing { .. } => None,

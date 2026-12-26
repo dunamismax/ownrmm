@@ -532,6 +532,10 @@ impl EventLog for ServiceFileEventLog {
                 format!("{{\"ts_ms\":{ts},\"event\":\"update_record_unreadable\"}}\n")
             }
             LogEvent::PolicyCheckLost => format!("{{\"ts_ms\":{ts},\"event\":\"policy_check_lost\"}}\n"),
+            LogEvent::Terminal { terminal_id, state } => format!(
+                "{{\"ts_ms\":{ts},\"event\":\"terminal\",\"terminal_id\":\"{}\",\"state\":\"{state}\"}}\n",
+                terminal_id.as_str()
+            ),
             LogEvent::PatchScanStuck => format!("{{\"ts_ms\":{ts},\"event\":\"patch_scan_stuck\"}}\n"),
             LogEvent::Notice { state, people, shown, agreed, snoozes_used, fault } => format!(
                 "{{\"ts_ms\":{ts},\"event\":\"notice\",\"state\":\"{state}\",\"people\":{people},\"shown\":{shown},\"agreed\":{agreed},\"snoozes_used\":{snoozes_used},\"fault\":\"{}\"}}\n",

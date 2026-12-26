@@ -85,6 +85,7 @@ use crate::scheduler;
 use crate::signed_mode::wants_list;
 use crate::signing::list_to_send;
 use crate::state::{AppState, Listener, Shared};
+use crate::terminals::{Moment, TerminalLink};
 use crate::trust_changes::{carried_out_entry, refused_entry};
 use crate::ws::{EarlyFrame, ServerWs, WsError, WsEvent, compute_accept_key, validate_client_key};
 
@@ -383,6 +384,8 @@ struct AuthenticatedCtx {
     job_wake: Arc<Notify>,
     policy_wake: Arc<Notify>,
     trust_wake: Arc<Notify>,
+    /// The terminals of this connection (`RT-56`).
+    terminals: Arc<TerminalLink>,
     /// What the device said last on this connection about signed-script mode.
     trust_reported: Option<TrustReportFrame>,
     /// The last `update.status` of this connection that was stored. The same one again asks the database nothing.
@@ -788,6 +791,7 @@ async fn run_handshake(
         job_wake,
         policy_wake: registered.policy_wake,
         trust_wake: registered.trust_wake,
+        terminals: registered.terminals,
         trust_reported: None,
         update_stored: None,
         offered: None,
@@ -989,7 +993,7 @@ async fn persist_duplicate_identity(
 }
 
 /// Encodes and sends one server frame on an established connection.
-async fn send_server_frame(
+pub(crate) async fn send_server_frame(
     ws: &mut ServerWs<Stream>,
     limits: &EffectiveLimits,
     send_seq: &mut u64,
@@ -1212,6 +1216,11 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     }
                 }
             }
+            () = ctx.terminals.ready(state) => {
+                if ctx.terminals.write_next(state, ws, &ctx.effective_limits, &mut send_seq).await.is_err() {
+                    return;
+                }
+            }
             () = ctx.job_wake.notified(), if !ctx.agent_removed && hello_received && negotiated_features.contains(START_GRANT_FEATURE) && !state.scheduler.is_quarantined() => {
                 match dispatch_device_jobs(state, &ctx, ws, pending, &mut send_seq, &negotiated_features).await {
                     JobStep::Continue => {}
@@ -1303,12 +1312,14 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
             event = ws.recv() => match event {
                 Ok(WsEvent::Ping(payload)) => {
                     // PR-64: answer Ping with Pong; does NOT reset `hello_deadline` or `silence_deadline`.
+                    ctx.terminals.note_read(state.clock.monotonic_ms());
                     if ws.send_pong(&payload, state.bounds.channel_write_timeout).await.is_err() {
                         return;
                     }
                 }
-                Ok(WsEvent::Pong(_)) => {
-                    // PR-64: Pong does not count as a frame for PR-63.
+                Ok(WsEvent::Pong(payload)) => {
+                    // PR-64: Pong does not count as a frame for PR-63. The terminals count their own (`RT-17`, `RT-21`).
+                    ctx.terminals.on_pong(&payload, state.clock.monotonic_ms());
                 }
                 Ok(WsEvent::Closed { code, .. }) => {
                     if let Some(c) = code {
@@ -1322,6 +1333,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     // PR-63: any received protocol frame resets the silence timer.
                     silence_deadline = Instant::now() + state.bounds.channel_silence_timeout;
                     let now_mono = state.clock.monotonic_ms();
+                    ctx.terminals.note_read(now_mono);
 
                     // Protocol section 16: per-connection frame rate limit (20/s sustained, 64 burst -> 4429).
                     if !frame_rate.admit(now_mono) {
@@ -1410,6 +1422,8 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
 
                     // PR-117: an `error` frame is never answered with an `error` frame.
                     if matches!(framed.frame, AgentFrame::Error(_)) {
+                        // One that names a `terminal.open` refuses it (`RT-15`).
+                        ctx.terminals.on_frame(framed.re, &framed.frame, Moment::now(state));
                         continue;
                     }
 
@@ -2167,6 +2181,12 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                             {
                                 return;
                             }
+                        }
+                        AgentFrame::TerminalOpened(_)
+                        | AgentFrame::TerminalRefused(_)
+                        | AgentFrame::TerminalOutput(_)
+                        | AgentFrame::TerminalClosed(_) => {
+                            ctx.terminals.on_frame(framed.re, &framed.frame, Moment::now(state));
                         }
                         AgentFrame::Error(_) => {}
                     }

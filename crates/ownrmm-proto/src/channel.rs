@@ -19,6 +19,10 @@ use crate::patch::{PATCH_FEATURE, PatchReport, PatchReportAck};
 use crate::policy_report::{POLICY_REPORT_FEATURE, PolicyReport, PolicyReportAck};
 use crate::remote_access::{REMOTE_ACCESS_FEATURE, RemoteAccessReport, RemoteAccessReportAck};
 use crate::sign::{Envelope, PublicKey, Purpose, SignatureError, SigningKey};
+use crate::terminal::{
+    TERMINAL_FEATURE, TerminalClosed, TerminalInput, TerminalLeaseFrame, TerminalOpen, TerminalOutput, TerminalRef,
+    TerminalRefused, TerminalResize,
+};
 use crate::uninstall::{AgentUninstall, AgentUninstallAck, AgentUninstallReport, UNINSTALL_FEATURE};
 use crate::update::UPDATE_FEATURE;
 
@@ -614,6 +618,14 @@ pub enum AgentFrame {
     TrustAck(TrustAck),
     /// `update.status`.
     UpdateStatus(UpdateStatus),
+    /// `terminal.opened`, of the feature `terminal.v1` (PR-197).
+    TerminalOpened(TerminalRef),
+    /// `terminal.refused`, of the feature `terminal.v1` (PR-197).
+    TerminalRefused(TerminalRefused),
+    /// `terminal.output`, of the feature `terminal.v1` (PR-198).
+    TerminalOutput(TerminalOutput),
+    /// `terminal.closed`, of the feature `terminal.v1` (PR-199).
+    TerminalClosed(TerminalClosed),
     /// `error`.
     Error(ErrorFrame),
 }
@@ -659,6 +671,16 @@ pub enum ServerFrame {
     TrustWithdraw(Box<TrustWithdraw>),
     /// `update.offer`.
     UpdateOffer(UpdateOffer),
+    /// `terminal.open`, of the feature `terminal.v1` (PR-197).
+    TerminalOpen(TerminalOpen),
+    /// `terminal.input`, of the feature `terminal.v1` (PR-198).
+    TerminalInput(TerminalInput),
+    /// `terminal.resize`, of the feature `terminal.v1` (PR-198).
+    TerminalResize(TerminalResize),
+    /// `terminal.lease`, of the feature `terminal.v1` (PR-198).
+    TerminalLease(TerminalLeaseFrame),
+    /// `terminal.close`, of the feature `terminal.v1` (PR-198).
+    TerminalClose(TerminalRef),
     /// `bye`.
     Bye(Bye),
     /// `error`.
@@ -731,6 +753,10 @@ impl AgentFrame {
             Self::TrustReport(_) => "trust.report",
             Self::TrustAck(_) => "trust.ack",
             Self::UpdateStatus(_) => "update.status",
+            Self::TerminalOpened(_) => "terminal.opened",
+            Self::TerminalRefused(_) => "terminal.refused",
+            Self::TerminalOutput(_) => "terminal.output",
+            Self::TerminalClosed(_) => "terminal.closed",
             Self::Error(_) => "error",
         }
     }
@@ -750,13 +776,16 @@ impl AgentFrame {
             Self::PatchReport(_) => Some(PATCH_FEATURE),
             Self::TrustReport(_) | Self::TrustAck(_) => Some(SIGNED_MODE_FEATURE),
             Self::UpdateStatus(_) => Some(UPDATE_FEATURE),
+            Self::TerminalOpened(_) | Self::TerminalRefused(_) | Self::TerminalOutput(_) | Self::TerminalClosed(_) => {
+                Some(TERMINAL_FEATURE)
+            }
             _ => None,
         }
     }
 
-    /// Whether this frame is a reply, which names the frame it answers in `re` (PR-116, PR-201).
+    /// Whether this frame is a reply, which names the frame it answers in `re` (PR-116, PR-197, PR-201).
     const fn is_reply(&self) -> bool {
-        matches!(self, Self::Error(_) | Self::TrustAck(_))
+        matches!(self, Self::Error(_) | Self::TrustAck(_) | Self::TerminalOpened(_) | Self::TerminalRefused(_))
     }
 
     fn validate(&self) -> Result<(), DecodeError> {
@@ -778,6 +807,9 @@ impl AgentFrame {
             Self::TrustReport(report) => report.validate(),
             Self::TrustAck(ack) => ack.validate(),
             Self::UpdateStatus(status) => text_within(status.reason.as_deref().unwrap_or_default(), 64),
+            Self::TerminalOpened(_) | Self::TerminalRefused(_) => Ok(()),
+            Self::TerminalOutput(output) => output.validate(),
+            Self::TerminalClosed(closed) => closed.validate(),
             Self::Error(error) => error.validate(),
         }
     }
@@ -801,6 +833,10 @@ impl AgentFrame {
             Self::TrustReport(report) => to_object(report),
             Self::TrustAck(ack) => to_object(ack),
             Self::UpdateStatus(status) => to_object(status),
+            Self::TerminalOpened(terminal) => to_object(terminal),
+            Self::TerminalRefused(refused) => to_object(refused),
+            Self::TerminalOutput(output) => to_object(output),
+            Self::TerminalClosed(closed) => to_object(closed),
             Self::Error(error) => to_object(error),
         }
     }
@@ -838,6 +874,10 @@ impl AgentFrame {
             "trust.report" => TrustReportFrame::from_value(value).map(|r| Self::TrustReport(Box::new(r))),
             "trust.ack" => TrustAck::from_value(value).map(Self::TrustAck),
             "update.status" => json::from_value(value).map(Self::UpdateStatus),
+            "terminal.opened" => TerminalRef::from_value(value).map(Self::TerminalOpened),
+            "terminal.refused" => TerminalRefused::from_value(value).map(Self::TerminalRefused),
+            "terminal.output" => TerminalOutput::from_value(value).map(Self::TerminalOutput),
+            "terminal.closed" => TerminalClosed::from_value(value).map(Self::TerminalClosed),
             "error" => json::from_value(value).map(Self::Error),
             _ => return None,
         })
@@ -868,6 +908,11 @@ impl ServerFrame {
             Self::TrustChange(_) => "trust.change",
             Self::TrustWithdraw(_) => "trust.withdraw",
             Self::UpdateOffer(_) => "update.offer",
+            Self::TerminalOpen(_) => "terminal.open",
+            Self::TerminalInput(_) => "terminal.input",
+            Self::TerminalResize(_) => "terminal.resize",
+            Self::TerminalLease(_) => "terminal.lease",
+            Self::TerminalClose(_) => "terminal.close",
             Self::Bye(_) => "bye",
             Self::Error(_) => "error",
         }
@@ -887,6 +932,11 @@ impl ServerFrame {
             Self::PatchReportAck(_) => Some(PATCH_FEATURE),
             Self::TrustKeys(_) | Self::TrustChange(_) | Self::TrustWithdraw(_) => Some(SIGNED_MODE_FEATURE),
             Self::UpdateOffer(_) => Some(UPDATE_FEATURE),
+            Self::TerminalOpen(_)
+            | Self::TerminalInput(_)
+            | Self::TerminalResize(_)
+            | Self::TerminalLease(_)
+            | Self::TerminalClose(_) => Some(TERMINAL_FEATURE),
             _ => None,
         }
     }
@@ -920,6 +970,10 @@ impl ServerFrame {
             Self::AgentUninstallAck(ack) => ack.validate(),
             Self::RemoteAccessReportAck(ack) => ack.validate(),
             Self::PatchReportAck(ack) => ack.validate(),
+            Self::TerminalOpen(open) => open.validate(),
+            Self::TerminalInput(input) => input.validate(),
+            Self::TerminalResize(resize) => resize.validate(),
+            Self::TerminalLease(lease) => lease.validate(),
             Self::Bye(bye) => require(bye.retry_after_s <= 3600),
             Self::Error(error) => error.validate(),
             Self::HeartbeatAck(_)
@@ -931,7 +985,8 @@ impl ServerFrame {
             | Self::TrustKeys(_)
             | Self::TrustChange(_)
             | Self::TrustWithdraw(_)
-            | Self::UpdateOffer(_) => Ok(()),
+            | Self::UpdateOffer(_)
+            | Self::TerminalClose(_) => Ok(()),
         }
     }
 
@@ -955,6 +1010,11 @@ impl ServerFrame {
             Self::TrustChange(change) => to_object(change),
             Self::TrustWithdraw(withdraw) => to_object(withdraw),
             Self::UpdateOffer(offer) => to_object(offer),
+            Self::TerminalOpen(open) => to_object(open),
+            Self::TerminalInput(input) => to_object(input),
+            Self::TerminalResize(resize) => to_object(resize),
+            Self::TerminalLease(lease) => to_object(lease),
+            Self::TerminalClose(terminal) => to_object(terminal),
             Self::Bye(bye) => to_object(bye),
             Self::Error(error) => to_object(error),
         }
@@ -1056,6 +1116,11 @@ pub fn decode_server_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fra
         "trust.change" => json::from_value(head.value).map(|change| ServerFrame::TrustChange(Box::new(change))),
         "trust.withdraw" => json::from_value(head.value).map(|taken| ServerFrame::TrustWithdraw(Box::new(taken))),
         "update.offer" => json::from_value(head.value).map(ServerFrame::UpdateOffer),
+        "terminal.open" => TerminalOpen::from_value(head.value).map(ServerFrame::TerminalOpen),
+        "terminal.input" => TerminalInput::from_value(head.value).map(ServerFrame::TerminalInput),
+        "terminal.resize" => TerminalResize::from_value(head.value).map(ServerFrame::TerminalResize),
+        "terminal.lease" => TerminalLeaseFrame::from_value(head.value).map(ServerFrame::TerminalLease),
+        "terminal.close" => TerminalRef::from_value(head.value).map(ServerFrame::TerminalClose),
         "bye" => json::from_value(head.value).map(ServerFrame::Bye),
         "error" => json::from_value(head.value).map(ServerFrame::Error),
         _ => return Err(FrameError::UnknownType { seq }),

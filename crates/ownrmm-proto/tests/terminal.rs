@@ -49,17 +49,83 @@ fn pr_196_the_feature_needs_both_peers() {
     assert!(!terminal_negotiated(&without, &with));
 }
 
-/// Until the step that sends the first of them, both peers meet these frames as unknown types (PR-57).
+/// Each frame as it is on the wire, with its `re` where it is an answer.
+const TO_AGENT: [&str; 5] = [
+    r#"{"t":"terminal.open","seq":4,"terminal_id":"$ID","shell":"cmd","cols":80,"rows":25,"lease_until_ms":1800000030000,"idle_s":900,"life_s":14400}"#,
+    r#"{"t":"terminal.input","seq":4,"terminal_id":"$ID","offset":3,"active":true,"data":"ZGly"}"#,
+    r#"{"t":"terminal.resize","seq":4,"terminal_id":"$ID","cols":120,"rows":40}"#,
+    r#"{"t":"terminal.lease","seq":4,"terminal_id":"$ID","lease_until_ms":1800000030000,"output_received":7,"frames_received":2}"#,
+    r#"{"t":"terminal.close","seq":4,"terminal_id":"$ID"}"#,
+];
+const TO_SERVER: [&str; 4] = [
+    r#"{"t":"terminal.opened","seq":4,"re":3,"terminal_id":"$ID"}"#,
+    r#"{"t":"terminal.refused","seq":4,"re":3,"terminal_id":"$ID","reason":"machine_busy"}"#,
+    r#"{"t":"terminal.output","seq":4,"terminal_id":"$ID","offset":0,"data":"ZGly","input_received":3}"#,
+    r#"{"t":"terminal.closed","seq":4,"terminal_id":"$ID","reason":"exited","exit_code":0,"tree_ended":true,"output_dropped":false}"#,
+];
+
+fn on_the_wire(text: &str) -> String {
+    text.replace("$ID", ID)
+}
+
 #[test]
-fn pr_196_a_peer_without_the_feature_answers_unknown_type_and_keeps_the_connection() {
+fn pr_196_each_frame_is_read_and_written_and_belongs_to_the_feature() {
     let limits = EffectiveLimits::BUILT_IN;
-    for name in ["terminal.open", "terminal.input", "terminal.lease", "terminal.resize", "terminal.close"] {
-        let bytes = format!("{{\"t\":\"{name}\",\"seq\":4}}");
-        assert_eq!(decode_server_frame(bytes.as_bytes(), &limits), Err(FrameError::UnknownType { seq: 4 }));
+    for text in TO_AGENT {
+        let framed = decode_server_frame(on_the_wire(text).as_bytes(), &limits).expect(text);
+        assert_eq!(framed.frame.feature(), Some(TERMINAL_FEATURE), "{text}");
+        let written = framed.encode(&limits).expect(text);
+        assert_eq!(decode_server_frame(&written, &limits), Ok(framed), "{text}");
+        assert_eq!(value(&String::from_utf8_lossy(&written)), value(&on_the_wire(text)));
     }
-    for name in ["terminal.opened", "terminal.refused", "terminal.output", "terminal.closed"] {
-        let bytes = format!("{{\"t\":\"{name}\",\"seq\":4}}");
-        assert_eq!(decode_agent_frame(bytes.as_bytes(), &limits), Err(FrameError::UnknownType { seq: 4 }));
+    for text in TO_SERVER {
+        let framed = decode_agent_frame(on_the_wire(text).as_bytes(), &limits).expect(text);
+        assert_eq!(framed.frame.feature(), Some(TERMINAL_FEATURE), "{text}");
+        let written = framed.encode(&limits).expect(text);
+        assert_eq!(decode_agent_frame(&written, &limits), Ok(framed), "{text}");
+        assert_eq!(value(&String::from_utf8_lossy(&written)), value(&on_the_wire(text)));
+    }
+}
+
+#[test]
+fn pr_197_an_answer_to_an_opening_has_to_name_it() {
+    let limits = EffectiveLimits::BUILT_IN;
+    for text in &TO_SERVER[..2] {
+        let without = on_the_wire(text).replace("\"re\":3,", "");
+        assert_eq!(decode_agent_frame(without.as_bytes(), &limits), Err(FrameError::Invalid { seq: 4 }), "{text}");
+    }
+    assert!(TO_SERVER[2..].iter().all(|text| !text.contains("\"re\"")), "and nothing else is an answer");
+}
+
+/// PR-57: a frame that breaks a bound is `invalid`, and the connection goes on.
+#[test]
+fn pr_198_a_frame_that_breaks_a_bound_is_invalid_with_its_number() {
+    let limits = EffectiveLimits::BUILT_IN;
+    // 4,097 bytes in base64url.
+    let long = format!("\"{}YWE\"", "YWFh".repeat(1_365));
+    for (which, from, to) in [
+        (0, "\"cols\":80", "\"cols\":19"),
+        (0, "\"idle_s\":900", "\"idle_s\":901"),
+        (0, "\"cmd\"", "\"cmd.exe\""),
+        (1, "\"active\":true,\"data\":\"ZGly\"", "\"active\":false,\"data\":\"\""),
+        (1, "\"ZGly\"", long.as_str()),
+        (2, "\"rows\":40", "\"rows\":201"),
+        (3, "\"output_received\":7", "\"output_received\":-1"),
+        (4, "$ID", "one"),
+    ] {
+        assert!(TO_AGENT[which].contains(from), "{from}");
+        let text = on_the_wire(&TO_AGENT[which].replace(from, to));
+        assert_eq!(decode_server_frame(text.as_bytes(), &limits), Err(FrameError::Invalid { seq: 4 }), "{to:.60}");
+    }
+    for (which, from, to) in [
+        (1, "machine_busy", "because"),
+        (2, "\"offset\":0,", ""),
+        (3, "\"reason\":\"exited\"", "\"reason\":\"closed\""),
+        (3, "\"tree_ended\":true", "\"tree_ended\":1"),
+    ] {
+        assert!(TO_SERVER[which].contains(from), "{from}");
+        let text = on_the_wire(&TO_SERVER[which].replace(from, to));
+        assert_eq!(decode_agent_frame(text.as_bytes(), &limits), Err(FrameError::Invalid { seq: 4 }), "{to}");
     }
 }
 

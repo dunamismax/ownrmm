@@ -743,6 +743,13 @@ pub enum LogEvent {
     PolicyCacheCorrupt,
     /// The thread of a policy cycle ended without an answer (`RT-51`). It is tried again in its time.
     PolicyCheckLost,
+    /// A terminal was opened, refused or ended (`RT-40`: never what was typed or printed).
+    Terminal {
+        /// The terminal, as the server names it.
+        terminal_id: Id,
+        /// `opened`, `refused`, or why it ended.
+        state: &'static str,
+    },
     /// A `policy.report` frame was acknowledged by the server (`PR-174`).
     PolicyReportDelivered {
         /// Policy family name.

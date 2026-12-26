@@ -2228,7 +2228,7 @@ fn server(seq: u64, frame: ServerFrame) -> ScriptedRecv {
 }
 
 /// A machine that offers one update to download and one to install, with a backend that would do both.
-fn willing() -> Loop {
+pub(super) fn willing() -> Loop {
     let agent = enrolled(found(2, &[], vec![update(1, 1), downloaded(2)]));
     {
         let mut machine = agent.machine.0.lock().expect("machine");

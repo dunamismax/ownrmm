@@ -1099,6 +1099,8 @@ pub struct SimulatedDriver {
     pub event_log_reader: Option<MakesEventLogReader>,
     /// What shows a notice to whoever is signed in (`WU-84`).
     pub notices: Option<Box<dyn NoticeBackend + Send>>,
+    /// The terminals of this PC (`RT-29`).
+    pub terminals: Option<Box<dyn crate::terminal::TerminalBackend + Send>>,
     /// What [`AgentDriver::lab_notice`] answers.
     #[cfg(any(test, feature = "lab-install"))]
     pub notice_order: Option<crate::notice::NoticeOrder>,
@@ -1224,6 +1226,7 @@ impl SimulatedDriver {
             machine: None,
             event_log_reader: None,
             notices: None,
+            terminals: None,
             #[cfg(any(test, feature = "lab-install"))]
             notice_order: None,
             #[cfg(any(test, feature = "lab-install"))]
@@ -1804,6 +1807,10 @@ impl AgentDriver for SimulatedDriver {
 
     fn detached_machine(&self) -> Option<Box<dyn PolicyMachine + Send>> {
         self.machine.as_ref().map(|make| make())
+    }
+
+    fn terminal_backend(&mut self) -> Option<&mut dyn crate::terminal::TerminalBackend> {
+        self.terminals.as_mut().map(|backend| &mut **backend as &mut dyn crate::terminal::TerminalBackend)
     }
 
     fn notice_backend(&mut self) -> Option<&mut dyn NoticeBackend> {

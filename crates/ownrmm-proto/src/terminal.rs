@@ -2,8 +2,7 @@
 //! `docs/spec/protocol.md`, `PR-196` to `PR-199`): the bodies of the `terminal.*` frames, the lease, the two
 //! byte windows and the limits of time.
 //!
-//! Pure and deterministic: every time is passed in. The frames join `AgentFrame` and `ServerFrame` with the
-//! step that first sends one (`RT-45`). No `Debug` output here shows a byte that was typed or printed: the
+//! Pure and deterministic: every time is passed in. No `Debug` output here shows a byte that was typed or printed: the
 //! bytes are a [`Bytes`], which prints only its length.
 
 use serde::{Deserialize, Serialize};
@@ -387,6 +386,12 @@ impl TerminalLease {
         let now = estimate_ms?;
         let lease = Self { until_ms: until_ms.min(now.saturating_add(TERMINAL_LEASE_MAX_MS)) };
         lease.is_live(estimate_ms).then_some(lease)
+    }
+
+    /// Its end, a time of the server's clock.
+    #[must_use]
+    pub const fn until_ms(self) -> u64 {
+        self.until_ms
     }
 
     /// Whether anything may still happen in the terminal. At the end of the lease itself it may not, and

@@ -167,6 +167,7 @@ It trusts the development release key, whose seed is public, so never use such a
 - **Nothing on the agent's loop waits for another program of Windows** (`RT-51`, `P4.3b1`). WMI, the security center, Defender and the event log are asked on a thread, and only the loop writes the agent's files. A new question goes into `PolicyMachine` or gets a thread of its own.
 - **A pseudoconsole's host is a child of the agent and not of the shell** (`RT-52`, `P4.3b2`). It gets a job of its own with a memory limit. Without one, 1 MB of typed text that nobody reads costs 88 MB, without an end.
 - **A shell in a pseudoconsole is started with `STARTF_USESTDHANDLES` and three null handles** (`P4.3b2`). Otherwise it takes the agent's own handles when those are redirected, as they are in a test, and prints past the pseudoconsole.
+- **Whatever counts frames or time for a connection counts on every turn of the loop** (`P4.3b`), also while it has nothing to do. The terminals' count of frames once stood still without a terminal, and the first output then waited for over a second.
 
 ## Testing pitfalls
 

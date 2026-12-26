@@ -5,6 +5,8 @@
 //! has a thread of its own, and the agent's loop only looks at what lies in the buffers ([`TerminalBackend`], `RT-29`,
 //! `RT-30`). What is Windows' about it is behind [`PtyHost`] and [`Pty`].
 
+mod session;
+
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -15,6 +17,8 @@ use ownrmm_proto::terminal::{
     TERMINAL_INPUT_BYTES, TERMINAL_INPUT_WINDOW_BYTES, TERMINAL_OUTPUT_WINDOW_BYTES, TERMINALS_PER_DEVICE, TerminalEnd,
     TerminalRefusal, TerminalShell, TerminalSize, terminal_time_is_up,
 };
+
+pub use session::{LOOK_MS, OpeningFacts, TerminalEngine, TerminalSessionCtx};
 
 /// Input that waits for the pseudo-terminal: one window (`RT-22`).
 pub const INPUT_BUFFER_BYTES: usize = TERMINAL_INPUT_WINDOW_BYTES as usize;
@@ -96,7 +100,7 @@ pub trait Pty: Send + Sync + 'static {
 
 /// One terminal of this process. A key is never used again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct TerminalKey(u64);
+pub struct TerminalKey(pub(crate) u64);
 
 /// What binds a terminal from its beginning. Times are those of [`PtyHost::now_ms`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +143,13 @@ pub struct TerminalEnding {
 
 /// What the agent's loop does with terminals (`RT-29`). No call waits.
 pub trait TerminalBackend {
+    /// Whether one more could be opened now.
+    ///
+    /// # Errors
+    ///
+    /// `stopping`, also before a sleep, or `busy` (`RT-15`).
+    fn has_room(&self) -> Result<(), TerminalRefusal>;
+
     /// Begins to start a shell.
     ///
     /// # Errors
@@ -162,6 +173,9 @@ pub trait TerminalBackend {
 
     /// Gives at most this many bytes of output.
     fn take_output(&mut self, key: TerminalKey, most: usize) -> Vec<u8>;
+
+    /// How many bytes of output lie there.
+    fn output_waiting(&self, key: TerminalKey) -> usize;
 
     /// Sets the latest size. One that still waits is replaced.
     fn resize(&mut self, key: TerminalKey, size: TerminalSize);
@@ -640,7 +654,25 @@ fn wait_until(most: Duration, is_so: impl Fn() -> bool) -> bool {
     }
 }
 
+impl<P> Board<P> {
+    fn has_room(&self, awake_ms: u64) -> Result<(), TerminalRefusal> {
+        let is_suspended = self.suspended_ms.is_some_and(|since| awake_ms.saturating_sub(since) < SUSPENDED_AT_MOST_MS);
+        if self.is_stopping || is_suspended {
+            return Err(TerminalRefusal::Stopping);
+        }
+        if self.all.len() >= TERMINALS_PER_DEVICE { Err(TerminalRefusal::Busy) } else { Ok(()) }
+    }
+}
+
 impl<H: PtyHost> TerminalBackend for Terminals<H> {
+    fn has_room(&self) -> Result<(), TerminalRefusal> {
+        self.board().has_room(self.0.host.awake_ms())
+    }
+
+    fn output_waiting(&self, key: TerminalKey) -> usize {
+        self.get(key).map_or(0, |terminal| terminal.state().output.len())
+    }
+
     fn open(
         &mut self,
         shell: TerminalShell,
@@ -648,15 +680,7 @@ impl<H: PtyHost> TerminalBackend for Terminals<H> {
         limits: TerminalLimits,
     ) -> Result<TerminalKey, TerminalRefusal> {
         let mut board = self.board();
-        let awake_ms = self.0.host.awake_ms();
-        let is_suspended =
-            board.suspended_ms.is_some_and(|since| awake_ms.saturating_sub(since) < SUSPENDED_AT_MOST_MS);
-        if board.is_stopping || is_suspended {
-            return Err(TerminalRefusal::Stopping);
-        }
-        if board.all.len() >= TERMINALS_PER_DEVICE {
-            return Err(TerminalRefusal::Busy);
-        }
+        board.has_room(self.0.host.awake_ms())?;
         let terminal = Arc::new(Terminal::new(limits, self.0.host.now_ms()));
         // All threads are there before the shell is, so that none can be missing when it has to be taken down.
         let spawn = |name: &str, work: Work<H>| {

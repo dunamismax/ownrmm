@@ -25,6 +25,7 @@ mod real_server;
 mod remote_access_delivery;
 mod signed_jobs;
 mod signed_rules;
+mod terminal_session;
 mod transport;
 mod trust;
 mod uninstall;

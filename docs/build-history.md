@@ -15,6 +15,32 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## `P4.3b` closed on 2026-12-25
+
+- [x] **P4.3b · Contain terminal processes** · Track P, S, A · Depends on: P4.3b2 (closed)
+  - Spec: [terminal.md](spec/terminal.md) (section 12 names each step's rules), PR-196 to PR-199, MT-159 to MT-162, TM-58, TM-59; TM-16 to TM-18, TM-23, TM-26, TM-27, TM-49, TM-51; PR-149, PR-152; MT-80, MT-95. Verified on Windows lab machines and in CI. Touches: PTY trait and os/windows.
+  - [x] The agent runs terminals through ConPTY on every supported Windows (D-26). ConPTY sits behind a trait, so that tests can stand in for it.
+  - [x] Test a disconnect under heavy output, a resize, a timeout, and a stop of the agent service. In each case, verify that the whole process tree in the job ends, its handles close, and input cannot reconnect to another session.
+  - Note (from `P4.3a`, reworded when the step was split on 2026-12-25): `P4.3b1` and `P4.3b2` stay inside the agent. This step joins them to the server and proves both criteria with a real connection. It adds the `terminal.*` frames to `AgentFrame` and `ServerFrame` with the arms on both sides, because both match without a default arm, so it needs Tracks P, S and A in one commit. With them come the lease and the windows (RT-13 to RT-15, RT-18 to RT-23, RT-25 to RT-28, RT-35, RT-38, RT-40, RT-41, RT-45, RT-46) and the 25 milliseconds of RT-30. The agent may announce `terminal.v1`; the server must not before `P4.3c` (RT-45).
+  - Note (from `P4.3b2`): "its handles close" waits for `Q-205`. Until RT-38 refuses a terminal while an update holds the machine, the self-check of an update could inherit a handle that `CreatePseudoConsole` makes for a moment, and one teardown would then count as late.
+  - Evidence for the first criterion: 2026-12-25, a real server opened terminals on Windows 10 Pro 22H2 and LTSC 21H2, Server 2019 and Windows 11 Pro through the installed service, with Defender on ([lab matrix, section 32](windows-lab-matrix.md)). 50 tests of the core drive the terminals and the connection with a stand-in for the trait. **Not seen:** Windows 10 1809 as a client, ARM64.
+  - Evidence for the second: on the same four, each under a flood: a cut line, a frozen and a killed server, 60 sizes, both limits of time, a stopped and a killed agent, and a removal. Every process was gone each time (after the killed agent only the `ping` was looked for here; section 29 has the whole tree), and a new connection got nothing of the old terminal. **"Its handles close" holds for all that the agent opens.** Windows 10 and Server 2019 keep one handle for each pseudoconsole themselves, which `Q-205` accepts by its default.
+  - Evidence: RT-53 to RT-56 are new; RT-4, RT-8, RT-21, RT-36, RT-38 and MT-159 changed before the code (`spec/terminal.md`, section 15). One reading (Q-87): 3 major and 5 minor faults and 10 gaps in the tests, and 160 simulated sessions of both ends without a disagreement; a short second look: 2 minor and 1 trivial. All are corrected but one gap: no automated test runs the agent's engine against the server's end, because those crates may not depend on each other. The lab run is that proof. The last corrections were tested and not read by an independent reader.
+  - Evidence: 99 changes that each took out one check: 98 were noticed. The other repeats a check that is made a moment earlier. The decoders' fuzzer found nothing in three minutes.
+  - Evidence: gate on a Mac with PostgreSQL 18, on a copy of `49e279f` with only this step's files and a build folder of its own: 2,219 Rust tests passed, 0 failed; clippy, the Windows clippy check and the workspace rules pass. `web/`: check, lint, tests and build. The browsers did not run, because nothing under `web/` changed. No migration.
+  - **Not proven:** a real sleep (`P1.6h`), a slow or lossy network, and a terminal beside a real installation of updates.
+
+## Handoff entry moved from `BUILD.md` on 2026-12-25 (`P4.3b`)
+
+**2026-12-25 · Tracks P, D, S, A, W · Closed `P3.2b5 · Install by name`, and with it `P3.2b`.** Proven on Windows 10, 11 and Server 2019 with a lab build ([lab matrix, section 31](windows-lab-matrix.md)). No agent that ships can do it.
+
+- On a PC's Updates tab an operator chooses updates and has them installed now, outside its window and without waiting for its ring. The page of the job says what became of each. `Finished` never reads as "installed": only a scan that found the update says so.
+- **The PC judges by its own policy, in one function, and again right before it gives the order.** It refuses a hold, a decline, a feature update, a beta, an unknown kind and a policy that only observes, whoever asks. The start waits until the PC has the policy that is in force, so a hold that was made while it was offline counts.
+- **It needs no signature in signed-script mode,** as the owner was told. A server that was taken over could have a PC install, at any hour, what Windows offers there. It can also lift a hold first. It gets no feature update and no restart from it (WU-146, step by step).
+- A job starts at most once. The same one sent eight times to a real PC installed once.
+- Migration `0031` gives jobs a kind. A device has one such job at a time, so scripts keep their places. **Not proven on real Windows:** a decline, a feature update or an unknown kind by name, and an install that needs a restart. The last five small corrections were tested and read by the coordinating session, not by the independent reader.
+- Gate on a Mac, on a copy of `64c104b` with only this step's files: 2,148 workspace tests passed, 0 failed, 13 ignored, and 344 of `ownrmm-proto` with all features (both on `134901d`; `P4.5d3` changed nothing in Rust); 240 web tests; in all five browsers 515 without a server (on `134901d`, and 119 in Chromium again) and 675 with the real server, 0 failed; clippy, the Windows clippy check, the workspace rules, the fixtures, the stored queries, `types.ts` and three minutes of fuzzing pass. `Deploy: N/A`, until the server's next one. Raised no question; `P3.4`, raised here and small, is closed as well. **Next:** `P3.2d`.
+
 ## `P3.4` corrected on 2026-12-25
 
 `P3.4` rested only when neither the journal nor the spool could be written. The coordinating session suspected, from reading alone, that the journal alone is enough to go wrong, and a test over each file and each end showed that and more.
