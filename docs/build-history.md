@@ -15,6 +15,12 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track O · Update the Rust dependency notes (`P0.6`, `P1.2x`, `P1.6c`).**
+
+- Both the server and the database crate depend directly on `tokio`. Only the database crate depends directly on `sqlx`.
+- The ledger now describes how the passkey verifier uses `p256` and `rsa` and when tests simulate an authenticator.
+- The agent ledger lists its direct test dependency separately from the five external runtime dependencies. No dependency or feature changed.
+
 **2026-12-27 · Track P · Clarify when a lab build can install updates (`P3.2d1`).**
 
 - WU-147 now describes how an enforcing policy can allow eligible updates in an open window without an operator request. The agent checks the verified policy again before installation.

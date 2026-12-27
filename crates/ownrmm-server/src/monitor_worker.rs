@@ -1546,7 +1546,9 @@ async fn load_inventory_eval_precheck(
 ///
 /// # Errors
 ///
-/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure.
+/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure, or
+/// [`MonitorWorkerError::Retry`] if the reopen decision changes a second time after waiting for the
+/// incident lock.
 pub async fn evaluate_services_inventory(
     state: &AppState,
     tenant_id: &Id,
@@ -1565,7 +1567,9 @@ pub async fn evaluate_services_inventory(
 ///
 /// # Errors
 ///
-/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure.
+/// [`MonitorWorkerError`] on database, config, entropy, or encoding failure, or
+/// [`MonitorWorkerError::Retry`] if the reopen decision changes a second time after waiting for the
+/// incident lock.
 pub async fn evaluate_services_inventory_with_rules(
     state: &AppState,
     tenant_id: &Id,

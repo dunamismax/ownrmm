@@ -314,15 +314,30 @@ fn operator_request(
 // TLS 1.3 reverse proxy in front of `ownrmm-server`'s agent listener (captures all client wire bytes)
 // ---------------------------------------------------------------------------------------------------------
 
-struct TlsAgentProxy {
-    addr: SocketAddr,
+struct HoldUntilRetry {
+    server_needles: Vec<Vec<u8>>,
+    client_retry_needles: Vec<Vec<u8>>,
+}
+
+struct ProxyHooks {
     captured_agent_bytes: Arc<Mutex<Vec<Vec<u8>>>>,
+    captured_client_ws_frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    captured_server_ws_frames: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
     network_cut: Arc<AtomicBool>,
     drop_server_frame_matching: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
     dropped_server_frame: Arc<AtomicBool>,
+    hold_server_until_retry: Arc<Mutex<Option<HoldUntilRetry>>>,
+    released_held_server_frame_on_retry: Arc<AtomicBool>,
+    strip_welcome_feature: Arc<Mutex<Option<String>>>,
     drop_client_frame_matching: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
     dropped_client_frame: Arc<AtomicBool>,
+}
+
+struct TlsAgentProxy {
+    addr: SocketAddr,
+    hooks: Arc<ProxyHooks>,
+    stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
 }
 
@@ -331,40 +346,36 @@ impl TlsAgentProxy {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS proxy");
         listener.set_nonblocking(true).expect("nonblocking listener");
         let addr = listener.local_addr().expect("proxy addr");
-        let captured_agent_bytes = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let network_cut = Arc::new(AtomicBool::new(false));
-        let drop_server_frame_matching = Arc::new(Mutex::new(None));
-        let dropped_server_frame = Arc::new(AtomicBool::new(false));
-        let drop_client_frame_matching = Arc::new(Mutex::new(None));
-        let dropped_client_frame = Arc::new(AtomicBool::new(false));
+        let hooks = Arc::new(ProxyHooks {
+            captured_agent_bytes: Arc::new(Mutex::new(Vec::new())),
+            captured_client_ws_frames: Arc::new(Mutex::new(Vec::new())),
+            captured_server_ws_frames: Arc::new(Mutex::new(Vec::new())),
+            stop: Arc::clone(&stop),
+            network_cut: Arc::new(AtomicBool::new(false)),
+            drop_server_frame_matching: Arc::new(Mutex::new(None)),
+            dropped_server_frame: Arc::new(AtomicBool::new(false)),
+            hold_server_until_retry: Arc::new(Mutex::new(None)),
+            released_held_server_frame_on_retry: Arc::new(AtomicBool::new(false)),
+            strip_welcome_feature: Arc::new(Mutex::new(None)),
+            drop_client_frame_matching: Arc::new(Mutex::new(None)),
+            dropped_client_frame: Arc::new(AtomicBool::new(false)),
+        });
 
-        let stop_bg = Arc::clone(&stop);
-        let cut_bg = Arc::clone(&network_cut);
-        let cap_bg = Arc::clone(&captured_agent_bytes);
-        let drop_match_bg = Arc::clone(&drop_server_frame_matching);
-        let dropped_bg = Arc::clone(&dropped_server_frame);
-        let drop_client_match_bg = Arc::clone(&drop_client_frame_matching);
-        let dropped_client_bg = Arc::clone(&dropped_client_frame);
+        let hooks_bg = Arc::clone(&hooks);
         let accept_thread = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
-            while !stop_bg.load(Ordering::SeqCst) {
+            while !hooks_bg.stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((client_tcp, _)) => {
-                        if cut_bg.load(Ordering::SeqCst) {
+                        if hooks_bg.network_cut.load(Ordering::SeqCst) {
                             drop(client_tcp);
                             continue;
                         }
                         let cfg = Arc::clone(&server_config);
-                        let cap = Arc::clone(&cap_bg);
-                        let stop_w = Arc::clone(&stop_bg);
-                        let cut_w = Arc::clone(&cut_bg);
-                        let dm = Arc::clone(&drop_match_bg);
-                        let df = Arc::clone(&dropped_bg);
-                        let dcm = Arc::clone(&drop_client_match_bg);
-                        let dcf = Arc::clone(&dropped_client_bg);
+                        let h = Arc::clone(&hooks_bg);
                         workers.push(thread::spawn(move || {
-                            proxy_one_connection(client_tcp, cfg, upstream, cap, stop_w, cut_w, dm, df, dcm, dcf);
+                            proxy_one_connection(client_tcp, cfg, upstream, h);
                         }));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -378,49 +389,74 @@ impl TlsAgentProxy {
             }
         });
 
-        Self {
-            addr,
-            captured_agent_bytes,
-            stop,
-            network_cut,
-            drop_server_frame_matching,
-            dropped_server_frame,
-            drop_client_frame_matching,
-            dropped_client_frame,
-            accept_thread: Some(accept_thread),
-        }
+        Self { addr, hooks, stop, accept_thread: Some(accept_thread) }
     }
 
     fn captured_bytes(&self) -> Vec<Vec<u8>> {
-        self.captured_agent_bytes.lock().expect("lock").clone()
+        self.hooks.captured_agent_bytes.lock().expect("lock").clone()
+    }
+
+    fn captured_client_ws_frames(&self) -> Vec<Vec<u8>> {
+        self.hooks.captured_client_ws_frames.lock().expect("lock").clone()
+    }
+
+    fn captured_server_ws_frames(&self) -> Vec<Vec<u8>> {
+        self.hooks.captured_server_ws_frames.lock().expect("lock").clone()
+    }
+
+    fn clear_ws_frames(&self) {
+        self.hooks.captured_client_ws_frames.lock().expect("lock").clear();
+        self.hooks.captured_server_ws_frames.lock().expect("lock").clear();
     }
 
     /// Cuts or restores the network between the agent and `ownrmm-server`: when cut, active TLS connections are
     /// severed immediately and new TCP connections are dropped without completing a handshake.
     fn set_network_cut(&self, cut: bool) {
-        self.network_cut.store(cut, Ordering::SeqCst);
+        self.hooks.network_cut.store(cut, Ordering::SeqCst);
     }
 
     /// Arms a one-shot fault that drops the next server->agent frame containing all `needles` and severs
     /// the TCP connection (simulating a lost receipt after `ownrmm-server` committed to PostgreSQL).
     fn arm_drop_server_frame_once(&self, needles: Vec<Vec<u8>>) {
-        self.dropped_server_frame.store(false, Ordering::SeqCst);
-        *self.drop_server_frame_matching.lock().expect("lock") = Some(needles);
+        self.hooks.dropped_server_frame.store(false, Ordering::SeqCst);
+        *self.hooks.drop_server_frame_matching.lock().expect("lock") = Some(needles);
     }
 
     fn did_drop_server_frame(&self) -> bool {
-        self.dropped_server_frame.load(Ordering::SeqCst)
+        self.hooks.dropped_server_frame.load(Ordering::SeqCst)
+    }
+
+    /// Arms a one-shot delay that holds the next server->agent WebSocket text frame matching
+    /// `server_needles` (preserving PR-55 frame ordering) until the agent retransmits a client frame
+    /// matching `client_retry_needles` on the same open connection, then releases the held frame(s).
+    fn arm_hold_server_ws_frame_until_retry_once(
+        &self,
+        server_needles: Vec<Vec<u8>>,
+        client_retry_needles: Vec<Vec<u8>>,
+    ) {
+        self.hooks.released_held_server_frame_on_retry.store(false, Ordering::SeqCst);
+        *self.hooks.hold_server_until_retry.lock().expect("lock") =
+            Some(HoldUntilRetry { server_needles, client_retry_needles });
+    }
+
+    fn did_release_held_server_frame_on_retry(&self) -> bool {
+        self.hooks.released_held_server_frame_on_retry.load(Ordering::SeqCst)
+    }
+
+    /// Removes `feature` from `welcome.features` sent to the agent (modeling a peer without that extension).
+    fn set_strip_welcome_feature(&self, feature: Option<String>) {
+        *self.hooks.strip_welcome_feature.lock().expect("lock") = feature;
     }
 
     /// Arms a one-shot fault that drops the next client->server WebSocket text frame whose unmasked payload
     /// contains all `needles` and severs the TCP connection BEFORE those bytes reach `ownrmm-server`.
     fn arm_drop_client_frame_once(&self, needles: Vec<Vec<u8>>) {
-        self.dropped_client_frame.store(false, Ordering::SeqCst);
-        *self.drop_client_frame_matching.lock().expect("lock") = Some(needles);
+        self.hooks.dropped_client_frame.store(false, Ordering::SeqCst);
+        *self.hooks.drop_client_frame_matching.lock().expect("lock") = Some(needles);
     }
 
     fn did_drop_client_frame(&self) -> bool {
-        self.dropped_client_frame.load(Ordering::SeqCst)
+        self.hooks.dropped_client_frame.load(Ordering::SeqCst)
     }
 }
 
@@ -431,6 +467,119 @@ impl Drop for TlsAgentProxy {
             let _ = h.join();
         }
     }
+}
+
+/// Decodes complete RFC 6455 client-masked text frames from `buf`, recording each in `out` and
+/// returning newly decoded payloads.
+fn drain_ws_client_text_frames(buf: &mut Vec<u8>, frag: &mut Vec<u8>, out: &Mutex<Vec<Vec<u8>>>) -> Vec<Vec<u8>> {
+    let mut decoded = Vec::new();
+    loop {
+        if buf.len() < 2 {
+            return decoded;
+        }
+        let fin = (buf[0] & 0x80) != 0;
+        let opcode = buf[0] & 0x0f;
+        let masked = (buf[1] & 0x80) != 0;
+        if !masked {
+            return decoded;
+        }
+        let (len_field, mut pos) = (buf[1] & 0x7f, 2usize);
+        let payload_len = if len_field < 126 {
+            usize::from(len_field)
+        } else if len_field == 126 {
+            if buf.len() < 4 {
+                return decoded;
+            }
+            pos = 4;
+            usize::from(u16::from_be_bytes([buf[2], buf[3]]))
+        } else {
+            if buf.len() < 10 {
+                return decoded;
+            }
+            pos = 10;
+            let Ok(len) =
+                usize::try_from(u64::from_be_bytes([buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9]]))
+            else {
+                return decoded;
+            };
+            len
+        };
+        let Some(total) = pos.checked_add(4).and_then(|p| p.checked_add(payload_len)) else {
+            return decoded;
+        };
+        if buf.len() < total {
+            return decoded;
+        }
+        let mask = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
+        let start = pos + 4;
+        if opcode == 0x1 || opcode == 0x0 {
+            if opcode == 0x1 {
+                frag.clear();
+            }
+            frag.reserve(payload_len);
+            for (i, &b) in buf[start..total].iter().enumerate() {
+                frag.push(b ^ mask[i % 4]);
+            }
+            if fin {
+                let frame = std::mem::take(frag);
+                out.lock().expect("lock").push(frame.clone());
+                decoded.push(frame);
+            }
+        }
+        buf.drain(..total);
+    }
+}
+
+/// Takes one complete RFC 6455 unmasked server frame from `buf`: `(fin, opcode, raw_frame, payload)`.
+fn take_one_ws_server_frame(buf: &mut Vec<u8>) -> Option<(bool, u8, Vec<u8>, Vec<u8>)> {
+    if buf.len() < 2 {
+        return None;
+    }
+    let fin = (buf[0] & 0x80) != 0;
+    let opcode = buf[0] & 0x0f;
+    let masked = (buf[1] & 0x80) != 0;
+    if masked {
+        return None;
+    }
+    let (len_field, mut pos) = (buf[1] & 0x7f, 2usize);
+    let payload_len = if len_field < 126 {
+        usize::from(len_field)
+    } else if len_field == 126 {
+        if buf.len() < 4 {
+            return None;
+        }
+        pos = 4;
+        usize::from(u16::from_be_bytes([buf[2], buf[3]]))
+    } else {
+        if buf.len() < 10 {
+            return None;
+        }
+        pos = 10;
+        usize::try_from(u64::from_be_bytes([buf[2], buf[3], buf[4], buf[5], buf[6], buf[7], buf[8], buf[9]])).ok()?
+    };
+    let total = pos.checked_add(payload_len)?;
+    if buf.len() < total {
+        return None;
+    }
+    let raw: Vec<u8> = buf.drain(..total).collect();
+    let payload = raw[pos..].to_vec();
+    Some((fin, opcode, raw, payload))
+}
+
+fn encode_ws_server_text_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 10);
+    out.push(0x81);
+    if payload.len() < 126 {
+        out.push(u8::try_from(payload.len()).expect("short ws len"));
+    } else if let Ok(len16) = u16::try_from(payload.len()) {
+        out.push(126);
+        out.extend_from_slice(&len16.to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&u64::try_from(payload.len()).expect("u64 ws len").to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
 }
 
 /// Best-effort RFC 6455 client-masked WebSocket payload extractor for proxy fault-injection matching.
@@ -474,18 +623,11 @@ fn extract_ws_client_payload_prefix(buf: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[expect(clippy::too_many_arguments, reason = "test TLS reverse proxy fault-injection handles")]
 fn proxy_one_connection(
     mut client_tcp: TcpStream,
     server_config: Arc<ServerConfig>,
     upstream_addr: SocketAddr,
-    captured: Arc<Mutex<Vec<Vec<u8>>>>,
-    stop: Arc<AtomicBool>,
-    network_cut: Arc<AtomicBool>,
-    drop_server_frame_matching: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
-    dropped_server_frame: Arc<AtomicBool>,
-    drop_client_frame_matching: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
-    dropped_client_frame: Arc<AtomicBool>,
+    hooks: Arc<ProxyHooks>,
 ) {
     let _ = client_tcp.set_nonblocking(false);
     let _ = client_tcp.set_nodelay(true);
@@ -497,7 +639,7 @@ fn proxy_one_connection(
 
     // Complete TLS 1.3 handshake synchronously (flush any trailing server messages too).
     while conn.is_handshaking() || conn.wants_write() {
-        if stop.load(Ordering::SeqCst) {
+        if hooks.stop.load(Ordering::SeqCst) {
             return;
         }
         while conn.wants_write() {
@@ -524,7 +666,7 @@ fn proxy_one_connection(
         if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
-        if head_buf.len() > 16 * 1024 || stop.load(Ordering::SeqCst) {
+        if head_buf.len() > 16 * 1024 || hooks.stop.load(Ordering::SeqCst) {
             return;
         }
         match conn.reader().read(&mut tmp) {
@@ -550,7 +692,7 @@ fn proxy_one_connection(
     };
 
     // Record raw request head + any pipelined body/WS bytes already read.
-    captured.lock().expect("lock").push(head_buf.clone());
+    hooks.captured_agent_bytes.lock().expect("lock").push(head_buf.clone());
 
     let Ok(head_str) = std::str::from_utf8(&head_buf[..head_end]) else {
         return;
@@ -559,6 +701,7 @@ fn proxy_one_connection(
     let Some(req_line) = lines.next() else {
         return;
     };
+    let is_channel_ws = req_line.starts_with("GET /v1/agent/channel");
     let mut rewritten = format!("{req_line}\r\n");
     for line in lines {
         if line.is_empty() {
@@ -582,6 +725,16 @@ fn proxy_one_connection(
         return;
     }
     let mut to_upstream: Vec<u8> = head_buf[head_end..].to_vec();
+    let mut client_ws_buf = if is_channel_ws { head_buf[head_end..].to_vec() } else { Vec::new() };
+    let mut client_ws_frag = Vec::new();
+    if is_channel_ws && !client_ws_buf.is_empty() {
+        drain_ws_client_text_frames(&mut client_ws_buf, &mut client_ws_frag, &hooks.captured_client_ws_frames);
+    }
+    let mut server_http_head = Vec::new();
+    let mut server_ws_upgraded = false;
+    let mut server_ws_buf = Vec::new();
+    let mut held_server_frames: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+    let mut waiting_client_retry_needles: Option<Vec<Vec<u8>>> = None;
 
     // Switch both sockets to nonblocking and pump full-duplex bytes until either side closes.
     if client_tcp.set_nonblocking(true).is_err() || upstream_tcp.set_nonblocking(true).is_err() {
@@ -592,7 +745,7 @@ fn proxy_one_connection(
     let mut upstream_eof = false;
     let mut to_upstream_pos = 0usize;
 
-    while !stop.load(Ordering::SeqCst) && !network_cut.load(Ordering::SeqCst) {
+    while !hooks.stop.load(Ordering::SeqCst) && !hooks.network_cut.load(Ordering::SeqCst) {
         let mut progressed = false;
 
         // 1. Read TLS bytes from client and feed into rustls.
@@ -616,8 +769,30 @@ fn proxy_one_connection(
                     Ok(0) => break,
                     Ok(n) => {
                         progressed = true;
-                        captured.lock().expect("lock").push(tmp[..n].to_vec());
+                        hooks.captured_agent_bytes.lock().expect("lock").push(tmp[..n].to_vec());
                         to_upstream.extend_from_slice(&tmp[..n]);
+                        if is_channel_ws {
+                            client_ws_buf.extend_from_slice(&tmp[..n]);
+                            let new_frames = drain_ws_client_text_frames(
+                                &mut client_ws_buf,
+                                &mut client_ws_frag,
+                                &hooks.captured_client_ws_frames,
+                            );
+                            if let Some(needles) = waiting_client_retry_needles.as_ref()
+                                && new_frames
+                                    .iter()
+                                    .any(|frame| needles.iter().all(|needle| contains_subslice(frame, needle)))
+                            {
+                                waiting_client_retry_needles = None;
+                                for (raw_held, payload_held) in held_server_frames.drain(..) {
+                                    if let Some(p) = payload_held {
+                                        hooks.captured_server_ws_frames.lock().expect("lock").push(p);
+                                    }
+                                    let _ = conn.writer().write_all(&raw_held);
+                                }
+                                hooks.released_held_server_frame_on_retry.store(true, Ordering::SeqCst);
+                            }
+                        }
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                     Err(_) => {
@@ -631,7 +806,7 @@ fn proxy_one_connection(
         // 2. Write plaintext client bytes to upstream `ownrmm-server` (or drop mid-send if armed).
         if to_upstream_pos < to_upstream.len() {
             let should_drop_client = {
-                let mut guard = drop_client_frame_matching.lock().expect("lock");
+                let mut guard = hooks.drop_client_frame_matching.lock().expect("lock");
                 if let Some(needles) = guard.as_ref()
                     && let Some(unmasked) = extract_ws_client_payload_prefix(&to_upstream[to_upstream_pos..])
                     && needles.iter().all(|needle| contains_subslice(&unmasked, needle))
@@ -643,7 +818,7 @@ fn proxy_one_connection(
                 }
             };
             if should_drop_client {
-                dropped_client_frame.store(true, Ordering::SeqCst);
+                hooks.dropped_client_frame.store(true, Ordering::SeqCst);
                 break;
             }
             match upstream_tcp.write(&to_upstream[to_upstream_pos..]) {
@@ -671,13 +846,17 @@ fn proxy_one_connection(
             match upstream_tcp.read(&mut tmp) {
                 Ok(0) => {
                     upstream_eof = true;
+                    if !server_ws_buf.is_empty() {
+                        let _ = conn.writer().write_all(&server_ws_buf);
+                        server_ws_buf.clear();
+                    }
                     conn.send_close_notify();
                     progressed = true;
                 }
                 Ok(n) => {
                     progressed = true;
                     let should_drop = {
-                        let mut guard = drop_server_frame_matching.lock().expect("lock");
+                        let mut guard = hooks.drop_server_frame_matching.lock().expect("lock");
                         if let Some(needles) = guard.as_ref()
                             && any_server_frame_contains_all(&tmp[..n], needles)
                         {
@@ -688,12 +867,87 @@ fn proxy_one_connection(
                         }
                     };
                     if should_drop {
-                        dropped_server_frame.store(true, Ordering::SeqCst);
+                        hooks.dropped_server_frame.store(true, Ordering::SeqCst);
                         // Drop the server's frame and sever the socket without forwarding it to the agent.
                         break;
                     }
-                    if conn.writer().write_all(&tmp[..n]).is_err() {
-                        break;
+                    if !is_channel_ws {
+                        if conn.writer().write_all(&tmp[..n]).is_err() {
+                            break;
+                        }
+                    } else if !server_ws_upgraded {
+                        server_http_head.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = server_http_head.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let end = pos + 4;
+                            if conn.writer().write_all(&server_http_head[..end]).is_err() {
+                                break;
+                            }
+                            if server_http_head.starts_with(b"HTTP/1.1 101 ") {
+                                server_ws_upgraded = true;
+                                server_ws_buf.extend_from_slice(&server_http_head[end..]);
+                                server_http_head.clear();
+                            } else {
+                                if conn.writer().write_all(&server_http_head[end..]).is_err() {
+                                    break;
+                                }
+                                server_http_head.clear();
+                            }
+                        }
+                    } else {
+                        server_ws_buf.extend_from_slice(&tmp[..n]);
+                    }
+                    if server_ws_upgraded {
+                        let mut write_failed = false;
+                        while let Some((fin, opcode, raw, payload)) = take_one_ws_server_frame(&mut server_ws_buf) {
+                            if !held_server_frames.is_empty() {
+                                held_server_frames.push((raw, (fin && opcode == 0x1).then_some(payload)));
+                                continue;
+                            }
+                            if fin && opcode == 0x1 {
+                                let hold_retry_needles = {
+                                    let mut guard = hooks.hold_server_until_retry.lock().expect("lock");
+                                    if let Some(cfg) = guard.as_ref()
+                                        && cfg.server_needles.iter().all(|needle| contains_subslice(&payload, needle))
+                                    {
+                                        guard.take().map(|c| c.client_retry_needles)
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(retry_needles) = hold_retry_needles {
+                                    waiting_client_retry_needles = Some(retry_needles);
+                                    held_server_frames.push((raw, Some(payload)));
+                                    continue;
+                                }
+                                let strip_feat = hooks.strip_welcome_feature.lock().expect("lock").clone();
+                                if let Some(feat) = strip_feat
+                                    && contains_subslice(&payload, b"\"t\":\"welcome\"")
+                                    && let Ok(mut welcome) = Welcome::decode(&payload)
+                                {
+                                    welcome.features.retain(|f| f != &feat);
+                                    let rewritten_payload = welcome.encode().expect("re-encode welcome");
+                                    hooks
+                                        .captured_server_ws_frames
+                                        .lock()
+                                        .expect("lock")
+                                        .push(rewritten_payload.clone());
+                                    let ws_frame = encode_ws_server_text_frame(&rewritten_payload);
+                                    if conn.writer().write_all(&ws_frame).is_err() {
+                                        write_failed = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                hooks.captured_server_ws_frames.lock().expect("lock").push(payload);
+                            }
+                            if conn.writer().write_all(&raw).is_err() {
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                        if write_failed {
+                            break;
+                        }
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -1180,6 +1434,96 @@ impl RealServerHarness {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).expect("utf8").lines().map(ToOwned::to_owned).collect()
+    }
+
+    /// Executes SQL statements (such as temporary test triggers) against the throwaway test database.
+    fn exec_db(&self, sql: &str) {
+        let target_url = replace_db_name_in_url(&self.admin_url, &self.db_name, None);
+        run_psql(&target_url, sql);
+    }
+
+    fn get_alerts(&self, tenant_id: &Id, query: &str) -> ownrmm_proto::api::AlertListResponse {
+        let path = if query.is_empty() {
+            format!("/api/v1/tenants/{tenant_id}/alerts")
+        } else {
+            format!("/api/v1/tenants/{tenant_id}/alerts?{query}")
+        };
+        let resp = operator_request(self.operator_addr, "GET", &path, Some(&self.session_cookie), None);
+        assert_eq!(resp.status, 200, "get alerts: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 1 << 20).expect("decode AlertListResponse")
+    }
+
+    fn get_alert_detail(&self, tenant_id: &Id, alert_id: &Id) -> ownrmm_proto::api::AlertDetailResponse {
+        let resp = operator_request(
+            self.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{tenant_id}/alerts/{alert_id}"),
+            Some(&self.session_cookie),
+            None,
+        );
+        assert_eq!(resp.status, 200, "get alert detail: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 1 << 20).expect("decode AlertDetailResponse")
+    }
+
+    fn create_script(&self, tenant_id: &Id, name: &str, body: &str) -> ownrmm_proto::api::CreatedScript {
+        let req = format!(
+            r#"{{"name":"{name}","description":"","interpreter":"powershell","body":"{body}","parameters":[],"os_families":["windows"],"timeout_s":30,"output_cap_bytes":65536}}"#
+        );
+        let resp = operator_request(
+            self.operator_addr,
+            "POST",
+            &format!("/api/v1/tenants/{tenant_id}/scripts"),
+            Some(&self.session_cookie),
+            Some(req.as_bytes()),
+        );
+        assert_eq!(resp.status, 201, "create script: {}", String::from_utf8_lossy(&resp.body));
+        let created: ownrmm_proto::api::CreatedScript = json::decode(&resp.body, 65_536).expect("decode CreatedScript");
+        let approve = operator_request(
+            self.operator_addr,
+            "PUT",
+            &format!(
+                "/api/v1/tenants/{tenant_id}/scripts/{}/versions/{}/approval",
+                created.script.id, created.version.id
+            ),
+            Some(&self.session_cookie),
+            Some(br#"{"approved_for_technicians":true}"#),
+        );
+        assert_eq!(approve.status, 200, "approve script version: {}", String::from_utf8_lossy(&approve.body));
+        created
+    }
+
+    fn create_alert_rule(
+        &self,
+        tenant_id: &Id,
+        name: &str,
+        script_version_id: &Id,
+        alert_kind: &str,
+        enabled: bool,
+    ) -> ownrmm_proto::api::RuleInfo {
+        let req = format!(
+            r#"{{"name":"{name}","library":"tenant","script_version_id":"{script_version_id}","parameters":{{}},"trigger":{{"kind":"alert","alert_kind":"{alert_kind}"}},"target":{{"level":"tenant"}},"cooldown_s":3600,"cutoff_runs":5,"late_limit_s":86400,"job_life_s":86400,"enabled":{enabled}}}"#
+        );
+        let resp = operator_request(
+            self.operator_addr,
+            "POST",
+            &format!("/api/v1/tenants/{tenant_id}/rules"),
+            Some(&self.session_cookie),
+            Some(req.as_bytes()),
+        );
+        assert_eq!(resp.status, 201, "create alert rule: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 65_536).expect("decode RuleInfo")
+    }
+
+    fn get_rule_runs(&self, tenant_id: &Id, rule_id: &Id) -> Page<ownrmm_proto::api::RuleRunInfo> {
+        let resp = operator_request(
+            self.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{tenant_id}/rules/{rule_id}/runs"),
+            Some(&self.session_cookie),
+            None,
+        );
+        assert_eq!(resp.status, 200, "get rule runs: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 1 << 20).expect("decode Page<RuleRunInfo>")
     }
 }
 
@@ -4217,4 +4561,1000 @@ fn si_29_si_34_mt_166_pr_203_a_real_server_delivers_what_was_signed_and_makes_no
     store(&new_root, None, 101);
     let (agent, _) = run_agent_until(&harness, agent, driver, "it has left", &|| state() == Containment::NotInMode);
     assert!(agent.trust().allows_unsigned());
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Combined agent + real-server daily services proofs (`P1.6f`, `P2.6c`, `IN-9`, `IN-10`, `IN-15`,
+// `PR-53`, `PR-146`, `PR-163`..`PR-167`, `AL-4`, `AL-6`, `AL-8`, `AL-11`, `MT-109`, `MT-131`, `MT-152`,
+// `Q-250`, `Q-253`).
+//
+// Clock model: `ownrmm-server` runs as a real subprocess on the system wall clock, and `RealFsSimDriver`
+// runs with `skip_sleep = false` and zero monotonic fast-forwarding (`mono.offset_ms == 0`), so the agent's
+// PR-53 estimator and server clock advance together in real time. A shortened test-only
+// `inventory_full_refresh_interval_ms` (computed from real elapsed time since `last_full_refresh_server_ms`)
+// proves the live peer contract because `IN-9` checks strict monotonic cycle ordering and `AL-11` uses
+// `debounce_ms = 0`, `recovery_ms = 0`, and `stale_after_ms = 190_080_000`. Whole-day 86,400,000 ms timer
+// boundaries are proved separately by `p1_6f_real_server_inventory_delivery_unchanged_daily_refresh_and_lost_ack_offline_double_change`,
+// `tests/inventory_delivery.rs` (24-hour agent boundary), and `ownrmm-server`'s `tests/service_alerts.rs`
+// (86,400,000 ms stopped-Wall server cases). Native Windows runtime remains separate.
+// ---------------------------------------------------------------------------------------------------------
+
+fn make_multi_chunk_services_fixture(
+    eventlog_state: ownrmm_proto::inventory::ServiceState,
+    bfe_start: ownrmm_proto::inventory::ServiceStartType,
+) -> (ownrmm_proto::inventory::ServicesInventory, Sha256Hex) {
+    use ownrmm_proto::inventory::{
+        INVENTORY_CHUNK_BYTES, InventorySection, InventorySectionData, Observed, ServiceInfo, ServiceStartType,
+        ServiceState, ServicesInventory, section_hash,
+    };
+
+    let make_svc = |name: String, state: ServiceState, start_type: ServiceStartType| ServiceInfo {
+        display_name: format!("OwnRMM Service Fixture {name}"),
+        name,
+        state,
+        start_type,
+        account: Some("LocalSystem".to_owned()),
+        executable_path: Some(r"C:\Windows\System32\svchost.exe".to_owned()),
+    };
+
+    let mut services = Vec::with_capacity(262);
+    // Names `Ahead000`..`Ahead259` sort before `EventLog` in UTF-8 byte order (IN-5), pushing
+    // `EventLog` past the first 32,768-byte chunk.
+    for i in 0..260 {
+        services.push(make_svc(format!("Ahead{i:03}"), ServiceState::Running, ServiceStartType::Manual));
+    }
+    services.push(make_svc("BFE".to_owned(), ServiceState::Running, bfe_start));
+    services.push(make_svc("EventLog".to_owned(), eventlog_state, ServiceStartType::Auto));
+
+    let mut data = InventorySectionData::Services(Box::new(ServicesInventory { services: Observed::ok(services) }));
+    data.canonicalize();
+    let canonical = data.canonical_bytes().expect("canonical multi-chunk services");
+    assert!(canonical.len() > INVENTORY_CHUNK_BYTES, "services fixture must span > 1 chunk ({} B)", canonical.len());
+    assert!(
+        !contains_subslice(&canonical[..INVENTORY_CHUNK_BYTES], b"EventLog"),
+        "EventLog must lie wholly beyond chunk 0"
+    );
+    assert!(contains_subslice(&canonical[INVENTORY_CHUNK_BYTES..], b"EventLog"), "EventLog must appear in chunk 1+");
+    let sha = section_hash(InventorySection::Services, &canonical);
+    let InventorySectionData::Services(inv) = data else { unreachable!() };
+    (*inv, sha)
+}
+
+fn service_watch_dedup_key(device_id: &Id, service_name: &str) -> String {
+    format!("service_state:{device_id}:{}", ownrmm_proto::alert::alert_dedup_hash(&service_name.to_ascii_lowercase()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MonitorStateRow {
+    phase: String,
+    consecutive_fail: i32,
+    consecutive_ok: i32,
+    last_observation_key: Option<String>,
+    last_observed_at_ms: Option<u64>,
+    stale_due_at_ms: Option<u64>,
+    alert_id: Option<String>,
+}
+
+fn query_monitor_state(harness: &RealServerHarness, tenant_id: &Id, dedup_key: &str) -> Option<MonitorStateRow> {
+    let sql = format!(
+        "SELECT phase, consecutive_fail, consecutive_ok, \
+                COALESCE(last_observation_key, ''), \
+                COALESCE((extract(epoch FROM last_observed_at) * 1000)::bigint::text, ''), \
+                COALESCE((extract(epoch FROM stale_due_at) * 1000)::bigint::text, ''), \
+                COALESCE(alert_id::text, '') \
+         FROM app.monitor_states \
+         WHERE tenant_id = '{tenant_id}' AND dedup_key = '{dedup_key}'"
+    );
+    harness.query_db_lines(&sql).into_iter().next().map(|line| {
+        let p: Vec<&str> = line.split('|').collect();
+        assert_eq!(p.len(), 7, "unexpected monitor_states row: {line}");
+        MonitorStateRow {
+            phase: p[0].to_owned(),
+            consecutive_fail: p[1].parse().expect("consecutive_fail"),
+            consecutive_ok: p[2].parse().expect("consecutive_ok"),
+            last_observation_key: (!p[3].is_empty()).then(|| p[3].to_owned()),
+            last_observed_at_ms: (!p[4].is_empty()).then(|| p[4].parse().expect("last_observed_at_ms")),
+            stale_due_at_ms: (!p[5].is_empty()).then(|| p[5].parse().expect("stale_due_at_ms")),
+            alert_id: (!p[6].is_empty()).then(|| p[6].to_owned()),
+        }
+    })
+}
+
+fn query_services_inventory_row(harness: &RealServerHarness, tenant_id: &Id, device_id: &Id) -> String {
+    let sql = format!(
+        "SELECT id::text, xmin::text, generation, encode(section_sha256, 'hex'), \
+                (extract(epoch FROM collected_at) * 1000)::bigint::text, \
+                (extract(epoch FROM received_at) * 1000)::bigint::text, \
+                time_source \
+         FROM app.device_inventory_current \
+         WHERE tenant_id = '{tenant_id}' AND device_id = '{device_id}' AND section = 'services'"
+    );
+    harness.query_db_lines(&sql).into_iter().next().expect("services inventory row")
+}
+
+fn set_q250_write_guards(harness: &RealServerHarness, enable: bool) {
+    const GUARDED_TABLES: &[&str] = &[
+        "device_inventory_current",
+        "device_inventory_history",
+        "device_installed_software",
+        "sites",
+        "tenants",
+        "alert_deliveries",
+    ];
+    if enable {
+        let mut sql = String::from(
+            "CREATE OR REPLACE FUNCTION app.test_q250_refuse_write() RETURNS trigger AS $$ \
+             BEGIN RAISE EXCEPTION 'Q-250/MT-109 forbidden write on %', TG_TABLE_NAME USING ERRCODE = '23514'; END; \
+             $$ LANGUAGE plpgsql;\n",
+        );
+        for table in GUARDED_TABLES {
+            sql.push_str(&format!(
+                "DROP TRIGGER IF EXISTS test_q250_guard_{table} ON app.{table};\n\
+                 CREATE TRIGGER test_q250_guard_{table} \
+                 BEFORE INSERT OR UPDATE OR DELETE ON app.{table} \
+                 FOR EACH ROW EXECUTE FUNCTION app.test_q250_refuse_write();\n"
+            ));
+        }
+        harness.exec_db(&sql);
+    } else {
+        let mut sql = String::new();
+        for table in GUARDED_TABLES {
+            sql.push_str(&format!("DROP TRIGGER IF EXISTS test_q250_guard_{table} ON app.{table};\n"));
+        }
+        harness.exec_db(&sql);
+    }
+}
+
+fn set_rule_occurrence_fail_trigger(harness: &RealServerHarness, enable: bool) {
+    if enable {
+        harness.exec_db(
+            "CREATE OR REPLACE FUNCTION app.test_mt152_fail_rule_occurrence() RETURNS trigger AS $$ \
+             BEGIN RAISE EXCEPTION 'forced MT-152 rule_occurrences failure' USING ERRCODE = '23514'; END; \
+             $$ LANGUAGE plpgsql;\n\
+             DROP TRIGGER IF EXISTS test_mt152_fail_rule_occurrence ON app.rule_occurrences;\n\
+             CREATE TRIGGER test_mt152_fail_rule_occurrence \
+             BEFORE INSERT ON app.rule_occurrences \
+             FOR EACH ROW EXECUTE FUNCTION app.test_mt152_fail_rule_occurrence();",
+        );
+    } else {
+        harness.exec_db("DROP TRIGGER IF EXISTS test_mt152_fail_rule_occurrence ON app.rule_occurrences;");
+    }
+}
+
+fn decoded_client_frames(proxy: &TlsAgentProxy) -> Vec<Framed<ownrmm_proto::channel::AgentFrame>> {
+    proxy
+        .captured_client_ws_frames()
+        .into_iter()
+        .filter_map(|raw| ownrmm_proto::channel::decode_agent_frame(&raw, &EffectiveLimits::BUILT_IN).ok())
+        .collect()
+}
+
+fn decoded_server_frames(proxy: &TlsAgentProxy) -> Vec<Framed<ServerFrame>> {
+    proxy
+        .captured_server_ws_frames()
+        .into_iter()
+        .filter_map(|raw| ownrmm_proto::channel::decode_server_frame(&raw, &EffectiveLimits::BUILT_IN).ok())
+        .collect()
+}
+
+fn run_agent_fast_until(
+    harness: &RealServerHarness,
+    mut agent: AgentLoop,
+    mut driver: RealFsSimDriver,
+    what: &str,
+    done: &dyn Fn() -> bool,
+) -> (AgentLoop, RealFsSimDriver) {
+    let stop = Arc::clone(&driver.inner.shutdown_requested);
+    stop.store(false, Ordering::SeqCst);
+    let mut transport = harness.agent_transport();
+    let running = thread::spawn(move || {
+        agent.run(&mut driver, &mut transport);
+        (agent, driver)
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let reached = done();
+    stop.store(true, Ordering::SeqCst);
+    let (agent, driver) = running.join().expect("join agent thread");
+    driver.inner.shutdown_requested.store(false, Ordering::SeqCst);
+    assert!(reached, "{what}: {:?}", driver.inner.log.events());
+    (agent, driver)
+}
+
+/// Computes a shortened test-only refresh interval (`>= 1000 ms`) so a live connected agent waits
+/// ~250 ms of real elapsed time after `welcome` before starting the next scheduled daily pass, while
+/// leaving >= 1 s before any subsequent pass so tests can stop cleanly without races.
+fn live_daily_interval_ms(agent: &AgentLoop) -> u64 {
+    let last = agent.store().inventory().last_full_refresh_server_ms().expect("baseline full refresh time");
+    let elapsed = SystemWallClock.unix_ms().saturating_sub(last);
+    elapsed.saturating_add(250).max(1_000)
+}
+
+#[test]
+fn p1_6f_p2_6c_real_server_daily_services_open_q250_q253_rollback_and_retries() {
+    use ownrmm_proto::alert::{AlertEventKind, AlertState, alert_event_id, alert_incident_id};
+    use ownrmm_proto::api::RuleRunTrigger;
+    use ownrmm_proto::channel::AgentFrame;
+    use ownrmm_proto::inventory::{
+        InventoryAckStatus, InventorySection, InventorySectionData, ServiceStartType, ServiceState,
+    };
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+    let tenant = harness.create_tenant("F091 Daily Open Rollback Retries");
+    let site = harness.create_site(&tenant.id, "Lab Site");
+    let tok = harness.create_enrollment_token(&tenant.id, &site.id, 1);
+
+    // Create two matching enabled service_state rules plus disabled and unrelated controls (Q-253, MT-152).
+    let script = harness.create_script(&tenant.id, "F091 Fixture", "Write-Output ok");
+    let rule_enabled_1 =
+        harness.create_alert_rule(&tenant.id, "svc-open-1", &script.version.id, "service_state", true).summary.id;
+    let rule_enabled_2 =
+        harness.create_alert_rule(&tenant.id, "svc-open-2", &script.version.id, "service_state", true).summary.id;
+    let rule_disabled =
+        harness.create_alert_rule(&tenant.id, "svc-off", &script.version.id, "service_state", false).summary.id;
+    let rule_other =
+        harness.create_alert_rule(&tenant.id, "disk-other", &script.version.id, "disk_space", true).summary.id;
+
+    let (svc_stopped, svc_stopped_sha) =
+        make_multi_chunk_services_fixture(ServiceState::Stopped, ServiceStartType::Auto);
+
+    let state_dir = TempDir::new("ownrmm-f091-open");
+    let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "f091-open-agent");
+    driver.skip_sleep = false; // Keep agent monotonic clock strictly aligned 1:1 with real server clock.
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("token"));
+    driver.inner.set_inventory_section(InventorySectionData::Services(Box::new(svc_stopped)));
+
+    let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg.poll_slice_ms = 20;
+    cfg.inventory_collect_interval_ms = 60_000;
+    cfg.inventory_full_refresh_interval_ms = crate::inventory::DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS;
+
+    let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("open agent");
+    let mut transport = harness.agent_transport();
+    let LoopStep::Enrolled(device_id) = agent.step(&mut driver, &mut transport) else {
+        panic!("expected Enrolled");
+    };
+    let dedup_key = service_watch_dedup_key(&device_id, "EventLog");
+    let expected_alert_id = alert_incident_id(&tenant.id, &dedup_key, 1);
+
+    // 1. Initial G1 (Stopped EventLog beyond chunk 0) -> multi-chunk accepted -> Debouncing(1), 0 alerts.
+    let shared_log = driver.inner.log.clone();
+    let (mut agent, mut driver) = run_agent_fast_until(&harness, agent, driver, "initial 7 sections", &|| {
+        shared_log.events().iter().filter(|e| matches!(e, LogEvent::InventoryDelivered { .. })).count() == 7
+    });
+    assert_eq!(agent.store().inventory().pending_count(), 0);
+    assert!(agent.store().inventory().last_full_refresh_server_ms().is_some());
+
+    let inv_g1 = harness.get_device_inventory(&tenant.id, &device_id).services.expect("services");
+    assert_eq!(inv_g1.generation, 1);
+    assert_eq!(inv_g1.section_sha256, svc_stopped_sha);
+    assert_eq!(harness.get_device_inventory_history(&tenant.id, &device_id, "services").items.len(), 1);
+    let monitor_g1 = query_monitor_state(&harness, &tenant.id, &dedup_key).expect("EventLog monitor");
+    assert_eq!(
+        (monitor_g1.phase.as_str(), monitor_g1.consecutive_fail, monitor_g1.alert_id.as_deref()),
+        ("debouncing", 1, None)
+    );
+    assert_eq!(
+        monitor_g1.last_observation_key.as_deref(),
+        Some(format!("inventory:services:1:{svc_stopped_sha}").as_str())
+    );
+    assert!(harness.get_alerts(&tenant.id, "kind=service_state").alerts.is_empty());
+
+    // Verify on real wire that G1 uploaded >= 2 chunks (EventLog beyond chunk 0) and received `accepted`.
+    let init_client = decoded_client_frames(&harness.proxy);
+    let init_svc_chunks: Vec<u16> = init_client
+        .iter()
+        .filter_map(|f| match &f.frame {
+            AgentFrame::InventoryChunk(c) if c.section == InventorySection::Services => Some(c.chunk_index),
+            _ => None,
+        })
+        .collect();
+    assert!(init_svc_chunks.len() >= 2 && init_svc_chunks.contains(&0) && init_svc_chunks.contains(&1));
+    assert!(!init_client.iter().any(|f| matches!(f.frame, AgentFrame::InventoryDailyServices(_))));
+
+    let g1_row_snapshot = query_services_inventory_row(&harness, &tenant.id, &device_id);
+
+    // 2. Unmarked control on BOTH-negotiated connection: manual force refresh (`CollectionKind::Force`)
+    //    MUST send plain `inventory.chunk` (never `inventory.daily_services`) and MUST NOT open the alert!
+    harness.proxy.clear_ws_frames();
+    assert!(agent.collect_inventory_now(&mut driver, true));
+    let (agent, mut driver) = run_agent_fast_until(&harness, agent, driver, "manual force refresh unchanged", &|| {
+        shared_log.events().iter().filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. })).count()
+            == 7
+    });
+    let force_client = decoded_client_frames(&harness.proxy);
+    assert!(
+        !force_client.iter().any(|f| matches!(f.frame, AgentFrame::InventoryDailyServices(_))),
+        "IN-9: manual force refresh must never emit inventory.daily_services"
+    );
+    assert!(
+        force_client
+            .iter()
+            .any(|f| matches!(&f.frame, AgentFrame::InventoryChunk(c) if c.section == InventorySection::Services && c.chunk_index == 0)),
+        "manual force refresh must probe services chunk 0 with plain inventory.chunk"
+    );
+    assert_eq!(query_monitor_state(&harness, &tenant.id, &dedup_key), Some(monitor_g1.clone()));
+    assert!(harness.get_alerts(&tenant.id, "kind=service_state").alerts.is_empty());
+    assert_eq!(query_services_inventory_row(&harness, &tenant.id, &device_id), g1_row_snapshot);
+
+    // 3. Q-250 write guards + Q-253 rule-occurrence failure -> rollback + 1001 close + partial completion
+    //    preserved across process restart + reconnect preserving first live `cycle_ms`!
+    set_q250_write_guards(&harness, true);
+    set_rule_occurrence_fail_trigger(&harness, true);
+    harness.proxy.clear_ws_frames();
+
+    let mut daily_cfg = cfg.clone();
+    daily_cfg.inventory_full_refresh_interval_ms = live_daily_interval_ms(&agent);
+    drop(agent);
+    let mut agent = AgentLoop::open(daily_cfg.clone(), &driver).expect("reopen agent for daily pass");
+
+    let step_log = driver.inner.log.clone();
+    let stop_flag = Arc::clone(&driver.inner.shutdown_requested);
+    let mut step_transport = harness.agent_transport();
+    let step_handle = thread::spawn(move || {
+        let step = agent.step(&mut driver, &mut step_transport);
+        (agent, driver, step)
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !step_log
+        .events()
+        .iter()
+        .any(|e| matches!(e, LogEvent::ChannelEnded { ending: ConnectionEnding::CloseCode(1001), .. }))
+    {
+        assert!(Instant::now() < deadline, "timed out waiting for 1001 close on forced rule_occurrences rollback");
+        thread::sleep(Duration::from_millis(20));
+    }
+    stop_flag.store(true, Ordering::SeqCst);
+    let (agent, driver, step_res) = step_handle.join().expect("join 1001 step");
+    driver.inner.shutdown_requested.store(false, Ordering::SeqCst);
+    assert!(
+        matches!(step_res, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(1001), .. }),
+        "PR-165/Q-253: forced rule_occurrences error must close channel with 1001, got {step_res:?}"
+    );
+
+    // Verify wire frames from the failed pass: earlier sections succeeded (partial completion), services sent
+    // `inventory.daily_services` with `cycle_ms`, and ZERO `inventory.ack` was sent for services!
+    let failed_client = decoded_client_frames(&harness.proxy);
+    let failed_server = decoded_server_frames(&harness.proxy);
+    let first_daily = failed_client
+        .iter()
+        .find_map(|f| match &f.frame {
+            AgentFrame::InventoryDailyServices(d) => Some((f.seq, d.clone())),
+            _ => None,
+        })
+        .expect("agent must have sent inventory.daily_services");
+    let first_cycle_ms = first_daily.1.cycle_ms;
+    assert_eq!(first_daily.1.chunk.generation, 1);
+    assert_eq!(first_daily.1.chunk.section_sha256, svc_stopped_sha);
+    assert_eq!(first_daily.1.chunk.chunk_index, 0);
+    assert!(first_cycle_ms > inv_g1.collected_at_ms);
+    assert!(
+        !failed_server
+            .iter()
+            .any(|f| matches!(&f.frame, ServerFrame::InventoryAck(a) if a.section == InventorySection::Services)),
+        "PR-165: server must NOT send inventory.ack when rule_occurrences fails"
+    );
+    // Verify complete transaction rollback on PostgreSQL + Operator API:
+    assert_eq!(query_monitor_state(&harness, &tenant.id, &dedup_key), Some(monitor_g1.clone()));
+    assert!(harness.get_alerts(&tenant.id, "kind=service_state").alerts.is_empty());
+    for rule_id in [&rule_enabled_1, &rule_enabled_2, &rule_disabled, &rule_other] {
+        assert!(harness.get_rule_runs(&tenant.id, rule_id).items.is_empty(), "rolled-back pass must leave 0 rule runs");
+    }
+
+    // Drop ONLY the rule_occurrences failure trigger (keep Q-250 write guards ACTIVE!).
+    // Restart `AgentLoop` completely from disk to prove `cycle_ms` and partial pass survive restart!
+    set_rule_occurrence_fail_trigger(&harness, false);
+    harness.proxy.clear_ws_frames();
+    drop(agent);
+    let reopened = AgentLoop::open(daily_cfg.clone(), &driver).expect("reopen agent after 1001 rollback");
+    let unchanged_before_recover = shared_log
+        .events()
+        .iter()
+        .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+        .count();
+    let (agent, driver) = run_agent_fast_until(&harness, reopened, driver, "restarted daily pass completes", &|| {
+        let alerts = harness.get_alerts(&tenant.id, "kind=service_state");
+        alerts.alerts.len() == 1
+            && shared_log
+                .events()
+                .iter()
+                .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+                .count()
+                >= unchanged_before_recover + 3 // services + accounts + readiness remaining from partial pass
+    });
+    assert_eq!(agent.store().inventory().pending_count(), 0);
+
+    // Verify wire frames: agent preserved `first_cycle_ms`, sent ONLY chunk 0 (no chunk 1), and received
+    // real `inventory.ack { status: unchanged, accepted_generation: Some(1) }` matching `seq`!
+    let rec_client = decoded_client_frames(&harness.proxy);
+    let rec_server = decoded_server_frames(&harness.proxy);
+    let (rec_seq, rec_daily) = rec_client
+        .iter()
+        .find_map(|f| match &f.frame {
+            AgentFrame::InventoryDailyServices(d) => Some((f.seq, d.clone())),
+            _ => None,
+        })
+        .expect("reconnected agent must send inventory.daily_services");
+    assert_eq!(rec_daily.cycle_ms, first_cycle_ms, "IN-9: first live cycle_ms must be preserved across restart");
+    assert!(
+        rec_daily.chunk.collected_at_ms >= first_cycle_ms,
+        "IN-10: fresh live reading must have collected_at_ms >= cycle_ms"
+    );
+    assert!(
+        !rec_client
+            .iter()
+            .any(|f| matches!(&f.frame, AgentFrame::InventoryChunk(c) if c.section == InventorySection::Services)),
+        "IN-9: exact unchanged daily services must not send chunk 1+"
+    );
+    let rec_ack = rec_server
+        .iter()
+        .find_map(|f| match &f.frame {
+            ServerFrame::InventoryAck(a) if a.section == InventorySection::Services => Some((f.re, a.clone())),
+            _ => None,
+        })
+        .expect("server must send real inventory.ack for services");
+    assert_eq!(rec_ack.0, Some(rec_seq));
+    assert_eq!(rec_ack.1.status, InventoryAckStatus::Unchanged);
+    assert_eq!(rec_ack.1.accepted_generation, Some(1));
+
+    // Verify opened incident via Operator API, PostgreSQL monitor_states, MT-152 rule runs, and Q-250 unchanged inventory!
+    let alert_list = harness.get_alerts(&tenant.id, "kind=service_state");
+    assert_eq!(alert_list.alerts.len(), 1);
+    let alert = &alert_list.alerts[0];
+    assert_eq!(alert.id, expected_alert_id);
+    assert_eq!(alert.state, AlertState::Open);
+    assert_eq!(alert.occurrences, 1);
+    assert!(!alert.observation_stale);
+    assert_eq!(alert.last_event_id, Some(alert_event_id(&tenant.id, &expected_alert_id, 1)));
+    let detail = harness.get_alert_detail(&tenant.id, &expected_alert_id);
+    assert_eq!(detail.events.len(), 1);
+    assert_eq!(detail.events[0].event_kind, AlertEventKind::Opened);
+
+    let monitor_open = query_monitor_state(&harness, &tenant.id, &dedup_key).expect("open monitor");
+    assert_eq!(monitor_open.phase, "open");
+    assert_eq!((monitor_open.consecutive_fail, monitor_open.consecutive_ok), (0, 0));
+    assert_eq!(
+        monitor_open.last_observation_key.as_deref(),
+        Some(format!("sd:1:{svc_stopped_sha}:{first_cycle_ms}").as_str())
+    );
+    assert_eq!(monitor_open.last_observed_at_ms, Some(rec_daily.chunk.collected_at_ms));
+    assert_eq!(monitor_open.alert_id.as_deref(), Some(expected_alert_id.as_str()));
+
+    for enabled_rule in [&rule_enabled_1, &rule_enabled_2] {
+        let runs = harness.get_rule_runs(&tenant.id, enabled_rule);
+        assert_eq!(runs.items.len(), 1, "Q-253/MT-152: enabled service_state rule must record 1 occurrence");
+        assert_eq!(
+            runs.items[0].trigger,
+            RuleRunTrigger::Alert { device_id: device_id.clone(), alert_id: expected_alert_id.clone() }
+        );
+    }
+    assert!(harness.get_rule_runs(&tenant.id, &rule_disabled).items.is_empty(), "disabled rule must stay at 0");
+    assert!(harness.get_rule_runs(&tenant.id, &rule_other).items.is_empty(), "unrelated kind rule must stay at 0");
+    assert_eq!(query_services_inventory_row(&harness, &tenant.id, &device_id), g1_row_snapshot);
+    assert_eq!(harness.get_device_inventory_history(&tenant.id, &device_id, "services").items.len(), 1);
+
+    // 4. Same-connection delayed reply + retry (proxy holds `inventory.ack` for `services` preserving
+    //    PR-55 sequence order until the agent retransmits `inventory.daily_services` on the SAME connection):
+    //    agent ignores the late original `re` (PR-164), server handles the retry idempotently with zero extra
+    //    observation, and exact incident identity / rule runs are preserved on the single session!
+    harness.proxy.clear_ws_frames();
+    harness.proxy.arm_hold_server_ws_frame_until_retry_once(
+        vec![
+            b"\"t\":\"inventory.ack\"".to_vec(),
+            b"\"section\":\"services\"".to_vec(),
+            b"\"status\":\"unchanged\"".to_vec(),
+        ],
+        vec![b"\"t\":\"inventory.daily_services\"".to_vec()],
+    );
+    let mut retry_cfg = cfg.clone();
+    retry_cfg.inventory_full_refresh_interval_ms = live_daily_interval_ms(&agent);
+    retry_cfg.inventory_ack_timeout_ms = 250;
+    drop(agent);
+    let agent = AgentLoop::open(retry_cfg, &driver).expect("reopen for same-conn retry");
+    let sessions_before_same_conn =
+        shared_log.events().iter().filter(|e| matches!(e, LogEvent::ChannelAuthenticated { .. })).count();
+    let unchanged_before_same_conn = shared_log
+        .events()
+        .iter()
+        .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+        .count();
+    let (agent, mut driver) = run_agent_fast_until(&harness, agent, driver, "same-connection retry acked", &|| {
+        harness.proxy.did_release_held_server_frame_on_retry()
+            && shared_log
+                .events()
+                .iter()
+                .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+                .count()
+                >= unchanged_before_same_conn + 7
+    });
+    assert_eq!(
+        shared_log.events().iter().filter(|e| matches!(e, LogEvent::ChannelAuthenticated { .. })).count(),
+        sessions_before_same_conn + 1,
+        "same-connection retry must complete on one authenticated session with zero disconnects"
+    );
+    let same_conn_client = decoded_client_frames(&harness.proxy);
+    let same_conn_server = decoded_server_frames(&harness.proxy);
+    let daily_sent: Vec<(u64, ownrmm_proto::inventory::InventoryDailyServices)> = same_conn_client
+        .iter()
+        .filter_map(|f| match &f.frame {
+            AgentFrame::InventoryDailyServices(d) => Some((f.seq, d.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(daily_sent.len(), 2, "same-connection delayed ack must produce exactly 1 retransmission");
+    assert!(daily_sent[1].0 > daily_sent[0].0, "retransmission must carry a new seq");
+    assert_eq!(daily_sent[1].1.cycle_ms, daily_sent[0].1.cycle_ms, "retry must preserve exact cycle_ms");
+    assert_eq!(
+        daily_sent[1].1.chunk.collected_at_ms, daily_sent[0].1.chunk.collected_at_ms,
+        "IN-10: retry must preserve exact collected_at_ms"
+    );
+    let retry_acks: Vec<(Option<u64>, InventoryAckStatus)> = same_conn_server
+        .iter()
+        .filter_map(|f| match &f.frame {
+            ServerFrame::InventoryAck(a) if a.section == InventorySection::Services => Some((f.re, a.status)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        retry_acks,
+        vec![
+            (Some(daily_sent[0].0), InventoryAckStatus::Unchanged),
+            (Some(daily_sent[1].0), InventoryAckStatus::Unchanged)
+        ]
+    );
+    // The new daily pass counted once (`occurrences`: 1 -> 2); its same-connection retry added zero extra observation!
+    let detail_after_same_conn = harness.get_alert_detail(&tenant.id, &expected_alert_id);
+    assert_eq!(detail_after_same_conn.alert.id, expected_alert_id);
+    assert_eq!(detail_after_same_conn.alert.state, AlertState::Open);
+    assert_eq!(detail_after_same_conn.alert.occurrences, 2);
+    assert_eq!(detail_after_same_conn.alert.last_event_id, Some(alert_event_id(&tenant.id, &expected_alert_id, 1)));
+    assert_eq!(detail_after_same_conn.events.len(), 1);
+
+    // 5. Disconnect lost reply + restart + reconnect retry: proxy drops services `inventory.ack` AND severs TCP
+    //    after server committed, agent restarts from disk, reconnects preserving `cycle_ms` -> zero extra obs!
+    harness.proxy.clear_ws_frames();
+    harness.proxy.arm_drop_server_frame_once(vec![
+        b"\"t\":\"inventory.ack\"".to_vec(),
+        b"\"section\":\"services\"".to_vec(),
+        b"\"status\":\"unchanged\"".to_vec(),
+    ]);
+    let mut disc_cfg = cfg.clone();
+    disc_cfg.inventory_full_refresh_interval_ms = live_daily_interval_ms(&agent);
+    drop(agent);
+    let mut agent = AgentLoop::open(disc_cfg.clone(), &driver).expect("reopen for disconnect lost ack");
+    let stop_flag = Arc::clone(&driver.inner.shutdown_requested);
+    let mut disc_transport = harness.agent_transport();
+    let disc_handle = thread::spawn(move || {
+        let step = agent.step(&mut driver, &mut disc_transport);
+        (agent, driver, step)
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !harness.proxy.did_drop_server_frame() {
+        assert!(Instant::now() < deadline, "timed out waiting for disconnect lost services ack");
+        thread::sleep(Duration::from_millis(20));
+    }
+    stop_flag.store(true, Ordering::SeqCst);
+    let (agent, driver, _) = disc_handle.join().expect("join disconnect lost ack");
+    driver.inner.shutdown_requested.store(false, Ordering::SeqCst);
+
+    let lost_cycle_ms = decoded_client_frames(&harness.proxy)
+        .iter()
+        .find_map(|f| match &f.frame {
+            AgentFrame::InventoryDailyServices(d) => Some(d.cycle_ms),
+            _ => None,
+        })
+        .expect("must have sent daily_services before disconnect");
+    let monitor_before_reconnect = query_monitor_state(&harness, &tenant.id, &dedup_key).expect("committed monitor");
+    assert_eq!(
+        monitor_before_reconnect.last_observation_key.as_deref(),
+        Some(format!("sd:1:{svc_stopped_sha}:{lost_cycle_ms}").as_str())
+    );
+    let detail_before_reconnect = harness.get_alert_detail(&tenant.id, &expected_alert_id);
+    assert_eq!(detail_before_reconnect.alert.occurrences, 3);
+
+    harness.proxy.clear_ws_frames();
+    drop(agent);
+    let reopened2 = AgentLoop::open(disc_cfg, &driver).expect("reopen after disconnect lost ack");
+    let unchanged_before_disc_retry = shared_log
+        .events()
+        .iter()
+        .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+        .count();
+    let (agent, driver) = run_agent_fast_until(&harness, reopened2, driver, "reconnect lost-ack retry", &|| {
+        shared_log.events().iter().filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. })).count()
+            >= unchanged_before_disc_retry + 3
+    });
+    assert_eq!(agent.store().inventory().pending_count(), 0);
+    let reconnect_daily = decoded_client_frames(&harness.proxy)
+        .iter()
+        .find_map(|f| match &f.frame {
+            AgentFrame::InventoryDailyServices(d) => Some(d.clone()),
+            _ => None,
+        })
+        .expect("reconnected agent must resend daily_services with preserved cycle_ms");
+    assert_eq!(reconnect_daily.cycle_ms, lost_cycle_ms);
+
+    // Exact state, incident identity, rule runs, inventory row, and zero monotonic fast-forward preserved!
+    // Reconnect retry with preserved `cycle_ms` must NOT bump `occurrences` past 3!
+    assert_eq!(query_monitor_state(&harness, &tenant.id, &dedup_key), Some(monitor_before_reconnect));
+    let final_detail = harness.get_alert_detail(&tenant.id, &expected_alert_id);
+    assert_eq!(final_detail.alert.id, expected_alert_id);
+    assert_eq!(final_detail.alert.state, AlertState::Open);
+    assert_eq!(final_detail.alert.occurrences, 3);
+    assert_eq!(final_detail.alert.last_event_id, Some(alert_event_id(&tenant.id, &expected_alert_id, 1)));
+    assert_eq!(final_detail.events.len(), 1);
+    for enabled_rule in [&rule_enabled_1, &rule_enabled_2] {
+        assert_eq!(harness.get_rule_runs(&tenant.id, enabled_rule).items.len(), 1);
+    }
+    assert_eq!(query_services_inventory_row(&harness, &tenant.id, &device_id), g1_row_snapshot);
+    assert_eq!(harness.get_device_inventory_history(&tenant.id, &device_id, "services").items.len(), 1);
+    assert_eq!(driver.mono.offset_ms.load(Ordering::SeqCst), 0, "zero agent-only monotonic clock jumps");
+
+    set_q250_write_guards(&harness, false);
+}
+
+#[test]
+fn p1_6f_p2_6c_real_server_daily_services_g1_g2_g3_g3_recovery_beyond_chunk_zero() {
+    use ownrmm_proto::alert::{AlertEventKind, AlertState, alert_event_id, alert_incident_id};
+    use ownrmm_proto::channel::AgentFrame;
+    use ownrmm_proto::inventory::{
+        InventoryAckStatus, InventorySection, InventorySectionData, ServiceStartType, ServiceState,
+    };
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+    let tenant = harness.create_tenant("F091 Daily Recovery Beyond Chunk Zero");
+    let site = harness.create_site(&tenant.id, "Lab Site");
+    let tok = harness.create_enrollment_token(&tenant.id, &site.id, 1);
+
+    let (svc_g1, _sha_g1) = make_multi_chunk_services_fixture(ServiceState::Stopped, ServiceStartType::Auto);
+    let (svc_g2, _sha_g2) = make_multi_chunk_services_fixture(ServiceState::Stopped, ServiceStartType::Manual);
+    let (svc_g3, sha_g3) = make_multi_chunk_services_fixture(ServiceState::Running, ServiceStartType::Manual);
+
+    let state_dir = TempDir::new("ownrmm-f091-recovery");
+    let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "f091-rec-agent");
+    driver.skip_sleep = false;
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("token"));
+    driver.inner.set_inventory_section(InventorySectionData::Services(Box::new(svc_g1)));
+
+    let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg.poll_slice_ms = 20;
+    cfg.inventory_collect_interval_ms = 60_000;
+    cfg.inventory_full_refresh_interval_ms = crate::inventory::DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS;
+
+    let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("open agent");
+    let mut transport = harness.agent_transport();
+    let LoopStep::Enrolled(device_id) = agent.step(&mut driver, &mut transport) else {
+        panic!("expected Enrolled");
+    };
+    let dedup_key = service_watch_dedup_key(&device_id, "EventLog");
+    let expected_alert_id = alert_incident_id(&tenant.id, &dedup_key, 1);
+    let shared_log = driver.inner.log.clone();
+
+    // G1: Stopped (BFE Auto) -> Debouncing(1), 0 alerts, 1 history row.
+    let (agent, driver) = run_agent_fast_until(&harness, agent, driver, "G1 delivered", &|| {
+        shared_log.events().iter().filter(|e| matches!(e, LogEvent::InventoryDelivered { .. })).count() == 7
+    });
+    assert_eq!(query_monitor_state(&harness, &tenant.id, &dedup_key).expect("g1").phase, "debouncing");
+    assert!(harness.get_alerts(&tenant.id, "kind=service_state").alerts.is_empty());
+
+    // G2: Stopped (BFE Manual -> new hash, gen 2) collected LIVE (`ServerEstimate`) -> alert Opens!
+    driver.inner.set_inventory_section(InventorySectionData::Services(Box::new(svc_g2)));
+    let mut live_cfg = cfg.clone();
+    live_cfg.inventory_collect_interval_ms = 50;
+    drop(agent);
+    let agent = AgentLoop::open(live_cfg.clone(), &driver).expect("reopen for live G2");
+    let (agent, driver) = run_agent_fast_until(&harness, agent, driver, "G2 opens alert", &|| {
+        harness.get_device_inventory(&tenant.id, &device_id).services.is_some_and(|s| s.generation == 2)
+            && harness.get_alerts(&tenant.id, "kind=service_state").alerts.len() == 1
+    });
+    assert_eq!(harness.get_device_inventory_history(&tenant.id, &device_id, "services").items.len(), 2);
+    let alert_g2 = harness.get_alert_detail(&tenant.id, &expected_alert_id);
+    assert_eq!(alert_g2.alert.state, AlertState::Open);
+    assert_eq!(alert_g2.alert.occurrences, 1);
+    assert_eq!(alert_g2.alert.last_event_id, Some(alert_event_id(&tenant.id, &expected_alert_id, 1)));
+    assert_eq!(query_monitor_state(&harness, &tenant.id, &dedup_key).expect("g2 monitor").phase, "open");
+
+    // G3: Running (BFE Manual -> new hash, gen 3) collected LIVE (`ServerEstimate`) -> Recovering(1), still Open!
+    driver.inner.set_inventory_section(InventorySectionData::Services(Box::new(svc_g3)));
+    drop(agent);
+    let agent = AgentLoop::open(live_cfg, &driver).expect("reopen for live G3");
+    let (agent, driver) = run_agent_fast_until(&harness, agent, driver, "G3 recovering", &|| {
+        harness.get_device_inventory(&tenant.id, &device_id).services.is_some_and(|s| s.generation == 3)
+            && query_monitor_state(&harness, &tenant.id, &dedup_key)
+                .is_some_and(|m| m.phase == "recovering" && m.consecutive_ok == 1)
+    });
+    assert_eq!(harness.get_device_inventory_history(&tenant.id, &device_id, "services").items.len(), 3);
+    let inv_g3 = harness.get_device_inventory(&tenant.id, &device_id).services.expect("services g3");
+    assert_eq!((inv_g3.generation, inv_g3.section_sha256), (3, sha_g3));
+    assert_eq!(harness.get_alert_detail(&tenant.id, &expected_alert_id).alert.state, AlertState::Open);
+    let g3_row_snapshot = query_services_inventory_row(&harness, &tenant.id, &device_id);
+
+    // G3 unchanged daily refresh with Q-250 write guards ACTIVE + same-connection delayed reply retry:
+    // EventLog lies wholly beyond chunk 0; server validates full stored multi-chunk list, resolves incident
+    // on chunk 0 (`inventory.daily_services`), and a same-session retry leaves state and events exact!
+    set_q250_write_guards(&harness, true);
+    harness.proxy.clear_ws_frames();
+    harness.proxy.arm_hold_server_ws_frame_until_retry_once(
+        vec![
+            b"\"t\":\"inventory.ack\"".to_vec(),
+            b"\"section\":\"services\"".to_vec(),
+            b"\"status\":\"unchanged\"".to_vec(),
+        ],
+        vec![b"\"t\":\"inventory.daily_services\"".to_vec()],
+    );
+    let mut daily_cfg = cfg.clone();
+    daily_cfg.inventory_full_refresh_interval_ms = live_daily_interval_ms(&agent);
+    daily_cfg.inventory_ack_timeout_ms = 250;
+    drop(agent);
+    let agent = AgentLoop::open(daily_cfg, &driver).expect("reopen for G3 daily recovery");
+    let sessions_before_g3_daily =
+        shared_log.events().iter().filter(|e| matches!(e, LogEvent::ChannelAuthenticated { .. })).count();
+    let unchanged_before_g3_daily = shared_log
+        .events()
+        .iter()
+        .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+        .count();
+    let (agent, driver) = run_agent_fast_until(&harness, agent, driver, "G3 daily resolves + retry acked", &|| {
+        harness.proxy.did_release_held_server_frame_on_retry()
+            && shared_log
+                .events()
+                .iter()
+                .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+                .count()
+                >= unchanged_before_g3_daily + 7
+    });
+    assert_eq!(agent.store().inventory().pending_count(), 0);
+    assert_eq!(
+        shared_log.events().iter().filter(|e| matches!(e, LogEvent::ChannelAuthenticated { .. })).count(),
+        sessions_before_g3_daily + 1,
+        "G3 daily recovery + retry must complete on one authenticated session"
+    );
+
+    // Verify wire frames: 2 `inventory.daily_services` frames for G3 chunk 0 (original + same-conn retry),
+    // 0 chunk 1+ frames, and 2 ordered `inventory.ack { status: unchanged, accepted_generation: Some(3) }`.
+    let daily_client = decoded_client_frames(&harness.proxy);
+    let daily_server = decoded_server_frames(&harness.proxy);
+    let sent_daily: Vec<(u64, ownrmm_proto::inventory::InventoryDailyServices)> = daily_client
+        .iter()
+        .filter_map(|f| match &f.frame {
+            AgentFrame::InventoryDailyServices(d) => Some((f.seq, d.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent_daily.len(), 2, "must send original daily_services plus 1 retry after delayed ack");
+    assert!(sent_daily[1].0 > sent_daily[0].0);
+    assert_eq!(sent_daily[0].1.chunk.generation, 3);
+    assert_eq!(sent_daily[0].1.chunk.section_sha256, sha_g3);
+    assert_eq!(sent_daily[0].1.chunk.chunk_index, 0);
+    assert_eq!(sent_daily[1].1.cycle_ms, sent_daily[0].1.cycle_ms);
+    assert_eq!(sent_daily[1].1.chunk.collected_at_ms, sent_daily[0].1.chunk.collected_at_ms);
+    assert!(
+        !daily_client
+            .iter()
+            .any(|f| matches!(&f.frame, AgentFrame::InventoryChunk(c) if c.section == InventorySection::Services)),
+        "unchanged G3 daily recovery must not send chunk 1+"
+    );
+    let svc_acks: Vec<(Option<u64>, InventoryAckStatus, Option<u64>)> = daily_server
+        .iter()
+        .filter_map(|f| match &f.frame {
+            ServerFrame::InventoryAck(a) if a.section == InventorySection::Services => {
+                Some((f.re, a.status, a.accepted_generation))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        svc_acks,
+        vec![
+            (Some(sent_daily[0].0), InventoryAckStatus::Unchanged, Some(3)),
+            (Some(sent_daily[1].0), InventoryAckStatus::Unchanged, Some(3)),
+        ]
+    );
+
+    // Verify Resolved incident via Operator API + PostgreSQL monitor_states + unchanged G3 snapshot/history!
+    let detail = harness.get_alert_detail(&tenant.id, &expected_alert_id);
+    assert_eq!(detail.alert.id, expected_alert_id);
+    assert_eq!(detail.alert.state, AlertState::Resolved);
+    assert_eq!(detail.alert.occurrences, 1);
+    assert!(!detail.alert.observation_stale);
+    assert_eq!(detail.alert.last_event_id, Some(alert_event_id(&tenant.id, &expected_alert_id, 2)));
+    assert_eq!(detail.events.len(), 2);
+    assert_eq!(detail.events[0].event_kind, AlertEventKind::Recovered);
+    assert_eq!(detail.events[1].event_kind, AlertEventKind::Opened);
+
+    let monitor_final = query_monitor_state(&harness, &tenant.id, &dedup_key).expect("healthy monitor");
+    assert_eq!(monitor_final.phase, "healthy");
+    assert_eq!((monitor_final.consecutive_fail, monitor_final.consecutive_ok), (0, 0));
+    assert_eq!(monitor_final.alert_id, None);
+    assert_eq!(monitor_final.stale_due_at_ms, None);
+    assert_eq!(
+        monitor_final.last_observation_key.as_deref(),
+        Some(format!("sd:3:{sha_g3}:{}", sent_daily[0].1.cycle_ms).as_str())
+    );
+    assert_eq!(monitor_final.last_observed_at_ms, Some(sent_daily[0].1.chunk.collected_at_ms));
+    assert_eq!(query_services_inventory_row(&harness, &tenant.id, &device_id), g3_row_snapshot);
+    assert_eq!(harness.get_device_inventory_history(&tenant.id, &device_id, "services").items.len(), 3);
+    assert_eq!(driver.mono.offset_ms.load(Ordering::SeqCst), 0, "zero agent-only monotonic clock jumps");
+
+    set_q250_write_guards(&harness, false);
+}
+
+#[test]
+fn p1_6f_p2_6c_real_server_daily_services_mixed_peers_and_unmarked_controls() {
+    use ownrmm_proto::alert::{AlertState, alert_incident_id};
+    use ownrmm_proto::channel::AgentFrame;
+    use ownrmm_proto::inventory::{
+        DAILY_SERVICES_FEATURE, InventoryAckStatus, InventorySection, InventorySectionData, ServiceStartType,
+        ServiceState,
+    };
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+    let tenant = harness.create_tenant("F091 Mixed Peers");
+    let site = harness.create_site(&tenant.id, "Lab Site");
+    let tok = harness.create_enrollment_token(&tenant.id, &site.id, 2);
+
+    // Run both mixed directions:
+    //   1. Old agent (omits `inventory.daily-services.v1`) against real unmodified `ownrmm-server`.
+    //   2. New agent (advertises both features) against real `ownrmm-server` with the test proxy removing
+    //      `inventory.daily-services.v1` from `welcome.features` (explicitly modeling an `inventory.v1`-only
+    //      server peer, not an old shipped binary).
+    for (label, strip_server_feature) in [("old-agent-new-server", false), ("new-agent-modeled-old-server", true)] {
+        harness.proxy.clear_ws_frames();
+        harness.proxy.set_strip_welcome_feature(strip_server_feature.then(|| DAILY_SERVICES_FEATURE.to_owned()));
+
+        let (svc_g1, _) = make_multi_chunk_services_fixture(ServiceState::Stopped, ServiceStartType::Auto);
+        let (svc_g2, _) = make_multi_chunk_services_fixture(ServiceState::Stopped, ServiceStartType::Manual);
+        let (svc_g3, _) = make_multi_chunk_services_fixture(ServiceState::Running, ServiceStartType::Manual);
+        let (svc_g4, _) = make_multi_chunk_services_fixture(ServiceState::Running, ServiceStartType::Auto);
+
+        let dir = TempDir::new(&format!("ownrmm-f091-{label}"));
+        let mut driver = RealFsSimDriver::new(dir.path.clone(), &format!("f091-{label}"));
+        driver.skip_sleep = false;
+        driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("token"));
+        driver.inner.set_inventory_section(InventorySectionData::Services(Box::new(svc_g1)));
+
+        let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+        cfg.poll_slice_ms = 20;
+        cfg.inventory_collect_interval_ms = 60_000;
+        cfg.inventory_full_refresh_interval_ms = crate::inventory::DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS;
+        if !strip_server_feature {
+            cfg.features.retain(|f| f != DAILY_SERVICES_FEATURE);
+        }
+
+        let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("open agent");
+        let mut transport = harness.agent_transport();
+        let LoopStep::Enrolled(device_id) = agent.step(&mut driver, &mut transport) else {
+            panic!("expected Enrolled for {label}");
+        };
+        let dedup_key = service_watch_dedup_key(&device_id, "EventLog");
+        let expected_alert_id = alert_incident_id(&tenant.id, &dedup_key, 1);
+        let shared_log = driver.inner.log.clone();
+
+        // G1 initial delivery -> Debouncing(1), 0 alerts.
+        let (agent, driver) = run_agent_fast_until(&harness, agent, driver, "G1 initial", &|| {
+            shared_log
+                .events()
+                .iter()
+                .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: false, .. }))
+                .count()
+                == 7
+        });
+        assert_eq!(query_monitor_state(&harness, &tenant.id, &dedup_key).expect("g1").phase, "debouncing");
+
+        // Confirm feature negotiation on the real wire.
+        if strip_server_feature {
+            let saw_agent_daily = decoded_client_frames(&harness.proxy).iter().any(|f| {
+                matches!(&f.frame, AgentFrame::Hello(h) if h.features.iter().any(|feat| feat == DAILY_SERVICES_FEATURE))
+            });
+            let saw_welcome_without_daily = harness.proxy.captured_server_ws_frames().iter().any(|raw| {
+                Welcome::decode(raw).is_ok_and(|w| !w.features.iter().any(|feat| feat == DAILY_SERVICES_FEATURE))
+            });
+            assert!(saw_agent_daily, "new agent must advertise {DAILY_SERVICES_FEATURE}");
+            assert!(saw_welcome_without_daily, "modeled old server welcome must omit {DAILY_SERVICES_FEATURE}");
+        }
+
+        // G1 daily refresh -> MUST send plain `inventory.chunk` (0 `inventory.daily_services`),
+        // receive `unchanged`, and stay Debouncing(1) with 0 alerts!
+        harness.proxy.clear_ws_frames();
+        let mut daily_cfg = cfg.clone();
+        daily_cfg.inventory_full_refresh_interval_ms = live_daily_interval_ms(&agent);
+        drop(agent);
+        let agent = AgentLoop::open(daily_cfg, &driver).expect("reopen for G1 daily");
+        let (agent, driver) = run_agent_fast_until(&harness, agent, driver, "G1 mixed daily", &|| {
+            shared_log
+                .events()
+                .iter()
+                .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+                .count()
+                == 7
+        });
+        let g1_client = decoded_client_frames(&harness.proxy);
+        assert!(
+            !g1_client.iter().any(|f| matches!(f.frame, AgentFrame::InventoryDailyServices(_))),
+            "{label}: mixed peer must never send inventory.daily_services"
+        );
+        assert!(g1_client.iter().any(|f| {
+            matches!(&f.frame, AgentFrame::InventoryChunk(c) if c.section == InventorySection::Services && c.generation == 1 && c.chunk_index == 0)
+        }));
+        assert!(decoded_server_frames(&harness.proxy).iter().any(|f| {
+            matches!(&f.frame, ServerFrame::InventoryAck(a) if a.section == InventorySection::Services && a.status == InventoryAckStatus::Unchanged)
+        }));
+        let m_after_g1_daily = query_monitor_state(&harness, &tenant.id, &dedup_key).expect("still debouncing");
+        assert_eq!((m_after_g1_daily.phase.as_str(), m_after_g1_daily.consecutive_fail), ("debouncing", 1));
+        assert!(
+            harness.get_alerts(&tenant.id, &format!("device_id={device_id}&kind=service_state")).alerts.is_empty(),
+            "{label}: G1/G1 without daily negotiation must not open an alert"
+        );
+
+        // Live G2 (Stopped, changed BFE) -> opens alert via ordinary `inventory.chunk` (non-daily baseline).
+        driver.inner.set_inventory_section(InventorySectionData::Services(Box::new(svc_g2)));
+        let mut live_cfg = cfg.clone();
+        live_cfg.inventory_collect_interval_ms = 50;
+        drop(agent);
+        let agent = AgentLoop::open(live_cfg.clone(), &driver).expect("reopen for G2");
+        let (agent, driver) = run_agent_fast_until(&harness, agent, driver, "G2 opens", &|| {
+            harness.get_device_inventory(&tenant.id, &device_id).services.is_some_and(|s| s.generation == 2)
+        });
+        assert_eq!(query_monitor_state(&harness, &tenant.id, &dedup_key).expect("g2 open").phase, "open");
+        assert_eq!(harness.get_alert_detail(&tenant.id, &expected_alert_id).alert.state, AlertState::Open);
+
+        // Live G3 (Running) -> enters Recovering(1), alert remains Open.
+        driver.inner.set_inventory_section(InventorySectionData::Services(Box::new(svc_g3)));
+        drop(agent);
+        let agent = AgentLoop::open(live_cfg.clone(), &driver).expect("reopen for G3");
+        let (agent, driver) = run_agent_fast_until(&harness, agent, driver, "G3 recovering", &|| {
+            harness.get_device_inventory(&tenant.id, &device_id).services.is_some_and(|s| s.generation == 3)
+        });
+        let m_g3 = query_monitor_state(&harness, &tenant.id, &dedup_key).expect("g3 recovering");
+        assert_eq!((m_g3.phase.as_str(), m_g3.consecutive_ok), ("recovering", 1));
+
+        // G3 daily refresh -> without daily negotiation, MUST stay Recovering(1) and alert stays Open!
+        harness.proxy.clear_ws_frames();
+        let mut daily_g3_cfg = cfg.clone();
+        daily_g3_cfg.inventory_full_refresh_interval_ms = live_daily_interval_ms(&agent);
+        drop(agent);
+        let agent = AgentLoop::open(daily_g3_cfg, &driver).expect("reopen for G3 daily");
+        let unchanged_before_g3 = shared_log
+            .events()
+            .iter()
+            .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+            .count();
+        let (agent, driver) = run_agent_fast_until(&harness, agent, driver, "G3 mixed daily", &|| {
+            shared_log
+                .events()
+                .iter()
+                .filter(|e| matches!(e, LogEvent::InventoryDelivered { unchanged: true, .. }))
+                .count()
+                >= unchanged_before_g3 + 7
+        });
+        assert!(
+            !decoded_client_frames(&harness.proxy)
+                .iter()
+                .any(|f| matches!(f.frame, AgentFrame::InventoryDailyServices(_)))
+        );
+        let m_g3_daily = query_monitor_state(&harness, &tenant.id, &dedup_key).expect("still recovering");
+        assert_eq!((m_g3_daily.phase.as_str(), m_g3_daily.consecutive_ok), ("recovering", 1));
+        assert_eq!(harness.get_alert_detail(&tenant.id, &expected_alert_id).alert.state, AlertState::Open);
+
+        // Non-daily all-changed baseline (G4 Running with changed BFE): resolves normally via `inventory.chunk`!
+        driver.inner.set_inventory_section(InventorySectionData::Services(Box::new(svc_g4)));
+        drop(agent);
+        let agent = AgentLoop::open(live_cfg, &driver).expect("reopen for G4");
+        let (_agent, driver) = run_agent_fast_until(&harness, agent, driver, "G4 resolves", &|| {
+            harness.get_device_inventory(&tenant.id, &device_id).services.is_some_and(|s| s.generation == 4)
+        });
+        assert_eq!(query_monitor_state(&harness, &tenant.id, &dedup_key).expect("g4 healthy").phase, "healthy");
+        assert_eq!(harness.get_alert_detail(&tenant.id, &expected_alert_id).alert.state, AlertState::Resolved);
+        assert_eq!(harness.get_device_inventory_history(&tenant.id, &device_id, "services").items.len(), 4);
+        assert_eq!(driver.mono.offset_ms.load(Ordering::SeqCst), 0);
+    }
+    harness.proxy.set_strip_welcome_feature(None);
 }
