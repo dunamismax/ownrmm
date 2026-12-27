@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track A · Deliver daily service readings (`P1.6f`, `P2.6c`).**
+
+- A failed save used to let six receipts finish a refresh. The agent now saves each section’s progress and keeps the first live services time across restarts.
+- The collector timestamps each section when its probe finishes. An interrupted services read keeps the PC’s wall time, even after a new connection.
+- A replacement retires the earlier upload even when its generation and bytes match. All five late reply types left the new upload waiting for its own receipt.
+- All 25 simulated delivery tests passed. The combined agent and server check and Windows execution remain open.
+
 **2026-12-27 · Track S · Count verified daily service readings (`P1.6f`, `P2.6c`).**
 
 - The server advertises the daily extension. Two fresh stopped readings open an alert and two running readings clear it, including when the second list is unchanged. The agent still needs to send that evidence.

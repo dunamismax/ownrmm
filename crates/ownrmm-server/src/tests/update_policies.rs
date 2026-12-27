@@ -90,6 +90,12 @@ impl Desk {
         self.ok("POST", "policies/preview", &body).await
     }
 
+    async fn preview_with(&self, cookie: &str, body: Json) -> PolicyPreviewResponse {
+        let reply = self.send("POST", "policies/preview", cookie, Some(&body)).await;
+        assert_eq!(reply.status, 200, "POST policies/preview: {} {}", reply.status, reply.text());
+        serde_json::from_slice(&reply.body).expect("the preview")
+    }
+
     pub(super) async fn place(&self, device: &Id, site: &Id, ring: &str, tags: &[&Id]) -> Reply {
         self.send("PUT", &format!("devices/{device}/placement"), &self.cookie, Some(&placement(site, ring, tags))).await
     }
@@ -515,6 +521,32 @@ fn wu_127_a_change_that_begins_or_stops_patching_asks_for_a_fresh_proof() {
 
         passes(put(&observing, json!({ "level": "tenant" })), "to observe is what the built-in value says").await;
         passes(put(&quiet, json!({ "level": "ring", "ring": "canary" })), "another setting").await;
+        // A readable edit with no effective enforcement change leaves `changes_patching` false and needs no fresh proof.
+        let quieter = json!({ "snooze_limit": { "value": 2, "locked": false } });
+        let audit_before = world.tenant_audit(&desk.tenant, &desk.owner).await.len();
+        let preview = desk
+            .preview_with(
+                &stale,
+                json!({ "kind": "update_policy", "policy_id": quiet.id.as_str(), "document": quieter }),
+            )
+            .await;
+        assert!(!preview.changes_patching && !preview.weakens_defender && !preview.requires_step_up);
+        assert_eq!(world.tenant_audit(&desk.tenant, &desk.owner).await.len(), audit_before);
+        let edit_quiet = json!({ "name": "Quiet", "document": quieter, "base_version": 1,
+                                 "base_tenant_revision": preview.tenant_revision,
+                                 "base_global_version": preview.global_policy_version });
+        let edited_quiet = desk.send("PUT", &format!("policies/{}", quiet.id), &stale, Some(&edit_quiet)).await;
+        assert_eq!(edited_quiet.status, 200, "{}", edited_quiet.text());
+        let edited_quiet: PolicyUpdateResponse = serde_json::from_slice(&edited_quiet.body).expect("the answer");
+        assert!(!edited_quiet.changes_patching && !edited_quiet.weakened);
+        assert_eq!(edited_quiet.policy.version, 2);
+        let entries = world.tenant_audit(&desk.tenant, &desk.owner).await;
+        assert_eq!(entries.len(), audit_before + 1);
+        let last = entries.last().expect("an entry");
+        assert_eq!(last.entry.action, "policy.update");
+        assert_eq!(last.entry.detail.get("changes_patching"), Some(&Value::Bool(false)));
+        assert_eq!(last.entry.detail.get("weakened"), Some(&Value::Bool(false)));
+
         asks(put(&enforcing, at_tag(&empty.id)), "an empty tag").await;
         asks(put(&enforcing, at_site(&site.id)), "a site with a device").await;
         let preview = desk
@@ -546,12 +578,55 @@ fn wu_127_a_change_that_begins_or_stops_patching_asks_for_a_fresh_proof() {
         let edited = asks(("PUT", format!("policies/{}", enforcing.id), edit), "an edit, in the other direction").await;
         let edited: PolicyUpdateResponse = serde_json::from_slice(&edited.body).expect("the answer");
         assert!(edited.changes_patching && edited.warnings.is_empty());
+        // Both directions of an effective edit (`observe -> enforce` and back `enforce -> observe`).
+        for (version, next_mode, what) in
+            [(2, "enforce", "effective edit observe -> enforce"), (3, "observe", "effective edit enforce -> observe")]
+        {
+            let before = world.tenant_audit(&desk.tenant, &desk.owner).await.len();
+            let preview = desk
+                .preview_with(
+                    &stale,
+                    json!({ "kind": "update_policy", "policy_id": enforcing.id.as_str(),
+                            "document": mode(next_mode) }),
+                )
+                .await;
+            assert!(preview.changes_patching && preview.requires_step_up && !preview.weakens_defender, "{what}");
+            assert_eq!(world.tenant_audit(&desk.tenant, &desk.owner).await.len(), before, "{what}");
+            let body = json!({ "name": "Enforcing", "document": mode(next_mode), "base_version": version,
+                               "base_tenant_revision": preview.tenant_revision,
+                               "base_global_version": preview.global_policy_version });
+            let edited = asks(("PUT", format!("policies/{}", enforcing.id), body), what).await;
+            let edited: PolicyUpdateResponse = serde_json::from_slice(&edited.body).expect("the answer");
+            assert!(edited.changes_patching && !edited.weakened, "{what}");
+        }
 
         // Under a lock of the tenant nothing changes now, and it would on the day the lock goes.
         let locked = desk.policy(WINDOWS_UPDATE_FAMILY, "Locked", locked_mode("observe")).await;
         passes(put(&locked, json!({ "level": "tenant" })), "a lock on what is so already").await;
         let parked = desk.policy(WINDOWS_UPDATE_FAMILY, "Parked", mode("enforce")).await;
         asks(put(&parked, json!({ "level": "device", "device_id": device.as_str() })), "parked under a lock").await;
+        // Both directions ignoring locks (`enforce -> observe` and `observe -> enforce`) under the tenant lock.
+        for (version, next_mode, what) in [
+            (1, "observe", "ignoring locks edit enforce -> observe"),
+            (2, "enforce", "ignoring locks edit observe -> enforce"),
+        ] {
+            let before = world.tenant_audit(&desk.tenant, &desk.owner).await.len();
+            let preview = desk
+                .preview_with(
+                    &stale,
+                    json!({ "kind": "update_policy", "policy_id": parked.id.as_str(),
+                            "document": mode(next_mode) }),
+                )
+                .await;
+            assert!(preview.changes_patching && preview.requires_step_up && !preview.weakens_defender, "{what}");
+            assert_eq!(world.tenant_audit(&desk.tenant, &desk.owner).await.len(), before, "{what}");
+            let body = json!({ "name": "Parked", "document": mode(next_mode), "base_version": version,
+                               "base_tenant_revision": preview.tenant_revision,
+                               "base_global_version": preview.global_policy_version });
+            let edited = asks(("PUT", format!("policies/{}", parked.id), body), what).await;
+            let edited: PolicyUpdateResponse = serde_json::from_slice(&edited.body).expect("the answer");
+            assert!(edited.changes_patching && !edited.weakened, "{what}");
+        }
 
         // Taking away what enforces stops it, by its assignment and with the policy itself.
         let page = desk.send("GET", "policy-assignments?family=windows_update&level=device", &desk.cookie, None).await;
@@ -638,21 +713,30 @@ fn wu_127_the_global_policy_of_the_family_asks_for_a_proof_when_its_mode_changes
             (mode("enforce"), true, vec![WindowsUpdateWarning::NoWindow]),
             (json!({}), true, vec![]),
         ] {
+            let audit_before = world.platform_audit().await.len();
             let body = json!({ "document": document }).to_string();
             let reply = world.call("POST", &format!("{path}/preview"), Some(&stale), Some(&body)).await;
             let preview: GlobalPolicyPreviewResponse = serde_json::from_slice(&reply.body).expect("a preview");
             assert_eq!((preview.changes_patching, preview.requires_step_up), (changes, changes), "{document}");
             assert_eq!((preview.warnings, preview.weakens_defender), (warnings, false));
+            assert_eq!(world.platform_audit().await.len(), audit_before, "preview writes no audit: {document}");
             let body = json!({ "base_version": version, "document": document }).to_string();
             if changes {
                 let refused = world.call("PUT", path, Some(&stale), Some(&body)).await;
                 assert_eq!(refused.status, 403, "{document}");
                 assert!(refused.text().contains("step_up_required"));
+                assert_eq!(world.platform_audit().await.len(), audit_before, "refusal writes no audit: {document}");
             }
             let taken = world.call("PUT", path, Some(if changes { &fresh } else { &stale }), Some(&body)).await;
             assert_eq!(taken.status, 200, "{}", taken.text());
             let taken: GlobalPolicyUpdateResponse = serde_json::from_slice(&taken.body).expect("the answer");
             assert_eq!((taken.changes_patching, taken.weakened), (changes, false));
+            let entries = world.platform_audit().await;
+            assert_eq!(entries.len(), audit_before + 1, "{document}");
+            let last = entries.last().expect("an entry");
+            assert_eq!(last.entry.action, "global_policy.update");
+            assert_eq!(last.entry.detail.get("changes_patching"), Some(&Value::Bool(changes)), "{document}");
+            assert_eq!(last.entry.detail.get("weakened"), Some(&Value::Bool(false)), "{document}");
             version = taken.policy.version;
         }
         // A document of the other family is refused here, and the policy of that one is untouched.
@@ -857,8 +941,9 @@ fn wu_126_the_bytes_of_the_whole_policy_bound_a_defender_change_where_the_agent_
     });
 }
 
-/// `MT-186`, items 1 and 8: a stored policy for Windows updates that this server cannot read stops nothing of Defender, and an
-/// operator can replace it or take it away.
+/// `MT-186`, items 1 and 8, `Q-260`: a stored policy for Windows updates that this server cannot read stops nothing of
+/// Defender, an unassigned unreadable tenant policy can be replaced without fresh proof, and assigned (including empty
+/// targets) and global unreadable policies still require fresh proof and matching audit records.
 #[test]
 fn mt_186_an_unreadable_update_policy_stops_no_other_change_and_can_be_repaired() {
     ownrmm_db::testing::run(async {
@@ -867,6 +952,8 @@ fn mt_186_an_unreadable_update_policy_stops_no_other_change_and_can_be_repaired(
         let stale = desk.stale().await;
         let world = &desk.world;
         let site = create_site(world, &desk.cookie, &desk.tenant, "Main").await;
+        let empty_site = create_site(world, &desk.cookie, &desk.tenant, "Empty Site").await;
+        let empty_tag = create_tag(world, &desk.cookie, &desk.tenant, "Empty Tag", 10).await;
         let (old, old_key) = enroll_via_api(world, &desk.cookie, &desk.tenant, &site.id, "broken-1", 13).await;
         let (new, new_key) = enroll_via_api(world, &desk.cookie, &desk.tenant, &site.id, "broken-2", 14).await;
         let _old = desk.connect(&old, &old_key, &BOTH[..1]).await;
@@ -875,7 +962,12 @@ fn mt_186_an_unreadable_update_policy_stops_no_other_change_and_can_be_repaired(
         let quiet = json!({ "snooze_limit": { "value": 1, "locked": false } });
         let broken = desk.policy(WINDOWS_UPDATE_FAMILY, "Broken", quiet.clone()).await;
         let unused = desk.policy(WINDOWS_UPDATE_FAMILY, "Unused", quiet.clone()).await;
+        let unassigned_replace = desk.policy(WINDOWS_UPDATE_FAMILY, "Unassigned Replace", quiet.clone()).await;
+        let empty_tag_broken = desk.policy(WINDOWS_UPDATE_FAMILY, "Empty Tag Broken", quiet.clone()).await;
+        let empty_site_broken = desk.policy(WINDOWS_UPDATE_FAMILY, "Empty Site Broken", quiet.clone()).await;
         desk.assign(&broken, everywhere.clone()).await;
+        desk.assign(&empty_tag_broken, at_tag(&empty_tag.id)).await;
+        desk.assign(&empty_site_broken, at_site(&empty_site.id)).await;
         let global = "/api/v1/policies/global/windows_update";
         let body = json!({ "base_version": 0, "document": quiet }).to_string();
         let set = world.call("PUT", global, Some(&desk.admin_cookie), Some(&body)).await;
@@ -886,9 +978,14 @@ fn mt_186_an_unreadable_update_policy_stops_no_other_change_and_can_be_repaired(
             desk.swept(device).await;
         }
         let later = r#"{"a_later_setting": {"value": 1, "locked": false}}"#;
-        for (id, is_global) in
-            [(&broken.id, false), (&unused.id, false), (set.policy.id.as_ref().expect("saved"), true)]
-        {
+        for (id, is_global) in [
+            (&broken.id, false),
+            (&unused.id, false),
+            (&unassigned_replace.id, false),
+            (&empty_tag_broken.id, false),
+            (&empty_site_broken.id, false),
+            (set.policy.id.as_ref().expect("saved"), true),
+        ] {
             world.database.set_policy_document(id, is_global, later).await;
         }
         let kept = desk.stored_and_kept(&new).await;
@@ -920,22 +1017,227 @@ fn mt_186_an_unreadable_update_policy_stops_no_other_change_and_can_be_repaired(
             world.database.set_policy_document(id, is_global, later).await;
         }
 
-        // A PC that has a policy cannot be given one that nobody can read.
+        // Independent global unreadable policy: preview flags patching change without auditing, stale save refuses without
+        // auditing, and fresh save succeeds with matching platform audit.
+        let platform_before = world.platform_audit().await.len();
+        let global_preview_body = json!({ "document": quiet }).to_string();
+        let reply =
+            world.call("POST", &format!("{global}/preview"), Some(&stale_admin), Some(&global_preview_body)).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let global_preview: GlobalPolicyPreviewResponse = serde_json::from_slice(&reply.body).expect("global preview");
+        assert!(global_preview.changes_patching && global_preview.requires_step_up && !global_preview.weakens_defender);
+        assert_eq!(world.platform_audit().await.len(), platform_before, "global preview writes no audit");
+
         let repair = json!({ "base_version": 1, "document": quiet }).to_string();
         let refused = world.call("PUT", global, Some(&stale_admin), Some(&repair)).await;
         assert!(refused.status == 403 && refused.text().contains("step_up_required"), "{}", refused.text());
+        assert_eq!(world.platform_audit().await.len(), platform_before, "global step-up refusal writes no audit");
         let taken = world.call("PUT", global, Some(&desk.admin_cookie), Some(&repair)).await;
+        assert_eq!(taken.status, 200, "{}", taken.text());
         let taken: GlobalPolicyUpdateResponse = serde_json::from_slice(&taken.body).expect("the answer");
-        assert!(taken.changes_patching, "nobody knows what it said");
-        let edit = json!({ "name": "Broken", "document": quiet, "base_version": 1, "base_tenant_revision": null,
-                           "base_global_version": null });
+        assert!(taken.changes_patching && !taken.weakened, "nobody knows what it said");
+        let platform_entries = world.platform_audit().await;
+        assert_eq!(platform_entries.len(), platform_before + 1);
+        let global_entry = platform_entries.last().expect("global audit");
+        assert_eq!(global_entry.entry.action, "global_policy.update");
+        assert_eq!(global_entry.entry.detail.get("changes_patching"), Some(&Value::Bool(true)));
+        assert_eq!(global_entry.entry.detail.get("weakened"), Some(&Value::Bool(false)));
+        assert_eq!(global_entry.entry.detail.get("previous_version"), Some(&Value::Int(1)));
+        assert_eq!(global_entry.entry.detail.get("version"), Some(&Value::Int(2)));
+
+        // `Q-260`, `MT-186`, item 1: replacing an unreadable unassigned tenant policy (zero assignment rows), even with a
+        // document that sets enforcement, needs no fresh proof in preview or save, writes one matching `policy.update` audit,
+        // and repeating the saved document with current versions is a no-op.
+        let tenant_before = world.tenant_audit(&desk.tenant, &desk.owner).await.len();
+        let platform_before = world.platform_audit().await.len();
+        let enforce_doc = mode("enforce");
+        let preview = desk
+            .preview_with(
+                &stale,
+                json!({ "kind": "update_policy", "policy_id": unassigned_replace.id.as_str(),
+                        "document": enforce_doc }),
+            )
+            .await;
+        assert_eq!(preview.policy_version, Some(1));
+        assert_eq!(
+            (
+                preview.affected_device_count,
+                preview.changed_device_count,
+                preview.weakened_device_count,
+                preview.patching_device_count,
+                preview.kept_device_count,
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        assert!(preview.sample_devices.is_empty() && preview.target_previews.is_empty());
+        assert!(!preview.empty_target_evaluated && !preview.empty_target_weakened);
+        assert!(preview.findings.is_empty() && preview.warnings.is_empty());
+        assert!(!preview.changes_patching && !preview.weakens_defender && !preview.requires_step_up);
+        assert_eq!(world.tenant_audit(&desk.tenant, &desk.owner).await.len(), tenant_before);
+        assert_eq!(world.platform_audit().await.len(), platform_before);
+
+        let replace_path = format!("policies/{}", unassigned_replace.id);
+        let replace_body = json!({
+            "name": "Unassigned Replace",
+            "document": enforce_doc,
+            "base_version": preview.policy_version.expect("version"),
+            "base_tenant_revision": preview.tenant_revision,
+            "base_global_version": preview.global_policy_version,
+        });
+        let reply = desk.send("PUT", &replace_path, &stale, Some(&replace_body)).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let replaced: PolicyUpdateResponse = serde_json::from_slice(&reply.body).expect("the answer");
+        assert_eq!(replaced.policy.version, 2);
+        assert_eq!(replaced.policy.tenant_revision, preview.tenant_revision + 1);
+        assert_eq!((replaced.compiled_devices, replaced.kept_devices, replaced.changed_devices), (0, 0, 0));
+        assert!(!replaced.weakened && !replaced.changes_patching && replaced.warnings.is_empty());
+        assert_eq!(replaced.policy.document, json!({ "enforcement_mode": { "value": "enforce" } }));
+        let tenant_entries = world.tenant_audit(&desk.tenant, &desk.owner).await;
+        assert_eq!(tenant_entries.len(), tenant_before + 1);
+        assert_eq!(world.platform_audit().await.len(), platform_before);
+        let entry = tenant_entries.last().expect("policy.update audit");
+        assert_eq!(entry.entry.action, "policy.update");
+        assert_eq!(entry.entry.target, Some(("policy".to_owned(), Some(unassigned_replace.id.clone()))));
+        assert_eq!(entry.entry.detail.get("changes_patching"), Some(&Value::Bool(false)));
+        assert_eq!(entry.entry.detail.get("weakened"), Some(&Value::Bool(false)));
+        assert_eq!(entry.entry.detail.get("previous_version"), Some(&Value::Int(1)));
+        assert_eq!(entry.entry.detail.get("version"), Some(&Value::Int(2)));
+        assert_eq!(entry.entry.detail.get("compiled_devices"), Some(&Value::Int(0)));
+        assert_eq!(entry.entry.detail.get("kept_devices"), Some(&Value::Int(0)));
+        assert_eq!(entry.entry.detail.get("changed_devices"), Some(&Value::Int(0)));
+
+        let repeat_body = json!({
+            "name": "Unassigned Replace",
+            "document": enforce_doc,
+            "base_version": replaced.policy.version,
+            "base_tenant_revision": replaced.policy.tenant_revision,
+            "base_global_version": preview.global_policy_version,
+        });
+        let repeat_reply = desk.send("PUT", &replace_path, &stale, Some(&repeat_body)).await;
+        assert_eq!(repeat_reply.status, 200, "{}", repeat_reply.text());
+        let repeated: PolicyUpdateResponse = serde_json::from_slice(&repeat_reply.body).expect("no-op answer");
+        assert_eq!(repeated.policy.version, 2);
+        assert_eq!(repeated.policy.tenant_revision, replaced.policy.tenant_revision);
+        assert_eq!((repeated.compiled_devices, repeated.kept_devices, repeated.changed_devices), (0, 0, 0));
+        assert!(!repeated.weakened && !repeated.changes_patching);
+        assert_eq!(world.tenant_audit(&desk.tenant, &desk.owner).await.len(), tenant_before + 1, "repeat is a no-op");
+
+        // Assigned unreadable policy at an empty tag and an empty site (zero devices): preview still flags uncertain patching
+        // change, stale save refuses without mutation audit, and fresh save succeeds with matching audit.
+        for (policy, name) in [(&empty_tag_broken, "Empty Tag Broken"), (&empty_site_broken, "Empty Site Broken")] {
+            let audit_before = world.tenant_audit(&desk.tenant, &desk.owner).await.len();
+            let preview = desk
+                .preview_with(
+                    &stale,
+                    json!({ "kind": "update_policy", "policy_id": policy.id.as_str(), "document": quiet }),
+                )
+                .await;
+            assert_eq!(preview.policy_version, Some(1), "{name}");
+            assert_eq!(
+                (
+                    preview.affected_device_count,
+                    preview.changed_device_count,
+                    preview.weakened_device_count,
+                    preview.patching_device_count,
+                    preview.kept_device_count,
+                ),
+                (0, 0, 0, 0, 0),
+                "{name}"
+            );
+            assert!(preview.empty_target_evaluated && !preview.empty_target_weakened, "{name}");
+            assert!(preview.sample_devices.is_empty() && preview.target_previews.len() == 1, "{name}");
+            assert!(
+                preview.target_previews[0].empty_scope
+                    && preview.target_previews[0].changes_patching
+                    && !preview.target_previews[0].weakens,
+                "{name}"
+            );
+            assert!(preview.changes_patching && preview.requires_step_up && !preview.weakens_defender, "{name}");
+            assert_eq!(world.tenant_audit(&desk.tenant, &desk.owner).await.len(), audit_before, "{name}");
+
+            let edit = json!({
+                "name": name,
+                "document": quiet,
+                "base_version": preview.policy_version.expect("version"),
+                "base_tenant_revision": preview.tenant_revision,
+                "base_global_version": preview.global_policy_version,
+            });
+            let path = format!("policies/{}", policy.id);
+            let refused = desk.send("PUT", &path, &stale, Some(&edit)).await;
+            assert!(refused.status == 403 && refused.text().contains("step_up_required"), "{name}: {}", refused.text());
+            assert_eq!(world.tenant_audit(&desk.tenant, &desk.owner).await.len(), audit_before, "{name}");
+
+            let edited: PolicyUpdateResponse = desk.ok("PUT", &path, &edit).await;
+            assert_eq!(edited.policy.version, 2, "{name}");
+            assert_eq!(edited.policy.tenant_revision, preview.tenant_revision + 1, "{name}");
+            assert_eq!((edited.compiled_devices, edited.kept_devices, edited.changed_devices), (0, 0, 0), "{name}");
+            assert!(edited.changes_patching && !edited.weakened, "{name}");
+            let entries = world.tenant_audit(&desk.tenant, &desk.owner).await;
+            assert_eq!(entries.len(), audit_before + 1, "{name}");
+            let last = entries.last().expect("policy.update audit");
+            assert_eq!(last.entry.action, "policy.update", "{name}");
+            assert_eq!(last.entry.target, Some(("policy".to_owned(), Some(policy.id.clone()))), "{name}");
+            assert_eq!(last.entry.detail.get("changes_patching"), Some(&Value::Bool(true)), "{name}");
+            assert_eq!(last.entry.detail.get("weakened"), Some(&Value::Bool(false)), "{name}");
+            assert_eq!(last.entry.detail.get("previous_version"), Some(&Value::Int(1)), "{name}");
+            assert_eq!(last.entry.detail.get("version"), Some(&Value::Int(2)), "{name}");
+            assert_eq!(last.entry.detail.get("compiled_devices"), Some(&Value::Int(0)), "{name}");
+            assert_eq!(last.entry.detail.get("kept_devices"), Some(&Value::Int(0)), "{name}");
+            assert_eq!(last.entry.detail.get("changed_devices"), Some(&Value::Int(0)), "{name}");
+        }
+
+        // Assigned unreadable policy at a populated target (`broken` at `tenant`): preview flags change, stale save refuses
+        // without mutation audit, and fresh save repairs and serves the PC again.
+        let audit_before = world.tenant_audit(&desk.tenant, &desk.owner).await.len();
+        let preview = desk
+            .preview_with(
+                &stale,
+                json!({ "kind": "update_policy", "policy_id": broken.id.as_str(), "document": quiet }),
+            )
+            .await;
+        assert_eq!(preview.policy_version, Some(1));
+        assert_eq!(
+            (preview.affected_device_count, preview.patching_device_count, preview.kept_device_count),
+            (2, 2, 0)
+        );
+        assert!(preview.changes_patching && preview.requires_step_up && !preview.weakens_defender);
+        assert_eq!(world.tenant_audit(&desk.tenant, &desk.owner).await.len(), audit_before);
+
+        let edit = json!({
+            "name": "Broken",
+            "document": quiet,
+            "base_version": preview.policy_version.expect("version"),
+            "base_tenant_revision": preview.tenant_revision,
+            "base_global_version": preview.global_policy_version,
+        });
         let path = format!("policies/{}", broken.id);
         let refused = desk.send("PUT", &path, &stale, Some(&edit)).await;
         assert!(refused.status == 403 && refused.text().contains("step_up_required"), "{}", refused.text());
+        assert_eq!(world.tenant_audit(&desk.tenant, &desk.owner).await.len(), audit_before);
         let edited: PolicyUpdateResponse = desk.ok("PUT", &path, &edit).await;
-        assert_eq!((edited.changes_patching, edited.compiled_devices), (true, 2));
+        assert_eq!(
+            (edited.changes_patching, edited.weakened, edited.compiled_devices, edited.kept_devices),
+            (true, false, 2, 0)
+        );
+        let entries = world.tenant_audit(&desk.tenant, &desk.owner).await;
+        assert_eq!(entries.len(), audit_before + 1);
+        let last = entries.last().expect("policy.update audit");
+        assert_eq!(last.entry.action, "policy.update");
+        assert_eq!(last.entry.target, Some(("policy".to_owned(), Some(broken.id.clone()))));
+        assert_eq!(last.entry.detail.get("changes_patching"), Some(&Value::Bool(true)));
+        assert_eq!(last.entry.detail.get("weakened"), Some(&Value::Bool(false)));
+        assert_eq!(last.entry.detail.get("previous_version"), Some(&Value::Int(1)));
+        assert_eq!(last.entry.detail.get("version"), Some(&Value::Int(2)));
+        assert_eq!(last.entry.detail.get("compiled_devices"), Some(&Value::Int(2)));
+        assert_eq!(last.entry.detail.get("kept_devices"), Some(&Value::Int(0)));
+        assert_eq!(
+            last.entry.detail.get("changed_devices"),
+            Some(&Value::Int(i64::try_from(edited.changed_devices).expect("small")))
+        );
         let (stored, made) = desk.stored_and_made(&new).await;
         assert_eq!(stored, made, "and the PC is served again");
+
+        // Unrelated unreadable `unused` policy still cannot be assigned and can still be deleted.
         let refused =
             desk.send("PUT", "policy-assignments", &desk.cookie, Some(&assignment(&unused, everywhere))).await;
         assert_eq!(refused.status, 409, "{}", refused.text());
