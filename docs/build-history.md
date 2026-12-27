@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track P · Defer uncertain maintenance-window starts on repeated DST hours (`P3.2a1`, `WU-67`, `WU-68`).**
+
+- Updated `instant()` in `crates/ownrmm-policy/src/windows.rs` to require readable, in-range (`±15` hours) offsets at both `L − 15h` and `L + 15h` probes and at every checked candidate before confirming a slot start, keeping `ownrmm-policy` pure and deterministic with no behavior added outside `WU-67`/`WU-68`.
+- Reproduced pre-fix red failures in `crates/ownrmm-policy/tests/windows.rs` on the Berlin `2026-10-25` fall-back transition for both 1-hour and 4-hour `02:30` windows when the earlier probe (`2026-10-24T11:30Z`) or earlier candidate (`2026-10-25T00:30Z`) returned `None` or an out-of-range offset, confirming the old `filter_map` shifted `open`, `SeenSlots`, `next`, and `missed` onto the second occurrence (`[01:30Z, 02:30Z)` / `[01:30Z, 05:30Z)`).
+- Preserved all 11 original tests in `crates/ownrmm-policy/tests/windows.rs` and added 7 deterministic synthetic-clock tests covering 1-hour and 4-hour durations, missing earlier/later probes and candidates, out-of-range offsets (`±901` min), confirmed first occurrence, second occurrence, normal summer/winter dates, spring gap (`2026-03-29`), and 1-millisecond boundaries.
+- Verified with focused `cargo test -p ownrmm-policy --locked -- --nocapture` (18/18 in `tests/windows.rs`) and the full §4 Rust workspace gate (`cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `./scripts/check-workspace.sh`) on isolated PostgreSQL 18.7 (`UTF8`, `C` locale, `OWNRMM_TEST_DATABASE_REQUIRED=1`, `DATABASE_URL` unset) with clean cluster shutdown and removal.
+
 **2026-12-27 · Track A · Fix Linux CI timing races in `ownrmm-agent-core` real-server tests (`P1.6f`, `P2.3`, `P2.4`, `P2.6c`).**
 
 - Confirmed both `main` CI failures on `38e033c` (run `52133114549`, Linux Rust job) were test-side timing bugs in `crates/ownrmm-agent-core/src/tests/real_server.rs` rather than product races in `inventory.rs` or `policy_engine.rs`; zero production files changed.

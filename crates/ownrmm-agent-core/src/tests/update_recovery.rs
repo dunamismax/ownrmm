@@ -23,7 +23,7 @@ use crate::update::recovery::{AgentService, Doing, End, File, Hashed, Notice, Pl
 use crate::update::transaction::{
     HealthMark, Order, PackageNote, Process, ProgramInfo, Stage, TRANSACTION_FILE, Transaction,
 };
-use crate::update::{UPDATE_RECORD_PATH, read_record, write_record};
+use crate::update::{Kept, UPDATE_RECORD_PATH, read_record, write_record};
 
 const SECOND: u64 = 1_000;
 const MINUTE: u64 = 60 * SECOND;
@@ -150,6 +150,17 @@ struct World {
     is_marked: bool,
     /// So often Windows does not disable the agent's service, or set the program's access list.
     refusals: usize,
+    /// `drop_scheduled` fails until this awake time after `drop_scheduled_allow_first` calls succeed.
+    drop_scheduled_fail_until_ms: u64,
+    drop_scheduled_allow_first: usize,
+    drop_scheduled_calls: usize,
+    /// `protect` fails until this awake time.
+    protect_fail_until_ms: u64,
+    protect_calls: usize,
+    /// `agent()` reports `AgentService::Unknown` during `[from, until)`.
+    agent_unknown_window: Option<(u64, u64)>,
+    /// `agent()` reports `Doing::Starting` (while running) during `[from, until)`.
+    agent_starting_window: Option<(u64, u64)>,
     notices: usize,
     woken: usize,
     /// What others do at their time.
@@ -322,6 +333,13 @@ impl Pc {
             entry_held_until_ms: 0,
             is_marked: false,
             refusals: 0,
+            drop_scheduled_fail_until_ms: 0,
+            drop_scheduled_allow_first: 0,
+            drop_scheduled_calls: 0,
+            protect_fail_until_ms: 0,
+            protect_calls: 0,
+            agent_unknown_window: None,
+            agent_starting_window: None,
             notices: 0,
             woken: 0,
             without_agent_since_ms: None,
@@ -617,6 +635,10 @@ impl Place for Pc {
     fn protect(&mut self) -> bool {
         step(&self.world);
         self.change(|world| {
+            world.protect_calls += 1;
+            if world.now_ms < world.protect_fail_until_ms {
+                return false;
+            }
             let is_refused = world.refusals > 0;
             world.refusals = world.refusals.saturating_sub(1);
             world.protected |= !is_refused;
@@ -625,21 +647,44 @@ impl Place for Pc {
     }
     fn drop_scheduled(&mut self) -> bool {
         step(&self.world);
-        self.change(|world| world.scheduled = false);
-        true
+        self.change(|world| {
+            world.drop_scheduled_calls += 1;
+            if world.drop_scheduled_allow_first > 0 {
+                world.drop_scheduled_allow_first -= 1;
+                world.scheduled = false;
+                return true;
+            }
+            if world.now_ms < world.drop_scheduled_fail_until_ms {
+                return false;
+            }
+            world.scheduled = false;
+            true
+        })
     }
     fn agent(&self) -> AgentService {
-        self.change(|world| match (world.agent_is_there, world.running) {
-            (false, _) => AgentService::Gone,
-            (true, running) => AgentService::There {
-                doing: match running {
-                    None => Doing::Stopped,
-                    Some(running) if running.stopping => Doing::Stopping,
-                    Some(_) => Doing::Running,
+        self.change(|world| {
+            if world.agent_unknown_window.is_some_and(|(from, until)| (from..until).contains(&world.now_ms)) {
+                return AgentService::Unknown;
+            }
+            match (world.agent_is_there, world.running) {
+                (false, _) => AgentService::Gone,
+                (true, running) => AgentService::There {
+                    doing: match running {
+                        None => Doing::Stopped,
+                        Some(running) if running.stopping => Doing::Stopping,
+                        Some(_)
+                            if world
+                                .agent_starting_window
+                                .is_some_and(|(from, until)| (from..until).contains(&world.now_ms)) =>
+                        {
+                            Doing::Starting
+                        }
+                        Some(_) => Doing::Running,
+                    },
+                    process: running.map(|running| running.process),
+                    disabled: world.disabled,
                 },
-                process: running.map(|running| running.process),
-                disabled: world.disabled,
-            },
+            }
         })
     }
     fn stop_agent(&mut self) {
@@ -2110,4 +2155,489 @@ fn up_24_an_update_that_was_cut_off_before_its_service_was_there_ends_at_once() 
     pc.assert_sound("no service");
     assert_eq!(outcome(&pc), said("Failed", "interrupted"));
     assert!(pc.change(|world| world.now_ms) - begun_ms < MINUTE);
+}
+
+#[test]
+fn up_15_up_24_pk_18_failed_drop_scheduled_blocks_completion_without_blocking_service_start() {
+    for (behaves, state, expected_code, expected_outcome) in [
+        (Candidate::Healthy(5 * SECOND), TransactionState::Committed, Code::New, said("Installed", "")),
+        (Candidate::NeverConnects, TransactionState::Restored, Code::Old, said("RolledBack", "timeout_connect")),
+    ] {
+        let mut pc = Pc::new(behaves);
+        pc.hand_over().expect("handed over");
+        until(&mut pc, state);
+        pc.change(|world| {
+            world.scheduled = true;
+            world.drop_scheduled_fail_until_ms = world.now_ms + 60 * SECOND;
+            world.longest_gap_ms = 0;
+        });
+        run_for(&mut pc, 45 * SECOND);
+        pc.change(|world| {
+            assert_eq!(world.running.map(|running| running.code), Some(expected_code), "{state:?}: service runs");
+            assert!(world.longest_gap_ms <= 40 * SECOND, "{state:?}: gap {}", world.longest_gap_ms);
+            assert!(world.scheduled, "{state:?}: still scheduled while drop fails");
+            assert!(world.registered.is_some(), "{state:?}: recovery stays registered while drop fails");
+        });
+        assert_eq!(pc.record().last_transaction(), None, "{state:?}: no durable final outcome before drop_scheduled");
+        pc.settle();
+        assert_eq!(outcome(&pc), expected_outcome, "{state:?}");
+        pc.assert_sound(&format!("{state:?}: settled after drop_scheduled recovered"));
+        pc.boot();
+        assert_eq!(pc.change(|world| world.installed), Some(expected_code), "{state:?}: reboot preserves program");
+    }
+}
+
+#[test]
+fn up_15_pk_18_late_drop_scheduled_failure_stops_candidate_swap_but_not_rollback_restore() {
+    // Forward swap (continuous run): pre-swap drop_scheduled succeeds, then exchange(File::Candidate) fails past 20 s.
+    let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+    pc.hand_over().expect("handed over");
+    let begun_ms = pc.change(|world| {
+        world.scheduled = true;
+        world.drop_scheduled_allow_first = 1;
+        world.drop_scheduled_fail_until_ms = world.now_ms + 40 * SECOND;
+        let at_ms = world.now_ms;
+        world.events.push((at_ms, |world| world.scheduled = true));
+        at_ms
+    });
+    pc.settle();
+    assert!(
+        pc.change(|world| world.now_ms) >= begun_ms + 40 * SECOND,
+        "end must wait for drop_scheduled to recover before completing"
+    );
+    assert_eq!(outcome(&pc), said("Failed", "not_prepared"));
+    assert_eq!(pc.record().barred(), None, "failed pre-swap does not bar");
+    pc.assert_sound("forward swap stopped by late drop_scheduled failure");
+    pc.boot();
+    assert_eq!(pc.change(|world| world.installed), Some(Code::Old));
+
+    // Forward swap (inspected mid-failure across shutdown): candidate is never placed and recovery stays registered.
+    let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+    pc.hand_over().expect("handed over");
+    pc.change(|world| {
+        world.scheduled = true;
+        world.drop_scheduled_allow_first = 1;
+        world.drop_scheduled_fail_until_ms = world.now_ms + 90 * SECOND;
+        let at_ms = world.now_ms;
+        world.events.push((at_ms, |world| world.scheduled = true));
+    });
+    run_for(&mut pc, 45 * SECOND);
+    pc.change(|world| {
+        assert_eq!(
+            world.installed,
+            Some(Code::Old),
+            "candidate must not replace predecessor while drop_scheduled fails"
+        );
+        assert_eq!(world.running.map(|running| running.code), Some(Code::Old), "predecessor runs promptly");
+        assert!(world.registered.is_some(), "recovery stays registered while drop_scheduled fails");
+    });
+    assert_eq!(pc.record().last_transaction(), None, "no final outcome before drop_scheduled succeeds");
+    pc.settle();
+    // Restarting recovery in Swapping with Predecessor in place ends as Interrupted per UP-25.
+    assert_eq!(outcome(&pc), said("Failed", "interrupted"));
+    assert_eq!(pc.record().barred(), None, "interrupted pre-swap does not bar");
+    pc.assert_sound("forward swap stopped across shutdown by late drop_scheduled failure");
+    pc.boot();
+    assert_eq!(pc.change(|world| world.installed), Some(Code::Old));
+
+    // Rollback: drop_scheduled fails throughout put_back, yet exchange(File::Second) restores predecessor promptly.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        world.scheduled = true;
+        world.drop_scheduled_fail_until_ms = world.now_ms + 3 * MINUTE;
+        world.longest_gap_ms = 0;
+    });
+    run_for(&mut pc, HEALTH_DEADLINE_MS + 25 * SECOND);
+    pc.change(|world| {
+        assert_eq!(world.installed, Some(Code::Old), "rollback still restores predecessor promptly");
+        assert_eq!(world.running.map(|running| running.code), Some(Code::Old), "restored agent runs promptly");
+        assert!(world.longest_gap_ms <= 40 * SECOND, "rollback service gap {}", world.longest_gap_ms);
+        assert!(world.scheduled, "scheduled entry still present while drop fails");
+        assert!(world.registered.is_some(), "recovery stays registered until drop_scheduled succeeds");
+    });
+    assert_eq!(pc.record().last_transaction(), None, "no final outcome before drop_scheduled succeeds");
+    pc.settle();
+    assert_eq!(outcome(&pc), said("RolledBack", "timeout_connect"));
+    pc.assert_sound("rollback finished after drop_scheduled recovered");
+    pc.boot();
+    assert_eq!(pc.change(|world| world.installed), Some(Code::Old));
+}
+
+#[test]
+fn up_24_sustained_protect_failure_past_patience_blocks_completion() {
+    for (behaves, state, expected_code, expected_outcome) in [
+        (Candidate::Healthy(5 * SECOND), TransactionState::Committed, Code::New, said("Installed", "")),
+        (Candidate::NeverConnects, TransactionState::Restored, Code::Old, said("RolledBack", "timeout_connect")),
+    ] {
+        let mut pc = Pc::new(behaves);
+        pc.hand_over().expect("handed over");
+        until(&mut pc, state);
+        pc.change(|world| {
+            world.protected = false;
+            world.protect_fail_until_ms = world.now_ms + 50 * SECOND;
+        });
+        run_for(&mut pc, 35 * SECOND);
+        pc.change(|world| {
+            assert_eq!(world.running.map(|running| running.code), Some(expected_code), "{state:?}: agent runs");
+            assert!(!world.protected, "{state:?}: still unprotected while protect fails");
+            assert!(world.registered.is_some(), "{state:?}: stays registered past 20 s patience");
+        });
+        assert_eq!(pc.record().last_transaction(), None, "{state:?}: no durable outcome while unprotected");
+        pc.settle();
+        assert_eq!(outcome(&pc), expected_outcome, "{state:?}");
+        pc.assert_sound(&format!("{state:?}: protected and completed"));
+    }
+}
+
+#[test]
+fn up_15_up_24_take_over_requires_drop_scheduled_and_protect_before_ending() {
+    for fail_drop in [true, false] {
+        let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+        pc.hand_over().expect("handed over");
+        until(&mut pc, TransactionState::Committed);
+        let running = pc.change(|world| {
+            world.recovery_enabled = false;
+            world.scheduled = true;
+            world.protected = false;
+            if fail_drop {
+                world.drop_scheduled_fail_until_ms = u64::MAX;
+            } else {
+                world.protect_fail_until_ms = u64::MAX;
+            }
+            world.running.expect("candidate runs")
+        });
+        let own = hash_of(running.code);
+        for _ in 0..65 {
+            pc.let_pass(10 * SECOND);
+            tend(&mut pc, own, running.since_ms);
+        }
+        assert_ne!(phase_of(&pc, own), Phase::NoUpdate, "fail_drop={fail_drop}: update stays open");
+        assert_eq!(pc.record().last_transaction(), None, "fail_drop={fail_drop}: outcome not written");
+        assert!(pc.change(|world| world.registered.is_some()), "fail_drop={fail_drop}: stays registered");
+        pc.change(|world| {
+            world.drop_scheduled_fail_until_ms = 0;
+            world.protect_fail_until_ms = 0;
+        });
+        pc.settle();
+        assert_eq!(outcome(&pc), said("Installed", ""), "fail_drop={fail_drop}");
+        pc.assert_sound(&format!("take_over recovered after fail_drop={fail_drop}"));
+    }
+
+    // Ledger::Lost path in take_over also enforces drop_scheduled and protect when not superseded.
+    for fail_drop in [true, false] {
+        let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+        pc.hand_over().expect("handed over");
+        until(&mut pc, TransactionState::Committed);
+        pc.state.files.remove_file(UPDATE_RECORD_PATH).expect("removed");
+        pc.updates.files.remove_file(TRANSACTION_FILE).expect("removed");
+        let running = pc.change(|world| {
+            world.recovery_enabled = false;
+            world.scheduled = true;
+            world.protected = false;
+            if fail_drop {
+                world.drop_scheduled_fail_until_ms = u64::MAX;
+            } else {
+                world.protect_fail_until_ms = u64::MAX;
+            }
+            world.running.expect("candidate runs")
+        });
+        let own = hash_of(running.code);
+        for _ in 0..65 {
+            pc.let_pass(10 * SECOND);
+            tend(&mut pc, own, running.since_ms);
+        }
+        assert!(pc.change(|world| world.registered.is_some()), "lost fail_drop={fail_drop}: stays registered");
+        pc.change(|world| {
+            world.drop_scheduled_fail_until_ms = 0;
+            world.protect_fail_until_ms = 0;
+        });
+        pc.settle();
+        assert_eq!(Kept::read(&pc.state.files), Kept::Unreadable);
+        pc.change(|world| {
+            assert!(world.protected && !world.scheduled && world.registered.is_none(), "lost fail_drop={fail_drop}");
+        });
+    }
+}
+
+#[test]
+fn up_15_pk_26_superseded_skips_drop_scheduled_and_protect() {
+    // Recovery::end superseded path.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    let note = PackageNote { finished: true, ..PackageNote::begin(None, id(), hash_of(Code::Package)) };
+    note.write(&pc.updates.files, &pc.rng).expect("written");
+    pc.change(|world| {
+        world.installed = Some(Code::Package);
+        world.running = None;
+        world.start();
+        world.scheduled = true;
+        world.protected = false;
+        world.drop_scheduled_calls = 0;
+        world.protect_calls = 0;
+        world.drop_scheduled_fail_until_ms = u64::MAX;
+        world.protect_fail_until_ms = u64::MAX;
+    });
+    pc.settle();
+    assert_eq!(outcome(&pc), said("Failed", "superseded"));
+    pc.change(|world| {
+        assert_eq!(world.drop_scheduled_calls, 0, "superseded end must not call drop_scheduled");
+        assert_eq!(world.protect_calls, 0, "superseded end must not call protect");
+        assert!(world.scheduled, "package keeps its own scheduled work");
+    });
+
+    // handover::take_over superseded path.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        world.recovery_enabled = false;
+        world.installed = Some(Code::Package);
+        world.running = None;
+        world.start();
+        world.scheduled = true;
+        world.protected = false;
+        world.drop_scheduled_calls = 0;
+        world.protect_calls = 0;
+        world.drop_scheduled_fail_until_ms = u64::MAX;
+        world.protect_fail_until_ms = u64::MAX;
+    });
+    pc.settle();
+    assert_eq!(outcome(&pc), said("Failed", "superseded"));
+    pc.change(|world| {
+        assert_eq!(world.drop_scheduled_calls, 0, "superseded take_over must not call drop_scheduled");
+        assert_eq!(world.protect_calls, 0, "superseded take_over must not call protect");
+        assert!(world.scheduled, "package keeps its own scheduled work");
+    });
+}
+
+#[test]
+fn pr_151_up_18_unknown_or_starting_service_does_not_commit_until_running() {
+    for unknown in [true, false] {
+        let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+        pc.hand_over().expect("handed over");
+        until(&mut pc, TransactionState::Probation);
+        let began_ms = pc.change(|world| {
+            let now = world.now_ms;
+            if unknown {
+                world.agent_unknown_window = Some((now + 25 * SECOND, now + 40 * SECOND));
+            } else {
+                world.agent_starting_window = Some((now + 25 * SECOND, now + 40 * SECOND));
+            }
+            now
+        });
+        run_for(&mut pc, 35 * SECOND);
+        assert_eq!(
+            pc.transaction_state(),
+            Some(TransactionState::Probation),
+            "unknown={unknown}: must not write Committed at 30 s without positive Running"
+        );
+        assert_eq!(pc.record().last_transaction(), None, "unknown={unknown}: not installed at 35 s");
+        pc.settle();
+        assert!(pc.change(|world| world.now_ms) >= began_ms + 40 * SECOND, "unknown={unknown}: waited for Running");
+        assert_eq!(outcome(&pc), said("Installed", ""), "unknown={unknown}");
+        pc.assert_sound(&format!("unknown={unknown}: committed once Running"));
+    }
+}
+
+#[test]
+fn pr_151_up_18_sustained_unknown_past_deadline_rolls_back_timeout_ack() {
+    let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        let now = world.now_ms;
+        // Covers the 30 s commit point through the single 90 s probation deadline, then clears for rollback end.
+        world.agent_unknown_window = Some((now + 25 * SECOND, now + HEALTH_DEADLINE_MS + 5 * SECOND));
+    });
+    run_for(&mut pc, 35 * SECOND);
+    assert_eq!(pc.transaction_state(), Some(TransactionState::Probation), "must not commit at 30 s while Unknown");
+    pc.settle();
+    assert_eq!(outcome(&pc), said("RolledBack", "timeout_ack"));
+    assert_eq!(pc.record().barred(), Some(NEW), "rolled back version is barred");
+    pc.assert_sound("sustained Unknown rolled back at deadline");
+}
+
+#[test]
+fn pr_151_up_18_stopping_candidate_at_commit_gate_never_commits() {
+    let mut pc = Pc::new(Candidate::HealthyButDeaf);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        let now = world.now_ms;
+        world.events.push((now + 29 * SECOND, |world| {
+            if let Some(running) = &mut world.running {
+                running.stopping = true;
+            }
+        }));
+        world.events.push((now + 35 * SECOND, |world| {
+            world.running = None;
+            world.again_ms = None;
+        }));
+    });
+    run_for(&mut pc, 33 * SECOND);
+    assert_eq!(pc.transaction_state(), Some(TransactionState::Probation), "must not commit at 30 s while Stopping");
+    pc.settle();
+    assert_eq!(outcome(&pc), said("RolledBack", "exited"));
+    assert_eq!(pc.record().barred(), Some(NEW));
+    pc.assert_sound("stopping candidate rolled back on exit");
+}
+
+#[test]
+fn pr_151_up_18_candidate_exit_while_unknown_rolls_back_immediately() {
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    let began_ms = pc.change(|world| {
+        let now = world.now_ms;
+        world.agent_unknown_window = Some((now + 5 * SECOND, now + 20 * SECOND));
+        world.events.push((now + 10 * SECOND, |world| {
+            world.running = None;
+            world.again_ms = None;
+        }));
+        now
+    });
+    pc.settle();
+    assert_eq!(outcome(&pc), said("RolledBack", "exited"));
+    let took_ms = pc.change(|world| world.now_ms) - began_ms;
+    assert!(took_ms < HEALTH_DEADLINE_MS, "exited while Unknown must not wait until 90 s deadline ({took_ms} ms)");
+    pc.assert_sound("exited while Unknown");
+}
+
+#[test]
+fn pr_151_up_18_late_ack_waits_for_30s_only_with_positive_running() {
+    for unknown_at_30s in [false, true] {
+        let mut pc = Pc::new(Candidate::NeverConnects);
+        pc.hand_over().expect("handed over");
+        until(&mut pc, TransactionState::Probation);
+        let mut tx = Transaction::read(&pc.updates.files).expect("readable").expect("transaction");
+        let began_ms = tx.began_ms.expect("began_ms");
+        let (process, _) = tx.started.expect("started");
+        // Candidate process was seen at began_ms + 75 s, so 30 s of run completes at began_ms + 105 s (past 90 s).
+        tx.started = Some((process, began_ms + 75 * SECOND));
+        tx.write(&pc.updates.files, &pc.rng).expect("written");
+        // Heartbeat acknowledged in time at began_ms + 88 s (< began_ms + 90 s).
+        HealthMark { id: id(), process, stage: Stage::Acknowledged, at_ms: began_ms + 88 * SECOND }
+            .write(&pc.updates.files, &pc.rng)
+            .expect("written");
+        if unknown_at_30s {
+            pc.change(|world| {
+                world.agent_unknown_window = Some((began_ms + 100 * SECOND, began_ms + 110 * SECOND));
+            });
+        }
+        pc.settle();
+        if unknown_at_30s {
+            assert_eq!(outcome(&pc), said("RolledBack", "timeout_ack"), "Unknown at 30 s past deadline rolls back");
+            assert_eq!(pc.record().barred(), Some(NEW));
+        } else {
+            assert_eq!(outcome(&pc), said("Installed", ""), "Running at 30 s past deadline commits");
+            assert!(pc.change(|world| world.now_ms) >= began_ms + 105 * SECOND);
+        }
+        pc.assert_sound(&format!("late ack unknown_at_30s={unknown_at_30s}"));
+    }
+}
+
+#[test]
+fn up_3_up_12_up_24_say_lost_failure_keeps_recovery_open_until_unreadable_record_is_durable() {
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.state.files.remove_file(UPDATE_RECORD_PATH).expect("removed");
+    pc.updates.files.remove_file(TRANSACTION_FILE).expect("removed");
+    pc.state.files.set_quota_bytes(Some(0));
+
+    run_for(&mut pc, 60 * SECOND);
+    pc.change(|world| {
+        assert_eq!(world.installed, Some(Code::Old), "predecessor restored despite full state storage");
+        assert_eq!(world.running.map(|running| running.code), Some(Code::Old), "predecessor runs");
+        assert!(world.registered.is_some(), "recovery must not deregister when say_lost fails");
+    });
+    assert_ne!(phase_of(&pc, hash_of(Code::Old)), Phase::NoUpdate, "update stays open while say_lost fails");
+
+    // Even across a reboot while storage remains full, recovery stays open rather than resetting update-trust.cache.
+    pc.boot();
+    run_for(&mut pc, 30 * SECOND);
+    assert!(pc.change(|world| world.registered.is_some()), "stays registered across reboot while state is full");
+    assert_ne!(phase_of(&pc, hash_of(Code::Old)), Phase::NoUpdate, "still open across reboot while state is full");
+
+    // Once storage recovers, say_lost writes the unreadable marker and recovery completes.
+    pc.state.files.set_quota_bytes(None);
+    pc.settle();
+    assert!(read_record(&pc.state.files).is_err(), "unreadable record is durably on disk");
+    assert_eq!(Kept::read(&pc.state.files), Kept::Unreadable, "next open refuses updates instead of fresh default");
+    pc.change(|world| {
+        assert_eq!(world.running.map(|running| running.code), Some(Code::Old));
+        assert!(world.registered.is_none());
+    });
+    assert_eq!(pc.updates.files.all_paths(), Vec::<String>::new());
+}
+
+#[test]
+fn up_3_up_12_up_24_take_over_say_lost_failure_keeps_registration_and_transaction_until_durable() {
+    for corrupt_tx in [true, false] {
+        let mut pc = Pc::new(Candidate::NeverConnects);
+        pc.hand_over().expect("handed over");
+        until(&mut pc, TransactionState::Probation);
+        pc.state.files.remove_file(UPDATE_RECORD_PATH).expect("removed");
+        if corrupt_tx {
+            assert!(pc.updates.files.corrupt_byte(TRANSACTION_FILE, 50));
+        } else {
+            pc.updates.files.remove_file(TRANSACTION_FILE).expect("removed");
+        }
+        pc.state.files.set_quota_bytes(Some(0));
+        let running = pc.change(|world| {
+            world.recovery_enabled = false;
+            world.running.expect("candidate runs")
+        });
+        let own = hash_of(running.code);
+        for _ in 0..65 {
+            pc.let_pass(10 * SECOND);
+            tend(&mut pc, own, running.since_ms);
+        }
+        assert!(pc.change(|world| world.registered.is_some()), "corrupt_tx={corrupt_tx}: registration kept");
+        if corrupt_tx {
+            assert!(
+                pc.updates.files.raw_file(TRANSACTION_FILE).is_some(),
+                "corrupt transaction file stays until say_lost succeeds"
+            );
+        }
+        assert_ne!(phase_of(&pc, own), Phase::NoUpdate, "corrupt_tx={corrupt_tx}: update stays open");
+
+        pc.state.files.set_quota_bytes(None);
+        pc.settle();
+        assert!(read_record(&pc.state.files).is_err(), "corrupt_tx={corrupt_tx}: record unreadable");
+        assert_eq!(Kept::read(&pc.state.files), Kept::Unreadable, "corrupt_tx={corrupt_tx}: kept unreadable");
+        assert!(pc.change(|world| world.registered.is_none()), "corrupt_tx={corrupt_tx}: deregistered once durable");
+        assert_eq!(pc.updates.files.all_paths(), Vec::<String>::new(), "corrupt_tx={corrupt_tx}: leftovers cleaned");
+    }
+}
+
+#[test]
+fn up_3_up_24_already_corrupt_update_record_allows_completion_when_disk_is_full() {
+    // Recovery::end path: corrupt update-trust.cache already exists on disk while state storage is full.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    assert!(pc.state.files.corrupt_byte(UPDATE_RECORD_PATH, 50));
+    pc.updates.files.remove_file(TRANSACTION_FILE).expect("removed");
+    pc.state.files.set_quota_bytes(Some(0));
+    pc.settle();
+    assert_eq!(Kept::read(&pc.state.files), Kept::Unreadable);
+    assert!(pc.change(|world| world.registered.is_none()));
+    assert_eq!(pc.updates.files.all_paths(), Vec::<String>::new());
+
+    // handover::take_over path: corrupt update-trust.cache already exists on disk while state storage is full.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    assert!(pc.state.files.corrupt_byte(UPDATE_RECORD_PATH, 50));
+    pc.updates.files.remove_file(TRANSACTION_FILE).expect("removed");
+    pc.state.files.set_quota_bytes(Some(0));
+    pc.change(|world| world.recovery_enabled = false);
+    pc.settle();
+    assert_eq!(Kept::read(&pc.state.files), Kept::Unreadable);
+    assert!(pc.change(|world| world.registered.is_none()));
+    assert_eq!(pc.updates.files.all_paths(), Vec::<String>::new());
 }

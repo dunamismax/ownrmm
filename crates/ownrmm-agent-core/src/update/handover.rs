@@ -252,7 +252,14 @@ pub fn tend(place: &mut dyn Place, own: Sha256Hex, running_since_ms: u64) {
     }
     if let Some(order) = seen.order {
         take_over(place, &order, own);
-    } else if place.end_recovery() && place.deregister() {
+    } else if place.end_recovery()
+        && match ledger(place, None) {
+            Ledger::Record(_) => true,
+            Ledger::Later => false,
+            Ledger::Lost => say_lost(place),
+        }
+        && place.deregister()
+    {
         // Nothing says which update this was, so there is nothing to go back by.
         let _ = place.updates().remove_file(TRANSACTION_FILE);
     }
@@ -273,7 +280,13 @@ fn take_over(place: &mut dyn Place, order: &Order, own: Sha256Hex) -> bool {
         Ledger::Record(kept) => kept,
         Ledger::Later => return false,
         Ledger::Lost => {
-            say_lost(place);
+            let superseded = own != order.predecessor && own != order.candidate;
+            if !superseded && (!place.drop_scheduled() || !place.protect()) {
+                return false;
+            }
+            if !say_lost(place) {
+                return false;
+            }
             return place.deregister() && gone(place.updates().remove_file(TRANSACTION_FILE));
         }
     };
@@ -321,9 +334,8 @@ fn take_over(place: &mut dyn Place, order: &Order, own: Sha256Hex) -> bool {
             Outcome::InstalledWithoutPredecessor
         }
     };
-    if outcome != Outcome::Failed(UpdateFailure::Superseded) {
-        place.drop_scheduled();
-        place.protect();
+    if outcome != Outcome::Failed(UpdateFailure::Superseded) && (!place.drop_scheduled() || !place.protect()) {
+        return false;
     }
     kept.end(&order.transaction, order.version, outcome);
     if !save(place, &kept) {

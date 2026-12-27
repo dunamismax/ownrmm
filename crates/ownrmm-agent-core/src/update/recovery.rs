@@ -251,6 +251,8 @@ enum Seen {
 enum Moved {
     Yes,
     No,
+    /// Scheduled work could not be dropped before a candidate swap (`UP-15`).
+    NotPrepared,
     /// A package of ours is at work. Nothing was moved.
     GivesWay,
 }
@@ -334,10 +336,16 @@ pub(super) fn save(place: &dyn Place, record: &UpdateRecord) -> bool {
 }
 
 /// Leaves a record that cannot be read where there is none, so that the agent refuses every update and does not begin afresh as
-/// if it had retired and barred nothing.
-pub(super) fn say_lost(place: &dyn Place) {
-    if matches!(read_record(place.state()), Ok(None)) {
-        let _ = with_spare(place.updates(), || write_atomic(place.state(), UPDATE_RECORD_PATH, b"lost", place.rng()));
+/// if it had retired and barred nothing. Answers whether an unreadable record is durably on disk.
+pub(super) fn say_lost(place: &dyn Place) -> bool {
+    match read_record(place.state()) {
+        Ok(None) => {
+            with_spare(place.updates(), || write_atomic(place.state(), UPDATE_RECORD_PATH, b"lost", place.rng()))
+                .is_ok()
+        }
+        Err(StoreError::Storage(StorageError::TooLarge)) => true,
+        Err(StoreError::Storage(_)) | Ok(Some(_)) => false,
+        Err(_) => true,
     }
 }
 
@@ -797,7 +805,15 @@ impl<'a> Recovery<'a> {
             if !matches!(self.place.agent(), AgentService::There { doing: Doing::Stopped, .. } | AgentService::Gone) {
                 self.stop(PAUSE_MS)?;
             }
-            self.place.drop_scheduled();
+            // Before swapping the candidate in, pending scheduled work must be dropped (`UP-15`).
+            // On rollback (`File::Second`), proceed promptly and enforce final cleanup in `end`.
+            if !self.place.drop_scheduled() && from == File::Candidate {
+                if self.place.awake_ms() >= until {
+                    return Ok(Moved::NotPrepared);
+                }
+                self.nap(1_000)?;
+                continue;
+            }
             match self.place.exchange(from) {
                 Ok(()) => {
                     self.stopped = false;
@@ -853,6 +869,9 @@ impl<'a> Recovery<'a> {
         }
         match self.program_in_place()? {
             Program::Candidate => {}
+            Program::Predecessor if moved == Moved::NotPrepared => {
+                return self.end(Outcome::Failed(UpdateFailure::NotPrepared));
+            }
             Program::Predecessor if moved == Moved::No => return self.end(Outcome::Failed(UpdateFailure::SwapDenied)),
             _ => return self.put_back(Outcome::Failed(UpdateFailure::Interrupted)),
         }
@@ -900,7 +919,8 @@ impl<'a> Recovery<'a> {
         let deadline_ms = began_ms.saturating_add(HEALTH_DEADLINE_MS);
         loop {
             self.nap(0)?;
-            let is_there = match self.place.agent() {
+            let agent = self.place.agent();
+            let is_there = match agent {
                 AgentService::There { process: now, .. } => now == Some(process),
                 AgentService::Gone => return Ok(Next::Look),
                 AgentService::Unknown => true,
@@ -913,18 +933,22 @@ impl<'a> Recovery<'a> {
                 }
                 return self.put_back(exited);
             }
+            let is_running = matches!(
+                agent,
+                AgentService::There { doing: Doing::Running, process: Some(now), .. } if now == process
+            );
             let mark = health(self.place, self.order, process);
             let now_ms = self.place.awake_ms();
             if in_time(mark.as_ref(), began_ms) {
                 if now_ms.saturating_sub(seen_ms) >= HEALTHY_RUN_MS {
                     match program(self.place, self.order) {
-                        Some(Program::Candidate) => {
+                        Some(Program::Candidate) if is_running => {
                             if self.enter(TransactionState::Committed, |_| {}) {
                                 return self.end(Outcome::Installed);
                             }
                         }
+                        Some(Program::Candidate) | None => {}
                         Some(_) => return Ok(Next::Look),
-                        None => {}
                     }
                     if now_ms >= deadline_ms {
                         return self.put_back(Outcome::RolledBack(RollbackReason::TimeoutAck));
@@ -1018,12 +1042,9 @@ impl<'a> Recovery<'a> {
         let is_new = matches!(outcome, Outcome::Installed | Outcome::InstalledWithoutPredecessor);
         let superseded = outcome == Outcome::Failed(UpdateFailure::Superseded);
         let is_untouched = self.is_untouched();
-        if !superseded {
-            self.place.drop_scheduled();
+        if !superseded && !is_new && !self.stopped && !is_untouched {
             // A file can be exchanged while the program that was there still runs.
-            if !is_new && !self.stopped && !is_untouched {
-                self.stop(STOP_CANDIDATE_MS)?;
-            }
+            self.stop(STOP_CANDIDATE_MS)?;
         }
         match self.see_it_run()? {
             Seen::Runs | Seen::Disabled => {}
@@ -1038,40 +1059,56 @@ impl<'a> Recovery<'a> {
                 return Ok(Next::Look);
             }
         }
-        while self.place.installer_at_work() && self.waited_ms < INSTALLER_WAIT_MS {
-            self.wait_for_installer()?;
-        }
-        if self.place.agent() == AgentService::Gone || !(is_untouched || self.fits(outcome)) {
-            // Something was exchanged meanwhile.
-            self.nap(LOOK_MS)?;
-            return Ok(Next::Look);
-        }
-        if !superseded {
-            // From here on users may read it again.
-            let until = self.place.awake_ms().saturating_add(PATIENCE_MS);
-            while !self.place.protect() && self.place.awake_ms() < until {
-                self.nap(1_000)?;
-            }
-        }
+        let mut dropped = superseded;
+        let mut protected = superseded;
+        let cleanup_began_ms = self.place.awake_ms();
         loop {
-            let copy = self.record.as_ref().map(|record| &record.record);
-            match ledger(self.place, copy) {
-                Ledger::Record(mut record) => {
-                    record.end(&self.order.transaction, self.order.version, outcome);
-                    if save(self.place, &record) {
-                        break;
+            while self.place.installer_at_work() && self.waited_ms < INSTALLER_WAIT_MS {
+                self.wait_for_installer()?;
+                if !superseded {
+                    dropped = false;
+                    protected = false;
+                }
+            }
+            if self.place.agent() == AgentService::Gone || !(is_untouched || self.fits(outcome)) {
+                // Something was exchanged meanwhile.
+                self.nap(LOOK_MS)?;
+                return Ok(Next::Look);
+            }
+            if !dropped {
+                dropped = self.place.drop_scheduled();
+            }
+            if !protected {
+                // From here on users may read it again (`UP-24`, `PK-12`).
+                protected = self.place.protect();
+            }
+            if dropped && protected {
+                let copy = self.record.as_ref().map(|record| &record.record);
+                match ledger(self.place, copy) {
+                    Ledger::Record(mut record) => {
+                        record.end(&self.order.transaction, self.order.version, outcome);
+                        if save(self.place, &record) {
+                            break;
+                        }
+                    }
+                    Ledger::Later => {}
+                    Ledger::Lost => {
+                        // Nobody can write an outcome. The agent refuses every update until an administrator begins a new record.
+                        if say_lost(self.place) {
+                            self.leave()?;
+                            let _ = self.place.updates().remove_file(TRANSACTION_FILE);
+                            return Ok(Next::Over);
+                        }
                     }
                 }
-                Ledger::Later => {}
-                Ledger::Lost => {
-                    // Nobody can write an outcome. The agent refuses every update until an administrator begins a new record.
-                    say_lost(self.place);
-                    self.leave()?;
-                    let _ = self.place.updates().remove_file(TRANSACTION_FILE);
-                    return Ok(Next::Over);
-                }
             }
-            self.nap(PAUSE_MS)?;
+            let wait_ms =
+                if (dropped && protected) || self.place.awake_ms().saturating_sub(cleanup_began_ms) >= PATIENCE_MS {
+                    PAUSE_MS
+                } else {
+                    1_000
+                };
+            self.nap(wait_ms)?;
         }
         (self.bar_due, self.unwritten) = (false, false);
         self.leave()
