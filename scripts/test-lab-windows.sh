@@ -51,6 +51,7 @@ reach_stub() {
 reach_stub reset host 'Example VM' 'Clean checkpoint' guest
 reach_stub push guest "$tmp/test.exe" 'C:/temp/test.exe'
 reach_stub check-clean guest
+reach_stub fetch --run 42 --out "$tmp/reach-fetch"
 
 # The wait. This stub knows the look at the VM by the installer's mutex in it,
 # and answers each look with the next line of a plan; the last line repeats.
@@ -259,4 +260,236 @@ if [[ "$(cat "$LAB_TRACE")" != $'other\nother\nother' ]]; then
   echo "FAIL: --no-wait looked at the VM, or skipped a step" >&2
   exit 1
 fi
-echo "Lab argument and wait checks passed."
+
+# Fetch staging, sentinel preservation, and exact reporting.
+cat > "$tmp/gh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "$*" >> "$LAB_TRACE"
+dir=""
+args=("$@")
+i=0
+while (( i < ${#args[@]} )); do
+  if [[ "${args[$i]}" == "--dir" ]]; then
+    dir="${args[$((i + 1))]}"
+    break
+  fi
+  i=$((i + 1))
+done
+case "${LAB_GH_MODE:-fail}" in
+  fail)
+    [[ -z "$dir" ]] || printf 'partial-bytes' > "$dir/partial.exe"
+    exit 12
+    ;;
+  empty)
+    exit 0
+    ;;
+  subdir-only)
+    mkdir -p "$dir/nested"
+    printf 'nested-only' > "$dir/nested/file.txt"
+    exit 0
+    ;;
+  missing-exe)
+    printf 'unrelated-download' > "$dir/other.bin"
+    exit 0
+    ;;
+  default-ok)
+    printf 'fresh-agent' > "$dir/ownrmm-agent.exe"
+    exit 0
+    ;;
+  msi-ok)
+    printf 'new-msi-bytes' > "$dir/ownrmm-agent-x64.msi"
+    printf 'new-install-ps1' > "$dir/install-agent.ps1"
+    exit 0
+    ;;
+  stall)
+    echo "$$" > "$LAB_GH_PID_FILE"
+    [[ -z "$dir" ]] || printf 'in-flight' > "$dir/in-flight.exe"
+    exec sleep 7
+    ;;
+  *)
+    echo "unexpected LAB_GH_MODE=${LAB_GH_MODE:-}" >&2
+    exit 99
+    ;;
+esac
+STUB
+chmod +x "$tmp/gh"
+
+assert_file_content() {
+  local path="$1" expected="$2" label="$3"
+  if [[ ! -f "$path" ]]; then
+    echo "FAIL: missing file $path ($label)" >&2
+    exit 1
+  fi
+  local actual
+  actual="$(cat "$path")"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "FAIL: unexpected content in $path ($label): got '$actual', want '$expected'" >&2
+    exit 1
+  fi
+}
+
+assert_no_fetch_staging() {
+  local dir="$1" label="$2" leftover
+  leftover="$(find "$dir" -maxdepth 1 -name '.fetch.*' -print)"
+  if [[ -n "$leftover" ]]; then
+    echo "FAIL: lingering .fetch.* staging directory after ${label}: ${leftover}" >&2
+    exit 1
+  fi
+}
+
+test_sha256() {
+  local file="$1"
+  if command -v shasum > /dev/null 2>&1; then
+    shasum -a 256 "$file" | awk '{print $1}'
+  else
+    sha256sum "$file" | awk '{print $1}'
+  fi
+}
+
+: > "$LAB_TRACE"
+./scripts/lab-windows.sh fetch --help > /dev/null
+[[ ! -s "$LAB_TRACE" ]] || { echo "FAIL: fetch --help invoked gh" >&2; exit 1; }
+
+fetch_out="$tmp/fetch-out"
+default_dest="$fetch_out/run-42"
+mkdir -p "$default_dest"
+printf 'prior-agent' > "$default_dest/ownrmm-agent.exe"
+printf 'other-exe'   > "$default_dest/other.exe"
+printf 'extra-msi'   > "$default_dest/extra.msi"
+printf 'notes-ps1'   > "$default_dest/notes.ps1"
+printf 'tool-cs'     > "$default_dest/tool.cs"
+printf 'keep-me'     > "$default_dest/readme.txt"
+
+assert_default_sentinels_intact() {
+  local label="$1" expected_agent="$2"
+  assert_file_content "$default_dest/ownrmm-agent.exe" "$expected_agent" "$label"
+  assert_file_content "$default_dest/other.exe"        'other-exe'       "$label"
+  assert_file_content "$default_dest/extra.msi"        'extra-msi'       "$label"
+  assert_file_content "$default_dest/notes.ps1"        'notes-ps1'       "$label"
+  assert_file_content "$default_dest/tool.cs"          'tool-cs'         "$label"
+  assert_file_content "$default_dest/readme.txt"       'keep-me'         "$label"
+  assert_no_fetch_staging "$default_dest" "$label"
+}
+
+# 1. Failed gh download preserves existing matching and unrelated sentinels and leaves no staging dir.
+rc=0
+LAB_GH_MODE=fail ./scripts/lab-windows.sh fetch --run 42 --out "$fetch_out" > "$tmp/out" 2>&1 || rc=$?
+if [[ $rc != 12 ]]; then
+  echo "FAIL: expected exit 12 on failed gh download, got $rc" >&2
+  cat "$tmp/out" >&2
+  exit 1
+fi
+[[ ! -e "$default_dest/partial.exe" ]] || { echo "FAIL: partial file leaked into dest on failed fetch" >&2; exit 1; }
+assert_default_sentinels_intact "failed gh download" "prior-agent"
+
+# 2. Empty and invalid default-artifact downloads preserve sentinels and leave no staging dir.
+for mode in empty missing-exe; do
+  rc=0
+  LAB_GH_MODE="$mode" ./scripts/lab-windows.sh fetch --run 42 --out "$fetch_out" > "$tmp/out" 2>&1 || rc=$?
+  if [[ $rc != 1 ]] || ! grep -qF 'expected executable not found' "$tmp/out"; then
+    echo "FAIL: expected exit 1 and missing-executable error for mode=$mode, got $rc" >&2
+    cat "$tmp/out" >&2
+    exit 1
+  fi
+  [[ ! -e "$default_dest/other.bin" ]] || { echo "FAIL: unvalidated file leaked into dest ($mode)" >&2; exit 1; }
+  assert_default_sentinels_intact "invalid default download ($mode)" "prior-agent"
+done
+
+# 3. Successful default-artifact download replaces only fetched file and reports only it.
+rc=0
+LAB_GH_MODE=default-ok ./scripts/lab-windows.sh fetch --run 42 --out "$fetch_out" > "$tmp/out" 2>&1 || rc=$?
+if [[ $rc != 0 ]]; then
+  echo "FAIL: expected exit 0 on default-ok fetch, got $rc" >&2
+  cat "$tmp/out" >&2
+  exit 1
+fi
+assert_default_sentinels_intact "default-ok fetch" "fresh-agent"
+agent_sha="$(test_sha256 "$default_dest/ownrmm-agent.exe")"
+grep -qxF 'run_id=42' "$tmp/out" || { echo "FAIL: missing run_id in fetch output" >&2; cat "$tmp/out" >&2; exit 1; }
+grep -qxF 'artifact=ownrmm-agent-x86_64-pc-windows-msvc-windows-latest' "$tmp/out" || { echo "FAIL: missing artifact in fetch output" >&2; cat "$tmp/out" >&2; exit 1; }
+grep -qxF "path=${default_dest}/ownrmm-agent.exe" "$tmp/out" || { echo "FAIL: missing fetched agent path in output" >&2; cat "$tmp/out" >&2; exit 1; }
+grep -qxF 'size_bytes=11' "$tmp/out" || { echo "FAIL: wrong size_bytes in default-ok output" >&2; cat "$tmp/out" >&2; exit 1; }
+grep -qxF "sha256=${agent_sha}" "$tmp/out" || { echo "FAIL: wrong sha256 in default-ok output" >&2; cat "$tmp/out" >&2; exit 1; }
+[[ "$(grep -c '^path=' "$tmp/out")" -eq 1 ]] || { echo "FAIL: expected exactly 1 path= line in default-ok output" >&2; cat "$tmp/out" >&2; exit 1; }
+for sentinel in other.exe extra.msi notes.ps1 tool.cs readme.txt; do
+  if grep -qF "$sentinel" "$tmp/out"; then
+    echo "FAIL: unrelated sentinel $sentinel reported in default-ok fetch output" >&2
+    cat "$tmp/out" >&2
+    exit 1
+  fi
+done
+
+# 4. Named --artifact empty/subdir-only download preserves sentinels and fails cleanly.
+msi_artifact="ownrmm-agent-msi-x86_64-pc-windows-msvc"
+msi_dest="$fetch_out/run-42/$msi_artifact"
+mkdir -p "$msi_dest"
+printf 'old-msi'        > "$msi_dest/ownrmm-agent-x64.msi"
+printf 'local-script'   > "$msi_dest/local.ps1"
+printf 'keep-unrelated' > "$msi_dest/unrelated.txt"
+
+for mode in empty subdir-only; do
+  rc=0
+  LAB_GH_MODE="$mode" ./scripts/lab-windows.sh fetch --run 42 --out "$fetch_out" --artifact "$msi_artifact" > "$tmp/out" 2>&1 || rc=$?
+  if [[ $rc != 1 ]] || ! grep -qF "the artifact holds no file: ${msi_artifact}" "$tmp/out"; then
+    echo "FAIL: expected exit 1 and no-file error for named artifact ($mode), got $rc" >&2
+    cat "$tmp/out" >&2
+    exit 1
+  fi
+  assert_file_content "$msi_dest/ownrmm-agent-x64.msi" 'old-msi'        "named empty ($mode)"
+  assert_file_content "$msi_dest/local.ps1"            'local-script'   "named empty ($mode)"
+  assert_file_content "$msi_dest/unrelated.txt"        'keep-unrelated' "named empty ($mode)"
+  assert_no_fetch_staging "$msi_dest" "named empty ($mode)"
+done
+
+# 5. Successful named --artifact bundle replaces matching file, keeps sentinels, reports only fetched files.
+rc=0
+LAB_GH_MODE=msi-ok ./scripts/lab-windows.sh fetch --run 42 --out "$fetch_out" --artifact "$msi_artifact" > "$tmp/out" 2>&1 || rc=$?
+if [[ $rc != 0 ]]; then
+  echo "FAIL: expected exit 0 on msi-ok fetch, got $rc" >&2
+  cat "$tmp/out" >&2
+  exit 1
+fi
+assert_file_content "$msi_dest/ownrmm-agent-x64.msi" 'new-msi-bytes'   "msi-ok"
+assert_file_content "$msi_dest/install-agent.ps1"    'new-install-ps1' "msi-ok"
+assert_file_content "$msi_dest/local.ps1"            'local-script'    "msi-ok"
+assert_file_content "$msi_dest/unrelated.txt"        'keep-unrelated'  "msi-ok"
+assert_no_fetch_staging "$msi_dest" "msi-ok"
+msi_sha="$(test_sha256 "$msi_dest/ownrmm-agent-x64.msi")"
+ps1_sha="$(test_sha256 "$msi_dest/install-agent.ps1")"
+grep -qxF "artifact=${msi_artifact}" "$tmp/out" || { echo "FAIL: missing artifact name in msi-ok output" >&2; cat "$tmp/out" >&2; exit 1; }
+grep -qxF "path=${msi_dest}/ownrmm-agent-x64.msi" "$tmp/out" || { echo "FAIL: missing msi path in output" >&2; cat "$tmp/out" >&2; exit 1; }
+grep -qxF "sha256=${msi_sha}" "$tmp/out" || { echo "FAIL: missing msi sha256 in output" >&2; cat "$tmp/out" >&2; exit 1; }
+grep -qxF "path=${msi_dest}/install-agent.ps1" "$tmp/out" || { echo "FAIL: missing ps1 path in output" >&2; cat "$tmp/out" >&2; exit 1; }
+grep -qxF "sha256=${ps1_sha}" "$tmp/out" || { echo "FAIL: missing ps1 sha256 in output" >&2; cat "$tmp/out" >&2; exit 1; }
+[[ "$(grep -c '^path=' "$tmp/out")" -eq 2 ]] || { echo "FAIL: expected exactly 2 path= lines in msi-ok output" >&2; cat "$tmp/out" >&2; exit 1; }
+for sentinel in local.ps1 unrelated.txt; do
+  if grep -qF "$sentinel" "$tmp/out"; then
+    echo "FAIL: unrelated sentinel $sentinel reported in msi-ok fetch output" >&2
+    cat "$tmp/out" >&2
+    exit 1
+  fi
+done
+
+# 6. Interrupting fetch stops gh, preserves sentinels, and removes the staging directory.
+export LAB_GH_PID_FILE="$tmp/gh.pid"
+: > "$LAB_GH_PID_FILE"
+LAB_GH_MODE=stall ./scripts/lab-windows.sh fetch --run 42 --out "$fetch_out" > "$tmp/out" 2>&1 &
+fetch_pid=$!
+tries=0
+while [[ ! -s "$LAB_GH_PID_FILE" ]] && (( tries < 100 )); do
+  LC_NUMERIC=C sleep 0.05
+  tries=$((tries + 1))
+done
+[[ -s "$LAB_GH_PID_FILE" ]] || { kill -KILL "$fetch_pid" 2>/dev/null || true; echo "FAIL: stalled gh stub did not start" >&2; exit 1; }
+kill -TERM "$fetch_pid" 2>/dev/null || true
+rc=0
+wait "$fetch_pid" || rc=$?
+if [[ $rc -eq 0 ]] || kill -0 "$(cat "$LAB_GH_PID_FILE")" 2>/dev/null; then
+  echo "FAIL: interrupted fetch left gh running or exited 0 (rc=$rc)" >&2
+  exit 1
+fi
+[[ ! -e "$default_dest/in-flight.exe" ]] || { echo "FAIL: in-flight file leaked into dest on signal" >&2; exit 1; }
+assert_default_sentinels_intact "interrupted fetch" "fresh-agent"
+
+echo "Lab argument, fetch and wait checks passed."

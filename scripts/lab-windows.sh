@@ -190,6 +190,41 @@ PS1
     "powershell.exe -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand $encoded"
 )
 
+FETCH_STAGING=""
+FETCH_CHILD_PID=""
+
+fetch_stop_child() {
+  local pid="${FETCH_CHILD_PID:-}" tries=0
+  [[ -n "$pid" ]] || return 0
+  if kill -0 "$pid" 2> /dev/null; then
+    kill -TERM "$pid" 2> /dev/null || true
+    while (( tries < 5 )) && kill -0 "$pid" 2> /dev/null; do
+      LC_NUMERIC=C sleep 0.1
+      tries=$((tries + 1))
+    done
+    if kill -0 "$pid" 2> /dev/null; then
+      kill -KILL "$pid" 2> /dev/null || true
+    fi
+  fi
+  wait "$pid" 2> /dev/null || true
+  FETCH_CHILD_PID=""
+}
+
+fetch_cleanup() {
+  fetch_stop_child
+  if [[ -n "${FETCH_STAGING:-}" ]]; then
+    rm -rf -- "$FETCH_STAGING"
+    FETCH_STAGING=""
+  fi
+}
+
+fetch_on_signal() {
+  local code="$1"
+  trap - EXIT INT TERM HUP
+  fetch_cleanup
+  exit "$code"
+}
+
 cmd_fetch() {
   require_cmd gh
 
@@ -245,23 +280,56 @@ cmd_fetch() {
   local dest="$out_dir/run-${run_id}"
   # Another artifact than the agent's program has several files, and gets a folder of its own.
   [[ "$artifact" == "$DEFAULT_ARTIFACT" ]] || dest="$dest/$artifact"
-  mkdir -p "$dest"
-  rm -f "$dest"/*.exe "$dest"/*.msi "$dest"/*.ps1 "$dest"/*.cs
+  mkdir -p -- "$dest"
+
+  FETCH_CHILD_PID=""
+  FETCH_STAGING="$(mktemp -d "${dest%/}/.fetch.XXXXXX")"
+  trap 'fetch_cleanup' EXIT
+  trap 'fetch_on_signal 130' INT
+  trap 'fetch_on_signal 143' TERM
+  trap 'fetch_on_signal 129' HUP
 
   echo "Downloading '${artifact}' from CI run ${run_id} into ${dest}..."
-  gh run download "$run_id" --name "$artifact" --dir "$dest"
+  gh run download "$run_id" --name "$artifact" --dir "$FETCH_STAGING" &
+  FETCH_CHILD_PID=$!
+  local gh_rc=0
+  wait "$FETCH_CHILD_PID" || gh_rc=$?
+  FETCH_CHILD_PID=""
+  if (( gh_rc != 0 )); then
+    fetch_cleanup
+    trap - EXIT INT TERM HUP
+    return "$gh_rc"
+  fi
 
   if [[ "$artifact" == "$DEFAULT_ARTIFACT" ]]; then
-    [[ -f "$dest/ownrmm-agent.exe" ]] || die "expected executable not found after download: $dest/ownrmm-agent.exe"
+    [[ -f "$FETCH_STAGING/ownrmm-agent.exe" ]] || die "expected executable not found after download: $dest/ownrmm-agent.exe"
   fi
-  local file found_any=""
+
+  local staged base target file
+  local -a staged_files=()
+  for staged in "$FETCH_STAGING"/*; do
+    [[ -f "$staged" ]] || continue
+    staged_files+=("$staged")
+  done
+  if (( ${#staged_files[@]} == 0 )); then
+    die "the artifact holds no file: $artifact"
+  fi
+
+  local -a fetched_files=()
+  for staged in "${staged_files[@]}"; do
+    base="${staged##*/}"
+    target="$dest/$base"
+    mv -f -- "$staged" "$target"
+    fetched_files+=("$target")
+  done
+
+  fetch_cleanup
+  trap - EXIT INT TERM HUP
+
   printf 'run_id=%s\nartifact=%s\n' "$run_id" "$artifact"
-  for file in "$dest"/*; do
-    [[ -f "$file" ]] || continue
-    found_any=yes
+  for file in "${fetched_files[@]}"; do
     printf 'path=%s\nsize_bytes=%s\nsha256=%s\n' "$file" "$(file_size_bytes "$file")" "$(sha256_file "$file")"
   done
-  [[ -n "$found_any" ]] || die "the artifact holds no file: $artifact"
 }
 
 cmd_push() {

@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track S · Align MT-186 item 1 with Q-260 and prove unassigned unreadable policy replacement (`P3.2b2`).**
+
+- Updated `MT-186` item 1 in `docs/spec/multi-tenancy.md` (with its Q-87 second-reading note) so replacing an unreadable tenant `windows_update` policy with zero assignment rows requires no fresh step-up proof solely for unreadability, preserving the WU-126 exception and separate assigned, global, Defender and deletion rules.
+- Extended `crates/ownrmm-server/src/tests/update_policies.rs` against real PostgreSQL 18.7 (`C` locale) with a separate unassigned unreadable tenant policy replaced with enforcement (preview, stale-session `200` save with base versions, matching `policy.update` audit, and idempotent no-op repeat).
+- Added preview, refusal-audit and save-audit coverage for assigned unreadable replacements at empty tag, empty site and populated targets, independent global unreadable and mode/lock changes, readable edits with no effective change, and both enforcement directions with and without locks.
+- Existing server handlers already matched Q-260 with no handler changes needed; focused server tests and the full Rust workspace gate passed.
+
 **2026-12-27 · Track P · Align removal rules with Q-259, Q-261 and Q-263 (`P2.6f`, `P4.4b1`, `P4.5c2`, `P3.2d4`).**
 
 - Aligned `docs/spec/protocol.md` (frame table, PR-182, PR-184, PR-185), `docs/spec/installer.md` (PK-13, PK-19, PK-21, PK-22, PK-27, PK-28, section 7) and `docs/spec/self-update.md` (UP-3) with Q-259, Q-261 and Q-263, plus the Q-87 second-reading notes.
