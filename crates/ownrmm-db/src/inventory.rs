@@ -31,7 +31,7 @@ pub const SOFTWARE_SEARCH_PAGE: u32 = 100;
 
 /// Read-only snapshot of a device's tenant archive flag, revocation flag, and committed section state
 /// (`MT-109`). Used by the agent channel before allocating a multi-chunk buffer or opening a write
-/// transaction so exact duplicates and daily unchanged refreshes lock and write nothing (`P1.6f`).
+/// transaction. Only a verified daily services match can update monitoring on an exact hit (`P1.6f`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectionCheck {
     /// Whether the device's tenant is archived (MT-7, IN-9).
@@ -319,6 +319,78 @@ impl TenantTx {
             _ => return Err(Error::new(ErrorKind::Invalid, "stored inventory state is incomplete")),
         };
         Ok(Some(SectionCheck { tenant_archived: row.tenant_archived, device_revoked: row.device_revoked, stored }))
+    }
+
+    async fn active_services_site(&mut self, device: sqlx::types::Uuid) -> Result<Option<sqlx::types::Uuid>, Error> {
+        Ok(sqlx::query_scalar!(
+            "SELECT site_id FROM app.devices
+             WHERE tenant_id = $1 AND id = $2 AND revoked_at IS NULL AND agent_removed_at IS NULL",
+            self.tenant,
+            device,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?)
+    }
+
+    /// Lock the current site and existing services row for one daily watch (MT-109, MT-131.3).
+    /// The caller checks the tenant is active under its shared lock and compares the returned
+    /// snapshot with the frame before evaluating AL-11. No device lock or lease change.
+    ///
+    /// Returns `None` for a missing or inactive device. A live device without a services row
+    /// returns its site and `None`, which cannot supply evidence.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] for a missing guard or out-of-order lock, [`ErrorKind::Invalid`]
+    /// for inconsistent stored data, or a database error.
+    pub async fn lock_daily_services(
+        &mut self,
+        device_id: &Id,
+    ) -> Result<Option<(Id, Option<StoredInventorySnapshot>)>, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device = convert::uuid(device_id)?;
+        let Some(site) = self.active_services_site(device).await? else { return Ok(None) };
+        self.held.take(Place::Site, site, Hold::Exclusive)?;
+        sqlx::query_scalar!(
+            "SELECT id FROM app.sites WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
+            self.tenant,
+            site,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+
+        // Revocation and uninstall take this site before cleaning up monitors. Use a fresh
+        // statement snapshot in case either committed while we waited for it.
+        if self.active_services_site(device).await? != Some(site) {
+            return Ok(None);
+        }
+        self.held.take(Place::DeviceInventory, device, Hold::Exclusive)?;
+        let row = sqlx::query!(
+            r#"SELECT generation, section_sha256, payload::text AS "payload_json!",
+                      round(extract(epoch FROM collected_at) * 1000)::bigint AS "collected_ms!",
+                      time_source, round(extract(epoch FROM received_at) * 1000)::bigint AS "received_ms!"
+               FROM app.device_inventory_current
+               WHERE tenant_id = $1 AND device_id = $2 AND section = 'services'
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            device,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let snapshot = row
+            .map(|row| {
+                decode_snapshot(
+                    InventorySection::Services,
+                    row.generation,
+                    &row.section_sha256,
+                    &row.payload_json,
+                    row.collected_ms,
+                    &row.time_source,
+                    row.received_ms,
+                )
+            })
+            .transpose()?;
+        Ok(Some((convert::id(site), snapshot)))
     }
 
     /// Commits a verified completed inventory section under MT-109's strict lock order (`Tenant` shared at

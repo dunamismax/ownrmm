@@ -1,0 +1,80 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT state, last_event_seq, delivery_watermark_seq, observation_stale,\n                      (extract(epoch FROM notify_due_at) * 1000)::bigint AS \"notify_due_ms?\",\n                      (extract(epoch FROM observation_stale_at) * 1000)::bigint AS \"stale_ms?\"\n               FROM app.alerts\n               WHERE tenant_id = $1 AND id = $2 AND kind = 'service_state' AND dedup_key = $3\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "last_event_seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "last_event_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "delivery_watermark_seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "delivery_watermark_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "observation_stale",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alerts",
+            "name": "observation_stale"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "notify_due_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "stale_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "cbb2a1b40e87eadd61977adb8ba7e71fb9a8b711fb9a0d022cfac5a968335229"
+}

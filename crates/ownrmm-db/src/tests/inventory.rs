@@ -1034,3 +1034,147 @@ fn mt_108_mt_109_inventory_2500_devices_sizing_and_query_plans() {
         database.destroy().await;
     });
 }
+
+impl super::rules::Bench {
+    pub(super) async fn services_tx(&self) -> crate::TenantTx {
+        let mut tx = self.tx().await;
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        tx
+    }
+
+    pub(super) async fn write_services(&self, generation: u32) -> crate::TenantTx {
+        let mut tx = self.services_tx().await;
+        let at = T0 + u64::from(generation);
+        let completed =
+            complete_section(&sample_services(), u64::from(generation), at, InventoryTimeSource::ServerEstimate, None);
+        let outcome = tx
+            .commit_inventory_section(&CommitInventoryInput {
+                current_row_id: new_id(7000 + generation * 2),
+                history_row_id: new_id(7001 + generation * 2),
+                device_id: self.device.clone(),
+                completed: &completed,
+                software_row_ids: &[],
+                received_at_ms: at + 10,
+                history_limit: 100,
+            })
+            .await
+            .expect("services");
+        assert_eq!(
+            outcome,
+            if generation == 1 { CommitInventoryOutcome::Accepted } else { CommitInventoryOutcome::Unchanged }
+        );
+        tx
+    }
+}
+
+#[test]
+fn mt_109_daily_services_reads_the_locked_pair_without_locking_the_device() {
+    run(async {
+        let Some(bench) = super::rules::Bench::new().await else { return };
+        let mut tx = bench.tx().await;
+        assert_eq!(tx.lock_daily_services(&bench.device).await.expect_err("no guard").kind(), ErrorKind::LockOrder);
+        assert!(matches!(tx.rollback().await, crate::RolledBack::Answered));
+        let mut tx = bench.services_tx().await;
+        let site = id(&fixture_id(1, 2));
+        assert_eq!(tx.lock_daily_services(&bench.device).await.expect("empty"), Some((site.clone(), None)));
+        assert!(matches!(tx.rollback().await, crate::RolledBack::Answered));
+        bench.write_services(1).await.commit().await.expect("first report");
+        let mut tx = bench.services_tx().await;
+        let original = tx
+            .device_inventory_section(&bench.device, InventorySection::Services)
+            .await
+            .expect("section")
+            .expect("device")
+            .expect("services");
+
+        // An ordinary upload advanced the pair between the precheck and the lock.
+        let writer = bench.write_services(2).await;
+        let device = bench.device.clone();
+        let reader = tokio::spawn(async move {
+            let locked = tx.lock_daily_services(&device).await.expect("lock").expect("active");
+            (tx, locked)
+        });
+        super::rules::until_waiting(&bench.db, 1).await;
+        writer.commit().await.expect("commit newer pair");
+        let (mut tx, (current_site, snapshot)) = super::rules::daily_result(reader).await;
+        let current = snapshot.expect("services");
+        assert_eq!(current_site, site);
+        assert_eq!(current.generation, 2);
+        assert_eq!(current.section_sha256, original.section_sha256);
+        assert_eq!(current.collected_at_ms, T0 + 2);
+        assert_eq!(current.received_at_ms, T0 + 12);
+        assert_eq!(current.payload, sample_services());
+
+        // A different transaction can hold Device while the daily reader still holds Site and inventory.
+        let mut other = bench.services_tx().await;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            other.lock_devices_for_run(std::slice::from_ref(&bench.device)),
+        )
+        .await
+        .expect("device not blocked")
+        .expect("device");
+        assert!(matches!(other.rollback().await, crate::RolledBack::Answered));
+        assert_eq!(
+            tx.lock_devices_for_run(std::slice::from_ref(&bench.device)).await.expect_err("reverse order").kind(),
+            ErrorKind::LockOrder
+        );
+        assert!(matches!(tx.rollback().await, crate::RolledBack::Answered));
+        bench.end().await;
+    });
+}
+
+#[test]
+fn mt_131_daily_services_rechecks_device_after_site_cleanup() {
+    use ownrmm_proto::uninstall::{AgentUninstallReport, UninstallActorReport, UninstallMechanism, UninstallSource};
+
+    run(async {
+        for remove in [false, true] {
+            let Some(mut bench) = super::rules::Bench::new().await else { return };
+            // The shared fixture already has historical reports, but this device is still active.
+            must(
+                &mut bench.admin,
+                "DELETE FROM app.device_uninstall_history; DELETE FROM app.device_uninstall_requests",
+            )
+            .await;
+            bench.write_services(1).await.commit().await.expect("services");
+            let mut cleanup = bench.services_tx().await;
+            if remove {
+                let outcome = cleanup
+                    .confirm_device_uninstall(&crate::ConfirmUninstallInput {
+                        history_id: new_id(8800),
+                        device_id: bench.device.clone(),
+                        report: AgentUninstallReport {
+                            report_id: new_id(8801),
+                            source: UninstallSource::Local,
+                            request_id: None,
+                            mechanism: UninstallMechanism::Cli,
+                            actor: UninstallActorReport::unknown(),
+                            collected_at_ms: T0 + 20,
+                            time_source: InventoryTimeSource::ServerEstimate,
+                        },
+                        now_ms: T0 + 21,
+                    })
+                    .await
+                    .expect("uninstall");
+                assert!(matches!(outcome, crate::ConfirmUninstallOutcome::Confirmed { .. }));
+            } else {
+                assert!(matches!(
+                    cleanup.revoke_device(&bench.device, T0 + 21).await.expect("revoke"),
+                    crate::RevokedDevice::Revoked { .. }
+                ));
+            }
+            let mut tx = bench.services_tx().await;
+            let device = bench.device.clone();
+            let reader = tokio::spawn(async move {
+                let result = tx.lock_daily_services(&device).await.expect("lock");
+                assert!(matches!(tx.rollback().await, crate::RolledBack::Answered));
+                result
+            });
+            super::rules::until_waiting(&bench.db, 1).await;
+            cleanup.commit().await.expect("cleanup");
+            assert!(super::rules::daily_result(reader).await.is_none());
+            bench.end().await;
+        }
+    });
+}

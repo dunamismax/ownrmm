@@ -1310,6 +1310,58 @@ impl TenantTx {
             .ok_or_else(|| Error::new(ErrorKind::Invalid, "seeded monitor_states row disappeared"))
     }
 
+    /// Refresh a locked service watch's active incident, or its last resolved incident if
+    /// considering a reopen (MT-131.3, AL-11). Both ordinary and daily readings need this
+    /// before using the incident. An acknowledgement can change it under the monitor lock.
+    /// If the reopen window expires during the wait, roll back before opening a new incident.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] for a missing guard or out-of-order lock, [`ErrorKind::Invalid`]
+    /// for an inconsistent incident, or a database error.
+    pub async fn lock_service_incident(&mut self, watch: &mut MonitorStateRecord) -> Result<(), Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.require_held(Place::MonitorState, convert::uuid(&watch.id)?, Hold::Exclusive)?;
+        if watch.kind != AlertKind::ServiceState.as_str() {
+            return Err(Error::new(ErrorKind::Invalid, "expected a service watch"));
+        }
+        let Some(incident) = watch.alert_id.as_ref().or(watch.last_resolved_alert_id.as_ref()) else {
+            return Ok(());
+        };
+        let alert = convert::uuid(incident)?;
+        self.held.take(Place::Alert, alert, Hold::Exclusive)?;
+        let row = sqlx::query!(
+            r#"SELECT state, last_event_seq, delivery_watermark_seq, observation_stale,
+                      (extract(epoch FROM notify_due_at) * 1000)::bigint AS "notify_due_ms?",
+                      (extract(epoch FROM observation_stale_at) * 1000)::bigint AS "stale_ms?"
+               FROM app.alerts
+               WHERE tenant_id = $1 AND id = $2 AND kind = 'service_state' AND dedup_key = $3
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            alert,
+            watch.dedup_key,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .ok_or_else(|| Error::new(ErrorKind::Invalid, "missing service incident"))?;
+        let state = parse_state(&row.state)?;
+        if (state == AlertState::Resolved) != watch.alert_id.is_none() {
+            return Err(Error::new(ErrorKind::Invalid, "inconsistent service incident state"));
+        }
+        let seq = convert::unsigned(row.last_event_seq)?;
+        if watch.alert_id.is_some() {
+            watch.alert_state = Some(state);
+            watch.alert_last_event_seq = seq;
+            watch.alert_delivery_watermark_seq = convert::unsigned(row.delivery_watermark_seq)?;
+            watch.alert_notify_due_at_ms = opt_ms(row.notify_due_ms)?;
+            watch.alert_observation_stale = row.observation_stale;
+            watch.alert_observation_stale_at_ms = opt_ms(row.stale_ms)?;
+        } else {
+            watch.last_resolved_event_seq = seq;
+        }
+        Ok(())
+    }
+
     /// Operator acknowledgement of one alert (`AL-9`, `MT-95`, `MT-131`).
     ///
     /// Locks `Place::Alert` with `FOR NO KEY UPDATE` (never `MonitorState` or `SiteOfflineMember`).

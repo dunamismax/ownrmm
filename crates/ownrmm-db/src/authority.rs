@@ -106,7 +106,8 @@ pub(crate) enum Place {
     /// 13: a rule (`rules`, MT-95, MT-149; after the scripts and their versions, before `MonitorState` and `Alert`).
     Rule,
     /// 13: a device's inventory rows (`device_inventory_current`, `device_inventory_history`,
-    /// `device_installed_software`), always taken after `Device` at place 11 (MT-95, MT-109).
+    /// `device_installed_software`). Writes follow `Device` at place 11. The daily services check
+    /// locks the existing row after `Site` without locking `Device` (MT-95, MT-109, MT-131).
     DeviceInventory,
     /// 13: a device's remote-access observation row (`device_remote_access_observations`), always taken
     /// after `Device` at place 11 and before `MonitorState`/`Alert` (MT-95, MT-144).

@@ -7,7 +7,10 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use ownrmm_proto::alert::{AlertActorKind, AlertEventKind, AlertKind, AlertSeverity, AlertState, alert_event_id};
+use ownrmm_proto::alert::{
+    AlertActorKind, AlertEventKind, AlertKind, AlertResolvedReason, AlertSeverity, AlertState, MonitorPhase,
+    alert_dedup_hash, alert_event_id, alert_incident_id,
+};
 use ownrmm_proto::audit::{AuditActor, AuditEntry};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::json::Value;
@@ -294,7 +297,7 @@ pub(super) fn nightly() -> RuleDefinition {
     definition("every night", schedule(127, 120, "UTC"))
 }
 
-async fn until_waiting(db: &Db, wanted: u64) {
+pub(super) async fn until_waiting(db: &Db, wanted: u64) {
     let began = Instant::now();
     while waiting_for_a_lock(db).await < wanted {
         assert!(began.elapsed() < Duration::from_secs(15), "{wanted} connections never waited for a lock");
@@ -1819,6 +1822,332 @@ fn mt_155_rules_names_and_runs_are_the_tenants_own_and_come_in_order() {
         let (theirs, _) = tx.list_rules(None, 100).await.expect("a page");
         assert!(theirs.iter().all(|theirs| theirs.id != rule.id && all.iter().all(|ours| ours.id != theirs.id)));
         tx.rollback().await;
+        bench.end().await;
+    });
+}
+
+pub(super) async fn daily_result<T>(task: tokio::task::JoinHandle<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(15), task)
+        .await
+        .expect("daily services deadline")
+        .expect("concurrent task")
+}
+
+// The server decides which samples count. These fixtures submit the resulting writes to the
+// same tenant transaction used for a single watch, including the existing MT-152 commit hook.
+async fn daily_watch(
+    bench: &Bench,
+    n: u32,
+    at: u64,
+) -> (TenantTx, crate::MonitorStateRecord, crate::MonitorStateWrite) {
+    let mut tx = bench.services_tx().await;
+    let (site, snapshot) = tx.lock_daily_services(&bench.device).await.expect("lock").expect("active");
+    let snapshot = snapshot.expect("services");
+    let key = format!("service_state:{}:{}", bench.device, alert_dedup_hash(&format!("required{n}")));
+    let kind = AlertKind::ServiceState.as_str();
+    let watch = tx
+        .ensure_and_lock_monitor_state(&new_id(n), Some(&bench.device), Some(&site), kind, &key, at)
+        .await
+        .expect("watch");
+    let write = crate::MonitorStateWrite {
+        id: watch.id.clone(),
+        device_id: watch.device_id.clone(),
+        site_id: watch.site_id.clone(),
+        kind: watch.kind.clone(),
+        dedup_key: key,
+        phase: MonitorPhase::Debouncing,
+        incident_epoch: watch.incident_epoch,
+        alert_id: None,
+        last_resolved_alert_id: None,
+        last_resolved_at_ms: None,
+        last_resolved_reason: None,
+        consecutive_fail: 1,
+        first_fail_at_ms: Some(at),
+        consecutive_ok: 0,
+        first_ok_at_ms: None,
+        flapping: false,
+        flapping_since_ms: None,
+        flap_stable_since_ms: None,
+        flap_transitions_ms: vec![],
+        last_observed_at_ms: Some(at),
+        last_observation_key: Some(format!("sd:{}:{}:{at}", snapshot.generation, snapshot.section_sha256)),
+        last_sample_failing: Some(true),
+        last_severity: Some(AlertSeverity::High),
+        last_detail_json: "{}".to_owned(),
+        last_owners_digest: None,
+        stale_due_at_ms: Some(at + 190_080_000),
+        lease_until_ms: None,
+        updated_at_ms: at,
+    };
+    (tx, watch, write)
+}
+
+async fn open_daily_watch(bench: &Bench, n: u32, at: u64) -> TenantTx {
+    let (mut tx, watch, mut write) = daily_watch(bench, n, at).await;
+    assert_eq!(watch.phase, MonitorPhase::Debouncing);
+    assert_eq!(watch.consecutive_fail, 1);
+    assert_eq!(watch.first_fail_at_ms, Some(at - DAY));
+    write.phase = MonitorPhase::Open;
+    write.consecutive_fail = 0;
+    write.first_fail_at_ms = None;
+    write.incident_epoch = 1;
+    let alert = alert_incident_id(&bench.tenant, &write.dedup_key, 1);
+    write.alert_id = Some(alert.clone());
+    let mut event = alert_event(&bench.tenant, &alert, 1, AlertEventKind::Opened, at);
+    event.severity = AlertSeverity::High;
+    tx.apply_alert_transition(
+        &AlertTransitionWrite::Open {
+            alert_id: alert,
+            device_id: write.device_id.clone(),
+            site_id: write.site_id.clone(),
+            kind: write.kind.clone(),
+            dedup_key: write.dedup_key.clone(),
+            severity: event.severity,
+            title: "Missing service".to_owned(),
+            detail_json: "{}".to_owned(),
+            flapping: false,
+            flapping_since_ms: None,
+            notify_due_at_ms: Some(at),
+        },
+        &[event],
+        at,
+    )
+    .await
+    .expect("opening");
+    tx.save_monitor_state(&write, true).await.expect("open");
+    tx
+}
+
+// Include the physical row version so a no-change UPDATE cannot pass as a lock-only read.
+async fn row_versions(admin: &mut PgConnection, tables: &[&str]) -> Vec<String> {
+    let mut versions = vec![];
+    for table in tables {
+        let statement = format!("SELECT concat(tableoid, ':', ctid, ':', xmin) FROM app.{table} ORDER BY 1");
+        versions.extend(texts(admin, &statement).await);
+    }
+    versions
+}
+
+#[test]
+fn mt_109_mt_152_daily_services_preserves_other_rows_and_rolls_back_the_failed_watch() {
+    run(async {
+        let Some(mut bench) = Bench::new().await else { return };
+        let at = super::T0 + DAY;
+        let service = RuleTrigger::Alert(AlertKind::ServiceState);
+        let first = bench.create(1, &definition("first", service.clone()), MONDAY).await;
+        let second = bench.create(2, &definition("second", service.clone()), MONDAY).await;
+        let off = bench.create(3, &definition("off", service), MONDAY).await;
+        bench.save(&off, false, &id(ADMIN), MONDAY).await;
+        let other = bench.create(4, &definition("other", RuleTrigger::Alert(AlertKind::DiskSpace)), MONDAY).await;
+        bench.write_services(1).await.commit().await.expect("services");
+        let preserved = [
+            "tenants",
+            "sites",
+            "devices",
+            "device_inventory_current",
+            "device_inventory_history",
+            "device_installed_software",
+            "audit_events",
+            "alert_deliveries",
+            "rules",
+            "jobs",
+        ];
+        let before = row_versions(&mut bench.admin, &preserved).await;
+        let monitored = ["monitor_states", "alerts", "alert_events", "rule_occurrences"];
+        let unseeded = row_versions(&mut bench.admin, &monitored).await;
+        let (tx, _, _) = daily_watch(&bench, 9000, at).await;
+        assert!(matches!(tx.rollback().await, crate::RolledBack::Answered));
+        assert_eq!(row_versions(&mut bench.admin, &monitored).await, unseeded);
+        for n in [9001, 9002] {
+            let (mut tx, _, write) = daily_watch(&bench, n, at).await;
+            tx.save_monitor_state(&write, true).await.expect("first failure");
+            tx.commit().await.expect("debouncing");
+        }
+        open_daily_watch(&bench, 9001, at + DAY).await.commit().await.expect("first watch");
+        let partial = row_versions(&mut bench.admin, &monitored).await;
+        // Reject only the second occurrence of the second watch, after its first rule recorded.
+        must(
+            &mut bench.admin,
+            &format!(
+                "ALTER TABLE app.rule_occurrences ADD CONSTRAINT fixture_fail
+            CHECK (rule_id <> '{}') NOT VALID",
+                second.id
+            ),
+        )
+        .await;
+        let error = open_daily_watch(&bench, 9002, at + DAY).await.commit().await.expect_err("recording fails");
+        assert_eq!(error.kind(), ErrorKind::Check);
+        must(&mut bench.admin, "ALTER TABLE app.rule_occurrences DROP CONSTRAINT fixture_fail").await;
+        assert_eq!(row_versions(&mut bench.admin, &monitored).await, partial);
+        for (rule, expected) in [(&first, 1), (&second, 1), (&off, 0), (&other, 0)] {
+            assert_eq!(bench.occurrences_of(&rule.id).await, expected);
+        }
+        open_daily_watch(&bench, 9002, at + DAY).await.commit().await.expect("retry");
+        for (rule, expected) in [(&first, 2), (&second, 2), (&off, 0), (&other, 0)] {
+            assert_eq!(bench.occurrences_of(&rule.id).await, expected);
+        }
+        assert_eq!(row_versions(&mut bench.admin, &preserved).await, before);
+        bench.end().await;
+    });
+}
+
+#[test]
+fn mt_131_daily_services_cleanup_waits_for_a_new_monitor() {
+    run(async {
+        let Some(mut bench) = Bench::new().await else { return };
+        bench.write_services(1).await.commit().await.expect("services");
+        let at = super::T0 + DAY;
+        let (mut tx, _, write) = daily_watch(&bench, 9001, at).await;
+        let mut cleanup = bench.services_tx().await;
+        let device = bench.device.clone();
+        let revoke = tokio::spawn(async move {
+            cleanup.revoke_device(&device, at + 1).await.expect("revoke");
+            cleanup.commit().await.expect("cleanup");
+        });
+        until_waiting(&bench.db, 1).await;
+        tx.save_monitor_state(&write, true).await.expect("debouncing");
+        tx.commit().await.expect("commit watch");
+        daily_result(revoke).await;
+        assert_eq!(count(&mut bench.admin, &format!(
+            "SELECT count(*) FROM app.monitor_states WHERE id = '{}' AND phase = 'healthy' AND stale_due_at IS NULL",
+            write.id)).await, 1);
+        bench.end().await;
+    });
+}
+
+#[test]
+fn mt_131_daily_services_refreshes_the_incident_after_an_acknowledgement() {
+    run(async {
+        let Some(mut bench) = Bench::new().await else { return };
+        let at = super::T0 + DAY;
+        let rule = bench.create(1, &definition("service", RuleTrigger::Alert(AlertKind::ServiceState)), MONDAY).await;
+        bench.write_services(1).await.commit().await.expect("services");
+        let (mut tx, _, first) = daily_watch(&bench, 9001, at).await;
+        tx.save_monitor_state(&first, true).await.expect("first failure");
+        tx.commit().await.expect("debouncing");
+        open_daily_watch(&bench, 9001, at + DAY).await.commit().await.expect("opening");
+
+        let (mut tx, mut watch, mut write) = daily_watch(&bench, 9001, at + 2 * DAY).await;
+        tx.lock_service_incident(&mut watch).await.expect("active incident");
+        write.phase = MonitorPhase::Recovering;
+        write.alert_id = watch.alert_id;
+        write.consecutive_fail = 0;
+        write.first_fail_at_ms = None;
+        write.consecutive_ok = 1;
+        write.first_ok_at_ms = write.last_observed_at_ms;
+        write.last_sample_failing = Some(false);
+        tx.save_monitor_state(&write, true).await.expect("first healthy");
+        tx.commit().await.expect("recovering");
+
+        let now = at + 3 * DAY;
+        let (mut tx, mut record, mut recovered) = daily_watch(&bench, 9001, now).await;
+        assert_eq!(record.phase, MonitorPhase::Recovering);
+        assert_eq!(record.consecutive_ok, 1);
+        assert_eq!(record.last_observation_key, write.last_observation_key);
+        assert_eq!(record.stale_due_at_ms, write.stale_due_at_ms);
+        assert_eq!(record.alert_state, Some(AlertState::Open));
+        assert_eq!(record.alert_last_event_seq, 1);
+        let alert = record.alert_id.clone().expect("active");
+        let mut ack = bench.services_tx().await;
+        assert_eq!(
+            ack.lock_service_incident(&mut record).await.expect_err("monitor belongs to the reader").kind(),
+            ErrorKind::LockOrder
+        );
+        assert!(matches!(
+            ack.acknowledge_alert(&id(ADMIN), &alert, None, now).await.expect("acknowledge"),
+            crate::AcknowledgeOutcome::Acknowledged(_)
+        ));
+        let refresh = tokio::spawn(async move {
+            tx.lock_service_incident(&mut record).await.expect("lock active incident");
+            (tx, record)
+        });
+        until_waiting(&bench.db, 1).await;
+        ack.commit().await.expect("commit acknowledgement");
+
+        let (mut tx, record) = daily_result(refresh).await;
+        assert_eq!(record.alert_last_event_seq, 2);
+        assert_eq!(record.alert_state, Some(AlertState::Acknowledged));
+        let mut event =
+            alert_event(&bench.tenant, &alert, record.alert_last_event_seq + 1, AlertEventKind::Recovered, now);
+        event.state_after = AlertState::Resolved;
+        event.severity = AlertSeverity::High;
+        tx.apply_alert_transition(
+            &AlertTransitionWrite::Resolve {
+                alert_id: alert.clone(),
+                reason: AlertResolvedReason::Recovered,
+                schedule_notify_at_ms: Some(now),
+                clear_notify: false,
+                delivery_watermark_seq: record.alert_delivery_watermark_seq,
+            },
+            &[event],
+            now,
+        )
+        .await
+        .expect("resolve");
+        recovered.phase = MonitorPhase::Healthy;
+        recovered.consecutive_fail = 0;
+        recovered.first_fail_at_ms = None;
+        recovered.last_sample_failing = Some(false);
+        recovered.last_resolved_alert_id = Some(alert.clone());
+        recovered.last_resolved_at_ms = Some(now);
+        recovered.last_resolved_reason = Some(AlertResolvedReason::Recovered);
+        recovered.stale_due_at_ms = None;
+        tx.save_monitor_state(&recovered, true).await.expect("healthy");
+        tx.commit().await.expect("recovery");
+        assert_eq!(bench.occurrences_of(&rule.id).await, 1);
+
+        let (mut tx, _, mut pending) = daily_watch(&bench, 9001, now + 1).await;
+        pending.last_resolved_alert_id = Some(alert.clone());
+        pending.last_resolved_at_ms = Some(now);
+        pending.last_resolved_reason = Some(AlertResolvedReason::Recovered);
+        tx.save_monitor_state(&pending, true).await.expect("first failure after recovery");
+        tx.commit().await.expect("debouncing again");
+
+        let (mut tx, mut watch, mut opened) = daily_watch(&bench, 9001, now + MINUTE).await;
+        assert_eq!(watch.consecutive_fail, 1);
+        assert_eq!(watch.last_resolved_alert_id.as_ref(), Some(&alert));
+        // A join from before a wait can miss the incident entirely. Its sequence must be read again.
+        watch.last_resolved_event_seq = 0;
+        tx.lock_service_incident(&mut watch).await.expect("reopen target");
+        assert_eq!(watch.last_resolved_event_seq, 3);
+        let mut event = alert_event(
+            &bench.tenant,
+            &alert,
+            watch.last_resolved_event_seq + 1,
+            AlertEventKind::Reopened,
+            now + MINUTE,
+        );
+        event.severity = AlertSeverity::High;
+        tx.apply_alert_transition(
+            &AlertTransitionWrite::Reopen {
+                alert_id: alert.clone(),
+                severity: event.severity,
+                title: "Missing service".to_owned(),
+                detail_json: "{}".to_owned(),
+                flapping: false,
+                flapping_since_ms: None,
+                notify_due_at_ms: Some(now + MINUTE),
+            },
+            &[event],
+            now + MINUTE,
+        )
+        .await
+        .expect("reopen");
+        opened.phase = MonitorPhase::Open;
+        opened.alert_id = Some(alert.clone());
+        opened.consecutive_fail = 0;
+        opened.first_fail_at_ms = None;
+        tx.save_monitor_state(&opened, true).await.expect("open");
+        tx.commit().await.expect("reopened");
+        assert_eq!(bench.occurrences_of(&rule.id).await, 2);
+        assert_eq!(
+            texts(
+                &mut bench.admin,
+                &format!("SELECT event_kind FROM app.alert_events WHERE alert_id = '{alert}' ORDER BY seq")
+            )
+            .await,
+            ["opened", "acknowledged", "recovered", "reopened"]
+        );
         bench.end().await;
     });
 }

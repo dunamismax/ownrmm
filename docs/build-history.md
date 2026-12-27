@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P2.6d`, `P2.6e`)
+
+**2026-12-27 · Track S · Clarify alert delivery retries (`P2.6d`, `P2.6e`).**
+
+- The guide distinguishes background retries from a single test send. HTTP 408 and 429 can retry even without a delay hint.
+- Transient TLS handshake failures can retry. Certificate failures are permanent.
+- Checked the three worker stages, transport settings and delivery test references against the implementation. No delivery behavior changed.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P6.4b`, `P1.10`)
 
 **2026-12-27 · Track O · Clarify the evidence required before enrollment and release (`P6.4b`, `P1.10`).**

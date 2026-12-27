@@ -1,0 +1,74 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT generation, section_sha256, payload::text AS \"payload_json!\",\n                      round(extract(epoch FROM collected_at) * 1000)::bigint AS \"collected_ms!\",\n                      time_source, round(extract(epoch FROM received_at) * 1000)::bigint AS \"received_ms!\"\n               FROM app.device_inventory_current\n               WHERE tenant_id = $1 AND device_id = $2 AND section = 'services'\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "generation",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "generation"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "section_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "section_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "payload_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "collected_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "time_source",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_inventory_current",
+            "name": "time_source"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "received_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null,
+      false,
+      null
+    ]
+  },
+  "hash": "6a6810493e702e3d48b72f0b7ebbae8ee34ae1a3b4198d6e269ecd3284323f3f"
+}
