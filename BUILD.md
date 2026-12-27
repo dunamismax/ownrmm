@@ -12,7 +12,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250 and Q-253) still need correction before 1.0. The alert delivery defaults (`P2.6d`, Q-111), SMTP reply handling (AL-41) and the corrections to opening and closing grouped site outages (`P2.6c`–`P2.6e`, Q-257) await deployment. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), verification of service paths (Q-251) and incomplete software inventory on Windows (`P1.6d`), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
 | **Next step** | **The owner’s pause on feature work remains in force (2026-12-26).** When the owner lifts it, **`P4.5 · Signed self-update` (Tracks O, S)** comes first and needs the owner’s two release keys (Q-9, Q-27, [the guide](docs/release-signing.md)). The build comparison is ready (`P4.5a1`), and `P4.6` follows `P4.5` with no other dependency. The agent now records which connection step failed before rollback (`P4.5c1`), and the console explains why offers can stay stopped after an operator sets a PC aside (Q-180, Q-248, Q-254, Q-255, Q-258). Before deployment, verify rollback on Windows and check restart and server handover for grouped outage recovery (Q-257). |
-| **In progress** | The daily services frame is defined. Neither peer announces it yet (`P1.6f`, `P2.6c`). Align the rules and implementation with the owner’s [Q-259 through Q-262 decisions](docs/decisions.md#decided-questions) and verify all four before 1.0. Feature work remains paused and the shadow run still requires an explicit Windows Update `observe` policy before first enrollment (`P6.4b`, Q-240). |
+| **In progress** | The daily services frame is defined. Neither peer announces it yet (`P1.6f`, `P2.6c`). Align the rules and implementation with the owner’s [Q-259 through Q-263 decisions](docs/decisions.md#decided-questions) and verify all five before 1.0. Feature work remains paused and the shadow run still requires an explicit Windows Update `observe` policy before first enrollment (`P6.4b`, Q-240). |
 | **Background run** | CI run 52052297584 failed on `47469f0`. The Sites correction (`P1.8c`) passed 24 focused checks with simulated replies in desktop WebKit and Chromium, then passed all 24 again in an independent run. The cause of the earlier WebKit timeout against a real server remains open. The agent core’s filesystem test now uses a separate directory for each run (`P1.5c`). |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Before 1.0, `P1.6h` criterion 2 and `P1.2i` criterion 3 need a physical Windows PC (Q-116), and a Windows laptop can also show `P3.2d5` cases no VM can reproduce (a restart waiting for AC power, a Fast Startup shutdown, sleep and lid closure during a notice). `P4.5` needs the owner’s two release keys made on a computer without a network (Q-9, Q-27, [steps and timing](docs/release-signing.md)), and `P4.4d` needs the owner’s Datto account before the fleet moves. Windows builds lack code signatures (D-22), so no signing account is needed. |
@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-`Q-176` and `Q-177` have defaults in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-263`). `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207`, `Q-218` to `Q-220`, `Q-223` and `Q-238` are open. `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used.
+`Q-176` and `Q-177` have defaults in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-264`). `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207`, `Q-218` to `Q-220`, `Q-223` and `Q-238` are open. `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used.
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -381,6 +381,8 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
   - Remaining: Design and verify exact cleanup in Windows CI and on the lab systems. Keep the Windows control from `65cd622`. Do not close unidentified handles.
 
 - Remaining for 1.0 (`P2.6f`, `P4.4b1`, Q-259). Align PR-184 with PK-19 for Windows Installer only. Review the design and verify on Windows that the saved copy reports during commit after service and program removal and before key erasure. A cancelled removal must never count as completed. Without a confirmed receipt the result remains uncertain.
+
+- Remaining for 1.0 (`P3.2d4`, `P4.4b1`, `P2.6f`, Q-263). WU-162 now agrees with PK-19 and PK-22. Correct MSI and console removal. In Windows CI and on Windows 10, Windows 11 and Server 2019 or later, verify that every removal path attempts to release the Windows Update hold before erasing keys. Check the 30-second bound and the WU-163 fallback on failure. Verify that cancellation preserves the hold and enrollment. Under Q-261, verify that release still runs, retained identity data stays protected and cleanup erases it before a fresh installation.
 
 - [ ] **Before 1.0 · Immediate MSI rollback (`P4.4b3`, Q-246).** Under the original PK-17 (`362eb29^`), a cancelled or failed upgrade or a failed repair ends with the previous agent running, with its protection and restart rules restored.
   - In Windows CI and on Windows 10, 11 and Server 2019 in the lab, hold the replacement open against deletion throughout rollback, beyond the 20 seconds of PK-28. Also stop a repair during file copying. With no intervening change, verify the running agent matches its pre-installation hash as soon as rollback ends, before any restart or retry. Preserve legitimate intervening updates ([PK-18, item 6](docs/spec/installer.md#4-installing)).
@@ -654,6 +656,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-27 · Tracks P and O · Release the Windows Update hold before key erasure (`P3.2d4`, `P4.4b1`, `P2.6f`).**
+
+- The owner chose release first in every removal path (Q-263). WU-162 now agrees with PK-19 and PK-22.
+- The release attempt has a 30-second limit. The fallback task and protected cleanup under Q-261 remain required.
+- The MSI and console paths still need correction. Verify the order on Windows, including cancellation and release failure.
+
 **2026-12-27 · Tracks P, S and W · Identify a fresh daily services reading (`P1.6f`, `P2.6c`).**
 
 - Repeating a chunk alone cannot distinguish a new reading from a lost reply. PR-163 adds an optional first chunk with a stable time for each daily pass.
@@ -665,9 +673,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The Devices screenshot shows Updates and Agent rollouts. Capturing the whole page keeps the last row visible when the menu wraps.
 - The Defender example shows the cloud block level that Group Policy controls. The repaired network setting reports its value before the repair (DF-53).
 - Both themes were checked with made-up data. All four pairs of files match. The site passed 32 unit tests and 10 Chromium tests.
-
-**2026-12-27 · Track S · Handle SMTP replies consistently (`P2.6d`, `P2.6e`).**
-
-- The server ignores unknown SMTP extensions even when their names contain non-ASCII text. Reply diagnostics show only the code and line count.
-- A final `530` after DATA means authentication is required. Only `250` confirms acceptance (AL-41).
-- Three regression tests failed before the correction. The six unit tests and both local SMTP suites now pass. No external email was sent. Deployment remains pending.

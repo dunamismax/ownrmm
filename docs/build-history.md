@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P2.6d`, `P2.6e`)
+
+**2026-12-27 · Track S · Handle SMTP replies consistently (`P2.6d`, `P2.6e`).**
+
+- The server ignores unknown SMTP extensions even when their names contain non-ASCII text. Reply diagnostics show only the code and line count.
+- A final `530` after DATA means authentication is required. Only `250` confirms acceptance (AL-41).
+- Three regression tests failed before the correction. The six unit tests and both local SMTP suites now pass. No external email was sent. Deployment remains pending.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (Q-259 through Q-262)
 
 **2026-12-27 · Track O · Record the owner's decisions on removal and Windows Update (Q-259 through Q-262).**
