@@ -15,6 +15,12 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track D · Describe metric rollups and planned monitoring (`P2.6a`, `P6.3b`).**
+
+- The worker can drop clean expired partitions on its first pass. It defers dirty ones while it rolls up their hours.
+- The proposed alerts cover more than 22 sample partitions or a dirty completed hour older than six hours. The monitoring proof remains open.
+- Checked the order against MT-126 and the maintenance worker. No database or monitoring behavior changed.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P2.6d`, `P2.6e`)
 
 **2026-12-27 · Track S · Clarify alert delivery retries (`P2.6d`, `P2.6e`).**
@@ -492,7 +498,7 @@ The coordinating session has since read the last corrections of `P3.2d4` and fou
 - **A PC takes up 4 requests in 24 hours, whatever the server sends** (`WU-176`), because Q-156 lets a server that was taken over ask without a signature. A cancel, a new enrollment and a boot do not empty the count. The console says before anybody asks why a PC would refuse.
 - A request is judged again on the PC, ends at its time, and is answered with what came of it: `restarted`, `not_observed` or `not_restarted` with the reason. An agent that dies before the call never restarts for it afterwards.
 - An independent reader found nobody who loses their notice and no second restart, and 4 major and 10 smaller points. Their re-check found 1 major point more, and smaller ones. All are corrected and tested; nobody but the author has read the last corrections.
-- **On real Windows** 10, 11 and Server 2019: with nobody there, with a snooze, with somebody away, with a cancel, with a script that ran, with an agent that was killed, with a call that Windows took and ignored, and **with Windows Update frozen, when a restart is what helps** ([lab matrix, section 37](docs/windows-lab-matrix.md)).
+- **On real Windows** 10, 11 and Server 2019: with nobody there, with a snooze, with somebody away, with a cancel, with a script that ran, with an agent that was killed, with a call that Windows took and ignored, and **with Windows Update frozen, when a restart is what helps** ([lab matrix, section 37](windows-lab-matrix.md)).
 - **Changed while it was built:** a policy that changes during the notice costs the request a quarter of an hour, because the notice then counts as lost (`WU-172`). The new notice has its whole time.
 - **Not proven on Windows:** a second person, a lying server, and a restart that Windows itself has planned. The simulated PCs have the first two.
 - Gate on a Mac with PostgreSQL 18, on `4cc5799`: 2,505 workspace tests passed, 0 failed, 13 ignored; 368 of `ownrmm-proto` with all features; clippy, the Windows check, the workspace rules, the stored queries and the scripts' checks pass; `web/`: check, lint, 339 tests, build and 154 tests in Chromium, and the pages of this step in all five browsers. Three minutes of fuzzing found nothing. Migration `0035`. `Deploy:` the server with its next one, with migration `0035`. New questions, all with a default: Q-238, Q-239 and Q-240. `P3.2d5` needs the answer to Q-240. **Next:** `P3.2d5`, once `P3.2d4` is closed.
@@ -1028,7 +1034,7 @@ The step as it stood:
 - [x] **P4.4 · The installer and mass deployment** · Track A, O · Depends on: P4.4b1 (closed), P4.4b2 (closed), P4.4b3 (closed)
   - Spec: TM-2, TM-39, TM-40, TM-42 to TM-46; PR-27 to PR-39, PR-133; MT-69, MT-95. Verified on Windows lab machines and in CI. Touches: installer and deployment guide.
   - [ ] A fresh Windows 10 and a fresh Windows 11 machine install it with Defender and SmartScreen on, and what each says is recorded (R-3).
-    - Evidence: 2026-12-25, the unchanged build of `02beb91` on Windows 10 Pro 22H2 and Windows 11 Pro 26H2, on a new account of a freshly restored VM, with Defender, SmartScreen and Smart App Control as Windows sets them up. Edge and SmartScreen warn about an unknown publisher, Defender found nothing, and Smart App Control let this build run also when it was turned on ([the lab matrix, section 26](../windows-lab-matrix.md#26-mass-deployment-p44)).
+    - Evidence: 2026-12-25, the unchanged build of `02beb91` on Windows 10 Pro 22H2 and Windows 11 Pro 26H2, on a new account of a freshly restored VM, with Defender, SmartScreen and Smart App Control as Windows sets them up. Edge and SmartScreen warn about an unknown publisher, Defender found nothing, and Smart App Control let this build run also when it was turned on ([the lab matrix, section 26](windows-lab-matrix.md#26-mass-deployment-p44)).
   - [ ] Mass deployment, documented and tried on lab machines: the MSI run by the outgoing RMM's own job (Datto RMM, for the owner's fleet), a Group Policy software installation, and a one-line PowerShell install for a single machine. Each takes a site's enrollment token, and none leaves the token in a log, a PowerShell transcript or the registry.
     - Evidence: Group Policy, one line of PowerShell, and the job of another management tool with a stand-in (`SYSTEM`, session 0, 32-bit and 64-bit, output kept). The search of `P4.4a` over whole volumes (200,981 and 236,845 files), the registry and all event logs found the token only where it belongs. **No real management tool was tried:** the run in Datto RMM is `P4.4d`.
   - [ ] Test each distribution path in its own lab session. Any account with an outside service needs the owner's authorization first. Test a failed enrollment and a replacement token, inspecting the same places as P4.4a for the token.
@@ -1321,7 +1327,7 @@ The step as it stood:
 
 - **The next run is `P1.16`,** alone and in a fresh session: two CI tests that fail now and then. The session of `P4.6s2` had begun with the first and changed nothing; what it found is in the step's notes. No other run starts before it.
 - **`Q-163` was answered later the same day, against its default:** the signing tool sends a withdrawal itself. That is the new step `P4.6s3`; until it lands, the file is uploaded in the console. Q-160, Q-161 and Q-162 were settled today at their defaults. No question is open.
-- `target/` on the owner's Mac had 150 GB. Cargo kept every object file there, and each change left more of them. Builds on macOS no longer do (`.cargo/config.toml`), debug builds carry line numbers only (`Cargo.toml`), and `scripts/trim-target.pl` deletes old builds every half hour when the folder is over 30 GB ([AGENTS.md](../AGENTS.md#9-testing-pitfalls)). Gate on a clean copy: 1,548 Rust tests passed, 9 ignored. One failed because that database sorted by `en_US.UTF-8`, and passed with `C` ([the idea](#ideas-not-yet-scheduled) about `mt_155_…`).
+- `target/` on the owner's Mac had 150 GB. Cargo kept every object file there, and each change left more of them. Builds on macOS no longer do (`.cargo/config.toml`), debug builds carry line numbers only (`Cargo.toml`), and `scripts/trim-target.pl` deletes old builds every half hour when the folder is over 30 GB ([AGENTS.md](../AGENTS.md#9-testing-pitfalls)). Gate on a clean copy: 1,548 Rust tests passed, 9 ignored. One failed because that database sorted by `en_US.UTF-8`, and passed with `C` ([the idea](../BUILD.md#ideas-not-yet-scheduled) about `mt_155_…`).
 - **Nothing since `6a775dd` is deployed** on the server: migrations `0020` to `0026` wait. A deploy has standing approval (Q-7) and runs alone. **Next:** `P1.16`, then `P4.5a`.
 
 ## `P4.5a` closed on 2026-12-24
@@ -1379,7 +1385,7 @@ The step as it stood:
 
 - An operator signs a rule once in the tool, and the rule then runs by itself until the signature ends. The tool works out the first runs and the last one from what it signs, says in capitals when a rule is for every PC, and warns when the same script or name was signed under another identifier. The server stores the signature with the rule and sends each PC its statement. Anything but a new name drops it.
 - In a tenant that requires signatures, a rule without a good one does not run. A rule stops within about a minute of its end, of its signer leaving the list, or of the setting being turned on, and raises an alert. The console warns 30 days ahead, or in the last third of a short signature. A job that waits because a PC's clock is wrong now says so (MT-172).
-- On Windows 10, 11 and Server 2019, with Defender on, the real server and the real tool signed an onboarding script, an alert's script and two schedules. Each ran on the PC as often as it should: Windows logged five processes on each, and all five were signed ([lab matrix, section 18](docs/windows-lab-matrix.md#18-a-rule-from-the-console-to-the-pc-p46d2)).
+- On Windows 10, 11 and Server 2019, with Defender on, the real server and the real tool signed an onboarding script, an alert's script and two schedules. Each ran on the PC as often as it should: Windows logged five processes on each, and all five were signed ([lab matrix, section 18](windows-lab-matrix.md#18-a-rule-from-the-console-to-the-pc-p46d2)).
 - The independent reader found nothing critical and 1 major fault in the code: a rule that was stopped because its signer had left could be switched on again for about a minute, though no job went out. It is corrected with eight minor ones. Of 28 changes to the code that no test had noticed, 23 are noticed now, and the others cannot be reached or seen.
 - **Nobody may say yet that a PC is protected against a hacked server.** `P4.6b2`, `P4.6s2`, `P4.6`, `P4.7b` and `P4.7` are still to come. No question was raised. The owner kept the defaults of `Q-160` and `Q-161` the same day. Not deployed (`Deploy: N/A`). **Next:** `P4.6b2`.
 
