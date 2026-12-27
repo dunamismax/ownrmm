@@ -1887,7 +1887,7 @@ fn p1_5_q_55_local_reset_and_tm_52_six_month_resume_with_changed_zone_stale_sche
         let fresh_token =
             EnrollmentToken::parse(&format!("ownrmm-enroll-v1.{}", b64_encode(&[0x77; 32]))).expect("tok");
         driver.enrollment_token = Some(fresh_token);
-        transport.push_channel_error(crate::transport::TransportError::ChannelClosed {
+        transport.push_handshake_error(crate::transport::TransportError::ChannelClosed {
             code: Some(close::NOT_AUTHENTICATED),
         });
 

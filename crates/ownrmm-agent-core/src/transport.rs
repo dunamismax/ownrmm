@@ -326,6 +326,17 @@ pub enum TimeoutStage {
     ChannelHandshake,
 }
 
+/// Step interrupted while opening a channel. The diagnostic alone cannot identify it (UP-18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelStep {
+    /// Establishing a verified TLS connection, including any proxy tunnel.
+    Connection,
+    /// Upgrading the connection and accepting the server's welcome.
+    Handshake,
+    /// Preparing the accepted channel for use.
+    Setup,
+}
+
 /// Typed transport error, carrying only safe fixed-vocabulary diagnostics (`PR-8`, `PR-109`, `R-7`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TransportError {
@@ -333,7 +344,7 @@ pub enum TransportError {
     Config(TransportConfigError),
     /// DNS resolution returned an error or no addresses (`PR-5`).
     DnsFailed,
-    /// TCP connection failed before TLS started.
+    /// TCP connection or socket I/O failed, before or after TLS.
     TcpFailed(io::ErrorKind),
     /// Configured HTTP proxy demanded authentication (`407`, `PR-6`). Never retries with credentials.
     ProxyAuthRequired,
@@ -401,21 +412,6 @@ pub enum TransportError {
 }
 
 impl TransportError {
-    /// Whether the server had answered by then: its certificate was good, and what failed came after it (`UP-18`).
-    #[must_use]
-    pub const fn came_after_tls(&self) -> bool {
-        !matches!(
-            self,
-            Self::Config(_)
-                | Self::DnsFailed
-                | Self::TcpFailed(_)
-                | Self::ProxyAuthRequired
-                | Self::ProxyRejected { .. }
-                | Self::Tls(_)
-                | Self::Timeout(TimeoutStage::TcpConnect | TimeoutStage::ProxyConnect | TimeoutStage::TlsHandshake)
-        )
-    }
-
     /// Maps this transport failure to its [`ConnectionEnding`] for `PR-107` backoff calculation.
     #[must_use]
     pub const fn to_connection_ending(&self) -> ConnectionEnding {
@@ -874,7 +870,48 @@ pub fn open_channel(
     mono_clock: &dyn MonotonicClock,
     time_estimator: &mut ServerTimeEstimator,
 ) -> Result<AuthenticatedChannel, TransportError> {
-    let mut stream = connect_tls(config)?;
+    open_channel_with_progress(config, signing_key, device_id, agent_version, mono_clock, time_estimator)
+        .map_err(|(_, error)| error)
+}
+
+/// Both the live and simulated transport record where an attempt stopped (UP-18).
+pub(crate) fn channel_attempt<T, W, C>(
+    tls: Result<T, TransportError>,
+    accept_welcome: impl FnOnce(T) -> Result<W, TransportError>,
+    finish: impl FnOnce(W) -> Result<C, TransportError>,
+) -> Result<C, (ChannelStep, TransportError)> {
+    let stream = tls.map_err(|error| (ChannelStep::Connection, error))?;
+    let accepted = accept_welcome(stream).map_err(|error| (ChannelStep::Handshake, error))?;
+    finish(accepted).map_err(|error| (ChannelStep::Setup, error))
+}
+
+pub(crate) fn open_channel_with_progress(
+    config: &TransportConfig,
+    signing_key: &SigningKey,
+    device_id: &Id,
+    agent_version: Version,
+    mono_clock: &dyn MonotonicClock,
+    time_estimator: &mut ServerTimeEstimator,
+) -> Result<AuthenticatedChannel, (ChannelStep, TransportError)> {
+    channel_attempt(
+        connect_tls(config),
+        |stream| accept_welcome(stream, config, signing_key, device_id, agent_version, mono_clock, time_estimator),
+        |mut channel| {
+            channel.ws.stream_mut().set_timeout(None).map_err(|e| TransportError::TcpFailed(e.kind()))?;
+            Ok(channel)
+        },
+    )
+}
+
+fn accept_welcome(
+    mut stream: TlsStream,
+    config: &TransportConfig,
+    signing_key: &SigningKey,
+    device_id: &Id,
+    agent_version: Version,
+    mono_clock: &dyn MonotonicClock,
+    time_estimator: &mut ServerTimeEstimator,
+) -> Result<AuthenticatedChannel, TransportError> {
     let peer_addr = stream.peer_addr();
 
     let client_key = make_client_key(config.rng.as_ref()).map_err(|_| TransportError::WebSocket(WsError::Random))?;
@@ -976,12 +1013,11 @@ pub fn open_channel(
         .on_welcome(welcome.server_time_ms, mono_clock.now_ms(), mono_clock.counts_sleep())
         .map_err(TransportError::InvalidServerTime)?;
 
-    // PR-140: apply effective limits (never higher than built-in maxima) and clear handshake socket timeout.
+    // PR-140: apply effective limits (never higher than built-in maxima).
     let effective_limits = welcome.limits.effective();
     let max_recv = usize::try_from(effective_limits.frame_bytes_to_agent).unwrap_or(HANDSHAKE_FRAME_BYTES);
     let max_send = usize::try_from(effective_limits.frame_bytes_to_server).unwrap_or(HANDSHAKE_FRAME_BYTES);
     ws.set_limits(max_recv, max_send);
-    ws.stream_mut().set_timeout(None).map_err(|e| TransportError::TcpFailed(e.kind()))?;
 
     Ok(AuthenticatedChannel { ws, welcome, effective_limits, peer_addr })
 }

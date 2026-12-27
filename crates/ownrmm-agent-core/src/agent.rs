@@ -84,7 +84,8 @@ use crate::store::{
 };
 use crate::terminal::{OpeningFacts, TerminalEngine, TerminalSessionCtx};
 use crate::transport::{
-    EnrollResult, TlsStream, TransportConfig, TransportError, download_release, enroll, open_channel,
+    ChannelStep, EnrollResult, TlsStream, TransportConfig, TransportError, download_release, enroll,
+    open_channel_with_progress,
 };
 use crate::trust::{OwnIdentity, TrustKeeper};
 use crate::uninstall::{
@@ -202,6 +203,24 @@ pub trait ChannelTransport: fmt::Debug {
         mono_clock: &dyn MonotonicClock,
         time_estimator: &mut ServerTimeEstimator,
     ) -> Result<OpenedChannel, TransportError>;
+
+    /// As [`Self::open_channel`], retaining the interrupted step for probation (UP-18).
+    /// Transports without progress information report no completed step.
+    ///
+    /// # Errors
+    ///
+    /// Returns the interrupted step and the original transport error.
+    fn open_channel_with_progress(
+        &mut self,
+        signing_key: &SigningKey,
+        device_id: &Id,
+        agent_version: Version,
+        mono_clock: &dyn MonotonicClock,
+        time_estimator: &mut ServerTimeEstimator,
+    ) -> Result<OpenedChannel, (ChannelStep, TransportError)> {
+        self.open_channel(signing_key, device_id, agent_version, mono_clock, time_estimator)
+            .map_err(|error| (ChannelStep::Connection, error))
+    }
 
     /// Fetches a release beside the channel, without making anybody wait (`PR-101`). An order that is dropped has failed.
     fn fetch_release(&mut self, _order: FetchOrder) {}
@@ -325,11 +344,24 @@ impl ChannelTransport for LiveTransport {
         mono_clock: &dyn MonotonicClock,
         time_estimator: &mut ServerTimeEstimator,
     ) -> Result<OpenedChannel, TransportError> {
+        self.open_channel_with_progress(signing_key, device_id, agent_version, mono_clock, time_estimator)
+            .map_err(|(_, error)| error)
+    }
+
+    fn open_channel_with_progress(
+        &mut self,
+        signing_key: &SigningKey,
+        device_id: &Id,
+        agent_version: Version,
+        mono_clock: &dyn MonotonicClock,
+        time_estimator: &mut ServerTimeEstimator,
+    ) -> Result<OpenedChannel, (ChannelStep, TransportError)> {
         let mut config = self.config.clone();
         if self.on_probation {
             config.timeouts = config.timeouts.on_probation();
         }
-        let channel = open_channel(&config, signing_key, device_id, agent_version, mono_clock, time_estimator)?;
+        let channel =
+            open_channel_with_progress(&config, signing_key, device_id, agent_version, mono_clock, time_estimator)?;
         Ok(OpenedChannel {
             session: Box::new(LiveChannelSession {
                 ws: channel.ws,
@@ -2072,7 +2104,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let signing_key = SigningKey::from_seed(KeyFamily::Device, &seed);
 
         transport.set_on_probation(self.updates.phase().on_probation());
-        let opened = match transport.open_channel(
+        let opened = match transport.open_channel_with_progress(
             &signing_key,
             &device_id,
             self.config.agent_version,
@@ -2080,12 +2112,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             &mut self.time_estimator,
         ) {
             Ok(opened) => opened,
-            Err(err) => {
+            Err((step, err)) => {
                 if let TransportError::Tls(cause) = err {
                     driver.log().record(LogEvent::TlsFailure(cause));
                 }
-                if err.came_after_tls() {
-                    self.updates.has_come(Stage::Reached, driver.awake_ms());
+                match step {
+                    ChannelStep::Connection => {}
+                    ChannelStep::Handshake => self.updates.has_come(Stage::Reached, driver.awake_ms()),
+                    ChannelStep::Setup => self.updates.has_come(Stage::Welcomed, driver.awake_ms()),
                 }
                 let ending = err.to_connection_ending();
                 if matches!(ending, ConnectionEnding::CloseCode(close::REVOKED)) {

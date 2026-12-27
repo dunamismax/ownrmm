@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P4.5d3`)
+
+**2026-12-27 · Track W · Explain when rollout offers stay stopped (`P4.5d3`, `P4.5`).**
+
+- Setting a PC aside clears its block on the rollout. The reporting PC keeps its version bar. A matched connection rollback permanently stops that version for everyone, even after a pause ends.
+- The stop alone does not identify a PC. The console avoids a pending count when totals can include PCs that are gone or out of attempts.
+- Evidence: 27 unit tests and 19 mocked browser tests passed on the correction to `47469f0`. Against the local server, the stop persisted for `timeout_connect` through reload, pause and resume. Setting the PC aside cleared the ordinary stop for `timeout_ack`.
+- Remaining: Check CI, historical target records and delivery on Windows. No update was delivered and nothing was deployed. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P1.8c`)
 
 **2026-12-27 · Track W · Keep site changes when an older list arrives (`P1.8c`).**

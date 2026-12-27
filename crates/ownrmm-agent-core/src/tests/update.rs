@@ -27,7 +27,7 @@ use crate::os::{AgentDriver, KeyCustody as _, KeySlot, LogEvent, StorageError};
 use crate::retry::MeteredState;
 use crate::sim::{FaultRule, ScriptedRecv, SimulatedDriver, SimulatedTransport, SimulatedUpdates, WriteFault};
 use crate::store::{AgentStore, IdentityState, SpoolLimits};
-use crate::transport::{EnrollResult, TransportError};
+use crate::transport::{ChannelStep, EnrollResult, TransportError};
 use crate::update::{FetchOrder, Own, Stage, UpdateEngine};
 use crate::update::{
     Kept, Moment, NewRecordOutcome, NewRecordRequest, UPDATE_RECORD_PATH, read_record, unreadable_state,
@@ -157,6 +157,16 @@ impl<H: JobOfferHandler> Pc<H> {
         features
     }
 
+    fn welcome(&self, features: Vec<String>) -> Welcome {
+        Welcome {
+            session_id: Id::from_bytes([0x44; 16]),
+            server_time_ms: self.driver.clock.unix_ms(),
+            heartbeat_interval_s: 300,
+            limits: Limits::defaults(),
+            features,
+        }
+    }
+
     /// One connection. Gives what the agent said about updates on it.
     fn session_with(&mut self, features: Vec<String>, does: Vec<Next>) -> Vec<UpdateStatus> {
         let now = self.driver.clock.unix_ms();
@@ -176,13 +186,7 @@ impl<H: JobOfferHandler> Pc<H> {
             .collect();
         events.push(ScriptedRecv::Tick { advance_ms: 1 });
         events.push(ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: String::new() });
-        let welcome = Welcome {
-            session_id: Id::from_bytes([0x44; 16]),
-            server_time_ms: now,
-            heartbeat_interval_s: 300,
-            limits: Limits::defaults(),
-            features,
-        };
+        let welcome = self.welcome(features);
         let transcript = self.transport.push_session(welcome, events);
         let step = self.agent.step(&mut self.driver, &mut self.transport);
         assert!(matches!(step, LoopStep::SessionEnded { .. }), "{step:?}");
@@ -1290,19 +1294,87 @@ fn up_10_up_12_nothing_is_tried_out_before_both_copies_lie_there() {
     assert_eq!(pc.updates().self_checks, 0);
 }
 
+fn candidate_on_probation() -> Pc {
+    let pc = Pc::new();
+    pc.set_phase(Phase::Probation);
+    pc.restarted()
+}
+
+fn interrupted_attempt(pc: &mut Pc, during: ChannelStep, error: TransportError) -> (Stage, RollbackReason) {
+    let expected = error.to_connection_ending();
+    match during {
+        ChannelStep::Connection => pc.transport.push_channel_error(error),
+        ChannelStep::Handshake => pc.transport.push_handshake_error(error),
+        ChannelStep::Setup => pc.transport.push_setup_error(pc.welcome(pc.features()), error),
+    }
+    let step = pc.agent.step(&mut pc.driver, &mut pc.transport);
+    assert!(matches!(step, LoopStep::SessionEnded { ending, .. } if ending == expected));
+    let stage = pc.updates().health.last().expect("the candidate reported progress").0;
+    (stage, stage.too_late())
+}
+
+#[test]
+fn up_18_a_redirect_during_proxy_connect_does_not_reach_the_server() {
+    let mut pc = candidate_on_probation();
+    let progress =
+        interrupted_attempt(&mut pc, ChannelStep::Connection, TransportError::RedirectRefused { status: 302 });
+    assert_eq!(progress, (Stage::Started, RollbackReason::TimeoutConnect));
+}
+
+#[test]
+fn up_18_a_reset_during_http_upgrade_does_not_undo_tls() {
+    let mut pc = candidate_on_probation();
+    let progress = interrupted_attempt(
+        &mut pc,
+        ChannelStep::Handshake,
+        TransportError::TcpFailed(std::io::ErrorKind::ConnectionReset),
+    );
+    assert_eq!(progress, (Stage::Reached, RollbackReason::TimeoutWelcome));
+}
+
+#[test]
+fn up_18_a_reset_after_accepting_welcome_still_waits_for_an_acknowledgment() {
+    let mut pc = candidate_on_probation();
+    let progress = interrupted_attempt(
+        &mut pc,
+        ChannelStep::Setup,
+        TransportError::TcpFailed(std::io::ErrorKind::ConnectionReset),
+    );
+    assert_eq!(progress, (Stage::Welcomed, RollbackReason::TimeoutAck));
+    assert!(pc.agent.time_estimator().estimate_ms(pc.driver.mono_clock().now_ms()).is_some());
+    assert!(!pc.driver.log.events().iter().any(|event| matches!(event, LogEvent::ChannelAuthenticated { .. })));
+}
+
+#[test]
+fn up_18_a_later_attempt_keeps_the_furthest_progress_until_a_heartbeat_is_acknowledged() {
+    let mut pc = candidate_on_probation();
+    // The same errors in the other stages: a reset during CONNECT, then a redirect during HTTP upgrade.
+    let reset = interrupted_attempt(
+        &mut pc,
+        ChannelStep::Connection,
+        TransportError::TcpFailed(std::io::ErrorKind::ConnectionReset),
+    );
+    assert_eq!(reset, (Stage::Started, RollbackReason::TimeoutConnect));
+    let redirect =
+        interrupted_attempt(&mut pc, ChannelStep::Handshake, TransportError::RedirectRefused { status: 302 });
+    assert_eq!(redirect, (Stage::Reached, RollbackReason::TimeoutWelcome));
+    assert_eq!(interrupted_attempt(&mut pc, ChannelStep::Connection, TransportError::DnsFailed), redirect);
+    pc.session(vec![Next::Waits(1)]);
+    let after_welcome = interrupted_attempt(&mut pc, ChannelStep::Connection, TransportError::DnsFailed);
+    assert_eq!(after_welcome, (Stage::Welcomed, RollbackReason::TimeoutAck));
+    pc.session(vec![Next::Acks, Next::Waits(1)]);
+    let stages = pc.updates().health.iter().map(|(stage, _)| *stage).collect::<Vec<_>>();
+    assert_eq!(stages, [Stage::Started, Stage::Reached, Stage::Welcomed, Stage::Acknowledged]);
+}
+
 #[test]
 fn up_18_a_candidate_says_how_far_it_has_come_and_tries_again_when_it_cannot() {
-    let start = || {
-        let pc = Pc::new();
-        pc.set_phase(Phase::Probation);
-        pc.restarted()
-    };
     let stages = |pc: &mut Pc| pc.updates().health.iter().map(|(stage, _)| *stage).collect::<Vec<_>>();
-    let mut pc = start();
+    let mut pc = candidate_on_probation();
     pc.transport.push_channel_error(TransportError::DnsFailed);
     pc.agent.step(&mut pc.driver, &mut pc.transport);
     assert_eq!(stages(&mut pc), [Stage::Started]);
-    pc.transport.push_channel_error(TransportError::ChannelClosed { code: None });
+    pc.transport.push_handshake_error(TransportError::ChannelClosed { code: None });
     pc.agent.step(&mut pc.driver, &mut pc.transport);
     assert_eq!(stages(&mut pc), [Stage::Started, Stage::Reached]);
     pc.session(vec![Next::Waits(1), Next::Waits(1), Next::Acks, Next::Waits(1), Next::Acks, Next::Waits(1)]);
@@ -1311,7 +1383,7 @@ fn up_18_a_candidate_says_how_far_it_has_come_and_tries_again_when_it_cannot() {
     assert_eq!(stages(&mut pc).len(), 4, "only the first acknowledgment counts");
 
     // What it could not write it writes later, with the time at which it happened.
-    let mut pc = start();
+    let mut pc = candidate_on_probation();
     pc.updates().no_room_for_health = true;
     let begun_ms = pc.driver.awake_ms();
     pc.session(vec![Next::Acks, Next::Waits(1), Next::Waits(1), Next::Waits(1)]);

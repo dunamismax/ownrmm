@@ -11,7 +11,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250 and Q-253) still need correction before 1.0. The alert delivery defaults (`P2.6d`, Q-111) and the corrections to opening and closing grouped site outages (`P2.6c`–`P2.6e`, Q-257) await deployment. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), verification of service paths in inventory (`P1.6d`, Q-251), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
-| **Next step** | **The owner’s pause on feature work remains in force (2026-12-26).** When the owner lifts it, **`P4.5 · Signed self-update` (Tracks O, S)** comes first and needs the owner’s two release keys (Q-9, Q-27, [the guide](docs/release-signing.md)). The build comparison is ready (`P4.5a1`), and `P4.6` follows `P4.5` with no other dependency. The console now explains why offers can stay stopped after an operator sets a PC aside (Q-180, Q-248, Q-254, Q-255, Q-258), with further proof and deployment still due. Grouped outage recovery below a route’s threshold (Q-257) passed local checks. Restart and server handover still need verification before deployment. |
+| **Next step** | **The owner’s pause on feature work remains in force (2026-12-26).** When the owner lifts it, **`P4.5 · Signed self-update` (Tracks O, S)** comes first and needs the owner’s two release keys (Q-9, Q-27, [the guide](docs/release-signing.md)). The build comparison is ready (`P4.5a1`), and `P4.6` follows `P4.5` with no other dependency. The agent now records which connection step failed before rollback (`P4.5c1`), and the console explains why offers can stay stopped after an operator sets a PC aside (Q-180, Q-248, Q-254, Q-255, Q-258). Before deployment, verify rollback on Windows and check restart and server handover for grouped outage recovery (Q-257). |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
 | **Background run** | CI run 52052297584 failed on `47469f0`. The Sites correction (`P1.8c`) passed 24 focused checks with simulated replies in desktop WebKit and Chromium, then passed all 24 again in an independent run. The cause of the earlier WebKit timeout against a real server remains open. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
@@ -388,6 +388,8 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
   - [ ] With or without a match, keep that version and lower versions barred on the reporting PC (Q-57, MT-179 item 2, Q-248). Verify that an unmatched report cannot stop offers to other PCs under Q-180. Silence, a rejected report or a version bar alone cannot establish a connectivity rollback. Keep all other restrictions on offers and promotion.
   - Evidence: At `2d110d6`, eight local regression cases failed on eligibility or promotion. With the correction, 35 focused database and three simulated server tests passed on PostgreSQL 18.7, including restart, late and repeated reports, earlier and later canary proof and upgrades from every previous schema.
   - Evidence: On `47469f0` the browser test failed because it expected the stop after a matched connection rollback to clear when the operator set the PC aside. With the console correction on that revision, both rollback cases passed against the local server in all five browser projects (10/10), but another desktop WebKit test failed.
+  - Evidence (`P4.5c1`, UP-18, UP-36): At `d53ab2e`, simulated interruptions before TLS, after TLS and after the server accepted the handshake gave the wrong rollback reasons. The three cases now distinguish `timeout_connect`, `timeout_welcome` and `timeout_ack`. A later failed attempt keeps the furthest progress already recorded.
+  - Remaining (`P4.5c1`): Verify the interrupted steps through the Windows service and the resulting report on Windows 10, Windows 11 and Server 2019 or later. Confirm only a matching target’s `timeout_connect` triggers the version stop. No distribution is authorized by these checks.
   - Remaining: Update the `is_stopped` API comment and regenerate the TypeScript types (Track P, MT-193). Verify the rollout checks through the API and console, including late and unmatched reports, skips and genuine targets (Q-255), active and ended rollouts, individual bars and lower-version holds across a restart and a new rollout. Verify promotion of a higher replacement, unchanged independent safeguards and the handover from older writers before enabling distribution. Migration 0037 cannot reconstruct lost or ambiguous target history.
   - [ ] The key's creation, storage, backup and use are written in `docs/release-signing.md` and carried out by the owner.
   - [ ] The owner verifies that the build comes from the reviewed revision, compares it with an independent build before signing, and checks the SHA-256 of the final bytes against the exact manifest digest. Verify that actual release builds hold the Q-27 public keys and refuse development signatures. No production private key material enters this process.
@@ -638,6 +640,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-27 · Track A · Keep the actual connection progress when reporting rollback (`P4.5c1`).**
+
+- The same error can occur at several steps. During an update the agent uses the step that failed to report how far it got (UP-18).
+- A failure after the welcome does not count as a heartbeat acknowledgment. A later failed attempt cannot undo an earlier success.
+- Evidence: Three simulation cases failed before the change and now pass. The controls cover later attempts, successful acknowledgment, delayed writes and retry timing.
+- Remaining: Check CI and the full Windows path before distribution. No update was sent. Feature work remains paused.
+
 **2026-12-27 · Tracks P, A and S · Keep two acceptance questions open (`P2.6f`, `P4.4b1`, `P3.2b2`).**
 
 - Q-259 keeps both the original report order and protection against a false removal on cancellation open for verification.
@@ -651,10 +660,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Migration 0038 records which revision received the opening. Earlier successes have no such record. A late success can still queue one recovery within the existing limit.
 - Evidence: On disposable PostgreSQL 18.7, four database and 26 server tests passed, including both delivery orders, rollback, retries, suppression, edits and the original two failures. SQLx metadata matched.
 - Remaining: Check CI, restart and handover to and from the previous server. Nothing was deployed. Feature work remains paused.
-
-**2026-12-27 · Track W · Explain when rollout offers stay stopped (`P4.5d3`, `P4.5`).**
-
-- Setting a PC aside clears its block on the rollout. The reporting PC keeps its version bar. A matched connection rollback permanently stops that version for everyone, even after a pause ends.
-- The stop alone does not identify a PC. The console avoids a pending count when totals can include PCs that are gone or out of attempts.
-- Evidence: 27 unit tests and 19 mocked browser tests passed on the correction to `47469f0`. Against the local server, the stop persisted for `timeout_connect` through reload, pause and resume. Setting the PC aside cleared the ordinary stop for `timeout_ack`.
-- Remaining: Check CI, historical target records and delivery on Windows. No update was delivered and nothing was deployed. Feature work remains paused.

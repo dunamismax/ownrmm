@@ -60,7 +60,7 @@ use crate::patch::{
 use crate::policy_engine::PolicyMachine;
 use crate::retry::MeteredState;
 use crate::store::{SpooledOutputChunk, StoreError, VerifiedPolicy, write_atomic};
-use crate::transport::{EnrollResult, TransportError};
+use crate::transport::{ChannelStep, EnrollResult, TransportError, channel_attempt};
 use crate::trust::{LocalTrustOutcome, LocalTrustRequest, TrustText};
 use crate::uninstall::{LocalUninstallAction, LocalUninstallRequest};
 use crate::update::{CandidateFile, FetchOrder, NewRecordOutcome, NewRecordRequest, Stage, UpdateBackend};
@@ -3125,8 +3125,10 @@ pub enum ScriptedChannelOutcome {
         /// Custom session implementation.
         session: Box<dyn ChannelSession>,
     },
-    /// Fail handshake / connection with `TransportError`.
+    /// Fail the handshake after connecting.
     Fail(TransportError),
+    /// Fail the final session setup after accepting a welcome.
+    SetupFailed(Box<Welcome>, TransportError),
 }
 
 /// Deterministic scriptable [`ChannelTransport`] for testing the entire [`crate::agent::AgentLoop`].
@@ -3134,7 +3136,7 @@ pub enum ScriptedChannelOutcome {
 pub struct SimulatedTransport {
     clock: Arc<SimulatedClock>,
     enroll_outcomes: VecDeque<Result<EnrollResult, TransportError>>,
-    channel_outcomes: VecDeque<ScriptedChannelOutcome>,
+    channel_outcomes: VecDeque<Result<ScriptedChannelOutcome, TransportError>>,
     /// What the server serves to each download, in order, with `None` for one that is cut off. The last stays.
     pub releases: VecDeque<Option<Vec<u8>>>,
     /// The next downloads are answered with `503` or `429`, and this `retry-after`.
@@ -3192,23 +3194,33 @@ impl SimulatedTransport {
     ) -> (SessionTranscript, Arc<AtomicBool>) {
         let transcript = SessionTranscript::default();
         let open = Arc::new(AtomicBool::new(true));
-        self.channel_outcomes.push_back(ScriptedChannelOutcome::Open {
+        self.channel_outcomes.push_back(Ok(ScriptedChannelOutcome::Open {
             welcome: Box::new(welcome),
             events,
             transcript: transcript.clone(),
             open: Arc::clone(&open),
-        });
+        }));
         (transcript, open)
     }
 
     /// Queues an authenticated session backed by a custom [`ChannelSession`] (for interactive server tests).
     pub fn push_custom_session(&mut self, welcome: Welcome, session: Box<dyn ChannelSession>) {
-        self.channel_outcomes.push_back(ScriptedChannelOutcome::Custom { welcome: Box::new(welcome), session });
+        self.channel_outcomes.push_back(Ok(ScriptedChannelOutcome::Custom { welcome: Box::new(welcome), session }));
     }
 
-    /// Queues a failed `open_channel` attempt.
+    /// Queues a connection failure before TLS completes.
     pub fn push_channel_error(&mut self, err: TransportError) {
-        self.channel_outcomes.push_back(ScriptedChannelOutcome::Fail(err));
+        self.channel_outcomes.push_back(Err(err));
+    }
+
+    /// Queues a handshake failure after TLS completes.
+    pub fn push_handshake_error(&mut self, err: TransportError) {
+        self.channel_outcomes.push_back(Ok(ScriptedChannelOutcome::Fail(err)));
+    }
+
+    /// Queues a session setup failure after the handshake.
+    pub fn push_setup_error(&mut self, welcome: Welcome, err: TransportError) {
+        self.channel_outcomes.push_back(Ok(ScriptedChannelOutcome::SetupFailed(Box::new(welcome), err)));
     }
 }
 
@@ -3256,37 +3268,51 @@ impl ChannelTransport for SimulatedTransport {
         &mut self,
         signing_key: &SigningKey,
         device_id: &Id,
-        _agent_version: Version,
+        agent_version: Version,
         mono_clock: &dyn MonotonicClock,
         time_estimator: &mut ServerTimeEstimator,
     ) -> Result<OpenedChannel, TransportError> {
+        self.open_channel_with_progress(signing_key, device_id, agent_version, mono_clock, time_estimator)
+            .map_err(|(_, error)| error)
+    }
+
+    fn open_channel_with_progress(
+        &mut self,
+        signing_key: &SigningKey,
+        device_id: &Id,
+        _agent_version: Version,
+        mono_clock: &dyn MonotonicClock,
+        time_estimator: &mut ServerTimeEstimator,
+    ) -> Result<OpenedChannel, (ChannelStep, TransportError)> {
         self.channel_attempts.push((device_id.clone(), signing_key.public_key().to_bytes()));
-        match self.channel_outcomes.pop_front() {
-            Some(ScriptedChannelOutcome::Open { welcome, events, transcript, open }) => {
-                time_estimator
-                    .on_welcome(welcome.server_time_ms, mono_clock.now_ms(), mono_clock.counts_sleep())
-                    .map_err(TransportError::InvalidServerTime)?;
+        let tls = self.channel_outcomes.pop_front().unwrap_or(Err(TransportError::DnsFailed));
+        let mut accept = |welcome: &Welcome| {
+            time_estimator
+                .on_welcome(welcome.server_time_ms, mono_clock.now_ms(), mono_clock.counts_sleep())
+                .map_err(TransportError::InvalidServerTime)
+        };
+        channel_attempt(
+            tls,
+            |outcome| match outcome {
+                ScriptedChannelOutcome::Fail(err) => Err(err),
+                ScriptedChannelOutcome::SetupFailed(welcome, err) => {
+                    accept(&welcome)?;
+                    Ok((welcome, Err(err)))
+                }
+                ScriptedChannelOutcome::Custom { welcome, session } => {
+                    accept(&welcome)?;
+                    Ok((welcome, Ok(session)))
+                }
+                ScriptedChannelOutcome::Open { welcome, events, transcript, open } => {
+                    accept(&welcome)?;
+                    let session = SimulatedSession::with_open_flag(events, Arc::clone(&self.clock), transcript, open);
+                    Ok((welcome, Ok(Box::new(session) as Box<dyn ChannelSession>)))
+                }
+            },
+            |(welcome, session)| {
                 let effective_limits = welcome.limits.effective();
-                Ok(OpenedChannel {
-                    session: Box::new(SimulatedSession::with_open_flag(
-                        events,
-                        Arc::clone(&self.clock),
-                        transcript,
-                        open,
-                    )),
-                    welcome: *welcome,
-                    effective_limits,
-                })
-            }
-            Some(ScriptedChannelOutcome::Custom { welcome, session }) => {
-                time_estimator
-                    .on_welcome(welcome.server_time_ms, mono_clock.now_ms(), mono_clock.counts_sleep())
-                    .map_err(TransportError::InvalidServerTime)?;
-                let effective_limits = welcome.limits.effective();
-                Ok(OpenedChannel { session, welcome: *welcome, effective_limits })
-            }
-            Some(ScriptedChannelOutcome::Fail(err)) => Err(err),
-            None => Err(TransportError::DnsFailed),
-        }
+                Ok(OpenedChannel { session: session?, welcome: *welcome, effective_limits })
+            },
+        )
     }
 }
