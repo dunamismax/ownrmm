@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track O · Enforce overall timeout in `scripts/lab-windows.sh wait-quiet` (`P4.4b`).**
+
+- Bounded `cmd_wait_quiet` by one shared overall millisecond deadline across probe startup, directly managed background `ssh` execution (output to a private temporary file, CR normalized after completion, `ConnectTimeout` capped to remaining time) and retry sleep, using `${EPOCHREALTIME:-}` with a `perl` `Time::HiRes` and `SECONDS` fallback (no GNU `timeout`, Bash 5-only syntax, or background watchdog).
+- Checked the deadline before launching each probe and immediately after probe completion before accepting a quiet reply (even at zero hold), preserving start-of-sample hold semantics across consecutive quiet results, clearing the hold on every non-quiet result, distinguishing `busy: probe timed out` from SSH failure and malformed output, and retaining the last useful busy explanation when a later probe stalls.
+- Added scoped cleanup on exit and `INT`/`TERM`/`HUP` with bounded `TERM` grace, `KILL` escalation, `wait`, and temporary file removal without altering `cmd_fetch` or the guest PowerShell probe.
+- Expanded offline regression tests in `scripts/test-lab-windows.sh` (early quiet, hold reset on busy and SSH failure, late 2s/0s quiet rejection, boundary arrival, stalled and `TERM`-ignoring probes, busy-then-stalled detail retention, shared multi-probe budget, signal interruption cleanup, and `reset --no-wait`); all five §4 Deploy & CI script gate checks passed.
+
 **2026-12-27 · Track A · Align WU-45 and metered-cost classification with Q-262 (`P1.5b`, `P3.1c`).**
 
 - Updated `WU-45` in `docs/spec/patching.md` (with its Q-87 second-reading note) so a metered link neither stops an install already running nor blocks starting an install of an otherwise eligible Windows update whose live content check passes (`WU-117`, `WU-118`) inside its window, keeping all `WU-41` checks, `WU-92` operator requests and download pause rules intact.

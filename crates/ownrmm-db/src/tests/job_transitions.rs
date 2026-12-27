@@ -649,11 +649,15 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         let device = id(&fixture_id(1, 6));
         let scope = TenantScope::for_device(&db, &device).await.expect("lookup").expect("tenant 1");
 
+        // Anchor fixture job timestamps to PostgreSQL time so unrelated queued job 6 stays unexpired across
+        // calendar dates without masking `due_job_expiry`'s eligible set (MT-93, PR-84, PR-139, PR-156).
+        let base_ms = pg_now_ms(&mut admin).await;
+
         // Seed 6 jobs.
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         for n in 1..=6u32 {
-            tx.enqueue_job(&base_job(n, &device, T0 + u64::from(n))).await.expect("enqueue");
+            tx.enqueue_job(&base_job(n, &device, base_ms + u64::from(n))).await.expect("enqueue");
         }
         tx.commit().await.expect("commit");
 
@@ -662,19 +666,19 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         assert_eq!(
-            tx.cancel_job(&new_id(1), &id(ADMIN), T0 + 100).await.expect("cancel 1"),
+            tx.cancel_job(&new_id(1), &id(ADMIN), base_ms + 100).await.expect("cancel 1"),
             CancelJobOutcome::CancelledBeforeGrant { device_id: device.clone(), cancel_owed: false }
         );
         let rec1 = tx.job_record(&new_id(1)).await.expect("rec1").expect("exists");
         assert_eq!(rec1.state, JobState::Cancelled);
-        assert_eq!(rec1.cancel_resolved_ms, Some(T0 + 100));
+        assert_eq!(rec1.cancel_resolved_ms, Some(base_ms + 100));
         tx.commit().await.expect("commit");
 
         // Second cancel on already-final job (a separate request) changes nothing and adds no audit entry (PR-156 item 3).
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         assert_eq!(
-            tx.cancel_job(&new_id(1), &id(ADMIN), T0 + 101).await.expect("cancel 1 again"),
+            tx.cancel_job(&new_id(1), &id(ADMIN), base_ms + 101).await.expect("cancel 1 again"),
             CancelJobOutcome::AlreadyFinal { state: JobState::Cancelled, cancel_already_recorded: true }
         );
         tx.commit().await.expect("commit");
@@ -688,8 +692,8 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     job_id: new_id(1),
                     state: AgentJobState::Finished,
                     exit_code: Some(0),
-                    started_ms: Some(T0 + 90),
-                    finished_ms: T0 + 95,
+                    started_ms: Some(base_ms + 90),
+                    finished_ms: base_ms + 95,
                     output_bytes: 0,
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
@@ -697,7 +701,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     updates: None,
                     restart: None,
                 },
-                T0 + 102
+                base_ms + 102
             )
             .await
             .expect("never offered result"),
@@ -708,7 +712,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         // Claim jobs 2, 3, 4, 5.
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
-        assert_eq!(tx.claim_queued_jobs(&device, 4, T0 + 200, &keys).await.expect("claim").claimed.len(), 4);
+        assert_eq!(tx.claim_queued_jobs(&device, 4, base_ms + 200, &keys).await.expect("claim").claimed.len(), 4);
         tx.commit().await.expect("commit");
 
         // 2) Cancel job 2 while `sent` (before grant): final `cancelled`, frees slot immediately,
@@ -717,13 +721,13 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         assert_eq!(
-            tx.cancel_job(&new_id(2), &id(ADMIN), T0 + 210).await.expect("cancel 2"),
+            tx.cancel_job(&new_id(2), &id(ADMIN), base_ms + 210).await.expect("cancel 2"),
             CancelJobOutcome::CancelledBeforeGrant { device_id: device.clone(), cancel_owed: true }
         );
         tx.commit().await.expect("commit");
 
         let mut rtx = scope.begin_read(&db).await.expect("read");
-        let work = rtx.device_reconnect_work(&device, T0 + 211, &keys).await.expect("work");
+        let work = rtx.device_reconnect_work(&device, base_ms + 211, &keys).await.expect("work");
         assert_eq!(work.owed_cancels, [new_id(2)]);
         assert!(work.reminders.iter().any(|r| r.job_id == new_id(2)));
         assert!(!work.sent_offers.iter().any(|o| o.job_id == new_id(2)));
@@ -736,7 +740,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
             tx.record_job_ack(
                 &device,
                 &JobAck::Duplicate { job_id: new_id(2), state: AgentJobState::Accepted },
-                T0 + 212
+                base_ms + 212
             )
             .await
             .expect("dup accepted"),
@@ -749,13 +753,17 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         assert_eq!(
-            tx.record_job_ack(&device, &JobAck::Refused { job_id: new_id(2), reason: AckReason::Unknown }, T0 + 213)
-                .await
-                .expect("unknown 2"),
+            tx.record_job_ack(
+                &device,
+                &JobAck::Refused { job_id: new_id(2), reason: AckReason::Unknown },
+                base_ms + 213
+            )
+            .await
+            .expect("unknown 2"),
             JobAckOutcome::Resolved
         );
         let rec2 = tx.job_record(&new_id(2)).await.expect("rec2").expect("exists");
-        assert_eq!((rec2.state, rec2.cancel_resolved_ms), (JobState::Cancelled, Some(T0 + 213)));
+        assert_eq!((rec2.state, rec2.cancel_resolved_ms), (JobState::Cancelled, Some(base_ms + 213)));
         tx.commit().await.expect("commit");
 
         // 3) Grant job 3, then cancel after grant: state stays `granted` (keeps slot), cancel owed, then late
@@ -763,7 +771,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         assert!(matches!(
-            tx.request_job_start(&device, &StartRequest { job_id: new_id(3), nonce: nonce_from(3) }, T0 + 220)
+            tx.request_job_start(&device, &StartRequest { job_id: new_id(3), nonce: nonce_from(3) }, base_ms + 220)
                 .await
                 .expect("grant 3"),
             StartGrantOutcome::Granted(_)
@@ -773,7 +781,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         assert_eq!(
-            tx.cancel_job(&new_id(3), &id(ADMIN), T0 + 221).await.expect("cancel 3"),
+            tx.cancel_job(&new_id(3), &id(ADMIN), base_ms + 221).await.expect("cancel 3"),
             CancelJobOutcome::CancelRequestedAfterGrant { device_id: device.clone(), state: JobState::Granted }
         );
         tx.commit().await.expect("commit");
@@ -782,7 +790,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         assert_eq!(
-            tx.cancel_job(&new_id(3), &id(ADMIN), T0 + 222).await.expect("cancel 3 again"),
+            tx.cancel_job(&new_id(3), &id(ADMIN), base_ms + 222).await.expect("cancel 3 again"),
             CancelJobOutcome::AlreadyRequested { state: JobState::Granted, cancel_owed: true }
         );
         tx.commit().await.expect("commit");
@@ -796,8 +804,8 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     job_id: new_id(3),
                     state: AgentJobState::Finished,
                     exit_code: Some(0),
-                    started_ms: Some(T0 + 220),
-                    finished_ms: T0 + 225,
+                    started_ms: Some(base_ms + 220),
+                    finished_ms: base_ms + 225,
                     output_bytes: 0,
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
@@ -805,14 +813,14 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     updates: None,
                     restart: None,
                 },
-                T0 + 225
+                base_ms + 225
             )
             .await
             .expect("result 3"),
             JobResultOutcome::Recorded { state: JobState::Finished, .. }
         ));
         let rec3 = tx.job_record(&new_id(3)).await.expect("rec3").expect("exists");
-        assert_eq!(rec3.cancel_resolved_ms, Some(T0 + 225));
+        assert_eq!(rec3.cancel_resolved_ms, Some(base_ms + 225));
         tx.commit().await.expect("commit");
 
         // Second `job.result` with a different state cannot replace the existing agent result (PR-80, PR-83).
@@ -826,7 +834,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     state: AgentJobState::Cancelled,
                     exit_code: None,
                     started_ms: None,
-                    finished_ms: T0 + 230,
+                    finished_ms: base_ms + 230,
                     output_bytes: 0,
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
@@ -834,7 +842,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     updates: None,
                     restart: None,
                 },
-                T0 + 230
+                base_ms + 230
             )
             .await
             .expect("dup result 3"),
@@ -849,7 +857,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         assert_eq!(
-            tx.record_job_ack(&device, &JobAck::Accepted { job_id: new_id(4) }, T0 + 240).await.expect("ack 4"),
+            tx.record_job_ack(&device, &JobAck::Accepted { job_id: new_id(4) }, base_ms + 240).await.expect("ack 4"),
             JobAckOutcome::Acknowledged
         );
         tx.commit().await.expect("commit");
@@ -857,7 +865,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
         assert!(matches!(
-            tx.request_job_start(&device, &StartRequest { job_id: new_id(5), nonce: nonce_from(5) }, T0 + 240)
+            tx.request_job_start(&device, &StartRequest { job_id: new_id(5), nonce: nonce_from(5) }, base_ms + 240)
                 .await
                 .expect("grant 5"),
             StartGrantOutcome::Granted(_)
@@ -975,11 +983,12 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
         // active device existed, revoked state is never reopened).
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
-        assert_eq!(tx.claim_queued_jobs(&device, 1, T0 + 300, &keys).await.expect("claim 6").claimed.len(), 1);
+        let claimed6 = tx.claim_queued_jobs(&device, 1, base_ms + 300, &keys).await.expect("claim 6");
+        assert_eq!(claimed6.claimed.iter().map(|c| c.job_id.clone()).collect::<Vec<_>>(), [new_id(6)]);
         tx.commit().await.expect("commit");
         let mut tx = scope.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
-        let rev = tx.revoke_device(&device, T0 + 310).await.expect("revoke");
+        let rev = tx.revoke_device(&device, base_ms + 310).await.expect("revoke");
         assert!(matches!(rev, crate::RevokedDevice::Revoked { jobs_revoked: 1, .. }));
         tx.commit().await.expect("commit");
         // Verify revoked job stays revoked and cannot receive a result.
@@ -992,8 +1001,8 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     job_id: new_id(6),
                     state: AgentJobState::Finished,
                     exit_code: Some(0),
-                    started_ms: Some(T0 + 305),
-                    finished_ms: T0 + 315,
+                    started_ms: Some(base_ms + 305),
+                    finished_ms: base_ms + 315,
                     output_bytes: 0,
                     output_kept_bytes: 0,
                     output_sha256: Sha256Hex::of(&[]),
@@ -1001,7 +1010,7 @@ fn pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep() {
                     updates: None,
                     restart: None,
                 },
-                T0 + 320
+                base_ms + 320
             )
             .await
             .expect("revoked result"),
@@ -1909,22 +1918,25 @@ fn racing_cancel_vs_grant_device_and_tenant_revocation_and_sweep_skip_locked() {
         let scope1 = TenantScope::for_device(&db, &dev1).await.expect("lookup 1").expect("tenant 1");
         let scope2 = TenantScope::for_device(&db, &dev2).await.expect("lookup 2").expect("tenant 2");
         let keys = keys_v1();
+        // Anchor unrelated fixture jobs to PostgreSQL time so granted job 502 stays outside the 30-day
+        // reconciliation sweep regardless of calendar date (MT-93, PR-139, PR-156).
+        let base_ms = pg_now_ms(&mut admin).await;
 
         // 1) Racing cancel_job vs request_job_start on an acknowledged job:
         //    Place::Device serializes them so EITHER cancel wins before grant (and grant is refused as
         //    Cancelled) OR grant wins first (and cancel records CancelRequestedAfterGrant), never both!
         let mut tx = scope1.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
-        tx.enqueue_job(&base_job(501, &dev1, T0)).await.expect("enqueue 501");
+        tx.enqueue_job(&base_job(501, &dev1, base_ms)).await.expect("enqueue 501");
         tx.commit().await.expect("commit");
         let mut tx = scope1.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
-        assert_eq!(tx.claim_queued_jobs(&dev1, 4, T0 + 1, &keys).await.expect("claim").claimed.len(), 1);
+        assert_eq!(tx.claim_queued_jobs(&dev1, 4, base_ms + 1, &keys).await.expect("claim").claimed.len(), 1);
         tx.commit().await.expect("commit");
         let mut tx = scope1.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
         assert_eq!(
-            tx.record_job_ack(&dev1, &JobAck::Accepted { job_id: new_id(501) }, T0 + 2).await.expect("ack"),
+            tx.record_job_ack(&dev1, &JobAck::Accepted { job_id: new_id(501) }, base_ms + 2).await.expect("ack"),
             JobAckOutcome::Acknowledged
         );
         tx.commit().await.expect("commit");
@@ -1934,7 +1946,7 @@ fn racing_cancel_vs_grant_device_and_tenant_revocation_and_sweep_skip_locked() {
         assert_eq!(holder.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
         assert!(matches!(
             holder
-                .request_job_start(&dev1, &StartRequest { job_id: new_id(501), nonce: nonce_from(51) }, T0 + 3)
+                .request_job_start(&dev1, &StartRequest { job_id: new_id(501), nonce: nonce_from(51) }, base_ms + 3)
                 .await
                 .expect("grant"),
             StartGrantOutcome::Granted(_)
@@ -1944,7 +1956,7 @@ fn racing_cancel_vs_grant_device_and_tenant_revocation_and_sweep_skip_locked() {
         let canceller = tokio::spawn(async move {
             let mut tx = scope1_c.begin(&db_c).await.expect("cancel tx");
             assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
-            let out = tx.cancel_job(&new_id(501), &id(ADMIN), T0 + 4).await.expect("cancel");
+            let out = tx.cancel_job(&new_id(501), &id(ADMIN), base_ms + 4).await.expect("cancel");
             tx.commit().await.expect("commit");
             out
         });
@@ -1960,28 +1972,28 @@ fn racing_cancel_vs_grant_device_and_tenant_revocation_and_sweep_skip_locked() {
         let mut tx = scope1.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
         assert!(matches!(
-            tx.revoke_device(&dev1, T0 + 10).await.expect("revoke device"),
+            tx.revoke_device(&dev1, base_ms + 10).await.expect("revoke device"),
             crate::RevokedDevice::Revoked { jobs_revoked: 1, .. }
         ));
         let rec501 = tx.job_record(&new_id(501)).await.expect("rec501").expect("exists");
         assert_eq!(rec501.state, JobState::Revoked);
-        assert_eq!(rec501.cancel_resolved_ms, Some(T0 + 10));
+        assert_eq!(rec501.cancel_resolved_ms, Some(base_ms + 10));
         assert!(!rec501.restore_reconcile_needed);
         tx.commit().await.expect("commit");
 
         // 3) archive_tenant revokes a `granted` job in tenant 2.
         let mut tx = scope2.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
-        tx.enqueue_job(&base_job(502, &dev2, T0)).await.expect("enqueue 502");
+        tx.enqueue_job(&base_job(502, &dev2, base_ms)).await.expect("enqueue 502");
         tx.commit().await.expect("commit");
         let mut tx = scope2.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
-        assert_eq!(tx.claim_queued_jobs(&dev2, 4, T0 + 1, &keys).await.expect("claim 2").claimed.len(), 1);
+        assert_eq!(tx.claim_queued_jobs(&dev2, 4, base_ms + 1, &keys).await.expect("claim 2").claimed.len(), 1);
         tx.commit().await.expect("commit");
         let mut tx = scope2.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
         assert!(matches!(
-            tx.request_job_start(&dev2, &StartRequest { job_id: new_id(502), nonce: nonce_from(52) }, T0 + 2)
+            tx.request_job_start(&dev2, &StartRequest { job_id: new_id(502), nonce: nonce_from(52) }, base_ms + 2)
                 .await
                 .expect("grant 502"),
             StartGrantOutcome::Granted(_)
@@ -2023,7 +2035,7 @@ fn racing_cancel_vs_grant_device_and_tenant_revocation_and_sweep_skip_locked() {
         let mut tx = scope2.begin(&db).await.expect("tx");
         assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("t excl"), Some(false));
         assert!(matches!(
-            tx.archive_tenant(&id(ADMIN), T0 + 200).await.expect("archive"),
+            tx.archive_tenant(&id(ADMIN), now_pg + 200).await.expect("archive"),
             crate::ArchiveOutcome::Archived(counts) if counts.jobs_revoked == 3
         ));
         assert_eq!(tx.job_record(&new_id(502)).await.expect("rec502").expect("exists").state, JobState::Revoked);
