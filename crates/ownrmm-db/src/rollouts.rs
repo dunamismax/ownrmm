@@ -21,7 +21,7 @@ use crate::platform::PlatformTx;
 use crate::policy::{parse_ring, ring_str};
 use crate::rollout::{Answer, Moment, PassedOver, Pc, RolloutProgram, RolloutTimes, Step, Target, TargetState};
 use crate::scope::{SuperAdminView, TenantTx};
-use crate::updates::{numbers, read_version};
+use crate::updates::{UpdateNews, numbers, read_version};
 use crate::withdrawal::set_tenant;
 
 /// Rows on one page of the rollouts, or of the PCs of one (`MT-193`).
@@ -280,7 +280,8 @@ async fn write_target(
     let ms = |at: Option<u64>| at.map(convert::ms).transpose();
     sqlx::query!(
         "UPDATE app.agent_rollout_targets
-         SET state = $4, reason = $5, offers = $6, answer = $7,
+         SET was_target = was_target OR (state = 'passed_over' AND reason IS NOT DISTINCT FROM 'by_hand' AND $4 = 'waiting'),
+             state = $4, reason = $5, offers = $6, answer = $7,
              offered_at = 'epoch'::timestamptz + $8::bigint * interval '1 millisecond',
              asked_at = 'epoch'::timestamptz + $9::bigint * interval '1 millisecond',
              installed_at = 'epoch'::timestamptz + $10::bigint * interval '1 millisecond',
@@ -335,22 +336,27 @@ impl Tallied {
 
 /// The numbers of a rollout, over every tenant.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Tally(pub Vec<Tallied>);
+pub struct Tally(pub Vec<Tallied>, bool);
 
 impl Tally {
-    /// Whether a PC that went back stops everything (`UP-36`).
+    /// Whether an individual rollback or a stop on this version forbids offers (`UP-36`).
     #[must_use]
     pub fn is_stopped(&self) -> bool {
-        self.0.iter().any(|some| {
-            matches!(some.state, TargetState::RolledBack | TargetState::WentBack) && !some.is_set_aside && some.pcs > 0
-        })
+        self.1
+            || self.0.iter().any(|some| {
+                matches!(some.state, TargetState::RolledBack | TargetState::WentBack)
+                    && !some.is_set_aside
+                    && some.pcs > 0
+            })
     }
 
     /// Whether the ring `next` may open (`UP-33`).
     #[must_use]
     pub fn may_open(&self, next: DeviceRing) -> bool {
         let has_proof = self.0.iter().any(|some| some.ring == DeviceRing::Canary && some.has_passed && some.pcs > 0);
-        has_proof && !self.0.iter().any(|some| place_of(some.ring) < place_of(next) && some.blocks() && some.pcs > 0)
+        !self.1
+            && has_proof
+            && !self.0.iter().any(|some| place_of(some.ring) < place_of(next) && some.blocks() && some.pcs > 0)
     }
 
     /// Whether nothing is left to do once every ring is open (`UP-40`, item 3).
@@ -369,27 +375,34 @@ const fn place_of(ring: DeviceRing) -> u8 {
     }
 }
 
+// The stop is independent of the rows that still count. Keep both in one snapshot (MT-192).
 struct TallyRow {
-    ring: String,
-    state: String,
-    set_aside: bool,
-    passed: bool,
-    is_final: bool,
-    pcs: i64,
+    stopped: bool,
+    ring: Option<String>,
+    state: Option<String>,
+    set_aside: Option<bool>,
+    passed: Option<bool>,
+    is_final: Option<bool>,
+    pcs: Option<i64>,
 }
 
 fn read_tally(rows: Vec<TallyRow>) -> Result<Tally, Error> {
-    let read = |row: TallyRow| {
-        Ok(Tallied {
-            ring: parse_ring(&row.ring)?,
-            state: read_state(&row.state)?,
-            is_set_aside: row.set_aside,
-            has_passed: row.passed,
-            is_final: row.is_final,
-            pcs: convert::unsigned(row.pcs)?,
-        })
-    };
-    rows.into_iter().map(read).collect::<Result<_, Error>>().map(Tally)
+    let stopped = rows.first().ok_or_else(|| invalid("missing rollout stop"))?.stopped;
+    let mut cells = Vec::with_capacity(rows.len());
+    for row in rows {
+        // The left join emits a single empty row when there are no groups.
+        let Some(pcs) = row.pcs else { continue };
+        let missing = || invalid("incomplete rollout tally");
+        cells.push(Tallied {
+            ring: parse_ring(&row.ring.ok_or_else(missing)?)?,
+            state: read_state(&row.state.ok_or_else(missing)?)?,
+            is_set_aside: row.set_aside.ok_or_else(missing)?,
+            has_passed: row.passed.ok_or_else(missing)?,
+            is_final: row.is_final.ok_or_else(missing)?,
+            pcs: convert::unsigned(pcs)?,
+        });
+    }
+    Ok(Tally(cells, stopped))
 }
 
 async fn tally(
@@ -400,9 +413,10 @@ async fn tally(
 ) -> Result<Tally, Error> {
     let rows = sqlx::query_as!(
         TallyRow,
-        r#"SELECT ring AS "ring!", state AS "state!", set_aside AS "set_aside!", passed AS "passed!",
-                  is_final AS "is_final!", pcs AS "pcs!"
-           FROM app.x_agent_rollout_tally($1, $2, $3, $4)"#,
+        r#"SELECT stopped AS "stopped!", ring AS "ring?", state AS "state?", set_aside AS "set_aside?",
+                  passed AS "passed?", is_final AS "is_final?", pcs AS "pcs?"
+           FROM app.x_agent_rollout_connection_stop($1) AS hold(stopped)
+           LEFT JOIN app.x_agent_rollout_tally($1, $2, $3, $4) ON true"#,
         rollout,
         convert::ms(now_ms)?,
         convert::ms(times.fresh_ms)?,
@@ -805,9 +819,10 @@ impl PlatformTx {
     ) -> Result<Tally, Error> {
         let rows = sqlx::query_as!(
             TallyRow,
-            r#"SELECT ring AS "ring!", state AS "state!", set_aside AS "set_aside!", passed AS "passed!",
-                      is_final AS "is_final!", pcs AS "pcs!"
-               FROM app.x_sa_agent_rollout_tally($1, $2, $3, $4, $5)"#,
+            r#"SELECT stopped AS "stopped!", ring AS "ring?", state AS "state?", set_aside AS "set_aside?",
+                      passed AS "passed?", is_final AS "is_final?", pcs AS "pcs?"
+               FROM app.x_sa_agent_rollout_connection_stop($1, $2) AS hold(stopped)
+               LEFT JOIN app.x_sa_agent_rollout_tally($1, $2, $3, $4, $5) ON true"#,
             convert::uuid(operator)?,
             convert::uuid(rollout)?,
             convert::ms(now_ms)?,
@@ -845,8 +860,8 @@ impl NewTargets {
     async fn insert(&self, connection: &mut PgConnection, tenant: Uuid, rollout: Uuid) -> Result<(), Error> {
         sqlx::query!(
             "INSERT INTO app.agent_rollout_targets
-                 (id, tenant_id, rollout_id, device_id, ring, state, reason, offers, installed_at)
-             SELECT n.id, $1, $2, n.device_id, n.ring, n.state, n.reason, 0,
+                 (id, tenant_id, rollout_id, device_id, ring, state, reason, offers, was_target, installed_at)
+             SELECT n.id, $1, $2, n.device_id, n.ring, n.state, n.reason, 0, n.state <> 'passed_over',
                     'epoch'::timestamptz + n.installed_ms * interval '1 millisecond'
              FROM unnest($3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::bigint[])
                  AS n (id, device_id, ring, state, reason, installed_ms)",
@@ -1172,6 +1187,33 @@ async fn hold_rollout(connection: &mut PgConnection, held: &mut Held, rollout: U
 }
 
 impl TenantTx {
+    /// Takes the report locks before the tenant (`MT-192`, item 3). An explicit connection rollback
+    /// must serialize with starts even when there is no open rollout, and with offers when there is one.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], or a database error.
+    pub async fn hold_rollout_for_status(&mut self, status: &UpdateStatus) -> Result<(), Error> {
+        if !UpdateNews::is_connection_rollback(status) {
+            return self.hold_open_rollout().await;
+        }
+        self.held.take(Place::PlatformState, ONE, Hold::Exclusive)?;
+        sqlx::query!("SELECT singleton FROM app.platform_state WHERE singleton FOR NO KEY UPDATE")
+            .fetch_one(&mut *self.tx)
+            .await?;
+        self.held.check_unknown_key(Place::AgentRollout)?;
+        let open = sqlx::query_scalar!(
+            "SELECT id FROM app.agent_rollouts WHERE state IN ('running', 'paused') FOR NO KEY UPDATE"
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        if let Some(id) = open {
+            self.held.take(Place::AgentRollout, id, Hold::Exclusive)?;
+        }
+        self.held.checked_connection_rollback = true;
+        Ok(())
+    }
+
     /// Holds the open rollout, if there is one, so that no ring opens before this transaction ends (`MT-192`, item 3). It
     /// comes before the tenant's row.
     ///
@@ -1379,7 +1421,7 @@ impl TenantTx {
     ) -> Result<bool, Error> {
         let answers = answers.map(convert::uuid).transpose()?;
         let of_pc = sqlx::query!(
-            r#"SELECT x.rollout_id, x.state, r.version, r.state IN ('running', 'paused') AS "is_open!"
+            r#"SELECT x.rollout_id, x.state, x.was_target, x.connection_rollback, r.version, r.state IN ('running', 'paused') AS "is_open!"
                FROM app.agent_rollout_targets AS x
                JOIN app.agent_rollouts AS r ON r.id = x.rollout_id
                WHERE x.tenant_id = $1 AND x.device_id = $2
@@ -1392,6 +1434,30 @@ impl TenantTx {
         if of_pc.is_empty() {
             return Ok(false);
         }
+        // Check before applying the bar to skipped rows. A duplicate can be the first match,
+        // even when the stored running version cannot be read (UP-36, MT-190).
+        let mut has_changed = false;
+        if UpdateNews::is_connection_rollback(status) {
+            let version = numbers(status.version);
+            let mut matching = of_pc.iter().filter(|row| row.was_target && row.version == version);
+            if let Some(target) = matching.next()
+                && !target.connection_rollback
+                && !matching.any(|row| row.connection_rollback)
+            {
+                self.held.take(Place::AgentRolloutTarget, device, Hold::Exclusive)?;
+                sqlx::query!(
+                    "UPDATE app.agent_rollout_targets SET connection_rollback = true
+                     WHERE tenant_id = $1 AND device_id = $2 AND rollout_id = $3 AND was_target
+                     RETURNING id",
+                    self.tenant,
+                    device,
+                    target.rollout_id,
+                )
+                .fetch_one(&mut *self.tx)
+                .await?;
+                has_changed = true;
+            }
+        }
         let known = sqlx::query!(
             r#"SELECT d.agent_version, u.barred_version AS "barred_version?"
                FROM app.devices AS d
@@ -1402,9 +1468,11 @@ impl TenantTx {
         )
         .fetch_one(&mut *self.tx)
         .await?;
-        let Some(running) = known.agent_version.and_then(|text| Version::parse(&text).ok()) else { return Ok(false) };
+        let Some(running) = known.agent_version.and_then(|text| Version::parse(&text).ok()) else {
+            return Ok(has_changed);
+        };
         let barred = known.barred_version.as_deref().map(read_version).transpose()?;
-        let (mut is_newest, mut has_changed) = (true, false);
+        let mut is_newest = true;
         for of in of_pc {
             let version = read_version(&of.version)?;
             let names_it = version == status.version;

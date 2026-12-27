@@ -133,6 +133,7 @@ pub(crate) const PLATFORM_TABLES: &[&str] = &[
 
 /// The functions of the spec's section 7: the complete list of `SECURITY DEFINER` functions (MT-35).
 pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
+    "x_agent_rollout_connection_stop",
     "x_agent_rollout_places",
     "x_agent_rollout_tally",
     "x_device_tenant",
@@ -155,6 +156,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_purge_expired_job_output",
     "x_roll_partitions",
     "x_rollup_metrics",
+    "x_sa_agent_rollout_connection_stop",
     "x_sa_agent_rollout_tally",
     "x_sa_agent_rollout_targets",
     "x_sa_alert_totals",

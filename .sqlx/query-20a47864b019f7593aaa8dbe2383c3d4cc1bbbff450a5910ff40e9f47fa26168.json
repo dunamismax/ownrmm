@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT x.rollout_id, x.state, r.version, r.state IN ('running', 'paused') AS \"is_open!\"\n               FROM app.agent_rollout_targets AS x\n               JOIN app.agent_rollouts AS r ON r.id = x.rollout_id\n               WHERE x.tenant_id = $1 AND x.device_id = $2\n               ORDER BY r.started_at DESC, r.id DESC",
+  "query": "SELECT x.rollout_id, x.state, x.was_target, x.connection_rollback, r.version, r.state IN ('running', 'paused') AS \"is_open!\"\n               FROM app.agent_rollout_targets AS x\n               JOIN app.agent_rollouts AS r ON r.id = x.rollout_id\n               WHERE x.tenant_id = $1 AND x.device_id = $2\n               ORDER BY r.started_at DESC, r.id DESC",
   "describe": {
     "columns": [
       {
@@ -27,6 +27,28 @@
       },
       {
         "ordinal": 2,
+        "name": "was_target",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "agent_rollout_targets",
+            "name": "was_target"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "connection_rollback",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "agent_rollout_targets",
+            "name": "connection_rollback"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
         "name": "version",
         "type_info": "Int4Array",
         "origin": {
@@ -37,7 +59,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 5,
         "name": "is_open!",
         "type_info": "Bool",
         "origin": "Expression"
@@ -53,8 +75,10 @@
       false,
       false,
       false,
+      false,
+      false,
       null
     ]
   },
-  "hash": "878b0da629e3df596ddda4530f5911026239927bedcdc8b9e76b9b4aae5c8932"
+  "hash": "20a47864b019f7593aaa8dbe2383c3d4cc1bbbff450a5910ff40e9f47fa26168"
 }

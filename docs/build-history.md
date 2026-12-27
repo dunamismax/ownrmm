@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P2.6c` to `P2.6e`, Q-256 and Q-257)
+
+**2026-12-26 · Tracks P, D, S and A · Record two open alert questions (`P2.6c` to `P2.6e`, Q-256 and Q-257).**
+
+- The discrepancy behind Q-256 dates to `4366cd9`. The shared watch list and PR-178 included 6008 when Q-110 listed only 41 for unexpected shutdowns.
+- In a local test a High route received the opening for ten offline PCs. After nine returned, severity fell to Warning. When the last returned, the server queued no recovery for that route. A Warning route received one in a separate test.
+- The correction in `447c76c` covers openings and reopenings after the hold. Q-257 concerns only recovery.
+- Remaining: Keep each default unchanged until the owner answers its question. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P2.6c`, `P2.6d`, `P2.6e`)
 
 **2026-12-26 · Tracks D and S · Route a site outage by its severity when the notice is due (`P2.6c`, `P2.6d`, `P2.6e`).**

@@ -301,6 +301,14 @@ impl Db {
                 AND to_regclass('app.update_decisions') IS NOT NULL
                 AND to_regclass('app.agent_rollout_targets') IS NOT NULL
                 AND to_regprocedure('app.x_agent_rollout_places(bigint,bigint)') IS NOT NULL
+                AND has_function_privilege(to_regprocedure('app.x_agent_rollout_connection_stop(uuid)'), 'EXECUTE') IS TRUE
+                AND has_function_privilege(
+                    to_regprocedure('app.x_sa_agent_rollout_connection_stop(uuid,uuid)'), 'EXECUTE'
+                ) IS TRUE
+                AND (SELECT count(*) FROM pg_catalog.pg_attribute
+                     WHERE attrelid = to_regclass('app.agent_rollout_targets') AND NOT attisdropped
+                       AND attname IN ('was_target', 'connection_rollback') AND attnotnull
+                       AND atttypid = 'boolean'::regtype) = 2
                 AND EXISTS (
                     SELECT 1 FROM pg_catalog.pg_attribute a
                     JOIN pg_catalog.pg_class c ON c.oid = a.attrelid

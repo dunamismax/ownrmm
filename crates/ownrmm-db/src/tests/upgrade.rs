@@ -29,14 +29,14 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34, 35, 36
+                29, 30, 31, 32, 33, 34, 35, 36, 37
             ],
             "update test if a new migration is added"
         );
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=35) stepping forward to 36.
-        for start_version in 0..=35i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=36) stepping forward to 37.
+        for start_version in 0..=36i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();
@@ -168,6 +168,41 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                 .await
                 .expect("seed partitioned job_output");
             }
+            if start_version == 36 {
+                // MT-190, UP-36. The same cause can survive on a skipped row after a bar and a repeat.
+                for (n, state, cause, offers) in [
+                    (1, "rolled_back", "timeout_connect", 1i16),
+                    (2, "rolled_back", "timeout_connect", 0),
+                    (3, "failed", "timeout_connect", 1),
+                    (4, "rolled_back", "timeout_ack", 1),
+                    (5, "passed_over", "by_hand", 0),
+                ] {
+                    sqlx::query(
+                        r#"WITH r AS (
+                            INSERT INTO app.agent_rollouts
+                                (id, version, programs, state, waiting_ms, reason, started_by, started_at, changed_at)
+                            VALUES ($1::uuid, ARRAY[1,0,$2], '{"legacy":{}}', 'ended', 0, 'test', $3::uuid, now(), now())
+                            RETURNING id
+                         )
+                         INSERT INTO app.agent_rollout_targets
+                             (id, tenant_id, rollout_id, device_id, ring, state, reason, offers, offered_at)
+                         SELECT $4::uuid, $5::uuid, id, $6::uuid, 'canary', $7, $8, $9,
+                                CASE WHEN $9 > 0 THEN now() END FROM r"#,
+                    )
+                    .bind(Id::from_bytes([n; 16]).as_str())
+                    .bind(i32::from(n))
+                    .bind(op_id.as_str())
+                    .bind(Id::from_bytes([n; 16]).as_str())
+                    .bind(tenant_id.as_str())
+                    .bind(dev_id.as_str())
+                    .bind(state)
+                    .bind(cause)
+                    .bind(offers)
+                    .execute(&mut admin)
+                    .await
+                    .expect("seed rollout history");
+                }
+            }
             admin.close().await.expect("close admin");
 
             // Before upgrading, candidate readiness MUST fail cleanly.
@@ -234,6 +269,26 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                     .await
                     .expect("count job_output");
                 assert_eq!(out_count, 1, "start_version={start_version}");
+            }
+            if start_version == 36 {
+                let history: Vec<(bool, bool, bool)> = sqlx::query_as(
+                    "SELECT x.was_target, x.connection_rollback, app.x_agent_rollout_connection_stop(r.id)
+                     FROM app.agent_rollout_targets x JOIN app.agent_rollouts r ON r.id = x.rollout_id
+                     ORDER BY r.version",
+                )
+                .fetch_all(&mut verify_conn)
+                .await
+                .expect("legacy target evidence");
+                assert_eq!(
+                    history,
+                    [
+                        (true, true, true),
+                        (false, false, false),
+                        (true, false, false),
+                        (true, false, false),
+                        (false, false, false)
+                    ]
+                );
             }
             verify_conn.close().await.expect("close verify");
 

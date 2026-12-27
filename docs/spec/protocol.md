@@ -1720,7 +1720,7 @@ Paired with [self-update.md](self-update.md#10-what-the-server-does) (UP-27, UP-
   3. The server takes the SHA-256 of what it sends, and **holds the last piece back until the whole file has the right one.** If it has not, or the file has become shorter or longer, the server ends the connection there, and the release no longer counts until a look (PR-210, item 5) has read it again and found it good. A file that is gone or cannot be read is treated in the same way. Only when the system can open no file at that moment is the answer `503`, and the release goes on counting. So no download of a changed file is ever complete.
   4. It needs no authentication (PR-130), so it is bounded: 120 in 10 minutes for one client address (`429`), counted as PR-225 says; 128 at once on the whole server and 50 of them for one address, as many PCs as may update at once (UP-29), where one more is answered `503`; 60 minutes for each, which is all the time that an agent has (UP-7); and 5 minutes in which the client takes nothing, also of the last bytes. Past either time the connection is ended. A server that stops gives a download no more than any other request (10 seconds). A download that runs is never ended to make room for a new one, because that would cost its PC one of three tries.
 - **PR-212.** *What the server does with `update.status`* (PR-102, PR-209, UP-27, UP-30). It is not answered.
-  1. `installed`, `failed` and `rolled_back` are stored as the device's last outcome (MT-179). One that says what is stored already changes nothing, so that it can come after every `hello`.
+  1. `installed`, `failed` and `rolled_back` are stored as the device's last outcome (MT-179). One that repeats the last outcome leaves that outcome and its time alone. Even a repeat after a `hello` or on the same connection can be new information for a rollout (UP-34 and UP-36).
   2. `rolled_back`, and `refused` with the reason `previously_failed`, raise the version that the server never offers this device again (UP-27). The second tells a server of a bar that it has not seen or has forgotten, after a restore or after the fifth failed swap (UP-7).
   3. `downloading`, `verified` and every other `refused` are taken and not stored as an outcome. What they say about an offer of a rollout is UP-34's and UP-38's (`P4.5d`).
   4. A `reason` consists of `a-z`, `0-9` and `_`. Any other is answered `error` with `invalid`, and nothing is stored. A reason that this server does not know is stored as it is, because the agent may be newer.
@@ -1850,3 +1850,7 @@ Paired with [backup-monitoring.md](backup-monitoring.md) (BK-1 to BK-18), which 
   3. the stored report has this `report_id`: `duplicate`, and nothing is written.
   4. otherwise it takes the place of the stored one: `accepted`, after the commit. Before that the server puts each name and each text through its own rules once more (BK-12, BK-13).
   5. If the database refuses what it holds: `rejected` with `invalid_report`, and the agent drops it. After any other failure the server gives no answer and closes with `1001`.
+
+### Independent reading · R-5 (Q-87)
+
+Both readings kept the first time of a repeated outcome. An unchanged outcome can still require the server to commit a new match under UP-36, including on the same connection. The message is unchanged.

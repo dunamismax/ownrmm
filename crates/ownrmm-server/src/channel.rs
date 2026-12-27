@@ -3375,14 +3375,15 @@ async fn handle_update_status(state: &Shared, ctx: &mut AuthenticatedCtx, status
     if ctx.scope.is_read_only() {
         return UpdateStatusStep::CloseRevoked;
     }
-    if answered.is_none() && ctx.update_stored.as_ref() == Some(status) {
+    // A rollout can have started since a connection rollback was first reported (UP-36).
+    if answered.is_none() && ctx.update_stored.as_ref() == Some(status) && !UpdateNews::is_connection_rollback(status) {
         return UpdateStatusStep::Taken;
     }
     let Ok(row_id) = new_id() else { return UpdateStatusStep::CloseGoingAway };
     let store = async {
         let mut tx = ctx.scope.begin(&state.db).await?;
         // MT-192, item 3: no ring opens until this is stored, or it was open before.
-        tx.hold_open_rollout().await?;
+        tx.hold_rollout_for_status(status).await?;
         if tx.lock_tenant(Hold::Shared).await? != Some(false) {
             let _ = tx.rollback().await;
             return Ok(CommitUpdateStatusOutcome::DeviceRevoked);

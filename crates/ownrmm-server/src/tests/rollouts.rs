@@ -176,6 +176,35 @@ impl SimPc {
 
 #[test]
 fn q_16_up_33_up_41_the_rings_follow_each_other_and_a_restart_forgets_nothing() {
+    check_rollback("timeout_ack");
+}
+
+#[test]
+fn q_180_up_36_a_connection_rollback_stops_the_version_across_a_restart_and_a_set_aside() {
+    check_rollback("timeout_connect");
+}
+
+#[test]
+fn q_180_up_36_a_repeat_on_the_same_connection_can_be_the_first_match() {
+    ownrmm_db::testing::run(async {
+        let Some(scene) = Scene::start(roomy_bounds()).await else { return };
+        let mut pc = scene.pc(0, 221, "canary").await;
+        let _peer = scene.pc(1, 222, "canary").await;
+        pc.answers(UpdateState::RolledBack, Some("timeout_connect")).await;
+        let rollout = scene.begin(24).await;
+        let word = json!({ "pcs": [pc.aside("rolled_back", None)], "reason": "prior report" });
+        let reply = scene.call("POST", &format!("{ROLLOUTS}/{rollout}/set-aside"), Some(&word)).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert!(!read::<AgentRolloutResponse>(&reply).is_stopped);
+        pc.answers(UpdateState::RolledBack, Some("timeout_connect")).await;
+        let detail = scene.detail(&rollout).await;
+        assert_eq!(detail.rings[0].blocking, 1, "the waiting peer alone");
+        assert!(detail.is_stopped);
+        scene.world.stop().await;
+    });
+}
+
+fn check_rollback(cause: &str) {
     ownrmm_db::testing::run(async {
         let Some(mut scene) = Scene::start(roomy_bounds()).await else { return };
         let mut good = scene.pc(0, 221, "canary").await;
@@ -192,14 +221,11 @@ fn q_16_up_33_up_41_the_rings_follow_each_other_and_a_restart_forgets_nothing() 
         scene.world.wall().advance_ms(30_000);
         scene.look().await;
         good.updates(&scene).await;
-        // This one cannot connect with the new version, and goes back by itself (R-5).
+        // This one goes back by itself. Only the connection failure also stops the version (R-5).
         assert_eq!(bad.offers().await, 1);
         bad.answers(UpdateState::Downloading, None).await;
-        bad.connect(&scene, v(1, 0), Some((UpdateState::RolledBack, Some("timeout_connect")))).await;
-        assert_eq!(
-            scene.state(&rollout, &bad).await,
-            (RolloutTargetState::RolledBack, Some("timeout_connect".into()), 1)
-        );
+        bad.connect(&scene, v(1, 0), Some((UpdateState::RolledBack, Some(cause)))).await;
+        assert_eq!(scene.state(&rollout, &bad).await, (RolloutTargetState::RolledBack, Some(cause.into()), 1));
 
         // One PC that went back holds everything up, however long the other works well.
         scene.world.wall().advance_ms(48 * HOUR);
@@ -214,7 +240,7 @@ fn q_16_up_33_up_41_the_rings_follow_each_other_and_a_restart_forgets_nothing() 
         // The server restarts. It knows all of it, and sends the version to nobody who went back from it.
         scene = scene.restart(roomy_bounds()).await;
         good.connect(&scene, NEW, Some((UpdateState::Installed, None))).await;
-        bad.connect(&scene, v(1, 0), Some((UpdateState::RolledBack, Some("timeout_connect")))).await;
+        bad.connect(&scene, v(1, 0), Some((UpdateState::RolledBack, Some(cause)))).await;
         for pc in &mut standard {
             pc.connect(&scene, v(1, 0), None).await;
         }
@@ -225,51 +251,74 @@ fn q_16_up_33_up_41_the_rings_follow_each_other_and_a_restart_forgets_nothing() 
             assert_eq!(pc.offers().await, 0);
         }
 
-        // A person looks into it and sets the PC aside. That opens the next ring, and lifts no bar.
-        let word = json!({ "pcs": [bad.aside("rolled_back", Some("timeout_connect"))], "reason": "a firewall, and not the release" });
+        // A person sets the PC aside. This lifts no bar and clears only the individual hold.
+        let word =
+            json!({ "pcs": [bad.aside("rolled_back", Some(cause))], "reason": "a firewall, and not the release" });
         let reply = scene.call("POST", &format!("{ROLLOUTS}/{rollout}/set-aside"), Some(&word)).await;
         assert_eq!(reply.status, 200, "{}", reply.text());
+        let aside = read::<AgentRolloutResponse>(&reply);
+        assert_eq!(aside.rings[0].blocking, 0);
+        assert!(aside.is_proven);
+        assert_eq!(aside.is_stopped, cause == "timeout_connect");
         scene.seen(&mut good).await;
         scene.look().await;
-        assert!(scene.detail(&rollout).await.rings[1].opened_ms.is_some());
-        assert_eq!((good.offers().await, bad.offers().await, critical.offers().await), (0, 0, 0));
-        for pc in &mut standard {
-            pc.updates(&scene).await;
-        }
+        if cause == "timeout_connect" {
+            let detail = scene.detail(&rollout).await;
+            assert!(detail.is_stopped && detail.is_proven);
+            assert_eq!(detail.rings[1].opened_ms, None);
+            for pc in [&mut good, &mut bad, &mut critical].into_iter().chain(&mut standard) {
+                assert_eq!(pc.offers().await, 0);
+            }
+            // No reporter has reconnected to reconstruct a lost stop.
+            scene = scene.restart(roomy_bounds()).await;
+            assert!(scene.detail(&rollout).await.is_stopped);
+            bad.connect(&scene, v(1, 0), Some((UpdateState::RolledBack, Some(cause)))).await;
+            assert!(scene.detail(&rollout).await.is_stopped);
+        } else {
+            assert!(scene.detail(&rollout).await.rings[1].opened_ms.is_some());
+            assert_eq!((good.offers().await, bad.offers().await, critical.offers().await), (0, 0, 0));
+            for pc in &mut standard {
+                pc.updates(&scene).await;
+            }
 
-        // The last ring waits for the whole of the one before, and then the rollout ends by itself.
-        scene.world.wall().advance_ms(24 * HOUR);
-        scene.seen(&mut good).await;
-        scene.seen(&mut standard[0]).await;
-        scene.look().await;
-        assert_eq!(scene.detail(&rollout).await.rings[2].opened_ms, None);
-        scene.seen(&mut standard[1]).await;
-        scene.look().await;
-        critical.updates(&scene).await;
-        scene.world.wall().advance_ms(24 * HOUR);
-        for pc in [&mut good, &mut critical].into_iter().chain(&mut standard) {
-            scene.seen(pc).await;
+            // The last ring waits for the whole of the one before, and then the rollout ends by itself.
+            scene.world.wall().advance_ms(24 * HOUR);
+            scene.seen(&mut good).await;
+            scene.seen(&mut standard[0]).await;
+            scene.look().await;
+            assert_eq!(scene.detail(&rollout).await.rings[2].opened_ms, None);
+            scene.seen(&mut standard[1]).await;
+            scene.look().await;
+            critical.updates(&scene).await;
+            scene.world.wall().advance_ms(24 * HOUR);
+            for pc in [&mut good, &mut critical].into_iter().chain(&mut standard) {
+                scene.seen(pc).await;
+            }
+            scene.look().await;
+            let done = scene.detail(&rollout).await.rollout;
+            assert_eq!((done.state, done.changed_by), (AgentRolloutState::Finished, None));
+            scene.look().await;
+            assert_eq!(bad.offers().await, 0);
         }
-        scene.look().await;
-        let done = scene.detail(&rollout).await.rollout;
-        assert_eq!((done.state, done.changed_by), (AgentRolloutState::Finished, None));
-        scene.look().await;
-        assert_eq!(bad.offers().await, 0);
 
         // Every step is in the platform's chain, and the PC that was set aside in its own tenant's alone.
         let all = scene.world.platform_audit().await;
         let of_rollout: Vec<_> =
             actions(&all).into_iter().filter(|action| action.starts_with("agent_rollout")).collect();
-        assert_eq!(
-            of_rollout,
-            [
-                "agent_rollout.start",
-                "agent_rollout.set_aside",
-                "agent_rollout.ring_opened",
-                "agent_rollout.ring_opened",
-                "agent_rollout.finished"
-            ]
-        );
+        if cause == "timeout_connect" {
+            assert_eq!(of_rollout, ["agent_rollout.start", "agent_rollout.set_aside"]);
+        } else {
+            assert_eq!(
+                of_rollout,
+                [
+                    "agent_rollout.start",
+                    "agent_rollout.set_aside",
+                    "agent_rollout.ring_opened",
+                    "agent_rollout.ring_opened",
+                    "agent_rollout.finished"
+                ]
+            );
+        }
         for (tenant, expected) in [(0, 0), (1, 1)] {
             let chain = scene.world.tenant_audit(&scene.tenants[tenant], &scene.admin).await;
             let found = actions(&chain).into_iter().filter(|action| *action == "agent_rollout.set_aside").count();

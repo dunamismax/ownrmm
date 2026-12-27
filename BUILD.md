@@ -11,7 +11,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | | |
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250 and Q-253) still need correction before 1.0. The alert delivery defaults (`P2.6d`, Q-111) and the correction to routing grouped site outages (`P2.6c`–`P2.6e`) await deployment. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), verification of service paths in inventory (`P1.6d`, Q-251), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
-| **Next step** | **The owner’s pause on feature work remains in force (2026-12-26).** When the owner lifts it, **`P4.5 · Signed self-update` (Tracks O, S)** comes first and needs the owner’s two release keys (Q-9, Q-27, [the guide](docs/release-signing.md)). The build comparison is ready (`P4.5a1`), and `P4.6` follows `P4.5` with no other dependency. The rollout stop (Q-180, Q-248, Q-254, Q-255) and recovery notices below a route’s threshold for grouped site outages (Q-257) still need correction and proof. |
+| **Next step** | **The owner’s pause on feature work remains in force (2026-12-26).** When the owner lifts it, **`P4.5 · Signed self-update` (Tracks O, S)** comes first and needs the owner’s two release keys (Q-9, Q-27, [the guide](docs/release-signing.md)). The build comparison is ready (`P4.5a1`), and `P4.6` follows `P4.5` with no other dependency. The server enforces the rollout stop locally (Q-180, Q-248, Q-254, Q-255, Q-258), with console alignment and further proof still due. Grouped outage recovery below a route’s threshold (Q-257) still needs correction and proof. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
 | **Background run** | Both Rust jobs passed the restart notice tests on `7ec71aa` (51997079387). The Windows test of a killed agent (`RT-36`) failed on `669fc4c` and passed on `ed195bb`, which does not explain the failure. The revised test passed on `179de6d` (52002560367). The Linux Rust job on `ed195bb` (160773888009) timed out in the withdrawal code test (`MT-211`), which passed in the Linux Rust job after the correction on `769f71c` (52004890841). |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-`Q-176` and `Q-177` have defaults in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-258`). `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207`, `Q-218` to `Q-220`, `Q-223` and `Q-238` are open. `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used.
+`Q-176` and `Q-177` have defaults in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-259`). `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207`, `Q-218` to `Q-220`, `Q-223` and `Q-238` are open. `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used.
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -381,10 +381,10 @@ The order is the owner's (2026-12-22): what keeps D-29's promise comes first. `P
 - [ ] **P4.5 · Signed self-update** · Track O, S · Depends on: P4.5a1 (closed), P4.5d2 (closed), P4.4 (closed) · **Owner gate:** owner alone creates and uses the two production keys (Q-9, Q-27)
   - Spec: [self-update.md](docs/spec/self-update.md) (section 13 names each step's rules); TM-14, TM-40, TM-42, TM-46, TM-55; PR-97 to PR-103, PR-130, PR-142, PR-149, PR-151; MT-95. Touches: docs/release-signing.md, release verification.
   - [ ] When the server accepts a report that a PC rolled back because it could not connect (`timeout_connect`), check whether a rollout lists that PC as a target for that version. If so, stop offers of that version across all rings and tenants, even if the report arrives after the rollout ends. Setting the PC aside or restarting the server must not lift the stop. Prove a higher version on canaries before resuming distribution (R-5, Q-16, Q-180, Q-248).
-  - [ ] When a matching report stops a version, pause earlier versions across all rings and tenants too, even if some PCs need an earlier version first (UP-32 item 3, Q-254). Verify that a late report for version 3 stops new and repeat offers and ring promotion for version 2 until a replacement higher than version 3 passes the canary checks. Then version 2 may proceed only if its own checks allow it. Version 3 stays stopped.
+  - [ ] When a matching report stops a version, pause earlier versions across all rings and tenants too, even if some PCs need an earlier version first (UP-32 item 3, Q-254). Verify that a late report for version 3 stops new and repeat offers and ring promotion for version 2 until a replacement higher than version 3 passes the canary checks. A committed opening of the standard ring on a higher replacement counts even if it preceded the report (Q-258). Then version 2 may proceed only if its own checks allow it. Version 3 stays stopped.
   - [ ] With or without a match, keep that version and lower versions barred on the reporting PC (Q-57, MT-179 item 2, Q-248). Verify that an unmatched report cannot stop offers to other PCs under Q-180. Silence, a rejected report or a version bar alone cannot establish a connectivity rollback. Keep all other restrictions on offers and promotion.
-  - Evidence: In `77e2a1f` the rollout test in `crates/ownrmm-server/src/tests/rollouts.rs` allows the same version into the standard ring after a canary reports `timeout_connect` and an operator sets it aside. The affected PC stays barred.
-  - Remaining: Align the server, the console and the rollout rules (UP-32 items 3 and 4, UP-33 to UP-38) with R-5. Verify a match, a late report and missing history. Verify that only an actual target for the same PC and version counts for the fleet-wide stop (Q-255). Check active and ended rollouts. A record of a skip alone cannot trigger this stop, and a skip cannot cancel a genuine target match. Keep the reporting PC’s bar and all independent rollout checks in every case. Verify the stop and the pause across a restart and a new rollout, then prove the higher version can advance.
+  - Evidence: At `2d110d6`, eight local regression cases failed on eligibility or promotion. With the correction, 35 focused database and three simulated server tests passed on PostgreSQL 18.7, including restart, late and repeated reports, earlier and later canary proof and upgrades from every previous schema.
+  - Remaining: Align the console with R-5 and verify the rollout checks through the API and console, including late and unmatched reports, skips and genuine targets (Q-255), active and ended rollouts, individual bars and lower-version holds across a restart and a new rollout. Verify promotion of a higher replacement, unchanged independent safeguards and the handover from older writers before enabling distribution. Migration 0037 cannot reconstruct lost or ambiguous target history.
   - [ ] The key's creation, storage, backup and use are written in `docs/release-signing.md` and carried out by the owner.
   - [ ] The owner verifies that the build comes from the reviewed revision, compares it with an independent build before signing, and checks the SHA-256 of the final bytes against the exact manifest digest. Verify that actual release builds hold the Q-27 public keys and refuse development signatures. No production private key material enters this process.
   - Note (from `P4.5a1`): what is left is the owner's, in the order of [the guide](docs/release-signing.md): the offline laptop, two keys, their public halves in `RELEASE_PUBLIC_KEYS` and in `docs/deploying.md` (one change, a test compares the two), then a first release with a higher `AGENT_VERSION`.
@@ -634,6 +634,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Tracks D and S · Keep a failed agent version stopped across rollouts (`P4.5`).**
+
+- A reported connection rollback stops the version across all tenants when the PC was a target of that version. A set-aside still clears only the individual hold.
+- Q-258 counts a higher replacement’s canary proof even if the report comes later. The failed version stays stopped.
+- On PostgreSQL 18.7 the focused checks cover ordinary ring progression, restart before another report, a repeat on one connection and upgrades through migration 0037.
+- Verify the console and remaining rollout cases. Check the handover from older writers before enabling distribution. Feature work remains paused.
+
 **2026-12-26 · Tracks O and S · Record the owner’s decisions on rollouts and alerts (`P4.5`, `P2.6c` to `P2.6e`).**
 
 - Q-255 requires an actual rollout target for the reporting PC and version. A skip alone cannot trigger the fleet-wide stop.
@@ -646,10 +653,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Nine database tests and three server tests now close their connections and remove each test database and its three roles.
 - Evidence: At `59e05cd`, all twelve tests passed but left 12 databases and 36 roles behind. With the correction, all twelve and two controls passed on PostgreSQL 18.7 and each left zero extra databases, roles or client connections.
 - Remaining: Check CI for the test changes. Feature work remains paused.
-
-**2026-12-26 · Tracks P, D, S and A · Record two open alert questions (`P2.6c` to `P2.6e`, Q-256 and Q-257).**
-
-- The discrepancy behind Q-256 dates to `4366cd9`. The shared watch list and PR-178 included 6008 when Q-110 listed only 41 for unexpected shutdowns.
-- In a local test a High route received the opening for ten offline PCs. After nine returned, severity fell to Warning. When the last returned, the server queued no recovery for that route. A Warning route received one in a separate test.
-- The correction in `447c76c` covers openings and reopenings after the hold. Q-257 concerns only recovery.
-- Remaining: Keep each default unchanged until the owner answers its question. Feature work remains paused.

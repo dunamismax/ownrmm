@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.agent_rollout_targets SET connection_rollback = true\n                     WHERE tenant_id = $1 AND device_id = $2 AND rollout_id = $3 AND was_target\n                     RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "agent_rollout_targets",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4374a58a591377f9ed22abcb3a4ecd1fb5e1a4bee24f25177fc0802c37962a70"
+}

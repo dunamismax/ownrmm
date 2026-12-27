@@ -70,7 +70,7 @@ pub(crate) enum Place {
     /// 7: the decisions on Windows updates at the `global` level (`global_update_decisions`, MT-95, MT-182). The platform's
     /// one row guards them all, so they are one lock.
     GlobalUpdateDecision,
-    /// 7: a rollout of the agent (`agent_rollouts`, MT-95, MT-192). An offer and an outcome hold it shared.
+    /// 7: a rollout of the agent (`agent_rollouts`, MT-95, MT-192). Only an explicit connection rollback needs it exclusively among reports.
     AgentRollout,
     /// 8: the tenant's row.
     Tenant,
@@ -187,6 +187,8 @@ pub(crate) struct Held {
     /// The operators this transaction inserted. Nobody can wait for a row that is not committed, so such a
     /// row and the rows made for it have no turn in the order.
     made: Vec<Uuid>,
+    /// MT-192. Includes the case where the protected lookup found no open rollout.
+    pub(crate) checked_connection_rollback: bool,
 }
 
 fn out_of_order(context: &'static str) -> Error {

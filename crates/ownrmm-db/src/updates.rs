@@ -1,9 +1,9 @@
 //! What became of a device's last update (`docs/spec/multi-tenancy.md`, `MT-179`; `docs/spec/protocol.md`, `PR-212`). It is
-//! the device's own word, and decides about nothing but what this device is offered.
+//! the device's own word. A matched connection rollback also stops the version under `UP-36`.
 
 use ownrmm_proto::channel::{UpdateState, UpdateStatus};
 use ownrmm_proto::encoding::{Id, Version};
-use ownrmm_proto::update::UpdateRefusal;
+use ownrmm_proto::update::{RollbackReason, UpdateRefusal};
 use sqlx::types::Uuid;
 
 use crate::authority::{Hold, Place};
@@ -44,6 +44,13 @@ pub enum UpdateNews {
 }
 
 impl UpdateNews {
+    /// Whether this report needs the history check even on a repeat (`UP-36`).
+    #[must_use]
+    pub fn is_connection_rollback(status: &UpdateStatus) -> bool {
+        status.state == UpdateState::RolledBack
+            && status.reason.as_deref() == Some(RollbackReason::TimeoutConnect.reason())
+    }
+
     /// What `status` says, or `None` if its reason is not in the form of `PR-212`, item 4.
     #[must_use]
     pub fn of(status: &UpdateStatus) -> Option<Self> {
@@ -105,7 +112,7 @@ pub(crate) fn read_version(numbers: &[i32]) -> Result<Version, Error> {
 
 impl TenantTx {
     /// Stores what an `update.status` says (`MT-179`). The caller holds the tenant's row, shared, and has found the tenant
-    /// not archived, and before that the open rollout's (`MT-192`). `row_id` is used if the device has no row yet. `answers` is
+    /// not archived, and before that the report locks (`MT-192`). `row_id` is used if the device has no row yet. `answers` is
     /// the rollout whose offer it is the answer to (`PR-226`).
     ///
     /// # Errors
@@ -125,6 +132,9 @@ impl TenantTx {
             return Ok(CommitUpdateStatusOutcome::Unchanged);
         }
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        if UpdateNews::is_connection_rollback(status) && !self.held.checked_connection_rollback {
+            return Err(Error::new(ErrorKind::LockOrder, "connection rollback without its rollout locks"));
+        }
         let device = convert::uuid(device_id)?;
 
         // Place 11: one report of a device at a time.
