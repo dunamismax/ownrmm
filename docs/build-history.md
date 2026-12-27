@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P2.6d`, `P2.6e`, Q-111)
+
+**2026-12-26 · Tracks S and P · Restore the alert delivery defaults (`P2.6d`, `P2.6e`, Q-111).**
+
+- The shared client now allows only HTTPS port `443` by default and gives DNS up to `3 s`. SMTP ports and the 64-address limit are unchanged.
+- The ntfy subpath test explicitly permits `8443`. Discord and Slack must still refuse it when the shared client permits it.
+- Evidence: At `31394bd`, the default list included `8443` and the DNS timeout was `5 s`. Ten focused tests passed after the correction, including the operator’s test send and a delivery worker pass with stored webhooks, scripted DNS and a local TLS receiver.
+- Remaining: Check existing webhook and ntfy routes using `8443` before deployment. The server will refuse those destinations by default. It leaves stored route configuration unchanged. Failed deliveries still update route health. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P2.6d`, Q-252)
 
 **2026-12-26 · Track S · Keep the limit of 64 addresses per DNS answer for alert delivery (`P2.6d`, Q-252).**
