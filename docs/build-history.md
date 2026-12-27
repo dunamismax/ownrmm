@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P2.6c`, `P2.6d`, `P2.6e`)
+
+**2026-12-26 · Tracks D and S · Route a site outage by its severity when the notice is due (`P2.6c`, `P2.6d`, `P2.6e`).**
+
+- An opening or reopening keeps its event ID. After the 60-second hold, the server selects routes using the site’s current severity.
+- Evidence: At `395b467`, six cases missed a High route or sent it a Warning. After the correction all 17 focused tests passed locally on PostgreSQL 18.7, including one webhook for ten devices, no new notice when nine recovered and one recovery on a Warning route when the last returned.
+- Remaining: Whether a High route should receive a lower-severity recovery remains open. Recovery filtering is unchanged. Check CI and deploy separately. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.5`, Q-254)
 
 **2026-12-26 · Tracks O and S · Record the pause on earlier agent versions (`P4.5`, Q-254).**
