@@ -412,6 +412,45 @@ fn tm_40_tm_19_invalid_integrity_tag_truncation_and_file_swap_rejected_while_kee
     assert_eq!(cold_corrupt_spool.policy(), Some(&v1));
 }
 
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn fs_test_directory(parent: &std::path::Path, rng: &dyn crate::clock::RandomSource) -> TempDirGuard {
+    for _ in 0..8 {
+        let mut suffix = [0u8; 8];
+        rng.fill_bytes(&mut suffix).expect("rng");
+        let path = parent.join(format!("ownrmm-p15c-test-{}", ownrmm_proto::encoding::hex_encode(&suffix)));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return TempDirGuard(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("cannot create storage test directory: {err}"),
+        }
+    }
+    panic!("could not claim a fresh storage test directory");
+}
+
+#[test]
+fn tm_40_fs_storage_test_directories_are_independent() {
+    let parent = fs_test_directory(&std::env::temp_dir(), &crate::clock::OsRandom);
+    let first = fs_test_directory(&parent.0, &SimulatedRandom::new(909));
+    let marker = first.0.join("marker");
+    std::fs::write(&marker, b"first").expect("write marker");
+
+    // Replay the first name while its directory is still occupied.
+    let second = fs_test_directory(&parent.0, &SimulatedRandom::new(909));
+    assert!(first.0 != second.0, "second run selected the already claimed directory");
+    assert!(second.0.is_dir());
+    let second_path = second.0.clone();
+    drop(second);
+    assert!(!second_path.try_exists().expect("check cleanup"));
+    assert_eq!(std::fs::read(marker).expect("read first marker"), b"first");
+}
+
 #[test]
 fn tm_40_fs_storage_real_filesystem_atomic_persistence_and_path_traversal_refused() {
     // Reject unsafe paths across platforms.
@@ -419,20 +458,9 @@ fn tm_40_fs_storage_real_filesystem_atomic_persistence_and_path_traversal_refuse
         assert_eq!(validate_relative_path(bad), Err(StorageError::InvalidPath), "must reject {bad:?}");
     }
 
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
+    let root = fs_test_directory(&std::env::temp_dir(), &crate::clock::OsRandom);
     let rng = SimulatedRandom::new(909);
-    let mut suffix = [0u8; 8];
-    crate::clock::RandomSource::fill_bytes(&rng, &mut suffix).expect("rng");
-    let root = std::env::temp_dir().join(format!("ownrmm-p15c-test-{}", ownrmm_proto::encoding::hex_encode(&suffix)));
-    let _guard = TempDirGuard(root.clone());
-
-    let fs_store = FsStorage::new(root);
+    let fs_store = FsStorage::new(root.0.clone());
     let dev = test_id(0x09);
     let schemas = default_schemas();
     let (mut store, _) = AgentStore::open(&fs_store, &schemas, SpoolLimits::DEFAULT, &rng).expect("open fs");

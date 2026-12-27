@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P2.6f`, `P4.4b1`, `P3.2b2`)
+
+**2026-12-27 · Tracks P, A and S · Keep two acceptance questions open (`P2.6f`, `P4.4b1`, `P3.2b2`).**
+
+- Q-259 keeps both the original report order and protection against a false removal on cancellation open for verification.
+- Q-260 keeps fresh confirmation for an unreadable Windows Update policy with no assignments open for verification.
+- Evidence: PR-184 and PK-19 describe different removal orders. MT-186 item 1 calls for fresh proof on replacement, while WU-58 and WU-127 judge changes in effective settings.
+- Remaining: Both answers need the owner. No behavior changed and feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P2.6c` to `P2.6e`)
 
 **2026-12-27 · Tracks P, D and S · Close grouped site outages after severity falls (`P2.6c` to `P2.6e`, Q-257).**
