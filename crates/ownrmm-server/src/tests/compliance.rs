@@ -92,6 +92,7 @@ fn make_report(
         sequence,
         collected_at_ms,
         time_source,
+        collected_offline: false,
         defender: Some(sample_observation()),
         settings: settings.into_iter().collect(),
     }
@@ -482,6 +483,11 @@ fn df_65_sql_and_rust_classifier_parity_across_every_boundary() {
         let scope =
             TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("scope lookup").expect("scope");
         let site = create_site(world, &scope, "HQ").await;
+
+        // Create a non-super_admin auditor BEFORE capturing `now` (sign-in advances wall clock by 30s).
+        let auditor = world.operator("auditor-parity", false).await;
+        world.give(&tenant, &admin, &auditor, Role::Auditor).await;
+        let auditor_cookie = world.session(&auditor).await;
 
         let now = world.now_ms();
         let stale_30 = defender_stale_after_ms(30); // 3_960_000 ms (66 min)
@@ -969,12 +975,44 @@ fn df_65_sql_and_rust_classifier_parity_across_every_boundary() {
             expected_unknown: None,
         });
 
-        // Query fleet, tenant, and device detail for every single case and assert 100% parity!
+        // 18. Stale: offline_buffered (`Q-50`, `Q-264`, `DF-65.2`) — fresh synchronized server_estimate report
+        //     collected offline MUST classify as `stale` (`offline_buffered`) and be excluded from `compliant`
+        //     and current `df56` counts across super_admin fleet, non-super_admin fleet, tenant, and detail views.
+        let id_offline = seed_device(world, &scope, &site, "case-18-offline-buffered", next_key()).await;
+        let hash_offline = save_compiled(world, &scope, &id_offline, 15).await;
+        let mut rep_offline = make_report(
+            1,
+            Some(Sha256Hex(hash_offline)),
+            now - 60_000,
+            InventoryTimeSource::ServerEstimate,
+            vec![setting(
+                "realtime_protection",
+                ComplianceState::Compliant,
+                None,
+                None,
+                Some(Value::Bool(true)),
+                Some(Value::Bool(true)),
+                vec![],
+            )],
+        );
+        rep_offline.collected_offline = true;
+        seed_report(world, &scope, &id_offline, &rep_offline, now - 1_000).await;
+        cases.push(Case {
+            id: id_offline.clone(),
+            name: "offline_buffered",
+            expected_status: ComplianceStatus::Stale,
+            expected_stale: Some(ComplianceStaleReason::OfflineBuffered),
+            expected_unknown: None,
+        });
+
+        // Query super_admin fleet, non-super_admin fleet, tenant, and device detail for every single case and assert 100% parity!
         let fleet = get_matrix(world, "/api/v1/fleet/compliance/defender?limit=200", &cookie).await;
+        let non_sa_fleet = get_matrix(world, "/api/v1/fleet/compliance/defender?limit=200", &auditor_cookie).await;
         let tenant_m =
             get_matrix(world, &format!("/api/v1/tenants/{tenant}/compliance/defender?limit=200"), &cookie).await;
 
         assert_eq!(fleet.totals, tenant_m.totals, "fleet and tenant totals must match for single tenant");
+        assert_eq!(fleet.totals, non_sa_fleet.totals, "super_admin and non-super_admin fleet totals must match");
         assert_eq!(fleet.totals.total_devices, u64::try_from(cases.len()).expect("len"));
         assert_eq!(
             fleet.totals.compliant
@@ -990,20 +1028,54 @@ fn df_65_sql_and_rust_classifier_parity_across_every_boundary() {
         assert_eq!(fleet.totals.drifting, 2);
         assert_eq!(fleet.totals.failing, 4);
         assert_eq!(fleet.totals.not_applicable, 1);
-        assert_eq!(fleet.totals.stale, 5);
+        assert_eq!(fleet.totals.stale, 6);
         assert_eq!(fleet.totals.unknown, 3);
+        let fleet_df56_compliant =
+            get_matrix(world, "/api/v1/fleet/compliance/defender?df56_state=compliant&limit=200", &cookie).await;
+        let non_sa_df56_compliant =
+            get_matrix(world, "/api/v1/fleet/compliance/defender?df56_state=compliant&limit=200", &auditor_cookie)
+                .await;
+        let tenant_df56_compliant = get_matrix(
+            world,
+            &format!("/api/v1/tenants/{tenant}/compliance/defender?df56_state=compliant&limit=200"),
+            &cookie,
+        )
+        .await;
+        assert!(
+            !fleet_df56_compliant.devices.iter().any(|d| d.device_id == id_offline),
+            "super_admin fleet df56_state=compliant must exclude offline_buffered device"
+        );
+        assert!(
+            !non_sa_df56_compliant.devices.iter().any(|d| d.device_id == id_offline),
+            "non-super_admin fleet df56_state=compliant must exclude offline_buffered device"
+        );
+        assert!(
+            !tenant_df56_compliant.devices.iter().any(|d| d.device_id == id_offline),
+            "tenant df56_state=compliant must exclude offline_buffered device"
+        );
+        assert_eq!(
+            fleet.totals.df56.compliant,
+            u64::try_from(fleet_df56_compliant.devices.len()).expect("len"),
+            "totals.df56.compliant must match current df56_state=compliant devices (excluding offline_buffered)"
+        );
 
         let fleet_by_id: BTreeMap<_, _> = fleet.devices.iter().map(|d| (d.device_id.clone(), d)).collect();
+        let non_sa_by_id: BTreeMap<_, _> = non_sa_fleet.devices.iter().map(|d| (d.device_id.clone(), d)).collect();
         let tenant_by_id: BTreeMap<_, _> = tenant_m.devices.iter().map(|d| (d.device_id.clone(), d)).collect();
 
         for case in &cases {
             let f = fleet_by_id.get(&case.id).unwrap_or_else(|| panic!("missing in fleet: {}", case.name));
+            let nf = non_sa_by_id.get(&case.id).unwrap_or_else(|| panic!("missing in non-sa fleet: {}", case.name));
             let t = tenant_by_id.get(&case.id).unwrap_or_else(|| panic!("missing in tenant: {}", case.name));
             let d = get_device_detail(world, &tenant, &case.id, &cookie).await;
 
             assert_eq!(f.status, case.expected_status, "fleet status mismatch for {}", case.name);
             assert_eq!(f.stale_reason, case.expected_stale, "fleet stale_reason mismatch for {}", case.name);
             assert_eq!(f.unknown_reason, case.expected_unknown, "fleet unknown_reason mismatch for {}", case.name);
+
+            assert_eq!(nf.status, f.status, "non-sa fleet status mismatch for {}", case.name);
+            assert_eq!(nf.stale_reason, f.stale_reason, "non-sa fleet stale_reason mismatch for {}", case.name);
+            assert_eq!(nf.unknown_reason, f.unknown_reason, "non-sa fleet unknown_reason mismatch for {}", case.name);
 
             assert_eq!(t.status, f.status, "tenant vs fleet status mismatch for {}", case.name);
             assert_eq!(t.stale_reason, f.stale_reason, "tenant vs fleet stale_reason mismatch for {}", case.name);

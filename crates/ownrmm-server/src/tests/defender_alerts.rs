@@ -330,6 +330,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 policy_sha256: Some(policy_sha),
                 collected_at_ms: at_ms,
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(obs),
             }
@@ -573,6 +574,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 policy_sha256: Some(sha1),
                 collected_at_ms: t_os,
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(tp_false_obs.clone()),
             };
@@ -600,6 +602,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 policy_sha256: Some(sha2),
                 collected_at_ms: t_os,
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(tp_false_obs.clone()),
             };
@@ -627,6 +630,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 policy_sha256: Some(sha3),
                 collected_at_ms: t_os,
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(tp_false_obs.clone()),
             };
@@ -664,6 +668,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 policy_sha256: Some(sha3),
                 collected_at_ms: t_os + 60_000,
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(obs_srv_24),
             };
@@ -698,6 +703,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 policy_sha256: Some(sha3),
                 collected_at_ms: t_os + 120_000,
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(obs_srv_25),
             };
@@ -732,6 +738,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 policy_sha256: Some(sha3),
                 collected_at_ms: t_os + 180_000,
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(tp_false_obs),
             };
@@ -789,6 +796,7 @@ fn al_14_defender_alerts_follow_the_tenant_policy_with_both_families() {
                 policy_sha256: Some(sha),
                 collected_at_ms: world.now_ms(),
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(DefenderReportObservation {
                     signature_age_hours: Some(age),
@@ -908,6 +916,7 @@ fn al_2_al_14_df_34_df_41_df_49_p2_6c_defender_exclusions_authority_and_off_find
                 policy_sha256: sha,
                 collected_at_ms: at_ms,
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings,
                 defender: Some(obs),
             }
@@ -1347,6 +1356,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
             policy_sha256: Some(policy_sha),
             collected_at_ms: t,
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings: s_off,
             defender: Some(tp_off_obs.clone()),
         };
@@ -1404,6 +1414,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
                 policy_sha256: Some(policy_sha),
                 collected_at_ms: collected_ms,
                 time_source: time_src,
+                collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(clean_defender_obs()),
             };
@@ -1440,6 +1451,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
                     policy_sha256: Some(sha2),
                     collected_at_ms: at_ms,
                     time_source: InventoryTimeSource::ServerEstimate,
+                    collected_offline: false,
                     settings,
                     defender: Some(obs),
                 }
@@ -1614,6 +1626,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
             policy_sha256: Some(sha_c),
             collected_at_ms: ts_catchup,
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings: clean_settings(),
             defender: Some(tp_off_obs.clone()),
         };
@@ -1671,6 +1684,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
             policy_sha256: Some(sha_c),
             collected_at_ms: owned.now_ms(),
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings: clean_settings(),
             defender: Some(tp_off_obs.clone()),
         };
@@ -1701,6 +1715,157 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
         );
 
         let _ = (tech_s, tp_e2);
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn al_14_q_264_offline_buffered_defender_report_ignored_until_connected_refresh() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        owned.wall().stop();
+        let base_t = owned.now_ms().saturating_sub(40 * 60 * 1_000);
+        owned.wall().set_ms(base_t);
+        let admin = owned.operator("admin-q264-al14", true).await;
+        let cookie = owned.session(&admin).await;
+        let tenant = owned.tenant(&cookie, "Q264 AL-14 Clinic").await;
+        let (device_id, key) = enroll_device(&owned, &cookie, &tenant, "Main", 0x71).await;
+        let scope = TenantScope::for_device(&owned.db, &device_id).await.expect("scope").expect("some");
+
+        // Assign a 15-minute Defender policy expecting Tamper Protection on (`stale_after_ms = 33 min`).
+        let policy_id = new_id().expect("policy id");
+        let doc = DefenderPolicyDocument {
+            realtime_protection: Some(ScalarOverride::unlocked(Toggle::On)),
+            expect_tamper_protection: Some(ScalarOverride::unlocked(Toggle::On)),
+            drift_interval_minutes: Some(ScalarOverride::unlocked(15)),
+            ..DefenderPolicyDocument::default()
+        };
+        let doc_json = String::from_utf8(doc.encode_canonical().expect("encode")).expect("utf8");
+        {
+            let mut tx = scope.begin(&owned.db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("lock"), Some(false));
+            tx.create_policy(&policy_id, DEFENDER_FAMILY, "Q264 AL-14", &doc_json, &admin.id, owned.now_ms())
+                .await
+                .expect("create");
+            tx.commit().await.expect("commit");
+        }
+        crate::policy::assign_policy_and_compile(
+            &owned.state().0,
+            &scope,
+            &policy_id,
+            DEFENDER_FAMILY,
+            &PolicyTarget::Tenant,
+            &admin.id,
+        )
+        .await
+        .expect("assign");
+
+        let addr = owned.server.address(Listener::Agent);
+        let mut ws = TestWsClient::connect(addr, CLIENT, SUBPROTOCOL_V1).await;
+        ws.authenticate(&device_id, &key, owned.now_ms()).await;
+        let hello = defender_hello(win11_os(), owned.now_ms().saturating_sub(20_000_000));
+        ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(hello))).await;
+        let compiled_sha = match ws.recv_server_frame().await.frame {
+            ServerFrame::PolicySet(set) => set.sha256,
+            other => panic!("expected PolicySet, got {other:?}"),
+        };
+        ws.send_agent_frame(
+            2,
+            None,
+            AgentFrame::PolicyAck(ownrmm_proto::channel::PolicyAck {
+                sha256: compiled_sha,
+                accepted: true,
+                reason: None,
+            }),
+        )
+        .await;
+
+        let mut ws_seq = 3u64;
+        // 1. Open an AL-14.5 Tamper Protection off alert via a fresh connected report.
+        let mut tp_off = clean_defender_obs();
+        tp_off.tamper_protected = Some(false);
+        let open_rep = PolicyReport {
+            report_id: new_id().expect("rid"),
+            sequence: 1,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(compiled_sha),
+            collected_at_ms: owned.now_ms(),
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: clean_settings(),
+            defender: Some(tp_off),
+        };
+        assert_eq!(send_policy_report(&mut ws, &mut ws_seq, open_rep).await.status, PolicyReportAckStatus::Accepted);
+
+        let open_alerts = fetch_alerts(&owned, &cookie, &tenant, &format!("device_id={device_id}&state=open")).await;
+        assert_eq!(open_alerts.alerts.len(), 1);
+        let alert_id = open_alerts.alerts[0].id.clone();
+        assert_eq!(open_alerts.alerts[0].kind, "defender_tamper_protection");
+
+        // Advance past `stale_after_ms` (33m, still <= PG `now()`) and run stale monitor sweep so `observation_stale = true`.
+        owned.wall().advance_ms(34 * 60 * 1_000);
+        let (_stx, srx) = tokio::sync::watch::channel(false);
+        let stale_swept = run_stale_monitor_sweep_once(&owned.state().0, &srx).await.expect("sweep stale");
+        assert!(stale_swept.marked_stale >= 1, "expected monitor to transition to observation_stale: {stale_swept:?}");
+        let stale_det = fetch_alert_detail(&owned, &cookie, &tenant, &alert_id).await;
+        assert_eq!(stale_det.alert.state, AlertState::Open);
+        assert!(stale_det.alert.observation_stale, "alert must be observation_stale before offline report");
+
+        // 2. Submit a fresh-aged synchronized healthy report with `collected_offline = true` (age = 10s < 33m).
+        //    Direct evaluator returns `ignored_offline_buffered = true`; over WS it is accepted and stored for
+        //    compliance inspection (`stale/offline_buffered`) while the active alert stays open and stale!
+        let offline_healthy = PolicyReport {
+            report_id: new_id().expect("rid"),
+            sequence: 2,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(compiled_sha),
+            collected_at_ms: owned.now_ms() - 10_000,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: true,
+            settings: clean_settings(),
+            defender: Some(clean_defender_obs()),
+        };
+        let eval_offline =
+            evaluate_defender_policy_report(owned.state(), &tenant, &device_id, &offline_healthy, None, owned.now_ms())
+                .await
+                .expect("eval offline");
+        assert!(eval_offline.ignored_offline_buffered, "AL-14 must flag ignored_offline_buffered");
+        assert_eq!(eval_offline.applied, 0, "AL-14 must apply zero monitor updates for offline report");
+
+        assert_eq!(
+            send_policy_report(&mut ws, &mut ws_seq, offline_healthy).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        let after_offline = fetch_alert_detail(&owned, &cookie, &tenant, &alert_id).await;
+        assert_eq!(after_offline.alert.state, AlertState::Open, "offline report must NOT resolve active alert");
+        assert!(after_offline.alert.observation_stale, "offline report must NOT clear observation_stale");
+        assert_eq!(after_offline.events.len(), stale_det.events.len(), "offline report must append zero alert events");
+
+        // 3. Immediately following connected refresh report (`collected_offline = false`, sequence 3)
+        //    clears `observation_stale` and resolves the active alert cleanly!
+        let online_healthy = PolicyReport {
+            report_id: new_id().expect("rid"),
+            sequence: 3,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(compiled_sha),
+            collected_at_ms: owned.now_ms(),
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: clean_settings(),
+            defender: Some(clean_defender_obs()),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws, &mut ws_seq, online_healthy).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        let after_online = fetch_alert_detail(&owned, &cookie, &tenant, &alert_id).await;
+        assert_eq!(after_online.alert.state, AlertState::Resolved, "connected refresh must resolve active alert");
+        assert!(!after_online.alert.observation_stale, "connected refresh must clear observation_stale");
+
+        drop(ws);
         owned.stop().await;
     });
 }

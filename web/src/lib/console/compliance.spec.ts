@@ -56,6 +56,9 @@ describe('compliance helpers (DF-39, DF-56, DF-65, Q-50)', () => {
 		expect(staleReasonLabel('receipt_expired')).toContain('missed 2 scheduled reports');
 		expect(staleReasonLabel('policy_superseded')).toContain('superseded');
 		expect(staleReasonLabel('observation_expired')).toContain('Observation expired');
+		expect(staleReasonLabel('offline_buffered')).toBe(
+			'Collected offline (awaiting fresh connected report)'
+		);
 		expect(staleReasonLabel('ambiguous_observation_time')).toContain('Ambiguous');
 		expect(unknownReasonLabel('never_reported')).toBe('Never reported');
 		expect(unknownReasonLabel('no_policy_applied')).toBe('No verified policy applied');

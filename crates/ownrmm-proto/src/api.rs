@@ -5063,8 +5063,10 @@ pub enum ComplianceStaleReason {
     ReceiptExpired,
     /// Observation timestamp used unsynchronized `device_wall_clock` or exceeded the 5-minute future skew ceiling (`Q-50`, `DF-65`).
     AmbiguousObservationTime,
-    /// Known observation age (`collected_at`) reached or exceeded the stale threshold (offline-buffered report, `Q-50`).
+    /// Known observation age (`collected_at`) reached or exceeded the stale threshold (`Q-50`, `DF-65`).
     ObservationExpired,
+    /// Report was collected offline (`collected_offline = true`) and cannot establish current compliance (`Q-50`, `Q-264`, `DF-65`).
+    OfflineBuffered,
     /// No compiled policy exists or the report's `policy_sha256` differs from the current `compiled_policies.sha256` (`DF-65`).
     PolicySuperseded,
 }
@@ -5077,17 +5079,19 @@ impl ComplianceStaleReason {
             Self::ReceiptExpired => "receipt_expired",
             Self::AmbiguousObservationTime => "ambiguous_observation_time",
             Self::ObservationExpired => "observation_expired",
+            Self::OfflineBuffered => "offline_buffered",
             Self::PolicySuperseded => "policy_superseded",
         }
     }
 
-    /// Parses one of the four canonical stale reasons.
+    /// Parses one of the five canonical stale reasons.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "receipt_expired" => Some(Self::ReceiptExpired),
             "ambiguous_observation_time" => Some(Self::AmbiguousObservationTime),
             "observation_expired" => Some(Self::ObservationExpired),
+            "offline_buffered" => Some(Self::OfflineBuffered),
             "policy_superseded" => Some(Self::PolicySuperseded),
             _ => None,
         }

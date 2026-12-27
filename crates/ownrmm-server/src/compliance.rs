@@ -718,6 +718,7 @@ async fn try_device_defender(
             collected_at_ms: metrics.collected_at_ms_signed,
             received_at_ms: rep.received_at_ms,
             time_source: rep.time_source,
+            collected_offline: rep.collected_offline,
             settings_total: metrics.settings_total,
             df56_counts: metrics.df56_counts,
             has_blocking_not_enforced: metrics.has_blocking_not_enforced,

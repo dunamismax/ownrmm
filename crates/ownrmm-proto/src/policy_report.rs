@@ -426,6 +426,8 @@ pub struct PolicyReport {
     pub collected_at_ms: u64,
     /// Clock source that produced `collected_at_ms` (`PR-53`, `PR-176`).
     pub time_source: InventoryTimeSource,
+    /// Whether the cycle began or settled without an uninterrupted active authenticated channel session (`PR-173`, `Q-50`, `Q-264`).
+    pub collected_offline: bool,
     /// Per-setting compliance outcomes keyed by canonical setting name (at most 256).
     pub settings: BTreeMap<String, PolicySettingReport>,
     /// Defender family-level observation (required iff `family == "defender"`).
@@ -1143,6 +1145,7 @@ impl PolicyReport {
         };
         let collected_at_ms = req_u64(&map, "collected_at_ms")?;
         let time_source = InventoryTimeSource::parse(req_str(&map, "time_source")?).ok_or(DecodeError::Invalid)?;
+        let collected_offline = opt_bool(&map, "collected_offline")?.unwrap_or(false);
 
         let Some(Value::Object(raw_settings)) = map.get("settings") else {
             return Err(DecodeError::Invalid);
@@ -1167,6 +1170,7 @@ impl PolicyReport {
             policy_sha256,
             collected_at_ms,
             time_source,
+            collected_offline,
             settings,
             defender,
         };
@@ -1194,6 +1198,9 @@ impl PolicyReport {
             Value::Int(i64::try_from(self.collected_at_ms).map_err(|_| DecodeError::Invalid)?),
         );
         map.insert("time_source".to_owned(), Value::Str(self.time_source.as_str().to_owned()));
+        if self.collected_offline {
+            map.insert("collected_offline".to_owned(), Value::Bool(true));
+        }
         let mut settings_map = BTreeMap::new();
         for (key, setting) in &self.settings {
             settings_map.insert(key.clone(), setting.to_value());

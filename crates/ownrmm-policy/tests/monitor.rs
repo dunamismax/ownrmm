@@ -103,6 +103,7 @@ fn sample_policy_report(
         policy_sha256: Some(Sha256Hex::of(b"compiled-policy")),
         collected_at_ms: T0,
         time_source: InventoryTimeSource::ServerEstimate,
+        collected_offline: false,
         settings,
         defender: Some(defender),
     }

@@ -844,3 +844,72 @@ fn rt_51_a_remote_uninstall_lets_the_cycle_write_no_more() {
     scene.settles(1);
     assert_eq!(scene.timeout_s(), Some(5));
 }
+
+#[test]
+fn df_50_q_264_detached_cycle_spanning_session_boundary_stamps_collected_offline_and_refreshes() {
+    // 1. Cycle starts OFFLINE (`began_session = None`), session S1 opens while cycle is in flight ->
+    //    cycle settles on S1 with `collected_offline = true`, AND `on_session_started` triggers a
+    //    non-overlapping online refresh cycle (`collected_offline = false`) right after!
+    let mut scene = Scene::new(false, 0);
+    scene.tick();
+    scene.is_asked();
+    let now = scene.driver.clock.now_ms();
+    scene.agent.policy_session_started_for_test(1, true, now);
+
+    // Let the pre-session cycle finish while online on S1: must stamp `collected_offline = true`!
+    scene.answer();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while scene.agent.enforced_count() < 1 {
+        assert!(Instant::now() < deadline, "pre-session cycle never settled");
+        scene.agent.tick_policy_online_for_test(&mut scene.driver);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let first = &scene.agent.store().policy_store().queued_reports()[0];
+    assert_eq!(first.sequence, 1);
+    assert!(first.collected_offline, "cycle started before session S1 must stamp collected_offline = true");
+
+    // Immediate non-overlapping online refresh (`seq 2`) must now be asked on S1 and settle with `collected_offline = false`!
+    scene.is_asked();
+    scene.answer();
+    let deadline2 = Instant::now() + Duration::from_secs(10);
+    while scene.agent.enforced_count() < 2 {
+        assert!(Instant::now() < deadline2, "post-session refresh never settled");
+        scene.agent.tick_policy_online_for_test(&mut scene.driver);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let second = &scene.agent.store().policy_store().queued_reports()[1];
+    assert_eq!(second.sequence, 2);
+    assert!(!second.collected_offline, "cycle begun and settled on S1 must stamp collected_offline = false");
+
+    // 2. Cycle starts ONLINE on S1 (`began_session = Some(1)`), S1 ends (`on_session_ended`), and S2 opens
+    //    before it settles -> `began_session (Some(1)) != active_session (Some(2))` -> `collected_offline = true`!
+    scene.driver.trigger_wsc_change();
+    scene.agent.tick_policy_online_for_test(&mut scene.driver);
+    scene.is_asked();
+    scene.agent.policy_engine_mut().on_session_ended();
+    let now2 = scene.driver.clock.now_ms();
+    scene.agent.policy_session_started_for_test(2, true, now2);
+    scene.answer();
+    let deadline3 = Instant::now() + Duration::from_secs(10);
+    while scene.agent.enforced_count() < 3 {
+        assert!(Instant::now() < deadline3, "cross-session cycle never settled");
+        scene.agent.tick_policy_online_for_test(&mut scene.driver);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let third = &scene.agent.store().policy_store().queued_reports()[2];
+    assert_eq!(third.sequence, 3);
+    assert!(third.collected_offline, "cycle spanning S1 -> S2 must stamp collected_offline = true");
+
+    // Cleanly settle the follow-up online refresh scheduled for S2.
+    scene.is_asked();
+    scene.answer();
+    let deadline4 = Instant::now() + Duration::from_secs(10);
+    while scene.agent.enforced_count() < 4 {
+        assert!(Instant::now() < deadline4, "S2 refresh never settled");
+        scene.agent.tick_policy_online_for_test(&mut scene.driver);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let fourth = &scene.agent.store().policy_store().queued_reports()[3];
+    assert_eq!(fourth.sequence, 4);
+    assert!(!fourth.collected_offline, "cycle begun and settled on S2 must stamp collected_offline = false");
+}

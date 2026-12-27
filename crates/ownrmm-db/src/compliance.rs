@@ -385,6 +385,7 @@ impl TenantTx {
                              OR r.collected_at > r.received_at + interval '5 minutes'
                              OR (r.collected_at <= n.p_now
                                  AND n.p_now - r.collected_at >= make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132))
+                             OR r.collected_offline
                              OR cp.sha256 IS NULL
                              OR r.policy_sha256 IS DISTINCT FROM cp.sha256
                                THEN 'stale'
@@ -410,6 +411,7 @@ impl TenantTx {
                            AND r.collected_at <= r.received_at + interval '5 minutes'
                            AND (r.collected_at > n.p_now
                                 OR n.p_now - r.collected_at < make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132))
+                           AND NOT r.collected_offline
                            AND cp.sha256 IS NOT NULL
                            AND r.policy_sha256 = cp.sha256
                        ) AS is_fresh,
@@ -512,6 +514,7 @@ impl TenantTx {
                              OR r.collected_at > r.received_at + interval '5 minutes'
                              OR (r.collected_at <= n.p_now
                                  AND n.p_now - r.collected_at >= make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132))
+                             OR r.collected_offline
                              OR cp.sha256 IS NULL
                              OR r.policy_sha256 IS DISTINCT FROM cp.sha256
                                THEN 'stale'
@@ -538,6 +541,7 @@ impl TenantTx {
                            AND r.collected_at <= r.received_at + interval '5 minutes'
                            AND (r.collected_at > n.p_now
                                 OR n.p_now - r.collected_at < make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132))
+                           AND NOT r.collected_offline
                            AND cp.sha256 IS NOT NULL
                            AND r.policy_sha256 = cp.sha256
                        ) AS is_fresh,
@@ -720,6 +724,7 @@ impl TenantTx {
                                  OR r.collected_at > r.received_at + interval '5 minutes'
                                  OR (r.collected_at <= n.p_now
                                      AND n.p_now - r.collected_at >= make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132))
+                                 OR r.collected_offline
                                  OR cp.sha256 IS NULL
                                  OR r.policy_sha256 IS DISTINCT FROM cp.sha256
                                    THEN 'stale'
@@ -746,6 +751,8 @@ impl TenantTx {
                                WHEN r.collected_at <= n.p_now
                                  AND n.p_now - r.collected_at >= make_interval(secs => coalesce(cp.drift_interval_minutes, 30) * 132)
                                    THEN 'observation_expired'
+                               WHEN r.collected_offline
+                                   THEN 'offline_buffered'
                                WHEN cp.sha256 IS NULL OR r.policy_sha256 IS DISTINCT FROM cp.sha256
                                    THEN 'policy_superseded'
                                ELSE NULL
@@ -997,6 +1004,7 @@ impl TenantTx {
                       summary::text AS "summary_json!",
                       (extract(epoch FROM collected_at) * 1000)::bigint AS "collected_at_ms!",
                       time_source,
+                      collected_offline,
                       (extract(epoch FROM received_at) * 1000)::bigint AS "received_at_ms!",
                       settings_total,
                       cnt_not_applicable,
@@ -1037,6 +1045,7 @@ impl TenantTx {
                     summary_json: row.summary_json,
                     collected_at_ms: u64::try_from(row.collected_at_ms).unwrap_or(0),
                     time_source,
+                    collected_offline: row.collected_offline,
                     received_at_ms: convert::unsigned(row.received_at_ms)?,
                 };
                 let metrics = StoredReportRollupMetrics {

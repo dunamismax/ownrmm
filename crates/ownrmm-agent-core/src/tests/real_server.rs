@@ -3535,37 +3535,46 @@ fn p2_4_offline_cut_network_restore_disconnect_replay_restart_and_duplicate_poli
         "agent must STILL hold seq 2 in spool because policy.report_ack was dropped"
     );
 
-    // 4c. Reconnect -> agent replays seq 2 -> server returns `duplicate` -> EXACTLY ONE transition in PostgreSQL!
+    // 4c. Reconnect -> agent replays seq 2 -> server returns `duplicate` (zero duplicate write), then `DF-50`
+    //     immediately runs and uploads fresh connected seq 3 (`collected_offline = false`) so the device leaves
+    //     `stale` (`offline_buffered`) without waiting a full drift interval!
     let log_for_dup = log_handle.clone();
     let (mut agent, mut driver) = run_until(
         agent,
         driver,
         harness.agent_transport(),
-        "duplicate ack dequeues replayed seq 2",
+        "duplicate ack dequeues replayed seq 2 and DF-50 online refresh delivers seq 3",
         &|| {
             log_for_dup.events().iter().any(|ev| {
                 matches!(ev, LogEvent::PolicyReportDelivered { family, sequence: 2, duplicate: true } if family == "defender")
+            }) && log_for_dup.events().iter().any(|ev| {
+                matches!(ev, LogEvent::PolicyReportDelivered { family, sequence: 3, duplicate: false } if family == "defender")
             })
         },
     );
-    assert_eq!(agent.store().policy_store().queued_len(), 0, "duplicate ack must dequeue seq 2");
     assert_eq!(
-        query_report(&harness).expect("seq 2 after replay"),
-        report_snap_before_replay,
-        "duplicate replay must leave device_policy_reports row ID and received_at bit-for-bit identical"
+        agent.store().policy_store().queued_len(),
+        0,
+        "duplicate seq 2 and online refresh seq 3 must both be dequeued"
+    );
+    let report_after_refresh = query_report(&harness).expect("seq 3 after DF-50 reconnect refresh");
+    assert_eq!(report_after_refresh.1, 3, "DF-50 immediate reconnect refresh must advance server to seq 3");
+    assert!(
+        !agent.store().policy_store().last_report().expect("last report").collected_offline,
+        "DF-50 reconnect refresh seq 3 must carry collected_offline = false"
     );
     assert_eq!(
-        query_setting(&harness, "cloud_extended_timeout_s").expect("setting after replay"),
-        setting_snap_before_replay,
-        "duplicate replay must leave app.compliance row ID and reported_at bit-for-bit identical (1 transition)"
+        count_audit(&harness),
+        audit_before_replay,
+        "duplicate replay + refresh must write zero extra audit entries"
     );
-    assert_eq!(count_audit(&harness), audit_before_replay, "duplicate replay must write zero extra audit entries");
 
     // 5. Restart the agent after an offline repair:
     //    Cut network -> mutate `pua_protection` by hand (1 Block -> 2 Audit) -> offline cycle repairs it ->
     //    DROP `AgentLoop` completely and reopen from the same `FsStorage` directory -> prove `DF-55` state and
-    //    spooled `seq = 3` survive restart, post-restart startup cycle issues ZERO Defender writes (`DF-54`),
-    //    reconnect uploads seq 3 and seq 4 cleanly in ascending order, and server pushes NO duplicate `policy.set`.
+    //    spooled `seq = 4` survive restart, post-restart startup cycle issues ZERO Defender writes (`DF-54`),
+    //    reconnect uploads seq 4, seq 5, and `DF-50` connected refresh seq 6 cleanly in ascending order, and
+    //    server pushes NO duplicate `policy.set`.
     harness.proxy.set_network_cut(true);
     driver.inner.defender_backend.as_mut().expect("backend").prefs_mut().expect("prefs").pua_protection = Some(2);
     driver.mono.fast_forward_ms(1_000_000);
@@ -3585,8 +3594,8 @@ fn p2_4_offline_cut_network_restore_disconnect_replay_restart_and_duplicate_poli
         "offline cycle must restore manually drifted pua_protection back to Block (1)"
     );
     assert_eq!(agent.store().policy_store().queued_len(), 1);
-    assert_eq!(agent.store().policy_store().queued_reports()[0].sequence, 3);
-    let rep3_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+    assert_eq!(agent.store().policy_store().queued_reports()[0].sequence, 4);
+    let rep4_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
 
     let writes_before_restart = {
         let b = driver.inner.defender_backend.as_ref().expect("backend");
@@ -3606,8 +3615,8 @@ fn p2_4_offline_cut_network_restore_disconnect_replay_restart_and_duplicate_poli
             >= 1,
         "DF-55 repair history must survive restart"
     );
-    assert_eq!(restarted.store().policy_store().queued_len(), 1, "spooled seq 3 must survive restart (DF-55)");
-    assert_eq!(restarted.store().policy_store().queued_reports()[0].report_id, rep3_id);
+    assert_eq!(restarted.store().policy_store().queued_len(), 1, "spooled seq 4 must survive restart (DF-55)");
+    assert_eq!(restarted.store().policy_store().queued_reports()[0].report_id, rep4_id);
 
     // Run post-restart startup cycle offline: setting is already compliant -> ZERO Defender writes (`DF-54`)!
     restarted.tick_policy_offline(&mut driver);
@@ -3620,25 +3629,30 @@ fn p2_4_offline_cut_network_restore_disconnect_replay_restart_and_duplicate_poli
         "DF-54: post-restart cycle must NOT re-write already-repaired Defender settings"
     );
     let queued_seqs: Vec<u64> = restarted.store().policy_store().queued_reports().iter().map(|r| r.sequence).collect();
-    assert_eq!(queued_seqs, vec![3, 4], "spool must hold repaired seq 3 followed by compliant seq 4");
+    assert_eq!(queued_seqs, vec![4, 5], "spool must hold repaired seq 4 followed by compliant seq 5");
 
-    // Restore network -> reconnect -> uploads seq 3 and seq 4 in order; server sends NO duplicate `policy.set`!
+    // Restore network -> reconnect -> uploads seq 4, seq 5, and DF-50 connected refresh seq 6 in order;
+    // server sends NO duplicate `policy.set`!
     harness.proxy.set_network_cut(false);
     let policy_accepted_before =
         log_handle.events().iter().filter(|e| matches!(e, LogEvent::PolicyAccepted { .. })).count();
-    let log_for_seq4 = log_handle.clone();
+    let log_for_seq6 = log_handle.clone();
     let (restarted, _driver) =
-        run_until(restarted, driver, harness.agent_transport(), "post-restart upload reaches seq 4", &|| {
-            query_report(&harness).is_some_and(|(_, seq, _, _, _)| seq == 4)
-                && log_for_seq4.events().iter().any(|ev| {
+        run_until(restarted, driver, harness.agent_transport(), "post-restart upload reaches seq 6", &|| {
+            query_report(&harness).is_some_and(|(_, seq, _, _, _)| seq == 6)
+                && log_for_seq6.events().iter().any(|ev| {
                     matches!(
                         ev,
-                        LogEvent::PolicyReportDelivered { family, sequence: 4, duplicate: false }
+                        LogEvent::PolicyReportDelivered { family, sequence: 6, duplicate: false }
                             if family == "defender"
                     )
                 })
         });
-    assert_eq!(restarted.store().policy_store().queued_len(), 0, "both seq 3 and seq 4 must be acknowledged");
+    assert_eq!(
+        restarted.store().policy_store().queued_len(),
+        0,
+        "seq 4, seq 5, and refresh seq 6 must be acknowledged"
+    );
     let (_, pua_state, pua_desired, pua_actual, _) =
         query_setting(&harness, "pua_protection").expect("pua_protection compliance row");
     assert_eq!(pua_state, "compliant");
@@ -3916,21 +3930,22 @@ fn p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_roll
     let dev1_report_seq3 = agent1.store().policy_store().last_report().expect("dev1 seq3").clone();
     let dev2_report_seq3 = agent2.store().policy_store().last_report().expect("dev2 seq3").clone();
 
-    // 3. RESTORE NETWORK -> both upload spooled evidence in ascending sequence order to real `ownrmm-server`!
+    // 3. RESTORE NETWORK -> both upload spooled offline evidence (seq 2, seq 3) in ascending sequence order
+    //    followed immediately by the `DF-50` connected refresh cycle (seq 4, `collected_offline = false`)!
     harness.proxy.set_network_cut(false);
-    let (agent1, driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 uploads seq 3", &|| {
-        query_report(&harness, &did1).is_some_and(|(seq, _, _)| seq == 3)
+    let (agent1, driver1) = run_until(agent1, driver1, harness.agent_transport(), "dev1 uploads seq 4", &|| {
+        query_report(&harness, &did1).is_some_and(|(seq, _, _)| seq == 4)
     });
-    let (agent1, driver1) = drain_policy_ack(agent1, driver1, "dev1 seq 3 ack");
-    let (agent2, driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 uploads seq 3", &|| {
-        query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq == 3)
+    let (agent1, driver1) = drain_policy_ack(agent1, driver1, "dev1 seq 4 ack");
+    let (agent2, driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 uploads seq 4", &|| {
+        query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq == 4)
     });
-    let (mut agent2, mut driver2) = drain_policy_ack(agent2, driver2, "dev2 seq 3 ack");
+    let (mut agent2, mut driver2) = drain_policy_ack(agent2, driver2, "dev2 seq 4 ack");
 
     assert_eq!(agent1.store().policy_store().queued_len(), 0);
     assert_eq!(agent2.store().policy_store().queued_len(), 0);
-    assert_eq!(query_report(&harness, &did1), Some((3, sha1.to_string(), "active".to_owned())));
-    assert_eq!(query_report(&harness, &did2), Some((3, sha2.to_string(), "off".to_owned())));
+    assert_eq!(query_report(&harness, &did1), Some((4, sha1.to_string(), "active".to_owned())));
+    assert_eq!(query_report(&harness, &did2), Some((4, sha2.to_string(), "off".to_owned())));
     assert_eq!(
         query_setting_state(&harness, &did1, "cloud_extended_timeout_s"),
         Some(("compliant".to_owned(), String::new()))
@@ -3956,7 +3971,8 @@ fn p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_roll
     );
 
     // 4. Operator remediates Device 2 (`DisableAntiSpyware` cleared, Defender becomes Active) -> WSC wakeup ->
-    //    applies cached policy, uploads seq 4, and rollout gate now PROCEEDS!
+    //    applies cached policy (offline seq 5 repaired), uploads seq 5 + connected refresh seq 6, and rollout gate
+    //    now PROCEEDS!
     {
         let b2 = driver2.inner.defender_backend.as_mut().expect("b2");
         b2.snapshot.registry.disable_antispyware_gpo = Some(None);
@@ -3972,21 +3988,25 @@ fn p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_roll
     }
     driver2.inner.trigger_wsc_change();
     agent2.tick_policy_offline(&mut driver2);
-    let dev2_report_seq4 = agent2.store().policy_store().last_report().expect("dev2 seq4").clone();
-    assert_eq!(dev2_report_seq4.sequence, 4);
+    let dev2_report_seq5 = agent2.store().policy_store().last_report().expect("dev2 seq5").clone();
+    assert_eq!(dev2_report_seq5.sequence, 5);
+    assert_eq!(
+        dev2_report_seq5.settings.get("cloud_extended_timeout_s").map(|s| s.state),
+        Some(ownrmm_proto::policy_report::ComplianceState::Repaired)
+    );
 
-    let (agent2, driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 uploads seq 4", &|| {
-        query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq == 4)
+    let (agent2, driver2) = run_until(agent2, driver2, harness.agent_transport(), "dev2 uploads seq 6", &|| {
+        query_report(&harness, &did2).is_some_and(|(seq, _, _)| seq == 6)
     });
-    let (agent2, _driver2) = drain_policy_ack(agent2, driver2, "dev2 seq 4 ack");
+    let (agent2, _driver2) = drain_policy_ack(agent2, driver2, "dev2 seq 6 ack");
     assert_eq!(agent2.store().policy_store().queued_len(), 0);
-    assert_eq!(query_report(&harness, &did2), Some((4, sha2.to_string(), "active".to_owned())));
+    assert_eq!(query_report(&harness, &did2), Some((6, sha2.to_string(), "active".to_owned())));
     assert_eq!(
         query_setting_state(&harness, &did2, "cloud_extended_timeout_s"),
-        Some(("repaired".to_owned(), String::new()))
+        Some(("compliant".to_owned(), String::new()))
     );
     assert_eq!(
-        evaluate_handover_cohort(&[(did2, Some(&dev2_report_seq4), &profile2, &settings2)], sha2),
+        evaluate_handover_cohort(&[(did2, Some(&dev2_report_seq5), &profile2, &settings2)], sha2),
         HandoverCohortGate::Proceed
     );
 }
@@ -5592,4 +5612,285 @@ fn p1_6f_p2_6c_real_server_daily_services_mixed_peers_and_unmarked_controls() {
         assert_eq!(driver.mono.offset_ms.load(Ordering::SeqCst), 0);
     }
     harness.proxy.set_strip_welcome_feature(None);
+}
+
+#[test]
+fn q_264_q_50_df_50_df_65_al_14_short_outage_offline_buffered_and_reconnect_refresh() {
+    use ownrmm_proto::alert::AlertState;
+    use ownrmm_proto::api::{
+        ComplianceStaleReason, ComplianceStatus, DefenderComplianceMatrixResponse, DeviceDefenderComplianceDetail,
+    };
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+
+    let tenant = harness.create_tenant("Q264 End-to-End Clinic");
+    let site = harness.create_site(&tenant.id, "Main Office");
+    let tok = harness.create_enrollment_token(&tenant.id, &site.id, 1);
+
+    // 15-min drift interval (`stale_after_ms = 33 min`) + Tamper Protection alert expectation (`AL-14.5`).
+    let policy_id = harness.create_defender_policy(
+        &tenant.id,
+        "Q264 E2E Baseline",
+        r#"{"realtime_protection":{"value":"on","locked":false},"pua_protection":{"value":"block","locked":false},"expect_tamper_protection":{"value":"on","locked":false},"drift_interval_minutes":{"value":15,"locked":false}}"#,
+    );
+    harness.assign_tenant_policy(&tenant.id, &policy_id, 1);
+
+    let state_dir = TempDir::new("ownrmm-q264-e2e");
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(true);
+    }
+    if let Some(prefs) = backend.prefs_mut() {
+        prefs.disable_realtime_monitoring = Some(false);
+        prefs.pua_protection = Some(1);
+    }
+    let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "Q264-E2E-PC").with_defender_backend(backend);
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("valid token"));
+    let log_handle = driver.inner.log.clone();
+
+    let mut cfg = AgentLoopConfig::new(AGENT_ORIGIN, Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    cfg.poll_slice_ms = 25;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open agent");
+    let mut transport = harness.agent_transport();
+
+    let device_id = match agent.step(&mut driver, &mut transport) {
+        LoopStep::Enrolled(id) => id,
+        other => panic!("expected Enrolled, got {other:?}"),
+    };
+
+    let get_fleet = |h: &RealServerHarness| -> DefenderComplianceMatrixResponse {
+        let resp = operator_request(
+            h.operator_addr,
+            "GET",
+            &format!("/api/v1/fleet/compliance/defender?tenant_id={}", tenant.id),
+            Some(&h.session_cookie),
+            None,
+        );
+        assert_eq!(resp.status, 200, "fleet compliance: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 4 * 1024 * 1024).expect("decode fleet compliance")
+    };
+    let get_tenant = |h: &RealServerHarness| -> DefenderComplianceMatrixResponse {
+        let resp = operator_request(
+            h.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{}/compliance/defender", tenant.id),
+            Some(&h.session_cookie),
+            None,
+        );
+        assert_eq!(resp.status, 200, "tenant compliance: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 4 * 1024 * 1024).expect("decode tenant compliance")
+    };
+    let get_detail = |h: &RealServerHarness| -> DeviceDefenderComplianceDetail {
+        let resp = operator_request(
+            h.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{}/devices/{device_id}/compliance", tenant.id),
+            Some(&h.session_cookie),
+            None,
+        );
+        assert_eq!(resp.status, 200, "device compliance: {}", String::from_utf8_lossy(&resp.body));
+        json::decode(&resp.body, 4 * 1024 * 1024).expect("decode device compliance")
+    };
+    let query_db_report = |h: &RealServerHarness| -> Option<(u64, bool)> {
+        let sql = format!(
+            "SELECT sequence, collected_offline FROM app.device_policy_reports \
+             WHERE tenant_id = '{}' AND device_id = '{}' AND family = 'defender'",
+            tenant.id, device_id
+        );
+        h.query_db_lines(&sql).into_iter().next().map(|line| {
+            let parts: Vec<&str> = line.split('|').collect();
+            (parts[0].parse::<u64>().expect("seq"), parts[1] == "t")
+        })
+    };
+
+    let run_until = |mut a: AgentLoop,
+                     mut d: RealFsSimDriver,
+                     mut t: LiveTransport,
+                     label: &str,
+                     pred: &dyn Fn() -> bool|
+     -> (AgentLoop, RealFsSimDriver) {
+        let stop = Arc::clone(&d.inner.shutdown_requested);
+        stop.store(false, Ordering::SeqCst);
+        let bg = thread::spawn(move || {
+            a.run(&mut d, &mut t);
+            (a, d)
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !pred() {
+            assert!(Instant::now() < deadline, "timed out waiting for: {label}");
+            thread::sleep(Duration::from_millis(25));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let (a_out, d_out) = bg.join().expect("join agent thread");
+        d_out.inner.shutdown_requested.store(false, Ordering::SeqCst);
+        (a_out, d_out)
+    };
+
+    // 1. Connected baseline (`seq 1`): compliant across all 3 operator views (`collected_offline = false`).
+    let log_seq1 = log_handle.clone();
+    let (agent, mut driver) = run_until(agent, driver, harness.agent_transport(), "baseline seq 1", &|| {
+        log_seq1.events().iter().any(|ev| {
+            matches!(ev, LogEvent::PolicyReportDelivered { family, sequence: 1, duplicate: false } if family == "defender")
+        })
+    });
+    assert_eq!(query_db_report(&harness), Some((1, false)));
+    assert_eq!(get_detail(&harness).status, ComplianceStatus::Compliant);
+    assert_eq!(get_tenant(&harness).totals.compliant, 1);
+    assert_eq!(get_tenant(&harness).totals.df56.compliant, 1);
+    assert_eq!(get_fleet(&harness).totals.compliant, 1);
+    assert_eq!(get_fleet(&harness).totals.df56.compliant, 1);
+
+    // Trigger an active AL-14.5 Tamper Protection alert via a connected report (`seq 2`).
+    driver.inner.defender_backend.as_mut().expect("backend").status_mut().expect("st").is_tamper_protected =
+        Some(false);
+    let wsc_pending = Arc::clone(&driver.inner.wsc_change_pending);
+    let auth_before_seq2 =
+        log_handle.events().iter().filter(|e| matches!(e, LogEvent::ChannelAuthenticated { .. })).count();
+    let log_seq2 = log_handle.clone();
+    let triggered_seq2 = AtomicBool::new(false);
+    let (mut agent, mut driver) = run_until(agent, driver, harness.agent_transport(), "tp-off alert seq 2", &|| {
+        if !triggered_seq2.load(Ordering::SeqCst)
+            && log_seq2.events().iter().filter(|e| matches!(e, LogEvent::ChannelAuthenticated { .. })).count()
+                > auth_before_seq2
+        {
+            thread::sleep(Duration::from_millis(50));
+            wsc_pending.store(true, Ordering::SeqCst);
+            triggered_seq2.store(true, Ordering::SeqCst);
+        }
+        log_seq2.events().iter().any(|ev| {
+            matches!(ev, LogEvent::PolicyReportDelivered { family, sequence: 2, duplicate: false } if family == "defender")
+        })
+    });
+    assert_eq!(query_db_report(&harness), Some((2, false)));
+    let open_alerts =
+        harness.get_alerts(&tenant.id, &format!("device_id={device_id}&state=open&kind=defender_tamper_protection"));
+    assert_eq!(open_alerts.alerts.len(), 1, "connected tp-off report must open AL-14 tamper protection alert");
+    let alert_id = open_alerts.alerts[0].id.clone();
+
+    // 2. Short synchronized outage without restart: ServerTimeEstimator stays valid (< stale_after_ms).
+    //    Tamper Protection is re-enabled offline -> WSC change runs offline cycle (`seq 3`, `collected_offline = true`,
+    //    `time_source = ServerEstimate`).
+    harness.proxy.set_network_cut(true);
+    driver.inner.defender_backend.as_mut().expect("backend").status_mut().expect("st").is_tamper_protected = Some(true);
+    driver.inner.trigger_wsc_change();
+    let mut cut_transport = harness.agent_transport();
+    let offline_step = agent.step(&mut driver, &mut cut_transport);
+    assert!(matches!(offline_step, LoopStep::SessionEnded { .. }));
+    assert_eq!(agent.store().policy_store().queued_len(), 1);
+    let spooled = &agent.store().policy_store().queued_reports()[0];
+    assert_eq!(spooled.sequence, 3);
+    assert!(spooled.collected_offline);
+    assert_eq!(spooled.time_source, ownrmm_proto::inventory::InventoryTimeSource::ServerEstimate);
+
+    // 3. Reconnect and drop `policy.report_ack` for seq 3 so seq 3 commits to PostgreSQL FIRST and disconnects
+    //    before the immediate post-`hello` online refresh runs -> inspect intermediate server state!
+    harness.proxy.set_network_cut(false);
+    harness.proxy.arm_drop_server_frame_once(vec![b"\"policy.report_ack\"".to_vec()]);
+    let mut step_transport = harness.agent_transport();
+    let step_commit = agent.step(&mut driver, &mut step_transport);
+    assert!(matches!(step_commit, LoopStep::SessionEnded { .. }));
+    assert!(harness.proxy.did_drop_server_frame());
+
+    // Server MUST store `collected_offline = true`, classify all 3 operator views as `stale` (`offline_buffered`),
+    // exclude from `compliant` & `df56.compliant`, and keep the active AL-14 alert OPEN!
+    assert_eq!(query_db_report(&harness), Some((3, true)));
+    let detail_off = get_detail(&harness);
+    let tenant_off = get_tenant(&harness);
+    let fleet_off = get_fleet(&harness);
+    assert_eq!(detail_off.status, ComplianceStatus::Stale);
+    assert_eq!(detail_off.stale_reason, Some(ComplianceStaleReason::OfflineBuffered));
+    assert_eq!(tenant_off.totals.compliant, 0);
+    assert_eq!(tenant_off.totals.stale, 1);
+    assert_eq!(tenant_off.totals.df56.compliant, 0);
+    assert_eq!(tenant_off.devices[0].stale_reason, Some(ComplianceStaleReason::OfflineBuffered));
+    assert_eq!(fleet_off.totals.compliant, 0);
+    assert_eq!(fleet_off.totals.stale, 1);
+    assert_eq!(fleet_off.totals.df56.compliant, 0);
+    assert_eq!(fleet_off.devices[0].stale_reason, Some(ComplianceStaleReason::OfflineBuffered));
+    assert_eq!(
+        harness.get_alert_detail(&tenant.id, &alert_id).alert.state,
+        AlertState::Open,
+        "AL-14: offline-buffered healthy report MUST NOT resolve active Defender alert"
+    );
+
+    // 4. Reconnect normally: queued offline `seq 3` replays (`duplicate`), then `DF-50` immediately runs and
+    //    uploads fresh connected `seq 4` (`collected_offline = false`) -> all 3 operator views transition promptly
+    //    to `compliant` and the AL-14 alert resolves!
+    let log_seq4 = log_handle.clone();
+    let (mut agent, mut driver) = run_until(
+        agent,
+        driver,
+        harness.agent_transport(),
+        "seq 3 replay + seq 4 refresh",
+        &|| {
+            log_seq4.events().iter().any(|ev| {
+            matches!(ev, LogEvent::PolicyReportDelivered { family, sequence: 3, duplicate: true } if family == "defender")
+        }) && log_seq4.events().iter().any(|ev| {
+            matches!(ev, LogEvent::PolicyReportDelivered { family, sequence: 4, duplicate: false } if family == "defender")
+        })
+        },
+    );
+    assert_eq!(query_db_report(&harness), Some((4, false)));
+    assert_eq!(get_detail(&harness).status, ComplianceStatus::Compliant);
+    assert_eq!(get_detail(&harness).stale_reason, None);
+    assert_eq!(get_tenant(&harness).totals.compliant, 1);
+    assert_eq!(get_tenant(&harness).totals.df56.compliant, 1);
+    assert_eq!(get_fleet(&harness).totals.compliant, 1);
+    assert_eq!(get_fleet(&harness).totals.df56.compliant, 1);
+    assert_eq!(
+        harness.get_alert_detail(&tenant.id, &alert_id).alert.state,
+        AlertState::Resolved,
+        "AL-14: fresh connected DF-50 refresh must resolve the active Defender alert"
+    );
+
+    // 5. Online lost-ACK replay control: run a connected cycle (`seq 5`) whose `policy.report_ack` is dropped on
+    //    disconnect, then reconnect -> replays with `collected_offline = false`, stays `compliant`, and triggers
+    //    ZERO extra cycle!
+    harness.proxy.arm_drop_server_frame_once(vec![b"\"policy.report_ack\"".to_vec()]);
+    let wsc_pending5 = Arc::clone(&driver.inner.wsc_change_pending);
+    let auth_before_seq5 =
+        log_handle.events().iter().filter(|e| matches!(e, LogEvent::ChannelAuthenticated { .. })).count();
+    let log_seq5_drop = log_handle.clone();
+    let triggered_seq5 = AtomicBool::new(false);
+    let stop5 = Arc::clone(&driver.inner.shutdown_requested);
+    stop5.store(false, Ordering::SeqCst);
+    let mut step_transport2 = harness.agent_transport();
+    let bg5 = thread::spawn(move || {
+        let step = agent.step(&mut driver, &mut step_transport2);
+        (agent, driver, step)
+    });
+    let deadline5 = Instant::now() + Duration::from_secs(20);
+    while !triggered_seq5.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline5, "timed out waiting for session before online seq 5");
+        if log_seq5_drop.events().iter().filter(|e| matches!(e, LogEvent::ChannelAuthenticated { .. })).count()
+            > auth_before_seq5
+        {
+            thread::sleep(Duration::from_millis(50));
+            wsc_pending5.store(true, Ordering::SeqCst);
+            triggered_seq5.store(true, Ordering::SeqCst);
+        } else {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    let (agent, driver, step_online_drop) = bg5.join().expect("join bg5");
+    assert!(matches!(step_online_drop, LoopStep::SessionEnded { .. }));
+    assert!(harness.proxy.did_drop_server_frame());
+    assert_eq!(query_db_report(&harness), Some((5, false)));
+    assert_eq!(agent.store().policy_store().queued_len(), 1);
+    assert!(!agent.store().policy_store().queued_reports()[0].collected_offline);
+
+    let enforced_before_replay = agent.enforced_count();
+    let log_seq5 = log_handle.clone();
+    let (agent, _driver) = run_until(agent, driver, harness.agent_transport(), "online lost-ack seq 5 replay", &|| {
+        log_seq5.events().iter().any(|ev| {
+            matches!(ev, LogEvent::PolicyReportDelivered { family, sequence: 5, duplicate: true } if family == "defender")
+        })
+    });
+    assert_eq!(agent.store().policy_store().queued_len(), 0);
+    assert_eq!(agent.enforced_count(), enforced_before_replay, "online lost-ACK replay must trigger ZERO extra cycle");
+    assert_eq!(query_db_report(&harness), Some((5, false)));
+    assert_eq!(get_detail(&harness).status, ComplianceStatus::Compliant);
 }

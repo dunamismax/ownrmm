@@ -45,7 +45,7 @@ export const COMPLIANCE_STATUSES: readonly ComplianceStatusMeta[] = [
 		status: 'stale',
 		label: 'Stale',
 		shortDescription:
-			'Last Defender report is too old, or a newer policy has replaced the one it covers.',
+			'Last Defender report is too old, was collected offline, or a newer policy has replaced the one it covers.',
 		tone: 'warn'
 	},
 	{
@@ -132,19 +132,19 @@ export const PUBLISHED_STALE_THRESHOLDS: readonly StaleThresholdRow[] = [
 		signal: 'Defender policy report (15 min interval)',
 		cadence: 'Every 15 min (±10% jitter)',
 		staleAfter: '33 min (1,980 s)',
-		rule: '2 missed observations × 1.1 jitter on server receipt and observation age'
+		rule: '2 missed observations × 1.1 jitter on server receipt and observation age; offline-buffered reports stay stale until a fresh connected report arrives'
 	},
 	{
 		signal: 'Defender policy report (30 min default)',
 		cadence: 'Every 30 min (±10% jitter)',
 		staleAfter: '66 min (3,960 s)',
-		rule: '2 missed observations × 1.1 jitter on server receipt and observation age'
+		rule: '2 missed observations × 1.1 jitter on server receipt and observation age; offline-buffered reports stay stale until a fresh connected report arrives'
 	},
 	{
 		signal: 'Defender policy report (60 min interval)',
 		cadence: 'Every 60 min (±10% jitter)',
 		staleAfter: '132 min (7,920 s)',
-		rule: '2 missed observations × 1.1 jitter on server receipt and observation age'
+		rule: '2 missed observations × 1.1 jitter on server receipt and observation age; offline-buffered reports stay stale until a fresh connected report arrives'
 	},
 	{
 		signal: 'Agent heartbeat (liveness only)',
@@ -206,6 +206,8 @@ export function staleReasonLabel(reason: ComplianceStaleReason): string {
 			return 'Receipt expired (missed 2 scheduled reports)';
 		case 'observation_expired':
 			return 'Observation expired (collected before freshness window)';
+		case 'offline_buffered':
+			return 'Collected offline (awaiting fresh connected report)';
 		case 'ambiguous_observation_time':
 			return 'Ambiguous observation clock (device clock or future skew)';
 		case 'policy_superseded':

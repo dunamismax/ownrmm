@@ -5559,7 +5559,7 @@ unlisted_exclusions: Partial<Record<ExclusionKind, UnlistedExclusionBucket>>, };
 
 export type ComplianceStatus = "compliant" | "drifting" | "failing" | "not_applicable" | "stale" | "unknown";
 
-export type ComplianceStaleReason = "receipt_expired" | "ambiguous_observation_time" | "observation_expired" | "policy_superseded";
+export type ComplianceStaleReason = "receipt_expired" | "ambiguous_observation_time" | "observation_expired" | "offline_buffered" | "policy_superseded";
 
 export type ComplianceUnknownReason = "never_reported" | "no_policy_applied";
 

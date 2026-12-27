@@ -514,6 +514,7 @@ fn df_56_pr_174_commit_policy_report_round_trips_all_nine_states_idempotency_sta
             policy_sha256: Some(Sha256Hex([0x44; 32])),
             collected_at_ms: large_collected_ms,
             time_source: InventoryTimeSource::DeviceWallClock,
+            collected_offline: false,
             defender: Some(sample_defender_obs()),
             settings,
         };
@@ -640,6 +641,7 @@ fn df_56_pr_174_commit_policy_report_round_trips_all_nine_states_idempotency_sta
             policy_sha256: None,
             collected_at_ms: T0 + 5000,
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             defender: Some(sample_defender_obs()),
             settings: BTreeMap::new(),
         };
@@ -1136,6 +1138,7 @@ fn mt_127_df_65_compliance_matrix_rollups_staleness_and_x_sa_guards() {
             policy_sha256: Some(Sha256Hex(hash1)),
             collected_at_ms: T0,
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             defender: Some(sample_obs()),
             settings,
         };
@@ -1270,6 +1273,7 @@ fn mt_127_df_65_compliance_matrix_rollups_staleness_and_x_sa_guards() {
             policy_sha256: None,
             collected_at_ms: T0 + 2_000,
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             defender: Some(sample_obs()),
             settings: BTreeMap::new(),
         };
@@ -1453,6 +1457,302 @@ fn mt_129_compliance_matrix_query_plans_at_2500_devices() {
         assert!(dev_ms < 5000.0, "device page query took {dev_ms:.2} ms");
 
         web.close().await.expect("close web");
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_127_df_65_q_264_offline_buffered_persistence_and_cross_classifier_parity() {
+    run(async {
+        let Some((database, admin)) = two_tenants().await else { return };
+        let db = Db::connect(&database.web_url(), 4).await.expect("connect web");
+
+        let tenant1 = id(&fixture_id(1, 1));
+        let site1 = id(&fixture_id(1, 2));
+        let dev1 = id(&fixture_id(1, 6));
+        let admin_id = id(ADMIN);
+        let admin_session = id(ADMIN_SESSION);
+        let scope1 = TenantScope::for_device(&db, &dev1).await.expect("scope1").expect("dev1");
+
+        let sample_obs = || DefenderReportObservation {
+            running_mode: DefenderRunningMode::Active,
+            raw_running_mode: Some("Normal".to_owned()),
+            disable_antispyware_gpo: Some(false),
+            tamper_protected: Some(true),
+            tamper_protection_source: Some("ATP".to_owned()),
+            signature_age_hours: Some(1),
+            signature_never_updated: false,
+            signature_version: None,
+            product_version: None,
+            engine_version: None,
+            managed_defender_product_type: Some(6),
+            controlled_configuration_state: None,
+            security_center_available: Some(true),
+            registered_antivirus: Vec::new(),
+            unmanaged_asr_rules: BTreeMap::new(),
+            unlisted_exclusions: BTreeMap::new(),
+        };
+
+        let doc_15m =
+            br#"{"families":{"defender":{"schema_version":1,"settings":{"drift_interval_minutes":{"value":15}}}}}"#;
+        let hash1 = [0x91; 32];
+        let hash_other = [0x92; 32];
+        let mut tx = scope1.begin(&db).await.expect("tx compile");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        let _ = tx.lock_device_for_recompile(&dev1).await.expect("lock dev1");
+        tx.save_compiled_policy(&SaveCompiledPolicyInput {
+            row_id: new_id(800),
+            device_id: dev1.clone(),
+            document: doc_15m,
+            sha256: hash1,
+            unsupported_families: &[],
+            global_policy_version: 0,
+            builtin_policy_version: 1,
+            compiled_ms: T0,
+        })
+        .await
+        .expect("save compiled");
+
+        let mut compliant_settings = BTreeMap::new();
+        compliant_settings.insert(
+            "realtime_protection".to_owned(),
+            PolicySettingReport {
+                state: ComplianceState::Compliant,
+                reason: None,
+                owner: None,
+                desired: Some(Value::Str("on".to_owned())),
+                actual: Some(Value::Str("on".to_owned())),
+                unmet_dependencies: Vec::new(),
+            },
+        );
+
+        // 1. Commit a fresh-aged synchronized report collected offline (`collected_offline = true`, age = 60s < 33m).
+        let rep_offline_id = new_id(801);
+        let rep_offline = PolicyReport {
+            report_id: rep_offline_id.clone(),
+            sequence: 2,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(Sha256Hex(hash1)),
+            collected_at_ms: T0,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: true,
+            defender: Some(sample_obs()),
+            settings: compliant_settings.clone(),
+        };
+        let out = tx
+            .commit_policy_report(&CommitPolicyReportInput {
+                report_row_id: new_id(802),
+                device_id: dev1.clone(),
+                report: &rep_offline,
+                compliance_row_ids: &[new_id(803)],
+                received_at_ms: T0 + 60_000,
+            })
+            .await
+            .expect("commit offline report");
+        assert_eq!(out, CommitPolicyReportOutcome::Accepted { sequence: 2, report_id: rep_offline_id.clone() });
+        tx.commit().await.expect("commit tx1");
+
+        // Verify stored `collected_offline = true` and exact parity across tenant summary/sites/devices,
+        // `x_sa_*` summary/sites/devices, and `device_defender_compliance_detail` at `T0 + 61_000` (< 33m).
+        let eval_ms = T0 + 61_000;
+        let mut rtx = scope1.begin_read(&db).await.expect("read");
+        let stored = rtx.device_policy_report(&dev1, DEFENDER_FAMILY).await.expect("stored").expect("some");
+        assert!(stored.collected_offline);
+        let detail = rtx.device_defender_compliance_detail(&dev1).await.expect("detail").expect("some");
+        assert!(detail.report.as_ref().expect("report").collected_offline);
+
+        let t_sum = rtx.defender_compliance_summary(eval_ms, Some(&site1), false).await.expect("t_sum").expect("some");
+        assert_eq!(t_sum.totals.compliant, 0);
+        assert_eq!(t_sum.totals.stale, 1);
+        assert_eq!(t_sum.totals.df56.compliant, 0);
+        assert_eq!(t_sum.sites[0].counts.compliant, 0);
+        assert_eq!(t_sum.sites[0].counts.stale, 1);
+        assert_eq!(t_sum.sites[0].counts.df56.compliant, 0);
+
+        let t_devs = rtx
+            .defender_compliance_devices(
+                &crate::compliance::ComplianceDevicesQuery {
+                    now_ms: eval_ms,
+                    site_id: Some(&site1),
+                    status: None,
+                    df56_state: None,
+                    owner: None,
+                    query: None,
+                    after: None,
+                    limit: 100,
+                },
+                false,
+            )
+            .await
+            .expect("t_devs");
+        assert_eq!(t_devs.len(), 1);
+        assert_eq!(t_devs[0].status, ownrmm_proto::api::ComplianceStatus::Stale);
+        assert_eq!(t_devs[0].stale_reason, Some(ownrmm_proto::api::ComplianceStaleReason::OfflineBuffered));
+        assert!(t_devs[0].policy_sha256_matches);
+        drop(rtx);
+
+        let mut ptx = crate::PlatformTx::begin(&db).await.expect("ptx");
+        let locked = ptx.lock_actor(&admin_id, &admin_session).await.expect("lock").expect("session");
+        let view = crate::SuperAdminView::from_locked_session(&locked).expect("sa view");
+        let sa = ptx
+            .sa_defender_compliance_matrix(
+                &view,
+                &crate::cross_tenant::SaComplianceMatrixQuery {
+                    tenant_id: Some(&tenant1),
+                    site_id: Some(&site1),
+                    limit: 100,
+                    ..Default::default()
+                },
+                eval_ms,
+            )
+            .await
+            .expect("sa")
+            .expect("some");
+        ptx.commit().await.expect("commit sa");
+        assert_eq!(sa.summary.totals.compliant, 0);
+        assert_eq!(sa.summary.totals.stale, 1);
+        assert_eq!(sa.summary.totals.df56.compliant, 0);
+        assert_eq!(sa.summary.sites[0].counts.compliant, 0);
+        assert_eq!(sa.summary.sites[0].counts.stale, 1);
+        assert_eq!(sa.summary.sites[0].counts.df56.compliant, 0);
+        assert_eq!(sa.devices[0].status, ownrmm_proto::api::ComplianceStatus::Stale);
+        assert_eq!(sa.devices[0].stale_reason, Some(ownrmm_proto::api::ComplianceStaleReason::OfflineBuffered));
+        assert!(sa.devices[0].policy_sha256_matches);
+
+        // Precedence checks on the same offline-buffered row:
+        // - At `T0 + 1_980_000` (observation expired, receipt fresh since received at T0 + 60_000): `observation_expired` beats `offline_buffered`.
+        let obs_exp_ms = T0 + 1_980_000;
+        let mut rtx = scope1.begin_read(&db).await.expect("read obs_exp");
+        let t_obs = rtx
+            .defender_compliance_devices(
+                &crate::compliance::ComplianceDevicesQuery {
+                    now_ms: obs_exp_ms,
+                    site_id: Some(&site1),
+                    status: None,
+                    df56_state: None,
+                    owner: None,
+                    query: None,
+                    after: None,
+                    limit: 100,
+                },
+                false,
+            )
+            .await
+            .expect("t_obs");
+        assert_eq!(t_obs[0].stale_reason, Some(ownrmm_proto::api::ComplianceStaleReason::ObservationExpired));
+        drop(rtx);
+
+        // - Policy hash mismatch on an offline-buffered row: `offline_buffered` (Rule 4) beats `policy_superseded` (Rule 5).
+        let rep_offline_mismatch = PolicyReport {
+            report_id: new_id(804),
+            sequence: 3,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(Sha256Hex(hash_other)),
+            collected_at_ms: T0,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: true,
+            defender: Some(sample_obs()),
+            settings: compliant_settings.clone(),
+        };
+        let mut tx = scope1.begin(&db).await.expect("tx mismatch");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        tx.commit_policy_report(&CommitPolicyReportInput {
+            report_row_id: new_id(805),
+            device_id: dev1.clone(),
+            report: &rep_offline_mismatch,
+            compliance_row_ids: &[new_id(806)],
+            received_at_ms: T0 + 60_000,
+        })
+        .await
+        .expect("commit mismatch");
+        tx.commit().await.expect("commit");
+        let mut rtx = scope1.begin_read(&db).await.expect("read mismatch");
+        let t_mm = rtx
+            .defender_compliance_devices(
+                &crate::compliance::ComplianceDevicesQuery {
+                    now_ms: eval_ms,
+                    site_id: Some(&site1),
+                    status: None,
+                    df56_state: None,
+                    owner: None,
+                    query: None,
+                    after: None,
+                    limit: 100,
+                },
+                false,
+            )
+            .await
+            .expect("t_mm");
+        assert_eq!(t_mm[0].stale_reason, Some(ownrmm_proto::api::ComplianceStaleReason::OfflineBuffered));
+        assert!(!t_mm[0].policy_sha256_matches);
+        drop(rtx);
+
+        // 2. Fresh connected report (`collected_offline = false`, sequence 4) resets `collected_offline` via
+        //    `ON CONFLICT DO UPDATE` and restores `compliant` + `df56.compliant = 1` across both SQL paths.
+        let rep_online = PolicyReport {
+            report_id: new_id(807),
+            sequence: 4,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(Sha256Hex(hash1)),
+            collected_at_ms: eval_ms,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            defender: Some(sample_obs()),
+            settings: compliant_settings,
+        };
+        let mut tx = scope1.begin(&db).await.expect("tx online");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        tx.commit_policy_report(&CommitPolicyReportInput {
+            report_row_id: new_id(808),
+            device_id: dev1.clone(),
+            report: &rep_online,
+            compliance_row_ids: &[new_id(809)],
+            received_at_ms: eval_ms,
+        })
+        .await
+        .expect("commit online");
+        tx.commit().await.expect("commit");
+
+        let mut rtx = scope1.begin_read(&db).await.expect("read online");
+        assert!(
+            !rtx.device_policy_report(&dev1, DEFENDER_FAMILY).await.expect("stored").expect("some").collected_offline
+        );
+        let t_sum2 =
+            rtx.defender_compliance_summary(eval_ms + 1_000, Some(&site1), false).await.expect("t_sum2").expect("some");
+        assert_eq!(t_sum2.totals.compliant, 1);
+        assert_eq!(t_sum2.totals.stale, 0);
+        assert_eq!(t_sum2.totals.df56.compliant, 1);
+        drop(rtx);
+
+        let mut ptx = crate::PlatformTx::begin(&db).await.expect("ptx2");
+        let locked = ptx.lock_actor(&admin_id, &admin_session).await.expect("lock").expect("session");
+        let view = crate::SuperAdminView::from_locked_session(&locked).expect("sa view");
+        let sa2 = ptx
+            .sa_defender_compliance_matrix(
+                &view,
+                &crate::cross_tenant::SaComplianceMatrixQuery {
+                    tenant_id: Some(&tenant1),
+                    site_id: Some(&site1),
+                    limit: 100,
+                    ..Default::default()
+                },
+                eval_ms + 1_000,
+            )
+            .await
+            .expect("sa2")
+            .expect("some");
+        ptx.commit().await.expect("commit sa2");
+        assert_eq!(sa2.summary.totals.compliant, 1);
+        assert_eq!(sa2.summary.totals.stale, 0);
+        assert_eq!(sa2.summary.totals.df56.compliant, 1);
+        assert_eq!(sa2.devices[0].status, ownrmm_proto::api::ComplianceStatus::Compliant);
+        assert_eq!(sa2.devices[0].stale_reason, None);
+
+        admin.close().await.expect("close admin");
+        db.close().await;
         database.destroy().await;
     });
 }

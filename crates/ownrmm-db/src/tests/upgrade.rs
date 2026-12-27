@@ -29,14 +29,14 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39
+                29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40
             ],
             "update test if a new migration is added"
         );
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=38) stepping forward to 39.
-        for start_version in 0..=38i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=39) stepping forward to 40.
+        for start_version in 0..=39i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();
@@ -168,6 +168,25 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                 .await
                 .expect("seed partitioned job_output");
             }
+            if start_version == 39 {
+                // MT-113, MT-127.3, Q-264: seed a pre-0040 device_policy_reports row and verify migration 0040
+                // backfills `collected_offline = false` without fabricating offline flags.
+                sqlx::query(
+                    "INSERT INTO app.device_policy_reports
+                         (id, tenant_id, device_id, family, report_id, sequence, schema_version, policy_sha256,
+                          summary, collected_at, time_source, received_at, settings_total, cnt_compliant)
+                     VALUES ($1::uuid, $2::uuid, $3::uuid, 'defender', $4::uuid, 1, '1.0', $5,
+                             '{}'::jsonb, now(), 'server_estimate', now(), 1, 1)",
+                )
+                .bind(Id::from_bytes([0x40; 16]).as_str())
+                .bind(tenant_id.as_str())
+                .bind(dev_id.as_str())
+                .bind(Id::from_bytes([0x41; 16]).as_str())
+                .bind(&[0x55u8; 32][..])
+                .execute(&mut admin)
+                .await
+                .expect("seed pre-0040 device_policy_reports row");
+            }
             if start_version == 38 {
                 // MT-220, Q-247: seed a pre-repair backup.v1 development row carrying job name and error text;
                 // migration 0039 must delete it and enforce device_backup_reports_v2_no_free_text.
@@ -242,7 +261,7 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             // Before upgrading, candidate readiness MUST fail cleanly.
             let db = crate::Db::connect(&web_url, 1).await.expect("connect web");
             let before = db.check_candidate_readiness(&keys).await;
-            let pre_err = before.expect_err("candidate readiness must fail on a schema older than 39");
+            let pre_err = before.expect_err("candidate readiness must fail on a schema older than 40");
             assert_eq!(pre_err.kind(), ErrorKind::Invalid, "start_version={start_version}: {pre_err}");
 
             // Migrate forward to current (10), then run again (idempotent no-op).
@@ -303,6 +322,21 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                     .await
                     .expect("count job_output");
                 assert_eq!(out_count, 1, "start_version={start_version}");
+            }
+            if start_version == 39 {
+                let collected_offline: bool = sqlx::query_scalar(
+                    "SELECT collected_offline FROM app.device_policy_reports
+                     WHERE tenant_id = $1::uuid AND device_id = $2::uuid AND family = 'defender'",
+                )
+                .bind(tenant_id.as_str())
+                .bind(dev_id.as_str())
+                .fetch_one(&mut verify_conn)
+                .await
+                .expect("verify backfilled collected_offline after 0040");
+                assert!(
+                    !collected_offline,
+                    "migration 0040 must backfill historical rows to collected_offline = false"
+                );
             }
             if start_version == 38 {
                 let remaining_backup_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM app.device_backup_reports")

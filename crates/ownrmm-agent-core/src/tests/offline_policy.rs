@@ -1387,3 +1387,239 @@ fn p2_4_tm_52_pr_146_pr_149_180_day_stale_peer_offline_cycles_and_reconvergence(
         "after 180-day stale ack + P2 delivery, agent must emit fresh seq 501 report for P2"
     );
 }
+
+#[test]
+fn df_50_df_55_q_264_collected_offline_provenance_persistence_reconnect_refresh_and_lost_ack_replay() {
+    use ownrmm_proto::policy_report::PolicyReport;
+    let device_id = test_id(0x26);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(st) = backend.status_mut() {
+        st.is_tamper_protected = Some(false);
+    }
+    if let Some(prefs) = backend.prefs_mut() {
+        prefs.cloud_extended_timeout_s = Some(30);
+    }
+    let mut driver = SimulatedDriver::new(264).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("open agent");
+
+    let ps = compile_policy_set(
+        &device_id,
+        1,
+        DefenderPolicyDocument {
+            cloud_extended_timeout_s: Some(ScalarOverride::unlocked(30)),
+            drift_interval_minutes: Some(ScalarOverride::unlocked(15)),
+            ..DefenderPolicyDocument::default()
+        },
+    );
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+
+    // 1. Connected cycle (`seq 1`): `collected_offline == false`, omitted on wire.
+    let t1 = transport.push_session(
+        make_welcome(1_760_000_000_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(1, None, ServerFrame::PolicySet(ps.clone()))),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Text(encode_server_frame(
+                2,
+                Some(3),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: test_id(0x01),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 1,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(1),
+                    accepted_report_id: Some(test_id(0x01)),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+    let rep1 = decode_sent_frames(&t1.sent_frames())
+        .into_iter()
+        .find_map(|f| match f.frame {
+            AgentFrame::PolicyReport(r) => Some(*r),
+            _ => None,
+        })
+        .expect("seq 1 report");
+    assert_eq!(rep1.sequence, 1);
+    assert!(!rep1.collected_offline, "online cycle must stamp collected_offline = false");
+    assert!(!agent.store().policy_store().last_report().expect("last").collected_offline);
+
+    // 2. Offline cycle (`seq 2`): `collected_offline == true`, preserved across restart in BOTH
+    //    `last_report` and `policy_reports.spool` (`DF-55`).
+    driver.clock.advance_both_ms(5_000);
+    driver.trigger_wsc_change();
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 1);
+    assert!(agent.store().policy_store().queued_reports()[0].collected_offline);
+    assert!(agent.store().policy_store().last_report().expect("last").collected_offline);
+
+    drop(agent);
+    let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("reopen after offline cycle");
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 1);
+    assert!(
+        agent.store().policy_store().queued_reports()[0].collected_offline,
+        "DF-55: queued report must preserve collected_offline = true across restart"
+    );
+    assert!(
+        agent.store().policy_store().last_report().expect("last").collected_offline,
+        "DF-55: last_report must preserve collected_offline = true across restart"
+    );
+    let rep2_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+
+    // 3. Reconnect after restart: on cold start `step` runs the pre-dial startup cycle offline (`seq 3`,
+    //    `collected_offline == true`), so `t2` flushes offline `seq 2` and `seq 3` in ascending order, and once
+    //    both drain `DF-50` immediately runs online `seq 4` (`collected_offline == false`) without waiting for
+    //    `drift_interval`! Leave `seq 4`'s ACK unreceived on this session to verify lost-ACK online replay next!
+    driver.clock.advance_both_ms(1_000);
+    let t2 = transport.push_session(
+        make_welcome(1_760_000_006_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Text(encode_server_frame(
+                1,
+                Some(2),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: rep2_id.clone(),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 2,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(2),
+                    accepted_report_id: Some(rep2_id),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Text(encode_server_frame(
+                2,
+                Some(3),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: test_id(0x03),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 3,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(3),
+                    accepted_report_id: Some(test_id(0x03)),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+    let reports_t2: Vec<PolicyReport> = decode_sent_frames(&t2.sent_frames())
+        .into_iter()
+        .filter_map(|f| match f.frame {
+            AgentFrame::PolicyReport(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reports_t2.len(), 3, "must send offline seq 2, offline post-restart seq 3, then online refresh seq 4");
+    assert_eq!((reports_t2[0].sequence, reports_t2[0].collected_offline), (2, true));
+    assert_eq!((reports_t2[1].sequence, reports_t2[1].collected_offline), (3, true));
+    assert_eq!((reports_t2[2].sequence, reports_t2[2].collected_offline), (4, false));
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 1, "unacked online seq 4 stays queued");
+    assert!(
+        !agent.store().policy_store().queued_reports()[0].collected_offline,
+        "online seq 4 must retain collected_offline = false across disconnect"
+    );
+    let rep4_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+
+    // 4. Reconnect to replay unacked online `seq 4`: keeps `collected_offline = false` and triggers ZERO extra cycle!
+    let enforced_before_replay = agent.enforced_count();
+    driver.clock.advance_both_ms(2_000);
+    let t3 = transport.push_session(
+        make_welcome(1_760_000_008_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Text(encode_server_frame(
+                1,
+                Some(2),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: rep4_id.clone(),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 4,
+                    status: PolicyReportAckStatus::Duplicate,
+                    accepted_sequence: Some(4),
+                    accepted_report_id: Some(rep4_id),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+    let reports_t3: Vec<PolicyReport> = decode_sent_frames(&t3.sent_frames())
+        .into_iter()
+        .filter_map(|f| match f.frame {
+            AgentFrame::PolicyReport(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reports_t3.len(), 1, "lost-ACK online replay must trigger ZERO extra cycle");
+    assert_eq!((reports_t3[0].sequence, reports_t3[0].collected_offline), (4, false));
+    assert_eq!(agent.enforced_count(), enforced_before_replay);
+    assert!(agent.store().policy_store().queued_reports().is_empty());
+
+    // 5. Disconnect right after offline `seq 5` is ACKed (so spool is empty, `last_report.collected_offline == true`):
+    //    reconnecting on the next session MUST STILL trigger an immediate online refresh (`seq 6`)!
+    driver.clock.advance_both_ms(2_000);
+    driver.trigger_wsc_change();
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(agent.store().policy_store().queued_reports().len(), 1);
+    let rep5_id = agent.store().policy_store().queued_reports()[0].report_id.clone();
+    assert_eq!(agent.store().policy_store().queued_reports()[0].sequence, 5);
+
+    let _t4 = transport.push_session(
+        make_welcome(1_760_000_010_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+        vec![
+            ScriptedRecv::Text(encode_server_frame(
+                1,
+                Some(2),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: rep5_id.clone(),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: 5,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(5),
+                    accepted_report_id: Some(rep5_id),
+                    reason: None,
+                }),
+            )),
+            // Close immediately before the next tick runs the refresh (simulating disconnect right after ACK).
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+    if agent.store().policy_store().last_report().expect("last").collected_offline {
+        let t5 = transport.push_session(
+            make_welcome(1_760_000_012_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+            vec![
+                ScriptedRecv::Tick { advance_ms: 10 },
+                ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+            ],
+        );
+        assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+        let reports_t5: Vec<PolicyReport> = decode_sent_frames(&t5.sent_frames())
+            .into_iter()
+            .filter_map(|f| match f.frame {
+                AgentFrame::PolicyReport(r) => Some(*r),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            reports_t5.iter().any(|r| r.sequence == 6 && !r.collected_offline),
+            "last_report.collected_offline == true must trigger immediate online refresh on reconnect"
+        );
+    } else {
+        assert_eq!(agent.store().policy_store().last_report().expect("last").sequence, 6);
+    }
+}

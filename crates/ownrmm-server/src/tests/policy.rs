@@ -734,6 +734,7 @@ fn pr_173_pr_174_df_56_policy_report_ingest_all_nine_states_idempotency_stale_an
             policy_sha256: Some(set1.sha256),
             collected_at_ms: world.now_ms(),
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings,
             defender: Some(sample_defender_observation()),
         };
@@ -792,6 +793,7 @@ fn pr_173_pr_174_df_56_policy_report_ingest_all_nine_states_idempotency_stale_an
             policy_sha256: None,
             collected_at_ms: world.now_ms(),
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings: BTreeMap::new(),
             defender: None,
         };
@@ -859,6 +861,7 @@ fn pr_173_pr_174_df_56_policy_report_ingest_all_nine_states_idempotency_stale_an
             policy_sha256: None,
             collected_at_ms: world.now_ms(),
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings: BTreeMap::new(),
             defender: Some(sample_defender_observation()),
         };
@@ -924,6 +927,7 @@ fn pr_120_pr_149_pr_177_bidirectional_peer_compatibility() {
                 policy_sha256: None,
                 collected_at_ms: world.now_ms(),
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings: BTreeMap::new(),
                 defender: Some(sample_defender_observation()),
             };
@@ -986,6 +990,7 @@ fn pr_120_pr_149_pr_177_bidirectional_peer_compatibility() {
                 policy_sha256: None,
                 collected_at_ms: world.now_ms(),
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings: BTreeMap::new(),
                 defender: Some(sample_defender_observation()),
             };
@@ -1066,6 +1071,7 @@ fn p2_4_wrong_device_peer_isolation_same_tenant_and_foreign_tenant() {
             policy_sha256: Some(set_a1.sha256),
             collected_at_ms: world.now_ms(),
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings: BTreeMap::from([(
                 "cloud_extended_timeout_s".to_owned(),
                 PolicySettingReport {
@@ -1298,6 +1304,7 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
             policy_sha256: Some(set1.sha256),
             collected_at_ms: t0,
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings: BTreeMap::from([(
                 "pua_protection".to_owned(),
                 PolicySettingReport {
@@ -1367,6 +1374,7 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
             policy_sha256: Some(set1.sha256),
             collected_at_ms: t0 + ONE_DAY_MS,
             time_source: InventoryTimeSource::DeviceWallClock,
+            collected_offline: false,
             settings: BTreeMap::from([(
                 "pua_protection".to_owned(),
                 PolicySettingReport {
@@ -1410,6 +1418,7 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
             policy_sha256: Some(set2.sha256),
             collected_at_ms: t180,
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings: BTreeMap::new(),
             defender: Some(sample_defender_observation()),
         };
@@ -1446,6 +1455,7 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
             policy_sha256: Some(set2.sha256),
             collected_at_ms: t180,
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings: BTreeMap::from([(
                 "pua_protection".to_owned(),
                 PolicySettingReport {

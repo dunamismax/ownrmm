@@ -174,7 +174,7 @@ Every monitor below is evaluated by a pure, deterministic function in `ownrmm_po
   - **Pinned defaults:** `debounce_samples = 1`, `debounce_ms = 0` (immediate security alert), `recovery_samples = 1`, `recovery_ms = 0`, `reopen_window_ms = 1_800_000` (30 min), `flap_window_ms = 3_600_000` (60 min), `flap_enter_transitions = 4`, `flap_clear_ms = 1_800_000` (30 min), `stale_after_ms = 190_080_000`.
 
 - **AL-14.** *Defender findings (`DF-14`, `DF-34`, `DF-41`, `DF-43`, `DF-49`, `DF-56`, `DF-59`, `DF-62`, `TM-21`).*
-  All Defender monitors consume `policy.report` (`family = "defender"`, `PR-173`) and use `stale_after_ms = drift_interval_minutes * 132_000` (`DF-65`, `15 m -> 33 m`, `30 m -> 66 m`, `60 m -> 132 m`).
+  All Defender monitors consume `policy.report` (`family = "defender"`, `PR-173`) and use `stale_after_ms = drift_interval_minutes * 132_000` (`DF-65`, `15 m -> 33 m`, `30 m -> 66 m`, `60 m -> 132 m`). Under `Q-50`, `Q-264`, `DF-65`, and `AL-6.1`, `evaluate_defender_policy_report` ignores any Defender `policy.report` carrying `collected_offline == true` identically to `time_source != "server_estimate"` (`IgnoredStale`: never opening alerts, advancing debounce, clearing `observation_stale`, updating `last_observed_at`, or resolving active incidents). Any ongoing Defender finding or genuine recovery on reconnect is evaluated immediately from the fresh connected `DF-50` refresh report (`collected_offline == false`).
   1. **Signature age (`kind = "defender_signature_age"`, `DF-14`):**
      - Dedup key: `defender_signature_age:<device_id>`.
      - Server derives `active_or_passive_duration_ms` deterministically without extra wire fields by persisting `active_or_passive_since_ms` in `monitor_states.last_detail` (initialized to `min(observed_at_ms, boot_time_ms)` when `os.boot_time_ms` is known and Defender is active/passive on first report, else `observed_at_ms` on `Off -> Active/Passive` transition, cleared when `Off`).
@@ -1119,3 +1119,7 @@ A fresh reader checked the grouped recovery rule against both High cases and the
 ### Independent reading · 2026-12-27 (`P1.6f`, `P2.6c`, Q-87)
 
 The reader found a race between the ordinary service evaluation and the unchanged daily reading. AL-4, AL-6 and AL-11 now order both writers under the monitor lock, including after a missing row is created. A changed reading whose reply was lost cannot count again on a fresh collection in that pass.
+
+### Independent reading · 2026-12-27 (`H04-02`, `Q-264`, `Q-87`)
+
+Fresh-context reading of the `Q-264` offline-buffered Defender compliance amendments identified a cross-spec contradiction where `evaluate_defender_policy_report` filtered out `time_source != "server_estimate"` but would have treated a fresh-aged `collected_offline == true` report as current, allowing a `stale` (`offline_buffered`) report to resolve an active Defender alert or clear `observation_stale`. `AL-14` now explicitly ignores `collected_offline == true` identically to `time_source != "server_estimate"` (`IgnoredStale` under `AL-6.1`, `DF-65`, `Q-50`, and `Q-264`), deferring ongoing findings and recovery to the immediate post-`hello` connected `DF-50` refresh report.

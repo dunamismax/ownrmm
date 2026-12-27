@@ -337,6 +337,11 @@ impl Db {
                     WHERE n.nspname = 'app' AND c.relname = 'device_remote_access_observations'
                       AND a.attname = 'rustdesk_service_state' AND NOT a.attisdropped
                 )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.device_policy_reports') AND NOT attisdropped
+                      AND attname = 'collected_offline' AND attnotnull AND atttypid = 'boolean'::regtype
+                )
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

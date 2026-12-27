@@ -1508,6 +1508,16 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, false);
     }
 
+    #[cfg(test)]
+    pub(crate) fn policy_session_started_for_test(&mut self, session_id: u64, has_policy_report: bool, mono_now: u64) {
+        self.policy_engine.on_session_started(session_id, has_policy_report, &self.store, mono_now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tick_policy_online_for_test(&mut self, driver: &mut dyn AgentDriver) {
+        self.policy_engine.tick_local(driver, &mut self.store, &self.time_estimator, true);
+    }
+
     /// Triggers an immediate inventory collection pass across all seven sections, updating `inventory.cache`
     /// and coalescing any changed snapshots on disk (`P1.6f`, `IN-9`).
     ///
@@ -2166,6 +2176,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.held = HeldFrames::default();
         // PR-147, PR-153 item 5: unbind every start-grant attempt immediately when a session ends.
         self.job_handler.on_session_ended(driver, &mut self.store);
+        self.policy_engine.on_session_ended();
         self.inventory_engine.on_session_ended();
         self.event_log_engine.on_session_ended();
         self.terminals.on_session_ended(driver);
@@ -2243,7 +2254,6 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let has_event_log = event_log_negotiated(&self.config.features, &opened.welcome.features);
         let has_uninstall = uninstall_negotiated(&self.config.features, &opened.welcome.features);
         let has_remote_access = remote_access_negotiated(&self.config.features, &opened.welcome.features);
-        self.policy_engine.on_session_start();
         self.event_log_engine.on_session_start();
         self.terminals.on_session_start(auth_mono_ms);
         self.remote_access_engine.on_session_start();
@@ -2417,6 +2427,14 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 return SessionOutcome::Ended(err.to_connection_ending());
             }
         }
+
+        // Notify policy engine strictly after `hello` (`PR-58`) is sent (`DF-50`, `Q-264`).
+        self.policy_engine.on_session_started(
+            connection_id,
+            has_policy_report,
+            &self.store,
+            driver.mono_clock().now_ms(),
+        );
 
         loop {
             if driver.is_shutdown_requested() {

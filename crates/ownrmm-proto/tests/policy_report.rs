@@ -167,6 +167,7 @@ fn sample_report_all_nine_states() -> PolicyReport {
         policy_sha256: Some(Sha256Hex::of(b"sample-policy")),
         collected_at_ms: 1_767_225_600_000,
         time_source: InventoryTimeSource::ServerEstimate,
+        collected_offline: false,
         settings,
         defender: Some(sample_observation()),
     }
@@ -415,4 +416,55 @@ fn pr_173_pr_174_committed_fuzz_seeds_decode_and_round_trip() {
     ));
     ownrmm_proto::fuzz::decode_everything(report_seed);
     ownrmm_proto::fuzz::decode_everything(ack_seed);
+}
+
+#[test]
+fn pr_173_q_264_collected_offline_wire_encoding_decoding_and_validation() {
+    let limits = EffectiveLimits::BUILT_IN;
+
+    // Default (`false`) omits `"collected_offline"` on the wire and round-trips to `false`.
+    let mut report = sample_report_all_nine_states();
+    assert!(!report.collected_offline);
+    let online_framed = Framed { seq: 1, re: None, frame: AgentFrame::PolicyReport(Box::new(report.clone())) };
+    let online_bytes = online_framed.encode(&limits).expect("encode online report");
+    let online_text = std::str::from_utf8(&online_bytes).expect("utf8");
+    assert!(!online_text.contains("collected_offline"), "false must omit collected_offline on wire: {online_text}");
+    assert_eq!(decode_agent_frame(&online_bytes, &limits).expect("decode online"), online_framed);
+
+    // `true` emits `"collected_offline":true` and round-trips to `true` (and survives `decode_everything`).
+    report.collected_offline = true;
+    let offline_framed = Framed { seq: 2, re: None, frame: AgentFrame::PolicyReport(Box::new(report.clone())) };
+    let offline_bytes = offline_framed.encode(&limits).expect("encode offline report");
+    let offline_text = std::str::from_utf8(&offline_bytes).expect("utf8");
+    assert!(offline_text.contains(r#""collected_offline":true"#), "true must emit collected_offline: {offline_text}");
+    assert_eq!(decode_agent_frame(&offline_bytes, &limits).expect("decode offline"), offline_framed);
+    ownrmm_proto::fuzz::decode_everything(&offline_bytes);
+
+    // Explicit `false` decodes as `false` (PR-121).
+    let explicit_false = format!(
+        r#"{{"t":"policy.report","seq":3,"report_id":"{}","sequence":1,"family":"windows_update","schema_version":"1.0","collected_at_ms":1000,"time_source":"server_estimate","collected_offline":false,"settings":{{}}}}"#,
+        Id::from_bytes([0x44; 16]).as_str()
+    );
+    match decode_agent_frame(explicit_false.as_bytes(), &limits).expect("explicit false accepted").frame {
+        AgentFrame::PolicyReport(r) => assert!(!r.collected_offline),
+        other => panic!("unexpected frame: {other:?}"),
+    }
+
+    // Explicit `null` or non-boolean is refused (`PR-57`).
+    for bad in ["null", "1", r#""true""#, "[]", "{}"] {
+        let frame = format!(
+            r#"{{"t":"policy.report","seq":4,"report_id":"{}","sequence":1,"family":"windows_update","schema_version":"1.0","collected_at_ms":1000,"time_source":"server_estimate","collected_offline":{bad},"settings":{{}}}}"#,
+            Id::from_bytes([0x44; 16]).as_str()
+        );
+        assert_eq!(
+            decode_agent_frame(frame.as_bytes(), &limits),
+            Err(FrameError::Invalid { seq: 4 }),
+            "collected_offline={bad} must be rejected"
+        );
+    }
+
+    // `ComplianceStaleReason::OfflineBuffered` round-trips through `as_str()` and `parse()`.
+    use ownrmm_proto::api::ComplianceStaleReason;
+    assert_eq!(ComplianceStaleReason::OfflineBuffered.as_str(), "offline_buffered");
+    assert_eq!(ComplianceStaleReason::parse("offline_buffered"), Some(ComplianceStaleReason::OfflineBuffered));
 }

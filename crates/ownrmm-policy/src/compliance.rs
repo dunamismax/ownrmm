@@ -117,6 +117,8 @@ pub struct DefenderReportSnapshot {
     pub received_at_ms: u64,
     /// Time source reported by the endpoint (`server_estimate` vs `device_wall_clock`).
     pub time_source: InventoryTimeSource,
+    /// Whether the cycle began or settled without an uninterrupted active authenticated channel session (`Q-50`, `Q-264`, `DF-65`).
+    pub collected_offline: bool,
     /// Total setting rows stored for this report (`sum(df56_counts)`).
     pub settings_total: u32,
     /// Per-`DF-56`-state counts for this report.
@@ -224,7 +226,7 @@ pub fn classify_defender_device(input: &DefenderComplianceInput<'_>) -> Defender
         };
     }
 
-    // Rule 3: known observation age (`Q-50` offline-buffered report guard; no underflow for allowed future skew).
+    // Rule 3: known observation age (`Q-50` observation expiry; no underflow for allowed future skew).
     if collected_i128 <= now_i128 && (now_i128 - collected_i128) >= i128::from(stale_after_ms) {
         return DefenderComplianceClassification {
             status: ComplianceStatus::Stale,
@@ -236,7 +238,19 @@ pub fn classify_defender_device(input: &DefenderComplianceInput<'_>) -> Defender
         };
     }
 
-    // Rule 4: compiled policy match (fail closed when no compiled policy exists or hashes differ).
+    // Rule 4: offline-collected provenance (`Q-50`, `Q-264`, `DF-65.2`).
+    if report.collected_offline {
+        return DefenderComplianceClassification {
+            status: ComplianceStatus::Stale,
+            stale_reason: Some(ComplianceStaleReason::OfflineBuffered),
+            unknown_reason: None,
+            drift_interval_minutes,
+            stale_after_ms,
+            policy_sha256_matches,
+        };
+    }
+
+    // Rule 5: compiled policy match (fail closed when no compiled policy exists or hashes differ).
     if !policy_sha256_matches {
         return DefenderComplianceClassification {
             status: ComplianceStatus::Stale,
@@ -289,6 +303,7 @@ mod tests {
             collected_at_ms: collected_ms,
             received_at_ms: received_ms,
             time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
             settings_total: 41,
             df56_counts: Df56Counts { compliant: 39, not_applicable: 2, ..Df56Counts::default() },
             has_blocking_not_enforced: false,
@@ -438,6 +453,7 @@ mod tests {
                 collected_at_ms: T0 as i64,
                 received_at_ms: T0,
                 time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
                 settings_total: counts.total() as u32,
                 df56_counts: counts,
                 has_blocking_not_enforced: blocking,
@@ -507,5 +523,82 @@ mod tests {
             ),
             ComplianceStatus::Compliant
         );
+    }
+
+    #[test]
+    fn df_65_q_264_offline_buffered_precedence_and_unknown_preservation() {
+        let threshold = 1_980_000; // 15m -> 33m
+
+        // Fresh-aged synchronized report collected offline -> stale(offline_buffered), policy_sha256_matches = true.
+        let mut offline_fresh = compliant_report((T0 - 60_000) as i64, T0);
+        offline_fresh.collected_offline = true;
+        let res = classify_defender_device(&DefenderComplianceInput {
+            now_ms: T0 + 1_000,
+            compiled_policy_sha256: Some(H1),
+            drift_interval_minutes: Some(15),
+            report: Some(&offline_fresh),
+        });
+        assert_eq!(res.status, ComplianceStatus::Stale);
+        assert_eq!(res.stale_reason, Some(ComplianceStaleReason::OfflineBuffered));
+        assert!(res.policy_sha256_matches);
+
+        // Rule 4 (`offline_buffered`) beats Rule 5 (`policy_superseded`), preserving `policy_sha256_matches = false`.
+        let res_superseded = classify_defender_device(&DefenderComplianceInput {
+            now_ms: T0 + 1_000,
+            compiled_policy_sha256: Some(H2),
+            drift_interval_minutes: Some(15),
+            report: Some(&offline_fresh),
+        });
+        assert_eq!(res_superseded.status, ComplianceStatus::Stale);
+        assert_eq!(res_superseded.stale_reason, Some(ComplianceStaleReason::OfflineBuffered));
+        assert!(!res_superseded.policy_sha256_matches);
+
+        // Rule 1 (`receipt_expired`) beats Rule 4 (`offline_buffered`).
+        let res_receipt = classify_defender_device(&DefenderComplianceInput {
+            now_ms: T0 + threshold,
+            compiled_policy_sha256: Some(H1),
+            drift_interval_minutes: Some(15),
+            report: Some(&offline_fresh),
+        });
+        assert_eq!(res_receipt.status, ComplianceStatus::Stale);
+        assert_eq!(res_receipt.stale_reason, Some(ComplianceStaleReason::ReceiptExpired));
+
+        // Rule 2 (`ambiguous_observation_time`) beats Rule 4 (`offline_buffered`).
+        let mut offline_wall = offline_fresh.clone();
+        offline_wall.time_source = InventoryTimeSource::DeviceWallClock;
+        let res_wall = classify_defender_device(&DefenderComplianceInput {
+            now_ms: T0 + 1_000,
+            compiled_policy_sha256: Some(H1),
+            drift_interval_minutes: Some(15),
+            report: Some(&offline_wall),
+        });
+        assert_eq!(res_wall.status, ComplianceStatus::Stale);
+        assert_eq!(res_wall.stale_reason, Some(ComplianceStaleReason::AmbiguousObservationTime));
+
+        // Rule 3 (`observation_expired`) beats Rule 4 (`offline_buffered`).
+        let mut offline_old = compliant_report((T0 - threshold) as i64, T0);
+        offline_old.collected_offline = true;
+        let res_old = classify_defender_device(&DefenderComplianceInput {
+            now_ms: T0,
+            compiled_policy_sha256: Some(H1),
+            drift_interval_minutes: Some(15),
+            report: Some(&offline_old),
+        });
+        assert_eq!(res_old.status, ComplianceStatus::Stale);
+        assert_eq!(res_old.stale_reason, Some(ComplianceStaleReason::ObservationExpired));
+
+        // Corrupt/empty report (`DF-55`) collected offline stays `unknown` (`no_policy_applied`), NOT `stale`.
+        let mut offline_empty = offline_fresh.clone();
+        offline_empty.policy_sha256 = None;
+        offline_empty.settings_total = 0;
+        let res_empty = classify_defender_device(&DefenderComplianceInput {
+            now_ms: T0 + 1_000,
+            compiled_policy_sha256: Some(H1),
+            drift_interval_minutes: Some(15),
+            report: Some(&offline_empty),
+        });
+        assert_eq!(res_empty.status, ComplianceStatus::Unknown);
+        assert_eq!(res_empty.unknown_reason, Some(ComplianceUnknownReason::NoPolicyApplied));
+        assert_eq!(res_empty.stale_reason, None);
     }
 }

@@ -2238,6 +2238,7 @@ fn build_defender_policy_report(
         policy_sha256,
         collected_at_ms,
         time_source: ctx.time_source,
+        collected_offline: false,
         settings,
         defender: Some(defender_obs),
     };

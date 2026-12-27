@@ -614,6 +614,7 @@ impl Question {
 #[derive(Debug)]
 struct Asked {
     began_mono_ms: u64,
+    began_session: Option<u64>,
     now_utc_ms: i64,
     time_source: InventoryTimeSource,
     report_id: Id,
@@ -642,6 +643,7 @@ struct Asking {
     answers: Receiver<Answer>,
     what: What,
     began_mono_ms: u64,
+    began_session: Option<u64>,
     /// In awake time: a PC that slept in the middle of a cycle has lost nothing.
     lost_at_awake_ms: u64,
     /// Tells the cycle to write no more.
@@ -764,6 +766,8 @@ pub struct PolicyEnforcementEngine {
     last_antivirus_ownership: Option<AntivirusOwnership>,
     df49_tracker: Df49NoAntivirusTracker,
     active_or_passive_since_mono_ms: Option<u64>,
+    active_session: Option<u64>,
+    pending_online_refresh: bool,
     in_flight_report: Option<InFlightPolicyReport>,
     session_upload_paused: bool,
     enforced_count: u64,
@@ -794,6 +798,8 @@ impl PolicyEnforcementEngine {
             last_antivirus_ownership: None,
             df49_tracker: Df49NoAntivirusTracker::new(),
             active_or_passive_since_mono_ms: None,
+            active_session: None,
+            pending_online_refresh: false,
             in_flight_report: None,
             session_upload_paused: false,
             enforced_count: 0,
@@ -836,8 +842,43 @@ impl PolicyEnforcementEngine {
         self.df49_tracker.alert_due()
     }
 
-    /// Called when a new authenticated channel session begins (`PR-174`).
-    pub fn on_session_start(&mut self) {
+    /// Called after `hello` (`PR-58`) is sent on a new authenticated channel session (`PR-174`, `DF-50`, `Q-264`).
+    ///
+    /// Records the active session identity and triggers an immediate non-overlapping online Defender cycle when
+    /// `policy.report.v1` is negotiated, a verified cached policy is held, and any queued Defender report,
+    /// persisted `last_report` for Defender, or in-flight Defender cycle originated outside this session.
+    pub fn on_session_started(&mut self, session_id: u64, has_policy_report: bool, store: &AgentStore, mono_now: u64) {
+        self.active_session = Some(session_id);
+        self.in_flight_report = None;
+        self.session_upload_paused = false;
+        self.pending_online_refresh = false;
+
+        if has_policy_report && store.policy().is_some() {
+            let has_offline_queued = store
+                .policy_store()
+                .queued_reports()
+                .iter()
+                .any(|r| r.family == DEFENDER_FAMILY && r.collected_offline);
+            let last_report_offline =
+                store.policy_store().last_report().is_some_and(|r| r.family == DEFENDER_FAMILY && r.collected_offline);
+            let in_flight_pre_session_cycle =
+                self.asking.as_ref().is_some_and(|a| a.what == What::Cycle && a.began_session != Some(session_id));
+            if in_flight_pre_session_cycle {
+                self.trigger_immediate(mono_now);
+            } else if has_offline_queued {
+                // Flush queued offline reports in strict ascending sequence order first (`PR-174`);
+                // once drained via accepted/duplicate ack, trigger the immediate connected refresh (`DF-50`, `Q-264`).
+                self.pending_online_refresh = true;
+            } else if last_report_offline {
+                self.trigger_immediate(mono_now);
+            }
+        }
+    }
+
+    /// Called when an authenticated channel session ends (`DF-50`, `Q-264`).
+    pub fn on_session_ended(&mut self) {
+        self.active_session = None;
+        self.pending_online_refresh = false;
         self.in_flight_report = None;
         self.session_upload_paused = false;
     }
@@ -885,6 +926,8 @@ impl PolicyEnforcementEngine {
         self.last_antivirus_ownership = None;
         self.df49_tracker.reset();
         self.active_or_passive_since_mono_ms = None;
+        self.active_session = None;
+        self.pending_online_refresh = false;
         self.in_flight_report = None;
         self.session_upload_paused = false;
     }
@@ -1046,9 +1089,11 @@ impl PolicyEnforcementEngine {
         online: bool,
     ) {
         let began_mono_ms = driver.mono_clock().now_ms();
+        let began_session = if online { self.active_session } else { None };
         let (now_utc_ms, time_source) = current_utc_and_source(driver, time_estimator, began_mono_ms);
         let asked = Asked {
             began_mono_ms,
+            began_session,
             now_utc_ms,
             time_source,
             report_id: random_id(driver.rng()),
@@ -1070,6 +1115,7 @@ impl PolicyEnforcementEngine {
                 answers,
                 what,
                 began_mono_ms,
+                began_session,
                 lost_at_awake_ms: driver.awake_ms().saturating_add(interval_ms / 2).saturating_add(ANSWERS_WITHIN_MS),
                 stands_down: Arc::clone(&stands_down),
             });
@@ -1132,8 +1178,14 @@ impl PolicyEnforcementEngine {
     fn settle(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore, answer: Answer, online: bool) {
         let stood_down = self.asking.take().is_some_and(|asking| asking.stands_down.load(Ordering::SeqCst));
         let Answer { asked, said } = answer;
+        // `DF-50`, `PR-173`, `Q-50`, `Q-264`: a report is online-collected iff the cycle both began and settled
+        // on the same active authenticated channel session.
+        let collected_offline =
+            !(online && asked.began_session.is_some() && asked.began_session == self.active_session);
         match (asked.question, said) {
-            (Question::CorruptCache, Said::Report(report)) => self.settle_corrupt_cache(driver, store, report),
+            (Question::CorruptCache, Said::Report(report)) => {
+                self.settle_corrupt_cache(driver, store, report, collected_offline);
+            }
             (Question::Grace(policy), Said::IsReady(is_ready)) => {
                 // Whether Defender will come at all also depends on the policy, so an answer counts for that one alone.
                 if is_ready && store.policy().is_some_and(|now| now.sha256 == policy.sha256) {
@@ -1144,7 +1196,16 @@ impl PolicyEnforcementEngine {
             }
             (Question::Cycle(cycle), Said::Cycle(outcome)) => {
                 let (policy, state) = *cycle;
-                self.settle_cycle(driver, store, &policy, state, outcome, asked.began_mono_ms, online);
+                self.settle_cycle(
+                    driver,
+                    store,
+                    &policy,
+                    state,
+                    outcome,
+                    asked.began_mono_ms,
+                    online,
+                    collected_offline,
+                );
                 if stood_down {
                     // What it stood down for may come to nothing, and the policy is then still to be enforced.
                     let soon = driver.mono_clock().now_ms().saturating_add(STARTUP_GRACE_POLL_INTERVAL_MS);
@@ -1168,6 +1229,7 @@ impl PolicyEnforcementEngine {
         driver: &mut dyn AgentDriver,
         store: &mut AgentStore,
         report: Option<Box<PolicyReport>>,
+        collected_offline: bool,
     ) {
         if !self.corrupt_cache_report_pending {
             // A new policy was stored meanwhile. The file that was damaged is gone, and the new one must not be erased.
@@ -1177,6 +1239,7 @@ impl PolicyEnforcementEngine {
         if let Some(mut report) = report {
             // The server may have moved the number on meanwhile (`PR-174`), and would refuse an older one.
             report.sequence = store.policy_store().peek_next_sequence(DEFENDER_FAMILY);
+            report.collected_offline = collected_offline;
             match store.policy_store_mut().enqueue_report(driver.storage(), *report, driver.rng()) {
                 // Only erase the corrupt cache file AFTER the report is durably spooled!
                 Ok(()) => {}
@@ -1233,6 +1296,7 @@ impl PolicyEnforcementEngine {
         outcome: Option<Result<Box<DefenderEnforcementOutcome>, String>>,
         began_mono_ms: u64,
         online: bool,
+        collected_offline: bool,
     ) {
         let drift_interval_ms = policy.defender_drift_interval_ms().unwrap_or(DEFAULT_DRIFT_INTERVAL_MS);
         match outcome {
@@ -1261,6 +1325,10 @@ impl PolicyEnforcementEngine {
                     let mut report = outcome.evaluation.report;
                     // The server may have moved the number on meanwhile (`PR-174`), and would refuse an older one.
                     report.sequence = store.policy_store().peek_next_sequence(DEFENDER_FAMILY);
+                    report.collected_offline = collected_offline;
+                    if !collected_offline {
+                        self.pending_online_refresh = false;
+                    }
                     if let Err(StoreError::Storage(se)) =
                         store.policy_store_mut().enqueue_report(driver.storage(), report, driver.rng())
                     {
@@ -1361,11 +1429,20 @@ impl PolicyEnforcementEngine {
                 ) {
                     ctx.driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
                 }
+                let is_defender = ack.family == DEFENDER_FAMILY;
                 ctx.driver.log().record(LogEvent::PolicyReportDelivered {
                     family: ack.family,
                     sequence: ack.sequence,
                     duplicate: ack.status == PolicyReportAckStatus::Duplicate,
                 });
+                if self.pending_online_refresh
+                    && is_defender
+                    && ctx.store.policy().is_some()
+                    && !ctx.store.policy_store().queued_reports().iter().any(|r| r.family == DEFENDER_FAMILY)
+                {
+                    self.pending_online_refresh = false;
+                    self.trigger_immediate(mono_now);
+                }
             }
             PolicyReportAckStatus::Stale => {
                 if let Some(accepted_seq) = ack.accepted_sequence {
@@ -1383,6 +1460,7 @@ impl PolicyEnforcementEngine {
                             if queue_now_empty && ctx.store.policy().is_some() {
                                 // `PR-174` item 5: trigger an immediate fresh cycle so the server gets current
                                 // post-reset state without waiting a full drift interval.
+                                self.pending_online_refresh = false;
                                 self.trigger_immediate(mono_now);
                             }
                         }
@@ -1404,6 +1482,7 @@ impl PolicyEnforcementEngine {
                     PolicyReportRejectReason::ArchivedTenant => {
                         // Retain report and back off uploads for this session (`PR-174` item 6).
                         self.session_upload_paused = true;
+                        self.pending_online_refresh = false;
                     }
                     PolicyReportRejectReason::UnsupportedFamily
                     | PolicyReportRejectReason::UnsupportedSchema
@@ -1417,6 +1496,11 @@ impl PolicyEnforcementEngine {
                             ctx.driver.rng(),
                         ) {
                             ctx.driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                        }
+                        if ack.family == DEFENDER_FAMILY
+                            && !ctx.store.policy_store().queued_reports().iter().any(|r| r.family == DEFENDER_FAMILY)
+                        {
+                            self.pending_online_refresh = false;
                         }
                     }
                 }

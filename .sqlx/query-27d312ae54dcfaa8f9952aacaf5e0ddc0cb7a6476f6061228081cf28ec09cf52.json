@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id,\n                      report_id,\n                      sequence,\n                      schema_version,\n                      policy_sha256,\n                      summary::text AS \"summary_json!\",\n                      (extract(epoch FROM collected_at) * 1000)::bigint AS \"collected_at_ms!\",\n                      time_source,\n                      (extract(epoch FROM received_at) * 1000)::bigint AS \"received_at_ms!\"\n               FROM app.device_policy_reports\n               WHERE tenant_id = $1 AND device_id = $2 AND family = $3",
+  "query": "SELECT id,\n                      report_id,\n                      sequence,\n                      schema_version,\n                      policy_sha256,\n                      summary::text AS \"summary_json!\",\n                      (extract(epoch FROM collected_at) * 1000)::bigint AS \"collected_at_ms!\",\n                      time_source,\n                      collected_offline,\n                      (extract(epoch FROM received_at) * 1000)::bigint AS \"received_at_ms!\"\n               FROM app.device_policy_reports\n               WHERE tenant_id = $1 AND device_id = $2 AND family = $3",
   "describe": {
     "columns": [
       {
@@ -83,6 +83,17 @@
       },
       {
         "ordinal": 8,
+        "name": "collected_offline",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "device_policy_reports",
+            "name": "collected_offline"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
         "name": "received_at_ms!",
         "type_info": "Int8",
         "origin": "Expression"
@@ -104,8 +115,9 @@
       null,
       null,
       false,
+      false,
       null
     ]
   },
-  "hash": "fee39b8c8f3dd200db45576ae74b123a3a34e22d75c51452ebcb67da06e8d13f"
+  "hash": "27d312ae54dcfaa8f9952aacaf5e0ddc0cb7a6476f6061228081cf28ec09cf52"
 }

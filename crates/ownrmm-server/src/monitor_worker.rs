@@ -796,6 +796,8 @@ pub struct DefenderPolicyReportEvalSummary {
     pub skipped_stale: bool,
     /// `true` if `report.time_source != InventoryTimeSource::ServerEstimate` (`DF-65.2`, `Q-50`).
     pub ignored_ambiguous_time: bool,
+    /// `true` if `report.collected_offline` was set (`AL-14`, `AL-6.1`, `DF-65.2`, `Q-50`, `Q-264`).
+    pub ignored_offline_buffered: bool,
 }
 
 enum LoadedDefenderEvalContext {
@@ -1301,6 +1303,14 @@ pub async fn evaluate_defender_policy_report(
     // stale — never falsely opening alerts, advancing debounce, or resolving active incidents.
     if report.time_source != InventoryTimeSource::ServerEstimate {
         summary.ignored_ambiguous_time = true;
+        return Ok(summary);
+    }
+
+    // AL-14 / AL-6.1 / DF-65.2 / Q-50 / Q-264: offline-collected reports are stale (`offline_buffered`) and
+    // ignored identically to ambiguous timestamps — never opening alerts, advancing debounce, clearing
+    // `observation_stale`, updating `last_observed_at`, or resolving active incidents.
+    if report.collected_offline {
+        summary.ignored_offline_buffered = true;
         return Ok(summary);
     }
 

@@ -399,6 +399,8 @@ pub struct StoredPolicyReport {
     pub collected_at_ms: u64,
     /// Endpoint clock source (`server_estimate` or `device_wall_clock`).
     pub time_source: InventoryTimeSource,
+    /// Whether the cycle began or settled without an uninterrupted active authenticated channel session (`PR-173`, `Q-264`).
+    pub collected_offline: bool,
     /// Server receipt timestamp (ms).
     pub received_at_ms: u64,
 }
@@ -1612,7 +1614,7 @@ impl TenantTx {
                     settings_total, cnt_not_applicable, cnt_not_enforced, cnt_defender_off,
                     cnt_managed_elsewhere, cnt_not_auditable, cnt_error, cnt_compliant,
                     cnt_repaired, cnt_drift, has_blocking_not_enforced, has_observation_only,
-                    owners, differing_count)
+                    owners, differing_count, collected_offline)
                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::jsonb,
                        timezone('UTC', 'epoch'::timestamp
                            + make_interval(days => ($10::bigint / 86400000)::integer)
@@ -1621,7 +1623,7 @@ impl TenantTx {
                        timezone('UTC', 'epoch'::timestamp
                            + make_interval(days => ($12::bigint / 86400000)::integer)
                            + ($12::bigint % 86400000) * interval '1 millisecond'),
-                       $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26)
+                       $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27)
                ON CONFLICT (tenant_id, device_id, family) DO UPDATE
                SET report_id = EXCLUDED.report_id,
                    sequence = EXCLUDED.sequence,
@@ -1644,7 +1646,8 @@ impl TenantTx {
                    has_blocking_not_enforced = EXCLUDED.has_blocking_not_enforced,
                    has_observation_only = EXCLUDED.has_observation_only,
                    owners = EXCLUDED.owners,
-                   differing_count = EXCLUDED.differing_count"#,
+                   differing_count = EXCLUDED.differing_count,
+                   collected_offline = EXCLUDED.collected_offline"#,
             report_row_uuid,
             self.tenant,
             device_uuid,
@@ -1671,6 +1674,7 @@ impl TenantTx {
             has_observation_only,
             &report_owners,
             differing_count,
+            input.report.collected_offline,
         )
         .execute(&mut *self.tx)
         .await?;
@@ -1795,6 +1799,7 @@ impl TenantTx {
                       summary::text AS "summary_json!",
                       (extract(epoch FROM collected_at) * 1000)::bigint AS "collected_at_ms!",
                       time_source,
+                      collected_offline,
                       (extract(epoch FROM received_at) * 1000)::bigint AS "received_at_ms!"
                FROM app.device_policy_reports
                WHERE tenant_id = $1 AND device_id = $2 AND family = $3"#,
@@ -1821,6 +1826,7 @@ impl TenantTx {
             summary_json: row.summary_json,
             collected_at_ms: convert::unsigned(row.collected_at_ms)?,
             time_source,
+            collected_offline: row.collected_offline,
             received_at_ms: convert::unsigned(row.received_at_ms)?,
         }))
     }
