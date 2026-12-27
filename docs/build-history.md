@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Tracks A and S · Combined daily services proof and error docs (`P1.6f`, `P2.6c`).**
+
+- Added three real-socket integration proofs pairing `AgentLoop`, `FsStorage` and `LiveTransport` with real `ownrmm-server` and PostgreSQL 18.7 on aligned real clocks using a shortened test-only refresh interval beside the retained whole-day timer controls.
+- Verified G1/G1 stopped opening and G1/G2/G3/G3 recovery with `EventLog` beyond chunk zero, Q-250 write guards keeping inventory and history unchanged, and Q-253 rule-occurrence rollback closing `1001` and resuming after restart with the preserved first live `cycle_ms`.
+- Verified same-session delayed-reply and disconnect/restart retries preserve exact monitor state, incident ID and occurrence counts, and checked unmarked force-send controls, both mixed peer directions (modeling an `inventory.v1`-only server in the proxy) and the non-daily all-changed baseline.
+- Documented `MonitorWorkerError::Retry` on a second reopen-window decision change in both public service evaluator doc comments. Native Windows 10, Windows 11 and Server 2019 or later execution and deployment remain open.
+
 **2026-12-27 · Track A · Deliver daily service readings (`P1.6f`, `P2.6c`).**
 
 - A failed save used to let six receipts finish a refresh. The agent now saves each section’s progress and keeps the first live services time across restarts.

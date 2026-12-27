@@ -1,5 +1,5 @@
 //! Reconnection backoff, close-code handling, and metered-network policy
-//! (`PR-40`, `PR-104` to `PR-108`, `PR-112`, `TM-41`, `Q-47`).
+//! (`PR-40`, `PR-104` to `PR-108`, `PR-112`, `TM-41`, `Q-47`, `Q-262`).
 
 use ownrmm_proto::channel::ByeReason;
 
@@ -256,17 +256,18 @@ impl Default for ReconnectBackoff {
     }
 }
 
-/// Whether the active network connection is metered (`Q-47`).
+/// Whether the active network connection is metered (`Q-47`, `Q-262`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MeteredState {
     /// Normal unmetered link (Ethernet, unmetered Wi-Fi).
     #[default]
     Unmetered,
-    /// Metered link (cellular, hotspot, metered Wi-Fi): defer bulk transfers and installs (`Q-47`).
+    /// Metered link (cellular, hotspot, metered Wi-Fi): defer bulk transfers and generic installs (`Q-47`);
+    /// cached Windows update installs (`Q-262`) and agent releases (`Q-170`) are not deferred by cost alone.
     Metered,
 }
 
-/// Kind of agent activity gated by metered-network policy (`Q-47`).
+/// Kind of agent activity gated by metered-network policy (`Q-47`, `Q-262`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetworkActivity {
     /// Control channel connection and handshake.
@@ -279,8 +280,13 @@ pub enum NetworkActivity {
     PolicyEnforcement,
     /// Bulk download. A release of the agent itself is none: it goes over every connection (`Q-170`).
     BulkTransfer,
-    /// Applying a software/OS update install (`Q-47`, `P3.2`).
+    /// Applying a generic software/OS update install (`Q-47`, `P3.2`).
     UpdateInstall,
+    /// Starting or continuing an install of an already downloaded Windows update (`WU-45`, `Q-262`).
+    ///
+    /// This classification describes network cost alone and cannot authorize installation: `WU-41`,
+    /// `WU-117` and `WU-118` still govern whether an update may install.
+    CachedWindowsUpdateInstall,
 }
 
 /// Why an activity was deferred rather than started (`Q-47`).
@@ -301,7 +307,7 @@ impl std::fmt::Display for DeferralReason {
     }
 }
 
-/// Policy decision for a [`NetworkActivity`] under `Q-47`.
+/// Policy decision for a [`NetworkActivity`] under `Q-47` and `Q-262`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivityDecision {
     /// Proceed normally.
@@ -310,16 +316,34 @@ pub enum ActivityDecision {
     Defer(DeferralReason),
 }
 
-/// Decides whether `activity` may proceed on a network with `metered` state (`Q-47`).
+/// Decides whether `activity` may proceed on a network with `metered` state (`Q-47`, `Q-262`).
 ///
-/// Protection, bounded heartbeats, control channel and job results remain active on metered links; bulk
-/// transfers and update installs are deferred and reported.
+/// Protection, bounded heartbeats, control channel, job results and cached Windows update installs are not
+/// deferred by metered cost; bulk transfers and generic update installs are deferred and reported. This
+/// decision describes network cost alone and cannot authorize installation.
 #[must_use]
 pub const fn decide_activity(metered: MeteredState, activity: NetworkActivity) -> ActivityDecision {
     match (metered, activity) {
         (MeteredState::Metered, NetworkActivity::BulkTransfer | NetworkActivity::UpdateInstall) => {
             ActivityDecision::Defer(DeferralReason::MeteredNetwork)
         }
-        _ => ActivityDecision::Allow,
+        (
+            MeteredState::Unmetered,
+            NetworkActivity::ControlChannel
+            | NetworkActivity::Heartbeat
+            | NetworkActivity::JobResult
+            | NetworkActivity::PolicyEnforcement
+            | NetworkActivity::CachedWindowsUpdateInstall
+            | NetworkActivity::BulkTransfer
+            | NetworkActivity::UpdateInstall,
+        )
+        | (
+            MeteredState::Metered,
+            NetworkActivity::ControlChannel
+            | NetworkActivity::Heartbeat
+            | NetworkActivity::JobResult
+            | NetworkActivity::PolicyEnforcement
+            | NetworkActivity::CachedWindowsUpdateInstall,
+        ) => ActivityDecision::Allow,
     }
 }

@@ -1079,11 +1079,11 @@ fn pr_53_pr_146_tm_52_clock_skew_wall_jump_backward_jump_and_long_suspend() {
 }
 
 // =========================================================================================================
-// 6. Metered networks (Q-47) and release downloads (PR-101, Q-170)
+// 6. Metered networks (Q-47, Q-262) and release downloads (PR-101, Q-170)
 // =========================================================================================================
 
-/// Q-47: a metered network defers bulk transfers and installs of updates, and nothing else. PR-101, Q-170: a release of the
-/// agent is none of these. It is whole, or it is refused.
+/// Q-47, Q-262: a metered network defers bulk transfers and generic installs. The cost check permits a cached
+/// Windows install (cost only; WU-41 still applies). PR-101, Q-170: a release of the agent is whole or refused.
 #[test]
 fn q_47_pr_101_metered_networks_defer_bulk_transfers_and_a_release_is_whole_or_given_up() {
     // Policy matrix check
@@ -1092,6 +1092,7 @@ fn q_47_pr_101_metered_networks_defer_bulk_transfers_and_a_release_is_whole_or_g
         NetworkActivity::Heartbeat,
         NetworkActivity::JobResult,
         NetworkActivity::PolicyEnforcement,
+        NetworkActivity::CachedWindowsUpdateInstall,
     ] {
         assert_eq!(decide_activity(MeteredState::Metered, activity), ActivityDecision::Allow);
         assert_eq!(decide_activity(MeteredState::Unmetered, activity), ActivityDecision::Allow);

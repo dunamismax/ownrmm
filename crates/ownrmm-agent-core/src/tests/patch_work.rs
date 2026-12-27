@@ -998,6 +998,11 @@ fn wu_45_a_connection_that_costs_money_stops_downloads_and_nothing_else() {
     site.permission = Some(allow(&[who(1, 1), who(2, 1)], Some(24 * HOUR)));
     site.settle();
     assert_eq!(site.orders(), [vec![who(2, 1)]], "an install costs nothing");
+    assert_eq!(site.kinds(), [OperationKind::Install]);
+    let install = site.see(|machine| machine.requests.first().cloned()).expect("install prepared");
+    assert_eq!(install.kind, OperationKind::Install);
+    assert_eq!(install.updates, [who(2, 1)]);
+    assert!(!install.watch_cost);
     assert_eq!(site.report().blocked, Some(BlockedReason::Metered));
     // What cannot be read counts as costing money.
     site.set(|machine| machine.machine.metered = None);
@@ -1039,6 +1044,110 @@ fn wu_45_a_connection_that_costs_money_stops_downloads_and_nothing_else() {
     assert_eq!(site.orders().len(), 2);
     site.run(3 * MINUTE);
     assert_eq!(site.orders().len(), 3);
+}
+
+#[test]
+fn wu_45_q_262_a_metered_link_changes_neither_window_nor_script_checks() {
+    for (slot, running, reason) in
+        [(None, false, BlockedReason::NoWindow), (Some(HOUR), true, BlockedReason::ScriptRunning)]
+    {
+        let mut site = Site::new(vec![downloaded(1)]);
+        site.set(|machine| machine.machine.metered = Some(true));
+        site.permission = Some(allow(&[who(1, 1)], slot));
+        site.script_runs = running;
+        site.settle();
+        assert!(site.orders().is_empty());
+        assert_eq!(site.report().blocked, Some(reason));
+    }
+}
+
+#[test]
+fn wu_45_q_262_a_metered_link_installs_nothing_when_policy_holds_defers_or_closes_the_window() {
+    let open = windows::Open { slot: windows::Slot { start_ms: 0, end_ms: 0, name: 1 }, left_ms: 3 * HOUR };
+    // Held by policy inside an open window on a metered link.
+    let mut held_site = Site::new(vec![downloaded(1)]);
+    held_site.set(|machine| machine.machine.metered = Some(true));
+    held_site.settle();
+    let held_settings = enforcing(vec![tenant_decides(1, UpdateDecision::Hold, 7)]);
+    held_site.follow(&held_settings, &mut SeenSlots::default());
+    if let Some(permission) = &mut held_site.permission {
+        *permission = permission.clone().in_window(Some(open));
+    }
+    held_site.settle();
+    assert!(held_site.orders().is_empty());
+    assert!(held_site.see(|machine| machine.requests.is_empty()));
+
+    // Ineligible (still waiting for its ring) inside an open window on a metered link.
+    let mut waiting_site = Site::new(vec![RawUpdate { changed_ms: Some(NOW_MS - 1), ..downloaded(1) }]);
+    waiting_site.set(|machine| machine.machine.metered = Some(true));
+    waiting_site.settle();
+    let plain_settings = enforcing(Vec::new());
+    waiting_site.follow(&plain_settings, &mut SeenSlots::default());
+    if let Some(permission) = &mut waiting_site.permission {
+        *permission = permission.clone().in_window(Some(open));
+    }
+    waiting_site.settle();
+    assert!(waiting_site.orders().is_empty());
+    assert!(waiting_site.see(|machine| machine.requests.is_empty()));
+
+    // Eligible under policy, but outside the compiled maintenance window on a metered link.
+    let mut outside_site = Site::new(vec![downloaded(1)]);
+    outside_site.set(|machine| machine.machine.metered = Some(true));
+    outside_site.settle();
+    outside_site.follow(&plain_settings, &mut SeenSlots::default());
+    outside_site.settle();
+    assert!(outside_site.orders().is_empty());
+    assert!(outside_site.see(|machine| machine.requests.is_empty()));
+    assert_eq!(outside_site.report().blocked, Some(BlockedReason::NoWindow));
+}
+
+#[test]
+fn wu_118_q_262_a_metered_link_pauses_replacing_missing_content() {
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.set(|machine| {
+        machine.machine.metered = Some(true);
+        machine.machine.found = vec![found(2, &[], vec![update(1, 1)]).expect("no longer cached")];
+    });
+    site.permission = Some(allow(&[who(1, 1)], Some(HOUR)));
+    site.settle();
+    assert!(site.orders().is_empty());
+    let prepared = site.see(|machine| machine.requests.iter().map(|r| (r.kind, r.watch_cost)).collect::<Vec<_>>());
+    assert_eq!(prepared, [(OperationKind::Install, false), (OperationKind::Download, true)]);
+    assert_eq!(site.report().blocked, Some(BlockedReason::Metered));
+    assert!(site.report().outcomes.is_empty());
+}
+
+#[test]
+fn wu_45_q_262_the_cost_changes_during_an_install_and_the_actual_outcome_is_reported() {
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.set(|machine| machine.work_hangs = true);
+    site.permission = Some(allow(&[who(1, 1)], Some(HOUR)));
+    site.settle();
+    assert_eq!(site.kinds(), [OperationKind::Install]);
+    let request = site.see(|machine| machine.requests.last().cloned()).expect("install prepared");
+    assert!(!request.watch_cost);
+    site.set(|machine| machine.machine.metered = Some(true));
+    site.machine.push(PatchEvent::Metered(request.number));
+    site.tick();
+    assert!(site.see(|machine| machine.aborted.is_empty()));
+    assert!(site.report().outcomes.is_empty());
+    site.set(|machine| machine.outcome = operation(4, false, vec![item(4, 0x8007_0643, false)]));
+    site.machine.end_work();
+    site.settle();
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::Failed)]);
+    assert_eq!(site.report().outcomes[0].hresult, Some(0x8007_0643));
+    assert_eq!(site.orders().len(), 1);
+}
+
+#[test]
+fn wu_45_q_262_the_explicit_download_override_still_applies() {
+    let mut site = Site::new(vec![update(1, 1)]);
+    site.set(|machine| machine.machine.metered = Some(true));
+    site.permission = Some(allow(&[who(1, 1)], None).over_metered());
+    site.settle();
+    assert_eq!(site.kinds(), [OperationKind::Download]);
+    assert_eq!(site.orders(), [vec![who(1, 1)]]);
+    assert!(site.see(|machine| machine.requests.iter().all(|r| !r.watch_cost)));
 }
 
 #[test]
