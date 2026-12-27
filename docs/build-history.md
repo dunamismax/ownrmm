@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track A · Align WU-45 and metered-cost classification with Q-262 (`P1.5b`, `P3.1c`).**
+
+- Updated `WU-45` in `docs/spec/patching.md` (with its Q-87 second-reading note) so a metered link neither stops an install already running nor blocks starting an install of an otherwise eligible Windows update whose live content check passes (`WU-117`, `WU-118`) inside its window, keeping all `WU-41` checks, `WU-92` operator requests and download pause rules intact.
+- Added `NetworkActivity::CachedWindowsUpdateInstall` in `crates/ownrmm-agent-core/src/retry.rs` as a cost-only classification (cannot authorize installation), allowed on metered links while keeping `BulkTransfer` and generic `UpdateInstall` deferred on metered links and all three allowed on unmetered links.
+- Extended `crates/ownrmm-agent-core/src/tests/transport.rs` and `crates/ownrmm-agent-core/src/tests/patch_work.rs` to verify the classifier matrix, mixed cached/uncached ordering (`OperationKind::Install`, zero download order, `watch_cost == false`), held/ineligible/out-of-window policy controls, running-script blocks, disappeared live content pausing replacement downloads, running installs continuing across metered transitions to report actual outcomes, and the `allow` download override, while preserving `Q-170` agent release downloads and `WU-92` operator requests.
+- Focused tests and the full Rust workspace gate (including `./scripts/check-windows-agent.sh` and PostgreSQL 18.7) passed; native confirmation of cached and uncached Windows paths on a metering-capable Windows lab machine remains open (Server 2019 lacks `INetworkCostManager`).
+
 **2026-12-27 · Track S · Align MT-186 item 1 with Q-260 and prove unassigned unreadable policy replacement (`P3.2b2`).**
 
 - Updated `MT-186` item 1 in `docs/spec/multi-tenancy.md` (with its Q-87 second-reading note) so replacing an unreadable tenant `windows_update` policy with zero assignment rows requires no fresh step-up proof solely for unreadability, preserving the WU-126 exception and separate assigned, global, Defender and deletion rules.
