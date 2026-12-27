@@ -261,6 +261,9 @@ pub struct JobEngine {
     /// Final unacknowledged journal results that were not in `results.spool` and have already been sent on
     /// the current connection (cleared on session end so they retry on reconnect).
     unspooled_sent: BTreeSet<Id>,
+    /// Monotonic timestamp of the last unspooled `job.result` send per job, enforcing `PR-231` item 7's
+    /// 30-second cross-reconnect floor (`END_AGAIN_MS`) until acknowledged, spooled/finalized, or reset.
+    unspooled_sent_at_mono_ms: BTreeMap<Id, u64>,
     /// An update is being installed: nothing new starts (`WU-39`).
     held: bool,
     /// The same for requests to install updates, also while the agent's own update is not over (`UP-19`).
@@ -501,6 +504,32 @@ impl JobEngine {
         }
     }
 
+    /// Whether an unsolicited unspooled `job.result` may be sent for `job_id` now (`PR-231`, item 7):
+    /// at most once on the current connection and at most once every 30 seconds across rapid reconnects.
+    fn can_send_unspooled(&self, job_id: &Id, mono_now: u64) -> bool {
+        !self.unspooled_sent.contains(job_id)
+            && self
+                .unspooled_sent_at_mono_ms
+                .get(job_id)
+                .is_none_or(|&sent_at| mono_now.saturating_sub(sent_at) >= END_AGAIN_MS)
+    }
+
+    /// Records that an unspooled `job.result` was sent for `job_id` at `mono_now`.
+    fn record_unspooled_sent(&mut self, job_id: Id, mono_now: u64) {
+        self.unspooled_sent.insert(job_id.clone());
+        self.unspooled_sent_at_mono_ms.insert(job_id, mono_now);
+    }
+
+    /// Prunes `unspooled_sent_at_mono_ms` so it only retains jobs still waiting on an unspooled result
+    /// acknowledgment (bounded by active unwritten ends and unacked final journal entries).
+    fn prune_unspooled_sent_times(&mut self, store: &AgentStore) {
+        self.unspooled_sent_at_mono_ms.retain(|job_id, _| {
+            store.spooled_result(job_id).is_none()
+                && (matches!(self.ending.get(job_id), Some(Ending::Journal { acked: false, .. }))
+                    || store.journal().get(job_id).is_some_and(|e| e.state.is_final() && !e.result_acked))
+        });
+    }
+
     /// Transitions an unstarted job (`Accepted`, or `Running` with an unspent attempt) to a final state
     /// (`Expired`, `Cancelled`, `FailedToStart`, `Interrupted`) with `started_ms: None`, deletes its
     /// parameter and script files, persists to journal + spool, and sends `job.result` on the live session.
@@ -512,12 +541,13 @@ impl JobEngine {
         check: Option<CheckRefusal>,
     ) -> Result<(), TransportError> {
         let result = self.record_unstarted_final(ctx.driver, ctx.store, ctx.trust, job_id, final_state, check);
+        let mono_now = ctx.driver.mono_clock().now_ms();
         if let Some(res) = result
             && ctx.store.spooled_result(job_id).is_none()
-            && !self.unspooled_sent.contains(job_id)
+            && self.can_send_unspooled(job_id, mono_now)
         {
             let _ = ctx.send_frame(None, AgentFrame::JobResult(res))?;
-            self.unspooled_sent.insert(job_id.clone());
+            self.record_unspooled_sent(job_id.clone(), mono_now);
         }
         Ok(())
     }
@@ -680,6 +710,7 @@ impl JobEngine {
             }
             false
         });
+        self.prune_unspooled_sent_times(store);
         if is_left {
             self.end_again_mono_ms = now.saturating_add(END_AGAIN_MS);
         }
@@ -885,11 +916,13 @@ impl JobEngine {
         Ok(())
     }
 
-    /// Tells the server how the jobs ended whose end neither the journal nor the spool has, once on a connection.
+    /// Tells the server how the jobs ended whose end neither the journal nor the spool has, at most once on a
+    /// connection and at most once in 30 seconds across rapid reconnects (`PR-231`, item 7).
     fn tell_unwritten_ends(&mut self, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        let mono_now = ctx.driver.mono_clock().now_ms();
         let untold = self.ending.iter().filter_map(|(job_id, ending)| match ending {
             Ending::Journal { result, acked: false, .. }
-                if ctx.store.spooled_result(job_id).is_none() && !self.unspooled_sent.contains(job_id) =>
+                if ctx.store.spooled_result(job_id).is_none() && self.can_send_unspooled(job_id, mono_now) =>
             {
                 Some((**result).clone())
             }
@@ -898,7 +931,7 @@ impl JobEngine {
         for result in untold.collect::<Vec<_>>() {
             let job_id = result.job_id.clone();
             let _ = ctx.send_frame(None, AgentFrame::JobResult(result))?;
-            self.unspooled_sent.insert(job_id);
+            self.record_unspooled_sent(job_id, mono_now);
         }
         Ok(())
     }
@@ -1341,21 +1374,23 @@ impl JobEngine {
     }
 
     /// Sends any unacknowledged final journal result that is not held in `results.spool` (fallback if spool
-    /// was full when the job finished).
+    /// was full when the job finished), at most once on a connection and at most once in 30 seconds across rapid
+    /// reconnects (`PR-231`, item 7).
     fn flush_unspooled_journal_results(&mut self, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
+        let mono_now = ctx.driver.mono_clock().now_ms();
         let unacked: Vec<JobResult> = ctx
             .store
             .journal()
             .unacked_final_entries()
             .into_iter()
-            .filter(|e| ctx.store.spooled_result(&e.job_id).is_none() && !self.unspooled_sent.contains(&e.job_id))
+            .filter(|e| ctx.store.spooled_result(&e.job_id).is_none() && self.can_send_unspooled(&e.job_id, mono_now))
             .filter_map(|e| e.result.clone())
             .collect();
 
         for res in unacked {
             let id = res.job_id.clone();
             let _ = ctx.send_frame(None, AgentFrame::JobResult(res))?;
-            self.unspooled_sent.insert(id);
+            self.record_unspooled_sent(id, mono_now);
         }
         Ok(())
     }
@@ -1526,14 +1561,15 @@ impl JobOfferHandler for JobEngine {
         reminder_received: Option<u64>,
         ctx: &mut JobSessionCtx<'_>,
     ) -> Result<(), TransportError> {
-        // The server asks for an end that it has had already, and that the journal does not have: it gets that once more.
+        // The server asks for an end that the journal does not have yet (`PR-89`, `PR-136`, `PR-148`, `PR-231` item 7).
         if let Some(Ending::Journal { result, acked, .. }) = self.ending.get_mut(job_id) {
             if ctx.store.spooled_result(job_id).is_some() {
-                ctx.flush_states.entry(job_id.clone()).or_default().result_sent = false;
-            } else if std::mem::take(acked) {
+                apply_spooled_reminder(ctx.flush_states, job_id, result.output_kept_bytes, reminder_received);
+            } else {
+                *acked = false;
                 let result = (**result).clone();
                 let _ = ctx.send_frame(None, AgentFrame::JobResult(result))?;
-                self.unspooled_sent.insert(job_id.clone());
+                self.record_unspooled_sent(job_id.clone(), ctx.driver.mono_clock().now_ms());
             }
             return Ok(());
         }
@@ -1543,25 +1579,14 @@ impl JobOfferHandler for JobEngine {
                     if ctx.store.spooled_result(job_id).is_some() {
                         // Still in `results.spool`: update flush offset so `flush_spooled_results` continues
                         // from `reminder.received` (`PR-89`) and resends `job.result`.
-                        let kept = result.output_kept_bytes;
-                        if let Some(received) = reminder_received {
-                            let acked = received.min(kept);
-                            ctx.flush_states.insert(
-                                job_id.clone(),
-                                JobFlushState {
-                                    sent_offset: acked,
-                                    acked_offset: acked,
-                                    result_sent: false,
-                                    in_flight_ends: VecDeque::new(),
-                                },
-                            );
-                        } else {
-                            ctx.flush_states.entry(job_id.clone()).or_default().result_sent = false;
-                        }
+                        apply_spooled_reminder(ctx.flush_states, job_id, result.output_kept_bytes, reminder_received);
                     } else {
                         // PR-148: already acknowledged once (spool gone, server forgot after restore) or
                         // unspooled fallback — resend `job.result` directly, waiving PR-129 output check.
                         let _ = ctx.send_frame(None, AgentFrame::JobResult(result))?;
+                        if !entry.result_acked {
+                            self.record_unspooled_sent(job_id.clone(), ctx.driver.mono_clock().now_ms());
+                        }
                     }
                 }
                 return Ok(());
@@ -1593,6 +1618,7 @@ impl JobOfferHandler for JobEngine {
             let _ = ctx.store.journal_mut().prune_expired(ctx.driver.storage(), server_now_ms, ctx.driver.rng());
         }
         self.poll_running_processes(ctx.driver, ctx.store, Some(ctx.flush_states));
+        self.prune_unspooled_sent_times(ctx.store);
         self.stream_live_outputs(ctx)?;
         self.send_request_status(ctx)?;
         self.flush_unspooled_journal_results(ctx)?;
@@ -1606,19 +1632,21 @@ impl JobOfferHandler for JobEngine {
             let _ = ctx.store.journal_mut().prune_expired(ctx.driver.storage(), server_now_ms, ctx.driver.rng());
         }
         self.poll_running_processes(ctx.driver, ctx.store, Some(ctx.flush_states));
+        self.prune_unspooled_sent_times(ctx.store);
         self.stream_live_outputs(ctx)?;
         self.flush_unspooled_journal_results(ctx)?;
         self.drive_start_requests(ctx)?;
         Ok(())
     }
 
-    fn on_session_ended(&mut self, _driver: &mut dyn AgentDriver, _store: &mut AgentStore) {
+    fn on_session_ended(&mut self, _driver: &mut dyn AgentDriver, store: &mut AgentStore) {
         // PR-147, PR-153 item 5: disconnect invalidates every connection binding while preserving the
         // in-memory attempt nonces so this still-waiting process can resume its grant on reconnect.
         for attempt in self.attempts.values_mut() {
             attempt.binding = None;
         }
         self.unspooled_sent.clear();
+        self.prune_unspooled_sent_times(store);
     }
 
     fn on_offline_tick(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore) {
@@ -1819,9 +1847,10 @@ impl JobOfferHandler for JobEngine {
                 &proc,
                 (AgentJobState::Cancelled, None),
             );
-            if ctx.store.spooled_result(job_id).is_none() && !self.unspooled_sent.contains(job_id) {
+            let mono_now = ctx.driver.mono_clock().now_ms();
+            if ctx.store.spooled_result(job_id).is_none() && self.can_send_unspooled(job_id, mono_now) {
                 let _ = ctx.send_frame(None, AgentFrame::JobResult(res))?;
-                self.unspooled_sent.insert(job_id.clone());
+                self.record_unspooled_sent(job_id.clone(), mono_now);
             }
             return Ok(());
         }
@@ -1887,6 +1916,7 @@ impl JobOfferHandler for JobEngine {
         store: &mut AgentStore,
     ) {
         self.unspooled_sent.remove(job_id);
+        self.unspooled_sent_at_mono_ms.remove(job_id);
         if let Some(Ending::Journal { output, acked, .. }) = self.ending.get_mut(job_id) {
             *acked = true;
             output.clear();
@@ -1946,6 +1976,7 @@ impl JobOfferHandler for JobEngine {
         // attempts and mark every running & accepted job `cancelled` so none ever starts.
         self.attempts.clear();
         self.unspooled_sent.clear();
+        self.unspooled_sent_at_mono_ms.clear();
 
         let running_jobs = std::mem::take(&mut self.running);
         for (job_id, proc) in running_jobs {
@@ -1969,6 +2000,7 @@ impl JobOfferHandler for JobEngine {
         (self.install, self.restart) = (None, None);
         self.ending.clear();
         self.unspooled_sent.clear();
+        self.unspooled_sent_at_mono_ms.clear();
     }
 
     fn next_wake_mono_ms(&self, mono_now_ms: u64, server_now_ms: Option<u64>, store: &AgentStore) -> Option<u64> {
@@ -2011,6 +2043,15 @@ impl JobOfferHandler for JobEngine {
                     let rem = entry.expires_ms.saturating_sub(now_ms);
                     if rem > 0 {
                         consider(mono_now_ms.saturating_add(rem));
+                    }
+                }
+            }
+
+            for (job_id, &sent_at) in &self.unspooled_sent_at_mono_ms {
+                if !self.unspooled_sent.contains(job_id) {
+                    let due = sent_at.saturating_add(END_AGAIN_MS);
+                    if due > mono_now_ms {
+                        consider(due);
                     }
                 }
             }
@@ -2065,6 +2106,30 @@ impl JobOfferHandler for JobEngine {
             let _ = self.record_unstarted_final(driver, store, trust, job_id, AgentJobState::FailedToStart, check);
         }
         waiting.len()
+    }
+}
+
+/// Updates the per-connection flush state for an already-spooled job result on a duplicate offer or `PR-136`
+/// reminder so `flush_spooled_results` resumes from `reminder.received` (`PR-89`) and resends `job.result`.
+fn apply_spooled_reminder(
+    flush_states: &mut BTreeMap<Id, JobFlushState>,
+    job_id: &Id,
+    output_kept_bytes: u64,
+    reminder_received: Option<u64>,
+) {
+    if let Some(received) = reminder_received {
+        let acked = received.min(output_kept_bytes);
+        flush_states.insert(
+            job_id.clone(),
+            JobFlushState {
+                sent_offset: acked,
+                acked_offset: acked,
+                result_sent: false,
+                in_flight_ends: VecDeque::new(),
+            },
+        );
+    } else {
+        flush_states.entry(job_id.clone()).or_default().result_sent = false;
     }
 }
 

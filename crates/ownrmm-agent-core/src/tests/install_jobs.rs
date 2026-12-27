@@ -2,15 +2,19 @@
 //! `WU-147`; `docs/spec/protocol.md`, `PR-230` to `PR-232`). What counts is what was ordered of Windows.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ownrmm_policy::{DefenderBuiltins, DefenderCompileInput, WindowsUpdateInput, WindowsUpdateLayer, compile_families};
 use ownrmm_proto::api::DeviceRing;
-use ownrmm_proto::channel::{AgentFrame, ErrorFrame, ServerFrame};
-use ownrmm_proto::encoding::{Id, Version};
+use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed, ServerFrame, Welcome, decode_agent_frame};
+use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
 use ownrmm_proto::install::{INSTALL_FEATURE, INSTALL_LIFE_MS, InstallEnd, InstallOffer};
 use ownrmm_proto::job::{
-    AckReason, AgentJobState, JobAck, JobOffer, JobRef, JobResult, Reminder, StartGrant, StartNonce, Stream,
+    AckReason, AgentJobState, JobAck, JobOffer, JobOutputAck, JobRef, JobResult, Reminder, START_GRANT_FEATURE,
+    StartGrant, StartNonce, Stream,
 };
+use ownrmm_proto::limits::{EffectiveLimits, Limits};
 use ownrmm_proto::patch::{PATCH_FEATURE, UpdateIdentity};
 use ownrmm_proto::policy::{
     ApprovalLimit, AwaySessions, DEFENDER_FAMILY, EnforcementMode, LicenceTerms, MaintenanceWindow, PolicyLevel,
@@ -19,15 +23,18 @@ use ownrmm_proto::policy::{
 use ownrmm_proto::restart::{RESTART_FEATURE, RestartEnd, RestartOffer, RestartReason};
 use ownrmm_proto::update::Phase;
 
-use super::journal_and_grant::{IdleAction, make_offer};
+use super::journal_and_grant::{IdleAction, MockJobSession, ServerJobState, make_offer};
 use super::patch::*;
 use super::patch_work::{allow, boot, downloaded, item, operation, tenant_decides, who};
 use super::signed_jobs::{DEVICE, HOUR as SERVER_HOUR, Machine, job, unsigned};
-use crate::agent::{AgentLoop, AgentLoopConfig, JobOfferHandler};
+use crate::agent::{AgentLoop, AgentLoopConfig, JobOfferHandler, LoopStep};
+use crate::clock::MonotonicClock;
 use crate::journal::{JOURNAL_PATH, job_dir_path, job_install_path};
 use crate::os::{AgentDriver, LogEvent, ProcessExit, Storage, StorageError};
 use crate::patch::*;
-use crate::sim::{FaultRule, ScriptedRecv, SimulatedPatchBackend, SimulatedProcessPlan, WriteFault};
+use crate::sim::{
+    FaultRule, ScriptedRecv, SimulatedPatchBackend, SimulatedProcessPlan, SimulatedTransport, WriteFault,
+};
 use crate::store::{RESULTS_SPOOL_PATH, SpooledOutputChunk};
 use crate::trust::LocalTrustAction;
 
@@ -1282,4 +1289,400 @@ fn ends_on_a_full_disk(full: &[&str], end: End, is_install: bool, case: &str) {
     let mut pc = pc.restarted(true);
     pc.session(Vec::new());
     assert_eq!(told(&pc), [expected], "{case}: also not after a restart");
+}
+
+/// Runs one authenticated session with exact monotonic-clock control (no random PR-104 post-session sleep).
+fn short_session(pc: &mut Pc, frames: Vec<ServerFrame>, mut idle: Vec<IdleAction>) {
+    let server_ms = pc.machine.wall();
+    let clock = Arc::clone(&pc.machine.driver.clock);
+    let open = Arc::new(AtomicBool::new(true));
+    let mut session = MockJobSession::new(Arc::clone(&pc.machine.core), Arc::clone(&clock), server_ms, open);
+    session.max_idle_ticks = 6;
+    for frame in frames {
+        if let ServerFrame::JobOffer(offer) = &frame {
+            let expires_ms = match offer {
+                JobOffer::Full(offer) => offer.expires_ms,
+                JobOffer::Signed(signed) => signed.offer.expires_ms,
+                JobOffer::Install(offer) => offer.expires_ms,
+                JobOffer::Restart(offer) => offer.expires_ms,
+                JobOffer::Reminder(reminder) => reminder.expires_ms,
+            };
+            let id = offer.job_id().clone();
+            pc.machine.core.lock().expect("the server").jobs.insert(id, ServerJobState::new(expires_ms));
+        }
+        session.enqueue_frame(None, frame);
+    }
+    // End the session cleanly without advancing the monotonic clock via PR-104 reconnect backoff.
+    idle.push(IdleAction::Recv(ScriptedRecv::Resume {
+        advance_ms: 0,
+        flag: Arc::clone(&pc.machine.driver.shutdown_requested),
+    }));
+    idle.push(IdleAction::Recv(ScriptedRecv::Closed { code: Some(1006), reason: "cut".to_owned() }));
+    session.scripted_idle.extend(idle);
+
+    let welcome = Welcome {
+        session_id: job(0xaa),
+        server_time_ms: server_ms,
+        heartbeat_interval_s: 60,
+        limits: Limits::defaults(),
+        features: pc.machine.features.iter().map(|name| (*name).to_owned()).collect(),
+    };
+    let mut transport = SimulatedTransport::new(clock);
+    transport.push_custom_session(welcome, Box::new(session));
+    pc.machine.driver.shutdown_requested.store(false, Ordering::SeqCst);
+    let step = pc.machine.agent.step(&mut pc.machine.driver, &mut transport);
+    pc.machine.driver.shutdown_requested.store(false, Ordering::SeqCst);
+    assert!(matches!(step, LoopStep::Shutdown | LoopStep::SessionEnded { .. }), "{step:?}");
+}
+
+fn wire_job_results(pc: &Pc, byte: u8) -> Vec<JobResult> {
+    let id = job(byte);
+    let core = pc.machine.core.lock().expect("the server");
+    core.all_agent_frames
+        .iter()
+        .filter_map(|framed| match &framed.frame {
+            AgentFrame::JobResult(result) if result.job_id == id => Some(result.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn wire_job_acks(pc: &Pc, byte: u8) -> Vec<JobAck> {
+    let id = job(byte);
+    let core = pc.machine.core.lock().expect("the server");
+    core.all_agent_frames
+        .iter()
+        .filter_map(|framed| match &framed.frame {
+            AgentFrame::JobAck(ack) => {
+                let ack_id = match ack {
+                    JobAck::Accepted { job_id }
+                    | JobAck::Duplicate { job_id, .. }
+                    | JobAck::Refused { job_id, .. }
+                    | JobAck::Unauthorized { job_id, .. } => job_id,
+                };
+                if ack_id == &id { Some(ack.clone()) } else { None }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn pr_231_unspooled_result_enforces_30s_floor_across_rapid_reconnects() {
+    for (is_install, full, label) in [
+        (false, &[JOURNAL_PATH, RESULTS_SPOOL_PATH][..], "script journal+spool full"),
+        (true, &[JOURNAL_PATH, RESULTS_SPOOL_PATH][..], "install journal+spool full"),
+        (false, &[RESULTS_SPOOL_PATH][..], "script spool-only full"),
+    ] {
+        let mut pc = Pc::new(&[1]);
+        pc.machine.core.lock().expect("the server").auto_answer_start_requests = false;
+        let now = pc.machine.wall();
+        let expires_ms = now + 4 * SERVER_HOUR;
+        let frame = if is_install { pc.asks(1, &[who(1, 1)]) } else { unsigned(make_offer(job(1), now, expires_ms)) };
+        short_session(&mut pc, vec![frame], Vec::new());
+        assert_eq!(pc.machine.state(1), Some(AgentJobState::Accepted), "{label}");
+
+        for path in full {
+            pc.machine
+                .driver
+                .storage
+                .inject_fault(FaultRule::persistent(*path, WriteFault::CreateTemp(StorageError::NoSpace)));
+        }
+        pc.machine.core.lock().expect("the server").auto_ack_results = false;
+        pc.machine.driver.clock.advance_both_ms(5 * HOUR);
+
+        // Session 1 (t = t0): expires and sends unspooled `job.result` #1 without ack.
+        let t0 = pc.machine.driver.clock.now_ms();
+        short_session(&mut pc, Vec::new(), Vec::new());
+        assert_eq!(pc.machine.driver.clock.now_ms(), t0, "{label}: session 1 keeps exact monotonic time");
+        let results = wire_job_results(&pc, 1);
+        assert_eq!(results.len(), 1, "{label}: initial unspooled send");
+        assert_eq!(results[0].state, AgentJobState::Expired, "{label}");
+
+        // Session 2 (t = t0 + 10 s < 30 s): rapid unacked reconnect sends ZERO unsolicited `job.result`.
+        pc.machine.driver.clock.advance_both_ms(10_000);
+        short_session(&mut pc, Vec::new(), Vec::new());
+        assert_eq!(pc.machine.driver.clock.now_ms(), t0 + 10_000, "{label}: session 2 at exact t0 + 10 s");
+        assert_eq!(
+            wire_job_results(&pc, 1).len(),
+            1,
+            "{label}: PR-231 item 7 must suppress unsolicited unspooled resend inside 30 s across reconnects"
+        );
+
+        // Session 3 (t = t0 + 10 s): explicit PR-148 reminder still triggers an immediate resend (#2).
+        let reminder = ServerFrame::JobOffer(JobOffer::Reminder(Reminder { job_id: job(1), expires_ms, received: 0 }));
+        short_session(&mut pc, Vec::new(), vec![IdleAction::SendFrame(None, reminder)]);
+        assert_eq!(pc.machine.driver.clock.now_ms(), t0 + 10_000, "{label}: reminder at exact t0 + 10 s");
+        assert_eq!(
+            wire_job_acks(&pc, 1).last(),
+            Some(&JobAck::Duplicate { job_id: job(1), state: AgentJobState::Expired }),
+            "{label}: duplicate ack on PR-148 reminder"
+        );
+        assert_eq!(
+            wire_job_results(&pc, 1).len(),
+            2,
+            "{label}: explicit PR-148 reminder must resend immediately inside 30 s"
+        );
+
+        // Session 4 (29,999 ms after send #2): still below 30,000 ms floor -> zero unsolicited resend.
+        pc.machine.driver.clock.advance_both_ms(29_999);
+        short_session(&mut pc, Vec::new(), Vec::new());
+        assert_eq!(pc.machine.driver.clock.now_ms(), t0 + 39_999, "{label}: session 4 at exact 29,999 ms");
+        assert_eq!(wire_job_results(&pc, 1).len(), 2, "{label}: 29,999 ms is still below the 30 s floor");
+
+        // Session 5 (30,000 ms after send #2, staying open 35 s): sends once on reconnect (#3) and keeps
+        // once-per-connection for the rest of the connection.
+        pc.machine.driver.clock.advance_both_ms(1);
+        let ticks_35s: Vec<IdleAction> =
+            (0..35).map(|_| IdleAction::Recv(ScriptedRecv::Tick { advance_ms: 1_000 })).collect();
+        short_session(&mut pc, Vec::new(), ticks_35s);
+        assert_eq!(pc.machine.driver.clock.now_ms(), t0 + 75_000, "{label}: session 5 stayed open 35 s");
+        assert_eq!(
+            wire_job_results(&pc, 1).len(),
+            3,
+            "{label}: reconnect at >= 30 s sends once and does not repeat on the same connection"
+        );
+
+        // Session 6 (immediate reconnect 35 s after send #3): >= 30 s elapsed -> sends once (#4).
+        short_session(&mut pc, Vec::new(), Vec::new());
+        assert_eq!(wire_job_results(&pc, 1).len(), 4, "{label}: next reconnect >= 30 s after #3 sends once");
+
+        // Session 7 (rapid reconnect at +10 s staying open through +35 s): suppresses at connect, then sends
+        // once (#5) when monotonic time crosses 30 s mid-session.
+        pc.machine.driver.clock.advance_both_ms(10_000);
+        let ticks_25s: Vec<IdleAction> =
+            (0..25).map(|_| IdleAction::Recv(ScriptedRecv::Tick { advance_ms: 1_000 })).collect();
+        short_session(&mut pc, Vec::new(), ticks_25s);
+        assert_eq!(
+            wire_job_results(&pc, 1).len(),
+            5,
+            "{label}: session staying open across 30 s boundary sends once when floor elapses"
+        );
+
+        // Session 8 (ack + disk recovery): cleans up and never sends again.
+        pc.machine.driver.clock.advance_both_ms(30_000);
+        pc.machine.core.lock().expect("the server").auto_ack_results = true;
+        pc.machine.driver.storage.clear_faults();
+        pc.session(Vec::new());
+        assert_eq!(wire_job_results(&pc, 1).len(), 6, "{label}: final send acknowledged");
+        assert_eq!(pc.machine.agent.store().journal().active_count(), 0, "{label}: journal finalized");
+        assert_eq!(pc.machine.agent.store().spool_len(), 0, "{label}: spool empty");
+        pc.session(Vec::new());
+        assert_eq!(wire_job_results(&pc, 1).len(), 6, "{label}: no further sends after ack");
+    }
+}
+
+#[test]
+fn pr_231_unspooled_result_after_30s_and_reminder_positive_control() {
+    let mut pc = Pc::new(&[1]);
+    pc.machine.core.lock().expect("the server").auto_answer_start_requests = false;
+    let now = pc.machine.wall();
+    let expires_ms = now + 4 * SERVER_HOUR;
+    short_session(&mut pc, vec![unsigned(make_offer(job(1), now, expires_ms))], Vec::new());
+    for path in [JOURNAL_PATH, RESULTS_SPOOL_PATH] {
+        pc.machine
+            .driver
+            .storage
+            .inject_fault(FaultRule::persistent(path, WriteFault::CreateTemp(StorageError::NoSpace)));
+    }
+    pc.machine.core.lock().expect("the server").auto_ack_results = false;
+    pc.machine.driver.clock.advance_both_ms(5 * HOUR);
+
+    // Session 1: initial unspooled send.
+    short_session(&mut pc, Vec::new(), Vec::new());
+    assert_eq!(wire_job_results(&pc, 1).len(), 1);
+
+    // Session 2 after >= 30 s: sends once on the new connection and gets acknowledged.
+    pc.machine.driver.clock.advance_both_ms(30_000);
+    pc.machine.core.lock().expect("the server").auto_ack_results = true;
+    short_session(&mut pc, Vec::new(), Vec::new());
+    assert_eq!(wire_job_results(&pc, 1).len(), 2);
+
+    // PR-148 reminder after ack still resends immediately while journal remains unwritable.
+    let reminder = ServerFrame::JobOffer(JobOffer::Reminder(Reminder { job_id: job(1), expires_ms, received: 0 }));
+    short_session(&mut pc, Vec::new(), vec![IdleAction::SendFrame(None, reminder)]);
+    assert_eq!(wire_job_results(&pc, 1).len(), 3);
+
+    pc.machine.driver.storage.clear_faults();
+    pc.session(Vec::new());
+    assert_eq!(pc.machine.agent.store().journal().active_count(), 0);
+}
+
+fn encode_server_json(seq: u64, re: Option<u64>, frame: ServerFrame) -> Vec<u8> {
+    Framed { seq, re, frame }.encode(&EffectiveLimits::BUILT_IN).expect("encode server frame")
+}
+
+fn setup_spooled_multichunk_script(journal_full: bool, payload: &[u8]) -> (Pc, u64) {
+    let mut pc = Pc::new(&[]);
+    pc.machine.driver.processes.clear_plans();
+    pc.machine.driver.processes.push_plan(SimulatedProcessPlan::Run {
+        output: vec![SpooledOutputChunk { stream: Stream::Stdout, data: payload.to_vec() }],
+        exit_after_ms: Some(10),
+        exit: ProcessExit::Exited(0),
+    });
+    if journal_full {
+        let storage = pc.machine.driver.storage.clone();
+        pc.machine.driver.processes.on_spawn_once(move |_| {
+            storage.inject_fault(FaultRule::persistent(JOURNAL_PATH, WriteFault::CreateTemp(StorageError::NoSpace)));
+        });
+    }
+    pc.machine.core.lock().expect("the server").auto_ack_results = false;
+    let now = pc.machine.wall();
+    let expires_ms = now + 4 * SERVER_HOUR;
+    let offer = ownrmm_proto::job::FullOffer { output_cap_bytes: 131_072, ..make_offer(job(1), now, expires_ms) };
+    let ticks: Vec<IdleAction> = (0..5).map(|_| IdleAction::Recv(ScriptedRecv::Tick { advance_ms: 50 })).collect();
+    short_session(&mut pc, vec![unsigned(offer)], ticks);
+
+    let spooled = pc.machine.agent.store().spooled_result(&job(1)).expect("result spooled");
+    assert_eq!(spooled.result.output_kept_bytes, payload.len() as u64);
+    assert_eq!(pc.machine.state(1), Some(if journal_full { AgentJobState::Running } else { AgentJobState::Finished }),);
+    (pc, expires_ms)
+}
+
+fn run_spooled_reminder_reconnect(
+    pc: &mut Pc,
+    expires_ms: u64,
+    received: u64,
+    total_bytes: u64,
+    send_output_ack: bool,
+) -> Vec<Framed<AgentFrame>> {
+    let welcome = Welcome {
+        session_id: job(0xbb),
+        server_time_ms: pc.machine.wall(),
+        heartbeat_interval_s: 60,
+        limits: Limits::defaults(),
+        features: vec![START_GRANT_FEATURE.to_owned()],
+    };
+    let mut scripted = vec![ScriptedRecv::Text(encode_server_json(
+        1,
+        None,
+        ServerFrame::JobOffer(JobOffer::Reminder(Reminder { job_id: job(1), expires_ms, received })),
+    ))];
+    let mut seq = 2;
+    if send_output_ack {
+        scripted.push(ScriptedRecv::Text(encode_server_json(
+            seq,
+            None,
+            ServerFrame::JobOutputAck(JobOutputAck { job_id: job(1), received: total_bytes }),
+        )));
+        seq += 1;
+    }
+    scripted.push(ScriptedRecv::Text(encode_server_json(
+        seq,
+        None,
+        ServerFrame::JobResultAck(JobRef { job_id: job(1) }),
+    )));
+    scripted.push(ScriptedRecv::Closed { code: Some(1001), reason: "done".to_owned() });
+
+    let mut transport = SimulatedTransport::new(std::sync::Arc::clone(&pc.machine.driver.clock));
+    let transcript = transport.push_session(welcome, scripted);
+    let _ = pc.machine.agent.step(&mut pc.machine.driver, &mut transport);
+
+    transcript
+        .sent_frames()
+        .iter()
+        .map(|bytes| decode_agent_frame(bytes, &EffectiveLimits::BUILT_IN).expect("decode agent frame"))
+        .collect()
+}
+
+fn assert_reminder_resumes_from_mid(journal_full: bool) {
+    // 81,920 bytes = 5 * 16,384 (exceeds the 65,536-byte PR-88 output window).
+    let payload: Vec<u8> = (0..81_920u32).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let total = payload.len() as u64;
+    let mid = 32_768u64;
+    let (mut pc, expires_ms) = setup_spooled_multichunk_script(journal_full, &payload);
+
+    let sent = run_spooled_reminder_reconnect(&mut pc, expires_ms, mid, total, true);
+
+    let dup_idx = sent
+        .iter()
+        .position(|f| {
+            matches!(&f.frame, AgentFrame::JobAck(JobAck::Duplicate { job_id, state: AgentJobState::Finished }) if job_id == &job(1))
+        })
+        .expect("duplicate ack after reminder");
+    let result_idx = sent[dup_idx..]
+        .iter()
+        .position(|f| matches!(&f.frame, AgentFrame::JobResult(r) if r.job_id == job(1)))
+        .map(|off| dup_idx + off)
+        .expect("job.result sent after output ack");
+
+    let resumed: Vec<(u64, Vec<u8>)> = sent[dup_idx + 1..result_idx]
+        .iter()
+        .filter_map(|f| match &f.frame {
+            AgentFrame::JobOutput(o) if o.job_id == job(1) => Some((o.offset, o.data.0.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resumed.iter().map(|(off, bytes)| (*off, bytes.len())).collect::<Vec<_>>(),
+        vec![(32_768, 16_384), (49_152, 16_384), (65_536, 16_384)],
+        "PR-89/PR-136: reminder with received={mid} must resume contiguously from {mid} through {total}"
+    );
+    let rejoined: Vec<u8> = resumed.into_iter().flat_map(|(_, b)| b).collect();
+    assert_eq!(rejoined, payload[mid as usize..]);
+
+    let AgentFrame::JobResult(res) = &sent[result_idx].frame else {
+        panic!("expected job.result");
+    };
+    assert_eq!(res.state, AgentJobState::Finished);
+    assert_eq!(res.output_kept_bytes, total);
+    assert_eq!(res.output_sha256, Sha256Hex::of(&payload));
+
+    assert_eq!(pc.machine.agent.store().spool_len(), 0, "JobResultAck clears spool");
+    assert!(pc.machine.driver.storage.raw_file(&format!("jobs/{}/output.spool", job(1))).is_none());
+
+    if journal_full {
+        // Journal still says `Running` while disk is full, and `Ending::Journal { acked: true }` prevents resends.
+        assert_eq!(pc.machine.state(1), Some(AgentJobState::Running));
+        let before_count = wire_job_results(&pc, 1).len();
+        pc.machine.driver.clock.advance_both_ms(30_000);
+        short_session(&mut pc, Vec::new(), Vec::new());
+        assert_eq!(wire_job_results(&pc, 1).len(), before_count, "acked Ending::Journal must not resend");
+
+        // Once disk recovers, journal records the finalized acked entry cleanly.
+        pc.machine.driver.storage.clear_faults();
+        pc.machine.driver.clock.advance_both_ms(30_000);
+        pc.session(Vec::new());
+        assert_eq!(pc.machine.state(1), Some(AgentJobState::Finished));
+        assert_eq!(pc.machine.agent.store().journal().active_count(), 0);
+        assert_eq!(wire_job_results(&pc, 1).len(), before_count);
+    }
+}
+
+#[test]
+fn pr_89_pr_136_pr_231_ending_journal_reminder_resumes_spooled_output_from_received() {
+    assert_reminder_resumes_from_mid(true);
+
+    // Also verify `received >= total` (exact and clamped) advances `acked_offset` so `job.result` sends immediately
+    // without re-streaming any `job.output` after `JobAck::Duplicate`.
+    let payload: Vec<u8> = (0..40_000u32).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+    let total = payload.len() as u64;
+    for received in [total, total + 10_000] {
+        let (mut pc, expires_ms) = setup_spooled_multichunk_script(true, &payload);
+        let sent = run_spooled_reminder_reconnect(&mut pc, expires_ms, received, total, false);
+        let dup_idx = sent
+            .iter()
+            .position(|f| {
+                matches!(&f.frame, AgentFrame::JobAck(JobAck::Duplicate { job_id, state: AgentJobState::Finished }) if job_id == &job(1))
+            })
+            .expect("duplicate ack after reminder");
+        let after_dup_outputs: Vec<u64> = sent[dup_idx + 1..]
+            .iter()
+            .filter_map(|f| match &f.frame {
+                AgentFrame::JobOutput(o) if o.job_id == job(1) => Some(o.offset),
+                _ => None,
+            })
+            .collect();
+        assert!(after_dup_outputs.is_empty(), "received={received} must not re-stream output after duplicate ack");
+        assert!(
+            sent[dup_idx + 1..].iter().any(|f| matches!(&f.frame, AgentFrame::JobResult(r) if r.job_id == job(1))),
+            "received={received} must allow job.result immediately after duplicate ack"
+        );
+        assert_eq!(pc.machine.agent.store().spool_len(), 0);
+    }
+}
+
+#[test]
+fn pr_89_pr_136_finalized_journal_reminder_resumes_spooled_output_positive_control() {
+    assert_reminder_resumes_from_mid(false);
 }
