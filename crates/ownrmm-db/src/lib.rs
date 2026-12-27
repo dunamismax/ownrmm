@@ -8,8 +8,10 @@
 //! [`TenantTx`], which a [`TenantScope`] opens and which sets the tenant before anything else; the few lookups
 //! that must run before the tenant is known, or across tenants, are in [`cross_tenant`]. The platform's own rows
 //! (operators, their credentials and their sessions) are reached through [`platform`], and [`credentials`] says
-//! how each secret is made, kept and checked. No function here reads the clock or makes an identifier: the
-//! caller passes both in, so every test is deterministic.
+//! how each secret is made, kept and checked. The caller supplies identifiers and time in milliseconds
+//! so tests are deterministic. Only sweeps (MT-93) and the retention cutoff for stored output reads
+//! use the database clock. [`TenantTx::job_output`] uses PostgreSQL transaction start for that cutoff
+//! (MT-111, Q-249).
 
 mod alerts;
 mod audit;

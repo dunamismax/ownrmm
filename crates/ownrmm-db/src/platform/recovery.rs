@@ -119,7 +119,7 @@ impl PlatformTx {
 /// request"), and then the operator's row, which orders it among that operator's own changes: the server's
 /// turns are another process's. `clock` is the caller's wall clock, in milliseconds. It is read once, after
 /// both locks, and that reading dates the token, the ended sessions and the entry, however long the
-/// recovery waited for the rows (MT-95): this crate reads no clock of its own.
+/// recovery waited for the rows (MT-95).
 ///
 /// # Errors
 ///

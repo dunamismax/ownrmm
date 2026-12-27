@@ -299,6 +299,150 @@ pub(super) async fn finish_with_output(world: &World, cookie: &str, seed: u8, ma
 }
 
 #[test]
+fn mt_111_output_retention_http_and_stream_omit_expired_bytes_before_cleanup() {
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(p14f_bounds()).await else { return };
+        let now = u64::try_from(world.database.clock_ms().await).expect("database time");
+        world.wall().set_ms(now - 3 * 86_400_000);
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        step_up(&world, &admin, &cookie).await;
+        let marker = "retention-read";
+        let (tenant, job) = finish_with_output(&world, &cookie, 0x71, marker).await;
+        let path = format!("/api/v1/tenants/{tenant}/jobs/{job}/output");
+        let read = || world.call("GET", &path, Some(&cookie), None);
+        let before = read().await;
+        assert_eq!(before.status, 200);
+        let page: JobOutputPage = serde_json::from_slice(&before.body).expect("retained page");
+        assert_eq!(page.items.len(), 1);
+        assert!(decode_piece(&page.items[0].data_b64) == marker.as_bytes());
+
+        // A locked chunk cannot be purged. Neither reader can rely on cleanup having run.
+        let hold = world.database.hold_rows("SELECT id FROM app.job_output FOR UPDATE").await;
+        world.database.set_output_retention_days(&tenant, 1).await;
+        let expired = read().await;
+        assert_eq!(expired.status, 200);
+        let page: JobOutputPage = serde_json::from_slice(&expired.body).expect("expired page");
+        let mut ws = TestWsClient::connect_operator(
+            world.server.running.operator,
+            CLIENT,
+            &stream_path(&tenant, &job, ""),
+            &cookie,
+        )
+        .await;
+        let first = recv_stream_frame(&mut ws).await;
+        assert!(world.database.jobs_and_output_contain_substring(marker).await);
+        hold.give_back().await;
+        assert_eq!((page.items.len(), matches!(first, JobOutputStreamFrame::Piece(_))), (0, false));
+        assert_eq!(page.next_offset, None);
+        let JobOutputStreamFrame::End(end) = first else { panic!("expected final metadata") };
+        assert_eq!(end.job_id, job);
+        assert_eq!(end.state, JobState::Finished);
+        assert_eq!(end.output_kept_bytes, marker.len() as u64);
+        assert_eq!(end.output_sha256, Some(hex_encode(&sha256(marker.as_bytes()))));
+        assert!(!end.output_mismatch);
+        ws.expect_close(stream_close::NORMAL).await;
+        world.stop().await;
+    });
+}
+
+#[test]
+fn mt_111_mt_112_expired_prefix_keeps_offsets_on_http_replay_and_lagged_catchup() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { job_output_page: 1, operator_stream_queue: 1, ..p14f_bounds() };
+        let Some(world) = World::start(bounds).await else { return };
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        step_up(&world, &admin, &cookie).await;
+        let tenant = world.tenant(&cookie, "Mixed").await;
+        let (device, key) = enroll_device(&world, &cookie, &tenant, "HQ", 0x72).await;
+        let now = world.now_ms();
+        let mut agent =
+            connect_and_hello(world.server.running.agent, &device, &key, now, new_id().expect("journal")).await;
+        let job = create_ad_hoc_job_capped(&world, &cookie, &tenant, &device, "echo test", 1024).await;
+        let mut seq = start_job_on_agent(&world.server, &cookie, &tenant, &mut agent, &job, now, 2).await;
+
+        // Pause a subscriber at offset zero. Its one-piece queue will overflow during the two fresh writes.
+        let hook = StreamHook {
+            point: StreamHookPoint::AfterCaughtUp,
+            entered: Arc::new(Notify::new()),
+            proceed: Arc::new(Notify::new()),
+        };
+        *world.state().0.stream_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook.clone());
+        let path = stream_path(&tenant, &job, "");
+        let addr = world.server.running.operator;
+        let mut lagged = TestWsClient::connect_operator(addr, CLIENT, &path, &cookie).await;
+        tokio::time::timeout(Duration::from_secs(10), hook.entered.notified()).await.expect("caught up");
+        *world.state().0.stream_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        assert!(matches!(recv_stream_frame(&mut lagged).await, JobOutputStreamFrame::CaughtUp { next_offset: 0, .. }));
+
+        // Use the DB entry point for a historical receipt without advancing the session clock.
+        let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("lookup").expect("scope");
+        let mut tx = scope.begin(&world.db).await.expect("tx");
+        tx.lock_tenant(Hold::Shared).await.expect("lock");
+        let prefix =
+            JobOutput { job_id: job.clone(), offset: 0, stream: Stream::Stdout, data: Bytes(b"expired".to_vec()) };
+        let aged = u64::try_from(world.database.clock_ms().await).expect("database time") - 3 * 86_400_000;
+        let stored = tx.append_job_output(&device, &new_id().expect("chunk"), &prefix, aged).await.expect("append");
+        assert!(matches!(stored, ownrmm_db::JobOutputOutcome::Stored { received: 7, .. }));
+        tx.commit().await.expect("commit");
+        let hold = world.database.hold_rows("SELECT id FROM app.job_output FOR UPDATE").await;
+        world.database.set_output_retention_days(&tenant, 1).await;
+        assert_eq!(send_chunk_and_wait_ack(&mut agent, &mut seq, &job, 7, Stream::Stderr, b"fresh").await, 12);
+        assert_eq!(send_chunk_and_wait_ack(&mut agent, &mut seq, &job, 12, Stream::Stdout, b"tail").await, 16);
+        let hash = sha256(b"expiredfreshtail");
+        send_result_and_wait_ack(
+            &mut agent,
+            &mut seq,
+            &job,
+            now,
+            world.now_ms(),
+            Some(0),
+            AgentJobState::Finished,
+            16,
+            16,
+            hash,
+        )
+        .await;
+
+        let mut expected = Vec::new();
+        for (from, offset, data, next) in [(0, 7, &b"fresh"[..], 12), (12, 12, &b"tail"[..], 16)] {
+            let url = format!("/api/v1/tenants/{tenant}/jobs/{job}/output?from_offset={from}");
+            let reply = world.call("GET", &url, Some(&cookie), None).await;
+            assert_eq!(reply.status, 200);
+            let mut page: JobOutputPage = serde_json::from_slice(&reply.body).expect("page");
+            assert_eq!(page.next_offset, Some(next));
+            assert_eq!(page.items.len(), 1);
+            let piece = page.items.pop().expect("one piece");
+            assert_eq!(piece.offset_bytes, offset);
+            assert!(decode_piece(&piece.data_b64) == data);
+            expected.push(piece);
+        }
+        hook.proceed.notify_one();
+        assert!(matches!(recv_stream_frame(&mut lagged).await, JobOutputStreamFrame::Lagged { next_offset: 0 }));
+        let replay = TestWsClient::connect_operator(addr, CLIENT, &path, &cookie).await;
+        for mut ws in [lagged, replay] {
+            for piece in &expected {
+                let JobOutputStreamFrame::Piece(got) = recv_stream_frame(&mut ws).await else {
+                    panic!("expected piece")
+                };
+                assert_eq!(&got, piece);
+            }
+            let JobOutputStreamFrame::End(end) = recv_stream_frame(&mut ws).await else { panic!("expected end") };
+            assert_eq!(end.state, JobState::Finished);
+            assert_eq!(end.output_kept_bytes, 16);
+            assert_eq!(end.output_sha256, Some(hex_encode(&hash)));
+            assert!(!end.output_mismatch);
+            ws.expect_close(stream_close::NORMAL).await;
+        }
+        assert!(world.database.jobs_and_output_contain_substring("expired").await);
+        hold.give_back().await;
+        drop(agent);
+        world.stop().await;
+    });
+}
+
+#[test]
 fn mt_111_pr_129_late_result_hashes_the_bytes_still_in_storage() {
     ownrmm_db::testing::run(async {
         let bounds = Bounds { metric_rollup_interval: Duration::from_millis(100), ..p14f_bounds() };

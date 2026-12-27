@@ -3653,7 +3653,8 @@ impl TenantTx {
     ///
     /// Works in both read-write and read-only (`begin_read`, archived tenant) transactions. Returns an empty
     /// vector when the job has no stored output, belongs to another tenant, or its output has expired past
-    /// retention (Q-11, MT-111).
+    /// retention. A missing settings row also yields no chunks. PostgreSQL's transaction time sets the
+    /// cutoff before pagination (Q-11, Q-249, MT-111).
     ///
     /// # Errors
     ///
@@ -3670,6 +3671,10 @@ impl TenantTx {
                       (extract(epoch FROM received_at) * 1000)::bigint AS "received_ms!"
                FROM app.job_output
                WHERE tenant_id = $1 AND job_id = $2 AND offset_bytes >= $3
+                 AND received_at > (
+                     SELECT now() - make_interval(hours => output_retention_days * 24)
+                     FROM app.tenant_settings WHERE tenant_id = $1
+                 )
                ORDER BY offset_bytes ASC
                LIMIT $4"#,
             self.tenant,

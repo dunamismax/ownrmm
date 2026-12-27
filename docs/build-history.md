@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.6d`, Q-251)
+
+**2026-12-26 · Tracks A and P · Omit ambiguous service paths from inventory (`P1.6d`, IN-12, Q-251).**
+
+- Both sources of service inventory keep the service and its other fields. The separate RustDesk program lookup keeps its existing behavior.
+- The agent checks relative paths even in attached option values. It also omits a directory left after shortening a path to 512 bytes and trimming it.
+- Evidence: At `28a3959` an option value ending in `.exe` changed the reported path. After the correction, twelve portable tests passed, including preservation of the service record without the ambiguous path.
+- Remaining: Verify on Windows CI and in the Windows 10, Windows 11 and Server 2019 or later labs. No deployment. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (Q-249 to Q-251)
 
 **2026-12-26 · Tracks A, D and S · Record the owner’s decisions on output reads and service inventory (Q-249 to Q-251).**

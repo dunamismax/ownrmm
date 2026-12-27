@@ -215,6 +215,74 @@ async fn insert_output_chunk(admin: &mut sqlx::postgres::PgConnection, chunk: &S
 }
 
 #[test]
+fn mt_111_output_retention_filters_at_exact_expiry_before_pagination_without_a_sweep() {
+    run(async {
+        let Some(database) = TestDatabase::create().await else { return };
+        let mut admin = database.connect_as_superuser(true).await;
+        seed_platform(&mut admin).await;
+        let db = database.connect(2).await;
+        let (tenant, _, device, scope) = create_clean_tenant_with_device(&db, 1, "Short").await;
+        database.set_output_retention_days(&tenant, 2).await;
+        let job = new_id(1010);
+        insert_finished_job(&mut admin, &tenant, &device, &job, b"oldnew").await;
+
+        // Inserts and reads share PostgreSQL's now(). Both rows fit in the current or preceding month.
+        let mut tx = scope.begin(&db).await.expect("tenant transaction");
+        tx.lock_tenant(Hold::Shared).await.expect("tenant lock");
+        for (offset, data, received_at_expr) in [
+            (0, b"old", "now() - interval '48 hours'"),
+            (3, b"new", "now() - interval '48 hours' + interval '1 microsecond'"),
+        ] {
+            insert_output_chunk(
+                &mut tx.tx,
+                &SeedChunk {
+                    id: if offset == 0 { new_id(1011) } else { new_id(1012) },
+                    tenant: &tenant,
+                    job: &job,
+                    offset_bytes: offset,
+                    stream: "stdout",
+                    data,
+                    received_at_expr,
+                },
+            )
+            .await;
+        }
+        assert_eq!(count(&mut tx.tx, "SELECT count(*) FROM app.job_output").await, 2);
+        let retained = tx.job_output(&job, 3, 1).await.expect("one microsecond inside retention");
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].id, new_id(1012));
+        assert_eq!(tx.job_output(&job, 0, 1).await.expect("first page"), retained);
+        assert_eq!(tx.job_output(&job, 0, 10).await.expect("all visible output"), retained);
+        assert_eq!(count(&mut tx.tx, "SELECT count(*) FROM app.job_output").await, 2);
+        drop(tx);
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_111_output_retention_requires_settings_in_the_read_snapshot() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = database.connect(2).await;
+        let scope = TenantScope::for_device(&db, &id(&fixture_id(1, 6))).await.expect("lookup").expect("tenant");
+        let job = id(&fixture_id(1, 0x0b));
+        let mut before = scope.begin_read(&db).await.expect("original snapshot");
+        let visible = before.job_output(&job, 0, 1).await.expect("fresh");
+        assert_eq!(visible.len(), 1);
+        must(&mut admin, &format!("DELETE FROM app.tenant_settings WHERE tenant_id = '{}'", scope.tenant())).await;
+        let mut after = scope.begin_read(&db).await.expect("new snapshot");
+        assert_eq!(after.job_output(&job, 0, 1).await.expect("no settings"), []);
+        assert_eq!(before.job_output(&job, 0, 1).await.expect("same snapshot"), visible);
+        assert_eq!(count(&mut after.tx, "SELECT count(*) FROM app.job_output").await, 1);
+        drop(before);
+        drop(after);
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
 fn mt_84_job_output_partitions_roll_respecting_max_tenant_retention() {
     run(async {
         let Some((database, mut admin)) = two_tenants().await else { return };
@@ -580,6 +648,27 @@ fn mt_97_mt_111_purge_active_and_archived_tenants_preserves_hashes_and_audit_cha
 
         let boundary_count = format!("SELECT count(*) FROM app.{boundary_partition}");
         assert_eq!(count(&mut admin, &boundary_count).await, expected_before, "{boundary_partition} before purge");
+
+        // MT-111, Q-249: check the stored pages while every expired chunk is still present.
+        let mut active = scope_a.begin_read(&db).await.expect("active read");
+        let first = active.job_output(&job_a_boundary, 0, 1).await.expect("first visible chunk");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].offset_bytes, 19);
+        assert_eq!(active.job_output(&job_a_60d, 0, 1).await.expect("default retention").len(), 1);
+        assert_eq!(active.job_output(&job_b_recent, 0, 1).await.expect("foreign job"), []);
+        drop(active);
+        let archived =
+            TenantScope::for_operator(&db, &id(ADMIN), &tenant_b).await.expect("archived scope").expect("super_admin");
+        assert!(archived.is_read_only());
+        let mut archived = archived.begin_read(&db).await.expect("archived read");
+        let first = archived.job_output(&job_b_boundary, 0, 1).await.expect("archived page");
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].offset_bytes, 19);
+        drop(archived);
+        let mut short = scope_c.begin_read(&db).await.expect("short read");
+        assert_eq!(short.job_output(&job_c_60d, 0, 1).await.expect("expired"), []);
+        assert_eq!(short.job_output(&job_c_recent, 0, 1).await.expect("recent").len(), 1);
+        drop(short);
 
         // Snapshot audit chains BEFORE purge.
         let reports_before =
@@ -1231,51 +1320,87 @@ fn mt_84_mt_111_job_output_plans_and_constraints_hold() {
         )
         .await;
 
-        // 1. Web-role read plan (TenantTx::job_output): index scans on job_output_tenant_job_offset, no Seq Scan, no Sort.
+        // 1. Web-role read plan (TenantTx::job_output): each populated month uses the offset
+        // index. PostgreSQL can sort the matching chunks after appending the indexed results.
+        let next_month = text(
+            &mut admin,
+            "SELECT 'job_output_' || to_char(now() AT TIME ZONE 'UTC' + interval '1 month', 'YYYYMM')",
+        )
+        .await;
         let mut web_conn = web(&database).await;
-        let mut tx = web_conn.begin().await.expect("tx");
-        sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
-            .bind(&tenant_1)
-            .execute(&mut *tx)
+        for days in [90, 180] {
+            if days == 180 {
+                database.set_output_retention_days(&id(&tenant_1), days).await;
+            }
+            let mut tx = web_conn.begin().await.expect("tx");
+            sqlx::query("SELECT set_config('app.tenant_id', $1, true)")
+                .bind(&tenant_1)
+                .execute(&mut *tx)
+                .await
+                .expect("set");
+            let read_plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
+                 SELECT id, offset_bytes, stream, data, (extract(epoch FROM received_at) * 1000)::bigint
+                 FROM app.job_output
+                 WHERE tenant_id = '{tenant_1}'
+                   AND job_id = '00000001-0001-4000-b000-0000000000fa'
+                   AND offset_bytes >= 0
+                   AND received_at > (
+                       SELECT now() - make_interval(hours => output_retention_days * 24)
+                       FROM app.tenant_settings WHERE tenant_id = '{tenant_1}'
+                   )
+                 ORDER BY offset_bytes ASC
+                 LIMIT 1000"
+            )))
+            .fetch_all(&mut *tx)
             .await
-            .expect("set");
-        let read_plan: Vec<String> = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF)
-             SELECT id, offset_bytes, stream, data, (extract(epoch FROM received_at) * 1000)::bigint
-             FROM app.job_output
-             WHERE tenant_id = '{tenant_1}'
-               AND job_id = '00000001-0001-4000-b000-0000000000fa'
-               AND offset_bytes >= 0
-             ORDER BY offset_bytes ASC
-             LIMIT 1000"
-        )))
-        .fetch_all(&mut *tx)
-        .await
-        .expect("read plan")
-        .into_iter()
-        .map(|r| r.get::<String, _>(0))
-        .collect();
-        tx.rollback().await.expect("rb");
-        let read_plan = read_plan.join("\n");
-        // Every populated partition uses its (tenant_id, job_id, offset_bytes) index; only the empty
-        // pre-created next-month partition (0 pages, 0 buffers) may use a 0-cost Seq Scan.
-        assert_eq!(
-            read_plan.matches("Index Scan using job_output_").count(),
-            4,
-            "all 4 populated partitions must use the tenant_job_offset index:\n{read_plan}"
-        );
-        assert!(
-            read_plan.contains("tenant_id_job_id_offset_bytes_idx"),
-            "expected tenant_job_offset index:\n{read_plan}"
-        );
-        assert!(
-            !read_plan.contains("Seq Scan on job_output_20") || read_plan.matches("Seq Scan").count() == 1,
-            "only the empty next-month partition may Seq Scan:\n{read_plan}"
-        );
-        assert!(
-            !read_plan.contains(&format!("Seq Scan on {p_3m}")),
-            "populated partition {p_3m} Seq Scanned:\n{read_plan}"
-        );
+            .expect("read plan")
+            .into_iter()
+            .map(|r| r.get::<String, _>(0))
+            .collect();
+            tx.rollback().await.expect("rb");
+            let read_plan = read_plan.join("\n");
+            println!("MT-111 read {days} days:\n{read_plan}");
+            for line in read_plan.lines().filter(|line| line.contains("Seq Scan on job_output_")) {
+                assert!(line.contains(&next_month), "populated partition scanned:\n{read_plan}");
+            }
+            assert!(read_plan.contains("tenant_settings"), "expected settings lookup:\n{read_plan}");
+            // At 90 days the oldest populated month may be entirely outside the window.
+            // At 180 days every populated month must be visited.
+            let scans = read_plan
+                .lines()
+                .filter(|line| {
+                    line.contains("Index Scan using job_output_")
+                        && line.contains("tenant_id_job_id_offset_bytes_idx")
+                        && !line.contains("never executed")
+                })
+                .count();
+            if days == 90 {
+                assert!((3..=4).contains(&scans), "expected indexes on eligible months:\n{read_plan}");
+            } else {
+                assert_eq!(scans, 4, "all four indexes must be visited:\n{read_plan}");
+                // Every populated partition uses its (tenant_id, job_id, offset_bytes) index; only the empty
+                // pre-created next-month partition (0 pages, 0 buffers) may use a 0-cost Seq Scan.
+                assert_eq!(
+                    read_plan.matches("Index Scan using job_output_").count(),
+                    4,
+                    "all 4 populated partitions must use the tenant_job_offset index:\n{read_plan}"
+                );
+            }
+            assert!(
+                read_plan.contains("tenant_id_job_id_offset_bytes_idx"),
+                "expected tenant_job_offset index:\n{read_plan}"
+            );
+            assert!(
+                !read_plan.contains("Seq Scan on job_output_20") || read_plan.matches("Seq Scan").count() == 1,
+                "only the empty next-month partition may Seq Scan:\n{read_plan}"
+            );
+            assert!(
+                !read_plan.contains(&format!("Seq Scan on {p_3m}")),
+                "populated partition {p_3m} Seq Scanned:\n{read_plan}"
+            );
+        }
+        database.set_output_retention_days(&id(&tenant_1), 90).await;
 
         // 2. Full purge DELETE plan (MT-111): both the MATERIALIZED CTE and the outer DELETE target prune all
         //    4 newer partitions and touch ONLY the oldest partition's primary key (rolled back so rows stay).
@@ -1325,7 +1450,7 @@ fn mt_84_mt_111_job_output_plans_and_constraints_hold() {
             1,
             "only the oldest partition {p_3m} may be targeted by DELETE:\n{purge_plan}"
         );
-        println!("--- job_output read plan\n{read_plan}\n--- job_output purge plan\n{purge_plan}");
+        println!("--- job_output purge plan\n{purge_plan}");
 
         // 3. CHECK constraints refuse invalid output chunks (offset + length > 262,144; empty data; bad stream).
         let over_cap = exec(

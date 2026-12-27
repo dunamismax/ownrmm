@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, offset_bytes, stream, data,\n                      (extract(epoch FROM received_at) * 1000)::bigint AS \"received_ms!\"\n               FROM app.job_output\n               WHERE tenant_id = $1 AND job_id = $2 AND offset_bytes >= $3\n               ORDER BY offset_bytes ASC\n               LIMIT $4",
+  "query": "SELECT id, offset_bytes, stream, data,\n                      (extract(epoch FROM received_at) * 1000)::bigint AS \"received_ms!\"\n               FROM app.job_output\n               WHERE tenant_id = $1 AND job_id = $2 AND offset_bytes >= $3\n                 AND received_at > (\n                     SELECT now() - make_interval(hours => output_retention_days * 24)\n                     FROM app.tenant_settings WHERE tenant_id = $1\n                 )\n               ORDER BY offset_bytes ASC\n               LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -70,5 +70,5 @@
       null
     ]
   },
-  "hash": "de9e903808aac8c9a9d50363976b6ff86b6928114dff4fb9717c05bf7517e6db"
+  "hash": "3f6847ad583b4daa10dd239432717f7c4bdd1fe5d02a2eabdaabf36bfe6bd6fa"
 }
