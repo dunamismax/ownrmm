@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.6f`, `P2.6c`, Q-253)
+
+**2026-12-26 · Tracks D and S · Record the decision on service alerts and automation (`P1.6f`, `P2.6c`, Q-253).**
+
+- Q-253 allows only the additional rule records that MT-152 requires when a fresh daily report with unchanged generation and hash opens or reopens a service alert.
+- Evidence: In a local check at `e05dd36` with three added cases, three of five tests passed. The second unchanged daily observation neither opened the alert in the stopped case nor cleared it in the running case.
+- Remaining: Reconcile the inventory rules and verify both repairs, including rollback if recording fails. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.4b`, Q-249)
 
 **2026-12-26 · Tracks D, S and P · Hide expired script output on reads (`P1.4b`, Q-249).**
