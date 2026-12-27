@@ -303,17 +303,33 @@ pub fn rewrite_hklm_multi_sz(
     if rc == ERROR_SUCCESS { Ok(()) } else { Err(RegReadError::Win32(rc)) }
 }
 
-fn enum_raw_hkey_subkeys(raw: HKEY, max_keys: usize) -> Result<Vec<String>, RegReadError> {
-    let mut out = Vec::new();
+/// Bounded direct subkey enumeration result (`IN-3`, `F120`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumeratedSubkeys {
+    /// Direct subkey names read, at most `max_keys`.
+    pub names: Vec<String>,
+    /// `true` when at least one additional subkey existed beyond `max_keys` or `RegEnumKeyExW`
+    /// returned `ERROR_MORE_DATA` for a subkey name that did not fit the buffer.
+    pub truncated: bool,
+}
+
+fn enum_raw_hkey_subkeys_checked(raw: HKEY, max_keys: usize) -> Result<EnumeratedSubkeys, RegReadError> {
+    let mut names = Vec::new();
+    let mut truncated = false;
     // Registry key names are at most 255 UTF-16 code units + NUL (Microsoft Registry Element Size Limits).
     let mut name_buf = [0u16; 260];
-    for idx in 0..max_keys {
+    // Probe `idx == max_keys` so hitting the exact cap vs cap + 1 is distinguished without silent drops (`F120`).
+    for idx in 0..=max_keys {
+        let Ok(win_idx) = u32::try_from(idx) else {
+            truncated = true;
+            break;
+        };
         let mut name_len = u32::try_from(name_buf.len()).unwrap_or(260);
         // SAFETY: `raw` is a valid predefined or opened registry key; `name_buf` holds `name_len` UTF-16 units.
         let rc = unsafe {
             RegEnumKeyExW(
                 raw,
-                u32::try_from(idx).unwrap_or(u32::MAX),
+                win_idx,
                 name_buf.as_mut_ptr(),
                 &mut name_len,
                 ptr::null(),
@@ -324,26 +340,37 @@ fn enum_raw_hkey_subkeys(raw: HKEY, max_keys: usize) -> Result<Vec<String>, RegR
         };
         match rc {
             ERROR_SUCCESS => {
+                if idx == max_keys {
+                    truncated = true;
+                    break;
+                }
                 let len = (name_len as usize).min(name_buf.len());
-                out.push(String::from_utf16_lossy(&name_buf[..len]));
+                names.push(String::from_utf16_lossy(&name_buf[..len]));
             }
             ERROR_NO_MORE_ITEMS => break,
-            ERROR_MORE_DATA => continue,
+            ERROR_MORE_DATA => {
+                truncated = true;
+                if idx == max_keys {
+                    break;
+                }
+            }
             ERROR_ACCESS_DENIED => return Err(RegReadError::AccessDenied),
             other => return Err(RegReadError::Win32(other)),
         }
     }
-    Ok(out)
+    Ok(EnumeratedSubkeys { names, truncated })
 }
 
-/// Enumerates direct subkey names under an already-opened [`OwnedHkey`], bounded to at most `max_keys`.
-pub fn enum_key_subkeys(hkey: &OwnedHkey, max_keys: usize) -> Result<Vec<String>, RegReadError> {
-    enum_raw_hkey_subkeys(hkey.raw(), max_keys)
+/// Enumerates direct subkey names under an already-opened [`OwnedHkey`], bounded to at most `max_keys` and
+/// reporting whether enumeration was truncated (`IN-3`, `F120`).
+pub fn enum_key_subkeys_checked(hkey: &OwnedHkey, max_keys: usize) -> Result<EnumeratedSubkeys, RegReadError> {
+    enum_raw_hkey_subkeys_checked(hkey.raw(), max_keys)
 }
 
-/// Enumerates direct top-level subkey names under `HKEY_USERS` (loaded user hives), bounded to `max_keys`.
-pub fn enum_hku_subkeys(max_keys: usize) -> Result<Vec<String>, RegReadError> {
-    enum_raw_hkey_subkeys(HKEY_USERS, max_keys)
+/// Enumerates direct top-level subkey names under `HKEY_USERS` (loaded user hives), bounded to at most
+/// `max_keys` and reporting whether enumeration was truncated (`IN-3`, `F120`).
+pub fn enum_hku_subkeys_checked(max_keys: usize) -> Result<EnumeratedSubkeys, RegReadError> {
+    enum_raw_hkey_subkeys_checked(HKEY_USERS, max_keys)
 }
 
 /// Checks whether a named registry value (of any type) exists directly under an already-opened [`OwnedHkey`].
@@ -455,12 +482,20 @@ pub fn enum_hklm_string_values(subkey: &str, max_values: usize) -> Result<Option
 }
 
 /// Enumerates direct subkey names under an `HKLM` subkey (`KEY_READ | KEY_WOW64_64KEY`), bounded to at
+/// most `max_keys` entries and reporting whether enumeration was truncated (`IN-3`, `F120`).
+///
+/// Returns `Ok(None)` when the key does not exist and `Err(RegReadError::AccessDenied)` when denied.
+pub fn enum_hklm_subkeys_checked(subkey: &str, max_keys: usize) -> Result<Option<EnumeratedSubkeys>, RegReadError> {
+    let Some(hkey) = open_hklm_readonly(subkey)? else {
+        return Ok(None);
+    };
+    enum_key_subkeys_checked(&hkey, max_keys).map(Some)
+}
+
+/// Enumerates direct subkey names under an `HKLM` subkey (`KEY_READ | KEY_WOW64_64KEY`), bounded to at
 /// most `max_keys` entries.
 ///
 /// Returns `Ok(None)` when the key does not exist and `Err(RegReadError::AccessDenied)` when denied.
 pub fn enum_hklm_subkeys(subkey: &str, max_keys: usize) -> Result<Option<Vec<String>>, RegReadError> {
-    let Some(hkey) = open_hklm_readonly(subkey)? else {
-        return Ok(None);
-    };
-    enum_key_subkeys(&hkey, max_keys).map(Some)
+    enum_hklm_subkeys_checked(subkey, max_keys).map(|opt| opt.map(|res| res.names))
 }

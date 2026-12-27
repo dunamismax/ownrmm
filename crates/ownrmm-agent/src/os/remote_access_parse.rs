@@ -7,6 +7,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,9 @@ use ownrmm_proto::remote_access::{
     ObservedProcesses, ObservedRustDeskState, RUSTDESK_TOML_MAX_BYTES, RustDeskConfigSource, RustDeskObservationStatus,
     merge_rustdesk_observations, parse_rustdesk_toml,
 };
+
+use super::inventory_net_accounts_parse::is_user_profile_sid;
+use super::inventory_software_services_parse::{ProfileImagePathRead, expand_and_validate_profile_dir};
 
 /// Standard relative path segments under a Windows service/system/user profile directory to RustDesk's
 /// `RustDesk2.toml` configuration file (`docs/spec/remote-access-catalog.md` §4, `PR-190`).
@@ -100,6 +104,81 @@ where
     merge_rustdesk_observations(&observations)
 }
 
+/// Result of enumerating `ProfileList` for RustDesk user-profile discovery (`PR-190.5`, `F119`, `F120`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProfileListEnum {
+    /// Key existed and returned direct subkey names; `truncated` is true if more subkeys existed beyond the
+    /// cap or `ERROR_MORE_DATA` occurred.
+    Enumerated { sids: Vec<String>, truncated: bool },
+    /// `ProfileList` key did not exist.
+    NotFound,
+    /// `ProfileList` key access denied.
+    AccessDenied,
+    /// Non-denial OS/registry error enumerating `ProfileList`.
+    Unavailable,
+}
+
+/// Filters `ProfileList` subkeys to user profile SIDs, expands and validates each `ProfileImagePath`,
+/// deduplicates case-insensitively against `seen_paths_lower`, and appends fail-closed
+/// `Unreadable`/`Unavailable` extra observations whenever enumeration was truncated, denied, failed, or any
+/// user profile had a missing/wrong-type/invalid `ProfileImagePath` (`PR-190.5`, `F119`, `F120`).
+pub fn collect_rustdesk_profile_candidates<R, E>(
+    profile_list: ProfileListEnum,
+    seen_paths_lower: &mut BTreeSet<String>,
+    candidates: &mut Vec<(RustDeskConfigSource, PathBuf)>,
+    extra_observations: &mut Vec<ObservedRustDeskState>,
+    mut read_profile_path: R,
+    lookup_env: E,
+) where
+    R: FnMut(&str) -> ProfileImagePathRead,
+    E: Fn(&str) -> Option<String>,
+{
+    match profile_list {
+        ProfileListEnum::Enumerated { sids, truncated } => {
+            if truncated || sids.len() > MAX_RUSTDESK_USER_PROFILES {
+                extra_observations.push(ObservedRustDeskState::unavailable());
+            }
+            for sid in sids.into_iter().take(MAX_RUSTDESK_USER_PROFILES) {
+                if !is_user_profile_sid(&sid) {
+                    continue;
+                }
+                match read_profile_path(&sid) {
+                    ProfileImagePathRead::Present(raw_path) => {
+                        if let Some(expanded_dir) = expand_and_validate_profile_dir(&raw_path, &lookup_env) {
+                            let key_lower = expanded_dir.to_ascii_lowercase();
+                            if seen_paths_lower.insert(key_lower) {
+                                candidates.push((RustDeskConfigSource::UserProfile, PathBuf::from(expanded_dir)));
+                            }
+                        } else {
+                            extra_observations.push(interpret_rustdesk_file(
+                                RustDeskConfigSource::UserProfile,
+                                RustDeskFileRead::Unreadable,
+                            ));
+                        }
+                    }
+                    ProfileImagePathRead::MissingOrWrongType | ProfileImagePathRead::AccessDenied => {
+                        extra_observations.push(interpret_rustdesk_file(
+                            RustDeskConfigSource::UserProfile,
+                            RustDeskFileRead::Unreadable,
+                        ));
+                    }
+                    ProfileImagePathRead::Unreadable => {
+                        extra_observations.push(ObservedRustDeskState::unavailable());
+                    }
+                }
+            }
+        }
+        ProfileListEnum::NotFound => {}
+        ProfileListEnum::AccessDenied => {
+            extra_observations
+                .push(interpret_rustdesk_file(RustDeskConfigSource::UserProfile, RustDeskFileRead::Unreadable));
+        }
+        ProfileListEnum::Unavailable => {
+            extra_observations.push(ObservedRustDeskState::unavailable());
+        }
+    }
+}
+
 /// Normalizes, deduplicates, sorts, and bounds raw process executable names collected by an OS backend
 /// (`PR-188`, `AL-43.1`).
 #[must_use]
@@ -127,9 +206,11 @@ mod tests {
     };
 
     use super::{
-        RUSTDESK_CONFIG_DIR_SEGMENTS, RUSTDESK_CONFIG_FILE_NAME, RustDeskFileRead, collect_rustdesk_from_candidates,
+        MAX_RUSTDESK_USER_PROFILES, ProfileListEnum, RUSTDESK_CONFIG_DIR_SEGMENTS, RUSTDESK_CONFIG_FILE_NAME,
+        RustDeskFileRead, collect_rustdesk_from_candidates, collect_rustdesk_profile_candidates,
         interpret_rustdesk_file, normalize_os_running_processes,
     };
+    use crate::os::inventory_software_services_parse::ProfileImagePathRead;
     use crate::os::rustdesk_service::{RustDeskService, with_service};
 
     const VALID_TOML_A: &str = "\
@@ -408,5 +489,118 @@ password = 'SECRET-other'
         assert_eq!(obs.executables.len(), MAX_RUNNING_PROCESS_EXECUTABLES);
         assert!(obs.executables.iter().any(|e| e == "anydesk.exe"));
         assert!(obs.validate().is_ok());
+    }
+
+    #[test]
+    fn f119_f120_pr_190_profile_list_cap_filtered_entries_and_missing_path_fail_closed() {
+        let env_lookup = |name: &str| match name.to_ascii_lowercase().as_str() {
+            "systemdrive" => Some("C:".to_owned()),
+            _ => None,
+        };
+        let local_root = PathBuf::from(r"C:\Windows\ServiceProfiles\LocalService");
+        let user_root = PathBuf::from(r"C:\Users\alice");
+
+        let read_mock = |path: &Path| {
+            if path == local_root.as_path() || path == user_root.as_path() {
+                RustDeskFileRead::Bytes(VALID_TOML_A.as_bytes().to_vec())
+            } else {
+                RustDeskFileRead::NotFound
+            }
+        };
+
+        // 1. Clean consistent control at EXACT cap (`256` entries: 254 filtered system/.bak + 1 real user + 1 duplicate).
+        let mut exact_sids: Vec<String> =
+            (0..(MAX_RUSTDESK_USER_PROFILES - 2)).map(|i| format!("S-1-5-21-1-2-3-{i}.bak")).collect();
+        exact_sids.push("S-1-5-18".to_owned());
+        exact_sids.push("S-1-5-21-1-2-3-1001".to_owned());
+        assert_eq!(exact_sids.len(), MAX_RUSTDESK_USER_PROFILES);
+
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(local_root.to_string_lossy().to_ascii_lowercase());
+        let mut candidates = vec![(RustDeskConfigSource::LocalService, local_root.clone())];
+        let mut extra = Vec::new();
+        collect_rustdesk_profile_candidates(
+            ProfileListEnum::Enumerated { sids: exact_sids.clone(), truncated: false },
+            &mut seen,
+            &mut candidates,
+            &mut extra,
+            |_| ProfileImagePathRead::Present(r"%SystemDrive%\Users\alice".to_owned()),
+            env_lookup,
+        );
+        assert!(extra.is_empty());
+        assert_eq!(candidates.len(), 2);
+        let merged_clean = collect_rustdesk_from_candidates(&candidates, &extra, read_mock);
+        assert_eq!(merged_clean.status, RustDeskObservationStatus::Configured);
+        assert_eq!(merged_clean.config_source, Some(RustDeskConfigSource::MultipleConsistent));
+
+        // 2. Cap + 1 (or `truncated: true` even when all 256 inspected entries are filtered system/.bak SIDs)
+        // MUST emit `Unavailable` so merge NEVER returns `Configured`.
+        let mut seen_trunc = std::collections::BTreeSet::new();
+        let mut cands_trunc = vec![(RustDeskConfigSource::LocalService, local_root.clone())];
+        let mut extra_trunc = Vec::new();
+        let filtered_only: Vec<String> =
+            (0..MAX_RUSTDESK_USER_PROFILES).map(|i| format!("S-1-5-21-1-2-3-{i}.bak")).collect();
+        collect_rustdesk_profile_candidates(
+            ProfileListEnum::Enumerated { sids: filtered_only, truncated: true },
+            &mut seen_trunc,
+            &mut cands_trunc,
+            &mut extra_trunc,
+            |_| unreachable!("filtered entries should not query ProfileImagePath"),
+            env_lookup,
+        );
+        assert_eq!(extra_trunc.len(), 1);
+        assert_eq!(extra_trunc[0].status, RustDeskObservationStatus::Unavailable);
+        let merged_trunc = collect_rustdesk_from_candidates(&cands_trunc, &extra_trunc, read_mock);
+        assert_eq!(merged_trunc.status, RustDeskObservationStatus::Ambiguous);
+        assert_eq!(merged_trunc.config_source, Some(RustDeskConfigSource::Unknown));
+
+        // Cap + 1 via `sids.len() == MAX_RUSTDESK_USER_PROFILES + 1` even with `truncated: false` also fails closed.
+        let mut over_sids = exact_sids;
+        over_sids.push("S-1-5-21-1-2-3-9999".to_owned());
+        let mut seen_over = std::collections::BTreeSet::new();
+        let mut cands_over = vec![(RustDeskConfigSource::LocalService, local_root.clone())];
+        let mut extra_over = Vec::new();
+        collect_rustdesk_profile_candidates(
+            ProfileListEnum::Enumerated { sids: over_sids, truncated: false },
+            &mut seen_over,
+            &mut cands_over,
+            &mut extra_over,
+            |_| ProfileImagePathRead::Present(r"%SystemDrive%\Users\alice".to_owned()),
+            env_lookup,
+        );
+        let merged_over = collect_rustdesk_from_candidates(&cands_over, &extra_over, read_mock);
+        assert_eq!(merged_over.status, RustDeskObservationStatus::Ambiguous);
+
+        // 3. Missing / wrong-type `ProfileImagePath` for a real user SID emits `Unreadable` -> blocks `Configured`.
+        let mut seen_missing = std::collections::BTreeSet::new();
+        let mut cands_missing = vec![(RustDeskConfigSource::LocalService, local_root.clone())];
+        let mut extra_missing = Vec::new();
+        collect_rustdesk_profile_candidates(
+            ProfileListEnum::Enumerated {
+                sids: vec!["S-1-5-21-1-2-3-1001".to_owned(), "S-1-5-21-1-2-3-1002".to_owned()],
+                truncated: false,
+            },
+            &mut seen_missing,
+            &mut cands_missing,
+            &mut extra_missing,
+            |sid| {
+                if sid == "S-1-5-21-1-2-3-1001" {
+                    ProfileImagePathRead::Present(r"C:\Users\alice".to_owned())
+                } else {
+                    ProfileImagePathRead::MissingOrWrongType
+                }
+            },
+            env_lookup,
+        );
+        assert_eq!(extra_missing.len(), 1);
+        assert_eq!(extra_missing[0].status, RustDeskObservationStatus::Unreadable);
+        let merged_missing = collect_rustdesk_from_candidates(&cands_missing, &extra_missing, read_mock);
+        assert_eq!(merged_missing.status, RustDeskObservationStatus::Ambiguous);
+        assert_eq!(merged_missing.config_source, Some(RustDeskConfigSource::Unknown));
+
+        // Missing `ProfileImagePath` with no Configured LocalService yields `Unreadable` (not `NotInstalled`).
+        let user_only_missing = collect_rustdesk_from_candidates(&[], &extra_missing, read_mock);
+        assert_eq!(user_only_missing.status, RustDeskObservationStatus::Unreadable);
+        assert_eq!(user_only_missing.config_source, Some(RustDeskConfigSource::UserProfile));
     }
 }

@@ -1533,4 +1533,72 @@ mod tests {
         });
         assert_eq!(eval, MonitorEval::Healthy);
     }
+
+    #[test]
+    fn al_43_installed_software_sole_source_partial_keeps_open_and_alerts_on_readable_hits() {
+        let device = dev_id();
+        let tracked = BTreeSet::from([RemoteAccessEvidenceSource::InstalledSoftware]);
+
+        // 1. Sole tracked source `installed_software` transitions to `Partial` with clean readable packages ->
+        // MUST return `NoOpinion` (keeps alert open), never `Healthy`.
+        let partial_clean = Observed::partial(vec![pkg("Mozilla Firefox")], Some("1 Uninstall subkey denied".into()));
+        let (_, eval_partial_clean) = evaluate_unapproved_remote_access(&RemoteAccessMonitorInput {
+            device_id: &device,
+            now_ms: NOW_MS,
+            allowed_products: &[],
+            tenant_rustdesk_relay: None,
+            installed_software: Some((&partial_clean, NOW_MS)),
+            services: None,
+            running_processes: None,
+            rustdesk: None,
+            previously_tracked_sources: &tracked,
+        });
+        assert_eq!(eval_partial_clean, MonitorEval::NoOpinion);
+
+        // 2. `Partial` software observation containing a readable unapproved hit MUST still return `Failing`.
+        let partial_hit = Observed::partial(
+            vec![pkg("Mozilla Firefox"), pkg("TeamViewer 15")],
+            Some("1 unloaded profile unreadable".into()),
+        );
+        let (_, eval_partial_hit) = evaluate_unapproved_remote_access(&RemoteAccessMonitorInput {
+            device_id: &device,
+            now_ms: NOW_MS + 1_000,
+            allowed_products: &[],
+            tenant_rustdesk_relay: None,
+            installed_software: Some((&partial_hit, NOW_MS + 1_000)),
+            services: None,
+            running_processes: None,
+            rustdesk: None,
+            previously_tracked_sources: &tracked,
+        });
+        match eval_partial_hit {
+            MonitorEval::Failing { severity, detail, .. } => {
+                assert_eq!(severity, AlertSeverity::High);
+                assert_eq!(
+                    detail.get("evidence_sources"),
+                    Some(&Value::Array(vec![Value::Str("installed_software".to_owned())]))
+                );
+                assert_eq!(
+                    detail.get("tracked_sources"),
+                    Some(&Value::Array(vec![Value::Str("installed_software".to_owned())]))
+                );
+            }
+            other => panic!("expected Failing for readable hit in Partial software, got {other:?}"),
+        }
+
+        // 3. Subsequent fresh `Ok` clean software inventory resolves to `Healthy`.
+        let ok_clean = Observed::ok(vec![pkg("Mozilla Firefox")]);
+        let (_, eval_ok_clean) = evaluate_unapproved_remote_access(&RemoteAccessMonitorInput {
+            device_id: &device,
+            now_ms: NOW_MS + 2_000,
+            allowed_products: &[],
+            tenant_rustdesk_relay: None,
+            installed_software: Some((&ok_clean, NOW_MS + 2_000)),
+            services: None,
+            running_processes: None,
+            rustdesk: None,
+            previously_tracked_sources: &tracked,
+        });
+        assert_eq!(eval_ok_clean, MonitorEval::Healthy);
+    }
 }

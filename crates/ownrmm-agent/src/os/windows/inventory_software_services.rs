@@ -50,16 +50,17 @@ use super::acl::{
 use super::handle::{OwnedHandle, OwnedScHandle, to_wide_null, wide_ptr_to_string};
 use super::inventory_net_accounts::lookup_account_name_by_sid_str;
 use super::registry::{
-    OwnedHkey, RegReadError, enum_hklm_subkeys, enum_hku_subkeys, enum_key_subkeys, open_hklm_readonly,
-    open_hklm_readonly_32, open_hku_readonly, open_subkey_readonly, read_hklm_string, read_key_string, read_key_u32,
+    OwnedHkey, RegReadError, enum_hklm_subkeys_checked, enum_hku_subkeys_checked, enum_key_subkeys_checked,
+    open_hklm_readonly, open_hklm_readonly_32, open_hku_readonly, open_subkey_readonly, read_hklm_string,
+    read_key_string, read_key_u32,
 };
 use crate::os::inventory_net_accounts_parse::is_user_profile_sid;
 use crate::os::inventory_parse::{sanitize_opt_text, sanitize_text};
 use crate::os::inventory_software_services_parse::{
     HiveError, HiveReadAt, LoadedProfileScanCounts, LoadedViewFailure, MAX_HIVE_FILE_BYTES,
-    MAX_UNINSTALL_SUBKEYS_PER_KEY, MIN_HIVE_FILE_BYTES, RawUninstallEntry, UnloadedProfileScanCounts,
-    cap_and_finalize_services, cap_and_finalize_software, classify_service_start_type, classify_service_state,
-    expand_and_validate_profile_dir, extract_service_executable_path, normalize_uninstall_entry,
+    MAX_UNINSTALL_SUBKEYS_PER_KEY, MIN_HIVE_FILE_BYTES, ProfileImagePathRead, RawUninstallEntry,
+    UninstallKeyScanSummary, UnloadedProfileScanCounts, cap_and_finalize_services, cap_and_finalize_software,
+    classify_service_start_type, classify_service_state, extract_service_executable_path, normalize_uninstall_entry,
     parse_offline_hive_uninstall_entries,
 };
 
@@ -131,18 +132,22 @@ fn read_uninstall_subkey(parent: &OwnedHkey, name: &str) -> Result<Option<RawUni
         return Ok(None);
     };
     // Read only the 8 non-secret Uninstall metadata values (`IN-12`).
-    let display_name = read_key_string(&sub, "DisplayName").ok().flatten();
+    // Propagate `DisplayName` and filtering-value errors (`IN-3`, `F119`) while preserving `Ok(None)` for absent values.
+    let display_name = read_key_string(&sub, "DisplayName")?;
     if display_name.as_deref().is_none_or(|s| s.trim().is_empty()) {
         return Ok(None);
     }
+    let system_component = read_key_u32(&sub, "SystemComponent")?;
+    let parent_key_name = read_key_string(&sub, "ParentKeyName")?;
+    let release_type = read_key_string(&sub, "ReleaseType")?;
     Ok(Some(RawUninstallEntry {
         display_name,
         display_version: read_key_string(&sub, "DisplayVersion").ok().flatten(),
         publisher: read_key_string(&sub, "Publisher").ok().flatten(),
         install_date: read_key_string(&sub, "InstallDate").ok().flatten(),
-        system_component: read_key_u32(&sub, "SystemComponent").ok().flatten(),
-        parent_key_name: read_key_string(&sub, "ParentKeyName").ok().flatten(),
-        release_type: read_key_string(&sub, "ReleaseType").ok().flatten(),
+        system_component,
+        parent_key_name,
+        release_type,
         windows_installer: read_key_u32(&sub, "WindowsInstaller").ok().flatten(),
     }))
 }
@@ -154,10 +159,10 @@ fn scan_uninstall_key(
     account_name: Option<&str>,
     account_sid: Option<&str>,
     out: &mut Vec<SoftwarePackage>,
-) -> Result<u32, RegReadError> {
-    let subkeys = enum_key_subkeys(root, MAX_UNINSTALL_SUBKEYS_PER_KEY)?;
-    let mut denied_subkeys = 0u32;
-    for sub_name in subkeys {
+) -> Result<UninstallKeyScanSummary, RegReadError> {
+    let enumerated = enum_key_subkeys_checked(root, MAX_UNINSTALL_SUBKEYS_PER_KEY)?;
+    let mut summary = UninstallKeyScanSummary { truncated: enumerated.truncated, ..Default::default() };
+    for sub_name in enumerated.names {
         match read_uninstall_subkey(root, &sub_name) {
             Ok(Some(raw)) => {
                 if let Some(pkg) = normalize_uninstall_entry(&raw, scope, arch, account_name, account_sid) {
@@ -166,12 +171,14 @@ fn scan_uninstall_key(
             }
             Ok(None) => {}
             Err(RegReadError::AccessDenied) => {
-                denied_subkeys = denied_subkeys.saturating_add(1);
+                summary.denied_subkeys = summary.denied_subkeys.saturating_add(1);
             }
-            Err(_) => {}
+            Err(_) => {
+                summary.unreadable_subkeys = summary.unreadable_subkeys.saturating_add(1);
+            }
         }
     }
-    Ok(denied_subkeys)
+    Ok(summary)
 }
 
 fn get_final_path_name(handle: HANDLE) -> Result<String, UnloadedProfileError> {
@@ -375,8 +382,7 @@ pub fn collect_software_inventory() -> SoftwareInventory {
         Ok(Some(key)) => {
             hklm_64_ok = true;
             match scan_uninstall_key(&key, SoftwareScope::Machine, native_arch, None, None, &mut packages) {
-                Ok(0) => {}
-                Ok(denied) => partial_notes.push(format!("{denied} 64-bit Uninstall subkey(s) access denied")),
+                Ok(summary) => summary.append_notes("64-bit", &mut partial_notes),
                 Err(RegReadError::AccessDenied) => {
                     hklm_64_ok = false;
                     hklm_64_denied = true;
@@ -405,8 +411,7 @@ pub fn collect_software_inventory() -> SoftwareInventory {
             Ok(Some(key)) => {
                 hklm_32_ok = true;
                 match scan_uninstall_key(&key, SoftwareScope::Machine, SoftwareArch::X86, None, None, &mut packages) {
-                    Ok(0) => {}
-                    Ok(denied) => partial_notes.push(format!("{denied} 32-bit Uninstall subkey(s) access denied")),
+                    Ok(summary) => summary.append_notes("32-bit", &mut partial_notes),
                     Err(RegReadError::AccessDenied) => {
                         hklm_32_ok = false;
                         hklm_32_denied = true;
@@ -437,11 +442,14 @@ pub fn collect_software_inventory() -> SoftwareInventory {
     // 2. Loaded per-user profiles under `HKEY_USERS\<SID>`.
     let mut loaded_sids: BTreeSet<String> = BTreeSet::new();
     let mut hku_ok = false;
-    match enum_hku_subkeys(MAX_USER_PROFILES) {
-        Ok(subkeys) => {
+    match enum_hku_subkeys_checked(MAX_USER_PROFILES) {
+        Ok(enumerated) => {
             hku_ok = true;
             let mut counts = LoadedProfileScanCounts::default();
-            for sid in subkeys {
+            if enumerated.truncated {
+                counts.record_hku_truncated();
+            }
+            for sid in enumerated.names {
                 if !is_user_profile_sid(&sid) {
                     continue;
                 }
@@ -484,28 +492,21 @@ pub fn collect_software_inventory() -> SoftwareInventory {
     }
 
     // 3. Unloaded per-user profiles from `ProfileList` via safe read-only offline `regf` inspection.
-    let unloaded_profiles = match enum_hklm_subkeys(PROFILE_LIST_SUBKEY, MAX_USER_PROFILES) {
-        Ok(Some(profile_sids)) => {
-            let mut counts = UnloadedProfileScanCounts::default();
-            for sid in profile_sids {
+    let unloaded_profiles = match enum_hklm_subkeys_checked(PROFILE_LIST_SUBKEY, MAX_USER_PROFILES) {
+        Ok(Some(enumerated)) => {
+            let mut counts = UnloadedProfileScanCounts { list_truncated: enumerated.truncated, ..Default::default() };
+            for sid in enumerated.names {
                 if !is_user_profile_sid(&sid) || loaded_sids.contains(&sid.to_ascii_uppercase()) {
                     continue;
                 }
                 let profile_key = format!("{PROFILE_LIST_SUBKEY}\\{sid}");
-                let raw_path = match read_hklm_string(&profile_key, "ProfileImagePath") {
-                    Ok(Some(p)) => p,
-                    Ok(None) => continue,
-                    Err(RegReadError::AccessDenied) => {
-                        counts.access_denied = counts.access_denied.saturating_add(1);
-                        continue;
-                    }
-                    Err(_) => {
-                        counts.unavailable = counts.unavailable.saturating_add(1);
-                        continue;
-                    }
+                let path_read = match read_hklm_string(&profile_key, "ProfileImagePath") {
+                    Ok(Some(p)) => ProfileImagePathRead::Present(p),
+                    Ok(None) => ProfileImagePathRead::MissingOrWrongType,
+                    Err(RegReadError::AccessDenied) => ProfileImagePathRead::AccessDenied,
+                    Err(_) => ProfileImagePathRead::Unreadable,
                 };
-                let Some(expanded_dir) = expand_and_validate_profile_dir(&raw_path, |name| env::var(name).ok()) else {
-                    counts.unavailable = counts.unavailable.saturating_add(1);
+                let Some(expanded_dir) = counts.resolve_profile_dir(path_read, |name| env::var(name).ok()) else {
                     continue;
                 };
                 match inspect_unloaded_profile_dir(Path::new(&expanded_dir)) {

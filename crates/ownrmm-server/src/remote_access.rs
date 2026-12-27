@@ -13,6 +13,7 @@
 //!   `tenant.remote_access_policy_update` on change; wakes [`RemoteAccessReevaluator`] inside
 //!   `commit_then`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,7 +43,7 @@ use ownrmm_proto::api::{
 };
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{Id, Sha256Hex, hex_encode};
-use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
+use ownrmm_proto::inventory::{InventorySection, InventorySectionData, ObservationStatus, Observed, SoftwarePackage};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::remote_access::{RUSTDESK_RELAY_STALE_AFTER_MS, RustDeskRelayConfig};
 use sha2::{Digest, Sha256};
@@ -365,10 +366,26 @@ pub(crate) async fn evaluate_unapproved_remote_access_in_tx(
         RemoteAccessEvalTrigger::Inventory { .. } | RemoteAccessEvalTrigger::PolicyUpdate => loaded_obs.as_ref(),
     };
 
-    let installed_software = sw_snapshot.as_ref().and_then(|snap| match &snap.payload {
-        InventorySectionData::Software(sw) => Some((&sw.packages, snap.received_at_ms)),
-        _ => None,
-    });
+    // `AL-43.3` / `IN-3`: if unloaded user profile inspection is incomplete (`Partial`, `Unavailable`, or
+    // `AccessDenied`), downgrade the effective software status view to `Partial` so `fresh_ok_sources` never
+    // falsely resolves an open incident while still alerting on any readable unapproved packages.
+    let effective_software: Option<(Cow<'_, Observed<Vec<SoftwarePackage>>>, u64)> =
+        sw_snapshot.as_ref().and_then(|snap| match &snap.payload {
+            InventorySectionData::Software(sw) => {
+                let obs = if sw.packages.status == ObservationStatus::Ok
+                    && !matches!(sw.unloaded_profiles.status, ObservationStatus::Ok | ObservationStatus::NotApplicable)
+                {
+                    let mut downgraded = sw.packages.clone();
+                    downgraded.status = ObservationStatus::Partial;
+                    Cow::Owned(downgraded)
+                } else {
+                    Cow::Borrowed(&sw.packages)
+                };
+                Some((obs, snap.received_at_ms))
+            }
+            _ => None,
+        });
+    let installed_software = effective_software.as_ref().map(|(obs, ts)| (obs.as_ref(), *ts));
     let services = svc_snapshot.as_ref().and_then(|snap| match &snap.payload {
         InventorySectionData::Services(svcs) => Some((&svcs.services, snap.received_at_ms)),
         _ => None,

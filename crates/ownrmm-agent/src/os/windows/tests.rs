@@ -1660,6 +1660,104 @@ fn p1_6d_in_3_registry_and_wmi_errors_map_explicitly_to_not_applicable_and_unava
 }
 
 #[test]
+fn f120_in_3_checked_subkey_enumeration_distinguishes_exact_cap_and_cap_plus_one() {
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_VOLATILE, RegCreateKeyExW, RegDeleteTreeW,
+        RegOpenKeyExW,
+    };
+
+    use super::handle::to_wide_null;
+    use super::registry::{OwnedHkey, enum_hklm_subkeys_checked, enum_key_subkeys_checked};
+
+    let _shared = handle_activity_shared();
+
+    assert_eq!(enum_hklm_subkeys_checked(r"SOFTWARE\OwnRMM_NonExistent_Test_Key_F120", 16), Ok(None));
+
+    struct TempHkcuKey {
+        path: String,
+    }
+    impl Drop for TempHkcuKey {
+        fn drop(&mut self) {
+            if let Ok(wide) = to_wide_null(&self.path) {
+                // SAFETY: `HKEY_CURRENT_USER` is predefined and `wide` is NUL-terminated.
+                unsafe {
+                    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, wide.as_ptr());
+                }
+            }
+        }
+    }
+
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base_path = format!(r"Software\OwnRMM_F120_EnumChecked_{}_{nonce}", std::process::id());
+    let _guard = TempHkcuKey { path: base_path.clone() };
+
+    let create_volatile = |path: &str| -> OwnedHkey {
+        let wide = to_wide_null(path).expect("wide path");
+        let mut hkey: HKEY = ptr::null_mut();
+        // SAFETY: `HKEY_CURRENT_USER` is predefined; `wide` is NUL-terminated; `hkey` receives a valid handle.
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                wide.as_ptr(),
+                0,
+                ptr::null(),
+                REG_OPTION_VOLATILE,
+                KEY_READ | KEY_WRITE,
+                ptr::null(),
+                &mut hkey,
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(rc, ERROR_SUCCESS, "create volatile HKCU key `{path}` failed: {rc}");
+        OwnedHkey::new(hkey)
+    };
+
+    let parent_handle = create_volatile(&base_path);
+    // Empty key: exact cap 0 and cap 1 are both non-truncated.
+    let empty_zero = enum_key_subkeys_checked(&parent_handle, 0).expect("enum empty key cap 0");
+    assert!(empty_zero.names.is_empty());
+    assert!(!empty_zero.truncated);
+    let empty_one = enum_key_subkeys_checked(&parent_handle, 1).expect("enum empty key cap 1");
+    assert!(empty_one.names.is_empty());
+    assert!(!empty_one.truncated);
+
+    // Create 4 direct subkeys.
+    for i in 0..4usize {
+        let _child = create_volatile(&format!(r"{base_path}\sub_{i}"));
+    }
+
+    let wide_base = to_wide_null(&base_path).expect("wide base");
+    let mut ro_raw: HKEY = ptr::null_mut();
+    // SAFETY: `HKEY_CURRENT_USER` is predefined and `wide_base` is NUL-terminated.
+    let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide_base.as_ptr(), 0, KEY_READ, &mut ro_raw) };
+    assert_eq!(rc, ERROR_SUCCESS, "open volatile HKCU key read-only failed: {rc}");
+    let ro = OwnedHkey::new(ro_raw);
+
+    // Exact cap (4 of 4): truncated == false.
+    let exact = enum_key_subkeys_checked(&ro, 4).expect("enum exact cap");
+    assert_eq!(exact.names.len(), 4);
+    assert!(!exact.truncated);
+
+    // Above cap (5 for 4): truncated == false.
+    let above = enum_key_subkeys_checked(&ro, 5).expect("enum above cap");
+    assert_eq!(above.names.len(), 4);
+    assert!(!above.truncated);
+
+    // Cap + 1 present (cap 3 with 4 subkeys): truncated == true.
+    let over = enum_key_subkeys_checked(&ro, 3).expect("enum cap+1");
+    assert_eq!(over.names.len(), 3);
+    assert!(over.truncated);
+
+    // Zero cap with subkeys present: truncated == true, zero names.
+    let zero_cap = enum_key_subkeys_checked(&ro, 0).expect("enum zero cap");
+    assert!(zero_cap.names.is_empty());
+    assert!(zero_cap.truncated);
+}
+
+#[test]
 fn p1_6d_driver_hello_and_telemetry_report_real_windows_os_and_capabilities() {
     let _shared = handle_activity_shared();
     let dir = TempTestDir::new("driver-inv");
@@ -1970,8 +2068,14 @@ fn p1_6d_unloaded_profile_ntuser_hive_inspection_reads_real_and_synthetic_hives_
     }
     assert!(tested_reparse, "at least one reparse-point profile fixture must be created and rejected");
 
-    let summary =
-        UnloadedProfileScanCounts { scanned: 1, reparse_rejected: 1, unavailable: 1, access_denied: 0 }.into_summary();
+    let summary = UnloadedProfileScanCounts {
+        scanned: 1,
+        reparse_rejected: 1,
+        unavailable: 1,
+        access_denied: 0,
+        list_truncated: false,
+    }
+    .into_summary();
     assert_eq!(summary.status, ObservationStatus::Partial);
     assert_eq!(summary.scanned_count, 1);
     assert_eq!(summary.failed_count, 2);

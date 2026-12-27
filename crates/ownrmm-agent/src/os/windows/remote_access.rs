@@ -37,13 +37,13 @@ use super::acl::{
     CustodyError, handle_is_delete_pending, handle_is_directory, handle_is_reparse_point, open_no_follow,
 };
 use super::handle::OwnedHandle;
-use super::registry::{RegReadError, enum_hklm_subkeys, read_hklm_string};
+use super::registry::{RegReadError, enum_hklm_subkeys_checked, read_hklm_string};
 use super::rustdesk_ask::IdOfRustDesk;
-use crate::os::inventory_net_accounts_parse::is_user_profile_sid;
-use crate::os::inventory_software_services_parse::expand_and_validate_profile_dir;
+use crate::os::inventory_software_services_parse::ProfileImagePathRead;
 use crate::os::remote_access_parse::{
-    MAX_RUSTDESK_USER_PROFILES, RUSTDESK_CONFIG_DIR_SEGMENTS, RUSTDESK_CONFIG_FILE_NAME, RustDeskFileRead,
-    collect_rustdesk_from_candidates, interpret_rustdesk_file, normalize_os_running_processes,
+    MAX_RUSTDESK_USER_PROFILES, ProfileListEnum, RUSTDESK_CONFIG_DIR_SEGMENTS, RUSTDESK_CONFIG_FILE_NAME,
+    RustDeskFileRead, collect_rustdesk_from_candidates, collect_rustdesk_profile_candidates, interpret_rustdesk_file,
+    normalize_os_running_processes,
 };
 use crate::os::rustdesk_service::with_service;
 
@@ -356,48 +356,28 @@ pub(super) fn collect_windows_rustdesk_state(
         extra_observations.push(interpret_rustdesk_file(RustDeskConfigSource::Unknown, RustDeskFileRead::Unavailable));
     }
 
-    match enum_hklm_subkeys(PROFILE_LIST_SUBKEY, MAX_RUSTDESK_USER_PROFILES) {
-        Ok(Some(profile_sids)) => {
-            for sid in profile_sids {
-                if !is_user_profile_sid(&sid) {
-                    continue;
-                }
-                let profile_key = format!("{PROFILE_LIST_SUBKEY}\\{sid}");
-                let raw_path = match read_hklm_string(&profile_key, "ProfileImagePath") {
-                    Ok(Some(p)) => p,
-                    Ok(None) => continue,
-                    Err(RegReadError::AccessDenied) => {
-                        extra_observations.push(interpret_rustdesk_file(
-                            RustDeskConfigSource::UserProfile,
-                            RustDeskFileRead::Unreadable,
-                        ));
-                        continue;
-                    }
-                    Err(_) => {
-                        extra_observations.push(ObservedRustDeskState::unavailable());
-                        continue;
-                    }
-                };
-                let Some(expanded_dir) = expand_and_validate_profile_dir(&raw_path, |name| env::var(name).ok()) else {
-                    extra_observations
-                        .push(interpret_rustdesk_file(RustDeskConfigSource::UserProfile, RustDeskFileRead::Unreadable));
-                    continue;
-                };
-                let key_lower = expanded_dir.to_ascii_lowercase();
-                if seen_paths_lower.insert(key_lower) {
-                    candidates.push((RustDeskConfigSource::UserProfile, PathBuf::from(expanded_dir)));
-                }
+    let profile_list = match enum_hklm_subkeys_checked(PROFILE_LIST_SUBKEY, MAX_RUSTDESK_USER_PROFILES) {
+        Ok(Some(enumerated)) => ProfileListEnum::Enumerated { sids: enumerated.names, truncated: enumerated.truncated },
+        Ok(None) => ProfileListEnum::NotFound,
+        Err(RegReadError::AccessDenied) => ProfileListEnum::AccessDenied,
+        Err(_) => ProfileListEnum::Unavailable,
+    };
+    collect_rustdesk_profile_candidates(
+        profile_list,
+        &mut seen_paths_lower,
+        &mut candidates,
+        &mut extra_observations,
+        |sid| {
+            let profile_key = format!("{PROFILE_LIST_SUBKEY}\\{sid}");
+            match read_hklm_string(&profile_key, "ProfileImagePath") {
+                Ok(Some(p)) => ProfileImagePathRead::Present(p),
+                Ok(None) => ProfileImagePathRead::MissingOrWrongType,
+                Err(RegReadError::AccessDenied) => ProfileImagePathRead::AccessDenied,
+                Err(_) => ProfileImagePathRead::Unreadable,
             }
-        }
-        Ok(None) => {}
-        Err(RegReadError::AccessDenied) => {
-            extra_observations
-                .push(interpret_rustdesk_file(RustDeskConfigSource::UserProfile, RustDeskFileRead::Unreadable));
-        }
-        Err(_) => {
-            extra_observations.push(ObservedRustDeskState::unavailable());
-        }
-    }
+        },
+        |name| env::var(name).ok(),
+    );
 
     let files = collect_rustdesk_from_candidates(&candidates, &extra_observations, read_windows_rustdesk_config);
     let service = super::rustdesk::look();

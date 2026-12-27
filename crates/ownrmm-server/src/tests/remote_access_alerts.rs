@@ -84,23 +84,16 @@ async fn connect_agent_with_features(
     (ws, 2)
 }
 
-async fn send_software_inventory(
+async fn send_software_inventory_with_unloaded(
     ws: &mut TestWsClient,
     ws_seq: &mut u64,
     packages: Observed<Vec<SoftwarePackage>>,
+    unloaded_profiles: UnloadedProfilesSummary,
     generation: u64,
     collected_at_ms: u64,
     time_source: InventoryTimeSource,
 ) -> InventoryAck {
-    let data = InventorySectionData::Software(Box::new(SoftwareInventory {
-        packages,
-        unloaded_profiles: UnloadedProfilesSummary {
-            status: ObservationStatus::Ok,
-            scanned_count: 0,
-            failed_count: 0,
-            detail: None,
-        },
-    }));
+    let data = InventorySectionData::Software(Box::new(SoftwareInventory { packages, unloaded_profiles }));
     let chunks = split_section(&data, generation, collected_at_ms, time_source, 32_768).expect("split software");
     let mut last_ack = None;
     for chunk in chunks {
@@ -121,6 +114,26 @@ async fn send_software_inventory(
         }
     }
     last_ack.expect("software inventory ack")
+}
+
+async fn send_software_inventory(
+    ws: &mut TestWsClient,
+    ws_seq: &mut u64,
+    packages: Observed<Vec<SoftwarePackage>>,
+    generation: u64,
+    collected_at_ms: u64,
+    time_source: InventoryTimeSource,
+) -> InventoryAck {
+    send_software_inventory_with_unloaded(
+        ws,
+        ws_seq,
+        packages,
+        UnloadedProfilesSummary { status: ObservationStatus::Ok, scanned_count: 0, failed_count: 0, detail: None },
+        generation,
+        collected_at_ms,
+        time_source,
+    )
+    .await
 }
 
 async fn send_services_inventory(
@@ -1552,6 +1565,170 @@ fn al_1_al_4_al_9_al_43_mt_131_concurrent_ack_vs_remote_access_update_and_resolv
 
         drop(ws_a);
         drop(ws_b);
+        owned.stop().await;
+    });
+}
+
+/// Proves `AL-43.3` / `IN-3`: an `unapproved_remote_access` alert opened from `installed_software` alone
+/// MUST remain `Open` on a `Partial` software observation OR an `Ok`-packages + degraded `unloaded_profiles`
+/// (`Partial` / `Unavailable` / `AccessDenied`) observation without the product, and resolve `Recovered` only
+/// when both `packages` and `unloaded_profiles` are fresh and complete (`Ok` or `NotApplicable`).
+#[test]
+fn al_43_incomplete_software_and_unloaded_profiles_never_falsely_resolve_alert() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        let admin = world.operator("ra-incomp-admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Clinic Incomplete Software").await;
+
+        let (dev_sw, key_sw) = enroll_device(world, &cookie, &tenant, "Site-Incomplete", 211).await;
+        let (mut ws, mut seq) =
+            connect_agent_with_features(world, &dev_sw, &key_sw, &[INVENTORY_FEATURE, REMOTE_ACCESS_FEATURE]).await;
+
+        // 1. Open `unapproved_remote_access` from `installed_software` alone.
+        let ack = send_software_inventory(
+            &mut ws,
+            &mut seq,
+            Observed::ok(vec![pkg("AnyDesk 8.0.10")]),
+            1,
+            world.now_ms(),
+            InventoryTimeSource::ServerEstimate,
+        )
+        .await;
+        assert_eq!(ack.status, InventoryAckStatus::Accepted);
+
+        let open =
+            fetch_alerts(world, &cookie, &tenant, &format!("device_id={dev_sw}&kind=unapproved_remote_access")).await;
+        assert_eq!(open.alerts.len(), 1);
+        let alert_id = open.alerts[0].id.clone();
+        assert_eq!(open.alerts[0].state, AlertState::Open);
+
+        // 2. Partial software inventory without AnyDesk -> alert MUST stay Open.
+        let ack = send_software_inventory(
+            &mut ws,
+            &mut seq,
+            Observed::partial(vec![pkg("Mozilla Firefox")], Some("1 Uninstall subkey access denied".to_owned())),
+            2,
+            world.now_ms(),
+            InventoryTimeSource::ServerEstimate,
+        )
+        .await;
+        assert_eq!(ack.status, InventoryAckStatus::Accepted);
+        let after_partial = fetch_alert_detail(world, &cookie, &tenant, &alert_id).await;
+        assert_eq!(after_partial.alert.state, AlertState::Open, "Partial software observation must keep alert Open");
+
+        // 3. `packages.status = Ok` + `unloaded_profiles.status = Partial` without AnyDesk -> MUST stay Open.
+        let ack = send_software_inventory_with_unloaded(
+            &mut ws,
+            &mut seq,
+            Observed::ok(vec![pkg("Mozilla Firefox")]),
+            UnloadedProfilesSummary {
+                status: ObservationStatus::Partial,
+                scanned_count: 1,
+                failed_count: 1,
+                detail: Some("unloaded user profiles: 1 unavailable or unreadable".to_owned()),
+            },
+            3,
+            world.now_ms(),
+            InventoryTimeSource::ServerEstimate,
+        )
+        .await;
+        assert_eq!(ack.status, InventoryAckStatus::Accepted);
+        let after_unloaded_partial = fetch_alert_detail(world, &cookie, &tenant, &alert_id).await;
+        assert_eq!(
+            after_unloaded_partial.alert.state,
+            AlertState::Open,
+            "Ok packages with Partial unloaded_profiles must NOT falsely resolve alert"
+        );
+
+        // 4. `packages.status = Ok` + `unloaded_profiles.status = Unavailable` -> MUST stay Open.
+        let ack = send_software_inventory_with_unloaded(
+            &mut ws,
+            &mut seq,
+            Observed::ok(vec![pkg("Mozilla Firefox")]),
+            UnloadedProfilesSummary {
+                status: ObservationStatus::Unavailable,
+                scanned_count: 0,
+                failed_count: 1,
+                detail: Some("unloaded user profiles: 1 unavailable or unreadable".to_owned()),
+            },
+            4,
+            world.now_ms(),
+            InventoryTimeSource::ServerEstimate,
+        )
+        .await;
+        assert_eq!(ack.status, InventoryAckStatus::Accepted);
+        let after_unloaded_unavail = fetch_alert_detail(world, &cookie, &tenant, &alert_id).await;
+        assert_eq!(
+            after_unloaded_unavail.alert.state,
+            AlertState::Open,
+            "Ok packages with Unavailable unloaded_profiles must NOT falsely resolve alert"
+        );
+
+        // 5. `packages.status = Ok` + `unloaded_profiles.status = AccessDenied` -> MUST stay Open.
+        let ack = send_software_inventory_with_unloaded(
+            &mut ws,
+            &mut seq,
+            Observed::ok(vec![pkg("Mozilla Firefox")]),
+            UnloadedProfilesSummary {
+                status: ObservationStatus::AccessDenied,
+                scanned_count: 0,
+                failed_count: 1,
+                detail: Some("unloaded user profiles: 1 access denied".to_owned()),
+            },
+            5,
+            world.now_ms(),
+            InventoryTimeSource::ServerEstimate,
+        )
+        .await;
+        assert_eq!(ack.status, InventoryAckStatus::Accepted);
+        let after_unloaded_denied = fetch_alert_detail(world, &cookie, &tenant, &alert_id).await;
+        assert_eq!(
+            after_unloaded_denied.alert.state,
+            AlertState::Open,
+            "Ok packages with AccessDenied unloaded_profiles must NOT falsely resolve alert"
+        );
+
+        // 5b. `packages.status = Ok` + `unloaded_profiles.status = Partial` WITH a readable unapproved hit
+        // (`TeamViewer 15`) MUST still report the readable hit while keeping the alert Open.
+        let ack = send_software_inventory_with_unloaded(
+            &mut ws,
+            &mut seq,
+            Observed::ok(vec![pkg("Mozilla Firefox"), pkg("TeamViewer 15")]),
+            UnloadedProfilesSummary {
+                status: ObservationStatus::Partial,
+                scanned_count: 1,
+                failed_count: 1,
+                detail: Some("unloaded user profiles: 1 unavailable or unreadable".to_owned()),
+            },
+            6,
+            world.now_ms(),
+            InventoryTimeSource::ServerEstimate,
+        )
+        .await;
+        assert_eq!(ack.status, InventoryAckStatus::Accepted);
+        let after_partial_hit = fetch_alert_detail(world, &cookie, &tenant, &alert_id).await;
+        assert_eq!(after_partial_hit.alert.state, AlertState::Open);
+        assert_eq!(after_partial_hit.detail["products"][0]["product_id"], sjson!("teamviewer"));
+
+        // 6. Clean `Ok`-packages + `Ok`-unloaded_profiles without AnyDesk/TeamViewer -> resolves Recovered!
+        let ack = send_software_inventory_with_unloaded(
+            &mut ws,
+            &mut seq,
+            Observed::ok(vec![pkg("Mozilla Firefox")]),
+            UnloadedProfilesSummary { status: ObservationStatus::Ok, scanned_count: 2, failed_count: 0, detail: None },
+            7,
+            world.now_ms(),
+            InventoryTimeSource::ServerEstimate,
+        )
+        .await;
+        assert_eq!(ack.status, InventoryAckStatus::Accepted);
+        let resolved = fetch_alert_detail(world, &cookie, &tenant, &alert_id).await;
+        assert_eq!(resolved.alert.state, AlertState::Resolved);
+        assert_eq!(resolved.alert.resolved_reason, Some(AlertResolvedReason::Recovered));
+
+        drop(ws);
         owned.stop().await;
     });
 }
