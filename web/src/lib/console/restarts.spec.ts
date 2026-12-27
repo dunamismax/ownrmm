@@ -22,8 +22,19 @@ const end = (more: Partial<JobRestart>): JobRestart => ({
 	...more
 });
 
-const job = (state: JobState, more: Partial<JobRestart> = {}, cancelled_ms: number | null = null) =>
-	({ state, restart: end(more), cancelled_ms, refusal_reason: null }) as JobInfo;
+const job = (
+	state: JobState,
+	more: Partial<JobRestart> = {},
+	cancelled_ms: number | null = null,
+	cancel_resolved_ms: number | null = null
+) =>
+	({
+		state,
+		restart: end(more),
+		cancelled_ms,
+		cancel_resolved_ms,
+		refusal_reason: null
+	}) as JobInfo;
 
 const STATES: JobState[] = [
 	'queued',
@@ -160,5 +171,75 @@ describe('restarting on request', () => {
 		for (const code of ['restart_refused', 'restart_open', 'restart_unsupported', 'conflict'])
 			expect(text(code)).not.toBe('The server’s own words.');
 		expect(text('something_newer')).toBe('The server’s own words.');
+	});
+
+	it('distinguishes cancellation request from delivery/resolution across restart states (F255, PR-148, PR-156, PR-301, WU-177.5)', () => {
+		const requestedAt = 1_700_000_000_000;
+		const resolvedAt = 1_700_000_005_000;
+
+		// Pending cancel on queued / granted / running must never claim "Cancelled. The PC does not restart".
+		const queuedPending = restartJobDescription('queued', job('queued', {}, requestedAt, null));
+		expect(queuedPending).toMatch(/cancellation.*requested/i);
+		expect(queuedPending).toMatch(/awaiting delivery and resolution/i);
+
+		const grantedPending = restartJobDescription('granted', job('granted', {}, requestedAt, null));
+		expect(grantedPending).toMatch(/cancellation has been requested/i);
+		expect(grantedPending).toMatch(/awaiting delivery and resolution/i);
+		expect(grantedPending).toContain('reaches the PC before Windows accepts it');
+		expect(grantedPending).not.toMatch(/^Cancelled\./);
+
+		const runningPending = restartJobDescription('running', job('running', {}, requestedAt, null));
+		expect(runningPending).toMatch(/cancellation has been requested/i);
+		expect(runningPending).toMatch(/awaiting delivery and resolution/i);
+		expect(runningPending).toContain('reaches the PC before Windows accepts it');
+		expect(runningPending).not.toMatch(/^Cancelled\./);
+		expect(runningPending).not.toContain('The PC does not restart');
+
+		// Late restarted outcome after cancellation request (unresolved and resolved).
+		const lateRestartedUnresolved = restartJobDescription(
+			'finished',
+			job('finished', { result: 'restarted' }, requestedAt, null)
+		);
+		expect(lateRestartedUnresolved).toContain('The PC has restarted');
+		expect(lateRestartedUnresolved).toMatch(/cancellation was requested/i);
+		expect(lateRestartedUnresolved).toMatch(/resolution has not been recorded/i);
+
+		const lateRestartedResolved = restartJobDescription(
+			'finished',
+			job('finished', { result: 'restarted' }, requestedAt, resolvedAt)
+		);
+		expect(lateRestartedResolved).toContain('The PC has restarted');
+		expect(lateRestartedResolved).toMatch(/before a cancellation request took effect/i);
+
+		// Unreadable finished outcome with pending cancel.
+		const lateFinishedUnresolved = restartJobDescription(
+			'finished',
+			job('finished', {}, requestedAt, null)
+		);
+		expect(lateFinishedUnresolved).toMatch(/cancellation was requested/i);
+		expect(lateFinishedUnresolved).toMatch(/resolution has not been recorded/i);
+
+		// Pre-grant cancel: unresolved cleanup vs resolved.
+		const cancelledUnresolved = restartJobDescription(
+			'cancelled',
+			job('cancelled', {}, requestedAt, null)
+		);
+		expect(cancelledUnresolved).toMatch(/cancelled before starting/i);
+		expect(cancelledUnresolved).toMatch(/awaiting delivery and resolution/i);
+
+		const cancelledResolved = restartJobDescription(
+			'cancelled',
+			job('cancelled', {}, requestedAt, resolvedAt)
+		);
+		expect(cancelledResolved).toBe('Cancelled.');
+
+		// Healthy non-cancelled controls remain unchanged.
+		expect(restartJobDescription('granted', job('granted'))).toBe('The PC may begin.');
+		expect(restartJobDescription('running', job('running'))).toBe(
+			'The PC is telling the people who are signed in, or waits until it may restart.'
+		);
+		expect(restartJobDescription('finished', job('finished', { result: 'restarted' }))).toBe(
+			'The PC has restarted.'
+		);
 	});
 });

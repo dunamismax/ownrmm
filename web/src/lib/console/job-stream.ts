@@ -1,4 +1,5 @@
 import type {
+	JobInfo,
 	JobOutputPage,
 	JobOutputPiece,
 	JobOutputStreamFrame,
@@ -6,7 +7,7 @@ import type {
 	JobStreamEnd,
 	Stream
 } from '#lib/api/types.ts';
-import { decodeOutputChunk } from './format.ts';
+import { decodeOutputChunk, isFinalJobState } from './format.ts';
 
 /**
  * Live job output buffer and `ownrmm.operator.v1` WebSocket client (`MT-112`, `PR-85` to `PR-90`,
@@ -67,6 +68,8 @@ export class JobOutputBuffer {
 	#lastLaggedOffset: number | null = null;
 	#endSummary: JobStreamEnd | null = null;
 	#notice: string | null = null;
+	#stateRevision = 0;
+	#endRevision = 0;
 
 	get nextOffset(): number {
 		return this.#nextOffset;
@@ -74,6 +77,14 @@ export class JobOutputBuffer {
 
 	get ended(): boolean {
 		return this.#phase === 'ended';
+	}
+
+	get stateRevision(): number {
+		return this.#stateRevision;
+	}
+
+	get endRevision(): number {
+		return this.#endRevision;
 	}
 
 	snapshot(): OutputBufferSnapshot {
@@ -150,6 +161,7 @@ export class JobOutputBuffer {
 					this.#nextOffset = frame.next_offset;
 				}
 				this.#jobState = frame.state;
+				this.#stateRevision += 1;
 				this.#phase = 'live';
 				this.#notice = null;
 				return this.snapshot();
@@ -170,11 +182,122 @@ export class JobOutputBuffer {
 					output_sha256: frame.output_sha256,
 					output_mismatch: frame.output_mismatch
 				};
+				this.#stateRevision += 1;
+				this.#endRevision += 1;
 				this.#phase = 'ended';
 				this.#notice = null;
 				return this.snapshot();
 		}
 	}
+}
+
+export type EffectiveJobView = {
+	state: JobState | null;
+	exitCode: number | null;
+	outputBytes: number | null;
+	keptBytes: number;
+	outputSha: string | null;
+	outputMismatch: boolean;
+};
+
+export type JobViewFreshness = {
+	/** Monotonic stream metadata sequence captured before the `JobInfo` request started. */
+	jobStartedAtStreamSeq: number;
+	/** Monotonic stream metadata sequence of the latest `caught_up` or `end` state frame. */
+	streamStateSeq: number;
+	/** Monotonic stream metadata sequence of the latest `end` summary frame. */
+	streamEndSeq: number;
+};
+
+function isPr83LateResult(endSummary: JobStreamEnd, job: JobInfo): boolean {
+	if (!isFinalJobState(job.state)) return false;
+	const endWasServerFinal =
+		(endSummary.state === 'lost' ||
+			endSummary.state === 'expired' ||
+			endSummary.state === 'cancelled') &&
+		endSummary.exit_code === null &&
+		endSummary.output_sha256 === null;
+	if (!endWasServerFinal) return false;
+	return (
+		job.result_received_ms !== null ||
+		(job.state !== endSummary.state &&
+			(job.exit_code !== null || job.output_sha256 !== null || job.output_mismatch))
+	);
+}
+
+/**
+ * Atomically resolves the six job result/status fields (`state`, `exitCode`, `outputBytes`,
+ * `keptBytes`, `outputSha`, `outputMismatch`) from the more authoritative snapshot between a
+ * fetched `JobInfo` and a live stream `OutputBufferSnapshot` (`F204`, `PR-83`, `PR-129`, `PR-155`).
+ *
+ * Never mixes fields across snapshots, allows a newer refreshed final `JobInfo` (including late
+ * `PR-83` corrections replacing `lost`/`expired`) to supersede a retained `endSummary`, allows a
+ * newer refreshed non-final `JobInfo` (`queued` -> `running`) to supersede a retained `caught_up`
+ * state, and prevents a delayed older GET from regressing newer stream events.
+ */
+export function resolveEffectiveJobView(
+	job: JobInfo | null,
+	streamSnap: OutputBufferSnapshot | null,
+	freshness: JobViewFreshness
+): EffectiveJobView {
+	const fromJob = (j: JobInfo, includeLiveDecoded: boolean): EffectiveJobView => ({
+		state: j.state,
+		exitCode: j.exit_code,
+		outputBytes: j.output_bytes,
+		keptBytes: includeLiveDecoded
+			? Math.max(j.output_kept_bytes, streamSnap?.totalDecodedBytes ?? 0)
+			: j.output_kept_bytes,
+		outputSha: j.output_sha256,
+		outputMismatch: j.output_mismatch
+	});
+
+	const fromEndSummary = (end: JobStreamEnd): EffectiveJobView => ({
+		state: end.state,
+		exitCode: end.exit_code,
+		outputBytes: end.output_bytes,
+		keptBytes: end.output_kept_bytes,
+		outputSha: end.output_sha256,
+		outputMismatch: end.output_mismatch
+	});
+
+	if (streamSnap?.endSummary) {
+		if (
+			job &&
+			isFinalJobState(job.state) &&
+			(freshness.jobStartedAtStreamSeq >= freshness.streamEndSeq ||
+				isPr83LateResult(streamSnap.endSummary, job))
+		) {
+			return fromJob(job, false);
+		}
+		return fromEndSummary(streamSnap.endSummary);
+	}
+
+	if (job && isFinalJobState(job.state)) {
+		return fromJob(job, false);
+	}
+
+	if (!job) {
+		return {
+			state: streamSnap?.jobState ?? null,
+			exitCode: null,
+			outputBytes: null,
+			keptBytes: streamSnap?.totalDecodedBytes ?? 0,
+			outputSha: null,
+			outputMismatch: false
+		};
+	}
+
+	const state =
+		streamSnap?.jobState !== null &&
+		streamSnap?.jobState !== undefined &&
+		freshness.jobStartedAtStreamSeq < freshness.streamStateSeq
+			? streamSnap.jobState
+			: job.state;
+
+	return {
+		...fromJob(job, true),
+		state
+	};
 }
 
 export function buildJobOutputStreamUrl(

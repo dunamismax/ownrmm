@@ -157,7 +157,66 @@ describe('console formatters (P1.8c)', () => {
 		);
 		expect(jobStateDescription('lost', { restore_lost_ms: 1 })).toContain('restore quarantine');
 		expect(jobStateDescription('lost')).toContain('PR-139');
+	});
 
+	it('distinguishes cancellation request from delivery/resolution across script states (F255, PR-148, PR-156)', () => {
+		const requestedAt = 1_700_000_000_000;
+		const resolvedAt = 1_700_000_005_000;
+
+		// Non-final states with pending cancellation (`cancelled_ms` set, `cancel_resolved_ms` null)
+		// must report a pending request without claiming it was already sent to the device.
+		for (const state of ['queued', 'sent', 'acknowledged', 'granted', 'running'] as const) {
+			const text = jobStateDescription(state, {
+				cancelled_ms: requestedAt,
+				cancel_resolved_ms: null
+			});
+			expect(text, state).toMatch(/cancellation.*requested/i);
+			expect(text, state).toMatch(/awaiting delivery and resolution/i);
+			expect(text, state).not.toContain('sent to the device');
+			expect(text, state).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
+		}
+
+		// Late completion after a cancellation request: unresolved vs resolved.
+		const lateUnresolved = jobStateDescription('finished', {
+			cancelled_ms: requestedAt,
+			cancel_resolved_ms: null
+		});
+		expect(lateUnresolved).toContain('Completed on the target device');
+		expect(lateUnresolved).toMatch(/cancellation was requested/i);
+		expect(lateUnresolved).toMatch(/resolution has not been recorded/i);
+		expect(lateUnresolved).not.toContain('sent to the device');
+
+		const lateResolved = jobStateDescription('finished', {
+			cancelled_ms: requestedAt,
+			cancel_resolved_ms: resolvedAt
+		});
+		expect(lateResolved).toContain('Completed on the target device');
+		expect(lateResolved).toMatch(/before a cancellation request took effect/i);
+
+		// Pre-grant cancel: sent/acknowledged (`cancel_resolved_ms: null`) vs queued (`cancel_resolved_ms` set).
+		const preGrantUnresolved = jobStateDescription('cancelled', {
+			cancelled_ms: requestedAt,
+			cancel_resolved_ms: null
+		});
+		expect(preGrantUnresolved).toMatch(/cancelled before starting/i);
+		expect(preGrantUnresolved).toMatch(/awaiting delivery and resolution/i);
+
+		const preGrantResolved = jobStateDescription('cancelled', {
+			cancelled_ms: requestedAt,
+			cancel_resolved_ms: requestedAt
+		});
+		expect(preGrantResolved).toBe('Cancelled by an operator before completing.');
+		expect(preGrantResolved).not.toMatch(/awaiting delivery/i);
+
+		// Healthy controls without cancellation remain unchanged.
+		expect(jobStateDescription('granted')).toBe(
+			'Single-use start grant issued; waiting for process startup confirmation.'
+		);
+		expect(jobStateDescription('running')).toBe('Running on the target device.');
+		expect(jobStateDescription('finished')).toBe('Completed on the target device.');
+	});
+
+	it('continues validating OS families, byte formatting, output decoding, and script parameters (P1.8d)', () => {
 		expect(compatibleOsFamilies('powershell')).toEqual(['windows']);
 		expect(compatibleOsFamilies('osascript')).toEqual(['macos']);
 		expect(compatibleOsFamilies('bash')).toEqual(['macos', 'linux']);

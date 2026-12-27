@@ -186,19 +186,36 @@ function outcomeEnding(state: OutcomeState): Ending {
 
 /** The state of the job in words. `finished` says nothing of the updates (`PR-232`). */
 export function installJobDescription(state: JobState, job: JobInfo): string {
+	const cancelRequested = job.cancelled_ms !== null && job.cancelled_ms !== undefined;
+	const cancelResolved = job.cancel_resolved_ms !== null && job.cancel_resolved_ms !== undefined;
 	switch (state) {
 		case 'acknowledged':
-			return 'The PC has it, and begins as soon as it holds the policy that is in force now.';
+			return cancelRequested && !cancelResolved
+				? 'Cancellation has been requested and is awaiting delivery and resolution on the PC.'
+				: 'The PC has it, and begins as soon as it holds the policy that is in force now.';
 		case 'granted':
-			return 'The PC may begin.';
+			return cancelRequested
+				? cancelResolved
+					? 'The PC may begin. Cancellation was requested earlier; waiting for the final outcome.'
+					: 'The PC may begin. Cancellation has been requested and is awaiting delivery and resolution on the PC. An install that has begun goes on, and later updates stop only once the request reaches the PC.'
+				: 'The PC may begin.';
 		case 'running':
-			return job.cancelled_ms === null
-				? 'The PC is working on it.'
-				: 'Cancelled. An install that has begun goes on, and nothing else begins.';
+			return cancelRequested
+				? cancelResolved
+					? 'The PC is working on it. Cancellation was requested earlier; waiting for the final outcome.'
+					: 'Cancellation has been requested and is awaiting delivery and resolution on the PC. An install that has begun goes on, and later updates stop only once the request reaches the PC.'
+				: 'The PC is working on it.';
 		case 'finished':
+			if (cancelRequested) {
+				return cancelResolved
+					? 'The PC has answered after a cancellation was requested. What became of each update stands below.'
+					: 'The PC has answered after a cancellation was requested, and cancellation resolution has not been recorded. What became of each update stands below.';
+			}
 			return 'The PC has answered. What became of each update stands below.';
 		case 'cancelled':
-			return 'Cancelled. What had begun by then stands below.';
+			return cancelRequested && !cancelResolved
+				? 'Cancelled before starting. Cleanup cancellation is awaiting delivery and resolution on the PC; what had begun by then stands below.'
+				: 'Cancelled. What had begun by then stands below.';
 		case 'failed_to_start':
 			return 'The PC could not begin.';
 		case 'interrupted':

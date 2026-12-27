@@ -302,7 +302,10 @@ test.describe('P3.2d3 restarting a PC on request', () => {
 		await page.getByRole('link', { name: 'Open the job of the restart' }).click();
 		await page.getByRole('button', { name: 'Cancel job' }).click();
 		await expect(page.getByTestId('job-state-description')).toContainText(
-			'unless Windows had accepted it before'
+			'Cancellation has been requested'
+		);
+		await expect(page.getByTestId('job-state-description')).toContainText(
+			'reaches the PC before Windows accepts it'
 		);
 
 		await page.unrouteAll({ behavior: 'wait' });

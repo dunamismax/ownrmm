@@ -32,6 +32,7 @@
 		generateRequestId,
 		interpreterLabel,
 		isAgentRemoved,
+		isFinalJobState,
 		jobAgentRemovedMessage,
 		jobStateBadge,
 		parseBoundedIntegerInput,
@@ -793,7 +794,16 @@
 										{/if}
 									</td>
 									<td>{job.interpreter === null ? '—' : interpreterLabel(job.interpreter)}</td>
-									<td><span class={badgeClass(st.tone)}>{st.label}</span></td>
+									<td>
+										<div class="status-cell">
+											<span class={badgeClass(st.tone)}>{st.label}</span>
+											{#if !isFinalJobState(job.state) && job.cancelled_ms !== null}
+												<span class={badgeClass('warn')} data-testid="job-cancel-pending-badge">
+													Cancel requested
+												</span>
+											{/if}
+										</div>
+									</td>
 									<td class="numeric">{job.exit_code ?? '—'}</td>
 									<td class="numeric">
 										{isInstall(job) ? '—' : formatBytes(job.output_kept_bytes)}
@@ -938,6 +948,13 @@
 		margin: 0.5rem 0 0 1.25rem;
 		display: grid;
 		gap: 0.25rem;
+	}
+
+	.status-cell {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.375rem;
 	}
 
 	h1 {

@@ -155,7 +155,8 @@
 		for updates. What has not happened within 4 hours does not happen; with a notice of more than 3
 		hours it has an hour more than the notice. <strong>
 			If the PC is off, it restarts soon after somebody has turned it on,
-		</strong> if that is in time. Until Windows begins you can cancel it on the page of the job.
+		</strong> if that is in time. You can ask to cancel it on the page of the job; that stops the restart
+		only if the request reaches the PC before Windows begins.
 	</p>
 	<p data-testid="restart-count">
 		A PC takes up at most {MAX_RESTARTS_A_DAY} requests in 24 hours, and one that you cancel can count

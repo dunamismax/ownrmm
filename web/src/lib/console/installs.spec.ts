@@ -116,4 +116,80 @@ describe('installing by name', () => {
 			expect(words(code)).not.toBe('The server’s own words.');
 		expect(words('busy')).toBe('The server’s own words.');
 	});
+
+	it('distinguishes cancellation request from delivery/resolution across install states (F255, PR-148, PR-156, PR-231.3)', () => {
+		const requestedAt = 1_700_000_000_000;
+		const resolvedAt = 1_700_000_005_000;
+		const base = { cancelled_ms: null, cancel_resolved_ms: null, refusal_reason: null } as JobInfo;
+
+		const queuedPending = installJobDescription('queued', {
+			...base,
+			cancelled_ms: requestedAt
+		});
+		expect(queuedPending).toMatch(/cancellation.*requested/i);
+		expect(queuedPending).toMatch(/awaiting delivery and resolution/i);
+
+		const grantedPending = installJobDescription('granted', {
+			...base,
+			cancelled_ms: requestedAt
+		});
+		expect(grantedPending).toMatch(/cancellation has been requested/i);
+		expect(grantedPending).toMatch(/awaiting delivery and resolution/i);
+		expect(grantedPending).toContain('An install that has begun goes on');
+		expect(grantedPending).toContain('once the request reaches the PC');
+		expect(grantedPending).not.toMatch(/^Cancelled\./);
+
+		const runningPending = installJobDescription('running', {
+			...base,
+			cancelled_ms: requestedAt
+		});
+		expect(runningPending).toMatch(/cancellation has been requested/i);
+		expect(runningPending).toMatch(/awaiting delivery and resolution/i);
+		expect(runningPending).toContain('An install that has begun goes on');
+		expect(runningPending).toContain('once the request reaches the PC');
+		expect(runningPending).not.toMatch(/^Cancelled\./);
+		expect(runningPending).not.toContain('nothing else begins');
+
+		// Late finished after cancel request: unresolved vs resolved.
+		const lateUnresolved = installJobDescription('finished', {
+			...base,
+			cancelled_ms: requestedAt,
+			cancel_resolved_ms: null
+		});
+		expect(lateUnresolved).toContain('The PC has answered');
+		expect(lateUnresolved).toMatch(/cancellation was requested/i);
+		expect(lateUnresolved).toMatch(/resolution has not been recorded/i);
+
+		const lateResolved = installJobDescription('finished', {
+			...base,
+			cancelled_ms: requestedAt,
+			cancel_resolved_ms: resolvedAt
+		});
+		expect(lateResolved).toContain('The PC has answered');
+		expect(lateResolved).toMatch(/cancellation was requested/i);
+		expect(lateResolved).not.toMatch(/resolution has not been recorded/i);
+
+		// Pre-grant cancelled: unresolved cleanup vs resolved.
+		const cancelledUnresolved = installJobDescription('cancelled', {
+			...base,
+			cancelled_ms: requestedAt,
+			cancel_resolved_ms: null
+		});
+		expect(cancelledUnresolved).toMatch(/cancelled before starting/i);
+		expect(cancelledUnresolved).toMatch(/awaiting delivery and resolution/i);
+
+		const cancelledResolved = installJobDescription('cancelled', {
+			...base,
+			cancelled_ms: requestedAt,
+			cancel_resolved_ms: resolvedAt
+		});
+		expect(cancelledResolved).toBe('Cancelled. What had begun by then stands below.');
+
+		// Healthy non-cancelled controls remain unchanged.
+		expect(installJobDescription('granted', base)).toBe('The PC may begin.');
+		expect(installJobDescription('running', base)).toBe('The PC is working on it.');
+		expect(installJobDescription('finished', base)).toBe(
+			'The PC has answered. What became of each update stands below.'
+		);
+	});
 });

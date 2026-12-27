@@ -101,31 +101,64 @@ export function restartBadge(
 /** What is known of the request, in words. */
 export function restartJobDescription(state: JobState, job: JobInfo): string {
 	const end = job.restart;
+	const cancelRequested = job.cancelled_ms !== null && job.cancelled_ms !== undefined;
+	const cancelResolved = job.cancel_resolved_ms !== null && job.cancel_resolved_ms !== undefined;
 	switch (end?.result) {
 		case 'restarted':
+			if (cancelRequested) {
+				return cancelResolved
+					? 'The PC has restarted before a cancellation request took effect.'
+					: 'The PC has restarted after a cancellation was requested. Cancellation resolution has not been recorded.';
+			}
 			return 'The PC has restarted.';
 		case 'not_observed':
+			if (cancelRequested) {
+				return cancelResolved
+					? 'The agent asked Windows for the restart, or was about to, before a cancellation request took effect, and did not see it happen within ten minutes. The PC can still restart.'
+					: 'The agent asked Windows for the restart, or was about to, after a cancellation was requested, and did not see it happen within ten minutes. Cancellation resolution has not been recorded; the PC can still restart.';
+			}
 			return 'The agent asked Windows for the restart, or was about to, and did not see it happen within ten minutes. The PC can still restart.';
 		case 'not_restarted': {
 			const last =
 				end.blocked === null ? '' : ` Last in the way: ${restartBlockedText(end.blocked)}.`;
 			const code = end.error === null ? '' : ` Windows gave the error ${hresultText(end.error)}.`;
-			return `The PC did not restart. ${restartReasonText(end.reason ?? 'unknown')}.${last}${code}`;
+			const cancelNote =
+				cancelRequested && end.reason !== 'cancelled'
+					? cancelResolved
+						? ' Cancellation was requested earlier.'
+						: ' Cancellation was requested earlier and resolution has not been recorded.'
+					: '';
+			return `The PC did not restart. ${restartReasonText(end.reason ?? 'unknown')}.${last}${code}${cancelNote}`;
 		}
 	}
 	switch (state) {
 		case 'acknowledged':
-			return 'The PC has it, and begins as soon as it holds the policy that is in force now.';
+			return cancelRequested && !cancelResolved
+				? 'Cancellation has been requested and is awaiting delivery and resolution on the PC.'
+				: 'The PC has it, and begins as soon as it holds the policy that is in force now.';
 		case 'granted':
-			return 'The PC may begin.';
+			return cancelRequested
+				? cancelResolved
+					? 'The PC may begin. Cancellation was requested earlier; waiting for the final outcome.'
+					: 'The PC may begin. Cancellation has been requested and is awaiting delivery and resolution on the PC; it stops the restart only if the request reaches the PC before Windows accepts it.'
+				: 'The PC may begin.';
 		case 'running':
-			return job.cancelled_ms === null
-				? 'The PC is telling the people who are signed in, or waits until it may restart.'
-				: 'Cancelled. The PC does not restart, unless Windows had accepted it before.';
+			return cancelRequested
+				? cancelResolved
+					? 'The PC is working on the restart request. Cancellation was requested earlier; waiting for the final outcome.'
+					: 'Cancellation has been requested and is awaiting delivery and resolution on the PC. The restart stops only if the request reaches the PC before Windows accepts it.'
+				: 'The PC is telling the people who are signed in, or waits until it may restart.';
 		case 'finished':
+			if (cancelRequested) {
+				return cancelResolved
+					? 'The PC has answered after a cancellation was requested, and this server cannot read what became of it.'
+					: 'The PC has answered after a cancellation was requested, and this server cannot read what became of it. Cancellation resolution has not been recorded.';
+			}
 			return 'The PC has answered, and this server cannot read what became of it.';
 		case 'cancelled':
-			return 'Cancelled.';
+			return cancelRequested && !cancelResolved
+				? 'Cancelled before starting. Cleanup cancellation is awaiting delivery and resolution on the PC.'
+				: 'Cancelled.';
 		case 'failed_to_start':
 			return 'The PC could not begin.';
 		case 'interrupted':

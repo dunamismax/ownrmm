@@ -30,6 +30,7 @@
 	} from '#lib/console/format.ts';
 	import {
 		JobOutputStreamClient,
+		resolveEffectiveJobView,
 		type OutputBufferSnapshot,
 		type StreamPhase
 	} from '#lib/console/job-stream.ts';
@@ -73,6 +74,12 @@
 	let streamSnap = $state<OutputBufferSnapshot | null>(null);
 	let activeStream: JobOutputStreamClient | null = null;
 	let activeStreamKey: string | null = null;
+	let streamMetaSeq = 0;
+	let observedStateRev = 0;
+	let observedEndRev = 0;
+	let streamStateSeq = $state(0);
+	let streamEndSeq = $state(0);
+	let jobStartedAtStreamSeq = $state(0);
 
 	let loadSeq = 0;
 	const addressedTenant = new AddressedTenant();
@@ -95,30 +102,28 @@
 	);
 	const allowAudit = $derived(canReadTenantAudit(session, routeTenantId));
 
-	const effectiveState = $derived(
-		streamSnap?.endSummary
-			? streamSnap.endSummary.state
-			: job && isFinalJobState(job.state)
-				? job.state
-				: (streamSnap?.jobState ?? job?.state ?? null)
+	const effectiveView = $derived(
+		resolveEffectiveJobView(job, streamSnap, {
+			jobStartedAtStreamSeq,
+			streamStateSeq,
+			streamEndSeq
+		})
 	);
-	const effectiveExitCode = $derived(
-		streamSnap?.endSummary ? streamSnap.endSummary.exit_code : (job?.exit_code ?? null)
-	);
-	const effectiveOutputBytes = $derived(
-		streamSnap?.endSummary ? streamSnap.endSummary.output_bytes : (job?.output_bytes ?? null)
-	);
-	const effectiveKeptBytes = $derived(
-		streamSnap?.endSummary
-			? streamSnap.endSummary.output_kept_bytes
-			: Math.max(job?.output_kept_bytes ?? 0, streamSnap?.totalDecodedBytes ?? 0)
-	);
-	const effectiveOutputSha = $derived(
-		streamSnap?.endSummary ? streamSnap.endSummary.output_sha256 : (job?.output_sha256 ?? null)
-	);
-	const effectiveMismatch = $derived(
-		streamSnap?.endSummary ? streamSnap.endSummary.output_mismatch : (job?.output_mismatch ?? false)
-	);
+	const effectiveState = $derived(effectiveView.state);
+	const effectiveExitCode = $derived(effectiveView.exitCode);
+	const effectiveOutputBytes = $derived(effectiveView.outputBytes);
+	const effectiveKeptBytes = $derived(effectiveView.keptBytes);
+	const effectiveOutputSha = $derived(effectiveView.outputSha);
+	const effectiveMismatch = $derived(effectiveView.outputMismatch);
+
+	function resetFreshness() {
+		streamMetaSeq = 0;
+		observedStateRev = 0;
+		observedEndRev = 0;
+		streamStateSeq = 0;
+		streamEndSeq = 0;
+		jobStartedAtStreamSeq = 0;
+	}
 
 	function stopStream() {
 		if (activeStream) {
@@ -153,6 +158,7 @@
 		if (consoleStore.status !== 'signed_in') {
 			loadSeq += 1;
 			stopStream();
+			resetFreshness();
 			streamSnap = null;
 			tenantInfo = null;
 			job = null;
@@ -169,6 +175,7 @@
 		if (!tenantId || !jobId) return;
 
 		stopStream();
+		resetFreshness();
 		streamSnap = null;
 		cancelNotice = null;
 		cancelError = null;
@@ -192,6 +199,8 @@
 		if (activeStreamKey === key) return;
 		stopStream();
 		activeStreamKey = key;
+		observedStateRev = 0;
+		observedEndRev = 0;
 
 		const client = new JobOutputStreamClient({
 			locationOrigin: window.location.origin,
@@ -199,6 +208,19 @@
 			jobId: job.id,
 			onUpdate: (snap) => {
 				if (activeStream === client) {
+					const stateAdvanced = client.buffer.stateRevision > observedStateRev;
+					const endAdvanced = client.buffer.endRevision > observedEndRev;
+					if (stateAdvanced || endAdvanced) {
+						streamMetaSeq += 1;
+						if (stateAdvanced) {
+							observedStateRev = client.buffer.stateRevision;
+							streamStateSeq = streamMetaSeq;
+						}
+						if (endAdvanced) {
+							observedEndRev = client.buffer.endRevision;
+							streamEndSeq = streamMetaSeq;
+						}
+					}
 					streamSnap = snap;
 				}
 			},
@@ -206,12 +228,20 @@
 				stopStream();
 				consoleStore.handleUnauthorized();
 			},
-			onJobEnded: () => {
+			onJobEnded: (end) => {
 				// Refresh full JobInfo once a live stream reaches `end` so final timestamps and
-				// refusal/cancel details populate. Skip when `job` was already fetched in a final
-				// state (e.g. reopening a completed job or right after cancelJob) or after unmount.
+				// refusal/cancel details populate. Skip when `job` already reflects the same
+				// final summary (e.g. reopening a completed job or right after cancelJob) or after unmount.
 				if (destroyed) return;
-				if (job && isFinalJobState(job.state)) return;
+				if (
+					job &&
+					isFinalJobState(job.state) &&
+					job.state === end.state &&
+					job.output_sha256 === end.output_sha256 &&
+					job.output_mismatch === end.output_mismatch
+				) {
+					return;
+				}
 				if (routeTenantId && routeJobId) {
 					void loadJob(routeTenantId, routeJobId, true);
 				}
@@ -224,6 +254,7 @@
 
 	async function loadJob(tenantId: string, jobId: string, quiet = false) {
 		const seq = ++loadSeq;
+		const reqStartStreamSeq = streamMetaSeq;
 		if (!quiet) {
 			loading = true;
 			errorMessage = null;
@@ -237,6 +268,7 @@
 			if (destroyed || seq !== loadSeq || routeTenantId !== tenantId || routeJobId !== jobId)
 				return;
 			job = loadedJob;
+			jobStartedAtStreamSeq = reqStartStreamSeq;
 			errorMessage = null;
 			if (isInstall(loadedJob) && !quiet) void loadNames(tenantId, loadedJob.device_id, seq);
 			if (isRestart(loadedJob)) void loadRestart(tenantId, loadedJob, seq);
@@ -310,13 +342,18 @@
 		cancelError = null;
 		cancelNotice = null;
 		cancelling = true;
+		const reqStartStreamSeq = streamMetaSeq;
 		try {
 			const result = await consoleStore.api.cancelJob(routeTenantId, job.id);
 			job = result.job;
+			jobStartedAtStreamSeq = reqStartStreamSeq;
 			if (!result.changed) {
 				cancelNotice = 'Cancellation was already recorded or the job had already finished.';
+			} else if (result.cancel_owed && result.job.state === 'cancelled') {
+				cancelNotice =
+					'Job cancelled before starting. Cleanup cancellation is awaiting delivery and resolution on the device.';
 			} else if (result.cancel_owed) {
-				cancelNotice = 'Cancellation requested. A cancel command will be delivered to the device.';
+				cancelNotice = 'Cancellation requested. Awaiting delivery and resolution on the device.';
 			} else {
 				cancelNotice = 'Job cancelled before starting.';
 			}
@@ -434,6 +471,11 @@
 							<span class={badgeClass(badge.tone)} role="status" data-testid="job-state-badge">
 								{badge.label}
 							</span>
+							{#if !isFinalJobState(effectiveState) && job.cancelled_ms !== null}
+								<span class={badgeClass('warn')} data-testid="job-cancel-pending-badge">
+									Cancel requested
+								</span>
+							{/if}
 						</div>
 						<p class="text-muted">
 							Full ID <code>{job.id}</code>
@@ -633,9 +675,21 @@
 						</div>
 					{/if}
 					{#if job.cancelled_ms !== null}
-						<div class="kv-item">
-							<dt class="kv-label">Cancelled at</dt>
+						<div class="kv-item" data-testid="job-cancel-requested">
+							<dt class="kv-label">Cancellation requested</dt>
 							<dd class="kv-value">{formatDateTime(job.cancelled_ms)}</dd>
+						</div>
+						<div class="kv-item" data-testid="job-cancel-status">
+							<dt class="kv-label">
+								{job.cancel_resolved_ms !== null ? 'Cancellation resolved' : 'Cancellation status'}
+							</dt>
+							<dd class="kv-value">
+								{#if job.cancel_resolved_ms !== null}
+									{formatDateTime(job.cancel_resolved_ms)}
+								{:else}
+									Awaiting delivery and resolution on the device
+								{/if}
+							</dd>
 						</div>
 					{/if}
 				</dl>

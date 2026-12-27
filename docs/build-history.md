@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track S · Return `409 signing_stale` when a signer key leaves the list before run or rule sign (`P4.6s1`, `P4.6d2`, `MT-164.5`, `MT-169.3`).**
+
+- Updated `try_run` in `crates/ownrmm-server/src/signing.rs` and `try_sign` in `crates/ownrmm-server/src/signing_rules.rs` to return `Refusal::Signing(SigningProblem::Stale)` (`409 signing_stale`) instead of `SigningProblem::KeyUnknown` (`400 signing_key_unknown`) when a previously accepted signer key is no longer on the tenant's current key list at execution/use time (`MT-164`, item 5; `MT-169`, item 3).
+- Preserved `400 signing_key_unknown` unchanged on `POST /api/v1/signing/submit`, `POST /api/v1/signing/submit-rule`, and withdrawal upload routes (`MT-164`, item 4; `MT-177`, item 1), with zero spec, migration, protocol, agent, or web changes.
+- Updated `crates/ownrmm-server/src/tests/signing.rs` (`mt_164_what_changed_after_the_signature_stops_the_run`, upgrading `refused` to assert both HTTP status and error code) and `crates/ownrmm-server/src/tests/signed_rules.rs` (`mt_169_a_signature_is_used_only_while_everything_it_rests_on_still_holds`) to assert `(409, "signing_stale")` on run/use while asserting `(400, "signing_key_unknown")` on submitting a fresh request with the same removed key, reproducing both pre-fix red failures first.
+- Verified with focused `tests::signing::` and `tests::signed_rules::` suites (19 passed, 0 failed) and the full §4 Rust workspace gate (`cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` with 52 suites / 2,750 passed, `./scripts/check-workspace.sh`) on isolated PostgreSQL 18.7 (`UTF8`, `C` locale, `OWNRMM_TEST_DATABASE_REQUIRED=1`, `DATABASE_URL` unset) with clean cluster shutdown and removal.
+
 **2026-12-27 · Tracks D and S · Renumber `UpdateActive` alert events under live lock and return persisted `event_ids` (`P2.6c`).**
 
 - Updated `TenantTx::apply_alert_transition` in `crates/ownrmm-db/src/alerts.rs` to lock `SELECT state, last_event_seq FROM app.alerts ... AND state <> 'resolved' FOR NO KEY UPDATE` on `AlertTransitionWrite::UpdateActive`, renumber appended events strictly above the live locked `last_event_seq` with `state_after` preserved as the live `open`/`acknowledged` state, and return the persisted `Vec<Id>` across `Open`, `Reopen`, `UpdateActive`, and `Resolve` (returning empty when `Resolve` sees an already-resolved row) (`AL-1`, `AL-4`, `AL-8`, `AL-9`, `MT-131`); updated `.sqlx/` offline metadata via `./scripts/sqlx-prepare.sh` with zero migrations.

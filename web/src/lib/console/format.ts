@@ -525,25 +525,52 @@ export function jobStateDescription(
 	if (details.check_reason && isFinalJobState(state)) {
 		return 'The PC checked who had signed this script, and did not run it.';
 	}
+	const cancelRequested = details.cancelled_ms !== null && details.cancelled_ms !== undefined;
+	const cancelResolved =
+		details.cancel_resolved_ms !== null && details.cancel_resolved_ms !== undefined;
 	switch (state) {
 		case 'queued':
+			if (cancelRequested && !cancelResolved) {
+				return 'Cancellation has been requested and is awaiting delivery and resolution on the device.';
+			}
 			return 'Queued on the server and waiting for the target device to connect and accept the offer.';
 		case 'sent':
+			if (cancelRequested && !cancelResolved) {
+				return 'Cancellation has been requested and is awaiting delivery and resolution on the device.';
+			}
 			return 'Offered to the device and waiting for durable acknowledgement.';
 		case 'acknowledged':
+			if (cancelRequested && !cancelResolved) {
+				return 'Cancellation has been requested and is awaiting delivery and resolution on the device.';
+			}
 			return 'Accepted into the device journal and waiting for a single-use start grant.';
 		case 'granted':
+			if (cancelRequested) {
+				return cancelResolved
+					? 'Single-use start grant issued. Cancellation was requested earlier; waiting for the final outcome.'
+					: 'Single-use start grant issued; cancellation has been requested and is awaiting delivery and resolution on the device.';
+			}
 			return 'Single-use start grant issued; waiting for process startup confirmation.';
 		case 'running':
-			if (details.cancelled_ms !== null && details.cancelled_ms !== undefined) {
-				return 'Cancellation has been requested and sent to the device; waiting for final confirmation.';
+			if (cancelRequested) {
+				return cancelResolved
+					? 'Running on the target device. Cancellation was requested earlier; waiting for the final outcome.'
+					: 'Running on the target device. Cancellation has been requested and is awaiting delivery and resolution on the device.';
 			}
 			return 'Running on the target device.';
 		case 'finished':
+			if (cancelRequested) {
+				return cancelResolved
+					? 'Completed on the target device before a cancellation request took effect.'
+					: 'Completed on the target device after a cancellation was requested. Cancellation resolution has not been recorded.';
+			}
 			return 'Completed on the target device.';
 		case 'timed_out':
 			return 'Exceeded its timeout; the agent terminated the process tree.';
 		case 'cancelled':
+			if (cancelRequested && !cancelResolved) {
+				return 'Cancelled before starting. Cleanup cancellation is awaiting delivery and resolution on the device.';
+			}
 			return 'Cancelled by an operator before completing.';
 		case 'failed_to_start':
 			return 'The device could not start the requested interpreter or load its parameters.';
