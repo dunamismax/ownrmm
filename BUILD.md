@@ -13,7 +13,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250 and Q-253) still need correction before 1.0. The alert delivery defaults (`P2.6d`, Q-111) and the correction to routing grouped site outages (`P2.6c`–`P2.6e`) await deployment. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), verification of service paths in inventory (`P1.6d`, Q-251), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
 | **Next step** | **The owner’s pause on feature work remains in force (2026-12-26).** When the owner lifts it, **`P4.5 · Signed self-update` (Tracks O, S)** comes first and needs the owner’s two release keys (Q-9, Q-27, [the guide](docs/release-signing.md)). The build comparison is ready (`P4.5a1`), and `P4.6` follows `P4.5` with no other dependency. The server enforces the rollout stop locally (Q-180, Q-248, Q-254, Q-255, Q-258), with console alignment and further proof still due. Grouped outage recovery below a route’s threshold (Q-257) still needs correction and proof. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
-| **Background run** | Both Rust jobs passed the restart notice tests on `7ec71aa` (51997079387). The Windows test of a killed agent (`RT-36`) failed on `669fc4c` and passed on `ed195bb`, which does not explain the failure. The revised test passed on `179de6d` (52002560367). The Linux Rust job on `ed195bb` (160773888009) timed out in the withdrawal code test (`MT-211`), which passed in the Linux Rust job after the correction on `769f71c` (52004890841). |
+| **Background run** | CI run 52052297584 failed on `47469f0`. The Sites correction (`P1.8c`) passed 24 focused checks with simulated replies in desktop WebKit and Chromium, then passed all 24 again in an independent run. The cause of the earlier WebKit timeout against a real server remains open. |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Before 1.0, `P1.6h` criterion 2 and `P1.2i` criterion 3 need a physical Windows PC (Q-116), and a Windows laptop can also show `P3.2d5` cases no VM can reproduce (a restart waiting for AC power, a Fast Startup shutdown, sleep and lid closure during a notice). `P4.5` needs the owner’s two release keys made on a computer without a network (Q-9, Q-27, [steps and timing](docs/release-signing.md)), and `P4.4d` needs the owner’s Datto account before the fleet moves. Windows builds lack code signatures (D-22), so no signing account is needed. |
 | **Live site** | `ownrmm-server` `48ccb83`, deployed 2026-12-26 at 08:11 UTC with the migrations `0032` and `0033`, is live on `ubuntu-vm` behind Caddy, with a public agent origin and a tailnet-only operator origin. No rule exists on it, no tenant on it is in signed-script mode, and it holds no release key, so it serves no release of the agent. [ownrmm.com](https://ownrmm.com) serves `530c911`, deployed 2026-12-25, and says that Windows builds carry no code signature. It leads with containment as a goal, says the checks are not built yet (D-29), and shows Defender compliance. [Site runbook](deploy/site/README.md) · [server runbook](deploy/README.md) |
@@ -634,6 +634,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-27 · Track W · Keep site changes when an older list arrives (`P1.8c`).**
+
+- A late first page or continuation keeps acknowledged changes, other sites and the page cursor. A later refresh can replace the list.
+- A site visible before its creation reply appears only once. A late rename cannot restore a deleted site or close another row’s editor.
+- Evidence: On `47469f0`, the normal order passed in both browsers, but a late empty list hid the new site and Max uses. With the correction, all 12 cases passed in desktop WebKit and Chromium with simulated replies, including tenant switching and recovery after a failed read.
+- Remaining: Check CI and the real-server flow (`P1.8e`). The earlier timeout is unexplained. Feature work remains paused.
+
 **2026-12-26 · Tracks D and S · Keep a failed agent version stopped across rollouts (`P4.5`).**
 
 - A reported connection rollback stops the version across all tenants when the PC was a target of that version. A set-aside still clears only the individual hold.
@@ -647,9 +654,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Q-256 keeps Windows System event IDs 41 and 6008 for unexpected shutdowns. The security manual now matches PR-178 and the shared watch list.
 - Q-257 requires eligible recovery notices below threshold for unchanged, still-enabled destinations that received the corresponding grouped outage opening.
 - Remaining: Review the rule changes under Q-87, then implement and verify the rollout stop and recovery delivery changes. Feature work remains paused.
-
-**2026-12-26 · Tracks D and S · Clean up throwaway databases after successful tests (`P0.6`).**
-
-- Nine database tests and three server tests now close their connections and remove each test database and its three roles.
-- Evidence: At `59e05cd`, all twelve tests passed but left 12 databases and 36 roles behind. With the correction, all twelve and two controls passed on PostgreSQL 18.7 and each left zero extra databases, roles or client connections.
-- Remaining: Check CI for the test changes. Feature work remains paused.

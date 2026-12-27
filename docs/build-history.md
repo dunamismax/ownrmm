@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P0.6`)
+
+**2026-12-26 · Tracks D and S · Clean up throwaway databases after successful tests (`P0.6`).**
+
+- Nine database tests and three server tests now close their connections and remove each test database and its three roles.
+- Evidence: At `59e05cd`, all twelve tests passed but left 12 databases and 36 roles behind. With the correction, all twelve and two controls passed on PostgreSQL 18.7 and each left zero extra databases, roles or client connections.
+- Remaining: Check CI for the test changes. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P2.6c` to `P2.6e`, Q-256 and Q-257)
 
 **2026-12-26 · Tracks P, D, S and A · Record two open alert questions (`P2.6c` to `P2.6e`, Q-256 and Q-257).**

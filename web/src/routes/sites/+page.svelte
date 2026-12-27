@@ -1,9 +1,11 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { SvelteSet } from 'svelte/reactivity';
 	import { resolve } from '$app/paths';
 	import type {
 		CreatedEnrollmentToken,
 		EnrollmentTokenInfo,
+		Page,
 		SiteInfo,
 		TenantInfo
 	} from '#lib/api/types.ts';
@@ -48,6 +50,8 @@
 	let editingSiteId = $state<string | null>(null);
 	let renameSiteName = $state('');
 	let renamingSite = $state(false);
+	// The editor may move to another row before the submitted rename finishes.
+	let pendingRenameId: string | null = null;
 	let deletingSiteId = $state<string | null>(null);
 
 	// Enrollment tokens state (super_admin and tenant_admin only)
@@ -71,6 +75,35 @@
 	let loadSeq = 0;
 	let tokenLoadSeq = 0;
 
+	// MT-104 allows 500 sites. One extra ID marks overflow if sites turn over while
+	// a response is pending. Never evict a deletion and let the old reply undo it.
+	const siteLimit = 500;
+	const changedDuringLoad = new SvelteSet<string>();
+	const changedDuringCreate = new SvelteSet<string>();
+
+	function noteSiteChange(id: string) {
+		if (loadingSites && changedDuringLoad.size <= siteLimit) changedDuringLoad.add(id);
+		if (creatingSite && changedDuringCreate.size <= siteLimit) changedDuringCreate.add(id);
+	}
+
+	function applySitePage(page: Page<SiteInfo>, append: boolean) {
+		if (changedDuringLoad.size > siteLimit) {
+			sitesError = 'Too many sites changed while loading. Refresh sites to see the latest list.';
+			return;
+		}
+		// A fresh first page replaces the previous list, except for changes acknowledged
+		// since this read began. Changed IDs absent from the current list were deleted.
+		const kept = append ? sites : sites.filter((item) => changedDuringLoad.has(item.id));
+		const seen = new Set([...changedDuringLoad, ...kept.map((item) => item.id)]);
+		const merged = [...kept, ...page.items.filter((item) => !seen.has(item.id))];
+		if (changedDuringLoad.size > 0) merged.sort((a, b) => a.name.localeCompare(b.name));
+		sites = merged;
+		sitesNextCursor = page.next_cursor;
+		if (!merged.some((item) => item.id === tokenSiteId)) {
+			tokenSiteId = merged[0]?.id ?? '';
+		}
+	}
+
 	const session = $derived(consoleStore.session);
 	const selectedTenantId = $derived(consoleStore.selectedTenantId);
 	const isArchived = $derived(
@@ -89,6 +122,9 @@
 	});
 
 	$effect(() => {
+		changedDuringLoad.clear();
+		changedDuringCreate.clear();
+		pendingRenameId = null;
 		if (consoleStore.status !== 'signed_in') {
 			loadSeq += 1;
 			tokenLoadSeq += 1;
@@ -151,6 +187,7 @@
 
 	async function loadTenantAndSites(tenantId: string) {
 		const seq = ++loadSeq;
+		changedDuringLoad.clear();
 		loadingSites = true;
 		sitesError = null;
 		try {
@@ -160,12 +197,7 @@
 			]);
 			if (seq !== loadSeq || consoleStore.selectedTenantId !== tenantId) return;
 			tenantInfo = info;
-			sites = page.items;
-			sitesNextCursor = page.next_cursor;
-			const firstSite = page.items[0];
-			if (firstSite && !page.items.some((s) => s.id === tokenSiteId)) {
-				tokenSiteId = firstSite.id;
-			}
+			applySitePage(page, false);
 		} catch (error) {
 			if (error instanceof RequestCancelledError) return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
@@ -174,6 +206,7 @@
 				error instanceof ConsoleApiError ? error.message : 'Could not load tenant sites.';
 		} finally {
 			if (seq === loadSeq && consoleStore.selectedTenantId === tenantId) {
+				changedDuringLoad.clear();
 				loadingSites = false;
 			}
 		}
@@ -184,14 +217,13 @@
 		if (!tenantId || !sitesNextCursor || loadingSites) return;
 		const seq = ++loadSeq;
 		const cursor = sitesNextCursor;
+		changedDuringLoad.clear();
 		loadingSites = true;
 		sitesError = null;
 		try {
 			const page = await consoleStore.api.listSites(tenantId, cursor);
 			if (seq !== loadSeq || consoleStore.selectedTenantId !== tenantId) return;
-			const seen = new Set(sites.map((site) => site.id));
-			sites = [...sites, ...page.items.filter((site) => !seen.has(site.id))];
-			sitesNextCursor = page.next_cursor;
+			applySitePage(page, true);
 		} catch (error) {
 			if (error instanceof RequestCancelledError) return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
@@ -199,6 +231,7 @@
 			sitesError = error instanceof ConsoleApiError ? error.message : 'Could not load more sites.';
 		} finally {
 			if (seq === loadSeq && consoleStore.selectedTenantId === tenantId) {
+				changedDuringLoad.clear();
 				loadingSites = false;
 			}
 		}
@@ -250,7 +283,17 @@
 			const created = await consoleStore.api.createSite(tenantId, { name });
 			if (consoleStore.selectedTenantId !== tenantId) return;
 			newSiteName = '';
-			sites = [...sites, created].sort((a, b) => a.name.localeCompare(b.name));
+			// A refresh can show this site before its own creation reply arrives.
+			// A rename or deletion of that row has the last word.
+			if (changedDuringCreate.size > siteLimit) {
+				siteNotice = 'Site created. Refresh sites to see the latest list.';
+				return;
+			}
+			if (changedDuringCreate.has(created.id)) return;
+			noteSiteChange(created.id);
+			if (!sites.some((item) => item.id === created.id)) {
+				sites = [...sites, created].sort((a, b) => a.name.localeCompare(b.name));
+			}
 			if (tokenSiteId === '') {
 				tokenSiteId = created.id;
 			}
@@ -262,6 +305,7 @@
 			createSiteError =
 				error instanceof ConsoleApiError ? error.message : 'Could not create the site.';
 		} finally {
+			changedDuringCreate.clear();
 			creatingSite = false;
 		}
 	}
@@ -285,12 +329,15 @@
 			return;
 		}
 		renamingSite = true;
+		pendingRenameId = siteId;
 		try {
 			const updated = await consoleStore.api.renameSite(tenantId, siteId, { name });
-			if (consoleStore.selectedTenantId !== tenantId) return;
-			sites = sites
-				.map((item) => (item.id === updated.id ? updated : item))
-				.sort((a, b) => a.name.localeCompare(b.name));
+			if (consoleStore.selectedTenantId !== tenantId || pendingRenameId !== siteId) return;
+			noteSiteChange(updated.id);
+			sites = [...sites.filter((item) => item.id !== updated.id), updated].sort((a, b) =>
+				a.name.localeCompare(b.name)
+			);
+			if (editingSiteId !== siteId) return;
 			editingSiteId = null;
 			renameSiteName = '';
 			siteNotice = `Site renamed to "${updated.name}".`;
@@ -300,6 +347,7 @@
 			if (error instanceof ConsoleApiError && error.status === 401) return;
 			sitesError = error instanceof ConsoleApiError ? error.message : 'Could not rename the site.';
 		} finally {
+			pendingRenameId = null;
 			renamingSite = false;
 		}
 	}
@@ -313,6 +361,8 @@
 		try {
 			await consoleStore.api.deleteSite(tenantId, site.id);
 			if (consoleStore.selectedTenantId !== tenantId) return;
+			noteSiteChange(site.id);
+			if (pendingRenameId === site.id) pendingRenameId = null;
 			sites = sites.filter((item) => item.id !== site.id);
 			if (editingSiteId === site.id) editingSiteId = null;
 			if (tokenSiteId === site.id) tokenSiteId = sites[0]?.id ?? '';
