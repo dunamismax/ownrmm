@@ -17,6 +17,14 @@
 	} from '#lib/console/api.ts';
 	import ConsoleShell from '#lib/console/ConsoleShell.svelte';
 	import {
+		createEmptyAdHocDraft,
+		DEFAULT_AD_HOC_INTERPRETER,
+		DEFAULT_AD_HOC_OUTPUT_CAP,
+		DEFAULT_AD_HOC_TIMEOUT_S,
+		DEFAULT_UNSIGNED_EXPIRES_IN_S,
+		type AdHocEnvDraft
+	} from '#lib/console/draft-lifecycle.ts';
+	import {
 		badgeClass,
 		deviceStatus,
 		formatBytes,
@@ -42,12 +50,7 @@
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
-	type EnvDraft = {
-		key: number;
-		name: string;
-		value: string;
-		secret: boolean;
-	};
+	type EnvDraft = AdHocEnvDraft;
 
 	const ALL_INTERPRETERS: ReadonlyArray<Interpreter> = [
 		'powershell',
@@ -71,11 +74,11 @@
 	// Ad-hoc script runner (admin only, step-up required)
 	let showAdHoc = $state(false);
 	let adHocDeviceIds = $state<string[]>([]);
-	let adHocInterpreter = $state<Interpreter>('powershell');
+	let adHocInterpreter = $state<Interpreter>(DEFAULT_AD_HOC_INTERPRETER);
 	let adHocBody = $state('');
-	let adHocTimeoutS = $state<NumericInputValue>('300');
-	let adHocOutputCap = $state<NumericInputValue>('262144');
-	const UNSIGNED_EXPIRES_IN_S = '86400';
+	let adHocTimeoutS = $state<NumericInputValue>(DEFAULT_AD_HOC_TIMEOUT_S);
+	let adHocOutputCap = $state<NumericInputValue>(DEFAULT_AD_HOC_OUTPUT_CAP);
+	const UNSIGNED_EXPIRES_IN_S = DEFAULT_UNSIGNED_EXPIRES_IN_S;
 	let adHocExpiresInS = $state<NumericInputValue>(UNSIGNED_EXPIRES_IN_S);
 	let adHocEnv = $state<EnvDraft[]>([]);
 	let runningAdHoc = $state(false);
@@ -93,6 +96,7 @@
 	let devicesLoadSeq = 0;
 
 	const session = $derived(consoleStore.session);
+	const operatorId = $derived(session?.operator.id ?? null);
 	const selectedTenantId = $derived(consoleStore.selectedTenantId);
 	const isTenantArchived = $derived(consoleStore.selectedTenant?.archived ?? false);
 	const allowJobs = $derived(canSeeJobs(session, selectedTenantId));
@@ -119,7 +123,23 @@
 		void consoleStore.ensureLoaded({ forceCheck: true });
 	});
 
-	// Load tenant devices (for hostname resolution & filter/target selection) when tenant changes.
+	function resetAdHocDraft() {
+		const defaults = createEmptyAdHocDraft();
+		showAdHoc = defaults.showAdHoc;
+		adHocDeviceIds = defaults.deviceIds;
+		adHocInterpreter = defaults.interpreter;
+		adHocBody = defaults.body;
+		adHocTimeoutS = defaults.timeoutS;
+		adHocOutputCap = defaults.outputCap;
+		adHocExpiresInS = defaults.expiresInS;
+		adHocEnv = defaults.env;
+		adHocError = defaults.error;
+		createdAdHocJobs = defaults.createdJobs;
+		withoutSignature = defaults.withoutSignature;
+		signingRequest = null;
+	}
+
+	// Load tenant devices (for hostname resolution & filter/target selection) when tenant or operator changes.
 	$effect(() => {
 		if (consoleStore.status !== 'signed_in') {
 			devicesLoadSeq += 1;
@@ -129,18 +149,16 @@
 			nextCursor = null;
 			loadingJobs = false;
 			jobsError = null;
-			showAdHoc = false;
-			adHocDeviceIds = [];
-			adHocEnv = [];
-			createdAdHocJobs = [];
 			autoRefresh = false;
+			resetAdHocDraft();
 			return;
 		}
+		// Track primitive operatorId alongside selectedTenantId so switching tenants or changing
+		// operator session in the same tab clears all unsent ad-hoc draft fields and secrets
+		// (F216, Q-29, TM-50) without resetting the open form on same-operator step-up refresh.
+		void operatorId;
 		const tenantId = selectedTenantId;
-		showAdHoc = false;
-		adHocDeviceIds = [];
-		createdAdHocJobs = [];
-		adHocError = null;
+		resetAdHocDraft();
 		if (!tenantId || !allowJobs) {
 			devices = [];
 			jobs = [];
@@ -331,6 +349,7 @@
 
 		runningAdHoc = true;
 		const tenantId = selectedTenantId;
+		const startedOperatorId = operatorId;
 		try {
 			const run = {
 				device_ids: [...adHocDeviceIds],
@@ -353,6 +372,13 @@
 						request_id: generateRequestId(),
 						...run
 					});
+			if (
+				consoleStore.status !== 'signed_in' ||
+				consoleStore.selectedTenantId !== tenantId ||
+				operatorId !== startedOperatorId
+			) {
+				return;
+			}
 			// Clear secret values from component state immediately (TM-50).
 			adHocEnv = adHocEnv.map((row) => (row.secret ? { ...row, value: '' } : row));
 			signingRequest = prepared;
@@ -361,6 +387,13 @@
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
 				return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (
+				consoleStore.status !== 'signed_in' ||
+				consoleStore.selectedTenantId !== tenantId ||
+				operatorId !== startedOperatorId
+			) {
+				return;
+			}
 			if (error instanceof ConsoleApiError && error.status === 409) {
 				adHocError = jobAgentRemovedMessage(error.code) ?? error.message;
 				if (error.code === 'device_agent_removed') {

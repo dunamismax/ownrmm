@@ -89,6 +89,11 @@
 		rustDeskVerdictBadge
 	} from '#lib/console/remote-access.ts';
 	import {
+		normalizeTagIds,
+		samePlacementDraft,
+		type PlacementDraftSnapshot
+	} from '#lib/console/draft-lifecycle.ts';
+	import {
 		compileErrorLabel,
 		DEFENDER_FAMILY,
 		MAX_TAGS_PER_DEVICE,
@@ -178,7 +183,8 @@
 	let draftRing = $state<DeviceRing>('standard');
 	let draftTagIds = $state<string[]>([]);
 	let placementPreview = $state<PolicyPreviewResponse | null>(null);
-	let placementPreviewStale = $state(false);
+	let reviewedPlacement = $state<PlacementDraftSnapshot | null>(null);
+	let placementPreviewRefreshedOut = $state(false);
 	let placementPreviewConflict = $state<string | null>(null);
 	let placementCommitError = $state<string | null>(null);
 	let loadingPlacementPreview = $state(false);
@@ -187,10 +193,24 @@
 	let loadSeq = 0;
 	let historySeq = 0;
 	let policySeq = 0;
+	let placementPreviewSeq = 0;
 	const addressedTenant = new AddressedTenant();
 
 	const routeTenantId = $derived(page.params.tenantId ?? '');
 	const routeDeviceId = $derived(page.params.deviceId ?? '');
+	const currentPlacementDraft = $derived<PlacementDraftSnapshot>({
+		tenantId: routeTenantId,
+		deviceId: routeDeviceId,
+		siteId: draftSiteId,
+		ring: draftRing,
+		tagIds: draftTagIds
+	});
+	const placementPreviewStale = $derived(
+		placementPreview !== null &&
+			(placementPreviewRefreshedOut ||
+				reviewedPlacement === null ||
+				!samePlacementDraft(reviewedPlacement, currentPlacementDraft))
+	);
 	const session = $derived(consoleStore.session);
 	const siteName = $derived(
 		device ? (sites.find((s) => s.id === device?.site_id)?.name ?? shortId(device.site_id)) : '—'
@@ -466,6 +486,16 @@
 		}
 	}
 
+	function dismissPlacementPreview() {
+		placementPreviewSeq += 1;
+		loadingPlacementPreview = false;
+		placementPreview = null;
+		reviewedPlacement = null;
+		placementPreviewRefreshedOut = false;
+		placementPreviewConflict = null;
+		placementCommitError = null;
+	}
+
 	function clearPolicyState() {
 		policySeq += 1;
 		effectivePolicy = null;
@@ -480,10 +510,7 @@
 		draftSiteId = '';
 		draftRing = 'standard';
 		draftTagIds = [];
-		placementPreview = null;
-		placementPreviewStale = false;
-		placementPreviewConflict = null;
-		placementCommitError = null;
+		dismissPlacementPreview();
 	}
 
 	async function loadDevicePolicyData(tenantId: string, deviceId: string) {
@@ -510,6 +537,13 @@
 			draftRing = place.ring;
 			draftTagIds = place.tags.map((t) => t.id);
 			policyLoadedFor = `${tenantId}:${deviceId}`;
+			// Refresh policy replaces draft fields and server revisions: drop any in-flight preview
+			// from before the refresh and expire any open preview until re-previewed (H04-01).
+			placementPreviewSeq += 1;
+			loadingPlacementPreview = false;
+			if (placementPreview !== null) {
+				placementPreviewRefreshedOut = true;
+			}
 		} catch (error) {
 			if (error instanceof RequestCancelledError) return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
@@ -531,7 +565,6 @@
 		} else {
 			draftTagIds = draftTagIds.filter((id) => id !== tagId);
 		}
-		if (placementPreview) placementPreviewStale = true;
 	}
 
 	async function handlePreviewPlacement(event?: SubmitEvent) {
@@ -543,6 +576,14 @@
 			policyError = 'Select a site for this device.';
 			return;
 		}
+		const seq = ++placementPreviewSeq;
+		const snapshot: PlacementDraftSnapshot = {
+			tenantId,
+			deviceId,
+			siteId: draftSiteId,
+			ring: draftRing,
+			tagIds: normalizeTagIds(draftTagIds)
+		};
 		loadingPlacementPreview = true;
 		policyError = null;
 		policyNotice = null;
@@ -552,21 +593,25 @@
 			const preview = await consoleStore.api.previewPolicyChange(tenantId, {
 				kind: 'place_device',
 				device_id: deviceId,
-				site_id: draftSiteId,
-				ring: draftRing,
-				tag_ids: draftTagIds
+				site_id: snapshot.siteId,
+				ring: snapshot.ring,
+				tag_ids: [...snapshot.tagIds]
 			});
-			if (routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
+			if (seq !== placementPreviewSeq || routeTenantId !== tenantId || routeDeviceId !== deviceId)
+				return;
 			placementPreview = preview;
-			placementPreviewStale = false;
+			reviewedPlacement = snapshot;
+			placementPreviewRefreshedOut = false;
 		} catch (error) {
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
 				return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (seq !== placementPreviewSeq || routeTenantId !== tenantId || routeDeviceId !== deviceId)
+				return;
 			policyError =
 				error instanceof ConsoleApiError ? error.message : 'Could not preview placement change.';
 		} finally {
-			loadingPlacementPreview = false;
+			if (seq === placementPreviewSeq) loadingPlacementPreview = false;
 		}
 	}
 
@@ -574,10 +619,14 @@
 		const tenantId = routeTenantId;
 		const deviceId = routeDeviceId;
 		const preview = placementPreview;
+		const reviewed = reviewedPlacement;
 		if (
 			!tenantId ||
 			!deviceId ||
 			!preview ||
+			!reviewed ||
+			reviewed.tenantId !== tenantId ||
+			reviewed.deviceId !== deviceId ||
 			committingPlacement ||
 			placementPreviewStale ||
 			!allowPlacement
@@ -590,14 +639,14 @@
 		policyNotice = null;
 		try {
 			const res = await consoleStore.api.updateDevicePlacement(tenantId, deviceId, {
-				site_id: draftSiteId,
-				ring: draftRing,
-				tag_ids: draftTagIds,
+				site_id: reviewed.siteId,
+				ring: reviewed.ring,
+				tag_ids: [...reviewed.tagIds],
 				base_tenant_revision: preview.tenant_revision,
 				base_global_version: preview.global_policy_version
 			});
 			if (routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
-			placementPreview = null;
+			dismissPlacementPreview();
 			placement = res.placement;
 			if (device) {
 				device = { ...device, site_id: res.placement.site_id, ring: res.placement.ring };
@@ -610,6 +659,7 @@
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
 				return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (routeTenantId !== tenantId || routeDeviceId !== deviceId) return;
 			if (error instanceof ConsoleApiError && error.status === 409) {
 				placementPreviewConflict = error.message;
 			} else {
@@ -2302,13 +2352,7 @@
 											<div class="placement-row">
 												<div class="field">
 													<label for="device-placement-site">Site</label>
-													<select
-														id="device-placement-site"
-														bind:value={draftSiteId}
-														onchange={() => {
-															if (placementPreview) placementPreviewStale = true;
-														}}
-													>
+													<select id="device-placement-site" bind:value={draftSiteId}>
 														{#each sites as site (site.id)}
 															<option value={site.id}>{site.name}</option>
 														{/each}
@@ -2316,13 +2360,7 @@
 												</div>
 												<div class="field">
 													<label for="device-placement-ring">Update ring</label>
-													<select
-														id="device-placement-ring"
-														bind:value={draftRing}
-														onchange={() => {
-															if (placementPreview) placementPreviewStale = true;
-														}}
-													>
+													<select id="device-placement-ring" bind:value={draftRing}>
 														<option value="canary">Canary</option>
 														<option value="standard">Standard</option>
 														<option value="critical">Critical</option>
@@ -2398,11 +2436,7 @@
 									idPrefix="device-placement-preview"
 									onconfirm={() => void handleCommitPlacement()}
 									onrefresh={() => void handlePreviewPlacement()}
-									ondismiss={() => {
-										placementPreview = null;
-										placementPreviewConflict = null;
-										placementCommitError = null;
-									}}
+									ondismiss={dismissPlacementPreview}
 								/>
 							{/if}
 

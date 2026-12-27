@@ -35,6 +35,11 @@
 		canSeePolicies
 	} from '#lib/console/permissions.ts';
 	import {
+		isTenantPreviewCompatible,
+		samePolicyDocument,
+		sameTagDraft
+	} from '#lib/console/draft-lifecycle.ts';
+	import {
 		countFamilyOverrides,
 		documentToFamilyDraft,
 		emptyFamilyDraft,
@@ -182,6 +187,7 @@
 	let tenantPreviewConflict = $state<string | null>(null);
 	let tenantPreviewError = $state<string | null>(null);
 	let loadingTenantPreview = $state(false);
+	let inFlightTenantActionKind = $state<PendingTenantAction['kind'] | null>(null);
 	let committingTenantPreview = $state(false);
 
 	// Global policy state (super_admin)
@@ -201,6 +207,8 @@
 	let tenantLoadSeq = 0;
 	let policyLoadSeq = 0;
 	let globalLoadSeq = 0;
+	let tenantPreviewSeq = 0;
+	let globalPreviewSeq = 0;
 
 	const session = $derived(consoleStore.session);
 	const selectedTenantId = $derived(consoleStore.selectedTenantId);
@@ -287,15 +295,21 @@
 		clearGlobalState();
 	}
 
-	function clearGlobalState() {
-		globalPolicy = null;
-		globalDraft = emptyFamilyDraft();
-		globalDraftErrors = {};
+	function dismissGlobalPreview() {
+		globalPreviewSeq += 1;
+		loadingGlobalPreview = false;
 		globalPreview = null;
 		globalPreviewDocument = null;
 		globalPreviewStale = false;
 		globalPreviewConflict = null;
 		globalPreviewCommitError = null;
+	}
+
+	function clearGlobalState() {
+		globalPolicy = null;
+		globalDraft = emptyFamilyDraft();
+		globalDraftErrors = {};
+		dismissGlobalPreview();
 		globalError = null;
 	}
 
@@ -363,6 +377,9 @@
 	}
 
 	function dismissTenantPreview() {
+		tenantPreviewSeq += 1;
+		loadingTenantPreview = false;
+		inFlightTenantActionKind = null;
 		pendingTenantAction = null;
 		tenantPreview = null;
 		tenantPreviewStale = false;
@@ -423,6 +440,12 @@
 				await loadPolicyDetail(tenantId, targetPolicyId);
 			} else {
 				selectedPolicy = null;
+				if (
+					pendingTenantAction?.kind === 'update_policy' ||
+					inFlightTenantActionKind === 'update_policy'
+				) {
+					dismissTenantPreview();
+				}
 			}
 		} catch (error) {
 			if (error instanceof RequestCancelledError) return;
@@ -441,6 +464,12 @@
 		try {
 			const info = await consoleStore.api.getPolicy(tenantId, policyId);
 			if (seq !== policyLoadSeq || consoleStore.selectedTenantId !== tenantId) return;
+			if (
+				pendingTenantAction?.kind === 'update_policy' ||
+				inFlightTenantActionKind === 'update_policy'
+			) {
+				dismissTenantPreview();
+			}
 			selectedPolicy = info;
 			editPolicyName = info.name;
 			editPolicyDraft = documentToFamilyDraft(family, info.document);
@@ -557,6 +586,7 @@
 			newPolicyDraft = emptyFamilyDraft();
 			newPolicyErrors = {};
 			newPolicyNameError = null;
+			dismissTenantPreview();
 			actionNotice = `Policy "${created.name}" (v${created.version}) created. Assign it to a cascade level to apply it.`;
 			await loadTenantPolicyWorkspace(tenantId, created.id);
 		} catch (error) {
@@ -595,8 +625,11 @@
 
 	async function runTenantPreview(action: PendingTenantAction) {
 		const tenantId = selectedTenantId;
+		const wantedFamily = family;
 		if (!tenantId || loadingTenantPreview) return;
+		const seq = ++tenantPreviewSeq;
 		loadingTenantPreview = true;
+		inFlightTenantActionKind = action.kind;
 		actionError = null;
 		actionNotice = null;
 		tenantPreviewConflict = null;
@@ -606,17 +639,55 @@
 				tenantId,
 				buildPreviewRequest(action)
 			);
-			if (consoleStore.selectedTenantId !== tenantId) return;
+			if (
+				seq !== tenantPreviewSeq ||
+				consoleStore.selectedTenantId !== tenantId ||
+				family !== wantedFamily
+			) {
+				return;
+			}
+			if (
+				!isTenantPreviewCompatible(action, {
+					selectedPolicyId: selectedPolicy?.id ?? null,
+					editingTagId
+				})
+			) {
+				return;
+			}
 			pendingTenantAction = action;
 			tenantPreview = preview;
-			tenantPreviewStale = false;
+			let isStale = false;
+			if (action.kind === 'update_policy') {
+				const built = familyDraftToDocument(wantedFamily, editPolicyDraft);
+				isStale =
+					editPolicyName.trim() !== action.name ||
+					!built.ok ||
+					!samePolicyDocument(built.document, action.document);
+			} else if (action.kind === 'update_tag') {
+				isStale = !sameTagDraft(action, {
+					tagId: editingTagId,
+					name: editTagName,
+					priority: editTagPriority
+				});
+			}
+			tenantPreviewStale = isStale;
 		} catch (error) {
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
 				return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (
+				seq !== tenantPreviewSeq ||
+				consoleStore.selectedTenantId !== tenantId ||
+				family !== wantedFamily
+			) {
+				return;
+			}
 			actionError = error instanceof ConsoleApiError ? error.message : 'Could not preview change.';
 		} finally {
-			loadingTenantPreview = false;
+			if (seq === tenantPreviewSeq) {
+				loadingTenantPreview = false;
+				inFlightTenantActionKind = null;
+			}
 		}
 	}
 
@@ -759,7 +830,7 @@
 		editTagName = tag.name;
 		editTagPriority = String(tag.priority);
 		editTagError = null;
-		if (pendingTenantAction?.kind === 'update_tag' && pendingTenantAction.tagId !== tag.id) {
+		if (pendingTenantAction?.kind === 'update_tag' || inFlightTenantActionKind === 'update_tag') {
 			dismissTenantPreview();
 		}
 	}
@@ -811,8 +882,13 @@
 		const tenantId = selectedTenantId;
 		if (!tenantId) return;
 
-		// If the operator edited the policy form or tag form after previewing, re-read their latest draft.
-		if (pendingTenantAction.kind === 'update_policy' && selectedPolicy) {
+		// If the operator edited the policy form or tag form after previewing, re-read their latest draft
+		// only when the editor still targets the exact same policy/tag ID (W01-02).
+		if (pendingTenantAction.kind === 'update_policy') {
+			if (!selectedPolicy || selectedPolicy.id !== pendingTenantAction.policyId) {
+				dismissTenantPreview();
+				return;
+			}
 			const nameErr = validateName(editPolicyName, 128, 'Policy name');
 			editPolicyNameError = nameErr;
 			const built = familyDraftToDocument(family, editPolicyDraft);
@@ -827,7 +903,11 @@
 			return;
 		}
 
-		if (pendingTenantAction.kind === 'update_tag' && editingTagId === pendingTenantAction.tagId) {
+		if (pendingTenantAction.kind === 'update_tag') {
+			if (editingTagId !== pendingTenantAction.tagId) {
+				dismissTenantPreview();
+				return;
+			}
 			const nameErr = validateName(editTagName, 64, 'Tag name');
 			const priorityParsed = parseBoundedIntegerInput(editTagPriority, {
 				min: INT32_MIN,
@@ -854,6 +934,15 @@
 		const action = pendingTenantAction;
 		const preview = tenantPreview;
 		if (!tenantId || !action || !preview || committingTenantPreview || tenantPreviewStale) return;
+		if (
+			!isTenantPreviewCompatible(action, {
+				selectedPolicyId: selectedPolicy?.id ?? null,
+				editingTagId
+			})
+		) {
+			dismissTenantPreview();
+			return;
+		}
 
 		committingTenantPreview = true;
 		tenantPreviewError = null;
@@ -946,14 +1035,20 @@
 
 	async function loadGlobalPolicy() {
 		const seq = ++globalLoadSeq;
+		const wantedFamily = family;
 		loadingGlobal = true;
 		globalError = null;
 		try {
-			const info = await consoleStore.api.getGlobalPolicy(family);
-			if (seq !== globalLoadSeq) return;
+			const info = await consoleStore.api.getGlobalPolicy(wantedFamily);
+			if (seq !== globalLoadSeq || family !== wantedFamily) return;
 			globalPolicy = info;
-			globalDraft = documentToFamilyDraft(family, info.document);
+			globalDraft = documentToFamilyDraft(wantedFamily, info.document);
 			globalDraftErrors = {};
+			globalPreviewSeq += 1;
+			loadingGlobalPreview = false;
+			if (globalPreview !== null) {
+				globalPreviewStale = true;
+			}
 		} catch (error) {
 			if (error instanceof RequestCancelledError) return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
@@ -975,26 +1070,31 @@
 		globalPreviewCommitError = null;
 		actionNotice = null;
 
-		const built = familyDraftToDocument(family, globalDraft);
+		const wantedFamily = family;
+		const built = familyDraftToDocument(wantedFamily, globalDraft);
 		globalDraftErrors = built.ok ? {} : built.errors;
 		if (!built.ok) return;
 
+		const seq = ++globalPreviewSeq;
 		loadingGlobalPreview = true;
 		try {
-			const preview = await consoleStore.api.previewGlobalPolicy(family, {
+			const preview = await consoleStore.api.previewGlobalPolicy(wantedFamily, {
 				document: built.document
 			});
+			if (seq !== globalPreviewSeq || family !== wantedFamily) return;
 			globalPreview = preview;
 			globalPreviewDocument = built.document;
-			globalPreviewStale = false;
+			const current = familyDraftToDocument(wantedFamily, globalDraft);
+			globalPreviewStale = !current.ok || !samePolicyDocument(current.document, built.document);
 		} catch (error) {
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
 				return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
+			if (seq !== globalPreviewSeq || family !== wantedFamily) return;
 			globalError =
 				error instanceof ConsoleApiError ? error.message : 'Could not preview global policy.';
 		} finally {
-			loadingGlobalPreview = false;
+			if (seq === globalPreviewSeq) loadingGlobalPreview = false;
 		}
 	}
 
@@ -1002,19 +1102,20 @@
 		if (!globalPreview || !globalPreviewDocument || committingGlobalPreview || globalPreviewStale) {
 			return;
 		}
+		const wantedFamily = family;
 		committingGlobalPreview = true;
 		globalPreviewConflict = null;
 		globalPreviewCommitError = null;
 		actionNotice = null;
 		try {
-			const res = await consoleStore.api.updateGlobalPolicy(family, {
+			const res = await consoleStore.api.updateGlobalPolicy(wantedFamily, {
 				base_version: globalPreview.current_version,
 				document: globalPreviewDocument
 			});
+			if (family !== wantedFamily) return;
 			globalPolicy = res.policy;
-			globalDraft = documentToFamilyDraft(family, res.policy.document);
-			globalPreview = null;
-			globalPreviewDocument = null;
+			globalDraft = documentToFamilyDraft(wantedFamily, res.policy.document);
+			dismissGlobalPreview();
 			actionNotice = `Saved global ${familyName} policy (v${res.policy.version}, platform global revision v${res.policy.global_policy_version}). Cross-tenant recompilation will update devices automatically.`;
 		} catch (error) {
 			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
@@ -1730,7 +1831,12 @@
 										class="button"
 										onclick={() => {
 											editingTagId = null;
-											if (pendingTenantAction?.kind === 'update_tag') dismissTenantPreview();
+											if (
+												pendingTenantAction?.kind === 'update_tag' ||
+												inFlightTenantActionKind === 'update_tag'
+											) {
+												dismissTenantPreview();
+											}
 										}}
 									>
 										Cancel
@@ -1833,12 +1939,7 @@
 							idPrefix="global-policy-preview"
 							onconfirm={() => void handleCommitGlobal()}
 							onrefresh={() => void handlePreviewGlobal()}
-							ondismiss={() => {
-								globalPreview = null;
-								globalPreviewDocument = null;
-								globalPreviewConflict = null;
-								globalPreviewCommitError = null;
-							}}
+							ondismiss={dismissGlobalPreview}
 						/>
 					{/if}
 
