@@ -15,23 +15,17 @@ use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
-use ownrmm_agent_core::clock::{OsRandom, RandomSource};
 use ownrmm_agent_core::patch::{
     PatchEvent, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawWork, WorkOrder, WorkRequest, chosen_entry,
 };
-use ownrmm_proto::encoding::Id;
 use ownrmm_proto::patch::{OperationKind, UpdateIdentity};
-use windows_sys::Win32::Foundation::{E_NOINTERFACE, E_POINTER, ERROR_CHILD_MUST_BE_VOLATILE, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::{E_NOINTERFACE, E_POINTER};
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows_sys::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_WOW64_64KEY, REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyExW, RegSetValueExW,
-};
 use windows_sys::Win32::System::Variant::VT_UNKNOWN;
 use windows_sys::core::{GUID, HRESULT};
 
-use super::acl::OwnedSecurityDescriptor;
+use super::boot_id::name_boot;
 use super::handle::to_wide_null;
 use super::local_clock::is_on_battery;
 use super::wmi::{
@@ -39,8 +33,8 @@ use super::wmi::{
     WmiError,
 };
 use super::wua::{
-    BOOT_KEY, BOOT_VALUE, Callback, Command, Fault, Object, boot_name, criteria_for, fault, fault_of, new_session,
-    read_environment, search, variant_of, wait_for,
+    Callback, Command, Fault, Object, criteria_for, fault, fault_of, new_session, read_environment, search, variant_of,
+    wait_for,
 };
 use crate::os::inventory_net_accounts_parse::classify_nlm_connection_cost;
 
@@ -56,83 +50,10 @@ const IID_NETWORK_COST_MANAGER: GUID = GUID::from_u128(0xdcb00008_570f_4a9b_8d69
 
 /// How often a running download looks at what the connection costs (`WU-45`).
 const COST_INTERVAL: Duration = Duration::from_secs(30);
-/// Full access for `SYSTEM` and nothing for anybody else (`WU-114`).
-const BOOT_KEY_SDDL: &str = "D:P(A;;KA;;;SY)";
 
 // ---------------------------------------------------------------------------------------------------------
 // What the machine is like now
 // ---------------------------------------------------------------------------------------------------------
-
-struct OwnKey(HKEY);
-
-impl Drop for OwnKey {
-    fn drop(&mut self) {
-        // SAFETY: the handle was opened by `create_key` and has no other owner.
-        unsafe { RegCloseKey(self.0) };
-    }
-}
-
-fn create_key(parent: HKEY, name: &str, options: u32) -> Result<OwnKey, u32> {
-    let wide = to_wide_null(name).map_err(|_| u32::MAX)?;
-    let descriptor = OwnedSecurityDescriptor::from_sddl(BOOT_KEY_SDDL).map_err(|_| u32::MAX)?;
-    let attributes = descriptor.security_attributes();
-    let mut key: HKEY = ptr::null_mut();
-    // SAFETY: the name is NUL-terminated, `attributes` points at `descriptor`, which outlives the call, and `key` is a
-    // valid place for the handle.
-    let code = unsafe {
-        RegCreateKeyExW(
-            parent,
-            wide.as_ptr(),
-            0,
-            ptr::null(),
-            options,
-            KEY_ALL_ACCESS | KEY_WOW64_64KEY,
-            &attributes,
-            &mut key,
-            ptr::null_mut(),
-        )
-    };
-    if code == ERROR_SUCCESS { Ok(OwnKey(key)) } else { Err(code) }
-}
-
-/// Names this boot, if nothing has yet (`WU-114`). The caller reads the name back, and a failure leaves none to read.
-pub(super) fn name_boot() {
-    const PROBE: &str = "lasting";
-    let Ok(key) = create_key(HKEY_LOCAL_MACHINE, BOOT_KEY, REG_OPTION_VOLATILE) else { return };
-    // Windows ignores the option for a key that is there already, and a lasting one would make every boot look like the
-    // same. A volatile key cannot have a lasting child, so that is how it shows.
-    match create_key(key.0, PROBE, REG_OPTION_NON_VOLATILE) {
-        Err(ERROR_CHILD_MUST_BE_VOLATILE) => {}
-        Ok(child) => {
-            // Both go, so that the next install finds the place free. A key with children cannot be deleted.
-            drop(child);
-            delete_key(key.0, PROBE);
-            drop(key);
-            delete_key(HKEY_LOCAL_MACHINE, BOOT_KEY);
-            return;
-        }
-        Err(_) => return,
-    }
-    // Only what is known to name nothing is written over: another name would make this boot look like a new one.
-    if !matches!(boot_name(), Ok(None)) {
-        return;
-    }
-    let mut id = [0; 16];
-    if OsRandom.fill_bytes(&mut id).is_err() {
-        return;
-    }
-    let (Ok(name), Ok(text)) = (to_wide_null(BOOT_VALUE), to_wide_null(Id::from_bytes(id).as_str())) else { return };
-    let bytes = u32::try_from(text.len() * 2).unwrap_or(0);
-    // SAFETY: `key` is open, both texts are NUL-terminated, and `bytes` is the size of the second with its NUL.
-    unsafe { RegSetValueExW(key.0, name.as_ptr(), 0, REG_SZ, text.as_ptr().cast::<u8>(), bytes) };
-}
-
-fn delete_key(parent: HKEY, name: &str) {
-    if let Ok(wide) = to_wide_null(name) {
-        // SAFETY: `parent` is open or predefined, and the name is NUL-terminated.
-        unsafe { RegDeleteKeyExW(parent, wide.as_ptr(), KEY_WOW64_64KEY, 0) };
-    }
-}
 
 #[repr(C)]
 struct CostManagerVtbl {

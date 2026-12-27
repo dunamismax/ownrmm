@@ -850,7 +850,17 @@ impl WindowsAgentDriver {
         let mono = WindowsMonotonicClock;
         let wall = SystemWallClock;
         let now_mono = mono.now_ms();
-        let boot_time_ms = wall.unix_ms().saturating_sub(now_mono);
+        let now_awake = super::update::awake_ms().unwrap_or(now_mono);
+        let now_wall = wall.unix_ms();
+        let boot_time_ms = now_wall.saturating_sub(now_mono);
+        let boot_id = super::boot_id::ensure_boot_id();
+        let rustdesk_id = super::rustdesk_ask::IdOfRustDesk::open(
+            Arc::new(storage.clone()),
+            Arc::new(OsRandom),
+            boot_id,
+            now_awake,
+            now_wall,
+        );
         let mut cpu_sampler = CpuUsageSampler::new();
         if let Some(raw_cpu) = read_windows_cpu_times() {
             cpu_sampler.seed(now_mono, raw_cpu);
@@ -879,7 +889,7 @@ impl WindowsAgentDriver {
             terminals,
             updates: super::wua::WuaBackend::default(),
             notices: NoticeThread::new(super::notice::WindowsDesk::new),
-            rustdesk_id: super::rustdesk_ask::IdOfRustDesk::default(),
+            rustdesk_id,
             #[cfg(feature = "lab-install")]
             lab_slot: None,
             service_name: None,
@@ -1540,7 +1550,7 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     fn observe_rustdesk_state(&self) -> ObservedRustDeskState {
-        super::remote_access::collect_windows_rustdesk_state(&self.rustdesk_id, self.awake_ms())
+        super::remote_access::collect_windows_rustdesk_state(&self.rustdesk_id, self.awake_ms(), self.wall.unix_ms())
     }
 
     fn uninstall_actor(&self) -> UninstallActorReport {

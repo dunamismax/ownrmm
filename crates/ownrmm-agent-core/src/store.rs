@@ -33,6 +33,12 @@ pub const POLICY_CACHE_PATH: &str = "policy.cache";
 pub const RESULTS_SPOOL_PATH: &str = "results.spool";
 /// Logical path for the atomic identity / pending-enrollment metadata file.
 pub const IDENTITY_CACHE_PATH: &str = "identity.cache";
+/// Logical path for the atomic non-secret RustDesk ID cache (`PR-310`, `PR-312.6`, `Q-265`).
+///
+/// Preserved across [`AgentStore::local_reset_identity`] (`PR-133`, `Q-55`) so re-enrollment on the same PC
+/// does not bypass `Q-243`'s 6-hour per-program launch cap, and erased with the state folder on removal
+/// (`PK-21`) and fresh install (`PK-13`).
+pub const RUSTDESK_ID_CACHE_PATH: &str = "rustdesk-id.cache";
 
 /// Record kind tag for `policy.cache`.
 const KIND_POLICY: &str = "policy";
@@ -1699,5 +1705,36 @@ mod tests {
         storage.overwrite_raw(IDENTITY_CACHE_PATH, vec![b'x'; MAX_IDENTITY_RECORD_BYTES + 1]);
         assert_eq!(read_identity_state_strict(&storage), Err(StoreError::Storage(StorageError::TooLarge)));
         assert_eq!(read_identity_state(&storage), Ok(IdentityState::Unenrolled));
+    }
+
+    #[test]
+    fn pr_312_q_265_local_reset_identity_preserves_rustdesk_id_cache() {
+        use crate::sim::SimulatedKeyCustody;
+
+        let storage = SimulatedStorage::new();
+        let keys = SimulatedKeyCustody::new();
+        let rng = SimulatedRandom::new(11);
+        let (mut store, _) =
+            AgentStore::open(&storage, &BTreeMap::new(), SpoolLimits::default(), &rng).expect("open store");
+
+        let enrolled = IdentityState::Enrolled {
+            device_id: Id::from_bytes([0x44; 16]),
+            public_key: [0x55; 32],
+            revoked: false,
+            pending_reenroll: None,
+        };
+        store.save_identity(&storage, enrolled, &rng).expect("save identity");
+
+        let sealed_cache = seal_record("rustdesk_id_cache", br#"{"v":1}"#, 4 * 1024).expect("seal");
+        write_atomic(&storage, RUSTDESK_ID_CACHE_PATH, &sealed_cache, &rng).expect("write cache");
+
+        // Re-enrollment for a new device ID and deliberate local identity reset (`PR-133`, `Q-55`) must both
+        // preserve `rustdesk-id.cache` so re-enrollment on the same PC does not bypass `Q-243`'s 6-hour cap.
+        store.clear_for_new_device(&storage, &Id::from_bytes([0x66; 16]), &rng);
+        assert_eq!(storage.read_file(RUSTDESK_ID_CACHE_PATH, 4 * 1024), Ok(sealed_cache.clone()));
+
+        store.local_reset_identity(&storage, &keys, &rng).expect("local reset identity");
+        assert_eq!(store.identity(), &IdentityState::Unenrolled);
+        assert_eq!(storage.read_file(RUSTDESK_ID_CACHE_PATH, 4 * 1024), Ok(sealed_cache));
     }
 }

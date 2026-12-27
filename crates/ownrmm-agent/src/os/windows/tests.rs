@@ -3337,7 +3337,14 @@ key = 'WinTestKeyBase64Value0123456789+/='
     drop(keys);
 
     // 5. Live host RustDesk scan produces a valid observation, leaks zero handles, and opens zero ports.
-    let host_obs = collect_windows_rustdesk_state(&Default::default(), 0);
+    let ids = super::rustdesk_ask::IdOfRustDesk::open(
+        Arc::new(ownrmm_agent_core::sim::SimulatedStorage::new()),
+        Arc::new(ownrmm_agent_core::sim::SimulatedRandom::new(1)),
+        None,
+        0,
+        0,
+    );
+    let host_obs = collect_windows_rustdesk_state(&ids, 0, 0);
     assert!(host_obs.validate().is_ok());
     let ports = process_listening_ports(current_pid()).expect("listening ports");
     assert!(ports.is_empty(), "PR-190 / TM-9: agent must never open listening ports");

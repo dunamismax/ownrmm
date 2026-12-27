@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::fmt;
 use std::mem::{self, size_of};
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -18,6 +19,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ownrmm_agent_core::clock::{MonotonicClock, RandomSource, SystemWallClock, WallClock};
+use ownrmm_agent_core::os::Storage;
+use ownrmm_agent_core::store::{RUSTDESK_ID_CACHE_PATH, write_atomic};
 use ownrmm_proto::remote_access::RustDeskIdProblem;
 use windows_sys::Win32::Foundation::{
     ERROR_PIPE_BUSY, FreeLibrary, GENERIC_ALL, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
@@ -78,37 +82,155 @@ const PIPE_TRIES: u32 = 10;
 /// How often its output is looked at.
 const LOOK_MS: u64 = 25;
 
-/// Knows the ID of the RustDesk on this PC, and asks for it when it is time.
-#[derive(Debug, Default)]
-pub(super) struct IdOfRustDesk(Arc<Mutex<Ids>>);
+/// Knows the ID of the RustDesk on this PC, persists non-secret `rustdesk-id.cache` across restarts (`PR-312.6`,
+/// `Q-243`, `Q-265`), and asks for it when it is time.
+pub(super) struct IdOfRustDesk {
+    ids: Arc<Mutex<Ids>>,
+    storage: Arc<dyn Storage>,
+    rng: Arc<dyn RandomSource>,
+    boot_id: Option<String>,
+}
+
+/// Never prints cached `client_id` values (`MT-271`).
+impl fmt::Debug for IdOfRustDesk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids_guard = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        f.debug_struct("IdOfRustDesk")
+            .field("ids", &*ids_guard)
+            .field("has_boot_id", &self.boot_id.is_some())
+            .finish_non_exhaustive()
+    }
+}
 
 impl IdOfRustDesk {
-    /// What is known of the ID now. If it is time, the program is asked beside this, and a later call has the answer.
-    pub(super) fn say(&self, service: &RustDeskService, now_ms: u64) -> Option<Said> {
+    /// Opens `rustdesk-id.cache` from `storage` at agent startup (`PR-312.6`, `Q-265`).
+    #[must_use]
+    pub(super) fn open(
+        storage: Arc<dyn Storage>,
+        rng: Arc<dyn RandomSource>,
+        boot_id: Option<String>,
+        now_awake_ms: u64,
+        now_wall_ms: u64,
+    ) -> Self {
+        let ids = Ids::open(storage.as_ref(), boot_id.as_deref(), now_awake_ms, now_wall_ms);
+        Self { ids: Arc::new(Mutex::new(ids)), storage, rng, boot_id }
+    }
+
+    /// What is known of the ID now. If it is time, the program is checked and asked beside this, and a later call
+    /// has the answer.
+    pub(super) fn say(&self, service: &RustDeskService, now_awake_ms: u64, now_wall_ms: u64) -> Option<Said> {
         if !ASKS_FOR_THE_ID {
             return None;
         }
-        let mut ids = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(program) = ids.due(service, now_ms) {
-            let (answers, asked) = (Arc::clone(&self.0), program.clone());
+        let mut ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(program) = ids.due(service, self.boot_id.as_deref(), now_awake_ms, now_wall_ms) {
+            let answers = Arc::clone(&self.ids);
+            let storage = Arc::clone(&self.storage);
+            let rng = Arc::clone(&self.rng);
+            let boot_id = self.boot_id.clone();
+            let asked = program.clone();
             let started = thread::Builder::new().name("rustdesk-id".to_owned()).spawn(move || {
-                // Without the service's own file the program would make an ID up.
-                let said = has_id_file().then(|| who_answers(PIPE)).flatten().map(|server| ask(&asked, server));
-                let mut ids = answers.lock().unwrap_or_else(PoisonError::into_inner);
-                match said {
-                    Some(said) => ids.heard(&asked, said),
-                    None => ids.not_ready(&asked),
-                }
+                run_ask_worker(&answers, storage.as_ref(), rng.as_ref(), boot_id, &asked);
             });
             if started.is_err() {
-                ids.heard(&program, Err(RustDeskIdProblem::NoAnswer));
+                ids.not_ready(&program, now_awake_ms);
             }
         }
         ids.say(service)
     }
 }
 
+fn current_awake_ms() -> u64 {
+    super::update::awake_ms().unwrap_or_else(|| super::driver::WindowsMonotonicClock.now_ms())
+}
+
+/// Verifies readiness and item-2 trust/signature, commits the pre-launch `rustdesk-id.cache` record atomically
+/// before spawning `rustdesk.exe`, and updates `rustdesk-id.cache` once it finishes (`PR-312.2`, `PR-312.6`).
+fn run_ask_worker(
+    answers: &Arc<Mutex<Ids>>,
+    storage: &dyn Storage,
+    rng: &dyn RandomSource,
+    boot_id: Option<String>,
+    asked: &Program,
+) {
+    // 1. Pre-launch readiness (`PR-312`, item 2): without the service's own file or trusted pipe, do not launch
+    //    and do not write a 6-hour hold (`PR-312.6`).
+    let Some(server) = has_id_file().then(|| who_answers(PIPE)).flatten() else {
+        let now_awake = current_awake_ms();
+        answers.lock().unwrap_or_else(PoisonError::into_inner).not_ready(asked, now_awake);
+        return;
+    };
+
+    // 2. Hold the executable open and verify custody + signature before the pre-launch write (`PR-312.2`, `PR-312.6`).
+    let path = Path::new(&asked.path);
+    let Some(file) = hold(path).filter(|(_, stamp)| *stamp == asked.stamp).map(|(file, _)| file) else {
+        let now_awake = current_awake_ms();
+        answers.lock().unwrap_or_else(PoisonError::into_inner).not_trusted(asked, now_awake);
+        return;
+    };
+    if !(path.parent().is_some_and(all_beside_is_the_systems) && is_signed(&file, path)) {
+        drop(file);
+        let now_awake = current_awake_ms();
+        answers.lock().unwrap_or_else(PoisonError::into_inner).not_trusted(asked, now_awake);
+        return;
+    }
+
+    // 3. Pre-launch atomic cache write BEFORE spawning `rustdesk.exe` (`PR-312.6`, `Q-265`).
+    let pre_awake = current_awake_ms();
+    let pre_wall = SystemWallClock.unix_ms();
+    let prepared = {
+        let ids = answers.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.prepare_pre_launch(asked, boot_id, pre_awake, pre_wall)
+    };
+    let pre_launch = match prepared {
+        Ok(Some(pre)) => pre,
+        Ok(None) => {
+            drop(file);
+            return;
+        }
+        Err(_) => {
+            drop(file);
+            let fail_awake = current_awake_ms();
+            answers.lock().unwrap_or_else(PoisonError::into_inner).pre_launch_write_failed(asked, fail_awake);
+            return;
+        }
+    };
+    if write_atomic(storage, RUSTDESK_ID_CACHE_PATH, &pre_launch.sealed_bytes, rng).is_err() {
+        drop(file);
+        let fail_awake = current_awake_ms();
+        answers.lock().unwrap_or_else(PoisonError::into_inner).pre_launch_write_failed(asked, fail_awake);
+        return;
+    }
+    let still_current = {
+        let mut ids = answers.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.mark_launched(asked, pre_launch.last_asked.clone())
+    };
+    if !still_current {
+        drop(file);
+        return;
+    }
+
+    // 4. Spawn `rustdesk.exe --get-id` while `file` remains held open, then re-verify the pipe server PID.
+    let answer = run(path, ARGUMENT);
+    drop(file);
+    let still = who_answers(PIPE) == Some(server);
+    let said = match answer.filter(|_| still) {
+        Some((code, written)) => read_answer(code, &written),
+        None => Err(RustDeskIdProblem::NoAnswer),
+    };
+
+    // 5. Atomically update `rustdesk-id.cache` with the finished outcome.
+    let post_bytes = {
+        let mut ids = answers.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.finish_launched(asked, said, pre_launch.last_asked)
+    };
+    if let Some(bytes) = post_bytes {
+        let _ = write_atomic(storage, RUSTDESK_ID_CACHE_PATH, &bytes, rng);
+    }
+}
+
 /// Checks the program and asks it, while `server` answers on RustDesk's pipe. Takes up to [`ANSWER_MS`].
+#[cfg(test)]
 fn ask(program: &Program, server: u32) -> Said {
     let path = Path::new(&program.path);
     // Nobody can write to the file, replace it or rename a folder above it while this handle is open.
@@ -665,5 +787,59 @@ mod tests {
             started.elapsed().as_millis()
         );
         assert!(said.is_ok(), "{:?}", said.err());
+    }
+
+    #[test]
+    fn pr_312_6_q_265_id_of_rustdesk_open_reuses_persisted_cache_and_redacts_debug() {
+        use ownrmm_agent_core::sim::{SimulatedRandom, SimulatedStorage};
+        use ownrmm_proto::remote_access::RustDeskServiceState;
+
+        use super::super::super::rustdesk_id::{ASK_AGAIN_MS, MIN_RUNNING_MS};
+
+        let storage = Arc::new(SimulatedStorage::new());
+        let rng = Arc::new(SimulatedRandom::new(77));
+        let boot_id = Some("windows-boot-test-1".to_owned());
+        let wall = 1_760_000_000_000_u64;
+        let program = Program { path: r"C:\Program Files\RustDesk\RustDesk.exe".to_owned(), stamp: [9, 8, 7, 6] };
+        let service = RustDeskService {
+            state: RustDeskServiceState::Running,
+            version: Some([1, 5, 5, 0]),
+            program: Some(program.clone()),
+        };
+
+        // Seed a committed launch outcome into `rustdesk-id.cache` as a prior agent lifetime would have written.
+        let mut prior = Ids::open(storage.as_ref(), boot_id.as_deref(), 0, wall);
+        assert_eq!(prior.due(&service, boot_id.as_deref(), 0, wall), None);
+        let due_prog =
+            prior.due(&service, boot_id.as_deref(), MIN_RUNNING_MS, wall + MIN_RUNNING_MS).expect("prior due");
+        let last = prior
+            .commit_pre_launch(
+                &due_prog,
+                storage.as_ref(),
+                rng.as_ref(),
+                boot_id.clone(),
+                MIN_RUNNING_MS,
+                wall + MIN_RUNNING_MS,
+            )
+            .expect("pre-launch write")
+            .expect("still current");
+        prior.heard_and_persist(&due_prog, Ok("123456789".to_owned()), last, storage.as_ref(), rng.as_ref());
+        drop(prior);
+
+        // New IdOfRustDesk lifetime on the same boot immediately reuses the cached ID without launching,
+        // even across a forward wall-clock jump, and never reveals the ID in Debug (`MT-271`).
+        let reopened = IdOfRustDesk::open(
+            Arc::clone(&storage) as Arc<dyn Storage>,
+            Arc::clone(&rng) as Arc<dyn RandomSource>,
+            boot_id,
+            120_000,
+            wall + 24 * 60 * 60 * 1_000,
+        );
+        assert!(!format!("{reopened:?}").contains("123456789"));
+        assert_eq!(reopened.say(&service, 120_000, wall + 24 * 60 * 60 * 1_000), Some(Ok("123456789".to_owned())));
+        assert_eq!(
+            reopened.say(&service, MIN_RUNNING_MS + ASK_AGAIN_MS - 1, wall + 24 * 60 * 60 * 1_000),
+            Some(Ok("123456789".to_owned()))
+        );
     }
 }

@@ -28,7 +28,6 @@ use ownrmm_agent_core::patch::{
 };
 #[cfg(feature = "lab-install")]
 use ownrmm_agent_core::patch::{WorkOrder, WorkRequest};
-use ownrmm_proto::encoding::Id;
 use ownrmm_proto::patch::UpdateIdentity;
 use windows_sys::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK, SysFreeString};
 use windows_sys::Win32::System::Com::{
@@ -41,11 +40,10 @@ use windows_sys::Win32::System::Registry::{REG_DWORD, REG_EXPAND_SZ, REG_SZ};
 use windows_sys::Win32::System::Variant::{VARIANT, VT_DATE, VT_DECIMAL, VT_DISPATCH, VT_UNKNOWN};
 use windows_sys::core::{GUID, HRESULT, PCWSTR};
 
+use super::boot_id::{BOOT_KEY, boot_name};
 use super::handle::to_wide_null;
 use super::hold::{WindowsHoldStore, read_domain};
-use super::registry::{
-    RegReadError, enum_key_value_names, hklm_key_exists, open_hklm_readonly, query_raw_value, read_key_u32,
-};
+use super::registry::{enum_key_value_names, hklm_key_exists, open_hklm_readonly, query_raw_value, read_key_u32};
 use super::wmi::{
     CLSID_UPDATE_SESSION, ComApartmentGuard, ComPtr, IID_IUNKNOWN, IUnknownVtbl, OwnedVariant, WmiError, WmiValue,
 };
@@ -70,11 +68,6 @@ const INSTALLED_CRITERIA: &str = "(IsInstalled=1 and Type='Software' and Deploym
                                   (IsInstalled=1 and Type='Software' and DeploymentAction='OptionalInstallation')";
 /// `utSoftware`.
 const TYPE_SOFTWARE: i32 = 1;
-
-/// The volatile key that names the present boot (`WU-114`). It is gone after a shutdown, so nothing of it is left behind
-/// by an uninstall.
-pub(super) const BOOT_KEY: &str = r"SOFTWARE\OwnRMMAgentBoot";
-pub(super) const BOOT_VALUE: &str = "Id";
 
 const POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate";
 pub(super) const POLICY_AU_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU";
@@ -545,15 +538,6 @@ fn read_boot() -> RawBoot {
     }
 }
 
-/// The name in the boot key. `Ok(None)` if there is none, or none that could be one.
-pub(super) fn boot_name() -> Result<Option<Id>, RegReadError> {
-    let Some(key) = open_hklm_readonly(BOOT_KEY)? else { return Ok(None) };
-    Ok(match query_raw_value(&key, BOOT_VALUE, MAX_POLICY_TEXT_BYTES)? {
-        Some((REG_SZ, bytes)) => Id::parse(&registry_text(&bytes)).ok(),
-        _ => None,
-    })
-}
-
 /// `IsBusy`, asked by an installer of its own, so that it speaks for the whole machine (`WU-31`).
 fn read_busy() -> Option<bool> {
     let session = new_session().ok()?;
@@ -771,7 +755,7 @@ fn run(command: Command, abort: &AtomicU64, inbox: &Receiver<Command>, outbox: &
         (Command::Look(_), Err(_)) => PatchEvent::Look(Box::default()),
         #[cfg(feature = "lab-install")]
         (Command::NameBoot, apartment) => {
-            super::wua_work::name_boot();
+            super::boot_id::name_boot();
             PatchEvent::Look(apartment.map(|_apartment| Box::new(read_environment(false))).unwrap_or_default())
         }
         (Command::Hold(order), Ok(_apartment)) => PatchEvent::Hold(Box::new(super::hold::follow(order))),
@@ -862,7 +846,7 @@ impl PatchBackend for WuaBackend {
 
     #[cfg(feature = "lab-install")]
     fn name_boot_apart(&mut self) -> RawBoot {
-        super::wua_work::name_boot();
+        super::boot_id::name_boot();
         read_boot()
     }
 

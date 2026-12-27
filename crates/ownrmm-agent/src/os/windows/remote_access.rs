@@ -335,7 +335,11 @@ pub(crate) fn read_windows_rustdesk_config(profile_root: &Path) -> RustDeskFileR
 /// reused directly by `P4.1a`), and says what the service `RustDesk` does, which version it runs and which ID it has (`PR-311`,
 /// `PR-312`).
 #[must_use]
-pub(super) fn collect_windows_rustdesk_state(ids: &IdOfRustDesk, now_ms: u64) -> ObservedRustDeskState {
+pub(super) fn collect_windows_rustdesk_state(
+    ids: &IdOfRustDesk,
+    now_awake_ms: u64,
+    now_wall_ms: u64,
+) -> ObservedRustDeskState {
     let mut candidates: Vec<(RustDeskConfigSource, PathBuf)> = Vec::new();
     let mut extra_observations: Vec<ObservedRustDeskState> = Vec::new();
     let mut seen_paths_lower: BTreeSet<String> = BTreeSet::new();
@@ -397,6 +401,6 @@ pub(super) fn collect_windows_rustdesk_state(ids: &IdOfRustDesk, now_ms: u64) ->
 
     let files = collect_rustdesk_from_candidates(&candidates, &extra_observations, read_windows_rustdesk_config);
     let service = super::rustdesk::look();
-    let id = ids.say(&service, now_ms);
+    let id = ids.say(&service, now_awake_ms, now_wall_ms);
     with_service(files, &service, id)
 }

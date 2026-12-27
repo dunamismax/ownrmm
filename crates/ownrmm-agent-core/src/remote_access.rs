@@ -461,3 +461,213 @@ impl RemoteAccessEngine {
         Some(wake)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ownrmm_proto::channel::{AgentFrame, decode_agent_frame};
+    use ownrmm_proto::limits::EffectiveLimits;
+    use ownrmm_proto::remote_access::{
+        ObservedRustDeskState, RustDeskConfigSource, RustDeskObservationStatus, RustDeskServiceState,
+    };
+
+    use super::*;
+    use crate::agent::ChannelEvent;
+    use crate::clock::{MonotonicClock, RandomSource, ServerTimeEstimator};
+    use crate::sim::SimulatedDriver;
+    use crate::transport::TransportError;
+
+    #[derive(Debug)]
+    struct RecordingSession {
+        sent: Vec<Vec<u8>>,
+    }
+
+    impl ChannelSession for RecordingSession {
+        fn send_text(&mut self, payload: &[u8], _rng: &dyn RandomSource) -> Result<(), TransportError> {
+            self.sent.push(payload.to_vec());
+            Ok(())
+        }
+
+        fn recv_timeout(
+            &mut self,
+            _timeout: Duration,
+            _rng: &dyn RandomSource,
+        ) -> Result<ChannelEvent, TransportError> {
+            Ok(ChannelEvent::Timeout)
+        }
+
+        fn send_close(&mut self, _code: u16, _reason: &str, _rng: &dyn RandomSource) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    fn running_rustdesk_state(client_id: Option<&str>) -> ObservedRustDeskState {
+        ObservedRustDeskState {
+            status: RustDeskObservationStatus::Configured,
+            server_host: Some("rd.example.invalid".to_owned()),
+            server_port: Some(21116),
+            relay_host: Some("rd.example.invalid".to_owned()),
+            public_key: Some("TestPublicKeyBase64Value0123456789+/=".to_owned()),
+            config_source: Some(RustDeskConfigSource::LocalService),
+            service_state: Some(RustDeskServiceState::Running),
+            service_version: Some("1.5.5.0".to_owned()),
+            client_id: client_id.map(str::to_owned),
+            client_id_problem: None,
+        }
+    }
+
+    #[test]
+    fn pr_312_6_sub_minute_reconnect_does_not_satisfy_one_minute_running_window_early() {
+        const MIN_RUNNING_MS: u64 = 60_000;
+
+        let driver = SimulatedDriver::new(19);
+        driver.set_rustdesk_state(running_rustdesk_state(None));
+        let mut engine = RemoteAccessEngine::new();
+        let mut session = RecordingSession { sent: Vec::new() };
+        let limits = EffectiveLimits::BUILT_IN;
+        let estimator = ServerTimeEstimator::default();
+        let mut send_seq = 1u64;
+
+        // Track the unbroken running-window start as `PR-312.6` specifies when polls arrive from `RemoteAccessEngine`.
+        let mut first_running_ms: Option<u64> = None;
+        let mut asked_at_ms: Vec<u64> = Vec::new();
+        let mut last_polls = 0u64;
+
+        let t0 = driver.clock.now_ms();
+        let tick_and_observe = |engine: &mut RemoteAccessEngine,
+                                session: &mut RecordingSession,
+                                send_seq: &mut u64,
+                                first_running_ms: &mut Option<u64>,
+                                asked_at_ms: &mut Vec<u64>,
+                                last_polls: &mut u64| {
+            let now = driver.clock.now_ms();
+            let mut ctx = RemoteAccessSessionCtx {
+                driver: &driver,
+                session,
+                limits: &limits,
+                send_seq,
+                time_estimator: &estimator,
+                has_remote_access: true,
+                poll_interval_ms: 300_000,
+                change_check_interval_ms: DEFAULT_REMOTE_ACCESS_CHANGE_CHECK_INTERVAL_MS,
+                ack_timeout_ms: DEFAULT_REMOTE_ACCESS_ACK_TIMEOUT_MS,
+            };
+            engine.on_session_tick(&mut ctx, now).expect("session tick");
+            let polls = driver.rustdesk_poll_count();
+            if polls > *last_polls {
+                *last_polls = polls;
+                let since = *first_running_ms.get_or_insert(now);
+                if now.saturating_sub(since) >= MIN_RUNNING_MS && asked_at_ms.is_empty() {
+                    asked_at_ms.push(now);
+                    driver.set_rustdesk_state(running_rustdesk_state(Some("123456789")));
+                }
+            }
+        };
+
+        // Initial connect at t = 0 ms starts the unbroken running window without launching.
+        engine.on_session_start();
+        tick_and_observe(
+            &mut engine,
+            &mut session,
+            &mut send_seq,
+            &mut first_running_ms,
+            &mut asked_at_ms,
+            &mut last_polls,
+        );
+        assert_eq!(last_polls, 1);
+        assert!(asked_at_ms.is_empty());
+
+        // Acknowledge the initial report so later changed snapshots flush immediately.
+        let first = decode_agent_frame(&session.sent[0], &limits).expect("decode initial frame");
+        let AgentFrame::RemoteAccessReport(first_report) = first.frame else {
+            panic!("expected remote_access.report");
+        };
+        assert_eq!(first_report.rustdesk.client_id, None);
+        engine.on_report_ack(
+            &RemoteAccessReportAck {
+                report_id: first_report.report_id,
+                status: RemoteAccessReportAckStatus::Accepted,
+                reason: None,
+            },
+            Some(first.seq),
+        );
+
+        // Sub-minute reconnect at t = 5,000 ms polls immediately (`due_initial`), but must neither satisfy the
+        // 60,000 ms running window early nor reset the unbroken running anchor from t = 0 ms.
+        driver.clock.advance_both_ms(5_000);
+        engine.on_session_ended();
+        engine.on_session_start();
+        tick_and_observe(
+            &mut engine,
+            &mut session,
+            &mut send_seq,
+            &mut first_running_ms,
+            &mut asked_at_ms,
+            &mut last_polls,
+        );
+        assert_eq!(last_polls, 2);
+        assert!(asked_at_ms.is_empty(), "sub-minute reconnect at 5,000 ms must not satisfy 60,000 ms running window");
+        assert_eq!(first_running_ms, Some(t0), "sub-minute reconnect must not reset the unbroken running anchor");
+
+        // Another sub-minute poll at t = 59,999 ms is still 1 ms short.
+        driver.clock.advance_both_ms(54_999);
+        engine.on_session_ended();
+        engine.on_session_start();
+        tick_and_observe(
+            &mut engine,
+            &mut session,
+            &mut send_seq,
+            &mut first_running_ms,
+            &mut asked_at_ms,
+            &mut last_polls,
+        );
+        assert_eq!(last_polls, 3);
+        assert!(asked_at_ms.is_empty());
+
+        // At t = 60,000 ms, a poll satisfies the unbroken 60,000 ms running window (anchor stayed at t = 0 ms).
+        driver.clock.advance_both_ms(1);
+        engine.notify_change();
+        tick_and_observe(
+            &mut engine,
+            &mut session,
+            &mut send_seq,
+            &mut first_running_ms,
+            &mut asked_at_ms,
+            &mut last_polls,
+        );
+        assert_eq!(last_polls, 4);
+        assert_eq!(asked_at_ms, vec![t0 + 60_000]);
+
+        // Acknowledge all earlier reports so the newly discovered `client_id` flushes immediately on the next poll.
+        for bytes in &session.sent {
+            let framed = decode_agent_frame(bytes, &limits).expect("decode prior frame");
+            if let AgentFrame::RemoteAccessReport(report) = framed.frame {
+                engine.on_report_ack(
+                    &RemoteAccessReportAck {
+                        report_id: report.report_id,
+                        status: RemoteAccessReportAckStatus::Accepted,
+                        reason: None,
+                    },
+                    Some(framed.seq),
+                );
+            }
+        }
+
+        // Next poll after the answer arrives reports the newly discovered `client_id`.
+        driver.clock.advance_both_ms(60_000);
+        tick_and_observe(
+            &mut engine,
+            &mut session,
+            &mut send_seq,
+            &mut first_running_ms,
+            &mut asked_at_ms,
+            &mut last_polls,
+        );
+        let latest = decode_agent_frame(session.sent.last().expect("latest report"), &limits).expect("decode latest");
+        let AgentFrame::RemoteAccessReport(latest_report) = latest.frame else {
+            panic!("expected remote_access.report");
+        };
+        assert_eq!(latest_report.rustdesk.client_id.as_deref(), Some("123456789"));
+    }
+}

@@ -5,6 +5,7 @@
 
 pub mod acl;
 pub mod backup;
+mod boot_id;
 pub mod defender;
 mod deleting;
 pub mod dpapi;
