@@ -857,10 +857,19 @@ pub(crate) fn prepare_test_smtp_message(
 }
 
 /// Parsed bounded RFC 5321 SMTP reply (`AL-41.3`). Never logged or persisted (`AL-28`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct SmtpReply {
     code: u16,
     lines: Vec<String>,
+}
+
+impl fmt::Debug for SmtpReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SmtpReply")
+            .field("code", &self.code)
+            .field("line_count", &self.lines.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Parsed SMTP `EHLO` extension capabilities (`lines[1..]`, `AL-41.3`).
@@ -881,28 +890,19 @@ fn parse_ehlo_capabilities(reply: &SmtpReply) -> EhloCapabilities {
         };
         if first.eq_ignore_ascii_case("STARTTLS") {
             caps.starttls = true;
-        } else if first.eq_ignore_ascii_case("AUTH") {
-            for mech in tokens {
-                if mech.eq_ignore_ascii_case("PLAIN") {
-                    caps.auth_plain = true;
-                } else if mech.eq_ignore_ascii_case("LOGIN") {
-                    caps.auth_login = true;
-                }
-            }
-        } else if first.len() > 5 && first[..5].eq_ignore_ascii_case("AUTH=") {
-            // Historical RFC 4954 §3 `AUTH=PLAIN LOGIN` form.
-            let first_mech = &first[5..];
-            if first_mech.eq_ignore_ascii_case("PLAIN") {
+            continue;
+        }
+        // Handle the historical AUTH=PLAIN LOGIN form alongside AUTH PLAIN LOGIN (AL-41.3).
+        let legacy = match first.split_once('=') {
+            Some((name, mech)) if name.eq_ignore_ascii_case("AUTH") && !mech.is_empty() => Some(mech),
+            None if first.eq_ignore_ascii_case("AUTH") => None,
+            _ => continue,
+        };
+        for mech in legacy.into_iter().chain(tokens) {
+            if mech.eq_ignore_ascii_case("PLAIN") {
                 caps.auth_plain = true;
-            } else if first_mech.eq_ignore_ascii_case("LOGIN") {
+            } else if mech.eq_ignore_ascii_case("LOGIN") {
                 caps.auth_login = true;
-            }
-            for mech in tokens {
-                if mech.eq_ignore_ascii_case("PLAIN") {
-                    caps.auth_plain = true;
-                } else if mech.eq_ignore_ascii_case("LOGIN") {
-                    caps.auth_login = true;
-                }
             }
         }
     }
@@ -1153,6 +1153,11 @@ fn classify_general_smtp_reply(code: u16, map_530_to_auth: bool) -> OutboundErro
     }
 }
 
+/// Only a final 250 accepts the message after DATA (AL-41.5).
+fn final_data_result(code: u16) -> Result<(), OutboundError> {
+    if code == 250 { Ok(()) } else { Err(classify_general_smtp_reply(code, true)) }
+}
+
 /// Classifies an unexpected SMTP reply code during `AUTH` (`AL-41.5`).
 fn classify_auth_smtp_reply(code: u16) -> OutboundError {
     if (400..=499).contains(&code) {
@@ -1335,15 +1340,11 @@ pub(crate) async fn send_smtp_message(client: &OutboundClient, msg: PreparedSmtp
 
     conn.write_all(&wire_data, total_deadline).await?;
     let final_reply = conn.read_reply(read_timeout, total_deadline).await?;
-    if final_reply.code != 250 {
-        let err = classify_general_smtp_reply(final_reply.code, false);
-        conn.best_effort_quit_and_close(total_deadline).await;
-        return Err(err);
-    }
+    let result = final_data_result(final_reply.code);
 
     // 5. Best-effort QUIT + graceful TLS close (errors ignored once DATA returned 250, `AL-41.3`).
     conn.best_effort_quit_and_close(total_deadline).await;
-    Ok(())
+    result
 }
 
 async fn authenticate_over_tls(
@@ -1559,6 +1560,43 @@ mod tests {
         assert!(find_strict_crlf(b"250 OK\n").is_err());
         assert!(find_strict_crlf(b"250 \rOK\r\n").is_err());
         assert!(find_strict_crlf(b"250 \0\r\n").is_err());
+    }
+
+    #[test]
+    fn al_41_ehlo_ignores_non_ascii_extensions_and_keeps_following_capabilities() {
+        let (_, _, extension) = parse_smtp_reply_line("250-X-IDÉE LOGIN".as_bytes()).expect("extension");
+        let reply = SmtpReply {
+            code: 250,
+            lines: vec!["mail.example.test".to_owned(), extension, "AuTh=PLAIN".to_owned(), "STARTTLS".to_owned()],
+        };
+        assert_eq!(
+            parse_ehlo_capabilities(&reply),
+            EhloCapabilities { starttls: true, auth_plain: true, auth_login: false }
+        );
+    }
+
+    #[test]
+    fn al_41_reply_debug_omits_remote_text() {
+        let reply = SmtpReply { code: 250, lines: vec!["example greeting".to_owned(), "SIZE 1234".to_owned()] };
+        for description in [format!("{reply:?}"), format!("{reply:#?}")] {
+            assert!(description.contains("250"));
+            assert!(!description.contains("example greeting"));
+            assert!(!description.contains("SIZE 1234"));
+        }
+    }
+
+    #[test]
+    fn al_41_final_data_reply_classifies_auth_required_and_accepts_only_250() {
+        assert_eq!(final_data_result(250), Ok(()));
+        for (code, kind) in [
+            (251, OutboundErrorKind::SmtpProtocolError),
+            (354, OutboundErrorKind::SmtpProtocolError),
+            (451, OutboundErrorKind::SmtpTransientError),
+            (550, OutboundErrorKind::SmtpPermanentError),
+            (530, OutboundErrorKind::SmtpAuthFailed),
+        ] {
+            assert_eq!(final_data_result(code), Err(OutboundError::of(kind)), "final DATA reply {code}");
+        }
     }
 
     #[test]

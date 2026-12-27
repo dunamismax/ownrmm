@@ -10,7 +10,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250 and Q-253) still need correction before 1.0. The alert delivery defaults (`P2.6d`, Q-111) and the corrections to opening and closing grouped site outages (`P2.6c`–`P2.6e`, Q-257) await deployment. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), verification of service paths (Q-251) and incomplete software inventory on Windows (`P1.6d`), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250 and Q-253) still need correction before 1.0. The alert delivery defaults (`P2.6d`, Q-111), SMTP reply handling (AL-41) and the corrections to opening and closing grouped site outages (`P2.6c`–`P2.6e`, Q-257) await deployment. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), verification of service paths (Q-251) and incomplete software inventory on Windows (`P1.6d`), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
 | **Next step** | **The owner’s pause on feature work remains in force (2026-12-26).** When the owner lifts it, **`P4.5 · Signed self-update` (Tracks O, S)** comes first and needs the owner’s two release keys (Q-9, Q-27, [the guide](docs/release-signing.md)). The build comparison is ready (`P4.5a1`), and `P4.6` follows `P4.5` with no other dependency. The agent now records which connection step failed before rollback (`P4.5c1`), and the console explains why offers can stay stopped after an operator sets a PC aside (Q-180, Q-248, Q-254, Q-255, Q-258). Before deployment, verify rollback on Windows and check restart and server handover for grouped outage recovery (Q-257). |
 | **In progress** | The owner settled [Q-259 through Q-262](docs/decisions.md#decided-questions). Align the rules and implementation with these decisions and verify all four cases before 1.0. The shadow run checklist now requires an explicit Windows Update `observe` policy before the first enrollment (`P6.4b`, Q-240). Feature development remains paused during maintenance. |
 | **Background run** | CI run 52052297584 failed on `47469f0`. The Sites correction (`P1.8c`) passed 24 focused checks with simulated replies in desktop WebKit and Chromium, then passed all 24 again in an independent run. The cause of the earlier WebKit timeout against a real server remains open. The agent core’s filesystem test now uses a separate directory for each run (`P1.5c`). |
@@ -169,6 +169,7 @@ The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each 
   - Remaining (`P2.6c` to `P2.6e`, Q-257): Verify restart and handover on an isolated database, including existing deliveries, edits, retries, candidate isolation and drain of the previous server. Before any manual return to an earlier writer, verify that it can preserve these guarantees. A writer that ignores revisions can reuse a receipt after an edit or send a queued recovery to the wrong destination. This correction and the opening and reopening correction in `447c76c` await deployment.
   - Evidence (`P2.6d`, `P2.6e`, Q-111): Both webhook paths refused stored port `8443` before DNS, delivered on `443` to a local receiver and reported a DNS timeout with a `3 s` budget. Ten focused tests passed, including rejection of 65 addresses and of an invalid last address among 64 (AL-24, AL-25, Q-252).
   - Independent checks (`P2.6d`, `P2.6e`, Q-111): All 24 tests passed with a disposable database and local fixtures for all six channels. They covered ntfy on an explicitly allowed port, Discord and Slack refusing that port, SMTP with implicit TLS on `465` and mandatory STARTTLS on `587`, and rejection of an entire DNS answer when any address fails validation or the count exceeds 64.
+  - Evidence (`P2.6d`, `P2.6e`, AL-41): Three SMTP cases failed before the correction. All six unit tests passed, including an unfamiliar Unicode extension, redaction of reply text and classification of the final DATA reply. Both local SMTP suites passed in the workspace run with a disposable database.
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`, done), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
 - [ ] **Phase 4 · Containment, signed distribution and support.** The installer (`P4.4`), signed self-update (`P4.5`), signed scripts (`P4.6`), the protection floor (`P4.7`), the interactive shell (`P4.3`), the RustDesk bridge (`P4.1`) and backup monitors (`P4.2`).
 - [ ] **Phase 5 · The public kit.** The license texts with every program (`P5.6`), the Docker Compose kit (`P5.3`) and the documentation site (`P5.5`). It is built while the owner's own PCs run beside Datto RMM (Q-137).
@@ -648,6 +649,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-27 · Track S · Handle SMTP replies consistently (`P2.6d`, `P2.6e`).**
+
+- The server ignores unknown SMTP extensions even when their names contain non-ASCII text. Reply diagnostics show only the code and line count.
+- A final `530` after DATA means authentication is required. Only `250` confirms acceptance (AL-41).
+- Three regression tests failed before the correction. The six unit tests and both local SMTP suites now pass. No external email was sent. Deployment remains pending.
+
 **2026-12-27 · Track O · Record the owner's decisions on removal and Windows Update (Q-259 through Q-262).**
 
 - Windows Installer may report removal during commit. Unfinished removal may delay identity erasure only under Q-261.
@@ -659,9 +666,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The checklist now requires explicit Windows Update `observe` coverage before the first PC enrolls (Q-240).
 - A missing policy fails this check. Each production enrollment, command, policy and update still needs the owner's approval.
 - The lab rehearsal and shadow evidence remain open. No PC was enrolled.
-
-**2026-12-27 · Track A · Report incomplete software inventory for loaded user profiles (`P1.6d`).**
-
-- A failed read of either Uninstall view or a reported denial of a subkey now marks the list partial. The agent keeps the packages it could read.
-- Evidence: Five cases failed before the correction. All 11 portable tests passed, including a later successful profile, duplicate entries and a complete empty list.
-- Remaining: Check both views on Windows, the other read errors and the incident outcome (IN-3, AL-43). Feature work remains paused.

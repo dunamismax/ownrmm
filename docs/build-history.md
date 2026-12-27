@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P1.6d`)
+
+**2026-12-27 · Track A · Report incomplete software inventory for loaded user profiles (`P1.6d`).**
+
+- A failed read of either Uninstall view or a reported denial of a subkey now marks the list partial. The agent keeps the packages it could read.
+- Evidence: Five cases failed before the correction. All 11 portable tests passed, including a later successful profile, duplicate entries and a complete empty list.
+- Remaining: Check both views on Windows, the other read errors and the incident outcome (IN-3, AL-43). Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P1.5c`)
 
 **2026-12-27 · Track A · Isolate the agent core’s filesystem test (`P1.5c`).**
