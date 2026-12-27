@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P0.7`)
+
+**2026-12-27 · Track W · Refresh the console screenshots (`P0.7`).**
+
+- The Devices screenshot shows Updates and Agent rollouts. Capturing the whole page keeps the last row visible when the menu wraps.
+- The Defender example shows the cloud block level that Group Policy controls. The repaired network setting reports its value before the repair (DF-53).
+- Both themes were checked with made-up data. All four pairs of files match. The site passed 32 unit tests and 10 Chromium tests.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P2.6d`, `P2.6e`)
 
 **2026-12-27 · Track S · Handle SMTP replies consistently (`P2.6d`, `P2.6e`).**
