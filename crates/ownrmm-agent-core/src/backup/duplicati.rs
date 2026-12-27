@@ -8,7 +8,8 @@
 
 use std::fmt;
 
-use ownrmm_proto::backup::{BackupOutcome, BackupRun, BackupUnknown};
+use ownrmm_proto::backup::{BackupErrorCategory, BackupOutcome, BackupRun, BackupUnknown};
+use ownrmm_proto::json::MAX_INT;
 
 use super::sqlite::{Fields, Folder, MAX_ROWS, Pace, Value, read};
 use crate::defender::{days_from_civil, days_in_month};
@@ -34,15 +35,269 @@ const NOTED_MS: u64 = 120_000;
 /// How far a time may be in the future (`BK-8`, line 2).
 pub const AHEAD_MS: u64 = 600_000;
 
+const MAX_INT_U64: u64 = MAX_INT.unsigned_abs();
+
 type Result<T> = std::result::Result<T, BackupUnknown>;
 
-/// A job as the server's database has it. The texts are Duplicati's own.
+/// Deterministic precedence table of `BK-13` item 3 (rows 1–12; row 13 fallback is [`BackupErrorCategory::Other`]).
+/// Each phrase is a sequence of 1..=5 lowercase ASCII alphanumeric words matched contiguously in the tokenized
+/// ASCII word stream of `Metadata.LastErrorMessage`.
+const ERROR_RULES: &[(BackupErrorCategory, &[&[&[u8]]])] = &[
+    // 1. encryption (excludes bare `aes`, `gpg`, `cipher` so volume filenames and TLS cipher errors are not hijacked)
+    (
+        BackupErrorCategory::Encryption,
+        &[
+            &[b"passphrase"],
+            &[b"no", b"passphrase"],
+            &[b"invalid", b"passphrase"],
+            &[b"decrypt"],
+            &[b"decryption"],
+            &[b"encrypt"],
+            &[b"encryption"],
+            &[b"aescrypt"],
+            &[b"aes", b"crypt"],
+            &[b"gpg", b"failed"],
+            &[b"gpg", b"error"],
+        ],
+    ),
+    // 2. storage_space (excludes bare `507` so file counts are not hijacked)
+    (
+        BackupErrorCategory::StorageSpace,
+        &[
+            &[b"no", b"space"],
+            &[b"out", b"of", b"space"],
+            &[b"disk", b"full"],
+            &[b"insufficient", b"space"],
+            &[b"insufficient", b"storage"],
+            &[b"storage", b"full"],
+            &[b"quota"],
+            &[b"cap", b"exceeded"],
+            &[b"http", b"507"],
+            &[b"status", b"507"],
+            &[b"507", b"insufficient"],
+        ],
+    ),
+    // 3. authentication (excludes bare `401`/`403`; includes Backblaze B2 token phrases)
+    (
+        BackupErrorCategory::Authentication,
+        &[
+            &[b"authentication"],
+            &[b"unauthorized"],
+            &[b"forbidden"],
+            &[b"invalid", b"credentials"],
+            &[b"bad", b"credentials"],
+            &[b"credential"],
+            &[b"credentials"],
+            &[b"access", b"key"],
+            &[b"secret", b"key"],
+            &[b"oauth"],
+            &[b"token", b"expired"],
+            &[b"invalid", b"token"],
+            &[b"bad", b"auth", b"token"],
+            &[b"expired", b"auth", b"token"],
+            &[b"login", b"failed"],
+            &[b"logon", b"failure"],
+            &[b"auth", b"failed"],
+            &[b"http", b"401"],
+            &[b"http", b"403"],
+            &[b"status", b"401"],
+            &[b"status", b"403"],
+            &[b"401", b"unauthorized"],
+            &[b"403", b"forbidden"],
+        ],
+    ),
+    // 4. locked_or_busy (includes standard Windows/.NET sharing-violation phrasing)
+    (
+        BackupErrorCategory::LockedOrBusy,
+        &[
+            &[b"locked"],
+            &[b"busy"],
+            &[b"in", b"use"],
+            &[b"sharing", b"violation"],
+            &[b"being", b"used", b"by", b"another", b"process"],
+            &[b"another", b"backup"],
+            &[b"already", b"running"],
+        ],
+    ),
+    // 5. remote_missing_or_corrupt (specific remote-integrity phrases, ahead of general `database`/`recreate`)
+    (
+        BackupErrorCategory::RemoteMissingOrCorrupt,
+        &[
+            &[b"missing", b"remote"],
+            &[b"extra", b"remote"],
+            &[b"not", b"recorded", b"in", b"local"],
+            &[b"missing", b"from", b"the", b"remote"],
+            &[b"extra", b"files", b"on", b"remote"],
+            &[b"unexpected", b"difference"],
+            &[b"fileset"],
+            &[b"hash", b"mismatch"],
+            &[b"checksum"],
+            &[b"verification", b"failed"],
+            &[b"missing", b"files"],
+        ],
+    ),
+    // 6. local_database (specific local-DB corruption phrases, ahead of generic `corrupt`/`corrupted`/`damaged`)
+    (
+        BackupErrorCategory::LocalDatabase,
+        &[&[b"sqlite"], &[b"local", b"database"], &[b"database", b"disk", b"image"], &[b"malformed"]],
+    ),
+    // 7. remote_missing_or_corrupt (generic corruption phrases)
+    (BackupErrorCategory::RemoteMissingOrCorrupt, &[&[b"corrupt"], &[b"corrupted"], &[b"damaged"]]),
+    // 8. local_database (general database/recreate phrases)
+    (BackupErrorCategory::LocalDatabase, &[&[b"database"], &[b"recreate"], &[b"out", b"of", b"sync"]]),
+    // 9. cancelled_or_timeout (excludes bare `408`)
+    (
+        BackupErrorCategory::CancelledOrTimeout,
+        &[
+            &[b"cancelled"],
+            &[b"canceled"],
+            &[b"aborted"],
+            &[b"interrupted"],
+            &[b"timed", b"out"],
+            &[b"timeout"],
+            &[b"http", b"408"],
+            &[b"status", b"408"],
+            &[b"request", b"timeout"],
+        ],
+    ),
+    // 10. network (excludes bare `http`/`https` and bare 502/503/504)
+    (
+        BackupErrorCategory::Network,
+        &[
+            &[b"dns"],
+            &[b"name", b"resolution"],
+            &[b"could", b"not", b"resolve"],
+            &[b"host", b"not", b"found"],
+            &[b"no", b"such", b"host"],
+            &[b"name", b"or", b"service", b"not", b"known"],
+            &[b"unreachable"],
+            &[b"unable", b"to", b"connect"],
+            &[b"connection", b"refused"],
+            &[b"connection", b"reset"],
+            &[b"connection", b"closed"],
+            &[b"connection", b"was", b"closed"],
+            &[b"socket"],
+            &[b"network"],
+            &[b"tls"],
+            &[b"ssl"],
+            &[b"certificate"],
+            &[b"proxy"],
+            &[b"gateway"],
+            &[b"bad", b"gateway"],
+            &[b"service", b"unavailable"],
+            &[b"http", b"502"],
+            &[b"http", b"503"],
+            &[b"http", b"504"],
+            &[b"status", b"502"],
+            &[b"status", b"503"],
+            &[b"status", b"504"],
+            &[b"http", b"error"],
+            &[b"http", b"request"],
+            &[b"httprequestexception"],
+            &[b"transport"],
+        ],
+    ),
+    // 11. source_or_permission (narrowed path/source phrases so bucket errors reach configuration)
+    (
+        BackupErrorCategory::SourceOrPermission,
+        &[
+            &[b"access", b"denied"],
+            &[b"access", b"to", b"the", b"path"],
+            &[b"permission", b"denied"],
+            &[b"unauthorizedaccess"],
+            &[b"unauthorizedaccessexception"],
+            &[b"path", b"too", b"long"],
+            &[b"source"],
+            &[b"vss"],
+            &[b"shadow", b"copy"],
+            &[b"volume", b"shadow"],
+            &[b"cannot", b"find", b"the", b"path"],
+            &[b"source", b"does", b"not", b"exist"],
+            &[b"folder", b"does", b"not", b"exist"],
+            &[b"directory", b"does", b"not", b"exist"],
+            &[b"path", b"does", b"not", b"exist"],
+            &[b"file", b"not", b"found"],
+            &[b"directory", b"not", b"found"],
+            &[b"path", b"not", b"found"],
+            &[b"could", b"not", b"find"],
+            &[b"io", b"error"],
+            &[b"i", b"o", b"error"],
+        ],
+    ),
+    // 12. configuration
+    (
+        BackupErrorCategory::Configuration,
+        &[
+            &[b"configuration"],
+            &[b"configured"],
+            &[b"invalid", b"option"],
+            &[b"unknown", b"option"],
+            &[b"unsupported", b"option"],
+            &[b"missing", b"option"],
+            &[b"invalid", b"parameter"],
+            &[b"invalid", b"setting"],
+            &[b"invalid", b"url"],
+            &[b"invalid", b"target"],
+            &[b"invalid", b"destination"],
+            &[b"backend"],
+            &[b"bucket"],
+        ],
+    ),
+];
+
+type WordWindow<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [u8], &'a [u8]);
+
+fn matches_phrase(win: WordWindow<'_>, phrase: &[&[u8]]) -> bool {
+    let (w0, w1, w2, w3, w4) = win;
+    match phrase {
+        [a] => w4.eq_ignore_ascii_case(a),
+        [a, b] => w3.eq_ignore_ascii_case(a) && w4.eq_ignore_ascii_case(b),
+        [a, b, c] => w2.eq_ignore_ascii_case(a) && w3.eq_ignore_ascii_case(b) && w4.eq_ignore_ascii_case(c),
+        [a, b, c, d] => {
+            w1.eq_ignore_ascii_case(a)
+                && w2.eq_ignore_ascii_case(b)
+                && w3.eq_ignore_ascii_case(c)
+                && w4.eq_ignore_ascii_case(d)
+        }
+        [a, b, c, d, e] => {
+            w0.eq_ignore_ascii_case(a)
+                && w1.eq_ignore_ascii_case(b)
+                && w2.eq_ignore_ascii_case(c)
+                && w3.eq_ignore_ascii_case(d)
+                && w4.eq_ignore_ascii_case(e)
+        }
+        _ => false,
+    }
+}
+
+/// Classifies a raw `Metadata.LastErrorMessage` locally on the agent into one of the 11 closed
+/// [`BackupErrorCategory`] variants (`BK-13`, `D-19`, `Q-247`), in a single linear pass with no regexes
+/// and no allocations. Zero bytes of `raw` are retained.
+#[must_use]
+pub fn classify_error(raw: &str) -> BackupErrorCategory {
+    let mut best: Option<(usize, BackupErrorCategory)> = None;
+    let mut win: WordWindow<'_> = (b"", b"", b"", b"", b"");
+    for word in raw.as_bytes().split(|b| !b.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
+        win = (win.1, win.2, win.3, win.4, word);
+        let limit = best.map_or(ERROR_RULES.len(), |(rank, _)| rank);
+        for (rank, &(category, phrases)) in ERROR_RULES.iter().enumerate().take(limit) {
+            if phrases.iter().any(|phrase| matches_phrase(win, phrase)) {
+                best = Some((rank, category));
+                break;
+            }
+        }
+        if matches!(best, Some((0, _))) {
+            break;
+        }
+    }
+    best.map_or(BackupErrorCategory::Other, |(_, category)| category)
+}
+
+/// A job as the server's database has it. User-typed names and raw error messages are never stored here (`BK-6`, `BK-13`).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Job {
-    /// Its number.
+    /// Its stable local integer ID (`Backup.ID`).
     pub id: u64,
-    /// Its name.
-    pub name: String,
     /// Where its own database is.
     pub database: Option<String>,
     /// `LastBackupStarted`.
@@ -53,8 +308,8 @@ pub struct Job {
     pub duration: Option<String>,
     /// `LastErrorDate`.
     pub error_at: Option<String>,
-    /// `LastErrorMessage`.
-    pub error_text: Option<String>,
+    /// Fixed error category classified inline from `LastErrorMessage` (`BK-6`, `BK-13`).
+    pub error_category: Option<BackupErrorCategory>,
 }
 
 impl fmt::Debug for Job {
@@ -98,18 +353,15 @@ pub fn read_jobs(folder: &dyn Folder, pace: &dyn Pace) -> Result<Option<Jobs>> {
         let version = version.filter(|number| VERSIONS.contains(number)).ok_or(BackupUnknown::UnsupportedVersion)?;
 
         let mut jobs: Vec<Job> = Vec::new();
-        let table = database.table("Backup", ["ID", "Name", "DBPath"])?;
+        // BK-6, BK-12 (withdrawn): `Backup.Name` is never decoded.
+        let table = database.table("Backup", ["ID", "DBPath"])?;
         database.each(&table, |row| {
             let Value::Int(id) = row.get(0)? else { return Err(BackupUnknown::Damaged) };
             if jobs.len() == MAX_JOBS {
                 return Err(BackupUnknown::TooLarge);
             }
-            jobs.push(Job {
-                id: u64::try_from(id).map_err(|_| BackupUnknown::Damaged)?,
-                name: text(row.get(1)?)?.unwrap_or_default(),
-                database: text(row.get(2)?)?.filter(|path| !path.is_empty()),
-                ..Job::default()
-            });
+            let id = u64::try_from(id).ok().filter(|&id| id <= MAX_INT_U64).ok_or(BackupUnknown::Damaged)?;
+            jobs.push(Job { id, database: text(row.get(1)?)?.filter(|path| !path.is_empty()), ..Job::default() });
             Ok(())
         })?;
         jobs.sort_by_key(|job| job.id);
@@ -122,16 +374,23 @@ pub fn read_jobs(folder: &dyn Folder, pace: &dyn Pace) -> Result<Option<Jobs>> {
                 return Ok(());
             };
             let Some(name) = text(row.get(1)?)? else { return Ok(()) };
-            let place = match name.as_str() {
-                "LastBackupStarted" => &mut job.started,
-                "LastBackupFinished" => &mut job.finished,
-                "LastBackupDuration" => &mut job.duration,
-                "LastErrorDate" => &mut job.error_at,
-                "LastErrorMessage" => &mut job.error_text,
+            match name.as_str() {
+                "LastBackupStarted" => job.started = text(row.get(2)?)?.filter(|value| !value.is_empty()),
+                "LastBackupFinished" => job.finished = text(row.get(2)?)?.filter(|value| !value.is_empty()),
+                "LastBackupDuration" => job.duration = text(row.get(2)?)?.filter(|value| !value.is_empty()),
+                "LastErrorDate" => job.error_at = text(row.get(2)?)?.filter(|value| !value.is_empty()),
+                "LastErrorMessage" => {
+                    // BK-6, BK-13: classify locally and drop the raw text immediately. Non-text -> Damaged,
+                    // >1 MB -> TooLarge (from sqlite), NULL/empty -> Other, last row wins.
+                    let category = match text(row.get(2)?)? {
+                        Some(raw) if !raw.is_empty() => classify_error(&raw),
+                        _ => BackupErrorCategory::Other,
+                    };
+                    job.error_category = Some(category);
+                }
                 // Nothing else is even decoded.
-                _ => return Ok(()),
-            };
-            *place = text(row.get(2)?)?.filter(|value| !value.is_empty());
+                _ => {}
+            }
             Ok(())
         })?;
         Ok(Jobs { version: u32::try_from(version).map_err(|_| BackupUnknown::Damaged)?, jobs })
@@ -928,5 +1187,92 @@ mod tests {
         assert_eq!(judge(&odd, &results, at(&minute(2))).run.reason, Some(BackupUnknown::NotUnderstood));
         let unreadable = Ok(Some(Results { newest: Some(Err(BackupUnknown::NotUnderstood)), ..Results::default() }));
         assert_eq!(judge(&job, &unreadable, at(&minute(2))).run.reason, Some(BackupUnknown::NotUnderstood));
+    }
+
+    #[test]
+    fn bk_13_classify_error_rules_volume_filenames_http_counts_and_b2_windows_phrases() {
+        // Every rule phrase must be 1..=5 lowercase ASCII alphanumeric words so matches_phrase handles it.
+        for (_, phrases) in ERROR_RULES {
+            for phrase in *phrases {
+                assert!((1..=5).contains(&phrase.len()), "phrase len out of window: {phrase:?}");
+                for word in *phrase {
+                    assert!(
+                        !word.is_empty() && word.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()),
+                        "non-canonical rule word: {word:?}"
+                    );
+                }
+            }
+        }
+
+        use BackupErrorCategory::*;
+        for (raw, expected) in [
+            // 1. Encryption (real encryption failures)
+            ("No passphrase was supplied", Encryption),
+            ("Failed to decrypt file with invalid passphrase", Encryption),
+            ("AESCrypt header is invalid", Encryption),
+            ("GPG failed with exit code 2", Encryption),
+            // Volume filenames (.dblock.zip.aes / .dindex.zip.aes / .dlist.zip.aes / .gpg) MUST NOT hijack!
+            (
+                "Failed to upload duplicati-b1234abcd.dblock.zip.aes: The remote server returned an error: (503) Service Unavailable.",
+                Network,
+            ),
+            (
+                "Failed to download duplicati-i5678ef01.dindex.zip.aes: The remote server returned an error: (401) Unauthorized.",
+                Authentication,
+            ),
+            ("Failed to upload duplicati-20261227T000000Z.dlist.zip.aes: No space left on device", StorageSpace),
+            ("Failed to upload duplicati-b9999.dblock.zip.gpg: The operation has timed out.", CancelledOrTimeout),
+            ("Failed to transfer duplicati-b9999.dblock.zip.aes: Connection reset by peer", Network),
+            ("Hash mismatch on duplicati-b9999.dblock.zip.aes", RemoteMissingOrCorrupt),
+            // TLS cipher suite error MUST NOT be hijacked as encryption!
+            ("TLS handshake failed: no common cipher suite", Network),
+            // Remote storage connect error MUST NOT be hijacked as remote_missing_or_corrupt!
+            ("Failed to connect to remote storage: Connection reset by peer", Network),
+            // Local database corruption beats generic corrupt/corrupted/damaged, while remote-specific beats database/recreate.
+            ("The local database is corrupted; please run repair", LocalDatabase),
+            ("SQLite error: database disk image is malformed (corrupted)", LocalDatabase),
+            ("Remote file duplicati-b1234.dblock.zip.aes is corrupted", RemoteMissingOrCorrupt),
+            ("Database is out of sync; recreate required", LocalDatabase),
+            ("Unexpected difference in fileset version 401: please recreate database", RemoteMissingOrCorrupt),
+            ("Found 3 files that are missing from the remote storage, please run repair", RemoteMissingOrCorrupt),
+            ("Found 12 remote files that are not recorded in local storage, please run repair", RemoteMissingOrCorrupt),
+            // Bare 3-digit HTTP status numbers in file counts MUST NOT hijack!
+            ("Found 403 missing files on remote", RemoteMissingOrCorrupt),
+            ("Found 507 extra files on remote", RemoteMissingOrCorrupt),
+            ("Processed 408 items with checksum mismatch", RemoteMissingOrCorrupt),
+            // Contextual HTTP status phrases DO match.
+            ("HTTP 507 Insufficient Storage", StorageSpace),
+            ("Status 401 from backend", Authentication),
+            ("HTTP 403 Forbidden", Authentication),
+            ("HTTP 408 Request Timeout", CancelledOrTimeout),
+            ("HTTP 502 Bad Gateway", Network),
+            ("HTTP 504 from upstream", Network),
+            ("Status 504 Gateway Timeout", CancelledOrTimeout),
+            // Backblaze B2 and Windows/.NET high-frequency phrases.
+            ("Backblaze B2 returned bad_auth_token", Authentication),
+            ("Backblaze B2 returned expired_auth_token", Authentication),
+            ("The process cannot access the file because it is being used by another process.", LockedOrBusy),
+            ("No such host is known", Network),
+            ("Name or service not known", Network),
+            ("HttpRequestException: connection refused", Network),
+            // URLs and missing buckets reach configuration (not hijacked by bare http/https or bare not found / does not exist).
+            ("Invalid URL: https://s3.example.test/bucket", Configuration),
+            ("Invalid destination: http://backup.local/share", Configuration),
+            ("The specified bucket does not exist", Configuration),
+            ("Bucket not found", Configuration),
+            // Path/source errors reach source_or_permission.
+            ("Could not find a part of the path 'D:\\Users\\jane\\secret plans'.", SourceOrPermission),
+            ("Access to the path 'C:\\Users\\jane\\file' is denied.", SourceOrPermission),
+            ("Volume Shadow Copy (VSS) failed", SourceOrPermission),
+            ("Folder does not exist: C:\\Data", SourceOrPermission),
+            // Word boundaries: short tokens never match inside larger words.
+            ("pages 24015 50700 4031", Other),
+            // Ordinary-word secrets, localized text, and empty text -> Other.
+            ("correct horse battery staple", Other),
+            ("Der Zielordner fehlt", Other),
+            ("", Other),
+        ] {
+            assert_eq!(classify_error(raw), expected, "{raw:?}");
+        }
     }
 }

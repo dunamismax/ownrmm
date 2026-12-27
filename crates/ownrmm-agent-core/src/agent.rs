@@ -2632,7 +2632,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 return SessionOutcome::Ended(err.to_connection_ending());
             }
 
-            // Backup results, while `backup.v1` is in force (`BK-16`, `BK-17`).
+            // Backup results, while `backup.v2` is in force (`BK-16`, `BK-17`).
             if let Some(device) = &backup_device {
                 let mut backup_ctx = BackupSessionCtx {
                     driver,

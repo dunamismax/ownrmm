@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ownrmm_proto::backup::{
-    BACKUP_FEATURE, BackupAckStatus, BackupOutcome, BackupPlace, BackupRejectReason, BackupReport, BackupReportAck,
-    BackupState, BackupUnknown,
+    BACKUP_FEATURE, BackupAckStatus, BackupErrorCategory, BackupOutcome, BackupPlace, BackupRejectReason, BackupReport,
+    BackupReportAck, BackupState, BackupUnknown,
 };
 use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed, ServerFrame, decode_agent_frame};
 use ownrmm_proto::encoding::{Id, b64_encode, hex_encode};
@@ -181,19 +181,18 @@ fn bk_8_a_look_at_five_jobs() {
     let of = |id: u64| one.jobs.iter().find(|job| job.job_id == id).expect("the job");
 
     let good = of(1);
-    assert_eq!(good.name.as_deref(), Some("Office to B2"));
     assert_eq!((good.last_run.outcome, good.last_run.reason), (BackupOutcome::Success, None));
     assert_eq!(good.last_run.started_ms, Some(day + HOUR + 100));
     assert_eq!(good.last_run.ended_ms, Some(day + HOUR + 187_483));
     assert_eq!(good.last_run.duration_ms, Some(187_383));
     assert_eq!(good.last_completed_ms, good.last_run.ended_ms, "the restore after it is passed over");
-    assert_eq!(good.last_error.as_ref().map(|e| e.text.as_str()), Some("the operation has timed out."));
+    assert_eq!(good.last_error.as_ref().map(|e| e.category), Some(BackupErrorCategory::CancelledOrTimeout));
 
     let failed = of(2);
     assert_eq!(failed.last_run.outcome, BackupOutcome::Failed);
     assert_eq!(failed.last_run.ended_ms, Some(day + HOUR + 10_000));
     assert_eq!(failed.last_completed_ms, Some(day - 48 * HOUR + HOUR + 300_000));
-    assert_eq!(failed.last_error.as_ref().map(|e| e.text.as_str()), Some("failed to connect to …."));
+    assert_eq!(failed.last_error.as_ref().map(|e| e.category), Some(BackupErrorCategory::Configuration));
 
     let elsewhere = of(3);
     assert_eq!(
@@ -205,7 +204,6 @@ fn bk_8_a_look_at_five_jobs() {
     assert_eq!(of(4).last_run.outcome, BackupOutcome::Never);
 
     let logged = of(5);
-    assert_eq!((logged.name.as_deref(), logged.name_withheld), (None, true));
     assert_eq!(logged.last_run.outcome, BackupOutcome::Error, "the newest result is in the write-ahead log alone");
     assert_eq!(logged.last_completed_ms, Some(day - 24 * HOUR + 3 * HOUR + 120_000));
 }
@@ -240,17 +238,19 @@ fn bk_4_a_log_with_rubbish_after_its_last_commit_and_one_that_was_cut() {
 #[test]
 fn bk_4_a_writer_at_any_moment_gives_the_old_state_or_the_new_one() {
     let new = |name: &str| {
-        // The same database after one more transaction: another counter, and another name of a job.
+        // The same database after one more transaction: another counter, and another local database name.
         let mut bytes = fixture(name);
         bytes[27] = bytes[27].wrapping_add(1);
         bytes[95] = bytes[27];
-        let at = bytes.windows(12).position(|w| w == b"Office to B2").expect("the name");
-        bytes[at..at + 12].copy_from_slice(b"Office to C3");
+        let at = bytes.windows(15).position(|w| w == b"GOODGOOD.sqlite").expect("the database name");
+        bytes[at..at + 15].copy_from_slice(b"GOODGOO2.sqlite");
         bytes
     };
-    let names = |disk: &Memory| read_jobs(disk, &Free).map(|jobs| jobs.expect("jobs").jobs[0].name.clone());
+    let db_name = |disk: &Memory| {
+        read_jobs(disk, &Free).map(|jobs| jobs.expect("jobs").jobs[0].database.clone().expect("db path"))
+    };
     let quiet = Memory::with(ALL);
-    assert_eq!(names(&quiet), Ok("Office to B2".to_owned()));
+    assert_eq!(db_name(&quiet), Ok("GOODGOOD.sqlite".to_owned()));
     let reads = quiet.0.lock().expect("disk").reads;
     let mut seen = BTreeMap::new();
     for moment in 1..=reads + 2 {
@@ -268,8 +268,11 @@ fn bk_4_a_writer_at_any_moment_gives_the_old_state_or_the_new_one() {
                     files.remove(&journal);
                 }
             }));
-            let name = names(&disk);
-            assert!(matches!(name.as_deref(), Ok("Office to B2" | "Office to C3")), "{moment} {length}: {name:?}");
+            let name = db_name(&disk);
+            assert!(
+                matches!(name.as_deref(), Ok("GOODGOOD.sqlite" | "GOODGOO2.sqlite")),
+                "{moment} {length}: {name:?}"
+            );
             *seen.entry(name.expect("just looked")).or_insert(0) += 1;
         }
     }
@@ -280,12 +283,12 @@ fn bk_4_a_writer_at_any_moment_gives_the_old_state_or_the_new_one() {
     disk.0.lock().expect("disk").change = Some(Box::new(|files, now| {
         files.get_mut("Duplicati-server.sqlite").expect("the file")[27] = u8::try_from(now % 251).expect("a byte");
     }));
-    assert_eq!(names(&disk), Err(BackupUnknown::Busy));
+    assert_eq!(db_name(&disk), Err(BackupUnknown::Busy));
     let disk = Memory::with(ALL);
     disk.set("Duplicati-server.sqlite-journal", vec![0; 512]);
-    assert_eq!(names(&disk), Ok("Office to B2".to_owned()), "a journal that was used up");
+    assert_eq!(db_name(&disk), Ok("GOODGOOD.sqlite".to_owned()), "a journal that was used up");
     disk.set("Duplicati-server.sqlite-journal", vec![0xd9; 512]);
-    assert_eq!(names(&disk), Err(BackupUnknown::Busy));
+    assert_eq!(db_name(&disk), Err(BackupUnknown::Busy));
 }
 
 #[test]
@@ -365,14 +368,16 @@ fn bk_4_a_commit_whose_last_page_was_still_missing_is_noticed() {
 /// before, and only the pages were others for a while.
 #[test]
 fn bk_4_pages_of_a_change_that_was_taken_back_are_not_believed() {
-    let names = |disk: &Memory| read_jobs(disk, &Free).map(|jobs| jobs.expect("jobs").jobs[0].name.clone());
+    let db_name = |disk: &Memory| {
+        read_jobs(disk, &Free).map(|jobs| jobs.expect("jobs").jobs[0].database.clone().expect("db path"))
+    };
     let quiet = Memory::with(ALL);
-    names(&quiet).expect("reads");
+    db_name(&quiet).expect("reads");
     let reads = quiet.0.lock().expect("disk").reads;
     let old = fixture("Duplicati-server.sqlite");
     let mut spilled = old.clone();
-    let at = spilled.windows(12).position(|w| w == b"Office to B2").expect("the name");
-    spilled[at..at + 12].copy_from_slice(b"Uncommitted!");
+    let at = spilled.windows(15).position(|w| w == b"GOODGOOD.sqlite").expect("the database name");
+    spilled[at..at + 15].copy_from_slice(b"UNCOMMIT.sqlite");
     for from in 1..=reads {
         for to in from + 1..=reads + 1 {
             let disk = Memory::with(ALL);
@@ -387,8 +392,8 @@ fn bk_4_pages_of_a_change_that_was_taken_back_are_not_believed() {
                     files.remove("Duplicati-server.sqlite-journal");
                 }
             }));
-            let seen = names(&disk);
-            let is_old = seen.as_deref() == Ok("Office to B2");
+            let seen = db_name(&disk);
+            let is_old = seen.as_deref() == Ok("GOODGOOD.sqlite");
             assert!(is_old || seen == Err(BackupUnknown::Busy), "from {from} to {to}: {seen:?}");
         }
     }
@@ -566,6 +571,17 @@ fn bk_7_another_version_or_no_table_is_said_and_no_job_is_named() {
         })
     };
     assert_eq!(rename(b"\"DBPath\"", b"\"DBPeth\""), Some(BackupUnknown::UnsupportedVersion));
+    // BK-6, BK-12 (withdrawn): Backup.Name is neither required nor decoded.
+    {
+        let mut without_name = good.clone();
+        let needle = b"AUTOINCREMENT, \"Name\"";
+        let at = without_name.windows(needle.len()).position(|w| w == needle).expect("Backup.Name DDL");
+        without_name[at..at + needle.len()].copy_from_slice(b"AUTOINCREMENT, \"Neme\"");
+        let disk = Memory::default();
+        disk.set("Duplicati-server.sqlite", without_name);
+        let found = look_at(&disk, &mut Completed::new());
+        assert_eq!((found.installations[0].unreadable, found.installations[0].jobs.len()), (None, 5));
+    }
     assert_eq!(why(fixture("TREE.sqlite")), Some(BackupUnknown::UnsupportedVersion));
     assert_eq!(with(&|b| b[56..60].copy_from_slice(&[0, 0, 0, 2])), Some(BackupUnknown::UnsupportedVersion));
     assert_eq!(with(&|b| b[18] = 3), Some(BackupUnknown::UnsupportedVersion));
@@ -1201,19 +1217,257 @@ fn bk_11_no_secret_of_the_databases_is_in_a_frame_or_in_the_log() {
 }
 
 #[test]
-fn pr_260_a_new_agent_beside_an_old_server_opens_no_file_and_sends_nothing() {
+fn bk_6_last_error_message_edge_cases_and_job_id_bounds() {
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        let mut buf = [0u8; 9];
+        let mut n = 0;
+        buf[0] = (v & 0x7f) as u8;
+        v >>= 7;
+        n += 1;
+        while v > 0 {
+            buf[n] = ((v & 0x7f) as u8) | 0x80;
+            v >>= 7;
+            n += 1;
+        }
+        for i in (0..n).rev() {
+            out.push(buf[i]);
+        }
+    }
+
+    enum CellVal<'a> {
+        Null,
+        Int(i64),
+        Text(&'a str),
+    }
+
+    fn record(cols: &[CellVal<'_>]) -> Vec<u8> {
+        let mut header_types = Vec::new();
+        let mut body = Vec::new();
+        for col in cols {
+            match col {
+                CellVal::Null => varint(0, &mut header_types),
+                CellVal::Int(v) => {
+                    varint(6, &mut header_types);
+                    body.extend_from_slice(&v.to_be_bytes());
+                }
+                CellVal::Text(s) => {
+                    varint((s.len() as u64) * 2 + 13, &mut header_types);
+                    body.extend_from_slice(s.as_bytes());
+                }
+            }
+        }
+        let mut header_len = header_types.len() as u64 + 1;
+        if header_len >= 128 {
+            header_len += 1;
+        }
+        let mut out = Vec::new();
+        varint(header_len, &mut out);
+        out.extend_from_slice(&header_types);
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn leaf_page(offset: usize, rows: &[(i64, Vec<u8>)]) -> Vec<u8> {
+        const PAGE: usize = 4096;
+        let mut page = vec![0u8; PAGE];
+        let mut cursor = PAGE;
+        let mut ptrs = Vec::new();
+        for (rowid, payload) in rows {
+            let mut cell = Vec::new();
+            varint(payload.len() as u64, &mut cell);
+            varint(*rowid as u64, &mut cell);
+            cell.extend_from_slice(payload);
+            cursor -= cell.len();
+            page[cursor..cursor + cell.len()].copy_from_slice(&cell);
+            ptrs.push(cursor as u16);
+        }
+        page[offset] = 0x0d;
+        page[offset + 3..offset + 5].copy_from_slice(&(ptrs.len() as u16).to_be_bytes());
+        page[offset + 5..offset + 7].copy_from_slice(&(cursor as u16).to_be_bytes());
+        for (i, ptr) in ptrs.iter().enumerate() {
+            let at = offset + 8 + i * 2;
+            page[at..at + 2].copy_from_slice(&ptr.to_be_bytes());
+        }
+        page
+    }
+
+    fn build_server_db(backups: &[(i64, &str)], metadata: &[(i64, &str, CellVal<'_>)]) -> Vec<u8> {
+        let master_rows = vec![
+            (
+                1,
+                record(&[
+                    CellVal::Text("table"),
+                    CellVal::Text("Version"),
+                    CellVal::Text("Version"),
+                    CellVal::Int(2),
+                    CellVal::Text(r#"CREATE TABLE "Version" ("Version" INTEGER NOT NULL)"#),
+                ]),
+            ),
+            (
+                2,
+                record(&[
+                    CellVal::Text("table"),
+                    CellVal::Text("Backup"),
+                    CellVal::Text("Backup"),
+                    CellVal::Int(3),
+                    CellVal::Text(r#"CREATE TABLE "Backup" ("ID" INTEGER PRIMARY KEY, "DBPath" TEXT NOT NULL)"#),
+                ]),
+            ),
+            (
+                3,
+                record(&[
+                    CellVal::Text("table"),
+                    CellVal::Text("Metadata"),
+                    CellVal::Text("Metadata"),
+                    CellVal::Int(4),
+                    CellVal::Text(
+                        r#"CREATE TABLE "Metadata" ("BackupID" INTEGER NOT NULL, "Name" TEXT NOT NULL, "Value" TEXT)"#,
+                    ),
+                ]),
+            ),
+        ];
+        let mut page1 = leaf_page(100, &master_rows);
+        page1[..16].copy_from_slice(b"SQLite format 3\0");
+        page1[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        page1[18] = 1;
+        page1[19] = 1;
+        page1[21] = 64;
+        page1[22] = 32;
+        page1[23] = 32;
+        page1[24..28].copy_from_slice(&1u32.to_be_bytes());
+        page1[28..32].copy_from_slice(&4u32.to_be_bytes());
+        page1[44..48].copy_from_slice(&4u32.to_be_bytes());
+        page1[56..60].copy_from_slice(&1u32.to_be_bytes());
+
+        let page2 = leaf_page(0, &[(1, record(&[CellVal::Int(12)]))]);
+        let backup_rows: Vec<_> =
+            backups.iter().map(|(id, db)| (*id, record(&[CellVal::Null, CellVal::Text(db)]))).collect();
+        let page3 = leaf_page(0, &backup_rows);
+        let meta_rows: Vec<_> = metadata
+            .iter()
+            .enumerate()
+            .map(|(i, (bid, name, val))| {
+                (
+                    (i + 1) as i64,
+                    record(&[
+                        CellVal::Int(*bid),
+                        CellVal::Text(name),
+                        match val {
+                            CellVal::Null => CellVal::Null,
+                            CellVal::Int(n) => CellVal::Int(*n),
+                            CellVal::Text(s) => CellVal::Text(s),
+                        },
+                    ]),
+                )
+            })
+            .collect();
+        let page4 = leaf_page(0, &meta_rows);
+        [page1, page2, page3, page4].concat()
+    }
+
+    // 1. Backup.ID == 2^53 - 1 succeeds; Backup.ID == 2^53 maps to Damaged rather than failing BackupReport::validate.
+    let disk = Memory::default();
+    let max_valid_id = (1i64 << 53) - 1;
+    disk.set("Duplicati-server.sqlite", build_server_db(&[(max_valid_id, "A.sqlite")], &[]));
+    let jobs = read_jobs(&disk, &Free).expect("reads").expect("jobs").jobs;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].id, max_valid_id as u64);
+
+    let disk = Memory::default();
+    disk.set("Duplicati-server.sqlite", build_server_db(&[(1i64 << 53, "A.sqlite")], &[]));
+    assert_eq!(read_jobs(&disk, &Free).err(), Some(BackupUnknown::Damaged));
+    let found = look_at(&disk, &mut Completed::new());
+    assert_eq!(found.installations[0].unreadable, Some(BackupUnknown::Damaged));
+
+    // 2. Non-text LastErrorMessage maps to Damaged (BK-6).
+    let disk = Memory::default();
+    disk.set(
+        "Duplicati-server.sqlite",
+        build_server_db(&[(1, "A.sqlite")], &[(1, "LastErrorMessage", CellVal::Int(42))]),
+    );
+    assert_eq!(read_jobs(&disk, &Free).err(), Some(BackupUnknown::Damaged));
+
+    // 3. Last-row-wins and NULL/empty resets earlier category to Other (BK-6).
+    let disk = Memory::default();
+    disk.set(
+        "Duplicati-server.sqlite",
+        build_server_db(
+            &[(1, "A.sqlite"), (2, "B.sqlite"), (3, "C.sqlite")],
+            &[
+                (1, "LastErrorMessage", CellVal::Text("No space left on device")),
+                (1, "LastErrorMessage", CellVal::Text("TLS certificate expired")),
+                (2, "LastErrorMessage", CellVal::Text("No space left on device")),
+                (2, "LastErrorMessage", CellVal::Null),
+                (3, "LastErrorMessage", CellVal::Text("No space left on device")),
+                (3, "LastErrorMessage", CellVal::Text("")),
+            ],
+        ),
+    );
+    let jobs = read_jobs(&disk, &Free).expect("reads").expect("jobs").jobs;
+    assert_eq!(jobs[0].error_category, Some(BackupErrorCategory::Network));
+    assert_eq!(jobs[1].error_category, Some(BackupErrorCategory::Other));
+    assert_eq!(jobs[2].error_category, Some(BackupErrorCategory::Other));
+}
+
+#[test]
+fn bk_11_bk_13_ordinary_word_secrets_in_job_name_and_error_never_leave_pc() {
     let disk = Memory::with(ALL);
+    // Replace job 1's Backup.Name ("Office to B2", 12 bytes) and LastErrorMessage ("The operation has timed out",
+    // 27 bytes) with synthetic secrets made exclusively of ordinary English words (`D-19`, `Q-247`).
+    let mut server = fixture("Duplicati-server.sqlite");
+    let name_at = server.windows(12).position(|w| w == b"Office to B2").expect("job 1 name");
+    server[name_at..name_at + 12].copy_from_slice(b"backup token");
+    let err_at = server.windows(27).position(|w| w == b"The operation has timed out").expect("job 1 error");
+    server[err_at..err_at + 27].copy_from_slice(b"correct horse battery pack!");
+    disk.set("Duplicati-server.sqlite", server);
+
     let mut rig = rig(&disk);
-    let ack = BackupReportAck { report_id: device(), status: BackupAckStatus::Accepted, reason: None };
-    let unasked = Framed { seq: 1, re: Some(1), frame: ServerFrame::BackupReportAck(ack) };
-    let unasked = ScriptedRecv::Text(unasked.encode(&EffectiveLimits::BUILT_IN).expect("a valid answer"));
-    let sent = rig.connect(&["patch.v1", "remote-access.v1"], vec![wait(LOOK_EVERY_MS), unasked, wait(1)]);
-    assert!(reports(&sent).is_empty());
-    let refused =
-        |f: &Framed<AgentFrame>| matches!(&f.frame, AgentFrame::Error(e) if e.code == ErrorFrame::NOT_ALLOWED);
-    assert!(sent.iter().any(refused), "an answer of a feature that is not in force is refused");
-    assert_eq!(disk.0.lock().expect("disk").reads, 0);
-    connected(&mut rig, &[BACKUP_FEATURE], |frames| !reports(frames).is_empty());
+    let frames = connected(&mut rig, &[BACKUP_FEATURE], |frames| !reports(frames).is_empty());
+    assert!(!frames.is_empty());
+    let mut saw_report = false;
+    for bytes in &frames {
+        let text = String::from_utf8(bytes.clone()).expect("UTF-8");
+        has_no_secret(&text);
+        for forbidden in ["backup token", "correct", "horse", "battery", "pack", "Office to B2", "Server nightly"] {
+            assert!(!text.contains(forbidden), "`{forbidden}` leaked into wire frame: {text}");
+        }
+        if let Ok(Framed { frame: AgentFrame::BackupReport(report), .. }) =
+            decode_agent_frame(bytes, &EffectiveLimits::BUILT_IN)
+        {
+            saw_report = true;
+            for removed_key in ["\"name\"", "\"name_withheld\"", "\"text\""] {
+                assert!(!text.contains(removed_key), "removed key `{removed_key}` in backup.report: {text}");
+            }
+            let job1 = report.installations[0].jobs.iter().find(|j| j.job_id == 1).expect("job 1 present");
+            assert_eq!(job1.last_error.as_ref().map(|e| e.category), Some(BackupErrorCategory::Other));
+        }
+    }
+    assert!(saw_report, "expected a backup.report frame");
+    let logs = format!("{:?}", rig.driver.log.events());
+    let debug = format!("{:?}", rig.agent.backup_engine());
+    for surface in [&logs, &debug] {
+        for forbidden in ["backup token", "correct", "horse", "battery", "Office to B2"] {
+            assert!(!surface.contains(forbidden), "`{forbidden}` leaked into log/debug: {surface}");
+        }
+    }
+}
+
+#[test]
+fn pr_260_a_new_agent_beside_an_old_or_v1_server_opens_no_file_and_sends_nothing() {
+    for server_features in [&["patch.v1", "remote-access.v1"][..], &["backup.v1", "patch.v1"][..]] {
+        let disk = Memory::with(ALL);
+        let mut rig = rig(&disk);
+        let ack = BackupReportAck { report_id: device(), status: BackupAckStatus::Accepted, reason: None };
+        let unasked = Framed { seq: 1, re: Some(1), frame: ServerFrame::BackupReportAck(ack) };
+        let unasked = ScriptedRecv::Text(unasked.encode(&EffectiveLimits::BUILT_IN).expect("a valid answer"));
+        let sent = rig.connect(server_features, vec![wait(LOOK_EVERY_MS), unasked, wait(1)]);
+        assert!(reports(&sent).is_empty(), "no report sent for server features {server_features:?}");
+        let refused =
+            |f: &Framed<AgentFrame>| matches!(&f.frame, AgentFrame::Error(e) if e.code == ErrorFrame::NOT_ALLOWED);
+        assert!(sent.iter().any(refused), "an answer of a feature that is not in force is refused");
+        assert_eq!(disk.0.lock().expect("disk").reads, 0, "no Duplicati file opened for {server_features:?}");
+        connected(&mut rig, &[BACKUP_FEATURE], |frames| !reports(frames).is_empty());
+    }
 }
 
 #[test]

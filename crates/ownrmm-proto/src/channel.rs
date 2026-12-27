@@ -617,7 +617,7 @@ pub enum AgentFrame {
     RemoteAccessReport(Box<RemoteAccessReport>),
     /// `patch.report`, of the feature `patch.v1` (PR-192).
     PatchReport(Box<PatchReport>),
-    /// `backup.report`, of the feature `backup.v1` (PR-261).
+    /// `backup.report`, of the feature `backup.v2` (PR-261).
     BackupReport(Box<BackupReport>),
     /// `trust.report`, of the feature `signed-mode.v1` (PR-202).
     TrustReport(Box<TrustReportFrame>),
@@ -670,7 +670,7 @@ pub enum ServerFrame {
     RemoteAccessReportAck(RemoteAccessReportAck),
     /// `patch.report_ack`, of the feature `patch.v1` (PR-193).
     PatchReportAck(PatchReportAck),
-    /// `backup.report_ack`, of the feature `backup.v1` (PR-262).
+    /// `backup.report_ack`, of the feature `backup.v2` (PR-262).
     BackupReportAck(BackupReportAck),
     /// `trust.keys`, of the feature `signed-mode.v1` (PR-201).
     TrustKeys(Box<TrustKeys>),

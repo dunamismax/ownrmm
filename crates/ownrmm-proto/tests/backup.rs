@@ -1,16 +1,16 @@
-//! The report of `backup.v1` and what its texts may say (`docs/spec/backup-monitoring.md`, `BK-8` to `BK-15`;
-//! `PR-260` to `PR-262`).
+//! The report of `backup.v2`: fixed error categories, stable local job IDs, and zero free text
+//! (`docs/spec/backup-monitoring.md`, `BK-8` to `BK-15`; `PR-260` to `PR-262`).
 
 use ownrmm_proto::backup::{
-    BACKUP_FEATURE, BackupAckStatus, BackupError, BackupInstallation, BackupJob, BackupOutcome, BackupPlace,
-    BackupRejectReason, BackupReport, BackupReportAck, BackupRun, BackupState, BackupUnknown, JobName, LEFT_OUT,
-    MAX_BACKUP_INSTALLATIONS, MAX_BACKUP_JOBS, MAX_ERROR_TEXT_BYTES, MAX_JOB_NAME_BYTES, WORDS, backup_negotiated,
-    error_text, fit, job_name,
+    BACKUP_FEATURE, BackupAckStatus, BackupError, BackupErrorCategory, BackupInstallation, BackupJob, BackupOutcome,
+    BackupPlace, BackupRejectReason, BackupReport, BackupReportAck, BackupRun, BackupState, BackupUnknown,
+    MAX_BACKUP_INSTALLATIONS, MAX_BACKUP_JOBS, backup_negotiated, fit,
 };
-use ownrmm_proto::channel::{AgentFrame, Framed, ServerFrame, decode_agent_frame, decode_server_frame};
+use ownrmm_proto::channel::{AgentFrame, FrameError, Framed, ServerFrame, decode_agent_frame, decode_server_frame};
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::error::DecodeError;
 use ownrmm_proto::inventory::InventoryTimeSource;
-use ownrmm_proto::json;
+use ownrmm_proto::json::{self, MAX_INT};
 use ownrmm_proto::limits::EffectiveLimits;
 
 const LIMITS: EffectiveLimits = EffectiveLimits::BUILT_IN;
@@ -20,14 +20,7 @@ fn run(outcome: BackupOutcome) -> BackupRun {
 }
 
 fn job(job_id: u64, last_run: BackupRun) -> BackupJob {
-    BackupJob {
-        job_id,
-        name: Some(format!("Job {job_id}")),
-        name_withheld: false,
-        last_run,
-        last_completed_ms: None,
-        last_error: None,
-    }
+    BackupJob { job_id, last_run, last_completed_ms: None, last_error: None }
 }
 
 fn installation(n: u64, jobs: Vec<BackupJob>) -> BackupInstallation {
@@ -58,11 +51,11 @@ fn report(installations: Vec<BackupInstallation>) -> BackupReport {
 fn full() -> BackupReport {
     let ran = BackupRun { started_ms: Some(1), ended_ms: Some(9), duration_ms: Some(8), ..run(BackupOutcome::Warning) };
     let failed = BackupJob {
-        last_error: Some(BackupError { at_ms: 12, text: "failed to connect to ….".to_owned() }),
+        last_error: Some(BackupError { at_ms: 12, category: BackupErrorCategory::Network }),
         last_completed_ms: Some(9),
         ..job(2, run(BackupOutcome::Failed))
     };
-    let hidden = BackupJob { name: None, name_withheld: true, ..job(3, BackupRun::unknown(BackupUnknown::Busy)) };
+    let hidden = job(3, BackupRun::unknown(BackupUnknown::Busy));
     let unread = BackupInstallation {
         place: BackupPlace::ProgramData,
         unreadable: Some(BackupUnknown::UntrustedPlace),
@@ -77,23 +70,101 @@ fn encode(report: &BackupReport) -> Option<Vec<u8>> {
 }
 
 #[test]
-fn pr_260_the_feature_is_in_force_only_if_both_announce_it() {
-    let (with, without) = (vec![BACKUP_FEATURE.to_owned()], Vec::new());
-    assert!(backup_negotiated(&with, &with));
-    assert!(!backup_negotiated(&with, &without) && !backup_negotiated(&without, &with));
+fn pr_260_the_feature_is_in_force_only_if_both_announce_backup_v2() {
+    assert_eq!(BACKUP_FEATURE, "backup.v2");
+    let v2 = vec![BACKUP_FEATURE.to_owned()];
+    let v1 = vec!["backup.v1".to_owned()];
+    let without = Vec::new();
+    assert!(backup_negotiated(&v2, &v2));
+    assert!(!backup_negotiated(&v2, &without) && !backup_negotiated(&without, &v2));
+    assert!(!backup_negotiated(&v1, &v2) && !backup_negotiated(&v2, &v1) && !backup_negotiated(&v1, &v1));
     let frame = AgentFrame::BackupReport(Box::new(full()));
     assert_eq!((frame.type_name(), frame.feature()), ("backup.report", Some(BACKUP_FEATURE)));
 }
 
 #[test]
-fn pr_261_a_report_survives_the_wire_and_an_unknown_member_is_passed_over() {
+fn pr_261_a_report_survives_the_wire_and_unknown_members_are_passed_over() {
     let bytes = encode(&full()).expect("valid");
     let back = decode_agent_frame(&bytes, &LIMITS).expect("reads back");
     assert_eq!(back.frame, AgentFrame::BackupReport(Box::new(full())));
     let text = String::from_utf8(bytes).expect("UTF-8");
-    let newer = text.replacen("\"device_now_ms\"", "\"later\":{\"a\":1},\"device_now_ms\"", 1);
+    assert!(!text.contains("\"name\"") && !text.contains("\"name_withheld\"") && !text.contains("\"text\""));
+    // PR-12: unknown non-removed members are ignored at report, installation, job, and last_error levels.
+    let newer = text
+        .replacen("\"device_now_ms\"", "\"later\":{\"a\":1},\"device_now_ms\"", 1)
+        .replacen("\"job_id\":1", "\"future_job\":true,\"job_id\":1", 1)
+        .replacen("\"category\":\"network\"", "\"future_err\":42,\"category\":\"network\"", 1);
     let back = decode_agent_frame(newer.as_bytes(), &LIMITS).expect("a newer agent is understood");
     assert_eq!(back.frame, AgentFrame::BackupReport(Box::new(full())));
+    // Explicit `"last_error":null` is accepted as absent.
+    let null_err = text.replacen("\"job_id\":1,", "\"job_id\":1,\"last_error\":null,", 1);
+    let back = decode_agent_frame(null_err.as_bytes(), &LIMITS).expect("null last_error is none");
+    assert_eq!(back.frame, AgentFrame::BackupReport(Box::new(full())));
+}
+
+#[test]
+fn pr_261_mt_220_removed_v1_members_are_refused_regardless_of_value() {
+    let frame_text = String::from_utf8(encode(&full()).expect("valid")).expect("UTF-8");
+    let body_text = String::from_utf8(json::encode(&full(), 1 << 20).expect("valid")).expect("UTF-8");
+
+    for value in ["\"Office to B2\"", "\"\"", "null", "false", "true", "0", "{}"] {
+        for forbidden_job_key in ["name", "name_withheld"] {
+            let injected = format!("\"job_id\":1,\"{forbidden_job_key}\":{value},");
+            let bad_frame = frame_text.replacen("\"job_id\":1,", &injected, 1);
+            assert_eq!(
+                decode_agent_frame(bad_frame.as_bytes(), &LIMITS),
+                Err(FrameError::Invalid { seq: 3 }),
+                "frame with job.{forbidden_job_key}={value} must be invalid"
+            );
+            let bad_body = body_text.replacen("\"job_id\":1,", &injected, 1);
+            assert_eq!(
+                json::decode::<BackupReport>(bad_body.as_bytes(), 1 << 20),
+                Err(DecodeError::Invalid),
+                "stored body with job.{forbidden_job_key}={value} must fail closed"
+            );
+        }
+
+        let injected_err = format!("\"at_ms\":12,\"text\":{value},");
+        let bad_frame = frame_text.replacen("\"at_ms\":12,", &injected_err, 1);
+        assert_eq!(
+            decode_agent_frame(bad_frame.as_bytes(), &LIMITS),
+            Err(FrameError::Invalid { seq: 3 }),
+            "frame with last_error.text={value} must be invalid"
+        );
+        let bad_body = body_text.replacen("\"at_ms\":12,", &injected_err, 1);
+        assert_eq!(
+            json::decode::<BackupReport>(bad_body.as_bytes(), 1 << 20),
+            Err(DecodeError::Invalid),
+            "stored body with last_error.text={value} must fail closed"
+        );
+    }
+
+    // Legacy last_error without category, or with unknown category, is invalid on both paths.
+    for bad_last_error in [
+        r#"{"at_ms":12,"text":"timed out"}"#,
+        r#"{"at_ms":12}"#,
+        r#"{"at_ms":12,"category":"unknown_category"}"#,
+        r#"{"at_ms":12,"category":null}"#,
+    ] {
+        let bad_frame = frame_text.replacen(r#"{"at_ms":12,"category":"network"}"#, bad_last_error, 1);
+        assert_eq!(decode_agent_frame(bad_frame.as_bytes(), &LIMITS), Err(FrameError::Invalid { seq: 3 }));
+        let bad_body = body_text.replacen(r#"{"at_ms":12,"category":"network"}"#, bad_last_error, 1);
+        assert_eq!(json::decode::<BackupReport>(bad_body.as_bytes(), 1 << 20), Err(DecodeError::Invalid));
+    }
+}
+
+#[test]
+fn bk_13_every_fixed_error_category_round_trips() {
+    assert_eq!(BackupErrorCategory::ALL.len(), 11);
+    for category in BackupErrorCategory::ALL {
+        let mut r = full();
+        r.installations[1].jobs[1].last_error = Some(BackupError { at_ms: 42, category });
+        let bytes = encode(&r).expect("valid");
+        let wire = String::from_utf8(bytes.clone()).expect("UTF-8");
+        assert!(wire.contains(&format!("\"category\":\"{}\"", category.as_str())), "{wire}");
+        let back = decode_agent_frame(&bytes, &LIMITS).expect("reads back");
+        assert_eq!(back.frame, AgentFrame::BackupReport(Box::new(r)));
+    }
 }
 
 #[test]
@@ -114,13 +185,15 @@ fn pr_261_members_that_do_not_go_together_are_refused() {
         &|r| r.installations[0].unreadable = Some(BackupUnknown::NotFinished),
         &|r| r.installations[1].source_id = "C:\\Users\\some".to_owned(),
         &|r| r.installations[1].jobs.swap(0, 1),
-        &|r| r.installations[1].jobs[0].name = Some("two\nlines".to_owned()),
-        &|r| r.installations[1].jobs[0].name_withheld = true,
+        &|r| r.installations[1].jobs[2].job_id = 1 << 53,
         &|r| r.installations[1].jobs[0].last_run.reason = Some(BackupUnknown::Busy),
         &|r| r.installations[1].jobs[2].last_run.reason = None,
         &|r| r.installations[1].jobs[0].last_run.outcome = BackupOutcome::Never,
         &|r| r.installations[1].jobs[1].last_run = run(BackupOutcome::Never),
-        &|r| r.installations[1].jobs[0].last_error = Some(BackupError { at_ms: 1, text: "a".repeat(201) }),
+        &|r| {
+            r.installations[1].jobs[0].last_error =
+                Some(BackupError { at_ms: 1 << 53, category: BackupErrorCategory::Other })
+        },
     ];
     for (index, change) in wrong.iter().enumerate() {
         assert!(!one(change), "change {index} has to be refused");
@@ -190,9 +263,10 @@ fn bk_18_no_user_can_push_out_the_jobs_of_the_machine() {
 
 #[test]
 fn pr_261_the_longest_report_fits_a_frame() {
+    let max_u64 = MAX_INT.unsigned_abs();
     let longest = BackupJob {
-        name: Some("\"".repeat(MAX_JOB_NAME_BYTES)),
-        last_error: Some(BackupError { at_ms: 1, text: "a".repeat(MAX_ERROR_TEXT_BYTES) }),
+        last_completed_ms: Some(max_u64),
+        last_error: Some(BackupError { at_ms: max_u64, category: BackupErrorCategory::RemoteMissingOrCorrupt }),
         ..job(1, BackupRun::unknown(BackupUnknown::NotUnderstood))
     };
     let jobs = (1..=64).map(|job_id| BackupJob { job_id, ..longest.clone() }).collect();
@@ -201,147 +275,10 @@ fn pr_261_the_longest_report_fits_a_frame() {
 }
 
 #[test]
-fn bk_12_a_name_that_could_be_an_address_is_not_sent() {
-    let plain = |text: &str| JobName::Plain(text.to_owned());
-    assert_eq!(job_name("  Office PC\tto B2 "), plain("Office PC to B2"));
-    assert_eq!(job_name("Büro → NAS"), plain("Büro → NAS"));
-    for raw in [
-        "b2://bucket?auth-password=x",
-        "D:\\Users\\a",
-        "me@example.com",
-        "--passphrase=x",
-        "--passphrase hunter2",
-        "Office --passphrase hunter2",
-        "C:/Users/jane",
-        "//server/share/jane",
-        " /home/jane",
-        "b2:\u{200b}//bucket",
-        "backup of /home/jane/docs",
-        "Users/jane/Documents",
-        "robocopy /pass hunter2",
-        "Office -p hunter2",
-    ] {
-        assert_eq!(job_name(raw), JobName::Withheld, "{raw}");
-    }
-    assert_eq!(job_name(" \n "), JobName::None);
-    assert_eq!(job_name("Office\u{202e} CP"), plain("Office CP"), "nothing changes the order of the letters");
-    assert_eq!(job_name("PC / Server - daily"), plain("PC / Server - daily"));
-    assert_eq!(job_name("Mon/Tue 2026-12"), plain("Mon/Tue 2026-12"));
-    let JobName::Plain(cut) = job_name(&"ü".repeat(200)) else { panic!("a name") };
-    assert_eq!(cut.len(), MAX_JOB_NAME_BYTES);
-    assert_eq!(format!("{:?}", job_name("Office")), "Plain(..)");
-}
-
-#[test]
-fn bk_13_an_error_text_keeps_known_words_alone() {
-    for (raw, kept) in [
-        ("Failed to connect: timed out", "failed to connect timed out."),
-        ("The remote server returned an error: (403) Forbidden.", "the remote server returned an error 403 forbidden."),
-        ("Could not find a part of the path 'D:\\Users\\jane\\secret plans'.", "could not … a part of the path …."),
-        ("Login failed for ftp://bob:hunter2@files.example.com/x?y=z now", "login failed for …."),
-        ("Access denied! Check the disk; retry", "access denied. check the disk. retry."),
-        ("Password backup is wrong", "password … is wrong."),
-        ("Password is required", "password is required."),
-        ("invalid passphrase \"correct backup server\" given", "invalid passphrase …."),
-        ("invalid key “the backup key", "invalid key …."),
-        ("user=backup key:backup backup/backup", "…."),
-        ("Der Zielordner fehlt", "…."),
-        ("Found 97 remote files, 12345 blocks", "found 97 remote files … blocks."),
-        ("line one\r\nline\u{0}two", "… one. …."),
-        ("", ""),
-        // What the independent reading got through.
-        ("Password : backup", "password …."),
-        ("password - storage server", "password …."),
-        ("user password backup", "user …."),
-        ("secret key: backup", "secret …."),
-        ("invalid passphrase: correct backup server storage", "invalid passphrase …."),
-        ("key is 123", "key is …."),
-        ("auth-password backup server", "…."),
-        ("C:\\Users\\jane\\the account list for new server 123\\x.docx is missing. Retry", "…."),
-        ("the file /home/the new account list is missing", "the file …."),
-        ("call 555 123 456", "… 555 …."),
-        ("address 10 0 0 5 is unreachable", "address 10 … is unreachable."),
-        ("\"password\" backup server storage", "…."),
-        ("[passphrase] correct backup server", "…."),
-        ("'user' backup is invalid", "… is invalid."),
-        ("C:\\Users\\Dr. backup server for storage\\x\nretry", "…. retry."),
-        ("Password:\r\nbackup server\r\nretry", "password …. retry."),
-        ("the file \"C:\\a\" of the server is locked", "the file …."),
-        ("the folder ‚backup server‘ and [new list] exist", "the folder … and … exist."),
-    ] {
-        let text = error_text(raw);
-        assert_eq!(text, kept, "{raw}");
-        assert_eq!(error_text(&text), text, "cleaning twice changes nothing");
-    }
-    let long = error_text(&"backup failed ".repeat(100));
-    assert!(long.len() <= MAX_ERROR_TEXT_BYTES && long.ends_with("…."));
-    assert_eq!(error_text(&long), long);
-}
-
-/// The fuzzer found that a text which was cut right after a full stop came out otherwise the second time.
-#[test]
-fn bk_13_a_long_text_is_cut_the_same_way_twice() {
-    let pieces = ["connect to ", "x1 ", "x1. ", "failed. ", "2 ", "a ", "key: ", "“x” ", "\n", "C:\\x "];
-    for a in pieces {
-        for b in pieces {
-            for c in pieces {
-                for start in 0..12 {
-                    let text = error_text(&format!("{}{}", "a ".repeat(start), format!("{a}{b}{c}").repeat(90)));
-                    assert!(text.len() <= MAX_ERROR_TEXT_BYTES, "{} bytes", text.len());
-                    assert_eq!(error_text(&text), text);
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn bk_13_nothing_but_the_list_ever_comes_out() {
-    assert!(WORDS.windows(2).all(|pair| pair[0] < pair[1]), "the list is searched by halves");
-    assert!(WORDS.iter().all(|word| word.bytes().all(|b| b.is_ascii_lowercase())));
-    // Every mixture of pieces, in every order of three.
-    let pieces = [
-        "backup", "S3cr3t", "'", "\"", "it's", "hunter", "=", "password", ":", " ", "/", "\\", "key ", "server\n", "…",
-        "b2://", "1234", "77", "‘", "«", "`", "(", ").", "\u{202e}", "[", "!", "is",
-    ];
-    for a in pieces {
-        for b in pieces {
-            for c in pieces {
-                let raw = format!("{a}{b}{c} {c}{a} {b}");
-                let text = error_text(&raw);
-                let fine = |token: &str| {
-                    let token = token.strip_suffix('.').unwrap_or(token);
-                    token == LEFT_OUT
-                        || WORDS.contains(&token)
-                        || (token.len() <= 3 && token.bytes().all(|b| b.is_ascii_digit()))
-                };
-                assert!(text.is_empty() || text.split(' ').all(fine), "{raw:?} gave {text:?}");
-                assert_eq!(error_text(&text), text);
-            }
-        }
-    }
-}
-
-#[test]
-fn bk_13_the_server_cleans_once_more_and_an_honest_report_stays_the_same() {
-    let mut honest = full();
-    honest.clean_again();
-    assert_eq!(honest, full());
-    let mut changed = full();
-    changed.installations[1].jobs[1].last_error = Some(BackupError { at_ms: 1, text: "hunter2 was here".to_owned() });
-    changed.installations[1].jobs[0].name = Some("b2://key@bucket".to_owned());
-    changed.clean_again();
-    assert_eq!(changed.validate(), Ok(()));
-    let text = String::from_utf8(encode(&changed).expect("valid")).expect("UTF-8");
-    assert!(!text.contains("hunter2") && !text.contains("bucket"));
-}
-
-#[test]
-fn bk_14_debug_shows_no_text() {
+fn bk_14_debug_shows_no_source_id() {
     let shown = format!("{:?}", full());
-    for text in ["Job 1", "failed to connect", "0000000000000004"] {
-        assert!(!shown.contains(text), "{shown}");
-    }
+    assert!(!shown.contains("0000000000000004"), "{shown}");
+    assert!(!shown.contains("0000000000000009"), "{shown}");
 }
 
 /// The fuzzer begins with one of each. A change of the form fails here, and the seeds are then made again from what

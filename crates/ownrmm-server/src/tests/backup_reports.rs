@@ -1,5 +1,5 @@
-//! `backup.report` over real sockets against PostgreSQL 18 (`docs/spec/protocol.md`, `PR-260` to `PR-262`;
-//! `docs/spec/multi-tenancy.md`, `MT-220`; `docs/spec/backup-monitoring.md`).
+//! `backup.report` (`backup.v2`) over real sockets against PostgreSQL 18 (`docs/spec/protocol.md`, `PR-260` to
+//! `PR-262`; `docs/spec/multi-tenancy.md`, `MT-220`; `docs/spec/backup-monitoring.md`, `Q-247`).
 
 use std::time::Duration;
 
@@ -29,11 +29,9 @@ fn report(byte: u8, sequence: u64, now: u64) -> BackupReport {
     };
     let job = BackupJob {
         job_id: 3,
-        name: Some("Office to B2".to_owned()),
-        name_withheld: false,
         last_run: ran,
         last_completed_ms: Some(now - 90_000),
-        last_error: Some(BackupError { at_ms: now - 5_000, text: "failed to connect to ….".to_owned() }),
+        last_error: Some(BackupError { at_ms: now - 5_000, category: BackupErrorCategory::Network }),
     };
     BackupReport {
         report_id: Id::from_bytes([byte; 16]),
@@ -65,7 +63,8 @@ impl Agent {
     async fn connect(world: &World, device: &Id, key: &SigningKey, features: &[&str]) -> Self {
         let mut ws = TestWsClient::connect(world.server.address(Listener::Agent), CLIENT, SUBPROTOCOL_V1).await;
         let welcome = ws.authenticate(device, key, world.now_ms()).await;
-        assert!(welcome.features.iter().any(|name| name == BACKUP_FEATURE), "PR-260: the server announces it");
+        assert!(welcome.features.iter().any(|name| name == BACKUP_FEATURE), "PR-260: the server announces backup.v2");
+        assert!(!welcome.features.iter().any(|name| name == "backup.v1"), "PR-260: backup.v1 is retired");
         ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(features)))).await;
         Self { ws, seq: 1 }
     }
@@ -77,6 +76,11 @@ impl Agent {
 
     async fn report(&mut self, report: &BackupReport) -> ServerFrame {
         self.send(AgentFrame::BackupReport(Box::new(report.clone()))).await;
+        self.answer().await
+    }
+
+    async fn send_raw(&mut self, json: &str) -> ServerFrame {
+        self.ws.send_text(json.as_bytes()).await;
         self.answer().await
     }
 
@@ -148,7 +152,7 @@ fn pr_262_mt_220_a_report_is_stored_then_confirmed_and_the_newest_stays() {
 }
 
 #[test]
-fn bk_13_an_agent_that_was_changed_cannot_store_a_secret() {
+fn bk_13_pr_261_removed_v1_fields_and_unknown_categories_are_refused_without_storing_or_logging() {
     ownrmm_db::testing::run(async {
         let Some(world) = World::start(roomy_bounds()).await else { return };
         let admin = world.operator("backup-hostile", true).await;
@@ -158,35 +162,52 @@ fn bk_13_an_agent_that_was_changed_cannot_store_a_secret() {
         let now = world.now_ms();
         let mut agent = Agent::connect(&world, &device, &key, &[BACKUP_FEATURE]).await;
 
-        let mut raw = report(1, 1, now);
-        let job = &mut raw.installations[0].jobs[0];
-        job.name = Some("b2://zebra:hunter2@bucket".to_owned());
-        job.last_error =
-            Some(BackupError { at_ms: now, text: "password zebra-hunter2 for C:\\zebra failed".to_owned() });
-        assert_eq!(agent.report(&raw).await, ack(&raw, BackupAckStatus::Accepted, None));
-        let kept = stored(&world, &admin, &tenant, &device).await.expect("stored").report;
-        let job = &kept.installations[0].jobs[0];
-        assert_eq!((job.name.as_deref(), job.name_withheld), (None, true));
-        assert_eq!(job.last_error.as_ref().map(|error| error.text.as_str()), Some("password … for …."));
+        let make_frame = |seq: u64, byte: u8| {
+            let framed = Framed { seq, re: None, frame: AgentFrame::BackupReport(Box::new(report(byte, seq, now))) };
+            String::from_utf8(framed.encode(&EffectiveLimits::BUILT_IN).expect("valid")).expect("UTF-8")
+        };
 
-        // A report that the reader refuses is answered with an error that repeats nothing of it.
-        let good = Framed { seq: 3, re: None, frame: AgentFrame::BackupReport(Box::new(report(2, 2, now))) };
-        let good = String::from_utf8(good.encode(&EffectiveLimits::BUILT_IN).expect("valid")).expect("UTF-8");
-        let bad = good.replacen("0123456789abcdef", "zebra-hunter2-xx", 1);
-        assert_ne!(good, bad);
-        agent.ws.send_text(bad.as_bytes()).await;
-        agent.seq = 3;
-        let refused = agent.answer().await;
-        assert!(is_error(&refused, ErrorFrame::INVALID), "{refused:?}");
-        assert!(!format!("{refused:?}").contains("zebra"));
+        let cases: &[(&str, &str)] = &[
+            ("\"job_id\":3,", "\"job_id\":3,\"name\":\"correct horse battery staple\","),
+            ("\"job_id\":3,", "\"job_id\":3,\"name\":null,"),
+            ("\"job_id\":3,", "\"job_id\":3,\"name_withheld\":true,"),
+            ("\"job_id\":3,", "\"job_id\":3,\"name_withheld\":false,"),
+            ("\"category\":\"network\"", "\"category\":\"network\",\"text\":\"storage server backup network\""),
+            ("\"category\":\"network\"", "\"category\":\"network\",\"text\":null"),
+            ("\"category\":\"network\"", "\"text\":\"password zebra-hunter2 failed\""),
+            ("\"category\":\"network\"", "\"category\":\"made_up_category\""),
+            ("0123456789abcdef", "zebra-hunter2-xx"),
+        ];
+        for (idx, (needle, replacement)) in cases.iter().enumerate() {
+            let seq = agent.seq + 1;
+            let good = make_frame(seq, u8::try_from(idx + 1).expect("byte"));
+            let bad = good.replacen(needle, replacement, 1);
+            assert_ne!(good, bad, "case {idx}");
+            agent.seq = seq;
+            let refused = agent.send_raw(&bad).await;
+            assert!(is_error(&refused, ErrorFrame::INVALID), "case {idx}: {refused:?}");
+            let shown = format!("{refused:?}");
+            for secret in ["correct horse", "storage server", "zebra", "hunter2"] {
+                assert!(!shown.contains(secret), "error leaked {secret}: {shown}");
+            }
+        }
+        // Nothing was stored from any refused frame, and a valid backup.v2 report still succeeds on the open channel.
+        assert_eq!(stored(&world, &admin, &tenant, &device).await, None);
+        let valid = report(99, 99, now);
+        assert_eq!(agent.report(&valid).await, ack(&valid, BackupAckStatus::Accepted, None));
+        let kept = stored(&world, &admin, &tenant, &device).await.expect("stored").report;
+        assert_eq!(kept, valid);
+
         let log = world.server.log.lines().join("\n");
-        assert!(!log.contains("zebra") && !log.contains("hunter2") && !log.contains("Office to B2"), "{log}");
+        for secret in ["correct horse", "storage server", "zebra", "hunter2"] {
+            assert!(!log.contains(secret), "server log leaked {secret}: {log}");
+        }
         world.stop().await;
     });
 }
 
 #[test]
-fn pr_149_pr_260_old_agents_removed_devices_and_archived_tenants() {
+fn pr_149_pr_260_old_and_v1_agents_removed_devices_and_archived_tenants() {
     ownrmm_db::testing::run(async {
         let Some(world) = World::start(roomy_bounds()).await else { return };
         let admin = world.operator("backup-guard", true).await;
@@ -202,10 +223,22 @@ fn pr_149_pr_260_old_agents_removed_devices_and_archived_tenants() {
         ws.authenticate(&device, &key, now).await;
         let mut early = Agent { ws, seq: 0 };
         assert!(is_error(&early.report(&first).await, ErrorFrame::NOT_ALLOWED));
-        // PR-149: an agent that does not know the feature goes on as before, and has no row.
-        let mut old = Agent::connect(&world, &device, &key, &[INVENTORY_FEATURE]).await;
-        assert!(is_error(&old.report(&first).await, ErrorFrame::NOT_ALLOWED));
-        assert_eq!(stored(&world, &admin, &tenant, &device).await, None);
+
+        // PR-149, PR-260: an agent without backup.v2 (including one offering only retired backup.v1) negotiates no
+        // backup feature. A valid backup.v2 frame answers `not_allowed`, while a legacy backup.v1 payload fails
+        // decode first with `invalid` (PR-57); the connection stays open and no DB row is stored (`unknown`).
+        for features in [&[INVENTORY_FEATURE][..], &["backup.v1", INVENTORY_FEATURE][..]] {
+            let mut old = Agent::connect(&world, &device, &key, features).await;
+            assert!(is_error(&old.report(&first).await, ErrorFrame::NOT_ALLOWED));
+            let next_seq = old.seq + 1;
+            let good = Framed { seq: next_seq, re: None, frame: AgentFrame::BackupReport(Box::new(first.clone())) };
+            let v1_payload = String::from_utf8(good.encode(&EffectiveLimits::BUILT_IN).expect("valid"))
+                .expect("UTF-8")
+                .replacen("\"job_id\":3,", "\"job_id\":3,\"name\":\"Office to B2\",", 1);
+            old.seq = next_seq;
+            assert!(is_error(&old.send_raw(&v1_payload).await, ErrorFrame::INVALID));
+            assert_eq!(stored(&world, &admin, &tenant, &device).await, None);
+        }
 
         // PR-186: a device whose agent was removed.
         let mut gone = Agent::connect(&world, &removed, &removed_key, &[BACKUP_FEATURE, UNINSTALL_FEATURE]).await;

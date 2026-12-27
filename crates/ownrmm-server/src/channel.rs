@@ -4239,10 +4239,8 @@ enum BackupReportStep {
 async fn handle_backup_report(
     state: &Arc<Shared>,
     ctx: &mut AuthenticatedCtx,
-    mut report: BackupReport,
+    report: BackupReport,
 ) -> BackupReportStep {
-    // Whatever the agent did with its texts, only words of our own list are stored (`BK-13`).
-    report.clean_again();
     let answer = |status, reason| {
         BackupReportStep::Reply(BackupReportAck { report_id: report.report_id.clone(), status, reason })
     };

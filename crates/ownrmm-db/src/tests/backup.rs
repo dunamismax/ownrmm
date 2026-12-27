@@ -1,7 +1,8 @@
-//! The last backup report of a device (`MT-220`; `PR-262`).
+//! The last `backup.v2` report of a device (`MT-220`; `PR-261`, `PR-262`; `Q-247`).
 
 use ownrmm_proto::backup::{
-    BackupInstallation, BackupJob, BackupPlace, BackupReport, BackupRun, BackupState, BackupUnknown,
+    BackupError, BackupErrorCategory, BackupInstallation, BackupJob, BackupPlace, BackupReport, BackupRun, BackupState,
+    BackupUnknown,
 };
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::inventory::InventoryTimeSource;
@@ -16,11 +17,9 @@ const T0: u64 = 1_798_200_000_000;
 fn report(n: u32, sequence: u64) -> BackupReport {
     let job = BackupJob {
         job_id: 1,
-        name: Some("Office to B2".to_owned()),
-        name_withheld: false,
         last_run: BackupRun::unknown(BackupUnknown::NotFinished),
         last_completed_ms: Some(T0 - 5),
-        last_error: None,
+        last_error: Some(BackupError { at_ms: T0 - 2, category: BackupErrorCategory::Network }),
     };
     BackupReport {
         report_id: new_id(n),
@@ -103,12 +102,45 @@ fn mt_220_the_last_report_takes_the_place_of_the_one_before() {
                 .await;
             assert_eq!(send(&report(5, 9), &device, T0).await.expect("answered"), outcome);
         }
-        // A `CHECK` that is asked something it does not know lets nothing in.
-        for wrong in ["{}", "[]", "null", "{\"installations\": null}", "{\"installations\": {}}"] {
+        // A `CHECK` that is asked something it does not know lets nothing in, and migration 0039's
+        // `device_backup_reports_v2_no_free_text` rejects legacy `name`, `name_withheld`, `last_error.text`,
+        // and any non-null `last_error` without a string `category`.
+        for wrong in [
+            "{}",
+            "[]",
+            "null",
+            r#"{"installations": null}"#,
+            r#"{"installations": {}}"#,
+            r#"{"installations":[{"jobs":[{"job_id":1,"name":"Office to B2"}]}]}"#,
+            r#"{"installations":[{"jobs":[{"job_id":1,"name":null}]}]}"#,
+            r#"{"installations":[{"jobs":[{"job_id":1,"name_withheld":true}]}]}"#,
+            r#"{"installations":[{"jobs":[{"job_id":1,"name_withheld":false}]}]}"#,
+            r#"{"installations":[{"jobs":[{"job_id":1,"last_error":{"at_ms":1,"text":"failed"}}]}]}"#,
+            r#"{"installations":[{"jobs":[{"job_id":1,"last_error":{"at_ms":1,"category":"network","text":null}}]}]}"#,
+            r#"{"installations":[{"jobs":[{"job_id":1,"last_error":{"at_ms":1}}]}]}"#,
+            r#"{"installations":[{"jobs":[{"job_id":1,"last_error":{"at_ms":1,"category":123}}]}]}"#,
+            r#"{"installations":[{"jobs":[{"job_id":1,"last_error":{"at_ms":1,"category":null}}]}]}"#,
+        ] {
             let sql = format!("UPDATE app.device_backup_reports SET report = '{wrong}'");
             let refused = sqlx::query(sqlx::AssertSqlSafe(sql)).execute(&mut admin).await;
-            assert!(refused.is_err(), "{wrong}");
+            assert!(refused.is_err(), "{wrong} must be rejected by CHECK");
         }
+        // Stored row with an unknown category string passes SQL type check but fails closed in Rust decode (MT-220).
+        let bad_cat = ownrmm_proto::json::encode(&first, 1 << 20).expect("encode");
+        let bad_cat = String::from_utf8(bad_cat).expect("utf8").replacen("\"network\"", "\"future_cat\"", 1);
+        sqlx::query("UPDATE app.device_backup_reports SET report = $1::text::jsonb WHERE device_id = $2::uuid")
+            .bind(&bad_cat)
+            .bind(device.as_str())
+            .execute(&mut admin)
+            .await
+            .expect("update with unknown string category");
+        let mut tx = scope.begin(&db).await.expect("begin");
+        assert_eq!(
+            tx.device_backup_report(&device).await.expect_err("unknown category fails closed").kind(),
+            ErrorKind::Invalid
+        );
+        drop(tx);
+
         db.close().await;
         let _ = admin.close().await;
         database.destroy().await;

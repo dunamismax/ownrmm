@@ -162,9 +162,9 @@ pub fn read_everything(data: &[u8]) {
             installations: found.installations,
         };
         assert_eq!(report.validate(), Ok(()), "whatever a file says, the report is one that can be sent");
-        let mut cleaned = report.clone();
-        cleaned.clean_again();
-        assert!(cleaned == report, "the server has nothing left to clean");
+        let round_trip = ownrmm_proto::json::encode(&report, usize::MAX)
+            .map(|bytes| ownrmm_proto::json::decode::<BackupReport>(&bytes, usize::MAX));
+        assert_eq!(round_trip, Ok(Ok(report.clone())), "backup.v2 report round-trips identically");
         for job in report.installations.iter().flat_map(|one| &one.jobs) {
             assert!(job.last_run.outcome != BackupOutcome::Success || has_success, "a success from nowhere");
         }

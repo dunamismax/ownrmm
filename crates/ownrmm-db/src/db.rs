@@ -284,6 +284,13 @@ impl Db {
                 AND to_regclass('app.device_remote_access_observations') IS NOT NULL
                 AND to_regclass('app.device_patch_reports') IS NOT NULL
                 AND to_regclass('app.device_backup_reports') IS NOT NULL
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_constraint x
+                    JOIN pg_catalog.pg_class c ON c.oid = x.conrelid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'app' AND c.relname = 'device_backup_reports'
+                      AND x.conname = 'device_backup_reports_v2_no_free_text'
+                )
                 AND to_regclass('app.device_patch_outcomes') IS NOT NULL
                 AND to_regclass('app.device_trust') IS NOT NULL
                 AND to_regprocedure('app.erase_job_statement()') IS NOT NULL

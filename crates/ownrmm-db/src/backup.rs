@@ -20,7 +20,7 @@ pub struct CommitBackupReportInput<'a> {
     pub row_id: &'a Id,
     /// The device that sent it, from its connection.
     pub device_id: &'a Id,
-    /// The report, read and cleaned (`BK-13`).
+    /// The validated `backup.v2` report (`PR-261`, `BK-13`).
     pub report: &'a BackupReport,
     /// The server's clock.
     pub received_at_ms: u64,

@@ -12,8 +12,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ownrmm_proto::backup::{
-    BackupAckStatus, BackupError, BackupInstallation, BackupJob, BackupPlace, BackupRejectReason, BackupReport,
-    BackupReportAck, BackupState, BackupUnknown, JobName, error_text, fit, job_name,
+    BackupAckStatus, BackupError, BackupErrorCategory, BackupInstallation, BackupJob, BackupPlace, BackupRejectReason,
+    BackupReport, BackupReportAck, BackupState, BackupUnknown, fit,
 };
 use ownrmm_proto::channel::{AgentFrame, ErrorFrame, Framed};
 use ownrmm_proto::encoding::{Id, hex_encode, sha256};
@@ -168,20 +168,13 @@ fn look_into(
         if let (Some(key), Some(at)) = (key, last_completed_ms) {
             seen.insert(key, at);
         }
-        let (name, name_withheld) = match job_name(&job.name) {
-            JobName::Plain(name) => (Some(name), false),
-            JobName::Withheld => (None, true),
-            JobName::None => (None, false),
-        };
         installation.jobs.push(BackupJob {
             job_id: job.id,
-            name,
-            name_withheld,
             last_run: verdict.run,
             last_completed_ms,
             last_error: verdict
                 .error_at_ms
-                .map(|at_ms| BackupError { at_ms, text: error_text(job.error_text.as_deref().unwrap_or_default()) }),
+                .map(|at_ms| BackupError { at_ms, category: job.error_category.unwrap_or(BackupErrorCategory::Other) }),
         });
     }
     Some(installation)
@@ -309,7 +302,7 @@ struct Looking {
     is_stale: bool,
 }
 
-/// Looks at the PC and reports what it found while `backup.v1` is in force (`BK-16`, `BK-17`). It keeps the newest
+/// Looks at the PC and reports what it found while `backup.v2` is in force (`BK-16`, `BK-17`). It keeps the newest
 /// report alone: an older one says nothing that the newer does not say better.
 #[derive(Default)]
 pub struct BackupEngine {
