@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P1.6f`, `P2.6c`)
+
+**2026-12-27 · Tracks P, S and W · Identify a fresh daily services reading (`P1.6f`, `P2.6c`).**
+
+- Repeating a chunk alone cannot distinguish a new reading from a lost reply. PR-163 adds an optional first chunk with a stable time for each daily pass.
+- The wire tests cover both peer directions, invalid daily readings and the existing assembly limit. The server refuses the new frame while support remains off.
+- Storage, server, agent and combined checks follow in order. Both unchanged service alert cases remain open (Q-250, Q-253).
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P0.7`)
 
 **2026-12-27 · Track W · Refresh the console screenshots (`P0.7`).**
