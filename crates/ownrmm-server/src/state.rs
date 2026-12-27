@@ -27,7 +27,9 @@ use ownrmm_proto::backup::BACKUP_FEATURE;
 use ownrmm_proto::event_log::{DEFAULT_EVENT_LOG_WATCH_SPECS, EVENT_LOG_FEATURE, StaticEventLogWatchSpec};
 use ownrmm_proto::install::INSTALL_FEATURE;
 use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
-use ownrmm_proto::inventory::{INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_FEATURE};
+use ownrmm_proto::inventory::{
+    DAILY_SERVICES_FEATURE, INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_FEATURE,
+};
 use ownrmm_proto::job::{SIGNED_JOB_FEATURE, START_GRANT_FEATURE};
 use ownrmm_proto::limits::{ENROLL_REQUEST_BYTES, FRAME_BYTES_TO_AGENT, FRAME_BYTES_TO_SERVER, KIB, Limits};
 use ownrmm_proto::metrics::METRIC_SAMPLE_BATCH_MAX;
@@ -645,6 +647,7 @@ impl Bounds {
 const CHANNEL_FEATURES: &[&str] = &[
     START_GRANT_FEATURE,
     INVENTORY_FEATURE,
+    DAILY_SERVICES_FEATURE,
     POLICY_REPORT_FEATURE,
     EVENT_LOG_FEATURE,
     UNINSTALL_FEATURE,
@@ -1085,6 +1088,9 @@ impl Shared {
     /// (`PR-209`). Listing it offers nothing: that takes a rollout which a person has started (`UP-32`).
     pub(crate) fn channel_features(&self) -> Vec<&'static str> {
         let mut features = self.bounds.channel_features.to_vec();
+        if !features.contains(&INVENTORY_FEATURE) {
+            features.retain(|name| *name != DAILY_SERVICES_FEATURE);
+        }
         if self.releases.can_serve() {
             features.push(UPDATE_FEATURE);
         }
@@ -1436,6 +1442,7 @@ mod tests {
             &[
                 START_GRANT_FEATURE,
                 INVENTORY_FEATURE,
+                DAILY_SERVICES_FEATURE,
                 POLICY_REPORT_FEATURE,
                 EVENT_LOG_FEATURE,
                 UNINSTALL_FEATURE,

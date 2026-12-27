@@ -853,3 +853,94 @@ fn p1_6b_tenant_scoped_history_version_search_revocation_and_archive() {
         owned.stop().await;
     });
 }
+
+// PR-163 to PR-167. Missing either feature refuses the marker without losing the connection.
+// A server missing the section uses ordinary assembly even when chunk zero bears a marker.
+#[test]
+fn pr_165_pr_167_daily_services_negotiation_and_assembly() {
+    use ownrmm_proto::inventory::{DAILY_SERVICES_FEATURE, INVENTORY_CHUNK_BYTES, InventoryDailyServices};
+    ownrmm_db::testing::run(async {
+        for old_server in [false, true] {
+            let mut bounds = Bounds {
+                channel_hello_min_interval: Duration::ZERO,
+                inventory_assemblies_in_flight: 1,
+                ..roomy_bounds()
+            };
+            if old_server {
+                bounds.channel_features = &[INVENTORY_FEATURE];
+            }
+            let Some(world) = World::start(bounds).await else { return };
+            let admin = world.operator("daily", true).await;
+            let cookie = world.session(&admin).await;
+            let tenant = world.tenant(&cookie, "Services").await;
+            let (_, device, key) = enroll_device(&world, &cookie, &tenant, "HQ", "daily", 0x73).await;
+            let (mut ws, mut seq) = connect_agent(&world, &device, &key, &[]).await;
+            let now = world.now_ms();
+            let mut data = sample_services("Watched");
+            let InventorySectionData::Services(services) = &mut data else { panic!() };
+            let list = services.services.value.as_mut().expect("list");
+            for i in 0..220 {
+                let mut service = list[0].clone();
+                service.name = format!("Before{i:03}");
+                list.push(service);
+            }
+            let chunks = split_section(&data, 1, now, InventoryTimeSource::ServerEstimate, INVENTORY_CHUNK_BYTES)
+                .expect("split");
+            assert!(chunks.len() > 1);
+            let both = &[INVENTORY_FEATURE, DAILY_SERVICES_FEATURE][..];
+            let marker = || {
+                AgentFrame::InventoryDailyServices(InventoryDailyServices { chunk: chunks[0].clone(), cycle_ms: now })
+            };
+            for features in [&[][..], &[DAILY_SERVICES_FEATURE], &[INVENTORY_FEATURE], both] {
+                ws.send_agent_frame(seq, None, AgentFrame::Hello(Box::new(sample_hello(features)))).await;
+                seq += 1;
+                ws.send_agent_frame(seq, None, marker()).await;
+                let reply = ws.recv_server_frame().await;
+                assert_eq!(reply.re, Some(seq));
+                seq += 1;
+                if features == both && !old_server {
+                    assert!(matches!(
+                        reply.frame,
+                        ServerFrame::InventoryAck(InventoryAck { status: InventoryAckStatus::ChunkReceived, .. })
+                    ));
+                    assert_eq!(world.state().0.inventory_assemblies.available_permits(), 0);
+                } else {
+                    assert!(
+                        matches!(reply.frame,ServerFrame::Error(ErrorFrame{code,..}) if code==ErrorFrame::NOT_ALLOWED)
+                    );
+                    assert_eq!(world.state().0.inventory_assemblies.available_permits(), 1);
+                }
+            }
+            let mut last = None;
+            for chunk in chunks.iter().skip(usize::from(!old_server)) {
+                last = Some(send_chunk_and_read_ack(&mut ws, &mut seq, chunk.clone()).await.status);
+            }
+            assert_eq!(last, Some(InventoryAckStatus::Accepted));
+            assert_eq!(world.state().0.inventory_assemblies.available_permits(), 1);
+            if !old_server {
+                let busy = split_section(&sample_hardware("busy"), 1, now, InventoryTimeSource::ServerEstimate, 256)
+                    .expect("multi");
+                assert_eq!(
+                    send_chunk_and_read_ack(&mut ws, &mut seq, busy[0].clone()).await.status,
+                    InventoryAckStatus::ChunkReceived
+                );
+                assert_eq!(world.state().0.inventory_assemblies.available_permits(), 0);
+                ws.send_agent_frame(seq, None, marker()).await;
+                let reply = ws.recv_server_frame().await;
+                assert_eq!(reply.re, Some(seq));
+                assert!(matches!(
+                    reply.frame,
+                    ServerFrame::InventoryAck(InventoryAck { status: InventoryAckStatus::Unchanged, .. })
+                ));
+                seq += 1;
+                assert_eq!(world.state().0.inventory_assemblies.available_permits(), 0);
+                for chunk in &busy[1..] {
+                    last = Some(send_chunk_and_read_ack(&mut ws, &mut seq, chunk.clone()).await.status);
+                }
+                assert_eq!(last, Some(InventoryAckStatus::Accepted));
+            }
+            drop(ws);
+            world.stop().await;
+        }
+    });
+}

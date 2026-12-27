@@ -45,8 +45,9 @@ use ownrmm_proto::intent::{
     stored_withdrawal,
 };
 use ownrmm_proto::inventory::{
-    AssemblyOutcome, CompletedSection, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk,
-    InventoryRejectReason, InventorySection, InventorySectionData, SectionAssembler,
+    AssemblyOutcome, CompletedSection, DAILY_SERVICES_FEATURE, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus,
+    InventoryChunk, InventoryDailyServices, InventoryRejectReason, InventorySection, InventorySectionData,
+    SectionAssembler,
 };
 use ownrmm_proto::job::{
     AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, Reminder, SIGNED_JOB_FEATURE,
@@ -76,8 +77,8 @@ use crate::entropy::{new_id, random_bytes};
 use crate::listener::{Connection, Pending, Stream};
 use crate::log::Value as Logged;
 use crate::monitor_worker::{
-    DefenderHelloFallback, EventLogReportEvalOutcome, MonitorCommitResult, MonitorWorkerError,
-    evaluate_accounts_inventory, evaluate_defender_policy_report, evaluate_event_log_report,
+    DefenderHelloFallback, EventLogReportEvalOutcome, MonitorCommitResult, MonitorWorkerError, ServicesResult,
+    evaluate_accounts_inventory, evaluate_daily_services, evaluate_defender_policy_report, evaluate_event_log_report,
     evaluate_readiness_inventory, evaluate_services_inventory,
 };
 use crate::policy;
@@ -1420,10 +1421,17 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     };
 
                     let now_wall = state.wall.now_ms();
-                    state.channels.touch_seen(&ctx.device_id, &ctx.session_id, now_wall);
-                    if !ctx.agent_removed {
-                        state.presence.note_seen(&ctx.device_id, &ctx.session_id, now_wall);
-                    }
+                    // PR-63 has already reset the silence timer. MT-109 defers both presence
+                    // updates for a marked reading until we know this is an ordinary upload.
+                    let daily_reading = if let AgentFrame::InventoryDailyServices(daily) = &framed.frame {
+                        Some((daily.cycle_ms, now_wall))
+                    } else {
+                        state.channels.touch_seen(&ctx.device_id, &ctx.session_id, now_wall);
+                        if !ctx.agent_removed {
+                            state.presence.note_seen(&ctx.device_id, &ctx.session_id, now_wall);
+                        }
+                        None
+                    };
 
                     // PR-117: an `error` frame is never answered with an `error` frame.
                     if matches!(framed.frame, AgentFrame::Error(_)) {
@@ -1692,30 +1700,13 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
-                        // PR-167. Keep the extension off until the server can apply the daily reading.
-                        AgentFrame::InventoryDailyServices(_) => {
-                            if !send_error_bounded(
-                                ws,
-                                &ctx.effective_limits,
-                                &mut send_seq,
-                                &mut errors_sent,
-                                max_errors_per_minute,
-                                now_mono,
-                                framed.seq,
-                                ErrorFrame::NOT_ALLOWED,
-                                "daily services unavailable",
-                                state.bounds.channel_write_timeout,
-                            )
-                            .await
-                            {
-                                return;
-                            }
-                        }
-                        AgentFrame::InventoryChunk(chunk) => {
+                        AgentFrame::InventoryDailyServices(InventoryDailyServices { chunk, .. })
+                        | AgentFrame::InventoryChunk(chunk) => {
                             let step = handle_inventory_chunk(
                                 state,
                                 &ctx,
                                 chunk,
+                                daily_reading,
                                 &mut assembler,
                                 &mut assembly_permit,
                                 &mut assembly_active_key,
@@ -2320,6 +2311,7 @@ fn log_inventory_monitor_error(state: &Shared, event: &'static str, err: &Monito
     let kind_label = match err {
         MonitorWorkerError::Database(db_err) => format!("{:?}", db_err.kind()),
         MonitorWorkerError::Config(_) => "Config".to_owned(),
+        MonitorWorkerError::Retry => "Retry".to_owned(),
         MonitorWorkerError::Entropy => "Entropy".to_owned(),
         MonitorWorkerError::Encoding => "Encoding".to_owned(),
     };
@@ -2360,8 +2352,8 @@ async fn commit_inventory_db(
 
     let received_at_ms = state.wall.now_ms();
     // Evaluate inventory-driven monitors (`AL-11` `service_state`, `AL-13` `unexpected_local_admin`, `AL-16`
-    // `secure_boot_2023_missing`) BEFORE committing `device_inventory_current` so inventory rows, alerts, and
-    // `InventoryAck` become visible together with zero gap (`MT-131.3`, `AL-4.3`). Stale, revoked, archived,
+    // `secure_boot_2023_missing`) in separate transactions before committing inventory.
+    // The acknowledgment follows both (`MT-131.3`, `AL-4.3`). Stale, revoked, archived,
     // `DeviceWallClock`, and non-`Ok`/`NoOpinion` payloads skip cleanly; any transient error closes with `1001`
     // before mutating `device_inventory_current` so the agent retries idempotently on reconnect.
     match completed.section {
@@ -2601,6 +2593,7 @@ async fn handle_inventory_chunk(
     state: &Arc<Shared>,
     ctx: &AuthenticatedCtx,
     chunk: InventoryChunk,
+    daily_reading: Option<(u64, u64)>,
     assembler: &mut SectionAssembler,
     assembly_permit: &mut Option<OwnedSemaphorePermit>,
     assembly_active_key: &mut Option<(InventorySection, u64)>,
@@ -2664,6 +2657,17 @@ async fn handle_inventory_chunk(
     let allow_new_assembly = assembly_permit.is_some() || candidate_permit.is_some();
     let chunk_section = chunk.section;
     let chunk_generation = chunk.generation;
+    let daily = daily_reading.and_then(|(cycle_ms, received_ms)| {
+        if check.stored.is_some_and(|stored| {
+            stored.generation == chunk.generation && stored.section_sha256 == chunk.section_sha256
+        }) {
+            Some(InventoryDailyServices { chunk: chunk.clone(), cycle_ms })
+        } else {
+            state.channels.touch_seen(&ctx.device_id, &ctx.session_id, received_ms);
+            state.presence.note_seen(&ctx.device_id, &ctx.session_id, received_ms);
+            None
+        }
+    });
     let outcome = assembler.accept_chunk(chunk, check.stored, now_mono, assembly_timeout_ms, allow_new_assembly);
 
     if assembler.has_in_flight() {
@@ -2684,7 +2688,35 @@ async fn handle_inventory_chunk(
     }
 
     match outcome {
-        AssemblyOutcome::Ack(ack) => InventoryStep::Reply(ack),
+        AssemblyOutcome::Ack(mut ack) => {
+            if let Some(daily) = daily
+                && ack.status == InventoryAckStatus::Unchanged
+            {
+                match evaluate_daily_services(state, &ctx.scope, &ctx.device_id, &ctx.session_id, &daily).await {
+                    Ok(ServicesResult::Done) => {}
+                    Ok(ServicesResult::Stale(pair)) => {
+                        ack.status = InventoryAckStatus::Stale;
+                        ack.accepted_generation = Some(pair.generation);
+                        ack.accepted_sha256 = Some(pair.section_sha256);
+                    }
+                    Ok(ServicesResult::Inactive) => return InventoryStep::CloseRevoked,
+                    Ok(ServicesResult::Archived) => {
+                        return InventoryStep::Reply(rejected_inventory_ack(
+                            chunk_section,
+                            chunk_generation,
+                            ack.section_sha256,
+                            InventoryRejectReason::ArchivedTenant,
+                        ));
+                    }
+                    Ok(ServicesResult::Interrupted) => return InventoryStep::CloseGoingAway,
+                    Err(err) => {
+                        log_inventory_monitor_error(state, "service_state_monitor_eval_failed", &err);
+                        return InventoryStep::CloseGoingAway;
+                    }
+                }
+            }
+            InventoryStep::Reply(ack)
+        }
         AssemblyOutcome::Complete(completed) => {
             commit_inventory_db(state, &ctx.scope, &ctx.device_id, &completed).await
         }
@@ -4332,6 +4364,7 @@ fn log_defender_monitor_error(state: &Shared, err: &MonitorWorkerError) {
     let kind_label = match err {
         MonitorWorkerError::Database(db_err) => format!("{:?}", db_err.kind()),
         MonitorWorkerError::Config(_) => "Config".to_owned(),
+        MonitorWorkerError::Retry => "Retry".to_owned(),
         MonitorWorkerError::Entropy => "Entropy".to_owned(),
         MonitorWorkerError::Encoding => "Encoding".to_owned(),
     };
@@ -4362,11 +4395,9 @@ async fn handle_policy_report(
     }
 
     let received_at_ms = state.wall.now_ms();
-    // Evaluate all five `AL-14` Defender findings monitors BEFORE committing `device_policy_reports` so
-    // `device_policy_reports`, alerts, and `PolicyReportAck` become visible together with zero gap between
-    // DB commit and ack delivery (`MT-131.3`, `AL-4.3`). Stale, revoked, and archived reports skip cleanly;
-    // any transient error closes with `1001` before mutating `device_policy_reports` so the agent retries
-    // idempotently from its local spool (`DF-55`).
+    // Defender monitors commit separately before the report. A reader can see the incident
+    // first. Acknowledge success only after the report commits. On a transient failure close
+    // with 1001 so the agent can replay from its spool (MT-131.3, AL-4.3, DF-55).
     if report.family == DEFENDER_FAMILY
         && let Err(err) = evaluate_defender_policy_report(
             &AppState(Arc::clone(state)),
@@ -5497,7 +5528,12 @@ async fn send_error_bounded(
 }
 
 fn intersect_features(server: &[&str], agent: &[String]) -> BTreeSet<String> {
-    server.iter().filter(|s| agent.iter().any(|a| a == *s)).map(|s| (*s).to_owned()).collect()
+    let mut shared: BTreeSet<_> =
+        server.iter().filter(|s| agent.iter().any(|a| a == *s)).map(|s| (*s).to_owned()).collect();
+    if !shared.contains(INVENTORY_FEATURE) {
+        shared.remove(DAILY_SERVICES_FEATURE);
+    }
+    shared
 }
 
 /// PR-51, PR-160: bounded 5-second WebSocket Ping probe on a displaced connection `C1`.

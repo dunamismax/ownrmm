@@ -765,6 +765,7 @@ async fn reevaluate_tenant_devices(state: &Shared, tenant_id: &Id, stop: &watch:
                     let kind = match &err {
                         MonitorWorkerError::Database(db_err) => format!("{:?}", db_err.kind()),
                         MonitorWorkerError::Config(_) => "Config".to_owned(),
+                        MonitorWorkerError::Retry => "Retry".to_owned(),
                         MonitorWorkerError::Entropy => "Entropy".to_owned(),
                         MonitorWorkerError::Encoding => "Encoding".to_owned(),
                     };

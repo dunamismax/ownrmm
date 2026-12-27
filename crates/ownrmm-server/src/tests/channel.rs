@@ -23,7 +23,9 @@ use ownrmm_proto::enroll::{EnrollFacts, EnrollResponse, EnrollmentToken, ErrorBo
 use ownrmm_proto::event_log::EVENT_LOG_FEATURE;
 use ownrmm_proto::install::INSTALL_FEATURE;
 use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
-use ownrmm_proto::inventory::{INVENTORY_FEATURE, InventoryChunk, InventorySection, InventoryTimeSource};
+use ownrmm_proto::inventory::{
+    DAILY_SERVICES_FEATURE, INVENTORY_FEATURE, InventoryChunk, InventorySection, InventoryTimeSource,
+};
 use ownrmm_proto::job::{
     FullOffer, Interpreter, JobOffer, JobRef, SIGNED_JOB_FEATURE, START_GRANT_FEATURE, Script, StartGrant, StartNonce,
     StartRequest,
@@ -661,6 +663,7 @@ fn pr_42_to_pr_50_pr_127_pr_161_channel_handshake_wrong_signatures_revoked_archi
             vec![
                 START_GRANT_FEATURE.to_owned(),
                 INVENTORY_FEATURE.to_owned(),
+                DAILY_SERVICES_FEATURE.to_owned(),
                 POLICY_REPORT_FEATURE.to_owned(),
                 EVENT_LOG_FEATURE.to_owned(),
                 UNINSTALL_FEATURE.to_owned(),
@@ -1384,6 +1387,7 @@ fn pr_149_pr_122_version_pairs_feature_negotiation_and_180_day_reconnect() {
             vec![
                 START_GRANT_FEATURE.to_owned(),
                 INVENTORY_FEATURE.to_owned(),
+                DAILY_SERVICES_FEATURE.to_owned(),
                 POLICY_REPORT_FEATURE.to_owned(),
                 EVENT_LOG_FEATURE.to_owned(),
                 UNINSTALL_FEATURE.to_owned(),

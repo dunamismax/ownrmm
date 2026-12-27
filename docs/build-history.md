@@ -15,6 +15,12 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track O · Repair four links in the build history (`P3.2d3`, `P4.4`, `P4.6d2`, `P3.1a`).**
+
+- Three links now point to the Windows lab matrix from the archive’s directory.
+- The link about database sorting now opens the unscheduled ideas in the tracker.
+- Checked sections 37, 26 and 18 and the locale test note. The link labels and fragments are unchanged.
+
 **2026-12-27 · Track D · Lock daily service readings and their incidents (`P1.6f`, `P2.6c`).**
 
 - A daily watch can lock the site and the existing services row without locking the device or changing the site lease. It checks membership and active status again after waiting.

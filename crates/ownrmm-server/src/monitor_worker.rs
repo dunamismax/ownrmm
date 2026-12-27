@@ -35,6 +35,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 #[cfg(test)]
 use std::future::Future;
+use std::ops::ControlFlow;
 #[cfg(test)]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,7 +45,7 @@ use std::time::Duration;
 use ownrmm_db::cross_tenant::{self, Claimed};
 use ownrmm_db::{
     AlertEventWrite, AlertTransitionWrite, CompiledPolicyRow, ErrorKind, Hold, MonitorStateRecord, MonitorStateWrite,
-    SiteOfflineMemberUpsert, TenantScope, TenantTx,
+    SiteOfflineMemberUpsert, StoredInventorySnapshot, TenantScope, TenantTx,
 };
 use ownrmm_policy::compliance::DEFENDER_DEFAULT_DRIFT_INTERVAL_MINUTES;
 use ownrmm_policy::monitor::{
@@ -58,13 +59,14 @@ use ownrmm_policy::monitor::{
     expire_stale_monitor, parse_windows_domain_rid,
 };
 use ownrmm_policy::{DefenderBuiltins, DeviceProfile, WindowsRole};
-use ownrmm_proto::alert::{AlertActorKind, MonitorKind, MonitorPhase};
+use ownrmm_proto::alert::{AlertActorKind, AlertResolvedReason, MonitorKind, MonitorPhase};
 use ownrmm_proto::channel::{Disk, OsInfo};
-use ownrmm_proto::encoding::{Id, OsFamily};
+use ownrmm_proto::encoding::{Id, OsFamily, Sha256Hex};
 use ownrmm_proto::event_log::{EventLogReport, EventLogRuleObservation, EventLogWatchSpec, StaticEventLogWatchSpec};
 use ownrmm_proto::inventory::{
-    AccountSource, CompletedSection, InventorySection, InventorySectionData, InventoryTimeSource, LocalAdmin,
-    ObservationStatus, OsInventory, PendingRebootReason, PrincipalType, SecureBootServicingStatus,
+    AccountSource, CompletedSection, DAILY_SERVICES_FEATURE, INVENTORY_CHUNK_BYTES, INVENTORY_FEATURE,
+    InventoryDailyServices, InventorySection, InventorySectionData, InventoryTimeSource, LocalAdmin, ObservationStatus,
+    OsInventory, PendingRebootReason, PrincipalType, SecureBootServicingStatus, StoredSectionState, section_hash,
 };
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::policy::{
@@ -271,6 +273,8 @@ pub enum MonitorCommitResult {
 pub enum MonitorWorkerError {
     /// Monitor configuration failed `AL-6` validation.
     Config(MonitorConfigError),
+    /// A service watch needs a fresh attempt after waiting for its incident.
+    Retry,
     /// Operating-system random source failed while generating a row identifier.
     Entropy,
     /// Canonical JSON encoding failed UTF-8 validation.
@@ -283,6 +287,7 @@ impl fmt::Display for MonitorWorkerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(err) => write!(f, "invalid monitor config: {err}"),
+            Self::Retry => f.write_str("service watch needs another attempt"),
             Self::Entropy => f.write_str("random identifier generation failed"),
             Self::Encoding => f.write_str("canonical monitor detail encoding failed"),
             Self::Database(err) => write!(f, "monitor database error: {err}"),
@@ -520,6 +525,20 @@ async fn evaluate_monitor_in_tx_inner(
     input: &MonitorEvalRequest,
     now_ms: u64,
 ) -> Result<(MonitorCommitResult, bool), MonitorWorkerError> {
+    match lock_monitor(tx, tenant_id, input, now_ms).await? {
+        MonitorLock::Continue(record) => apply_locked_monitor(tx, tenant_id, input, record, now_ms).await,
+        MonitorLock::Break(result) => Ok((result, false)),
+    }
+}
+
+type MonitorLock = ControlFlow<MonitorCommitResult, MonitorStateRecord>;
+
+async fn lock_monitor(
+    tx: &mut TenantTx,
+    tenant_id: &Id,
+    input: &MonitorEvalRequest,
+    now_ms: u64,
+) -> Result<MonitorLock, MonitorWorkerError> {
     input.config.validate()?;
 
     let record = match tx.lock_monitor_state_by_key(&input.dedup_key).await? {
@@ -542,15 +561,12 @@ async fn evaluate_monitor_in_tx_inner(
                     || !probe.events.is_empty()
                     || input.last_detail_override.is_some());
             if !needs_row {
-                return Ok((
-                    MonitorCommitResult::Evaluated {
-                        outcome: probe.outcome,
-                        alert_id: None,
-                        event_ids: Vec::new(),
-                        next: Box::new(probe.next),
-                    },
-                    false,
-                ));
+                return Ok(MonitorLock::Break(MonitorCommitResult::Evaluated {
+                    outcome: probe.outcome,
+                    alert_id: None,
+                    event_ids: Vec::new(),
+                    next: Box::new(probe.next),
+                }));
             }
             let seed_id = new_id().map_err(|_| MonitorWorkerError::Entropy)?;
             tx.ensure_and_lock_monitor_state(
@@ -565,6 +581,16 @@ async fn evaluate_monitor_in_tx_inner(
         }
     };
 
+    Ok(MonitorLock::Continue(record))
+}
+
+async fn apply_locked_monitor(
+    tx: &mut TenantTx,
+    tenant_id: &Id,
+    input: &MonitorEvalRequest,
+    record: MonitorStateRecord,
+    now_ms: u64,
+) -> Result<(MonitorCommitResult, bool), MonitorWorkerError> {
     let snapshot = snapshot_from_record(&record);
     let output = evaluate_monitor(tenant_id, &input.dedup_key, &input.config, &snapshot, &input.observation, now_ms)?;
     if output.outcome != EvalOutcome::Applied {
@@ -714,19 +740,29 @@ pub async fn evaluate_and_commit_monitor_detailed(
         return Ok((result, false));
     }
 
+    commit_monitor(shared, tx, &eval_input.dedup_key, &result).await?;
+    Ok((result, true))
+}
+
+async fn commit_monitor(
+    shared: &Shared,
+    tx: TenantTx,
+    _key: &str,
+    result: &MonitorCommitResult,
+) -> Result<(), MonitorWorkerError> {
     #[cfg(test)]
     {
         let hook = shared.monitor_commit_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(hook) = hook {
-            hook(&eval_input.dedup_key).await;
+            hook(_key).await;
         }
     }
 
     tx.commit().await?;
-    if matches!(&result, MonitorCommitResult::Evaluated { event_ids, .. } if !event_ids.is_empty()) {
+    if matches!(result, MonitorCommitResult::Evaluated { event_ids, .. } if !event_ids.is_empty()) {
         shared.delivery.request_fanout();
     }
-    Ok((result, true))
+    Ok(())
 }
 
 // =========================================================================================================
@@ -1524,6 +1560,8 @@ pub async fn evaluate_services_inventory(
 }
 
 /// Evaluates explicit `AL-11` `service_state` watch rules for one completed `inventory.services` section.
+/// The caller's receipt time is retained in the interface. Each watch reads the server clock again
+/// after waiting for locks (MT-131.3).
 ///
 /// # Errors
 ///
@@ -1534,7 +1572,7 @@ pub async fn evaluate_services_inventory_with_rules(
     device_id: &Id,
     completed: &CompletedSection,
     rules: &[ServiceWatchRule],
-    now_ms: u64,
+    _received_at_ms: u64,
 ) -> Result<ServicesInventoryEvalSummary, MonitorWorkerError> {
     let mut summary = ServicesInventoryEvalSummary::default();
     if completed.section != InventorySection::Services {
@@ -1575,33 +1613,254 @@ pub async fn evaluate_services_inventory_with_rules(
         return Ok(summary);
     }
 
-    let obs_key = format!("inventory:services:{}:{}", completed.generation, completed.section_sha256);
-    let obs_ms = completed.collected_at_ms;
-    let config = MonitorPolicyConfig::for_kind(MonitorKind::ServiceState);
+    let scope = TenantScope::for_claimed(&Claimed { tenant: tenant_id.clone(), id: device_id.clone() })?;
+    let reading = ServiceReading {
+        state: &state.0,
+        scope: &scope,
+        device: device_id,
+        source: ServiceSource::Ordinary(completed),
+    };
+    match reading.run(&sanitized_rules, &mut summary).await? {
+        ServicesResult::Done => {}
+        ServicesResult::Stale(_) => summary.skipped_stale = true,
+        ServicesResult::Archived | ServicesResult::Inactive => summary.skipped_inactive = true,
+        ServicesResult::Interrupted => return Err(MonitorWorkerError::Retry),
+    }
+    Ok(summary)
+}
 
-    for rule in &sanitized_rules {
-        let (dedup_key, verdict) = evaluate_service_state(device_id, &services_inv.services, rule);
-        if matches!(verdict, MonitorEval::NoOpinion) {
-            summary.ignored = summary.ignored.saturating_add(1);
-            continue;
-        }
-        let req = MonitorEvalRequest {
-            device_id: Some(device_id.clone()),
-            site_id: None,
-            kind: MonitorKind::ServiceState.as_str().to_owned(),
-            dedup_key,
-            config,
-            observation: MonitorObservation { observed_at_ms: obs_ms, observation_key: Some(obs_key.clone()), verdict },
-            actor: MonitorEventActor::Device(device_id.clone()),
-            last_detail_override: None,
-        };
-        let res = evaluate_and_commit_monitor(state, tenant_id, &req, now_ms).await?;
-        if !summary.record(res) {
-            return Ok(summary);
-        }
+pub(crate) enum ServicesResult {
+    Done,
+    Stale(StoredSectionState),
+    Archived,
+    Inactive,
+    Interrupted,
+}
+
+pub(crate) async fn evaluate_daily_services(
+    state: &Shared,
+    scope: &TenantScope,
+    device: &Id,
+    session: &Id,
+    daily: &InventoryDailyServices,
+) -> Result<ServicesResult, MonitorWorkerError> {
+    let rules: Vec<_> =
+        state.bounds.service_watch_rules.iter().copied().map(StaticServiceWatchRule::to_watch_rule).collect();
+    let reading = ServiceReading { state, scope, device, source: ServiceSource::Daily(daily, session) };
+    reading.run(&sanitize_service_watch_rules(&rules), &mut ServicesInventoryEvalSummary::default()).await
+}
+
+#[derive(Clone, Copy)]
+enum ServiceSource<'a> {
+    Ordinary(&'a CompletedSection),
+    Daily(&'a InventoryDailyServices, &'a Id),
+}
+
+struct ServiceReading<'a> {
+    state: &'a Shared,
+    scope: &'a TenantScope,
+    device: &'a Id,
+    source: ServiceSource<'a>,
+}
+
+enum WatchStep {
+    Stop(ServicesResult),
+    Ignore,
+    Retry,
+    Evaluated { key: String, result: MonitorCommitResult, wrote: bool },
+}
+
+// AL-11. A newer generation can have committed its monitor before committing inventory.
+// Both writers must therefore compare against the key on the locked row.
+fn service_follows(record: &MonitorStateRecord, pair: StoredSectionState, cycle: Option<u64>) -> bool {
+    if cycle.is_some_and(|at| record.last_observed_at_ms.is_some_and(|last| at <= last)) {
+        return false;
+    }
+    let Some(key) = record.last_observation_key.as_deref() else { return true };
+    let (pair_text, previous_cycle) = if let Some(ordinary) = key.strip_prefix("inventory:services:") {
+        (ordinary, None)
+    } else if let Some(daily) = key.strip_prefix("sd:") {
+        let Some((previous, at)) = daily.rsplit_once(':') else { return false };
+        let Ok(at) = at.parse::<u64>() else { return false };
+        (previous, Some(at))
+    } else {
+        return false;
+    };
+    let Some((generation, digest)) = pair_text.split_once(':') else { return false };
+    let (Ok(generation), Ok(digest)) = (generation.parse::<u64>(), Sha256Hex::parse(digest)) else { return false };
+    pair.generation > generation
+        || (pair.generation == generation
+            && pair.section_sha256 == digest
+            && cycle.is_some_and(|at| previous_cycle.is_none_or(|last| at > last)))
+}
+
+// PR-165. JSONB does not retain the original wire formatting. Recreate the canonical
+// bytes from the complete typed section and compare the exact split, including piece zero.
+fn daily_matches(stored: &StoredInventorySnapshot, daily: &InventoryDailyServices) -> bool {
+    let chunk = &daily.chunk;
+    if daily.validate().is_err()
+        || stored.section != InventorySection::Services
+        || stored.generation != chunk.generation
+        || stored.section_sha256 != chunk.section_sha256
+        || (stored.time_source == InventoryTimeSource::ServerEstimate && daily.cycle_ms <= stored.collected_at_ms)
+    {
+        return false;
+    }
+    let Ok(bytes) = stored.payload.canonical_bytes() else { return false };
+    usize::try_from(chunk.total_bytes) == Ok(bytes.len())
+        && bytes.chunks(INVENTORY_CHUNK_BYTES).len() == usize::from(chunk.chunk_count)
+        && bytes.chunks(INVENTORY_CHUNK_BYTES).next() == Some(chunk.data.0.as_slice())
+        && section_hash(InventorySection::Services, &bytes) == chunk.section_sha256
+}
+
+impl ServiceReading<'_> {
+    fn current(&self) -> bool {
+        let ServiceSource::Daily(_, session) = self.source else { return true };
+        self.state.channels.connection_info(self.device).is_some_and(|info| {
+            info.session_id == *session
+                && info.tenant_id == *self.scope.tenant()
+                && info.hello_received
+                && info.negotiated_features.contains(INVENTORY_FEATURE)
+                && info.negotiated_features.contains(DAILY_SERVICES_FEATURE)
+        })
     }
 
-    Ok(summary)
+    async fn run(
+        &self,
+        rules: &[ServiceWatchRule],
+        summary: &mut ServicesInventoryEvalSummary,
+    ) -> Result<ServicesResult, MonitorWorkerError> {
+        for rule in rules {
+            let mut retried = false;
+            loop {
+                let mut tx = self.scope.begin(&self.state.db).await?;
+                let step = self.watch(&mut tx, rule).await;
+                if let Ok(WatchStep::Evaluated { key, result, wrote: true }) = step {
+                    commit_monitor(self.state, tx, &key, &result).await?;
+                    summary.record(result);
+                    break;
+                }
+                let _ = tx.rollback().await;
+                match step? {
+                    WatchStep::Stop(reason) => return Ok(reason),
+                    WatchStep::Retry if !retried => retried = true,
+                    WatchStep::Retry => return Err(MonitorWorkerError::Retry),
+                    WatchStep::Evaluated { result, .. } => {
+                        summary.record(result);
+                        break;
+                    }
+                    WatchStep::Ignore => {
+                        summary.ignored = summary.ignored.saturating_add(1);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(ServicesResult::Done)
+    }
+
+    async fn watch(&self, tx: &mut TenantTx, rule: &ServiceWatchRule) -> Result<WatchStep, MonitorWorkerError> {
+        if tx.lock_tenant(Hold::Shared).await? != Some(false) {
+            return Ok(WatchStep::Stop(ServicesResult::Archived));
+        }
+        let stored;
+        let (site, payload, pair, cycle, observed_at_ms) = match self.source {
+            ServiceSource::Daily(daily, _) => {
+                let Some((site, snapshot)) = tx.lock_daily_services(self.device).await? else {
+                    return Ok(WatchStep::Stop(ServicesResult::Inactive));
+                };
+                let Some(snapshot) = snapshot else { return Ok(WatchStep::Stop(ServicesResult::Interrupted)) };
+                stored = snapshot;
+                let pair = StoredSectionState { generation: stored.generation, section_sha256: stored.section_sha256 };
+                if pair.generation != daily.chunk.generation || pair.section_sha256 != daily.chunk.section_sha256 {
+                    return Ok(WatchStep::Stop(ServicesResult::Stale(pair)));
+                }
+                if !self.current() {
+                    return Ok(WatchStep::Stop(ServicesResult::Interrupted));
+                }
+                if !daily_matches(&stored, daily) {
+                    return Ok(WatchStep::Stop(ServicesResult::Done));
+                }
+                (site, &stored.payload, pair, Some(daily.cycle_ms), daily.chunk.collected_at_ms)
+            }
+            ServiceSource::Ordinary(section) => {
+                let devices = tx.lock_devices_for_run(std::slice::from_ref(self.device)).await?;
+                if !devices.first().is_some_and(|d| !d.revoked && !d.agent_removed) {
+                    return Ok(WatchStep::Stop(ServicesResult::Inactive));
+                }
+                let Some(device) = tx.device(self.device).await? else {
+                    return Ok(WatchStep::Stop(ServicesResult::Inactive));
+                };
+                // Another ordinary commit may have won since the read-only precheck.
+                let Some(check) = tx.inventory_section_state(self.device, InventorySection::Services).await? else {
+                    return Ok(WatchStep::Stop(ServicesResult::Inactive));
+                };
+                if let Some(current) = check.stored
+                    && section.generation <= current.generation
+                {
+                    if section.generation == current.generation && section.section_sha256 == current.section_sha256 {
+                        return Ok(WatchStep::Ignore);
+                    }
+                    return Ok(WatchStep::Stop(ServicesResult::Stale(current)));
+                }
+                let pair =
+                    StoredSectionState { generation: section.generation, section_sha256: section.section_sha256 };
+                (device.site, &section.data, pair, None, section.collected_at_ms)
+            }
+        };
+        let InventorySectionData::Services(services) = payload else { return Ok(WatchStep::Ignore) };
+        let (dedup_key, verdict) = evaluate_service_state(self.device, &services.services, rule);
+        if matches!(verdict, MonitorEval::NoOpinion) {
+            return Ok(WatchStep::Ignore);
+        }
+        let observation_key = match cycle {
+            Some(at) => format!("sd:{}:{}:{at}", pair.generation, pair.section_sha256),
+            None => format!("inventory:services:{}:{}", pair.generation, pair.section_sha256),
+        };
+        let input = MonitorEvalRequest {
+            device_id: Some(self.device.clone()),
+            site_id: Some(site),
+            kind: MonitorKind::ServiceState.as_str().to_owned(),
+            dedup_key,
+            config: MonitorPolicyConfig::for_kind(MonitorKind::ServiceState),
+            observation: MonitorObservation { observed_at_ms, observation_key: Some(observation_key), verdict },
+            actor: MonitorEventActor::Device(self.device.clone()),
+            last_detail_override: None,
+        };
+        let mut record = match lock_monitor(tx, self.scope.tenant(), &input, self.state.wall.now_ms()).await? {
+            MonitorLock::Continue(record) => record,
+            MonitorLock::Break(result) => {
+                return Ok(WatchStep::Evaluated { key: input.dedup_key, result, wrote: false });
+            }
+        };
+        if !service_follows(&record, pair, cycle) {
+            return Ok(WatchStep::Ignore);
+        }
+        // MT-131.3. The join at the monitor lock does not serialize an acknowledgement.
+        let resolved_at = record.last_resolved_at_ms;
+        let reopen =
+            |at: u64| resolved_at.is_some_and(|resolved| at.saturating_sub(resolved) <= input.config.reopen_window_ms);
+        let has_resolved = record.alert_id.is_none()
+            && record.last_resolved_alert_id.is_some()
+            && !matches!(
+                record.last_resolved_reason,
+                Some(AlertResolvedReason::DeviceRevoked | AlertResolvedReason::TenantArchived)
+            );
+        let considering_reopen = has_resolved && reopen(self.state.wall.now_ms());
+        if record.alert_id.is_some() || considering_reopen {
+            tx.lock_service_incident(&mut record).await?;
+        }
+        if !self.current() {
+            return Ok(WatchStep::Stop(ServicesResult::Interrupted));
+        }
+        let now = self.state.wall.now_ms();
+        if has_resolved && considering_reopen != reopen(now) {
+            // Release the old Alert lock before a new incident can take a different ID.
+            return Ok(WatchStep::Retry);
+        }
+        let (result, wrote) = apply_locked_monitor(tx, self.scope.tenant(), &input, record, now).await?;
+        Ok(WatchStep::Evaluated { key: input.dedup_key, result, wrote })
+    }
 }
 
 // =========================================================================================================
@@ -2658,6 +2917,7 @@ impl HeartbeatMonitorIngester {
         let kind_label = match err {
             MonitorWorkerError::Database(db_err) => format!("{:?}", db_err.kind()),
             MonitorWorkerError::Config(_) => "Config".to_owned(),
+            MonitorWorkerError::Retry => "Retry".to_owned(),
             MonitorWorkerError::Entropy => "Entropy".to_owned(),
             MonitorWorkerError::Encoding => "Encoding".to_owned(),
         };
@@ -2849,6 +3109,7 @@ pub(crate) async fn run_heartbeat_monitors(state: AppState, mut stop: watch::Rec
                     let kind_label = match &error {
                         MonitorWorkerError::Database(db_err) => format!("{:?}", db_err.kind()),
                         MonitorWorkerError::Config(_) => "Config".to_owned(),
+                        MonitorWorkerError::Retry => "Retry".to_owned(),
                         MonitorWorkerError::Entropy => "Entropy".to_owned(),
                         MonitorWorkerError::Encoding => "Encoding".to_owned(),
                     };
@@ -3809,6 +4070,54 @@ pub(crate) async fn run_site_offline_periodic(state: AppState, mut stop: watch::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pr_165_daily_services_matching_requires_the_complete_digest_and_exact_piece() {
+        use ownrmm_proto::inventory::{
+            Observed, ServiceInfo, ServiceStartType, ServiceState, ServicesInventory, split_section,
+        };
+        let list = (0..400)
+            .map(|i| ServiceInfo {
+                name: format!("svc{i:03}"),
+                display_name: "Example service".to_owned(),
+                state: ServiceState::Running,
+                start_type: ServiceStartType::Auto,
+                account: Some("LocalSystem".to_owned()),
+                executable_path: None,
+            })
+            .collect();
+        let payload = InventorySectionData::Services(Box::new(ServicesInventory { services: Observed::ok(list) }));
+        let split = |data: &InventorySectionData| {
+            split_section(data, 1, 20, InventoryTimeSource::ServerEstimate, INVENTORY_CHUNK_BYTES).expect("split")
+        };
+        let chunks = split(&payload);
+        assert!(chunks.len() > 1);
+        let mut daily = InventoryDailyServices { chunk: chunks[0].clone(), cycle_ms: 20 };
+        let mut stored = StoredInventorySnapshot {
+            section: InventorySection::Services,
+            generation: 1,
+            section_sha256: daily.chunk.section_sha256,
+            collected_at_ms: 10,
+            time_source: InventoryTimeSource::ServerEstimate,
+            received_at_ms: 11,
+            payload,
+        };
+        assert!(daily_matches(&stored, &daily));
+        daily.chunk.total_bytes -= 1;
+        assert!(daily.validate().is_ok());
+        assert!(!daily_matches(&stored, &daily));
+        daily.chunk.total_bytes += 1;
+        daily.chunk.data.0[0] ^= 1;
+        assert!(!daily_matches(&stored, &daily));
+        daily.chunk.data.0[0] ^= 1;
+        let InventorySectionData::Services(services) = &mut stored.payload else { panic!() };
+        services.services.value.as_mut().expect("list").last_mut().expect("last").state = ServiceState::Stopped;
+        let changed = split(&stored.payload);
+        assert_eq!(changed[0].total_bytes, daily.chunk.total_bytes);
+        assert_eq!(changed[0].data, daily.chunk.data);
+        assert_ne!(changed[0].section_sha256, daily.chunk.section_sha256);
+        assert!(!daily_matches(&stored, &daily));
+    }
 
     #[test]
     fn al_17_extract_first_offline_at_ms_parses_canonical_detail_and_rejects_malformed() {
