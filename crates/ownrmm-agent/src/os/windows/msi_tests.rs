@@ -607,3 +607,89 @@ fn pk_15_the_undo_record_goes_although_a_scanner_has_it_open() {
         scanners.into_iter().for_each(|scanner| scanner.join().expect("ended"));
     }
 }
+
+#[test]
+fn f586_pk_18_6_windows_put_kept_back_preserves_locked_kept_file_and_recovers_after_release() {
+    let _shared = handle_activity_shared();
+    let folder = Folder::new();
+    let exe = folder.file("ownrmm-agent.exe", "reverted-program", SDDL_PROGRAM_FILE);
+    let kept = folder.file("ownrmm-agent.exe.kept", "intervening-program", SDDL_PROGRAM_FILE);
+
+    // Hold `.kept` open with share_mode(0) so `read_program(&kept)` fails until released.
+    let locked = fs::OpenOptions::new().read(true).share_mode(0).open(&kept).expect("lock kept");
+    let outcome = put_kept_back(&exe);
+    let KeptRestore::Unresolved { preserve } = outcome else {
+        panic!("expected Unresolved when .kept is locked, got {outcome:?}");
+    };
+    assert_eq!(preserve, vec![kept.clone()]);
+    settle(&exe, &preserve).expect("settle preserves locked .kept");
+    drop(locked);
+    assert_eq!(fs::read_to_string(&kept).expect("kept survived settle"), "intervening-program");
+    assert_eq!(fs::read_to_string(&exe).expect("exe untouched"), "reverted-program");
+
+    // Once the lock releases, `put_kept_back` restores `.kept` onto `exe` and `settle` removes `.undone`.
+    assert_eq!(put_kept_back(&exe), KeptRestore::Restored);
+    settle(&exe, &[]).expect("settle clears .undone");
+    assert_eq!(fs::read_to_string(&exe).expect("restored exe"), "intervening-program");
+    assert!(!kept.exists() && !exe.with_extension(UNDONE_EXTENSION).exists());
+}
+
+#[test]
+fn q266_pk_13_pk_21_hklm_fallback_removal_marker_write_check_and_clear() {
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_DWORD, RegDeleteKeyExW, RegOpenKeyExW,
+        RegSetValueExW,
+    };
+
+    let _shared = handle_activity_shared();
+    let test_key = format!(r"SOFTWARE\OwnRMM-Test-Removal-{}", std::process::id());
+    let first = PathBuf::from(r"C:\ProgramData\OwnRMM-Test-A\");
+    let first_same = PathBuf::from(r"c:\programdata\ownrmm-test-a");
+    let second = PathBuf::from(r"C:\ProgramData\OwnRMM-Test-B");
+
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Ok(key_w) = to_wide_null(&self.0) {
+                // SAFETY: `key_w` is NUL-terminated.
+                unsafe {
+                    let _ = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, key_w.as_ptr(), KEY_WOW64_64KEY, 0);
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup(test_key.clone());
+
+    assert_eq!(removal_mark::has_in(&test_key, &first), Ok(false));
+    removal_mark::write_in(&test_key, &first).expect("write first marker");
+    assert_eq!(removal_mark::has_in(&test_key, &first), Ok(true));
+    assert_eq!(removal_mark::has_in(&test_key, &first_same), Ok(true));
+    assert_eq!(removal_mark::has_in(&test_key, &second), Ok(false));
+
+    // Write a non-string (`REG_DWORD`) value under `second` to prove fail-closed value-existence check.
+    let key_w = to_wide_null(&test_key).expect("key");
+    let second_name = removal_mark::normalized_value_name(&second).expect("name");
+    let second_w = to_wide_null(&second_name).expect("wide name");
+    let mut raw: HKEY = ptr::null_mut();
+    // SAFETY: `key_w` is NUL-terminated.
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, key_w.as_ptr(), 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &mut raw) };
+    assert_eq!(rc, ERROR_SUCCESS);
+    let hkey = super::super::registry::OwnedHkey::new(raw);
+    let dword = 1u32.to_le_bytes();
+    // SAFETY: `hkey` is open for writing and `dword` is 4 bytes.
+    let set_rc = unsafe { RegSetValueExW(hkey.raw(), second_w.as_ptr(), 0, REG_DWORD, dword.as_ptr(), 4) };
+    assert_eq!(set_rc, ERROR_SUCCESS);
+    drop(hkey);
+    assert_eq!(removal_mark::has_in(&test_key, &second), Ok(true), "non-REG_SZ value must still count as marked");
+
+    // Clearing `first` preserves the key while `second` still exists.
+    removal_mark::clear_in(&test_key, &first_same).expect("clear first");
+    assert_eq!(removal_mark::has_in(&test_key, &first), Ok(false));
+    assert_eq!(removal_mark::has_in(&test_key, &second), Ok(true));
+    assert_eq!(hklm_key_exists(&test_key), Ok(true));
+
+    // Clearing `second` deletes the now-empty key as well.
+    removal_mark::clear_in(&test_key, &second).expect("clear second");
+    assert_eq!(removal_mark::has_in(&test_key, &second), Ok(false));
+    assert_eq!(hklm_key_exists(&test_key), Ok(false));
+}

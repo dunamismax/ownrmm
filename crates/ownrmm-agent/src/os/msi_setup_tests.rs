@@ -962,3 +962,384 @@ fn pk_38_only_the_programs_own_folder_is_a_source() {
         assert_eq!(product_keys(bad), None, "{bad}");
     }
 }
+
+/// Simulated HKLM fallback removal marker for portable `Q-266` / `PK-13` tests.
+struct FakeFallbackMark {
+    marked: std::cell::Cell<bool>,
+    read_error: std::cell::Cell<bool>,
+    clear_error: std::cell::Cell<bool>,
+    clear_calls: std::cell::Cell<usize>,
+}
+
+impl FakeFallbackMark {
+    fn new(marked: bool) -> Self {
+        Self {
+            marked: std::cell::Cell::new(marked),
+            read_error: std::cell::Cell::new(false),
+            clear_error: std::cell::Cell::new(false),
+            clear_calls: std::cell::Cell::new(0),
+        }
+    }
+}
+
+impl FallbackRemovalMark for FakeFallbackMark {
+    fn is_marked(&self) -> Result<bool, Refusal> {
+        if self.read_error.get() {
+            return Err(Refusal::Storage);
+        }
+        Ok(self.marked.get())
+    }
+
+    fn clear(&self) -> Result<(), Refusal> {
+        self.clear_calls.set(self.clear_calls.get() + 1);
+        if self.clear_error.get() {
+            return Err(Refusal::Storage);
+        }
+        self.marked.set(false);
+        Ok(())
+    }
+}
+
+/// Storage wrapper that fails reads of `REMOVAL_MARK` to prove fail-closed disk checks (`Q-266`, `PK-13`).
+#[derive(Debug)]
+struct UnreadableMarkStorage<'a>(&'a SimulatedStorage);
+
+impl Storage for UnreadableMarkStorage<'_> {
+    fn ensure_dir(&self, dir: &str) -> Result<(), StorageError> {
+        self.0.ensure_dir(dir)
+    }
+    fn read_file(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
+        if path == REMOVAL_MARK {
+            return Err(StorageError::PermissionDenied);
+        }
+        self.0.read_file(path, max_bytes)
+    }
+    fn create_temp(&self, path: &str) -> Result<Box<dyn ownrmm_agent_core::os::TempWriteHandle>, StorageError> {
+        self.0.create_temp(path)
+    }
+    fn replace_file(&self, temp: &str, target: &str) -> Result<(), StorageError> {
+        self.0.replace_file(temp, target)
+    }
+    fn sync_dir(&self, dir: &str) -> Result<(), StorageError> {
+        self.0.sync_dir(dir)
+    }
+    fn remove_file(&self, path: &str) -> Result<(), StorageError> {
+        self.0.remove_file(path)
+    }
+    fn remove_dir(&self, dir: &str) -> Result<(), StorageError> {
+        self.0.remove_dir(dir)
+    }
+    fn list_dir(&self, dir: &str) -> Result<Vec<String>, StorageError> {
+        self.0.list_dir(dir)
+    }
+}
+
+#[test]
+fn q266_pk_13_unfinished_removal_combines_disk_and_fallback_and_fails_closed_on_read_error() {
+    let pc = Pc::new();
+    let fallback = FakeFallbackMark::new(false);
+
+    // Neither marked
+    assert_eq!(has_unfinished_removal(&pc.storage, &fallback), Ok(false));
+
+    // Fallback mark only
+    fallback.marked.set(true);
+    assert_eq!(has_unfinished_removal(&pc.storage, &fallback), Ok(true));
+
+    // Both marked
+    write_atomic(&pc.storage, REMOVAL_MARK, b"", &pc.rng).unwrap();
+    assert_eq!(has_unfinished_removal(&pc.storage, &fallback), Ok(true));
+
+    // Disk mark only
+    fallback.marked.set(false);
+    assert_eq!(has_unfinished_removal(&pc.storage, &fallback), Ok(true));
+
+    // Registry/fallback check error fails closed even when disk mark is present or absent
+    fallback.read_error.set(true);
+    assert_eq!(has_unfinished_removal(&pc.storage, &fallback), Err(Refusal::Storage));
+    remove(&pc.storage, REMOVAL_MARK).unwrap();
+    assert_eq!(has_unfinished_removal(&pc.storage, &fallback), Err(Refusal::Storage));
+    fallback.read_error.set(false);
+
+    // Disk check error fails closed even when fallback mark is present or absent
+    let unreadable = UnreadableMarkStorage(&pc.storage);
+    assert_eq!(has_unfinished_removal(&unreadable, &fallback), Err(Refusal::Storage));
+    fallback.marked.set(true);
+    assert_eq!(has_unfinished_removal(&unreadable, &fallback), Err(Refusal::Storage));
+}
+
+#[test]
+fn pk_13_pk_25_6_up_3_unfinished_removal_with_live_identity_keys_and_update_trust_cache() {
+    use ownrmm_agent_core::update::handover::lowest_for_package;
+    use ownrmm_agent_core::update::{UPDATE_RECORD_PATH, read_record, write_record};
+    use ownrmm_proto::encoding::Version;
+    use ownrmm_proto::update::{Outcome, RollbackReason, UpdateRecord};
+
+    // Test both disk-mark-only and HKLM-fallback-mark-only (plus both) scenarios.
+    for (disk_mark, fallback_mark) in [(true, false), (false, true), (true, true)] {
+        let pc = Pc::new();
+        pc.configure(&server(HOST), Some(1)).unwrap();
+        drop_undo(&pc.storage).unwrap();
+        pc.enroll(false);
+        write_atomic(&pc.storage, "keys/device.active", b"secret-key", &pc.rng).unwrap();
+
+        // Populate `update-trust.cache` with a higher proven version, a barred version, and a retired key.
+        let mut record = UpdateRecord::default();
+        let higher = Version::new(9, 0, 0);
+        let barred = Version::new(9, 1, 0);
+        record.prove(higher);
+        record.bar(barred);
+        record.retire(&["0123456789abcdef".to_owned()]).unwrap();
+        record.end(&Id::from_bytes([7; 16]), barred, Outcome::RolledBack(RollbackReason::Exited));
+        write_record(&pc.storage, &pc.rng, &record).unwrap();
+
+        if disk_mark {
+            write_atomic(&pc.storage, REMOVAL_MARK, b"", &pc.rng).unwrap();
+        }
+        let fallback = FakeFallbackMark::new(fallback_mark);
+        let snapshot_identity = pc.storage.raw_file(IDENTITY_CACHE_PATH);
+        let snapshot_key = pc.storage.raw_file("keys/device.active");
+        let snapshot_trust = pc.storage.raw_file(UPDATE_RECORD_PATH);
+        assert!(snapshot_identity.is_some() && snapshot_key.is_some() && snapshot_trust.is_some());
+
+        // 1. Refusal (missing token): never activates old identity; leaves markers, identity, keys, update-trust intact.
+        let clear = |keep: &[&str]| clear_simulated(&pc.storage, keep);
+        assert_eq!(
+            configure_with_fallback(&pc.storage, &pc.rng, &server(HOST), None, NOW, &clear, None, &fallback),
+            Err(Refusal::InputMissing),
+            "disk={disk_mark} fallback={fallback_mark}"
+        );
+        assert_eq!(exists(&pc.storage, REMOVAL_MARK).unwrap(), disk_mark);
+        assert_eq!(fallback.marked.get(), fallback_mark);
+        assert_eq!(fallback.clear_calls.get(), 0);
+        assert_eq!(pc.storage.raw_file(IDENTITY_CACHE_PATH), snapshot_identity);
+        assert_eq!(pc.storage.raw_file("keys/device.active"), snapshot_key);
+        assert_eq!(pc.storage.raw_file(UPDATE_RECORD_PATH), snapshot_trust);
+
+        // 2. Refusal (`clear` failing on unconfirmed PK-27 recovery): leaves markers and retained files untouched.
+        let input = parse_enroll_input(format!("{}\n{ALLOW_UNSIGNED}", token_text(2)).as_bytes()).unwrap();
+        let unconfirmed = |_: &[&str]| Err(Refusal::Storage);
+        assert_eq!(
+            configure_with_fallback(
+                &pc.storage,
+                &pc.rng,
+                &server(HOST),
+                Some(input.clone()),
+                NOW,
+                &unconfirmed,
+                None,
+                &fallback,
+            ),
+            Err(Refusal::Storage),
+            "disk={disk_mark} fallback={fallback_mark}"
+        );
+        assert_eq!(exists(&pc.storage, REMOVAL_MARK).unwrap(), disk_mark);
+        assert_eq!(fallback.marked.get(), fallback_mark);
+        assert_eq!(fallback.clear_calls.get(), 0);
+        assert_eq!(pc.storage.raw_file(IDENTITY_CACHE_PATH), snapshot_identity);
+        assert_eq!(pc.storage.raw_file("keys/device.active"), snapshot_key);
+        assert_eq!(pc.storage.raw_file(UPDATE_RECORD_PATH), snapshot_trust);
+        assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), None);
+
+        // 3. Valid fresh install: wipes old state + update-trust.cache, writes new config, clears markers only AFTER
+        //    wipe, writes new token, and imposes no prior bar/proven-version constraint.
+        let wiped_before_fallback_clear = std::cell::Cell::new(false);
+        let clear_checking = |keep: &[&str]| {
+            assert_eq!(fallback.clear_calls.get(), 0, "fallback marker must not clear before wipe");
+            clear_simulated(&pc.storage, keep)?;
+            wiped_before_fallback_clear.set(true);
+            Ok(())
+        };
+        let done = configure_with_fallback(
+            &pc.storage,
+            &pc.rng,
+            &server(HOST),
+            Some(input),
+            NOW,
+            &clear_checking,
+            None,
+            &fallback,
+        )
+        .unwrap();
+        assert_eq!(done, WILL_ENROLL);
+        assert!(wiped_before_fallback_clear.get());
+        assert!(!exists(&pc.storage, REMOVAL_MARK).unwrap());
+        assert!(!fallback.marked.get());
+        assert_eq!(fallback.clear_calls.get(), usize::from(fallback_mark));
+        assert_eq!(pc.storage.raw_file(IDENTITY_CACHE_PATH), None);
+        assert_eq!(pc.storage.raw_file("keys/device.active"), None);
+        assert_eq!(read_record(&pc.storage), Ok(None));
+        assert_eq!(lowest_for_package(&pc.storage, None), Ok(None));
+        assert_eq!(pc.get(ENROLL_TOKEN_FILE_NAME), Some(token_text(2)));
+    }
+}
+
+/// In-memory file and service harness for portable `F586` (`PK-18.6`) [`restore_kept_program`] tests.
+struct FakeKeptOps {
+    files: BTreeMap<PathBuf, Vec<u8>>,
+    unreadable: std::collections::BTreeSet<PathBuf>,
+    fail_renames: std::collections::BTreeSet<(PathBuf, PathBuf)>,
+    stopped: usize,
+    started: usize,
+}
+
+impl FakeKeptOps {
+    fn new() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            unreadable: std::collections::BTreeSet::new(),
+            fail_renames: std::collections::BTreeSet::new(),
+            stopped: 0,
+            started: 0,
+        }
+    }
+
+    /// Models `undo_removal`'s `settle` + `start_and_watch` behavior around [`restore_kept_program`].
+    fn run_undo_removal(&mut self, exe: &Path, kept: &Path, aside: &Path) -> Result<KeptRestore, Refusal> {
+        let outcome = restore_kept_program(exe, kept, aside, self);
+        let mut keep: Vec<PathBuf> = vec![exe.to_path_buf()];
+        if let KeptRestore::Unresolved { preserve } = &outcome {
+            keep.extend(preserve.iter().cloned());
+        }
+        // `settle` deletes every file in the folder not in `keep`.
+        self.files.retain(|path, _| keep.contains(path));
+        match &outcome {
+            KeptRestore::Restored => {
+                self.started += 1;
+                Ok(outcome)
+            }
+            KeptRestore::None | KeptRestore::Identical => Ok(outcome),
+            KeptRestore::Unresolved { .. } => Err(Refusal::Service),
+        }
+    }
+}
+
+impl KeptRestoreOps for FakeKeptOps {
+    fn exists(&self, path: &Path) -> bool {
+        self.files.contains_key(path)
+    }
+
+    fn read_program(&self, path: &Path) -> Option<Vec<u8>> {
+        if self.unreadable.contains(path) {
+            return None;
+        }
+        self.files.get(path).cloned()
+    }
+
+    fn stop_service(&mut self) {
+        self.stopped += 1;
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> bool {
+        if self.fail_renames.contains(&(from.to_path_buf(), to.to_path_buf())) {
+            return false;
+        }
+        let Some(bytes) = self.files.remove(from) else {
+            return false;
+        };
+        self.files.insert(to.to_path_buf(), bytes);
+        true
+    }
+}
+
+#[test]
+fn f586_pk_18_6_kept_restore_preserves_intervening_program_on_every_failure_and_recovers() {
+    let exe = PathBuf::from(r"C:\Program Files\OwnRMM\ownrmm-agent.exe");
+    let kept = PathBuf::from(r"C:\Program Files\OwnRMM\ownrmm-agent.exe.kept");
+    let aside = PathBuf::from(r"C:\Program Files\OwnRMM\ownrmm-agent.exe.undone");
+
+    // 1. No .kept file -> None, cleans normally, does not start service.
+    let mut ops = FakeKeptOps::new();
+    ops.files.insert(exe.clone(), b"old-exe".to_vec());
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Ok(KeptRestore::None));
+    assert_eq!((ops.stopped, ops.started), (0, 0));
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"old-exe"[..]));
+
+    // 2. Identical .kept == exe -> Identical, settle deletes .kept, does not restart service.
+    let mut ops = FakeKeptOps::new();
+    ops.files.insert(exe.clone(), b"same-exe".to_vec());
+    ops.files.insert(kept.clone(), b"same-exe".to_vec());
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Ok(KeptRestore::Identical));
+    assert_eq!((ops.stopped, ops.started), (0, 0));
+    assert!(!ops.files.contains_key(&kept), "identical .kept is cleaned up");
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"same-exe"[..]));
+
+    // 3. Successful restore (.kept != exe) -> Restored, settle removes .undone, starts service.
+    let mut ops = FakeKeptOps::new();
+    ops.files.insert(exe.clone(), b"reverted-exe".to_vec());
+    ops.files.insert(kept.clone(), b"intervening-exe".to_vec());
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Ok(KeptRestore::Restored));
+    assert_eq!((ops.stopped, ops.started), (1, 1));
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+    assert!(!ops.files.contains_key(&kept) && !ops.files.contains_key(&aside));
+
+    // 4. Read failure on .kept -> Unresolved preserving .kept, does NOT delete .kept or start wrong exe; retry recovers.
+    let mut ops = FakeKeptOps::new();
+    ops.files.insert(exe.clone(), b"reverted-exe".to_vec());
+    ops.files.insert(kept.clone(), b"intervening-exe".to_vec());
+    ops.unreadable.insert(kept.clone());
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Err(Refusal::Service));
+    assert_eq!((ops.stopped, ops.started), (0, 0));
+    assert_eq!(ops.files.get(&kept).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+    ops.unreadable.clear();
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Ok(KeptRestore::Restored));
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+    assert_eq!(ops.started, 1);
+
+    // 5. Read failure on exe -> Unresolved preserving .kept, does NOT treat as identical or start wrong exe; retry recovers.
+    let mut ops = FakeKeptOps::new();
+    ops.files.insert(exe.clone(), b"reverted-exe".to_vec());
+    ops.files.insert(kept.clone(), b"intervening-exe".to_vec());
+    ops.unreadable.insert(exe.clone());
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Err(Refusal::Service));
+    assert_eq!((ops.stopped, ops.started), (0, 0));
+    assert_eq!(ops.files.get(&kept).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+    ops.unreadable.clear();
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Ok(KeptRestore::Restored));
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+
+    // 6. First rename failure (exe -> aside) -> Unresolved preserving .kept, does NOT start wrong exe; retry recovers.
+    let mut ops = FakeKeptOps::new();
+    ops.files.insert(exe.clone(), b"reverted-exe".to_vec());
+    ops.files.insert(kept.clone(), b"intervening-exe".to_vec());
+    ops.fail_renames.insert((exe.clone(), aside.clone()));
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Err(Refusal::Service));
+    assert_eq!((ops.stopped, ops.started), (1, 0));
+    assert_eq!(ops.files.get(&kept).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"reverted-exe"[..]));
+    ops.fail_renames.clear();
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Ok(KeptRestore::Restored));
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+
+    // 7. Second rename failure (kept -> exe), undo (aside -> exe) succeeds -> Unresolved preserving .kept, no start.
+    let mut ops = FakeKeptOps::new();
+    ops.files.insert(exe.clone(), b"reverted-exe".to_vec());
+    ops.files.insert(kept.clone(), b"intervening-exe".to_vec());
+    ops.fail_renames.insert((kept.clone(), exe.clone()));
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Err(Refusal::Service));
+    assert_eq!((ops.stopped, ops.started), (1, 0));
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"reverted-exe"[..]));
+    assert_eq!(ops.files.get(&kept).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+    assert!(!ops.files.contains_key(&aside));
+    ops.fail_renames.clear();
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Ok(KeptRestore::Restored));
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+
+    // 8. Second rename failure (kept -> exe) AND undo failure (aside -> exe) -> Unresolved preserving BOTH .kept & .undone.
+    let mut ops = FakeKeptOps::new();
+    ops.files.insert(exe.clone(), b"reverted-exe".to_vec());
+    ops.files.insert(kept.clone(), b"intervening-exe".to_vec());
+    ops.fail_renames.insert((kept.clone(), exe.clone()));
+    ops.fail_renames.insert((aside.clone(), exe.clone()));
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Err(Refusal::Service));
+    assert_eq!((ops.stopped, ops.started), (1, 0));
+    assert!(!ops.files.contains_key(&exe));
+    assert_eq!(ops.files.get(&kept).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+    assert_eq!(ops.files.get(&aside).map(Vec::as_slice), Some(&b"reverted-exe"[..]));
+    // Subsequent recovery retry once obstruction clears moves .kept onto exe and cleans up .undone!
+    ops.fail_renames.clear();
+    assert_eq!(ops.run_undo_removal(&exe, &kept, &aside), Ok(KeptRestore::Restored));
+    assert_eq!(ops.files.get(&exe).map(Vec::as_slice), Some(&b"intervening-exe"[..]));
+    assert!(!ops.files.contains_key(&kept) && !ops.files.contains_key(&aside));
+    assert_eq!(ops.started, 1);
+}

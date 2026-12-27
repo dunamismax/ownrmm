@@ -480,28 +480,38 @@ pub fn begin_windows_remote_uninstall(
     keys: &WindowsDpapiKeyCustody,
     exe_path: Option<&Path>,
 ) -> LocalUninstallAction {
-    // 1. Say that this identity is finished, for an installation that comes before everything is deleted (`PK-22`). Then
-    //    delete the SCM service entry, so exiting never triggers `SC_ACTION_RESTART`.
+    // 1. Say that this identity is finished before deleting the SCM service (`PK-22`, `Q-266`). If `removal.pending`
+    //    cannot be written on disk (for example on a full disk), fall back to the non-volatile HKLM marker under
+    //    `HKLM\SOFTWARE\OwnRMM Removal`. Roll back whichever marker was written if `DeleteService` fails.
     let marked = write_atomic(storage, REMOVAL_MARK, b"", &OsRandom).is_ok();
+    let marked_in_hklm = if marked { false } else { super::removal_mark::write_fallback_mark(storage.root()).is_ok() };
     if let Some(svc) = service_name
         && let Err(err) = delete_service_only(svc)
     {
-        let _ = storage.remove_file(REMOVAL_MARK);
+        if marked {
+            let _ = storage.remove_file(REMOVAL_MARK);
+        }
+        if marked_in_hklm {
+            let _ = super::removal_mark::clear_fallback_mark(storage.root());
+        }
         return LocalUninstallAction::Failed(format!("DeleteService failed: {err}"));
     }
 
-    // 2. Cryptographically zero and unlink device private keys and cached policy right now.
-    let _ = keys.erase_seed(KeySlot::Active);
-    let _ = keys.erase_seed(KeySlot::Pending);
-    let _ = keys.erase_policy_record();
-
-    // After the keys, because it can take a while. This process ends right after this, and takes no hold any more (`WU-162`).
+    // 2. Attempt Windows Update hold release BEFORE erasing keys (`Q-263`, `WU-162`, `PK-21`, `PK-22`).
+    //    Bounded to 30 s and preserves the `WU-163` fallback on value-delete failure. This process ends right after
+    //    and never takes the hold again.
     if service_name == Some(crate::DEFAULT_SERVICE_NAME) {
         let _ = super::hold::release_for_good();
     }
 
-    // The disk may be full. Without the mark the cleanup deletes nothing, so what would look like a living device goes
-    // here. A folder and a program without a service stay (`PK-19`).
+    // 3. Cryptographically zero and unlink device private keys and cached policy right now.
+    let _ = keys.erase_seed(KeySlot::Active);
+    let _ = keys.erase_seed(KeySlot::Pending);
+    let _ = keys.erase_policy_record();
+
+    // The disk may be full. Without `removal.pending` the detached worker cannot be staged, so erase `identity.cache`
+    // here; any HKLM fallback removal marker stays so a later PK-19 removal or PK-13 install wipes leftovers before
+    // clearing it (`PK-22`, `Q-266`).
     if !marked {
         let _ = storage.remove_file(IDENTITY_CACHE_PATH);
         return LocalUninstallAction::Failed("failed to write the removal mark".to_owned());

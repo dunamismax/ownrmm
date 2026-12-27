@@ -5,6 +5,7 @@
 //! folder through [`Storage`]. `os/windows/msi.rs` does the rest. No message here repeats what it was given.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -703,6 +704,112 @@ pub struct Configured {
     pub in_mode: bool,
 }
 
+/// Secondary removal marker (on Windows, `HKLM\SOFTWARE\OwnRMM Removal`, `Q-266`).
+pub trait FallbackRemovalMark {
+    /// Whether the fallback removal marker exists for the state folder. Must fail closed on read error.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Storage`] if the fallback marker store cannot be read.
+    fn is_marked(&self) -> Result<bool, Refusal>;
+
+    /// Clears the fallback removal marker only after state wipe completes.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Storage`] if the fallback marker cannot be cleared.
+    fn clear(&self) -> Result<(), Refusal>;
+}
+
+/// No fallback removal marker (for tests that only exercise disk `removal.pending`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoFallbackMark;
+
+impl FallbackRemovalMark for NoFallbackMark {
+    fn is_marked(&self) -> Result<bool, Refusal> {
+        Ok(false)
+    }
+
+    fn clear(&self) -> Result<(), Refusal> {
+        Ok(())
+    }
+}
+
+/// Outcome of restoring an intervening program saved aside during rollback (`PK-18`, item 6; `F586`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptRestore {
+    /// No `.kept` file existed.
+    None,
+    /// `.kept` and the installed `exe` were both readable and byte-identical; `.kept` may be cleaned up.
+    Identical,
+    /// `.kept` replaced `exe` cleanly; `.undone` may be cleaned up and the service started.
+    Restored,
+    /// Reading or renaming failed; `preserve` lists every file that must remain protected and never be deleted
+    /// by `settle`, and the service must not be started on the wrong program.
+    Unresolved {
+        /// Files that `settle` must preserve and protect (always `.kept`, plus `.undone` if `exe` was moved
+        /// aside and undoing that move also failed).
+        preserve: Vec<PathBuf>,
+    },
+}
+
+/// Portable file and service hooks for [`restore_kept_program`] (`PK-18`, item 6; `F586`).
+pub trait KeptRestoreOps {
+    /// Whether `path` exists.
+    fn exists(&self, path: &Path) -> bool;
+    /// Reads `path`, returning `None` if it cannot be read.
+    fn read_program(&self, path: &Path) -> Option<Vec<u8>>;
+    /// Stops the agent service before moving `exe`.
+    fn stop_service(&mut self);
+    /// Renames `from` to `to`, returning whether the rename succeeded.
+    fn rename(&mut self, from: &Path, to: &Path) -> bool;
+}
+
+/// Decides and executes restoration of an intervening program saved aside in `kept` (`PK-18`, item 6; `F586`).
+///
+/// Never treats an unreadable `kept` or `exe` as identical, never drops `kept` (or `aside` when undo also
+/// fails) on failure, and never reports [`KeptRestore::Restored`] unless `kept` is actually moved onto `exe`.
+pub fn restore_kept_program(exe: &Path, kept: &Path, aside: &Path, ops: &mut impl KeptRestoreOps) -> KeptRestore {
+    if !ops.exists(kept) {
+        return KeptRestore::None;
+    }
+    let Some(kept_bytes) = ops.read_program(kept) else {
+        return KeptRestore::Unresolved { preserve: vec![kept.to_path_buf()] };
+    };
+    if ops.exists(exe) {
+        let Some(exe_bytes) = ops.read_program(exe) else {
+            return KeptRestore::Unresolved { preserve: vec![kept.to_path_buf()] };
+        };
+        if exe_bytes == kept_bytes {
+            return KeptRestore::Identical;
+        }
+        ops.stop_service();
+        if !ops.rename(exe, aside) {
+            return KeptRestore::Unresolved { preserve: vec![kept.to_path_buf()] };
+        }
+        if ops.rename(kept, exe) {
+            return KeptRestore::Restored;
+        }
+        if ops.rename(aside, exe) {
+            KeptRestore::Unresolved { preserve: vec![kept.to_path_buf()] }
+        } else {
+            KeptRestore::Unresolved { preserve: vec![kept.to_path_buf(), aside.to_path_buf()] }
+        }
+    } else {
+        // Recovery retry after an earlier attempt moved `exe` to `aside` and failed both `kept -> exe` and undo.
+        ops.stop_service();
+        if ops.rename(kept, exe) {
+            KeptRestore::Restored
+        } else {
+            let mut preserve = vec![kept.to_path_buf()];
+            if ops.exists(aside) {
+                preserve.push(aside.to_path_buf());
+            }
+            KeptRestore::Unresolved { preserve }
+        }
+    }
+}
+
 /// Decides and writes (`PK-12`, `PK-13`, `PK-15`). Until it has decided, it changes nothing.
 ///
 /// `clear` deletes everything in the state folder but the names it is given, and what is left of an update. It is used when a
@@ -721,12 +828,36 @@ pub fn configure(
     clear: &dyn Fn(&[&str]) -> Result<(), Refusal>,
     note: Option<&dyn Fn() -> Result<(), Refusal>>,
 ) -> Result<Configured, Refusal> {
+    configure_with_fallback(storage, rng, request, input, wall_ms, clear, note, &NoFallbackMark)
+}
+
+/// Variant of [`configure`] checking and clearing both disk `removal.pending` and a fallback removal marker
+/// (`PK-13`, `Q-266`).
+///
+/// # Errors
+///
+/// The [`Refusal`] that applies. If either removal-marker check cannot be read, fails closed with [`Refusal::Storage`]
+/// without modifying state.
+#[allow(clippy::too_many_arguments)]
+pub fn configure_with_fallback(
+    storage: &dyn Storage,
+    rng: &dyn RandomSource,
+    request: &SetupRequest,
+    input: Option<EnrollInput>,
+    wall_ms: u64,
+    clear: &dyn Fn(&[&str]) -> Result<(), Refusal>,
+    note: Option<&dyn Fn() -> Result<(), Refusal>>,
+    fallback: &dyn FallbackRemovalMark,
+) -> Result<Configured, Refusal> {
     // An undo record that a finished installation left leads back to before that installation. Nobody wants to go there.
     if request.finished_before {
         drop_undo(storage)?;
     }
-    // The server has been told that this device is gone, or is about to be (PK-19). It cannot come back.
-    let removed = is_removed(storage)?;
+    // The server has been told that this device is gone, or is about to be (PK-19, Q-266). It cannot come back.
+    // Evaluate both disk and fallback checks before combining so an unreadable check on either side fails closed.
+    let on_disk = exists(storage, REMOVAL_MARK)?;
+    let in_fallback = fallback.is_marked()?;
+    let removed = on_disk || in_fallback;
     let old = match read(storage, CONFIG_FILE_NAME, MAX_CONFIG_BYTES)? {
         // A finished device says only which server a repair means.
         Some(_) if removed && !request.server.is_empty() => None,
@@ -766,7 +897,12 @@ pub fn configure(
         drop_undo(storage)?;
         clear(&[ENROLL_INPUT_FILE_NAME, REMOVAL_MARK, CONFIG_FILE_NAME, PROOF_FILE_NAME])?;
         write_config(storage, rng, &new)?;
-        take_away(storage, REMOVAL_MARK).map_err(|_| Refusal::Storage)?;
+        if on_disk {
+            take_away(storage, REMOVAL_MARK).map_err(|_| Refusal::Storage)?;
+        }
+        if in_fallback {
+            fallback.clear()?;
+        }
     }
     begin_undo(storage, rng, enrolled)?;
     if let Some(note) = note {
@@ -785,13 +921,18 @@ pub fn configure(
     Ok(Configured { kept_identity: enrolled, in_mode: plan.in_mode })
 }
 
-/// Whether a removal was not finished. What is there then says nothing about the next agent (`PK-13`).
+/// Whether an unfinished removal is marked either on disk (`removal.pending`) or in the fallback removal marker
+/// (`Q-266`, `PK-13`).
+///
+/// Evaluates both checks and fails closed if either cannot be read.
 ///
 /// # Errors
 ///
 /// [`Refusal::Storage`].
-pub fn is_removed(storage: &dyn Storage) -> Result<bool, Refusal> {
-    exists(storage, REMOVAL_MARK)
+pub fn has_unfinished_removal(storage: &dyn Storage, fallback: &dyn FallbackRemovalMark) -> Result<bool, Refusal> {
+    let on_disk = exists(storage, REMOVAL_MARK)?;
+    let in_fallback = fallback.is_marked()?;
+    Ok(on_disk || in_fallback)
 }
 
 fn write_config(storage: &dyn Storage, rng: &dyn RandomSource, config: &ServiceConfig) -> Result<(), Refusal> {
@@ -1062,15 +1203,35 @@ pub fn self_check_portable() -> Result<(), String> {
         undo(&storage, &rng)?;
         let undone = !exists(&storage, ENROLL_TOKEN_FILE_NAME)? && !exists(&storage, CONFIG_FILE_NAME)?;
         let done = configure(&storage, &rng, &request, Some(input.clone()), 0, &clear, None)?;
+        let unmarked = !has_unfinished_removal(&storage, &NoFallbackMark)?;
         settle_trust(&storage, &rng)?;
         keep_join(&storage, &rng)?;
         drop_undo(&storage)?;
         Ok(undone
+            && unmarked
             && !done.kept_identity
             && !done.in_mode
             && is_left_over(&input, None)
             && exists(&storage, ENROLL_TOKEN_FILE_NAME)?)
     };
+    struct EmptyKeptOps;
+    impl KeptRestoreOps for EmptyKeptOps {
+        fn exists(&self, _: &Path) -> bool {
+            false
+        }
+        fn read_program(&self, _: &Path) -> Option<Vec<u8>> {
+            None
+        }
+        fn stop_service(&mut self) {}
+        fn rename(&mut self, _: &Path, _: &Path) -> bool {
+            false
+        }
+    }
+    if restore_kept_program(Path::new("a.exe"), Path::new("a.exe.kept"), Path::new("a.exe.undone"), &mut EmptyKeptOps)
+        != KeptRestore::None
+    {
+        return Err("setup kept-restore self-check failed".to_owned());
+    }
     // Windows Installer gives these numbers and texts to the event log, one for each refusal.
     let codes: std::collections::BTreeSet<u8> = Refusal::ALL.iter().map(|refusal| refusal.code()).collect();
     if codes.len() != Refusal::ALL.len() || Refusal::ALL.iter().any(|refusal| !refusal.to_string().ends_with('.')) {

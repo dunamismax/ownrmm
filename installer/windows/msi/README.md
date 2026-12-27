@@ -119,7 +119,7 @@ msiexec /x ownrmm-agent-x64.msi /qn          # remove, and tell the server
 - **When the agent's service is disabled and event 140 speaks of its damaged program,** install a package again, also the one that was there before.
 - An upgrade that fails or is cancelled ends with the old agent running. There is one exception, which event 104 reports: something kept the new program open, as a rule for more than 20 seconds, and let nobody delete it. Then the new one stays in place until the PC restarts, and Windows puts the old one back at that restart. An upgrade that succeeds puts it right too. After a first install over an agent of the unsigned scripts there is no event.
 - After a power cut in the middle, the agent may not run until the same command has run again. That one command is enough.
-- A removal deletes the program, the service and all of `C:\ProgramData\OwnRMM`: identity, keys, settings and logs. It works offline too. The server then shows the PC as offline instead of removed.
+- A removal deletes the program, the service and all of `C:\ProgramData\OwnRMM`: identity, keys, settings and logs. It works offline too; without a confirming receipt from the server, check the console to see whether the server recorded the removal.
 - If the PC's clock is set back by a few seconds during a removal, Windows skips the last steps and still answers 0. Then `C:\ProgramData\OwnRMM` is left, with its protection, and the server is not told. Look for event 102 or 103. If there is none, delete the folder and the registry key `HKLM\SOFTWARE\OwnRMM Folders`.
 - **Other programs may have the agent's files open,** as a virus scanner or a backup does. Setup tries again for up to 20 seconds, so a step can take longer. Only what a program has open all that time, and lets nobody delete, is left behind.
 - `msiexec` answers 0 for success, and 3010 when Windows could not replace or delete a file at once. After a removal that can be one file, held open by another program, which goes at the next restart. The package never restarts the PC.
@@ -136,7 +136,7 @@ Get-WinEvent -LogName Application -FilterXPath "*[System[Provider[@Name='OwnRMM'
 | Event | Meaning |
 | --- | --- |
 | 100, 101 | Configured: the PC will enroll, or it kept its identity. Both say whether the PC is in signed-script mode |
-| 102, 103 | Removed: the server knows or never knew this PC, or it could not be reached |
+| 102, 103 | Removed cleanly: event 102 when the server confirmed removal or the PC had never enrolled; event 103 when cleanup finished without a confirming receipt from the server (check the console to see whether the server recorded the removal). If cleanup was incomplete, only event 131 is written |
 | 104 | A warning: a failed upgrade or repair was taken back, but its program stays in place until the next restart, because another program kept it open. Restart the PC, or install again |
 | 110 | Options that setup does not take, for example a quotation mark in a property |
 | 111 | The program on the disk is not the one in the package, mostly because another program holds the file open |

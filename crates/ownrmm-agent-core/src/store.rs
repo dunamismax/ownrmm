@@ -661,6 +661,22 @@ pub fn read_identity_state(storage: &dyn Storage) -> Result<IdentityState, Stora
     }
 }
 
+/// Reads the identity on disk strictly without collapsing corrupt or oversized records (`F589`, `PK-19`).
+///
+/// Returns `Ok(None)` only when `identity.cache` is absent (`StorageError::NotFound`), `Ok(Some(state))` on a valid
+/// sealed record, and `Err(StoreError)` when the record is corrupt, oversized, or unreadable.
+///
+/// # Errors
+///
+/// [`StoreError::Corrupt`] if the file fails seal or JSON decoding, or [`StoreError::Storage`] on read/size failure.
+pub fn read_identity_state_strict(storage: &dyn Storage) -> Result<Option<IdentityState>, StoreError> {
+    match storage.read_file(IDENTITY_CACHE_PATH, MAX_IDENTITY_RECORD_BYTES) {
+        Ok(raw) => decode_identity_state(&raw).map(Some),
+        Err(StorageError::NotFound) => Ok(None),
+        Err(err) => Err(StoreError::Storage(err)),
+    }
+}
+
 fn decode_identity_state(raw: &[u8]) -> Result<IdentityState, StoreError> {
     let inner = open_record(KIND_IDENTITY, raw, MAX_IDENTITY_RECORD_BYTES, MAX_IDENTITY_RECORD_BYTES)?;
     let Value::Object(members) = json::parse(&inner, MAX_IDENTITY_RECORD_BYTES).map_err(|_| StoreError::Corrupt)?
@@ -1638,4 +1654,50 @@ pub(crate) fn can_read_output(storage: &dyn Storage, job_id: &Id) -> Result<(), 
     can_read(storage, &job_output_spool_path(job_id), MAX_JOB_OUTPUT_RECORD_BYTES, |raw| {
         decode_job_output_spool(job_id, raw)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::{SimulatedRandom, SimulatedStorage};
+
+    #[test]
+    fn f589_read_identity_state_strict_distinguishes_absent_valid_corrupt_and_oversized() {
+        let storage = SimulatedStorage::new();
+        let rng = SimulatedRandom::new(7);
+
+        // Missing file -> Ok(None)
+        assert_eq!(read_identity_state_strict(&storage), Ok(None));
+
+        // Valid states -> Ok(Some(state))
+        let states = [
+            IdentityState::Unenrolled,
+            IdentityState::PendingEnrollment(PendingAttempt {
+                token_sha256: Sha256Hex::of(b"token"),
+                public_key: [0x11; 32],
+            }),
+            IdentityState::Enrolled {
+                device_id: Id::from_bytes([0x22; 16]),
+                public_key: [0x33; 32],
+                revoked: false,
+                pending_reenroll: None,
+            },
+        ];
+        let (mut store, _) =
+            AgentStore::open(&storage, &BTreeMap::new(), SpoolLimits::default(), &rng).expect("open store");
+        for expected in states {
+            store.save_identity(&storage, expected.clone(), &rng).expect("save identity");
+            assert_eq!(read_identity_state_strict(&storage), Ok(Some(expected)));
+        }
+
+        // Corrupt bytes -> Err(StoreError::Corrupt) while legacy helper still collapses to Unenrolled
+        storage.overwrite_raw(IDENTITY_CACHE_PATH, b"not-a-valid-sealed-identity-record".to_vec());
+        assert_eq!(read_identity_state_strict(&storage), Err(StoreError::Corrupt));
+        assert_eq!(read_identity_state(&storage), Ok(IdentityState::Unenrolled));
+
+        // Oversized bytes -> Err(StoreError::Storage(StorageError::TooLarge))
+        storage.overwrite_raw(IDENTITY_CACHE_PATH, vec![b'x'; MAX_IDENTITY_RECORD_BYTES + 1]);
+        assert_eq!(read_identity_state_strict(&storage), Err(StoreError::Storage(StorageError::TooLarge)));
+        assert_eq!(read_identity_state(&storage), Ok(IdentityState::Unenrolled));
+    }
 }

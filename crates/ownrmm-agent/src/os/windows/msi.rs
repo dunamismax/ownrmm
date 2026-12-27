@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use ownrmm_agent_core::clock::{OsRandom, SystemWallClock, WallClock};
 use ownrmm_agent_core::os::{KeyCustody, KeySlot, PolicyCacheCustody, Storage, StorageError};
-use ownrmm_agent_core::store::{IDENTITY_CACHE_PATH, StoreError, read_identity_state};
-use ownrmm_agent_core::update::handover::{abolish, beside, delete_leftovers, lowest_for_package};
+use ownrmm_agent_core::store::{IDENTITY_CACHE_PATH, StoreError, read_identity_state_strict};
+use ownrmm_agent_core::update::handover::{AbolishOutcome, abolish, beside, delete_leftovers, lowest_for_package};
 use ownrmm_agent_core::update::recovery::{AgentService, Place};
 use ownrmm_agent_core::update::transaction::{NOTE_FILE, PackageNote};
 use ownrmm_proto::encoding::{Sha256Hex, Version};
@@ -50,14 +50,15 @@ use super::own_folder;
 use super::process::windows_system_directory;
 use super::recovery::{WindowsPlace, is_registered};
 use super::registry::{enum_hklm_value_names, hklm_key_exists, rewrite_hklm_multi_sz};
+use super::removal_mark::{self, WindowsFallbackMark};
 use super::service::{DEFAULT_STATE_DIR, start_and_watch, stop_service, tune_registered_service};
 use super::storage::WindowsStorage;
 use super::uninstall::{report_local_uninstall_as_system, windows_actor_from_sid};
 use super::update::update_is_there;
 use crate::os::DEFAULT_SERVICE_NAME;
 use crate::os::msi_setup::{
-    self, ENROLL_INPUT_FILE_NAME, ENROLL_TOKEN_FILE_NAME, EnrollInput, MAX_ENROLL_INPUT_BYTES, MsiStep,
-    PROOF_FILE_NAME, Patience, REMOVAL_DIR, REMOVAL_MARK, Refusal, SetupRequest,
+    self, ENROLL_INPUT_FILE_NAME, ENROLL_TOKEN_FILE_NAME, EnrollInput, KeptRestore, KeptRestoreOps,
+    MAX_ENROLL_INPUT_BYTES, MsiStep, PROOF_FILE_NAME, Patience, REMOVAL_DIR, REMOVAL_MARK, Refusal, SetupRequest,
 };
 use crate::os::recovery_command::{PROGRAM_FILE, update_folder};
 
@@ -185,8 +186,9 @@ fn configure(request: &SetupRequest, image: Sha256Hex, package: &str, version: V
         }
         None => None,
     };
-    // What a removal has left says nothing about the next agent (PK-25, item 6).
-    let is_removed = msi_setup::is_removed(&storage)?;
+    // What a removal has left says nothing about the next agent (PK-13, PK-25 item 6, Q-266).
+    let fallback_mark = WindowsFallbackMark::new(root);
+    let is_removed = msi_setup::has_unfinished_removal(&storage, &fallback_mark)?;
     let mut place = if is_removed { None } else { place_of_update(&exe)? };
     let beside = place.as_ref().and_then(|place| beside(place));
     if !is_removed {
@@ -208,7 +210,12 @@ fn configure(request: &SetupRequest, image: Sha256Hex, package: &str, version: V
     let stuck = Cell::new(None);
     let clear = |keep: &[&str]| {
         clear_update(&exe, Some(DEFAULT_SERVICE_NAME))
-            .and_then(|()| Patience::new().repeat(Stuck::in_use, || clear_state(root, keep)))
+            .map_err(ClearUpdateError::stuck)
+            .and_then(|()| {
+                // Explicitly zero DPAPI seeds and cached policy before wiping delayed-erasure state (`PK-13`, `Q-261`).
+                erase_dpapi_custody(root);
+                Patience::new().repeat(Stuck::in_use, || clear_state(root, keep))
+            })
             .map_err(|why| {
                 stuck.set(Some(why));
                 Refusal::Storage
@@ -216,7 +223,16 @@ fn configure(request: &SetupRequest, image: Sha256Hex, package: &str, version: V
     };
     let done = own_folder::inside(root, || {
         let note = beside.is_some().then_some(&write_note as &dyn Fn() -> Result<(), Refusal>);
-        msi_setup::configure(&storage, &OsRandom, request, input, SystemWallClock.unix_ms(), &clear, note)
+        msi_setup::configure_with_fallback(
+            &storage,
+            &OsRandom,
+            request,
+            input,
+            SystemWallClock.unix_ms(),
+            &clear,
+            note,
+            &fallback_mark,
+        )
     })
     .map_err(|stuck| Stopped::by(Refusal::Storage, stuck))?
     .map_err(|refusal| Stopped { stuck: stuck.get(), ..refusal.into() })?;
@@ -263,29 +279,89 @@ fn is_disabled_beside_update(exe: &Path) -> bool {
     })
 }
 
+/// Why [`clear_update`] did not finish (`PK-27`, `PK-28`, `Q-261`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearUpdateError {
+    /// Recovery stop or deregistration could not be confirmed; key/identity erasure must be delayed (`Q-261`).
+    RecoveryUnconfirmed(Stuck),
+    /// Both `PK-27` confirmations succeeded, so ordinary key/identity erasure proceeds, but update leftovers remain.
+    LeftoversRemain(Stuck),
+}
+
+impl ClearUpdateError {
+    const fn stuck(self) -> Stuck {
+        match self {
+            Self::RecoveryUnconfirmed(stuck) | Self::LeftoversRemain(stuck) => stuck,
+        }
+    }
+}
+
 /// Clears away what an update has left, and with the agent's `service` also one that is not over (`PK-27`).
-fn clear_update(program: &Path, service: Option<&str>) -> Result<(), Stuck> {
+fn clear_update(program: &Path, service: Option<&str>) -> Result<(), ClearUpdateError> {
     let Some(folder) = update_folder(program) else { return Ok(()) };
     if !folder.exists() && service.is_none_or(|service| !is_registered(service)) {
         return Ok(());
     }
-    Patience::new().repeat(Stuck::in_use, || {
-        let is_clear = match service {
-            Some(service) => {
-                WindowsPlace::to_clear(program, &folder, service).is_some_and(|mut place| abolish(&mut place))
+    Patience::new().repeat(
+        |err: &ClearUpdateError| err.stuck().in_use(),
+        || {
+            let outcome = match service {
+                Some(service) => match WindowsPlace::to_clear(program, &folder, service) {
+                    Some(mut place) => abolish(&mut place),
+                    None if is_registered(service) => AbolishOutcome::RecoveryUnconfirmed,
+                    None => {
+                        if WindowsStorage::for_admin_dir(folder.clone()).is_ok_and(|updates| delete_leftovers(&updates))
+                        {
+                            AbolishOutcome::Cleared
+                        } else {
+                            AbolishOutcome::LeftoversRemain
+                        }
+                    }
+                },
+                None => {
+                    if WindowsStorage::for_admin_dir(folder.clone()).is_ok_and(|updates| delete_leftovers(&updates)) {
+                        AbolishOutcome::Cleared
+                    } else {
+                        AbolishOutcome::LeftoversRemain
+                    }
+                }
+            };
+            match outcome {
+                AbolishOutcome::Cleared => {
+                    // Goes only if nothing else is in it.
+                    remove(&folder)
+                        .map(drop)
+                        .or_else(|stuck| if stuck == Stuck::NotEmpty { Ok(()) } else { Err(stuck) })
+                        .map_err(ClearUpdateError::LeftoversRemain)
+                }
+                AbolishOutcome::LeftoversRemain => {
+                    // A file may just be releasing. Each try asks Windows several things.
+                    thread::sleep(Duration::from_millis(100));
+                    Err(ClearUpdateError::LeftoversRemain(Stuck::InUse))
+                }
+                AbolishOutcome::RecoveryUnconfirmed => {
+                    // The recovery process may just be ending.
+                    thread::sleep(Duration::from_millis(100));
+                    Err(ClearUpdateError::RecoveryUnconfirmed(Stuck::InUse))
+                }
             }
-            None => WindowsStorage::for_admin_dir(folder.clone()).is_ok_and(|updates| delete_leftovers(&updates)),
-        };
-        if is_clear {
-            // Goes only if nothing else is in it.
-            return remove(&folder)
-                .map(drop)
-                .or_else(|stuck| if stuck == Stuck::NotEmpty { Ok(()) } else { Err(stuck) });
-        }
-        // The process that ran from there may just be ending. Each try asks Windows several things.
-        thread::sleep(Duration::from_millis(100));
-        Err(Stuck::InUse)
-    })
+        },
+    )
+}
+
+/// Zeroes and unlinks `SYSTEM`-only DPAPI device keys and cached policy when `keys/` is present.
+fn erase_dpapi_custody(root: &Path) {
+    let keys_dir = root.join("keys");
+    if !keys_dir.exists() {
+        return;
+    }
+    let patience = Patience::new();
+    let in_use = |err: &StorageError| *err == StorageError::InterruptedReplace;
+    if let Ok(keys) = WindowsDpapiKeyCustody::for_service(keys_dir) {
+        let _ = patience.repeat(in_use, || keys.erase_seed(KeySlot::Active));
+        let _ = patience.repeat(in_use, || keys.erase_seed(KeySlot::Pending));
+        let _ = patience.repeat(in_use, || keys.erase_policy_record());
+    }
 }
 
 fn protect_files(exe: &Path) -> Result<(), Refusal> {
@@ -513,20 +589,34 @@ fn keep_program(exe: &Path) {
     }
 }
 
-/// Puts back the program that [`keep_program`] has laid aside. This program runs from the one that goes, which can only be
-/// given another name. Answers whether there was one, and Windows has put another program in its place.
-fn put_kept_back(exe: &Path) -> bool {
+struct WindowsKeptOps;
+
+impl KeptRestoreOps for WindowsKeptOps {
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
+    }
+
+    fn read_program(&self, path: &Path) -> Option<Vec<u8>> {
+        read_program(path)
+    }
+
+    fn stop_service(&mut self) {
+        let _ = stop_service(DEFAULT_SERVICE_NAME);
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> bool {
+        set_aside(from, to).is_ok()
+    }
+}
+
+/// Puts back the program that [`keep_program`] has laid aside (`PK-18`, item 6; `F586`).
+///
+/// Never drops `.kept` (or `.undone` when undo also fails) on read/rename failure and never reports
+/// [`KeptRestore::Restored`] unless `.kept` was actually moved onto `exe`.
+fn put_kept_back(exe: &Path) -> KeptRestore {
     let (kept, aside) = (exe.with_extension(KEPT_EXTENSION), exe.with_extension(UNDONE_EXTENSION));
-    // Often Windows has put the very same one back, or has never moved it. The copy goes with everything else in the folder.
-    let is_same = |bytes: Vec<u8>| read_program(exe).is_some_and(|here| here == bytes);
-    if !kept.exists() || read_program(&kept).is_none_or(is_same) {
-        return false;
-    }
-    let _ = stop_service(DEFAULT_SERVICE_NAME);
-    if set_aside(exe, &aside).is_ok() && set_aside(&kept, exe).is_err() {
-        let _ = set_aside(&aside, exe);
-    }
-    true
+    let mut ops = WindowsKeptOps;
+    msi_setup::restore_kept_program(exe, &kept, &aside, &mut ops)
 }
 
 /// Gives a program, which may be running, another name. Nothing keeps that name for it.
@@ -791,7 +881,7 @@ fn undo_removal() -> Result<(), Stopped> {
     // Windows Installer puts the program, its folder and the service back, without their protection and restart rules.
     // The copy that `prepare_removal` made goes with everything else in the folder that is not the program.
     let exe = std::env::current_exe().map_err(|_| Refusal::Service)?;
-    let was_kept = put_kept_back(&exe);
+    let kept_outcome = put_kept_back(&exe);
     // Windows could not put the old program back, and will at the next restart. Without that file and that entry the
     // program of the failed installation would stay for good, also one that does not start (PK-18).
     let here = read_program(&exe);
@@ -800,9 +890,24 @@ fn undo_removal() -> Result<(), Stopped> {
     // first is what was there before the first failure.
     old.retain(|file| file.is_file() && read_program(file).is_none_or(|bytes| here.as_ref() != Some(&bytes)));
     old.truncate(1);
+    let mut keep = old.clone();
+    if let KeptRestore::Unresolved { preserve } = &kept_outcome {
+        // Protect the program directory and every preserved file first, even if `exe` itself is absent after an
+        // interrupted rename/undo, and keep them out of `settle`'s deletion pass (`PK-18`, item 6; `F586`).
+        if let Some(dir) = exe.parent() {
+            let _ = apply_protected_dacl(dir, SDDL_PROGRAM_DIR);
+        }
+        for path in preserve {
+            let _ = apply_protected_dacl(path, SDDL_PROGRAM_FILE);
+            if !keep.contains(path) {
+                keep.push(path.clone());
+            }
+        }
+    }
     // In a quarantine the service is disabled, and stays so.
-    if let Err(refusal) = protect_program(&exe, &old)
+    if let Err(refusal) = protect_program(&exe, &keep)
         && !is_disabled_beside_update(&exe)
+        && !matches!(kept_outcome, KeptRestore::Unresolved { .. })
     {
         return Err(refusal.into());
     }
@@ -815,104 +920,170 @@ fn undo_removal() -> Result<(), Stopped> {
              one back at the next restart. Restart this PC, or install again.",
         );
     }
-    if was_kept {
-        // Windows has started the other one, or none if none ran when that installation began.
-        start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
-    }
-    Ok(())
-}
-
-/// Runs from the copy, after the service and the installed program are gone for good (`PK-19`).
-fn finish_removal(user_sid: &str, version: Version) -> Result<(), Stopped> {
-    let exe = std::env::current_exe().map_err(|_| Refusal::RemovalIncomplete)?;
-    // Before anything is erased: the recovery service would find an agent without its memory (PK-27).
-    let cleared = exe
-        .parent()
-        .and_then(Path::parent)
-        .map_or(Ok(()), |program| clear_update(&program.join(PROGRAM_FILE), Some(DEFAULT_SERVICE_NAME)));
-    let erased = erase_state(user_sid, version);
-    // Windows updates this PC by itself again (`WU-162`). What cannot be taken back now, its scheduled task does later.
-    let _ = super::hold::release_for_good();
-    // Windows Installer leaves files that were held open once. They may be free by now. Not this program: it runs. What is
-    // held open longer goes at the next restart, and msiexec says so (PK-21).
-    if let Some(program) = exe.parent().and_then(Path::parent)
-        && verify_path_custody(program, AclPolicy::ProgramBinary, true).is_ok()
-    {
-        let _ = Patience::new().repeat(Stuck::in_use, || clear_folder(program, &[REMOVAL_DIR]));
-    }
-    match erased? {
-        Some(Told::Yes) => {
-            log_event(EVENTLOG_INFORMATION_TYPE, EVENT_REMOVED, "The agent was removed and the server knows.");
+    match kept_outcome {
+        KeptRestore::Restored => {
+            // Windows has started the other one, or none if none ran when that installation began.
+            start_and_watch(DEFAULT_SERVICE_NAME).map_err(|_| Refusal::NotStarting)?;
+            Ok(())
         }
-        Some(Told::NeverEnrolled) => log_event(
-            EVENTLOG_INFORMATION_TYPE,
-            EVENT_REMOVED,
-            "The agent was removed. It had not enrolled, so there was no server to tell.",
-        ),
-        Some(Told::No) => log_event(
-            EVENTLOG_WARNING_TYPE,
-            EVENT_REMOVED_OFFLINE,
-            "The agent was removed. The server did not confirm it and shows this PC as offline.",
-        ),
-        None => {}
+        KeptRestore::None | KeptRestore::Identical => Ok(()),
+        // Never start the wrong program when restoring `.kept` failed; fail while keeping `.kept` (and `.undone`) safe.
+        KeptRestore::Unresolved { .. } => Err(Refusal::Service.into()),
     }
-    cleared.map_err(|stuck| Stopped::by(Refusal::RemovalIncomplete, stuck))
 }
 
-/// Whether the server knows that an agent was removed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Told {
-    Yes,
-    No,
-    /// It never knew this PC.
-    NeverEnrolled,
-}
+/// Runs from the copy, after the service and the installed program are gone for good (`PK-19`, `PK-21`, `PK-27`).
+fn finish_removal(user_sid: &str, version: Version) -> Result<(), Stopped> {
+    // 1. Release any Windows Update hold FIRST, before any key erasure or PK-27 delay (`WU-162`, `Q-263`).
+    //    Bounded to 30 s and preserves the `WU-163` fallback on value-delete failure.
+    let _ = super::hold::release_for_good();
 
-/// Reports the removal and erases the state folder. Says whether the server knows, or `None` if there is no state folder.
-fn erase_state(user_sid: &str, version: Version) -> Result<Option<Told>, Stopped> {
+    let exe = std::env::current_exe().map_err(|_| Refusal::RemovalIncomplete)?;
+    let program_dir = exe.parent().and_then(Path::parent);
+    let default_root = Path::new(DEFAULT_STATE_DIR);
+
+    // 2. Open the PK-9 verified state folder.
     let storage = match existing_state() {
         Ok(Some(storage)) => storage,
-        Ok(None) => return Ok(None),
-        // Nothing is deleted as `LocalSystem` in a folder that somebody else can change.
-        Err(_) => return Err(Refusal::RemovalIncomplete.into()),
-    };
-    let root = storage.root().to_path_buf();
-    let mut told = Told::Yes;
-    // The mark is there already when the server asked for the removal: it knows.
-    if storage.read_file(REMOVAL_MARK, 0).is_err() {
-        // Without it, as on a full disk, only a removal that is cut off is worse. The keys and the identity still go.
-        let _ = msi_setup::write(&storage, REMOVAL_MARK, b"", &OsRandom);
-        // An identity that cannot be read cannot report. It is erased all the same.
-        if read_identity_state(&storage).map_or(true, |identity| identity.device_id().is_some()) {
-            let report = report_local_uninstall_as_system(
-                &root,
-                UninstallMechanism::Msi,
-                windows_actor_from_sid(user_sid),
-                DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS,
-                version,
-            );
-            told = if report.is_ok_and(|status| status.confirmed_at_ms.is_some()) { Told::Yes } else { Told::No };
-        } else {
-            told = Told::NeverEnrolled;
+        Ok(None) => {
+            // Verified state folder is already absent: confirm PK-27 + update cleanup, and only if both succeed
+            // clear any leftover HKLM fallback removal marker and `HKLM\SOFTWARE\OwnRMM Folders` entry (`PK-19`, `Q-266`).
+            let cleared = program_dir
+                .map_or(Ok(()), |program| clear_update(&program.join(PROGRAM_FILE), Some(DEFAULT_SERVICE_NAME)));
+            clean_program_dir_non_removal(program_dir);
+            if let Err(err) = cleared {
+                return Err(Stopped::by(Refusal::RemovalIncomplete, err.stuck()));
+            }
+            let fallback_cleared = removal_mark::clear_fallback_mark(default_root);
+            own_folder::forget(default_root);
+            return fallback_cleared.map_err(|stuck| Stopped::by(Refusal::RemovalIncomplete, stuck));
         }
+        // Untrusted state folder (`PK-9`): never delete inside it; still attempt update cleanup and report incomplete.
+        Err(_) => {
+            let _ = program_dir
+                .map_or(Ok(()), |program| clear_update(&program.join(PROGRAM_FILE), Some(DEFAULT_SERVICE_NAME)));
+            clean_program_dir_non_removal(program_dir);
+            return Err(Refusal::RemovalIncomplete.into());
+        }
+    };
+
+    let root = storage.root().to_path_buf();
+
+    // 3. Check/write removal markers (disk first, HKLM fallback on disk failure, `Q-266`) and attempt local `msi`
+    //    report (`Q-259`, `PR-185.7`, `F589`). Neither marker confirms anything on the server.
+    let disk_mark_exists = matches!(storage.read_file(REMOVAL_MARK, 0), Ok(_) | Err(StorageError::TooLarge));
+    let has_disk_mark =
+        if disk_mark_exists { true } else { msi_setup::write(&storage, REMOVAL_MARK, b"", &OsRandom).is_ok() };
+    if !has_disk_mark {
+        let _ = removal_mark::write_fallback_mark(&root);
     }
-    // A scanner that has a file open, or an agent whose process is just ending, only makes this slower (PK-21).
+
+    let told = match read_identity_state_strict(&storage) {
+        Ok(Some(identity)) if identity.device_id().is_some() => {
+            // Retry `msi` report whenever an active device key still remains (including a retry after PK-27-delayed
+            // local removal); skip reporting without claiming confirmation when keys were already erased by console
+            // removal (`PK-22`).
+            let has_active_key = WindowsDpapiKeyCustody::for_reading(root.join("keys")).has_seed(KeySlot::Active);
+            if has_active_key {
+                let report = report_local_uninstall_as_system(
+                    &root,
+                    UninstallMechanism::Msi,
+                    windows_actor_from_sid(user_sid),
+                    DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS,
+                    version,
+                );
+                if report.is_ok_and(|status| status.confirmed_at_ms.is_some()) {
+                    Told::Confirmed
+                } else {
+                    Told::Unconfirmed
+                }
+            } else {
+                Told::Unknown
+            }
+        }
+        Ok(None | Some(_)) => Told::NeverEnrolled,
+        // Corrupt or oversized `identity.cache` is never classified as `NeverEnrolled` (`F589`).
+        Err(_) => Told::Unknown,
+    };
+
+    // 4. Confirm both PK-27 recovery stop and deregistration before erasing any keys, identity, or state (`Q-261`).
+    let cleared =
+        program_dir.map_or(Ok(()), |program| clear_update(&program.join(PROGRAM_FILE), Some(DEFAULT_SERVICE_NAME)));
+    if let Err(ClearUpdateError::RecoveryUnconfirmed(stuck)) = cleared {
+        // Delay erasure (`Q-261`): keep DPAPI keys, identity, state folder, and removal markers intact and protected.
+        let _ = own_folder::verify(&root);
+        clean_program_dir_non_removal(program_dir);
+        return Err(Stopped::by(Refusal::RemovalIncomplete, stuck));
+    }
+
+    // 5. Both PK-27 conditions hold (`Ok(())` or `LeftoversRemain`): ordinary key and state erasure proceeds
+    //    immediately (`PK-27`, `PK-28`).
+    erase_dpapi_custody(&root);
     let patience = Patience::new();
     let in_use = |err: &StorageError| *err == StorageError::InterruptedReplace;
-    if let Ok(keys) = WindowsDpapiKeyCustody::for_service(root.join("keys")) {
-        // One that cannot be overwritten is deleted below like everything else.
-        let _ = patience.repeat(in_use, || keys.erase_seed(KeySlot::Active));
-        let _ = patience.repeat(in_use, || keys.erase_seed(KeySlot::Pending));
-        let _ = patience.repeat(in_use, || keys.erase_policy_record());
-    }
-    // By name, so that something else that cannot be deleted does not end the wait for these two.
     let _ = own_folder::inside(&root, || {
         for name in [IDENTITY_CACHE_PATH, ENROLL_TOKEN_FILE_NAME] {
             let _ = patience.repeat(in_use, || storage.remove_file(name));
         }
     });
-    erase_folder(&root).map_err(|stuck| Stopped::by(Refusal::RemovalIncomplete, stuck))?;
-    Ok(Some(told))
+    let folder_erased = erase_folder(&root);
+    clean_program_dir_non_removal(program_dir);
+
+    // Clear any HKLM fallback removal marker ONLY after clean state and update erasure complete (`PK-21`, `Q-266`).
+    let fallback_cleared =
+        if folder_erased.is_ok() && cleared.is_ok() { removal_mark::clear_fallback_mark(&root) } else { Ok(()) };
+
+    // Incomplete cleanup logs ONLY Warning event 131, never clean-removal event 102 or offline-removal event 103
+    // (`PK-21`, `Q-261`, `Q-266`).
+    if let Err(stuck) = folder_erased {
+        return Err(Stopped::by(Refusal::RemovalIncomplete, stuck));
+    }
+    if let Err(stuck) = fallback_cleared {
+        return Err(Stopped::by(Refusal::RemovalIncomplete, stuck));
+    }
+    if let Err(ClearUpdateError::LeftoversRemain(stuck)) = cleared {
+        return Err(Stopped::by(Refusal::RemovalIncomplete, stuck));
+    }
+
+    match told {
+        Told::Confirmed => {
+            log_event(EVENTLOG_INFORMATION_TYPE, EVENT_REMOVED, "The agent was removed and the server confirmed it.");
+        }
+        Told::NeverEnrolled => log_event(
+            EVENTLOG_INFORMATION_TYPE,
+            EVENT_REMOVED,
+            "The agent was removed. It had not enrolled, so there was no server to tell.",
+        ),
+        Told::Unconfirmed | Told::Unknown => log_event(
+            EVENTLOG_WARNING_TYPE,
+            EVENT_REMOVED_OFFLINE,
+            "The agent was removed, but confirmation from the server was not received. Check the console to see whether \
+             the server recorded the removal.",
+        ),
+    }
+    Ok(())
+}
+
+/// Clears non-`removal` files left in `C:\Program Files\OwnRMM` when the folder passes custody checks (`PK-21`).
+fn clean_program_dir_non_removal(program_dir: Option<&Path>) {
+    if let Some(program) = program_dir
+        && verify_path_custody(program, AclPolicy::ProgramBinary, true).is_ok()
+    {
+        let _ = Patience::new().repeat(Stuck::in_use, || clear_folder(program, &[REMOVAL_DIR]));
+    }
+}
+
+/// What local removal knows about the server's record (`PR-185.7`, `F589`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// Server receipt was received confirming removal.
+    Confirmed,
+    /// Local report was attempted but no confirming receipt arrived; server state is uncertain.
+    Unconfirmed,
+    /// `identity.cache` was genuinely absent or unenrolled/pending.
+    NeverEnrolled,
+    /// Identity was damaged/unreadable or keys were already cleared before this run; server state is unknown.
+    Unknown,
 }
 
 /// Deletes the state folder and everything in it. The mark goes last: while it is there, nobody takes what is left for a
@@ -946,7 +1117,7 @@ pub(super) fn finish_console_removal(root: &Path, exe: &Path) -> Result<(), Stop
     own_folder::verify(root).map_err(|_| Refusal::RemovalIncomplete)?;
     let mark = hold(&root.join(REMOVAL_MARK)).map_err(incomplete)?;
     // The console's removal has waited until an update was over (UP-19). Its files may still be there.
-    clear_update(exe, None).map_err(incomplete)?;
+    clear_update(exe, None).map_err(|err| incomplete(err.stuck()))?;
     // If it does not all go, the mark stays: whoever comes next knows that this identity is finished.
     Patience::new()
         .repeat(Stuck::in_use, || clear_state(root, &[REMOVAL_MARK, PROOF_FILE_NAME]))
@@ -955,6 +1126,8 @@ pub(super) fn finish_console_removal(root: &Path, exe: &Path) -> Result<(), Stop
     set_aside(exe, &exe.with_extension(REMOVED_EXTENSION)).map_err(incomplete)?;
     delete_by_handle(&mark).map_err(incomplete)?;
     drop(mark);
+    // Clear any HKLM fallback removal marker ONLY after clean state erasure completes (`PK-22`, `Q-266`).
+    removal_mark::clear_fallback_mark(root).map_err(incomplete)?;
     // An installation that has begun by now has put something into the folder. Then it stays, and stays ours. The mark is
     // still there for a moment if a scanner has it open.
     let _ = Patience::new().repeat(Stuck::in_use, || match own_folder::delete(root) {

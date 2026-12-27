@@ -208,11 +208,32 @@ pub fn lowest_for_package(state: &dyn Storage, place: Option<&dyn Place>) -> Res
     }
 }
 
-/// Clears an update away with everything it has left, open or not (`PK-27`). Answers whether nothing is left but an entry that
-/// is marked for deletion.
-pub fn abolish(place: &mut dyn Place) -> bool {
-    let is_removed = place.registration() == Registration::Nothing || (place.end_recovery() && place.deregister());
-    delete_leftovers(place.updates()) && is_removed
+/// What [`abolish`] found when clearing an update away during removal (`PK-27`, `PK-28`, `Q-261`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbolishOutcome {
+    /// Recovery stop and deregistration are confirmed (or nothing was registered), and all update files are gone.
+    Cleared,
+    /// Recovery stop and deregistration are confirmed (or nothing was registered), so ordinary key/state erasure
+    /// proceeds, but one or more leftover files in the update folder could not be deleted (`PK-27`, `PK-28`).
+    LeftoversRemain,
+    /// Either recovery stop or deregistration could not be confirmed (`PK-27`); no update files were deleted and
+    /// identity/key erasure must be delayed (`Q-261`).
+    RecoveryUnconfirmed,
+}
+
+/// Clears an update away with everything it has left, open or not (`PK-27`).
+///
+/// Confirms recovery has stopped before deregistering, and confirms deregistration (gone or marked for deletion)
+/// before deleting any update files.
+pub fn abolish(place: &mut dyn Place) -> AbolishOutcome {
+    if place.registration() != Registration::Nothing {
+        // Confirm stop first; never deregister while recovery may still be running, and never delete update files
+        // while either PK-27 confirmation is missing.
+        if !place.end_recovery() || !place.deregister() {
+            return AbolishOutcome::RecoveryUnconfirmed;
+        }
+    }
+    if delete_leftovers(place.updates()) { AbolishOutcome::Cleared } else { AbolishOutcome::LeftoversRemain }
 }
 
 /// Deletes the files of an update. Answers whether none is left.

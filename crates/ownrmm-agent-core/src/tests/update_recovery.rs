@@ -17,7 +17,7 @@ use crate::clock::RandomSource;
 use crate::os::{Storage, StorageError, TempWriteHandle};
 use crate::sim::{SimulatedRandom, SimulatedStorage};
 use crate::update::handover::{
-    Beside, Predecessor, abolish, beside, clean_up, hand_over, lowest_for_package, phase_of, tend,
+    AbolishOutcome, Beside, Predecessor, abolish, beside, clean_up, hand_over, lowest_for_package, phase_of, tend,
 };
 use crate::update::recovery::{AgentService, Doing, End, File, Hashed, Notice, Place, Registration, run};
 use crate::update::transaction::{
@@ -123,6 +123,9 @@ struct World {
     asked_to_start: usize,
     registered: Option<Order>,
     registration_stays: bool,
+    end_recovery_fails: bool,
+    deregister_calls: usize,
+    busy_update_files: Vec<String>,
     /// Windows does not allow the program of the recovery service to start.
     copy_is_banned: bool,
     recovery_enabled: bool,
@@ -225,6 +228,9 @@ impl Storage for Folder {
     }
     fn remove_file(&self, path: &str) -> Result<(), StorageError> {
         step(&self.world);
+        if self.world.lock().expect("the world").busy_update_files.iter().any(|busy| busy == path) {
+            return Err(StorageError::InterruptedReplace);
+        }
         self.files.remove_file(path)
     }
     fn remove_dir(&self, dir: &str) -> Result<(), StorageError> {
@@ -314,6 +320,9 @@ impl Pc {
             asked_to_start: 0,
             registered: None,
             registration_stays: false,
+            end_recovery_fails: false,
+            deregister_calls: 0,
+            busy_update_files: Vec::new(),
             copy_is_banned: false,
             recovery_enabled: false,
             installer_until_ms: 0,
@@ -772,12 +781,18 @@ impl Place for Pc {
     }
     fn end_recovery(&mut self) -> bool {
         step(&self.world);
-        self.change(|world| world.recovery_enabled = false);
-        true
+        self.change(|world| {
+            if world.end_recovery_fails {
+                return false;
+            }
+            world.recovery_enabled = false;
+            true
+        })
     }
     fn deregister(&mut self) -> bool {
         step(&self.world);
         self.change(|world| {
+            world.deregister_calls += 1;
             if world.registration_stays {
                 return world.registered.is_none();
             }
@@ -1319,11 +1334,12 @@ fn pk_27_a_removal_clears_an_open_update_away() {
         pc.hand_over().expect("handed over");
         until(&mut pc, state);
         pc.change(|world| (world.agent_is_there, world.running) = (false, None));
-        assert!(abolish(&mut pc), "{state:?}");
+        assert_eq!(abolish(&mut pc), AbolishOutcome::Cleared, "{state:?}");
         assert_eq!(pc.updates.files.all_paths(), Vec::<String>::new());
         assert_eq!(pc.change(|world| world.registered.clone()), None);
     }
-    // Somebody has a handle to the recovery service. Its entry stays, and the next installation finds no update.
+    // Somebody has a handle to the recovery service. Its entry stays marked for deletion, and the next installation
+    // finds no update.
     let mut pc = Pc::new(Candidate::NeverConnects);
     pc.hand_over().expect("handed over");
     until(&mut pc, TransactionState::Probation);
@@ -1331,12 +1347,98 @@ fn pk_27_a_removal_clears_an_open_update_away() {
         (world.agent_is_there, world.running) = (false, None);
         world.entry_held_until_ms = u64::MAX;
     });
-    assert!(abolish(&mut pc));
+    assert_eq!(abolish(&mut pc), AbolishOutcome::Cleared);
     assert!(pc.change(|world| world.registered.is_some()));
+    assert_eq!(pc.updates.files.all_paths(), Vec::<String>::new());
     pc.state.files.remove_file(UPDATE_RECORD_PATH).expect("removed");
     pc.change(|world| (world.second, world.own, world.candidate) = (None, None, None));
     assert_eq!(beside(&pc), None);
     assert_eq!(lowest_for_package(&pc.state.files, Some(&pc)), Ok(None));
+}
+
+#[test]
+fn f585_pk_27_abolish_requires_stop_then_deregister_and_separates_busy_leftovers() {
+    // Case 1: end_recovery() returns false -> RecoveryUnconfirmed, deregister() is NOT called, all update files stay.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    let before = pc.updates.files.all_paths();
+    assert!(!before.is_empty());
+    pc.change(|world| {
+        world.end_recovery_fails = true;
+        world.deregister_calls = 0;
+    });
+    assert_eq!(abolish(&mut pc), AbolishOutcome::RecoveryUnconfirmed);
+    assert_eq!(pc.change(|world| world.deregister_calls), 0, "must not deregister while recovery may still run");
+    assert_eq!(pc.updates.files.all_paths(), before, "must preserve update files when stop is unconfirmed");
+
+    // Case 2: end_recovery() returns true, deregister() returns false -> RecoveryUnconfirmed, all update files stay.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    let before = pc.updates.files.all_paths();
+    pc.change(|world| {
+        world.registration_stays = true;
+        world.deregister_calls = 0;
+    });
+    assert_eq!(abolish(&mut pc), AbolishOutcome::RecoveryUnconfirmed);
+    assert_eq!(pc.change(|world| world.deregister_calls), 1);
+    assert_eq!(pc.updates.files.all_paths(), before, "must preserve update files when deregister is unconfirmed");
+
+    // Case 3: both confirmations succeed with held marked-for-deletion entry -> Cleared and files deleted.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        (world.agent_is_there, world.running) = (false, None);
+        world.entry_held_until_ms = u64::MAX;
+    });
+    assert_eq!(abolish(&mut pc), AbolishOutcome::Cleared);
+    assert!(pc.change(|world| world.is_marked && world.registered.is_some()));
+    assert_eq!(pc.updates.files.all_paths(), Vec::<String>::new());
+
+    // Case 4: prerequisites confirmed, but one leftover file is busy -> LeftoversRemain (distinct from
+    // RecoveryUnconfirmed so ordinary key/state erasure proceeds under PK-27/PK-28), non-busy files still deleted.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        (world.agent_is_there, world.running) = (false, None);
+        world.busy_update_files = vec![TRANSACTION_FILE.to_owned()];
+    });
+    assert_eq!(abolish(&mut pc), AbolishOutcome::LeftoversRemain);
+    assert_eq!(pc.change(|world| world.registered.clone()), None);
+    assert_eq!(pc.updates.files.all_paths(), vec![TRANSACTION_FILE.to_owned()]);
+}
+
+#[test]
+fn up_3_reenrollment_keeps_update_trust_cache_while_fresh_install_after_removal_clears_it() {
+    use crate::sim::SimulatedDriver;
+    use crate::update::UpdateEngine;
+
+    let driver = SimulatedDriver::new(11);
+    let mut record = UpdateRecord::default();
+    let proven = Version::new(2, 0, 0);
+    let barred = Version::new(2, 1, 0);
+    record.prove(proven);
+    record.bar(barred);
+    record.retire(&["0123456789abcdef".to_owned()]).expect("retire");
+    record.end(&id(), barred, Outcome::RolledBack(RollbackReason::Exited));
+    write_record(&driver.storage, driver.rng.as_ref(), &record).expect("write record");
+
+    // Re-enrollment without removal (`on_new_identity`): keeps proven version, bar, and retired keys; clears only last_outcome.
+    let mut engine = UpdateEngine::open(&driver);
+    engine.on_new_identity(&driver);
+    let after_reenroll = read_record(&driver.storage).expect("read").expect("record kept");
+    assert_eq!(after_reenroll.proven(), Some(proven));
+    assert_eq!(after_reenroll.barred(), Some(barred));
+    assert_eq!(after_reenroll.retired_keys(), ["0123456789abcdef"]);
+    assert_eq!(after_reenroll.last_outcome(), None);
+
+    // Contrast: fresh install after removal removes `update-trust.cache`, imposing no prior proven/bar/retired constraint.
+    driver.storage.remove_file(UPDATE_RECORD_PATH).expect("wipe record");
+    assert_eq!(read_record(&driver.storage), Ok(None));
+    assert_eq!(lowest_for_package(&driver.storage, None), Ok(None));
 }
 
 /// A package of ours begins while the service is in this state. It stops the agent, writes its program after `writes_ms`, and

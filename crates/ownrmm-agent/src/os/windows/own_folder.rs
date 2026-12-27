@@ -242,6 +242,12 @@ pub fn forget(root: &Path) {
         // SAFETY: the name is NUL-terminated, and the key is ours and empty.
         unsafe { RegDeleteTreeW(HKEY_LOCAL_MACHINE, key.as_ptr()) };
     }
+    if let Ok(Some(software)) = super::registry::open_hklm_readonly("SOFTWARE") {
+        // SAFETY: `software` is a valid opened `HKEY`.
+        unsafe {
+            let _ = RegFlushKey(software.raw());
+        }
+    }
 }
 
 /// Makes the folder under a name that nobody can guess, with its proof, moves it into its place, which fails if somebody

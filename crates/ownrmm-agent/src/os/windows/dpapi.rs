@@ -126,6 +126,12 @@ impl WindowsDpapiKeyCustody {
         }
     }
 
+    /// Returns whether a custody-verified DPAPI seed blob is currently present for `slot` without decrypting it.
+    #[must_use]
+    pub fn has_seed(&self, slot: KeySlot) -> bool {
+        matches!(self.read_protected_file(&self.slot_path(slot), MAX_DPAPI_BLOB_BYTES), Ok(Some(_)))
+    }
+
     /// Test-only constructor scoped to the current elevated user on CI Windows runners (where `cargo test`
     /// runs as an Administrator user rather than `LocalSystem`). Exercises the exact same `CryptProtectData`,
     /// `CryptUnprotectData`, atomic replace, reparse-point checks, and protected DACL checks.

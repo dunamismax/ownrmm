@@ -182,8 +182,16 @@ pub fn install_service(opts: &InstallOptions) -> Result<ServiceConfigInfo, Strin
         ensure_protected_dir(&opts.state_dir, SDDL_STATE_DIR, AclPolicy::ProtectedState, false)
     }
     .map_err(|e| format!("failed to secure state directory: {e}"))?;
-    // The clean-up of a console's removal deletes what is in the folder while the mark is there (`PK-22`).
-    if opts.state_dir.join(crate::os::msi_setup::REMOVAL_MARK).symlink_metadata().is_ok() {
+    // Refuse while either `removal.pending` or the HKLM fallback removal marker exists, failing closed if either
+    // check cannot be read (`PK-13`, `PK-22`, `Q-266`).
+    let disk_marked = match std::fs::symlink_metadata(opts.state_dir.join(crate::os::msi_setup::REMOVAL_MARK)) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(format!("failed to check unfinished removal mark on disk: {err}")),
+    };
+    let hklm_marked = super::removal_mark::has_fallback_mark(&opts.state_dir)
+        .map_err(|err| format!("failed to check HKLM fallback removal marker: {err:?}"))?;
+    if disk_marked || hklm_marked {
         return Err(
             "an earlier agent is still being removed from this PC. Wait a minute and try again. If it stays like \
                     this, install the agent's package (msiexec /i), which clears what is left."
@@ -959,6 +967,13 @@ fn run_service_body(
     // 2. Open custody-verified protected storage, logs dir, and SYSTEM-only DPAPI key custody (`TM-39`, `D-11`).
     let storage = WindowsStorage::for_service(cfg.state_dir.clone())
         .inspect_err(|_| super::msi::log_refusal(crate::os::msi_setup::Refusal::FolderNotProtected))?;
+    // `Q-261`, `Q-266`, `PK-13`: refuse to start or activate any stored identity if either `removal.pending` or the
+    // HKLM fallback removal marker is present, failing closed if either check cannot be read.
+    let fallback_mark = super::removal_mark::WindowsFallbackMark::new(&cfg.state_dir);
+    if !matches!(crate::os::msi_setup::has_unfinished_removal(&storage, &fallback_mark), Ok(false)) {
+        super::msi::log_refusal(crate::os::msi_setup::Refusal::RemovalIncomplete);
+        return Err(CustodyError::PermissionDenied);
+    }
     ensure_own_protected_dir(&cfg.state_dir.join("logs"), SDDL_STATE_DIR, AclPolicy::ProtectedState)?;
     let keys = WindowsDpapiKeyCustody::for_service(cfg.state_dir.join("keys"))?;
 
