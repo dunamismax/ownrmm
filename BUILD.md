@@ -10,7 +10,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases remain open for 1.0 (`P2.6c`, Q-250). Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), the output retention check on reads (`P1.4b`, Q-249), verification of service paths in inventory (`P1.6d`, Q-251), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250) and the HTTPS port and DNS timeout defaults for alert delivery (`P2.6d`, Q-111) still need correction before 1.0. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), the output retention check on reads (`P1.4b`, Q-249), verification of service paths in inventory (`P1.6d`, Q-251), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
 | **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180, Q-248). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`). The handle count check remains open (Q-205). Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for the backup secrecy check (Q-247) and `P3.3`, which waits for `P3.2`. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
 | **Background run** | Both Rust jobs passed the restart notice tests on `7ec71aa` (51997079387). The Windows test of a killed agent (`RT-36`) failed on `669fc4c` and passed on `ed195bb`, which does not explain the failure. The revised test passed on `179de6d` (52002560367). The Linux Rust job on `ed195bb` (160773888009) timed out in the withdrawal code test (`MT-211`), which passed in the Linux Rust job after the correction on `769f71c` (52004890841). |
@@ -137,7 +137,7 @@ When a new design or operational question comes up, add a row with a sensible de
 
 The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each settled answer is a decision: change one only with the owner's explicit approval. Only questions that are still open remain below.
 
-`Q-176` and `Q-177` have defaults in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-252`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207`, `Q-218` to `Q-220`, `Q-223` and `Q-238` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
+`Q-176` and `Q-177` have defaults in use ([decisions.md](docs/decisions.md)). A new one takes the next free number (`Q-253`; `Q-178`, `Q-179`, `Q-181`, `Q-187` to `Q-189`, `Q-195`, `Q-196`, `Q-200`, `Q-206`, `Q-207`, `Q-218` to `Q-220`, `Q-223` and `Q-238` are open, and `Q-145`, `Q-151` to `Q-153`, `Q-164` to `Q-168` and `Q-171` to `Q-174` were never used).
 
 | ID | Question | Answer | Needed by |
 | --- | --- | --- | --- |
@@ -164,6 +164,7 @@ The settled `Q-n` decisions are in [docs/decisions.md](docs/decisions.md). Each 
 - [ ] **Phase 1 · The core slice.** The server and its security baseline (`P1.1`, done), operators, sessions, roles and step-up with a password and TOTP (`P1.2a`, done), passkeys and managing operators (`P1.2b`), enrollment and the agent channel (`P1.3`, done), jobs and script runs (`P1.4`, done), the agent core (`P1.5`, done), the Windows agent (`P1.6`), the console (`P1.8`, done), the first deploy (`P1.9`), the lab walkthrough (`P1.10`) and the fixes the owner scheduled on 2026-12-22 (`P1.11` to `P1.15`, done). **`P1.9` meets the first usable milestone.**
 - [x] **Phase 2 · Defender and alerting.** The policy engine (`P2.1`), Defender on Windows 10 and 11 (`P2.2`), third-party antivirus and the Defender handover (`P2.3`), offline enforcement (`P2.4`), the compliance matrix (`P2.5`), metrics, monitors and alerts (`P2.6`), and schedules and triggered remediations (`P2.7`). Closed on 2026-12-22; its completed steps are in `docs/build-history.md`.
   - Remaining for 1.0 (`P2.6c`, Q-250): A watched service must raise an alert after two consecutive fresh observations that it has stopped and clear it after two consecutive fresh observations that it is running again, even if the services section is unchanged on the second day (AL-6, AL-11, Q-109). A retry or a stale, ambiguous, incomplete or offline-buffered report cannot count as a new day (AL-4, AL-8, IN-10, Q-50).
+  - Remaining for 1.0 (`P2.6d`, `P2.6e`, Q-111): Correct the alerting rules and server defaults. Verify that both test sends and background deliveries allow only HTTPS port `443` by default and limit DNS lookups to `3 s`. Preserve SMTP on `465` with implicit TLS and `587` with mandatory STARTTLS. Every address must pass validation before connecting. Reject answers with more than 64 addresses in full (AL-24, AL-25, Q-252).
 - [ ] **Phase 3 · Windows Update.** The Windows Update Agent driver (`P3.1`, done), rings, approvals, windows and reboots (`P3.2`), and patch compliance with exports (`P3.3`).
 - [ ] **Phase 4 · Containment, signed distribution and support.** The installer (`P4.4`), signed self-update (`P4.5`), signed scripts (`P4.6`), the protection floor (`P4.7`), the interactive shell (`P4.3`), the RustDesk bridge (`P4.1`) and backup monitors (`P4.2`).
 - [ ] **Phase 5 · The public kit.** The license texts with every program (`P5.6`), the Docker Compose kit (`P5.3`) and the documentation site (`P5.5`). It is built while the owner's own PCs run beside Datto RMM (Q-137).
@@ -626,6 +627,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Track S · Keep the limit of 64 addresses per DNS answer for alert delivery (`P2.6d`, Q-252).**
+
+- Corrected both references in the security manual. The client checks every address before connecting and rejects oversized answers in full.
+- Evidence: At `f328743`, the manual said 16 in both places. AL-25 and `OutboundBounds::default` set the limit at 64. The shared client also allows HTTPS port `8443` by default and gives DNS `5 s`.
+- Remaining: Enforce and verify Q-111’s defaults of HTTPS port `443` only and `3 s` for DNS. No code change or deployment. Feature work remains paused.
+
 **2026-12-26 · Tracks A and P · Omit ambiguous service paths from inventory (`P1.6d`, IN-12, Q-251).**
 
 - Both sources of service inventory keep the service and its other fields. The separate RustDesk program lookup keeps its existing behavior.
@@ -639,9 +646,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Omit ambiguous executable paths and keep the rest of the service record. The existing test requires a full path where the collector cannot reliably distinguish arguments.
 - Evidence: Local tests showed expired output still readable before cleanup and missed both service alert transitions on an unchanged second day. At `0f47512` the parser returned an argument as part of a path in a synthetic test that did not check transmission.
 - Remaining: Repair and verify all three issues before 1.0. No implementation or deployment here. Feature work remains paused.
-
-**2026-12-26 · Track A · Give the inventory delivery check its own directory (`P1.6f`, PR-133).**
-
-- The first run uses a dedicated default. The check keeps its protected files. For another run, supply a fresh `--state-dir`.
-- Evidence: At `4f4a606`, both forms without a directory selected the service default. All six portable tests now pass, including simulated collisions, a failed run and a new run elsewhere. Windows cross-compilation checks passed.
-- Remaining: Confirm directory creation, refusal and preserved permissions on Windows CI and in the Windows 10, Windows 11 and Server 2019 or later labs. The existing native test uses a separate setup. Feature work remains paused.

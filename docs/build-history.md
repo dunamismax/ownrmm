@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.6f`)
+
+**2026-12-26 · Track A · Give the inventory delivery check its own directory (`P1.6f`, PR-133).**
+
+- The first run uses a dedicated default. The check keeps its protected files. For another run, supply a fresh `--state-dir`.
+- Evidence: At `4f4a606`, both forms without a directory selected the service default. All six portable tests now pass, including simulated collisions, a failed run and a new run elsewhere. Windows cross-compilation checks passed.
+- Remaining: Confirm directory creation, refusal and preserved permissions on Windows CI and in the Windows 10, Windows 11 and Server 2019 or later labs. The existing native test uses a separate setup. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P2.6c`, `P3.2b2`)
 
 **2026-12-26 · Track S · Honor Defender alert settings alongside Windows Update (`P2.6c`, `P3.2b2`).**
