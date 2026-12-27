@@ -22,10 +22,10 @@ use ownrmm_proto::policy::{
 
 use super::patch::*;
 use super::patch_work::*;
-use crate::clock::{MonotonicClock, ServerTimeEstimator, WallClock};
+use crate::clock::{MonotonicClock, RandomSource, ServerTimeEstimator, WallClock};
 use crate::os::{AgentDriver, LogEvent, StorageError};
 use crate::patch::*;
-use crate::sim::{FaultRule, SimulatedZone, WriteFault};
+use crate::sim::{FaultRule, SimulatedRandom, SimulatedZone, WriteFault};
 use crate::store::{open_record, seal_record};
 
 const DAY: u64 = 24 * HOUR;
@@ -742,6 +742,127 @@ fn wu_18_the_time_between_scans_is_the_policys_and_a_change_does_not_make_all_sc
     // Without a policy it is the agent's own time again.
     pc.policy = None;
     assert_eq!(scans_in(&mut pc, 12 * HOUR), 1);
+}
+
+#[test]
+fn wu_18_interval_change_applies_spread_only_when_already_overdue() {
+    let hours = |hours| WindowsUpdatePolicyDocument {
+        scan_interval_hours: Some(ScalarOverride::unlocked(hours)),
+        ..enforcing_document()
+    };
+    let start_initial_scan = |pc: &mut Pc| -> u64 {
+        let mut last = None;
+        for _ in 0..40 {
+            pc.tick();
+            if pc.site.scans() == 1 && last.is_none() {
+                last = Some(pc.site.driver.clock.now_ms());
+            }
+            if let Some(started) = last
+                && pc.site.engine.report().is_some_and(|r| r.attempt.is_some())
+            {
+                return started;
+            }
+            pc.site.driver.clock.advance_both_ms(250);
+        }
+        panic!("initial scan never finished");
+    };
+    let advance_to = |pc: &mut Pc, target_ms: u64| {
+        let now = pc.site.driver.clock.now_ms();
+        assert!(target_ms >= now, "target {target_ms} behind clock {now}");
+        pc.site.driver.clock.advance_both_ms(target_ms - now);
+        pc.tick();
+    };
+    let four_hours = 4 * HOUR;
+    let tenth = four_hours / 10;
+    let min_4h = four_hours - tenth; // 216 min
+    let max_4h = four_hours + tenth; // 264 min
+
+    // Near-future change: prior scan at `last`, policy switches from 24h to 4h at `last + 255 min`,
+    // with `start_spread_ms = 30 min`. Pick a deterministic seed whose 4h jitter lands in `(255 min, 264 min]`
+    // and whose spread in `0..=30 min` exceeds 9 min (so unconditional `.max(now + spread)` breaches `+10%`).
+    let near_seed = (1_u64..10_000)
+        .find(|&seed| {
+            let jitter = SimulatedRandom::new(seed).uniform_u64(min_4h, max_4h).expect("jitter");
+            let spread = SimulatedRandom::new(seed).uniform_u64(0, 30 * MINUTE).expect("spread");
+            jitter > 255 * MINUTE && spread > 9 * MINUTE
+        })
+        .expect("a deterministic near-future seed");
+    let expected_jitter = SimulatedRandom::new(near_seed).uniform_u64(min_4h, max_4h).expect("jitter");
+    assert!(expected_jitter > 255 * MINUTE && expected_jitter <= max_4h);
+
+    let mut pc = Pc::new(Vec::new());
+    pc.take(hours(24), Vec::new());
+    let last = start_initial_scan(&mut pc);
+    advance_to(&mut pc, last + 255 * MINUTE);
+    let now = pc.site.driver.clock.now_ms();
+    assert_eq!(now, last + 255 * MINUTE);
+    assert_eq!(pc.site.scans(), 1);
+
+    pc.site.driver.rng = Arc::new(SimulatedRandom::new(near_seed));
+    pc.site.timing.start_spread_ms = 30 * MINUTE;
+    pc.take(hours(4), Vec::new());
+    pc.tick();
+    assert_eq!(pc.site.scans(), 1, "future candidate must not fire immediately");
+
+    let expected_due = last + expected_jitter;
+    advance_to(&mut pc, expected_due - 1);
+    assert_eq!(pc.site.scans(), 1, "must not fire before the jittered candidate");
+    advance_to(&mut pc, expected_due);
+    assert_eq!(
+        pc.site.scans(),
+        2,
+        "near-future change must fire at the jittered candidate ({expected_due} <= {}) without adding spread",
+        last + max_4h
+    );
+
+    // Exact equality boundary (`candidate == now`) counts as over already and waits `spread`.
+    let mut pc = Pc::new(Vec::new());
+    pc.take(hours(24), Vec::new());
+    let last = start_initial_scan(&mut pc);
+    advance_to(&mut pc, last + four_hours);
+    let now = pc.site.driver.clock.now_ms();
+    assert_eq!(now, last + four_hours);
+    pc.site.driver.rng.set_fail(true);
+    pc.site.timing.start_spread_ms = 30 * MINUTE;
+    pc.take(hours(4), Vec::new());
+    pc.tick();
+    assert_eq!(pc.site.scans(), 1, "candidate == now must wait spread");
+    advance_to(&mut pc, now + 30 * MINUTE - 1);
+    assert_eq!(pc.site.scans(), 1);
+    advance_to(&mut pc, now + 30 * MINUTE);
+    assert_eq!(pc.site.scans(), 2, "candidate == now fires at now + spread");
+
+    // Strictly overdue change (`now = last + 265 min > last + 264 min`): waits `spread` in `0..=30 min`.
+    let overdue_seed = (1_u64..10_000)
+        .find(|&seed| {
+            let rng = SimulatedRandom::new(seed);
+            let _ = rng.uniform_u64(min_4h, max_4h).expect("jitter");
+            let spread = rng.uniform_u64(0, 30 * MINUTE).expect("spread");
+            spread > 5 * MINUTE
+        })
+        .expect("a deterministic overdue seed");
+    let probe = SimulatedRandom::new(overdue_seed);
+    let _ = probe.uniform_u64(min_4h, max_4h).expect("jitter");
+    let expected_spread = probe.uniform_u64(0, 30 * MINUTE).expect("spread");
+    assert!(expected_spread > 5 * MINUTE && expected_spread <= 30 * MINUTE);
+
+    let mut pc = Pc::new(Vec::new());
+    pc.take(hours(24), Vec::new());
+    let last = start_initial_scan(&mut pc);
+    advance_to(&mut pc, last + 265 * MINUTE);
+    let now = pc.site.driver.clock.now_ms();
+    assert_eq!(now, last + 265 * MINUTE);
+    assert_eq!(pc.site.scans(), 1);
+
+    pc.site.driver.rng = Arc::new(SimulatedRandom::new(overdue_seed));
+    pc.site.timing.start_spread_ms = 30 * MINUTE;
+    pc.take(hours(4), Vec::new());
+    pc.tick();
+    assert_eq!(pc.site.scans(), 1, "overdue change must spread across 0..=30 min");
+    advance_to(&mut pc, now + expected_spread - 1);
+    assert_eq!(pc.site.scans(), 1);
+    advance_to(&mut pc, now + expected_spread);
+    assert_eq!(pc.site.scans(), 2, "overdue change fires at now + spread");
 }
 
 #[test]

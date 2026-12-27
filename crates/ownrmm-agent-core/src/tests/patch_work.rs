@@ -1493,6 +1493,103 @@ fn wu_26_a_thread_that_dies_takes_only_its_own_operation_along() {
     assert_eq!(site.orders().len(), 2);
 }
 
+// WU-18, WU-20, WU-22, WU-41 item 3, WU-141. Keep the simulated order in progress so a later
+// verification scan cannot overwrite the window scan that the test examines.
+fn window_refresh_search(search: RawSearch) -> Site {
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.permission = Some(allow(&[who(1, 1)], None));
+    site.settle();
+    let first = site.report();
+    assert!(snapshot(&first).incomplete.is_empty());
+    assert_eq!(snapshot(&first).last_complete, Some(snapshot(&first).observed));
+    site.run(6 * HOUR);
+    assert!(site.orders().is_empty());
+    let scans = site.scans();
+    site.set(|machine| {
+        machine.search = Some(Ok(search));
+        machine.work_hangs = true;
+    });
+    site.permission = Some(allow(&[who(1, 1)], Some(2 * HOUR)));
+    site.settle();
+    let report = site.report();
+    assert_eq!(site.scans(), scans + 1);
+    assert_eq!(attempt(&report).trigger, ScanTrigger::Window);
+    assert_eq!(attempt(&report).result, ScanResult::Succeeded);
+    assert_eq!(snapshot(&report).observed, attempt(&report).started);
+    assert_ne!(snapshot(&report).observed, snapshot(&first).observed);
+    if !snapshot(&report).incomplete.is_empty() {
+        assert_eq!(snapshot(&report).last_complete, snapshot(&first).last_complete);
+    }
+    site
+}
+
+fn window_refresh(updates: Vec<RawUpdate>) -> Site {
+    window_refresh_search(found(2, &[], updates).expect("a search"))
+}
+
+#[test]
+fn wu_41_a_window_scan_with_an_unreadable_offer_does_not_refresh_the_first_install() {
+    // Missing identity on a second offer (`WU-22`, `WU-37`).
+    let mut site = window_refresh(vec![downloaded(1), RawUpdate::default()]);
+    let report = site.report();
+    assert_eq!(snapshot(&report).incomplete, [IncompleteReason::Unreadable]);
+    assert_eq!(snapshot(&report).updates.len(), 1);
+    assert_eq!(snapshot(&report).updates[0].identity, who(1, 1));
+    assert!(site.orders().is_empty(), "an incomplete search did not renew the old scan");
+    assert_eq!(report.blocked, Some(BlockedReason::RescanRequired));
+
+    // Once a subsequent complete scan arrives in a later slot, installing resumes normally.
+    site.set(|machine| machine.search = Some(found(2, &[], vec![downloaded(1)])));
+    site.permission =
+        Some(PatchPermission::by_hand(policy(), [who(1, 1)].into(), Some(OpenSlot { id: 2, left_ms: 2 * HOUR })));
+    site.settle();
+    assert_eq!(site.orders(), [vec![who(1, 1)]]);
+    assert_eq!(site.kinds(), [OperationKind::Install]);
+}
+
+#[test]
+fn wu_41_a_window_scan_with_unreadable_property_or_missing_items_does_not_refresh_the_first_install() {
+    // Unreadable boolean property on a second offer (`WU-22`, `WU-37`).
+    let unreadable_prop = window_refresh(vec![downloaded(1), RawUpdate { downloaded: None, ..downloaded(2) }]);
+    let report = unreadable_prop.report();
+    assert_eq!(snapshot(&report).incomplete, [IncompleteReason::Unreadable]);
+    assert_eq!(snapshot(&report).updates.len(), 2);
+    assert!(unreadable_prop.orders().is_empty(), "an unreadable property did not renew the old scan");
+    assert_eq!(report.blocked, Some(BlockedReason::RescanRequired));
+
+    // Search-level truncation (returned > updates.len(), beyond local MAX_SEARCH_UPDATES): items are missing locally.
+    let over_search_cap = u32::try_from(MAX_SEARCH_UPDATES + 1).expect("fits");
+    let search_cut = window_refresh_search(RawSearch {
+        code: 2,
+        warnings: Some(Vec::new()),
+        updates: vec![downloaded(1)],
+        returned: over_search_cap,
+    });
+    let report = search_cut.report();
+    assert_eq!(snapshot(&report).incomplete, [IncompleteReason::Cut]);
+    assert_eq!(snapshot(&report).offered, over_search_cap);
+    assert_eq!(snapshot(&report).updates.len(), 1);
+    assert!(search_cut.orders().is_empty(), "a locally truncated search did not renew the old scan");
+    assert_eq!(report.blocked, Some(BlockedReason::RescanRequired));
+}
+
+#[test]
+fn wu_41_a_whole_window_scan_counts_even_when_only_the_report_is_cut() {
+    let full = window_refresh(vec![downloaded(1)]);
+    assert!(snapshot(&full.report()).incomplete.is_empty());
+    assert_eq!(full.orders(), [vec![who(1, 1)]]);
+    assert_eq!(full.kinds(), [OperationKind::Install]);
+
+    let count = u32::try_from(MAX_PATCH_UPDATES + 1).expect("fits the local search");
+    let cut = window_refresh((1..=count).map(downloaded).collect());
+    let report = cut.report();
+    assert_eq!(snapshot(&report).incomplete, [IncompleteReason::Cut]);
+    assert_eq!(snapshot(&report).offered, count);
+    assert_eq!(snapshot(&report).updates.len(), MAX_PATCH_UPDATES);
+    assert_eq!(cut.orders(), [vec![who(1, 1)]]);
+    assert_eq!(cut.kinds(), [OperationKind::Install]);
+}
+
 #[test]
 fn wu_18_a_window_whose_scan_fails_installs_nothing() {
     for (answer, reason) in [

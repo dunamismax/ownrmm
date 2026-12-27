@@ -278,10 +278,14 @@ impl PatchEngine {
             return;
         }
         let (Some(last), Some((due, trigger))) = (self.last_scan_mono_ms, self.next_scan) else { return };
-        // A policy reaches many machines at one moment, and they do not all scan then.
-        let spread = driver.rng().uniform_u64(0, timing.start_spread_ms).unwrap_or(timing.start_spread_ms);
-        self.next_regular_mono_ms =
-            last.saturating_add(with_jitter(driver, interval_ms)).max(now.saturating_add(spread));
+        let candidate = last.saturating_add(with_jitter(driver, interval_ms));
+        self.next_regular_mono_ms = if candidate <= now {
+            // A policy reaches many machines at one moment, and they do not all scan then.
+            let spread = driver.rng().uniform_u64(0, timing.start_spread_ms).unwrap_or(timing.start_spread_ms);
+            now.saturating_add(spread)
+        } else {
+            candidate
+        };
         self.next_scan = Some(match trigger {
             ScanTrigger::Schedule => (self.next_regular_mono_ms, trigger),
             _ => (due.min(self.next_regular_mono_ms), trigger),

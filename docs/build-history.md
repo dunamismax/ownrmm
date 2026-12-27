@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track D · Anchor job expiry sweep fixtures to PostgreSQL time (`P1.4c`).**
+
+- Anchored fixture job timestamps in `pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep` and `racing_cancel_vs_grant_device_and_tenant_revocation_and_sweep_skip_locked` (`crates/ownrmm-db/src/tests/job_transitions.rs`) to `pg_now_ms(&mut admin)` instead of hardcoded `T0` (`2027-01-15T08:00Z`), keeping `app.x_due_job_expiry` eligible sets independent of calendar date (`MT-93`, `PR-84`, `PR-139`, `PR-156`).
+- Reproduced both calendar-driven failure modes pre-fix on an isolated PostgreSQL 18.7 (`UTF8`, `C` locale) cluster using test-setup age simulation only (no system clock changes): queued job `6` reaching its 1-hour expiry broke the `[job 4]` sweep assertion, and granted job `502` reaching its 30-day grace broke the `[job 504]` skip-locked sweep assertion.
+- Preserved valid 1-hour job lifetimes (`0 < life <= JOB_LIFE_MS`), claim ordering and membership (explicitly asserting job `6` is claimed after both sweeps), grant and tenant-archive behavior, exact sweep limits (`500` and `10`), exact expected IDs, and millisecond boundary checks (`rec4_exp - 1`/`rec4_exp` and `rec5_exp + JOB_LIFE_MS - 1`/`rec5_exp + JOB_LIFE_MS`) with zero migration or query changes.
+- All 13 tests in `tests::job_transitions::` and the full §4 Rust workspace gate (`cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and `./scripts/check-workspace.sh`) passed on isolated PostgreSQL 18.7 (`UTF8`, `C` locale, `OWNRMM_TEST_DATABASE_REQUIRED=1`, `DATABASE_URL` unset) with clean cluster shutdown and removal.
+
 **2026-12-27 · Track O · Record owner decisions Q-264 through Q-267 (`P2.4`, `P2.5`, `P4.1a`, `P4.5c2`, `P4.4b1`, `P2.6c`).**
 
 - Recorded settled decisions `Q-264` through `Q-267` in `docs/decisions.md` and advanced the next free question number in `BUILD.md` from `Q-264` to `Q-268`, preserving all 16 open questions and the `Q-176`/`Q-177` defaults-in-use notes unchanged.

@@ -1555,7 +1555,7 @@ impl PatchEngine {
         };
         self.see_sign(driver, warns, None);
         self.looked_after_boot |= running.settled && is_whole(search);
-        if self.worker.state() == WorkerState::Idle && search.code == 2 && search.warnings == Some(Vec::new()) {
+        if self.worker.state() == WorkerState::Idle && is_whole(search) {
             self.last_full_scan_ms = Some(running.started_mono_ms);
             // Once it is too old, the same slot may have another one (`WU-18`).
             self.scanned_slot = None;
