@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P6.4b`, `P1.10`)
+
+**2026-12-27 · Track O · Clarify the evidence required before enrollment and release (`P6.4b`, `P1.10`).**
+
+- The first fleet enrollment still requires the Datto lab proof and an explicit observation policy. Each production action needs the owner’s approval.
+- The screen walkthrough and the timed signing task have different participants. The signing task still needs a person who did not build the tool.
+- The `P4.7b` track list now covers the server, signing tool and console file.
+- The removal result identifies the scanner load (Q-169). The notes on Q-38 and Q-98 clarify where new questions go and how many full output reservations fit.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P3.2d4`, `P4.4b1`, `P2.6f`)
 
 **2026-12-27 · Tracks P and O · Release the Windows Update hold before key erasure (`P3.2d4`, `P4.4b1`, `P2.6f`).**
