@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P2.6d`, Q-252)
+
+**2026-12-26 · Track S · Keep the limit of 64 addresses per DNS answer for alert delivery (`P2.6d`, Q-252).**
+
+- Corrected both references in the security manual. The client checks every address before connecting and rejects oversized answers in full.
+- Evidence: At `f328743`, the manual said 16 in both places. AL-25 and `OutboundBounds::default` set the limit at 64. The shared client also allows HTTPS port `8443` by default and gives DNS `5 s`.
+- Remaining: Enforce and verify Q-111’s defaults of HTTPS port `443` only and `3 s` for DNS. No code change or deployment. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.6d`, Q-251)
 
 **2026-12-26 · Tracks A and P · Omit ambiguous service paths from inventory (`P1.6d`, IN-12, Q-251).**
