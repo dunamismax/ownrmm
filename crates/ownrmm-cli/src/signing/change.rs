@@ -16,9 +16,10 @@ use ownrmm_proto::sign::PublicKey;
 use super::home::{Problem, create, read, repeated_names, same_name};
 use super::root::{list_path, own_list, root_file, still_allowed};
 use super::screen::{Screen, agrees, ask, show, show_and_wait};
-use super::sign::{field, line, odd_values, pc_rows, pcs};
+use super::sign::{field, line, odd_values, pcs};
 use super::text::{Row, one_line};
 use super::time::{date, moment};
+use super::trust_pc::{VERIFIED_PCS_FILE, VerifiedPcs, pc_rows_with_status, verify_targets};
 use super::{End, Surroundings, open_key};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
@@ -47,13 +48,17 @@ impl Act {
 /// `ownrmm-cli signing leave <folder>`: takes PCs out of signed-script mode.
 pub fn leave(screen: &mut dyn Screen, around: &Surroundings, folder: &Path) -> Result<(), End> {
     let (file, tenant_id) = opened(screen, folder)?;
+    // `SI-115`: load `<folder>/verified-pcs.json` fail-closed before showing `pcs.json`.
+    let verified_pcs = VerifiedPcs::load(&folder.join(VERIFIED_PCS_FILE), Some(&tenant_id))?;
     let confirmed_ms = right_time(screen, around, WRONG_TIME)?;
-    sign(screen, around, folder, (&file, &tenant_id, confirmed_ms), &Act::Leave)
+    sign(screen, around, folder, (&file, &tenant_id, confirmed_ms), &Act::Leave, verified_pcs)
 }
 
 /// `ownrmm-cli signing replace-root <folder> <new folder>`: gives PCs another root key.
 pub fn replace_root(screen: &mut dyn Screen, around: &Surroundings, folder: &Path, new: &Path) -> Result<(), End> {
     let (file, tenant_id) = opened(screen, folder)?;
+    // `SI-115`: load `<folder>/verified-pcs.json` fail-closed before asking for the new root passphrase or `pcs.json`.
+    let verified_pcs = VerifiedPcs::load(&folder.join(VERIFIED_PCS_FILE), Some(&tenant_id))?;
     let (new_file, new_tenant) = root_file(new)?;
     if new_tenant != tenant_id {
         return Err(format!("The key in {} is for another tenant, {new_tenant}.", new.display()).into());
@@ -89,6 +94,7 @@ pub fn replace_root(screen: &mut dyn Screen, around: &Surroundings, folder: &Pat
         folder,
         (&file, &tenant_id, now_ms),
         &Act::Replace { new: Box::new(new), list: Box::new(list) },
+        verified_pcs,
     )
 }
 
@@ -226,8 +232,10 @@ fn ask_pcs(screen: &mut dyn Screen, tenant_id: &Id) -> Result<TrustPcsFile, End>
 /// Lets whoever sits here name the PCs (`SI-92`). `all` takes those without an earlier change first.
 fn choose(
     screen: &mut dyn Screen,
+    tenant_id: &Id,
     known: &[TrustPc],
     left_out: &[TrustPc],
+    verified_pcs: &VerifiedPcs,
     earlier: &Earlier,
     now_ms: u64,
 ) -> Result<Vec<TrustPc>, End> {
@@ -268,12 +276,17 @@ fn choose(
             }
             several => {
                 screen.print(&format!("{} have that name:", pcs(several.len())))?;
-                let rows: Vec<Row> = several.iter().flat_map(|pc| pc_rows(&pc.target, &pc.site)).collect();
+                let rows: Vec<Row> = several
+                    .iter()
+                    .flat_map(|pc| pc_rows_with_status(&pc.target, &pc.site, verified_pcs, tenant_id))
+                    .collect();
                 show(screen, &rows)?;
                 screen.print(
-                    "Type the identifier of the one that you mean. The server says which site is whose, and may",
+                    "Type the identifier of the one that you mean. Do not rely on the site or the console: the site",
                 )?;
-                screen.print("be wrong. On the PC itself, ownrmm-agent trust show prints its identifier.")?;
+                screen.print(
+                    "is only the server's word. On the PC itself, ownrmm-agent trust show prints its identifier and Pin code.",
+                )?;
             }
         }
     }
@@ -305,6 +318,7 @@ fn sign(
     folder: &Path,
     (file, tenant_id, confirmed_ms): (&KeyFile, &Id, u64),
     act: &Act,
+    mut verified_pcs: VerifiedPcs,
 ) -> Result<(), End> {
     let own = file.public_key();
     let now_ms = (around.now_ms)();
@@ -330,17 +344,17 @@ fn sign(
     let mut rows =
         vec![Row::own(""), Row::own("What the server says. Each PC checks its own name, key and identifier:")];
     rows.push(Row::own(format!("{} trust this root key.", pcs(known.len()))));
-    rows.extend(known.iter().flat_map(|pc| pc_rows(&pc.target, &pc.site)));
+    rows.extend(known.iter().flat_map(|pc| pc_rows_with_status(&pc.target, &pc.site, &verified_pcs, tenant_id)));
     if !left_out.is_empty() {
         rows.push(Row::own(format!("Left out, because they trust another root key: {}.", pcs(left_out.len()))));
-        rows.extend(left_out.iter().flat_map(|pc| pc_rows(&pc.target, &pc.site)));
+        rows.extend(left_out.iter().flat_map(|pc| pc_rows_with_status(&pc.target, &pc.site, &verified_pcs, tenant_id)));
     }
     show(screen, &rows)?;
     if known.is_empty() {
         return Err("No PC in this file trusts this root key. Nothing was signed.".into());
     }
 
-    let chosen = choose(screen, &known, &left_out, &earlier, now_ms)?;
+    let chosen = choose(screen, tenant_id, &known, &left_out, &verified_pcs, &earlier, now_ms)?;
     if chosen.is_empty() {
         return Err(End::Nothing);
     }
@@ -353,9 +367,22 @@ fn sign(
     let expires_ms = now_ms.saturating_add(days * DAY_MS);
     warnings.extend(warn_of_names(&chosen, known.iter().chain(&left_out)));
     let before = warn_of_earlier(&chosen, &earlier, now_ms);
-    let mut rows = document(tenant_id, own, act, &chosen, (now_ms, expires_ms));
+    let mut rows = document(tenant_id, own, act, &chosen, &verified_pcs, (now_ms, expires_ms));
     rows.extend(before.iter().flat_map(|text| [Row::own(""), Row::after("! ", text.clone())]));
     show_and_wait(screen, &rows)?;
+    // `SI-115`: verify every chosen target against `<folder>/verified-pcs.json` before asking for the passphrase.
+    let chosen_targets: Vec<(&ownrmm_proto::intent::Target, &str)> =
+        chosen.iter().map(|pc| (&pc.target, pc.site.as_str())).collect();
+    verify_targets(
+        screen,
+        around,
+        &mut verified_pcs,
+        folder,
+        &folder.join(VERIFIED_PCS_FILE),
+        Some(tenant_id),
+        tenant_id,
+        &chosen_targets,
+    )?;
     show(screen, &summary(act, chosen.len(), expires_ms, &warnings, before.len()))?;
 
     let question = match act {
@@ -405,6 +432,7 @@ fn document(
     own: &PublicKey,
     act: &Act,
     chosen: &[TrustPc],
+    verified_pcs: &VerifiedPcs,
     (now_ms, expires_ms): (u64, u64),
 ) -> Vec<Row> {
     let count = pcs(chosen.len()).to_uppercase();
@@ -432,7 +460,7 @@ fn document(
     rows.push(Row::own(""));
     rows.push(Row::own("The PCs. Names and sites are what the server says. A PC with another name, key or identifier"));
     rows.push(Row::own("refuses."));
-    rows.extend(chosen.iter().flat_map(|pc| pc_rows(&pc.target, &pc.site)));
+    rows.extend(chosen.iter().flat_map(|pc| pc_rows_with_status(&pc.target, &pc.site, verified_pcs, tenant_id)));
     rows
 }
 

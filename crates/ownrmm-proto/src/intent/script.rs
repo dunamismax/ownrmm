@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::ledger::{Ledger, Over, Started};
+use super::request::CODE_ALPHABET;
 use super::rule::{KIND_RULE, RuleRun, RuleStatement, WithdrawnRule};
 use super::trust::{KeyList, TrustAnchor};
 use super::{
@@ -36,7 +37,141 @@ pub struct Target {
     pub hostname: String,
 }
 
+/// Length of a [`DevicePinCode`] in Crockford Base32 characters (`SI-111`: 80 bits = 16 chars).
+const PIN_CODE_CHARS: usize = 16;
+/// Canonical display length of a [`DevicePinCode`]: `XXXX-XXXX-XXXX-XXXX`.
+pub const PIN_CODE_CANONICAL_BYTES: usize = 19;
+/// Maximum input length accepted by [`DevicePinCode::parse_input`] (`SI-111`, item 3).
+const PIN_CODE_INPUT_MAX_BYTES: usize = 64;
+
+/// A PC's deterministic 80-bit out-of-band verification code (`SI-111`, `Q-244`).
+///
+/// Derived solely from `(tenant_id, device_key)` so a compromised server has zero free bits to grind a birthday
+/// collision across `PR-133` enrollments. Formatted as four groups of four uppercase characters from the `SI-45`
+/// Crockford Base32 alphabet (`XXXX-XXXX-XXXX-XXXX`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DevicePinCode([u8; PIN_CODE_CHARS]);
+
+impl fmt::Debug for DevicePinCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DevicePinCode(..)")
+    }
+}
+
+impl fmt::Display for DevicePinCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.canonical())
+    }
+}
+
+impl DevicePinCode {
+    /// Derives the verification code from `tenant_id` and the raw 32-byte Ed25519 `device_key` (`SI-111`, item 1).
+    ///
+    /// Preimage: `ownrmm.v1.device-pin\0 || tenant_id || \0 || device_key`.
+    #[must_use]
+    pub fn derive(tenant_id: &Id, device_key: &[u8; 32]) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"ownrmm.v1.device-pin\0");
+        hash.update(tenant_id.as_str().as_bytes());
+        hash.update([0]);
+        hash.update(device_key);
+        let digest = hash.finalize();
+        let mut chars = [b'0'; PIN_CODE_CHARS];
+        let (chunks, _) = digest[..10].as_chunks::<5>();
+        for (half, chunk) in chunks.iter().enumerate() {
+            let bits = chunk.iter().fold(0_u64, |acc, byte| (acc << 8) | u64::from(*byte));
+            for position in 0..8 {
+                let index = usize::try_from((bits >> (35 - 5 * position)) & 0x1f).unwrap_or(0);
+                if let (Some(slot), Some(letter)) = (chars.get_mut(half * 8 + position), CODE_ALPHABET.get(index)) {
+                    *slot = *letter;
+                }
+            }
+        }
+        Self(chars)
+    }
+
+    /// Parses a verification code typed by a person (`SI-111`, item 3): either case, ignores `-` and ASCII space,
+    /// maps `O` to `0` and `I`/`L` to `1`, rejects input longer than 64 bytes or holding any other character, and
+    /// requires exactly 16 alphabet characters.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`] for any input that does not satisfy `SI-111`, item 3.
+    pub fn parse_input(text: &str) -> Result<Self, DecodeError> {
+        require(text.len() <= PIN_CODE_INPUT_MAX_BYTES)?;
+        let mut chars = [b'0'; PIN_CODE_CHARS];
+        let mut len = 0_usize;
+        for letter in text.chars().filter(|letter| !matches!(letter, '-' | ' ')) {
+            let letter = match letter.to_ascii_uppercase() {
+                'O' => '0',
+                'I' | 'L' => '1',
+                other => other,
+            };
+            let byte = u8::try_from(letter).map_err(|_| DecodeError::Invalid)?;
+            require(CODE_ALPHABET.contains(&byte))?;
+            let slot = chars.get_mut(len).ok_or(DecodeError::Invalid)?;
+            *slot = byte;
+            len += 1;
+        }
+        require(len == PIN_CODE_CHARS)?;
+        Ok(Self(chars))
+    }
+
+    /// Parses a strict canonical 19-byte uppercase `XXXX-XXXX-XXXX-XXXX` code stored on disk (`SI-112`, item 1):
+    /// rejects lowercase, spaces, missing hyphens, and `I`/`L`/`O`/`U`.
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`] if `text` is not in strict canonical form.
+    pub fn parse_canonical(text: &str) -> Result<Self, DecodeError> {
+        let bytes = text.as_bytes();
+        require(bytes.len() == PIN_CODE_CANONICAL_BYTES)?;
+        require(bytes.get(4) == Some(&b'-') && bytes.get(9) == Some(&b'-') && bytes.get(14) == Some(&b'-'))?;
+        let mut chars = [b'0'; PIN_CODE_CHARS];
+        let mut out = 0_usize;
+        for group_start in [0_usize, 5, 10, 15] {
+            for offset in 0..4 {
+                let byte = *bytes.get(group_start + offset).ok_or(DecodeError::Invalid)?;
+                require(CODE_ALPHABET.contains(&byte))?;
+                let slot = chars.get_mut(out).ok_or(DecodeError::Invalid)?;
+                *slot = byte;
+                out += 1;
+            }
+        }
+        Ok(Self(chars))
+    }
+
+    /// The canonical uppercase grouped form: `XXXX-XXXX-XXXX-XXXX`.
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        let mut out = String::with_capacity(PIN_CODE_CANONICAL_BYTES);
+        for (index, byte) in self.0.iter().enumerate() {
+            if index > 0 && index % 4 == 0 {
+                out.push('-');
+            }
+            out.push(char::from(*byte));
+        }
+        out
+    }
+
+    /// Constant-time comparison against another [`DevicePinCode`] (`SI-113`, item 4).
+    #[must_use]
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        let mut diff = 0_u8;
+        for (a, b) in self.0.iter().zip(&other.0) {
+            diff |= a ^ b;
+        }
+        std::hint::black_box(diff) == 0
+    }
+}
+
 impl Target {
+    /// The deterministic out-of-band verification code for this PC in `tenant_id` (`SI-111`, `Q-244`).
+    #[must_use]
+    pub fn pin_code(&self, tenant_id: &Id) -> DevicePinCode {
+        DevicePinCode::derive(tenant_id, &self.device_key.0)
+    }
+
     pub(super) fn is_valid(&self) -> bool {
         (1..=255).contains(&self.hostname.len())
     }

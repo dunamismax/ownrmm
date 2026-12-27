@@ -86,7 +86,17 @@ fn answers(rule: &RuleSigningRequest) -> Vec<String> {
     vec![http("200 OK", &serde_json::to_string(rule).expect("json")), DONE.to_owned()]
 }
 
+fn pin_rule_targets(home: &Home, rule: &RuleSigningRequest) {
+    if let Some(pcs) = &rule.pcs {
+        let targets: Vec<&Target> = pcs.iter().map(|pc| &pc.target).collect();
+        pin_targets_at(home.folder(), &rule.tenant_id, &targets, None);
+    }
+}
+
 fn sign_rule(rule: &RuleSigningRequest, folder: &Folder) -> Seen {
+    if rule.check(NOW).is_ok() && !folder.home().verified_pcs_path().exists() {
+        pin_rule_targets(&folder.home(), rule);
+    }
     sign_in(folder, answers(rule), typed())
 }
 
@@ -361,8 +371,25 @@ fn si_87_what_was_signed_before_is_told() {
     let mut run = request();
     run.targets = vec![pc_target(7, "reception-1")];
     let folder = Folder::new();
+    pin_request(&folder.home(), &run);
     assert_eq!(sign_with(&AROUND, vec![ok(&run), DONE.to_owned()], typed(), &folder).end, Ok(()));
-    let seen = sign_rule(&for_two(rule()), &folder);
+    let named_rule = for_two(rule());
+    let pcs = named_rule.pcs.as_ref().expect("two");
+    let pin1 = pcs[0].target.pin_code(&id(9)).canonical();
+    let pin2 = pcs[1].target.pin_code(&id(9)).canonical();
+    let seen = sign_in(
+        &folder,
+        answers(&named_rule),
+        vec![
+            Does::Types("k7qf-2mxd"),
+            Does::TypesOwned(pin1),
+            Does::Types("replace"),
+            Does::Types(""),
+            Does::TypesOwned(pin2),
+            Does::Types(""),
+            Does::Hides(PASSPHRASE),
+        ],
+    );
     contains(&seen.text, &["RECEPTION-1 was another PC when you last signed for it on 2026-12-23"]);
 
     // Without a readable record nobody can say that a rule is new.
@@ -393,7 +420,13 @@ fn si_87_what_is_odd_is_said_above_the_passphrase() {
     odd.pcs.as_mut().expect("two")[1].target.hostname = "reception-1".to_owned();
     (odd.aimed_at, odd.time_zone) = ("the site \u{430}".to_owned(), Some("Europe/Berlin\u{200b}".to_owned()));
     odd.body.push('\u{200b}');
-    let seen = sign_rule(&odd, &Folder::new());
+    let folder = Folder::new();
+    pin_rule_targets(&folder.home(), &odd);
+    let seen = sign_in(
+        &folder,
+        answers(&odd),
+        vec![Does::Types("k7qf-2mxd"), Does::Types("Note 1"), Does::Types("Note 2"), Does::Hides(PASSPHRASE)],
+    );
     let summary = seen.text.split_once("You sign a rule for").expect("a summary").1;
     contains(
         summary,

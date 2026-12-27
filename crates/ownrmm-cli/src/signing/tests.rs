@@ -25,12 +25,14 @@ use super::here::{Answer, agents_places, ask as ask_windows, is_usual, judge, kn
 use super::home::Record;
 use super::screen::Turn;
 use super::screen::scripted::{Does, Scripted};
+use super::trust_pc::{VERIFIED_PCS_FILE, VerifiedPc, VerifiedPcs};
 use super::*;
 
 mod changes;
 mod release_key;
 mod rules;
 mod taking_back;
+mod target_pin;
 
 /// 2026-12-23 14:05 UTC.
 const NOW: u64 = 1_798_034_700_000;
@@ -301,8 +303,56 @@ fn typed() -> Vec<Does> {
     vec![Does::Types("k7qf-2mxd"), Does::Hides(PASSPHRASE)]
 }
 
+/// Pre-pins legitimate fixture targets into `<folder>/verified-pcs.json` for tests exercising non-pinning flows.
+/// Assigns distinct local notes `"Note 1"`, `"Note 2"`, ... whenever two targets share a case-insensitive hostname.
+fn pin_targets_at(
+    folder: &Path,
+    tenant_id: &Id,
+    targets: &[&Target],
+    required_tenant: Option<&Id>,
+) -> Vec<Option<String>> {
+    let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for target in targets {
+        *name_counts.entry(target.hostname.to_lowercase()).or_insert(0) += 1;
+    }
+    let mut seen_names: BTreeMap<String, usize> = BTreeMap::new();
+    let mut store = VerifiedPcs::empty();
+    let mut notes = Vec::with_capacity(targets.len());
+    for target in targets {
+        let lower = target.hostname.to_lowercase();
+        let note = if name_counts.get(&lower).copied().unwrap_or(0) >= 2 {
+            let n = seen_names.entry(lower).or_insert(0);
+            *n += 1;
+            Some(format!("Note {n}"))
+        } else {
+            None
+        };
+        store.push_for_test(VerifiedPc {
+            tenant_id: tenant_id.clone(),
+            pin_code: target.pin_code(tenant_id).canonical(),
+            hostname: target.hostname.clone(),
+            device_id: Some(target.device_id.clone()),
+            device_key: Some(target.device_key),
+            note: note.clone(),
+            verified_ms: NOW - DAY,
+        });
+        notes.push(note);
+    }
+    store.save(folder, &folder.join(VERIFIED_PCS_FILE), required_tenant).expect("pinned");
+    notes
+}
+
+fn pin_request(home: &Home, request: &SigningRequest) -> Vec<Option<String>> {
+    let targets: Vec<&Target> = request.targets.iter().map(|one| &one.target).collect();
+    pin_targets_at(home.folder(), &request.tenant_id, &targets, None)
+}
+
 fn sign_once(request: &SigningRequest, does: Vec<Does>) -> Outcome {
-    sign_with(&AROUND, vec![ok(request), DONE.to_owned()], does, &Folder::new())
+    let folder = Folder::new();
+    if request.check(NOW).is_ok() {
+        pin_request(&folder.home(), request);
+    }
+    sign_with(&AROUND, vec![ok(request), DONE.to_owned()], does, &folder)
 }
 
 #[test]
@@ -369,6 +419,7 @@ fn si_46_everything_that_decides_what_runs_is_shown() {
 #[test]
 fn si_46_whoever_leaves_before_the_end_signs_nothing() {
     let folder = Folder::new();
+    pin_request(&folder.home(), &request());
     let (address, told) = server(vec![ok(&request()), DONE.to_owned()]);
     let home = alices_home(&folder, &address);
     let mut screen = Scripted::new([Does::Types("k7qf-2mxd"), Does::Turns(Turn::Page), Does::Leaves]);
@@ -583,11 +634,13 @@ fn si_49_what_is_odd_is_said_above_the_passphrase() {
     asked.targets[0].site = "Frоnt desk".to_owned();
     asked.targets[1].site = "Front\u{200b} desk".to_owned();
     asked.env.insert("URL".to_owned(), "https://dоwnload.example".to_owned());
-    let outcome = sign_once(&asked, typed());
+    let does = vec![Does::Types("k7qf-2mxd"), Does::Types("Note 1"), Does::Types("Note 2"), Does::Hides(PASSPHRASE)];
+    let outcome = sign_once(&asked, does);
     let summary = outcome.screen.text();
     let summary = summary.split_once("You sign for").expect("a summary").1.replace("\n +  ", "").replace("\n + ", "");
     for part in [
         "Two or more PCs here have the name reception-1",
+        "Do not compare sites: the site is the server's word",
         "1 of the PCs' names have characters that cannot be seen or are not plain ASCII",
         "2 of the sites' names have characters that cannot be seen or are not plain ASCII",
         "1 of the parameters have characters that cannot be seen or are not plain ASCII",
@@ -631,6 +684,7 @@ fn si_48_a_secret_is_typed_here_and_bound_and_the_server_cannot_change_it() {
         SecretAsked { name: "PASSWORD".to_owned(), required: true },
     ];
     let folder = Folder::new();
+    pin_request(&folder.home(), &asked);
     let does = vec![
         Does::Types("k7qf-2mxd"),
         Does::Hides(""),
@@ -706,6 +760,7 @@ fn si_50_after_a_failed_hand_in_the_tool_says_that_the_signatures_are_out() {
         String::new(),
     ] {
         let folder = Folder::new();
+        pin_request(&folder.home(), &request());
         let outcome = sign_with(&AROUND, vec![ok(&request()), answer], typed(), &folder);
         assert_eq!(outcome.end, Err(End::Failed));
         let text = outcome.screen.text();
@@ -732,16 +787,26 @@ fn si_50_after_a_failed_hand_in_the_tool_says_that_the_signatures_are_out() {
 #[test]
 fn si_49_a_name_that_was_another_pc_is_told() {
     let folder = Folder::new();
+    pin_request(&folder.home(), &request());
     let first = sign_with(&AROUND, vec![ok(&request()), DONE.to_owned()], typed(), &folder);
     assert!(!first.screen.text().contains("!!"), "{}", first.screen.text());
     let mut swapped = request();
     swapped.body = "Get-Date".to_owned();
     swapped.targets = vec![pc_target(7, "RECEPTION-1")];
-    let outcome = sign_with(&AROUND, vec![ok(&swapped), DONE.to_owned()], typed(), &folder);
+    let swapped_pin = swapped.targets[0].target.pin_code(&id(9)).canonical();
+    let does = vec![
+        Does::Types("k7qf-2mxd"),
+        Does::TypesOwned(swapped_pin),
+        Does::Types("replace"),
+        Does::Types(""),
+        Does::Hides(PASSPHRASE),
+    ];
+    let outcome = sign_with(&AROUND, vec![ok(&swapped), DONE.to_owned()], does, &folder);
     let text = outcome.screen.text().replace("\n + ", "");
     assert!(text.contains("RECEPTION-1 was another PC when you last signed for it on 2026-12-23"), "{text}");
     assert!(!text.contains("You signed this same script"), "{text}");
-    // A record that cannot be read is said to be missing, and stops nobody.
+    // A record that cannot be read is said to be missing, and stops nobody (while verified-pcs.json remains intact).
+    pin_request(&folder.home(), &request());
     fs::write(folder.0.join("home").join("signed.json"), "{").expect("written");
     let outcome = sign_with(&AROUND, vec![ok(&request()), DONE.to_owned()], typed(), &folder);
     assert_eq!(outcome.end, Ok(()));
@@ -793,6 +858,7 @@ fn si_49_however_much_is_signed_the_record_stays_within_its_size_and_is_read_bac
 fn si_50_who_stops_while_the_tool_works_has_signed_nothing() {
     // After the passphrase, while the key is opened and the statements are made: nothing leaves this PC.
     let folder = Folder::new();
+    pin_request(&folder.home(), &request());
     let mut screen = Scripted::new(typed());
     screen.leaves_after = Some("Type your signing passphrase");
     let outcome = sign_on(screen, &AROUND, vec![ok(&request()), DONE.to_owned()], &folder);
@@ -811,6 +877,7 @@ fn si_50_who_stops_while_the_tool_works_has_signed_nothing() {
 #[test]
 fn si_50_who_leaves_after_the_signatures_did_is_told_so() {
     let folder = Folder::new();
+    pin_request(&folder.home(), &request());
     let mut screen = Scripted::new(typed());
     screen.leaves_after = Some("Sending the signatures");
     let began = Instant::now();
@@ -1022,6 +1089,7 @@ fn si_74_a_pc_that_leaves_the_mode_meanwhile_gets_no_signature() {
     for looks in 1..4 {
         let around = leaves_after(looks);
         let folder = Folder::new();
+        pin_request(&folder.home(), &request());
         let outcome = sign_on(Scripted::new(typed()), &around, vec![ok(&request()), DONE.to_owned()], &folder);
         let Err(End::Cannot(why)) = outcome.end else { panic!("{looks}: {:?}", outcome.end) };
         assert!(why.contains("Nothing was signed"), "{why}");
@@ -1030,6 +1098,7 @@ fn si_74_a_pc_that_leaves_the_mode_meanwhile_gets_no_signature() {
         assert_eq!(asked.contains("signing passphrase"), looks == 3, "{looks}: {asked}");
     }
     let folder = Folder::new();
+    pin_request(&folder.home(), &request());
     let outcome = sign_on(Scripted::new(typed()), &leaves_after(4), vec![ok(&request()), DONE.to_owned()], &folder);
     assert_eq!(outcome.end, Ok(()));
     assert!(outcome.handed_in.is_some());

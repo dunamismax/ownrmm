@@ -11,7 +11,7 @@ use ownrmm_agent_core::os::{Storage, StorageError};
 use ownrmm_agent_core::store::write_atomic;
 use ownrmm_agent_core::trust::{ENFORCES, LocalTrustAction, LocalTrustOutcome, LocalTrustRequest, Trust, TrustText};
 use ownrmm_proto::encoding::Id;
-use ownrmm_proto::intent::TrustAnchor;
+use ownrmm_proto::intent::{DevicePinCode, TrustAnchor};
 use ownrmm_proto::json::{self, MAX_INT, Value};
 
 /// How far a request's time may be from the service's own clock (`SI-57`, item 1).
@@ -319,17 +319,75 @@ pub fn shown_time(ms: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", minute / 60, minute % 60)
 }
 
-/// What `trust show` prints: the truth on this PC, whatever a server says about it (`SI-38`).
-#[must_use]
-pub fn describe(trust: &Trust, config: &TrustText, device_id: Option<&Id>, wall_ms: u64) -> String {
+/// Non-secret enrolled device identity from `identity.cache` used by `trust show` (`SI-58`, `SI-111`).
+///
+/// Read without touching DPAPI or private keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrolledIdentity {
+    /// Server-assigned device identifier.
+    pub device_id: Id,
+    /// Public half of the device's Ed25519 key (`D-11`).
+    pub public_key: [u8; 32],
+}
+
+/// What `trust show` prints: the truth on this PC, whatever a server says about it (`SI-38`, `SI-58`, `SI-111`).
+///
+/// # Errors
+///
+/// Returns an error if `tenant_override` (`--tenant`) disagrees with the PC's anchor or parseable `config.json` trust line.
+pub fn describe(
+    trust: &Trust,
+    config: &TrustText,
+    identity: Option<&EnrolledIdentity>,
+    tenant_override: Option<&Id>,
+    wall_ms: u64,
+) -> Result<String, String> {
+    let anchor_tenant = match trust {
+        Trust::In(record) => record.anchor().map(TrustAnchor::tenant_id),
+        Trust::Unreadable(Some(anchor)) => Some(anchor.tenant_id()),
+        Trust::Out(_) | Trust::Unreadable(None) => None,
+    };
+    let config_tenant = match config {
+        TrustText::Line(line) => TrustAnchor::parse(line).ok().map(|anchor| anchor.tenant_id().clone()),
+        TrustText::Absent | TrustText::Unsigned => None,
+    };
+    if let Some(passed) = tenant_override {
+        if let Some(known) = anchor_tenant
+            && known != passed
+        {
+            return Err(format!("--tenant {passed} does not match this PC's trust anchor tenant {known}"));
+        }
+        if let Some(known) = config_tenant.as_ref()
+            && known != passed
+        {
+            return Err(format!("--tenant {passed} does not match this PC's configured trust line tenant {known}"));
+        }
+    }
+    let (pin_tenant, tenant_from_flag) = if let Some(known) = anchor_tenant {
+        (Some(known.clone()), false)
+    } else if let Some(known) = config_tenant {
+        (Some(known), false)
+    } else if let Some(passed) = tenant_override {
+        (Some(passed.clone()), true)
+    } else {
+        (None, false)
+    };
+
     let mut out = String::new();
     // Writing to a `String` cannot fail.
     let mut line = |text: std::fmt::Arguments<'_>| {
         let _ = writeln!(out, "{text}");
     };
-    if let Some(device_id) = device_id {
-        // What a root holder compares when two PCs have one name (`SI-92`).
-        line(format_args!("Identifier   {device_id}"));
+    if let Some(identity) = identity {
+        // What a root holder or operator compares when two PCs have one name (`SI-92`, `SI-111`).
+        line(format_args!("Identifier   {}", identity.device_id));
+        if let Some(tenant) = &pin_tenant {
+            let pin = DevicePinCode::derive(tenant, &identity.public_key);
+            line(format_args!("Pin code     {pin}"));
+            if tenant_from_flag {
+                line(format_args!("Tenant       {tenant} (from --tenant)"));
+            }
+        }
     }
     match trust {
         Trust::Out(record) => {
@@ -389,7 +447,7 @@ pub fn describe(trust: &Trust, config: &TrustText, device_id: Option<&Id>, wall_
         }
     }
     line(format_args!("Clock        this PC says it is {}", shown_time(wall_ms)));
-    out
+    Ok(out)
 }
 
 /// Checks this module on a simulated folder (`ownrmm-agent self-check`).
@@ -437,7 +495,7 @@ pub fn self_check_portable() -> Result<(), String> {
     if carry_out(&leave(false), &mut Nobody).is_ok() || carry_out(&leave(true), &mut Nobody).is_err() {
         return Err("local trust command self-check failed".to_owned());
     }
-    if !describe(&Trust::Out(None), &TrustText::Absent, None, 0).contains("NOT in signed-script mode") {
+    if !describe(&Trust::Out(None), &TrustText::Absent, None, None, 0)?.contains("NOT in signed-script mode") {
         return Err("trust description self-check failed".to_owned());
     }
     Ok(())
@@ -502,10 +560,44 @@ mod tests {
     #[test]
     fn si_38_the_pc_itself_says_what_it_is() {
         let record = |mark| Box::new(TrustRecord::joining(anchor(), None, mark, 0));
-        let show = |trust: &Trust, text| describe(trust, &text, None, 1_766_534_400_000);
-        let own = Id::from_bytes([7; 16]);
-        let named = describe(&Trust::Out(None), &TrustText::Absent, Some(&own), 0);
-        assert!(named.contains(own.as_str()) && !show(&Trust::Out(None), TrustText::Absent).contains("Identifier"));
+        let show = |trust: &Trust, text| describe(trust, &text, None, None, 1_766_534_400_000).unwrap();
+        let identity = EnrolledIdentity {
+            device_id: Id::from_bytes([7; 16]),
+            public_key: SigningKey::from_seed(KeyFamily::Device, &[5; 32]).public_key().to_bytes(),
+        };
+        let named = describe(&Trust::Out(None), &TrustText::Absent, Some(&identity), None, 0).unwrap();
+        assert!(named.contains(identity.device_id.as_str()));
+        assert!(!named.contains("Pin code"), "without a tenant no pin code is shown: {named}");
+        assert!(!show(&Trust::Out(None), TrustText::Absent).contains("Identifier"));
+
+        // SI-111 item 4: joined PC shows Pin code derived from (anchor.tenant_id, public_key).
+        let joined = describe(&Trust::In(record(None)), &TrustText::Absent, Some(&identity), None, 0).unwrap();
+        let expected_pin = DevicePinCode::derive(anchor().tenant_id(), &identity.public_key).canonical();
+        assert!(joined.contains(&format!("Pin code     {expected_pin}")), "{joined}");
+        assert!(!joined.contains("(from --tenant)"), "{joined}");
+
+        // SI-111 item 4 (m-1): unjoined PC with --tenant prints Pin code and Tenant (from --tenant).
+        let tenant = anchor().tenant_id().clone();
+        let unjoined = describe(&Trust::Out(None), &TrustText::Absent, Some(&identity), Some(&tenant), 0).unwrap();
+        assert!(unjoined.contains(&format!("Pin code     {expected_pin}")), "{unjoined}");
+        assert!(unjoined.contains(&format!("Tenant       {tenant} (from --tenant)")), "{unjoined}");
+
+        // SI-111 item 4 (m-1): --tenant matching anchor succeeds without "(from --tenant)"; mismatch refuses.
+        let matching =
+            describe(&Trust::In(record(None)), &TrustText::Absent, Some(&identity), Some(&tenant), 0).unwrap();
+        assert!(matching.contains(&format!("Pin code     {expected_pin}")));
+        assert!(!matching.contains("(from --tenant)"), "{matching}");
+
+        let other_tenant = Id::from_bytes([9; 16]);
+        assert!(
+            describe(&Trust::In(record(None)), &TrustText::Absent, Some(&identity), Some(&other_tenant), 0).is_err()
+        );
+        let cfg_line = TrustText::Line(anchor().to_string());
+        assert!(describe(&Trust::Out(None), &cfg_line, Some(&identity), Some(&other_tenant), 0).is_err());
+        let from_cfg = describe(&Trust::Out(None), &cfg_line, Some(&identity), None, 0).unwrap();
+        assert!(from_cfg.contains(&format!("Pin code     {expected_pin}")), "{from_cfg}");
+        assert!(!from_cfg.contains("(from --tenant)"), "{from_cfg}");
+
         let inside = show(&Trust::In(record(Some(1_766_534_400_000))), TrustText::Absent);
         for part in [
             "is in signed-script mode.",

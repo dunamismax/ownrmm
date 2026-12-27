@@ -11,13 +11,14 @@ use ownrmm_agent_core::os::Storage;
 use ownrmm_agent_core::store::{IdentityState, read_identity_state};
 use ownrmm_agent_core::trust::{LocalTrustAction, LocalTrustOutcome, LocalTrustRequest, Trust, TrustText};
 use ownrmm_agent_core::uninstall::generate_report_id;
+use ownrmm_proto::encoding::Id;
 use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_START_PENDING};
 
 use super::service::{query_service_current_state, wake_service};
 use super::storage::WindowsStorage;
 use super::uninstall::resolve_state_dir;
 use crate::os::config::{MAX_CONFIG_BYTES, ServiceConfig};
-use crate::os::trust_local::{self, LocalTrustCommand, Surroundings};
+use crate::os::trust_local::{self, EnrolledIdentity, LocalTrustCommand, Surroundings};
 
 /// How long a command waits for the service, which may be in the middle of a connection attempt (`SI-57`, item 2).
 const ANSWER_WAIT: Duration = Duration::from_secs(120);
@@ -42,17 +43,17 @@ pub(super) fn read_text(storage: &dyn Storage) -> TrustText {
 }
 
 /// `ownrmm-agent trust show`.
-pub fn show(service_name: &str, state_dir: Option<&Path>) -> Result<String, String> {
+pub fn show(service_name: &str, state_dir: Option<&Path>, tenant_override: Option<&Id>) -> Result<String, String> {
     let storage = open(&resolve_state_dir(service_name, state_dir))?;
     let text = read_text(&storage);
     // The monotonic clock only matters for the signed floor, which is not shown.
     let trust = Trust::read(&storage, &text, 0);
-    // One that cannot be read is not shown. What the PC trusts is what this is about.
-    let device_id = match read_identity_state(&storage) {
-        Ok(IdentityState::Enrolled { device_id, .. }) => Some(device_id),
+    // Read only non-secret identity metadata from `identity.cache` without touching DPAPI or private keys (`SI-111`).
+    let identity = match read_identity_state(&storage) {
+        Ok(IdentityState::Enrolled { device_id, public_key, .. }) => Some(EnrolledIdentity { device_id, public_key }),
         _ => None,
     };
-    Ok(trust_local::describe(&trust, &text, device_id.as_ref(), SystemWallClock.unix_ms()))
+    trust_local::describe(&trust, &text, identity.as_ref(), tenant_override, SystemWallClock.unix_ms())
 }
 
 struct ThisPc<'a> {

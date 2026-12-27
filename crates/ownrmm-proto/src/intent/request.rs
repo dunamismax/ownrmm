@@ -32,7 +32,7 @@ pub const SIGNED_REQUEST_BYTES: usize = 512 * KIB;
 pub const KEY_LIST_FILE_BYTES: usize = 256 * KIB;
 
 /// The letters and digits of a code: no `I`, `L`, `O` or `U`, which are mistaken for others or spell words.
-const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub(super) const CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const CODE_CHARACTERS: usize = 8;
 
 /// The code that brings a tool to its request (`SI-45`): 40 random bits as 8 letters and digits.

@@ -24,6 +24,7 @@ mod sign;
 mod take_back;
 mod text;
 mod time;
+mod trust_pc;
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +41,7 @@ use home::{Home, KnownTenant, create, read};
 use https::{Address, is_ca};
 use screen::{Screen, Stop, Terminal, agrees, ask, ask_hidden, go_on, show};
 use text::{Row, one_line};
+use trust_pc::{TrustPcAction, TrustPcCommand};
 use zeroize::Zeroizing;
 
 /// What the tool takes from the system. The tests give their own.
@@ -114,6 +116,8 @@ pub enum Command {
     Leave(PathBuf),
     /// `signing replace-root <folder> <new folder>`
     ReplaceRoot(PathBuf, PathBuf),
+    /// `signing trust-pc [list|remove|import <file>] [--root <folder>]`
+    TrustPc(TrustPcCommand),
     /// `release new-key <folder>`
     NewReleaseKey(PathBuf),
     /// `release show-key <folder>`
@@ -144,6 +148,7 @@ impl Command {
             ["signing", "trust", path] => Self::Trust(folder(path)),
             ["signing", "leave", path] => Self::Leave(folder(path)),
             ["signing", "replace-root", path, new] => Self::ReplaceRoot(folder(path), folder(new)),
+            ["signing", "trust-pc", rest @ ..] => Self::TrustPc(parse_trust_pc(rest)?),
             ["release", "new-key", path] => Self::NewReleaseKey(folder(path)),
             ["release", "show-key", path] => Self::ShowReleaseKey(folder(path)),
             ["release", "check-key", path] => Self::CheckReleaseKey(folder(path)),
@@ -163,9 +168,44 @@ impl Command {
             Self::NewReleaseKey(_) | Self::CheckReleaseKey(_) | Self::SignRelease(..) | Self::SignReleaseFiles(..) => {
                 Some(KeyUse::Release)
             }
-            Self::ShowKey | Self::AddTenant(_) | Self::Tenants | Self::Trust(_) | Self::ShowReleaseKey(_) => None,
+            Self::ShowKey
+            | Self::AddTenant(_)
+            | Self::Tenants
+            | Self::Trust(_)
+            | Self::TrustPc(_)
+            | Self::ShowReleaseKey(_) => None,
         }
     }
+}
+
+fn parse_trust_pc(arguments: &[&str]) -> Option<TrustPcCommand> {
+    let mut root: Option<PathBuf> = None;
+    let mut rest: Vec<&str> = Vec::new();
+    let mut index = 0;
+    while index < arguments.len() {
+        if arguments[index] == "--root" {
+            if root.is_some() {
+                return None;
+            }
+            let folder = *arguments.get(index + 1)?;
+            if folder.is_empty() {
+                return None;
+            }
+            root = Some(PathBuf::from(folder));
+            index += 2;
+        } else {
+            rest.push(arguments[index]);
+            index += 1;
+        }
+    }
+    let action = match rest.as_slice() {
+        [] => TrustPcAction::Add,
+        ["list"] => TrustPcAction::List,
+        ["remove"] => TrustPcAction::Remove,
+        ["import", file] if !file.is_empty() => TrustPcAction::Import(PathBuf::from(*file)),
+        _ => return None,
+    };
+    Some(TrustPcCommand { root, action })
 }
 
 /// Runs a command in the terminal this program was started in.
@@ -219,6 +259,7 @@ fn carry_out(screen: &mut dyn Screen, around: &Surroundings, home: &Home, comman
         Command::Trust(folder) => root::trust(screen, folder),
         Command::Leave(folder) => change::leave(screen, around, folder),
         Command::ReplaceRoot(folder, new) => change::replace_root(screen, around, folder, new),
+        Command::TrustPc(command) => trust_pc::run(screen, around, home, command),
         Command::NewReleaseKey(folder) => release::new_key(screen, around, folder, KEY_FILE_PARAMS),
         Command::ShowReleaseKey(folder) => release::show_key(screen, folder),
         Command::CheckReleaseKey(folder) => release::check_key(screen, around, folder),

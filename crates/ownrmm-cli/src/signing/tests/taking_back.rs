@@ -440,6 +440,7 @@ fn si_101_a_record_that_is_missing_or_damaged_leads_to_the_file() {
 fn si_103_what_was_taken_back_is_still_warned_of() {
     let folder = Folder::new();
     signed_before(&folder);
+    pin_request(&folder.home(), &request());
     let does = vec![Does::Types("yes"), Does::Types("1"), Does::Types("all"), Does::Hides(PASSPHRASE)];
     assert_eq!(run(&folder, does, None).1, Ok(()));
     // The same script once more, as another job.
@@ -458,6 +459,7 @@ fn si_103_what_was_taken_back_is_still_warned_of() {
 fn si_103_what_was_taken_back_on_one_pc_is_not_called_taken_back_on_all() {
     let folder = Folder::new();
     signed_before(&folder);
+    pin_request(&folder.home(), &request());
     let does = || {
         vec![Does::Types("yes"), Does::Types("1"), Does::Types("RECEPTION-1"), Does::Types(""), Does::Hides(PASSPHRASE)]
     };

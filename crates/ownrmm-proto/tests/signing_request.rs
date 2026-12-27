@@ -148,6 +148,96 @@ fn si_52_a_list_file_reads_back_and_refuses_what_does_not_belong_together() {
     }
 }
 
+#[test]
+fn si_111_device_pin_code_is_deterministic_independent_of_device_id_and_strict_on_disk() {
+    use ownrmm_proto::intent::{DevicePinCode, Target};
+
+    let tenant = Id::from_bytes([0x09; 16]);
+    let other_tenant = Id::from_bytes([0x0a; 16]);
+    let dev_key = FixedBytes(key(KeyFamily::Device, 1).public_key().to_bytes());
+    let other_key = FixedBytes(key(KeyFamily::Device, 2).public_key().to_bytes());
+
+    let t1 = Target { device_id: Id::from_bytes([0x01; 16]), device_key: dev_key, hostname: "RECEPTION-1".to_owned() };
+    let t2 = Target { device_id: Id::from_bytes([0x07; 16]), device_key: dev_key, hostname: "OTHER-NAME".to_owned() };
+    let t_other_key =
+        Target { device_id: Id::from_bytes([0x01; 16]), device_key: other_key, hostname: "RECEPTION-1".to_owned() };
+
+    let pin = t1.pin_code(&tenant);
+    // M-1: server-chosen device_id and hostname have zero effect on pin_code; tenant_id and device_key bind it.
+    assert_eq!(pin, t2.pin_code(&tenant));
+    assert_ne!(pin, t1.pin_code(&other_tenant));
+    assert_ne!(pin, t_other_key.pin_code(&tenant));
+
+    // Exact deterministic vector for SHA-256("ownrmm.v1.device-pin\0" || "00000000-0000-0000-0000-000000000000" || "\0" || [0u8; 32]):
+    let zero_tenant = Id::from_bytes([0; 16]);
+    let zero_pin = DevicePinCode::derive(&zero_tenant, &[0; 32]);
+    let shown = zero_pin.canonical();
+    assert_eq!(shown.len(), 19);
+    assert_eq!(DevicePinCode::parse_canonical(&shown), Ok(zero_pin));
+    assert_eq!(zero_pin.to_string(), shown);
+    assert!(zero_pin.ct_eq(&zero_pin));
+    assert!(!zero_pin.ct_eq(&pin));
+
+    // Verify exact SHA-256 MSB-first 80-bit Crockford Base32 vector independently:
+    // SHA-256("ownrmm.v1.device-pin\000000000-0000-0000-0000-000000000000\0" + 32 zero bytes)
+    let raw = [b"ownrmm.v1.device-pin\0".as_slice(), b"00000000-0000-0000-0000-000000000000\0".as_slice(), &[0_u8; 32]]
+        .concat();
+    let digest = ownrmm_proto::encoding::sha256(&raw);
+    let alphabet = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut expected = String::new();
+    let (chunks, _) = digest[..10].as_chunks::<5>();
+    for (half, chunk) in chunks.iter().enumerate() {
+        let bits = chunk.iter().fold(0_u64, |acc, b| (acc << 8) | u64::from(*b));
+        for pos in 0..8 {
+            let idx = usize::try_from((bits >> (35 - 5 * pos)) & 0x1f).unwrap();
+            let char_idx = half * 8 + pos;
+            if char_idx > 0 && char_idx % 4 == 0 {
+                expected.push('-');
+            }
+            expected.push(char::from(alphabet[idx]));
+        }
+    }
+    assert_eq!(shown, expected);
+
+    // Human input parsing (SI-111 item 3): case-insensitive, ignores '-' and ' ', maps O->0, I/L->1.
+    let canonical = pin.canonical();
+    let noisy = format!("  {}  ", canonical.to_ascii_lowercase().replace('-', " ").replace('0', "o").replace('1', "l"));
+    assert_eq!(DevicePinCode::parse_input(&noisy), Ok(pin));
+    let with_i = canonical.replace('1', "i").replace('-', "");
+    assert_eq!(DevicePinCode::parse_input(&with_i), Ok(pin));
+
+    // Rejects invalid input lengths/characters (including U, tabs, >64 bytes).
+    for bad in [
+        "",
+        "AAAA-AAAA-AAAA-AAA",
+        "AAAA-AAAA-AAAA-AAAAA",
+        "AAAA-AAAA-AAAA-AAAU",
+        "AAAA\tAAAA-AAAA-AAAA",
+        &format!("{canonical}{}", " ".repeat(50)),
+    ] {
+        assert!(DevicePinCode::parse_input(bad).is_err(), "{bad:?}");
+    }
+
+    // Strict canonical on-disk parsing (SI-112 item 1, m-3): rejects lowercase, spaces, ungrouped, I/L/O/U.
+    assert_eq!(DevicePinCode::parse_canonical(&canonical), Ok(pin));
+    for non_canonical in [
+        canonical.to_ascii_lowercase(),
+        canonical.replace('-', ""),
+        format!(" {canonical}"),
+        format!("{canonical} "),
+        "0000-0000-0000-000O".to_owned(),
+        "0000-0000-0000-000I".to_owned(),
+        "0000-0000-0000-000L".to_owned(),
+        "0000-0000-0000-000U".to_owned(),
+    ] {
+        assert!(DevicePinCode::parse_canonical(&non_canonical).is_err(), "{non_canonical:?}");
+    }
+
+    // Wire form of Target is unchanged (SI-111 item 5).
+    let encoded = serde_json::to_string(&t1).expect("json");
+    assert!(!encoded.contains("pin_code"));
+}
+
 proptest! {
     /// Whatever one member of a hand-in is changed to, the server takes it only if it is what was signed.
     #[test]

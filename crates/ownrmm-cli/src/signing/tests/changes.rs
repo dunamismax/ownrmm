@@ -114,11 +114,18 @@ fn new_list(life: u64) -> Envelope {
     list_of(&new_root(), 40, NOW - DAY, life, &[(&alice(), "Alice")])
 }
 
+fn pin_stick_pcs(stick: &Path, pcs: &[TrustPc]) -> Vec<Option<String>> {
+    let targets: Vec<&Target> = pcs.iter().map(|pc| &pc.target).collect();
+    let tenant = id(9);
+    pin_targets_at(stick, &tenant, &targets, Some(&tenant))
+}
+
 #[test]
 fn si_92_si_93_a_leave_is_signed_for_the_pcs_that_were_named_and_no_other() {
     let folder = Folder::new();
     let stick = root_folder(&folder, Some(&good_list()));
     let pcs = [pc(1, "RECEPTION-1"), pc(2, "RECEPTION-2"), pc(3, "SERVER-1")];
+    pin_stick_pcs(&stick, &pcs);
     let mut does = begins(offered(&folder, &pcs));
     does.extend([
         Does::Types("server-9"),
@@ -191,6 +198,7 @@ fn si_91_what_a_lying_file_of_pcs_leads_to() {
     let mut swapped = [reception.clone(), server.clone()];
     swapped[0].target.hostname = "SERVER-1".to_owned();
     swapped[1].target.hostname = "RECEPTION-1".to_owned();
+    pin_stick_pcs(&stick, &swapped);
     let (_, file) = sign_all(offered(&folder, &swapped));
     assert_eq!(on(&reception, &file.changes()[0], 0), Err(Refusal::WrongHostname));
     assert_eq!(on(&server, &file.changes()[1], 0), Err(Refusal::WrongHostname));
@@ -198,6 +206,7 @@ fn si_91_what_a_lying_file_of_pcs_leads_to() {
     // Another PC's key beside the right name and identifier: neither takes it.
     let mut other_key = reception.clone();
     other_key.target.device_key = server.target.device_key;
+    pin_stick_pcs(&stick, std::slice::from_ref(&other_key));
     let (_, file) = sign_all(offered(&folder, &[other_key]));
     for pc in [&reception, &server] {
         assert_eq!(on(pc, &file.changes()[0], 0), Err(Refusal::WrongDevice));
@@ -205,6 +214,7 @@ fn si_91_what_a_lying_file_of_pcs_leads_to() {
 
     // Names that are not what they look like are shown as what they are, and counted.
     let odd = [pc(1, "RECEPTION-1\u{202e}"), pc(2, "SERVER-\u{456}")];
+    pin_stick_pcs(&stick, &odd);
     let (screen, _) = sign_all(offered(&folder, &odd));
     assert!(screen.text().contains("RECEPTION-1<U+202E>"));
     assert!(whole(&screen).contains("2 of the PCs' names have characters that cannot be seen or are not plain ASCII"));
@@ -212,6 +222,7 @@ fn si_91_what_a_lying_file_of_pcs_leads_to() {
     // A PC that trusts another root key, by the server's word, is named and left out.
     let mut moved = server.clone();
     moved.root_key_id = new_root().public_key().key_id();
+    pin_stick_pcs(&stick, &[reception.clone(), moved.clone()]);
     let mut does = begins(offered(&folder, &[reception.clone(), moved.clone()]));
     does.extend([Does::Types("SERVER-1"), Does::Types("all"), Does::Types(""), Does::Hides(PASSPHRASE)]);
     let (screen, end) = leave(&folder, &stick, does);
@@ -256,12 +267,14 @@ fn si_92_two_pcs_with_one_name_are_told_apart_by_the_holder() {
     let mut second = pc(2, "reception-1");
     second.site = "Second floor".to_owned();
     let pcs = [pc(1, "RECEPTION-1"), second];
+    pin_stick_pcs(&stick, &pcs);
     let mut does = begins(offered(&folder, &pcs));
     does.extend([
         Does::Types("RECEPTION-1"),
         Does::TypesOwned(pcs[1].target.device_id.to_string()),
         Does::Types(""),
         Does::Types(""),
+        Does::Types("Note 2"),
         Does::Hides(PASSPHRASE),
     ]);
     let (screen, end) = leave(&folder, &stick, does);
@@ -272,7 +285,13 @@ fn si_92_two_pcs_with_one_name_are_told_apart_by_the_holder() {
     assert!(on(&pcs[1], &file.changes()[0], 0).is_ok());
     // With `all` both are signed for, and the tool says so.
     let mut does = begins(offered(&folder, &pcs));
-    does.extend([Does::Types("all"), Does::Types(""), Does::Hides(PASSPHRASE)]);
+    does.extend([
+        Does::Types("all"),
+        Does::Types(""),
+        Does::Types("Note 1"),
+        Does::Types("Note 2"),
+        Does::Hides(PASSPHRASE),
+    ]);
     let (screen, end) = leave(&folder, &stick, does);
     assert_eq!(end, Ok(()));
     assert!(whole(&screen).contains("More than one PC has the name reception-1. Compare the identifiers."));
@@ -286,6 +305,7 @@ fn si_94_the_serial_comes_from_the_clock_and_the_holders_own_files_and_never_fro
     let folder = Folder::new();
     let stick = root_folder(&folder, None);
     let pcs = [pc(1, "RECEPTION-1")];
+    pin_stick_pcs(&stick, &pcs);
     let again = || {
         let mut does = begins(offered(&folder, &pcs));
         does.extend([Does::Types("all"), Does::Types(""), Does::Hides(PASSPHRASE)]);
@@ -351,7 +371,9 @@ fn si_94_nothing_is_signed_with_a_clock_that_nobody_confirmed() {
     let (_, end) = with(&folder, vec![Does::Types("yes")], &command, &around);
     cannot(&end, "this PC's clock says that this has not come yet");
     let around = Surroundings { now_ms: || NOW - 6 * MINUTE, ..AROUND };
-    let mut does = begins(offered(&folder, &[pc(1, "RECEPTION-1")]));
+    let target_pc = pc(1, "RECEPTION-1");
+    pin_stick_pcs(&stick, std::slice::from_ref(&target_pc));
+    let mut does = begins(offered(&folder, &[target_pc]));
     does.extend([Does::Types("all"), Does::Types(""), Does::Hides("")]);
     let (screen, end) = with(&folder, does, &command, &around);
     assert_eq!(end, Err(End::Nothing), "an empty passphrase signs nothing");
@@ -365,6 +387,7 @@ fn si_90_si_95_a_new_root_key_is_the_holders_own_and_can_be_used() {
     let stick = root_folder(&folder, Some(&good_list()));
     let new = new_folder(&folder, Some(&new_list(90 * DAY)));
     let pcs = [pc(1, "RECEPTION-1"), pc(2, "SERVER-1")];
+    pin_stick_pcs(&stick, &pcs);
     let command = Command::ReplaceRoot(stick.clone(), new);
     let does = vec![
         Does::Types("yes"),
@@ -431,10 +454,12 @@ fn si_95_a_new_root_key_needs_a_list_that_is_good_and_its_own_tenant() {
     let stick = root_folder(&folder, None);
     let nobody = list_of(&new_root(), 40, NOW - DAY, 90 * DAY, &[]);
     let new = new_folder(&folder, Some(&nobody));
+    let target_pc = pc(1, "RECEPTION-1");
+    pin_stick_pcs(&stick, std::slice::from_ref(&target_pc));
     let does = vec![
         Does::Types("yes"),
         Does::Hides(NEW_PASSPHRASE),
-        Does::TypesOwned(offered(&folder, &[pc(1, "RECEPTION-1")])),
+        Does::TypesOwned(offered(&folder, &[target_pc])),
         Does::Types("all"),
         Does::Types("1"),
         Does::Hides(PASSPHRASE),
@@ -450,6 +475,7 @@ fn si_92_all_takes_the_next_ones_when_there_are_more_than_one_act_holds() {
     let stick = root_folder(&folder, None);
     let many: Vec<TrustPc> =
         (0..=TRUST_CHANGES).map(|n| pc(u16::try_from(n).expect("small"), &format!("PC-{n}"))).collect();
+    pin_stick_pcs(&stick, &many);
     let offer = offered(&folder, &many);
     for (what, count) in [("the first", TRUST_CHANGES), ("the last one, and others again", TRUST_CHANGES)] {
         let mut does = begins(offer.clone());
@@ -505,6 +531,7 @@ fn si_92_a_namesake_that_the_server_hides_behind_another_root_key_is_shown() {
     let mut meant = pc(1, "RECEPTION-1");
     meant.root_key_id = new_root().public_key().key_id();
     let other = pc(2, "RECEPTION-1");
+    pin_stick_pcs(&stick, &[meant.clone(), other.clone()]);
     let mut does = begins(offered(&folder, &[meant.clone(), other.clone()]));
     does.extend([Does::Types("reception-1"), Does::TypesOwned(meant.target.device_id.to_string()), Does::Types("")]);
     let (screen, end) = leave(&folder, &stick, does);
@@ -517,6 +544,7 @@ fn si_92_a_namesake_that_the_server_hides_behind_another_root_key_is_shown() {
         Does::TypesOwned(other.target.device_id.to_string()),
         Does::Types(""),
         Does::Types(""),
+        Does::Types("Note 2"),
         Does::Hides(PASSPHRASE),
     ]);
     let (screen, end) = leave(&folder, &stick, does);
@@ -530,8 +558,13 @@ fn si_93_what_comes_of_it_stands_above_the_passphrase_whatever_there_is_to_warn_
     let stick = root_folder(&folder, None);
     // 250 names, each for two PCs, with a letter that is not Latin in every one.
     let many: Vec<TrustPc> = (0..500).map(|n| pc(n, &format!("PC-{}\u{456}", n / 2))).collect();
+    let notes = pin_stick_pcs(&stick, &many);
     let mut does = begins(offered(&folder, &many));
-    does.extend([Does::Types("all"), Does::Types(""), Does::Hides(PASSPHRASE)]);
+    does.extend([Does::Types("all"), Does::Types("")]);
+    for note in notes {
+        does.push(Does::TypesOwned(note.expect("shared note")));
+    }
+    does.push(Does::Hides(PASSPHRASE));
     let (screen, end) = leave(&folder, &stick, does);
     assert_eq!(end, Ok(()));
     let signed = screen.lines.iter().position(|line| line.starts_with("Signed. Upload")).expect("signed");
@@ -549,8 +582,10 @@ fn si_93_what_comes_of_it_stands_above_the_passphrase_whatever_there_is_to_warn_
 fn si_96_what_a_browser_has_put_into_the_folder_neither_stops_the_tool_nor_reaches_the_terminal() {
     let folder = Folder::new();
     let stick = root_folder(&folder, None);
+    let target_pc = pc(1, "RECEPTION-1");
+    pin_stick_pcs(&stick, std::slice::from_ref(&target_pc));
     let run = || {
-        let mut does = begins(offered(&folder, &[pc(1, "RECEPTION-1")]));
+        let mut does = begins(offered(&folder, std::slice::from_ref(&target_pc)));
         does.extend([Does::Types("all"), Does::Types("0"), Does::Types("1"), Does::Hides(PASSPHRASE)]);
         leave(&folder, &stick, does)
     };
@@ -576,8 +611,10 @@ fn si_96_what_a_browser_has_put_into_the_folder_neither_stops_the_tool_nor_reach
 fn si_96_an_earlier_change_that_has_ended_is_not_warned_of() {
     let folder = Folder::new();
     let stick = root_folder(&folder, None);
+    let target_pc = pc(1, "RECEPTION-1");
+    pin_stick_pcs(&stick, std::slice::from_ref(&target_pc));
     let run = |now_ms: fn() -> u64| {
-        let mut does = begins(offered(&folder, &[pc(1, "RECEPTION-1")]));
+        let mut does = begins(offered(&folder, std::slice::from_ref(&target_pc)));
         does.extend([Does::Types("all"), Does::Types("1"), Does::Hides(PASSPHRASE)]);
         with(&folder, does, &Command::Leave(stick.clone()), &Surroundings { now_ms, ..AROUND })
     };
@@ -595,9 +632,11 @@ fn si_94_the_time_that_is_signed_is_the_one_that_was_confirmed() {
     thread_local! { static READ: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
     let folder = Folder::new();
     let stick = root_folder(&folder, None);
+    let target_pc = pc(1, "RECEPTION-1");
+    pin_stick_pcs(&stick, std::slice::from_ref(&target_pc));
     let run = |now_ms: fn() -> u64| {
         READ.set(0);
-        let mut does = begins(offered(&folder, &[pc(1, "RECEPTION-1")]));
+        let mut does = begins(offered(&folder, std::slice::from_ref(&target_pc)));
         does.extend([Does::Types("all"), Does::Types("1"), Does::Hides(PASSPHRASE)]);
         with(&folder, does, &Command::Leave(stick.clone()), &Surroundings { now_ms, ..AROUND })
     };
@@ -656,10 +695,12 @@ fn si_74_an_agent_that_appears_meanwhile_ends_the_signing_of_a_change() {
         let folder = Folder::new();
         let stick = root_folder(&folder, None);
         let new = new_folder(&folder, Some(&new_list(90 * DAY)));
+        let target_pc = pc(1, "RECEPTION-1");
+        pin_stick_pcs(&stick, std::slice::from_ref(&target_pc));
         let does = vec![
             Does::Types("yes"),
             Does::Hides(NEW_PASSPHRASE),
-            Does::TypesOwned(offered(&folder, &[pc(1, "RECEPTION-1")])),
+            Does::TypesOwned(offered(&folder, &[target_pc])),
             Does::Types("all"),
             Does::Types(""),
             Does::Hides(PASSPHRASE),

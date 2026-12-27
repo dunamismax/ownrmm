@@ -14,6 +14,8 @@ use ownrmm_proto::intent::{
 use ownrmm_proto::json;
 use serde::{Deserialize, Serialize};
 
+use super::trust_pc::{VERIFIED_PCS_FILE, VerifiedPcs};
+
 /// The most a file of the tool's own may hold: more than the bounds below ever come to.
 const FILE_BYTES: usize = 64 * 1024 * 1024;
 /// The names that are remembered. The oldest go first.
@@ -503,6 +505,21 @@ impl Home {
     #[cfg(test)]
     pub fn at(folder: PathBuf) -> Self {
         Self(folder)
+    }
+
+    /// The folder path.
+    pub fn folder(&self) -> &Path {
+        &self.0
+    }
+
+    /// The local pin store (`SI-112`).
+    pub fn verified_pcs_path(&self) -> PathBuf {
+        self.0.join(VERIFIED_PCS_FILE)
+    }
+
+    /// Loads `verified-pcs.json` fail-closed (`SI-112`, item 2).
+    pub fn verified_pcs(&self) -> Result<VerifiedPcs, Problem> {
+        VerifiedPcs::load(&self.verified_pcs_path(), None)
     }
 
     /// The file of what is taken back at this time (`SI-103`).

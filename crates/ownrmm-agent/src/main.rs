@@ -126,6 +126,7 @@ enum Command {
         service_name: String,
         state_dir: Option<PathBuf>,
         change: Option<LocalTrustCommand>,
+        tenant_id: Option<Id>,
     },
     /// `updates show`, or `updates new-record` with the release keys that are retired (`UP-3`).
     Updates {
@@ -591,10 +592,20 @@ where
     let mut change = action.map(|action| LocalTrustCommand { action, yes: false, accept_clock: false });
     let mut service_name = DEFAULT_SERVICE_NAME.to_owned();
     let mut state_dir = None;
+    let mut tenant_id = None;
     while let Some(flag) = iter.next() {
         match (flag.as_str(), &mut change) {
             ("--yes", Some(change)) => change.yes = true,
             ("--accept-clock", Some(change)) => change.accept_clock = true,
+            ("--tenant", None) => {
+                if tenant_id.is_some() {
+                    return Err("`--tenant` may be given at most once".to_owned());
+                }
+                let raw = iter.next().ok_or_else(|| "--tenant requires a canonical tenant UUID".to_owned())?;
+                let parsed =
+                    Id::parse(raw.trim()).map_err(|_| "--tenant requires a canonical tenant UUID".to_owned())?;
+                tenant_id = Some(parsed);
+            }
             ("--service-name", _) => {
                 service_name = iter.next().ok_or_else(|| "--service-name requires a service name".to_owned())?;
                 validate_service_name(&service_name)?;
@@ -606,7 +617,7 @@ where
             (other, _) => return Err(format!("unknown `trust` option: {other}")),
         }
     }
-    Ok(Command::Trust { service_name, state_dir, change })
+    Ok(Command::Trust { service_name, state_dir, change, tenant_id })
 }
 
 fn parse_stage_token_args<I>(mut iter: I) -> Result<Command, String>
@@ -2095,9 +2106,10 @@ fn main() -> ExitCode {
                 }
             },
         },
-        Ok(Command::Trust { service_name, state_dir, change }) => {
+        Ok(Command::Trust { service_name, state_dir, change, tenant_id }) => {
             let result = match &change {
-                None => os::show_trust(&service_name, state_dir.as_deref()).map(|shown| print!("{shown}")),
+                None => os::show_trust(&service_name, state_dir.as_deref(), tenant_id.as_ref())
+                    .map(|shown| print!("{shown}")),
                 Some(change) => os::change_trust(&service_name, state_dir.as_deref(), change),
             };
             result.map_or_else(
@@ -2433,7 +2445,12 @@ mod tests {
             panic!("refused")
         };
         assert!(join.yes && join.accept_clock && matches!(join.action, LocalTrustAction::Join(_)));
-        assert!(matches!(words("trust show --state-dir x"), Ok(Command::Trust { change: None, .. })));
+        assert!(matches!(words("trust show --state-dir x"), Ok(Command::Trust { change: None, tenant_id: None, .. })));
+        let tenant_uuid = "0a1b2c3d-4e5f-4071-8293-a4b5c6d7e8f9";
+        assert!(matches!(
+            words(&format!("trust show --tenant {tenant_uuid}")),
+            Ok(Command::Trust { change: None, tenant_id: Some(ref id), .. }) if id.as_str() == tenant_uuid
+        ));
         assert!(matches!(words("trust leave"), Ok(Command::Trust { change: Some(leave), .. }) if !leave.yes));
         let new_record = |new_record| {
             let service_name = DEFAULT_SERVICE_NAME.to_owned();
@@ -2448,7 +2465,20 @@ mod tests {
         for bad in ["updates", "updates new-record", "updates show --none-retired", "updates keys x", "update-check"] {
             assert!(words(bad).is_err(), "{bad}");
         }
-        for bad in ["trust", "trust join", "trust new-record x", "trust show --yes", "trust leave --force", "trust x"] {
+        for bad in [
+            "trust",
+            "trust join",
+            "trust new-record x",
+            "trust show --yes",
+            "trust show --tenant",
+            "trust show --tenant not-a-uuid",
+            &format!("trust show --tenant {tenant_uuid} --tenant {tenant_uuid}"),
+            &format!("trust join {line} --tenant {tenant_uuid}"),
+            &format!("trust new-record {line} --tenant {tenant_uuid}"),
+            &format!("trust leave --tenant {tenant_uuid}"),
+            "trust leave --force",
+            "trust x",
+        ] {
             assert!(words(bad).is_err(), "{bad}");
         }
         let install = |rest: &str| words(&format!("install --origin agent.example.test {rest}"));

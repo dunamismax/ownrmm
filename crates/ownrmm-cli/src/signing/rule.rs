@@ -9,6 +9,7 @@ use super::home::{KnownTenant, Record, SignedRule};
 use super::sign::{self, field, line, odd_values, pcs, script_rows, warn_of_other_pcs};
 use super::text::{Row, one_line};
 use super::time::{WEEKDAYS, date, length, local, moment, offset, span};
+use super::trust_pc::{VerifiedPcs, pc_rows_with_status};
 use super::{End, screen};
 
 /// How many runs of a schedule are shown, beside the last one.
@@ -198,13 +199,14 @@ pub fn document(
     request: &RuleSigningRequest,
     tenant: &KnownTenant,
     before: &Before,
+    verified_pcs: &VerifiedPcs,
     now_ms: u64,
     warnings: &mut Vec<String>,
 ) -> Vec<Row> {
     // Taking the value apart makes a member that is added later, and not shown here, an error.
     let RuleSigningRequest {
         request_id: _,
-        tenant_id: _,
+        tenant_id,
         server_ms: _,
         rule_id,
         rule_name,
@@ -277,7 +279,7 @@ pub fn document(
         Some(listed) => {
             rows.push(Row::own(format!("Runs on {}, and on no PC that is added later:", pcs(listed.len()))));
             for pc in listed {
-                rows.extend(sign::pc_rows(&pc.target, &pc.site));
+                rows.extend(pc_rows_with_status(&pc.target, &pc.site, verified_pcs, tenant_id));
             }
         }
     }

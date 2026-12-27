@@ -68,8 +68,8 @@ pub use rule_request::{
     AcceptedRuleStatement, OpenedRequest, RULE_SIGNING_TARGETS, RulePc, RuleSigningRequest, SignedRuleRequest,
 };
 pub use script::{
-    Action, Allowed, Asked, Authorized, MayStart, Pc, ScriptStatement, SecretSalt, SignedStatement, TakenBack, Target,
-    Withdrawal, Withdrawn, check_script, check_start, check_withdrawal,
+    Action, Allowed, Asked, Authorized, DevicePinCode, MayStart, PIN_CODE_CANONICAL_BYTES, Pc, ScriptStatement,
+    SecretSalt, SignedStatement, TakenBack, Target, Withdrawal, Withdrawn, check_script, check_start, check_withdrawal,
 };
 pub use trust::{
     Containment, KeyEntry, KeyList, KeyListDraft, NewRoot, Reported, TrustAnchor, TrustChange, TrustReport,
@@ -517,6 +517,14 @@ pub(crate) fn fuzz(data: &[u8]) {
         }
         if let Ok(code) = SigningCode::parse(text) {
             assert_eq!(SigningCode::parse(&code.shown()), Ok(code), "a code reads as it is shown");
+        }
+        if let Ok(pin) = DevicePinCode::parse_input(text) {
+            let canonical = pin.canonical();
+            assert_eq!(DevicePinCode::parse_canonical(&canonical), Ok(pin), "a pin reads as it is shown");
+            assert_eq!(DevicePinCode::parse_input(&canonical), Ok(pin));
+        }
+        if let Ok(pin) = DevicePinCode::parse_canonical(text) {
+            assert_eq!(pin.canonical(), text, "canonical pin has one form");
         }
         let _ = KeyListFile::parse(text);
         if let Ok(file) = TrustPcsFile::parse(text) {

@@ -75,16 +75,18 @@ The script has to be in the library. To put one there, open **Scripts** in the c
 1. In the console, open **Scripts**, press **Inspect & run** beside the script (a script you have just saved is open already), choose its version, choose the PCs, fill in the parameters, and press **Sign and run**. The page does not ask for secret parameters: the tool does. An administrator can run a script that is not approved for technicians; a technician cannot.
 2. The console shows a code such as `K7QF-2MXD`. On your own PC run `ownrmm-cli sign` and **type the code**.
 3. Read what the tool shows: the tenant, the limits, every parameter, every PC and the whole script. Press Enter for the next page, and once more at the end. Esc or Ctrl-C stops at any moment, and until the tool says that it is sending the signatures, nothing is signed.
-4. Type the secret parameters, if there are any. Then type your passphrase. That signs it for every PC in the list. Enter alone signs nothing.
-5. Go back to the console. It starts the script by itself and shows the result. If you read for more than five minutes, it may first ask you to confirm that it is you.
+4. **Verify any new or shared-name PC.** The first time you sign for a PC (or whenever its name conflicts with a PC you verified before), the tool stops and asks for that PC's 16-character **verification code** (like `K7QF-2MXD-9W4R-8H3P`). Run `ownrmm-agent trust show` on that PC itself and type the code — the console never shows it. Once verified, the tool remembers the PC in `verified-pcs.json` and does not ask again. If two verified PCs share a name, the tool shows your own local notes for both and asks you to confirm which one you mean. You can also record PCs ahead of time when you install or join them with `ownrmm-cli signing trust-pc`.
+5. Type the secret parameters, if there are any. Then type your passphrase. That signs it for every PC in the list. Enter alone signs nothing.
+6. Go back to the console. It starts the script by itself and shows the result. If you read for more than five minutes, it may first ask you to confirm that it is you.
 
 The code is good for 30 minutes and for one request. If you leave the tool before you sign, type the same code again. A signed script waits three days for a PC that is off, unless you change **Queue expiry (seconds)** in the form: 259200 is three days.
 
 The tool writes every time in UTC and says so. The console shows your PC's own time, so the same moment looks different in the two.
 
-**Three habits that matter.**
+**Four habits that matter.**
 
 - **Believe the tool, not the page.** The page comes from the server. If the two differ, stop, and find out why.
+- **Read a PC's verification code from the PC itself, never from the console.** A server that was taken over can forge a site name, hide a duplicate-named PC, and swap one PC for another with the same name. The console never shows a PC's verification code: read it from `ownrmm-agent trust show` on the PC (or from your own onboarding record taken from that PC).
 - **Never paste anything from the console into a command line.** A web page decides what is copied from it. That is why there is no copy button. Type the code.
 - **Never type your passphrase anywhere but at the tool's last question.** If a script asks for a secret with a name like `PASSPHRASE`, do not sign it.
 
@@ -103,8 +105,10 @@ If the PC leaves the mode while you are reading, the tool stops before it asks f
 
 | It says | What to do |
 | --- | --- |
-| Two or more PCs have the same name | Compare their sites. The server says which PC is which |
-| A name was another PC when you last signed | Was it reinstalled or replaced? If nobody knows, stop |
+| This PC has not been verified yet | Run `ownrmm-agent trust show` on that PC itself (or check your own onboarding record) and type its 16-character verification code. Never read a code from the console. Once verified, the tool remembers it; to pin PCs ahead of time, run `ownrmm-cli signing trust-pc` |
+| Two or more PCs have the same name (or this name is shared by more than one verified PC) | Do not compare sites: the site comes from the server and can be forged. Check your own local notes and the PC's verification code from `ownrmm-agent trust show`, and confirm the intended PC in the tool |
+| This name is already verified as another PC | Was that PC reinstalled or replaced, or is this a second PC with the same name? Run `ownrmm-agent trust show` on the PC you intend and type its verification code. If the code does not match, stop: the server may have swapped the target |
+| The file of verified PCs cannot be read | The tool refuses to sign while `verified-pcs.json` is damaged. Restore a backup, or inspect and move the damaged file away before signing again |
 | You signed this same script before, and that signature is still good | The tool does not know whether it has run, so it says this after a finished run too. Look in the console. If it has finished and you want it again, go on. If it still waits, let it, or cancel it there first |
 | You took that signature back | You did, but it counts only on a PC that has got the withdrawal. The console says which have it |
 | Characters that cannot be seen, written as `<U+202E>` | An honest script seldom needs them. Look at that line closely |
@@ -113,6 +117,23 @@ If the PC leaves the mode while you are reading, the tool stops before it asks f
 | The clocks differ | Set the clock that is wrong. The tool does not sign when your PC is more than 10 minutes ahead |
 | The list of keys ends soon | Ask the root holder for a new one |
 | The server may have your signatures all the same | Something failed after you signed. Look in the console before you sign again |
+
+### Verify PCs ahead of time
+
+To avoid typing verification codes the first time you sign a script or a rule, record each PC when you install or join it:
+
+```text
+ownrmm-cli signing trust-pc
+```
+
+Run `ownrmm-agent trust show` on the PC, then enter its hostname, its verification code (`Pin code`), and an optional local note (such as its room or office). If two PCs in one tenant share a name, the tool requires a distinct local note for each so you can tell them apart without trusting the server's site name.
+
+- `ownrmm-cli signing trust-pc list` shows every verified PC stored on your machine.
+- `ownrmm-cli signing trust-pc remove` removes a retired or reinstalled PC.
+- `ownrmm-cli signing trust-pc import <file>` imports verified PCs from a file you collected from the PCs themselves or from your own asset records — **never** from the OwnRMM server.
+- Add `--root <folder>` to manage the verified PCs kept beside an offline root key (used by `signing leave` and `signing replace-root`).
+
+If a PC has not joined signed-script mode yet while its tenant is moving into the mode, `ownrmm-agent trust show --tenant <tenant_id>` prints its verification code on that PC.
 
 ## Sign a script that is not in the library
 
@@ -129,7 +150,7 @@ A **rule** runs a script by itself: at set times, when a PC enrolls, or when an 
 3. On your own PC run `ownrmm-cli sign` and type the code.
 4. Read what the tool shows. Beside the script and its parameters that is:
    - when the rule runs, with its first times and its last one, worked out by the tool itself. Compare them with what you meant;
-   - for whom it is. A rule for the whole tenant, and every onboarding script, says `EVERY PC OF` and the tenant: also PCs that join later. Any other rule names the PCs that it has today;
+   - for whom it is. A rule for the whole tenant, and every onboarding script, says `EVERY PC OF` and the tenant: also PCs that join later. Any other rule names the PCs that it has today, and each named PC must be verified in `verified-pcs.json` (or by its verification code from `ownrmm-agent trust show` on the PC) before signing;
    - whether the rule is new to this tool, or replaces what you signed before.
 5. Type your passphrase. The console then stores the signature and switches the rule on.
 
@@ -263,7 +284,7 @@ Do this when the root key passes to somebody else, when a copy of it cannot be f
    ownrmm-cli signing replace-root E:\clinic F:\clinic-2027
    ```
 
-   The tool asks whether the clock of your PC is right, for the passphrase of the **new** key, for `pcs.json`, and for the PCs. Type their names one at a time, or `all`. It shows each of them with its site and identifier. The passphrase of the **old** key signs.
+   The tool asks whether the clock of your PC is right, for the passphrase of the **new** key, for `pcs.json`, and for the PCs. Type their names one at a time, or `all`. It shows each of them with its identifier, its local verification state (from `verified-pcs.json` in the old root folder), and its server-supplied site. Any unverified or conflicting PC must be verified with its code from `ownrmm-agent trust show` before signing; to pre-populate the root folder, run `ownrmm-cli signing trust-pc --root E:\clinic` (or `import` from your operator pin file). The passphrase of the **old** key signs.
 6. **Upload the file that the tool wrote,** `trust-changes-….json` in the old folder, under **Upload signed changes**. Each PC that is connected changes at once and gets the new list in the same minute. One that is off does it when it comes back, for 30 days unless you chose fewer.
 7. **Keep the old root key until every PC is carried out.** For a PC that was off for longer, start again at step 4.
 
@@ -281,7 +302,7 @@ Get the file of PCs as above, and run:
 ownrmm-cli signing leave E:\clinic
 ```
 
-Type the names of the PCs. The tool proposes 7 days, because a signed `leave` is a present to whoever has the server until it ends. Then upload the file that it wrote.
+Type the names of the PCs. Each chosen PC is verified against `verified-pcs.json` in that folder (or by its verification code from `ownrmm-agent trust show` on the PC), as for `replace-root`. The tool proposes 7 days, because a signed `leave` is a present to whoever has the server until it ends. Then upload the file that it wrote.
 
 The PC then runs what the server sends, signed or not. Scripts that wait without a signature are sent, and so is a removal of the agent that the PC had refused before. The console names those PCs when you upload.
 
@@ -293,7 +314,7 @@ The PC then runs what the server sends, signed or not. Scripts that wait without
 | --- | --- |
 | Is that the right time? | The tool has nothing to compare with, and a PC that is kept offline often has a wrong clock. Look at another one. If it is wrong, set it right first |
 | A file was signed when this PC's clock said a time that has not come yet | One of the two times is wrong. If the clock is right now, that file was signed with a wrong one: move it to another folder |
-| Two or more PCs have that name | Type the identifier of the one you mean. `ownrmm-agent trust show` on the PC prints it. The site is only what the server says |
+| Two or more PCs have that name | Do not rely on the site: the site is only what the server says. Check your local notes and the PC's identifier and verification code from `ownrmm-agent trust show` on the PC itself, then type its identifier and confirm it in the tool |
 | That PC trusts another root key, says the server | This key can sign nothing for it. Use the key that it trusts |
 | An earlier change for these PCs is still good | Until a PC has carried one out, the server can choose which of them it gets |
 
@@ -343,7 +364,7 @@ If the root key was **stolen**, do the same at once. Whoever has it can put thei
    & 'C:\Program Files\OwnRMM\ownrmm-agent.exe' trust show
    ```
 
-   It shows the trust line, whose keys may sign, and until when that list is good. The list comes from the server by itself, a few seconds after the PC joined. Compare the trust line with the one you got from the root holder.
+   It shows the trust line, the PC's identifier and 16-character verification code (`Pin code`), whose keys may sign, and until when that list is good. The list comes from the server by itself, a few seconds after the PC joined. Compare the trust line with the one you got from the root holder, and record the verification code in `ownrmm-cli signing trust-pc` if you want to pin the PC right away.
 4. For about 20 minutes the PC refuses everything that is signed, so that nothing from before it joined can count. `trust show` says until when.
 
 **On many PCs,** use whatever runs commands there today: Group Policy, another management tool, or the installer package, which joins a PC when its input has the trust line ([how](../installer/windows/msi/README.md#install)). In a script, `trust join` takes `--yes`: nobody is asked then, and it fails instead of going on with a clock that is wrong. **The package does not compare clocks.** On a PC whose clock is a year ahead, it would refuse every signature for that year, until somebody starts a new record there. So set the clocks right first.
@@ -354,7 +375,7 @@ The console says what each PC reported last: on the PC's own page, and counted u
 
 | Command on the PC | What it does |
 | --- | --- |
-| `trust show` | Says whether the PC is in the mode, whom it trusts, what was taken back there and what its identifier is. Changes nothing |
+| `trust show` | Says whether the PC is in the mode, whom it trusts, what was taken back there, its identifier and its verification code (`Pin code`). Changes nothing |
 | `trust join <trust line>` | Puts the PC in the mode |
 | `trust new-record <trust line>` | Replaces what the PC trusts: after a lost or stolen root key, when it cannot read its record any more, or when its clock was far ahead as it joined |
 | `trust leave` | Takes the PC out of the mode. Whoever controls the server can then run anything on it |

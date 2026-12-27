@@ -53,6 +53,9 @@ ON AN OPERATOR'S OWN PC (docs/signing.md)
                  --ca adds the certificate of a maker of your own, for a server that uses one.
   signing tenants
                  Print the tenants that were entered.
+  signing trust-pc [list | remove | import <file>] [--root <folder>]
+                 Verify and manage pinned PCs in verified-pcs.json (offline, no passphrase).
+                 Add --root <folder> to manage verified-pcs.json beside an offline root key.
 
   signing new-root <folder>
                  Make a tenant's root key and its first list of operators' keys. Keep the folder offline.

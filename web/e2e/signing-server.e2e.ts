@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -20,6 +20,36 @@ import { watch } from './lib/watch.ts';
 const PASSPHRASE = 'four random words here';
 const ROOT_PASSPHRASE = 'another four random words';
 const NEW_ROOT_PASSPHRASE = 'four words for a new one';
+const PIN_ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+
+/**
+ * Deterministic 80-bit Crockford Base32 verification code (`SI-111`, `Q-244`), matching
+ * `ownrmm-agent trust show` on the PC:
+ * `SHA-256("ownrmm.v1.device-pin\0" || tenant_id || "\0" || device_key)`.
+ */
+function devicePinCode(tenantId: string, publicKeyRaw: Buffer): string {
+	const digest = createHash('sha256')
+		.update('ownrmm.v1.device-pin\0', 'utf8')
+		.update(tenantId, 'utf8')
+		.update(Buffer.from([0]))
+		.update(publicKeyRaw)
+		.digest();
+	let out = '';
+	for (let half = 0; half < 2; half += 1) {
+		let bits = 0n;
+		for (let i = 0; i < 5; i += 1) {
+			bits = (bits << 8n) | BigInt(digest[half * 5 + i] ?? 0);
+		}
+		for (let pos = 0; pos < 8; pos += 1) {
+			const charIndex = half * 8 + pos;
+			if (charIndex > 0 && charIndex % 4 === 0) out += '-';
+			const shift = BigInt(35 - 5 * pos);
+			const idx = Number((bits >> shift) & 0x1fn);
+			out += PIN_ALPHABET[idx] ?? '0';
+		}
+	}
+	return out;
+}
 
 test.describe('signing a script against a real server', { tag: SERVER_TAG }, () => {
 	test.skip(!STACK, NO_STACK);
@@ -46,7 +76,17 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 		if (!stack) throw new Error('isolated stack not started');
 		const tool = new SigningTool(join(folder, 'home'));
 		const context = await browser.newContext({ ignoreHTTPSErrors: true });
-		const agent = new SimulatedAgent(stack, { hostname: 'RECEPTION-1' });
+		const agentKeys = generateKeyPairSync('ed25519');
+		const agentSpki = agentKeys.publicKey.export({ type: 'spki', format: 'der' });
+		const agentPublicKeyRaw = Buffer.from(agentSpki.subarray(agentSpki.length - 32));
+		const agent = new SimulatedAgent(stack, {
+			hostname: 'RECEPTION-1',
+			identity: {
+				privateKey: agentKeys.privateKey,
+				publicKeyRaw: agentPublicKeyRaw,
+				deviceId: null
+			}
+		});
 		try {
 			const page = await context.newPage();
 			const seen = watch(page);
@@ -62,6 +102,7 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			await page.getByRole('button', { name: 'Create tenant' }).click();
 			await expect(page.getByText('Tenant "Harbour Clinic" created.')).toBeVisible();
 			const tenantId = await page.getByLabel('Active tenant').inputValue();
+			const pinCode = devicePinCode(tenantId, agentPublicKeyRaw);
 			const nav = page.getByRole('navigation', { name: 'Console' });
 			await nav.getByRole('link', { name: 'Sites & tokens' }).click();
 			await page.getByLabel('New site name').fill('Front desk');
@@ -141,23 +182,32 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			await page.getByRole('button', { name: 'Sign and run' }).click();
 			const code = (await page.getByTestId('signing-code').textContent()) ?? '';
 			expect(code).toMatch(/^[0-9A-Z]{4}-[0-9A-Z]{4}$/);
+			// SI-111 item 4: the console never computes or displays a PC's verification code.
+			await expect(page.locator('body')).not.toContainText(pinCode);
 			const offered = agent.waitForFrame((frame) => frame.t === 'job.offer', 90_000);
 			const signed = await tool.run(
 				['sign'],
 				[
 					['console shows: ', code.toLowerCase()],
 					['-- Enter: go on.', ''],
+					['ownrmm-agent trust show (Enter alone: stop): ', pinCode],
+					['recognize this PC (Enter alone: none): ', ''],
 					['\nTOKEN: ', 'typed-in-the-tool'],
 					['TOKEN once more: ', 'typed-in-the-tool'],
 					['sign nothing): ', PASSPHRASE]
 				]
 			);
 			expect(signed.code, signed.shown).toBe(0);
+			// SI-111 item 4: the tool must never reveal the expected pin_code before the operator types it.
+			expect(signed.shown.split('ownrmm-agent trust show (Enter alone: stop): ')[0]).not.toContain(
+				pinCode
+			);
 			for (const part of [
 				'The harbour one',
 				'SERVICE = Spooler',
 				'RECEPTION-1',
 				'Front desk',
+				'NOT VERIFIED YET',
 				'     1 | Restart-Service $env:SERVICE',
 				'     2 | # <U+202E>done',
 				'!! The script has 1 character that cannot be seen',
@@ -225,6 +275,7 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 				]
 			);
 			expect(once.code, once.shown).toBe(0);
+			expect(once.shown).toContain(`verified, pin ${pinCode}`);
 			expect(once.shown).toContain('     1 | Write-Output one-off');
 			const sent = (await next) as { job_id: string; script: { body: string; env: object } };
 			expect(sent.script).toMatchObject({
@@ -423,6 +474,13 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			await changes.getByRole('button', { name: 'Download the file of PCs' }).click();
 			const pcs = join(folder, 'pcs.json');
 			await (await arriving).saveAs(pcs);
+			// SI-115, SI-116: populate the offline root folder's pin store from the operator's verified-pcs.json.
+			const imported = await tool.run(
+				['signing', 'trust-pc', 'import', join(own, 'verified-pcs.json'), '--root', root],
+				[['Type yes or no: ', 'yes']]
+			);
+			expect(imported.code, imported.shown).toBe(0);
+			expect(imported.shown).toContain('Imported 1 new');
 			const replaced = await tool.run(
 				['signing', 'replace-root', root, newRoot],
 				[
@@ -437,7 +495,13 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 				]
 			);
 			expect(replaced.code, replaced.shown).toBe(0);
-			for (const part of ['A NEW ROOT KEY FOR 1 PC', 'RECEPTION-1', 'Front desk', 'Ada']) {
+			for (const part of [
+				'A NEW ROOT KEY FOR 1 PC',
+				'RECEPTION-1',
+				'Front desk',
+				`verified, pin ${pinCode}`,
+				'Ada'
+			]) {
 				expect(replaced.shown).toContain(part);
 			}
 			const written = readdirSync(root).find((name) => name.startsWith('trust-changes-')) ?? '';

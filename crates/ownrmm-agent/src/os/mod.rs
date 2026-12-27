@@ -34,7 +34,7 @@ use ownrmm_agent_core::os::PolicyCacheCustody;
 
 use std::path::{Path, PathBuf};
 
-use ownrmm_proto::encoding::Version;
+use ownrmm_proto::encoding::{Id, Version};
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::inventory::InventorySection;
 use ownrmm_proto::uninstall::UninstallMechanism;
@@ -518,15 +518,23 @@ pub fn report_uninstall_windows(
     Err("`report-uninstall` without `--simulated` is supported only on Windows as LocalSystem".to_owned())
 }
 
-/// What this PC trusts, for `ownrmm-agent trust show` (`SI-58`).
+/// What this PC trusts, for `ownrmm-agent trust show` (`SI-58`, `SI-111`).
 #[cfg(windows)]
-pub fn show_trust(service_name: &str, state_dir: Option<&Path>) -> Result<String, String> {
-    windows::trust::show(service_name, state_dir)
+pub fn show_trust(
+    service_name: &str,
+    state_dir: Option<&Path>,
+    tenant_override: Option<&Id>,
+) -> Result<String, String> {
+    windows::trust::show(service_name, state_dir, tenant_override)
 }
 
 /// What this PC trusts (unsupported on non-Windows platforms).
 #[cfg(not(windows))]
-pub fn show_trust(_service_name: &str, _state_dir: Option<&Path>) -> Result<String, String> {
+pub fn show_trust(
+    _service_name: &str,
+    _state_dir: Option<&Path>,
+    _tenant_override: Option<&Id>,
+) -> Result<String, String> {
     Err("`trust` is supported only on Windows".to_owned())
 }
 

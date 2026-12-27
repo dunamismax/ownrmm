@@ -23,6 +23,7 @@ use super::rule::{self, Before};
 use super::screen::{Screen, Stop, ask, ask_hidden, go_on, show, show_and_wait};
 use super::text::{Oddities, Row, numbered, one_line};
 use super::time::{date, moment, span};
+use super::trust_pc::{VerifiedPcs, pc_rows_with_status, verify_targets};
 use super::{End, Surroundings};
 
 /// From this difference between the two clocks on, the tool says so (`SI-49`, item 3).
@@ -49,6 +50,8 @@ struct Checked {
     warnings: Vec<String>,
     /// Of a rule: whether the tool signed it before.
     before: Before,
+    /// Verified PCs loaded fail-closed during validation (`SI-112`, `SI-113`).
+    verified_pcs: VerifiedPcs,
 }
 
 /// What was signed, to hand in.
@@ -81,11 +84,30 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, home: &Home) -> Resu
         }
     };
     let request = fetch(screen, &address, ca.as_deref(), &code)?;
-    let checked = check(screen, around, home, &key_file, &tenants, &server, &request)?;
+    let mut checked = check(screen, around, home, &key_file, &tenants, &server, &request)?;
     let reviewed = Reviewed::by(screen, around, &checked, request)?;
     // `SI-74`, item 4: somebody may have read for ten minutes, and the PC can have changed meanwhile.
     let still = || around.allow(home, KeyUse::Operator);
     still()?;
+    // `SI-113`, `SI-114`: verify every named target against `verified-pcs.json` before asking for any secret or passphrase.
+    let (tenant_id, targets): (&ownrmm_proto::encoding::Id, Vec<(&Target, &str)>) = match &reviewed.request {
+        OpenedRequest::Run(run) => {
+            (&run.tenant_id, run.targets.iter().map(|one| (&one.target, one.site.as_str())).collect())
+        }
+        OpenedRequest::Rule(rule) => {
+            (&rule.tenant_id, rule.pcs.iter().flatten().map(|pc| (&pc.target, pc.site.as_str())).collect())
+        }
+    };
+    verify_targets(
+        screen,
+        around,
+        &mut checked.verified_pcs,
+        home.folder(),
+        &home.verified_pcs_path(),
+        None,
+        tenant_id,
+        &targets,
+    )?;
     let secrets = match &reviewed.request {
         OpenedRequest::Run(run) => ask_secrets(screen, run)?,
         // A rule has no secret (`Q-39`): nobody is there to type it.
@@ -280,12 +302,33 @@ fn check(
         warnings.push(format!("The tenant's list of keys ends on {}. A new one is due.", date(list.expires_ms())));
     }
 
+    // `SI-112`, `SI-113`: load `verified-pcs.json` fail-closed before anything is shown.
+    let verified_pcs = home.verified_pcs()?;
+
     let targets: Vec<&Target> = match request {
         OpenedRequest::Run(run) => run.targets.iter().map(|one| &one.target).collect(),
         OpenedRequest::Rule(rule) => rule.pcs.iter().flatten().map(|pc| &pc.target).collect(),
     };
-    for name in repeated_names(targets.into_iter()) {
-        warnings.push(format!("Two or more PCs here have the name {}. Compare their sites.", one_line(&name)));
+    let repeated = repeated_names(targets.iter().copied());
+    for name in &repeated {
+        warnings.push(format!(
+            "Two or more PCs here have the name {}. Do not compare sites: the site is the server's word. Confirm \
+             each PC by your local notes and verification code.",
+            one_line(name)
+        ));
+    }
+    let mut warned_shared: std::collections::BTreeSet<String> =
+        repeated.iter().map(|name| name.to_lowercase()).collect();
+    for target in &targets {
+        let lower = target.hostname.to_lowercase();
+        if !warned_shared.contains(&lower) && verified_pcs.has_shared_hostname(tenant_id, &target.hostname) {
+            warned_shared.insert(lower);
+            warnings.push(format!(
+                "The name {} is shared by more than one verified PC in this tenant. Do not compare sites: the site \
+                 is the server's word. Confirm the intended PC by your local notes and verification code.",
+                one_line(&target.hostname)
+            ));
+        }
     }
     warnings.extend(match request {
         OpenedRequest::Run(run) => about_values(run),
@@ -306,7 +349,7 @@ fn check(
             }
         });
     }
-    Ok(Checked { tenant: tenant.clone(), warnings, before })
+    Ok(Checked { tenant: tenant.clone(), warnings, before, verified_pcs })
 }
 
 /// What is odd in every one-line text that the server sent: names, sites, arguments and parameters (`SI-47`, item 2).
@@ -408,13 +451,14 @@ pub fn pcs(count: usize) -> String {
 fn document(
     request: &SigningRequest,
     tenant: &KnownTenant,
+    verified_pcs: &VerifiedPcs,
     now_ms: u64,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<Row>, End> {
     // Taking the value apart makes a member that is added later, and not shown here, an error.
     let SigningRequest {
         request_id: _,
-        tenant_id: _,
+        tenant_id,
         server_ms: _,
         expires_ms,
         interpreter,
@@ -465,19 +509,10 @@ fn document(
     rows.push(Row::own(""));
     rows.push(Row::own(format!("Runs on {}:", pcs(targets.len()))));
     for one in targets {
-        rows.extend(pc_rows(&one.target, &one.site));
+        rows.extend(pc_rows_with_status(&one.target, &one.site, verified_pcs, tenant_id));
     }
     rows.extend(script_rows(body, warnings));
     Ok(rows)
-}
-
-/// One PC that is signed for.
-pub fn pc_rows(target: &Target, site: &str) -> [Row; 3] {
-    [
-        Row::after("    PC   ", target.hostname.clone()),
-        Row::after("         site ", site),
-        Row::after("         id   ", target.device_id.as_str()),
-    ]
 }
 
 /// The script's text to its end. What is odd in it is added to `warnings`.
@@ -531,8 +566,10 @@ impl Reviewed {
         let mut warnings = checked.warnings.clone();
         let (tenant, now_ms) = (&checked.tenant, (around.now_ms)());
         let rows = match &request {
-            OpenedRequest::Run(run) => document(run, tenant, now_ms, &mut warnings)?,
-            OpenedRequest::Rule(rule) => rule::document(rule, tenant, &checked.before, now_ms, &mut warnings),
+            OpenedRequest::Run(run) => document(run, tenant, &checked.verified_pcs, now_ms, &mut warnings)?,
+            OpenedRequest::Rule(rule) => {
+                rule::document(rule, tenant, &checked.before, &checked.verified_pcs, now_ms, &mut warnings)
+            }
         };
         show_and_wait(screen, &rows)?;
         Ok(Self { request, warnings })
