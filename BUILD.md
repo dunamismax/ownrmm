@@ -12,7 +12,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250 and Q-253) still need correction before 1.0. The alert delivery defaults (`P2.6d`, Q-111), SMTP reply handling (AL-41) and the corrections to opening and closing grouped site outages (`P2.6c`–`P2.6e`, Q-257) await deployment. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), verification of service paths (Q-251) and incomplete software inventory on Windows (`P1.6d`), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
 | **Next step** | **The owner’s pause on feature work remains in force (2026-12-26).** When the owner lifts it, **`P4.5 · Signed self-update` (Tracks O, S)** comes first and needs the owner’s two release keys (Q-9, Q-27, [the guide](docs/release-signing.md)). The build comparison is ready (`P4.5a1`), and `P4.6` follows `P4.5` with no other dependency. The agent now records which connection step failed before rollback (`P4.5c1`), and the console explains why offers can stay stopped after an operator sets a PC aside (Q-180, Q-248, Q-254, Q-255, Q-258). Before deployment, verify rollback on Windows and check restart and server handover for grouped outage recovery (Q-257). |
-| **In progress** | The [build history](docs/build-history.md) now links to the Windows lab matrix and the tracker’s unscheduled ideas. The database can lock a daily services reading and refresh its incident (`5ee4ab7`, `P1.6f`, `P2.6c`), but the server and agent still need to use the extension. Align the rules and implementation with the owner’s [Q-259 through Q-263 decisions](docs/decisions.md#decided-questions) and verify all five before 1.0. Feature work remains paused and the shadow run still requires an explicit Windows Update `observe` policy before first enrollment (`P6.4b`, Q-240). |
+| **In progress** | The [Windows Update rules](docs/spec/patching.md) now describe how lab builds follow an enforcing policy in an open window (`P3.2d1`). The database can lock a daily services reading and refresh its incident (`5ee4ab7`, `P1.6f`, `P2.6c`), but the server and agent still need to use the extension. Align the rules and implementation with the owner’s [Q-259 through Q-263 decisions](docs/decisions.md#decided-questions) and verify all five before 1.0. Feature work remains paused and the shadow run still requires an explicit Windows Update `observe` policy before first enrollment (`P6.4b`, Q-240). |
 | **Background run** | CI run 52052297584 failed on `47469f0`. The Sites correction (`P1.8c`) passed 24 focused checks with simulated replies in desktop WebKit and Chromium, then passed all 24 again in an independent run. The cause of the earlier WebKit timeout against a real server remains open. The agent core’s filesystem test now uses a separate directory for each run (`P1.5c`). |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | Before 1.0, `P1.6h` criterion 2 and `P1.2i` criterion 3 need a physical Windows PC (Q-116), and a Windows laptop can also show `P3.2d5` cases no VM can reproduce (a restart waiting for AC power, a Fast Startup shutdown, sleep and lid closure during a notice). `P4.5` needs the owner’s two release keys made on a computer without a network (Q-9, Q-27, [steps and timing](docs/release-signing.md)), and `P4.4d` needs the owner’s Datto account before the fleet moves. Windows builds lack code signatures (D-22), so no signing account is needed. |
@@ -656,6 +656,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-27 · Track P · Clarify when a lab build can install updates (`P3.2d1`).**
+
+- WU-147 now describes how an enforcing policy can allow eligible updates in an open window without an operator request. The agent checks the verified policy again before installation.
+- Checked the existing WU-150 test for fresh and cached policies. A closed window or observation mode allowed no installations.
+- Kept one copy of the duplicated eighteenth reading. The limits on shipping builds are unchanged.
+
 **2026-12-27 · Track O · Repair four links in the build history (`P3.2d3`, `P4.4`, `P4.6d2`, `P3.1a`).**
 
 - Three links now point to the Windows lab matrix from the archive’s directory.
@@ -668,9 +674,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The monitor alone still showed event 1 after acknowledgement had written event 2. Reading the incident under its own lock gave 2 and the recovery wrote event 3.
 - Five PostgreSQL 18.7 tests passed. A failed rule occurrence rolled back that watch and left an earlier committed watch intact.
 - Next, use both operations on the server. The agent, channel, combined and Windows checks remain open.
-
-**2026-12-27 · Track S · Correct the rollout and policy references (`P4.5d`, `P2.5g`).**
-
-- An offer requires a rollout and both peers to announce `update.v1`. A repeated outcome can affect a rollout without changing the outcome’s timestamp.
-- A policy alert follows the compiled policy at place 13. The tenant audit head is at place 14.
-- Checked the cited tests and the order in the database code. No rollout or locking behavior changed.

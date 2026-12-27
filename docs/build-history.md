@@ -15,6 +15,12 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track S · Correct the rollout and policy references (`P4.5d`, `P2.5g`).**
+
+- An offer requires a rollout and both peers to announce `update.v1`. A repeated outcome can affect a rollout without changing the outcome’s timestamp.
+- A policy alert follows the compiled policy at place 13. The tenant audit head is at place 14.
+- Checked the cited tests and the order in the database code. No rollout or locking behavior changed.
+
 **2026-12-27 · Track D · Describe metric rollups and planned monitoring (`P2.6a`, `P6.3b`).**
 
 - The worker can drop clean expired partitions on its first pass. It defers dirty ones while it rolls up their hours.
