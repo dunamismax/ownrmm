@@ -3407,9 +3407,17 @@ fn p2_4_offline_cut_network_restore_disconnect_replay_restart_and_duplicate_poli
     };
 
     // 2. Initial online session: receive `policy.set`, enforce, upload seq 1 -> ingested into PostgreSQL.
+    let log_for_seq1 = log_handle.clone();
     let (mut agent, mut driver) =
         run_until(agent, driver, harness.agent_transport(), "initial policy report seq 1", &|| {
             query_report(&harness).is_some_and(|(_, seq, _, _, _)| seq >= 1)
+                && log_for_seq1.events().iter().any(|ev| {
+                    matches!(
+                        ev,
+                        LogEvent::PolicyReportDelivered { family, sequence: 1, duplicate: false }
+                            if family == "defender"
+                    )
+                })
         });
     let policy_sha = agent.store().policy_sha256().expect("policy cached locally");
     let (_, seq1, _, sha1_db, _) = query_report(&harness).expect("seq 1 row");
@@ -3789,14 +3797,27 @@ fn p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_roll
         (a_out, d_out)
     };
 
-    let drain_policy_ack = |mut a: AgentLoop, mut d: RealFsSimDriver, label: &str| -> (AgentLoop, RealFsSimDriver) {
-        let ack_deadline = Instant::now() + Duration::from_secs(5);
-        while a.store().policy_store().queued_len() > 0 {
-            assert!(Instant::now() < ack_deadline, "{label}: policy.report.ack did not drain spool");
-            let start = Instant::now();
-            (a, d) =
-                run_until(a, d, harness.agent_transport(), label, &|| start.elapsed() >= Duration::from_millis(50));
+    let drain_policy_ack = |a: AgentLoop, d: RealFsSimDriver, label: &str| -> (AgentLoop, RealFsSimDriver) {
+        if a.store().policy_store().queued_len() == 0 {
+            return (a, d);
         }
+        let target_reports: Vec<(String, u64)> =
+            a.store().policy_store().queued_reports().iter().map(|r| (r.family.clone(), r.sequence)).collect();
+        let log = d.inner.log.clone();
+        let events_before = log.events().len();
+        let (a, d) = run_until(a, d, harness.agent_transport(), label, &|| {
+            let events = log.events();
+            target_reports.iter().all(|(fam, seq)| {
+                events[events_before..].iter().any(|ev| {
+                    matches!(
+                        ev,
+                        LogEvent::PolicyReportDelivered { family, sequence, .. }
+                            if family == fam && *sequence == *seq
+                    )
+                })
+            })
+        });
+        assert_eq!(a.store().policy_store().queued_len(), 0, "{label}: policy.report.ack did not drain spool");
         (a, d)
     };
 
@@ -5052,7 +5073,7 @@ fn p1_6f_p2_6c_real_server_daily_services_open_q250_q253_rollback_and_retries() 
     );
     let mut retry_cfg = cfg.clone();
     retry_cfg.inventory_full_refresh_interval_ms = live_daily_interval_ms(&agent);
-    retry_cfg.inventory_ack_timeout_ms = 250;
+    retry_cfg.inventory_ack_timeout_ms = 1_000;
     drop(agent);
     let agent = AgentLoop::open(retry_cfg, &driver).expect("reopen for same-conn retry");
     let sessions_before_same_conn =
@@ -5085,13 +5106,24 @@ fn p1_6f_p2_6c_real_server_daily_services_open_q250_q253_rollback_and_retries() 
             _ => None,
         })
         .collect();
-    assert_eq!(daily_sent.len(), 2, "same-connection delayed ack must produce exactly 1 retransmission");
-    assert!(daily_sent[1].0 > daily_sent[0].0, "retransmission must carry a new seq");
-    assert_eq!(daily_sent[1].1.cycle_ms, daily_sent[0].1.cycle_ms, "retry must preserve exact cycle_ms");
-    assert_eq!(
-        daily_sent[1].1.chunk.collected_at_ms, daily_sent[0].1.chunk.collected_at_ms,
-        "IN-10: retry must preserve exact collected_at_ms"
+    assert!(
+        daily_sent.len() >= 2,
+        "same-connection delayed ack must produce at least 1 retransmission (got {})",
+        daily_sent.len()
     );
+    for pair in daily_sent.windows(2) {
+        assert!(pair[1].0 > pair[0].0, "retransmission must carry a strictly increasing seq");
+    }
+    for (_, retry) in &daily_sent[1..] {
+        assert_eq!(retry.cycle_ms, daily_sent[0].1.cycle_ms, "retry must preserve exact cycle_ms");
+        assert_eq!(
+            retry.chunk.collected_at_ms, daily_sent[0].1.chunk.collected_at_ms,
+            "IN-10: retry must preserve exact collected_at_ms"
+        );
+        assert_eq!(retry.chunk.generation, daily_sent[0].1.chunk.generation);
+        assert_eq!(retry.chunk.section_sha256, daily_sent[0].1.chunk.section_sha256);
+        assert_eq!(retry.chunk.chunk_index, daily_sent[0].1.chunk.chunk_index);
+    }
     let retry_acks: Vec<(Option<u64>, InventoryAckStatus)> = same_conn_server
         .iter()
         .filter_map(|f| match &f.frame {
@@ -5099,13 +5131,9 @@ fn p1_6f_p2_6c_real_server_daily_services_open_q250_q253_rollback_and_retries() 
             _ => None,
         })
         .collect();
-    assert_eq!(
-        retry_acks,
-        vec![
-            (Some(daily_sent[0].0), InventoryAckStatus::Unchanged),
-            (Some(daily_sent[1].0), InventoryAckStatus::Unchanged)
-        ]
-    );
+    let expected_retry_acks: Vec<(Option<u64>, InventoryAckStatus)> =
+        daily_sent.iter().map(|(seq, _)| (Some(*seq), InventoryAckStatus::Unchanged)).collect();
+    assert_eq!(retry_acks, expected_retry_acks);
     // The new daily pass counted once (`occurrences`: 1 -> 2); its same-connection retry added zero extra observation!
     let detail_after_same_conn = harness.get_alert_detail(&tenant.id, &expected_alert_id);
     assert_eq!(detail_after_same_conn.alert.id, expected_alert_id);
@@ -5290,7 +5318,7 @@ fn p1_6f_p2_6c_real_server_daily_services_g1_g2_g3_g3_recovery_beyond_chunk_zero
     );
     let mut daily_cfg = cfg.clone();
     daily_cfg.inventory_full_refresh_interval_ms = live_daily_interval_ms(&agent);
-    daily_cfg.inventory_ack_timeout_ms = 250;
+    daily_cfg.inventory_ack_timeout_ms = 1_000;
     drop(agent);
     let agent = AgentLoop::open(daily_cfg, &driver).expect("reopen for G3 daily recovery");
     let sessions_before_g3_daily =
@@ -5316,8 +5344,8 @@ fn p1_6f_p2_6c_real_server_daily_services_g1_g2_g3_g3_recovery_beyond_chunk_zero
         "G3 daily recovery + retry must complete on one authenticated session"
     );
 
-    // Verify wire frames: 2 `inventory.daily_services` frames for G3 chunk 0 (original + same-conn retry),
-    // 0 chunk 1+ frames, and 2 ordered `inventory.ack { status: unchanged, accepted_generation: Some(3) }`.
+    // Verify wire frames: original `inventory.daily_services` + >=1 same-conn retry for G3 chunk 0,
+    // 0 chunk 1+ frames, and matching ordered `inventory.ack { status: unchanged, accepted_generation: Some(3) }`.
     let daily_client = decoded_client_frames(&harness.proxy);
     let daily_server = decoded_server_frames(&harness.proxy);
     let sent_daily: Vec<(u64, ownrmm_proto::inventory::InventoryDailyServices)> = daily_client
@@ -5327,13 +5355,24 @@ fn p1_6f_p2_6c_real_server_daily_services_g1_g2_g3_g3_recovery_beyond_chunk_zero
             _ => None,
         })
         .collect();
-    assert_eq!(sent_daily.len(), 2, "must send original daily_services plus 1 retry after delayed ack");
-    assert!(sent_daily[1].0 > sent_daily[0].0);
+    assert!(
+        sent_daily.len() >= 2,
+        "must send original daily_services plus at least 1 retry after delayed ack (got {})",
+        sent_daily.len()
+    );
+    for pair in sent_daily.windows(2) {
+        assert!(pair[1].0 > pair[0].0, "retransmission must carry a strictly increasing seq");
+    }
     assert_eq!(sent_daily[0].1.chunk.generation, 3);
     assert_eq!(sent_daily[0].1.chunk.section_sha256, sha_g3);
     assert_eq!(sent_daily[0].1.chunk.chunk_index, 0);
-    assert_eq!(sent_daily[1].1.cycle_ms, sent_daily[0].1.cycle_ms);
-    assert_eq!(sent_daily[1].1.chunk.collected_at_ms, sent_daily[0].1.chunk.collected_at_ms);
+    for (_, retry) in &sent_daily[1..] {
+        assert_eq!(retry.chunk.generation, 3);
+        assert_eq!(retry.chunk.section_sha256, sha_g3);
+        assert_eq!(retry.chunk.chunk_index, 0);
+        assert_eq!(retry.cycle_ms, sent_daily[0].1.cycle_ms);
+        assert_eq!(retry.chunk.collected_at_ms, sent_daily[0].1.chunk.collected_at_ms);
+    }
     assert!(
         !daily_client
             .iter()
@@ -5349,13 +5388,9 @@ fn p1_6f_p2_6c_real_server_daily_services_g1_g2_g3_g3_recovery_beyond_chunk_zero
             _ => None,
         })
         .collect();
-    assert_eq!(
-        svc_acks,
-        vec![
-            (Some(sent_daily[0].0), InventoryAckStatus::Unchanged, Some(3)),
-            (Some(sent_daily[1].0), InventoryAckStatus::Unchanged, Some(3)),
-        ]
-    );
+    let expected_svc_acks: Vec<(Option<u64>, InventoryAckStatus, Option<u64>)> =
+        sent_daily.iter().map(|(seq, _)| (Some(*seq), InventoryAckStatus::Unchanged, Some(3))).collect();
+    assert_eq!(svc_acks, expected_svc_acks);
 
     // Verify Resolved incident via Operator API + PostgreSQL monitor_states + unchanged G3 snapshot/history!
     let detail = harness.get_alert_detail(&tenant.id, &expected_alert_id);

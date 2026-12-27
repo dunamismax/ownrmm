@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track O · Stage `scripts/lab-windows.sh fetch` downloads and report only fetched files (`P4.4`).**
+
+- Removed the pre-download `rm -f "$dest"/*.exe "$dest"/*.msi "$dest"/*.ps1 "$dest"/*.cs` glob from `cmd_fetch` in `scripts/lab-windows.sh` and staged `gh run download` inside a same-filesystem `mktemp -d "${dest%/}/.fetch.XXXXXX"` directory with scoped `EXIT`/`INT`/`TERM`/`HUP` cleanup and child termination.
+- Validated downloaded files in staging (default `ownrmm-agent.exe` presence and non-empty regular file set) before moving only the fetched files atomically into `$dest`, preserving prior matching and unrelated files on both failure and success.
+- Restricted `path=`/`size_bytes=`/`sha256=` output to the exact files moved from staging while keeping CLI arguments, exit codes, help output, `cmd_wait_quiet` and the guest PowerShell probe unchanged.
+- Added offline `fetch` regression coverage in `scripts/test-lab-windows.sh` (failed download, empty/invalid default and named downloads, default and multi-file MSI success with matching and unrelated sentinels, `fetch --help`, and `SIGTERM` cleanup); all §4 Deploy & CI checks passed.
+
 **2026-12-27 · Track O · Enforce overall timeout in `scripts/lab-windows.sh wait-quiet` (`P4.4b`).**
 
 - Bounded `cmd_wait_quiet` by one shared overall millisecond deadline across probe startup, directly managed background `ssh` execution (output to a private temporary file, CR normalized after completion, `ConnectTimeout` capped to remaining time) and retry sleep, using `${EPOCHREALTIME:-}` with a `perl` `Time::HiRes` and `SECONDS` fallback (no GNU `timeout`, Bash 5-only syntax, or background watchdog).
