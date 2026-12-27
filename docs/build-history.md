@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P1.5c`)
+
+**2026-12-27 · Track A · Isolate the agent core’s filesystem test (`P1.5c`).**
+
+- Each run creates its own directory before taking responsibility for cleanup. A name already in use stays with its owner.
+- Evidence: The collision test failed before the correction. It now passes alongside the original test of persistence on the filesystem.
+- Remaining: Check the Linux and Windows CI results. The change affects tests only. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P3.1c`, `P4.5c2`)
 
 **2026-12-27 · Tracks A and P · Record two open update questions (`P3.1c`, `P4.5c2`).**
