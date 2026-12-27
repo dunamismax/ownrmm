@@ -1439,3 +1439,44 @@ fn p2_6e_s1_test_send_route_tls_hmac_rotation_clear_ssrf_rebinding_and_rate_limi
         owned.stop().await;
     });
 }
+
+/// A loopback receiver for monitor tests. Only the test may run a delivery pass.
+pub(super) struct MonitorReceiver {
+    _server: MockTicketingWebhookReceiver,
+    state: Arc<Mutex<TicketingState>>,
+}
+
+impl MonitorReceiver {
+    pub(super) async fn start(world: &World) -> Self {
+        world.state().0.delivery.set_paused(true);
+        let ca = TestCa::generate([0x31; 32], "ownrmm-monitor-test-ca");
+        let leaf = ca.issue_server_cert([0x32; 32], &["tickets.example.com"], &[], "200101000000Z", "350101000000Z");
+        let state = Arc::new(Mutex::new(TicketingState::default()));
+        let server = MockTicketingWebhookReceiver::start(leaf.server_config_tls13(), Arc::clone(&state)).await;
+        let client = make_outbound_client(
+            &ca,
+            world.wall().clone(),
+            ScriptedResolver::constant(vec![PUBLIC_V4]),
+            RoutedDialer::to(server.addr),
+        );
+        world.state().0.delivery.set_outbound(client);
+        Self { _server: server, state }
+    }
+
+    pub(super) fn fail_once(&self, path: &str) {
+        self.state
+            .lock()
+            .expect("lock")
+            .scripted_statuses
+            .insert(path.to_owned(), VecDeque::from([(503, "retry".to_owned())]));
+    }
+
+    pub(super) fn take(&self) -> Vec<(String, serde_json::Value)> {
+        let mut state = self.state.lock().expect("lock");
+        assert_eq!(state.test_events_seen, 0);
+        let mut notices: Vec<_> =
+            state.captured.drain(..).map(|r| (r.path, json::decode(&r.body, 64 * 1024).expect("webhook"))).collect();
+        notices.sort_by(|a, b| a.0.cmp(&b.0));
+        notices
+    }
+}

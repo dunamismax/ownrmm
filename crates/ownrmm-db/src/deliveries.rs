@@ -1089,7 +1089,7 @@ impl TenantTx {
         // Place 13: Alert (FOR NO KEY UPDATE).
         self.held.take(Place::Alert, alert_uuid, Hold::Exclusive)?;
         let alert = sqlx::query!(
-            r#"SELECT a.delivery_watermark_seq,
+            r#"SELECT a.kind, a.severity, a.delivery_watermark_seq,
                       (extract(epoch FROM a.notify_due_at) * 1000)::bigint AS "notify_due_at_ms?"
                FROM app.alerts AS a
                WHERE a.tenant_id = $1 AND a.id = $2
@@ -1134,7 +1134,7 @@ impl TenantTx {
 
         // Load up to 65 eligible events so we know whether > 64 remain (`AL-29.2`).
         let mut events = sqlx::query!(
-            r#"SELECT id, seq, severity
+            r#"SELECT id, seq, event_kind, severity
                FROM app.alert_events
                WHERE tenant_id = $1
                  AND alert_id = $2
@@ -1205,10 +1205,17 @@ impl TenantTx {
             let mut planned = Vec::new();
             for event in &events {
                 let event_id = convert::id(event.id);
-                let event_sev = parse_severity(&event.severity)?;
+                // AL-17.2, AL-30.2: the group may have changed during the 60-second hold.
+                let severity = if alert.kind == "device_offline"
+                    && matches!(parse_event_kind(&event.event_kind)?, AlertEventKind::Opened | AlertEventKind::Reopened)
+                {
+                    parse_severity(&alert.severity)?
+                } else {
+                    parse_severity(&event.severity)?
+                };
                 for (route_uuid, route_id, min_sev) in &parsed_routes {
                     // Explicit integer rank comparison (`AL-29.2`), never SQL text ordering.
-                    if min_sev.rank() > event_sev.rank() {
+                    if min_sev.rank() > severity.rank() {
                         continue;
                     }
                     let delivery_id = alert_delivery_id(&self.tenant_id, &event_id, route_id);

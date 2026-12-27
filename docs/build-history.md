@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.4b`, Q-249)
+
+**2026-12-26 · Tracks D, S and P · Hide expired script output on reads (`P1.4b`, Q-249).**
+
+- HTTP pages, WebSocket replay and catch-up use the tenant’s cutoff at PostgreSQL transaction start. Missing settings yield no chunks. Newer chunks keep their offsets.
+- The purge and restore paths are unchanged. A late result still uses the hash of all bytes physically present when the result arrives (PR-129).
+- Evidence: At `9f4c6f5`, expired chunks appeared on the first page and in replay. All 30 focused database and server tests passed after the correction, including a locked row, a lagging subscriber and an archived tenant.
+- Remaining: Check CI and deploy separately. Feature work stays paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P2.6d`, `P2.6e`, Q-111)
 
 **2026-12-26 · Tracks S and P · Restore the alert delivery defaults (`P2.6d`, `P2.6e`, Q-111).**

@@ -2996,3 +2996,375 @@ fn al_2_al_3_al_8_al_10_p2_6c_disk_space_multi_volume_disappearing_normalization
         owned.stop().await;
     });
 }
+
+async fn monitor_route(world: &World, cookie: &str, tenant: &Id, name: &str, minimum: &str, enabled: bool) -> Id {
+    let body = sjson!({
+        "name": name, "min_severity": minimum, "enabled": enabled,
+        "config": { "channel": "webhook", "url": format!("https://tickets.example.com/{name}") }
+    });
+    let body = String::from_utf8(ownrmm_proto::json::encode(&body, 4096).expect("route")).expect("utf8");
+    let reply = world.call("POST", &format!("/api/v1/tenants/{tenant}/alert-routes"), Some(cookie), Some(&body)).await;
+    assert_eq!(reply.status, 201);
+    ownrmm_proto::json::decode::<ownrmm_proto::api::AlertRouteInfo>(&reply.body, 1024 * 1024).expect("route").id
+}
+
+async fn monitor_detail(world: &World, cookie: &str, url: &str) -> AlertDetailResponse {
+    let reply = world.call("GET", url, Some(cookie), None).await;
+    assert_eq!(reply.status, 200);
+    ownrmm_proto::json::decode(&reply.body, 1024 * 1024).expect("alert detail")
+}
+
+async fn site_schedule(world: &World, scope: &TenantScope, dedup: &str) -> (u64, Option<u64>) {
+    let mut tx = scope.begin(&world.db).await.expect("monitor read");
+    assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+    let record = tx.lock_monitor_state_by_key(dedup).await.expect("monitor").expect("site");
+    tx.commit().await.expect("release monitor");
+    (record.alert_delivery_watermark_seq, record.alert_notify_due_at_ms)
+}
+
+// AL-17.2, AL-29.2, AL-30.2. A real sweep evaluates persisted presence and the original
+// event is sent to each matching route once, even when site_group_updated changed its severity.
+async fn site_notice(first: usize, at_due: usize, kind: AlertEventKind, routes: &[&str]) {
+    use crate::delivery::run_delivery_sweep_once;
+    use ownrmm_proto::alert::{AlertDeliveryStatus, alert_delivery_id};
+    use ownrmm_proto::api::AlertDeliveryListResponse;
+
+    let Some(world) = World::start(roomy_bounds()).await else { return };
+    let receiver = alert_webhooks::MonitorReceiver::start(&world).await;
+    let (_stop, rx) = tokio::sync::watch::channel(false);
+    // Keep both the deadline and the five-second clock-skew lease behind PostgreSQL.
+    let t0 = u64::try_from(world.database.clock_ms().await).expect("database clock") - 100_000;
+    world.wall().set_ms(t0 - 60_000);
+    let admin = world.operator("site-route", true).await;
+    let cookie = world.session(&admin).await;
+    let tenant = world.tenant(&cookie, "Site notifications").await;
+    let other = world.tenant(&cookie, "Other tenant").await;
+    monitor_route(&world, &cookie, &other, "foreign", "warning", true).await;
+    monitor_route(&world, &cookie, &tenant, "disabled", "warning", false).await;
+    monitor_route(&world, &cookie, &tenant, "critical", "critical", true).await;
+    let mut route_ids = BTreeMap::new();
+    for &name in routes {
+        route_ids.insert(name, monitor_route(&world, &cookie, &tenant, name, name, true).await);
+    }
+    let site = create_site(&world, &cookie, &tenant, "Main").await;
+    let devices = enroll_devices_in_site(&world, &cookie, &tenant, &site.id, 11, 0x40).await;
+    let dedup = format!("device_offline:site:{}", site.id);
+    let incident = alert_incident_id(&tenant, &dedup, 1);
+    let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("lookup").expect("scope");
+    let url = format!("/api/v1/tenants/{tenant}/alerts/{incident}");
+    let presence = |i: usize, seen_ms| Presence {
+        tenant: tenant.clone(),
+        device: devices[i].0.clone(),
+        seen_ms,
+        connected: false,
+    };
+    let reconnect = |i| Presence { connected: true, ..presence(i, world.now_ms()) };
+    let seq = if kind == AlertEventKind::Reopened {
+        // A short earlier loss at the same site resolves before its deadline.
+        world.wall().set_ms(t0 - 20_000);
+        flush_presence_rows(&world, &[presence(10, t0 - 200_000)]).await;
+        trigger_site_offline_sweep(&world).await;
+        assert_eq!(monitor_detail(&world, &cookie, &url).await.alert.state, AlertState::Open);
+        world.wall().set_ms(t0 - 10_000);
+        flush_presence_rows(&world, &[reconnect(10)]).await;
+        trigger_site_offline_sweep(&world).await;
+        assert_eq!(monitor_detail(&world, &cookie, &url).await.alert.state, AlertState::Resolved);
+        3
+    } else {
+        1
+    };
+
+    world.wall().set_ms(t0);
+    // Devices joining the group age naturally past 180 seconds, twenty seconds after the first.
+    let initial: Vec<_> = (0..10)
+        .map(|i| {
+            if i < first {
+                presence(i, t0 - 180_000)
+            } else if i < at_due {
+                presence(i, t0 - 160_000)
+            } else {
+                reconnect(i)
+            }
+        })
+        .collect();
+    flush_presence_rows(&world, &initial).await;
+    trigger_site_offline_sweep(&world).await;
+    let opening = monitor_detail(&world, &cookie, &url).await.events.remove(0);
+    assert_eq!(opening.event_kind, kind);
+    assert_eq!(opening.id, alert_event_id(&tenant, &incident, seq));
+    assert_eq!(opening.occurred_ms, t0);
+    assert_eq!(opening.severity, if first == 1 { AlertSeverity::Warning } else { AlertSeverity::High });
+    assert!(opening.notify_eligible);
+    world.wall().advance_ms(20_000);
+    if first > at_due {
+        flush_presence_rows(&world, &(at_due..first).map(reconnect).collect::<Vec<_>>()).await;
+    }
+    trigger_site_offline_sweep(&world).await;
+    let current = monitor_detail(&world, &cookie, &url).await;
+    let severity = if at_due == 1 { AlertSeverity::Warning } else { AlertSeverity::High };
+    assert_eq!(current.alert.severity, severity);
+    assert_eq!(
+        current.alert.title,
+        if at_due == 1 { "1 device lost connectivity at site" } else { "10 devices lost connectivity at site" }
+    );
+    assert_eq!(current.detail["monitored_device_count"], if seq == 1 { 10 } else { 11 });
+    if first != at_due {
+        assert_eq!(current.events[0].event_kind, AlertEventKind::SiteGroupUpdated);
+        assert!(!current.events[0].notify_eligible);
+    }
+    let ids: BTreeSet<_> = devices[..at_due].iter().map(|(id, _)| id.clone()).collect();
+    assert_eq!(
+        current
+            .offline_members
+            .iter()
+            .filter(|m| m.recovered_ms.is_none())
+            .map(|m| m.device_id.clone())
+            .collect::<BTreeSet<_>>(),
+        ids
+    );
+    let held = site_schedule(&world, &scope, &dedup).await;
+    assert_eq!(held.1, Some(t0 + 60_000));
+    assert!(held.0 < seq);
+    world.wall().set_ms(t0 + 59_999);
+    let early = run_delivery_sweep_once(world.state(), &rx).await;
+    assert_eq!((early.alerts_claimed, early.deliveries_queued, early.attempts_claimed), (1, 0, 0));
+    assert!(receiver.take().is_empty());
+    assert_eq!(site_schedule(&world, &scope, &dedup).await, held);
+    world.wall().advance_ms(1);
+    let due = run_delivery_sweep_once(world.state(), &rx).await;
+    let notices = receiver.take();
+    assert_eq!(site_schedule(&world, &scope, &dedup).await, (seq, None));
+    assert_eq!(due.alerts_claimed, 1);
+    assert_eq!(due.deliveries_queued, due.delivered);
+    assert_eq!(
+        (due.attempts_claimed, due.queue_overflows, due.permanent_failures, due.retried),
+        (due.delivered, 0, 0, 0)
+    );
+    assert_eq!(due.delivered, u64::try_from(notices.len()).expect("count"));
+    let reply = world.call("GET", &format!("{url}/deliveries"), Some(&cookie), None).await;
+    assert_eq!(reply.status, 200);
+    let page: AlertDeliveryListResponse = ownrmm_proto::json::decode(&reply.body, 1024 * 1024).expect("deliveries");
+    assert_eq!(page.deliveries.len(), notices.len());
+    for (path, body) in &notices {
+        let route = &route_ids[&path[1..]];
+        assert!(page.deliveries.iter().any(|d| d.id == alert_delivery_id(&tenant, &opening.id, route)
+            && d.alert_event_id == opening.id
+            && d.alert_route_id == *route
+            && d.status == AlertDeliveryStatus::Delivered
+            && d.attempt_count == 1));
+        assert_eq!(body["test"], false);
+        assert_eq!(body["tenant_id"], tenant.as_str());
+        assert_eq!(body["incident_id"], incident.as_str());
+        assert_eq!(body["event_id"], opening.id.as_str());
+        assert_eq!(body["event_kind"], kind.as_str());
+        assert_eq!(body["event_seq"], seq);
+        assert_eq!(body["occurred_ms"], t0);
+        assert_eq!(body["severity"], severity.as_str());
+        assert_eq!(body["state"], "open");
+        assert_eq!(body["title"], current.alert.title);
+        assert_eq!(body["detail"], current.detail);
+        assert_eq!(body["detail"]["offline_device_count"], at_due);
+        assert_eq!(body["detail"]["sample_device_ids"], sjson!(ids));
+        assert_observation_only_wording(body["title"].as_str().expect("title"), &body["detail"]);
+    }
+    assert_eq!(run_delivery_sweep_once(world.state(), &rx).await, crate::delivery::DeliverySweepReport::default());
+    assert!(receiver.take().is_empty());
+    let received: Vec<_> = notices.iter().map(|(path, _)| &path[1..]).collect();
+    let expected: Vec<_> = route_ids.keys().copied().filter(|&name| name == "warning" || at_due == 10).collect();
+    if at_due == 10 && routes.len() == 1 {
+        world.wall().advance_ms(10_000);
+        flush_presence_rows(&world, &(1..10).map(reconnect).collect::<Vec<_>>()).await;
+        trigger_site_offline_sweep(&world).await;
+        let partial = monitor_detail(&world, &cookie, &url).await;
+        assert_eq!(partial.alert.state, AlertState::Open);
+        assert_eq!(partial.alert.severity, AlertSeverity::Warning);
+        assert_eq!(partial.alert.offline_member_count, 1);
+        assert_eq!(partial.detail["sample_device_ids"], sjson!([devices[0].0]));
+        assert_eq!(partial.offline_members.len(), 10);
+        assert_eq!(partial.offline_members.iter().filter(|m| m.recovered_ms.is_some()).count(), 9);
+        assert_eq!(partial.events[0].event_kind, AlertEventKind::SiteGroupUpdated);
+        assert!(!partial.events[0].notify_eligible);
+        assert_eq!(run_delivery_sweep_once(world.state(), &rx).await, crate::delivery::DeliverySweepReport::default());
+        assert!(receiver.take().is_empty());
+        world.wall().advance_ms(10_000);
+        flush_presence_rows(&world, &[reconnect(0)]).await;
+        trigger_site_offline_sweep(&world).await;
+        let resolved = monitor_detail(&world, &cookie, &url).await;
+        assert_eq!(resolved.alert.state, AlertState::Resolved);
+        assert_eq!(resolved.alert.offline_member_count, 0);
+        let recovery = &resolved.events[0];
+        assert_eq!(recovery.event_kind, AlertEventKind::Recovered);
+        assert!(recovery.notify_eligible);
+        assert_eq!(recovery.severity, AlertSeverity::Warning);
+        let report = run_delivery_sweep_once(world.state(), &rx).await;
+        let receipts = receiver.take();
+        assert_eq!(report.alerts_claimed, 1);
+        assert_eq!(report.deliveries_queued, report.delivered);
+        assert_eq!(report.delivered, u64::try_from(receipts.len()).expect("count"));
+        // The Warning route matches the recovery. An earlier High opening does
+        // not decide what should happen to a High route at a later recovery.
+        if routes == ["warning"] {
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].0, "/warning");
+            assert_eq!(receipts[0].1["event_id"], recovery.id.as_str());
+            assert_eq!(receipts[0].1["incident_id"], incident.as_str());
+            assert_eq!(receipts[0].1["state"], "resolved");
+        }
+    }
+    world.stop().await;
+    assert_eq!(received, expected, "site routes at the original deadline");
+}
+
+#[test]
+fn al_17_routing_opening_grows_to_high() {
+    ownrmm_db::testing::run(site_notice(1, 10, AlertEventKind::Opened, &["warning", "high"]));
+}
+
+#[test]
+fn al_17_routing_opening_falls_to_warning() {
+    ownrmm_db::testing::run(site_notice(10, 1, AlertEventKind::Opened, &["warning", "high"]));
+}
+
+#[test]
+fn al_17_routing_reopening_grows_to_high() {
+    ownrmm_db::testing::run(site_notice(1, 10, AlertEventKind::Reopened, &["warning", "high"]));
+}
+
+#[test]
+fn al_17_routing_reopening_falls_to_warning() {
+    ownrmm_db::testing::run(site_notice(10, 1, AlertEventKind::Reopened, &["warning", "high"]));
+}
+
+#[test]
+fn al_17_routing_steady_warning() {
+    ownrmm_db::testing::run(site_notice(1, 1, AlertEventKind::Opened, &["warning", "high"]));
+}
+
+#[test]
+fn al_17_routing_steady_high() {
+    ownrmm_db::testing::run(site_notice(10, 10, AlertEventKind::Opened, &["high"]));
+}
+
+#[test]
+fn al_17_routing_ten_join_one_notification_then_partial_and_full_recovery() {
+    ownrmm_db::testing::run(site_notice(1, 10, AlertEventKind::Opened, &["warning"]));
+}
+
+#[test]
+fn al_17_routing_high_only_grows() {
+    ownrmm_db::testing::run(site_notice(1, 10, AlertEventKind::Opened, &["high"]));
+}
+
+#[test]
+fn al_17_routing_high_only_falls() {
+    ownrmm_db::testing::run(site_notice(10, 1, AlertEventKind::Opened, &["high"]));
+}
+
+#[test]
+fn al_17_routing_disk_opening_keeps_event_severity() {
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let receiver = alert_webhooks::MonitorReceiver::start(&world).await;
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        world.wall().set_ms(u64::try_from(world.database.clock_ms().await).expect("clock") - 80_000);
+        let admin = world.operator("disk-route", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Disk notifications").await;
+        for name in ["warning", "high"] {
+            monitor_route(&world, &cookie, &tenant, name, name, true).await;
+        }
+        let (device, _) = enroll_device(&world, &cookie, &tenant, "Disk Site", 0x34).await;
+        let key = format!("disk_space:{device}:low");
+        let incident = alert_incident_id(&tenant, &key, 1);
+        for severity in [AlertSeverity::Warning, AlertSeverity::High] {
+            let now = world.now_ms();
+            let request = MonitorEvalRequest {
+                device_id: Some(device.clone()),
+                site_id: None,
+                kind: "disk_space".to_owned(),
+                dedup_key: key.clone(),
+                config: fast_monitor_config(60_000, 300_000),
+                observation: MonitorObservation {
+                    observed_at_ms: now,
+                    observation_key: Some(severity.as_str().to_owned()),
+                    verdict: MonitorEval::Failing {
+                        severity,
+                        title: "Disk low".to_owned(),
+                        detail: BTreeMap::from([("level".to_owned(), Value::Str(severity.as_str().to_owned()))]),
+                        owners_digest: None,
+                    },
+                },
+                actor: MonitorEventActor::Device(device.clone()),
+                last_detail_override: None,
+            };
+            evaluate_and_commit_monitor(world.state(), &tenant, &request, now).await.expect("disk observation");
+            world.wall().advance_ms(1_000);
+        }
+        let url = format!("/api/v1/tenants/{tenant}/alerts/{incident}");
+        assert_eq!(monitor_detail(&world, &cookie, &url).await.alert.severity, AlertSeverity::High);
+        let report = crate::delivery::run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!((report.deliveries_queued, report.delivered), (1, 1));
+        let notices = receiver.take();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].0, "/warning");
+        assert_eq!(notices[0].1["event_id"], alert_event_id(&tenant, &incident, 1).as_str());
+        assert_eq!(notices[0].1["severity"], "warning");
+        assert_eq!(notices[0].1["detail"]["level"], "warning");
+        world.stop().await;
+    });
+}
+
+#[test]
+fn al_17_routing_retry_after_fanout_keeps_identity_and_uses_current_group() {
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let receiver = alert_webhooks::MonitorReceiver::start(&world).await;
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        let t0 = u64::try_from(world.database.clock_ms().await).expect("clock") - 100_000;
+        world.wall().set_ms(t0 - 60_000);
+        let admin = world.operator("site-retry", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Site retry").await;
+        monitor_route(&world, &cookie, &tenant, "warning", "warning", true).await;
+        let site = create_site(&world, &cookie, &tenant, "Main").await;
+        let devices = enroll_devices_in_site(&world, &cookie, &tenant, &site.id, 3, 0x51).await;
+        let incident = alert_incident_id(&tenant, &format!("device_offline:site:{}", site.id), 1);
+        let presence = |i: usize, connected| Presence {
+            tenant: tenant.clone(),
+            device: devices[i].0.clone(),
+            seen_ms: if connected { world.now_ms() } else { t0 - 180_000 },
+            connected,
+        };
+        world.wall().set_ms(t0);
+        flush_presence_rows(&world, &[presence(0, false), presence(1, false), presence(2, false)]).await;
+        trigger_site_offline_sweep(&world).await;
+        world.wall().advance_ms(60_000);
+        receiver.fail_once("/warning");
+        let first = crate::delivery::run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!((first.deliveries_queued, first.retried), (1, 1));
+        let initial = receiver.take();
+        assert_eq!(initial.len(), 1);
+        let opening = &initial[0].1;
+        assert_eq!(opening["event_id"], alert_event_id(&tenant, &incident, 1).as_str());
+        assert_eq!(opening["severity"], "high");
+        assert_eq!(opening["detail"]["offline_device_count"], 3);
+        world.wall().advance_ms(1_000);
+        flush_presence_rows(&world, &[presence(1, true), presence(2, true)]).await;
+        trigger_site_offline_sweep(&world).await;
+        world.database.make_alert_retry_due().await;
+        let retry = crate::delivery::run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!((retry.deliveries_queued, retry.delivered), (0, 1));
+        let retried = receiver.take();
+        assert_eq!(retried.len(), 1);
+        let body = &retried[0].1;
+        for field in
+            ["event_id", "incident_id", "tenant_id", "event_seq", "event_kind", "occurred_ms", "state", "flapping"]
+        {
+            assert_eq!(body[field], opening[field]);
+        }
+        assert_eq!(body["severity"], "warning");
+        assert_eq!(body["title"], "1 device lost connectivity at site");
+        assert_eq!(body["detail"]["offline_device_count"], 1);
+        world.stop().await;
+    });
+}

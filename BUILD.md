@@ -10,7 +10,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250 and Q-253) still need correction before 1.0. The alert delivery defaults (`P2.6d`, Q-111) await deployment. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), verification of service paths in inventory (`P1.6d`, Q-251), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250 and Q-253) still need correction before 1.0. The alert delivery defaults (`P2.6d`, Q-111) and the correction to routing grouped site outages (`P2.6c`–`P2.6e`) await deployment. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), verification of service paths in inventory (`P1.6d`, Q-251), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
 | **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180, Q-248, Q-254). Q-255 remains open for PCs a rollout passed over. `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`). The handle count check remains open (Q-205). Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for the backup secrecy check (Q-247) and `P3.3`, which waits for `P3.2`. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
 | **Background run** | Both Rust jobs passed the restart notice tests on `7ec71aa` (51997079387). The Windows test of a killed agent (`RT-36`) failed on `669fc4c` and passed on `ed195bb`, which does not explain the failure. The revised test passed on `179de6d` (52002560367). The Linux Rust job on `ed195bb` (160773888009) timed out in the withdrawal code test (`MT-211`), which passed in the Linux Rust job after the correction on `769f71c` (52004890841). |
@@ -630,6 +630,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Tracks D and S · Route a site outage by its severity when the notice is due (`P2.6c`, `P2.6d`, `P2.6e`).**
+
+- An opening or reopening keeps its event ID. After the 60-second hold, the server selects routes using the site’s current severity.
+- Evidence: At `395b467`, six cases missed a High route or sent it a Warning. After the correction all 17 focused tests passed locally on PostgreSQL 18.7, including one webhook for ten devices, no new notice when nine recovered and one recovery on a Warning route when the last returned.
+- Remaining: Whether a High route should receive a lower-severity recovery remains open. Recovery filtering is unchanged. Check CI and deploy separately. Feature work remains paused.
+
 **2026-12-26 · Tracks O and S · Record the pause on earlier agent versions (`P4.5`, Q-254).**
 
 - Q-254 pauses earlier versions until a replacement higher than the failed version passes the canary checks. The failed version stays stopped.
@@ -641,10 +647,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Q-253 allows only the additional rule records that MT-152 requires when a fresh daily report with unchanged generation and hash opens or reopens a service alert.
 - Evidence: In a local check at `e05dd36` with three added cases, three of five tests passed. The second unchanged daily observation neither opened the alert in the stopped case nor cleared it in the running case.
 - Remaining: Reconcile the inventory rules and verify both repairs, including rollback if recording fails. Feature work remains paused.
-
-**2026-12-26 · Tracks D, S and P · Hide expired script output on reads (`P1.4b`, Q-249).**
-
-- HTTP pages, WebSocket replay and catch-up use the tenant’s cutoff at PostgreSQL transaction start. Missing settings yield no chunks. Newer chunks keep their offsets.
-- The purge and restore paths are unchanged. A late result still uses the hash of all bytes physically present when the result arrives (PR-129).
-- Evidence: At `9f4c6f5`, expired chunks appeared on the first page and in replay. All 30 focused database and server tests passed after the correction, including a locked row, a lagging subscriber and an archived tenant.
-- Remaining: Check CI and deploy separately. Feature work stays paused.
