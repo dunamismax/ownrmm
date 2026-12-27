@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track P · Align removal rules with Q-259, Q-261 and Q-263 (`P2.6f`, `P4.4b1`, `P4.5c2`, `P3.2d4`).**
+
+- Aligned `docs/spec/protocol.md` (frame table, PR-182, PR-184, PR-185), `docs/spec/installer.md` (PK-13, PK-19, PK-21, PK-22, PK-27, PK-28, section 7) and `docs/spec/self-update.md` (UP-3) with Q-259, Q-261 and Q-263, plus the Q-87 second-reading notes.
+- Local MSI removal only may report during the first commit action after Windows' service and program removal and before key erasure, while console removal still reports over the live channel before detached removal; cancellation preserves any update and hold, sends no MSI report and never counts as completion.
+- Every removal path attempts Windows Update hold release first within the 30-second bound with the WU-163 fallback on failure; missing receipt logging stays on local connection drop, missing confirmation leaves the server record uncertain and local cleanup stays separate from a server receipt.
+- PK-27 requires separate confirmation that recovery has stopped and its registration is gone or marked for deletion before erasure (a busy file alone does not delay key erasure), keeping retained state protected until cleanup and requiring a fresh install under PK-13 and PK-25 item 6 while UP-3 keeps re-enrollment without removal distinct.
+- Spec wording only: implementation, full-disk missing-mark design and evidence (PK-19, PK-22) and Windows CI/lab verification remain open.
+
 **2026-12-27 · Tracks A and S · Combined daily services proof and error docs (`P1.6f`, `P2.6c`).**
 
 - Added three real-socket integration proofs pairing `AgentLoop`, `FsStorage` and `LiveTransport` with real `ownrmm-server` and PostgreSQL 18.7 on aligned real clocks using a shortened test-only refresh interval beside the retained whole-day timer controls.

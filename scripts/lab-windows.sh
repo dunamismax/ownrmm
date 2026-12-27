@@ -320,9 +320,84 @@ PS1
     "powershell.exe -NoProfile -NonInteractive -EncodedCommand ${encoded}"
 }
 
-# One look at the VM, about ten seconds long. Prints "quiet ..." or "busy: ...".
-quiet_probe() {
-  local ssh_alias="$1" script encoded
+QUIET_PROBE_PID=""
+QUIET_PROBE_OUT=""
+QUIET_NOW_MS=0
+
+# Current timestamp in milliseconds without requiring Bash 5 or external timeout tools.
+quiet_now_ms() {
+  local raw="${EPOCHREALTIME:-}" sec frac
+  if [[ "$raw" =~ ^([0-9]+)[.,]([0-9]{3}) ]]; then
+    sec="${BASH_REMATCH[1]}"
+    frac="${BASH_REMATCH[2]}"
+    QUIET_NOW_MS=$((sec * 1000 + 10#$frac))
+    return 0
+  fi
+  if command -v perl > /dev/null 2>&1; then
+    QUIET_NOW_MS="$(perl -MTime::HiRes=time -e 'printf "%.0f\n", time * 1000' 2> /dev/null || true)"
+    if [[ "$QUIET_NOW_MS" =~ ^[0-9]+$ ]]; then
+      return 0
+    fi
+  fi
+  QUIET_NOW_MS=$((SECONDS * 1000))
+}
+
+# Stop an active probe child with bounded TERM grace, then KILL, and reap it.
+quiet_stop_probe() {
+  local pid="${QUIET_PROBE_PID:-}" tries=0
+  [[ -n "$pid" ]] || return 0
+  if kill -0 "$pid" 2> /dev/null; then
+    kill -TERM "$pid" 2> /dev/null || true
+    while (( tries < 5 )) && kill -0 "$pid" 2> /dev/null; do
+      LC_NUMERIC=C sleep 0.1
+      tries=$((tries + 1))
+    done
+    if kill -0 "$pid" 2> /dev/null; then
+      kill -KILL "$pid" 2> /dev/null || true
+    fi
+  fi
+  wait "$pid" 2> /dev/null || true
+  QUIET_PROBE_PID=""
+}
+
+quiet_cleanup() {
+  quiet_stop_probe
+  if [[ -n "${QUIET_PROBE_OUT:-}" ]]; then
+    rm -f "$QUIET_PROBE_OUT"
+    QUIET_PROBE_OUT=""
+  fi
+}
+
+quiet_on_signal() {
+  local code="$1"
+  trap - EXIT INT TERM HUP
+  quiet_cleanup
+  exit "$code"
+}
+
+# Sleep up to $1 ms without running past $2 (deadline_ms).
+# Short slices keep signal cleanup responsive and avoid background timers.
+quiet_sleep_bounded() {
+  local want_ms="$1" limit_ms="$2" target_ms slice_ms slice_arg
+  quiet_now_ms
+  target_ms=$((QUIET_NOW_MS + want_ms))
+  if (( target_ms > limit_ms )); then
+    target_ms=$limit_ms
+  fi
+  while (( QUIET_NOW_MS < target_ms )); do
+    slice_ms=$((target_ms - QUIET_NOW_MS))
+    if (( slice_ms > 100 )); then
+      slice_ms=100
+    fi
+    printf -v slice_arg '%d.%03d' "$((slice_ms / 1000))" "$((slice_ms % 1000))"
+    LC_NUMERIC=C sleep "$slice_arg"
+    quiet_now_ms
+  done
+}
+
+# Encoded command for one look at the VM, about ten seconds long. Prints "quiet ..." or "busy: ...".
+quiet_probe_encoded() {
+  local script
   script="$(cat << 'PS1'
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -358,10 +433,7 @@ if ($cpu -gt 15) { $busy += "processor $cpu%" }
 if ($busy) { 'busy: ' + (($busy | Sort-Object -Unique) -join ', ') } else { "quiet processor $cpu%" }
 PS1
 )"
-  encoded="$(printf '%s' "${script//CLIENT_TIME/$(date +%s)}" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n')"
-  ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
-    -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -- "$ssh_alias" \
-    "powershell.exe -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encoded}" 2> /dev/null
+  printf '%s' "${script//CLIENT_TIME/$(date +%s)}" | iconv -f UTF-8 -t UTF-16LE | base64 | tr -d '\n'
 }
 
 cmd_wait_quiet() {
@@ -373,37 +445,136 @@ cmd_wait_quiet() {
   [[ "$QUIET_HOLD_S" =~ ^(0|[1-9][0-9]{0,3})$ ]] || die "invalid quiet hold time"
 
   echo "Waiting up to ${QUIET_TIMEOUT_S}s until ${ssh_alias} has been quiet for ${QUIET_HOLD_S}s..."
-  local start=$SECONDS quiet_since="" look last="" began
+  local tmp_base="${TMPDIR:-/tmp}"
+  QUIET_PROBE_PID=""
+  QUIET_PROBE_OUT="$(mktemp "${tmp_base%/}/ownrmm-lab-quiet.XXXXXX")"
+  trap 'quiet_cleanup' EXIT
+  trap 'quiet_on_signal 130' INT
+  trap 'quiet_on_signal 143' TERM
+  trap 'quiet_on_signal 129' HUP
+
+  quiet_now_ms
+  local start_ms=$QUIET_NOW_MS
+  local deadline_ms=$((start_ms + QUIET_TIMEOUT_S * 1000))
+  local hold_ms=$((QUIET_HOLD_S * 1000))
+  local quiet_since_ms="" look="" last="" last_busy=""
+  local began_ms remaining_ms connect_timeout encoded probe_timed_out probe_rc raw elapsed_s quiet_after_s quiet_for_s
+
   while true; do
-    began=$SECONDS
-    # Only the exact word counts as quiet: a failed connection, an error or an
-    # empty answer is a VM that nobody has seen quiet.
-    look="$(quiet_probe "$ssh_alias" | tr -d '\r')" || look="busy: no answer over SSH"
-    case "$look" in
-      "quiet "*)
-        [[ -n "$quiet_since" ]] || quiet_since=$began
-        if (( SECONDS - quiet_since >= QUIET_HOLD_S )); then
-          echo "Quiet after $((quiet_since - start))s, and for $((SECONDS - quiet_since))s since (${look})."
-          return 0
-        fi
-        look=quiet
-        ;;
-      "busy: "*) quiet_since="" ;;
-      *)
-        quiet_since=""
-        look="busy: no usable answer from the VM"
-        ;;
-    esac
+    quiet_now_ms
+    remaining_ms=$((deadline_ms - QUIET_NOW_MS))
+    if (( remaining_ms <= 0 )); then
+      break
+    fi
+    began_ms=$QUIET_NOW_MS
+    encoded="$(quiet_probe_encoded)"
+    quiet_now_ms
+    remaining_ms=$((deadline_ms - QUIET_NOW_MS))
+    if (( remaining_ms <= 0 )); then
+      break
+    fi
+    connect_timeout=$(((remaining_ms + 999) / 1000))
+    if (( connect_timeout < 1 )); then
+      connect_timeout=1
+    elif (( connect_timeout > 10 )); then
+      connect_timeout=10
+    fi
+
+    : > "$QUIET_PROBE_OUT"
+    ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o "ConnectTimeout=${connect_timeout}" \
+      -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -- "$ssh_alias" \
+      "powershell.exe -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand ${encoded}" \
+      > "$QUIET_PROBE_OUT" 2> /dev/null &
+    QUIET_PROBE_PID=$!
+
+    probe_timed_out=0
+    while kill -0 "$QUIET_PROBE_PID" 2> /dev/null; do
+      quiet_now_ms
+      if (( QUIET_NOW_MS >= deadline_ms )); then
+        probe_timed_out=1
+        break
+      fi
+      LC_NUMERIC=C sleep 0.05
+    done
+
+    if (( probe_timed_out )); then
+      quiet_stop_probe
+      quiet_now_ms
+      quiet_since_ms=""
+      look="busy: probe timed out"
+    else
+      probe_rc=0
+      wait "$QUIET_PROBE_PID" || probe_rc=$?
+      QUIET_PROBE_PID=""
+      quiet_now_ms
+      if (( probe_rc != 0 )); then
+        quiet_since_ms=""
+        look="busy: no answer over SSH"
+      else
+        raw="$(tr -d '\r' < "$QUIET_PROBE_OUT")"
+        # Only the exact word counts as quiet, and never after the overall deadline.
+        case "$raw" in
+          "quiet "*)
+            if (( QUIET_NOW_MS >= deadline_ms )); then
+              quiet_since_ms=""
+              look="busy: probe timed out"
+            else
+              [[ -n "$quiet_since_ms" ]] || quiet_since_ms=$began_ms
+              if (( QUIET_NOW_MS - quiet_since_ms >= hold_ms )); then
+                quiet_after_s=$(((quiet_since_ms - start_ms) / 1000))
+                quiet_for_s=$(((QUIET_NOW_MS - quiet_since_ms) / 1000))
+                (( quiet_after_s >= 0 )) || quiet_after_s=0
+                (( quiet_for_s >= 0 )) || quiet_for_s=0
+                echo "Quiet after ${quiet_after_s}s, and for ${quiet_for_s}s since (${raw})."
+                quiet_cleanup
+                trap - EXIT INT TERM HUP
+                return 0
+              fi
+              look=quiet
+            fi
+            ;;
+          "busy: "*)
+            quiet_since_ms=""
+            look="$raw"
+            last_busy="$raw"
+            ;;
+          *)
+            quiet_since_ms=""
+            look="busy: no usable answer from the VM"
+            ;;
+        esac
+      fi
+    fi
+
     # The processor's number changes at every look, so it does not make a new line.
     if [[ "${look//[0-9]/}" != "${last//[0-9]/}" ]]; then
-      echo "  $((SECONDS - start))s ${look}"
+      elapsed_s=$(((QUIET_NOW_MS - start_ms) / 1000))
+      (( elapsed_s >= 0 )) || elapsed_s=0
+      echo "  ${elapsed_s}s ${look}"
       last="$look"
     fi
-    if (( SECONDS - start >= QUIET_TIMEOUT_S )); then
-      die "${ssh_alias} was not quiet for ${QUIET_HOLD_S}s within ${QUIET_TIMEOUT_S}s; last seen: ${look}"
+    if (( probe_timed_out || QUIET_NOW_MS >= deadline_ms )); then
+      break
     fi
-    sleep 1
+    quiet_sleep_bounded 1000 "$deadline_ms"
   done
+
+  local last_seen
+  if [[ -n "$last_busy" && "$look" != "$last_busy" ]]; then
+    case "$look" in
+      "busy: probe timed out") last_seen="${last_busy} (probe timed out)" ;;
+      "busy: no answer over SSH") last_seen="${last_busy} (then no answer over SSH)" ;;
+      "busy: no usable answer from the VM") last_seen="${last_busy} (then no usable answer from the VM)" ;;
+      quiet) last_seen="${last_busy} (then quiet, hold incomplete)" ;;
+      "") last_seen="$last_busy" ;;
+      *) last_seen="${last_busy} (then ${look})" ;;
+    esac
+  else
+    last_seen="${look:-busy: probe timed out}"
+  fi
+  quiet_cleanup
+  trap - EXIT INT TERM HUP
+  die "${ssh_alias} was not quiet for ${QUIET_HOLD_S}s within ${QUIET_TIMEOUT_S}s; last seen: ${last_seen}"
 }
 
 cmd_reset() {
