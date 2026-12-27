@@ -377,11 +377,18 @@ fn mt_169_a_signature_is_used_only_while_everything_it_rests_on_still_holds() {
         assert_eq!(used(&request).await, (409, "signing_stale".to_owned()));
         world.database.set_device_key(&shop.devices[1], &own).await;
 
-        // The signer is off the list by now.
+        // The signer is off the list by now: using the already-signed rule is `409 signing_stale` (`MT-169`,
+        // item 3), while submitting with the removed key remains `400 signing_key_unknown` (`MT-164`, item 4).
         let without = list_file(&shop.tenant, 1, 6, world.now_ms(), &[(3, "Bob")]);
         assert_eq!(shop.store(world, &bench.admin, &without, false).await.status, 200);
-        assert_eq!(used(&request).await, (400, "signing_key_unknown".to_owned()));
+        assert_eq!(used(&request).await, (409, "signing_stale".to_owned()));
         assert!(!bench.show(&rule.id).await.enabled);
+        let fresh: CreatedSigningRequest = read(&bench.prepare(&rule, 30).await);
+        let fresh_view = bench.opened(&fresh.code).await;
+        assert_eq!(
+            bench.submit(&fresh_view, &fresh.code, 2, world.now_ms()).await,
+            (400, "signing_key_unknown".to_owned())
+        );
         let again = list_file(&shop.tenant, 1, 7, world.now_ms(), &[(2, "Tech"), (3, "Bob")]);
         assert_eq!(shop.store(world, &bench.admin, &again, false).await.status, 200);
 

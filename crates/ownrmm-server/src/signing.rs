@@ -842,7 +842,7 @@ async fn try_run(
     let (list, _) = list_in_force(&tenant, settings, plan.change.now_ms)?;
     let stale = Refusal::Signing(SigningProblem::Stale);
     if list.script_key(&signed.signer.key_id()) != Some(&signed.signer) {
-        return Err(Refusal::Signing(SigningProblem::KeyUnknown));
+        return Err(stale);
     }
     let devices = plan.change.tx.signing_devices(prepared.asked.device_ids()).await.map_err(failed)?;
     let as_signed = |target: &Target| {

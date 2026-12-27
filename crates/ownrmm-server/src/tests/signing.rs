@@ -555,16 +555,18 @@ fn mt_164_what_changed_after_the_signature_stops_the_run() {
                 (cookie, made.id)
             }
         };
-        let refused = |reply: &Reply, code: &str| assert_eq!(error_code(reply), code, "{}", reply.text());
+        let refused = |reply: &Reply, status: u16, code: &str| {
+            assert_eq!((reply.status, error_code(reply).as_str()), (status, code), "{}", reply.text());
+        };
 
         // The version loses its approval: the technician may not run it any more.
         let (cookie, id) = signed(world.session(&shop.tech).await).await;
         approve(world, &shop.admin, &shop.tenant, &shop.version, false).await;
-        refused(&shop.run(world, &cookie, &id).await, "permission_denied");
+        refused(&shop.run(world, &cookie, &id).await, 403, "permission_denied");
         // An administrator may, with a fresh proof. Without one the request stays, and runs when the proof is there.
         let (cookie, id) = signed(world.session(&shop.admin).await).await;
         world.wall().advance_ms(301_000);
-        refused(&shop.run(world, &cookie, &id).await, "step_up_required");
+        refused(&shop.run(world, &cookie, &id).await, 403, "step_up_required");
         let code = json!({ "totp": world.next_code(&shop.admin) }).to_string();
         assert_eq!(world.call("POST", "/api/v1/session/step-up", Some(&cookie), Some(&code)).await.status, 200);
         assert_eq!(shop.run(world, &cookie, &id).await.status, 201);
@@ -573,21 +575,28 @@ fn mt_164_what_changed_after_the_signature_stops_the_run() {
         // A PC was renamed.
         let (cookie, id) = signed(world.session(&shop.tech).await).await;
         world.database.rename_device(&shop.devices[0], "RECEPTION-9").await;
-        refused(&shop.run(world, &cookie, &id).await, "signing_stale");
+        refused(&shop.run(world, &cookie, &id).await, 409, "signing_stale");
         world.database.rename_device(&shop.devices[0], "RECEPTION-1").await;
 
-        // The signer was taken off the list.
+        // The signer was taken off the list: running the already-signed request is `409 signing_stale` (`MT-164`,
+        // item 5), while submitting with the removed key remains `400 signing_key_unknown` (`MT-164`, item 4).
         let admin = world.session(&shop.admin).await;
         let file = list_file(&shop.tenant, 1, 6, world.now_ms(), &[(3, "Bob")]);
         assert_eq!(shop.store(world, &admin, &file, false).await.status, 200);
-        refused(&shop.run(world, &cookie, &id).await, "signing_key_unknown");
+        refused(&shop.run(world, &cookie, &id).await, 409, "signing_stale");
+        let fresh = shop.prepare(world, &cookie).await;
+        let fresh_view = opened(world, &fresh.code).await;
+        assert_eq!(
+            submit(world, &sign(&fresh_view, &fresh.code, 2, world.now_ms(), secrets())).await,
+            (400, "signing_key_unknown".to_owned())
+        );
         let file = list_file(&shop.tenant, 1, 7, world.now_ms(), &[(2, "Tech")]);
         assert_eq!(shop.store(world, &admin, &file, false).await.status, 200);
 
         // The end that was signed has passed.
         world.wall().advance_ms(4 * DAY_MS);
         let cookie = world.session(&shop.tech).await;
-        refused(&shop.run(world, &cookie, &id).await, "signing_stale");
+        refused(&shop.run(world, &cookie, &id).await, 409, "signing_stale");
         owned.stop().await;
     });
 }

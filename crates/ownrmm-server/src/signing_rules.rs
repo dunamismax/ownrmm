@@ -370,7 +370,7 @@ async fn try_sign(
     let settings = change.tx.tenant_signing().await.map_err(failed)?;
     let (list, _) = list_in_force(&tenant, settings, now_ms)?;
     if list.script_key(&signed.signer.key_id()) != Some(&signed.signer) {
-        return Err(Refusal::Signing(SigningProblem::KeyUnknown));
+        return Err(Refusal::Signing(SigningProblem::Stale));
     }
     let statements = statements_to_store(state, &mut change.tx, &signed.statements).await?;
     let covered = prepared.view.pcs.as_ref().map(Vec::len);
