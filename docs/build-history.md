@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track S · Count verified daily service readings (`P1.6f`, `P2.6c`).**
+
+- The server advertises the daily extension. Two fresh stopped readings open an alert and two running readings clear it, including when the second list is unchanged. The agent still needs to send that evidence.
+- Both service writers check the locked watch and refresh the incident under its own lock. Tests covered a concurrent insert and acknowledgment, a changed inventory pair and a wait past the reopen window.
+- A failed rule occurrence rolled back the second watch and withheld success. After restart only the unfinished watch advanced. The first kept its incident and its two rule occurrences.
+- Corrected the descriptions of when incidents become visible relative to inventory and Defender reports. Combined peer and Windows checks remain open.
+
 **2026-12-27 · Track O · Update the Rust dependency notes (`P0.6`, `P1.2x`, `P1.6c`).**
 
 - Both the server and the database crate depend directly on `tokio`. Only the database crate depends directly on `sqlx`.
