@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P1.8c`)
+
+**2026-12-27 · Track W · Keep site changes when an older list arrives (`P1.8c`).**
+
+- A late first page or continuation keeps acknowledged changes, other sites and the page cursor. A later refresh can replace the list.
+- A site visible before its creation reply appears only once. A late rename cannot restore a deleted site or close another row’s editor.
+- Evidence: On `47469f0`, the normal order passed in both browsers, but a late empty list hid the new site and Max uses. With the correction, all 12 cases passed in desktop WebKit and Chromium with simulated replies, including tenant switching and recovery after a failed read.
+- Remaining: Check CI and the real-server flow (`P1.8e`). The earlier timeout is unexplained. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P4.5`)
 
 **2026-12-26 · Tracks D and S · Keep a failed agent version stopped across rollouts (`P4.5`).**
