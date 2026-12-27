@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P4.5`, `P2.6c` to `P2.6e`)
+
+**2026-12-26 · Tracks O and S · Record the owner’s decisions on rollouts and alerts (`P4.5`, `P2.6c` to `P2.6e`).**
+
+- Q-255 requires an actual rollout target for the reporting PC and version. A skip alone cannot trigger the fleet-wide stop.
+- Q-256 keeps Windows System event IDs 41 and 6008 for unexpected shutdowns. The security manual now matches PR-178 and the shared watch list.
+- Q-257 requires eligible recovery notices below threshold for unchanged, still-enabled destinations that received the corresponding grouped outage opening.
+- Remaining: Review the rule changes under Q-87, then implement and verify the rollout stop and recovery delivery changes. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P0.6`)
 
 **2026-12-26 · Tracks D and S · Clean up throwaway databases after successful tests (`P0.6`).**

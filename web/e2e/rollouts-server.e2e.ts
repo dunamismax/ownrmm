@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import type { DeviceRing } from '../src/lib/api/types.ts';
 import { SimulatedAgent } from './lib/sim-agent.ts';
 import {
@@ -21,17 +21,27 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 	test.skip(!STACK, NO_STACK);
 	let stack: IsolatedStack | undefined;
 
-	test.beforeAll(async () => {
+	test.beforeEach(async () => {
 		if (STACK) stack = await startIsolatedStack({ releases: [VERSION, '9.0.0'] });
 	});
-	test.afterAll(async () => {
+	test.afterEach(async () => {
 		await stack?.stop();
 		stack = undefined;
 	});
 
-	test('starts one, is stopped by a PC that went back, sets it aside, pauses, goes on and ends', async ({
+	test('UP-36: a connection rollback keeps the version stopped after set-aside and resume', async ({
 		page
 	}) => {
+		await rollback(page, 'timeout_connect');
+	});
+
+	test('UP-35: setting aside a PC that got no answer clears its ordinary stop', async ({
+		page
+	}) => {
+		await rollback(page, 'timeout_ack');
+	});
+
+	async function rollback(page: Page, reason: 'timeout_connect' | 'timeout_ack') {
 		test.setTimeout(180_000);
 		if (!stack) throw new Error('isolated stack not started');
 		const errors: string[] = [];
@@ -115,13 +125,18 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 			await expect(lines).toContainText('1 PC holds the ring Standard up.');
 
 			// The canary goes back.
-			canary.sendUpdateStatus(VERSION, 'rolled_back', 'timeout_connect');
+			canary.sendUpdateStatus(VERSION, 'rolled_back', reason);
 			await expect(async () => {
 				await view.getByRole('button', { name: 'Refresh' }).click();
 				await expect(lines).toContainText('Stopped', { timeout: 2_000 });
 			}).toPass({ timeout: 30_000 });
 			const row = page.getByRole('row').filter({ hasText: 'ROLL-CANARY' });
-			await expect(row).toContainText('the new program did not reach the server in time');
+			const connectionRollback = reason === 'timeout_connect';
+			await expect(row).toContainText(
+				connectionRollback
+					? 'the new program did not reach the server in time'
+					: 'the new program got no answer from the server in time'
+			);
 
 			// Its page says why it stays on its version, and that of the old one what somebody has to do.
 			await row.getByRole('link', { name: 'ROLL-CANARY' }).click();
@@ -142,14 +157,25 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 			await page.getByLabel('Reason').fill('Its network card is broken');
 			await page.getByRole('button', { name: 'Set 1 PC aside' }).click();
 			await expect(page.getByTestId('rollout-notice')).toHaveText('1 PC set aside.');
-			await expect(lines).not.toContainText('Stopped');
-			// No canary can pass any more, so the next ring stays closed.
-			await expect(lines).toContainText('If none can pass any more, end the rollout.');
+			const checkStop = async () => {
+				// Neither outcome leaves a canary to prove the next ring (UP-33).
+				await expect(lines).toContainText('If none can pass any more, end the rollout.');
+				if (connectionRollback) await expect(lines).toContainText('Stopped.');
+				else await expect(lines).not.toContainText('Stopped');
+			};
+			await checkStop();
+			await page.reload({ waitUntil: 'networkidle' });
+			await checkStop();
 
 			await view.getByRole('button', { name: 'Pause' }).click();
 			await expect(lines).toContainText('Paused.');
+			await checkStop();
 			await view.getByRole('button', { name: 'Go on' }).click();
-			await expect(page.getByTestId('rollout-notice')).toContainText('goes on');
+			await expect(page.getByTestId('rollout-notice')).toContainText(
+				connectionRollback ? 'The pause ended. Any stop still applies.' : 'goes on'
+			);
+			await expect(view.getByRole('button', { name: 'Pause' })).toBeVisible();
+			await checkStop();
 			await view.getByRole('button', { name: 'End…' }).click();
 			await view.getByRole('button', { name: 'End the rollout' }).click();
 			await expect(lines).toContainText('Ended by a person.');
@@ -165,5 +191,5 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 		} finally {
 			for (const agent of [canary, standard, old]) await agent.disconnect();
 		}
-	});
+	}
 });

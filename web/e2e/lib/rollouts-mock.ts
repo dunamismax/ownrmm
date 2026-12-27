@@ -72,6 +72,8 @@ export type RolloutsMock = {
 	targets: AgentRolloutTargetInfo[];
 	/** Which rings are open. */
 	opened: DeviceRing[];
+	/** UP-36 also covers stops with no matching PC in this rollout. */
+	versionStopped: boolean;
 	preview: AgentRolloutPreviewResponse;
 	sent: Array<{ path: string; body: unknown }>;
 	/** The next writes are refused with these, one each. */
@@ -135,7 +137,7 @@ function detailOf(mock: RolloutsMock, rollout: AgentRolloutInfo): AgentRolloutRe
 	return {
 		rollout,
 		rings,
-		is_stopped: mock.targets.some(isStopping),
+		is_stopped: mock.versionStopped || mock.targets.some(isStopping),
 		is_proven: mock.targets.some((pc) => pc.ring === 'canary' && pc.has_passed),
 		is_program_missing: false
 	};
@@ -156,6 +158,7 @@ export async function seedRollouts(
 		rollouts: [],
 		targets: [],
 		opened: ['canary'],
+		versionStopped: false,
 		preview: {
 			rings: [
 				{ ring: 'canary', waiting: 2, installed: 0, rolled_back: 0 },

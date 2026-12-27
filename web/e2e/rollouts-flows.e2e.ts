@@ -86,13 +86,13 @@ const view = (page: Page) => page.getByTestId('rollout-view');
 const lines = (page: Page) => page.getByTestId('rollout-situation');
 
 /** One in the middle of its first ring: a canary went back, one has passed, and one failed. */
-const troubled = () => ({
+const troubled = (reason = 'timeout_connect') => ({
 	rollouts: [info(1)],
 	targets: [
 		target(1, {
 			ring: 'canary',
 			state: 'rolled_back',
-			reason: 'timeout_connect',
+			reason,
 			offers: 1,
 			hostname: HOSTILE_NAME
 		}),
@@ -283,9 +283,9 @@ test.describe('P4.5d3 rolling out the agent', () => {
 		page
 	}) => {
 		await mount(page);
-		const mock = await seedRollouts(page, troubled());
+		const mock = await seedRollouts(page, troubled('timeout_ack'));
 		await page.goto('/rollouts', { waitUntil: 'networkidle' });
-		await expect(lines(page)).toContainText('Stopped: a PC went back from this version');
+		await expect(lines(page)).toContainText('Stopped. No PC in any ring is offered anything.');
 		await expect(lines(page)).toContainText('2 PCs hold the ring Standard up');
 
 		// Only those that hold something up, with the reason in words. A name is text, and never markup.
@@ -293,7 +293,7 @@ test.describe('P4.5d3 rolling out the agent', () => {
 		await expect(table.getByRole('row')).toHaveCount(1 + 4);
 		const gone = table.getByRole('row').filter({ hasText: HOSTILE_NAME });
 		await expect(gone).toContainText('Went back by itself');
-		await expect(gone).toContainText('the new program did not reach the server in time');
+		await expect(gone).toContainText('the new program got no answer from the server in time');
 		expect(await page.locator('main img, main table b').count()).toBe(0);
 		await expect(table).toContainText('did not allow the new program to start');
 		await expect(gone.getByRole('link')).toHaveAttribute(
@@ -308,6 +308,7 @@ test.describe('P4.5d3 rolling out the agent', () => {
 		await expect(page.getByRole('heading', { name: 'Set 1 PC aside?' })).toBeFocused();
 		const form = page.getByRole('form', { name: 'Set aside' });
 		await expect(form).toContainText('never offered this version again');
+		await expect(form).toContainText('Any stop on the version still applies.');
 		await form.getByRole('button', { name: 'Set 1 PC aside' }).click();
 		await expect(form.getByLabel('Reason')).toBeFocused();
 		expect(mock.sent).toEqual([]);
@@ -357,12 +358,58 @@ test.describe('P4.5d3 rolling out the agent', () => {
 		await expect(gone.getByRole('checkbox')).toHaveCount(0);
 	});
 
+	test('UP-36: a stop without an individual blocker holds a proven ring until the server clears it', async ({
+		page
+	}) => {
+		await mount(page);
+		const mock = await seedRollouts(page, {
+			rollouts: [info(1)],
+			versionStopped: true,
+			targets: [
+				target(1, { ring: 'canary', state: 'installed', has_passed: true, is_blocking: false })
+			]
+		});
+		await page.goto('/rollouts', { waitUntil: 'networkidle' });
+		await expect(lines(page)).toContainText('Stopped. No PC in any ring is offered anything.');
+		await expect(lines(page)).toContainText('Earlier versions must wait');
+		await expect(lines(page)).not.toContainText('opens it by itself');
+		mock.versionStopped = false;
+		await view(page).getByRole('button', { name: 'Refresh' }).click();
+		await expect(lines(page)).toContainText('The server opens it by itself');
+		await expect(lines(page)).not.toContainText('Stopped');
+	});
+
+	test('UP-39, UP-40: exhausted and gone PCs set aside do not prove that work remains', async ({
+		page
+	}) => {
+		await mount(page);
+		const aside = { is_blocking: false, aside_ms: 1, state: 'failed' as const };
+		await seedRollouts(page, {
+			rollouts: [info(1)],
+			versionStopped: true,
+			opened: ['canary', 'standard', 'critical'],
+			targets: [
+				target(1, { ring: 'canary', state: 'installed', has_passed: true, is_blocking: false }),
+				target(2, { ...aside, offers: 3 }),
+				target(3, { ...aside, offers: 1, is_gone: true })
+			]
+		});
+		await page.goto('/rollouts', { waitUntil: 'networkidle' });
+		await expect(lines(page)).toContainText('Stopped.');
+		await expect(lines(page)).toContainText('Every ring is open.');
+		await expect(lines(page)).not.toContainText('pending for 2 PCs');
+		await expect(lines(page)).toContainText('If an update is still pending');
+	});
+
 	test('pauses without a proof, goes on with one, and ends only after a question', async ({
 		page
 	}) => {
 		await mount(page);
 		const mock = await seedRollouts(page, troubled());
 		await page.goto('/rollouts', { waitUntil: 'networkidle' });
+		await expect(page.getByRole('row').filter({ hasText: HOSTILE_NAME })).toContainText(
+			'the new program did not reach the server in time'
+		);
 		await view(page).getByRole('button', { name: 'Pause' }).click();
 		await expect(page.getByTestId('rollout-notice')).toContainText('Paused.');
 		await expect(lines(page)).toContainText('Paused. Nothing is offered and no ring opens.');
@@ -371,7 +418,11 @@ test.describe('P4.5d3 rolling out the agent', () => {
 		mock.refusals = [STEP_UP];
 		await view(page).getByRole('button', { name: 'Go on' }).click();
 		await prove(page, 'go on with the rollout');
-		await expect(page.getByTestId('rollout-notice')).toContainText('goes on');
+		await expect(page.getByTestId('rollout-notice')).toHaveText(
+			'The pause ended. Any stop still applies.'
+		);
+		await expect(view(page).getByText('Running since')).toBeVisible();
+		await expect(lines(page)).toContainText('Stopped.');
 
 		await view(page).getByRole('button', { name: 'End…' }).click();
 		await expect(page.getByRole('heading', { name: 'End the rollout of 1.4.0?' })).toBeFocused();

@@ -143,6 +143,125 @@ describe('agent rollouts (P4.5d3)', () => {
 		}
 	});
 
+	it('MT-193, UP-36: a stop alone identifies neither the PC nor the version that failed', () => {
+		const detail = rollout({ is_stopped: true, is_proven: true });
+		detail.rings.forEach((ring) => (ring.blocking = 0));
+		for (const state of ['paused', 'running'] as const) {
+			detail.rollout.state = state;
+			const [first] = situation(detail, true);
+			expect(first?.tone).toBe('critical');
+			expect(first?.text).toContain('Stopped');
+			expect(first?.text).toContain('No PC in any ring is offered anything');
+			if (state === 'paused') expect(texts(detail).join(' ')).toContain('Paused.');
+		}
+		expect(texts(detail)[0]).not.toContain('a PC went back from this version');
+	});
+
+	it('UP-35, UP-36: a stop can remain after the only canary is set aside', () => {
+		const detail = rollout({ is_stopped: true });
+		const [canary] = detail.rings;
+		if (!canary) throw new Error('missing canary ring');
+		canary.blocking = 0;
+		canary.counts = [{ state: 'rolled_back', has_passed: false, is_set_aside: true, pcs: 1 }];
+		const words = texts(detail).join(' ');
+		expect(words).toContain('Stopped');
+		expect(words).toContain('If none can pass any more, end the rollout.');
+		expect(texts({ ...detail, is_stopped: false }).join(' ')).not.toContain('Stopped');
+		expect(words).not.toContain('until each such PC is set aside');
+	});
+
+	it('UP-33, UP-35: setting the remaining PCs aside cannot promise the next ring', () => {
+		const detail = rollout({ is_stopped: true });
+		const words = texts(detail).join(' ');
+		expect(words).toContain('2 PCs hold the ring Standard up.');
+		expect(words).toContain('No PC of the ring Canary counts as passed');
+		expect(words).not.toContain('It opens when each of them has passed or is set aside.');
+	});
+
+	it('UP-33, UP-36: no automatic opening after a canary passes while the stop remains', () => {
+		const detail = rollout({ is_stopped: true, is_proven: true });
+		detail.rings.forEach((ring) => (ring.blocking = 0));
+		expect(texts(detail).join(' ')).toContain('Stopped');
+		expect(texts({ ...detail, is_stopped: false }).join(' ')).toContain('opens it by itself');
+		expect(texts(detail).join(' ')).not.toMatch(/Nothing holds the ring|opens it by itself/);
+	});
+
+	it('UP-33, UP-36: an ordinary rollback in a closed ring stops offers but need not prevent opening it', () => {
+		const detail = rollout({ is_stopped: true, is_proven: true });
+		const [canary, standard] = detail.rings;
+		if (!canary || !standard) throw new Error('missing rings');
+		canary.blocking = 0;
+		canary.counts = [{ state: 'installed', has_passed: true, is_set_aside: false, pcs: 1 }];
+		standard.blocking = 1;
+		standard.counts = [{ state: 'rolled_back', has_passed: false, is_set_aside: false, pcs: 1 }];
+		expect(standard.opened_ms).toBeNull();
+		const words = texts(detail).join(' ');
+		expect(words).toContain('No PC in any ring is offered anything');
+		expect(words).not.toContain('opens it by itself');
+		expect(words).not.toContain('No new ring opens');
+		expect(words).toContain('A stop on the version also prevents new rings from opening.');
+	});
+
+	it('UP-36, UP-40: a rollout with every ring open and its targets done can finish without lifting the stop', () => {
+		const detail = rollout({ is_stopped: true, is_proven: true });
+		detail.rings = detail.rings.map((ring) => ({ ...ring, opened_ms: START, blocking: 0 }));
+		expect(texts(detail).join(' ')).toContain('Stopped');
+		expect(texts(detail).join(' ')).toContain('finishes the rollout by itself');
+		expect(texts({ ...detail, is_stopped: false }).join(' ')).toContain(
+			'finishes the rollout by itself'
+		);
+	});
+
+	it('UP-35, UP-36: PCs set aside and still waiting do not cancel a stop', () => {
+		const detail = rollout({ is_stopped: true, is_proven: true });
+		const waiting = { state: 'waiting' as const, has_passed: false, is_set_aside: true, pcs: 1 };
+		detail.rings = detail.rings.map((ring) => ({
+			...ring,
+			opened_ms: START,
+			blocking: 0,
+			counts: ring.ring === 'standard' ? [waiting] : []
+		}));
+		expect(texts(detail).join(' ')).toContain('Stopped');
+		expect(texts(detail).join(' ')).not.toContain('finishes the rollout by itself');
+		expect(texts({ ...detail, is_stopped: false }).join(' ')).toContain('may still get');
+		expect(texts(detail).join(' ')).not.toMatch(/nothing holds the rollout up|may still get/);
+	});
+
+	// MT-192 groups final rows with other rows of the same state. A failed or missing PC
+	// can be out of offers (UP-39), and even an offered PC may be gone (UP-33).
+	for (const state of ['failed', 'missing', 'offered'] as const) {
+		it(`UP-40: a set-aside ${state} count does not say how many updates are pending`, () => {
+			const detail = rollout({ is_stopped: true, is_proven: true });
+			const passed = { state: 'installed' as const, has_passed: true, is_set_aside: false, pcs: 1 };
+			const aside = { state, has_passed: false, is_set_aside: true, pcs: 2 };
+			detail.rings = detail.rings.map((ring) => ({
+				...ring,
+				opened_ms: START,
+				blocking: 0,
+				counts: ring.ring === 'canary' ? [passed] : ring.ring === 'standard' ? [aside] : []
+			}));
+			for (const is_stopped of [true, false]) {
+				const words = texts({ ...detail, is_stopped }).join(' ');
+				expect(words.includes('Stopped.')).toBe(is_stopped);
+				expect(words).toContain('Every ring is open.');
+				expect(words).not.toMatch(/2 PCs|finishes the rollout by itself/);
+				expect(words).toContain('If an update is still pending');
+			}
+		});
+	}
+
+	it('UP-32, UP-35: a start warning distinguishes the PC from a stop on the version', () => {
+		const words = startWarning({
+			rings: [{ ring: 'canary', waiting: 1, installed: 0, rolled_back: 1 }],
+			passed_over: [],
+			has_canary: true,
+			begins: null
+		});
+		expect(words).toContain('1 PC went back');
+		expect(words).not.toContain('The rollout is stopped from its start until');
+		expect(words).toContain('does not lift a stop on the version');
+	});
+
 	it('UP-37, UP-40: promises what the server does by itself only while it does it', () => {
 		const [canary, standard, critical] = rollout().rings;
 		if (!canary || !standard || !critical) throw new Error('three rings');

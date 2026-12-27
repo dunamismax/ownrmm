@@ -285,13 +285,18 @@ export function targetDetail(
 
 const verb = (count: number, one: string, many: string) => (count === 1 ? one : many);
 
-/** PCs that are set aside and may still be offered the version (`UP-35`, `UP-40`, item 3). */
-function pendingAside(rings: ReadonlyArray<AgentRolloutRing>): number {
-	const states: RolloutTargetState[] = ['waiting', 'offered', 'failed', 'missing'];
-	return rings
-		.flatMap((ring) => ring.counts)
-		.filter((count) => count.is_set_aside && states.includes(count.state))
-		.reduce((sum, count) => sum + count.pcs, 0);
+// The counts combine PCs that are gone or out of offers with those still in play (MT-192).
+// Only give a waiting count when none of the set-aside rows is ambiguous (UP-39, UP-40).
+function waitingAside(rings: ReadonlyArray<AgentRolloutRing>): number | null {
+	let waiting = 0;
+	for (const { counts } of rings) {
+		for (const { is_set_aside, state, pcs } of counts) {
+			if (!is_set_aside || pcs === 0) continue;
+			if (state === 'offered' || state === 'failed' || state === 'missing') return null;
+			if (state === 'waiting') waiting += pcs;
+		}
+	}
+	return waiting;
 }
 
 /** What is going on, the most pressing first. Each line is something that the server said, and none is a guess. */
@@ -312,7 +317,7 @@ export function situation(detail: AgentRolloutResponse, canServe: boolean): Line
 	if (detail.is_stopped) {
 		lines.push({
 			tone: 'critical',
-			text: 'Stopped: a PC went back from this version, or never proved it. No PC in any ring is offered anything until each such PC is set aside or the rollout is ended.'
+			text: 'Stopped. No PC in any ring is offered anything. A stop on the version also prevents new rings from opening. Setting a PC aside clears only its own block. If a target rolled back because it could not connect, that version stays stopped. Earlier versions must wait unless a release above all stopped versions has passed its canary checks.'
 		});
 	}
 	if (rollout.state === 'paused') {
@@ -332,7 +337,7 @@ export function situation(detail: AgentRolloutResponse, canServe: boolean): Line
 	const before = next === -1 ? rings : rings.slice(0, next);
 	const blocking = before.reduce((sum, ring) => sum + ring.blocking, 0);
 	const nextRing = rings[next];
-	// The server's worker opens rings and finishes a rollout only while it can offer something (UP-37, UP-40).
+	// A version stop prevents opening a ring, but a rollout with every ring open can finish (UP-36, UP-40).
 	const isMoving = rollout.state === 'running' && canServe;
 	if (!nextRing) {
 		if (blocking > 0) {
@@ -340,16 +345,23 @@ export function situation(detail: AgentRolloutResponse, canServe: boolean): Line
 			lines.push({ tone: 'info', text: words });
 			return lines;
 		}
-		const pending = pendingAside(rings);
-		if (pending > 0) {
+		const waiting = waitingAside(rings);
+		if (waiting === null || (waiting > 0 && detail.is_stopped)) {
 			lines.push({
 				tone: 'info',
-				text: `Every ring is open, and nothing holds the rollout up. ${pcs(pending)} that ${verb(pending, 'is', 'are')} set aside may still get the version, so it can stay open until then. Nobody can start another one before it has finished or a person ends it.`
+				text: 'Every ring is open. If an update is still pending for a PC set aside, it can keep the rollout open. You can start another rollout once this one finishes or you end it.'
+			});
+		} else if (waiting > 0) {
+			lines.push({
+				tone: 'info',
+				text: `Every ring is open, and nothing holds the rollout up. ${pcs(waiting)} that ${verb(waiting, 'is', 'are')} set aside may still get the version, so it can stay open until then. Nobody can start another one before it has finished or a person ends it.`
 			});
 		} else if (isMoving) {
 			lines.push({
 				tone: 'info',
-				text: 'Every ring is open, and nothing is left to wait for. The server finishes the rollout by itself.'
+				text:
+					'Every ring is open, and nothing is left to wait for. The server finishes the rollout by itself.' +
+					(detail.is_stopped ? ' Finishing does not lift a stop on the version.' : '')
 			});
 		}
 		return lines;
@@ -358,7 +370,9 @@ export function situation(detail: AgentRolloutResponse, canServe: boolean): Line
 	if (blocking > 0) {
 		lines.push({
 			tone: 'info',
-			text: `${pcs(blocking)} ${verb(blocking, 'holds', 'hold')} the ring ${name} up. It opens when each of them has passed or is set aside.`
+			text:
+				`${pcs(blocking)} ${verb(blocking, 'holds', 'hold')} the ring ${name} up.` +
+				(detail.is_stopped ? '' : ' It opens when each of them has passed or is set aside.')
 		});
 	}
 	if (!detail.is_proven) {
@@ -369,7 +383,7 @@ export function situation(detail: AgentRolloutResponse, canServe: boolean): Line
 					? 'No PC of the ring Canary counts as passed at the moment, and one has to.'
 					: `No PC of the ring Canary counts as passed at the moment, so the ring ${name} does not open. If none can pass any more, end the rollout.`
 		});
-	} else if (blocking === 0 && isMoving) {
+	} else if (blocking === 0 && isMoving && !detail.is_stopped) {
 		lines.push({
 			tone: 'info',
 			text: `Nothing holds the ring ${name} up. The server opens it by itself, within minutes.`
@@ -435,7 +449,7 @@ export function startBlocked(preview: AgentRolloutPreviewResponse): string | nul
 export function startWarning(preview: AgentRolloutPreviewResponse): string | null {
 	const count = preview.rings.reduce((sum, ring) => sum + ring.rolled_back, 0);
 	if (count === 0) return null;
-	return `${pcs(count)} went back from this version or a higher one before, or never proved it. The rollout is stopped from its start until ${verb(count, 'it is', 'they are')} set aside. A release with a higher number is the better way.`;
+	return `${pcs(count)} went back from this version or a higher one before, or never proved it. ${verb(count, 'That PC holds', 'Those PCs hold')} up the rollout until ${verb(count, 'it is', 'they are')} set aside. Setting a PC aside does not lift a stop on the version. A release with a higher number is the better way.`;
 }
 
 export function rolloutRefusal(error: ConsoleApiError): string {

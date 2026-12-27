@@ -190,9 +190,11 @@
 			await load();
 			notice =
 				to === 'pause'
-					? 'Paused. Nothing is offered until you go on with it.'
+					? 'Paused. No new offers or ring openings.'
 					: to === 'resume'
-						? 'The rollout goes on.'
+						? detail && !detail.is_stopped && !problem
+							? 'The rollout goes on.'
+							: 'The pause ended. Any stop still applies.'
 						: 'Ended. Nothing more is offered.';
 		} catch (error) {
 			if (isSilent(error)) return;
@@ -604,8 +606,7 @@
 		</div>
 		{#if choosable.length > 0}
 			<p id={`${ID}-aside-hint`} class="field-hint">
-				A PC that is set aside no longer holds the rollout up: a laptop in a drawer, or one that an
-				outage caught.
+				Set a PC aside to clear its own block. This does not lift a stop on a version.
 			</p>
 		{/if}
 
@@ -622,8 +623,8 @@
 				</ul>
 				<p>
 					This counts for the state that each PC has now. If one fails in another way, it holds the
-					rollout up again. It lifts no bar: a PC that went back is never offered this version
-					again.
+					rollout up again. A PC that went back is never offered this version again. Any stop on the
+					version still applies.
 				</p>
 				{#if chosen.size > MAX_ASIDE}
 					<div class="notice notice-warn" role="alert">
