@@ -117,6 +117,144 @@ fn wu_66_and_wu_67_a_window_survives_both_changes_of_clock_north_and_south() {
 }
 
 #[test]
+fn wu_67_berlin_counts_only_the_first_0230_and_skips_the_spring_gap() {
+    let zone = berlin();
+    let first = utc(2026, 10, 25, 0, 30);
+    let second = utc(2026, 10, 25, 1, 30);
+    let following = utc(2026, 11, 1, 1, 30);
+    for (hours, late) in [(1, utc(2026, 10, 25, 1, 40)), (4, utc(2026, 10, 25, 5, 0))] {
+        let sunday = [window(&[Weekday::Sunday], 2, 30, hours)];
+        let length = u64::from(hours) * HOUR;
+        let end = first + length;
+        let seen = SeenSlots::default();
+        is_exactly(&sunday, &zone, first, end);
+        let slot = Slot { start_ms: first, end_ms: end, name: utc(2026, 10, 25, 2, 30) / MINUTE };
+        assert_eq!(next(&sunday, &zone, first - 1, &seen), Some(slot));
+        assert_eq!(at(&sunday, &zone, second), (hours == 4).then_some(Open { slot, left_ms: 3 * HOUR }));
+        assert_eq!(at(&sunday, &zone, late), None);
+        assert_eq!(upcoming(&sunday, &zone, late), Some((following, following + length)));
+        assert_eq!(missed(&sunday, &zone, end, first, &BTreeSet::new(), &seen), Some(slot));
+        // Normal winter Sunday a week later still has exact boundaries.
+        is_exactly(&sunday, &zone, following, following + length);
+
+        // Spring gap on 29 March: 02:30 does not occur, so no slot opens or is missed.
+        let before_spring = utc(2026, 3, 28, 12, 0);
+        let april = utc(2026, 4, 5, 0, 30);
+        assert_eq!(upcoming(&sunday, &zone, before_spring), Some((april, april + length)));
+        for hour in [0, 1] {
+            assert_eq!(at(&sunday, &zone, utc(2026, 3, 29, hour, 30)), None);
+        }
+        assert_eq!(missed(&sunday, &zone, utc(2026, 3, 29, 12, 0), before_spring, &BTreeSet::new(), &seen), None);
+        // Normal summer Sunday a week later has exact boundaries.
+        is_exactly(&sunday, &zone, april, april + length);
+    }
+}
+
+// WU-68. Only one reading is unavailable or out of range. Every observation time other than `fault_at` stays readable.
+fn check_uncertain_berlin_start(hours: u16, late: u64, fault_at: u64, fault_offset: Option<i32>) {
+    struct FaultAt(Zone, u64, Option<i32>);
+
+    impl LocalClock for FaultAt {
+        fn offset_minutes(&self, utc_ms: u64) -> Option<i32> {
+            if utc_ms == self.1 { self.2 } else { self.0.offset_minutes(utc_ms) }
+        }
+    }
+
+    let zone = FaultAt(berlin(), fault_at, fault_offset);
+    let sunday = [window(&[Weekday::Sunday], 2, 30, hours)];
+    let first = utc(2026, 10, 25, 0, 30);
+    let second = utc(2026, 10, 25, 1, 30);
+    let following = utc(2026, 11, 1, 1, 30);
+    let length = u64::from(hours) * HOUR;
+    let seen = SeenSlots::default();
+    let mut observed = SeenSlots::default();
+    let early_probe = utc(2026, 10, 24, 11, 30);
+    let late_probe = utc(2026, 10, 25, 17, 30);
+    assert_eq!(zone.offset_minutes(early_probe), if fault_at == early_probe { fault_offset } else { Some(120) });
+    assert_eq!(zone.offset_minutes(first), if fault_at == first { fault_offset } else { Some(120) });
+    assert_eq!(zone.offset_minutes(late_probe), if fault_at == late_probe { fault_offset } else { Some(60) });
+    assert_eq!(zone.offset_minutes(second), if fault_at == second { fault_offset } else { Some(60) });
+    assert_eq!(zone.offset_minutes(late), Some(60));
+    // At this point a slot starting at the second 02:30 would still be open.
+    let opened = open(&sunday, &zone, Some(late), None, &mut observed);
+    let future = next(&sunday, &zone, first - 1, &seen);
+    let past = missed(&sunday, &zone, second + length, first, &BTreeSet::new(), &seen);
+    let valid = Slot { start_ms: following, end_ms: following + length, name: utc(2026, 11, 1, 2, 30) / MINUTE };
+    assert_eq!((opened, observed, future, past), (None, seen, Some(valid), None));
+    for now in [first - 1, first, first + 1, second - 1, second, second + 1, second + length - 1, second + length] {
+        assert_eq!(at(&sunday, &zone, now), None);
+    }
+    // No other date is lost.
+    is_exactly(&sunday, &zone, following, following + length);
+}
+
+#[test]
+fn wu_68_berlin_one_hour_without_the_earlier_probe() {
+    check_uncertain_berlin_start(1, utc(2026, 10, 25, 1, 40), utc(2026, 10, 24, 11, 30), None);
+}
+
+#[test]
+fn wu_68_berlin_one_hour_without_the_earlier_candidate() {
+    check_uncertain_berlin_start(1, utc(2026, 10, 25, 1, 40), utc(2026, 10, 25, 0, 30), None);
+}
+
+#[test]
+fn wu_68_berlin_four_hours_without_the_earlier_probe() {
+    check_uncertain_berlin_start(4, utc(2026, 10, 25, 5, 0), utc(2026, 10, 24, 11, 30), None);
+}
+
+#[test]
+fn wu_68_berlin_four_hours_without_the_earlier_candidate() {
+    check_uncertain_berlin_start(4, utc(2026, 10, 25, 5, 0), utc(2026, 10, 25, 0, 30), None);
+}
+
+#[test]
+fn wu_68_berlin_rejects_out_of_range_earlier_offset() {
+    for (hours, late) in [(1, utc(2026, 10, 25, 1, 40)), (4, utc(2026, 10, 25, 5, 0))] {
+        for fault_at in [utc(2026, 10, 24, 11, 30), utc(2026, 10, 25, 0, 30)] {
+            for bad in [15 * 60 + 1, -(15 * 60 + 1)] {
+                check_uncertain_berlin_start(hours, late, fault_at, Some(bad));
+            }
+        }
+    }
+}
+
+#[test]
+fn wu_68_berlin_without_the_later_probe_or_candidate() {
+    for (hours, late) in [(1, utc(2026, 10, 25, 1, 40)), (4, utc(2026, 10, 25, 5, 0))] {
+        for fault_at in [utc(2026, 10, 25, 17, 30), utc(2026, 10, 25, 1, 30)] {
+            for fault_offset in [None, Some(15 * 60 + 1)] {
+                check_uncertain_berlin_start(hours, late, fault_at, fault_offset);
+            }
+        }
+    }
+
+    // Normal Sunday (5 April 2026): losing either probe alone also yields no slot for that date, without losing 12 April.
+    struct UnreadableAt(Zone, u64);
+
+    impl LocalClock for UnreadableAt {
+        fn offset_minutes(&self, utc_ms: u64) -> Option<i32> {
+            if utc_ms == self.1 { None } else { self.0.offset_minutes(utc_ms) }
+        }
+    }
+
+    let april = utc(2026, 4, 5, 0, 30);
+    let next_week = utc(2026, 4, 12, 0, 30);
+    for hours in [1, 4] {
+        let sunday = [window(&[Weekday::Sunday], 2, 30, hours)];
+        let length = u64::from(hours) * HOUR;
+        for missing_probe in [utc(2026, 4, 4, 11, 30), utc(2026, 4, 5, 17, 30)] {
+            let zone = UnreadableAt(berlin(), missing_probe);
+            assert_eq!(at(&sunday, &zone, april), None);
+            assert_eq!(at(&sunday, &zone, april + 1), None);
+            assert_eq!(upcoming(&sunday, &zone, april - 1), Some((next_week, next_week + length)));
+            assert_eq!(missed(&sunday, &zone, april + length, april, &BTreeSet::new(), &SeenSlots::default()), None);
+            is_exactly(&sunday, &zone, next_week, next_week + length);
+        }
+    }
+}
+
+#[test]
 fn wu_68_odd_zones_are_found_by_looking() {
     let every_day = |hour, minute| [window(Weekday::ALL, hour, minute, 1)];
     // Lord Howe Island moves by half an hour: 02:00 to 02:30 on 4 October 2026.

@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track O · Record owner decisions Q-264 through Q-267 (`P2.4`, `P2.5`, `P4.1a`, `P4.5c2`, `P4.4b1`, `P2.6c`).**
+
+- Recorded settled decisions `Q-264` through `Q-267` in `docs/decisions.md` and advanced the next free question number in `BUILD.md` from `Q-264` to `Q-268`, preserving all 16 open questions and the `Q-176`/`Q-177` defaults-in-use notes unchanged.
+- `Q-264` enforces literal `Q-50` for offline-buffered Defender compliance reports (including brief synchronized outages under `stale_after_ms`) with `collected_offline` wire/DB provenance, an `offline_buffered` stale reason, and immediate reconnect refresh; `Q-265` enforces literal `Q-243` across agent restarts via a local ID cache bound to program identity so restarts within 6 hours reuse the cached RustDesk ID without re-launching `rustdesk.exe` or `MT-270` blanking `rustdesk_client_id`.
+- `Q-266` adds an HKLM registry fallback removal marker checked alongside `removal.pending` under `PK-13`, `PK-19` and `PK-21` during `Q-261` unconfirmed recovery and documents the simultaneous disk and HKLM write failure as an explicit section 7 limit in `docs/spec/installer.md`.
+- `Q-267` records `AL-14.6` (`defender_server_undeclared` warning alert for `DF-60`/`Q-31`) as an unchecked pre-1.0 step to build once feature work reopens, keeping maintenance strictly focused on bug fixes and rule alignment while the feature pause remains in force; spec alignment, implementation and verification remain open for all four decisions.
+
 **2026-12-27 · Track O · Stage `scripts/lab-windows.sh fetch` downloads and report only fetched files (`P4.4`).**
 
 - Removed the pre-download `rm -f "$dest"/*.exe "$dest"/*.msi "$dest"/*.ps1 "$dest"/*.cs` glob from `cmd_fetch` in `scripts/lab-windows.sh` and staged `gh run download` inside a same-filesystem `mktemp -d "${dest%/}/.fetch.XXXXXX"` directory with scoped `EXIT`/`INT`/`TERM`/`HUP` cleanup and child termination.

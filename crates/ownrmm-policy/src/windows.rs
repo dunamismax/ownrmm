@@ -88,15 +88,25 @@ fn offset_ms(clock: &dyn LocalClock, utc_ms: i64) -> Option<i64> {
     (-MAX_OFFSET_MINUTES..=MAX_OFFSET_MINUTES).contains(&minutes).then(|| i64::from(minutes) * MINUTE_MS)
 }
 
-/// The first instant at which the local clock shows `local_ms`, or `None` if it never does (`WU-67`, `WU-68`).
+/// The first instant at which the local clock shows `local_ms`, or `None` if it never does or any offset cannot be
+/// read (`WU-67`, `WU-68`).
 fn instant(clock: &dyn LocalClock, local_ms: i64) -> Option<i64> {
     let reach = i64::from(MAX_OFFSET_MINUTES) * MINUTE_MS;
-    [local_ms - reach, local_ms + reach]
-        .into_iter()
-        .filter_map(|near| offset_ms(clock, near))
-        .filter(|offset| offset_ms(clock, local_ms - offset) == Some(*offset))
-        .map(|offset| local_ms - offset)
-        .min()
+    let early = offset_ms(clock, local_ms - reach)?;
+    let late = offset_ms(clock, local_ms + reach)?;
+    let mut start: Option<i64> = None;
+    let mut check = |offset: i64| -> Option<()> {
+        let candidate = local_ms - offset;
+        if offset_ms(clock, candidate)? == offset {
+            start = Some(start.map_or(candidate, |earlier| earlier.min(candidate)));
+        }
+        Some(())
+    };
+    check(early)?;
+    if late != early {
+        check(late)?;
+    }
+    start
 }
 
 /// The day of the week of a date, counted in days from 1970-01-01, a Thursday.
