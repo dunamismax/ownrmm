@@ -328,18 +328,18 @@ async fn handle_tls_http(
 
 fn make_outbound_client(
     ca: &TestCa,
-    wall: crate::entropy::Wall,
+    world: &World,
     resolver: Arc<dyn DnsResolver>,
     dialer: Arc<dyn TcpDialer>,
 ) -> Arc<OutboundClient> {
-    let tls_cfg = test_tls_config(ca.root_store(), wall);
+    let tls_cfg = test_tls_config(ca.root_store(), world.wall().clone());
     let bounds = OutboundBounds {
         dns_timeout: Duration::from_secs(2),
         connect_timeout: Duration::from_secs(2),
         tls_handshake_timeout: Duration::from_secs(2),
         read_timeout: Duration::from_secs(2),
         total_timeout: Duration::from_secs(5),
-        ..OutboundBounds::default()
+        ..world.state().0.bounds.outbound
     };
     Arc::new(OutboundClient::for_tests(bounds, resolver, dialer, tls_cfg))
 }
@@ -428,7 +428,7 @@ fn p2_6e_s3_al_38_slack_markup_mentions_retries_429_permanent_failure_duplicate_
         let receiver = MockSlackReceiver::start(server_cfg, Arc::clone(&receiver_state)).await;
         let resolver = ScriptedResolver::constant(vec![PUBLIC_V4]);
         let dialer = RoutedDialer::to(receiver.addr);
-        let client = make_outbound_client(&ca, world.wall().clone(), resolver.clone(), dialer.clone());
+        let client = make_outbound_client(&ca, world, resolver.clone(), dialer.clone());
         world.state().0.delivery.set_outbound(client);
 
         let admin = world.operator("admin", true).await;
@@ -777,6 +777,8 @@ fn p2_6e_s3_al_38_slack_markup_mentions_retries_429_permanent_failure_duplicate_
 fn p2_6e_s3_al_38_slack_test_send_200_redirect_404_ssrf_corrupt_secret_and_other_channels_unsupported() {
     run(async {
         let bounds = Bounds {
+            // The shared client permits 8443 here so Slack itself must refuse it.
+            outbound: OutboundBounds { https_ports: &[443, 8443], ..OutboundBounds::default() },
             outbound_test_send_rate: crate::ratelimit::Rule { limit: 100, window_ms: 60_000 },
             ..roomy_bounds()
         };
@@ -816,7 +818,7 @@ fn p2_6e_s3_al_38_slack_test_send_200_redirect_404_ssrf_corrupt_secret_and_other
         let receiver = MockSlackReceiver::start(server_cfg, Arc::clone(&receiver_state)).await;
         let resolver = ScriptedResolver::constant(vec![PUBLIC_V4]);
         let dialer = RoutedDialer::to(receiver.addr);
-        let client = make_outbound_client(&ca, world.wall().clone(), resolver.clone(), dialer.clone());
+        let client = make_outbound_client(&ca, world, resolver.clone(), dialer.clone());
         world.state().0.delivery.set_outbound(client);
 
         let admin = world.operator("admin", true).await;

@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (Q-249 to Q-251)
+
+**2026-12-26 · Tracks A, D and S · Record the owner’s decisions on output reads and service inventory (Q-249 to Q-251).**
+
+- Use the purge clock for stored output reads. Allow only fresh daily service observations to update monitoring and alerts when inventory is unchanged.
+- Omit ambiguous executable paths and keep the rest of the service record. The existing test requires a full path where the collector cannot reliably distinguish arguments.
+- Evidence: Local tests showed expired output still readable before cleanup and missed both service alert transitions on an unchanged second day. At `0f47512` the parser returned an argument as part of a path in a synthetic test that did not check transmission.
+- Remaining: Repair and verify all three issues before 1.0. No implementation or deployment here. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.6f`)
 
 **2026-12-26 · Track A · Give the inventory delivery check its own directory (`P1.6f`, PR-133).**

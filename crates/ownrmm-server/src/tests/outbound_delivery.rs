@@ -450,6 +450,31 @@ async fn seed_route_and_due_alert(
 // =========================================================================================================
 
 #[test]
+fn q_111_al_23_default_https_ports_allow_only_443() {
+    let ports = Bounds::default().outbound.https_ports;
+    assert_eq!(ports, &[443]);
+    assert_eq!(
+        parse_https_url("https://hooks.example.test:8443/", ports).unwrap_err().kind,
+        OutboundErrorKind::DestinationBlocked
+    );
+}
+
+#[test]
+fn q_111_al_25_al_27_default_dns_timeout_is_three_seconds() {
+    assert_eq!(Bounds::default().outbound.dns_timeout, Duration::from_secs(3));
+}
+
+#[test]
+fn q_111_al_23_standard_https_and_explicit_custom_port_still_parse() {
+    let ports = Bounds::default().outbound.https_ports;
+    for url in ["https://hooks.example.test/", "https://hooks.example.test:443/"] {
+        assert_eq!(parse_https_url(url, ports).expect("standard HTTPS").port, 443);
+    }
+    let custom = parse_https_url("https://hooks.example.test:8443/", &[8443]).expect("explicitly allowed");
+    assert_eq!(custom.port, 8443);
+}
+
+#[test]
 fn tm_38_al_23_al_24_destination_url_ip_ranges_and_error_vocabulary() {
     // Every OutboundErrorKind code obeys DB regex (`^[a-z][a-z0-9_]{0,63}$`) and short non-empty summary (`AL-28`).
     for kind in ALL_OUTBOUND_ERROR_KINDS {
@@ -625,6 +650,140 @@ fn tm_38_al_23_al_24_destination_url_ip_ranges_and_error_vocabulary() {
             SocketAddr::new(PUBLIC_V6_C, 443),
         ]
     );
+}
+
+#[test]
+fn q_252_al_25_checks_the_whole_dns_answer_before_deduplication() {
+    let limit = Bounds::default().outbound.dns_max_addresses;
+    assert_eq!(limit, 64);
+    let accepted = validate_and_interleave_ips(vec![PUBLIC_V4; 64], 443, limit).expect("at the limit");
+    assert_eq!(accepted, [SocketAddr::new(PUBLIC_V4, 443)]);
+    assert_eq!(
+        validate_and_interleave_ips(vec![PUBLIC_V4; 65], 443, limit).unwrap_err().kind,
+        OutboundErrorKind::DestinationBlocked
+    );
+    let mut mixed = vec![PUBLIC_V4; 63];
+    mixed.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    assert_eq!(validate_and_interleave_ips(mixed, 443, limit).unwrap_err().kind, OutboundErrorKind::DestinationBlocked);
+}
+
+#[derive(Debug, Default)]
+struct PendingResolver(AtomicUsize);
+
+impl DnsResolver for PendingResolver {
+    fn resolve<'a>(&'a self, _host: &'a str, _port: u16) -> BoxFuture<'a, Result<Vec<IpAddr>, io::Error>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(std::future::pending())
+    }
+}
+
+#[test]
+fn q_111_al_23_al_25_al_29_al_34_stored_webhooks_use_the_same_defaults_for_test_and_delivery() {
+    use ownrmm_proto::api::TestAlertRouteResponse;
+
+    run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let coordinator = &world.state().0.delivery;
+        coordinator.set_paused(true);
+        let bounds = coordinator.outbound().bounds();
+        assert_eq!(bounds, world.state().0.bounds.outbound);
+        assert_eq!(bounds.https_ports, &[443]);
+        assert_eq!(bounds.dns_timeout, Duration::from_secs(3));
+        let deadline = tokio::time::Instant::now() + bounds.total_timeout;
+        assert_eq!(
+            crate::outbound::remaining_budget(deadline, bounds.dns_timeout, OutboundErrorKind::DnsFailed),
+            Ok((Duration::from_secs(3), OutboundErrorKind::DnsFailed))
+        );
+
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let ca = TestCa::generate([0x11; 32], "OwnRMM Test CA");
+        let leaf = ca.issue_server_cert([0x33; 32], &["hooks.example.test"], &[], "200101000000Z", "350101000000Z");
+        let tls = test_tls_config(ca.root_store(), make_test_wall(VALID_WALL_MS));
+        let receiver = MockTlsReceiver::start(leaf.server_config_tls13(), vec![]).await;
+        assert!(receiver.addr.ip().is_loopback());
+
+        // One tenant per case keeps fan-out separate. Leave the retryable case last.
+        for (name, port, error, status) in [
+            ("Old port", 8443, Some("destination_blocked"), AlertDeliveryStatus::PermanentFailure),
+            ("Standard port", 443, None, AlertDeliveryStatus::Delivered),
+            ("No DNS answer", 443, Some("dns_failed"), AlertDeliveryStatus::Retrying),
+        ] {
+            let scripted = ScriptedResolver::constant(vec![PUBLIC_V4]);
+            let pending = Arc::new(PendingResolver::default());
+            let resolver: Arc<dyn DnsResolver> =
+                if status == AlertDeliveryStatus::Retrying { pending.clone() } else { scripted.clone() };
+            let dialer =
+                if error.is_none() { SpyRoutedDialer::routed_to(receiver.addr) } else { SpyRoutedDialer::spy_only() };
+            coordinator.set_outbound(Arc::new(OutboundClient::for_tests(
+                bounds,
+                resolver,
+                dialer.clone(),
+                tls.clone(),
+            )));
+            let before = receiver.captured().len();
+            let check_io = |attempts: usize| {
+                let sent = if error.is_none() { attempts } else { 0 };
+                let waiting = if status == AlertDeliveryStatus::Retrying { attempts } else { 0 };
+                assert_eq!(scripted.call_count(), sent);
+                assert_eq!(pending.0.load(Ordering::SeqCst), waiting);
+                assert_eq!(dialer.recorded(), vec![SocketAddr::new(PUBLIC_V4, 443); sent]);
+                assert_eq!(receiver.captured().len(), before + sent);
+            };
+            let tenant = world.tenant(&cookie, name).await;
+            let route = crate::entropy::new_id().expect("route");
+            let alert = crate::entropy::new_id().expect("alert");
+            // A stored route can predate the narrower default. Do not create it through today's validator.
+            let url = format!("https://hooks.example.test:{port}/notify");
+            seed_route_and_due_alert(&world, &tenant, &route, name, &url, None, &alert, AlertSeverity::High).await;
+            let path = format!("/api/v1/tenants/{tenant}/alert-routes/{route}/test");
+            let reply = world.call("POST", &path, Some(&cookie), Some("{}")).await;
+            assert_eq!(reply.status, 200);
+            let outcome: TestAlertRouteResponse = json::decode(&reply.body, 4096).expect("test result");
+            assert_eq!(outcome.delivered, error.is_none());
+            assert_eq!(outcome.http_status, error.is_none().then_some(200));
+            assert_eq!(outcome.error_code.as_deref(), error);
+            check_io(1);
+            let audit = world.tenant_audit(&tenant, &admin).await;
+            let mut tests = audit.iter().filter(|row| row.entry.action == "alert_route.test");
+            let entry = tests.next().expect("test send audited");
+            assert!(tests.next().is_none());
+            assert_eq!(super::world::detail_of(entry, "error_code"), error);
+            assert_eq!(entry.entry.detail.get("delivered"), Some(&JsonValue::Bool(error.is_none())));
+
+            let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("lookup").expect("scope");
+            {
+                let mut tx = scope.begin_read(&world.db).await.expect("read");
+                assert!(tx.list_alert_deliveries(&alert, 2).await.expect("deliveries").is_empty());
+                let health = tx.get_alert_route_health(&route).await.expect("health").expect("route");
+                assert!(health.last_delivery_status.is_none());
+                assert_eq!(health.permanent_failure_count, 0);
+            }
+
+            let report =
+                tokio::time::timeout(super::client::PATIENCE, run_delivery_sweep_once(world.state(), &stop_rx))
+                    .await
+                    .expect("delivery sweep finished");
+            assert_eq!(report.attempts_claimed, 1);
+            check_io(2);
+            let mut tx = scope.begin_read(&world.db).await.expect("read");
+            let rows = tx.list_alert_deliveries(&alert, 2).await.expect("deliveries");
+            let [row] = rows.as_slice() else { panic!("expected one delivery") };
+            assert_eq!(row.status, status);
+            assert_eq!(row.attempt_count, 1);
+            assert_eq!(row.last_error_code.as_deref(), error);
+            assert_eq!(row.last_http_status, outcome.http_status);
+            assert_eq!(row.next_attempt_at_ms.is_some(), status == AlertDeliveryStatus::Retrying);
+            let health = tx.get_alert_route_health(&route).await.expect("health").expect("route");
+            assert_eq!(health.last_delivery_status.as_deref(), Some(status.as_str()));
+            assert_eq!(health.last_error_code.as_deref(), error);
+            let failures = u32::from(status == AlertDeliveryStatus::PermanentFailure);
+            assert_eq!(health.permanent_failure_count, failures);
+            assert_eq!(tx.alert_permanent_failure_count(&alert).await.expect("failures"), Some(failures));
+        }
+        world.stop().await;
+    });
 }
 
 // =========================================================================================================

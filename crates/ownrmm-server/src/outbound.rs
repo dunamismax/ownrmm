@@ -48,10 +48,10 @@ pub const OUTBOUND_URL_MAX_BYTES: usize = 2_048;
 pub const OUTBOUND_HOST_MAX_BYTES: usize = 253;
 
 /// Default HTTPS destination port allowlist (`AL-23.5`).
-pub const DEFAULT_OUTBOUND_HTTPS_PORTS: &[u16] = &[443, 8443];
+pub const DEFAULT_OUTBOUND_HTTPS_PORTS: &[u16] = &[443];
 
 /// Default DNS resolution timeout (`AL-25.1`, `AL-27.2`).
-pub const DEFAULT_OUTBOUND_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DEFAULT_OUTBOUND_DNS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Maximum DNS addresses accepted from a single lookup before failing closed (`AL-25.1`).
 pub const DEFAULT_OUTBOUND_DNS_MAX_ADDRESSES: usize = 64;
@@ -962,9 +962,9 @@ fn build_tls_config(roots: RootCertStore, wall: Wall) -> Arc<ClientConfig> {
 /// Bounds controlling [`OutboundClient`] timeouts, ceilings, and ports (`AL-23` to `AL-27`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutboundBounds {
-    /// Allowed HTTPS destination ports (`AL-23.5`, default `&[443, 8443]`).
+    /// Allowed HTTPS destination ports (`AL-23.5`, default `&[443]`).
     pub https_ports: &'static [u16],
-    /// DNS lookup timeout (`AL-25.1`, default 5 s).
+    /// DNS lookup timeout (`AL-25.1`, default 3 s).
     pub dns_timeout: Duration,
     /// Maximum DNS addresses accepted per lookup (`AL-25.1`, default 64).
     pub dns_max_addresses: usize,

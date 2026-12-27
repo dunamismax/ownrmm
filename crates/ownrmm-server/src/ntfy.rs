@@ -468,12 +468,14 @@ mod tests {
         assert_eq!(norm1, "https://ntfy.example.com");
         assert_eq!(del1, "https://ntfy.example.com/ops_alerts-1");
 
-        let (norm2, del2) = validate_and_normalize_ntfy_destination(
-            "https://ntfy.example.com:8443/prefix/",
-            "Clinic_Alerts-9",
-            DEFAULT_OUTBOUND_HTTPS_PORTS,
-        )
-        .expect("subpath on 8443 normalizes");
+        let subpath = "https://ntfy.example.com:8443/prefix/";
+        assert_eq!(
+            validate_and_normalize_ntfy_destination(subpath, "Clinic_Alerts-9", DEFAULT_OUTBOUND_HTTPS_PORTS)
+                .unwrap_err(),
+            NtfyDestinationError::Outbound(OutboundError::of(OutboundErrorKind::DestinationBlocked))
+        );
+        let (norm2, del2) = validate_and_normalize_ntfy_destination(subpath, "Clinic_Alerts-9", &[443, 8443])
+            .expect("subpath on 8443 normalizes");
         assert_eq!(norm2, "https://ntfy.example.com:8443/prefix");
         assert_eq!(del2, "https://ntfy.example.com:8443/prefix/Clinic_Alerts-9");
 
