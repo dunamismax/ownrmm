@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P3.2d4`, `P4.4b1`, `P2.6f`)
+
+**2026-12-27 · Tracks P and O · Release the Windows Update hold before key erasure (`P3.2d4`, `P4.4b1`, `P2.6f`).**
+
+- The owner chose release first in every removal path (Q-263). WU-162 now agrees with PK-19 and PK-22.
+- The release attempt has a 30-second limit. The fallback task and protected cleanup under Q-261 remain required.
+- The MSI and console paths still need correction. Verify the order on Windows, including cancellation and release failure.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P1.6f`, `P2.6c`)
 
 **2026-12-27 · Tracks P, S and W · Identify a fresh daily services reading (`P1.6f`, `P2.6c`).**
