@@ -1692,6 +1692,25 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 }
                             }
                         }
+                        // PR-167. Keep the extension off until the server can apply the daily reading.
+                        AgentFrame::InventoryDailyServices(_) => {
+                            if !send_error_bounded(
+                                ws,
+                                &ctx.effective_limits,
+                                &mut send_seq,
+                                &mut errors_sent,
+                                max_errors_per_minute,
+                                now_mono,
+                                framed.seq,
+                                ErrorFrame::NOT_ALLOWED,
+                                "daily services unavailable",
+                                state.bounds.channel_write_timeout,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
                         AgentFrame::InventoryChunk(chunk) => {
                             let step = handle_inventory_chunk(
                                 state,

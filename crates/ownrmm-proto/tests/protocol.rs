@@ -21,8 +21,9 @@ use ownrmm_proto::enroll::{
     EnrollError, EnrollFacts, EnrollResponse, EnrollmentToken, ErrorBody, build_enroll_request, verify_enroll_request,
 };
 use ownrmm_proto::inventory::{
-    INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk, InventoryRejectReason, InventorySection,
-    InventoryTimeSource, section_hash,
+    INVENTORY_CHUNK_BYTES, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus, InventoryChunk, InventoryDailyServices,
+    InventoryRejectReason, InventorySection, InventorySectionData, InventoryTimeSource, Observed, ServicesInventory,
+    section_hash, split_section,
 };
 use ownrmm_proto::job::{
     AckReason, AgentJobState, FullOffer, Interpreter, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult,
@@ -477,7 +478,8 @@ fn start_grant_frames() -> (Vec<Framed<AgentFrame>>, Vec<Framed<ServerFrame>>) {
 #[test]
 fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_direction() {
     let (feature_from_agent, feature_from_server) = start_grant_frames();
-    let (inv_from_agent, inv_from_server) = inventory_frames();
+    let (mut inv_from_agent, inv_from_server) = inventory_frames();
+    inv_from_agent.push(daily_services_frame());
     let mut names = Vec::new();
     for framed in every_agent_frame().into_iter().chain(feature_from_agent).chain(inv_from_agent) {
         let bytes = framed.encode(&LIMITS).expect("encodes");
@@ -498,7 +500,7 @@ fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_di
     }
     names.sort_unstable();
     names.dedup();
-    // The table of PR-56, with `error` once, plus the feature frames (`job.start-grant`, `inventory.v1`).
+    // The table of PR-56, with `error` once, plus the start grant and inventory features.
     assert_eq!(
         names,
         [
@@ -509,6 +511,7 @@ fn pr_56_every_frame_type_of_v1_survives_the_wire_and_is_refused_in_the_wrong_di
             "hello",
             "inventory.ack",
             "inventory.chunk",
+            "inventory.daily_services",
             "job.ack",
             "job.cancel",
             "job.offer",
@@ -1296,8 +1299,22 @@ fn print_the_fuzz_seed_corpus() {
     let hello_inv =
         hello_frame(|hello| hello.features = vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned()]);
     seeds.push(hello_inv.encode(&LIMITS).expect("encodes"));
+    seeds.push(daily_services_frame().encode(&LIMITS).expect("encodes"));
     for seed in seeds {
         println!("SEED {}", String::from_utf8(seed).expect("every message is UTF-8"));
+    }
+}
+
+/// PR-163. Generate seed 44 from an empty but complete list of services.
+fn daily_services_frame() -> Framed<AgentFrame> {
+    let section = InventorySectionData::Services(Box::new(ServicesInventory { services: Observed::ok(vec![]) }));
+    let chunk = split_section(&section, 1, 200, InventoryTimeSource::ServerEstimate, INVENTORY_CHUNK_BYTES)
+        .expect("splits")
+        .remove(0);
+    Framed {
+        seq: 2,
+        re: None,
+        frame: AgentFrame::InventoryDailyServices(InventoryDailyServices { chunk, cycle_ms: 100 }),
     }
 }
 

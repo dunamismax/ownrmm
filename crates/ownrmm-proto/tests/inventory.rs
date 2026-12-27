@@ -19,18 +19,19 @@ use ownrmm_proto::channel::{
 use ownrmm_proto::encoding::{Arch, Bytes, Id, OsFamily, Sha256Hex, Version};
 use ownrmm_proto::inventory::{
     AccountSource, AccountsInventory, ActivationStatus, AdapterKind, AdapterStatus, AssemblyOutcome, BiosInfo,
-    BitLockerConversionStatus, BitLockerLockStatus, BitLockerProtectionStatus, BitLockerVolume, CpuInfo, DirectoryJoin,
-    DiskMediaType, EsuReadiness, EsuStatus, FirmwareInfo, FirmwareKind, HardwareInventory,
-    INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_CHUNK_BYTES, INVENTORY_FEATURE, INVENTORY_MAX_CHUNKS,
-    INVENTORY_MAX_SECTION_BYTES, InventoryAck, InventoryAckStatus, InventoryChunk, InventoryRejectReason,
-    InventorySection, InventorySectionData, InventoryTimeSource, JoinKind, LastSignedInRecord, LastSignedInUser,
-    LicenseChannel, LocalAdmin, MAX_ADAPTERS, MAX_DISKS, MemoryInfo, NetworkAdapter, NetworkInventory,
-    ObservationStatus, Observed, OsActivation, OsDetail, OsInventory, PendingReboot, PendingRebootReason, PhysicalDisk,
-    PrincipalType, ReadinessCheck, ReadinessCheckStatus, ReadinessInventory, SectionAssembler, SecureBoot2023Readiness,
-    SecureBootServicingStatus, ServiceInfo, ServiceStartType, ServiceState, ServicesInventory, SessionKind,
-    SessionState, SignedInUser, SmartStatus, SoftwareArch, SoftwareInventory, SoftwarePackage, SoftwareScope,
-    SoftwareSource, StoredSectionState, TpmInfo, TriState, UnloadedProfilesSummary, VolumeInfo, Windows11Checks,
-    Windows11Readiness, decode_canonical_section, inventory_negotiated, section_hash, split_section,
+    BitLockerConversionStatus, BitLockerLockStatus, BitLockerProtectionStatus, BitLockerVolume, CpuInfo,
+    DAILY_SERVICES_FEATURE, DirectoryJoin, DiskMediaType, EsuReadiness, EsuStatus, FirmwareInfo, FirmwareKind,
+    HardwareInventory, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_CHUNK_BYTES, INVENTORY_FEATURE, INVENTORY_MAX_CHUNKS,
+    INVENTORY_MAX_SECTION_BYTES, InventoryAck, InventoryAckStatus, InventoryChunk, InventoryDailyServices,
+    InventoryRejectReason, InventorySection, InventorySectionData, InventoryTimeSource, JoinKind, LastSignedInRecord,
+    LastSignedInUser, LicenseChannel, LocalAdmin, MAX_ADAPTERS, MAX_DISKS, MemoryInfo, NetworkAdapter,
+    NetworkInventory, ObservationStatus, Observed, OsActivation, OsDetail, OsInventory, PendingReboot,
+    PendingRebootReason, PhysicalDisk, PrincipalType, ReadinessCheck, ReadinessCheckStatus, ReadinessInventory,
+    SectionAssembler, SecureBoot2023Readiness, SecureBootServicingStatus, ServiceInfo, ServiceStartType, ServiceState,
+    ServicesInventory, SessionKind, SessionState, SignedInUser, SmartStatus, SoftwareArch, SoftwareInventory,
+    SoftwarePackage, SoftwareScope, SoftwareSource, StoredSectionState, TpmInfo, TriState, UnloadedProfilesSummary,
+    VolumeInfo, Windows11Checks, Windows11Readiness, daily_services_negotiated, decode_canonical_section,
+    inventory_negotiated, section_hash, split_section,
 };
 use ownrmm_proto::job::{START_GRANT_FEATURE, start_grant_negotiated};
 use ownrmm_proto::limits::{EffectiveLimits, FRAME_BYTES_TO_SERVER, Limits};
@@ -1258,10 +1259,12 @@ fn in_12_and_in_14_privacy_and_bounds_refuse_invalid_data() {
 
 #[test]
 fn pr_149_and_in_15_compatibility_matrix_across_all_peer_pairings() {
-    let feature_sets: [(&str, Vec<String>); 4] = [
+    let feature_sets: [(&str, Vec<String>); 6] = [
         ("base-v1", Vec::new()),
         ("start-grant-only", vec![START_GRANT_FEATURE.to_owned()]),
         ("inventory-only", vec![INVENTORY_FEATURE.to_owned()]),
+        ("extension-alone", vec![DAILY_SERVICES_FEATURE.to_owned()]),
+        ("daily-services", vec![INVENTORY_FEATURE.to_owned(), DAILY_SERVICES_FEATURE.to_owned()]),
         ("both", vec![START_GRANT_FEATURE.to_owned(), INVENTORY_FEATURE.to_owned()]),
     ];
 
@@ -1288,7 +1291,7 @@ fn pr_149_and_in_15_compatibility_matrix_across_all_peer_pairings() {
     assert_eq!(chunk_frame.feature(), Some(INVENTORY_FEATURE));
     assert_eq!(ack_frame.feature(), Some(INVENTORY_FEATURE));
 
-    // Walk all 16 (agent, server) pairings across the four protocol capability profiles (PR-149, IN-15).
+    // Walk all 36 (agent, server) pairings, including both legacy directions (PR-149, PR-167, IN-15).
     for (agent_label, agent_features) in &feature_sets {
         for (server_label, server_features) in &feature_sets {
             let hello = Hello {
@@ -1336,6 +1339,11 @@ fn pr_149_and_in_15_compatibility_matrix_across_all_peer_pairings() {
                 && server_features.contains(&INVENTORY_FEATURE.to_owned());
             let expect_grant = agent_features.contains(&START_GRANT_FEATURE.to_owned())
                 && server_features.contains(&START_GRANT_FEATURE.to_owned());
+            assert_eq!(
+                daily_services_negotiated(&decoded_hello.features, &decoded_welcome.features),
+                *agent_label == "daily-services" && *server_label == "daily-services",
+                "{agent_label} <-> {server_label}"
+            );
             assert_eq!(inv_active, expect_inv, "{agent_label} <-> {server_label}");
             assert_eq!(grant_active, expect_grant, "{agent_label} <-> {server_label}");
 
@@ -1445,4 +1453,111 @@ fn mt_107_api_inventory_types_round_trip_and_export_typescript() {
     let wire = ownrmm_proto::json::encode(&hit, 16 * 1024).expect("encodes hit");
     assert_eq!(ownrmm_proto::json::decode::<SoftwareSearchHit>(&wire, 16 * 1024).expect("decodes"), hit);
     let _ = Sha256Hex::of(b"");
+}
+
+#[test]
+fn pr_163_daily_services_preserves_chunk_zero_and_the_cycle() {
+    let wire = include_bytes!("../fuzz/seeds/44.json");
+    let daily = decode_agent_frame(wire, &LIMITS).expect("valid daily services reading");
+    assert_eq!(daily.frame.type_name(), "inventory.daily_services");
+    assert_eq!(daily.encode(&LIMITS).expect("encodes"), wire);
+    assert_eq!(decode_server_frame(wire, &LIMITS), Err(FrameError::UnknownType { seq: 2 }));
+}
+
+#[test]
+fn pr_163_pr_165_only_the_marked_first_chunk_has_a_cycle() {
+    let section = InventorySectionData::Services(Box::new(ServicesInventory { services: Observed::ok(vec![]) }));
+    let chunk = split_section(&section, 1, 200, InventoryTimeSource::ServerEstimate, INVENTORY_CHUNK_BYTES)
+        .expect("splits")
+        .remove(0);
+    let marked = InventoryDailyServices { chunk: chunk.clone(), cycle_ms: 100 };
+    let frame = Framed { seq: 2, re: None, frame: AgentFrame::InventoryDailyServices(marked) };
+    assert_eq!(frame.frame.feature(), Some(DAILY_SERVICES_FEATURE));
+    assert_eq!(frame.encode(&LIMITS).expect("encodes"), include_bytes!("../fuzz/seeds/44.json"));
+    let mut assembler = SectionAssembler::new();
+    let AssemblyOutcome::Complete(done) = assembler.accept_chunk(chunk, None, 1, INVENTORY_ASSEMBLY_TIMEOUT_MS, true)
+    else {
+        panic!("missing pair requires normal assembly")
+    };
+    assert_eq!(done.data, section);
+    assert_eq!(done.collected_at_ms, 200);
+    assert_eq!(done.ack.status, InventoryAckStatus::Accepted);
+
+    // Existing inventory frames must keep their bytes in both directions (PR-149).
+    let legacy = include_bytes!("../fuzz/seeds/37.json");
+    let old = decode_agent_frame(legacy, &LIMITS).expect("legacy chunk");
+    assert!(matches!(old.frame, AgentFrame::InventoryChunk(_)));
+    assert_eq!(old.encode(&LIMITS).expect("encodes"), legacy);
+    let legacy = include_bytes!("../fuzz/seeds/39.json");
+    let ack = decode_server_frame(legacy, &LIMITS).expect("legacy receipt");
+    assert_eq!(ack.encode(&LIMITS).expect("encodes"), legacy);
+}
+
+#[test]
+fn pr_163_daily_services_validates_both_directions_and_keeps_the_assembly_cap() {
+    let wire = include_str!("../fuzz/seeds/44.json");
+    let AgentFrame::InventoryDailyServices(daily) = decode_agent_frame(wire.as_bytes(), &LIMITS).expect("daily").frame
+    else {
+        panic!("daily frame")
+    };
+    let frame = |reading| Framed { seq: 2, re: None, frame: AgentFrame::InventoryDailyServices(reading) };
+    for (field, wrong) in [
+        (r#""cycle_ms":100,"#, ""),
+        (r#""cycle_ms":100"#, r#""cycle_ms":201"#),
+        (r#""cycle_ms":100"#, r#""cycle_ms":-1"#),
+        ("server_estimate", "device_wall_clock"),
+        (r#""services""#, r#""software""#),
+        (r#""generation":1"#, r#""generation":0"#),
+        (r#""chunk_count":1"#, r#""chunk_count":2"#),
+    ] {
+        let bad = wire.replace(field, wrong);
+        assert_ne!(bad, wire);
+        assert_eq!(decode_agent_frame(bad.as_bytes(), &LIMITS), Err(FrameError::Invalid { seq: 2 }));
+    }
+    let chunk = daily.chunk.clone();
+    assert!(frame(InventoryDailyServices { cycle_ms: 201, ..daily.clone() }).encode(&LIMITS).is_err());
+    for bad in [
+        InventoryChunk { time_source: InventoryTimeSource::DeviceWallClock, ..chunk.clone() },
+        InventoryChunk { section: InventorySection::Software, ..chunk.clone() },
+        InventoryChunk { generation: 0, ..chunk.clone() },
+        InventoryChunk { chunk_count: 2, ..chunk.clone() },
+    ] {
+        assert!(frame(InventoryDailyServices { chunk: bad, ..daily.clone() }).encode(&LIMITS).is_err());
+    }
+
+    let mut first = InventoryChunk {
+        total_bytes: INVENTORY_MAX_SECTION_BYTES as u32,
+        chunk_count: INVENTORY_MAX_CHUNKS,
+        data: Bytes(vec![0; INVENTORY_CHUNK_BYTES]),
+        ..chunk
+    };
+    let full = frame(InventoryDailyServices { chunk: first.clone(), cycle_ms: first.collected_at_ms });
+    let encoded = full.encode(&LIMITS).expect("exact 32 KiB, 32 chunks, cycle equality");
+    assert!(encoded.len() < FRAME_BYTES_TO_SERVER);
+    assert_eq!(decode_agent_frame(&encoded, &LIMITS), Ok(full));
+    let mut assembler = SectionAssembler::new();
+    let pair = StoredSectionState { generation: first.generation, section_sha256: first.section_sha256 };
+    let AssemblyOutcome::Ack(ack) =
+        assembler.accept_chunk(first.clone(), Some(pair), 1, INVENTORY_ASSEMBLY_TIMEOUT_MS, false)
+    else {
+        panic!("same pair must skip buffering")
+    };
+    assert_eq!(ack.status, InventoryAckStatus::Unchanged);
+    assert!(!assembler.has_in_flight());
+    let AssemblyOutcome::Ack(ack) =
+        assembler.accept_chunk(first.clone(), None, 1, INVENTORY_ASSEMBLY_TIMEOUT_MS, false)
+    else {
+        panic!("no assembly capacity")
+    };
+    assert_eq!(ack.reason, Some(InventoryRejectReason::AssemblyBusy));
+    assert!(!assembler.has_in_flight());
+
+    first.chunk_index = 1;
+    assert!(first.validate().is_ok());
+    assert!(frame(InventoryDailyServices { chunk: first.clone(), cycle_ms: 100 }).encode(&LIMITS).is_err());
+    let later = String::from_utf8(encoded).expect("JSON").replace(r#""chunk_index":0"#, r#""chunk_index":1"#);
+    assert_eq!(decode_agent_frame(later.as_bytes(), &LIMITS), Err(FrameError::Invalid { seq: 2 }));
+    first.chunk_index = 0;
+    first.total_bytes += 1;
+    assert!(frame(InventoryDailyServices { chunk: first, cycle_ms: 100 }).encode(&LIMITS).is_err());
 }

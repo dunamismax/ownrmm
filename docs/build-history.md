@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (Q-259 through Q-262)
+
+**2026-12-27 · Track O · Record the owner's decisions on removal and Windows Update (Q-259 through Q-262).**
+
+- Windows Installer may report removal during commit. Unfinished removal may delay identity erasure only under Q-261.
+- An unreadable, unassigned Windows Update policy follows the effective change rule. A metered connection alone does not block installation of a downloaded update.
+- The rules, implementation and proof still need review. No policy or installer ran. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P6.4b`)
 
 **2026-12-27 · Track O · Check the observation policy before shadow enrollment (`P6.4b`).**

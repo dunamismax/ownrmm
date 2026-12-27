@@ -9,7 +9,9 @@ use crate::encoding::{Arch, Bytes, FixedBytes, Id, OsFamily, Sha256Hex, Version,
 use crate::error::{DecodeError, EncodeError};
 use crate::event_log::{EVENT_LOG_FEATURE, EventLogReport, EventLogReportAck};
 use crate::intent::{SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustReportFrame, TrustWithdraw};
-use crate::inventory::{INVENTORY_FEATURE, InventoryAck, InventoryChunk};
+use crate::inventory::{
+    DAILY_SERVICES_FEATURE, INVENTORY_FEATURE, InventoryAck, InventoryChunk, InventoryDailyServices,
+};
 use crate::job::{
     AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, START_GRANT_FEATURE,
     StartGrant, StartRefusal, StartRequest,
@@ -601,6 +603,8 @@ pub enum AgentFrame {
     JobStartRequest(StartRequest),
     /// `inventory.chunk`, of the feature `inventory.v1` (PR-163).
     InventoryChunk(InventoryChunk),
+    /// `inventory.daily_services`, requiring both inventory features (PR-163, PR-167).
+    InventoryDailyServices(InventoryDailyServices),
     /// `policy.ack`.
     PolicyAck(PolicyAck),
     /// `policy.report`, of the feature `policy.report.v1` (PR-173).
@@ -749,6 +753,7 @@ impl AgentFrame {
             Self::JobResult(_) => "job.result",
             Self::JobStartRequest(_) => "job.start_request",
             Self::InventoryChunk(_) => "inventory.chunk",
+            Self::InventoryDailyServices(_) => "inventory.daily_services",
             Self::PolicyAck(_) => "policy.ack",
             Self::PolicyReport(_) => "policy.report",
             Self::EventLogReport(_) => "event_log.report",
@@ -775,6 +780,7 @@ impl AgentFrame {
         match self {
             Self::JobStartRequest(_) => Some(START_GRANT_FEATURE),
             Self::InventoryChunk(_) => Some(INVENTORY_FEATURE),
+            Self::InventoryDailyServices(_) => Some(DAILY_SERVICES_FEATURE),
             Self::PolicyReport(_) => Some(POLICY_REPORT_FEATURE),
             Self::EventLogReport(_) => Some(EVENT_LOG_FEATURE),
             Self::AgentUninstallReport(_) => Some(UNINSTALL_FEATURE),
@@ -805,6 +811,7 @@ impl AgentFrame {
             Self::JobOutput(output) => output.validate(),
             Self::JobResult(result) => result.validate(),
             Self::InventoryChunk(chunk) => chunk.validate(),
+            Self::InventoryDailyServices(daily) => daily.validate(),
             Self::PolicyAck(ack) => ack.validate(),
             Self::PolicyReport(report) => report.validate(),
             Self::EventLogReport(report) => report.validate(),
@@ -832,6 +839,7 @@ impl AgentFrame {
             Self::JobResult(result) => to_object(result),
             Self::JobStartRequest(request) => to_object(request),
             Self::InventoryChunk(chunk) => to_object(chunk),
+            Self::InventoryDailyServices(daily) => to_object(daily),
             Self::PolicyAck(ack) => to_object(ack),
             Self::PolicyReport(report) => report.to_json(),
             Self::EventLogReport(report) => report.to_json(),
@@ -870,6 +878,7 @@ impl AgentFrame {
             "job.result" => json::from_value(value).map(Self::JobResult),
             "job.start_request" => json::from_value(value).map(Self::JobStartRequest),
             "inventory.chunk" => json::from_value(value).map(Self::InventoryChunk),
+            "inventory.daily_services" => json::from_value(value).map(Self::InventoryDailyServices),
             "policy.ack" => json::from_value(value).map(Self::PolicyAck),
             "policy.report" => PolicyReport::from_value(value).map(|r| Self::PolicyReport(Box::new(r))),
             "event_log.report" => EventLogReport::from_value(value).map(|r| Self::EventLogReport(Box::new(r))),

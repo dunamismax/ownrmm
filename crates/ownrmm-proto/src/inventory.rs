@@ -19,6 +19,9 @@ use crate::json;
 /// The optional protocol v1 feature that carries inventory frames (PR-122, PR-163, IN-15).
 pub const INVENTORY_FEATURE: &str = "inventory.v1";
 
+/// The extension for live scheduled services readings with unchanged bytes (PR-163, IN-9).
+pub const DAILY_SERVICES_FEATURE: &str = "inventory.daily-services.v1";
+
 /// Maximum raw payload bytes in a single `inventory.chunk` frame: 32 KiB (IN-8, PR-163).
 pub const INVENTORY_CHUNK_BYTES: usize = 32 * 1024;
 /// Maximum assembled canonical JSON size of one inventory section: 1 MiB (IN-8, IN-14).
@@ -62,6 +65,13 @@ const SECTION_HASH_PREFIX: &[u8] = b"ownrmm.v1.inventory.";
 pub fn inventory_negotiated(agent_features: &[String], server_features: &[String]) -> bool {
     let listed = |features: &[String]| features.iter().any(|name| name == INVENTORY_FEATURE);
     listed(agent_features) && listed(server_features)
+}
+
+/// PR-167 requires both features on both sides, even if a peer listed the extension alone.
+#[must_use]
+pub fn daily_services_negotiated(agent_features: &[String], server_features: &[String]) -> bool {
+    let listed = |features: &[String]| features.iter().any(|name| name == DAILY_SERVICES_FEATURE);
+    inventory_negotiated(agent_features, server_features) && listed(agent_features) && listed(server_features)
 }
 
 fn plain_text(text: &str, max_bytes: usize) -> Result<(), DecodeError> {
@@ -2084,6 +2094,34 @@ impl InventoryChunk {
             // Every remaining chunk carries at least 1 byte (IN-8).
             require(self.data.0.len() <= total - (count - 1))
         }
+    }
+}
+
+/// A scheduled services reading with the original first chunk and a stable daily pass time (PR-163).
+/// This marker is outside the canonical section and never changes its generation or digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InventoryDailyServices {
+    /// Chunk zero of the services section. Further chunks use the ordinary frame.
+    #[serde(flatten)]
+    pub chunk: InventoryChunk,
+    /// First live services collection of this pass, including a changed reading (IN-9).
+    pub cycle_ms: u64,
+}
+
+impl InventoryDailyServices {
+    /// Checks the daily marker and the normal chunk bounds (PR-163, IN-8).
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`] for a reading outside the frame contract.
+    pub fn validate(&self) -> Result<(), DecodeError> {
+        let chunk = &self.chunk;
+        chunk.validate()?;
+        require(chunk.section == InventorySection::Services && chunk.chunk_index == 0)?;
+        require(chunk.time_source == InventoryTimeSource::ServerEstimate && self.cycle_ms <= chunk.collected_at_ms)?;
+        let total = usize::try_from(chunk.total_bytes).map_err(|_| DecodeError::Invalid)?;
+        require(usize::from(chunk.chunk_count) == total.div_ceil(INVENTORY_CHUNK_BYTES))?;
+        require(chunk.data.0.len() == total.min(INVENTORY_CHUNK_BYTES))
     }
 }
 

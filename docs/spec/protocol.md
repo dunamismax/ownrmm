@@ -210,6 +210,7 @@ Enrollment turns a short-lived token into a device record that holds the agent's
   | `job.start_grant` | server → agent | the grant (PR-153). Feature `job.start-grant` |
   | `job.start_refusal` | server → agent | the job must not start (PR-154). Feature `job.start-grant` |
   | `inventory.chunk` | agent → server | one bounded chunk of an inventory section (PR-163). Feature `inventory.v1` |
+  | `inventory.daily_services` | agent → server | scheduled services chunk zero (PR-163). Features `inventory.v1` and `inventory.daily-services.v1` |
   | `inventory.ack` | server → agent | acknowledgment of a chunk or completed section (PR-164). Feature `inventory.v1` |
   | `policy.set` | server → agent | the device's compiled policy ([section 12](#12-policy-delivery)) |
   | `policy.ack` | agent → server | reply to `policy.set` |
@@ -659,7 +660,7 @@ An agent updates on its own schedule, and a laptop can be off for months. An old
 
 - **PR-120.** The protocol version is the number in the WebSocket subprotocol (PR-42). It changes only when a peer that follows this document could no longer talk to a peer that follows the new one.
 - **PR-121.** Within a version, a change is compatible when an older peer still works: a new optional member, a new frame type sent only to a peer that announced the feature, a new capability name, a new `error` code that an older peer may treat as `internal`, a limit that only the server lowers.
-- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines these features: `job.start-grant` (PR-153), `inventory.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187), `patch.v1` (PR-191), `terminal.v1` (PR-196), `signed-mode.v1` (PR-200), `update.v1` (PR-209), `install-updates.v1` (PR-230), `backup.v1` (PR-260) and `restart.v1` (PR-300).
+- **PR-122.** Optional behaviour is a **feature**: a name of at most 48 characters from `a-z`, `0-9`, `.` and `-`. The agent lists the features it speaks in `hello` and the server lists its own in `welcome`. A side sends a feature's frames only when both listed it, and a side that reads one on a connection where the feature is not in force answers `error` with `not_allowed` and does nothing else with it. Version 1 defines these features: `job.start-grant` (PR-153), `inventory.v1` and `inventory.daily-services.v1` (PR-163), `policy.report.v1` (PR-173), `event-log.v1` (PR-178), `uninstall.v1` (PR-182), `remote-access.v1` (PR-187), `patch.v1` (PR-191), `terminal.v1` (PR-196), `signed-mode.v1` (PR-200), `update.v1` (PR-209), `install-updates.v1` (PR-230), `backup.v1` (PR-260) and `restart.v1` (PR-300).
 - **PR-123.** The server speaks every protocol version that any enrolled, unrevoked device last connected with. Ending support for a version is the owner's decision, and the console shows which devices it would strand before it is made.
 - **PR-124.** Enrollment (`POST /v1/agent/enroll`) is versioned by its path and its purpose string. A change that an older agent could not follow gets a new path.
 
@@ -669,7 +670,7 @@ These are named here so that v1 leaves room for them. Each is specified, as a fe
 
 | Area | Step | What v1 already fixes |
 | --- | --- | --- |
-| Inventory | `P1.6` | specified in `P1.6a` as feature `inventory.v1` (`inventory.chunk`, `inventory.ack`; PR-163 to PR-167 and [inventory.md](inventory.md)) |
+| Inventory | `P1.6` | specified in `P1.6a` as feature `inventory.v1` (`inventory.chunk`, `inventory.ack`) with optional `inventory.daily-services.v1` (`inventory.daily_services`, PR-163 to PR-167 and [inventory.md](inventory.md)) |
 | Compliance and drift reports | `P2.1`, `P2.4a` | compiled and source policy document format in `P2.1a` (PR-168 to PR-172); feature `policy.report.v1` (`policy.report`, `policy.report_ack`) and policy delivery/ack state machine in `P2.4a` (PR-173 to PR-177) |
 | Metrics beyond the heartbeat | `P2.6` | bounded Windows Event Log checkpoints specified in `P2.6c` as feature `event-log.v1` (`event_log.report`, `event_log.report_ack`; PR-178 to PR-181 and [alerting.md](alerting.md), `AL-12`) |
 | Interactive terminal | `P4.3` | specified in `P4.3a` as feature `terminal.v1` (PR-196 to PR-199 and [terminal.md](terminal.md)); no transcript is kept (Q-11) |
@@ -962,7 +963,9 @@ Paired with [inventory.md](inventory.md) (`IN-1` to `IN-15`) and [multi-tenancy.
 
   A chunk whose `chunk_count == 1` must have `data.len() == total_bytes`; a multi-chunk frame must satisfy `chunk_count <= total_bytes <= chunk_count * 32,768` and `data.len() <= total_bytes - (chunk_count - 1)`. Any violation makes the frame `invalid` (PR-57).
 
-- **PR-164.** *`inventory.ack` (IN-9).* The server answers every valid `inventory.chunk` with `inventory.ack`, setting `re` to the chunk's `seq`:
+  **Optional daily services extension (IN-9, IN-15).** With both features in force, send `inventory.daily_services` in place of chunk zero for an eligible unchanged daily reading, including retransmission of that chunk on the same connection. Its body has exactly the fields above and one additional required Unix millisecond integer `cycle_ms` (PR-15), the time of the first live scheduled services reading in the unfinished daily pass. Require `section == services`, `chunk_index == 0`, `time_source == server_estimate` and `0 <= cycle_ms <= collected_at_ms`. Apply the same field bounds and `invalid` handling as for a chunk. Split into consecutive 32,768-byte pieces with only the last possibly shorter. Keep every subsequent chunk as `inventory.chunk`. The frame, rate and assembly limits are unchanged.
+
+- **PR-164.** *`inventory.ack` (IN-9).* The server answers every valid `inventory.chunk` or `inventory.daily_services` with `inventory.ack`, setting `re` to the chunk's `seq`:
 
   | Member | Value |
   | --- | --- |
@@ -975,11 +978,17 @@ Paired with [inventory.md](inventory.md) (`IN-1` to `IN-15`) and [multi-tenancy.
   | `accepted_sha256` | present on `stale` when the server holds a committed section; absent otherwise |
   | `reason` | required on `rejected` (`hash_mismatch`, `size_mismatch`, `invalid_payload`, `inconsistent_chunk`, `assembly_busy`, `archived_tenant`); absent otherwise |
 
-- **PR-165.** *Bounded reassembly and idempotency (IN-7, IN-9, TM-10).* The server buffers at most one incomplete multi-chunk section per connection (and at most 64 server-wide), dropping an incomplete buffer 30 seconds after its first chunk arrived (not refreshed by subsequent chunks). Single-chunk sections require no buffer; if a multi-chunk assembly is active for the same section, a lower-generation single chunk replies `stale`, an equal-generation one drops the buffer and replies `inconsistent_chunk`, and a higher-generation one supersedes the buffer. Out-of-order chunks within the same `(section, generation)` reassemble cleanly; identical duplicate chunks are idempotent; conflicting metadata or differing duplicate chunk bytes discard the buffer and reply `rejected` (`inconsistent_chunk`); impossible running byte totals fail fast with `size_mismatch`. On completion the server verifies `total_bytes`, `section_sha256` (IN-6), typed schema bounds (IN-14) and canonical round-trip (IN-7) before committing. A section arriving with `generation == stored_generation` and `section_sha256 == stored_sha256` writes nothing and replies `unchanged`; a newer generation whose `section_sha256` equals `stored_sha256` updates `generation` and timestamps without appending a duplicate history entry and replies `unchanged`; an older generation (or equal generation with a different hash) writes nothing and replies `stale`.
+  The agent acts on a reply only when `re` matches the current outstanding chunk sequence on this connection, the section, generation and hash agree, and that upload still names the exact pending snapshot (IN-9). Apply this check to all five statuses, including partial replies and errors. Replacing a snapshot invalidates the old sequence even if the bytes match. A timeout keeps the normal IN-9 retry rules.
 
-- **PR-166.** *Time at the source (IN-10, PR-53, PR-146).* The server stores `collected_at_ms` and `time_source` beside its own `received_at_ms` and never trusts `collected_at_ms` to accept, reject or order inventory. Neither timestamp enters the canonical bytes or `section_sha256`.
+- **PR-165.** *Bounded reassembly and idempotency (IN-7, IN-9, TM-10).* The server buffers at most one incomplete multi-chunk section per connection (and at most 64 server-wide), dropping an incomplete buffer 30 seconds after its first chunk arrived (not refreshed by subsequent chunks). Single-chunk sections require no buffer. If a multi-chunk assembly is active for the same section, a lower-generation single chunk replies `stale`, an equal-generation one drops the buffer and replies `inconsistent_chunk`, and a higher-generation one supersedes the buffer. Out-of-order chunks within the same `(section, generation)` reassemble cleanly; identical duplicate chunks are idempotent. Conflicting metadata or differing duplicate chunk bytes discard the buffer and reply `rejected` (`inconsistent_chunk`). Impossible running byte totals fail fast with `size_mismatch`. On completion the server verifies `total_bytes`, `section_sha256` (IN-6), typed schema bounds (IN-14) and canonical round-trip (IN-7) before committing. A section arriving with `generation == stored_generation` and `section_sha256 == stored_sha256` replies `unchanged` without writing inventory. Only the daily exception below permits any write on an exact match. A newer generation whose `section_sha256` equals `stored_sha256` updates `generation` and timestamps without appending a duplicate history entry and replies `unchanged`. An older generation (or equal generation with a different hash) writes nothing and replies `stale`.
+
+  **On `inventory.daily_services`** use the same assembler. Unless the committed pair matches, use ordinary handling, including stale replies and normal assembly when the pair is absent. An exact hit never consumes an assembly slot. For AL-11 evidence, verify the complete committed services section (IN-6, IN-7), generation, digest, total bytes, chunk count and exact first piece against this frame. Use the full stored list, including later chunks. A mismatch supplies no evidence. Apply MT-109 and AL-11 before acknowledging success. If the pair advanced while waiting, answer `stale` with the current pair. On a transient processing or commit error fail the channel without a success acknowledgment.
+
+- **PR-166.** *Time at the source (IN-10, PR-53, PR-146).* The server stores `collected_at_ms` and `time_source` beside its own `received_at_ms` and never trusts `collected_at_ms` to accept, reject or order inventory. Neither timestamp nor `cycle_ms` enters the canonical bytes or `section_sha256`. An exact daily match retains the inventory timestamps. AL-11 judges the new reading by its own collection time.
 
 - **PR-167.** *Compatibility (PR-122, PR-149, IN-15).* Neither peer sends `inventory.chunk` or `inventory.ack` unless both announced `inventory.v1`. A receiver that reads either frame when `inventory.v1` is not in force answers `error` with `not_allowed` and keeps the connection open. `inventory.v1` is independent of `job.start-grant`; base v1 frames (`01.json` to `22.json`) are unchanged byte-for-byte.
+
+  Announce `inventory.daily-services.v1` only alongside `inventory.v1`. Both peers must have listed **both** features for `inventory.daily_services`. Otherwise answer this frame with `error` `not_allowed`, keep the connection open and do no work for it. When only `inventory.v1` is in force, use the original two inventory frames unchanged, including daily refreshes.
 
 ### Independent reading · 2026-12-14 (`P1.6a`)
 
@@ -1854,3 +1863,7 @@ Paired with [backup-monitoring.md](backup-monitoring.md) (BK-1 to BK-18), which 
 ### Independent reading · R-5 (Q-87)
 
 Both readings kept the first time of a repeated outcome. An unchanged outcome can still require the server to commit a new match under UP-36, including on the same connection. The message is unchanged.
+
+### Independent reading · 2026-12-27 (`P1.6f`, `P2.6c`, Q-87)
+
+The reader confirmed that a bare repeat carries no proof of a new daily reading. PR-163 uses the first live reading in this pass, including a changed one. PR-164 checks every reply against the current upload. PR-165 retains the ordinary path when the server needs the full section.
