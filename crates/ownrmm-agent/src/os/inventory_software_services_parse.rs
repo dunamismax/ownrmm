@@ -17,7 +17,7 @@ use ownrmm_proto::inventory::{
 };
 
 use super::inventory_parse::{
-    FinalizedSection, civil_utc_midnight_ms, finalize_section, sanitize_opt_text, sanitize_text,
+    FinalizedSection, civil_utc_midnight_ms, finalize_section, sanitize_opt_text, sanitize_text, truncate_utf8,
 };
 
 /// Win32 `SERVICE_STATUS_CURRENT_STATE` constants (`winsvc.h`).
@@ -917,20 +917,72 @@ pub const fn classify_service_start_type(dw_start_type: u32, delayed_auto_start:
     }
 }
 
-/// Extracts **only** the executable path from a Windows service `lpBinaryPathName` / `ImagePath`, stripping
-/// all command-line arguments so credentials passed as flags are never collected (`IN-12`, `TM-34`).
-///
-/// Handles:
-/// - Quoted paths: `"C:\Program Files\App\svc.exe" --password=secret -p 1234` -> `C:\Program Files\App\svc.exe`
-/// - Unquoted paths with spaces and arguments:
-///   `C:\Program Files\Vendor\My Service.exe --token=abc` -> `C:\Program Files\Vendor\My Service.exe`
-/// - Standard system paths:
-///   `C:\WINDOWS\system32\svchost.exe -k netsvcs -p` -> `C:\WINDOWS\system32\svchost.exe`
-///   `%SystemRoot%\System32\svchost.exe -k LocalService` -> `%SystemRoot%\System32\svchost.exe`
-/// - Extensionless unquoted commands: `C:\Tools\myservice --secret foo` -> `C:\Tools\myservice`
-/// - Malformed unclosed quotes: fails closed and strips arguments after the executable boundary.
+/// Inventory keeps only a path with a clear boundary (IN-12, Q-251).
 #[must_use]
 pub fn extract_service_executable_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let path = if let Some(quoted) = trimmed.strip_prefix('"') {
+        let (path, rest) = quoted.split_once('"')?;
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        path
+    } else {
+        let mut words = trimmed.split_whitespace();
+        let path = words.next()?;
+        if path.contains('"') || !service_arguments_are_separate(words) {
+            return None;
+        }
+        path
+    };
+    // Check the cleaned path before clipping, then the exact prefix the service row will retain.
+    let mut cleaned = sanitize_opt_text(Some(path), path.len())?;
+    if cleaned.ends_with(['\\', '/']) {
+        return None;
+    }
+    cleaned.truncate(truncate_utf8(&cleaned, 512).trim_end().len());
+    (!cleaned.ends_with(['\\', '/'])).then_some(cleaned)
+}
+
+fn quoted_or_drive_absolute(word: &str) -> bool {
+    word.starts_with('"') || matches!(word.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+}
+
+/// An executable suffix alone cannot distinguish a filename argument from a longer unquoted path.
+fn service_arguments_are_separate(words: std::str::SplitWhitespace<'_>) -> bool {
+    let mut saw_option = false;
+    for word in words {
+        if quoted_or_drive_absolute(word) {
+            return true;
+        }
+        if let Some(option) = word.strip_prefix("--").or_else(|| word.strip_prefix(['-', '/'])) {
+            let (name, value) = option.split_once(['=', ':']).unzip();
+            let name = name.unwrap_or(option);
+            if name.starts_with(char::is_alphanumeric)
+                && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                if word.starts_with('/') || value.is_some_and(quoted_or_drive_absolute) {
+                    return true;
+                }
+                if value.is_some_and(|v| v.contains(['\\', '/'])) {
+                    return false;
+                }
+                saw_option = true;
+                continue;
+            }
+        }
+        // A hyphenated word followed by a relative subpath may still be part of a directory name.
+        if !saw_option || word.contains(['\\', '/']) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Local candidate for the separate RustDesk program checks (PR-311).
+/// This lookup accepts unquoted paths with spaces and must never supply inventory.
+#[must_use]
+pub(super) fn rustdesk_program_candidate(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -981,7 +1033,7 @@ fn extract_unquoted_executable_path(s: &str) -> Option<String> {
     let extracted = if let Some(end_idx) = best_end {
         &trimmed[..end_idx]
     } else {
-        // No recognizable executable extension: take only the first whitespace-delimited token (`IN-12`).
+        // No recognizable executable extension: take only the first whitespace-delimited token.
         trimmed.split_whitespace().next().unwrap_or("")
     };
 
@@ -1509,23 +1561,23 @@ mod tests {
                 .as_deref(),
             Some(r"%SystemRoot%\System32\svchost.exe")
         );
-        // Unquoted path with spaces AND secret flags: keeps full executable path, strips all flags (`IN-12`).
+        // Q-251: an unquoted path with spaces cannot be distinguished from positional arguments.
         assert_eq!(
             extract_service_executable_path(
                 r"C:\Program Files\Legacy Vendor\My Service.exe --password=hunter2 /api-key:topsecret"
             )
             .as_deref(),
-            Some(r"C:\Program Files\Legacy Vendor\My Service.exe")
+            None
         );
         // Extensionless binary with secret arguments: splits at first whitespace.
         assert_eq!(
             extract_service_executable_path(r"C:\Tools\myservice --secret=abc").as_deref(),
             Some(r"C:\Tools\myservice")
         );
-        // Unclosed quote fails closed without leaking arguments.
+        // Q-251: a missing closing quote leaves the boundary unknown.
         assert_eq!(
             extract_service_executable_path(r#""C:\Program Files\Bad\svc.exe --password=leaked"#).as_deref(),
-            Some(r"C:\Program Files\Bad\svc.exe")
+            None
         );
         assert_eq!(extract_service_executable_path("   "), None);
 
@@ -1544,6 +1596,218 @@ mod tests {
         assert_eq!(classify_service_start_type(WIN32_SERVICE_BOOT_START, false), ServiceStartType::Boot);
         assert_eq!(classify_service_start_type(WIN32_SERVICE_SYSTEM_START, false), ServiceStartType::System);
         assert_eq!(classify_service_start_type(99, false), ServiceStartType::Unknown);
+    }
+
+    #[test]
+    fn p1_6d_in_12_service_executable_path_ignores_a_filename_option_on_an_extensionless_service() {
+        for description in [r"C:\Example\worker --input sample", r"C:\Example\worker --input sample.exe"] {
+            assert_eq!(extract_service_executable_path(description).as_deref(), Some(r"C:\Example\worker"));
+        }
+    }
+
+    #[test]
+    fn p1_6d_in_12_service_executable_path_keeps_only_a_delimited_name() {
+        for (description, expected) in [
+            ("  worker  ", "worker"),
+            ("worker /input sample.exe", "worker"),
+            ("worker\t-i sample.exe", "worker"),
+            (r#"  "C:\Example Files\worker" sample.exe"#, r"C:\Example Files\worker"),
+            (r#""C:\Example Files\worker.exe""#, r"C:\Example Files\worker.exe"),
+        ] {
+            assert_eq!(extract_service_executable_path(description).as_deref(), Some(expected));
+        }
+        for description in [
+            "worker sample",
+            "worker sample.exe",
+            "worker.ExE sample.exe",
+            r"C:\Example Files\worker.exe",
+            r#""worker.exe"#,
+            r#""worker.exe"more"#,
+            r#"work"er.exe"#,
+            r#""" input"#,
+            r#""   " input"#,
+        ] {
+            assert_eq!(extract_service_executable_path(description), None);
+        }
+    }
+
+    #[test]
+    fn p1_6d_in_12_service_executable_path_requires_a_boundary_independent_of_the_suffix() {
+        for suffix in ["EXE", "Com", "BaT", "cMd", "SyS", "DlL", "sCr", "MsC", "Ps1"] {
+            let name = format!("tool.{suffix}");
+            for description in [name.clone(), format!(r#"{name} "draft.exe""#), format!(r"{name} R:\Data\draft.exe")] {
+                assert_eq!(extract_service_executable_path(&description).as_deref(), Some(name.as_str()));
+            }
+            assert_eq!(extract_service_executable_path(&format!("{name} draft.exe")), None);
+        }
+    }
+
+    #[test]
+    fn p1_6d_in_12_service_executable_path_omits_ambiguous_prefixes_but_keeps_quoted_names() {
+        let names = [
+            r"R:\Werk - Kopie\Tool.exe",
+            r"R:\Werk -Kopie\Tool.exe",
+            r"R:\Werk\ - Kopie\Tool.exe",
+            r"R:\Werk.exe Kopie\Tool.exe",
+            r"R:\Werk.exe Extra Kopie\Tool.exe",
+            r"R:\Werk -Kopie Extra\Tool.exe",
+            r"R:\Werk - Kopie.exe",
+            r"R:\Werk -Kopie.exe",
+            r"R:\Werk -Kopie/Tool.exe",
+            r"R:\Werk.ExE - Kopie",
+        ];
+        for name in names {
+            let quoted = format!(r#""{name}" /read"#);
+            assert_eq!(extract_service_executable_path(&quoted).as_deref(), Some(name));
+        }
+        let paths = names.map(|name| extract_service_executable_path(&format!("{name} /read")));
+        assert!(paths.iter().all(Option::is_none), "{paths:?}");
+    }
+
+    #[test]
+    fn p1_6d_in_12_service_executable_path_preserves_clear_arguments_and_omits_directories() {
+        for (raw, path) in [
+            (r"R:\Folder\Tool.exe -k group", r"R:\Folder\Tool.exe"),
+            (r"R:\Folder\Tool -x note.exe", r"R:\Folder\Tool"),
+            (r"R:\Folder\Tool -x R:\Data\sample.exe", r"R:\Folder\Tool"),
+            (r"R:\Folder\Tool -x /input Data\sample.exe", r"R:\Folder\Tool"),
+            (r#"R:\Folder\Tool -x "Data\sample.exe""#, r"R:\Folder\Tool"),
+            (r"R:\Folder\Tool --input=sample.exe", r"R:\Folder\Tool"),
+            (r"R:\Folder\Tool /input:sample.exe", r"R:\Folder\Tool"),
+            (r#"R:\Folder\Tool.exe "sample file.exe""#, r"R:\Folder\Tool.exe"),
+            (r"R:\Folder\Tool.exe R:\Data\sample.exe", r"R:\Folder\Tool.exe"),
+        ] {
+            assert_eq!(extract_service_executable_path(raw).as_deref(), Some(path));
+        }
+        for raw in [r"R:\Folder\", r"R:\Folder\ -k", r"R:\Folder/ /read", r#""R:\Folder\ " /read"#] {
+            assert_eq!(extract_service_executable_path(raw), None);
+        }
+        let over_limit = format!(r"{}\worker", "a".repeat(511));
+        assert!(over_limit.len() > 512);
+        assert_eq!(extract_service_executable_path(&over_limit), None);
+        let directory = format!("\"{}/\0\"", "a".repeat(512));
+        assert!(directory.len() > 512);
+        assert_eq!(extract_service_executable_path(&directory), None);
+    }
+
+    #[test]
+    fn p1_6d_in_12_service_executable_path_checks_relative_values_after_an_earlier_option() {
+        assert_eq!(extract_service_executable_path(r"R:\Folder\Tool -x --input=Data\sample.exe"), None);
+        assert_eq!(extract_service_executable_path(r"R:\Folder\Tool --input=R:Data\sample.exe"), None);
+        assert_eq!(
+            extract_service_executable_path(r#""R:\Folder\Tool -x --input=Data\sample.exe""#).as_deref(),
+            Some(r"R:\Folder\Tool -x --input=Data\sample.exe")
+        );
+    }
+
+    #[test]
+    fn p1_6d_in_12_service_executable_path_omits_relative_directories_in_attached_options() {
+        let mut retained = Vec::new();
+        for option in ["-Print=", "--Print=", "-Print:", "--Print:"] {
+            for value in [r"Proof\studio.exe", r"Proof Set\studio.exe", r" Proof\studio.exe", "Proof/worker.exe"] {
+                let path = format!(r"Z:\Art {option}{value}");
+                let quoted = format!(r#""{path}" /show"#);
+                assert_eq!(extract_service_executable_path(&quoted).as_deref(), Some(path.as_str()));
+                if extract_service_executable_path(&format!("{path} /show")).is_some() {
+                    retained.push(path);
+                }
+            }
+        }
+        for clear in [
+            r#"R:\Folder\Tool -x --input="Data\sample.exe""#,
+            r"R:\Folder\Tool -x --input=R:\Data\sample.exe",
+            r"R:\Folder\Tool -x --input=R:/Data/sample.exe",
+            r"R:\Folder\Tool -x --input:R:\Data\sample.exe",
+            r#"R:\Folder\Tool -x --input:"Data\sample.exe""#,
+            r"R:\Folder\Tool -x --input=sample.exe",
+            r"R:\Folder\Tool -x /input=Data\sample.exe",
+        ] {
+            assert_eq!(extract_service_executable_path(clear).as_deref(), Some(r"R:\Folder\Tool"));
+        }
+        assert!(retained.is_empty(), "{retained:?}");
+    }
+
+    #[test]
+    fn p1_6d_in_12_service_executable_path_omits_directories_after_byte_limit_and_trimming() {
+        let expected = ServiceInfo {
+            name: "Example".to_owned(),
+            display_name: "Example worker".to_owned(),
+            state: ServiceState::Running,
+            start_type: ServiceStartType::Manual,
+            account: Some("ExampleAccount".to_owned()),
+            executable_path: None,
+        };
+        let control = Observed::ok(vec![expected.clone()]);
+        let absent = finalize_services_section(ServicesInventory { services: control.clone() }).expect("absent path");
+        let mut failures = Vec::new();
+        for component in ["山".repeat(169), "a".repeat(507)] {
+            for separator in ['\\', '/'] {
+                let dir = format!(r"Z:\{component}{separator}");
+                assert_eq!(dir.len(), 511);
+                let path = format!("{dir} worker.exe");
+                assert!(path.len() > 512);
+                let clear = format!(r#""{dir}worker.exe" /show"#);
+                assert_eq!(extract_service_executable_path(&clear), Some(format!("{dir}w")));
+                let split = format!(r#""{dir}山.exe" /show"#);
+                assert_eq!(extract_service_executable_path(&split), None);
+                let complete = format!(r"Z:\{}{separator}山", "a".repeat(505));
+                assert_eq!(complete.len(), 512);
+                assert_eq!(extract_service_executable_path(&format!("{complete}.exe")), Some(complete));
+                let executable_path = extract_service_executable_path(&format!(r#""{path}" /show"#));
+                let omitted = executable_path.is_none();
+                let row = ServiceInfo { executable_path, ..expected.clone() };
+                let services = cap_and_finalize_services(vec![row], None);
+                let intact = services == control;
+                let section = finalize_services_section(ServicesInventory { services }).expect("service inventory");
+                if !omitted || !intact || section != absent {
+                    failures.push((component.is_ascii(), separator, omitted, intact, section == absent));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn p1_6d_in_12_service_executable_path_keeps_filename_options_out_of_canonical_bytes() {
+        let service = ServiceInfo {
+            name: "Sample".to_owned(),
+            display_name: "Sample worker".to_owned(),
+            state: ServiceState::Stopped,
+            start_type: ServiceStartType::Auto,
+            account: None,
+            executable_path: extract_service_executable_path(r"C:\Example\worker --input sample.exe"),
+        };
+        let services = cap_and_finalize_services(vec![service], None);
+        let section = finalize_services_section(ServicesInventory { services }).expect("service inventory");
+        let text = std::str::from_utf8(&section.canonical_bytes).expect("canonical JSON");
+        assert!(text.contains(r#""executable_path":"C:\\Example\\worker""#));
+        assert!(!text.contains("--input"));
+        assert!(!text.contains("sample.exe"));
+    }
+
+    #[test]
+    fn p1_6d_in_12_service_executable_path_omission_keeps_the_canonical_service_record() {
+        let expected = ServiceInfo {
+            name: "Example".to_owned(),
+            display_name: "Example worker".to_owned(),
+            state: ServiceState::Running,
+            start_type: ServiceStartType::Manual,
+            account: Some("ExampleAccount".to_owned()),
+            executable_path: None,
+        };
+        for description in ["worker sample.exe", r"R:\Folder\Tool -x --input=Data\sample.exe"] {
+            let actual =
+                ServiceInfo { executable_path: extract_service_executable_path(description), ..expected.clone() };
+            let services = cap_and_finalize_services(vec![actual], None);
+            let control = Observed::ok(vec![expected.clone()]);
+            assert_eq!(services, control);
+            let section = finalize_services_section(ServicesInventory { services }).expect("service inventory");
+            let absent = finalize_services_section(ServicesInventory { services: control }).expect("absent path");
+            assert_eq!(section, absent);
+            let text = std::str::from_utf8(&section.canonical_bytes).expect("canonical JSON");
+            assert!(!text.contains("executable_path"));
+            assert!(!text.contains("sample.exe"));
+        }
     }
 
     #[test]

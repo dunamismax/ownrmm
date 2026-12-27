@@ -10,7 +10,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 
 | | |
 | --- | --- |
-| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases remain open for 1.0 (`P2.6c`, Q-250). Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), the output retention check on reads (`P1.4b`, Q-249), service paths in inventory (`P1.6d`, Q-251), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
+| **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases remain open for 1.0 (`P2.6c`, Q-250). Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), the output retention check on reads (`P1.4b`, Q-249), verification of service paths in inventory (`P1.6d`, Q-251), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
 | **Next step** | **Nothing starts until the owner says so** (their pause of 2026-12-26). After it: **`P4.5 · Signed self-update` (Tracks O, S),** which waits for the owner's two release keys (Q-9, Q-27): what the owner does is in [the guide](docs/release-signing.md), and the build comparison is ready (`P4.5a1`). The rollout stop still needs correction (Q-180, Q-248). `P4.6` follows it in the owner's order and waits for nothing else. In the line of `P3.2`, `P3.2d5 · Open the door` (Tracks P, S, A, W) is next, with commit 3 of its plan. Commits 3 and 4 are drafts outside the repository that were never compiled or tested. In `main`, an administrator can open a shell in a tenant without signed scripts (`P4.3`). The handle count check remains open (Q-205). Also ready: `P1.10` (the walkthrough, Track O, Q-115) and, once the owner lets us use their Datto account, `P4.4d`. `P4.1b · Audit connect` (Tracks S, W) is ready since `P4.1a` closed. `P4.2 · Backup monitors` (Tracks S, W) waits for the backup secrecy check (Q-247) and `P3.3`, which waits for `P3.2`. |
 | **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
 | **Background run** | Both Rust jobs passed the restart notice tests on `7ec71aa` (51997079387). The Windows test of a killed agent (`RT-36`) failed on `669fc4c` and passed on `ed195bb`, which does not explain the failure. The revised test passed on `179de6d` (52002560367). The Linux Rust job on `ed195bb` (160773888009) timed out in the withdrawal code test (`MT-211`), which passed in the Linux Rust job after the correction on `769f71c` (52004890841). |
@@ -240,7 +240,7 @@ OwnRMM is built by **at most three sessions at once** (Q-14), in one checkout on
 
 ## Phase 1 · The core slice
 
-A machine enrolls, appears in the console, and runs a script while an operator watches. This phase ends at the first usable milestone. The checks on physical Windows hardware (sleep, hibernate and Windows Hello) and the walkthrough still need to pass. Output retention and service inventory also need corrections before 1.0 (Q-249 to Q-251). The evidence and notes of the steps below were moved to `docs/build-history.md` on 2026-12-22, and `docs/security.md` states what the finished ones enforce.
+A machine enrolls, appears in the console, and runs a script while an operator watches. This phase ends at the first usable milestone. The checks on physical Windows hardware (sleep, hibernate and Windows Hello) and the walkthrough still need to pass. Output retention and service alerts still need corrections, and service inventory needs verification on Windows before 1.0 (Q-249 to Q-251). The evidence and notes of the steps below were moved to `docs/build-history.md` on 2026-12-22, and `docs/security.md` states what the finished ones enforce.
 
 - [ ] **P1.2i · Sign in and confirm with passkeys** · Track S · Depends on: P1.2k (closed), P1.2x (closed), P1.2g (closed)
   - Spec: TM-22 to TM-25; MT-64 to MT-80, MT-95, MT-98; OA-41 to OA-59, OA-83, OA-90, OA-92; [security](docs/security.md). Touches: signin, session, routes.
@@ -269,7 +269,8 @@ A machine enrolls, appears in the console, and runs a script while an operator w
   - [x] The agent is verified on lab machines running Windows 10, Windows 11 and Windows Server 2019 or later, as well as on CI's Windows runners. What Defender said about the unsigned build is recorded (R-3).
   - [x] For each supported operating system, record the result of the build, the install, the inventory, one harmless script, its audit record, recovery and the uninstall. List every variant that was not tested on the step's `Remaining:` line.
   - Remaining: `P1.6h` criterion 2's native-hardware Windows ACPI sleep and hibernate reconnect (blocks ticking top-level `P1.6`); untested OS/architecture variants: Windows 10 `1809` client (Windows Server 2019 is a separate OS and does not stand in for Windows 10 `1809` client), Windows Server 2022 and Windows Server 2025 clean lab VMs (beyond CI's `windows-latest` Windows Server 2025 runner), and Windows ARM64 real hardware (beyond CI's `windows-11-arm` runner; unsupported until verified on real hardware per `D-26`).
-  - Remaining for 1.0 (`P1.6d`, Q-251): Correct the collector and the conflicting test. If the executable path is ambiguous, omit just the path. Verify on Windows CI and in the Windows 10, Windows 11 and Server 2019 or later labs that inventory keeps the service, its other details and unambiguous paths. Never collect, transmit or store arguments (IN-12).
+  - Evidence: At `28a3959`, a filename argument entered the executable path in a synthetic test. With the correction, twelve portable tests passed, including canonical records for a filename argument and for an ambiguous path.
+  - Remaining for 1.0 (`P1.6d`, Q-251): If the executable path is ambiguous, omit just the path. Verify on Windows CI and in the Windows 10, Windows 11 and Server 2019 or later labs that inventory keeps the service, its other details and unambiguous paths. Never collect, transmit or store arguments (IN-12).
   - Remaining for 1.0 (`P1.6f`, `P2.6c`, Q-250): Reconcile IN-9, PR-165 and MT-109 with Q-250. Repair and verify both service alert cases in the Phase 2 overview. When generation and hash both match, only a fresh daily service observation may update monitoring and alert records. Keep inventory and history unchanged. Keep the rule against taking a device row lock and the no-write rule for retries.
   - Remaining (`P1.6f`): On Windows CI and in the Windows 10, Windows 11 and Server 2019 or later labs, verify that the inventory delivery check leaves existing directories and permissions unchanged, refuses a repeat in the same directory and succeeds with a fresh one.
 
@@ -625,6 +626,13 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Tracks A and P · Omit ambiguous service paths from inventory (`P1.6d`, IN-12, Q-251).**
+
+- Both sources of service inventory keep the service and its other fields. The separate RustDesk program lookup keeps its existing behavior.
+- The agent checks relative paths even in attached option values. It also omits a directory left after shortening a path to 512 bytes and trimming it.
+- Evidence: At `28a3959` an option value ending in `.exe` changed the reported path. After the correction, twelve portable tests passed, including preservation of the service record without the ambiguous path.
+- Remaining: Verify on Windows CI and in the Windows 10, Windows 11 and Server 2019 or later labs. No deployment. Feature work remains paused.
+
 **2026-12-26 · Tracks A, D and S · Record the owner’s decisions on output reads and service inventory (Q-249 to Q-251).**
 
 - Use the purge clock for stored output reads. Allow only fresh daily service observations to update monitoring and alerts when inventory is unchanged.
@@ -637,10 +645,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - The first run uses a dedicated default. The check keeps its protected files. For another run, supply a fresh `--state-dir`.
 - Evidence: At `4f4a606`, both forms without a directory selected the service default. All six portable tests now pass, including simulated collisions, a failed run and a new run elsewhere. Windows cross-compilation checks passed.
 - Remaining: Confirm directory creation, refusal and preserved permissions on Windows CI and in the Windows 10, Windows 11 and Server 2019 or later labs. The existing native test uses a separate setup. Feature work remains paused.
-
-**2026-12-26 · Track S · Honor Defender alert settings alongside Windows Update (`P2.6c`, `P3.2b2`).**
-
-- The alert worker now reads both families before it takes the Defender settings. It checks the document hash and device as before.
-- Evidence: At `70bb1bf` a simulated Windows Server 2019 peer with both families missed both alerts. With the correction, a 25-hour signature age raised a high alert under the tenant's 24-hour limit after the four-hour grace period. Tamper Protection off raised a warning under the tenant's explicit setting.
-- With PostgreSQL 18.7, 18 focused tests passed and one optional measurement was ignored. The new socket test also checked the built-in defaults, a Defender-only peer, stale marking at 33 minutes and recovery.
-- Remaining: Check CI and deploy separately. No Windows machine was used. Q-250 stays open and feature work remains paused.

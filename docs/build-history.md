@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P2.6c`, `P3.2b2`)
+
+**2026-12-26 · Track S · Honor Defender alert settings alongside Windows Update (`P2.6c`, `P3.2b2`).**
+
+- The alert worker now reads both families before it takes the Defender settings. It checks the document hash and device as before.
+- Evidence: At `70bb1bf` a simulated Windows Server 2019 peer with both families missed both alerts. With the correction, a 25-hour signature age raised a high alert under the tenant's 24-hour limit after the four-hour grace period. Tamper Protection off raised a warning under the tenant's explicit setting.
+- With PostgreSQL 18.7, 18 focused tests passed and one optional measurement was ignored. The new socket test also checked the built-in defaults, a Defender-only peer, stale marking at 33 minutes and recovery.
+- Remaining: Check CI and deploy separately. No Windows machine was used. Q-250 stays open and feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.6f`, `P2.6c`)
 
 **2026-12-26 · Tracks A, D and S · Keep both daily service alert cases open (`P1.6f`, `P2.6c`, Q-250).**

@@ -9,7 +9,7 @@ use ownrmm_proto::remote_access::{
     ObservedRustDeskState, RustDeskIdProblem, RustDeskObservationStatus, RustDeskServiceState,
 };
 
-use super::inventory_software_services_parse::extract_service_executable_path;
+use super::inventory_software_services_parse::rustdesk_program_candidate;
 use super::rustdesk_id::Said;
 use super::service_path::validate_windows_local_path;
 
@@ -49,7 +49,7 @@ pub fn program_of(command_line: &str, account: &str) -> Option<String> {
     {
         return None;
     }
-    let path = extract_service_executable_path(command_line)?;
+    let path = rustdesk_program_candidate(command_line)?;
     let is_program = path.get(path.len().saturating_sub(4)..).is_some_and(|end| end.eq_ignore_ascii_case(".exe"));
     (is_program && validate_windows_local_path(&path).is_ok()).then_some(path)
 }
