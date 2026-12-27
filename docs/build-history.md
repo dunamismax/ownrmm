@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P3.1c`, `P4.5c2`)
+
+**2026-12-27 · Tracks A and P · Record two open update questions (`P3.1c`, `P4.5c2`).**
+
+- Q-261 concerns incomplete removal during an update. Q-259 concerns the timing of the report.
+- Q-262 keeps Q-47 in force while the owner considers the case of an update already on the PC.
+- Evidence: Two interrupted cleanup simulations failed. The Q-47 test expects deferral and the WU-45 test expects installation. No installer ran.
+- Remaining: Resolve Q-261 and verify cleanup and a subsequent installation on Windows 10, Windows 11 and Server 2019 or later. Reconcile the metered connection checks after Q-262. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P4.5c1`)
 
 **2026-12-27 · Track A · Keep the actual connection progress when reporting rollback (`P4.5c1`).**

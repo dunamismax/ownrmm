@@ -12,7 +12,7 @@ What is left to build for OwnRMM 1.0, and where it stands. OwnRMM is a self-host
 | --- | --- |
 | **Current phase** | **Phase 3 · Windows Update,** with Phase 4 allowed beside it (Q-114, 2026-12-22). Phase 2 closed on 2026-12-22, but two service alert cases (`P2.6c`, Q-250 and Q-253) still need correction before 1.0. The alert delivery defaults (`P2.6d`, Q-111) and the corrections to opening and closing grouped site outages (`P2.6c`–`P2.6e`, Q-257) await deployment. Phase 1 stays open for `P1.6h`/`P1.6`/`P1.9` (sleep and hibernate on a physical machine), verification of service paths (Q-251) and incomplete software inventory on Windows (`P1.6d`), `P1.2i`/`P1.2b` (Windows Hello) and `P1.10` (the walkthrough). Before 1.0, Phase 4 still needs immediate MSI rollback (`P4.4b3`, Q-246), a return to the original handle count after a terminal closes (`P4.3b`, Q-205) and proof that backup secrets stay on the PC (`P4.2a`, Q-247). |
 | **Next step** | **The owner’s pause on feature work remains in force (2026-12-26).** When the owner lifts it, **`P4.5 · Signed self-update` (Tracks O, S)** comes first and needs the owner’s two release keys (Q-9, Q-27, [the guide](docs/release-signing.md)). The build comparison is ready (`P4.5a1`), and `P4.6` follows `P4.5` with no other dependency. The agent now records which connection step failed before rollback (`P4.5c1`), and the console explains why offers can stay stopped after an operator sets a PC aside (Q-180, Q-248, Q-254, Q-255, Q-258). Before deployment, verify rollback on Windows and check restart and server handover for grouped outage recovery (Q-257). |
-| **In progress** | Maintenance only. The owner's pause on feature development remains in force. |
+| **In progress** | Maintenance only. The shadow run checklist now requires an explicit Windows Update `observe` policy before the first enrollment (`P6.4b`, Q-240). The owner's pause on feature development remains in force. |
 | **Background run** | CI run 52052297584 failed on `47469f0`. The Sites correction (`P1.8c`) passed 24 focused checks with simulated replies in desktop WebKit and Chromium, then passed all 24 again in an independent run. The cause of the earlier WebKit timeout against a real server remains open. The agent core’s filesystem test now uses a separate directory for each run (`P1.5c`). |
 | **Direction** | Set by the owner on 2026-12-22 (D-29, Q-130 to Q-140): containment and Windows hardening first, for Windows sysadmins. macOS and Linux agents and most MSP features are [not planned](docs/road-to-2.0.md#not-planned). The [operator research](docs/community-priorities.md) has the comparison with Breeze. At the walkthrough (`P1.10`), record which task an evaluator could replace and where they stopped. Each outside invitation requires the owner's approval (Q-43). |
 | **Waiting on the owner** | For 1.0, Q-259 covers when Windows Installer reports removal, Q-260 covers proof when replacing an unreadable policy with no assignments, Q-261 covers unfinished removal during an update and Q-262 covers Windows updates on metered connections. Before 1.0, `P1.6h` criterion 2 and `P1.2i` criterion 3 need a physical Windows PC (Q-116), and a Windows laptop can also show `P3.2d5` cases no VM can reproduce (a restart waiting for AC power, a Fast Startup shutdown, sleep and lid closure during a notice). `P4.5` needs the owner’s two release keys made on a computer without a network (Q-9, Q-27, [steps and timing](docs/release-signing.md)), and `P4.4d` needs the owner’s Datto account before the fleet moves. Windows builds lack code signatures (D-22), so no signing account is needed. |
@@ -588,7 +588,7 @@ What makes v1.0.0 something anyone can install and read about. It is built while
 
 - [ ] **P6.4b · Begin shadow observation** · Track O · Depends on: P6.4a · **Owner gate:** each production enrollment, command, policy and update
   - Spec: TM-19 to TM-21, TM-52, TM-54; PR-149; MT-95; DF-45, DF-60. Touches: shadow run register.
-  - [ ] Record the authorized targets privately. Record the dates, the reference counts, the owner of each tool and the full Patch Tuesday cycle. Stop adding machines on a missing agent, a loss of protection or an unauthorized action.
+  - [ ] Record the authorized targets privately. Before the first PC enrolls, confirm that a Windows Update policy explicitly set to `observe` covers the shadow run (Q-240). Record the dates, the reference counts, the owner of each tool and the full Patch Tuesday cycle. Stop adding machines on a missing agent, a loss of protection or an unauthorized action.
 
 - [ ] **P6.4c · Compare one week per session** · Track O · Depends on: P6.4b
   - Spec: TM-19 to TM-21, TM-52, TM-54; PR-149; MT-95; DF-45, DF-60. Touches: docs/shadow-run.md.
@@ -647,6 +647,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-27 · Track O · Check the observation policy before shadow enrollment (`P6.4b`).**
+
+- The checklist now requires explicit Windows Update `observe` coverage before the first PC enrolls (Q-240).
+- A missing policy fails this check. Each production enrollment, command, policy and update still needs the owner's approval.
+- The lab rehearsal and shadow evidence remain open. No PC was enrolled.
+
 **2026-12-27 · Track A · Report incomplete software inventory for loaded user profiles (`P1.6d`).**
 
 - A failed read of either Uninstall view or a reported denial of a subkey now marks the list partial. The agent keeps the packages it could read.
@@ -658,10 +664,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - Each run creates its own directory before taking responsibility for cleanup. A name already in use stays with its owner.
 - Evidence: The collision test failed before the correction. It now passes alongside the original test of persistence on the filesystem.
 - Remaining: Check the Linux and Windows CI results. The change affects tests only. Feature work remains paused.
-
-**2026-12-27 · Tracks A and P · Record two open update questions (`P3.1c`, `P4.5c2`).**
-
-- Q-261 concerns incomplete removal during an update. Q-259 concerns the timing of the report.
-- Q-262 keeps Q-47 in force while the owner considers the case of an update already on the PC.
-- Evidence: Two interrupted cleanup simulations failed. The Q-47 test expects deferral and the WU-45 test expects installation. No installer ran.
-- Remaining: Resolve Q-261 and verify cleanup and a subsequent installation on Windows 10, Windows 11 and Server 2019 or later. Reconcile the metered connection checks after Q-262. Feature work remains paused.
