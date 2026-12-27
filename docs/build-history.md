@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track A · Require whole scans for window freshness and apply interval-change spread only when overdue (`P3.1b`, `P3.1c`, `P3.2d1`).**
+
+- Updated `PatchEngine::settle` in `crates/ownrmm-agent-core/src/patch.rs` to gate `last_full_scan_ms` renewal and `scanned_slot` reset on `is_whole(search)` rather than `search.code == 2 && search.warnings == Some(Vec::new())` (`WU-18`, `WU-20`, `WU-22`, `WU-41`, `WU-141`), keeping shipping capability flags and the separate `WU-92` manual request path untouched.
+- Updated `PatchEngine::follow_interval` in `crates/ownrmm-agent-core/src/patch/plan.rs` to compute `candidate = last.saturating_add(with_jitter(driver, interval_ms))` first and apply `start_spread_ms` only when `candidate <= now` (`WU-18`), preventing near-future interval changes from being pushed past `+10%` jitter while preserving overdue fleet spread.
+- Reproduced pre-fix red failures and added simulated regression coverage in `crates/ownrmm-agent-core/src/tests/patch_work.rs` (unreadable identity with later-slot recovery, unreadable boolean property, locally truncated search beyond `MAX_SEARCH_UPDATES`, plus complete and report-only `Cut` positive controls) and `crates/ownrmm-agent-core/src/tests/patch_plan.rs` (deterministic near-future, exact-equality `candidate == now`, and overdue interval changes with `start_spread_ms = 30 min`).
+- Verified with focused `tests::patch_work::`, `tests::patch_plan::`, and `tests::patch_request::` suites (141 passed, 0 failed) and the full §4 Rust workspace gate (`cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `./scripts/check-workspace.sh`, `./scripts/check-windows-agent.sh`) on isolated PostgreSQL 18.7 (`UTF8`, `C` locale, `OWNRMM_TEST_DATABASE_REQUIRED=1`, `DATABASE_URL` unset) with clean cluster shutdown and removal; native Windows WUA proof remains separate.
+
 **2026-12-27 · Track P · Defer uncertain maintenance-window starts on repeated DST hours (`P3.2a1`, `WU-67`, `WU-68`).**
 
 - Updated `instant()` in `crates/ownrmm-policy/src/windows.rs` to require readable, in-range (`±15` hours) offsets at both `L − 15h` and `L + 15h` probes and at every checked candidate before confirming a slot start, keeping `ownrmm-policy` pure and deterministic with no behavior added outside `WU-67`/`WU-68`.

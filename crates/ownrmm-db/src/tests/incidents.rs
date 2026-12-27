@@ -1337,3 +1337,386 @@ fn mt_134_alert_query_plans_use_expected_indexes() {
         database.destroy().await;
     });
 }
+
+#[test]
+fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_update_active_renumbers_and_preserves_ack() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        must(&mut admin, "DELETE FROM app.audit_events").await;
+        let db = database.connect(6).await;
+        let tenant = id(&fixture_id(1, 1));
+        let site = id(&fixture_id(1, 2));
+        let device = id(&fixture_id(1, 6));
+        let operator = tech(1);
+
+        let seed_open = |db: Db, tenant: Id, site: Id, device: Id, alert_id: Id, dedup_key: String| async move {
+            let scope = scope_for(&tenant);
+            let mut tx = scope.begin(&db).await.expect("seed open tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            let ev1 = alert_event_id(&tenant, &alert_id, 1);
+            let persisted = tx
+                .apply_alert_transition(
+                    &AlertTransitionWrite::Open {
+                        alert_id: alert_id.clone(),
+                        device_id: Some(device.clone()),
+                        site_id: Some(site.clone()),
+                        kind: "disk_space".to_owned(),
+                        dedup_key,
+                        severity: AlertSeverity::High,
+                        title: "Disk low".to_owned(),
+                        detail_json: r#"{"mount":"C:"}"#.to_owned(),
+                        flapping: false,
+                        flapping_since_ms: None,
+                        notify_due_at_ms: Some(T0),
+                    },
+                    &[AlertEventWrite {
+                        id: ev1.clone(),
+                        alert_id,
+                        seq: 1,
+                        event_kind: AlertEventKind::Opened,
+                        state_after: AlertState::Open,
+                        severity: AlertSeverity::High,
+                        flapping: false,
+                        suppressed: false,
+                        actor_kind: AlertActorKind::System,
+                        actor_id: None,
+                        detail_json: r#"{"mount":"C:"}"#.to_owned(),
+                        occurred_ms: T0,
+                        notify_eligible: true,
+                    }],
+                    T0,
+                )
+                .await
+                .expect("open");
+            assert_eq!(persisted, vec![ev1]);
+            tx.commit().await.expect("commit seed");
+        };
+
+        // Case 1: Single-event `UpdateActive` (`stale_marked`) racing behind concurrent `acknowledge_alert`.
+        let alert_a = alert_incident_id(&tenant, "race:update_active_a", 1);
+        seed_open(
+            db.clone(),
+            tenant.clone(),
+            site.clone(),
+            device.clone(),
+            alert_a.clone(),
+            "race:update_active_a".to_owned(),
+        )
+        .await;
+
+        let scope = scope_for(&tenant);
+        let mut ack_tx = scope.begin(&db).await.expect("ack tx");
+        ack_tx.lock_tenant(Hold::Shared).await.expect("ack lock tenant");
+        let AcknowledgeOutcome::Acknowledged(ack_resp) = ack_tx
+            .acknowledge_alert(&operator, &alert_a, Some("Ack before stale_marked"), T0 + 1_000)
+            .await
+            .expect("ack first")
+        else {
+            panic!("expected Acknowledged");
+        };
+        assert_eq!(ack_resp.event.seq, 2);
+
+        let db_u = db.clone();
+        let tenant_u = tenant.clone();
+        let alert_u = alert_a.clone();
+        let update_task = tokio::spawn(async move {
+            let scope = scope_for(&tenant_u);
+            let mut tx = scope.begin(&db_u).await.expect("update tx");
+            tx.lock_tenant(Hold::Shared).await.expect("update lock tenant");
+            // Stale pre-ACK snapshot passed seq=2 and state_after=Open.
+            let persisted = tx
+                .apply_alert_transition(
+                    &AlertTransitionWrite::UpdateActive {
+                        alert_id: alert_u.clone(),
+                        severity: AlertSeverity::High,
+                        title: None,
+                        detail_json: None,
+                        bump_occurrences: false,
+                        bump_version: true,
+                        flapping: false,
+                        flapping_since_ms: None,
+                        observation_stale: true,
+                        observation_stale_at_ms: Some(T0 + 2_000),
+                        schedule_notify_at_ms: None,
+                    },
+                    &[AlertEventWrite {
+                        id: alert_event_id(&tenant_u, &alert_u, 2),
+                        alert_id: alert_u.clone(),
+                        seq: 2,
+                        event_kind: AlertEventKind::StaleMarked,
+                        state_after: AlertState::Open,
+                        severity: AlertSeverity::High,
+                        flapping: false,
+                        suppressed: true,
+                        actor_kind: AlertActorKind::System,
+                        actor_id: None,
+                        detail_json: r#"{"stale_after_ms":300000}"#.to_owned(),
+                        occurred_ms: T0 + 2_000,
+                        notify_eligible: false,
+                    }],
+                    T0 + 2_000,
+                )
+                .await
+                .expect("update_active after ack must renumber cleanly");
+            tx.commit().await.expect("commit update_active");
+            persisted
+        });
+
+        until_waiting(&db, 1).await;
+        ack_tx.commit().await.expect("commit ack");
+        let persisted_a = update_task.await.expect("update_task join");
+        assert_eq!(persisted_a, vec![alert_event_id(&tenant, &alert_a, 3)]);
+
+        let mut rtx = scope.begin_read(&db).await.expect("read a");
+        let detail_a = rtx.alert_detail(&alert_a).await.expect("detail a").expect("exists a");
+        assert_eq!(detail_a.alert.state, AlertState::Acknowledged);
+        assert_eq!(detail_a.alert.acknowledged_by.as_ref(), Some(&operator));
+        assert!(detail_a.alert.observation_stale);
+        assert_eq!(detail_a.alert.last_event_seq, 3);
+        assert_eq!(detail_a.alert.last_event_id, Some(alert_event_id(&tenant, &alert_a, 3)));
+        assert_eq!(detail_a.events.len(), 3);
+        assert_eq!(detail_a.events[0].seq, 3);
+        assert_eq!(detail_a.events[0].id, alert_event_id(&tenant, &alert_a, 3));
+        assert_eq!(detail_a.events[0].event_kind, AlertEventKind::StaleMarked);
+        assert_eq!(detail_a.events[0].state_after, AlertState::Acknowledged);
+        assert_eq!(detail_a.events[1].seq, 2);
+        assert_eq!(detail_a.events[1].event_kind, AlertEventKind::Acknowledged);
+        assert_eq!(detail_a.events[1].state_after, AlertState::Acknowledged);
+        drop(rtx);
+
+        // Case 2: Multi-event `UpdateActive` (`stale_cleared` + `flap_cleared`) behind concurrent ACK.
+        let alert_b = alert_incident_id(&tenant, "race:update_active_b", 1);
+        seed_open(
+            db.clone(),
+            tenant.clone(),
+            site.clone(),
+            device.clone(),
+            alert_b.clone(),
+            "race:update_active_b".to_owned(),
+        )
+        .await;
+
+        let mut ack_b = scope.begin(&db).await.expect("ack b");
+        ack_b.lock_tenant(Hold::Shared).await.expect("ack b lock");
+        let AcknowledgeOutcome::Acknowledged(_) = ack_b
+            .acknowledge_alert(&operator, &alert_b, Some("Ack before multi-event"), T0 + 3_000)
+            .await
+            .expect("ack b")
+        else {
+            panic!("expected Acknowledged b");
+        };
+
+        let db_b = db.clone();
+        let tenant_b = tenant.clone();
+        let alert_b_c = alert_b.clone();
+        let device_b = device.clone();
+        let multi_task = tokio::spawn(async move {
+            let scope = scope_for(&tenant_b);
+            let mut tx = scope.begin(&db_b).await.expect("multi tx");
+            tx.lock_tenant(Hold::Shared).await.expect("multi lock");
+            let persisted = tx
+                .apply_alert_transition(
+                    &AlertTransitionWrite::UpdateActive {
+                        alert_id: alert_b_c.clone(),
+                        severity: AlertSeverity::High,
+                        title: None,
+                        detail_json: None,
+                        bump_occurrences: true,
+                        bump_version: true,
+                        flapping: false,
+                        flapping_since_ms: None,
+                        observation_stale: false,
+                        observation_stale_at_ms: None,
+                        schedule_notify_at_ms: None,
+                    },
+                    &[
+                        AlertEventWrite {
+                            id: alert_event_id(&tenant_b, &alert_b_c, 2),
+                            alert_id: alert_b_c.clone(),
+                            seq: 2,
+                            event_kind: AlertEventKind::StaleCleared,
+                            state_after: AlertState::Open,
+                            severity: AlertSeverity::High,
+                            flapping: false,
+                            suppressed: true,
+                            actor_kind: AlertActorKind::Device,
+                            actor_id: Some(device_b.clone()),
+                            detail_json: r#"{}"#.to_owned(),
+                            occurred_ms: T0 + 4_000,
+                            notify_eligible: false,
+                        },
+                        AlertEventWrite {
+                            id: alert_event_id(&tenant_b, &alert_b_c, 3),
+                            alert_id: alert_b_c.clone(),
+                            seq: 3,
+                            event_kind: AlertEventKind::FlapCleared,
+                            state_after: AlertState::Open,
+                            severity: AlertSeverity::High,
+                            flapping: false,
+                            suppressed: false,
+                            actor_kind: AlertActorKind::Device,
+                            actor_id: Some(device_b),
+                            detail_json: r#"{}"#.to_owned(),
+                            occurred_ms: T0 + 4_000,
+                            notify_eligible: true,
+                        },
+                    ],
+                    T0 + 4_000,
+                )
+                .await
+                .expect("multi update_active");
+            tx.commit().await.expect("commit multi");
+            persisted
+        });
+
+        until_waiting(&db, 1).await;
+        ack_b.commit().await.expect("commit ack b");
+        let persisted_b = multi_task.await.expect("multi join");
+        assert_eq!(persisted_b, vec![alert_event_id(&tenant, &alert_b, 3), alert_event_id(&tenant, &alert_b, 4)]);
+
+        let mut rtx_b = scope.begin_read(&db).await.expect("read b");
+        let detail_b = rtx_b.alert_detail(&alert_b).await.expect("detail b").expect("exists b");
+        assert_eq!(detail_b.alert.state, AlertState::Acknowledged);
+        assert_eq!(detail_b.alert.last_event_seq, 4);
+        assert_eq!(detail_b.alert.last_event_id, Some(alert_event_id(&tenant, &alert_b, 4)));
+        assert_eq!(detail_b.events.len(), 4);
+        assert_eq!(detail_b.events[0].seq, 4);
+        assert_eq!(detail_b.events[0].id, alert_event_id(&tenant, &alert_b, 4));
+        assert_eq!(detail_b.events[0].event_kind, AlertEventKind::FlapCleared);
+        assert_eq!(detail_b.events[0].state_after, AlertState::Acknowledged);
+        assert_eq!(detail_b.events[1].seq, 3);
+        assert_eq!(detail_b.events[1].id, alert_event_id(&tenant, &alert_b, 3));
+        assert_eq!(detail_b.events[1].event_kind, AlertEventKind::StaleCleared);
+        assert_eq!(detail_b.events[1].state_after, AlertState::Acknowledged);
+        drop(rtx_b);
+
+        // Case 3: Empty-event `UpdateActive` behind concurrent ACK preserves `last_event_seq=2` & `Acknowledged`.
+        let alert_c = alert_incident_id(&tenant, "race:update_active_c", 1);
+        seed_open(
+            db.clone(),
+            tenant.clone(),
+            site.clone(),
+            device.clone(),
+            alert_c.clone(),
+            "race:update_active_c".to_owned(),
+        )
+        .await;
+        let mut ack_c = scope.begin(&db).await.expect("ack c");
+        ack_c.lock_tenant(Hold::Shared).await.expect("ack c lock");
+        let AcknowledgeOutcome::Acknowledged(_) =
+            ack_c.acknowledge_alert(&operator, &alert_c, None, T0 + 5_000).await.expect("ack c")
+        else {
+            panic!("expected Acknowledged c");
+        };
+        let db_c = db.clone();
+        let tenant_c = tenant.clone();
+        let alert_c_c = alert_c.clone();
+        let empty_task = tokio::spawn(async move {
+            let scope = scope_for(&tenant_c);
+            let mut tx = scope.begin(&db_c).await.expect("empty tx");
+            tx.lock_tenant(Hold::Shared).await.expect("empty lock");
+            let persisted = tx
+                .apply_alert_transition(
+                    &AlertTransitionWrite::UpdateActive {
+                        alert_id: alert_c_c,
+                        severity: AlertSeverity::Critical,
+                        title: Some("Disk critical".to_owned()),
+                        detail_json: Some(r#"{"mount":"C:","free_pct":1}"#.to_owned()),
+                        bump_occurrences: true,
+                        bump_version: true,
+                        flapping: false,
+                        flapping_since_ms: None,
+                        observation_stale: false,
+                        observation_stale_at_ms: None,
+                        schedule_notify_at_ms: None,
+                    },
+                    &[],
+                    T0 + 6_000,
+                )
+                .await
+                .expect("empty update_active");
+            tx.commit().await.expect("commit empty");
+            persisted
+        });
+        until_waiting(&db, 1).await;
+        ack_c.commit().await.expect("commit ack c");
+        let persisted_c = empty_task.await.expect("empty join");
+        assert!(persisted_c.is_empty());
+
+        let mut rtx_c = scope.begin_read(&db).await.expect("read c");
+        let detail_c = rtx_c.alert_detail(&alert_c).await.expect("detail c").expect("exists c");
+        assert_eq!(detail_c.alert.state, AlertState::Acknowledged);
+        assert_eq!(detail_c.alert.severity, AlertSeverity::Critical);
+        assert_eq!(detail_c.alert.last_event_seq, 2);
+        assert_eq!(detail_c.alert.last_event_id, Some(alert_event_id(&tenant, &alert_c, 2)));
+        assert_eq!(detail_c.events.len(), 2);
+        drop(rtx_c);
+
+        // Case 4: `Resolve` under concurrent ACK returns renumbered `[ev3]`, and a duplicate `Resolve`
+        // on the already-resolved alert returns `[]`.
+        let mut res_tx = scope.begin(&db).await.expect("res tx");
+        res_tx.lock_tenant(Hold::Shared).await.expect("res lock");
+        let persisted_res = res_tx
+            .apply_alert_transition(
+                &AlertTransitionWrite::Resolve {
+                    alert_id: alert_c.clone(),
+                    reason: AlertResolvedReason::Recovered,
+                    schedule_notify_at_ms: Some(T0 + 7_000),
+                    clear_notify: false,
+                    delivery_watermark_seq: 0,
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant, &alert_c, 2),
+                    alert_id: alert_c.clone(),
+                    seq: 2,
+                    event_kind: AlertEventKind::Recovered,
+                    state_after: AlertState::Resolved,
+                    severity: AlertSeverity::Critical,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{}"#.to_owned(),
+                    occurred_ms: T0 + 7_000,
+                    notify_eligible: true,
+                }],
+                T0 + 7_000,
+            )
+            .await
+            .expect("resolve c");
+        assert_eq!(persisted_res, vec![alert_event_id(&tenant, &alert_c, 3)]);
+        let dup_res = res_tx
+            .apply_alert_transition(
+                &AlertTransitionWrite::Resolve {
+                    alert_id: alert_c.clone(),
+                    reason: AlertResolvedReason::Recovered,
+                    schedule_notify_at_ms: Some(T0 + 8_000),
+                    clear_notify: false,
+                    delivery_watermark_seq: 0,
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant, &alert_c, 4),
+                    alert_id: alert_c.clone(),
+                    seq: 4,
+                    event_kind: AlertEventKind::Recovered,
+                    state_after: AlertState::Resolved,
+                    severity: AlertSeverity::Critical,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{}"#.to_owned(),
+                    occurred_ms: T0 + 8_000,
+                    notify_eligible: true,
+                }],
+                T0 + 8_000,
+            )
+            .await
+            .expect("duplicate resolve c");
+        assert!(dup_res.is_empty());
+        res_tx.commit().await.expect("commit res c");
+
+        db.close().await;
+        database.destroy().await;
+    });
+}

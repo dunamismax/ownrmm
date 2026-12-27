@@ -3523,3 +3523,626 @@ fn q_257_al_29_late_opening_success_uses_its_actual_route_and_one_queue_slot() {
         world.stop().await;
     });
 }
+
+#[test]
+fn al_1_al_8_al_9_mt_131_concurrent_ack_vs_stale_monitor_sweep_update_active() {
+    use crate::monitor_worker::run_stale_monitor_sweep_once;
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start_with_pool(roomy_bounds(), 6).await else { return };
+        let world = &owned;
+        world.wall().stop();
+
+        let admin = world.operator("stale-ack-sa", true).await;
+        let tech = world.operator("stale-ack-tech", false).await;
+        let sa_s = world.session(&admin).await;
+        let tenant = world.tenant(&sa_s, "Stale Ack Tenant").await;
+        world.give(&tenant, &admin, &tech, Role::Technician).await;
+        let (device, _) = enroll_device(world, &sa_s, &tenant, "Stale Site", 0x61).await;
+        let site_id = stored_device(world, &sa_s, &tenant, &device).await.site_id;
+        let tech_s = world.session(&tech).await;
+
+        let pg_now_ms = u64::try_from(world.database.clock_ms().await).expect("pg clock");
+        let past_ts = pg_now_ms.saturating_sub(300_000);
+        let stale_cfg = fast_monitor_config(60_000, 60_000);
+        let dedup = format!("disk_space:{device}:stale_ack_race");
+        let open_res = evaluate_and_commit_monitor(
+            world.state(),
+            &tenant,
+            &MonitorEvalRequest {
+                device_id: Some(device.clone()),
+                site_id: Some(site_id),
+                kind: "disk_space".to_owned(),
+                dedup_key: dedup,
+                config: stale_cfg,
+                observation: MonitorObservation {
+                    observed_at_ms: past_ts,
+                    observation_key: Some("stale-ack-open".to_owned()),
+                    verdict: MonitorEval::Failing {
+                        severity: AlertSeverity::High,
+                        title: "Disk low before stale race".to_owned(),
+                        detail: BTreeMap::from([("mount".to_owned(), Value::Str("C:".to_owned()))]),
+                        owners_digest: None,
+                    },
+                },
+                actor: MonitorEventActor::Device(device),
+                last_detail_override: None,
+            },
+            past_ts,
+        )
+        .await
+        .expect("open alert");
+        let alert_id = match open_res {
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, alert_id: Some(id), .. } => id,
+            other => panic!("expected opened alert, got {other:?}"),
+        };
+
+        let entered = Arc::new(Notify::new());
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        {
+            let entered_c = entered.clone();
+            let release_c = release_rx.clone();
+            *world.state().0.commit_hook.lock().expect("hook lock") = Some(Arc::new(move || {
+                let entered_c = entered_c.clone();
+                let release_c = release_c.clone();
+                Box::pin(async move {
+                    entered_c.notify_one();
+                    if let Some(rx) = release_c.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                })
+            }));
+        }
+
+        let op_addr = world.server.running.operator;
+        let ack_req = World::build(
+            "POST",
+            &format!("/api/v1/tenants/{tenant}/alerts/{alert_id}/acknowledge"),
+            Some(&tech_s),
+            Some(r#"{"note":"Ack before stale sweep"}"#),
+        )
+        .mark(OPERATOR_MARK)
+        .from(CLIENT);
+        let ack_task = tokio::spawn(async move { client::send(op_addr, &ack_req).await });
+        tokio::time::timeout(PATIENCE, entered.notified()).await.expect("ack entered commit hook");
+
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let state_c = world.state().clone();
+        let sweep_task = tokio::spawn(async move { run_stale_monitor_sweep_once(&state_c.0, &stop_rx).await });
+
+        until_waiting_at(&world.db, "app.alerts").await;
+        *world.state().0.commit_hook.lock().expect("hook lock") = None;
+        let _ = release_tx.send(());
+
+        let ack_reply = ack_task.await.expect("ack join");
+        let sweep_report = sweep_task.await.expect("sweep join").expect("sweep ok");
+        assert_eq!(ack_reply.status, 200, "ack won: {}", ack_reply.text());
+        assert_eq!(sweep_report.errors, 0, "stale_marked UpdateActive must not collide with concurrent ACK");
+        assert_eq!(sweep_report.marked_stale, 1);
+
+        let det_r = world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{alert_id}"), Some(&sa_s), None).await;
+        assert_eq!(det_r.status, 200);
+        let det: AlertDetailResponse = serde_json::from_slice(&det_r.body).expect("det");
+        assert_eq!(det.alert.state, AlertState::Acknowledged);
+        assert!(det.alert.observation_stale);
+        assert_eq!(det.alert.last_event_seq, 3);
+        let events: Vec<(u64, AlertEventKind, AlertState, Id)> =
+            det.events.iter().map(|e| (e.seq, e.event_kind, e.state_after, e.id.clone())).collect();
+        assert_eq!(
+            events,
+            vec![
+                (3, AlertEventKind::StaleMarked, AlertState::Acknowledged, alert_event_id(&tenant, &alert_id, 3)),
+                (2, AlertEventKind::Acknowledged, AlertState::Acknowledged, alert_event_id(&tenant, &alert_id, 2)),
+                (1, AlertEventKind::Opened, AlertState::Open, alert_event_id(&tenant, &alert_id, 1)),
+            ]
+        );
+
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_heartbeat_queue_and_fresh_update_active() {
+    use crate::monitor_worker::{HeartbeatMonitorIngester, run_stale_monitor_sweep_once};
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start_with_pool(roomy_bounds(), 6).await else { return };
+        let world = &owned;
+        // Start wall clock well before PG `now()` and move strictly forward so TOTP steps never collide
+        // and both stale sweeps see `stale_due_at <= PG now()`.
+        let pg_now_ms = u64::try_from(world.database.clock_ms().await).expect("pg clock");
+        world.wall().set_ms(pg_now_ms.saturating_sub(420_000));
+
+        let admin = world.operator("hb-ack-sa", true).await;
+        let tech = world.operator("hb-ack-tech", false).await;
+        let sa_s = world.session(&admin).await;
+        let tenant = world.tenant(&sa_s, "HB Ack Tenant").await;
+        world.give(&tenant, &admin, &tech, Role::Technician).await;
+        let (device, _) = enroll_device(world, &sa_s, &tenant, "HB Site", 0x62).await;
+        let site_id = stored_device(world, &sa_s, &tenant, &device).await.site_id;
+
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        // Seed Part B's 3 disk debounce samples while wall clock is still at `pg_now - ~360s .. -240s`
+        // so `stale_due_at = ts_3 + 132_000 <= PG now()` once we advance to `pg_now`.
+        let ingester = HeartbeatMonitorIngester::new(8, 8);
+        let low_disk = vec![Disk { mount: "C:".to_owned(), total_kib: 100_000_000, free_kib: 2_000_000 }];
+        let hb_seed_start = world.now_ms();
+        for delta in [0u64, 60_000, 120_000] {
+            let ts = hb_seed_start + delta;
+            world.wall().set_ms(ts);
+            assert!(ingester.enqueue_disk_heartbeat(
+                tenant.clone(),
+                device.clone(),
+                ts,
+                &low_disk,
+                1,
+                &world.state().0.log,
+            ));
+            let rep = ingester.flush_once(world.state()).await.expect("seed hb flush");
+            assert_eq!(rep.dropped_errors, 0);
+            assert_eq!(rep.evaluations_applied, 1);
+        }
+
+        // Seed Part A's alert at the same past timestamp (`stale_due_at = past_ts + 60_000 <= PG now()`).
+        let past_ts = world.now_ms();
+        let stale_cfg = fast_monitor_config(60_000, 60_000);
+        let dedup_a = format!("disk_space:{device}:fresh_ack_a");
+        let open_a = evaluate_and_commit_monitor(
+            world.state(),
+            &tenant,
+            &MonitorEvalRequest {
+                device_id: Some(device.clone()),
+                site_id: Some(site_id.clone()),
+                kind: "disk_space".to_owned(),
+                dedup_key: dedup_a.clone(),
+                config: stale_cfg,
+                observation: MonitorObservation {
+                    observed_at_ms: past_ts,
+                    observation_key: Some("fresh-a-open".to_owned()),
+                    verdict: MonitorEval::Failing {
+                        severity: AlertSeverity::High,
+                        title: "Disk low A".to_owned(),
+                        detail: BTreeMap::from([("mount".to_owned(), Value::Str("D:".to_owned()))]),
+                        owners_digest: None,
+                    },
+                },
+                actor: MonitorEventActor::Device(device.clone()),
+                last_detail_override: None,
+            },
+            past_ts,
+        )
+        .await
+        .expect("open A");
+        let alert_a = match open_a {
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, alert_id: Some(id), .. } => id,
+            other => panic!("expected alert A, got {other:?}"),
+        };
+
+        // Advance wall clock forward past `pg_now_ms` so BOTH alerts are stale and fresh sessions are valid.
+        world.wall().set_ms(pg_now_ms.saturating_add(10_000));
+        let sa_s = world.session(&admin).await;
+        let tech_s = world.session(&tech).await;
+        let now_ms = world.now_ms();
+
+        // Mark both alerts stale (`seq=2`).
+        let sw = run_stale_monitor_sweep_once(&world.state().0, &stop_rx).await.expect("mark both stale");
+        assert_eq!((sw.errors, sw.marked_stale), (0, 2));
+
+        // Part A: `evaluate_and_commit_monitor` (`stale_cleared` `UpdateActive`) racing behind ACK.
+        let entered = Arc::new(Notify::new());
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        {
+            let entered_c = entered.clone();
+            let release_c = release_rx.clone();
+            *world.state().0.commit_hook.lock().expect("hook lock") = Some(Arc::new(move || {
+                let entered_c = entered_c.clone();
+                let release_c = release_c.clone();
+                Box::pin(async move {
+                    entered_c.notify_one();
+                    if let Some(rx) = release_c.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                })
+            }));
+        }
+
+        let op_addr = world.server.running.operator;
+        let ack_a_req = World::build(
+            "POST",
+            &format!("/api/v1/tenants/{tenant}/alerts/{alert_a}/acknowledge"),
+            Some(&tech_s),
+            Some(r#"{"note":"Ack before stale_cleared"}"#),
+        )
+        .mark(OPERATOR_MARK)
+        .from(CLIENT);
+        let ack_a_task = tokio::spawn(async move { client::send(op_addr, &ack_a_req).await });
+        tokio::time::timeout(PATIENCE, entered.notified()).await.expect("ack A entered commit hook");
+
+        let state_c = world.state().clone();
+        let tenant_c = tenant.clone();
+        let dev_c = device.clone();
+        let site_c = site_id.clone();
+        let eval_a_task = tokio::spawn(async move {
+            evaluate_and_commit_monitor(
+                &state_c,
+                &tenant_c,
+                &MonitorEvalRequest {
+                    device_id: Some(dev_c.clone()),
+                    site_id: Some(site_c),
+                    kind: "disk_space".to_owned(),
+                    dedup_key: dedup_a,
+                    config: stale_cfg,
+                    observation: MonitorObservation {
+                        observed_at_ms: now_ms,
+                        observation_key: Some("fresh-a-2".to_owned()),
+                        verdict: MonitorEval::Failing {
+                            severity: AlertSeverity::High,
+                            title: "Disk low A still failing".to_owned(),
+                            detail: BTreeMap::from([("mount".to_owned(), Value::Str("D:".to_owned()))]),
+                            owners_digest: None,
+                        },
+                    },
+                    actor: MonitorEventActor::Device(dev_c),
+                    last_detail_override: None,
+                },
+                now_ms,
+            )
+            .await
+        });
+
+        until_waiting_at(&world.db, "app.alerts").await;
+        *world.state().0.commit_hook.lock().expect("hook lock") = None;
+        let _ = release_tx.send(());
+
+        let ack_a_reply = ack_a_task.await.expect("ack A join");
+        let eval_a_res = eval_a_task.await.expect("eval A join").expect("fresh UpdateActive succeeded");
+        assert_eq!(ack_a_reply.status, 200, "ack A: {}", ack_a_reply.text());
+        let expected_ev4 = alert_event_id(&tenant, &alert_a, 4);
+        match eval_a_res {
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, event_ids, .. } => {
+                assert_eq!(event_ids, vec![expected_ev4.clone()], "must return persisted renumbered event_ids");
+            }
+            other => panic!("expected Applied with persisted event_ids, got {other:?}"),
+        }
+        let det_a_r = world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{alert_a}"), Some(&sa_s), None).await;
+        let det_a: AlertDetailResponse = serde_json::from_slice(&det_a_r.body).expect("det_a");
+        assert_eq!(det_a.alert.state, AlertState::Acknowledged);
+        assert!(!det_a.alert.observation_stale);
+        assert_eq!(det_a.alert.last_event_seq, 4);
+        assert_eq!(det_a.events[0].seq, 4);
+        assert_eq!(det_a.events[0].id, expected_ev4);
+        assert_eq!(det_a.events[0].event_kind, AlertEventKind::StaleCleared);
+        assert_eq!(det_a.events[0].state_after, AlertState::Acknowledged);
+
+        // Part B: `HeartbeatMonitorIngester::flush_once` clearing `observation_stale` behind concurrent ACK
+        //         must never hit unique-key Conflict or permanently drop the heartbeat item.
+        let open_list_r =
+            world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts?state=open"), Some(&sa_s), None).await;
+        assert_eq!(open_list_r.status, 200);
+        let open_list: AlertListResponse = serde_json::from_slice(&open_list_r.body).expect("open list");
+        assert_eq!(open_list.alerts.len(), 1, "heartbeat disk alert must be the sole remaining open alert");
+        let alert_b = open_list.alerts[0].id.clone();
+
+        assert!(ingester.enqueue_disk_heartbeat(
+            tenant.clone(),
+            device.clone(),
+            now_ms,
+            &low_disk,
+            2,
+            &world.state().0.log,
+        ));
+
+        let entered_b = Arc::new(Notify::new());
+        let (release_b_tx, release_b_rx) = oneshot::channel::<()>();
+        let release_b_rx = Arc::new(tokio::sync::Mutex::new(Some(release_b_rx)));
+        {
+            let entered_c = entered_b.clone();
+            let release_c = release_b_rx.clone();
+            *world.state().0.commit_hook.lock().expect("hook lock") = Some(Arc::new(move || {
+                let entered_c = entered_c.clone();
+                let release_c = release_c.clone();
+                Box::pin(async move {
+                    entered_c.notify_one();
+                    if let Some(rx) = release_c.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                })
+            }));
+        }
+
+        let ack_b_req = World::build(
+            "POST",
+            &format!("/api/v1/tenants/{tenant}/alerts/{alert_b}/acknowledge"),
+            Some(&tech_s),
+            Some(r#"{"note":"Ack before heartbeat flush"}"#),
+        )
+        .mark(OPERATOR_MARK)
+        .from(CLIENT);
+        let ack_b_task = tokio::spawn(async move { client::send(op_addr, &ack_b_req).await });
+        tokio::time::timeout(PATIENCE, entered_b.notified()).await.expect("ack B entered commit hook");
+
+        let state_b = world.state().clone();
+        let ingester_c = ingester.clone();
+        let flush_task = tokio::spawn(async move { ingester_c.flush_once(&state_b).await });
+
+        until_waiting_at(&world.db, "app.alerts").await;
+        *world.state().0.commit_hook.lock().expect("hook lock") = None;
+        let _ = release_b_tx.send(());
+
+        let ack_b_reply = ack_b_task.await.expect("ack B join");
+        let flush_rep = flush_task.await.expect("flush join").expect("flush ok");
+        assert_eq!(ack_b_reply.status, 200, "ack B: {}", ack_b_reply.text());
+        assert_eq!(flush_rep.dropped_errors, 0, "HeartbeatMonitorIngester must not drop item on concurrent ACK");
+        assert_eq!(flush_rep.heartbeats_processed, 1);
+        assert_eq!(flush_rep.evaluations_applied, 1);
+
+        let det_b_r = world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{alert_b}"), Some(&sa_s), None).await;
+        let det_b: AlertDetailResponse = serde_json::from_slice(&det_b_r.body).expect("det_b");
+        assert_eq!(det_b.alert.state, AlertState::Acknowledged);
+        assert!(!det_b.alert.observation_stale);
+        assert_eq!(det_b.alert.last_event_seq, 4);
+        assert_eq!(det_b.events[0].seq, 4);
+        assert_eq!(det_b.events[0].id, alert_event_id(&tenant, &alert_b, 4));
+        assert_eq!(det_b.events[0].event_kind, AlertEventKind::StaleCleared);
+        assert_eq!(det_b.events[0].state_after, AlertState::Acknowledged);
+
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn al_1_al_9_al_17_mt_131_concurrent_ack_vs_site_offline_update_active() {
+    use crate::monitor_worker::run_site_offline_sweep_once;
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start_with_pool(roomy_bounds(), 6).await else { return };
+        let world = &owned;
+        world.wall().set_ms(crate::entropy::Clock::unix_ms().saturating_sub(120_000));
+
+        let admin = world.operator("site-ack-sa", true).await;
+        let tech = world.operator("site-ack-tech", false).await;
+        let sa_s = world.session(&admin).await;
+        let tenant = world.tenant(&sa_s, "Site Ack Tenant").await;
+        world.give(&tenant, &admin, &tech, Role::Technician).await;
+        let site = create_site(world, &sa_s, &tenant, "Branch A").await;
+        let tech_s = world.session(&tech).await;
+
+        let devices = enroll_devices_in_site(world, &sa_s, &tenant, &site.id, 2, 0x63).await;
+        let t0 = crate::entropy::Clock::unix_ms();
+        world.wall().set_ms(t0);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        // Device 0 goes offline; Device 1 stays online -> opens site alert at seq=1.
+        flush_presence_rows(
+            world,
+            &[
+                Presence {
+                    tenant: tenant.clone(),
+                    device: devices[0].0.clone(),
+                    seen_ms: t0.saturating_sub(200_000),
+                    connected: false,
+                },
+                Presence {
+                    tenant: tenant.clone(),
+                    device: devices[1].0.clone(),
+                    seen_ms: t0.saturating_sub(5_000),
+                    connected: true,
+                },
+            ],
+        )
+        .await;
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let sw1 = run_site_offline_sweep_once(&world.state().0, &stop_rx).await.expect("site sweep 1");
+        assert_eq!((sw1.errors, sw1.opened), (0, 1));
+        let alert_id = alert_incident_id(&tenant, &format!("device_offline:site:{}", site.id), 1);
+
+        // Device 1 also goes offline -> next sweep emits `site_group_updated` (`UpdateActive`).
+        flush_presence_rows(
+            world,
+            &[Presence {
+                tenant: tenant.clone(),
+                device: devices[1].0.clone(),
+                seen_ms: t0.saturating_sub(200_000),
+                connected: false,
+            }],
+        )
+        .await;
+
+        let entered = Arc::new(Notify::new());
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        {
+            let entered_c = entered.clone();
+            let release_c = release_rx.clone();
+            *world.state().0.commit_hook.lock().expect("hook lock") = Some(Arc::new(move || {
+                let entered_c = entered_c.clone();
+                let release_c = release_c.clone();
+                Box::pin(async move {
+                    entered_c.notify_one();
+                    if let Some(rx) = release_c.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                })
+            }));
+        }
+
+        let op_addr = world.server.running.operator;
+        let ack_req = World::build(
+            "POST",
+            &format!("/api/v1/tenants/{tenant}/alerts/{alert_id}/acknowledge"),
+            Some(&tech_s),
+            Some(r#"{"note":"Ack before second device drops"}"#),
+        )
+        .mark(OPERATOR_MARK)
+        .from(CLIENT);
+        let ack_task = tokio::spawn(async move { client::send(op_addr, &ack_req).await });
+        tokio::time::timeout(PATIENCE, entered.notified()).await.expect("ack entered commit hook");
+
+        let state_c = world.state().clone();
+        let sweep_task = tokio::spawn(async move { run_site_offline_sweep_once(&state_c.0, &stop_rx).await });
+
+        until_waiting_at(&world.db, "app.alerts").await;
+        *world.state().0.commit_hook.lock().expect("hook lock") = None;
+        let _ = release_tx.send(());
+
+        let ack_reply = ack_task.await.expect("ack join");
+        let sw2 = sweep_task.await.expect("sweep 2 join").expect("sweep 2 ok");
+        assert_eq!(ack_reply.status, 200, "ack: {}", ack_reply.text());
+        assert_eq!(sw2.errors, 0, "site_group_updated UpdateActive must not collide with concurrent ACK");
+        assert_eq!(sw2.updated, 1);
+
+        let det_r = world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{alert_id}"), Some(&sa_s), None).await;
+        let det: AlertDetailResponse = serde_json::from_slice(&det_r.body).expect("det");
+        assert_eq!(det.alert.state, AlertState::Acknowledged);
+        assert_eq!(det.alert.offline_member_count, 2);
+        assert_eq!(det.alert.last_event_seq, 3);
+        let events: Vec<(u64, AlertEventKind, AlertState, Id)> =
+            det.events.iter().map(|e| (e.seq, e.event_kind, e.state_after, e.id.clone())).collect();
+        assert_eq!(
+            events,
+            vec![
+                (3, AlertEventKind::SiteGroupUpdated, AlertState::Acknowledged, alert_event_id(&tenant, &alert_id, 3)),
+                (2, AlertEventKind::Acknowledged, AlertState::Acknowledged, alert_event_id(&tenant, &alert_id, 2)),
+                (1, AlertEventKind::Opened, AlertState::Open, alert_event_id(&tenant, &alert_id, 1)),
+            ]
+        );
+
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn al_1_al_4_al_9_mt_131_concurrent_ack_vs_resolve_returns_persisted_event_ids() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start_with_pool(roomy_bounds(), 6).await else { return };
+        let world = &owned;
+        world.wall().stop();
+
+        let admin = world.operator("res-id-sa", true).await;
+        let tech = world.operator("res-id-tech", false).await;
+        let sa_s = world.session(&admin).await;
+        let tenant = world.tenant(&sa_s, "Resolve ID Tenant").await;
+        world.give(&tenant, &admin, &tech, Role::Technician).await;
+        let (device, _) = enroll_device(world, &sa_s, &tenant, "Resolve Site", 0x64).await;
+        let site_id = stored_device(world, &sa_s, &tenant, &device).await.site_id;
+        let tech_s = world.session(&tech).await;
+
+        let cfg = fast_monitor_config(1_800_000, 300_000);
+        let dedup = format!("disk_space:{device}:resolve_event_ids");
+        let t0 = world.now_ms();
+        let open = evaluate_and_commit_monitor(
+            world.state(),
+            &tenant,
+            &MonitorEvalRequest {
+                device_id: Some(device.clone()),
+                site_id: Some(site_id.clone()),
+                kind: "disk_space".to_owned(),
+                dedup_key: dedup.clone(),
+                config: cfg,
+                observation: MonitorObservation {
+                    observed_at_ms: t0,
+                    observation_key: Some("res-id-open".to_owned()),
+                    verdict: MonitorEval::Failing {
+                        severity: AlertSeverity::High,
+                        title: "Disk low for resolve ID test".to_owned(),
+                        detail: BTreeMap::from([("mount".to_owned(), Value::Str("E:".to_owned()))]),
+                        owners_digest: None,
+                    },
+                },
+                actor: MonitorEventActor::Device(device.clone()),
+                last_detail_override: None,
+            },
+            t0,
+        )
+        .await
+        .expect("open");
+        let alert_id = match open {
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, alert_id: Some(id), .. } => id,
+            other => panic!("expected open alert, got {other:?}"),
+        };
+
+        let entered = Arc::new(Notify::new());
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+        {
+            let entered_c = entered.clone();
+            let release_c = release_rx.clone();
+            *world.state().0.commit_hook.lock().expect("hook lock") = Some(Arc::new(move || {
+                let entered_c = entered_c.clone();
+                let release_c = release_c.clone();
+                Box::pin(async move {
+                    entered_c.notify_one();
+                    if let Some(rx) = release_c.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                })
+            }));
+        }
+
+        let op_addr = world.server.running.operator;
+        let ack_req = World::build(
+            "POST",
+            &format!("/api/v1/tenants/{tenant}/alerts/{alert_id}/acknowledge"),
+            Some(&tech_s),
+            Some(r#"{"note":"Ack before resolve"}"#),
+        )
+        .mark(OPERATOR_MARK)
+        .from(CLIENT);
+        let ack_task = tokio::spawn(async move { client::send(op_addr, &ack_req).await });
+        tokio::time::timeout(PATIENCE, entered.notified()).await.expect("ack entered commit hook");
+
+        let state_c = world.state().clone();
+        let tenant_c = tenant.clone();
+        let dev_c = device.clone();
+        let site_c = site_id.clone();
+        let rec_task = tokio::spawn(async move {
+            evaluate_and_commit_monitor(
+                &state_c,
+                &tenant_c,
+                &MonitorEvalRequest {
+                    device_id: Some(dev_c.clone()),
+                    site_id: Some(site_c),
+                    kind: "disk_space".to_owned(),
+                    dedup_key: dedup,
+                    config: cfg,
+                    observation: MonitorObservation {
+                        observed_at_ms: t0 + 1_000,
+                        observation_key: Some("res-id-ok".to_owned()),
+                        verdict: MonitorEval::Healthy,
+                    },
+                    actor: MonitorEventActor::Device(dev_c),
+                    last_detail_override: None,
+                },
+                t0 + 1_000,
+            )
+            .await
+        });
+
+        until_waiting_at(&world.db, "app.alerts").await;
+        *world.state().0.commit_hook.lock().expect("hook lock") = None;
+        let _ = release_tx.send(());
+
+        let ack_reply = ack_task.await.expect("ack join");
+        let rec_res = rec_task.await.expect("rec join").expect("resolve ok");
+        assert_eq!(ack_reply.status, 200, "ack: {}", ack_reply.text());
+        let expected_ev3 = alert_event_id(&tenant, &alert_id, 3);
+        match rec_res {
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, event_ids, .. } => {
+                assert_eq!(
+                    event_ids,
+                    vec![expected_ev3.clone()],
+                    "Resolve must return persisted renumbered event_ids (seq=3, not stale seq=2)"
+                );
+            }
+            other => panic!("expected Applied with persisted event_ids, got {other:?}"),
+        }
+
+        let det_r = world.call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{alert_id}"), Some(&sa_s), None).await;
+        let det: AlertDetailResponse = serde_json::from_slice(&det_r.body).expect("det");
+        assert_eq!(det.alert.state, AlertState::Resolved);
+        assert_eq!(det.alert.last_event_seq, 3);
+        assert_eq!(det.events[0].id, expected_ev3);
+
+        owned.stop().await;
+    });
+}

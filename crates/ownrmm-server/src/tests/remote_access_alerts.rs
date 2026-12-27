@@ -1297,3 +1297,261 @@ fn mt_271_al_46_who_sees_an_id_and_that_an_allowed_rustdesk_is_held_to_the_tenan
         owned.stop().await;
     });
 }
+
+#[test]
+fn al_1_al_4_al_9_al_43_mt_131_concurrent_ack_vs_remote_access_update_and_resolve() {
+    use std::sync::Arc;
+
+    use ownrmm_policy::monitor::{EvalOutcome, INVENTORY_STALE_AFTER_MS};
+    use ownrmm_proto::alert::{AlertEventKind, alert_event_id};
+    use tokio::sync::{Notify, oneshot};
+
+    use super::authority::until_waiting_at;
+    use crate::monitor_worker::{MonitorCommitResult, run_stale_monitor_sweep_once};
+    use crate::remote_access::{RemoteAccessEvalTrigger, evaluate_unapproved_remote_access_in_tx};
+
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start_with_pool(roomy_bounds(), 6).await else { return };
+        let world = &owned;
+        // Start wall clock past `INVENTORY_STALE_AFTER_MS` in the past (moving only forward) so
+        // `stale_due_at <= PG now()` cleanly triggers `run_stale_monitor_sweep_once`.
+        let real_now = u64::try_from(world.database.clock_ms().await).expect("pg clock");
+        world.wall().set_ms(real_now.saturating_sub(INVENTORY_STALE_AFTER_MS + 10_000_000));
+
+        let admin = world.operator("ra-ack-sa", true).await;
+        let tech = world.operator("ra-ack-tech", false).await;
+        let sa_s = world.session(&admin).await;
+        let tenant = world.tenant(&sa_s, "RA Ack Tenant").await;
+        world.give(&tenant, &admin, &tech, Role::Technician).await;
+        let (device_a, key_a) = enroll_device(world, &sa_s, &tenant, "RA Site A", 0x71).await;
+        let (device_b, key_b) = enroll_device(world, &sa_s, &tenant, "RA Site B", 0x72).await;
+        let site_a = fetch_device(world, &sa_s, &tenant, &device_a).await.site_id;
+        let site_b = fetch_device(world, &sa_s, &tenant, &device_b).await.site_id;
+
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+        // Device A: open alert at `past_ms`, advance past `INVENTORY_STALE_AFTER_MS`, mark stale via sweep,
+        // then race concurrent ACK (seq=3) vs `evaluate_unapproved_remote_access_in_tx` (`stale_cleared` -> seq=4).
+        let (mut ws_a, mut seq_a) =
+            connect_agent_with_features(world, &device_a, &key_a, &[INVENTORY_FEATURE, REMOTE_ACCESS_FEATURE]).await;
+        let past_ms = world.now_ms();
+        send_software_inventory(
+            &mut ws_a,
+            &mut seq_a,
+            Observed::ok(vec![pkg("TeamViewer 15")]),
+            1,
+            past_ms,
+            InventoryTimeSource::ServerEstimate,
+        )
+        .await;
+        let alerts_a = fetch_alerts(world, &sa_s, &tenant, "kind=unapproved_remote_access").await.alerts;
+        assert_eq!(alerts_a.len(), 1);
+        let alert_a = alerts_a[0].id.clone();
+
+        world.wall().advance_ms(INVENTORY_STALE_AFTER_MS + 60_000);
+        let sa_s = world.session(&admin).await;
+        let tech_s = world.session(&tech).await;
+        let now_ms = world.now_ms();
+        let sw = run_stale_monitor_sweep_once(&world.state().0, &stop_rx).await.expect("mark RA stale");
+        assert_eq!((sw.errors, sw.marked_stale), (0, 1));
+
+        let entered_a = Arc::new(Notify::new());
+        let (release_a_tx, release_a_rx) = oneshot::channel::<()>();
+        let release_a_rx = Arc::new(tokio::sync::Mutex::new(Some(release_a_rx)));
+        {
+            let entered_c = entered_a.clone();
+            let release_c = release_a_rx.clone();
+            *world.state().0.commit_hook.lock().expect("hook lock") = Some(Arc::new(move || {
+                let entered_c = entered_c.clone();
+                let release_c = release_c.clone();
+                Box::pin(async move {
+                    entered_c.notify_one();
+                    if let Some(rx) = release_c.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                })
+            }));
+        }
+
+        let op_addr = world.server.running.operator;
+        let ack_a_req = World::build(
+            "POST",
+            &format!("/api/v1/tenants/{tenant}/alerts/{alert_a}/acknowledge"),
+            Some(&tech_s),
+            Some(r#"{"note":"Ack RA before stale_cleared"}"#),
+        )
+        .mark(OPERATOR_MARK)
+        .from(CLIENT);
+        let ack_a_task = tokio::spawn(async move { client::send(op_addr, &ack_a_req).await });
+        tokio::time::timeout(PATIENCE, entered_a.notified()).await.expect("ack A entered commit hook");
+
+        let db_a = world.db.clone();
+        let tenant_a = tenant.clone();
+        let dev_a = device_a.clone();
+        let admin_a = admin.id.clone();
+        let ra_update_task = tokio::spawn(async move {
+            let scope =
+                TenantScope::for_operator(&db_a, &admin_a, &tenant_a).await.expect("scope lookup").expect("scope");
+            let mut tx = scope.begin(&db_a).await.expect("begin ra update");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            let obs = ownrmm_db::DeviceRemoteAccessObservation {
+                id: crate::entropy::new_id().expect("obs id"),
+                device_id: dev_a.clone(),
+                report_id: crate::entropy::new_id().expect("report id"),
+                sequence: 2,
+                processes: ObservedProcesses {
+                    status: ObservationStatus::Ok,
+                    executables: vec!["teamviewer.exe".to_owned()],
+                },
+                rustdesk: ObservedRustDeskState::not_installed(),
+                collected_at_ms: now_ms,
+                time_source: InventoryTimeSource::ServerEstimate,
+                received_at_ms: now_ms,
+            };
+            let (res, wrote) = evaluate_unapproved_remote_access_in_tx(
+                &mut tx,
+                &tenant_a,
+                &dev_a,
+                Some(site_a),
+                now_ms,
+                RemoteAccessEvalTrigger::Observation(&obs),
+            )
+            .await
+            .expect("ra update after ack must succeed");
+            assert!(wrote);
+            tx.commit().await.expect("commit ra update");
+            res
+        });
+
+        until_waiting_at(&world.db, "app.alerts").await;
+        *world.state().0.commit_hook.lock().expect("hook lock") = None;
+        let _ = release_a_tx.send(());
+
+        let ack_a_reply = ack_a_task.await.expect("ack A join");
+        let ra_update_res = ra_update_task.await.expect("ra update join");
+        assert_eq!(ack_a_reply.status, 200, "ack A: {}", ack_a_reply.text());
+        let expected_a_ev4 = alert_event_id(&tenant, &alert_a, 4);
+        match ra_update_res {
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, event_ids, .. } => {
+                assert_eq!(event_ids, vec![expected_a_ev4.clone()]);
+            }
+            other => panic!("expected Applied with renumbered event_ids, got {other:?}"),
+        }
+        let det_a = fetch_alert_detail(world, &sa_s, &tenant, &alert_a).await;
+        assert_eq!(det_a.alert.state, AlertState::Acknowledged);
+        assert!(!det_a.alert.observation_stale);
+        assert_eq!(det_a.alert.last_event_seq, 4);
+        assert_eq!(det_a.events[0].seq, 4);
+        assert_eq!(det_a.events[0].id, expected_a_ev4);
+        assert_eq!(det_a.events[0].event_kind, AlertEventKind::StaleCleared);
+        assert_eq!(det_a.events[0].state_after, AlertState::Acknowledged);
+
+        // Device B: open alert (seq=1), allow AnyDesk in DB directly, then race concurrent ACK (seq=2)
+        // vs `evaluate_unapproved_remote_access_in_tx` (`Resolve` -> seq=3) and verify returned `event_ids`.
+        let (mut ws_b, mut seq_b) =
+            connect_agent_with_features(world, &device_b, &key_b, &[INVENTORY_FEATURE, REMOTE_ACCESS_FEATURE]).await;
+        send_software_inventory(
+            &mut ws_b,
+            &mut seq_b,
+            Observed::ok(vec![pkg("AnyDesk 8")]),
+            1,
+            now_ms,
+            InventoryTimeSource::ServerEstimate,
+        )
+        .await;
+        let alerts_b = fetch_alerts(world, &sa_s, &tenant, "kind=unapproved_remote_access&state=open").await.alerts;
+        assert_eq!(alerts_b.len(), 1);
+        let alert_b = alerts_b[0].id.clone();
+
+        {
+            let scope =
+                TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("scope lookup").expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("set policy tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            tx.update_tenant_remote_access_policy(&["anydesk".to_owned()], None, now_ms + 1_000)
+                .await
+                .expect("allow anydesk");
+            tx.commit().await.expect("commit policy");
+        }
+
+        let entered_b = Arc::new(Notify::new());
+        let (release_b_tx, release_b_rx) = oneshot::channel::<()>();
+        let release_b_rx = Arc::new(tokio::sync::Mutex::new(Some(release_b_rx)));
+        {
+            let entered_c = entered_b.clone();
+            let release_c = release_b_rx.clone();
+            *world.state().0.commit_hook.lock().expect("hook lock") = Some(Arc::new(move || {
+                let entered_c = entered_c.clone();
+                let release_c = release_c.clone();
+                Box::pin(async move {
+                    entered_c.notify_one();
+                    if let Some(rx) = release_c.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                })
+            }));
+        }
+
+        let ack_b_req = World::build(
+            "POST",
+            &format!("/api/v1/tenants/{tenant}/alerts/{alert_b}/acknowledge"),
+            Some(&tech_s),
+            Some(r#"{"note":"Ack RA before resolve"}"#),
+        )
+        .mark(OPERATOR_MARK)
+        .from(CLIENT);
+        let ack_b_task = tokio::spawn(async move { client::send(op_addr, &ack_b_req).await });
+        tokio::time::timeout(PATIENCE, entered_b.notified()).await.expect("ack B entered commit hook");
+
+        let db_b = world.db.clone();
+        let tenant_b = tenant.clone();
+        let dev_b = device_b.clone();
+        let admin_b = admin.id.clone();
+        let ra_resolve_task = tokio::spawn(async move {
+            let scope =
+                TenantScope::for_operator(&db_b, &admin_b, &tenant_b).await.expect("scope lookup").expect("scope");
+            let mut tx = scope.begin(&db_b).await.expect("begin ra resolve");
+            tx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+            let (res, wrote) = evaluate_unapproved_remote_access_in_tx(
+                &mut tx,
+                &tenant_b,
+                &dev_b,
+                Some(site_b),
+                now_ms + 2_000,
+                RemoteAccessEvalTrigger::PolicyUpdate,
+            )
+            .await
+            .expect("ra resolve ok");
+            assert!(wrote);
+            tx.commit().await.expect("commit ra resolve");
+            res
+        });
+
+        until_waiting_at(&world.db, "app.alerts").await;
+        *world.state().0.commit_hook.lock().expect("hook lock") = None;
+        let _ = release_b_tx.send(());
+
+        let ack_b_reply = ack_b_task.await.expect("ack B join");
+        let ra_resolve_res = ra_resolve_task.await.expect("ra resolve join");
+        assert_eq!(ack_b_reply.status, 200, "ack B: {}", ack_b_reply.text());
+        let expected_b_ev3 = alert_event_id(&tenant, &alert_b, 3);
+        match ra_resolve_res {
+            MonitorCommitResult::Evaluated { outcome: EvalOutcome::Applied, event_ids, .. } => {
+                assert_eq!(
+                    event_ids,
+                    vec![expected_b_ev3.clone()],
+                    "remote_access Resolve must return persisted renumbered event_ids (seq=3, not stale seq=2)"
+                );
+            }
+            other => panic!("expected Applied with persisted event_ids, got {other:?}"),
+        }
+        let det_b = fetch_alert_detail(world, &sa_s, &tenant, &alert_b).await;
+        assert_eq!(det_b.alert.state, AlertState::Resolved);
+        assert_eq!(det_b.alert.last_event_seq, 3);
+        assert_eq!(det_b.events[0].id, expected_b_ev3);
+
+        drop(ws_a);
+        drop(ws_b);
+        owned.stop().await;
+    });
+}

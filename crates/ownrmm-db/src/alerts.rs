@@ -451,6 +451,29 @@ pub(crate) fn build_alert_summary(
     })
 }
 
+/// Renumbers `events` strictly above `live_seq` using deterministic `AL-4` event IDs, optionally
+/// rewriting `state_after` to the live locked alert state (`AL-1`, `AL-4`, `AL-8`, `AL-9`, `MT-131`).
+fn renumber_events(
+    tenant_id: &Id,
+    alert_id: &Id,
+    mut live_seq: u64,
+    override_state_after: Option<AlertState>,
+    events: &[AlertEventWrite],
+) -> (Vec<AlertEventWrite>, u64) {
+    let mut adjusted = Vec::with_capacity(events.len());
+    for ev in events {
+        live_seq = live_seq.saturating_add(1);
+        let mut copy = ev.clone();
+        copy.seq = live_seq;
+        copy.id = alert_event_id(tenant_id, alert_id, live_seq);
+        if let Some(state_after) = override_state_after {
+            copy.state_after = state_after;
+        }
+        adjusted.push(copy);
+    }
+    (adjusted, live_seq)
+}
+
 impl TenantTx {
     /// Locks one `app.monitor_states` row by `(tenant_id, dedup_key)` (`Place::MonitorState`, `FOR NO KEY UPDATE`)
     /// and returns its complete evaluation snapshot including active and last-resolved incident sequence metadata.
@@ -729,7 +752,8 @@ impl TenantTx {
     }
 
     /// Applies an [`AlertTransitionWrite`] to `app.alerts` (`Place::Alert`, `FOR NO KEY UPDATE`) and appends
-    /// every [`AlertEventWrite`] to `app.alert_events` atomically (`AL-1`, `AL-4`, `MT-131`).
+    /// every [`AlertEventWrite`] to `app.alert_events` atomically (`AL-1`, `AL-4`, `AL-8`, `AL-9`, `MT-131`),
+    /// returning the persisted event IDs in sequence order after any lock-time renumbering.
     ///
     /// Note: when both `app.alerts` and `app.monitor_states` change in one transaction, lock `monitor_states`
     /// first (`lock_monitor_state_by_key` / `lock_monitor_state_by_id`), then call `apply_alert_transition`
@@ -745,7 +769,7 @@ impl TenantTx {
         transition: &AlertTransitionWrite,
         events: &[AlertEventWrite],
         now_ms: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Id>, Error> {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
         let now = convert::ms(now_ms)?;
 
@@ -894,16 +918,28 @@ impl TenantTx {
                 let flap_since = flapping_since_ms.map(convert::ms).transpose()?;
                 let stale_at = observation_stale_at_ms.map(convert::ms).transpose()?;
                 let notify_at = schedule_notify_at_ms.map(convert::ms).transpose()?;
-                let locked = sqlx::query_scalar!(
-                    "SELECT id FROM app.alerts WHERE tenant_id = $1 AND id = $2 AND state <> 'resolved' FOR NO KEY UPDATE",
+                let current = sqlx::query!(
+                    "SELECT state, last_event_seq
+                     FROM app.alerts
+                     WHERE tenant_id = $1 AND id = $2 AND state <> 'resolved'
+                     FOR NO KEY UPDATE",
                     self.tenant,
                     alert_uuid,
                 )
                 .fetch_optional(&mut *self.tx)
                 .await?;
-                if locked.is_none() {
+                let Some(current) = current else {
                     return Err(Error::new(ErrorKind::Invalid, "active alert to update does not exist"));
-                }
+                };
+                // Re-number passed events strictly above the live locked row's `last_event_seq` and preserve
+                // its live `state` (`open` or `acknowledged`) in `state_after` in case an operator acknowledged
+                // concurrently before we acquired `Place::Alert` (`AL-1`, `AL-4`, `AL-8`, `AL-9`, `MT-131`).
+                let live_state = parse_state(&current.state)?;
+                let live_seq = convert::unsigned(current.last_event_seq)?;
+                let (adjusted_events, _) =
+                    renumber_events(&self.tenant_id, alert_id, live_seq, Some(live_state), events);
+                let final_seq_i64 = adjusted_events.last().map(|e| convert::ms(e.seq)).transpose()?;
+                let final_ev_uuid = adjusted_events.last().map(|e| convert::uuid(&e.id)).transpose()?;
                 sqlx::query!(
                     "UPDATE app.alerts
                      SET severity = $3,
@@ -944,13 +980,14 @@ impl TenantTx {
                     *observation_stale,
                     stale_at,
                     notify_at,
-                    last_seq_i64,
-                    last_event_uuid,
+                    final_seq_i64,
+                    final_ev_uuid,
                     *bump_version,
                 )
                 .execute(&mut *self.tx)
                 .await?;
-                (None, None)
+                self.insert_alert_events(&adjusted_events).await?;
+                return Ok(adjusted_events.into_iter().map(|e| e.id).collect());
             }
             AlertTransitionWrite::Resolve {
                 alert_id,
@@ -976,23 +1013,16 @@ impl TenantTx {
                     return Err(Error::new(ErrorKind::Invalid, "alert to resolve does not exist"));
                 };
                 if current.state == "resolved" {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 // Re-number any passed events strictly above the live locked row's `last_event_seq` in case
                 // an operator acknowledged concurrently immediately before we acquired the row lock (AL-9)!
-                let mut live_seq = convert::unsigned(current.last_event_seq)?;
-                let mut adjusted_events = Vec::with_capacity(events.len());
-                for ev in events {
-                    live_seq = live_seq.saturating_add(1);
-                    let mut copy = ev.clone();
-                    copy.seq = live_seq;
-                    copy.id = alert_event_id(&self.tenant_id, alert_id, live_seq);
-                    adjusted_events.push(copy);
-                }
+                let live_seq = convert::unsigned(current.last_event_seq)?;
+                let (adjusted_events, final_seq) = renumber_events(&self.tenant_id, alert_id, live_seq, None, events);
                 let final_seq_i64 = adjusted_events.last().map(|e| convert::ms(e.seq)).transpose()?;
                 let final_ev_uuid = adjusted_events.last().map(|e| convert::uuid(&e.id)).transpose()?;
                 let final_watermark =
-                    if *clear_notify { convert::ms(live_seq)? } else { convert::ms(*delivery_watermark_seq)? };
+                    if *clear_notify { convert::ms(final_seq)? } else { convert::ms(*delivery_watermark_seq)? };
                 let notify_at = schedule_notify_at_ms.map(convert::ms).transpose()?;
                 sqlx::query!(
                     "UPDATE app.alerts
@@ -1027,7 +1057,7 @@ impl TenantTx {
                 .execute(&mut *self.tx)
                 .await?;
                 self.insert_alert_events(&adjusted_events).await?;
-                return Ok(());
+                return Ok(adjusted_events.into_iter().map(|e| e.id).collect());
             }
         };
 
@@ -1040,7 +1070,7 @@ impl TenantTx {
                 }
             }
         }
-        Ok(())
+        Ok(events.iter().map(|e| e.id.clone()).collect())
     }
 
     async fn insert_alert_events(&mut self, events: &[AlertEventWrite]) -> Result<(), Error> {

@@ -442,17 +442,18 @@ pub(crate) async fn evaluate_unapproved_remote_access_in_tx(
 
     let resolved_site_id = site_id.or_else(|| record.site_id.clone());
     let event_writes = event_writes_from_planned(&output.events, &actor)?;
-    let event_ids: Vec<Id> = output.events.iter().map(|ev| ev.id.clone()).collect();
 
-    if let Some(transition) = transition_from_mutation(
+    let event_ids = if let Some(transition) = transition_from_mutation(
         &output.alert_mutation,
         Some(device_id),
         resolved_site_id.as_ref(),
         &record.kind,
         &record.dedup_key,
     )? {
-        tx.apply_alert_transition(&transition, &event_writes, now_ms).await?;
-    }
+        tx.apply_alert_transition(&transition, &event_writes, now_ms).await?
+    } else {
+        Vec::new()
+    };
 
     let last_detail_json = match &observation.verdict {
         MonitorEval::Failing { detail, .. } | MonitorEval::SubThreshold { detail } => canonical_object_json(detail)?,

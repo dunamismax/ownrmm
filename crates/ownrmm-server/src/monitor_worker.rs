@@ -608,17 +608,18 @@ async fn apply_locked_monitor(
     let device_id = input.device_id.clone().or_else(|| record.device_id.clone());
     let site_id = input.site_id.clone().or_else(|| record.site_id.clone());
     let event_writes = event_writes_from_planned(&output.events, &input.actor)?;
-    let event_ids: Vec<Id> = output.events.iter().map(|ev| ev.id.clone()).collect();
 
-    if let Some(transition) = transition_from_mutation(
+    let event_ids = if let Some(transition) = transition_from_mutation(
         &output.alert_mutation,
         device_id.as_ref(),
         site_id.as_ref(),
         &record.kind,
         &record.dedup_key,
     )? {
-        tx.apply_alert_transition(&transition, &event_writes, now_ms).await?;
-    }
+        tx.apply_alert_transition(&transition, &event_writes, now_ms).await?
+    } else {
+        Vec::new()
+    };
 
     let last_detail_json = if let Some(override_detail) = &input.last_detail_override {
         canonical_object_json(override_detail)?
@@ -1206,19 +1207,24 @@ async fn evaluate_and_commit_defender_signature_age(
 
     let actor = MonitorEventActor::Device(device_id.clone());
     let event_writes = event_writes_from_planned(&output.events, &actor)?;
-    let event_ids: Vec<Id> = output.events.iter().map(|ev| ev.id.clone()).collect();
 
-    if let Some(transition) = transition_from_mutation(
+    let event_ids = if let Some(transition) = transition_from_mutation(
         &output.alert_mutation,
         Some(device_id),
         live_site_id.as_ref(),
         &record.kind,
         &record.dedup_key,
-    )? && let Err(err) = tx.apply_alert_transition(&transition, &event_writes, now_ms).await
-    {
-        let _ = tx.rollback().await;
-        return Err(err.into());
-    }
+    )? {
+        match tx.apply_alert_transition(&transition, &event_writes, now_ms).await {
+            Ok(ids) => ids,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                return Err(err.into());
+            }
+        }
+    } else {
+        Vec::new()
+    };
 
     let last_detail_json = if let Some(override_detail) = &last_detail_override {
         canonical_object_json(override_detail)?
