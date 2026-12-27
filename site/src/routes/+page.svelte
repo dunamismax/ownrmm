@@ -260,8 +260,8 @@
 				<img
 					src="/console-light.png"
 					width="1920"
-					height="1425"
-					alt="The console’s device list: eight Windows machines at two sites, with their status, Windows version, agent version, update ring and last contact. Seven are online."
+					height="1535"
+					alt="The Devices page lists eight Windows machines at two sites. Seven are online. Each row shows the Windows and agent versions, update ring and last contact. The menu includes Updates and Agent rollouts."
 				/>
 			</picture>
 			<figcaption>The console’s device list, shown with made-up machines.</figcaption>
@@ -299,7 +299,7 @@
 					src="/compliance-light.png"
 					width="1668"
 					height="1002"
-					alt="The console’s Defender compliance table for five machines: three compliant, one drifting and one failing. The failing one is open and shows that Group Policy, not OwnRMM, controls its cloud protection setting."
+					alt="The Defender compliance table shows three compliant machines, one drifting and one failing. The expanded row shows that Group Policy controls the failing machine’s cloud block level. The policy calls for high and the machine reports default."
 				/>
 			</picture>
 			<figcaption>The console’s compliance table, shown with made-up machines.</figcaption>

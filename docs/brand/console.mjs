@@ -70,10 +70,10 @@ const STATES = [
 ];
 const statesOf = (some) =>
 	Object.fromEntries(STATES.map((state) => [state, some[state] ?? 0]));
-const differs = (setting, state, desired, actual, owner = null, reason = null) => ({
+const differs = (setting, state, desired, actual, owner = null) => ({
 	setting,
 	state,
-	reason,
+	reason: null,
 	owner,
 	desired,
 	actual,
@@ -82,11 +82,11 @@ const differs = (setting, state, desired, actual, owner = null, reason = null) =
 const FINDINGS = {
 	'EXAM-ROOM-02': [
 		'drifting',
-		[differs('network_protection', 'repaired', 'block', 'block', null, 'value_mismatch')]
+		[differs('network_protection', 'repaired', 'block', 'audit')]
 	],
 	'RECEPTION-01': [
 		'failing',
-		[differs('cloud_protection', 'managed_elsewhere', 'high', 'default', 'group_policy')]
+		[differs('cloud_block_level', 'managed_elsewhere', 'high', 'default', 'group_policy')]
 	]
 };
 // Fewer machines than the device list, so that the picture is no taller than it is wide.
@@ -240,7 +240,10 @@ try {
 			await page.getByText(ready).first().waitFor();
 			const name = `${picture}-${colorScheme}.png`;
 			const raw = resolve(HERE, `raw-${name}`);
-			await (await subject(page)).screenshot({ path: raw });
+			const target = await subject(page);
+			// Keep the last device visible even when the navigation takes another line.
+			if (target === page) await page.screenshot({ path: raw, fullPage: true });
+			else await target.screenshot({ path: raw });
 			execFileSync('magick', [
 				raw,
 				'-strip',

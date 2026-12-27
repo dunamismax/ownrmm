@@ -29,7 +29,7 @@ In development &middot; Open source (MIT) &middot; Self-hosted &middot; No paid 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/brand/console-dark.png">
-  <img src="docs/brand/console-light.png" alt="The OwnRMM console's device list, showing eight made-up Windows machines at two sites with their status, Windows version, update ring and last contact." width="100%">
+  <img src="docs/brand/console-light.png" alt="The OwnRMM Devices page lists eight made-up Windows machines at two sites. Seven are online. Each row shows the Windows and agent versions, update ring and last contact. The menu includes Updates and Agent rollouts." width="100%">
 </picture>
 
 ## What OwnRMM is

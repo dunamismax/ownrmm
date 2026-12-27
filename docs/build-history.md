@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P6.4b`)
+
+**2026-12-27 · Track O · Check the observation policy before shadow enrollment (`P6.4b`).**
+
+- The checklist now requires explicit Windows Update `observe` coverage before the first PC enrolls (Q-240).
+- A missing policy fails this check. Each production enrollment, command, policy and update still needs the owner's approval.
+- The lab rehearsal and shadow evidence remain open. No PC was enrolled.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P1.6d`)
 
 **2026-12-27 · Track A · Report incomplete software inventory for loaded user profiles (`P1.6d`).**
