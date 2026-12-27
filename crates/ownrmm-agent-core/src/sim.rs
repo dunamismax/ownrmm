@@ -4,6 +4,7 @@
 //! Allows the entire [`crate::agent::AgentLoop`] and durable cache to run on any operating system without
 //! privilege, without real wall-clock sleeps, and with deterministic fault injection at every write boundary.
 
+use crate::os::{InventoryClock, InventoryReading};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1065,7 +1066,17 @@ pub struct SimulatedDriver {
     /// running the agent loop on a background thread can mutate sections while online or offline.
     pub inventory: Arc<Mutex<BTreeMap<InventorySection, InventorySectionData>>>,
     /// Pending result of the most recent [`AgentDriver::start_inventory_collection`] call.
-    pending_inventory_collection: Option<Vec<InventorySectionData>>,
+    pending_inventory_collection: Option<Vec<InventoryReading>>,
+    #[cfg(test)]
+    pub(crate) inventory_read_ms: BTreeMap<InventorySection, u64>,
+    #[cfg(test)]
+    pub(crate) hold_inventory: Arc<AtomicBool>,
+    #[cfg(test)]
+    pub(crate) fail_inventory_start: bool,
+    #[cfg(test)]
+    pub(crate) finish_later: Option<InventorySection>,
+    #[cfg(test)]
+    delayed_probe: Option<(InventorySection, InventoryClock)>,
     /// Total number of inventory collection passes started.
     pub inventory_collections: Arc<AtomicU64>,
     /// Simulated read-only Defender observation snapshot (`P2.2b`).
@@ -1228,6 +1239,16 @@ impl SimulatedDriver {
             total_waited_ms: 0,
             inventory: Arc::new(Mutex::new(default_inventory)),
             pending_inventory_collection: None,
+            #[cfg(test)]
+            inventory_read_ms: BTreeMap::new(),
+            #[cfg(test)]
+            hold_inventory: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_inventory_start: false,
+            #[cfg(test)]
+            finish_later: None,
+            #[cfg(test)]
+            delayed_probe: None,
             inventory_collections: Arc::new(AtomicU64::new(0)),
             defender_snapshot: Arc::new(Mutex::new(default_simulated_defender_snapshot())),
             defender_backend: None,
@@ -1300,6 +1321,51 @@ impl SimulatedDriver {
         if let Ok(mut guard) = self.defender_snapshot.lock() {
             *guard = snapshot;
         }
+    }
+
+    /// Read using the same clocks that anchored the enclosing driver's session (IN-10).
+    pub fn start_inventory_with_clocks(
+        &mut self,
+        sections: &[InventorySection],
+        clock: InventoryClock,
+        mono: &dyn MonotonicClock,
+        wall: &dyn WallClock,
+    ) -> bool {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_inventory_start) {
+            return false;
+        }
+        if self.pending_inventory_collection.is_some() {
+            return false;
+        }
+        self.inventory_collections.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        if let Some(section) = self.finish_later.take().filter(|s| sections.contains(s)) {
+            self.delayed_probe = Some((section, clock.clone()));
+        }
+        let collected = self
+            .inventory
+            .lock()
+            .map(|inv| {
+                sections
+                    .iter()
+                    .filter_map(|s| {
+                        #[cfg(test)]
+                        if self.delayed_probe.as_ref().is_some_and(|(section, _)| section == s) {
+                            return None;
+                        }
+                        #[cfg(test)]
+                        if let Some(ms) = self.inventory_read_ms.get(s) {
+                            self.clock.advance_both_ms(*ms);
+                        }
+                        let data = inv.get(s)?.clone();
+                        Some(InventoryReading { data, time: clock.finish(mono, wall) })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.pending_inventory_collection = Some(collected);
+        true
     }
 
     /// Replaces one simulated inventory section payload (`P1.6f`).
@@ -1898,21 +1964,24 @@ impl AgentDriver for SimulatedDriver {
         }
     }
 
-    fn start_inventory_collection(&mut self, sections: &[InventorySection]) -> bool {
-        if self.pending_inventory_collection.is_some() {
-            return false;
-        }
-        self.inventory_collections.fetch_add(1, Ordering::SeqCst);
-        let collected = self
-            .inventory
-            .lock()
-            .map(|inv| sections.iter().filter_map(|s| inv.get(s).cloned()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        self.pending_inventory_collection = Some(collected);
-        true
+    fn start_inventory_collection(&mut self, sections: &[InventorySection], clock: InventoryClock) -> bool {
+        let source = self.clock.clone();
+        self.start_inventory_with_clocks(sections, clock, source.as_ref(), source.as_ref())
     }
 
-    fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>> {
+    fn poll_inventory_collection(&mut self) -> Option<Vec<InventoryReading>> {
+        #[cfg(test)]
+        if self.hold_inventory.load(Ordering::SeqCst) {
+            return None;
+        }
+        #[cfg(test)]
+        if let Some((section, clock)) = self.delayed_probe.take()
+            && let Some(data) = self.inventory_section(section)
+        {
+            self.pending_inventory_collection
+                .as_mut()?
+                .push(InventoryReading { data, time: clock.finish(self.clock.as_ref(), self.clock.as_ref()) });
+        }
         self.pending_inventory_collection.take()
     }
 

@@ -30,7 +30,9 @@ use ownrmm_proto::install::{INSTALL_FEATURE, InstallAnswer, install_negotiated};
 use ownrmm_proto::intent::{
     Asked, Refusal, SIGNED_MODE_FEATURE, TakenBack, TrustAck, TrustRefusal, WithdrawnRule, signed_mode_negotiated,
 };
-use ownrmm_proto::inventory::{INVENTORY_FEATURE, inventory_negotiated};
+use ownrmm_proto::inventory::{
+    DAILY_SERVICES_FEATURE, INVENTORY_FEATURE, daily_services_negotiated, inventory_negotiated,
+};
 use ownrmm_proto::job::{
     AckReason, AgentJobState, FullOffer, JobAck, JobOffer, JobOutput, SIGNED_JOB_FEATURE, START_GRANT_FEATURE,
     StartGrant, StartRefusal, signed_job_negotiated, start_grant_negotiated,
@@ -905,6 +907,7 @@ impl AgentLoopConfig {
             features: vec![
                 START_GRANT_FEATURE.to_owned(),
                 INVENTORY_FEATURE.to_owned(),
+                DAILY_SERVICES_FEATURE.to_owned(),
                 POLICY_REPORT_FEATURE.to_owned(),
                 EVENT_LOG_FEATURE.to_owned(),
                 UNINSTALL_FEATURE.to_owned(),
@@ -1075,6 +1078,9 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
         // `PR-209`: only an agent that can replace itself, and that trusts a key to say with what.
         let announces = !config.release_keys.is_empty() && driver.can_update();
+        if !config.features.iter().any(|f| f == INVENTORY_FEATURE) {
+            config.features.retain(|f| f != DAILY_SERVICES_FEATURE);
+        }
         config.features.retain(|feature| feature != UPDATE_FEATURE);
         if announces {
             config.features.push(UPDATE_FEATURE.to_owned());
@@ -1516,7 +1522,6 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             full_refresh,
             mono_now,
             self.config.inventory_collect_interval_ms,
-            self.config.inventory_full_refresh_interval_ms,
         )
     }
 
@@ -1524,7 +1529,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     /// without starting a new collection (`P1.6f`). Returns `true` if collection is still running.
     pub fn poll_inventory_now(&mut self, driver: &mut dyn AgentDriver) -> bool {
         let mono_now = driver.mono_clock().now_ms();
-        self.inventory_engine.poll_now(driver, &mut self.store, &self.time_estimator, mono_now)
+        self.inventory_engine.poll_now(driver, &mut self.store, mono_now)
     }
 
     /// Returns `true` if a non-blocking OS inventory collection pass is currently in flight.
@@ -1790,7 +1795,6 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             &self.time_estimator,
             mono_now,
             self.config.inventory_collect_interval_ms,
-            self.config.inventory_full_refresh_interval_ms,
             inventory_enabled,
         );
     }
@@ -1856,13 +1860,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
             if matches!(self.store.identity(), IdentityState::Enrolled { revoked: false, .. })
                 && self.config.features.iter().any(|f| f == INVENTORY_FEATURE)
-                && let Some(inv_wake) = self.inventory_engine.next_wake_mono_ms(
-                    now,
-                    &self.store,
-                    false,
-                    self.config.inventory_ack_timeout_ms,
-                )
             {
+                let inv_wake = self.inventory_engine.next_offline_wake(now);
                 let until_inv = inv_wake.saturating_sub(now).max(1);
                 slice = slice.min(until_inv);
             }
@@ -2410,7 +2409,11 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 full_refresh_interval_ms: self.config.inventory_full_refresh_interval_ms,
                 ack_timeout_ms: self.config.inventory_ack_timeout_ms,
             };
-            if let Err(err) = self.inventory_engine.on_session_started(&mut inv_ctx, auth_mono_ms) {
+            if let Err(err) = self.inventory_engine.on_session_started(
+                &mut inv_ctx,
+                auth_mono_ms,
+                daily_services_negotiated(&self.config.features, &opened.welcome.features),
+            ) {
                 return SessionOutcome::Ended(err.to_connection_ending());
             }
         }
@@ -3202,7 +3205,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
             ServerFrame::HeartbeatAck(ack) => {
                 match self.time_estimator.on_heartbeat_ack(ack.server_time_ms, frame_mono_ms) {
-                    HeartbeatTimeOutcome::Advanced { .. } | HeartbeatTimeOutcome::HeldNonDecreasing { .. } => None,
+                    HeartbeatTimeOutcome::Advanced { .. } | HeartbeatTimeOutcome::HeldNonDecreasing { .. } => {
+                        self.inventory_engine.on_heartbeat(self.time_estimator);
+                        None
+                    }
                     HeartbeatTimeOutcome::BackwardJump { delta_ms, .. } => {
                         driver.log().record(LogEvent::ClockBackwardJump { delta_ms });
                         let _ = session.send_close(close::GOING_AWAY, "going away", driver.rng());

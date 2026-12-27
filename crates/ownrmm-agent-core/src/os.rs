@@ -12,6 +12,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use ownrmm_proto::channel::{Capability, Disk, OsInfo, PolicyRefusal, Timezone, UpdateStatus};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
@@ -28,7 +29,7 @@ use ownrmm_proto::uninstall::{
 
 use ownrmm_proto::update::Phase;
 
-use crate::clock::{MonotonicClock, RandomSource, WallClock};
+use crate::clock::{MonotonicClock, RandomSource, ServerTimeEstimator, WallClock};
 use crate::defender::{DefenderObservationSnapshot, RawDefenderPreferences, RawDefenderStatus};
 use crate::notice::NoticeBackend;
 use crate::patch::PatchBackend;
@@ -41,6 +42,52 @@ use crate::uninstall::{LocalUninstallAction, LocalUninstallRequest, UninstallRep
 use crate::update::{NewRecordOutcome, NewRecordRequest, UpdateBackend};
 use ownrmm_policy::ObservedAsrRuleMode;
 use ownrmm_proto::policy::{AsrRuleMode, CloudBlockLevel, ExclusionKind, ProtectionMode, SampleSubmission, Toggle};
+
+/// One collection's PR-53 anchor. Only the originating session can refresh it.
+#[derive(Debug, Clone)]
+pub struct InventoryClock(Arc<Mutex<ServerTimeEstimator>>);
+
+impl InventoryClock {
+    pub(crate) fn new(anchor: ServerTimeEstimator) -> Self {
+        Self(Arc::new(Mutex::new(anchor)))
+    }
+
+    pub(crate) fn update(&self, anchor: ServerTimeEstimator) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = anchor;
+        }
+    }
+
+    /// Capture both clocks at the end of the probe (IN-10), before the next probe or channel wait.
+    pub fn finish(&self, mono: &dyn MonotonicClock, wall: &dyn WallClock) -> InventoryTime {
+        let server_ms = self.0.lock().ok().and_then(|anchor| anchor.estimate_ms(mono.now_ms()));
+        InventoryTime { server_ms, wall_ms: wall.unix_ms() }
+    }
+}
+
+/// Completion time of a single inventory probe, including the joint hardware and OS probe.
+#[derive(Clone, Copy, Debug)]
+pub struct InventoryTime {
+    pub(crate) server_ms: Option<u64>,
+    pub(crate) wall_ms: u64,
+}
+
+/// An inventory section with its own source time. The agent decides which clock is usable.
+pub struct InventoryReading {
+    /// Result from the requested probe.
+    pub data: InventorySectionData,
+    /// Time when the probe finished.
+    pub time: InventoryTime,
+}
+
+impl fmt::Debug for InventoryReading {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InventoryReading")
+            .field("section", &self.data.section())
+            .field("time", &self.time)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Typed error returned by [`Storage`] and [`KeyCustody`] operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1084,12 +1131,12 @@ pub trait AgentDriver: fmt::Debug {
     ///
     /// Returns `true` if collection started (or completed synchronously, as in [`crate::sim::SimulatedDriver`]),
     /// or `false` if a previous collection is still running.
-    fn start_inventory_collection(&mut self, sections: &[InventorySection]) -> bool;
+    fn start_inventory_collection(&mut self, sections: &[InventorySection], clock: InventoryClock) -> bool;
 
     /// Non-blocking poll for the result of a collection started by [`Self::start_inventory_collection`].
     ///
     /// Returns `Some(sections)` once collection finishes, or `None` while still in progress.
-    fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>>;
+    fn poll_inventory_collection(&mut self) -> Option<Vec<InventoryReading>>;
 
     /// Performs a read-only Microsoft Defender observation (`P2.2b`, `DF-1` to `DF-63`).
     ///

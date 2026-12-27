@@ -24,15 +24,15 @@ use ownrmm_proto::channel::AgentFrame;
 use ownrmm_proto::encoding::{Bytes, Sha256Hex, b64_decode, b64_encode};
 use ownrmm_proto::inventory::{
     INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_CHUNK_BYTES, INVENTORY_MAX_CHUNKS, INVENTORY_MAX_SECTION_BYTES,
-    InventoryAck, InventoryAckStatus, InventoryChunk, InventoryRejectReason, InventorySection, InventorySectionData,
-    InventoryTimeSource, section_hash,
+    InventoryAck, InventoryAckStatus, InventoryChunk, InventoryDailyServices, InventoryRejectReason, InventorySection,
+    InventorySectionData, InventoryTimeSource, section_hash,
 };
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::EffectiveLimits;
 
 use crate::agent::ChannelSession;
 use crate::clock::{RandomSource, ServerTimeEstimator};
-use crate::os::{AgentDriver, LogEvent, Storage, StorageError};
+use crate::os::{AgentDriver, InventoryClock, LogEvent, Storage, StorageError};
 use crate::store::{
     AgentStore, AtomicWriteStage, StoreError, can_read, cleanup_stale_temps, open_record, seal_record, write_atomic,
     write_atomic_staged,
@@ -140,12 +140,47 @@ pub enum RecordOutcome {
     },
 }
 
+/// IN-9. Absence means a read is still owed. A pending receipt belongs to the current
+/// snapshot only. A receipt survives later routine changes until the whole pass finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Progress {
+    Pending,
+    Received,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Refresh {
+    progress: BTreeMap<InventorySection, Progress>,
+    cycle_ms: Option<u64>,
+}
+
+impl Refresh {
+    fn forget_pending(&mut self, section: InventorySection) {
+        if self.progress.get(&section) == Some(&Progress::Pending) {
+            self.progress.remove(&section);
+        }
+    }
+
+    fn complete(&self) -> bool {
+        InventorySection::ALL.iter().all(|s| self.progress.get(s) == Some(&Progress::Received))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CollectionKind {
+    Routine,
+    Force,
+    Scheduled,
+    Repair,
+}
+
 /// Durable inventory tracking store embedded inside [`AgentStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InventoryStore {
     sections: BTreeMap<InventorySection, SectionSyncState>,
     needs_initial_full_send: bool,
     last_full_refresh_server_ms: Option<u64>,
+    refresh: Option<Refresh>,
 }
 
 impl Default for InventoryStore {
@@ -158,7 +193,12 @@ impl InventoryStore {
     /// Creates an empty store awaiting initial post-enrollment full delivery of all 7 sections.
     #[must_use]
     pub const fn empty() -> Self {
-        Self { sections: BTreeMap::new(), needs_initial_full_send: true, last_full_refresh_server_ms: None }
+        Self {
+            sections: BTreeMap::new(),
+            needs_initial_full_send: true,
+            last_full_refresh_server_ms: None,
+            refresh: None,
+        }
     }
 
     /// Loads `inventory.cache` from `storage`, cleaning up any stale temporary files in `inventory/`.
@@ -234,6 +274,7 @@ impl InventoryStore {
         self.sections.clear();
         self.needs_initial_full_send = true;
         self.last_full_refresh_server_ms = None;
+        self.refresh = None;
         let _ = storage.remove_file(INVENTORY_STATE_PATH);
         let _ = storage.remove_dir(INVENTORY_DIR);
     }
@@ -260,6 +301,20 @@ impl InventoryStore {
         force_full_refresh: bool,
         rng: &dyn RandomSource,
     ) -> Result<RecordOutcome, StoreError> {
+        let kind = if force_full_refresh { CollectionKind::Force } else { CollectionKind::Routine };
+        self.record(storage, section_data, collected_at_ms, time_source, kind, rng)
+    }
+
+    fn record(
+        &mut self,
+        storage: &dyn Storage,
+        section_data: &InventorySectionData,
+        collected_at_ms: u64,
+        time_source: InventoryTimeSource,
+        kind: CollectionKind,
+        rng: &dyn RandomSource,
+    ) -> Result<RecordOutcome, StoreError> {
+        let force_full_refresh = matches!(kind, CollectionKind::Force | CollectionKind::Scheduled);
         const MAX_JSON_U64: u64 = MAX_INT as u64;
         let mut normalized = section_data.clone();
         normalized.canonicalize();
@@ -339,11 +394,36 @@ impl InventoryStore {
         write_atomic(storage, &snap_path, &snap_record, rng)?;
 
         // 2. Atomically update `inventory.cache`.
+        let mut refresh = self.refresh.clone();
+        if kind == CollectionKind::Scheduled {
+            let pass = refresh.get_or_insert_default();
+            if section == InventorySection::Services
+                && let Some(last) = self.last_full_refresh_server_ms
+            {
+                if time_source == InventoryTimeSource::ServerEstimate
+                    && collected_at_ms > last
+                    && pass.cycle_ms.is_none_or(|start| start <= collected_at_ms)
+                {
+                    pass.cycle_ms.get_or_insert(collected_at_ms);
+                    pass.progress.insert(section, Progress::Pending);
+                } else {
+                    pass.forget_pending(section);
+                }
+            } else {
+                pass.progress.insert(section, Progress::Pending);
+            }
+        } else if let Some(pass) = &mut refresh {
+            pass.forget_pending(section);
+        }
         let mut next_sections = self.sections.clone();
         let assigned_gen = next_entry.generation;
         next_sections.insert(section, next_entry);
-        let encoded_state =
-            encode_inventory_state(&next_sections, self.needs_initial_full_send, self.last_full_refresh_server_ms)?;
+        let encoded_state = encode_inventory_state(
+            &next_sections,
+            self.needs_initial_full_send,
+            self.last_full_refresh_server_ms,
+            refresh.as_ref(),
+        )?;
         if let Err((stage, err)) = write_atomic_staged(storage, INVENTORY_STATE_PATH, &encoded_state, rng) {
             if stage == AtomicWriteStage::PreReplace && !self.sections.contains_key(&section) {
                 let _ = storage.remove_file(&snap_path);
@@ -352,6 +432,7 @@ impl InventoryStore {
         }
 
         self.sections = next_sections;
+        self.refresh = refresh;
         Ok(RecordOutcome::Queued { generation: assigned_gen, changed })
     }
 
@@ -393,34 +474,50 @@ impl InventoryStore {
             return Ok(false);
         }
 
-        let existing_was_forced = existing.force_send;
-        let mut next_sections = self.sections.clone();
-        if let Some(entry) = next_sections.get_mut(&ack.section) {
+        let mut next = self.clone();
+        if let Some(entry) = next.sections.get_mut(&ack.section) {
             entry.acked_generation = Some(ack.generation);
             entry.acked_sha256 = Some(ack.section_sha256);
             entry.force_send = false;
             entry.has_snapshot_file = false;
         }
-
-        let all_seven_synced =
-            InventorySection::ALL.iter().all(|sec| next_sections.get(sec).is_some_and(|s| !s.needs_delivery()));
-        let next_needs_initial = if all_seven_synced { false } else { self.needs_initial_full_send };
-        let next_last_refresh =
-            if all_seven_synced && (existing_was_forced || self.needs_initial_full_send || completing_full_refresh) {
-                server_now_ms.or(self.last_full_refresh_server_ms)
-            } else {
-                self.last_full_refresh_server_ms
-            };
-
-        let encoded = encode_inventory_state(&next_sections, next_needs_initial, next_last_refresh)?;
-        write_atomic(storage, INVENTORY_STATE_PATH, &encoded, rng)?;
-
-        self.sections = next_sections;
-        self.needs_initial_full_send = next_needs_initial;
-        self.last_full_refresh_server_ms = next_last_refresh;
-
+        if let Some(pass) = &mut next.refresh
+            && let Some(progress) = pass.progress.get_mut(&ack.section)
+        {
+            *progress = Progress::Received;
+        }
+        if completing_full_refresh {
+            next.finish_if_ready(server_now_ms);
+        }
+        next.save(storage, rng)?;
+        *self = next;
         let _ = storage.remove_file(&inventory_snapshot_path(ack.section));
         Ok(true)
+    }
+
+    fn save(&self, storage: &dyn Storage, rng: &dyn RandomSource) -> Result<(), StoreError> {
+        let encoded = encode_inventory_state(
+            &self.sections,
+            self.needs_initial_full_send,
+            self.last_full_refresh_server_ms,
+            self.refresh.as_ref(),
+        )?;
+        write_atomic(storage, INVENTORY_STATE_PATH, &encoded, rng)
+    }
+
+    fn finish_if_ready(&mut self, now: Option<u64>) -> bool {
+        if let Some(now) = now
+            && let Some(pass) = &self.refresh
+            && pass.complete()
+            && pass.cycle_ms.is_none_or(|cycle| cycle <= now)
+            && self.last_full_refresh_server_ms.is_none_or(|last| last < now)
+        {
+            self.needs_initial_full_send = false;
+            self.last_full_refresh_server_ms = Some(now);
+            self.refresh = None;
+            return true;
+        }
+        false
     }
 
     /// Advances a section's local generation to `accepted_generation + 1` after a `stale` server reply
@@ -463,8 +560,12 @@ impl InventoryStore {
             entry.generation = next_gen;
             entry.has_snapshot_file = has_snapshot_file;
         }
-        let encoded =
-            encode_inventory_state(&next_sections, self.needs_initial_full_send, self.last_full_refresh_server_ms)?;
+        let encoded = encode_inventory_state(
+            &next_sections,
+            self.needs_initial_full_send,
+            self.last_full_refresh_server_ms,
+            self.refresh.as_ref(),
+        )?;
         write_atomic(storage, INVENTORY_STATE_PATH, &encoded, rng)?;
 
         self.sections = next_sections;
@@ -484,9 +585,12 @@ impl InventoryStore {
         if let Some(entry) = next_sections.get_mut(&section) {
             entry.has_snapshot_file = false;
         }
-        if let Ok(encoded) =
-            encode_inventory_state(&next_sections, self.needs_initial_full_send, self.last_full_refresh_server_ms)
-            && write_atomic(storage, INVENTORY_STATE_PATH, &encoded, rng).is_ok()
+        if let Ok(encoded) = encode_inventory_state(
+            &next_sections,
+            self.needs_initial_full_send,
+            self.last_full_refresh_server_ms,
+            self.refresh.as_ref(),
+        ) && write_atomic(storage, INVENTORY_STATE_PATH, &encoded, rng).is_ok()
         {
             self.sections = next_sections;
         }
@@ -515,6 +619,7 @@ fn encode_inventory_state(
     sections: &BTreeMap<InventorySection, SectionSyncState>,
     needs_initial_full_send: bool,
     last_full_refresh_server_ms: Option<u64>,
+    refresh: Option<&Refresh>,
 ) -> Result<Vec<u8>, StoreError> {
     let mut sec_map = BTreeMap::new();
     for (&section, st) in sections {
@@ -541,6 +646,17 @@ fn encode_inventory_state(
         root.insert("last_full_refresh_server_ms".to_owned(), u64_to_json_int(ts)?);
     }
     root.insert("sections".to_owned(), Value::Object(sec_map));
+    if let Some(pass) = refresh {
+        let progress = pass
+            .progress
+            .iter()
+            .map(|(section, state)| (section.as_str().to_owned(), Value::Bool(*state == Progress::Received)))
+            .collect();
+        root.insert("refresh_receipts".to_owned(), Value::Object(progress));
+        if let Some(cycle) = pass.cycle_ms {
+            root.insert("cycle_ms".to_owned(), u64_to_json_int(cycle)?);
+        }
+    }
 
     let payload = json::to_canonical(&Value::Object(root));
     seal_record(KIND_INVENTORY_STATE, &payload, MAX_INVENTORY_STATE_RECORD_BYTES)
@@ -633,7 +749,47 @@ fn decode_inventory_state(raw: &[u8]) -> Result<InventoryStore, StoreError> {
         );
     }
 
-    Ok(InventoryStore { sections, needs_initial_full_send: *needs_initial_full_send, last_full_refresh_server_ms })
+    // Older records carry no pass evidence. Their previous completion, if present,
+    // still sets the next deadline. Never infer a daily receipt from force_send.
+    let refresh = match root.get("refresh_receipts") {
+        None if !root.contains_key("cycle_ms") => None,
+        Some(Value::Object(receipts)) if receipts.len() <= InventorySection::ALL.len() => {
+            let mut pass = Refresh::default();
+            for (name, received) in receipts {
+                let section = InventorySection::parse(name).ok_or(StoreError::Corrupt)?;
+                let entry = sections.get(&section).ok_or(StoreError::Corrupt)?;
+                let progress = match received {
+                    Value::Bool(true) if entry.acked_generation.is_some() => Progress::Received,
+                    Value::Bool(false) if entry.needs_delivery() => Progress::Pending,
+                    _ => return Err(StoreError::Corrupt),
+                };
+                pass.progress.insert(section, progress);
+            }
+            if let Some(value) = root.get("cycle_ms") {
+                let cycle = json_int_to_u64(Some(value))?;
+                if last_full_refresh_server_ms.is_none_or(|last| last >= cycle)
+                    || !sections.contains_key(&InventorySection::Services)
+                {
+                    return Err(StoreError::Corrupt);
+                }
+                pass.cycle_ms = Some(cycle);
+            }
+            if last_full_refresh_server_ms.is_some()
+                && pass.progress.contains_key(&InventorySection::Services)
+                && pass.cycle_ms.is_none()
+            {
+                return Err(StoreError::Corrupt);
+            }
+            Some(pass)
+        }
+        _ => return Err(StoreError::Corrupt),
+    };
+    Ok(InventoryStore {
+        sections,
+        needs_initial_full_send: *needs_initial_full_send,
+        last_full_refresh_server_ms,
+        refresh,
+    })
 }
 
 fn encode_snapshot(
@@ -712,6 +868,7 @@ struct InFlightSection {
     time_source: InventoryTimeSource,
     total_bytes: u32,
     chunk_count: u16,
+    daily_cycle: Option<u64>,
     chunks: Vec<Vec<u8>>,
     started_mono_ms: u64,
     last_send_mono_ms: u64,
@@ -736,6 +893,30 @@ impl fmt::Debug for InFlightSection {
     }
 }
 
+impl InFlightSection {
+    fn current(&self, store: &InventoryStore) -> bool {
+        store.section(self.section).is_some_and(|s| {
+            s.needs_delivery()
+                && s.generation == self.generation
+                && s.section_sha256 == self.section_sha256
+                && s.collected_at_ms == self.collected_at_ms
+                && s.time_source == self.time_source
+                && s.total_bytes == self.total_bytes
+        })
+    }
+}
+
+#[derive(Debug)]
+struct Collection {
+    clock: InventoryClock,
+    kind: CollectionKind,
+    requested: BTreeSet<InventorySection>,
+    live: bool,
+    discard: bool,
+}
+
+const READ_RETRY_MS: u64 = 5_000;
+
 /// Live session context passed into [`InventoryDeliveryEngine`] during an authenticated channel session.
 pub(crate) struct InventorySessionCtx<'a> {
     pub driver: &'a mut dyn AgentDriver,
@@ -756,10 +937,10 @@ pub(crate) struct InventorySessionCtx<'a> {
 pub(crate) struct InventoryDeliveryEngine {
     next_collect_mono_ms: u64,
     next_full_refresh_mono_ms: u64,
-    collecting: bool,
-    collecting_is_full_refresh: bool,
-    pending_refresh_after_collect: bool,
-    full_refresh_in_progress: bool,
+    collection: Option<Collection>,
+    read_retry_ms: u64,
+    daily_negotiated: bool,
+    daily_cycle: Option<u64>,
     recollect_sections: BTreeSet<InventorySection>,
     in_flight: Option<InFlightSection>,
     retry_after_mono_ms: BTreeMap<InventorySection, u64>,
@@ -772,10 +953,10 @@ impl InventoryDeliveryEngine {
         Self {
             next_collect_mono_ms: mono_now_ms.saturating_add(collect_interval_ms.max(1)),
             next_full_refresh_mono_ms: mono_now_ms.saturating_add(full_refresh_interval_ms.max(1)),
-            collecting: false,
-            collecting_is_full_refresh: false,
-            pending_refresh_after_collect: false,
-            full_refresh_in_progress: false,
+            collection: None,
+            read_retry_ms: 0,
+            daily_negotiated: false,
+            daily_cycle: None,
             recollect_sections: BTreeSet::new(),
             in_flight: None,
             retry_after_mono_ms: BTreeMap::new(),
@@ -784,103 +965,72 @@ impl InventoryDeliveryEngine {
     }
 
     pub fn reset(&mut self, mono_now_ms: u64, collect_interval_ms: u64, full_refresh_interval_ms: u64) {
-        self.next_collect_mono_ms = mono_now_ms.saturating_add(collect_interval_ms.max(1));
-        self.next_full_refresh_mono_ms = mono_now_ms.saturating_add(full_refresh_interval_ms.max(1));
-        self.collecting = false;
-        self.collecting_is_full_refresh = false;
-        self.pending_refresh_after_collect = false;
-        self.full_refresh_in_progress = false;
-        self.recollect_sections.clear();
-        self.in_flight = None;
-        self.retry_after_mono_ms.clear();
-        self.chunk_send_times.clear();
+        // Drain a worker from the previous identity without publishing its results.
+        let mut old = self.collection.take();
+        if let Some(worker) = &mut old {
+            worker.discard = true;
+            worker.live = false;
+        }
+        *self = Self::new(mono_now_ms, collect_interval_ms, full_refresh_interval_ms);
+        self.collection = old;
     }
 
     #[must_use]
     pub const fn is_collecting(&self) -> bool {
-        self.collecting
+        self.collection.is_some()
+    }
+
+    pub fn on_heartbeat(&self, anchor: ServerTimeEstimator) {
+        if let Some(worker) = &self.collection
+            && worker.live
+        {
+            worker.clock.update(anchor);
+        }
     }
 
     pub fn on_session_ended(&mut self) {
         self.in_flight = None;
         self.chunk_send_times.clear();
+        self.daily_cycle = None;
+        self.daily_negotiated = false;
+        if let Some(worker) = &mut self.collection {
+            worker.live = false;
+        }
     }
 
     pub fn on_session_started(
         &mut self,
         ctx: &mut InventorySessionCtx<'_>,
         mono_now_ms: u64,
+        daily_negotiated: bool,
     ) -> Result<(), TransportError> {
-        self.in_flight = None;
-        self.chunk_send_times.clear();
+        self.on_session_ended();
         self.retry_after_mono_ms.clear();
-
-        if !ctx.has_inventory {
-            return Ok(());
-        }
-
-        // Trigger immediate full collection on first post-enrollment session (for any sections not yet
-        // collected) OR if >= 24h elapsed across a restart according to the PR-53 server-time estimate
-        // (`P1.6f`, `IN-9`). If all 7 sections from an interrupted initial pass are already recorded locally
-        // with pending snapshots, finish delivering those remaining pending section(s) rather than
-        // redundantly re-collecting and force-sending sections that were already acknowledged.
-        let server_now_ms = ctx.time_estimator.estimate_ms(mono_now_ms);
-        let due_by_server_time = match (ctx.store.inventory().last_full_refresh_server_ms(), server_now_ms) {
-            (Some(last_ms), Some(now_ms)) => now_ms.saturating_sub(last_ms) >= ctx.full_refresh_interval_ms.max(1),
-            _ => false,
-        };
-        if due_by_server_time {
-            self.start_collection_inner(
-                ctx.driver,
-                ctx.store,
-                ctx.time_estimator,
-                &InventorySection::ALL,
-                true,
-                mono_now_ms,
-                ctx.collect_interval_ms,
-                ctx.full_refresh_interval_ms,
-            );
-        } else if ctx.store.inventory().needs_initial_full_send() {
-            let missing: Vec<InventorySection> = InventorySection::ALL
-                .iter()
-                .copied()
-                .filter(|sec| ctx.store.inventory().section(*sec).is_none())
-                .collect();
-            if !missing.is_empty() {
-                self.start_collection_inner(
-                    ctx.driver,
-                    ctx.store,
-                    ctx.time_estimator,
-                    &missing,
-                    true,
-                    mono_now_ms,
-                    ctx.collect_interval_ms,
-                    ctx.full_refresh_interval_ms,
-                );
-            } else if ctx.store.inventory().pending_count() == 0 {
-                // Defensive recovery: all 7 sections exist and claim to be synced, yet `needs_initial_full_send`
-                // stayed true. Run a full refresh so the flag and refresh timestamp clear cleanly.
-                self.start_collection_inner(
-                    ctx.driver,
-                    ctx.store,
-                    ctx.time_estimator,
-                    &InventorySection::ALL,
-                    true,
-                    mono_now_ms,
-                    ctx.collect_interval_ms,
-                    ctx.full_refresh_interval_ms,
-                );
-            } else {
-                // Reap any offline collection that finished before reconnect and let `drive_delivery` finish
-                // sending the remaining unacknowledged section(s).
-                self.poll_collection_inner(ctx.driver, ctx.store, ctx.time_estimator, mono_now_ms);
+        self.daily_negotiated = daily_negotiated;
+        self.read_retry_ms = 0;
+        if ctx.has_inventory {
+            let inventory = ctx.store.inventory_mut();
+            // An unsent or unacknowledged service snapshot has lost its live privilege.
+            // Keep it deliverable, but require a fresh scheduled read on this connection.
+            if daily_negotiated
+                && inventory.last_full_refresh_server_ms.is_some()
+                && let Some(pass) = &mut inventory.refresh
+            {
+                pass.forget_pending(InventorySection::Services);
             }
-        } else {
-            // Reap any offline collection that finished before reconnect.
-            self.poll_collection_inner(ctx.driver, ctx.store, ctx.time_estimator, mono_now_ms);
+            let elapsed = inventory
+                .last_full_refresh_server_ms
+                .zip(ctx.time_estimator.estimate_ms(mono_now_ms))
+                .map_or(0, |(last, now)| now.saturating_sub(last));
+            let remaining = ctx.full_refresh_interval_ms.max(1).saturating_sub(elapsed);
+            self.next_full_refresh_mono_ms =
+                if inventory.last_full_refresh_server_ms.is_none() || inventory.refresh.is_some() {
+                    mono_now_ms
+                } else {
+                    self.next_full_refresh_mono_ms.min(mono_now_ms.saturating_add(remaining))
+                };
         }
-
-        self.drive_delivery(ctx, mono_now_ms)
+        self.on_session_tick(ctx, mono_now_ms)
     }
 
     pub fn on_session_tick(
@@ -888,23 +1038,14 @@ impl InventoryDeliveryEngine {
         ctx: &mut InventorySessionCtx<'_>,
         mono_now_ms: u64,
     ) -> Result<(), TransportError> {
-        self.poll_collection_inner(ctx.driver, ctx.store, ctx.time_estimator, mono_now_ms);
-
+        self.poll_collection_inner(ctx.driver, ctx.store, mono_now_ms);
         if ctx.has_inventory {
-            self.maybe_start_scheduled_collection(
-                ctx.driver,
-                ctx.store,
-                ctx.time_estimator,
-                mono_now_ms,
-                ctx.collect_interval_ms,
-                ctx.full_refresh_interval_ms,
-            );
+            self.maybe_start_scheduled_collection(ctx, mono_now_ms);
             self.drive_delivery(ctx, mono_now_ms)?;
         }
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments, reason = "keeps offline collection inputs explicit without bundling")]
     pub fn on_offline_tick(
         &mut self,
         driver: &mut dyn AgentDriver,
@@ -912,35 +1053,23 @@ impl InventoryDeliveryEngine {
         time_estimator: &ServerTimeEstimator,
         mono_now_ms: u64,
         collect_interval_ms: u64,
-        full_refresh_interval_ms: u64,
         inventory_enabled: bool,
     ) {
         if !inventory_enabled {
             return;
         }
-        self.poll_collection_inner(driver, store, time_estimator, mono_now_ms);
-        self.maybe_start_scheduled_collection(
-            driver,
-            store,
-            time_estimator,
-            mono_now_ms,
-            collect_interval_ms,
-            full_refresh_interval_ms,
-        );
+        self.poll_collection_inner(driver, store, mono_now_ms);
+        // Offline reads coalesce changes but never stand in for a live refresh.
+        if !self.is_collecting() && mono_now_ms >= self.next_collect_mono_ms {
+            self.collect_now(driver, store, time_estimator, false, mono_now_ms, collect_interval_ms);
+        }
     }
 
-    pub fn poll_now(
-        &mut self,
-        driver: &mut dyn AgentDriver,
-        store: &mut AgentStore,
-        time_estimator: &ServerTimeEstimator,
-        mono_now_ms: u64,
-    ) -> bool {
-        self.poll_collection_inner(driver, store, time_estimator, mono_now_ms);
-        self.collecting
+    pub fn poll_now(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore, mono_now_ms: u64) -> bool {
+        self.poll_collection_inner(driver, store, mono_now_ms);
+        self.is_collecting()
     }
 
-    #[expect(clippy::too_many_arguments, reason = "explicit collection trigger for agent loop and tests")]
     pub fn collect_now(
         &mut self,
         driver: &mut dyn AgentDriver,
@@ -949,19 +1078,16 @@ impl InventoryDeliveryEngine {
         full_refresh: bool,
         mono_now_ms: u64,
         collect_interval_ms: u64,
-        full_refresh_interval_ms: u64,
     ) -> bool {
-        self.poll_collection_inner(driver, store, time_estimator, mono_now_ms);
-        self.start_collection_inner(
-            driver,
-            store,
-            time_estimator,
-            &InventorySection::ALL,
-            full_refresh,
-            mono_now_ms,
-            collect_interval_ms,
-            full_refresh_interval_ms,
-        )
+        if self.poll_now(driver, store, mono_now_ms) {
+            return false;
+        }
+        let kind = if full_refresh { CollectionKind::Force } else { CollectionKind::Routine };
+        let started = self.start_collection(driver, *time_estimator, &InventorySection::ALL, kind, false);
+        self.next_collect_mono_ms =
+            mono_now_ms.saturating_add(if started { collect_interval_ms.max(1) } else { READ_RETRY_MS });
+        self.poll_collection_inner(driver, store, mono_now_ms);
+        started
     }
 
     pub fn on_inventory_ack(
@@ -971,27 +1097,33 @@ impl InventoryDeliveryEngine {
         re: Option<u64>,
         mono_now_ms: u64,
     ) -> Result<(), TransportError> {
-        if !ctx.has_inventory {
+        // PR-164. A generation and digest can be reused. A sequence cannot be
+        // reused on this connection, even for a byte-identical replacement.
+        let Some(active) = self.in_flight.as_mut() else {
+            return Ok(());
+        };
+        if !ctx.has_inventory
+            || re.is_none()
+            || active.awaiting_seq != re
+            || active.awaiting_chunk.is_none()
+            || active.section != ack.section
+            || active.generation != ack.generation
+            || active.section_sha256 != ack.section_sha256
+            || !active.current(ctx.store.inventory())
+        {
             return Ok(());
         }
 
         match ack.status {
             InventoryAckStatus::ChunkReceived => {
-                if let Some(active) = self.in_flight.as_mut()
-                    && active.section == ack.section
-                    && active.generation == ack.generation
-                    && active.section_sha256 == ack.section_sha256
-                {
-                    if re.is_none() || active.awaiting_seq == re {
-                        active.awaiting_chunk = None;
-                        active.awaiting_seq = None;
-                    }
-                    active.next_missing = ack.missing_chunks;
-                }
+                active.awaiting_chunk = None;
+                active.awaiting_seq = None;
+                active.next_missing = ack.missing_chunks;
             }
             InventoryAckStatus::Accepted | InventoryAckStatus::Unchanged => {
                 let server_now_ms = ctx.time_estimator.estimate_ms(mono_now_ms);
-                let completing_refresh = self.full_refresh_in_progress;
+                let completing_refresh = !self.is_collecting();
+                let previous = ctx.store.inventory().last_full_refresh_server_ms;
                 match ctx.store.inventory_mut().mark_acknowledged(
                     ctx.driver.storage(),
                     &ack,
@@ -1000,17 +1132,11 @@ impl InventoryDeliveryEngine {
                     ctx.driver.rng(),
                 ) {
                     Ok(true) => {
-                        if let Some(active) = &self.in_flight
-                            && active.section == ack.section
-                            && active.generation == ack.generation
-                        {
-                            // For a multi-chunk daily refresh that receives `unchanged` on chunk 0, clearing
-                            // `in_flight` immediately stops sending chunks `1..N` (`IN-9`).
-                            self.in_flight = None;
-                        }
+                        self.retire(ack.section);
                         self.retry_after_mono_ms.remove(&ack.section);
-                        if ctx.store.inventory().pending_count() == 0 {
-                            self.full_refresh_in_progress = false;
+                        if previous != ctx.store.inventory().last_full_refresh_server_ms {
+                            self.next_full_refresh_mono_ms =
+                                mono_now_ms.saturating_add(ctx.full_refresh_interval_ms.max(1));
                         }
                         ctx.driver.log().record(LogEvent::InventoryDelivered {
                             section: ack.section,
@@ -1036,9 +1162,7 @@ impl InventoryDeliveryEngine {
                         ctx.driver.rng(),
                     ) {
                         Ok(Some(_new_gen)) => {
-                            if self.in_flight.as_ref().is_some_and(|a| a.section == ack.section) {
-                                self.in_flight = None;
-                            }
+                            self.retire(ack.section);
                             if ctx.store.inventory().section(ack.section).is_some_and(|s| !s.has_snapshot_file) {
                                 self.recollect_sections.insert(ack.section);
                             }
@@ -1048,6 +1172,7 @@ impl InventoryDeliveryEngine {
                         }
                         Err(StoreError::Storage(se)) => {
                             ctx.driver.log().record(LogEvent::StoreFailure { area: "inventory", error: se });
+                            self.in_flight = None;
                             self.retry_after_mono_ms
                                 .insert(ack.section, mono_now_ms.saturating_add(PAYLOAD_REJECTED_BACKOFF_MS));
                         }
@@ -1094,6 +1219,7 @@ impl InventoryDeliveryEngine {
                             | InventoryRejectReason::InvalidPayload,
                         )
                         | None => {
+                            self.retire(ack.section);
                             ctx.store.inventory_mut().mark_snapshot_missing(
                                 ctx.driver.storage(),
                                 ack.section,
@@ -1122,6 +1248,18 @@ impl InventoryDeliveryEngine {
         }
     }
 
+    pub fn next_offline_wake(&self, now: u64) -> u64 {
+        if self.is_collecting() { now.saturating_add(COLLECT_POLL_WAKE_MS) } else { self.next_collect_mono_ms }
+    }
+
+    fn refresh_wake(&self, inventory: &InventoryStore) -> Option<u64> {
+        match &inventory.refresh {
+            Some(pass) if pass.progress.len() == InventorySection::ALL.len() && !pass.complete() => None,
+            Some(_) => Some(self.read_retry_ms),
+            None => Some(self.next_full_refresh_mono_ms.max(self.read_retry_ms)),
+        }
+    }
+
     #[must_use]
     pub fn next_wake_mono_ms(
         &self,
@@ -1130,14 +1268,20 @@ impl InventoryDeliveryEngine {
         has_inventory: bool,
         ack_timeout_ms: u64,
     ) -> Option<u64> {
-        let mut wake = self.next_collect_mono_ms.min(self.next_full_refresh_mono_ms);
-        if self.collecting {
-            wake = wake.min(mono_now_ms.saturating_add(COLLECT_POLL_WAKE_MS));
+        if !has_inventory {
+            return self.is_collecting().then(|| self.next_offline_wake(mono_now_ms));
         }
-        if !self.recollect_sections.is_empty() && !self.collecting {
-            wake = wake.min(mono_now_ms.saturating_add(1));
+        let mut wake = self.next_offline_wake(mono_now_ms);
+        if !self.is_collecting() {
+            if let Some(at) = self.refresh_wake(store.inventory()) {
+                wake = wake.min(at);
+            }
+            for section in &self.recollect_sections {
+                let retry = self.retry_after_mono_ms.get(section).copied().unwrap_or(mono_now_ms);
+                wake = wake.min(retry.max(self.read_retry_ms));
+            }
         }
-        if has_inventory {
+        {
             if let Some(active) = &self.in_flight {
                 if active.awaiting_chunk.is_some() {
                     let retry_at = active.last_send_mono_ms.saturating_add(ack_timeout_ms.max(1));
@@ -1166,148 +1310,161 @@ impl InventoryDeliveryEngine {
         Some(wake)
     }
 
-    fn maybe_start_scheduled_collection(
-        &mut self,
-        driver: &mut dyn AgentDriver,
-        store: &mut AgentStore,
-        time_estimator: &ServerTimeEstimator,
-        mono_now_ms: u64,
-        collect_interval_ms: u64,
-        full_refresh_interval_ms: u64,
-    ) {
-        if self.collecting {
-            if mono_now_ms >= self.next_full_refresh_mono_ms {
-                self.pending_refresh_after_collect = true;
-                self.next_full_refresh_mono_ms = mono_now_ms.saturating_add(full_refresh_interval_ms.max(1));
-            }
+    fn maybe_start_scheduled_collection(&mut self, ctx: &mut InventorySessionCtx<'_>, now: u64) {
+        if self.is_collecting() {
             return;
         }
-
-        if mono_now_ms >= self.next_full_refresh_mono_ms || self.pending_refresh_after_collect {
-            self.pending_refresh_after_collect = false;
-            self.recollect_sections.clear();
-            self.start_collection_inner(
-                driver,
-                store,
-                time_estimator,
-                &InventorySection::ALL,
-                true,
-                mono_now_ms,
-                collect_interval_ms,
-                full_refresh_interval_ms,
-            );
-        } else if mono_now_ms >= self.next_collect_mono_ms {
-            self.recollect_sections.clear();
-            self.start_collection_inner(
-                driver,
-                store,
-                time_estimator,
-                &InventorySection::ALL,
-                false,
-                mono_now_ms,
-                collect_interval_ms,
-                full_refresh_interval_ms,
-            );
-        } else if !self.recollect_sections.is_empty() {
-            let ready: Vec<InventorySection> = self
+        let inventory = ctx.store.inventory();
+        let (sections, kind) = if self.refresh_wake(inventory).is_some_and(|at| now >= at) {
+            // The last receipt may have arrived while another worker was running.
+            if inventory.refresh.as_ref().is_some_and(Refresh::complete) {
+                let mut next = inventory.clone();
+                if next.finish_if_ready(ctx.time_estimator.estimate_ms(now))
+                    && next.save(ctx.driver.storage(), ctx.driver.rng()).is_ok()
+                {
+                    *ctx.store.inventory_mut() = next;
+                    self.next_full_refresh_mono_ms = now.saturating_add(ctx.full_refresh_interval_ms.max(1));
+                } else {
+                    self.read_retry_ms = now.saturating_add(READ_RETRY_MS);
+                }
+                return;
+            }
+            let owed = InventorySection::ALL
+                .into_iter()
+                .filter(|s| inventory.refresh.as_ref().is_none_or(|p| !p.progress.contains_key(s)))
+                .collect::<Vec<_>>();
+            (owed, CollectionKind::Scheduled)
+        } else if now >= self.next_collect_mono_ms {
+            (InventorySection::ALL.to_vec(), CollectionKind::Routine)
+        } else {
+            let ready = self
                 .recollect_sections
                 .iter()
                 .copied()
-                .filter(|sec| self.retry_after_mono_ms.get(sec).is_none_or(|&at| mono_now_ms >= at))
-                .collect();
-            if !ready.is_empty() {
-                for sec in &ready {
-                    self.recollect_sections.remove(sec);
-                }
-                if driver.start_inventory_collection(&ready) {
-                    self.collecting = true;
-                    self.collecting_is_full_refresh = false;
-                    self.poll_collection_inner(driver, store, time_estimator, mono_now_ms);
-                }
+                .filter(|s| now >= self.read_retry_ms && self.retry_after_mono_ms.get(s).is_none_or(|at| now >= *at))
+                .collect::<Vec<_>>();
+            if ready.is_empty() {
+                return;
             }
+            (ready, CollectionKind::Repair)
+        };
+        let started = self.start_collection(ctx.driver, *ctx.time_estimator, &sections, kind, true);
+        if !started {
+            self.read_retry_ms = now.saturating_add(READ_RETRY_MS);
+            if self.next_collect_mono_ms <= now {
+                self.next_collect_mono_ms = self.read_retry_ms;
+            }
+            return;
         }
+        if kind != CollectionKind::Repair && sections.len() == InventorySection::ALL.len() {
+            self.next_collect_mono_ms = now.saturating_add(ctx.collect_interval_ms.max(1));
+        }
+        self.poll_collection_inner(ctx.driver, ctx.store, now);
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal helper sharing loop schedule state")]
-    fn start_collection_inner(
+    fn start_collection(
         &mut self,
         driver: &mut dyn AgentDriver,
-        store: &mut AgentStore,
-        time_estimator: &ServerTimeEstimator,
+        anchor: ServerTimeEstimator,
         sections: &[InventorySection],
-        is_full_refresh: bool,
-        mono_now_ms: u64,
-        collect_interval_ms: u64,
-        full_refresh_interval_ms: u64,
+        kind: CollectionKind,
+        online: bool,
     ) -> bool {
-        if self.collecting {
-            if is_full_refresh {
-                self.pending_refresh_after_collect = true;
-            }
+        let clock = InventoryClock::new(anchor);
+        let live = online && anchor.estimate_ms(driver.mono_clock().now_ms()).is_some();
+        if !driver.start_inventory_collection(sections, clock.clone()) {
             return false;
         }
-        if !driver.start_inventory_collection(sections) {
-            return false;
-        }
-        self.collecting = true;
-        self.collecting_is_full_refresh = is_full_refresh;
-        if is_full_refresh {
-            self.full_refresh_in_progress = true;
-            self.next_full_refresh_mono_ms = mono_now_ms.saturating_add(full_refresh_interval_ms.max(1));
-        }
-        self.next_collect_mono_ms = mono_now_ms.saturating_add(collect_interval_ms.max(1));
-        // Poll immediately so synchronous drivers (SimulatedDriver) finish in the same tick.
-        self.poll_collection_inner(driver, store, time_estimator, mono_now_ms);
+        self.collection =
+            Some(Collection { clock, kind, requested: sections.iter().copied().collect(), live, discard: false });
         true
     }
 
-    fn poll_collection_inner(
-        &mut self,
-        driver: &mut dyn AgentDriver,
-        store: &mut AgentStore,
-        time_estimator: &ServerTimeEstimator,
-        mono_now_ms: u64,
-    ) {
-        if !self.collecting {
+    fn retire(&mut self, section: InventorySection) {
+        if self.in_flight.as_ref().is_some_and(|a| a.section == section) {
+            self.in_flight = None;
+        }
+        if section == InventorySection::Services {
+            self.daily_cycle = None;
+        }
+    }
+
+    fn poll_collection_inner(&mut self, driver: &mut dyn AgentDriver, store: &mut AgentStore, now: u64) {
+        if self.collection.is_none() {
             return;
         }
-        let Some(collected) = driver.poll_inventory_collection() else {
+        let Some(readings) = driver.poll_inventory_collection() else {
             return;
         };
-        self.collecting = false;
-        let force_refresh = self.collecting_is_full_refresh;
-        self.collecting_is_full_refresh = false;
-
-        // IN-10: timestamp collection completion with PR-53 server estimate when valid, else device wall clock.
-        const MAX_JSON_U64: u64 = MAX_INT as u64;
-        let (collected_at_ms, time_source) = match time_estimator.estimate_ms(mono_now_ms) {
-            Some(est) => (est.min(MAX_JSON_U64), InventoryTimeSource::ServerEstimate),
-            None => (driver.wall_clock().unix_ms().min(MAX_JSON_U64), InventoryTimeSource::DeviceWallClock),
+        let Some(mut work) = self.collection.take() else {
+            return;
         };
-
-        for section_data in &collected {
-            let section = section_data.section();
-            match store.inventory_mut().record_collected(
+        if work.discard {
+            return;
+        }
+        for reading in readings {
+            let section = reading.data.section();
+            if !work.requested.contains(&section) {
+                continue;
+            }
+            let services = section == InventorySection::Services;
+            let (collected_at_ms, time_source) = match reading.time.server_ms {
+                Some(ms) if !services || work.live => (ms, InventoryTimeSource::ServerEstimate),
+                _ => (reading.time.wall_ms, InventoryTimeSource::DeviceWallClock),
+            };
+            match store.inventory_mut().record(
                 driver.storage(),
-                section_data,
+                &reading.data,
                 collected_at_ms,
                 time_source,
-                force_refresh,
+                work.kind,
                 driver.rng(),
             ) {
-                Ok(RecordOutcome::Queued { generation, .. }) => {
-                    // If a newer generation superseded an active in-flight upload for the same section,
-                    // drop the obsolete upload so the newer snapshot starts immediately (`IN-9`).
-                    if self.in_flight.as_ref().is_some_and(|a| a.section == section && a.generation != generation) {
-                        self.in_flight = None;
+                Ok(outcome) => {
+                    work.requested.remove(&section);
+                    self.recollect_sections.remove(&section);
+                    if let RecordOutcome::Queued { changed, .. } = outcome {
+                        self.retire(section);
+                        if services
+                            && work.live
+                            && work.kind == CollectionKind::Scheduled
+                            && !changed
+                            && self.daily_negotiated
+                            && time_source == InventoryTimeSource::ServerEstimate
+                            && let Some(pass) = &store.inventory().refresh
+                            && pass.progress.get(&section) == Some(&Progress::Pending)
+                        {
+                            self.daily_cycle = pass.cycle_ms;
+                        }
                     }
                 }
-                Ok(RecordOutcome::UnchangedSkipped | RecordOutcome::AlreadyPending { .. }) => {}
-                Err(StoreError::Storage(se)) => {
-                    driver.log().record(LogEvent::StoreFailure { area: "inventory", error: se });
+                Err(StoreError::Storage(error)) => {
+                    driver.log().record(LogEvent::StoreFailure { area: "inventory", error })
                 }
                 Err(_) => {}
             }
+        }
+        if work.requested.contains(&InventorySection::Services) {
+            // IN-9: losing the live marker leaves the saved bytes deliverable, but
+            // an ordinary receipt for them cannot satisfy this pass. Retry below.
+            if self.daily_cycle.take().is_some()
+                && let Some(pass) = &mut store.inventory_mut().refresh
+            {
+                pass.forget_pending(InventorySection::Services);
+                if let Err(StoreError::Storage(error)) = store.inventory().save(driver.storage(), driver.rng()) {
+                    driver.log().record(LogEvent::StoreFailure { area: "inventory", error });
+                }
+            }
+            if let Some(active) = self.in_flight.as_mut() {
+                active.daily_cycle = None;
+            }
+        }
+        if !work.requested.is_empty()
+            || (work.live
+                && work.kind == CollectionKind::Scheduled
+                && store.inventory().refresh.as_ref().is_some_and(|p| p.progress.len() < InventorySection::ALL.len()))
+        {
+            self.read_retry_ms = now.saturating_add(READ_RETRY_MS);
         }
     }
 
@@ -1333,11 +1490,7 @@ impl InventoryDeliveryEngine {
 
         // 1. If a section is already in flight, handle either 15s lost-ack retry or sending the next missing chunk.
         if let Some(active) = self.in_flight.as_mut() {
-            // Confirm `inventory.cache` still wants this exact generation (guard against external reset).
-            let still_current = ctx.store.inventory().section(active.section).is_some_and(|s| {
-                s.needs_delivery() && s.generation == active.generation && s.section_sha256 == active.section_sha256
-            });
-            if !still_current {
+            if !active.current(ctx.store.inventory()) {
                 self.in_flight = None;
             } else if let Some(waiting_idx) = active.awaiting_chunk {
                 let elapsed = mono_now_ms.saturating_sub(active.last_send_mono_ms);
@@ -1404,6 +1557,7 @@ impl InventoryDeliveryEngine {
                 Err(_) => {
                     // Snapshot file missing or corrupt on disk: self-heal by triggering re-collection without
                     // spinning on the wire.
+                    self.retire(sec);
                     ctx.store.inventory_mut().mark_snapshot_missing(ctx.driver.storage(), sec, ctx.driver.rng());
                     self.recollect_sections.insert(sec);
                     self.retry_after_mono_ms.insert(sec, mono_now_ms.saturating_add(1_000));
@@ -1429,6 +1583,7 @@ impl InventoryDeliveryEngine {
                 time_source: entry.time_source,
                 total_bytes: entry.total_bytes,
                 chunk_count,
+                daily_cycle: if sec == InventorySection::Services { self.daily_cycle } else { None },
                 chunks,
                 started_mono_ms: mono_now_ms,
                 last_send_mono_ms: mono_now_ms,
@@ -1468,7 +1623,13 @@ fn send_inventory_chunk(
         data: Bytes(data.clone()),
     };
     let seq = *ctx.send_seq;
-    let encoded = ownrmm_proto::channel::Framed { seq, re: None, frame: AgentFrame::InventoryChunk(chunk) }
+    let frame = match active.daily_cycle {
+        Some(cycle_ms) if chunk_index == 0 => {
+            AgentFrame::InventoryDailyServices(InventoryDailyServices { chunk, cycle_ms })
+        }
+        _ => AgentFrame::InventoryChunk(chunk),
+    };
+    let encoded = ownrmm_proto::channel::Framed { seq, re: None, frame }
         .encode(ctx.limits)
         .map_err(|_| TransportError::ProtocolEncode)?;
     ctx.session.send_text(&encoded, ctx.driver.rng())?;

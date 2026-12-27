@@ -7,6 +7,7 @@
     reason = "Win32 clock, event signaling, and host telemetry live under crates/ownrmm-agent/src/os/"
 )]
 
+use ownrmm_agent_core::os::{InventoryClock, InventoryReading};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::fmt;
@@ -610,7 +611,7 @@ impl EventLog for ServiceFileEventLog {
 /// Keeps WMI/COM, Registry, SCM, and offline `NTUSER.DAT` collection off the main channel loop so
 /// heartbeats, job offers, cancellations, and SCM shutdown signals are never delayed.
 struct InventoryWorker {
-    rx: mpsc::Receiver<Vec<InventorySectionData>>,
+    rx: mpsc::Receiver<Vec<InventoryReading>>,
     handle: Option<thread::JoinHandle<()>>,
 }
 
@@ -631,7 +632,8 @@ impl Drop for InventoryWorker {
 pub fn collect_windows_inventory_sections(
     boot_time_ms: u64,
     sections: &[InventorySection],
-) -> Vec<InventorySectionData> {
+    clock: &InventoryClock,
+) -> Vec<InventoryReading> {
     let want_hw = sections.contains(&InventorySection::Hardware);
     let want_os = sections.contains(&InventorySection::Os);
     let (hw_opt, os_opt) = match (want_hw, want_os) {
@@ -644,33 +646,28 @@ pub fn collect_windows_inventory_sections(
         (false, false) => (None, None),
     };
 
+    let finish = || clock.finish(&WindowsMonotonicClock, &SystemWallClock);
+    let platform_time = (want_hw || want_os).then(finish);
     let mut out = Vec::with_capacity(sections.len());
     for &section in sections {
-        match section {
-            InventorySection::Hardware => {
-                if let Some(hw) = hw_opt.clone() {
-                    out.push(InventorySectionData::Hardware(Box::new(hw)));
-                }
-            }
-            InventorySection::Os => {
-                if let Some(os) = os_opt.clone() {
-                    out.push(InventorySectionData::Os(Box::new(os)));
-                }
-            }
-            InventorySection::Network => {
-                out.push(InventorySectionData::Network(Box::new(collect_network_inventory())));
-            }
-            InventorySection::Software => {
-                out.push(InventorySectionData::Software(Box::new(collect_software_inventory())));
-            }
-            InventorySection::Services => {
-                out.push(InventorySectionData::Services(Box::new(collect_services_inventory())));
-            }
-            InventorySection::Accounts => {
-                out.push(InventorySectionData::Accounts(Box::new(collect_accounts_inventory())));
-            }
+        let data = match section {
+            InventorySection::Hardware => hw_opt.clone().map(|hw| InventorySectionData::Hardware(Box::new(hw))),
+            InventorySection::Os => os_opt.clone().map(|os| InventorySectionData::Os(Box::new(os))),
+            InventorySection::Network => Some(InventorySectionData::Network(Box::new(collect_network_inventory()))),
+            InventorySection::Software => Some(InventorySectionData::Software(Box::new(collect_software_inventory()))),
+            InventorySection::Services => Some(InventorySectionData::Services(Box::new(collect_services_inventory()))),
+            InventorySection::Accounts => Some(InventorySectionData::Accounts(Box::new(collect_accounts_inventory()))),
             InventorySection::Readiness => {
-                out.push(InventorySectionData::Readiness(Box::new(collect_readiness_inventory(hw_opt.as_ref()))));
+                Some(InventorySectionData::Readiness(Box::new(collect_readiness_inventory(hw_opt.as_ref()))))
+            }
+        };
+        if let Some(data) = data {
+            let time = match section {
+                InventorySection::Hardware | InventorySection::Os => platform_time,
+                _ => Some(finish()),
+            };
+            if let Some(time) = time {
+                out.push(InventoryReading { data, time });
             }
         }
     }
@@ -1421,7 +1418,7 @@ impl AgentDriver for WindowsAgentDriver {
         self.signal.wait_ms(duration_ms);
     }
 
-    fn start_inventory_collection(&mut self, sections: &[InventorySection]) -> bool {
+    fn start_inventory_collection(&mut self, sections: &[InventorySection], clock: InventoryClock) -> bool {
         if self.inventory_worker.is_some() {
             return false;
         }
@@ -1429,7 +1426,7 @@ impl AgentDriver for WindowsAgentDriver {
         let boot_time_ms = self.boot_time_ms;
         let (tx, rx) = mpsc::sync_channel(1);
         match thread::Builder::new().name("ownrmm-inv".to_owned()).spawn(move || {
-            let collected = collect_windows_inventory_sections(boot_time_ms, &sections_owned);
+            let collected = collect_windows_inventory_sections(boot_time_ms, &sections_owned, &clock);
             let _ = tx.send(collected);
         }) {
             Ok(handle) => {
@@ -1440,7 +1437,7 @@ impl AgentDriver for WindowsAgentDriver {
         }
     }
 
-    fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>> {
+    fn poll_inventory_collection(&mut self) -> Option<Vec<InventoryReading>> {
         let state = self.inventory_worker.as_ref()?.rx.try_recv();
         match state {
             Ok(collected) => {

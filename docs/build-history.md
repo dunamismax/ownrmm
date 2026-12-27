@@ -15,6 +15,12 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track P · Clarify when a lab build can install updates (`P3.2d1`).**
+
+- WU-147 now describes how an enforcing policy can allow eligible updates in an open window without an operator request. The agent checks the verified policy again before installation.
+- Checked the existing WU-150 test for fresh and cached policies. A closed window or observation mode allowed no installations.
+- Kept one copy of the duplicated eighteenth reading. The limits on shipping builds are unchanged.
+
 **2026-12-27 · Track O · Repair four links in the build history (`P3.2d3`, `P4.4`, `P4.6d2`, `P3.1a`).**
 
 - Three links now point to the Windows lab matrix from the archive’s directory.

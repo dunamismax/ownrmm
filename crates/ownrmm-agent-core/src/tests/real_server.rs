@@ -9,6 +9,7 @@
 //! binaries, placing a TLS 1.3 reverse proxy in front of `ownrmm-server`'s agent listener that injects the
 //! proxy headers (`TM-48`) and captures every wire byte sent by every agent (`TM-1`).
 
+use crate::os::{InventoryClock, InventoryReading};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -1379,10 +1380,14 @@ impl AgentDriver for RealFsSimDriver {
     fn patch_backend(&mut self) -> Option<&mut dyn crate::patch::PatchBackend> {
         self.inner.patch_backend()
     }
-    fn start_inventory_collection(&mut self, sections: &[ownrmm_proto::inventory::InventorySection]) -> bool {
-        self.inner.start_inventory_collection(sections)
+    fn start_inventory_collection(
+        &mut self,
+        sections: &[ownrmm_proto::inventory::InventorySection],
+        clock: InventoryClock,
+    ) -> bool {
+        self.inner.start_inventory_with_clocks(sections, clock, self.mono.as_ref(), &self.wall)
     }
-    fn poll_inventory_collection(&mut self) -> Option<Vec<ownrmm_proto::inventory::InventorySectionData>> {
+    fn poll_inventory_collection(&mut self) -> Option<Vec<InventoryReading>> {
         self.inner.poll_inventory_collection()
     }
 }

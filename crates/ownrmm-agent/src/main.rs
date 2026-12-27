@@ -12,6 +12,7 @@
 
 mod os;
 
+use ownrmm_agent_core::os::{InventoryClock, InventoryReading};
 use std::collections::BTreeMap;
 use std::env;
 #[cfg(feature = "dev-ca")]
@@ -49,7 +50,7 @@ use ownrmm_proto::channel::{Capability, OsInfo, Timezone};
 use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
 use ownrmm_proto::enroll::EnrollmentToken;
 use ownrmm_proto::intent::TrustAnchor;
-use ownrmm_proto::inventory::{InventorySection, InventorySectionData};
+use ownrmm_proto::inventory::InventorySection;
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::manifest::trusted_release_keys;
 use ownrmm_proto::uninstall::{DEFAULT_UNINSTALL_RECEIPT_TIMEOUT_MS, UninstallActorReport, UninstallMechanism};
@@ -1679,11 +1680,11 @@ impl AgentDriver for DevSimulatedDriver {
         }
     }
 
-    fn start_inventory_collection(&mut self, sections: &[InventorySection]) -> bool {
-        self.inner.start_inventory_collection(sections)
+    fn start_inventory_collection(&mut self, sections: &[InventorySection], clock: InventoryClock) -> bool {
+        self.inner.start_inventory_with_clocks(sections, clock, &self.mono, &self.wall)
     }
 
-    fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>> {
+    fn poll_inventory_collection(&mut self) -> Option<Vec<InventoryReading>> {
         self.inner.poll_inventory_collection()
     }
 

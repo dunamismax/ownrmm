@@ -1,6 +1,7 @@
 //! Unit, fault-injection, and real-socket tests for `P1.5c` (core traits, simulated driver, agent loop,
 //! atomic offline cache, integrity tags, bounded result spool, and backpressure).
 
+use crate::os::{InventoryClock, InventoryReading};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -1927,10 +1928,14 @@ fn p1_6h_tm_41_pr_69_unchanged_hello_probe_is_throttled_to_once_per_minute() {
         fn wait_ms(&mut self, duration_ms: u64) {
             self.inner.wait_ms(duration_ms)
         }
-        fn start_inventory_collection(&mut self, sections: &[ownrmm_proto::inventory::InventorySection]) -> bool {
-            self.inner.start_inventory_collection(sections)
+        fn start_inventory_collection(
+            &mut self,
+            sections: &[ownrmm_proto::inventory::InventorySection],
+            clock: InventoryClock,
+        ) -> bool {
+            self.inner.start_inventory_collection(sections, clock)
         }
-        fn poll_inventory_collection(&mut self) -> Option<Vec<ownrmm_proto::inventory::InventorySectionData>> {
+        fn poll_inventory_collection(&mut self) -> Option<Vec<InventoryReading>> {
             self.inner.poll_inventory_collection()
         }
     }

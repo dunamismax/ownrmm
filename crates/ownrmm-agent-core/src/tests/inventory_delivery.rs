@@ -7,8 +7,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use ownrmm_proto::inventory::{DAILY_SERVICES_FEATURE, ServiceState};
 
 use ownrmm_proto::channel::{AgentFrame, Framed, HeartbeatAck, ServerFrame, Welcome, decode_agent_frame};
 use ownrmm_proto::encoding::{Id, Sha256Hex, Version};
@@ -47,6 +50,14 @@ struct MockInventoryServerState {
     current: BTreeMap<InventorySection, StoredRow>,
     history: BTreeMap<InventorySection, Vec<StoredRow>>,
     chunks_received: Vec<InventoryChunk>,
+    cycles: Vec<Option<u64>>,
+    offered: Vec<String>,
+    waits: Vec<u128>,
+    heartbeat_delta: i64,
+    hold_services: bool,
+    partial: Option<(u64, InventoryAck)>,
+    held: VecDeque<(u64, InventoryAck)>,
+    replies: VecDeque<(u64, InventoryAck)>,
     /// Optional fault: drop `inventory.ack` and disconnect on the first completed section matching `(section, gen)`.
     drop_ack_and_close_on: Option<(InventorySection, u64)>,
     /// Optional fault: drop `inventory.ack` (without disconnecting) on `(section, gen, chunk_index)` once.
@@ -154,10 +165,18 @@ impl InteractiveInventorySession {
 impl ChannelSession for InteractiveInventorySession {
     fn send_text(&mut self, text: &[u8], _rng: &dyn RandomSource) -> Result<(), TransportError> {
         let framed = decode_agent_frame(text, &self.limits).expect("decode valid agent frame");
-        match framed.frame {
-            AgentFrame::Hello(_) => {}
+        let (frame, cycle) = match framed.frame {
+            AgentFrame::InventoryDailyServices(daily) => {
+                (AgentFrame::InventoryChunk(daily.chunk), Some(daily.cycle_ms))
+            }
+            other => (other, None),
+        };
+        match frame {
+            AgentFrame::Hello(hello) => self.state.lock().expect("state").offered = hello.features,
             AgentFrame::Heartbeat(_) => {
-                let now = self.clock.now_ms() + 1_760_000_000_000;
+                let now = (self.clock.now_ms() + EPOCH)
+                    .checked_add_signed(self.state.lock().unwrap().heartbeat_delta)
+                    .unwrap();
                 self.push_server_frame(
                     Some(framed.seq),
                     ServerFrame::HeartbeatAck(HeartbeatAck { server_time_ms: now }),
@@ -166,6 +185,7 @@ impl ChannelSession for InteractiveInventorySession {
             AgentFrame::InventoryChunk(chunk) => {
                 let mut st = self.state.lock().expect("lock state");
                 st.chunks_received.push(chunk.clone());
+                st.cycles.push(cycle);
 
                 if st.reject_once.is_some_and(|(sec, gen_v, _)| sec == chunk.section && gen_v == chunk.generation) {
                     let (_, _, reason) = st.reject_once.take().expect("reject_once");
@@ -195,6 +215,15 @@ impl ChannelSession for InteractiveInventorySession {
                     AssemblyOutcome::Complete(sec) => (st.commit(&sec), true),
                 };
 
+                if st.hold_services
+                    && chunk_sec == InventorySection::Services
+                    && ack.status == InventoryAckStatus::ChunkReceived
+                {
+                    st.partial = Some((framed.seq, ack.clone()));
+                } else if st.hold_services && chunk_sec == InventorySection::Services {
+                    st.held.push_back((framed.seq, ack));
+                    return Ok(());
+                }
                 if completed && st.drop_ack_and_close_on == Some((chunk_sec, chunk_gen)) {
                     // Commit ALREADY happened in `st` above; drop the `inventory.ack` receipt and disconnect!
                     st.drop_ack_and_close_on = None;
@@ -219,12 +248,17 @@ impl ChannelSession for InteractiveInventorySession {
     }
 
     fn recv_timeout(&mut self, timeout: Duration, _rng: &dyn RandomSource) -> Result<ChannelEvent, TransportError> {
+        let reply = self.state.lock().expect("state").replies.pop_front();
+        if let Some((seq, ack)) = reply {
+            self.push_server_frame(Some(seq), ServerFrame::InventoryAck(ack));
+        }
         if let Some(ev) = self.outgoing.pop_front() {
             if matches!(ev, ChannelEvent::Closed { .. }) {
                 self.open = false;
             }
             return Ok(ev);
         }
+        self.state.lock().expect("state").waits.push(timeout.as_millis());
         if let Some(mut hook) = self.on_timeout.pop_front() {
             let mut st = self.state.lock().expect("lock state");
             hook(&mut st, &self.clock);
@@ -746,4 +780,653 @@ fn p1_6f_interrupted_initial_send_resumes_only_pending_sections_on_reconnect() {
     let readiness = reopened.store().inventory().section(InventorySection::Readiness).expect("readiness");
     assert_eq!(readiness.acked_generation, Some(1));
     assert!(!readiness.needs_delivery());
+}
+
+const EPOCH: u64 = 1_760_000_000_000;
+const DAY: u64 = DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS;
+const BOTH: &[&str] = &[INVENTORY_FEATURE, DAILY_SERVICES_FEATURE];
+const SERVICES: InventorySection = InventorySection::Services;
+
+struct Daily {
+    config: AgentLoopConfig,
+    agent: AgentLoop,
+    driver: SimulatedDriver,
+    transport: SimulatedTransport,
+    state: Arc<Mutex<MockInventoryServerState>>,
+}
+
+impl Daily {
+    fn new() -> Self {
+        let config = AgentLoopConfig::new("agent.ownrmm.test", Version::new(0, 1, 0));
+        let (driver, transport, agent, _) = enrolled_agent(810, config.clone());
+        Self { config, driver, transport, agent, state: Arc::default() }
+    }
+
+    fn reopen(&mut self) {
+        self.agent = AgentLoop::open(self.config.clone(), &self.driver).expect("reopen");
+    }
+
+    fn now(&self) -> u64 {
+        EPOCH + self.driver.clock.now_ms()
+    }
+
+    fn advance_to(&self, server_ms: u64) {
+        self.driver.clock.advance_both_ms(server_ms - self.now());
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, MockInventoryServerState> {
+        self.state.lock().expect("state")
+    }
+
+    fn run(&mut self, features: &[&str], hooks: Vec<TimeoutHook>) {
+        {
+            let mut st = self.state();
+            st.chunks_received.clear();
+            st.cycles.clear();
+            st.waits.clear();
+        }
+        let mut session = InteractiveInventorySession::new(self.state.clone(), self.driver.clock.clone(), 0);
+        session.on_timeout = hooks.into();
+        self.transport.push_custom_session(
+            welcome_with_features(self.now(), features.iter().map(|f| (*f).to_owned()).collect()),
+            Box::new(session),
+        );
+        let _ = self.agent.step(&mut self.driver, &mut self.transport);
+    }
+
+    fn baseline(&mut self) -> u64 {
+        let start = self.now();
+        self.run(BOTH, vec![]);
+        assert_eq!(self.last(), Some(start));
+        assert!(self.state().cycles.iter().all(Option::is_none));
+        start
+    }
+
+    fn last(&self) -> Option<u64> {
+        self.agent.store().inventory().last_full_refresh_server_ms()
+    }
+
+    fn split_services(&self) {
+        let InventorySectionData::Services(mut list) = self.driver.inventory_section(SERVICES).unwrap() else {
+            unreachable!()
+        };
+        let entries = list.services.value.as_mut().unwrap();
+        for number in 0..200 {
+            let mut entry = entries[0].clone();
+            entry.name = format!("Earlier{number:03}");
+            entries.push(entry);
+        }
+        let mut data = InventorySectionData::Services(list);
+        data.canonicalize();
+        let len = data.canonical_bytes().unwrap().len();
+        assert!((32_769..=65_536).contains(&len));
+        self.driver.set_inventory_section(data);
+    }
+
+    fn stop_service(&self) {
+        let InventorySectionData::Services(mut list) = self.driver.inventory_section(SERVICES).unwrap() else {
+            unreachable!()
+        };
+        list.services.value.as_mut().unwrap()[0].state = ServiceState::Stopped;
+        self.driver.set_inventory_section(InventorySectionData::Services(list));
+    }
+
+    fn services(&self) -> Vec<(InventoryChunk, Option<u64>)> {
+        let st = self.state();
+        st.chunks_received
+            .iter()
+            .cloned()
+            .zip(st.cycles.iter().copied())
+            .filter(|(c, _)| c.section == SERVICES)
+            .collect()
+    }
+}
+
+fn advance(ms: u64) -> TimeoutHook {
+    Box::new(move |_, clock| clock.advance_both_ms(ms))
+}
+
+#[test]
+fn in_10_completion_precedes_poll_and_is_distinct_per_section() {
+    let mut d = Daily::new();
+    let start = d.now();
+    d.driver.inventory_read_ms.extend([(SERVICES, 10), (InventorySection::Accounts, 20)]);
+    let hold = d.driver.hold_inventory.clone();
+    hold.store(true, Ordering::SeqCst);
+    d.run(
+        BOTH,
+        vec![Box::new(move |_, clock| {
+            clock.advance_both_ms(50);
+            clock.set_wall_ms(42);
+            hold.store(false, Ordering::SeqCst);
+        })],
+    );
+    d.reopen();
+    for (sec, offset) in [(SERVICES, 10), (InventorySection::Accounts, 30)] {
+        let row = d.agent.store().inventory().section(sec).unwrap();
+        assert_eq!(row.collected_at_ms, start + offset);
+        assert_eq!(row.time_source, InventoryTimeSource::ServerEstimate);
+        assert_eq!(d.state().current[&sec].collected_at_ms, start + offset);
+    }
+}
+
+#[test]
+fn in_9_restart_at_hour_23_refreshes_at_hour_24() {
+    let mut d = Daily::new();
+    let base = d.baseline();
+    d.advance_to(base + DAY - 3_600_000);
+    d.reopen();
+    let mut hours = (0..119).map(|_| advance(30_000)).collect::<Vec<_>>();
+    hours.push(advance(29_999));
+    hours.push(Box::new(|st, clock| {
+        assert!(st.chunks_received.is_empty());
+        clock.advance_both_ms(1);
+    }));
+    d.run(BOTH, hours);
+    assert_eq!(d.state().waits.len(), 122, "the session must reach the 24-hour deadline");
+    assert_eq!(d.last(), Some(base + DAY));
+    assert_eq!(d.state().chunks_received.len(), 7);
+    assert_eq!(d.services()[0].1, Some(base + DAY));
+}
+
+#[test]
+fn in_15_non_negotiated_session_ignores_past_due_inventory_wakes() {
+    let mut d = Daily::new();
+    d.config.inventory_collect_interval_ms = 200;
+    d.config.poll_slice_ms = 500;
+    d.reopen();
+    d.run(&[], vec![advance(300), advance(300), advance(300)]);
+    let st = d.state();
+    assert!(st.chunks_received.is_empty());
+    assert!(st.waits[1..].iter().all(|&w| w > 1), "{:?}", st.waits);
+}
+
+#[test]
+fn in_9_six_receipts_cannot_hide_a_failed_unchanged_save() {
+    let mut d = Daily::new();
+    let base = d.baseline();
+    d.advance_to(base + DAY);
+    d.reopen();
+    d.driver
+        .storage
+        .inject_fault(FaultRule::once(inventory_snapshot_path(SERVICES), WriteFault::SyncFile(StorageError::NoSpace)));
+    d.run(BOTH, vec![]);
+    assert_eq!(d.state().chunks_received.len(), 6);
+    assert!(d.services().is_empty());
+    d.reopen();
+    assert_eq!(d.last(), Some(base));
+    let retry = d.now();
+    d.run(BOTH, vec![]);
+    assert_eq!(d.state().chunks_received.len(), 1);
+    assert_eq!(d.services()[0].1, Some(retry));
+    assert_eq!(d.last(), Some(retry));
+}
+
+#[test]
+fn in_9_failed_kickoff_retries_the_due_pass() {
+    let mut d = Daily::new();
+    let base = d.baseline();
+    d.advance_to(base + DAY);
+    d.reopen();
+    d.driver.fail_inventory_start = true;
+    d.run(
+        BOTH,
+        vec![Box::new(|st, clock| {
+            assert!(st.chunks_received.is_empty());
+            assert!(st.waits[0] > 1);
+            clock.advance_both_ms(5_000);
+        })],
+    );
+    assert_eq!(d.state().chunks_received.len(), 7);
+    assert_eq!(d.last(), Some(base + DAY + 5_000));
+}
+
+fn late_reply(status: InventoryAckStatus) {
+    let mut d = Daily::new();
+    let base = d.baseline();
+    d.advance_to(base + DAY - 1);
+    d.stop_service();
+    if status == InventoryAckStatus::ChunkReceived {
+        d.split_services();
+    }
+    d.state().hold_services = true;
+    d.run(
+        BOTH,
+        vec![
+            advance(1),
+            Box::new(move |st, _| {
+                let (seq, mut old) = st.held.pop_front().expect("ordinary upload");
+                assert_eq!(old.status, InventoryAckStatus::Accepted);
+                let current = st.held.front().expect("equal pair replacement outstanding before the delayed reply");
+                assert_ne!(current.0, seq);
+                assert_eq!(current.1.generation, old.generation);
+                assert_eq!(current.1.section_sha256, old.section_sha256);
+                old.status = status;
+                old.accepted_generation = match status {
+                    InventoryAckStatus::Accepted | InventoryAckStatus::Unchanged => Some(old.generation),
+                    InventoryAckStatus::Stale => {
+                        old.accepted_sha256 = Some(old.section_sha256);
+                        Some(old.generation + 1)
+                    }
+                    InventoryAckStatus::Rejected => {
+                        old.reason = Some(InventoryRejectReason::InvalidPayload);
+                        None
+                    }
+                    InventoryAckStatus::ChunkReceived => {
+                        let partial = st.partial.take().expect("real assembler requested the second chunk");
+                        assert_eq!(partial.1.missing_chunks, vec![1]);
+                        st.replies.push_back(partial);
+                        return;
+                    }
+                };
+                st.replies.push_back((seq, old));
+            }),
+            Box::new(|st, _| {
+                let valid = st.held.pop_front().expect("replacement awaits its own receipt");
+                assert_eq!(valid.1.status, InventoryAckStatus::Unchanged);
+                assert_eq!(st.chunks_received.last().unwrap().section, SERVICES);
+                assert_eq!(st.chunks_received.last().unwrap().chunk_index, 0);
+                st.replies.push_back(valid);
+            }),
+        ],
+    );
+    let uploads = d.services().into_iter().filter(|(chunk, _)| chunk.chunk_index == 0).collect::<Vec<_>>();
+    assert_eq!(uploads.len(), 2);
+    assert_eq!(uploads[0].0.generation, uploads[1].0.generation);
+    assert_eq!(uploads[0].0.section_sha256, uploads[1].0.section_sha256);
+    assert_eq!(uploads[0].0.data, uploads[1].0.data);
+    assert_eq!(uploads[0].1, None);
+    assert_eq!(uploads[1].1, Some(base + DAY));
+    assert_eq!(d.last(), Some(base + DAY));
+    assert_eq!(d.agent.store().inventory().pending_count(), 0);
+    assert_eq!(d.state().history[&SERVICES].len(), 2);
+}
+
+#[test]
+fn pr_164_late_accepted() {
+    late_reply(InventoryAckStatus::Accepted)
+}
+#[test]
+fn pr_164_late_unchanged() {
+    late_reply(InventoryAckStatus::Unchanged)
+}
+#[test]
+fn pr_164_late_partial() {
+    late_reply(InventoryAckStatus::ChunkReceived)
+}
+#[test]
+fn pr_164_late_stale() {
+    late_reply(InventoryAckStatus::Stale)
+}
+#[test]
+fn pr_164_late_rejected() {
+    late_reply(InventoryAckStatus::Rejected)
+}
+
+#[test]
+fn in_9_repeated_daily_passes_only_mark_live_services() {
+    let mut d = Daily::new();
+    let mut base = d.baseline();
+    for _ in 0..2 {
+        d.advance_to(base + DAY);
+        d.run(BOTH, vec![]);
+        base += DAY;
+        assert_eq!(d.last(), Some(base));
+        assert_eq!(d.state().chunks_received.len(), 7);
+        assert_eq!(d.state().cycles.iter().flatten().count(), 1);
+        let (chunk, cycle) = &d.services()[0];
+        assert_eq!(*cycle, Some(base));
+        assert_eq!(chunk.collected_at_ms, base);
+        assert_eq!(chunk.generation, 1);
+        assert_eq!(d.state().history[&SERVICES].len(), 1);
+    }
+}
+
+const MAX_CACHE: usize = 32 * 1024;
+use ownrmm_proto::json::{self, Value};
+
+fn metadata(driver: &SimulatedDriver) -> BTreeMap<String, Value> {
+    let bytes = driver.storage.raw_file(INVENTORY_STATE_PATH).expect("saved state");
+    let payload = crate::store::open_record("inventory_state", &bytes, MAX_CACHE, MAX_CACHE).unwrap();
+    let Value::Object(root) = json::parse(&payload, MAX_CACHE).unwrap() else { unreachable!() };
+    root
+}
+
+fn write_metadata(driver: &SimulatedDriver, fields: BTreeMap<String, Value>) {
+    let bytes =
+        crate::store::seal_record("inventory_state", &json::to_canonical(&Value::Object(fields)), MAX_CACHE).unwrap();
+    driver.storage.overwrite_raw(INVENTORY_STATE_PATH, bytes);
+}
+
+fn cycle(driver: &SimulatedDriver) -> Option<u64> {
+    metadata(driver).get("cycle_ms").map(|v| match v {
+        Value::Int(i) => u64::try_from(*i).unwrap(),
+        _ => unreachable!(),
+    })
+}
+
+#[test]
+fn in_9_changed_or_restored_pair_lost_reply_retains_first_read_through_restart() {
+    for restored in [false, true] {
+        let mut d = Daily::new();
+        let base = d.baseline();
+        d.advance_to(base + DAY);
+        d.reopen();
+        if restored {
+            d.state().current.remove(&SERVICES);
+        } else {
+            d.stop_service();
+        }
+        d.driver.inventory_read_ms.extend([(SERVICES, 10), (InventorySection::Accounts, 20)]);
+        let generation = if restored { 1 } else { 2 };
+        d.state().drop_ack_and_close_on = Some((SERVICES, generation));
+        d.run(BOTH, vec![]);
+        let first = base + DAY + 10;
+        let (chunk, marker) = &d.services()[0];
+        assert_eq!(chunk.collected_at_ms, first);
+        assert_eq!(chunk.generation, generation);
+        assert_eq!(*marker, restored.then_some(first));
+        assert_eq!(cycle(&d.driver), Some(first));
+        assert_eq!(d.last(), Some(base));
+        d.reopen();
+        assert_eq!(d.agent.store().inventory().pending_count(), 3);
+        let second = d.now() + 10;
+        d.run(BOTH, vec![]);
+        let again = &d.services()[0];
+        assert_eq!(again.1, Some(first));
+        assert_eq!(again.0.collected_at_ms, second);
+        assert!(second > first);
+        assert_eq!(again.0.data, chunk.data);
+        assert_eq!(again.0.generation, generation);
+        assert_eq!(d.state().history[&SERVICES].len(), 2);
+        assert_eq!(d.last(), Some(second));
+        assert_eq!(cycle(&d.driver), None);
+    }
+}
+
+#[test]
+fn in_9_received_services_survives_failure_of_last_receipt_and_restart() {
+    let mut d = Daily::new();
+    let base = d.baseline();
+    d.advance_to(base + DAY);
+    d.reopen();
+    d.state().drop_single_ack_once = Some((InventorySection::Readiness, 1, 0));
+    d.run(BOTH, vec![]);
+    assert_eq!(cycle(&d.driver), Some(base + DAY));
+    d.reopen();
+    assert_eq!(d.agent.store().inventory().pending_count(), 1);
+    d.driver.storage.inject_fault(FaultRule::once(INVENTORY_STATE_PATH, WriteFault::SyncFile(StorageError::NoSpace)));
+    d.run(BOTH, vec![]);
+    assert_eq!(d.state().chunks_received.len(), 1);
+    assert!(d.services().is_empty());
+    assert_eq!(d.last(), Some(base));
+    assert_eq!(cycle(&d.driver), Some(base + DAY));
+    d.reopen();
+    let retry = d.now();
+    d.run(BOTH, vec![]);
+    assert_eq!(d.state().chunks_received.len(), 1);
+    assert_eq!(d.state().chunks_received[0].section, InventorySection::Readiness);
+    assert_eq!(d.last(), Some(retry));
+    assert_eq!(cycle(&d.driver), None);
+}
+
+#[test]
+fn in_9_manual_force_and_repair_neither_mark_nor_move_deadline() {
+    let mut d = Daily::new();
+    let base = d.baseline();
+    assert!(d.agent.collect_inventory_now(&mut d.driver, true));
+    d.driver.storage.remove_file(&inventory_snapshot_path(SERVICES)).unwrap();
+    d.run(
+        BOTH,
+        vec![Box::new(|st, clock| {
+            assert!(st.waits[0] > 1);
+            clock.advance_both_ms(1_000);
+        })],
+    );
+    assert_eq!(d.services().len(), 1);
+    assert_eq!(d.services()[0].1, None);
+    assert_eq!(d.last(), Some(base));
+    d.advance_to(base + DAY);
+    d.run(BOTH, vec![]);
+    assert_eq!(d.services()[0].1, Some(base + DAY));
+}
+
+#[test]
+fn in_9_daily_retransmits_only_marked_zero_and_uses_plain_following_chunks() {
+    for (index, delay, expected) in [(0, 15_000, vec![0, 0, 1]), (1, 15_000, vec![0, 1, 1]), (1, 25_000, vec![0, 1, 0])]
+    {
+        let mut d = Daily::new();
+        d.split_services();
+        let base = d.baseline();
+        d.advance_to(base + DAY);
+        d.reopen();
+        d.state().current.remove(&SERVICES);
+        d.state().drop_single_ack_once = Some((SERVICES, 1, index));
+        d.run(
+            BOTH,
+            vec![
+                advance(14_999),
+                Box::new(move |st, clock| {
+                    assert_eq!(
+                        st.chunks_received.iter().filter(|c| c.section == SERVICES).count(),
+                        usize::from(index) + 1
+                    );
+                    clock.advance_both_ms(delay - 14_999);
+                }),
+            ],
+        );
+        let uploads = d.services();
+        assert_eq!(uploads.iter().map(|(c, _)| c.chunk_index).collect::<Vec<_>>(), expected);
+        for (chunk, marker) in uploads {
+            assert_eq!(marker, (chunk.chunk_index == 0).then_some(base + DAY));
+            assert_eq!(chunk.collected_at_ms, base + DAY);
+        }
+        assert_eq!(d.last(), Some(base + DAY + delay));
+        d.advance_to(base + DAY * 2 + delay);
+        d.run(BOTH, vec![]);
+        assert_eq!(d.services().len(), 1);
+        assert!(d.services()[0].1.is_some());
+    }
+}
+
+#[test]
+fn in_9_in_15_legacy_cache_and_peer_combinations() {
+    for (offer, peer, expected) in
+        [(BOTH, BOTH, true), (&[INVENTORY_FEATURE], BOTH, false), (BOTH, &[INVENTORY_FEATURE], false)]
+    {
+        let mut d = Daily::new();
+        let base = d.baseline();
+        let cache = metadata(&d.driver);
+        assert!(!cache.contains_key("refresh_receipts") && !cache.contains_key("cycle_ms"));
+        d.config.features = offer.iter().map(|name| (*name).to_owned()).collect();
+        d.advance_to(base + DAY);
+        d.reopen();
+        d.run(peer, vec![]);
+        assert_eq!(d.state().chunks_received.len(), 7);
+        assert_eq!(d.services()[0].1, expected.then_some(base + DAY));
+        assert_eq!(d.last(), Some(base + DAY));
+        let mut cache = metadata(&d.driver);
+        cache.remove("last_full_refresh_server_ms");
+        write_metadata(&d.driver, cache);
+        d.reopen();
+        let baseline = d.now();
+        d.run(BOTH, vec![]);
+        assert_eq!(d.state().chunks_received.len(), 7);
+        assert_eq!(d.services()[0].1, None);
+        assert_eq!(d.last(), Some(baseline));
+    }
+    let mut d = Daily::new();
+    d.config.features = vec![DAILY_SERVICES_FEATURE.to_owned()];
+    d.reopen();
+    d.run(BOTH, vec![]);
+    assert!(!d.state().offered.iter().any(|name| name == DAILY_SERVICES_FEATURE));
+    assert!(d.state().chunks_received.is_empty());
+}
+
+#[test]
+fn in_9_unacknowledged_pass_loses_marker_but_not_timestamps_on_legacy_reconnect() {
+    let mut d = Daily::new();
+    let base = d.baseline();
+    d.advance_to(base + DAY);
+    d.reopen();
+    d.state().drop_single_ack_once = Some((InventorySection::Hardware, 1, 0));
+    d.run(BOTH, vec![]);
+    assert_eq!(d.agent.store().inventory().pending_count(), 7);
+    assert_eq!(cycle(&d.driver), Some(base + DAY));
+    d.reopen();
+    let retry = d.now();
+    d.run(&[INVENTORY_FEATURE], vec![]);
+    let (resent, marker) = &d.services()[0];
+    assert_eq!(*marker, None);
+    assert_eq!(resent.collected_at_ms, base + DAY);
+    assert_eq!(resent.time_source, InventoryTimeSource::ServerEstimate);
+    assert_eq!(d.last(), Some(retry));
+    assert_eq!(cycle(&d.driver), None);
+}
+
+#[test]
+fn in_10_captured_estimates_follow_heartbeat_without_retiming_finished_sections() {
+    for delta in [1_500, -1_500] {
+        let mut d = Daily::new();
+        let start = d.now();
+        d.state().heartbeat_delta = delta;
+        d.driver.finish_later = Some(InventorySection::Accounts);
+        let hold = d.driver.hold_inventory.clone();
+        hold.store(true, Ordering::SeqCst);
+        d.run(
+            BOTH,
+            vec![
+                advance(70_000),
+                Box::new(move |_, clock| {
+                    clock.advance_both_ms(15);
+                    hold.store(false, Ordering::SeqCst);
+                }),
+            ],
+        );
+        let st = d.state();
+        assert_eq!(st.current[&SERVICES].collected_at_ms, start);
+        assert_eq!(
+            st.current[&InventorySection::Accounts].collected_at_ms,
+            start + 70_015 + delta.max(0).unsigned_abs()
+        );
+    }
+}
+
+#[test]
+fn in_10_offline_collection_across_welcome_preserves_completion_wall_time() {
+    for cached in [false, true] {
+        let mut d = Daily::new();
+        let base = d.baseline();
+        if !cached {
+            d.reopen();
+        }
+        d.stop_service();
+        d.driver.clock.set_wall_ms(123_000);
+        d.driver.inventory_read_ms.insert(SERVICES, 10);
+        let hold = d.driver.hold_inventory.clone();
+        hold.store(true, Ordering::SeqCst);
+        assert!(d.agent.collect_inventory_now(&mut d.driver, false));
+        d.driver.clock.set_wall_ms(222_000);
+        d.run(BOTH, vec![Box::new(move |_, _| hold.store(false, Ordering::SeqCst))]);
+        let (chunk, marker) = &d.services()[0];
+        assert_eq!(chunk.generation, 2);
+        assert_eq!(*marker, None);
+        assert_eq!(chunk.time_source, InventoryTimeSource::DeviceWallClock);
+        assert_eq!(chunk.collected_at_ms, 123_010);
+        assert_eq!(d.last(), Some(base));
+    }
+}
+
+#[test]
+fn in_10_due_read_crossing_disconnect_or_uncertain_resume_requires_another_live_read() {
+    for (resume, counts_sleep, changed) in
+        [(false, true, false), (false, true, true), (true, false, true), (true, true, true)]
+    {
+        let mut d = Daily::new();
+        let base = d.baseline();
+        d.advance_to(base + DAY);
+        d.reopen();
+        if changed {
+            d.stop_service();
+        }
+        d.driver.clock.set_counts_sleep(counts_sleep);
+        d.driver.clock.set_wall_ms(222_000);
+        let resumed = d.driver.resume_pending.clone();
+        let hold = d.driver.hold_inventory.clone();
+        hold.store(true, Ordering::SeqCst);
+        d.run(
+            BOTH,
+            vec![Box::new(move |_, clock| {
+                clock.advance_both_ms(50);
+                resumed.store(resume, Ordering::SeqCst);
+                if resume && counts_sleep {
+                    hold.store(false, Ordering::SeqCst);
+                }
+            })],
+        );
+        if resume && counts_sleep {
+            let (chunk, marker) = &d.services()[0];
+            assert_eq!(chunk.time_source, InventoryTimeSource::ServerEstimate);
+            assert_eq!(chunk.collected_at_ms, base + DAY);
+            assert_eq!(*marker, None);
+            assert_eq!(d.last(), Some(base + DAY + 50));
+            continue;
+        }
+        assert!(d.agent.is_inventory_collecting());
+        d.driver.hold_inventory.store(false, Ordering::SeqCst);
+        assert!(!d.agent.poll_inventory_now(&mut d.driver));
+        let row = d.agent.store().inventory().section(SERVICES).unwrap();
+        assert_eq!(row.collected_at_ms, 222_000);
+        assert_eq!(row.time_source, InventoryTimeSource::DeviceWallClock);
+        assert_eq!(d.last(), Some(base));
+        assert_eq!(cycle(&d.driver), None);
+        let retry = d.now();
+        d.run(BOTH, vec![]);
+        assert_eq!(d.services()[0].1, Some(retry));
+        assert_eq!(d.last(), Some(retry));
+    }
+}
+
+#[test]
+fn in_9_failed_routine_read_before_daily_probe_keeps_services_owed() {
+    let mut d = Daily::new();
+    let base = d.baseline();
+    let due = base + DAY;
+    d.advance_to(due);
+    d.config.inventory_collect_interval_ms = 10_000;
+    d.reopen();
+    // The first three receipts are durable. Software blocks the unsent services probe.
+    d.state().drop_single_ack_once = Some((InventorySection::Software, 1, 0));
+    let before = d.driver.inventory_collection_count();
+    let omit = d.driver.inventory.clone();
+    let restore = omit.clone();
+    let original = d.driver.inventory_section(SERVICES).unwrap();
+    let starts = d.driver.inventory_collections.clone();
+    d.run(
+        BOTH,
+        vec![
+            Box::new(move |st, clock| {
+                assert_eq!(st.chunks_received.len(), 4);
+                omit.lock().unwrap().remove(&SERVICES);
+                clock.advance_both_ms(10_000);
+            }),
+            Box::new(move |st, clock| {
+                assert!(st.waits.last().is_some_and(|wait| *wait > 1));
+                restore.lock().unwrap().insert(SERVICES, original.clone());
+                clock.advance_both_ms(4_999);
+            }),
+            Box::new(move |st, clock| {
+                assert_eq!(starts.load(Ordering::SeqCst), before + 2);
+                assert_eq!(st.chunks_received.len(), 4);
+                clock.advance_both_ms(1);
+            }),
+        ],
+    );
+    let services = d.services();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0].1, Some(due));
+    assert_eq!(services[0].0.collected_at_ms, due + 15_000);
+    assert_eq!(d.state().chunks_received.len(), 8);
+    assert_eq!(d.last(), Some(due + 15_000));
+    assert_eq!(cycle(&d.driver), None);
 }

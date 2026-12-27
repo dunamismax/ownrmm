@@ -19,6 +19,7 @@
 //!    halts rollout until every device proves active compliance (also proving Windows Server `third_party` ->
 //!    `defender` handover clears prior stale suppressions and rechecks every setting).
 
+use crate::os::{InventoryClock, InventoryReading};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,7 +31,7 @@ use ownrmm_policy::{
 use ownrmm_proto::channel::{AgentFrame, Capability, Framed, OsInfo, PolicySet, Timezone, decode_agent_frame};
 use ownrmm_proto::encoding::{Arch, Id, OsFamily, Sha256Hex, Version};
 use ownrmm_proto::enroll::EnrollmentToken;
-use ownrmm_proto::inventory::{InventorySection, InventorySectionData, InventoryTimeSource};
+use ownrmm_proto::inventory::{InventorySection, InventoryTimeSource};
 use ownrmm_proto::job::Interpreter;
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::policy::{
@@ -197,10 +198,10 @@ impl AgentDriver for WorstJitterDriver {
     fn wait_ms(&mut self, duration_ms: u64) {
         self.inner.wait_ms(duration_ms)
     }
-    fn start_inventory_collection(&mut self, sections: &[InventorySection]) -> bool {
-        self.inner.start_inventory_collection(sections)
+    fn start_inventory_collection(&mut self, sections: &[InventorySection], clock: InventoryClock) -> bool {
+        self.inner.start_inventory_collection(sections, clock)
     }
-    fn poll_inventory_collection(&mut self) -> Option<Vec<InventorySectionData>> {
+    fn poll_inventory_collection(&mut self) -> Option<Vec<InventoryReading>> {
         self.inner.poll_inventory_collection()
     }
     fn observe_defender(&self) -> DefenderObservationSnapshot {
