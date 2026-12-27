@@ -53,7 +53,7 @@ Every license below is MIT, Apache-2.0, BSD or the Unlicense, or offers one of t
 
 ### The database layer
 
-Added on 2026-12-10 (`P0.6`), read from `cargo metadata --locked` and `cargo tree -p ownrmm-db -e no-dev --target all`. `sqlx` and `tokio` are direct dependencies of `ownrmm-db` alone (`scripts/check-workspace.sh` refuses `sqlx` anywhere else), so these are in the server and the operator tool and never in the agent. `sqlx` is taken with no TLS backend and no `json`, `chrono` or `time` feature; its macros and the crates they need run only at compile time. A crate that an earlier table already lists is not repeated.
+Added on 2026-12-10 (`P0.6`), read from `cargo metadata --locked` and `cargo tree -p ownrmm-db -e no-dev --target all`. Only `ownrmm-db` depends directly on `sqlx` (`scripts/check-workspace.sh` enforces this). Both `ownrmm-db` and `ownrmm-server` depend directly on `tokio`. The server and the operator tool include both crates. Neither reaches the agent. `sqlx` is taken with no TLS backend and no `json`, `chrono` or `time` feature; its macros and the crates they need run only at compile time. A crate that an earlier table already lists is not repeated.
 
 The licenses new to this ledger are Zlib and BSL-1.0 (each offered beside MIT or Apache-2.0, or permissive by itself), and Unicode-3.0 for the ICU data that `idna` uses to read a host name; all are permissive.
 
@@ -146,7 +146,7 @@ The licenses new to this ledger are Zlib and BSL-1.0 (each offered beside MIT or
 | `thiserror-impl` | `2.0.21` | MIT OR Apache-2.0 | Brought in by `thiserror` |
 | `tinystr` | `0.8.5` | Unicode-3.0 | Brought in by `icu_locale_core` |
 | `tinyvec` | `1.13.3` | Zlib OR Apache-2.0 OR MIT | Brought in by `unicode-normalization` |
-| `tokio` | `1.54.1` | MIT | The async runtime that sqlx runs on, and the one the server will use (D-3) |
+| `tokio` | `1.54.1` | MIT | The async runtime for `sqlx` and the server (D-3) |
 | `tokio-stream` | `0.1.19` | MIT | Brought in by `sqlx-core` |
 | `tracing` | `0.1.44` | MIT | Brought in by `sqlx-core`, `sqlx-postgres` |
 | `tracing-attributes` | `0.1.31` | MIT | Brought in by `tracing` |
@@ -231,7 +231,7 @@ Every license here is MIT or Apache-2.0 at the taker's choice.
 
 ### A passkey's signature
 
-Added on 2026-12-13 (`P1.2n`). Each version, license and feature list was read that day from the registry (`cargo info`, and crates.io's record of each release for its date and that it is not yanked), then from `cargo metadata --locked`; what ships was read from `cargo tree -e no-dev --target all` for `ownrmm-server`, `ownrmm-cli`, `ownrmm-agent` and `ownrmm-agent-core`, taken before the pin and after it and compared. `p256` and `rsa` are direct dependencies of `ownrmm-db` alone, for its module `credentials`, so these sixteen crates are in the server and the operator tool and never in the agent: `scripts/check-workspace.sh` refuses the two as a direct dependency of any other crate, and refuses all sixteen anywhere in an agent crate's or a pure crate's tree. No code calls either yet: the verifier is `P1.2x`. A library does one thing here, the arithmetic of one signature (`docs/spec/operator-accounts.md`, OA-84); OwnRMM signs nothing and makes no key with them.
+Added on 2026-12-13 (`P1.2n`). Each version, license and feature list was read that day from the registry (`cargo info`, and crates.io's record of each release for its date and that it is not yanked), then from `cargo metadata --locked`; what ships was read from `cargo tree -e no-dev --target all` for `ownrmm-server`, `ownrmm-cli`, `ownrmm-agent` and `ownrmm-agent-core`, taken before the pin and after it and compared. `p256` and `rsa` are direct dependencies of `ownrmm-db` alone, for its module `credentials`, so these sixteen crates are in the server and the operator tool and never in the agent: `scripts/check-workspace.sh` refuses the two as a direct dependency of any other crate, and refuses all sixteen anywhere in an agent crate's or a pure crate's tree. Since `P1.2x`, the passkey verifier in `ownrmm-db` uses `p256` for ES256 and `rsa` for RS256. The shipping verifier uses these libraries for signature checks (OA-84). It also derives a decoy ES256 verification key for OA-42. Only tests and builds with `test-support` use `p256` to sign simulated authenticator responses.
 
 - `p256` (released 2026-07-03) is taken with one feature, `ecdsa`, and without its defaults: no `std`, `getrandom`, `pem`, `pkcs8` or `precomputed-tables`. `ecdsa` turns on `arithmetic` and `sha256`, which is where `ecdsa`, `elliptic-curve`, `primefield`, `primeorder` and the rest of the curve's arithmetic come from. It checks ES256: ECDSA over P-256 with SHA-256.
 - `rsa` (released 2026-11-08) is taken with one feature, `pkcs1v15`, and without its defaults: no `std`, no `getrandom`, and no `encoding`, so `pkcs1`, `pkcs8` and `spki` are not built. A key is made from the modulus and the exponent that OwnRMM's own readers took from a COSE key. It checks RS256: RSASSA-PKCS1-v1_5 with SHA-256.

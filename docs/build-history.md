@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track D · Lock daily service readings and their incidents (`P1.6f`, `P2.6c`).**
+
+- A daily watch can lock the site and the existing services row without locking the device or changing the site lease. It checks membership and active status again after waiting.
+- The monitor alone still showed event 1 after acknowledgement had written event 2. Reading the incident under its own lock gave 2 and the recovery wrote event 3.
+- Five PostgreSQL 18.7 tests passed. A failed rule occurrence rolled back that watch and left an earlier committed watch intact.
+- Next, use both operations on the server. The agent, channel, combined and Windows checks remain open.
+
 **2026-12-27 · Track S · Correct the rollout and policy references (`P4.5d`, `P2.5g`).**
 
 - An offer requires a rollout and both peers to announce `update.v1`. A repeated outcome can affect a rollout without changing the outcome’s timestamp.
