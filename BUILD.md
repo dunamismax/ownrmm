@@ -632,6 +632,12 @@ When you find work you are not doing now, add it here or as a step, never only i
 
 Newest first. Keep three entries (3–5 short bullets each) and move older ones to `docs/build-history.md`, at its marker line.
 
+**2026-12-26 · Tracks D and S · Clean up throwaway databases after successful tests (`P0.6`).**
+
+- Nine database tests and three server tests now close their connections and remove each test database and its three roles.
+- Evidence: At `59e05cd`, all twelve tests passed but left 12 databases and 36 roles behind. With the correction, all twelve and two controls passed on PostgreSQL 18.7 and each left zero extra databases, roles or client connections.
+- Remaining: Check CI for the test changes. Feature work remains paused.
+
 **2026-12-26 · Tracks P, D, S and A · Record two open alert questions (`P2.6c` to `P2.6e`, Q-256 and Q-257).**
 
 - The discrepancy behind Q-256 dates to `4366cd9`. The shared watch list and PR-178 included 6008 when Q-110 listed only 41 for unexpected shutdowns.
@@ -644,9 +650,3 @@ Newest first. Keep three entries (3–5 short bullets each) and move older ones 
 - An opening or reopening keeps its event ID. After the 60-second hold, the server selects routes using the site’s current severity.
 - Evidence: At `395b467`, six cases missed a High route or sent it a Warning. After the correction all 17 focused tests passed locally on PostgreSQL 18.7, including one webhook for ten devices, no new notice when nine recovered and one recovery on a Warning route when the last returned.
 - Remaining: Whether a High route should receive a lower-severity recovery remains open. Recovery filtering is unchanged. Check CI and deploy separately. Feature work remains paused.
-
-**2026-12-26 · Tracks O and S · Record the pause on earlier agent versions (`P4.5`, Q-254).**
-
-- Q-254 pauses earlier versions until a replacement higher than the failed version passes the canary checks. The failed version stays stopped.
-- Q-255 remains open. UP-32 item 3 and MT-190 record PCs the rollout passed over, even when no program fits their processor.
-- Remaining: Correct and verify the rollout stop, including late reports and earlier versions. Feature work remains paused.

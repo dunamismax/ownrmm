@@ -281,13 +281,15 @@ fn mt_135_mt_136_mt_137_fanout_queue_cap_guarded_commits_and_archive_cancellatio
         assert!(after_archive.iter().all(|c| c.tenant != tenant1), "archived tenant must not be claimed");
 
         db.close().await;
+        drop(admin);
+        database.destroy().await;
     });
 }
 
 #[test]
 fn mt_138_al_33_alert_route_crud_lock_order_in_use_refusal_and_deliveries_listing() {
     run(async {
-        let Some((database, _admin)) = two_tenants().await else { return };
+        let Some((database, admin)) = two_tenants().await else { return };
         let db = Db::connect(&database.web_url(), 4).await.expect("connect web");
         let tenant1 = id(&fixture_id(1, 1));
         let tenant2 = id(&fixture_id(2, 1));
@@ -545,5 +547,7 @@ fn mt_138_al_33_alert_route_crud_lock_order_in_use_refusal_and_deliveries_listin
         }
 
         db.close().await;
+        drop(admin);
+        database.destroy().await;
     });
 }

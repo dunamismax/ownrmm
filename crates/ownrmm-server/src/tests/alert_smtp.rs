@@ -875,6 +875,7 @@ fn al_41_smtp_real_delivery_starttls_implicit_tls_auth_markup_retries_duplicates
             assert!(!audit_dump.contains(forbidden), "audit leaked {forbidden}");
             assert!(!deliv_resp.text().contains(forbidden), "deliveries API leaked {forbidden}");
         }
+        owned.stop().await;
     });
 }
 
@@ -1182,5 +1183,6 @@ fn al_41_smtp_test_send_starttls_downgrade_cve_2011_0411_auth_tls_ssrf_and_redac
             assert!(!audit_dump.contains(forbidden), "audit leaked {forbidden}");
             assert!(!post_logs.contains(forbidden), "server log leaked {forbidden}");
         }
+        owned.stop().await;
     });
 }

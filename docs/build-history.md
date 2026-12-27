@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P4.5`, Q-254)
+
+**2026-12-26 · Tracks O and S · Record the pause on earlier agent versions (`P4.5`, Q-254).**
+
+- Q-254 pauses earlier versions until a replacement higher than the failed version passes the canary checks. The failed version stays stopped.
+- Q-255 remains open. UP-32 item 3 and MT-190 record PCs the rollout passed over, even when no program fits their processor.
+- Remaining: Correct and verify the rollout stop, including late reports and earlier versions. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-26 (`P1.6f`, `P2.6c`, Q-253)
 
 **2026-12-26 · Tracks D and S · Record the decision on service alerts and automation (`P1.6f`, `P2.6c`, Q-253).**

@@ -105,6 +105,9 @@ fn si_51_the_salt_goes_with_the_secrets_and_the_statement_with_the_job() {
             assert_eq!((count(&mut admin, HELD).await, count(&mut admin, SALTED).await), (0, 0), "{state}");
             must(&mut admin, "DELETE FROM app.jobs").await;
         }
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
     });
 }
 
@@ -146,6 +149,9 @@ fn si_51_an_acknowledged_job_keeps_its_statement_and_loses_its_salt_and_a_cancel
         // A restore ends what is left (TM-53).
         maintenance::quarantine_restored_jobs(&database.migration_url(), T0 + 3).await.expect("quarantined");
         assert_eq!((count(&mut admin, HELD).await, count(&mut admin, SALTED).await), (0, 0));
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
     });
 }
 
@@ -194,6 +200,9 @@ fn mt_164_a_signature_that_does_not_go_with_its_job_is_not_stored() {
             job.id
         );
         assert_eq!(sqlstate(&exec(&mut admin, &alone).await.expect_err("refused")), "23514");
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
     });
 }
 
@@ -223,6 +232,9 @@ fn mt_163_the_root_key_and_the_list_are_stored_together_under_the_tenants_row() 
         );
         let half = "UPDATE app.tenant_settings SET signing_root_key = NULL";
         assert_eq!(sqlstate(&exec(&mut admin, half).await.expect_err("refused")), "23514");
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
     });
 }
 
@@ -269,6 +281,10 @@ fn mt_167_a_claimed_job_comes_with_its_statement_and_its_salt_or_not_at_all() {
         let mut tx = scope.begin_read(&db).await.expect("tx");
         let work = tx.device_reconnect_work(&device, T0 + 2, &keys()).await.expect("work");
         assert_eq!(work.sent_offers, claimed.claimed);
+        drop(tx);
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
     });
 }
 
@@ -320,6 +336,9 @@ fn mt_166_a_tenant_that_requires_signatures_gets_and_sends_no_unsigned_job() {
         let unknown = JobAck::Refused { job_id: new_id(1), reason: AckReason::Unknown };
         assert_eq!(tx.record_job_ack(&device, &unknown, T0 + 13).await.expect("an ack"), JobAckOutcome::Lost);
         tx.commit().await.expect("commit");
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
     });
 }
 
@@ -451,5 +470,8 @@ fn mt_167_what_the_check_said_is_kept_when_it_is_final_and_only_then() {
         for bad in ["check_reason = '<b>'", "check_reason = ''", "check_reason = NULL, check_detail = 'body'"] {
             exec(&mut admin, &format!("UPDATE app.jobs SET {bad} WHERE id = '{}'", new_id(2))).await.expect_err(bad);
         }
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
     });
 }

@@ -2386,5 +2386,8 @@ fn mt_112_a_page_that_is_still_sending_hears_why_its_stream_was_closed() {
             }
         };
         assert_eq!(code, Some(stream_close::PROTOCOL_ERROR));
+        drop(page);
+        drop(agent);
+        owned.stop().await;
     });
 }
