@@ -1463,6 +1463,24 @@ impl MonitorReceiver {
         Self { _server: server, state }
     }
 
+    pub(super) fn assert_single_ticket(&self, tenant: &Id, incident: &Id, status: &str, seq: u64) {
+        let state = self.state.lock().expect("lock");
+        assert_eq!(state.tickets.len(), 1);
+        let ticket = state.tickets.get(&(tenant.to_string(), incident.to_string())).expect("ticket");
+        assert!(!ticket.is_tombstone);
+        assert_eq!(ticket.status, status);
+        assert_eq!(ticket.last_event_seq, i64::try_from(seq).expect("event sequence"));
+    }
+
+    pub(super) fn reject_once(&self, path: &str, status: u16) {
+        assert!((400..500).contains(&status));
+        self.state
+            .lock()
+            .expect("lock")
+            .scripted_statuses
+            .insert(path.to_owned(), VecDeque::from([(status, "rejected".to_owned())]));
+    }
+
     pub(super) fn fail_once(&self, path: &str) {
         self.state
             .lock()

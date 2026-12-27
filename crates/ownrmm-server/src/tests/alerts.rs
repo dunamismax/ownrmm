@@ -3171,7 +3171,9 @@ async fn site_notice(first: usize, at_due: usize, kind: AlertEventKind, routes: 
     assert!(receiver.take().is_empty());
     let received: Vec<_> = notices.iter().map(|(path, _)| &path[1..]).collect();
     let expected: Vec<_> = route_ids.keys().copied().filter(|&name| name == "warning" || at_due == 10).collect();
-    if at_due == 10 && routes.len() == 1 {
+    // A wrong opening must still reach teardown and the route assertion below.
+    if at_due == 10 && routes.len() == 1 && received == expected {
+        receiver.assert_single_ticket(&tenant, &incident, "open", opening.seq);
         world.wall().advance_ms(10_000);
         flush_presence_rows(&world, &(1..10).map(reconnect).collect::<Vec<_>>()).await;
         trigger_site_offline_sweep(&world).await;
@@ -3201,17 +3203,42 @@ async fn site_notice(first: usize, at_due: usize, kind: AlertEventKind, routes: 
         assert_eq!(report.alerts_claimed, 1);
         assert_eq!(report.deliveries_queued, report.delivered);
         assert_eq!(report.delivered, u64::try_from(receipts.len()).expect("count"));
-        // The Warning route matches the recovery. An earlier High opening does
-        // not decide what should happen to a High route at a later recovery.
-        if routes == ["warning"] {
-            assert_eq!(receipts.len(), 1);
-            assert_eq!(receipts[0].0, "/warning");
-            assert_eq!(receipts[0].1["event_id"], recovery.id.as_str());
-            assert_eq!(receipts[0].1["incident_id"], incident.as_str());
-            assert_eq!(receipts[0].1["state"], "resolved");
-        }
+        let reply = world.call("GET", &format!("{url}/deliveries"), Some(&cookie), None).await;
+        world.stop().await;
+
+        // AL-17.2, Q-257: the unchanged route that received the opening closes the ticket even below High.
+        assert_eq!(reply.status, 200);
+        let page: AlertDeliveryListResponse = ownrmm_proto::json::decode(&reply.body, 1024 * 1024).expect("deliveries");
+        assert_eq!(
+            receipts.len(),
+            1,
+            "one recovery for the route that received the grouped opening ({} queued, {} delivery rows total)",
+            report.deliveries_queued,
+            page.deliveries.len()
+        );
+        assert_eq!(receipts[0].0, format!("/{}", routes[0]));
+        assert_eq!(receipts[0].0, notices[0].0);
+        let body = &receipts[0].1;
+        assert_eq!(body["test"], false);
+        assert_eq!(body["tenant_id"], tenant.as_str());
+        assert_eq!(body["incident_id"], incident.as_str());
+        assert_eq!(body["event_id"], recovery.id.as_str());
+        assert_eq!(body["event_seq"], recovery.seq);
+        assert_eq!(body["event_kind"], "recovered");
+        assert_eq!(body["occurred_ms"], recovery.occurred_ms);
+        assert_eq!(body["severity"], "warning");
+        assert_eq!(body["state"], "resolved");
+        receiver.assert_single_ticket(&tenant, &incident, "closed", recovery.seq);
+        assert_eq!(page.deliveries.len(), 2);
+        let route = &route_ids[routes[0]];
+        assert!(page.deliveries.iter().any(|d| d.id == alert_delivery_id(&tenant, &recovery.id, route)
+            && d.alert_event_id == recovery.id
+            && d.alert_route_id == *route
+            && d.status == AlertDeliveryStatus::Delivered
+            && d.attempt_count == 1));
+    } else {
+        world.stop().await;
     }
-    world.stop().await;
     assert_eq!(received, expected, "site routes at the original deadline");
 }
 
@@ -3365,6 +3392,134 @@ fn al_17_routing_retry_after_fanout_keeps_identity_and_uses_current_group() {
         assert_eq!(body["severity"], "warning");
         assert_eq!(body["title"], "1 device lost connectivity at site");
         assert_eq!(body["detail"]["offline_device_count"], 1);
+        world.stop().await;
+    });
+}
+
+// AL-17.2, AL-29.2. The 60-second hold has already elapsed for these delivery tests.
+async fn grouped_opening_due(world: &World, cookie: &str, tenant: &Id, admin: &Id) -> Id {
+    let site = create_site(world, cookie, tenant, "Main").await;
+    seed_open_alert(
+        world,
+        admin,
+        tenant,
+        SeedAlert {
+            site_id: Some(site.id.clone()),
+            device_id: None,
+            kind: "device_offline",
+            dedup_key: &format!("device_offline:site:{}", site.id),
+            severity: AlertSeverity::High,
+            title: "3 devices lost connectivity at site",
+            flapping: false,
+            opened_ms: world.now_ms(),
+        },
+    )
+    .await
+}
+
+#[test]
+fn q_257_al_29_only_unchanged_successful_routes_keep_the_exception() {
+    use crate::delivery::{run_delivery_sweep_once, run_fanout_pass};
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let receiver = alert_webhooks::MonitorReceiver::start(&world).await;
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        world.wall().set_ms(u64::try_from(world.database.clock_ms().await).expect("clock") - 100_000);
+        let admin = world.operator("group-routes", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Grouped routes").await;
+        let mut urls = BTreeMap::new();
+        for name in ["keep", "edit", "disabled", "restored", "queued", "retry", "reject", "ordinary"] {
+            let min = if name == "ordinary" { "warning" } else { "high" };
+            let route = monitor_route(&world, &cookie, &tenant, name, min, true).await;
+            urls.insert(name, format!("/api/v1/tenants/{tenant}/alert-routes/{route}"));
+        }
+        let incident = grouped_opening_due(&world, &cookie, &tenant, &admin.id).await;
+        receiver.reject_once("/reject", 400);
+        let sent = run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!((sent.deliveries_queued, sent.delivered, sent.permanent_failures), (8, 7, 1));
+        assert_eq!(receiver.take().len(), 8);
+        let audit = world.tenant_audit(&tenant, &admin).await.len();
+        assert_eq!(world.call("DELETE", &urls["keep"], Some(&cookie), None).await.status, 409);
+        let change = r#"{"config":{"channel":"webhook","url":"https://tickets.example.com/new"}}"#;
+        // All effective changes and reversals use the same timestamp as the successful opening.
+        let now = world.now_ms();
+        for (name, body) in [
+            ("keep", r#"{"enabled":true}"#),
+            ("edit", change),
+            ("disabled", r#"{"enabled":false}"#),
+            ("restored", r#"{"enabled":false}"#),
+            ("restored", r#"{"enabled":true}"#),
+        ] {
+            assert_eq!(world.call("PATCH", &urls[name], Some(&cookie), Some(body)).await.status, 200);
+        }
+        assert_eq!(world.now_ms(), now);
+        assert_eq!(world.tenant_audit(&tenant, &admin).await.len(), audit + 4);
+        monitor_route(&world, &cookie, &tenant, "late-high", "high", true).await;
+        monitor_route(&world, &cookie, &tenant, "late-warning", "warning", true).await;
+        resolve_seeded_alert(&world, &admin.id, &tenant, &incident, now).await;
+        assert_eq!(run_fanout_pass(&world.state().0, &rx).await, (1, 5, 0));
+        assert_eq!(world.call("PATCH", &urls["queued"], Some(&cookie), Some(change)).await.status, 200);
+        receiver.reject_once("/retry", 429);
+        let pass = run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!((pass.delivered, pass.cancelled, pass.retried), (3, 1, 1));
+        let notices = receiver.take();
+        assert_eq!(
+            notices.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(),
+            ["/keep", "/late-warning", "/ordinary", "/retry"]
+        );
+        assert!(notices.iter().all(|(_, body)| body["event_id"] == alert_event_id(&tenant, &incident, 2).as_str()));
+        assert_eq!(world.call("PATCH", &urls["retry"], Some(&cookie), Some(change)).await.status, 200);
+        world.database.make_alert_retry_due().await;
+        let last = run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!((last.delivered, last.cancelled), (0, 1));
+        assert!(receiver.take().is_empty());
+        world.stop().await;
+    });
+}
+
+#[test]
+fn q_257_al_29_late_opening_success_uses_its_actual_route_and_one_queue_slot() {
+    use crate::delivery::{run_delivery_sweep_once, run_fanout_pass};
+    ownrmm_db::testing::run(async {
+        let mut bounds = roomy_bounds();
+        bounds.delivery_queue_per_tenant = 1;
+        let Some(world) = World::start(bounds).await else { return };
+        let receiver = alert_webhooks::MonitorReceiver::start(&world).await;
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        world.wall().set_ms(u64::try_from(world.database.clock_ms().await).expect("clock") - 100_000);
+        let admin = world.operator("late-open", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Late opening").await;
+        let route = monitor_route(&world, &cookie, &tenant, "first", "high", true).await;
+        let incident = grouped_opening_due(&world, &cookie, &tenant, &admin.id).await;
+        receiver.reject_once("/first", 429);
+        assert_eq!(run_delivery_sweep_once(world.state(), &rx).await.retried, 1);
+        assert_eq!(receiver.take()[0].0, "/first");
+        let edit = r#"{"config":{"channel":"webhook","url":"https://tickets.example.com/second"}}"#;
+        let url = format!("/api/v1/tenants/{tenant}/alert-routes/{route}");
+        assert_eq!(world.call("PATCH", &url, Some(&cookie), Some(edit)).await.status, 200);
+        resolve_seeded_alert(&world, &admin.id, &tenant, &incident, world.now_ms()).await;
+        assert_eq!(run_fanout_pass(&world.state().0, &rx).await, (1, 0, 0));
+        world.database.make_alert_retry_due().await;
+        let late = run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!((late.delivered, late.deliveries_queued, late.queue_overflows), (1, 1, 0));
+        let receipt = receiver.take();
+        assert_eq!(receipt.len(), 1);
+        assert_eq!(receipt[0].0, "/second");
+        receiver.assert_single_ticket(&tenant, &incident, "open", 1);
+        receiver.fail_once("/second");
+        assert_eq!(run_delivery_sweep_once(world.state(), &rx).await.retried, 1);
+        let first = receiver.take();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, "/second");
+        assert_eq!(first[0].1["event_id"], alert_event_id(&tenant, &incident, 2).as_str());
+        receiver.assert_single_ticket(&tenant, &incident, "closed", 2);
+        world.database.make_alert_retry_due().await;
+        assert_eq!(run_delivery_sweep_once(world.state(), &rx).await.delivered, 1);
+        assert_eq!(receiver.take(), first);
+        receiver.assert_single_ticket(&tenant, &incident, "closed", 2);
+        assert_eq!(run_delivery_sweep_once(world.state(), &rx).await, crate::delivery::DeliverySweepReport::default());
         world.stop().await;
     });
 }

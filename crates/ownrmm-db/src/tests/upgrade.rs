@@ -29,14 +29,14 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34, 35, 36, 37
+                29, 30, 31, 32, 33, 34, 35, 36, 37, 38
             ],
             "update test if a new migration is added"
         );
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=36) stepping forward to 37.
-        for start_version in 0..=36i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=37) stepping forward to 38.
+        for start_version in 0..=37i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();
@@ -168,6 +168,23 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                 .await
                 .expect("seed partitioned job_output");
             }
+            if start_version == 37 {
+                // MT-135.5. A historical success has no proof of which route settings were used.
+                admin
+                    .execute(AssertSqlSafe(
+                        "INSERT INTO app.alert_routes (id, tenant_id, name, channel, updated_at)
+                         SELECT id, id, 'ops', 'ntfy', now() FROM app.tenants;
+                     INSERT INTO app.alert_events
+                         (id, tenant_id, alert_id, seq, event_kind, state_after, severity, actor_kind, occurred_at)
+                         SELECT id, tenant_id, id, 1, 'opened', 'open', 'warning', 'system', now() FROM app.alerts;
+                     INSERT INTO app.alert_deliveries
+                         (id, tenant_id, alert_id, alert_event_id, alert_route_id, status, attempt_count,
+                          created_at, updated_at, completed_at)
+                         SELECT id, tenant_id, id, id, tenant_id, 'delivered', 1, now(), now(), now() FROM app.alerts",
+                    ))
+                    .await
+                    .expect("seed legacy delivery");
+            }
             if start_version == 36 {
                 // MT-190, UP-36. The same cause can survive on a skipped row after a bar and a repeat.
                 for (n, state, cause, offers) in [
@@ -269,6 +286,16 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                     .await
                     .expect("count job_output");
                 assert_eq!(out_count, 1, "start_version={start_version}");
+            }
+            if start_version == 37 {
+                let legacy: (i64, Option<i64>, String) = sqlx::query_as(
+                    "SELECT r.route_revision, d.group_route_revision, d.status FROM app.alert_deliveries d
+                     JOIN app.alert_routes r ON r.tenant_id = d.tenant_id AND r.id = d.alert_route_id",
+                )
+                .fetch_one(&mut verify_conn)
+                .await
+                .expect("legacy delivery");
+                assert_eq!(legacy, (1, None, "delivered".to_owned()));
             }
             if start_version == 36 {
                 let history: Vec<(bool, bool, bool)> = sqlx::query_as(

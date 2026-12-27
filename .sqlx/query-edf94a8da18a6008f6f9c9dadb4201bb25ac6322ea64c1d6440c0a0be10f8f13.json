@@ -1,0 +1,101 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT alert_id, alert_route_id, alert_event_id, status, attempt_count, max_attempts, rate_limit_deferrals\n               FROM app.alert_deliveries\n               WHERE tenant_id = $1 AND id = $2\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "alert_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "alert_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "alert_route_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "alert_route_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "alert_event_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "alert_event_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "attempt_count",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "attempt_count"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "max_attempts",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "max_attempts"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "rate_limit_deferrals",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "rate_limit_deferrals"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "edf94a8da18a6008f6f9c9dadb4201bb25ac6322ea64c1d6440c0a0be10f8f13"
+}

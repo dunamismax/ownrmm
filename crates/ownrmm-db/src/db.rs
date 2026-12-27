@@ -299,6 +299,13 @@ impl Db {
                 AND to_regclass('app.signature_withdrawals') IS NOT NULL
                 AND to_regclass('app.device_updates') IS NOT NULL
                 AND to_regclass('app.update_decisions') IS NOT NULL
+                AND to_regclass('app.alert_events_cycle_boundary') IS NOT NULL
+                AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                            WHERE attrelid = to_regclass('app.alert_routes') AND NOT attisdropped
+                              AND attname = 'route_revision' AND attnotnull AND atttypid = 'bigint'::regtype)
+                AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute
+                            WHERE attrelid = to_regclass('app.alert_deliveries') AND NOT attisdropped
+                              AND attname = 'group_route_revision' AND NOT attnotnull AND atttypid = 'bigint'::regtype)
                 AND to_regclass('app.agent_rollout_targets') IS NOT NULL
                 AND to_regprocedure('app.x_agent_rollout_places(bigint,bigint)') IS NOT NULL
                 AND has_function_privilege(to_regprocedure('app.x_agent_rollout_connection_stop(uuid)'), 'EXECUTE') IS TRUE

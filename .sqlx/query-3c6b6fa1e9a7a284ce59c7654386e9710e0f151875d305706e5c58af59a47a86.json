@@ -1,0 +1,56 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT boundary.id AS \"id!\", boundary.severity AS \"severity!\", r.min_severity\n               FROM app.alerts a\n               JOIN app.alert_events e ON e.tenant_id = a.tenant_id AND e.alert_id = a.id\n               JOIN app.alert_routes r ON r.tenant_id = a.tenant_id AND r.id = $3\n               JOIN LATERAL (\n                   SELECT id, seq, event_kind, notify_eligible, suppressed, severity\n                   FROM app.alert_events\n                   WHERE tenant_id = $1 AND alert_id = $2 AND seq > e.seq\n                     AND event_kind IN ('opened', 'reopened', 'recovered', 'resolved')\n                   ORDER BY seq LIMIT 1\n               ) boundary ON boundary.event_kind = 'recovered'\n               WHERE a.tenant_id = $1 AND a.id = $2 AND a.kind = 'device_offline'\n                 AND e.id = $4 AND e.event_kind IN ('opened', 'reopened')\n                 AND boundary.seq <= a.delivery_watermark_seq AND boundary.notify_eligible AND NOT boundary.suppressed\n                 AND r.enabled AND r.route_revision = $5\n                 AND NOT EXISTS (SELECT 1 FROM app.alert_deliveries d\n                     WHERE d.tenant_id = $1 AND d.alert_event_id = boundary.id AND d.alert_route_id = $3)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "severity!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "severity"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "min_severity",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "min_severity"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3c6b6fa1e9a7a284ce59c7654386e9710e0f151875d305706e5c58af59a47a86"
+}

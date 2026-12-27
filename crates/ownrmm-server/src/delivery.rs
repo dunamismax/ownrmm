@@ -1528,6 +1528,7 @@ pub(crate) async fn run_fanout_pass(state: &Shared, stop: &watch::Receiver<bool>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkerOutcome {
     Delivered,
+    DeliveredWithRecovery { overflow: bool },
     Retried,
     RateDeferred,
     PermanentFailure,
@@ -1557,8 +1558,8 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
         }
     };
 
-    // Route disabled while queued -> cancel cleanly without touching route health (`AL-29.2`).
-    if !snapshot.route_enabled {
+    // AL-29.2: an exceptional recovery must never follow an edit, even on retry.
+    if !snapshot.route_enabled || snapshot.required_route_revision.is_some_and(|v| v != snapshot.route_revision) {
         return commit_transition(&state.0, &snapshot, AlertDeliveryTransition::Cancelled).await;
     }
 
@@ -1921,7 +1922,17 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
     };
 
     let transition = match verified_result {
-        Ok(http_status) => AlertDeliveryTransition::Delivered { http_status },
+        Ok(http_status) => AlertDeliveryTransition::Delivered {
+            http_status,
+            opening: (snapshot.alert_kind == "device_offline"
+                && matches!(snapshot.event_kind, AlertEventKind::Opened | AlertEventKind::Reopened))
+            .then(|| ownrmm_db::GroupedOpening {
+                event_id: snapshot.alert_event_id.clone(),
+                route_revision: snapshot.route_revision,
+                max_attempts: state.0.bounds.delivery_max_attempts,
+                queue_limit: state.0.bounds.delivery_queue_per_tenant,
+            }),
+        },
         Err(err) => classify_delivery_failure(&state.0, &snapshot, err),
     };
 
@@ -2025,6 +2036,29 @@ async fn commit_transition(
                 );
             }
             expected_outcome
+        }
+        Ok(CommitAlertDeliveryOutcome::AppliedWithRecovery { delivery_id, overflow }) => {
+            if let Err(err) = tx.commit().await {
+                state.log.warn("alert_delivery_commit_failed", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return WorkerOutcome::Skipped;
+            }
+            if overflow {
+                log_permanent_failure(
+                    state,
+                    PermanentFailureLog {
+                        tenant_id: &snapshot.tenant_id,
+                        alert_id: &snapshot.alert_id,
+                        route_id: &snapshot.alert_route_id,
+                        delivery_id: &delivery_id,
+                        error_code: ownrmm_db::QUEUE_OVERFLOW_ERROR_CODE,
+                        attempts: 0,
+                        http_status: None,
+                    },
+                );
+            } else {
+                state.delivery.request_dispatch();
+            }
+            WorkerOutcome::DeliveredWithRecovery { overflow }
         }
         Ok(CommitAlertDeliveryOutcome::StaleOrInactive) => {
             let _ = tx.rollback().await;
@@ -2146,6 +2180,14 @@ pub(crate) async fn run_delivery_sweep_once(state: &AppState, stop: &watch::Rece
             }
             match outcome {
                 WorkerOutcome::Delivered => report.delivered = report.delivered.saturating_add(1),
+                WorkerOutcome::DeliveredWithRecovery { overflow } => {
+                    report.delivered = report.delivered.saturating_add(1);
+                    if overflow {
+                        report.queue_overflows = report.queue_overflows.saturating_add(1);
+                    } else {
+                        report.deliveries_queued = report.deliveries_queued.saturating_add(1);
+                    }
+                }
                 WorkerOutcome::Retried => report.retried = report.retried.saturating_add(1),
                 WorkerOutcome::RateDeferred => report.rate_deferred = report.rate_deferred.saturating_add(1),
                 WorkerOutcome::PermanentFailure => {

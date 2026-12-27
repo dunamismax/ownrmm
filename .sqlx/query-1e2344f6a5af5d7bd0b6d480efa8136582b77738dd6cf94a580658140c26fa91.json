@@ -1,0 +1,54 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT e.id, r.id AS route_id, r.route_revision\n               FROM app.alert_events e\n               JOIN LATERAL (\n                   SELECT id, event_kind FROM app.alert_events\n                   WHERE tenant_id = $1 AND alert_id = $2 AND seq < e.seq\n                     AND event_kind IN ('opened', 'reopened', 'recovered', 'resolved')\n                   ORDER BY seq DESC LIMIT 1\n               ) opening ON opening.event_kind IN ('opened', 'reopened')\n               JOIN app.alert_deliveries d ON d.tenant_id = $1 AND d.alert_id = $2\n                   AND d.alert_event_id = opening.id AND d.status = 'delivered'\n               JOIN app.alert_routes r ON r.tenant_id = $1 AND r.id = d.alert_route_id\n                   AND r.enabled AND r.route_revision = d.group_route_revision\n               WHERE e.tenant_id = $1 AND e.alert_id = $2 AND e.id = ANY($3)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "route_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "route_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "route_revision"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "1e2344f6a5af5d7bd0b6d480efa8136582b77738dd6cf94a580658140c26fa91"
+}

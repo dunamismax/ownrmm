@@ -1447,6 +1447,8 @@ mod tests {
             alert_detail_json: r#"{"free_kib":1024,"mount":"C:\\"}"#.to_owned(),
             route_channel: AlertChannel::Smtp,
             route_enabled: true,
+            route_revision: 1,
+            required_route_revision: None,
             route_config_json: r#"{"from_address":"alerts@example.com","host":"mail.example.com","port":587,"tls_mode":"starttls","to_addresses":["ops@example.com"]}"#.to_owned(),
             route_secret_sealed: None,
         }

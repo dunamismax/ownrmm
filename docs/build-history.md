@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P4.5`)
+
+**2026-12-26 · Tracks D and S · Keep a failed agent version stopped across rollouts (`P4.5`).**
+
+- A reported connection rollback stops the version across all tenants when the PC was a target of that version. A set-aside still clears only the individual hold.
+- Q-258 counts a higher replacement’s canary proof even if the report comes later. The failed version stays stopped.
+- On PostgreSQL 18.7 the focused checks cover ordinary ring progression, restart before another report, a repeat on one connection and upgrades through migration 0037.
+- Verify the console and remaining rollout cases. Check the handover from older writers before enabling distribution. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P4.5`, `P2.6c` to `P2.6e`)
 
 **2026-12-26 · Tracks O and S · Record the owner’s decisions on rollouts and alerts (`P4.5`, `P2.6c` to `P2.6e`).**

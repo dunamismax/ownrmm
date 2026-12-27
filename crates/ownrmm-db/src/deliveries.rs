@@ -108,6 +108,10 @@ pub struct AlertDeliverySnapshot {
     pub route_channel: AlertChannel,
     /// Whether target route is still enabled.
     pub route_enabled: bool,
+    /// Revision of the route used for this attempt, in the same snapshot as its settings.
+    pub route_revision: i64,
+    /// Required revision for an exceptional below-threshold recovery (Q-257).
+    pub required_route_revision: Option<i64>,
     /// Route configuration JSON string (`app.alert_routes.config::text`).
     pub route_config_json: String,
     /// Optional sealed route secret (`SealedPlace::AlertRouteSecret`).
@@ -133,6 +137,19 @@ impl std::fmt::Debug for AlertDeliverySnapshot {
     }
 }
 
+/// Evidence and queue limits for a successfully delivered site opening (AL-17.2, Q-257).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupedOpening {
+    /// Immutable opening or reopening event.
+    pub event_id: Id,
+    /// Route settings used by the successful attempt.
+    pub route_revision: i64,
+    /// Attempt budget for a late recovery.
+    pub max_attempts: u32,
+    /// Active queue cap for the tenant.
+    pub queue_limit: usize,
+}
+
 /// Outcome of one Stage 2 dispatch attempt, persisted atomically in Stage 3 (`AL-29.2`, `MT-136.3`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlertDeliveryTransition {
@@ -140,6 +157,8 @@ pub enum AlertDeliveryTransition {
     Delivered {
         /// HTTP status code returned by remote receiver (optional for non-HTTP channels like SMTP).
         http_status: Option<u16>,
+        /// Present only on a grouped opening or reopening.
+        opening: Option<GroupedOpening>,
     },
     /// Transient failure with remaining retry budget (`attempt_count + 1 < max_attempts`).
     RetryAfterFailure {
@@ -194,12 +213,19 @@ pub struct CommitAlertDeliveryInput {
 }
 
 /// Result of [`TenantTx::commit_alert_delivery_outcome`] (`MT-136.3`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommitAlertDeliveryOutcome {
     /// Outcome was committed atomically.
     Applied {
         /// New attempt count persisted on `app.alert_deliveries`.
         attempt_count: u32,
+    },
+    /// A delivered opening also recorded a missing recovery (AL-29.2).
+    AppliedWithRecovery {
+        /// Delivery of the original recovery event.
+        delivery_id: Id,
+        /// True for a new queue overflow instead of a pending row.
+        overflow: bool,
     },
     /// Delivery was already modified/completed/cancelled by another worker or tenant was archived; wrote nothing.
     StaleOrInactive,
@@ -546,6 +572,7 @@ struct PlannedDelivery {
     route_uuid: Uuid,
     route_id: Id,
     overflow: bool,
+    required_revision: Option<i64>,
 }
 
 impl TenantTx {
@@ -914,7 +941,7 @@ impl TenantTx {
         let rows_affected = match &input.secret {
             AlertRouteSecretMutation::Keep => sqlx::query!(
                 "UPDATE app.alert_routes
-                     SET name = $3,
+                     SET name = $3, route_revision = route_revision + 1,
                          min_severity = $4,
                          enabled = $5,
                          config = $6::text::jsonb,
@@ -933,7 +960,7 @@ impl TenantTx {
             .rows_affected(),
             AlertRouteSecretMutation::Clear => sqlx::query!(
                 "UPDATE app.alert_routes
-                     SET name = $3,
+                     SET name = $3, route_revision = route_revision + 1,
                          min_severity = $4,
                          enabled = $5,
                          config = $6::text::jsonb,
@@ -957,7 +984,7 @@ impl TenantTx {
                     .map_err(|_| Error::new(ErrorKind::Invalid, "key version out of range"))?;
                 sqlx::query!(
                     "UPDATE app.alert_routes
-                     SET name = $3,
+                     SET name = $3, route_revision = route_revision + 1,
                          min_severity = $4,
                          enabled = $5,
                          config = $6::text::jsonb,
@@ -1049,6 +1076,7 @@ impl TenantTx {
         let updated = sqlx::query!(
             "UPDATE app.alert_routes
              SET enabled = $3,
+                 route_revision = route_revision + CASE WHEN enabled = $3 THEN 0 ELSE 1 END,
                  updated_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
              WHERE tenant_id = $1 AND id = $2",
             self.tenant,
@@ -1060,6 +1088,179 @@ impl TenantTx {
         .await?
         .rows_affected();
         Ok(updated == 1)
+    }
+
+    // AL-17.2. Match the preceding boundary before testing its kind. A suppressed reopening
+    // still separates the cycles. The alert and enabled routes are already locked (MT-136).
+    async fn group_opening_receipts(
+        &mut self,
+        alert: Uuid,
+        recoveries: &[Uuid],
+    ) -> Result<BTreeMap<(Uuid, Uuid), i64>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT e.id, r.id AS route_id, r.route_revision
+               FROM app.alert_events e
+               JOIN LATERAL (
+                   SELECT id, event_kind FROM app.alert_events
+                   WHERE tenant_id = $1 AND alert_id = $2 AND seq < e.seq
+                     AND event_kind IN ('opened', 'reopened', 'recovered', 'resolved')
+                   ORDER BY seq DESC LIMIT 1
+               ) opening ON opening.event_kind IN ('opened', 'reopened')
+               JOIN app.alert_deliveries d ON d.tenant_id = $1 AND d.alert_id = $2
+                   AND d.alert_event_id = opening.id AND d.status = 'delivered'
+               JOIN app.alert_routes r ON r.tenant_id = $1 AND r.id = d.alert_route_id
+                   AND r.enabled AND r.route_revision = d.group_route_revision
+               WHERE e.tenant_id = $1 AND e.alert_id = $2 AND e.id = ANY($3)"#,
+            self.tenant,
+            alert,
+            recoveries,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        Ok(rows.into_iter().map(|row| ((row.id, row.route_id), row.route_revision)).collect())
+    }
+
+    async fn active_delivery_count(&mut self) -> Result<usize, Error> {
+        // Count currently active deliveries for this tenant so single-alert fan-out cannot overshoot the cap.
+        let active_now = sqlx::query_scalar!(
+            r#"SELECT count(*) AS "count!"
+                   FROM app.alert_deliveries
+                   WHERE tenant_id = $1 AND status IN ('pending', 'retrying')"#,
+            self.tenant,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+        Ok(usize::try_from(active_now.max(0)).unwrap_or(usize::MAX))
+    }
+
+    // Both Stage 1 and a late opening success use the same queue and overflow accounting.
+    async fn insert_planned_deliveries(
+        &mut self,
+        alert_id: &Id,
+        planned: Vec<PlannedDelivery>,
+        max_attempts_i32: i32,
+        now: i64,
+        outcome: &mut AlertFanoutOutcome,
+    ) -> Result<(), Error> {
+        let alert_uuid = convert::uuid(alert_id)?;
+        let mut overflow_per_route: BTreeMap<Uuid, i32> = BTreeMap::new();
+        let mut total_new_overflows: i32 = 0;
+
+        for item in planned {
+            self.held.require_exclusive(Place::AlertDelivery, item.delivery_uuid)?;
+            let inserted = if item.overflow {
+                sqlx::query!(
+                    "INSERT INTO app.alert_deliveries (
+                             id, tenant_id, alert_id, alert_event_id, alert_route_id,
+                             status, attempt_count, max_attempts, rate_limit_deferrals,
+                             next_attempt_at, lease_until, last_http_status,
+                             last_error_code, last_error_summary,
+                             created_at, updated_at, completed_at, group_route_revision
+                         ) VALUES (
+                             $1, $2, $3, $4, $5,
+                             'permanent_failure', 0, $6, 0,
+                             NULL, NULL, NULL,
+                             $7, $8,
+                             'epoch'::timestamptz + $9::bigint * interval '1 millisecond',
+                             'epoch'::timestamptz + $9::bigint * interval '1 millisecond',
+                             'epoch'::timestamptz + $9::bigint * interval '1 millisecond', $10
+                         )
+                         ON CONFLICT (tenant_id, alert_event_id, alert_route_id) DO NOTHING",
+                    item.delivery_uuid,
+                    self.tenant,
+                    alert_uuid,
+                    item.event_uuid,
+                    item.route_uuid,
+                    max_attempts_i32,
+                    QUEUE_OVERFLOW_ERROR_CODE,
+                    QUEUE_OVERFLOW_ERROR_SUMMARY,
+                    now,
+                    item.required_revision,
+                )
+                .execute(&mut *self.tx)
+                .await?
+                .rows_affected()
+            } else {
+                sqlx::query!(
+                    "INSERT INTO app.alert_deliveries (
+                             id, tenant_id, alert_id, alert_event_id, alert_route_id,
+                             status, attempt_count, max_attempts, rate_limit_deferrals,
+                             next_attempt_at, lease_until, last_http_status,
+                             last_error_code, last_error_summary,
+                             created_at, updated_at, completed_at, group_route_revision
+                         ) VALUES (
+                             $1, $2, $3, $4, $5,
+                             'pending', 0, $6, 0,
+                             LEAST(now(), 'epoch'::timestamptz + $7::bigint * interval '1 millisecond'),
+                             NULL, NULL,
+                             NULL, NULL,
+                             'epoch'::timestamptz + $7::bigint * interval '1 millisecond',
+                             'epoch'::timestamptz + $7::bigint * interval '1 millisecond',
+                             NULL, $8
+                         )
+                         ON CONFLICT (tenant_id, alert_event_id, alert_route_id) DO NOTHING",
+                    item.delivery_uuid,
+                    self.tenant,
+                    alert_uuid,
+                    item.event_uuid,
+                    item.route_uuid,
+                    max_attempts_i32,
+                    now,
+                    item.required_revision,
+                )
+                .execute(&mut *self.tx)
+                .await?
+                .rows_affected()
+            };
+
+            if inserted == 1 {
+                if item.overflow {
+                    let entry = overflow_per_route.entry(item.route_uuid).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    total_new_overflows = total_new_overflows.saturating_add(1);
+                    outcome.overflow_failures.push((alert_id.clone(), item.route_id, item.delivery_id));
+                } else {
+                    outcome.queued = outcome.queued.saturating_add(1);
+                }
+            }
+        }
+
+        // Update already-locked alert_routes for newly inserted overflow failures (`AL-29.2`, `AL-29.5`).
+        for (route_uuid, delta) in overflow_per_route {
+            sqlx::query!(
+                    "UPDATE app.alert_routes
+                     SET last_delivery_status = 'permanent_failure',
+                         last_permanent_failure_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                         consecutive_failures = LEAST(consecutive_failures::bigint + $4::bigint, 2147483647)::integer,
+                         permanent_failure_count = LEAST(permanent_failure_count::bigint + $4::bigint, 2147483647)::integer,
+                         last_error_code = $5,
+                         last_error_summary = $6,
+                         updated_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+                     WHERE tenant_id = $1 AND id = $2",
+                    self.tenant,
+                    route_uuid,
+                    now,
+                    i64::from(delta),
+                    QUEUE_OVERFLOW_ERROR_CODE,
+                    QUEUE_OVERFLOW_ERROR_SUMMARY,
+                )
+                .execute(&mut *self.tx)
+                .await?;
+        }
+
+        if total_new_overflows > 0 {
+            sqlx::query!(
+                    "UPDATE app.alerts
+                     SET delivery_permanent_failures = LEAST(delivery_permanent_failures::bigint + $3::bigint, 2147483647)::integer
+                     WHERE tenant_id = $1 AND id = $2",
+                    self.tenant,
+                    alert_uuid,
+                    i64::from(total_new_overflows),
+                )
+                .execute(&mut *self.tx)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Stage 1 fan-out (`AL-29.2`, `MT-136.3`): locks the due `app.alerts` row, materializes per-route
@@ -1134,7 +1335,7 @@ impl TenantTx {
 
         // Load up to 65 eligible events so we know whether > 64 remain (`AL-29.2`).
         let mut events = sqlx::query!(
-            r#"SELECT id, seq, event_kind, severity
+            r#"SELECT id, seq, event_kind, severity, suppressed
                FROM app.alert_events
                WHERE tenant_id = $1
                  AND alert_id = $2
@@ -1191,16 +1392,16 @@ impl TenantTx {
         let mut outcome = AlertFanoutOutcome { has_more_events, ..AlertFanoutOutcome::default() };
 
         if !parsed_routes.is_empty() {
-            // Count currently active deliveries for this tenant so single-alert fan-out cannot overshoot the cap.
-            let active_now = sqlx::query_scalar!(
-                r#"SELECT count(*) AS "count!"
-                   FROM app.alert_deliveries
-                   WHERE tenant_id = $1 AND status IN ('pending', 'retrying')"#,
-                self.tenant,
-            )
-            .fetch_one(&mut *self.tx)
-            .await?;
-            let mut active_count = usize::try_from(active_now.max(0)).unwrap_or(usize::MAX);
+            let mut active_count = self.active_delivery_count().await?;
+            // AL-17.2: find all proven receipts for this batch in one bounded lookup.
+            let mut receipts = BTreeMap::new();
+            if alert.kind == "device_offline" {
+                let recoveries: Vec<_> =
+                    events.iter().filter(|e| e.event_kind == "recovered" && !e.suppressed).map(|e| e.id).collect();
+                if !recoveries.is_empty() {
+                    receipts = self.group_opening_receipts(alert_uuid, &recoveries).await?;
+                }
+            }
 
             let mut planned = Vec::new();
             for event in &events {
@@ -1215,9 +1416,12 @@ impl TenantTx {
                 };
                 for (route_uuid, route_id, min_sev) in &parsed_routes {
                     // Explicit integer rank comparison (`AL-29.2`), never SQL text ordering.
-                    if min_sev.rank() > severity.rank() {
-                        continue;
-                    }
+                    let required_revision = if min_sev.rank() > severity.rank() {
+                        let Some(&revision) = receipts.get(&(event.id, *route_uuid)) else { continue };
+                        Some(revision)
+                    } else {
+                        None
+                    };
                     let delivery_id = alert_delivery_id(&self.tenant_id, &event_id, route_id);
                     let delivery_uuid = convert::uuid(&delivery_id)?;
                     let overflow = active_count >= queue_limit_per_tenant;
@@ -1231,6 +1435,7 @@ impl TenantTx {
                         route_uuid: *route_uuid,
                         route_id: route_id.clone(),
                         overflow,
+                        required_revision,
                     });
                 }
             }
@@ -1238,121 +1443,10 @@ impl TenantTx {
             // Sort by delivery_uuid ascending so Place::AlertDelivery locks follow strict MT-95 key order.
             planned.sort_by_key(|item| item.delivery_uuid);
 
-            let mut overflow_per_route: BTreeMap<Uuid, i32> = BTreeMap::new();
-            let mut total_new_overflows: i32 = 0;
-
-            for item in planned {
+            for item in &planned {
                 self.held.take(Place::AlertDelivery, item.delivery_uuid, Hold::Exclusive)?;
-                let inserted = if item.overflow {
-                    sqlx::query!(
-                        "INSERT INTO app.alert_deliveries (
-                             id, tenant_id, alert_id, alert_event_id, alert_route_id,
-                             status, attempt_count, max_attempts, rate_limit_deferrals,
-                             next_attempt_at, lease_until, last_http_status,
-                             last_error_code, last_error_summary,
-                             created_at, updated_at, completed_at
-                         ) VALUES (
-                             $1, $2, $3, $4, $5,
-                             'permanent_failure', 0, $6, 0,
-                             NULL, NULL, NULL,
-                             $7, $8,
-                             'epoch'::timestamptz + $9::bigint * interval '1 millisecond',
-                             'epoch'::timestamptz + $9::bigint * interval '1 millisecond',
-                             'epoch'::timestamptz + $9::bigint * interval '1 millisecond'
-                         )
-                         ON CONFLICT (tenant_id, alert_event_id, alert_route_id) DO NOTHING",
-                        item.delivery_uuid,
-                        self.tenant,
-                        alert_uuid,
-                        item.event_uuid,
-                        item.route_uuid,
-                        max_attempts_i32,
-                        QUEUE_OVERFLOW_ERROR_CODE,
-                        QUEUE_OVERFLOW_ERROR_SUMMARY,
-                        now,
-                    )
-                    .execute(&mut *self.tx)
-                    .await?
-                    .rows_affected()
-                } else {
-                    sqlx::query!(
-                        "INSERT INTO app.alert_deliveries (
-                             id, tenant_id, alert_id, alert_event_id, alert_route_id,
-                             status, attempt_count, max_attempts, rate_limit_deferrals,
-                             next_attempt_at, lease_until, last_http_status,
-                             last_error_code, last_error_summary,
-                             created_at, updated_at, completed_at
-                         ) VALUES (
-                             $1, $2, $3, $4, $5,
-                             'pending', 0, $6, 0,
-                             LEAST(now(), 'epoch'::timestamptz + $7::bigint * interval '1 millisecond'),
-                             NULL, NULL,
-                             NULL, NULL,
-                             'epoch'::timestamptz + $7::bigint * interval '1 millisecond',
-                             'epoch'::timestamptz + $7::bigint * interval '1 millisecond',
-                             NULL
-                         )
-                         ON CONFLICT (tenant_id, alert_event_id, alert_route_id) DO NOTHING",
-                        item.delivery_uuid,
-                        self.tenant,
-                        alert_uuid,
-                        item.event_uuid,
-                        item.route_uuid,
-                        max_attempts_i32,
-                        now,
-                    )
-                    .execute(&mut *self.tx)
-                    .await?
-                    .rows_affected()
-                };
-
-                if inserted == 1 {
-                    if item.overflow {
-                        let entry = overflow_per_route.entry(item.route_uuid).or_insert(0);
-                        *entry = entry.saturating_add(1);
-                        total_new_overflows = total_new_overflows.saturating_add(1);
-                        outcome.overflow_failures.push((alert_id.clone(), item.route_id, item.delivery_id));
-                    } else {
-                        outcome.queued = outcome.queued.saturating_add(1);
-                    }
-                }
             }
-
-            // Update already-locked alert_routes for newly inserted overflow failures (`AL-29.2`, `AL-29.5`).
-            for (route_uuid, delta) in overflow_per_route {
-                sqlx::query!(
-                    "UPDATE app.alert_routes
-                     SET last_delivery_status = 'permanent_failure',
-                         last_permanent_failure_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
-                         consecutive_failures = LEAST(consecutive_failures::bigint + $4::bigint, 2147483647)::integer,
-                         permanent_failure_count = LEAST(permanent_failure_count::bigint + $4::bigint, 2147483647)::integer,
-                         last_error_code = $5,
-                         last_error_summary = $6,
-                         updated_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
-                     WHERE tenant_id = $1 AND id = $2",
-                    self.tenant,
-                    route_uuid,
-                    now,
-                    i64::from(delta),
-                    QUEUE_OVERFLOW_ERROR_CODE,
-                    QUEUE_OVERFLOW_ERROR_SUMMARY,
-                )
-                .execute(&mut *self.tx)
-                .await?;
-            }
-
-            if total_new_overflows > 0 {
-                sqlx::query!(
-                    "UPDATE app.alerts
-                     SET delivery_permanent_failures = LEAST(delivery_permanent_failures::bigint + $3::bigint, 2147483647)::integer
-                     WHERE tenant_id = $1 AND id = $2",
-                    self.tenant,
-                    alert_uuid,
-                    i64::from(total_new_overflows),
-                )
-                .execute(&mut *self.tx)
-                .await?;
-            }
+            self.insert_planned_deliveries(alert_id, planned, max_attempts_i32, now, &mut outcome).await?;
         }
 
         // Advance delivery_watermark_seq and clear lease_until (`AL-29.2`).
@@ -1424,6 +1518,8 @@ impl TenantTx {
                       a.detail::text AS "alert_detail_json!",
                       r.channel AS route_channel,
                       r.enabled AS route_enabled,
+                      r.route_revision,
+                      d.group_route_revision,
                       r.config::text AS "route_config_json!",
                       r.secret_sealed AS route_secret_sealed,
                       r.secret_key_version AS route_secret_key_version
@@ -1486,8 +1582,62 @@ impl TenantTx {
             alert_detail_json: row.alert_detail_json,
             route_channel: parse_channel(&row.route_channel)?,
             route_enabled: row.route_enabled,
+            route_revision: row.route_revision,
+            required_route_revision: row.group_route_revision,
             route_config_json: row.route_config_json,
             route_secret_sealed,
+        }))
+    }
+
+    // AL-29.2. A recovery can pass fan-out while the opening is still being retried.
+    // The alert and route locks serialize both orders. Inspect only the adjacent
+    // boundary, even if a later reopening has its own hold in progress.
+    async fn late_recovery(
+        &mut self,
+        alert: Uuid,
+        route: Uuid,
+        opening: &GroupedOpening,
+    ) -> Result<Option<PlannedDelivery>, Error> {
+        let row = sqlx::query!(
+            r#"SELECT boundary.id AS "id!", boundary.severity AS "severity!", r.min_severity
+               FROM app.alerts a
+               JOIN app.alert_events e ON e.tenant_id = a.tenant_id AND e.alert_id = a.id
+               JOIN app.alert_routes r ON r.tenant_id = a.tenant_id AND r.id = $3
+               JOIN LATERAL (
+                   SELECT id, seq, event_kind, notify_eligible, suppressed, severity
+                   FROM app.alert_events
+                   WHERE tenant_id = $1 AND alert_id = $2 AND seq > e.seq
+                     AND event_kind IN ('opened', 'reopened', 'recovered', 'resolved')
+                   ORDER BY seq LIMIT 1
+               ) boundary ON boundary.event_kind = 'recovered'
+               WHERE a.tenant_id = $1 AND a.id = $2 AND a.kind = 'device_offline'
+                 AND e.id = $4 AND e.event_kind IN ('opened', 'reopened')
+                 AND boundary.seq <= a.delivery_watermark_seq AND boundary.notify_eligible AND NOT boundary.suppressed
+                 AND r.enabled AND r.route_revision = $5
+                 AND NOT EXISTS (SELECT 1 FROM app.alert_deliveries d
+                     WHERE d.tenant_id = $1 AND d.alert_event_id = boundary.id AND d.alert_route_id = $3)"#,
+            self.tenant,
+            alert,
+            route,
+            convert::uuid(&opening.event_id)?,
+            opening.route_revision,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        let Some(row) = row else { return Ok(None) };
+        if parse_severity(&row.min_severity)?.rank() <= parse_severity(&row.severity)?.rank() {
+            return Ok(None);
+        }
+        let route_id = convert::id(route);
+        let delivery_id = alert_delivery_id(&self.tenant_id, &convert::id(row.id), &route_id);
+        Ok(Some(PlannedDelivery {
+            delivery_uuid: convert::uuid(&delivery_id)?,
+            delivery_id,
+            event_uuid: row.id,
+            route_uuid: route,
+            route_id,
+            required_revision: Some(opening.route_revision),
+            overflow: false,
         }))
     }
 
@@ -1518,7 +1668,11 @@ impl TenantTx {
         );
 
         // Acquire ALL locks strictly in MT-136.3 order BEFORE any UPDATE.
-        if is_permanent {
+        let opening = match &input.transition {
+            AlertDeliveryTransition::Delivered { opening, .. } => opening.as_ref(),
+            _ => None,
+        };
+        if is_permanent || opening.is_some() {
             self.held.take(Place::Alert, alert_uuid, Hold::Exclusive)?;
             let alert_exists = sqlx::query_scalar!(
                 "SELECT id FROM app.alerts WHERE tenant_id = $1 AND id = $2 FOR NO KEY UPDATE",
@@ -1546,9 +1700,20 @@ impl TenantTx {
             }
         }
 
-        self.held.take(Place::AlertDelivery, delivery_uuid, Hold::Exclusive)?;
+        let recovery = match opening {
+            Some(proof) => self.late_recovery(alert_uuid, route_uuid, proof).await?,
+            None => None,
+        };
+        // The recovery key is still absent under both parent locks. Reserve its
+        // place in ID order without inserting until after the opening guard.
+        if let Some(item) = &recovery {
+            self.held.take(Place::AlertDelivery, item.delivery_uuid.min(delivery_uuid), Hold::Exclusive)?;
+            self.held.take(Place::AlertDelivery, item.delivery_uuid.max(delivery_uuid), Hold::Exclusive)?;
+        } else {
+            self.held.take(Place::AlertDelivery, delivery_uuid, Hold::Exclusive)?;
+        }
         let current = sqlx::query!(
-            r#"SELECT status, attempt_count, max_attempts, rate_limit_deferrals
+            r#"SELECT alert_id, alert_route_id, alert_event_id, status, attempt_count, max_attempts, rate_limit_deferrals
                FROM app.alert_deliveries
                WHERE tenant_id = $1 AND id = $2
                FOR NO KEY UPDATE"#,
@@ -1567,7 +1732,10 @@ impl TenantTx {
         let current_deferrals = u32_from_i32(current.rate_limit_deferrals)?;
 
         // Post-lock optimistic guard (`MT-136.3`): expired-lease duplicate worker writes nothing.
-        if !current_status.is_active()
+        if current.alert_id != alert_uuid
+            || current.alert_route_id != route_uuid
+            || opening.is_some_and(|proof| proof.event_id != convert::id(current.alert_event_id))
+            || !current_status.is_active()
             || current_attempts != input.expected_attempt_count
             || current_deferrals != input.expected_rate_limit_deferrals
         {
@@ -1575,7 +1743,7 @@ impl TenantTx {
         }
 
         match &input.transition {
-            AlertDeliveryTransition::Delivered { http_status } => {
+            AlertDeliveryTransition::Delivered { http_status, .. } => {
                 let next_attempts = current_attempts.saturating_add(1).min(current_max_attempts);
                 let next_attempts_i32 = i32::try_from(next_attempts).unwrap_or(i32::MAX);
                 let http_status_i16 = opt_http_status_i16(*http_status)?;
@@ -1583,6 +1751,7 @@ impl TenantTx {
                 sqlx::query!(
                     "UPDATE app.alert_deliveries
                      SET status = 'delivered',
+                         group_route_revision = COALESCE($6, group_route_revision),
                          attempt_count = $3,
                          next_attempt_at = NULL,
                          lease_until = NULL,
@@ -1597,6 +1766,7 @@ impl TenantTx {
                     next_attempts_i32,
                     http_status_i16,
                     now,
+                    opening.map(|proof| proof.route_revision),
                 )
                 .execute(&mut *self.tx)
                 .await?;
@@ -1617,6 +1787,21 @@ impl TenantTx {
                 .execute(&mut *self.tx)
                 .await?;
 
+                if let (Some(proof), Some(mut item)) = (opening, recovery) {
+                    // This transaction already freed the opening's slot.
+                    item.overflow = self.active_delivery_count().await? >= proof.queue_limit;
+                    let max_attempts = i32::try_from(proof.max_attempts.clamp(1, 10))
+                        .map_err(|_| Error::new(ErrorKind::Invalid, "max_attempts out of range"))?;
+                    let mut result = AlertFanoutOutcome::default();
+                    let delivery_id = item.delivery_id.clone();
+                    self.insert_planned_deliveries(&input.alert_id, vec![item], max_attempts, now, &mut result).await?;
+                    if result.queued > 0 || !result.overflow_failures.is_empty() {
+                        return Ok(CommitAlertDeliveryOutcome::AppliedWithRecovery {
+                            delivery_id,
+                            overflow: !result.overflow_failures.is_empty(),
+                        });
+                    }
+                }
                 Ok(CommitAlertDeliveryOutcome::Applied { attempt_count: next_attempts })
             }
 

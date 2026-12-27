@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT d.id AS delivery_id,\n                      d.tenant_id,\n                      d.alert_id,\n                      d.alert_event_id,\n                      d.alert_route_id,\n                      d.status,\n                      d.attempt_count,\n                      d.max_attempts,\n                      d.rate_limit_deferrals,\n                      (extract(epoch FROM d.next_attempt_at) * 1000)::bigint AS \"next_attempt_at_ms?\",\n                      e.seq AS event_seq,\n                      e.event_kind,\n                      e.state_after AS event_state_after,\n                      e.severity AS event_severity,\n                      e.flapping AS event_flapping,\n                      e.detail::text AS \"event_detail_json!\",\n                      (extract(epoch FROM e.occurred_at) * 1000)::bigint AS \"event_occurred_ms!\",\n                      a.kind AS alert_kind,\n                      a.title AS alert_title,\n                      a.severity AS alert_severity,\n                      a.detail::text AS \"alert_detail_json!\",\n                      r.channel AS route_channel,\n                      r.enabled AS route_enabled,\n                      r.config::text AS \"route_config_json!\",\n                      r.secret_sealed AS route_secret_sealed,\n                      r.secret_key_version AS route_secret_key_version\n               FROM app.alert_deliveries AS d\n               JOIN app.tenants AS t ON t.id = d.tenant_id\n               JOIN app.alert_events AS e\n                 ON e.tenant_id = d.tenant_id AND e.alert_id = d.alert_id AND e.id = d.alert_event_id\n               JOIN app.alerts AS a\n                 ON a.tenant_id = d.tenant_id AND a.id = d.alert_id\n               JOIN app.alert_routes AS r\n                 ON r.tenant_id = d.tenant_id AND r.id = d.alert_route_id\n               WHERE d.tenant_id = $1\n                 AND d.id = $2\n                 AND t.archived_at IS NULL",
+  "query": "SELECT d.id AS delivery_id,\n                      d.tenant_id,\n                      d.alert_id,\n                      d.alert_event_id,\n                      d.alert_route_id,\n                      d.status,\n                      d.attempt_count,\n                      d.max_attempts,\n                      d.rate_limit_deferrals,\n                      (extract(epoch FROM d.next_attempt_at) * 1000)::bigint AS \"next_attempt_at_ms?\",\n                      e.seq AS event_seq,\n                      e.event_kind,\n                      e.state_after AS event_state_after,\n                      e.severity AS event_severity,\n                      e.flapping AS event_flapping,\n                      e.detail::text AS \"event_detail_json!\",\n                      (extract(epoch FROM e.occurred_at) * 1000)::bigint AS \"event_occurred_ms!\",\n                      a.kind AS alert_kind,\n                      a.title AS alert_title,\n                      a.severity AS alert_severity,\n                      a.detail::text AS \"alert_detail_json!\",\n                      r.channel AS route_channel,\n                      r.enabled AS route_enabled,\n                      r.route_revision,\n                      d.group_route_revision,\n                      r.config::text AS \"route_config_json!\",\n                      r.secret_sealed AS route_secret_sealed,\n                      r.secret_key_version AS route_secret_key_version\n               FROM app.alert_deliveries AS d\n               JOIN app.tenants AS t ON t.id = d.tenant_id\n               JOIN app.alert_events AS e\n                 ON e.tenant_id = d.tenant_id AND e.alert_id = d.alert_id AND e.id = d.alert_event_id\n               JOIN app.alerts AS a\n                 ON a.tenant_id = d.tenant_id AND a.id = d.alert_id\n               JOIN app.alert_routes AS r\n                 ON r.tenant_id = d.tenant_id AND r.id = d.alert_route_id\n               WHERE d.tenant_id = $1\n                 AND d.id = $2\n                 AND t.archived_at IS NULL",
   "describe": {
     "columns": [
       {
@@ -238,12 +238,34 @@
       },
       {
         "ordinal": 23,
+        "name": "route_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_routes",
+            "name": "route_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "group_route_revision",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_deliveries",
+            "name": "group_route_revision"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
         "name": "route_config_json!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 24,
+        "ordinal": 26,
         "name": "route_secret_sealed",
         "type_info": "Bytea",
         "origin": {
@@ -254,7 +276,7 @@
         }
       },
       {
-        "ordinal": 25,
+        "ordinal": 27,
         "name": "route_secret_key_version",
         "type_info": "Int4",
         "origin": {
@@ -295,10 +317,12 @@
       null,
       false,
       false,
+      false,
+      true,
       null,
       true,
       true
     ]
   },
-  "hash": "01ba040876aa9152e6ef58355452780c8480b173a6b769388358a38846ea166a"
+  "hash": "2846374930b2c7715797232d7e46dab76821140a64543beac1807055524a6f4d"
 }

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.alert_routes\n             SET enabled = $3,\n                 route_revision = route_revision + CASE WHEN enabled = $3 THEN 0 ELSE 1 END,\n                 updated_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5f58391a599af8a8db4404151c59edf68792846ebe24bfb32a204a6eff82baaf"
+}

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, seq, event_kind, severity\n               FROM app.alert_events\n               WHERE tenant_id = $1\n                 AND alert_id = $2\n                 AND seq > $3\n                 AND notify_eligible = true\n               ORDER BY seq ASC\n               LIMIT $4",
+  "query": "SELECT id, seq, event_kind, severity, suppressed\n               FROM app.alert_events\n               WHERE tenant_id = $1\n                 AND alert_id = $2\n                 AND seq > $3\n                 AND notify_eligible = true\n               ORDER BY seq ASC\n               LIMIT $4",
   "describe": {
     "columns": [
       {
@@ -46,6 +46,17 @@
             "name": "severity"
           }
         }
+      },
+      {
+        "ordinal": 4,
+        "name": "suppressed",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "suppressed"
+          }
+        }
       }
     ],
     "parameters": {
@@ -60,8 +71,9 @@
       false,
       false,
       false,
+      false,
       false
     ]
   },
-  "hash": "b9e34a0f20c436dbd6613cbc897c94410e612031d6ec72367dee9e98912d4e2b"
+  "hash": "687efccce05b8bdc07c55575bff8d6261bacf6f41f873f8b0287a9d6ff8e77b4"
 }

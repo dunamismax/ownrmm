@@ -551,3 +551,170 @@ fn mt_138_al_33_alert_route_crud_lock_order_in_use_refusal_and_deliveries_listin
         database.destroy().await;
     });
 }
+
+// MT-135.5, MT-136.3. Multiple cycles under the same incident can be fanned out
+// together before any of their opening attempts complete.
+#[test]
+fn q_257_mt_136_late_receipts_bind_one_cycle_and_preserve_the_outcome_guard() {
+    use ownrmm_proto::alert::alert_delivery_id;
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = Db::connect(&database.web_url(), 4).await.expect("connect");
+        let tenant = id(&fixture_id(1, 1));
+        let site = id(&fixture_id(1, 2));
+        let route = id(&fixture_id(1, 0x15));
+        let scope = tenant_scope(&tenant);
+        // Pick a deterministic incident that exercises both delivery key orders.
+        let alert = (300..400)
+            .map(new_id)
+            .find(|a| {
+                let key = |seq| alert_delivery_id(&tenant, &alert_event_id(&tenant, a, seq), &route);
+                key(1) < key(2) && key(3) > key(4)
+            })
+            .expect("opposite orders");
+        let event = |seq| alert_event_id(&tenant, &alert, seq);
+        let delivery = |seq| alert_delivery_id(&tenant, &event(seq), &route);
+        sqlx::query("UPDATE app.alert_routes SET enabled=true, min_severity='high' WHERE id=$1::uuid")
+            .bind(route.as_str())
+            .execute(&mut admin)
+            .await
+            .expect("route");
+        sqlx::query(
+            "INSERT INTO app.alerts
+                (id, tenant_id, site_id, kind, severity, dedup_key, title, opened_at, last_seen_at)
+             VALUES ($1::uuid, $2::uuid, $3::uuid, 'device_offline', 'high', 'device_offline:site:test',
+                     'Offline', now(), now())",
+        )
+        .bind(alert.as_str())
+        .bind(tenant.as_str())
+        .bind(site.as_str())
+        .execute(&mut admin)
+        .await
+        .expect("incident");
+        // The first batch includes a suppressed recovery at 6. In the next batch,
+        // 7 is a suppressed reopening and 8 an eligible recovery. Even though 5
+        // was delivered, the next batch must queue only the new opening at 9.
+        for (batch, openings) in [(1..=6, &[1, 3, 5][..]), (7..=10, &[9][..])] {
+            let end = *batch.end();
+            for seq in batch {
+                let opening = seq % 2 == 1;
+                let kind = match seq {
+                    1 => "opened",
+                    _ if opening => "reopened",
+                    _ => "recovered",
+                };
+                let suppressed = matches!(seq, 6 | 7);
+                sqlx::query(
+                    "INSERT INTO app.alert_events
+                        (id, tenant_id, alert_id, seq, event_kind, state_after, severity, actor_kind,
+                         occurred_at, notify_eligible, suppressed)
+                     VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, 'system', now(), $8, $9)",
+                )
+                .bind(event(seq).as_str())
+                .bind(tenant.as_str())
+                .bind(alert.as_str())
+                .bind(i64::try_from(seq).expect("seq"))
+                .bind(kind)
+                .bind(if opening { "open" } else { "resolved" })
+                .bind(if opening { "high" } else { "warning" })
+                .bind(!suppressed)
+                .bind(suppressed)
+                .execute(&mut admin)
+                .await
+                .expect("event");
+            }
+            sqlx::query(
+                "UPDATE app.alerts SET last_event_seq = $2, last_event_id = $3::uuid,
+                         notify_due_at = now() WHERE id = $1::uuid",
+            )
+            .bind(alert.as_str())
+            .bind(i64::try_from(end).expect("seq"))
+            .bind(event(end).as_str())
+            .execute(&mut admin)
+            .await
+            .expect("new cycle");
+            let now = u64::try_from(database.clock_ms().await).expect("clock");
+            let mut tx = scope.begin(&db).await.expect("begin");
+            tx.lock_tenant(Hold::Shared).await.expect("tenant");
+            let out = tx.fanout_alert_deliveries(&alert, now, 5, 4).await.expect("fanout");
+            assert_eq!(out.queued, u32::try_from(openings.len()).expect("batch"));
+            assert!(out.overflow_failures.is_empty());
+            tx.commit().await.expect("commit");
+            for &seq in openings {
+                let mut read = scope.begin_read(&db).await.expect("read");
+                let snap = read.load_alert_delivery_snapshot(&delivery(seq)).await.expect("snapshot").expect("opening");
+                read.commit().await.expect("commit");
+                if seq == 9 {
+                    // The destination changed during the send, after the snapshot.
+                    for enabled in [false, true] {
+                        let mut edit = scope.begin(&db).await.expect("edit");
+                        edit.lock_tenant(Hold::Shared).await.expect("tenant");
+                        assert!(edit.set_alert_route_enabled(&route, enabled, now).await.expect("enabled"));
+                        edit.commit().await.expect("commit");
+                    }
+                }
+                let change = CommitAlertDeliveryInput {
+                    delivery_id: snap.delivery_id,
+                    alert_id: alert.clone(),
+                    alert_route_id: route.clone(),
+                    expected_attempt_count: 0,
+                    expected_rate_limit_deferrals: 0,
+                    now_ms: now,
+                    transition: AlertDeliveryTransition::Delivered {
+                        http_status: Some(200),
+                        opening: Some(crate::GroupedOpening {
+                            event_id: event(seq),
+                            route_revision: snap.route_revision,
+                            max_attempts: 5,
+                            // One pending row for this tenant was seeded by two_tenants.
+                            queue_limit: if seq == 3 { 3 } else { 4 },
+                        }),
+                    },
+                };
+                for pass in 0..3 {
+                    let mut tx = scope.begin(&db).await.expect("begin");
+                    tx.lock_tenant(Hold::Shared).await.expect("tenant");
+                    let outcome = tx.commit_alert_delivery_outcome(&change).await.expect("record receipt");
+                    let expected = match pass {
+                        2 => CommitAlertDeliveryOutcome::StaleOrInactive,
+                        _ if seq <= 3 => CommitAlertDeliveryOutcome::AppliedWithRecovery {
+                            delivery_id: delivery(seq + 1),
+                            overflow: seq == 3,
+                        },
+                        _ => CommitAlertDeliveryOutcome::Applied { attempt_count: 1 },
+                    };
+                    assert_eq!(outcome, expected);
+                    if pass == 0 {
+                        let _ = tx.rollback().await;
+                    } else {
+                        tx.commit().await.expect("commit");
+                    }
+                }
+            }
+        }
+        let mut tx = scope.begin_read(&db).await.expect("read");
+        let rows = tx.list_alert_deliveries(&alert, 20).await.expect("list");
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.iter().filter(|d| d.status == AlertDeliveryStatus::Delivered).count(), 4);
+        assert!(rows.iter().any(|d| d.id == delivery(2) && d.status == AlertDeliveryStatus::Pending));
+        assert!(
+            rows.iter().any(|d| d.id == delivery(4) && d.last_error_code.as_deref() == Some(QUEUE_OVERFLOW_ERROR_CODE))
+        );
+        assert_eq!(tx.alert_permanent_failure_count(&alert).await.expect("failures"), Some(1));
+        assert_eq!(tx.get_alert_route_health(&route).await.expect("health").expect("route").permanent_failure_count, 1);
+        tx.commit().await.expect("commit");
+        let revisions: (i64, i64) = sqlx::query_as(
+            "SELECT r.route_revision,d.group_route_revision
+            FROM app.alert_deliveries d JOIN app.alert_routes r ON r.tenant_id=d.tenant_id AND r.id=d.alert_route_id
+            WHERE d.id=$1::uuid",
+        )
+        .bind(delivery(9).as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("revisions");
+        assert_eq!(revisions, (3, 1));
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
+    });
+}

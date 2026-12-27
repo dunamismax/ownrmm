@@ -455,6 +455,8 @@ mod tests {
             alert_detail_json: r#"{"free_kib":1024,"mount":"C:\\"}"#.to_owned(),
             route_channel: AlertChannel::Pushover,
             route_enabled: true,
+            route_revision: 1,
+            required_route_revision: None,
             route_config_json: r#"{"device":"oncall-phone_1","sound":"siren"}"#.to_owned(),
             route_secret_sealed: None,
         }
