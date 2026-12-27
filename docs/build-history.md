@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P2.6c` to `P2.6e`)
+
+**2026-12-27 · Tracks P, D and S · Close grouped site outages after severity falls (`P2.6c` to `P2.6e`, Q-257).**
+
+- A destination that received the opening can receive the final recovery after the outage falls from High to Warning. Editing or disabling the destination ends this exception.
+- Migration 0038 records which revision received the opening. Earlier successes have no such record. A late success can still queue one recovery within the existing limit.
+- Evidence: On disposable PostgreSQL 18.7, four database and 26 server tests passed, including both delivery orders, rollback, retries, suppression, edits and the original two failures. SQLx metadata matched.
+- Remaining: Check CI, restart and handover to and from the previous server. Nothing was deployed. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P4.5d3`)
 
 **2026-12-27 · Track W · Explain when rollout offers stay stopped (`P4.5d3`, `P4.5`).**
