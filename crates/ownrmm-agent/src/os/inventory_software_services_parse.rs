@@ -185,6 +185,47 @@ pub fn normalize_uninstall_entry(
     })
 }
 
+/// Opening or enumerating a loaded user view failed (IN-3).
+pub(super) enum LoadedViewFailure {
+    Denied,
+    Unreadable,
+}
+
+/// None means an absent optional view. A completed scan reports its count of denied children.
+pub(super) type LoadedViewResult = Result<Option<u32>, LoadedViewFailure>;
+
+#[derive(Default)]
+pub(super) struct LoadedProfileScanCounts {
+    denied_views: u32,
+    unreadable_views: u32,
+    denied_children: u32,
+}
+
+impl LoadedProfileScanCounts {
+    pub(super) fn record(&mut self, standard: LoadedViewResult, wow: LoadedViewResult) {
+        for view in [standard, wow] {
+            match view {
+                Ok(None) => {}
+                Ok(Some(denied)) => self.denied_children = self.denied_children.saturating_add(denied),
+                Err(LoadedViewFailure::Denied) => self.denied_views = self.denied_views.saturating_add(1),
+                Err(LoadedViewFailure::Unreadable) => self.unreadable_views = self.unreadable_views.saturating_add(1),
+            }
+        }
+    }
+
+    pub(super) fn append_notes(self, notes: &mut Vec<String>) {
+        if self.denied_views > 0 {
+            notes.push(format!("{} loaded user Uninstall view(s) access denied", self.denied_views));
+        }
+        if self.unreadable_views > 0 {
+            notes.push(format!("{} loaded user Uninstall view(s) unreadable", self.unreadable_views));
+        }
+        if self.denied_children > 0 {
+            notes.push(format!("{} loaded user Uninstall subkey(s) access denied", self.denied_children));
+        }
+    }
+}
+
 /// Summary inputs for constructing a schema-valid [`UnloadedProfilesSummary`] (`IN-1`, `IN-3`).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct UnloadedProfileScanCounts {
@@ -1315,6 +1356,120 @@ pub(crate) fn build_test_regf_hive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loaded_packages(
+        standard: LoadedViewResult,
+        wow: LoadedViewResult,
+        packages: Vec<SoftwarePackage>,
+        mut notes: Vec<String>,
+    ) -> Observed<Vec<SoftwarePackage>> {
+        let mut counts = LoadedProfileScanCounts::default();
+        counts.record(standard, wow);
+        counts.append_notes(&mut notes);
+        cap_and_finalize_software(packages, &notes, UnloadedProfileScanCounts::default().into_summary()).packages
+    }
+
+    fn loaded_package(arch: SoftwareArch) -> SoftwarePackage {
+        normalize_uninstall_entry(
+            &RawUninstallEntry { display_name: Some("App 00000".to_owned()), ..Default::default() },
+            SoftwareScope::User,
+            arch,
+            None,
+            None,
+        )
+        .expect("readable user package")
+    }
+
+    fn assert_partial_with_package(standard: LoadedViewResult, wow: LoadedViewResult, arch: SoftwareArch) {
+        let pkg = loaded_package(arch);
+        let observed = loaded_packages(standard, wow, vec![pkg.clone()], vec![]);
+        assert_eq!(observed.value, Some(vec![pkg]));
+        assert_eq!(observed.status, ObservationStatus::Partial);
+    }
+
+    #[test]
+    fn in_3_loaded_standard_denied_child_keeps_readable_package() {
+        assert_partial_with_package(Ok(Some(1)), Ok(None), SoftwareArch::Unknown);
+    }
+
+    #[test]
+    fn in_3_loaded_wow_denied_child_keeps_readable_package() {
+        assert_partial_with_package(Ok(None), Ok(Some(1)), SoftwareArch::X86);
+    }
+
+    #[test]
+    fn in_3_loaded_standard_denied_keeps_wow_package() {
+        assert_partial_with_package(Err(LoadedViewFailure::Denied), Ok(Some(0)), SoftwareArch::X86);
+    }
+
+    #[test]
+    fn in_3_loaded_wow_denied_keeps_standard_package() {
+        assert_partial_with_package(Ok(Some(0)), Err(LoadedViewFailure::Denied), SoftwareArch::Unknown);
+    }
+
+    #[test]
+    fn in_3_loaded_standard_unreadable_keeps_wow_package() {
+        assert_partial_with_package(Err(LoadedViewFailure::Unreadable), Ok(Some(0)), SoftwareArch::X86);
+    }
+
+    #[test]
+    fn in_3_loaded_wow_unreadable_keeps_standard_package() {
+        assert_partial_with_package(Ok(Some(0)), Err(LoadedViewFailure::Unreadable), SoftwareArch::Unknown);
+    }
+
+    #[test]
+    fn in_3_loaded_clean_deduplicates_and_allows_absent_metadata() {
+        let pkg = loaded_package(SoftwareArch::Unknown);
+        assert!(pkg.version.is_empty());
+        assert!(pkg.publisher.is_none());
+        let observed = loaded_packages(Ok(Some(0)), Ok(None), vec![pkg.clone(), pkg.clone()], vec![]);
+        assert_eq!(observed.status, ObservationStatus::Ok);
+        assert_eq!(observed.value, Some(vec![pkg]));
+    }
+
+    #[test]
+    fn in_3_loaded_clean_empty_is_observed_even_with_absent_views() {
+        for (standard, wow) in [(Some(0), Some(0)), (None, Some(0)), (Some(0), None), (None, None)] {
+            let observed = loaded_packages(Ok(standard), Ok(wow), vec![], vec![]);
+            assert_eq!(observed.status, ObservationStatus::Ok);
+            assert_eq!(observed.value, Some(vec![]));
+        }
+    }
+
+    #[test]
+    fn in_3_loaded_clean_does_not_clear_prior_partial_observation() {
+        let pkg = loaded_package(SoftwareArch::Unknown);
+        let observed = loaded_packages(Ok(Some(0)), Ok(Some(0)), vec![pkg.clone()], vec!["incomplete".to_owned()]);
+        assert_eq!(observed.status, ObservationStatus::Partial);
+        assert_eq!(observed.value, Some(vec![pkg]));
+    }
+
+    #[test]
+    fn in_3_loaded_denied_children_with_no_readable_package_are_partial() {
+        let observed = loaded_packages(Ok(Some(1)), Ok(Some(2)), vec![], vec![]);
+        assert_eq!(observed.status, ObservationStatus::Partial);
+        assert_eq!(observed.value, Some(vec![]));
+        assert_eq!(observed.detail.as_deref(), Some("3 loaded user Uninstall subkey(s) access denied"));
+    }
+
+    #[test]
+    fn in_3_loaded_multiple_profiles_keep_both_failures_and_a_later_success() {
+        let mut counts = LoadedProfileScanCounts::default();
+        counts.record(Err(LoadedViewFailure::Denied), Err(LoadedViewFailure::Unreadable));
+        counts.record(Ok(Some(0)), Ok(None));
+        let mut notes = vec![];
+        counts.append_notes(&mut notes);
+        let pkg = loaded_package(SoftwareArch::Unknown);
+        let observed =
+            cap_and_finalize_software(vec![pkg.clone()], &notes, UnloadedProfileScanCounts::default().into_summary())
+                .packages;
+        assert_eq!(observed.status, ObservationStatus::Partial);
+        assert_eq!(observed.value, Some(vec![pkg]));
+        assert_eq!(
+            observed.detail.as_deref(),
+            Some("1 loaded user Uninstall view(s) access denied; 1 loaded user Uninstall view(s) unreadable")
+        );
+    }
 
     #[test]
     fn p1_6d_software_uninstall_normalization_filters_hidden_updates_and_enforces_scope_invariants() {

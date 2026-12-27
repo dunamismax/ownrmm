@@ -15,6 +15,15 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P4.5c1`)
+
+**2026-12-27 · Track A · Keep the actual connection progress when reporting rollback (`P4.5c1`).**
+
+- The same error can occur at several steps. During an update the agent uses the step that failed to report how far it got (UP-18).
+- A failure after the welcome does not count as a heartbeat acknowledgment. A later failed attempt cannot undo an earlier success.
+- Evidence: Three simulation cases failed before the change and now pass. The controls cover later attempts, successful acknowledgment, delayed writes and retry timing.
+- Remaining: Check CI and the full Windows path before distribution. No update was sent. Feature work remains paused.
+
 ## Handoff entry moved from `BUILD.md` on 2026-12-27 (`P2.6f`, `P4.4b1`, `P3.2b2`)
 
 **2026-12-27 · Tracks P, A and S · Keep two acceptance questions open (`P2.6f`, `P4.4b1`, `P3.2b2`).**

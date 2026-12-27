@@ -56,10 +56,11 @@ use super::registry::{
 use crate::os::inventory_net_accounts_parse::is_user_profile_sid;
 use crate::os::inventory_parse::{sanitize_opt_text, sanitize_text};
 use crate::os::inventory_software_services_parse::{
-    HiveError, HiveReadAt, MAX_HIVE_FILE_BYTES, MAX_UNINSTALL_SUBKEYS_PER_KEY, MIN_HIVE_FILE_BYTES, RawUninstallEntry,
-    UnloadedProfileScanCounts, cap_and_finalize_services, cap_and_finalize_software, classify_service_start_type,
-    classify_service_state, expand_and_validate_profile_dir, extract_service_executable_path,
-    normalize_uninstall_entry, parse_offline_hive_uninstall_entries,
+    HiveError, HiveReadAt, LoadedProfileScanCounts, LoadedViewFailure, MAX_HIVE_FILE_BYTES,
+    MAX_UNINSTALL_SUBKEYS_PER_KEY, MIN_HIVE_FILE_BYTES, RawUninstallEntry, UnloadedProfileScanCounts,
+    cap_and_finalize_services, cap_and_finalize_software, classify_service_start_type, classify_service_state,
+    expand_and_validate_profile_dir, extract_service_executable_path, normalize_uninstall_entry,
+    parse_offline_hive_uninstall_entries,
 };
 
 /// Maximum user profile SIDs inspected in `HKEY_USERS` or `ProfileList`.
@@ -439,7 +440,7 @@ pub fn collect_software_inventory() -> SoftwareInventory {
     match enum_hku_subkeys(MAX_USER_PROFILES) {
         Ok(subkeys) => {
             hku_ok = true;
-            let mut hku_denied_users = 0u32;
+            let mut counts = LoadedProfileScanCounts::default();
             for sid in subkeys {
                 if !is_user_profile_sid(&sid) {
                     continue;
@@ -447,42 +448,32 @@ pub fn collect_software_inventory() -> SoftwareInventory {
                 loaded_sids.insert(sid.to_ascii_uppercase());
                 let account_name = format_account_name_for_sid(&sid);
 
-                let std_path = format!("{sid}\\{USER_UNINSTALL_SUBKEY}");
-                match open_hku_readonly(&std_path) {
-                    Ok(Some(key)) => {
-                        if let Err(RegReadError::AccessDenied) = scan_uninstall_key(
+                let mut scan_view = |path: &str, arch| {
+                    let result = match open_hku_readonly(path) {
+                        Ok(Some(key)) => scan_uninstall_key(
                             &key,
                             SoftwareScope::User,
-                            SoftwareArch::Unknown,
+                            arch,
                             account_name.as_deref(),
                             Some(&sid),
                             &mut packages,
-                        ) {
-                            hku_denied_users = hku_denied_users.saturating_add(1);
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(RegReadError::AccessDenied) => {
-                        hku_denied_users = hku_denied_users.saturating_add(1);
-                    }
-                    Err(_) => {}
-                }
-
+                        )
+                        .map(Some),
+                        Ok(None) => Ok(None),
+                        Err(err) => Err(err),
+                    };
+                    result.map_err(|err| match err {
+                        RegReadError::AccessDenied => LoadedViewFailure::Denied,
+                        _ => LoadedViewFailure::Unreadable,
+                    })
+                };
+                let std_path = format!("{sid}\\{USER_UNINSTALL_SUBKEY}");
+                let standard = scan_view(&std_path, SoftwareArch::Unknown);
                 let wow_path = format!("{sid}\\{USER_WOW64_UNINSTALL_SUBKEY}");
-                if let Ok(Some(key)) = open_hku_readonly(&wow_path) {
-                    let _ = scan_uninstall_key(
-                        &key,
-                        SoftwareScope::User,
-                        SoftwareArch::X86,
-                        account_name.as_deref(),
-                        Some(&sid),
-                        &mut packages,
-                    );
-                }
+                let wow = scan_view(&wow_path, SoftwareArch::X86);
+                counts.record(standard, wow);
             }
-            if hku_denied_users > 0 {
-                partial_notes.push(format!("{hku_denied_users} loaded user hive(s) access denied"));
-            }
+            counts.append_notes(&mut partial_notes);
         }
         Err(RegReadError::AccessDenied) => {
             partial_notes.push("HKEY_USERS enumeration access denied".to_owned());
