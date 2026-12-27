@@ -537,6 +537,11 @@ impl Journal {
         self.sign.as_ref().is_some_and(|sign| !sign.used && sign.boot == *present && sign.is_there())
     }
 
+    /// A sign from an earlier boot has not yet been ruled out after a reboot (`WU-80`, `WU-83`).
+    pub fn has_prior_boot_sign(&self, present: &Id) -> bool {
+        self.sign.as_ref().is_some_and(|sign| sign.boot != *present && sign.is_there())
+    }
+
     /// Takes what a search or the property says. `None` for what was not read this time. `true` if anything changed.
     pub fn see_sign(&mut self, present: &Id, by_search: Option<bool>, by_property: Option<bool>) -> bool {
         let before = self.sign.clone();
@@ -1017,7 +1022,8 @@ impl Journal {
         // Where no boot is named, a search said that a restart is due, and a search says when it no longer is.
         let ours = |entry: &&mut Entry| entry.outcome.operation == OutcomeOperation::Install && entry.boot.is_some();
         for entry in self.entries.values_mut().filter(ours) {
-            if entry.crossed || !entry.outcome.state.is_open() || same(entry.boot.as_ref()) {
+            let still_waits = entry.outcome.state == OutcomeState::RestartPending;
+            if (entry.crossed && !still_waits) || !entry.outcome.state.is_open() || same(entry.boot.as_ref()) {
                 continue;
             }
             entry.crossed = true;
@@ -1113,9 +1119,10 @@ impl Journal {
                 worked |= next == OutcomeState::Verified && !entry.was_observed();
                 if entry.crossed {
                     // The boot that is named there is over. If nothing names this one (`WU-114`), no boot can end the
-                    // wait, and the next start of the agent does.
+                    // wait, and the next start of the agent does. Before post-boot settling (`WU-34`, `WU-83`), keep
+                    // `crossed` set so an early `RestartRequired` does not end the wait for a settled scan.
                     entry.boot = present.cloned();
-                    entry.crossed = present.is_none();
+                    entry.crossed = !settled || present.is_none();
                 }
             }
         }

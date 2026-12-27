@@ -2130,6 +2130,106 @@ fn wu_177_a_refusal_of_windows_is_tried_again_with_a_new_notice_and_reported() {
     assert_eq!((reason.as_str(), blocked.as_deref(), error), ("out_of_time", Some("restart_refused"), Some(1190)));
 }
 
+fn check_accepted_gap(people: &[u64], sleeping: bool, cancel: bool) {
+    let mut house = at_rest(people, document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.until_restart(HOUR);
+    let clock = clock_of(&house);
+    let accepted = clock.awake_ms();
+    let shown = house.shows();
+
+    // The first look after acceptance may also bring a late cancellation.
+    if cancel {
+        house.cancel();
+    }
+    if sleeping {
+        clock.sleep_ms(3 * MINUTE);
+        house.look();
+    } else {
+        house.step(3 * MINUTE);
+    }
+    let elapsed = clock.awake_ms() - accepted;
+    assert_eq!(elapsed, if sleeping { 0 } else { 3 * MINUTE });
+    house.run(10 * MINUTE - elapsed - 1_000);
+    assert!(house.ends.is_empty());
+    assert_eq!(house.restarts(), 1);
+    assert_eq!(house.shows(), shown);
+
+    house.step(1_000);
+    assert_eq!(house.ends, [RequestOutcome::Ended(RestartEnd::NotObserved)]);
+    house.run(MINUTE);
+    assert_eq!(house.restarts(), 1);
+    assert_eq!(house.ends.len(), 1);
+    let after = house.shows();
+    assert!(after.starts_with(&shown));
+    let extra = &after[shown.len()..];
+    assert!(extra.iter().all(|(_, kind)| *kind == NoticeKind::Accepted));
+    if !people.is_empty() {
+        assert_eq!(extra.len(), 1);
+    }
+}
+
+#[test]
+fn wu_177_an_accepted_request_keeps_its_deadline_across_a_gap() {
+    for sleeping in [false, true] {
+        check_accepted_gap(&[1], sleeping, false);
+        check_accepted_gap(&[], sleeping, false);
+    }
+}
+
+#[test]
+fn wu_177_a_late_cancel_during_a_gap_cannot_replace_acceptance() {
+    for sleeping in [false, true] {
+        check_accepted_gap(&[1], sleeping, true);
+        check_accepted_gap(&[], sleeping, true);
+    }
+}
+
+#[test]
+fn wu_177_before_acceptance_a_cancel_still_ends_the_notice() {
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.ask(AwaySessions::Wait);
+    house.run(MINUTE);
+    assert_eq!(house.shows().last().map(|(_, kind)| *kind), Some(NoticeKind::Operator));
+    house.cancel();
+    assert_eq!(house.until_end(MINUTE), not(RestartReason::Cancelled));
+    house.run(HOUR);
+    assert_eq!(house.restarts(), 0);
+}
+
+#[test]
+fn wu_82_an_accepted_policy_restart_keeps_its_window_across_a_gap() {
+    for sleeping in [false, true] {
+        let mut house = House::new(&[1], document(RestartPolicy::Notify));
+        house.until_restart(HOUR);
+        let clock = clock_of(&house);
+        let accepted = clock.awake_ms();
+        let shown = house.shows();
+
+        if sleeping {
+            clock.sleep_ms(3 * MINUTE);
+            house.look();
+        } else {
+            house.step(3 * MINUTE);
+        }
+        let elapsed = clock.awake_ms() - accepted;
+        assert_eq!(elapsed, if sleeping { 0 } else { 3 * MINUTE });
+        house.run(10 * MINUTE - elapsed - 1_000);
+        assert_eq!(house.stands(), (RestartState::Restarting, None));
+        assert_eq!(house.restarts(), 1);
+        assert_eq!(house.shows(), shown);
+
+        house.step(1_000);
+        assert_eq!(house.stands(), (RestartState::Pending, Some(RestartProblem::RestartNotObserved)));
+        house.run(MINUTE);
+        assert_eq!(house.restarts(), 1);
+        let after = house.shows();
+        assert!(after.starts_with(&shown));
+        assert_eq!(after[shown.len()..].len(), 1);
+        assert_eq!(after[shown.len()].1, NoticeKind::Accepted);
+    }
+}
+
 #[test]
 fn wu_177_a_cancel_after_the_call_changes_nothing() {
     let mut house = at_rest(&[1], document(RestartPolicy::Notify));
@@ -2430,6 +2530,132 @@ fn wu_176_the_journal_says_nothing_of_requests_while_there_are_none() {
     house.ask(AwaySessions::Wait);
     house.run(MINUTE);
     assert_eq!(row(&house), 11);
+}
+
+#[test]
+fn wu_80_wu_83_wu_153_a_snooze_survives_a_boot_when_a_restart_is_still_needed() {
+    let long_snooze = WindowsUpdatePolicyDocument {
+        snooze_minutes: Some(ScalarOverride::unlocked(120)),
+        ..document(RestartPolicy::Notify)
+    };
+
+    // 1. Same revision still requires a restart after boot (`WU-80`, `WU-83`, `WU-153`).
+    let mut house = House::new(&[1], long_snooze.clone());
+    house.run(MINUTE);
+    house.answer(1, Answer::Snooze);
+    house.run(MINUTE);
+    let before = house.pc.site.engine.restart_notes().clone();
+    assert_eq!(before.snoozes_used, 1);
+    assert!(before.snooze.is_some());
+
+    house.boot(true);
+    house.pc.site.set(|machine| machine.search = None);
+    house.run(MINUTE);
+    let during = house.pc.site.engine.restart_notes().clone();
+    assert_eq!((during.snoozes_used, during.snooze), (1, before.snooze), "kept before post-boot scan");
+
+    house.pc.site.set(|machine| machine.search = Some(found(2, &[], Vec::new())));
+    house.desk.pc().people = vec![person(1)];
+    house.run(3 * HOUR);
+    let after = house.pc.site.engine.restart_notes().clone();
+    assert_eq!((after.snoozes_used, after.snooze), (1, before.snooze), "still required keeps snooze");
+    assert_eq!((house.restarts(), house.shows().len()), (0, 1), "WU-153 never restarts the same revision again");
+
+    // 2. A second update needs a restart after boot while the pre-boot snooze has not yet expired.
+    let mut house = House::new(&[1], long_snooze.clone());
+    house.run(MINUTE);
+    house.answer(1, Answer::Snooze);
+    house.run(MINUTE);
+    let kept = house.pc.site.engine.restart_notes().clone();
+    let ends_ms = kept.snooze.and_then(|(until, _)| until).expect("snooze deadline");
+    assert_eq!(kept.snoozes_used, 1);
+
+    house.boot(true);
+    house.pc.site.set(|machine| machine.search = Some(found(2, &[], vec![downloaded(2)])));
+    house.desk.pc().people = vec![person(1)];
+    house.run(50 * MINUTE);
+    assert!(
+        house.pc.site.states().iter().any(|(id, state)| *id == who(2, 1) && *state == OutcomeState::RestartPending),
+        "update 2 installed after post-boot settling"
+    );
+    let now_ms = house.pc.site.driver.clock.unix_ms();
+    assert!(ends_ms > now_ms + 5 * MINUTE, "snooze deadline still lies ahead");
+    house.run(ends_ms - now_ms - 5 * MINUTE);
+    assert_eq!((house.restarts(), house.shows().len()), (0, 1), "no notice starts before the pre-boot snooze ends");
+    assert_eq!(house.pc.site.engine.restart_notes().snoozes_used, 1);
+
+    house.until_restart(2 * HOUR);
+    assert!(house.pc.site.driver.clock.unix_ms() >= ends_ms + NOTICE);
+    assert_eq!(house.pc.site.engine.restart_notes().snoozes_used, 1, "pre-boot snooze count carries on");
+
+    // 3. A prior-boot sign (`WARNING_RESTART_REQUIRED`) also preserves snooze until a post-boot scan checks it.
+    let mut house = House::before(&[1], long_snooze);
+    with_a_sign(&mut house, false);
+    house.run(40 * MINUTE);
+    assert_eq!(house.shows().len(), 1);
+    house.answer(1, Answer::Snooze);
+    house.run(MINUTE);
+    let sign_kept = house.pc.site.engine.restart_notes().clone();
+    assert_eq!(sign_kept.snoozes_used, 1);
+    assert!(sign_kept.snooze.is_some());
+
+    house.boot(false);
+    house.pc.site.set(|machine| {
+        machine.checks.clear();
+        machine.search = None;
+    });
+    house.run(MINUTE);
+    let sign_during = house.pc.site.engine.restart_notes().clone();
+    assert_eq!((sign_during.snoozes_used, sign_during.snooze), (1, sign_kept.snooze));
+
+    with_a_sign(&mut house, false);
+    house.desk.pc().people = vec![person(1)];
+    house.run(3 * HOUR);
+    assert_eq!(house.pc.site.engine.restart_notes().snoozes_used, 1);
+    assert_eq!((house.restarts(), house.shows().len()), (0, 1));
+}
+
+#[test]
+fn wu_80_wu_83_a_snooze_is_kept_until_verification_and_cleared_once_verified_after_boot() {
+    let long_snooze = WindowsUpdatePolicyDocument {
+        snooze_minutes: Some(ScalarOverride::unlocked(120)),
+        ..document(RestartPolicy::Notify)
+    };
+    let mut house = House::new(&[1], long_snooze);
+    house.run(MINUTE);
+    house.answer(1, Answer::Snooze);
+    house.run(MINUTE);
+    let before = house.pc.site.engine.restart_notes().clone();
+    assert_eq!(before.snoozes_used, 1);
+    assert!(before.snooze.is_some());
+
+    house.boot(false);
+    house.run(10 * MINUTE);
+    assert!(house.pc.site.engine.is_settling(), "still waiting for post-boot verification");
+    let unverified = house.pc.site.engine.restart_notes().clone();
+    assert_eq!((unverified.snoozes_used, unverified.snooze), (1, before.snooze));
+
+    house.run(45 * MINUTE);
+    assert!(!house.pc.site.engine.is_settling());
+    assert_eq!(house.pc.site.states(), [(who(1, 1), OutcomeState::Verified)]);
+    assert_eq!(house.restart(), RestartReport::None);
+    let cleared = house.pc.site.engine.restart_notes();
+    assert_eq!((cleared.snoozes_used, cleared.snooze), (0, None));
+}
+
+#[test]
+fn wu_175_an_early_second_restart_need_does_not_end_the_wait() {
+    let mut house = House::new(&[1], document(RestartPolicy::Suppress));
+    house.boot(true);
+    house.pc.site.set(|machine| machine.search = Some(found(2, &[], Vec::new())));
+    house.run(MINUTE);
+    assert_eq!(house.pc.site.states(), [(who(1, 1), OutcomeState::RestartPending)]);
+    house.ask(AwaySessions::Wait);
+    house.run(28 * MINUTE);
+    assert_eq!((house.restarts(), house.ends.len()), (0, 0));
+    // The request has its own half-hour limit from process start (WU-175).
+    house.until_restart(5 * MINUTE);
+    assert_eq!(house.restarts(), 1);
 }
 
 #[test]

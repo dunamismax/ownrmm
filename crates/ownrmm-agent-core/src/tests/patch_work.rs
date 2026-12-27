@@ -2165,6 +2165,61 @@ fn wu_34_what_a_search_finds_just_after_a_boot_is_not_the_last_word() {
 }
 
 #[test]
+fn wu_34_a_named_boot_with_another_restart_pending_still_needs_a_settled_scan() {
+    let mut site = Site::new(vec![downloaded(1)]);
+    site.set(|machine| machine.outcome = operation(2, true, vec![item(2, 0, true)]));
+    site.permission = Some(allow(&[who(1, 1)], Some(48 * HOUR)));
+    site.settle();
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::RestartPending)]);
+
+    // Name the new boot before its very first scan. The check for 1 and the offer of 2 are separate.
+    site.set(|machine| machine.environment.boot = boot(2));
+    site.restart_agent();
+    answers(&site, OutcomeState::RestartPending);
+    offer(&site, found(2, &[], vec![downloaded(2)]));
+    site.permission = Some(allow(&[who(1, 1), who(2, 1)], Some(48 * HOUR)));
+    let before = site.scans();
+    site.run(25 * MINUTE);
+    assert!(site.scans() > before);
+    assert_eq!(site.orders(), [vec![who(1, 1)]]);
+    assert_eq!(site.states(), [(who(1, 1), OutcomeState::RestartPending)]);
+    assert_eq!(site.report().blocked, Some(BlockedReason::RescanRequired));
+    assert!(site.engine.is_settling());
+
+    let early = site.scans();
+    offer(&site, Err(Some(DEAD_SERVER)));
+    site.run(3 * HOUR);
+    assert!(site.scans() > early);
+    assert!(site.engine.is_settling());
+    assert_eq!(site.orders(), [vec![who(1, 1)]]);
+    assert_eq!(site.report().blocked, Some(BlockedReason::RescanRequired));
+
+    let failed = site.scans();
+    answers(&site, OutcomeState::Verified);
+    offer(&site, found(2, &[], vec![downloaded(2)]));
+    site.run(9 * HOUR);
+    assert!(site.scans() > failed);
+    assert!(!site.engine.is_settling());
+    assert_eq!(site.orders(), [vec![who(1, 1)], vec![who(2, 1)]]);
+
+    // A later reboot into boot 3 still moves update 1 out of RestartPending and verifies it after settling.
+    site.set(|machine| machine.environment.boot = boot(3));
+    site.restart_agent();
+    answers(&site, OutcomeState::Verified);
+    offer(&site, found(2, &[], Vec::new()));
+    site.run(20 * MINUTE);
+    assert!(
+        site.states().iter().any(|(id, state)| *id == who(1, 1) && *state == OutcomeState::InstalledUnverified),
+        "boot 3 ends boot 2's RestartPending before settling"
+    );
+    site.run(30 * MINUTE);
+    assert!(
+        site.states().iter().any(|(id, state)| *id == who(1, 1) && *state == OutcomeState::Verified),
+        "boot 3 verifies update 1 after settling"
+    );
+}
+
+#[test]
 fn wu_34_a_second_restart_that_an_update_needs_is_not_forgotten() {
     for name in [RawBoot::Absent, boot(2)] {
         let mut site = restarted(OutcomeState::RestartPending);

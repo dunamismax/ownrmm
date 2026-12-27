@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-27 · Track A · Fix Linux CI timing races in `ownrmm-agent-core` real-server tests (`P1.6f`, `P2.3`, `P2.4`, `P2.6c`).**
+
+- Confirmed both `main` CI failures on `38e033c` (run `52133114549`, Linux Rust job) were test-side timing bugs in `crates/ownrmm-agent-core/src/tests/real_server.rs` rather than product races in `inventory.rs` or `policy_engine.rs`; zero production files changed.
+- Raised `inventory_ack_timeout_ms` from `250` ms to `1_000` ms in both `p1_6f_p2_6c_real_server_daily_services_open_q250_q253_rollback_and_retries` and `p1_6f_p2_6c_real_server_daily_services_g1_g2_g3_g3_recovery_beyond_chunk_zero`, asserting `>= 2` frames (at least one same-connection retry), strictly increasing `seq`, preserved `cycle_ms`/`collected_at_ms`/`generation`/`section_sha256`/`chunk_index`, exact ordered `InventoryAckStatus::Unchanged` replies for every sent `seq`, one authenticated session, and unchanged occurrence/event counts (`IN-9`, `IN-10`, `PR-164`, `Q-250`, `Q-253`).
+- Replaced `drain_policy_ack`'s 50 ms reconnect-and-teardown loop in `p2_3_real_server_disconnected_third_party_av_removal_reboot_handover_and_rollout_stop` with a single-session wait bounded by `run_until`'s 20 s deadline until `LogEvent::PolicyReportDelivered` fires for every queued `(family, sequence)` followed by `queued_len() == 0`, and aligned `p2_4`'s initial seq 1 wait with `PolicyReportDelivered` before asserting `queued_len() == 0` (`PR-174`).
+- Verified with 3 consecutive focused `tests::real_server::` runs (16 passed, 0 failed, 1 opt-in ignored each) and the full §4 Rust workspace gate (`cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `./scripts/check-workspace.sh`, `./scripts/check-windows-agent.sh`) on isolated PostgreSQL 18.7 (`UTF8`, `C` locale, `OWNRMM_TEST_DATABASE_REQUIRED=1`, `DATABASE_URL` unset) with clean cluster shutdown and removal.
+
 **2026-12-27 · Track D · Anchor job expiry sweep fixtures to PostgreSQL time (`P1.4c`).**
 
 - Anchored fixture job timestamps in `pr_148_pr_156_cancel_reminders_late_correction_and_expiry_sweep` and `racing_cancel_vs_grant_device_and_tenant_revocation_and_sweep_skip_locked` (`crates/ownrmm-db/src/tests/job_transitions.rs`) to `pg_now_ms(&mut admin)` instead of hardcoded `T0` (`2027-01-15T08:00Z`), keeping `app.x_due_job_expiry` eligible sets independent of calendar date (`MT-93`, `PR-84`, `PR-139`, `PR-156`).

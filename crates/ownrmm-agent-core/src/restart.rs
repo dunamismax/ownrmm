@@ -263,9 +263,16 @@ impl RestartEngine {
         let started = *self.started_ms.get_or_insert(awake);
         self.notices.meet_time(server_now_ms);
         patch.follow_last_restart(driver);
+        // `WU-90`: a new boot resets the journal's lost-notice count without dropping a kept snooze (`WU-80`).
+        if patch.restart_notes().lost == 0 {
+            self.service.as_mut().map_or(&mut self.notices, |service| &mut service.own).ended_well();
+        }
         let (last, last_awake) = self.looked.replace((now, awake)).unwrap_or((now, awake));
         let passed = now.saturating_sub(last);
-        if passed.max(awake.saturating_sub(last_awake)) > GAP_MS && self.notices.is_noticing() {
+        if !matches!(self.step, Step::Accepted { .. })
+            && passed.max(awake.saturating_sub(last_awake)) > GAP_MS
+            && self.notices.is_noticing()
+        {
             // Nobody knows what the screen showed. Everybody gets a new notice (`WU-154`, item 6).
             self.notices.withdraw(driver, Withdrawn::Slept);
             self.step = Step::None;

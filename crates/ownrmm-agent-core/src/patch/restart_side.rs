@@ -169,8 +169,10 @@ impl PatchEngine {
         let waits = boot.as_ref().is_some_and(|boot| self.journal.needs_restart(boot));
         let control = self.state.report.as_ref().map(|report| self.control(report));
         let is_still_required = self.journal.is_still_required(boot.as_ref());
+        let settling =
+            self.has_to_look_after_boot() || boot.as_ref().is_some_and(|boot| self.journal.has_prior_boot_sign(boot));
         RestartNeed {
-            is_gone: boot.is_some() && !waits && !has_sign && !is_still_required,
+            is_gone: boot.is_some() && !settling && !waits && !has_sign && !is_still_required,
             // A sign counts while something could be installed but for it (`WU-152`, item 2).
             is_ours: waits || (has_sign && self.journal.notes.ready_since_ms.is_some()),
             is_still_required,
