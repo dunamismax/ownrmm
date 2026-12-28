@@ -2077,7 +2077,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 163] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 164] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2218,6 +2218,7 @@ mod integration {
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/alert-routes/{route_id}/test"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/remote-access-policy"),
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/remote-access-policy"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/rustdesk/connect"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/terminal"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/terminal-policy"),
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/terminal-policy"),
@@ -6639,6 +6640,32 @@ mod integration {
                     }
                     let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
                     assert!(p.is_empty() && t.is_empty(), "{last} {who}");
+                }
+
+                // --- Audited RustDesk connect (`MT-273` to `MT-275`). This device has no RustDesk observation yet,
+                // so allowed roles hear `409 rustdesk_unavailable` with zero audit entries; `tests/remote_access.rs`
+                // proves the full 200 OK launch + `device.rustdesk_launch_request` audit path.
+                {
+                    let path = format!("{T}/devices/{{device_id}}/rustdesk/connect");
+                    walked_seen.insert((Verb::Post, template(Verb::Post, &path)));
+                    let filled =
+                        path.replace("{tenant_id}", cast.tenant_a.as_str()).replace("{device_id}", device.as_str());
+                    assert_eq!(world.call("POST", &filled, None, Some("{}")).await.status, 401);
+                    let (s, _) = session_in_proof(world, m, proof, audit, &cast.tenant_a, admin_account).await;
+                    let reply = world.call("POST", &filled, Some(&s), Some("{}")).await;
+                    match gate_expect(access_of(Verb::Post, &path), m, proof) {
+                        GateExpect::Allow => {
+                            assert_eq!(
+                                (reply.status, error_code(&reply).as_str()),
+                                (409, "rustdesk_unavailable"),
+                                "rustdesk/connect {who}: {}",
+                                reply.text()
+                            );
+                        }
+                        other => assert_gate_refusal(&reply, other, &format!("rustdesk/connect {who}")),
+                    }
+                    let (p, t) = audit.delta(world, &cast.tenant_a, admin_account).await;
+                    assert!(p.is_empty() && t.is_empty(), "rustdesk/connect {who}");
                 }
 
                 // --- Deciding in the tenant: an approval, a hold and a decline, open and locked, and each withdrawn again.

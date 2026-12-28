@@ -428,3 +428,115 @@ fn pr_310_no_file_ever_gives_an_id_or_a_version() {
         assert_eq!((state.client_id, state.service_version), (None, None));
     }
 }
+
+#[test]
+fn mt_273_rustdesk_launch_uri_format_and_parse_strict_canonical_rules() {
+    use ownrmm_proto::DecodeError;
+    use ownrmm_proto::remote_access::{format_rustdesk_launch_uri, parse_rustdesk_launch_uri};
+
+    // Valid 6..=16 ASCII digit IDs, including preserved leading zeros.
+    for id in ["000001", "123456", "001234567", "987654321", "1234567890123456"] {
+        let uri = format_rustdesk_launch_uri(id).expect("valid ID formats cleanly");
+        assert_eq!(uri, format!("rustdesk://{id}"));
+        assert_eq!(parse_rustdesk_launch_uri(&uri), Ok(id), "round-trip preserves leading zeros for {id}");
+    }
+
+    // Invalid IDs refused by formatter.
+    for bad_id in [
+        "",
+        "12345",
+        "12345678901234567",
+        "123 456",
+        "123456 ",
+        " 123456",
+        "123-456",
+        "abcdef",
+        "١٢٣٤٥٦",
+        "１２３４５６",
+        "123456\n",
+    ] {
+        assert_eq!(format_rustdesk_launch_uri(bad_id), Err(DecodeError::Invalid), "format {bad_id:?}");
+    }
+
+    // Invalid URIs refused by raw-ASCII parser: wrong/uppercase scheme, userinfo, port, path,
+    // query, fragment, percent-encoding, backslash, whitespace, control chars, length bounds, non-ASCII digits.
+    for bad_uri in [
+        "",
+        "rustdesk://",
+        "rustdesk://12345",
+        "rustdesk://12345678901234567",
+        "RUSTDESK://123456789",
+        "RustDesk://123456789",
+        "https://123456789",
+        "javascript:123456789",
+        "rustdesk:123456789",
+        "rustdesk:///123456789",
+        "rustdesk://user@123456789",
+        "rustdesk://user:pass@123456789",
+        "rustdesk://123456789:21116",
+        "rustdesk://123456789/",
+        "rustdesk://123456789/path",
+        "rustdesk://123456789?password=secret",
+        "rustdesk://123456789#frag",
+        "rustdesk://123456%37",
+        "rustdesk://123456\\789",
+        " rustdesk://123456789",
+        "rustdesk://123456789 ",
+        "rustdesk://123 456",
+        "rustdesk://123456\t",
+        "rustdesk://123456\r\n",
+        "rustdesk://123456\0",
+        "rustdesk://١٢٣٤٥٦",
+        "rustdesk://１２３４５６",
+    ] {
+        assert_eq!(parse_rustdesk_launch_uri(bad_uri), Err(DecodeError::Invalid), "parse {bad_uri:?}");
+    }
+}
+
+#[test]
+fn mt_273_mt_275_rustdesk_connect_dtos_serde_and_debug_redaction() {
+    use ownrmm_proto::api::{RustDeskConnectRequest, RustDeskConnectResponse};
+    use ownrmm_proto::encoding::Id;
+    use ownrmm_proto::json;
+
+    // Empty object and explicit null both decode cleanly; unknown fields rejected.
+    let empty: RustDeskConnectRequest = json::decode(b"{}", 1024).expect("empty request");
+    assert_eq!(empty.expected_rustdesk_client_id, None);
+    let explicit_null: RustDeskConnectRequest =
+        json::decode(br#"{"expected_rustdesk_client_id":null}"#, 1024).expect("null request");
+    assert_eq!(explicit_null.expected_rustdesk_client_id, None);
+    let with_id: RustDeskConnectRequest =
+        json::decode(br#"{"expected_rustdesk_client_id":"001234567"}"#, 1024).expect("with expected id");
+    assert_eq!(with_id.expected_rustdesk_client_id.as_deref(), Some("001234567"));
+    assert!(json::decode::<RustDeskConnectRequest>(br#"{"extra":1}"#, 1024).is_err());
+    assert!(json::decode::<RustDeskConnectRequest>(b"", 1024).is_err());
+
+    let req_debug = format!("{with_id:?}");
+    assert!(
+        !req_debug.contains("001234567") && req_debug.contains("has_expected_rustdesk_client_id: true"),
+        "{req_debug}"
+    );
+
+    let res = RustDeskConnectResponse {
+        device_id: Id::from_bytes([0xab; 16]),
+        rustdesk_client_id: "001234567".to_owned(),
+        launch_uri: "rustdesk://001234567".to_owned(),
+        audit_recorded_ms: 1_766_880_000_000,
+        rustdesk_status: RustDeskObservationStatus::Configured,
+        rustdesk_service_state: Some(RustDeskServiceState::Running),
+        rustdesk_relay_verdict: RustDeskRelayVerdictCode::TrustedMatch,
+        observation_stale: false,
+    };
+    let encoded = serde_json::to_vec(&res).expect("encode response");
+    let decoded: RustDeskConnectResponse = json::decode(&encoded, 4096).expect("decode response");
+    assert_eq!(decoded, res);
+
+    let res_debug = format!("{res:?}");
+    assert!(
+        !res_debug.contains("001234567")
+            && !res_debug.contains("rustdesk://")
+            && res_debug.contains("has_rustdesk_client_id: true")
+            && res_debug.contains("has_launch_uri: true"),
+        "{res_debug}"
+    );
+}

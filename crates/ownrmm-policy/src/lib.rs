@@ -78,8 +78,9 @@ pub use remote_access::{
     RemoteAccessEvidenceSource, RemoteAccessMonitorInput, RemoteAccessProductSpec, RustDeskRelayVerdict,
     UNAPPROVED_REMOTE_ACCESS_DETAIL_EVIDENCE_PER_PRODUCT_MAX, UNAPPROVED_REMOTE_ACCESS_DETAIL_PRODUCTS_MAX,
     UNAPPROVED_REMOTE_ACCESS_EVIDENCE_MAX_BYTES, catalog_entries, evaluate_rustdesk_relay_identity,
-    evaluate_unapproved_remote_access, extract_tracked_sources, find_remote_access_product, match_installed_software,
-    match_running_processes, match_services, remote_access_catalog, validate_allowed_remote_access_products,
+    evaluate_unapproved_remote_access, extract_tracked_sources, find_remote_access_product, is_observation_fresh,
+    match_installed_software, match_running_processes, match_services, remote_access_catalog,
+    validate_allowed_remote_access_products,
 };
 pub use request::{NameVerdict, RequestFacts, judge_names};
 pub use updates::{

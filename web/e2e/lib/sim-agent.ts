@@ -582,6 +582,15 @@ export class SimulatedAgent {
 				'local_service' | 'system_profile' | 'user_profile' | 'multiple_consistent' | 'unknown';
 			client_id?: string;
 			service_version?: string;
+			service_state?:
+				| 'not_registered'
+				| 'running'
+				| 'stopped'
+				| 'start_pending'
+				| 'stop_pending'
+				| 'paused'
+				| 'unknown';
+			client_id_problem?: 'no_service' | 'not_trusted' | 'no_answer' | 'not_canonical';
 		};
 	}): Promise<Record<string, unknown>> {
 		this.#seq += 1;
@@ -602,6 +611,12 @@ export class SimulatedAgent {
 		if (report.rustdesk.client_id !== undefined) rustdesk.client_id = report.rustdesk.client_id;
 		if (report.rustdesk.service_version !== undefined) {
 			rustdesk.service_version = report.rustdesk.service_version;
+		}
+		if (report.rustdesk.service_state !== undefined) {
+			rustdesk.service_state = report.rustdesk.service_state;
+		}
+		if (report.rustdesk.client_id_problem !== undefined) {
+			rustdesk.client_id_problem = report.rustdesk.client_id_problem;
 		}
 
 		const frame = {

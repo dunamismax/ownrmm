@@ -48,6 +48,7 @@ mod policy;
 mod policy_authoring;
 mod policy_recompile;
 mod releases;
+mod remote_access;
 mod remote_access_alerts;
 mod restarts;
 mod revoke_archive;

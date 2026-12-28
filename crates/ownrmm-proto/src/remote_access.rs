@@ -204,6 +204,36 @@ pub fn is_valid_rustdesk_client_id(id: &str) -> bool {
     (6..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Canonical scheme prefix for one-click RustDesk launch URIs (`MT-273`, `P4.1b`).
+pub const RUSTDESK_LAUNCH_URI_PREFIX: &str = "rustdesk://";
+
+/// Formats a canonical RustDesk launch URI (`^rustdesk://[0-9]{6,16}$`), preserving leading zeros (`MT-273`).
+///
+/// # Errors
+///
+/// [`DecodeError::Invalid`] if `id` is not a canonical `6..=16` ASCII-digit RustDesk client ID.
+pub fn format_rustdesk_launch_uri(id: &str) -> Result<String, DecodeError> {
+    require(is_valid_rustdesk_client_id(id))?;
+    let mut uri = String::with_capacity(RUSTDESK_LAUNCH_URI_PREFIX.len() + id.len());
+    uri.push_str(RUSTDESK_LAUNCH_URI_PREFIX);
+    uri.push_str(id);
+    Ok(uri)
+}
+
+/// Parses a strict raw-ASCII canonical RustDesk launch URI (`^rustdesk://[0-9]{6,16}$`), preserving leading
+/// zeros and rejecting uppercase or other schemes, userinfo (`@`), ports (`:`), paths (`/`), queries (`?`),
+/// fragments (`#`), percent-encoding (`%`), backslashes (`\`), whitespace, control characters, and non-ASCII
+/// digits (`MT-273`).
+///
+/// # Errors
+///
+/// [`DecodeError::Invalid`] if `uri` does not strictly match `^rustdesk://[0-9]{6,16}$`.
+pub fn parse_rustdesk_launch_uri(uri: &str) -> Result<&str, DecodeError> {
+    let rest = uri.strip_prefix(RUSTDESK_LAUNCH_URI_PREFIX).ok_or(DecodeError::Invalid)?;
+    require(is_valid_rustdesk_client_id(rest))?;
+    Ok(rest)
+}
+
 /// Validates a bounded RustDesk service version string (`1..=64` UTF-8 bytes, trimmed, no control chars, `PR-188`).
 #[must_use]
 pub fn is_valid_rustdesk_service_version(version: &str) -> bool {

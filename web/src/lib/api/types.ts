@@ -6907,6 +6907,47 @@ rustdesk_service_version: string | null,
  */
 rustdesk_service_state: RustDeskServiceState | null, };
 
+export type RustDeskConnectRequest = { 
+/**
+ * Optional canonical RustDesk client ID currently shown to the operator (`6..=16` ASCII digits).
+ * When present, the server refuses with `409 rustdesk_id_changed` if the device's current ID differs (`MT-274`).
+ */
+expected_rustdesk_client_id?: string | null, };
+
+export type RustDeskConnectResponse = { 
+/**
+ * Target device identifier.
+ */
+device_id: string, 
+/**
+ * Canonical RustDesk client ID (`6..=16` ASCII digits, preserving leading zeros).
+ */
+rustdesk_client_id: string, 
+/**
+ * Canonical RustDesk launch URI (`^rustdesk://[0-9]{6,16}$`).
+ */
+launch_uri: string, 
+/**
+ * Timestamp recorded on the `device.rustdesk_launch_request` audit entry in milliseconds since Unix epoch.
+ */
+audit_recorded_ms: number, 
+/**
+ * Latest observed RustDesk local configuration status.
+ */
+rustdesk_status: RustDeskObservationStatus, 
+/**
+ * Latest observed RustDesk Windows service state, or `null` when unreported.
+ */
+rustdesk_service_state: RustDeskServiceState | null, 
+/**
+ * Flat deterministic relay trust verdict evaluated against the tenant's configured relay.
+ */
+rustdesk_relay_verdict: RustDeskRelayVerdictCode, 
+/**
+ * Whether the latest remote-access observation is stale at `audit_recorded_ms`, independent of relay configuration.
+ */
+observation_stale: boolean, };
+
 export type AgentReleaseInfo = { 
 /**
  * The version.

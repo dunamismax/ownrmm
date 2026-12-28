@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::Extension;
 use axum::body::Body;
-use axum::extract::{Request, State};
+use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::cross_tenant::Claimed;
@@ -34,18 +34,22 @@ use ownrmm_policy::monitor::{
 };
 use ownrmm_policy::remote_access::{
     REMOTE_ACCESS_CATALOG_VERSION, RemoteAccessMonitorInput, catalog_entries, evaluate_rustdesk_relay_identity,
-    evaluate_unapproved_remote_access, extract_tracked_sources, validate_allowed_remote_access_products,
+    evaluate_unapproved_remote_access, extract_tracked_sources, is_observation_fresh,
+    validate_allowed_remote_access_products,
 };
 use ownrmm_proto::alert::{MonitorKind, MonitorPhase};
 use ownrmm_proto::api::{
-    DeviceRemoteAccessSummary, SMALL_REQUEST_BYTES, TenantRemoteAccessPolicyResponse,
-    UpdateTenantRemoteAccessPolicyRequest,
+    DeviceRemoteAccessSummary, RustDeskConnectRequest, RustDeskConnectResponse, SMALL_REQUEST_BYTES,
+    TenantRemoteAccessPolicyResponse, UpdateTenantRemoteAccessPolicyRequest,
 };
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::{Id, Sha256Hex, hex_encode};
 use ownrmm_proto::inventory::{InventorySection, InventorySectionData, ObservationStatus, Observed, SoftwarePackage};
 use ownrmm_proto::json::{self, Value};
-use ownrmm_proto::remote_access::{RUSTDESK_RELAY_STALE_AFTER_MS, RustDeskRelayConfig};
+use ownrmm_proto::remote_access::{
+    RUSTDESK_RELAY_STALE_AFTER_MS, RustDeskObservationStatus, RustDeskRelayConfig, RustDeskServiceState,
+    format_rustdesk_launch_uri, is_valid_rustdesk_client_id,
+};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, watch};
 
@@ -57,6 +61,7 @@ use crate::monitor_worker::{
     MonitorCommitResult, MonitorEventActor, MonitorWorkerError, canonical_object_json, event_writes_from_planned,
     snapshot_from_record, transition_from_mutation, write_from_snapshot,
 };
+use crate::policy_api::DEVICE_PARAMETER;
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
 use crate::state::{AppState, Listener, Shared};
@@ -240,6 +245,141 @@ async fn try_update(state: &Shared, granted: Granted, query: Option<&str>, body:
             Ok(respond::body(StatusCode::OK, &policy_response(policy)))
         }
     }
+}
+
+/// `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/rustdesk/connect`: atomically records a
+/// `device.rustdesk_launch_request` entry in the tenant audit chain and returns the canonical
+/// `rustdesk://<id>` launch URI (`MT-273` to `MT-275`, `P4.1b`).
+///
+/// Sits behind `Action::StartRustDesk` (`super_admin`, `tenant_admin`, and `technician`; `403` for
+/// `auditor`; `404` for foreign tenant; `StepUp::Never`; `POST` requires operator `Origin` and renews
+/// the session). Stores no RustDesk password, makes no outbound call, and sends no agent frame
+/// (`PR-149`, `PR-152`, `TM-18`, `TM-38`, `SI-33`).
+pub async fn connect(
+    State(state): State<AppState>,
+    Extension(granted): Extension<Granted>,
+    parameters: RawPathParams,
+    request: Request,
+) -> Response {
+    let query = request.uri().query().map(str::to_owned);
+    answer(try_connect(&state.0, granted, &parameters, query.as_deref(), request.into_body()).await)
+}
+
+async fn try_connect(
+    state: &Shared,
+    granted: Granted,
+    parameters: &RawPathParams,
+    query: Option<&str>,
+    body: Body,
+) -> Result<Response, Refusal> {
+    let cleared = granted.confirm(Facts::none())?;
+    reject_non_empty_query(query)?;
+    let device_id = parameters
+        .iter()
+        .find(|(name, _)| *name == DEVICE_PARAMETER)
+        .and_then(|(_, value)| Id::parse(value).ok())
+        .ok_or(Refusal::NotFound)?;
+    let req: RustDeskConnectRequest = respond::read_json(body, SMALL_REQUEST_BYTES).await?;
+
+    // Validate optional `expected_rustdesk_client_id` before acquiring the operator's turn or a DB connection (`MT-273`, `MT-274`).
+    if let Some(expected) = req.expected_rustdesk_client_id.as_deref()
+        && !is_valid_rustdesk_client_id(expected)
+    {
+        return Err(Refusal::BadRequest);
+    }
+
+    let actor = cleared.operator().id.clone();
+    let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
+
+    // Exact MT-95 lock order: Operator (2, E) -> Session (3, E) -> Tenant (8, S) -> [Role (9, S)].
+    let mut change = cleared.tenant_change(state, Hold::Shared).await?;
+    let now_ms = change.now_ms;
+
+    // Place 11 (`Device`, E, FOR NO KEY UPDATE): check existence, revocation, and agent removal in `MT-274` precedence.
+    let locked = change.tx.lock_devices_for_run(std::slice::from_ref(&device_id)).await.map_err(failed)?;
+    let Some(device_lock) = locked.first() else {
+        return Err(Refusal::NotFound);
+    };
+    if device_lock.revoked {
+        return Err(Refusal::DeviceRevoked);
+    }
+    if device_lock.agent_removed {
+        return Err(Refusal::DeviceAgentRemoved);
+    }
+
+    let obs = change
+        .tx
+        .device_remote_access_observation(&device_id)
+        .await
+        .map_err(failed)?
+        .ok_or(Refusal::RustDeskUnavailable)?;
+    if obs.rustdesk.status == RustDeskObservationStatus::NotInstalled
+        || obs.rustdesk.service_state == Some(RustDeskServiceState::NotRegistered)
+    {
+        return Err(Refusal::RustDeskUnavailable);
+    }
+    let client_id = obs
+        .rustdesk
+        .client_id
+        .as_deref()
+        .filter(|id| is_valid_rustdesk_client_id(id))
+        .ok_or(Refusal::RustDeskUnavailable)?;
+    let launch_uri = format_rustdesk_launch_uri(client_id).map_err(|_| Refusal::RustDeskUnavailable)?;
+
+    if let Some(expected) = req.expected_rustdesk_client_id.as_deref()
+        && expected != client_id
+    {
+        return Err(Refusal::RustDeskIdChanged);
+    }
+
+    let policy = change.tx.tenant_remote_access_policy().await.map_err(failed)?;
+    let tenant_relay = policy.as_ref().and_then(|p| p.rustdesk_relay.as_ref());
+    let device_detail = change.tx.device_detail(&device_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+
+    let verdict = evaluate_rustdesk_relay_identity(
+        tenant_relay,
+        Some(&obs.rustdesk),
+        Some(obs.received_at_ms),
+        now_ms,
+        RUSTDESK_RELAY_STALE_AFTER_MS,
+    );
+    let verdict_code = verdict.code();
+    // `MT-273`: observation freshness is independent of whether a tenant relay is configured.
+    let observation_stale = !is_observation_fresh(obs.received_at_ms, now_ms, RUSTDESK_RELAY_STALE_AFTER_MS);
+
+    // `MT-275`: fixed vocabulary and UUIDs only; never record `rustdesk_client_id`, `expected_rustdesk_client_id`, or `launch_uri`.
+    let mut detail = BTreeMap::new();
+    detail.insert("outcome".to_owned(), Value::Str("launch_requested".to_owned()));
+    detail.insert("rustdesk_observation_stale".to_owned(), Value::Bool(observation_stale));
+    detail.insert("rustdesk_relay_verdict".to_owned(), Value::Str(verdict_code.as_str().to_owned()));
+    if let Some(service_state) = obs.rustdesk.service_state {
+        detail.insert("rustdesk_service_state".to_owned(), Value::Str(service_state.as_str().to_owned()));
+    }
+    detail.insert("rustdesk_status".to_owned(), Value::Str(obs.rustdesk.status.as_str().to_owned()));
+    detail.insert("site_id".to_owned(), Value::Str(device_detail.summary.site.as_str().to_owned()));
+
+    change.tx.audit(AuditRecord {
+        time_ms: now_ms,
+        actor: AuditActor::Operator(actor),
+        action: "device.rustdesk_launch_request".to_owned(),
+        target: Some(("device".to_owned(), Some(device_id.clone()))),
+        detail,
+    });
+
+    // Place 14 (`TenantHead`, E) + re-judge session/time limits + atomic COMMIT.
+    change.commit(state).await?;
+
+    let response = RustDeskConnectResponse {
+        device_id,
+        rustdesk_client_id: client_id.to_owned(),
+        launch_uri,
+        audit_recorded_ms: now_ms,
+        rustdesk_status: obs.rustdesk.status,
+        rustdesk_service_state: obs.rustdesk.service_state,
+        rustdesk_relay_verdict: verdict_code,
+        observation_stale,
+    };
+    Ok(respond::body(StatusCode::OK, &response))
 }
 
 // =========================================================================================================

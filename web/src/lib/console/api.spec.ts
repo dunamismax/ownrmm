@@ -848,4 +848,87 @@ describe('ApiClient invariants (P1.8b)', () => {
 			...twice(`DELETE ${base}/r1`)
 		]);
 	});
+
+	it('posts audited RustDesk connect without step-up, preserves expected ID, and guards duplicate submissions (MT-273–MT-275)', async () => {
+		const seenBodies: Array<{ url: string; method: string; body: string }> = [];
+		const sampleResponse = {
+			device_id: 'dev-1',
+			rustdesk_client_id: '001234567',
+			launch_uri: 'rustdesk://001234567',
+			audit_recorded_ms: 1_766_880_000_000,
+			rustdesk_status: 'configured',
+			rustdesk_service_state: 'running',
+			rustdesk_relay_verdict: 'trusted_match',
+			observation_stale: false
+		};
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			seenBodies.push({
+				url: String(input),
+				method: init?.method ?? 'GET',
+				body: typeof init?.body === 'string' ? init.body : ''
+			});
+			return jsonResponse(200, sampleResponse);
+		});
+		const onStepUpRequired = vi.fn(async () => true);
+		const onWrite = vi.fn();
+		const client = new ApiClient({ fetchFn, onStepUpRequired, onWrite });
+
+		const res = await client.connectRustDesk('tenant-1', 'dev-1', {
+			expected_rustdesk_client_id: '001234567'
+		});
+		expect(res).toEqual(sampleResponse);
+		expect(seenBodies).toEqual([
+			{
+				url: '/api/v1/tenants/tenant-1/devices/dev-1/rustdesk/connect',
+				method: 'POST',
+				body: '{"expected_rustdesk_client_id":"001234567"}'
+			}
+		]);
+		expect(onWrite).toHaveBeenCalledTimes(1);
+		expect(onStepUpRequired).not.toHaveBeenCalled();
+
+		// 403 permission_denied and 409 rustdesk_id_changed surface directly without step-up.
+		const deniedClient = new ApiClient({
+			fetchFn: vi.fn(async () =>
+				jsonResponse(403, { error: 'permission_denied', message: 'Not allowed.' })
+			),
+			onStepUpRequired
+		});
+		await expect(deniedClient.connectRustDesk('tenant-1', 'dev-1', {})).rejects.toMatchObject({
+			status: 403,
+			code: 'permission_denied'
+		});
+		expect(onStepUpRequired).not.toHaveBeenCalled();
+
+		const changedClient = new ApiClient({
+			fetchFn: vi.fn(async () =>
+				jsonResponse(409, { error: 'rustdesk_id_changed', message: 'ID changed.' })
+			)
+		});
+		await expect(
+			changedClient.connectRustDesk('tenant-1', 'dev-1', {
+				expected_rustdesk_client_id: '001234567'
+			})
+		).rejects.toMatchObject({
+			status: 409,
+			code: 'rustdesk_id_changed'
+		});
+
+		// Duplicate submission guard blocks concurrent connects for the same device.
+		let release!: (response: Response) => void;
+		const slowClient = new ApiClient({
+			fetchFn: vi.fn(
+				() =>
+					new Promise<Response>((resolve) => {
+						release = resolve;
+					})
+			)
+		});
+		const first = slowClient.connectRustDesk('tenant-1', 'dev-1', {});
+		await expect(slowClient.connectRustDesk('tenant-1', 'dev-1', {})).rejects.toBeInstanceOf(
+			DuplicateSubmissionError
+		);
+		release(jsonResponse(200, sampleResponse));
+		await expect(first).resolves.toEqual(sampleResponse);
+	});
 });

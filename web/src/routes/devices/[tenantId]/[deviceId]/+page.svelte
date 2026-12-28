@@ -78,16 +78,22 @@
 		canRevokeDevice,
 		canRunLibraryScript,
 		canSeeRemoteAccessPolicy,
+		canStartRustDesk,
 		canUninstallAgent
 	} from '#lib/console/permissions.ts';
 	import {
 		formatRustDeskEndpoint,
 		isRemoteAccessObservationStale,
 		rustDeskIdText,
+		rustDeskRelayAttention,
+		rustDeskServiceAttention,
 		rustDeskServiceLabel,
 		rustDeskStatusBadge,
 		rustDeskVerdictBadge
 	} from '#lib/console/remote-access.ts';
+	import RustDeskConnectDialog, {
+		type RustDeskConnectTarget
+	} from '#lib/console/RustDeskConnectDialog.svelte';
 	import {
 		normalizeTagIds,
 		samePlacementDraft,
@@ -160,6 +166,7 @@
 	let revoking = $state(false);
 	let uninstallDialog: HTMLDialogElement | undefined = $state();
 	let uninstalling = $state(false);
+	let connectTarget = $state<RustDeskConnectTarget | null>(null);
 
 	// Section history drawer
 	let historySection = $state<InventorySection | null>(null);
@@ -269,9 +276,28 @@
 			canPlaceDevice(session, routeTenantId, tenantInfo?.archived ?? false)
 	);
 	const allowSeeRemoteAccessPolicy = $derived(canSeeRemoteAccessPolicy(session, routeTenantId));
+	const allowRustDeskConnect = $derived(
+		device !== null &&
+			device.revoked_ms === null &&
+			!agentRemoved &&
+			canStartRustDesk(session, routeTenantId, tenantInfo?.archived ?? false)
+	);
 	const remoteAccess = $derived(device?.remote_access ?? null);
 	const remoteAccessStale = $derived(
 		remoteAccess !== null && isRemoteAccessObservationStale(remoteAccess.received_at_ms)
+	);
+	const remoteAccessRelayAttention = $derived(
+		remoteAccess !== null && remoteAccess.rustdesk_status !== 'not_installed'
+			? rustDeskRelayAttention(remoteAccess)
+			: null
+	);
+	const remoteAccessServiceAttention = $derived(
+		remoteAccess !== null &&
+			remoteAccess.rustdesk_status !== 'not_installed' &&
+			remoteAccess.rustdesk_service_state !== null &&
+			remoteAccess.rustdesk_service_state !== undefined
+			? rustDeskServiceAttention(remoteAccess.rustdesk_service_state)
+			: null
 	);
 	const parsedEffectivePolicy = $derived(
 		parseCompiledDefenderDocument(effectivePolicy?.effective_document ?? null)
@@ -403,6 +429,7 @@
 		sites = [];
 		device = null;
 		inventory = null;
+		connectTarget = null;
 		errorMessage = null;
 		actionNotice = null;
 		actionError = null;
@@ -846,6 +873,24 @@
 					</div>
 
 					<div class="row-actions">
+						{#if allowRustDeskConnect}
+							<button
+								type="button"
+								class="button button-primary"
+								data-rustdesk-connect-header="true"
+								onclick={() => {
+									if (!device) return;
+									connectTarget = {
+										tenantId: routeTenantId,
+										deviceId: device.id,
+										hostname: device.hostname,
+										tenantName: tenantInfo?.name ?? null
+									};
+								}}
+							>
+								Connect
+							</button>
+						{/if}
 						{#if allowRunScript}
 							<a
 								href="{resolve('/scripts')}?deviceId={encodeURIComponent(device.id)}"
@@ -1128,6 +1173,24 @@
 						</p>
 					</div>
 					<div class="row-actions">
+						{#if allowRustDeskConnect}
+							<button
+								type="button"
+								class="button button-primary"
+								data-rustdesk-connect-section="true"
+								onclick={() => {
+									if (!device) return;
+									connectTarget = {
+										tenantId: routeTenantId,
+										deviceId: device.id,
+										hostname: device.hostname,
+										tenantName: tenantInfo?.name ?? null
+									};
+								}}
+							>
+								Connect
+							</button>
+						{/if}
 						<a
 							href="{resolve('/alerts')}?scope=tenant&device_id={encodeURIComponent(
 								device.id
@@ -1172,7 +1235,21 @@
 							role="status"
 							data-rustdesk-verdict-notice="true"
 						>
-							{rdVerdict.summary}
+							{remoteAccessRelayAttention?.message ?? rdVerdict.summary}
+						</div>
+					{/if}
+
+					{#if remoteAccessServiceAttention && remoteAccess.rustdesk_service_state !== 'unknown'}
+						<div
+							class={remoteAccessServiceAttention.tone === 'critical'
+								? 'notice notice-critical'
+								: remoteAccessServiceAttention.tone === 'warn'
+									? 'notice notice-warn'
+									: 'notice notice-info'}
+							role="status"
+							data-rustdesk-service-notice="true"
+						>
+							{remoteAccessServiceAttention.message}
 						</div>
 					{/if}
 
@@ -2613,6 +2690,13 @@
 					</div>
 				</div>
 			</dialog>
+
+			<RustDeskConnectDialog
+				target={connectTarget}
+				onclose={() => {
+					connectTarget = null;
+				}}
+			/>
 		{/if}
 	</ConsoleShell>
 {:else if consoleStore.status === 'loading'}

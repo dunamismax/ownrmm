@@ -7,8 +7,12 @@ import type {
 	AlertSummary,
 	DeviceInfo,
 	DeviceInventory,
+	DeviceSummary,
+	FleetDeviceInfo,
 	Page as ApiPage,
 	RemoteAccessCatalogEntry,
+	RustDeskConnectRequest,
+	RustDeskConnectResponse,
 	SessionInfo,
 	SiteInfo,
 	TenantInfo,
@@ -826,6 +830,642 @@ test.describe('P2.6 remote-access policy, device summary, and alert UI (mocked)'
 		expect(xssTriggered).toBe(false);
 		const bodyText = await page.locator('main').innerText();
 		expect(bodyText).not.toMatch(RULE_ID_RE);
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+});
+
+async function installRustDeskLaunchCapture(page: Page) {
+	await page.addInitScript(() => {
+		const w = window as unknown as { __rustdeskLaunches?: string[] };
+		w.__rustdeskLaunches = [];
+		const origClick = HTMLAnchorElement.prototype.click;
+		HTMLAnchorElement.prototype.click = function (...args: unknown[]) {
+			const href = this.getAttribute('href') ?? '';
+			if (href.startsWith('rustdesk://')) {
+				w.__rustdeskLaunches?.push(href);
+				return;
+			}
+			return origClick.apply(this, args as []);
+		};
+		document.addEventListener(
+			'click',
+			(event) => {
+				const target = event.target as Element | null;
+				const anchor = target?.closest?.('a[href^="rustdesk://"]');
+				if (anchor) {
+					event.preventDefault();
+					const href = anchor.getAttribute('href') ?? '';
+					if (href) w.__rustdeskLaunches?.push(href);
+				}
+			},
+			true
+		);
+	});
+}
+
+async function readCapturedLaunches(page: Page): Promise<string[]> {
+	return await page.evaluate(() => {
+		const w = window as unknown as { __rustdeskLaunches?: string[] };
+		return [...(w.__rustdeskLaunches ?? [])];
+	});
+}
+
+test.describe('P4.1b audited RustDesk connect dialog, device rows, and safety invariants (mocked)', () => {
+	const TENANT_B = '33333333-3333-4333-8333-333333333333';
+	const SITE_B1 = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb1';
+	const DEV_HEALTHY = 'dddddddd-dddd-4ddd-8ddd-dddddddddd11';
+	const DEV_STOPPED = 'dddddddd-dddd-4ddd-8ddd-dddddddddd12';
+	const DEV_AMBIGUOUS = 'dddddddd-dddd-4ddd-8ddd-dddddddddd13';
+	const DEV_REVOKED = 'dddddddd-dddd-4ddd-8ddd-dddddddddd14';
+	const DEV_REMOVED = 'dddddddd-dddd-4ddd-8ddd-dddddddddd15';
+	const DEV_B_AUDIT = 'dddddddd-dddd-4ddd-8ddd-dddddddddd16';
+
+	function makeDevice(
+		id: string,
+		hostname: string,
+		remoteAccess: DeviceInfo['remote_access'],
+		extra: Partial<DeviceInfo> = {}
+	): DeviceInfo {
+		return {
+			id,
+			site_id: SITE_A1,
+			hostname,
+			os_family: 'windows',
+			os_version: '11 24H2',
+			arch: 'x86_64',
+			agent_version: '0.1.0',
+			ring: 'standard',
+			connected: true,
+			enrolled_ms: NOW_MS - 3_600_000,
+			last_seen_ms: NOW_MS,
+			revoked_ms: null,
+			agent_removed_ms: null,
+			enrollment_token_id: null,
+			capabilities: {},
+			reported_policy_sha256: null,
+			last_protocol_version: 1,
+			remote_access: remoteAccess,
+			...extra
+		};
+	}
+
+	test('supports Connect from Tenant and Fleet rows with per-row Fleet role gating, leading-zero URI launch, WCAG 2.2 AA in light+dark, and Escape close clearing state', async ({
+		page,
+		baseURL
+	}) => {
+		if (!baseURL) throw new Error('baseURL required');
+		await installRustDeskLaunchCapture(page);
+
+		// Multi-tenant operator: technician in Tenant A (may connect), auditor in Tenant B (must NOT connect).
+		const session = makeSession('technician', [
+			{ tenant_id: TENANT_A, name: 'Harbour Clinic', role: 'technician' },
+			{ tenant_id: TENANT_B, name: 'North Audit Co', role: 'auditor' }
+		]);
+		await seedSignedIn(page, session);
+
+		const tenantDevices: DeviceSummary[] = [
+			{
+				id: DEV_HEALTHY,
+				site_id: SITE_A1,
+				hostname: 'HARBOUR-FRONT-01',
+				os_family: 'windows',
+				os_version: '11 24H2',
+				arch: 'x86_64',
+				agent_version: '0.1.0',
+				ring: 'standard',
+				connected: true,
+				enrolled_ms: NOW_MS - 3_600_000,
+				last_seen_ms: NOW_MS,
+				revoked_ms: null,
+				agent_removed_ms: null
+			},
+			{
+				id: DEV_REVOKED,
+				site_id: SITE_A1,
+				hostname: 'HARBOUR-REVOKED-02',
+				os_family: 'windows',
+				os_version: '11 24H2',
+				arch: 'x86_64',
+				agent_version: '0.1.0',
+				ring: 'standard',
+				connected: false,
+				enrolled_ms: NOW_MS - 3_600_000,
+				last_seen_ms: NOW_MS - 60_000,
+				revoked_ms: NOW_MS - 30_000,
+				agent_removed_ms: null
+			},
+			{
+				id: DEV_REMOVED,
+				site_id: SITE_A1,
+				hostname: 'HARBOUR-REMOVED-03',
+				os_family: 'windows',
+				os_version: '11 24H2',
+				arch: 'x86_64',
+				agent_version: '0.1.0',
+				ring: 'standard',
+				connected: false,
+				enrolled_ms: NOW_MS - 3_600_000,
+				last_seen_ms: NOW_MS - 60_000,
+				revoked_ms: null,
+				agent_removed_ms: NOW_MS - 20_000
+			}
+		];
+
+		const fleetDevices: FleetDeviceInfo[] = [
+			{
+				tenant_id: TENANT_A,
+				tenant_name: 'Harbour Clinic',
+				device_id: DEV_HEALTHY,
+				site_id: SITE_A1,
+				hostname: 'HARBOUR-FRONT-01',
+				ring: 'standard',
+				connected: true,
+				last_seen_ms: NOW_MS,
+				revoked: false,
+				agent_removed_ms: null
+			},
+			{
+				tenant_id: TENANT_B,
+				tenant_name: 'North Audit Co',
+				device_id: DEV_B_AUDIT,
+				site_id: SITE_B1,
+				hostname: 'NORTH-AUDIT-01',
+				ring: 'standard',
+				connected: true,
+				last_seen_ms: NOW_MS,
+				revoked: false,
+				agent_removed_ms: null
+			}
+		];
+
+		const healthyInfo = makeDevice(DEV_HEALTHY, 'HARBOUR-FRONT-01', {
+			collected_at_ms: NOW_MS - 5_000,
+			time_source: 'server_estimate',
+			received_at_ms: NOW_MS - 2_000,
+			processes_status: 'ok',
+			running_process_count: 42,
+			rustdesk_status: 'configured',
+			rustdesk_server_host: 'relay.harbour.example',
+			rustdesk_server_port: 21116,
+			rustdesk_relay_host: null,
+			rustdesk_public_key: 'HarbourKey==',
+			rustdesk_relay_verdict: 'trusted_match',
+			rustdesk_client_id: '001234567',
+			rustdesk_client_id_withheld: false,
+			rustdesk_client_id_problem: null,
+			rustdesk_service_version: '1.4.0',
+			rustdesk_service_state: 'running'
+		});
+
+		const connectPayloads: RustDeskConnectRequest[] = [];
+		await page.route(`**/api/v1/tenants/${TENANT_A}/sites`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: SITES, next_cursor: null })
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices?*`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: tenantDevices, next_cursor: null })
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: tenantDevices, next_cursor: null })
+			})
+		);
+		await page.route('**/api/v1/fleet/devices**', (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: fleetDevices, next_cursor: null })
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_HEALTHY}`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(healthyInfo)
+			})
+		);
+		await page.route(
+			`**/api/v1/tenants/${TENANT_A}/devices/${DEV_HEALTHY}/rustdesk/connect`,
+			async (route) => {
+				const body = route.request().postDataJSON() as RustDeskConnectRequest;
+				connectPayloads.push(body);
+				await route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify({
+						device_id: DEV_HEALTHY,
+						rustdesk_client_id: '001234567',
+						launch_uri: 'rustdesk://001234567',
+						audit_recorded_ms: NOW_MS,
+						rustdesk_status: 'configured',
+						rustdesk_service_state: 'running',
+						rustdesk_relay_verdict: 'trusted_match',
+						observation_stale: false
+					} satisfies RustDeskConnectResponse)
+				});
+			}
+		);
+
+		const seen = watch(page);
+		await page.goto('/devices', { waitUntil: 'networkidle' });
+
+		// Tenant tab: Connect shown ONLY on active device row, NEVER on revoked or agent-removed rows.
+		await expect(page.locator(`[data-rustdesk-connect-device="${DEV_HEALTHY}"]`)).toBeVisible();
+		await expect(page.locator(`[data-rustdesk-connect-device="${DEV_REVOKED}"]`)).toHaveCount(0);
+		await expect(page.locator(`[data-rustdesk-connect-device="${DEV_REMOVED}"]`)).toHaveCount(0);
+
+		// Open dialog, verify WCAG 2.2 AA in light and dark themes, then close with Escape.
+		await page.locator(`[data-rustdesk-connect-device="${DEV_HEALTHY}"]`).click();
+		const dialog = page.locator('[data-rustdesk-connect-dialog="true"]');
+		await expect(dialog).toBeVisible();
+		await expect(dialog.locator('[data-rustdesk-dialog-id="true"]')).toContainText('001234567');
+		await expect(dialog.locator('[data-rustdesk-dialog-service="true"]')).toContainText('Running');
+		await expect(dialog.locator('[data-rustdesk-dialog-verdict="trusted_match"]')).toBeVisible();
+		await expect(dialog.locator('[data-rustdesk-dialog-security-note="true"]')).toContainText(
+			'no RustDesk password'
+		);
+
+		for (const scheme of ['light', 'dark'] as const) {
+			await page.emulateMedia({ colorScheme: scheme });
+			await expectAccessible(page);
+		}
+		expect(await dialog.innerText()).not.toMatch(RULE_ID_RE);
+
+		// Confirm connect -> sends expected_rustdesk_client_id, launches canonical leading-zero URI,
+		// shows post-audit confirmation noting OwnRMM cannot verify connection + direct fallback link.
+		await dialog.locator('[data-rustdesk-confirm-connect="true"]').click();
+		await expect(dialog.locator('[data-rustdesk-launch-confirmed="true"]')).toContainText(
+			'cannot verify whether RustDesk opened or a remote session took place'
+		);
+		const fallbackLink = dialog.locator('[data-rustdesk-fallback-link="true"]');
+		await expect(fallbackLink).toHaveAttribute('href', 'rustdesk://001234567');
+		await expect(fallbackLink).toHaveAttribute('rel', 'noopener noreferrer');
+		expect(connectPayloads).toEqual([{ expected_rustdesk_client_id: '001234567' }]);
+		expect(await readCapturedLaunches(page)).toEqual(['rustdesk://001234567']);
+
+		// Clicking fallback link also captures the same canonical URI cleanly.
+		await fallbackLink.click();
+		expect(await readCapturedLaunches(page)).toEqual([
+			'rustdesk://001234567',
+			'rustdesk://001234567'
+		]);
+
+		// Pressing Escape closes the dialog and clears the fallback link state.
+		await page.keyboard.press('Escape');
+		await expect(dialog).toBeHidden();
+		await expect(page.locator('[data-rustdesk-fallback-link="true"]')).toHaveCount(0);
+
+		// Fleet tab: per-row role check shows Connect for Tenant A (technician), hides for Tenant B (auditor).
+		await page.getByRole('tab', { name: 'All tenants (Fleet)' }).click();
+		await expect(page.locator(`[data-rustdesk-connect-device="${DEV_HEALTHY}"]`)).toBeVisible();
+		await expect(page.locator(`[data-rustdesk-connect-device="${DEV_B_AUDIT}"]`)).toHaveCount(0);
+
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+
+	test('surfaces stopped service, --silent-install mismatch, and ambiguous user-profile file guidance, handles 409 rustdesk_id_changed refresh, and blocks launch on 403/500/unexpected URI', async ({
+		page,
+		baseURL
+	}) => {
+		if (!baseURL) throw new Error('baseURL required');
+		await installRustDeskLaunchCapture(page);
+
+		const session = makeSession('technician');
+		await seedSignedIn(page, session);
+
+		let stoppedId = '111222333';
+		let connectMode: 'id_changed' | 'unexpected_uri' | 'forbidden' | 'server_error' | 'ok' =
+			'id_changed';
+
+		const buildStoppedDevice = (id: string) =>
+			makeDevice(DEV_STOPPED, 'HARBOUR-STOPPED-MISMATCH', {
+				collected_at_ms: NOW_MS - 5_000,
+				time_source: 'server_estimate',
+				received_at_ms: NOW_MS - 2_000,
+				processes_status: 'ok',
+				running_process_count: 20,
+				rustdesk_status: 'configured',
+				rustdesk_server_host: 'public.rustdesk.example',
+				rustdesk_server_port: 21116,
+				rustdesk_relay_host: null,
+				rustdesk_public_key: 'OtherKey==',
+				rustdesk_relay_verdict: 'host_mismatch',
+				rustdesk_client_id: id,
+				rustdesk_client_id_withheld: false,
+				rustdesk_client_id_problem: null,
+				rustdesk_service_version: '1.4.0',
+				rustdesk_service_state: 'stopped'
+			});
+
+		const ambiguousDevice = makeDevice(DEV_AMBIGUOUS, 'HARBOUR-AMBIGUOUS', {
+			collected_at_ms: NOW_MS - 5_000,
+			time_source: 'server_estimate',
+			received_at_ms: NOW_MS - 2_000,
+			processes_status: 'ok',
+			running_process_count: 15,
+			rustdesk_status: 'ambiguous',
+			rustdesk_server_host: null,
+			rustdesk_server_port: null,
+			rustdesk_relay_host: null,
+			rustdesk_public_key: null,
+			rustdesk_relay_verdict: 'relay_unknown',
+			rustdesk_client_id: '555666777',
+			rustdesk_client_id_withheld: false,
+			rustdesk_client_id_problem: null,
+			rustdesk_service_version: '1.4.0',
+			rustdesk_service_state: 'running'
+		});
+
+		await page.route(`**/api/v1/tenants/${TENANT_A}`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ ...TENANT_INFO, role: 'technician' })
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/sites`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: SITES, next_cursor: null })
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_STOPPED}`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(buildStoppedDevice(stoppedId))
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_STOPPED}/inventory`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(emptyInventory(DEV_STOPPED, true))
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_AMBIGUOUS}`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(ambiguousDevice)
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_AMBIGUOUS}/inventory`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(emptyInventory(DEV_AMBIGUOUS, true))
+			})
+		);
+		await page.route(
+			`**/api/v1/tenants/${TENANT_A}/devices/${DEV_STOPPED}/rustdesk/connect`,
+			async (route) => {
+				if (connectMode === 'id_changed') {
+					stoppedId = '444555666';
+					await route.fulfill({
+						status: 409,
+						contentType: 'application/json',
+						body: JSON.stringify({
+							error: 'rustdesk_id_changed',
+							message: 'ID changed.'
+						})
+					});
+					return;
+				}
+				if (connectMode === 'unexpected_uri') {
+					await route.fulfill({
+						status: 200,
+						contentType: 'application/json',
+						body: JSON.stringify({
+							device_id: DEV_STOPPED,
+							rustdesk_client_id: '444555666',
+							launch_uri: 'rustdesk://444555666?password=leak',
+							audit_recorded_ms: NOW_MS,
+							rustdesk_status: 'configured',
+							rustdesk_service_state: 'stopped',
+							rustdesk_relay_verdict: 'host_mismatch',
+							observation_stale: false
+						} satisfies RustDeskConnectResponse)
+					});
+					return;
+				}
+				if (connectMode === 'forbidden') {
+					await route.fulfill({
+						status: 403,
+						contentType: 'application/json',
+						body: JSON.stringify({
+							error: 'permission_denied',
+							message: 'Your role does not allow this.'
+						})
+					});
+					return;
+				}
+				if (connectMode === 'server_error') {
+					await route.fulfill({
+						status: 500,
+						contentType: 'application/json',
+						body: JSON.stringify({
+							error: 'internal',
+							message: 'The server failed to do this.'
+						})
+					});
+					return;
+				}
+				await route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify({
+						device_id: DEV_STOPPED,
+						rustdesk_client_id: stoppedId,
+						launch_uri: `rustdesk://${stoppedId}`,
+						audit_recorded_ms: NOW_MS,
+						rustdesk_status: 'configured',
+						rustdesk_service_state: 'stopped',
+						rustdesk_relay_verdict: 'host_mismatch',
+						observation_stale: false
+					} satisfies RustDeskConnectResponse)
+				});
+			}
+		);
+
+		const seen = watch(page);
+
+		// 1. Ambiguous device page + dialog both name leftover user-profile RustDesk2.toml.
+		await page.goto(`/devices/${TENANT_A}/${DEV_AMBIGUOUS}`, { waitUntil: 'networkidle' });
+		await expect(page.locator('[data-rustdesk-verdict-notice="true"]')).toContainText(
+			'AppData\\Roaming\\RustDesk\\config\\RustDesk2.toml'
+		);
+		await page.locator('[data-rustdesk-connect-header="true"]').click();
+		const dialog = page.locator('[data-rustdesk-connect-dialog="true"]');
+		await expect(dialog.locator('[data-rustdesk-dialog-relay-notice="true"]')).toContainText(
+			'AppData\\Roaming\\RustDesk\\config\\RustDesk2.toml'
+		);
+		await page.keyboard.press('Escape');
+		await expect(dialog).toBeHidden();
+
+		// 2. Stopped + host_mismatch device page + dialog name stopped service and --silent-install.
+		await page.goto(`/devices/${TENANT_A}/${DEV_STOPPED}`, { waitUntil: 'networkidle' });
+		await expect(page.locator('[data-rustdesk-verdict-notice="true"]')).toContainText(
+			'--silent-install'
+		);
+		await expect(page.locator('[data-rustdesk-service-notice="true"]')).toContainText('stopped');
+		await page.locator('[data-rustdesk-connect-section="true"]').click();
+		await expect(dialog.locator('[data-rustdesk-dialog-service-notice="true"]')).toContainText(
+			'stopped'
+		);
+		await expect(dialog.locator('[data-rustdesk-dialog-relay-notice="true"]')).toContainText(
+			'--silent-install'
+		);
+		await expect(dialog.locator('[data-rustdesk-dialog-id="true"]')).toContainText('111222333');
+
+		// 3. 409 rustdesk_id_changed -> ZERO launch, shows alert, refreshes GET device to 444555666.
+		await dialog.locator('[data-rustdesk-confirm-connect="true"]').click();
+		await expect(dialog.locator('[data-rustdesk-dialog-error="true"]')).toContainText('changed');
+		await expect(dialog.locator('[data-rustdesk-dialog-id="true"]')).toContainText('444555666');
+		expect(await readCapturedLaunches(page)).toEqual([]);
+
+		// 4. Unexpected URI component (`?password=leak`) -> blocked, ZERO launch.
+		connectMode = 'unexpected_uri';
+		await dialog.locator('[data-rustdesk-confirm-connect="true"]').click();
+		await expect(dialog.locator('[data-rustdesk-dialog-error="true"]')).toContainText(
+			'unexpected RustDesk launch URI'
+		);
+		expect(await readCapturedLaunches(page)).toEqual([]);
+
+		// 5. 403 permission_denied and 500 internal -> ZERO launch.
+		connectMode = 'forbidden';
+		await dialog.locator('[data-rustdesk-confirm-connect="true"]').click();
+		await expect(dialog.locator('[data-rustdesk-dialog-error="true"]')).toContainText(
+			'does not allow'
+		);
+		expect(await readCapturedLaunches(page)).toEqual([]);
+
+		connectMode = 'server_error';
+		await dialog.locator('[data-rustdesk-confirm-connect="true"]').click();
+		await expect(dialog.locator('[data-rustdesk-dialog-error="true"]')).toBeVisible();
+		expect(await readCapturedLaunches(page)).toEqual([]);
+
+		// 6. Valid 200 OK after refresh -> launches refreshed URI `rustdesk://444555666`.
+		connectMode = 'ok';
+		await dialog.locator('[data-rustdesk-confirm-connect="true"]').click();
+		await expect(dialog.locator('[data-rustdesk-launch-confirmed="true"]')).toBeVisible();
+		expect(await readCapturedLaunches(page)).toEqual(['rustdesk://444555666']);
+
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+
+	test('hides Connect actions on /devices and device detail for auditors', async ({
+		page,
+		baseURL
+	}) => {
+		if (!baseURL) throw new Error('baseURL required');
+		const session = makeSession('auditor');
+		await seedSignedIn(page, session);
+
+		await page.route(`**/api/v1/tenants/${TENANT_A}`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ ...TENANT_INFO, role: 'auditor' })
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/sites`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: SITES, next_cursor: null })
+			})
+		);
+		const auditorDevicesPage = {
+			items: [
+				{
+					id: DEV_HEALTHY,
+					site_id: SITE_A1,
+					hostname: 'HARBOUR-FRONT-01',
+					os_family: 'windows',
+					os_version: '11 24H2',
+					arch: 'x86_64',
+					agent_version: '0.1.0',
+					ring: 'standard',
+					connected: true,
+					enrolled_ms: NOW_MS - 3_600_000,
+					last_seen_ms: NOW_MS,
+					revoked_ms: null,
+					agent_removed_ms: null
+				} satisfies DeviceSummary
+			],
+			next_cursor: null
+		};
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices?*`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(auditorDevicesPage)
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(auditorDevicesPage)
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_HEALTHY}`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(
+					makeDevice(DEV_HEALTHY, 'HARBOUR-FRONT-01', {
+						collected_at_ms: NOW_MS - 5_000,
+						time_source: 'server_estimate',
+						received_at_ms: NOW_MS - 2_000,
+						processes_status: 'ok',
+						running_process_count: 10,
+						rustdesk_status: 'configured',
+						rustdesk_server_host: 'relay.harbour.example',
+						rustdesk_server_port: 21116,
+						rustdesk_relay_host: null,
+						rustdesk_public_key: 'HarbourKey==',
+						rustdesk_relay_verdict: 'trusted_match',
+						rustdesk_client_id: null,
+						rustdesk_client_id_withheld: true,
+						rustdesk_client_id_problem: null,
+						rustdesk_service_version: '1.4.0',
+						rustdesk_service_state: 'running'
+					})
+				)
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices/${DEV_HEALTHY}/inventory`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(emptyInventory(DEV_HEALTHY, true))
+			})
+		);
+
+		const seen = watch(page);
+		await page.goto('/devices', { waitUntil: 'networkidle' });
+		await expect(page.getByRole('link', { name: 'HARBOUR-FRONT-01' })).toBeVisible();
+		await expect(page.locator('[data-rustdesk-connect-device]')).toHaveCount(0);
+
+		await page.goto(`/devices/${TENANT_A}/${DEV_HEALTHY}`, { waitUntil: 'networkidle' });
+		await expect(page.locator('[data-rustdesk-connect-header="true"]')).toHaveCount(0);
+		await expect(page.locator('[data-rustdesk-connect-section="true"]')).toHaveCount(0);
+		await expect(page.getByTestId('rustdesk-id-missing')).toContainText('Not shown');
+
 		expect(seen.errors).toEqual([]);
 		expect(seen.foreign(baseURL)).toEqual([]);
 	});

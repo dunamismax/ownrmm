@@ -121,6 +121,21 @@ export function canManageRemoteAccessPolicy(
 	return role === 'super_admin' || role === 'tenant_admin';
 }
 
+/**
+ * MT-274, Section 10: starting an audited RustDesk session requires Action::StartRustDesk
+ * (`super_admin`, `tenant_admin`, or `technician` on an active, non-archived tenant; never
+ * `auditor`, never foreign tenant, never archived).
+ */
+export function canStartRustDesk(
+	session: SessionInfo | null,
+	tenantId: string | null,
+	archived = false
+): boolean {
+	if (archived) return false;
+	const role = effectiveTenantRole(session, tenantId);
+	return role === 'super_admin' || role === 'tenant_admin' || role === 'technician';
+}
+
 export function canManageTenantRoles(
 	session: SessionInfo | null,
 	tenantId: string | null,

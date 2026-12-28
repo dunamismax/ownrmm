@@ -125,6 +125,8 @@ export type IsolatedStack = {
 	 * database's administrator: the server has no such route, and its clock stays the real one.
 	 */
 	makeScheduleDue: (ruleId: string) => void;
+	/** Enables signed-script mode on one tenant directly in the throwaway test database (`SI-33`). */
+	enableSignedScriptMode: (tenantId: string) => void;
 	/** Kills the server's process without a word, as a crash does, and starts it again on the same database and ports. */
 	crash: () => Promise<void>;
 	stop: () => Promise<void>;
@@ -387,6 +389,28 @@ export async function startIsolatedStack(
 				);
 				if (moved.status !== 0 || moved.stdout.trim() !== ruleId) {
 					throw new Error(`could not make the schedule due: ${moved.stderr}`);
+				}
+			},
+			enableSignedScriptMode: (tenantId) => {
+				if (!/^[0-9a-f-]{36}$/.test(tenantId)) throw new Error('not the id of a tenant');
+				const updated = spawnSync(
+					'psql',
+					[
+						'-qAt',
+						'-v',
+						'ON_ERROR_STOP=1',
+						'-c',
+						`UPDATE app.tenant_settings SET signed_script_mode = true
+						 WHERE tenant_id = '${tenantId}' RETURNING tenant_id`
+					],
+					{
+						env: cleanEnv({ ...psqlEnv(admin), PGDATABASE: database }),
+						stdio: ['ignore', 'pipe', 'pipe'],
+						encoding: 'utf8'
+					}
+				);
+				if (updated.status !== 0 || updated.stdout.trim() !== tenantId) {
+					throw new Error(`could not enable signed-script mode: ${updated.stderr}`);
 				}
 			},
 			crash: async () => {

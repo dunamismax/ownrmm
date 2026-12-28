@@ -806,6 +806,13 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::ChangeTenantSettings),
             remote_access::update,
         ),
+        // Audited RustDesk connect launch request (`MT-273` to `MT-275`, `P4.1b`).
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/rustdesk/connect",
+            action(Action::StartRustDesk),
+            remote_access::connect,
+        ),
         // The audit chains.
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/audit", action(Action::ReadTenantAudit), audit_log::tenant),
         route(Verb::Get, "/api/v1/audit", action(Action::ReadAcrossTenants), audit_log::platform),

@@ -22,6 +22,10 @@
 		uninstallMechanismLabel,
 		uninstallSourceLabel
 	} from '#lib/console/format.ts';
+	import { canStartRustDesk } from '#lib/console/permissions.ts';
+	import RustDeskConnectDialog, {
+		type RustDeskConnectTarget
+	} from '#lib/console/RustDeskConnectDialog.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -57,6 +61,7 @@
 	let loading = $state(false);
 	let errorMessage = $state<string | null>(null);
 	let lastUpdatedAt = $state<string | null>(null);
+	let connectTarget = $state<RustDeskConnectTarget | null>(null);
 
 	let loadSeq = 0;
 	let sitesSeq = 0;
@@ -64,6 +69,13 @@
 
 	const session = $derived(consoleStore.session);
 	const selectedTenantId = $derived(consoleStore.selectedTenantId);
+	const selectedTenantArchived = $derived(consoleStore.selectedTenant?.archived === true);
+	const allowTenantRustDesk = $derived(
+		canStartRustDesk(session, selectedTenantId, selectedTenantArchived)
+	);
+	const allowAnyFleetRustDesk = $derived(
+		fleetDevices.some((device) => canStartRustDesk(session, device.tenant_id, false))
+	);
 	const effectiveScope = $derived<DeviceScope>(selectedTenantId !== null ? scope : 'fleet');
 	const siteNameById = $derived(new Map(sites.map((site) => [site.id, site.name])));
 
@@ -132,6 +144,7 @@
 		}
 		const tenantId = selectedTenantId;
 		// Clear previous tenant's rows immediately on switch so stale rows never linger.
+		connectTarget = null;
 		sites = [];
 		tenantDevices = [];
 		tenantNextCursor = null;
@@ -554,11 +567,17 @@
 								<th scope="col">Agent</th>
 								<th scope="col">Ring</th>
 								<th scope="col" class="numeric">Last seen</th>
+								{#if allowTenantRustDesk}
+									<th scope="col">Actions</th>
+								{/if}
 							</tr>
 						</thead>
 						<tbody>
 							{#each tenantDevices as device (device.id)}
 								{const status = $derived(deviceStatus(device))}
+								{const rowCanConnect = $derived(
+									allowTenantRustDesk && device.revoked_ms === null && !isAgentRemoved(device)
+								)}
 								<tr>
 									<th scope="row">
 										<a
@@ -590,10 +609,33 @@
 									</td>
 									<td>{ringLabel(device.ring)}</td>
 									<td class="numeric">{formatDateTime(device.last_seen_ms)}</td>
+									{#if allowTenantRustDesk}
+										<td>
+											{#if rowCanConnect}
+												<button
+													type="button"
+													class="button"
+													data-rustdesk-connect-device={device.id}
+													onclick={() => {
+														connectTarget = {
+															tenantId: selectedTenantId,
+															deviceId: device.id,
+															hostname: device.hostname,
+															tenantName: consoleStore.selectedTenant?.name ?? null
+														};
+													}}
+												>
+													Connect
+												</button>
+											{:else}
+												<span class="text-muted">—</span>
+											{/if}
+										</td>
+									{/if}
 								</tr>
 							{:else}
 								<tr>
-									<td colspan="7" class="text-muted">
+									<td colspan={allowTenantRustDesk ? 8 : 7} class="text-muted">
 										{loading ? 'Loading devices…' : 'No devices found for this filter.'}
 									</td>
 								</tr>
@@ -649,11 +691,19 @@
 								<th scope="col">Status</th>
 								<th scope="col">Ring</th>
 								<th scope="col" class="numeric">Last seen</th>
+								{#if allowAnyFleetRustDesk}
+									<th scope="col">Actions</th>
+								{/if}
 							</tr>
 						</thead>
 						<tbody>
 							{#each fleetDevices as device (device.device_id)}
 								{const status = $derived(deviceStatus(device))}
+								{const rowCanConnect = $derived(
+									canStartRustDesk(session, device.tenant_id, false) &&
+										!device.revoked &&
+										!isAgentRemoved(device)
+								)}
 								<tr>
 									<th scope="row">
 										<a
@@ -670,10 +720,33 @@
 									<td><span class={badgeClass(status.tone)}>{status.label}</span></td>
 									<td>{ringLabel(device.ring)}</td>
 									<td class="numeric">{formatDateTime(device.last_seen_ms)}</td>
+									{#if allowAnyFleetRustDesk}
+										<td>
+											{#if rowCanConnect}
+												<button
+													type="button"
+													class="button"
+													data-rustdesk-connect-device={device.device_id}
+													onclick={() => {
+														connectTarget = {
+															tenantId: device.tenant_id,
+															deviceId: device.device_id,
+															hostname: device.hostname,
+															tenantName: device.tenant_name
+														};
+													}}
+												>
+													Connect
+												</button>
+											{:else}
+												<span class="text-muted">—</span>
+											{/if}
+										</td>
+									{/if}
 								</tr>
 							{:else}
 								<tr>
-									<td colspan="6" class="text-muted">
+									<td colspan={allowAnyFleetRustDesk ? 7 : 6} class="text-muted">
 										{loading ? 'Loading fleet devices…' : 'No fleet devices found.'}
 									</td>
 								</tr>
@@ -838,6 +911,13 @@
 				{/if}
 			</div>
 		{/if}
+
+		<RustDeskConnectDialog
+			target={connectTarget}
+			onclose={() => {
+				connectTarget = null;
+			}}
+		/>
 	</ConsoleShell>
 {:else if consoleStore.status === 'loading'}
 	<main class="loading-page" data-ready={ready}>

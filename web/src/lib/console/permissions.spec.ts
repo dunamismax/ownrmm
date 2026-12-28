@@ -41,6 +41,7 @@ import {
 	canSeePolicies,
 	canSeeRemoteAccessPolicy,
 	canSeeRules,
+	canStartRustDesk,
 	canUninstallAgent,
 	effectiveTenantRole,
 	MAX_PASSKEYS,
@@ -469,5 +470,28 @@ describe('role gating against docs/spec/multi-tenancy.md section 10', () => {
 		expect(canDecideUpdates(sa, null)).toBe(false);
 		for (const session of [sa, multi])
 			expect(canDecideUpdates(session, 't-admin', true)).toBe(false);
+	});
+
+	it('lets super_admin, tenant_admin, and technician start RustDesk on active tenants only (MT-274, MT-276)', () => {
+		const sa = makeSession({ is_super_admin: true }, []);
+		const multi = makeSession({}, [
+			{ tenant_id: 't-admin', name: 'Admin Co', role: 'tenant_admin' },
+			{ tenant_id: 't-tech', name: 'Tech Co', role: 'technician' },
+			{ tenant_id: 't-audit', name: 'Audit Co', role: 'auditor' }
+		]);
+
+		expect(canStartRustDesk(sa, 't-admin', false)).toBe(true);
+		expect(canStartRustDesk(sa, 't-audit', false)).toBe(true);
+		expect(canStartRustDesk(multi, 't-admin', false)).toBe(true);
+		expect(canStartRustDesk(multi, 't-tech', false)).toBe(true);
+		expect(canStartRustDesk(multi, 't-audit', false)).toBe(false);
+		expect(canStartRustDesk(multi, 't-foreign', false)).toBe(false);
+		expect(canStartRustDesk(null, 't-admin', false)).toBe(false);
+		expect(canStartRustDesk(sa, null, false)).toBe(false);
+
+		// Archived tenant: nobody may start RustDesk, including super_admin.
+		expect(canStartRustDesk(sa, 't-admin', true)).toBe(false);
+		expect(canStartRustDesk(multi, 't-admin', true)).toBe(false);
+		expect(canStartRustDesk(multi, 't-tech', true)).toBe(false);
 	});
 });

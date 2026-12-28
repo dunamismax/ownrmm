@@ -222,7 +222,7 @@ pub(crate) async fn read_device(state: &Shared, cleared: &Cleared, device_id: &I
         let policy = reading.tx.tenant_remote_access_policy().await.map_err(failed)?;
         let tenant_relay = policy.as_ref().and_then(|p| p.rustdesk_relay.as_ref());
         // MT-271: the address at which somebody knocks is for whoever may, and for a PC that is still the tenant's.
-        let is_there = info.revoked_ms.is_none() && info.agent_removed_ms.is_none();
+        let is_there = !reading.tenant_archived && info.revoked_ms.is_none() && info.agent_removed_ms.is_none();
         let may_start = is_there && reading.could(Action::StartRustDesk);
         info.remote_access = Some(device_remote_access_summary(&obs, tenant_relay, may_start, state.wall.now_ms()));
     }

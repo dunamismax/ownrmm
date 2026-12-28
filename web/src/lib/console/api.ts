@@ -99,6 +99,8 @@ import type {
 	RuleSummary,
 	RunAdHocScriptRequest,
 	RunLibraryScriptRequest,
+	RustDeskConnectRequest,
+	RustDeskConnectResponse,
 	SaveRuleRequest,
 	ScriptInfo,
 	ScriptVersionInfo,
@@ -2254,6 +2256,26 @@ export class ApiClient {
 			allowStepUp: true,
 			actionLabel: 'update the tenant remote-access policy',
 			submissionKey: `update-remote-access-policy:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	/**
+	 * MT-273–MT-275: atomically records `device.rustdesk_launch_request` and returns the canonical
+	 * `rustdesk://<id>` launch URI (`Action::StartRustDesk`, `StepUp::Never`).
+	 */
+	connectRustDesk(
+		tenantId: string,
+		deviceId: string,
+		body: RustDeskConnectRequest = {}
+	): Promise<RustDeskConnectResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/rustdesk/connect`,
+			body,
+			authenticated: true,
+			allowStepUp: false,
+			submissionKey: `rustdesk-connect:${tenantId}:${deviceId}`,
 			tenantScoped: true
 		});
 	}

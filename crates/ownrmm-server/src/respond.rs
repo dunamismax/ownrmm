@@ -407,6 +407,10 @@ pub enum Refusal {
     DeviceAlreadyRemoved,
     /// A job cannot target a device whose agent has been confirmed removed (`MT-140.3`).
     DeviceAgentRemoved,
+    /// RustDesk is not installed, not registered, or has no canonical client ID for this device (`MT-274`).
+    RustDeskUnavailable,
+    /// The device's RustDesk client ID changed since the operator viewed it (`MT-274`).
+    RustDeskIdChanged,
     /// A rule was not saved (`MT-155`).
     Rule(RuleProblem),
     /// Something about signing was refused (`MT-163`, `MT-164`).
@@ -438,7 +442,9 @@ impl Refusal {
             | Self::AlertAlreadyResolved
             | Self::DeviceRevoked
             | Self::DeviceAlreadyRemoved
-            | Self::DeviceAgentRemoved => StatusCode::CONFLICT,
+            | Self::DeviceAgentRemoved
+            | Self::RustDeskUnavailable
+            | Self::RustDeskIdChanged => StatusCode::CONFLICT,
             Self::Rule(problem) => problem.status(),
             Self::Signing(problem) => problem.status(),
             Self::Update(problem) => problem.status(),
@@ -480,6 +486,8 @@ impl Refusal {
             Self::DeviceRevoked => "device_revoked",
             Self::DeviceAlreadyRemoved => "device_already_removed",
             Self::DeviceAgentRemoved => "device_agent_removed",
+            Self::RustDeskUnavailable => "rustdesk_unavailable",
+            Self::RustDeskIdChanged => "rustdesk_id_changed",
             Self::Rule(problem) => problem.code(),
             Self::Signing(problem) => problem.code(),
             Self::Update(problem) => problem.code(),
@@ -513,6 +521,8 @@ impl Refusal {
             Self::DeviceRevoked => "This device has been revoked.",
             Self::DeviceAlreadyRemoved => "This device's agent has already been removed.",
             Self::DeviceAgentRemoved => "This device's agent has been removed.",
+            Self::RustDeskUnavailable => "RustDesk is not available for this device right now.",
+            Self::RustDeskIdChanged => "This device's RustDesk ID changed. Review the updated details and try again.",
             Self::Rule(problem) => problem.message(),
             Self::Signing(problem) => problem.message(),
             Self::Update(problem) => problem.message(),
@@ -576,7 +586,7 @@ pub fn json(status: StatusCode, body: Option<Vec<u8>>) -> Response {
 mod tests {
     use super::*;
 
-    const ALL: [Refusal; 53] = [
+    const ALL: [Refusal; 55] = [
         Refusal::Update(UpdateProblem::Reason),
         Refusal::Update(UpdateProblem::Limit),
         Refusal::Update(UpdateProblem::NotReported),
@@ -611,6 +621,8 @@ mod tests {
         Refusal::DeviceRevoked,
         Refusal::DeviceAlreadyRemoved,
         Refusal::DeviceAgentRemoved,
+        Refusal::RustDeskUnavailable,
+        Refusal::RustDeskIdChanged,
         Refusal::Rule(RuleProblem::Name),
         Refusal::Rule(RuleProblem::Limits),
         Refusal::Rule(RuleProblem::Schedule),

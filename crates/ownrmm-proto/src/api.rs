@@ -1219,6 +1219,66 @@ impl std::fmt::Debug for DeviceRemoteAccessSummary {
     }
 }
 
+/// Request body for `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/rustdesk/connect` (`MT-273`, `P4.1b`).
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct RustDeskConnectRequest {
+    /// Optional canonical RustDesk client ID currently shown to the operator (`6..=16` ASCII digits).
+    /// When present, the server refuses with `409 rustdesk_id_changed` if the device's current ID differs (`MT-274`).
+    #[serde(default)]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional = nullable))]
+    pub expected_rustdesk_client_id: Option<String>,
+}
+
+/// The ID is said to be present or absent, never printed (`MT-271`, `MT-275`).
+impl std::fmt::Debug for RustDeskConnectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RustDeskConnectRequest")
+            .field("has_expected_rustdesk_client_id", &self.expected_rustdesk_client_id.is_some())
+            .finish()
+    }
+}
+
+/// Response body for `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/rustdesk/connect` (`MT-273`, `P4.1b`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct RustDeskConnectResponse {
+    /// Target device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Canonical RustDesk client ID (`6..=16` ASCII digits, preserving leading zeros).
+    pub rustdesk_client_id: String,
+    /// Canonical RustDesk launch URI (`^rustdesk://[0-9]{6,16}$`).
+    pub launch_uri: String,
+    /// Timestamp recorded on the `device.rustdesk_launch_request` audit entry in milliseconds since Unix epoch.
+    pub audit_recorded_ms: u64,
+    /// Latest observed RustDesk local configuration status.
+    pub rustdesk_status: RustDeskObservationStatus,
+    /// Latest observed RustDesk Windows service state, or `null` when unreported.
+    pub rustdesk_service_state: Option<RustDeskServiceState>,
+    /// Flat deterministic relay trust verdict evaluated against the tenant's configured relay.
+    pub rustdesk_relay_verdict: RustDeskRelayVerdictCode,
+    /// Whether the latest remote-access observation is stale at `audit_recorded_ms`, independent of relay configuration.
+    pub observation_stale: bool,
+}
+
+/// Neither the client ID nor the launch URI is printed in debug output (`MT-271`, `MT-275`).
+impl std::fmt::Debug for RustDeskConnectResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RustDeskConnectResponse")
+            .field("device_id", &self.device_id)
+            .field("has_rustdesk_client_id", &!self.rustdesk_client_id.is_empty())
+            .field("has_launch_uri", &!self.launch_uri.is_empty())
+            .field("audit_recorded_ms", &self.audit_recorded_ms)
+            .field("rustdesk_status", &self.rustdesk_status)
+            .field("rustdesk_service_state", &self.rustdesk_service_state)
+            .field("rustdesk_relay_verdict", &self.rustdesk_relay_verdict)
+            .field("observation_stale", &self.observation_stale)
+            .finish()
+    }
+}
+
 /// One tenant in a `super_admin`'s list of all tenants (`GET /api/v1/tenants`, MT-44, MT-102).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
@@ -6567,6 +6627,8 @@ pub fn typescript() -> String {
         TenantRemoteAccessPolicyResponse::decl(&config),
         UpdateTenantRemoteAccessPolicyRequest::decl(&config),
         DeviceRemoteAccessSummary::decl(&config),
+        RustDeskConnectRequest::decl(&config),
+        RustDeskConnectResponse::decl(&config),
     ];
     let mut out = String::from(
         "// Generated from crates/ownrmm-proto/src/api.rs. Do not edit: change the Rust types and run\n\

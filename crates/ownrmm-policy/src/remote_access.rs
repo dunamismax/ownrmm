@@ -474,7 +474,10 @@ pub fn evaluate_rustdesk_relay_identity(
     RustDeskRelayVerdict::TrustedMatch
 }
 
-const fn is_observation_fresh(observed_at_ms: u64, now_ms: u64, stale_after_ms: u64) -> bool {
+/// Returns `true` when `observed_at_ms` is within the staleness horizon and future-skew tolerance of `now_ms`
+/// (`AL-43.3`, `AL-44.1`, `MT-273`).
+#[must_use]
+pub const fn is_observation_fresh(observed_at_ms: u64, now_ms: u64, stale_after_ms: u64) -> bool {
     if observed_at_ms > now_ms.saturating_add(OBSERVATION_FUTURE_SKEW_TOLERANCE_MS) {
         return false;
     }

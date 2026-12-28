@@ -30,6 +30,42 @@ const PUBLIC_KEY_RE = /^[A-Za-z0-9+/=_-]+$/;
 const STRICT_PORT_RE = /^[1-9]\d{0,4}$/;
 const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const IPV4_PART_RE = /^(?:0|[1-9]\d{0,2})$/;
+const RUSTDESK_CLIENT_ID_RE = /^[0-9]{6,16}$/;
+const RUSTDESK_LAUNCH_URI_RE = /^rustdesk:\/\/([0-9]{6,16})$/;
+
+/**
+ * Plain-text security boundary note shown before connecting (`MT-272`, `MT-276`).
+ */
+export const RUSTDESK_CONNECT_SECURITY_NOTE =
+	'OwnRMM stores no RustDesk password and no permanent credential. Verify that your local RustDesk client is configured for this tenant’s relay and authenticate with a per-device password or interactive approval.';
+
+/**
+ * Validates a canonical RustDesk client ID (`6..=16` raw ASCII digits, preserving leading zeros).
+ */
+export function isCanonicalRustDeskClientId(value: string | null | undefined): value is string {
+	return typeof value === 'string' && RUSTDESK_CLIENT_ID_RE.test(value);
+}
+
+/**
+ * Parses a strict raw-ASCII canonical RustDesk launch URI (`^rustdesk://[0-9]{6,16}$`), preserving
+ * leading zeros and never invoking `new URL()`. Rejects uppercase or other schemes, userinfo,
+ * ports, paths, queries, fragments, percent-encoding, backslashes, whitespace, control characters,
+ * and non-ASCII digits (`MT-273`, `MT-276`).
+ */
+export function parseRustDeskLaunchUri(uri: string | null | undefined): string | null {
+	if (typeof uri !== 'string') return null;
+	const match = RUSTDESK_LAUNCH_URI_RE.exec(uri);
+	return match?.[1] ?? null;
+}
+
+/**
+ * Formats a canonical RustDesk launch URI (`^rustdesk://[0-9]{6,16}$`) or returns `null` when
+ * `clientId` is not canonical.
+ */
+export function formatRustDeskLaunchUri(clientId: string | null | undefined): string | null {
+	if (!isCanonicalRustDeskClientId(clientId)) return null;
+	return `rustdesk://${clientId}`;
+}
 
 function isCanonicalIpv4(input: string): boolean {
 	const parts = input.split('.');
@@ -315,6 +351,138 @@ export function rustDeskIdText(summary: DeviceRemoteAccessSummary): string | nul
 			return 'Not known: RustDesk’s ID on this PC is not a number.';
 		default:
 			return null;
+	}
+}
+
+export type RustDeskAttentionNotice = {
+	tone: 'warn' | 'critical' | 'info';
+	message: string;
+};
+
+/**
+ * Plain-text guidance explaining what needs attention for the last reported RustDesk service state
+ * (`MT-276`). Returns `null` when the service is `running`.
+ */
+export function rustDeskServiceAttention(
+	state: RustDeskServiceState | null | undefined
+): RustDeskAttentionNotice | null {
+	switch (state) {
+		case 'running':
+			return null;
+		case 'stopped':
+			return {
+				tone: 'warn',
+				message:
+					'The RustDesk Windows service was last reported stopped. Start the RustDesk service on this PC or verify it is running before expecting a connection.'
+			};
+		case 'paused':
+			return {
+				tone: 'warn',
+				message:
+					'The RustDesk Windows service was last reported paused. Resume the service on this PC if the connection does not answer.'
+			};
+		case 'start_pending':
+			return {
+				tone: 'info',
+				message:
+					'The RustDesk Windows service was last reported starting. Wait a moment if the connection does not answer immediately.'
+			};
+		case 'stop_pending':
+			return {
+				tone: 'warn',
+				message:
+					'The RustDesk Windows service was last reported stopping. Verify the service is running on this PC before expecting a connection.'
+			};
+		case 'not_registered':
+			return {
+				tone: 'critical',
+				message:
+					'No RustDesk Windows service is registered on this PC. Install and register the RustDesk service before connecting.'
+			};
+		default:
+			return {
+				tone: 'info',
+				message:
+					'The RustDesk Windows service state was not confirmed in the latest report. Verify the service is running on this PC if the connection does not answer.'
+			};
+	}
+}
+
+/**
+ * Plain-text guidance explaining relay mismatches, `--silent-install` missing tenant relay, and
+ * `ambiguous` leftover user-profile `AppData\Roaming\RustDesk\config\RustDesk2.toml` files
+ * (`MT-276`, shown in both the device detail page and the pre-connect dialog).
+ */
+export function rustDeskRelayAttention(
+	summary: DeviceRemoteAccessSummary
+): RustDeskAttentionNotice | null {
+	if (summary.rustdesk_status === 'ambiguous') {
+		return {
+			tone: 'critical',
+			message:
+				'Multiple or conflicting RustDesk configuration files were found, so the relay could not be confirmed. A likely cause is a leftover AppData\\Roaming\\RustDesk\\config\\RustDesk2.toml file inside a user profile without the tenant relay alongside the service configuration. Remove or align the user-profile configuration file so all files match the tenant relay.'
+		};
+	}
+	if (
+		summary.rustdesk_relay_verdict === 'host_mismatch' ||
+		summary.rustdesk_relay_verdict === 'port_mismatch' ||
+		summary.rustdesk_relay_verdict === 'key_mismatch' ||
+		summary.rustdesk_status === 'unconfigured'
+	) {
+		return {
+			tone: 'critical',
+			message:
+				'RustDesk on this PC does not match this tenant’s configured relay. Check the relay host, port, and public key on the endpoint before connecting. Note: installing RustDesk directly with --silent-install can leave the service on RustDesk’s public servers without the tenant relay; opening RustDesk first or applying the tenant relay configuration before installing keeps the service on the tenant relay.'
+		};
+	}
+	if (summary.rustdesk_relay_verdict === 'relay_unknown') {
+		return {
+			tone: 'critical',
+			message:
+				'RustDesk’s relay configuration could not be confirmed from the latest report. Check that the endpoint’s RustDesk configuration matches this tenant’s relay before connecting.'
+		};
+	}
+	if (summary.rustdesk_relay_verdict === 'observation_stale') {
+		return {
+			tone: 'warn',
+			message:
+				'The latest RustDesk observation is stale, so relay trust is withheld until a fresh report arrives.'
+		};
+	}
+	if (summary.rustdesk_relay_verdict === 'no_tenant_relay_configured') {
+		return {
+			tone: 'info',
+			message:
+				'No tenant RustDesk relay is configured for this tenant, so OwnRMM cannot verify which relay this PC uses.'
+		};
+	}
+	return null;
+}
+
+/**
+ * Maps server refusal codes from `POST .../rustdesk/connect` into operator-facing plain text.
+ */
+export function rustDeskConnectErrorMessage(
+	code: string | null | undefined,
+	fallback: string
+): string {
+	switch (code) {
+		case 'rustdesk_id_changed':
+			return 'This device’s RustDesk ID changed since you opened this dialog. The latest details have been reloaded — review the updated ID before connecting.';
+		case 'rustdesk_unavailable':
+			return 'RustDesk is not available on this device right now. Confirm that RustDesk is installed as a service and has reported a valid ID.';
+		case 'device_revoked':
+			return 'This device has been revoked and can no longer be connected to.';
+		case 'device_agent_removed':
+			return 'This device’s agent has been removed and can no longer be connected to.';
+		case 'permission_denied':
+			return 'Your role does not allow starting a RustDesk session in this tenant.';
+		case 'conflict':
+			return 'This tenant is archived, so a RustDesk session cannot be started.';
+		case 'unavailable':
+			return 'The server could not record the audit entry right now. No launch occurred; try again shortly.';
+		default:
+			return fallback;
 	}
 }
 

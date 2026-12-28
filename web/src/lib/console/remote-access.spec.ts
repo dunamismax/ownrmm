@@ -11,15 +11,22 @@ import {
 	DEFAULT_RUSTDESK_PORT,
 	evidenceSourceLabel,
 	formatRustDeskEndpoint,
+	formatRustDeskLaunchUri,
+	isCanonicalRustDeskClientId,
 	isRemoteAccessObservationStale,
 	isValidRustDeskPublicKey,
 	normalizeRustDeskHost,
+	parseRustDeskLaunchUri,
 	parseRustDeskPort,
 	parseUnapprovedRemoteAccessDetail,
 	REMOTE_ACCESS_FUTURE_SKEW_MS,
 	remoteAccessPolicyChanged,
+	RUSTDESK_CONNECT_SECURITY_NOTE,
 	RUSTDESK_RELAY_STALE_AFTER_MS,
+	rustDeskConnectErrorMessage,
 	rustDeskIdText,
+	rustDeskRelayAttention,
+	rustDeskServiceAttention,
 	rustDeskServiceLabel,
 	rustDeskStatusBadge,
 	rustDeskVerdictBadge,
@@ -272,5 +279,124 @@ describe('the RustDesk service and an ID that is not shown (P4.1a)', () => {
 			expect(rustDeskIdText(summary(problem as RustDeskIdProblem))).toMatch(text);
 		expect(rustDeskIdText(summary(null))).toBeNull();
 		expect(rustDeskIdText(summary(null, true))).toMatch(/^Not shown/);
+	});
+});
+
+describe('audited RustDesk connect URI validation and operator guidance (P4.1b, MT-273, MT-276)', () => {
+	it('parses and formats strict raw-ASCII rustdesk:// URIs preserving leading zeros', () => {
+		for (const id of ['000001', '123456', '001234567', '987654321', '1234567890123456']) {
+			expect(isCanonicalRustDeskClientId(id)).toBe(true);
+			const uri = formatRustDeskLaunchUri(id);
+			expect(uri).toBe(`rustdesk://${id}`);
+			expect(parseRustDeskLaunchUri(uri)).toBe(id);
+		}
+
+		for (const badId of [
+			'',
+			null,
+			undefined,
+			'12345',
+			'12345678901234567',
+			'123 456',
+			' 123456',
+			'123456 ',
+			'abcdef',
+			'١٢٣٤٥٦',
+			'１２３４５６'
+		]) {
+			expect(isCanonicalRustDeskClientId(badId)).toBe(false);
+			expect(formatRustDeskLaunchUri(badId)).toBeNull();
+		}
+
+		for (const badUri of [
+			'',
+			null,
+			undefined,
+			'rustdesk://',
+			'rustdesk://12345',
+			'rustdesk://12345678901234567',
+			'RUSTDESK://123456789',
+			'RustDesk://123456789',
+			'https://123456789',
+			'javascript:123456789',
+			'rustdesk://user@123456789',
+			'rustdesk://123456789:21116',
+			'rustdesk://123456789/',
+			'rustdesk://123456789/path',
+			'rustdesk://123456789?password=secret',
+			'rustdesk://123456789#frag',
+			'rustdesk://123456%37',
+			'rustdesk://123456\\789',
+			' rustdesk://123456789',
+			'rustdesk://123456789 ',
+			'rustdesk://123456\n',
+			'rustdesk://١٢٣٤٥٦'
+		]) {
+			expect(parseRustDeskLaunchUri(badUri), String(badUri)).toBeNull();
+		}
+	});
+
+	it('produces plain-text attention notices for stopped service, relay mismatch (--silent-install), and ambiguous user-profile file without rule IDs', () => {
+		expect(rustDeskServiceAttention('running')).toBeNull();
+		const stopped = rustDeskServiceAttention('stopped');
+		expect(stopped?.tone).toBe('warn');
+		expect(stopped?.message).toMatch(/stopped/i);
+		expect(stopped?.message).not.toMatch(RULE_ID_RE);
+
+		const notReg = rustDeskServiceAttention('not_registered');
+		expect(notReg?.tone).toBe('critical');
+		expect(notReg?.message).not.toMatch(RULE_ID_RE);
+
+		const makeSummary = (
+			status: RustDeskObservationStatus,
+			verdict: RustDeskRelayVerdictCode
+		): DeviceRemoteAccessSummary => ({
+			collected_at_ms: 1,
+			time_source: 'server_estimate',
+			received_at_ms: 1,
+			processes_status: 'ok',
+			running_process_count: 1,
+			rustdesk_status: status,
+			rustdesk_server_host: null,
+			rustdesk_server_port: null,
+			rustdesk_relay_host: null,
+			rustdesk_public_key: null,
+			rustdesk_relay_verdict: verdict,
+			rustdesk_client_id: '123456789',
+			rustdesk_client_id_withheld: false,
+			rustdesk_client_id_problem: null,
+			rustdesk_service_version: null,
+			rustdesk_service_state: 'running'
+		});
+
+		expect(rustDeskRelayAttention(makeSummary('configured', 'trusted_match'))).toBeNull();
+
+		const mismatch = rustDeskRelayAttention(makeSummary('configured', 'host_mismatch'));
+		expect(mismatch?.tone).toBe('critical');
+		expect(mismatch?.message).toContain('--silent-install');
+		expect(mismatch?.message).not.toMatch(RULE_ID_RE);
+
+		const ambiguous = rustDeskRelayAttention(makeSummary('ambiguous', 'relay_unknown'));
+		expect(ambiguous?.tone).toBe('critical');
+		expect(ambiguous?.message).toContain('AppData\\Roaming\\RustDesk\\config\\RustDesk2.toml');
+		expect(ambiguous?.message).not.toMatch(RULE_ID_RE);
+
+		expect(RUSTDESK_CONNECT_SECURITY_NOTE).toMatch(/no RustDesk password/i);
+		expect(RUSTDESK_CONNECT_SECURITY_NOTE).not.toMatch(RULE_ID_RE);
+
+		for (const code of [
+			'rustdesk_id_changed',
+			'rustdesk_unavailable',
+			'device_revoked',
+			'device_agent_removed',
+			'permission_denied',
+			'conflict',
+			'unavailable',
+			'unknown_code'
+		]) {
+			const msg = rustDeskConnectErrorMessage(code, 'Fallback error.');
+			expect(msg.length).toBeGreaterThan(0);
+			expect(msg).not.toMatch(RULE_ID_RE);
+		}
 	});
 });
