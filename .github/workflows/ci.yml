@@ -132,7 +132,7 @@ jobs:
     needs: filter
     if: needs.filter.outputs.rust == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     services:
       postgres:
         # The official image, named by the digest of its index: a tag is moved at
@@ -191,8 +191,10 @@ jobs:
       - name: Check the test database is the PostgreSQL the image line records
         run: ./scripts/ci-postgres-version.sh
 
-      - name: cargo test
-        run: cargo test --workspace --locked
+      # ownrmm-server runs on a runner of its own below (rust-linux-server), so
+      # the two halves finish in parallel well inside their timeout budgets.
+      - name: cargo test (workspace except ownrmm-server)
+        run: cargo test --workspace --exclude ownrmm-server --locked
 
       # The wire types again with every feature on: the development release key is
       # accepted only with its feature (PR-98), and the TypeScript generator builds.
@@ -208,6 +210,63 @@ jobs:
         run: |
           ./scripts/ci-install-sqlx-cli.sh
           ./scripts/sqlx-prepare.sh --check
+
+  # The server crate's tests, on a Linux runner of their own beside rust-linux:
+  # together with `cargo test --workspace --exclude ownrmm-server --locked` above,
+  # the two jobs run every workspace test against pinned PostgreSQL 18.
+  rust-linux-server:
+    name: Rust gate (Linux, server)
+    needs: filter
+    if: needs.filter.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        # The Rust gate's image, and the same line: the comment above says where
+        # the digest was read. scripts/ci-postgres-version.sh fails if any of
+        # the image lines differ, or if the server is not the version they record.
+        image: postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328 # 18.7
+        env:
+          # A database that exists only for this job, on a runner that is
+          # thrown away after it: no password to keep.
+          POSTGRES_HOST_AUTH_METHOD: trust
+          POSTGRES_DB: ownrmm_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d ownrmm_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      OWNRMM_TEST_DATABASE_URL: postgres://postgres@localhost:5432/ownrmm_test
+      # Without the URL the database tests skip. Here that would be a pass that
+      # proved nothing, so a missing URL is a failure in this job.
+      OWNRMM_TEST_DATABASE_REQUIRED: "1"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the Rust toolchain that rust-toolchain.toml pins
+        run: ./scripts/ci-rust-toolchain.sh
+
+      - name: Cache crates and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '.cargo/config.toml') }}
+
+      - name: Check the test database is the PostgreSQL the image line records
+        run: ./scripts/ci-postgres-version.sh
+
+      - name: cargo test (ownrmm-server)
+        run: cargo test -p ownrmm-server --locked
 
   # Part of the Rust gate, on a runner of its own: it compiles nothing, so it
   # does not have to wait for the job that does.
@@ -505,8 +564,8 @@ jobs:
     services:
       postgres:
         # The Rust gate's image, and the same line: the comment there says where
-        # the digest was read. scripts/ci-postgres-version.sh fails if the two
-        # lines differ, or if the server is not the version they record.
+        # the digest was read. scripts/ci-postgres-version.sh fails if any of
+        # the image lines differ, or if the server is not the version they record.
         image: postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328 # 18.7
         env:
           # A database that exists only for this job, on a runner that is

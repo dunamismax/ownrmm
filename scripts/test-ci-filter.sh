@@ -1111,6 +1111,47 @@ else
   echo "FAIL  the site's gate starts for the console and for the site; its condition is: $site_condition"
 fi
 
+# The Rust gate on Linux splits ownrmm-server onto a runner of its own beside
+# the rest of the workspace so both halves finish in parallel. Together they
+# must cover every crate and check, with OWNRMM_TEST_DATABASE_REQUIRED set on
+# both so database tests never skip silently.
+cases=$((cases + 1))
+linux_gate="$(awk '
+  /^  (rust-linux|rust-linux-server):$/ { job = $1; next }
+  job && /^  [^ ]/ { job = "" }
+  job && ($1 == "if:" || $1 == "runs-on:" || $1 == "OWNRMM_TEST_DATABASE_REQUIRED:" || $1 == "run:" || /^          (cargo |\.\/scripts\/)/) {
+    sub(/^ */, "")
+    print job " " $0
+  }
+' "$ROOT/.github/workflows/ci.yml")"
+want_linux_gate="rust-linux: if: needs.filter.outputs.rust == 'true'
+rust-linux: runs-on: ubuntu-latest
+rust-linux: OWNRMM_TEST_DATABASE_REQUIRED: \"1\"
+rust-linux: run: ./scripts/ci-rust-toolchain.sh
+rust-linux: run: cargo fmt --check
+rust-linux: run: cargo clippy --workspace --all-targets --locked -- -D warnings
+rust-linux: run: ./scripts/ci-postgres-version.sh
+rust-linux: run: cargo test --workspace --exclude ownrmm-server --locked
+rust-linux: run: |
+rust-linux: cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings
+rust-linux: cargo test -p ownrmm-proto --all-features --locked
+rust-linux: run: |
+rust-linux: ./scripts/ci-install-sqlx-cli.sh
+rust-linux: ./scripts/sqlx-prepare.sh --check
+rust-linux-server: if: needs.filter.outputs.rust == 'true'
+rust-linux-server: runs-on: ubuntu-latest
+rust-linux-server: OWNRMM_TEST_DATABASE_REQUIRED: \"1\"
+rust-linux-server: run: ./scripts/ci-rust-toolchain.sh
+rust-linux-server: run: ./scripts/ci-postgres-version.sh
+rust-linux-server: run: cargo test -p ownrmm-server --locked"
+if [[ "$linux_gate" == "$want_linux_gate" ]]; then
+  echo "ok    the Rust gate on Linux splits ownrmm-server cleanly without dropping any check"
+else
+  failures=$((failures + 1))
+  echo "FAIL  the Rust gate on Linux splits ownrmm-server cleanly without dropping any check; it has:"
+  printf '      %s\n' "${linux_gate//$'\n'/$'\n'      }"
+fi
+
 # The Rust gate runs the same commands on Windows as on Linux, and no step of any
 # job may fail without failing its job.
 cases=$((cases + 1))

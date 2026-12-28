@@ -149,7 +149,8 @@ gh run list --limit 3 && gh run view <run-id> --log-failed
 | --- | --- | --- |
 | Path filter | Always | `test-ci-filter.sh`, then `ci-filter.sh --last-pass` |
 | Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `check-workflows.sh`, script tests, the offline test of `compare-release.sh` |
-| Rust gate (Linux) | `rust` | `fmt`, clippy, workspace tests on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), `ownrmm-proto --all-features`, `sqlx-prepare.sh --check` |
+| Rust gate (Linux) | `rust` | `fmt`, workspace clippy, workspace tests excluding `ownrmm-server` on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), `ownrmm-proto --all-features`, `sqlx-prepare.sh --check` |
+| Rust gate (Linux, server) | `rust` | `ownrmm-server` tests on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), in parallel with `Rust gate (Linux)` |
 | Workspace rules | `rust` | `check-workspace.sh` and its test, beside the Linux gate because they compile nothing |
 | Rust gate (Windows) | `rust` | Workspace clippy and tests |
 | Operator tool build (Windows) | `rust` | `ci-cli-build.sh`: release build of `ownrmm-cli.exe` for x64 with `agent-build.ps1`, whose bytes repeat (UP-43), runs it, PE header and import checks, prints its SHA-256, uploads it for the lab (`P4.4`) |
@@ -160,7 +161,7 @@ gh run list --limit 3 && gh run view <run-id> --log-failed
 | Console in the browser | `web` | 5-browser `pnpm e2e` for `web/`, shared out between three runners |
 | Site gate | `web` or `site` (`site/` alone starts only this) | `site/` pin parity, `check`, `lint`, `test`, `build`, 5-browser `pnpm e2e` for `site/` |
 
-- **PostgreSQL digest bumps:** verify `postgres:18` via `docker buildx imagetools inspect` and `docker-library/official-images`, confirm `postgres --version` in container, and update both image lines in `.github/workflows/ci.yml` together (`scripts/ci-postgres-version.sh` enforces exact parity).
+- **PostgreSQL digest bumps:** verify `postgres:18` via `docker buildx imagetools inspect` and `docker-library/official-images`, confirm `postgres --version` in container, and update all three image lines in `.github/workflows/ci.yml` together (`scripts/ci-postgres-version.sh` enforces exact parity).
 - **Browser projects are shared out between runners** by `matrix.projects`, which reaches Playwright as `OWNRMM_E2E_PROJECTS`. A new project in `web/playwright.config.ts` must join both lists in `ci.yml` (`test-ci-filter.sh` fails until it does).
 - **New CI jobs:** pin actions by 40-char SHA (`# vX.Y.Z`) and images by digest (`# X.Y`), add rules to `scripts/ci-filter.sh`, and update the table above.
 

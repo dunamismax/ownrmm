@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Tracks A, W, O · `P3.2d5` Commit 5: dual-position `agent-cannot-install.sh`, `WU-73` console help text, and real-server proofs for both `P3.2d5` criteria.**
+
+- Added explicit `--expect-closed` / `--expect-open` modes (keeping `--can` alias and `--windows`) with expanded `--self-test` in `scripts/agent-cannot-install.sh`, and parameterized `scripts/ci-agent-build.sh` via `EXPECTED_DOOR=closed` so Commit 6 flips `EXPECTED_DOOR=open` and `default = ["windows-updates"]` alone (`crates/ownrmm-agent/Cargo.toml` unchanged in this commit).
+- Updated `restart_policy`'s description (`WU-73`) in `web/src/lib/console/update-policy.ts` to name what notices do not cover (network files, SSH, PowerShell remoting, sessionless tasks -> use `window_only`) and both remaining gaps, verified by Vitest (`policy.spec.ts`) and Playwright (`policies-flows.e2e.ts`, strict CSP + WCAG 2.2 AA light & dark).
+- Added end-to-end real-server proofs `p3_2d5_c1_disconnected_enforces_cached_policy_across_restart_and_waits_when_time_uncertain` and `p3_2d5_c2_observe_blocks_all_work_rechecks_snooze_survives_reboot_and_notice_edge_cases` in `crates/ownrmm-agent-core/src/tests/real_server.rs` (19/19 passing against real PostgreSQL 18.7 `ownrmm-server`).
+- Passed the full §4 Rust + Windows cross-check + Scripts/CI + Web gates (`cargo fmt --check`, workspace clippy, `./scripts/check-workspace.sh`, `./scripts/check-windows-agent.sh`, `shellcheck`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-check-workflows.sh`, `./scripts/test-ci-filter.sh`, `./scripts/agent-cannot-install.sh --self-test`, `cargo test --workspace --locked` 2,916 passed / 0 failed, and `web/` `pnpm check && pnpm lint && pnpm test && pnpm build && pnpm e2e --project=chromium` 200/200).
+
 **2026-12-28 · Tracks P, S, A, W · `P3.2d5` Commit 4: `Q-239`, `Q-240`, and `Q-227` with `Q-87` twenty-fifth reading.**
 
 - Completed `Q-87` fresh-context independent second reading of `Section 10`, `MT-261`, `MT-262`, `PR-302`, and `WU-18`/`WU-22`/`WU-28`/`WU-37`/`WU-63`/`WU-64`/`WU-93`/`WU-141`/`WU-150`/`WU-172` (all 4 critical, 5 major, and 4 minor findings incorporated and logged in `docs/spec/patching.md` and `docs/spec/multi-tenancy.md`).
