@@ -632,6 +632,7 @@ fn al_41_smtp_real_delivery_starttls_implicit_tls_auth_markup_retries_duplicates
                     detail_json: r#"{"dot_line":".dot-at-start","html":"<b>bold</b> https://bad.example @here"}"#.to_owned(),
                     occurred_ms: VALID_WALL_MS,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 VALID_WALL_MS,
             )
@@ -741,6 +742,7 @@ fn al_41_smtp_real_delivery_starttls_implicit_tls_auth_markup_retries_duplicates
                     schedule_notify_at_ms: Some(VALID_WALL_MS + 60_000),
                     clear_notify: false,
                     delivery_watermark_seq: 1,
+                    opened_or_reopened_seq: 0,
                 },
                 &[AlertEventWrite {
                     id: ev2.clone(),
@@ -756,6 +758,7 @@ fn al_41_smtp_real_delivery_starttls_implicit_tls_auth_markup_retries_duplicates
                     detail_json: r#"{"free_kib":50000000}"#.to_owned(),
                     occurred_ms: VALID_WALL_MS + 60_000,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 VALID_WALL_MS + 60_000,
             )
@@ -825,6 +828,7 @@ fn al_41_smtp_real_delivery_starttls_implicit_tls_auth_markup_retries_duplicates
                     detail_json: "{}".to_owned(),
                     occurred_ms: VALID_WALL_MS + 61_000,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 VALID_WALL_MS + 61_000,
             )

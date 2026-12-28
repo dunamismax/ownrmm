@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT seq,\n                      notify_eligible,\n                      (extract(epoch FROM notify_after) * 1000)::bigint AS \"notify_after_ms?\"\n               FROM app.alert_events\n               WHERE tenant_id = $1\n                 AND alert_id = $2\n                 AND event_kind IN ('opened', 'reopened')\n               ORDER BY seq DESC\n               LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "seq",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "seq"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "notify_eligible",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "alert_events",
+            "name": "notify_eligible"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "notify_after_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "f518d649cbf6c6483db3d878aacdbd9a5f1f3256ae5b0a057aea19f5e12ff6f1"
+}

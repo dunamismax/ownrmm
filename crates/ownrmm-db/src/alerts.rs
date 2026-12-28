@@ -62,6 +62,12 @@ pub struct MonitorStateRecord {
     pub alert_delivery_watermark_seq: u64,
     /// Active incident's pending `notify_due_at` (ms), if any.
     pub alert_notify_due_at_ms: Option<u64>,
+    /// Sequence number of the active incident's latest `opened`/`reopened` event (loaded under `Place::Alert`).
+    pub alert_opened_or_reopened_seq: u64,
+    /// Whether the active incident's latest `opened`/`reopened` event had `notify_eligible = true`.
+    pub alert_opened_or_reopened_notify_eligible: bool,
+    /// Optional `notify_after` (ms) of the active incident's latest `opened`/`reopened` event.
+    pub alert_opened_or_reopened_notify_after_ms: Option<u64>,
     /// Active incident's `observation_stale` flag.
     pub alert_observation_stale: bool,
     /// Active incident's `observation_stale_at` (ms), if any.
@@ -196,6 +202,8 @@ pub struct AlertEventWrite {
     pub occurred_ms: u64,
     /// Whether outbound delivery should consider this event.
     pub notify_eligible: bool,
+    /// Optional per-event delivery hold timestamp in ms (`AL-6.3`, `AL-17.2`, `AL-29.2`).
+    pub notify_after_ms: Option<u64>,
 }
 
 /// Lifecycle mutation to apply to `app.alerts` at `Place::Alert` (`FOR NO KEY UPDATE`, `MT-131`).
@@ -280,6 +288,8 @@ pub enum AlertTransitionWrite {
         clear_notify: bool,
         /// Updated `delivery_watermark_seq`.
         delivery_watermark_seq: u64,
+        /// Sequence number of the resolved episode's `opened` or `reopened` event (`0` when unknown, `AL-17.2`).
+        opened_or_reopened_seq: u64,
     },
 }
 
@@ -549,6 +559,9 @@ impl TenantTx {
                 .transpose()?
                 .unwrap_or(0),
             alert_notify_due_at_ms: opt_ms(row.alert_notify_due_at_ms)?,
+            alert_opened_or_reopened_seq: 0,
+            alert_opened_or_reopened_notify_eligible: false,
+            alert_opened_or_reopened_notify_after_ms: None,
             alert_observation_stale: row.alert_observation_stale.unwrap_or(false),
             alert_observation_stale_at_ms: opt_ms(row.alert_observation_stale_at_ms)?,
             last_resolved_alert_id: row.last_resolved_alert_id.map(convert::id),
@@ -651,6 +664,9 @@ impl TenantTx {
                 .transpose()?
                 .unwrap_or(0),
             alert_notify_due_at_ms: opt_ms(row.alert_notify_due_at_ms)?,
+            alert_opened_or_reopened_seq: 0,
+            alert_opened_or_reopened_notify_eligible: false,
+            alert_opened_or_reopened_notify_after_ms: None,
             alert_observation_stale: row.alert_observation_stale.unwrap_or(false),
             alert_observation_stale_at_ms: opt_ms(row.alert_observation_stale_at_ms)?,
             last_resolved_alert_id: row.last_resolved_alert_id.map(convert::id),
@@ -876,7 +892,7 @@ impl TenantTx {
                          flapping_since = CASE WHEN $8::bigint IS NOT NULL THEN 'epoch'::timestamptz + $8::bigint * interval '1 millisecond' ELSE NULL END,
                          observation_stale = false,
                          observation_stale_at = NULL,
-                         notify_due_at = COALESCE(
+                         notify_due_at = LEAST(
                              notify_due_at,
                              CASE WHEN $9::bigint IS NOT NULL THEN 'epoch'::timestamptz + $9::bigint * interval '1 millisecond' ELSE NULL END
                          ),
@@ -995,12 +1011,14 @@ impl TenantTx {
                 schedule_notify_at_ms,
                 clear_notify,
                 delivery_watermark_seq,
+                opened_or_reopened_seq,
             } => {
                 let alert_uuid = convert::uuid(alert_id)?;
                 self.held.take(Place::Alert, alert_uuid, Hold::Exclusive)?;
-                // Lock FOR NO KEY UPDATE so concurrent operator acknowledgement serializes cleanly (AL-9, MT-131).
+                // Lock FOR NO KEY UPDATE so concurrent operator acknowledgement and Stage 1 fan-out
+                // serialize cleanly (`AL-9`, `AL-17.2`, `MT-131.3`).
                 let current = sqlx::query!(
-                    "SELECT state, last_event_seq
+                    "SELECT kind, state, last_event_seq, delivery_watermark_seq
                      FROM app.alerts
                      WHERE tenant_id = $1 AND id = $2
                      FOR NO KEY UPDATE",
@@ -1018,12 +1036,80 @@ impl TenantTx {
                 // Re-number any passed events strictly above the live locked row's `last_event_seq` in case
                 // an operator acknowledged concurrently immediately before we acquired the row lock (AL-9)!
                 let live_seq = convert::unsigned(current.last_event_seq)?;
-                let (adjusted_events, final_seq) = renumber_events(&self.tenant_id, alert_id, live_seq, None, events);
+                let live_wm = convert::unsigned(current.delivery_watermark_seq)?;
+                let (mut adjusted_events, final_seq) =
+                    renumber_events(&self.tenant_id, alert_id, live_seq, None, events);
+
+                // Defense in depth (`AL-17.2`): never suppress a recovery if the opening/reopening was
+                // already fanned out before Resolve acquired `Place::Alert`.
+                let mut effective_clear_notify = *clear_notify;
+                let mut effective_schedule_notify = *schedule_notify_at_ms;
+                if effective_clear_notify && *opened_or_reopened_seq > 0 && live_wm >= *opened_or_reopened_seq {
+                    effective_clear_notify = false;
+                    effective_schedule_notify = Some(now_ms);
+                    for ev in &mut adjusted_events {
+                        if ev.event_kind == AlertEventKind::Recovered && ev.suppressed && !ev.notify_eligible {
+                            ev.suppressed = false;
+                            ev.notify_eligible = true;
+                        }
+                    }
+                }
+
+                // Under `Place::Alert` (`AL-17.2`): when coalescing away the current episode, check whether
+                // any earlier undrained non-coalesced `notify_eligible` event remains before
+                // `opened_or_reopened_seq`. If so, keep `delivery_watermark_seq` and `lease_until` intact
+                // and schedule `notify_due_at` for that earliest remaining event; otherwise clear
+                // `notify_due_at = NULL`, `lease_until = NULL`, and advance `delivery_watermark_seq` to `final_seq`.
+                let earlier_due_ms: Option<i64> = if effective_clear_notify && *opened_or_reopened_seq > 0 {
+                    let open_seq_i64 = convert::ms(*opened_or_reopened_seq)?;
+                    sqlx::query_scalar!(
+                        r#"SELECT (extract(epoch FROM coalesce(e.notify_after, e.occurred_at)) * 1000)::bigint AS "due_ms!"
+                           FROM app.alert_events AS e
+                           WHERE e.tenant_id = $1
+                             AND e.alert_id = $2
+                             AND e.seq > $3
+                             AND e.seq < $4
+                             AND e.notify_eligible = true
+                             AND NOT (
+                                 $5 = 'device_offline'
+                                 AND e.event_kind IN ('opened', 'reopened')
+                                 AND (
+                                     SELECT (b.event_kind = 'recovered' AND b.suppressed AND NOT b.notify_eligible)
+                                     FROM app.alert_events AS b
+                                     WHERE b.tenant_id = e.tenant_id
+                                       AND b.alert_id = e.alert_id
+                                       AND b.seq > e.seq
+                                       AND b.event_kind IN ('opened', 'reopened', 'recovered', 'resolved')
+                                     ORDER BY b.seq ASC
+                                     LIMIT 1
+                                 ) IS TRUE
+                             )
+                           ORDER BY e.seq ASC
+                           LIMIT 1"#,
+                        self.tenant,
+                        alert_uuid,
+                        current.delivery_watermark_seq,
+                        open_seq_i64,
+                        current.kind,
+                    )
+                    .fetch_optional(&mut *self.tx)
+                    .await?
+                } else {
+                    None
+                };
+
                 let final_seq_i64 = adjusted_events.last().map(|e| convert::ms(e.seq)).transpose()?;
                 let final_ev_uuid = adjusted_events.last().map(|e| convert::uuid(&e.id)).transpose()?;
-                let final_watermark =
-                    if *clear_notify { convert::ms(final_seq)? } else { convert::ms(*delivery_watermark_seq)? };
-                let notify_at = schedule_notify_at_ms.map(convert::ms).transpose()?;
+                let (clear_all_notify, override_notify_ms, final_watermark) = if effective_clear_notify {
+                    if let Some(due_ms) = earlier_due_ms {
+                        (false, Some(due_ms), current.delivery_watermark_seq)
+                    } else {
+                        (true, None, convert::ms(final_seq)?)
+                    }
+                } else {
+                    (false, None, convert::ms(*delivery_watermark_seq)?)
+                };
+                let notify_at = effective_schedule_notify.map(convert::ms).transpose()?;
                 sqlx::query!(
                     "UPDATE app.alerts
                      SET state = 'resolved',
@@ -1035,20 +1121,22 @@ impl TenantTx {
                          observation_stale_at = NULL,
                          notify_due_at = CASE
                              WHEN $5 THEN NULL
-                             WHEN $6::bigint IS NOT NULL THEN COALESCE(notify_due_at, 'epoch'::timestamptz + $6::bigint * interval '1 millisecond')
+                             WHEN $6::bigint IS NOT NULL THEN 'epoch'::timestamptz + $6::bigint * interval '1 millisecond'
+                             WHEN $7::bigint IS NOT NULL THEN COALESCE(notify_due_at, 'epoch'::timestamptz + $7::bigint * interval '1 millisecond')
                              ELSE notify_due_at
                          END,
                          lease_until = CASE WHEN $5 THEN NULL ELSE lease_until END,
-                         delivery_watermark_seq = GREATEST(delivery_watermark_seq, $7),
-                         last_event_seq = COALESCE($8, last_event_seq),
-                         last_event_id = COALESCE($9, last_event_id),
+                         delivery_watermark_seq = GREATEST(delivery_watermark_seq, $8),
+                         last_event_seq = COALESCE($9, last_event_seq),
+                         last_event_id = COALESCE($10, last_event_id),
                          version = CASE WHEN version < 9007199254740991 THEN version + 1 ELSE 9007199254740991 END
                      WHERE tenant_id = $1 AND id = $2",
                     self.tenant,
                     alert_uuid,
                     now,
                     reason.as_str(),
-                    *clear_notify,
+                    clear_all_notify,
+                    override_notify_ms,
                     notify_at,
                     final_watermark,
                     final_seq_i64,
@@ -1080,12 +1168,14 @@ impl TenantTx {
             let seq_i64 = convert::ms(ev.seq)?;
             let actor_uuid = ev.actor_id.as_ref().map(convert::uuid).transpose()?;
             let occurred = convert::ms(ev.occurred_ms)?;
+            let notify_after = ev.notify_after_ms.map(convert::ms).transpose()?;
             sqlx::query!(
                 "INSERT INTO app.alert_events
                      (id, tenant_id, alert_id, seq, event_kind, state_after, severity, flapping, suppressed,
-                      actor_kind, actor_id, detail, occurred_at, notify_eligible)
+                      actor_kind, actor_id, detail, occurred_at, notify_eligible, notify_after)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::text::jsonb,
-                         'epoch'::timestamptz + $13::bigint * interval '1 millisecond', $14)",
+                         'epoch'::timestamptz + $13::bigint * interval '1 millisecond', $14,
+                         CASE WHEN $15::bigint IS NOT NULL THEN 'epoch'::timestamptz + $15::bigint * interval '1 millisecond' ELSE NULL END)",
                 ev_uuid,
                 self.tenant,
                 alert_uuid,
@@ -1100,6 +1190,7 @@ impl TenantTx {
                 ev.detail_json,
                 occurred,
                 ev.notify_eligible,
+                notify_after,
             )
             .execute(&mut *self.tx)
             .await?;
@@ -1390,6 +1481,75 @@ impl TenantTx {
             watch.last_resolved_event_seq = seq;
         }
         Ok(())
+    }
+
+    /// Locks the active `device_offline` alert row (`Place::Alert`, `FOR NO KEY UPDATE`) BEFORE evaluating
+    /// `evaluate_site_offline` (`MT-131.3`, `AL-17.2`), refreshing live `delivery_watermark_seq`,
+    /// `notify_due_at`, `state`, `last_event_seq`, and the latest `opened`/`reopened` event metadata strictly
+    /// under `Place::Alert` (serializing against Stage 1 `fanout_alert_deliveries`), and returning the live
+    /// parsed `detail->>'offline_device_count'` for count-divergence detection.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Invalid`], or a database error.
+    pub async fn lock_site_offline_incident(&mut self, record: &mut MonitorStateRecord) -> Result<Option<u64>, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        self.held.require_held(Place::MonitorState, convert::uuid(&record.id)?, Hold::Exclusive)?;
+        let Some(alert_id) = record.alert_id.as_ref() else {
+            return Ok(None);
+        };
+        let alert_uuid = convert::uuid(alert_id)?;
+        self.held.take(Place::Alert, alert_uuid, Hold::Exclusive)?;
+        let row = sqlx::query!(
+            r#"SELECT state,
+                      last_event_seq,
+                      delivery_watermark_seq,
+                      observation_stale,
+                      (extract(epoch FROM notify_due_at) * 1000)::bigint AS "notify_due_ms?",
+                      (extract(epoch FROM observation_stale_at) * 1000)::bigint AS "stale_ms?",
+                      detail->>'offline_device_count' AS "offline_device_count?"
+               FROM app.alerts
+               WHERE tenant_id = $1 AND id = $2
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            alert_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        .ok_or_else(|| Error::new(ErrorKind::Invalid, "missing active site offline incident"))?;
+
+        let open_ev = sqlx::query!(
+            r#"SELECT seq,
+                      notify_eligible,
+                      (extract(epoch FROM notify_after) * 1000)::bigint AS "notify_after_ms?"
+               FROM app.alert_events
+               WHERE tenant_id = $1
+                 AND alert_id = $2
+                 AND event_kind IN ('opened', 'reopened')
+               ORDER BY seq DESC
+               LIMIT 1"#,
+            self.tenant,
+            alert_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+
+        record.alert_state = Some(parse_state(&row.state)?);
+        record.alert_last_event_seq = convert::unsigned(row.last_event_seq)?;
+        record.alert_delivery_watermark_seq = convert::unsigned(row.delivery_watermark_seq)?;
+        record.alert_notify_due_at_ms = opt_ms(row.notify_due_ms)?;
+        record.alert_observation_stale = row.observation_stale;
+        record.alert_observation_stale_at_ms = opt_ms(row.stale_ms)?;
+        if let Some(ev) = open_ev {
+            record.alert_opened_or_reopened_seq = convert::unsigned(ev.seq)?;
+            record.alert_opened_or_reopened_notify_eligible = ev.notify_eligible;
+            record.alert_opened_or_reopened_notify_after_ms = opt_ms(ev.notify_after_ms)?;
+        } else {
+            record.alert_opened_or_reopened_seq = 0;
+            record.alert_opened_or_reopened_notify_eligible = false;
+            record.alert_opened_or_reopened_notify_after_ms = None;
+        }
+        Ok(row.offline_device_count.and_then(|s| s.parse::<u64>().ok()))
     }
 
     /// Operator acknowledgement of one alert (`AL-9`, `MT-95`, `MT-131`).

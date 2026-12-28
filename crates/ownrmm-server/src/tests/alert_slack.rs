@@ -527,6 +527,7 @@ fn p2_6e_s3_al_38_slack_markup_mentions_retries_429_permanent_failure_duplicate_
                     detail_json: hostile_detail_str.clone(),
                     occurred_ms: past_ms,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 past_ms,
             )
@@ -592,6 +593,7 @@ fn p2_6e_s3_al_38_slack_markup_mentions_retries_429_permanent_failure_duplicate_
                     schedule_notify_at_ms: Some(recover_ms),
                     clear_notify: false,
                     delivery_watermark_seq: 1,
+                    opened_or_reopened_seq: 0,
                 },
                 &[AlertEventWrite {
                     id: ev_recover.clone(),
@@ -607,6 +609,7 @@ fn p2_6e_s3_al_38_slack_markup_mentions_retries_429_permanent_failure_duplicate_
                     detail_json: r#"{"total_count":0}"#.to_owned(),
                     occurred_ms: recover_ms,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 recover_ms,
             )

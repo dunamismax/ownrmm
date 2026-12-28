@@ -821,6 +821,7 @@ fn p2_6e_s1_alert_route_crud_all_six_channels_sealed_secrets_ssrf_and_delete_in_
                     detail_json: "{}".to_owned(),
                     occurred_ms: now_ms,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 now_ms,
             )
@@ -1045,6 +1046,7 @@ fn p2_6e_s1_webhook_synthetic_ticketing_receiver_idempotent_retries_multi_tenant
                     detail_json: markup_detail_str.clone(),
                     occurred_ms: past_ms,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 past_ms,
             )
@@ -1111,6 +1113,7 @@ fn p2_6e_s1_webhook_synthetic_ticketing_receiver_idempotent_retries_multi_tenant
                     schedule_notify_at_ms: Some(recover_ms),
                     clear_notify: false,
                     delivery_watermark_seq: 1,
+                    opened_or_reopened_seq: 0,
                 },
                 &[AlertEventWrite {
                     id: ev_a_recover.clone(),
@@ -1126,6 +1129,7 @@ fn p2_6e_s1_webhook_synthetic_ticketing_receiver_idempotent_retries_multi_tenant
                     detail_json: r#"{"free_kib":90000}"#.to_owned(),
                     occurred_ms: recover_ms,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 recover_ms,
             )

@@ -140,6 +140,7 @@ fn al_4_al_6_monitor_lifecycle_dedup_flap_reopen_stale_and_replay_stability() {
                 detail_json: r#"{"volume":"C:","free_pct":9}"#.to_owned(),
                 occurred_ms: t_open,
                 notify_eligible: true,
+                notify_after_ms: None,
             }],
             t_open,
         )
@@ -218,6 +219,7 @@ fn al_4_al_6_monitor_lifecycle_dedup_flap_reopen_stale_and_replay_stability() {
                 detail_json: r#"{"transitions":4}"#.to_owned(),
                 occurred_ms: t_flap,
                 notify_eligible: true,
+                notify_after_ms: None,
             }],
             t_flap,
         )
@@ -300,6 +302,7 @@ fn al_4_al_6_monitor_lifecycle_dedup_flap_reopen_stale_and_replay_stability() {
                 detail_json: r#"{"stale_after_ms":1800000}"#.to_owned(),
                 occurred_ms: t_stale,
                 notify_eligible: false,
+                notify_after_ms: None,
             }],
             t_stale,
         )
@@ -355,6 +358,7 @@ fn al_4_al_6_monitor_lifecycle_dedup_flap_reopen_stale_and_replay_stability() {
                 schedule_notify_at_ms: Some(t_rec),
                 clear_notify: false,
                 delivery_watermark_seq: 0,
+                opened_or_reopened_seq: 0,
             },
             &[AlertEventWrite {
                 id: ev4.clone(),
@@ -370,6 +374,7 @@ fn al_4_al_6_monitor_lifecycle_dedup_flap_reopen_stale_and_replay_stability() {
                 detail_json: r#"{"free_pct":25}"#.to_owned(),
                 occurred_ms: t_rec,
                 notify_eligible: true,
+                notify_after_ms: None,
             }],
             t_rec,
         )
@@ -444,6 +449,7 @@ fn al_4_al_6_monitor_lifecycle_dedup_flap_reopen_stale_and_replay_stability() {
                 detail_json: r#"{"reopen_count":1}"#.to_owned(),
                 occurred_ms: t_reopen,
                 notify_eligible: true,
+                notify_after_ms: None,
             }],
             t_reopen,
         )
@@ -563,6 +569,7 @@ fn al_9_mt_131_concurrent_ack_vs_recovery_race_both_interleavings() {
                     detail_json: r#"{"service":"Spooler"}"#.to_owned(),
                     occurred_ms: T0,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 T0,
             )
@@ -605,6 +612,7 @@ fn al_9_mt_131_concurrent_ack_vs_recovery_race_both_interleavings() {
                     schedule_notify_at_ms: Some(T0 + 2_000),
                     clear_notify: false,
                     delivery_watermark_seq: 0,
+                    opened_or_reopened_seq: 0,
                 },
                 &[AlertEventWrite {
                     id: alert_event_id(&tenant_rec, &alert_a_rec, 2),
@@ -620,6 +628,7 @@ fn al_9_mt_131_concurrent_ack_vs_recovery_race_both_interleavings() {
                     detail_json: r#"{"service":"Spooler","running":true}"#.to_owned(),
                     occurred_ms: T0 + 2_000,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 T0 + 2_000,
             )
@@ -669,6 +678,7 @@ fn al_9_mt_131_concurrent_ack_vs_recovery_race_both_interleavings() {
                     schedule_notify_at_ms: Some(T0 + 3_000),
                     clear_notify: false,
                     delivery_watermark_seq: 0,
+                    opened_or_reopened_seq: 0,
                 },
                 &[AlertEventWrite {
                     id: alert_event_id(&tenant, &alert_b, 2),
@@ -684,6 +694,7 @@ fn al_9_mt_131_concurrent_ack_vs_recovery_race_both_interleavings() {
                     detail_json: r#"{"service":"Spooler","running":true}"#.to_owned(),
                     occurred_ms: T0 + 3_000,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 T0 + 3_000,
             )
@@ -820,6 +831,7 @@ fn al_17_mt_132_site_grouped_device_offline_ten_drop_nine_restore_revoke_and_arc
                 detail_json: r#"{"offline_count":10}"#.to_owned(),
                 occurred_ms: t_now,
                 notify_eligible: true,
+                notify_after_ms: None,
             }],
             t_now,
         )
@@ -909,6 +921,7 @@ fn al_17_mt_132_site_grouped_device_offline_ten_drop_nine_restore_revoke_and_arc
                 detail_json: r#"{"recovered":9,"remaining":1}"#.to_owned(),
                 occurred_ms: fresh_u64,
                 notify_eligible: false,
+                notify_after_ms: None,
             }],
             fresh_u64,
         )
@@ -1052,6 +1065,7 @@ fn mt_133_mt_134_sa_list_alerts_scope_audit_pagination_and_defender_findings() {
                 detail_json: r#"{"paths":["C:\\Temp\\bad"]}"#.to_owned(),
                 occurred_ms: T0 + 10_000,
                 notify_eligible: true,
+                notify_after_ms: None,
             }],
             T0 + 10_000,
         )
@@ -1089,6 +1103,7 @@ fn mt_133_mt_134_sa_list_alerts_scope_audit_pagination_and_defender_findings() {
                 detail_json: r#"{"owners":["gpo"]}"#.to_owned(),
                 occurred_ms: T0 + 20_000,
                 notify_eligible: true,
+                notify_after_ms: None,
             }],
             T0 + 20_000,
         )
@@ -1123,6 +1138,7 @@ fn mt_133_mt_134_sa_list_alerts_scope_audit_pagination_and_defender_findings() {
                 detail_json: r#"{"owners":["gpo","intune"]}"#.to_owned(),
                 occurred_ms: T0 + 30_000,
                 notify_eligible: true,
+                notify_after_ms: None,
             }],
             T0 + 30_000,
         )
@@ -1383,6 +1399,7 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_update_active_renumbers_and_pres
                         detail_json: r#"{"mount":"C:"}"#.to_owned(),
                         occurred_ms: T0,
                         notify_eligible: true,
+                        notify_after_ms: None,
                     }],
                     T0,
                 )
@@ -1453,6 +1470,7 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_update_active_renumbers_and_pres
                         detail_json: r#"{"stale_after_ms":300000}"#.to_owned(),
                         occurred_ms: T0 + 2_000,
                         notify_eligible: false,
+                        notify_after_ms: None,
                     }],
                     T0 + 2_000,
                 )
@@ -1544,6 +1562,7 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_update_active_renumbers_and_pres
                             detail_json: r#"{}"#.to_owned(),
                             occurred_ms: T0 + 4_000,
                             notify_eligible: false,
+                            notify_after_ms: None,
                         },
                         AlertEventWrite {
                             id: alert_event_id(&tenant_b, &alert_b_c, 3),
@@ -1559,6 +1578,7 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_update_active_renumbers_and_pres
                             detail_json: r#"{}"#.to_owned(),
                             occurred_ms: T0 + 4_000,
                             notify_eligible: true,
+                            notify_after_ms: None,
                         },
                     ],
                     T0 + 4_000,
@@ -1664,6 +1684,7 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_update_active_renumbers_and_pres
                     schedule_notify_at_ms: Some(T0 + 7_000),
                     clear_notify: false,
                     delivery_watermark_seq: 0,
+                    opened_or_reopened_seq: 0,
                 },
                 &[AlertEventWrite {
                     id: alert_event_id(&tenant, &alert_c, 2),
@@ -1679,6 +1700,7 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_update_active_renumbers_and_pres
                     detail_json: r#"{}"#.to_owned(),
                     occurred_ms: T0 + 7_000,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 T0 + 7_000,
             )
@@ -1693,6 +1715,7 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_update_active_renumbers_and_pres
                     schedule_notify_at_ms: Some(T0 + 8_000),
                     clear_notify: false,
                     delivery_watermark_seq: 0,
+                    opened_or_reopened_seq: 0,
                 },
                 &[AlertEventWrite {
                     id: alert_event_id(&tenant, &alert_c, 4),
@@ -1708,6 +1731,7 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_update_active_renumbers_and_pres
                     detail_json: r#"{}"#.to_owned(),
                     occurred_ms: T0 + 8_000,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 T0 + 8_000,
             )
@@ -1717,6 +1741,229 @@ fn al_1_al_4_al_8_al_9_mt_131_concurrent_ack_vs_update_active_renumbers_and_pres
         res_tx.commit().await.expect("commit res c");
 
         db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_131_4_mt_132_2_h05_02_h05_05_placement_and_revoke_clear_multi_site_leases_and_claim_count_divergence() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = crate::Db::connect(&database.web_url(), 2).await.expect("connect web");
+        let tenant = id(&fixture_id(1, 1));
+        let site1 = new_id(0xe0);
+        let site2 = new_id(0xe1);
+        let site3 = new_id(0xe2);
+        let dev_a = new_id(0xe9);
+        let dev_b = new_id(0xe3);
+        let dev_c = new_id(0xe4);
+        let alert1 = new_id(0xe5);
+
+        let now_ms: i64 = sqlx::query_scalar("SELECT (extract(epoch FROM now()) * 1000)::bigint")
+            .fetch_one(&mut admin)
+            .await
+            .expect("now_ms");
+        let t_now = u64::try_from(now_ms).expect("now");
+        let stale_seen = t_now - 300_000;
+
+        // Seed fresh Site 1, Site 2, Site 3, Device A & B (in Site 1), Device C (in Site 3).
+        sqlx::query(
+            "INSERT INTO app.sites (id, tenant_id, name, created_at)
+             VALUES ($1::uuid, $4::uuid, 'Site One H05', now()),
+                    ($2::uuid, $4::uuid, 'Site Two H05', now()),
+                    ($3::uuid, $4::uuid, 'Site Three H05', now())",
+        )
+        .bind(site1.as_str())
+        .bind(site2.as_str())
+        .bind(site3.as_str())
+        .bind(tenant.as_str())
+        .execute(&mut admin)
+        .await
+        .expect("seed sites");
+        sqlx::query(
+            "INSERT INTO app.devices (id, tenant_id, site_id, enrolled_at, last_seen_at, connected, hostname, os_family, arch, agent_version)
+             VALUES
+                 ($1::uuid, $4::uuid, $5::uuid, now() - interval '1 hour', now() - interval '300 seconds', false, 'ws-a', 'windows', 'x86_64', '0.1.0'),
+                 ($2::uuid, $4::uuid, $5::uuid, now() - interval '1 hour', now() - interval '300 seconds', false, 'ws-b', 'windows', 'x86_64', '0.1.0'),
+                 ($3::uuid, $4::uuid, $6::uuid, now() - interval '1 hour', now() - interval '300 seconds', false, 'ws-c', 'windows', 'x86_64', '0.1.0')",
+        )
+        .bind(dev_a.as_str())
+        .bind(dev_b.as_str())
+        .bind(dev_c.as_str())
+        .bind(tenant.as_str())
+        .bind(site1.as_str())
+        .bind(site3.as_str())
+        .execute(&mut admin)
+        .await
+        .expect("seed devices");
+
+        // Open a 2-device alert on Site 1 with active members A and B, and set active leases on ALL 3 sites.
+        {
+            let scope = scope_for(&tenant);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Open {
+                    alert_id: alert1.clone(),
+                    device_id: None,
+                    site_id: Some(site1.clone()),
+                    kind: "device_offline".to_owned(),
+                    dedup_key: format!("device_offline:site:{site1}"),
+                    severity: AlertSeverity::High,
+                    title: "2 devices lost connectivity at site".to_owned(),
+                    detail_json: r#"{"offline_device_count":2}"#.to_owned(),
+                    flapping: false,
+                    flapping_since_ms: None,
+                    notify_due_at_ms: Some(t_now + 60_000),
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant, &alert1, 1),
+                    alert_id: alert1.clone(),
+                    seq: 1,
+                    event_kind: AlertEventKind::Opened,
+                    state_after: AlertState::Open,
+                    severity: AlertSeverity::High,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{"offline_device_count":2}"#.to_owned(),
+                    occurred_ms: t_now,
+                    notify_eligible: true,
+                    notify_after_ms: Some(t_now + 60_000),
+                }],
+                t_now,
+            )
+            .await
+            .expect("open alert1");
+            tx.upsert_site_offline_members(
+                &alert1,
+                &site1,
+                &[
+                    SiteOfflineMemberUpsert {
+                        row_id: new_id(0xe6),
+                        device_id: dev_a.clone(),
+                        last_seen_ms: stale_seen,
+                    },
+                    SiteOfflineMemberUpsert {
+                        row_id: new_id(0xe7),
+                        device_id: dev_b.clone(),
+                        last_seen_ms: stale_seen,
+                    },
+                ],
+                t_now,
+            )
+            .await
+            .expect("upsert members");
+            tx.commit().await.expect("commit");
+        }
+        sqlx::query(
+            "UPDATE app.sites SET site_offline_lease_until = now() + interval '5 minutes' WHERE tenant_id = $1::uuid",
+        )
+        .bind(tenant.as_str())
+        .execute(&mut admin)
+        .await
+        .expect("lease all sites");
+
+        // 1. H05-05: Move B from Site 1 to Site 2 + synchronous `close_device_site_offline_membership` BEFORE any sweep!
+        {
+            let scope = scope_for(&tenant);
+            let mut tx = scope.begin(&db).await.expect("begin move");
+            assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant"), Some(false));
+            let _ = tx.lock_device_for_placement(&dev_b).await.expect("lock dev_b").expect("exists");
+            tx.update_device_placement(&dev_b, &site2, ownrmm_proto::api::DeviceRing::Standard, &[])
+                .await
+                .expect("update placement");
+            let closed = tx.close_device_site_offline_membership(&dev_b, t_now).await.expect("close membership");
+            assert_eq!(closed, 1);
+            tx.commit().await.expect("commit move");
+        }
+
+        // BEFORE any sweep runs: B's `site_offline_members` row is already closed (`recovered_at IS NOT NULL`),
+        // BOTH Site 1 and Site 2 have `site_offline_lease_until IS NULL` (Site 3 still leased), and
+        // `due_offline_sites` immediately claims BOTH Site 1 (Condition 3b count divergence: "2" <> "1") and Site 2 (Condition 1)!
+        let b_active: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM app.site_offline_members WHERE device_id = $1::uuid AND recovered_at IS NULL",
+        )
+        .bind(dev_b.as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("b_active");
+        assert_eq!(b_active, 0, "B's membership must already be closed before sweep");
+
+        let leases: (bool, bool, bool) = sqlx::query_as(
+            "SELECT
+                 (SELECT site_offline_lease_until IS NULL FROM app.sites WHERE id = $1::uuid),
+                 (SELECT site_offline_lease_until IS NULL FROM app.sites WHERE id = $2::uuid),
+                 (SELECT site_offline_lease_until IS NOT NULL FROM app.sites WHERE id = $3::uuid)",
+        )
+        .bind(site1.as_str())
+        .bind(site2.as_str())
+        .bind(site3.as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("leases");
+        assert_eq!(leases, (true, true, true), "both old Site 1 and new Site 2 leases must be cleared synchronously");
+
+        let claimed = due_offline_sites(&db, 20).await.expect("due_offline_sites");
+        assert!(
+            claimed.iter().any(|c| c.tenant == tenant && c.id == site1),
+            "Site 1 must be claimed via Condition 3(b) count divergence: {claimed:?}"
+        );
+        assert!(
+            claimed.iter().any(|c| c.tenant == tenant && c.id == site2),
+            "Site 2 must be claimed via Condition 1 for moved offline device B: {claimed:?}"
+        );
+
+        // 2. `revoke_device` multi-site lease parity (`MT-131.4`): give dev_c (in Site 3) a stale active member
+        // row in Site 1, lease BOTH Site 1 and Site 3, and verify `revoke_device(&dev_c)` clears BOTH leases!
+        sqlx::query(
+            "INSERT INTO app.site_offline_members (id, tenant_id, alert_id, site_id, device_id, offline_since, last_seen_at, drop_count)
+             VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5::uuid, now() - interval '1 minute', now() - interval '5 minutes', 1)",
+        )
+        .bind(new_id(0xe8).as_str())
+        .bind(tenant.as_str())
+        .bind(alert1.as_str())
+        .bind(site1.as_str())
+        .bind(dev_c.as_str())
+        .execute(&mut admin)
+        .await
+        .expect("seed stale member for dev_c in site1");
+        sqlx::query(
+            "UPDATE app.sites SET site_offline_lease_until = now() + interval '5 minutes' WHERE tenant_id = $1::uuid",
+        )
+        .bind(tenant.as_str())
+        .execute(&mut admin)
+        .await
+        .expect("re-lease sites");
+
+        {
+            let scope = scope_for(&tenant);
+            let mut tx = scope.begin(&db).await.expect("begin revoke");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let _ = tx.revoke_device(&dev_c, t_now + 1_000).await.expect("revoke dev_c");
+            tx.commit().await.expect("commit revoke");
+        }
+        let rev_leases: (bool, bool, bool) = sqlx::query_as(
+            "SELECT
+                 (SELECT site_offline_lease_until IS NULL FROM app.sites WHERE id = $1::uuid),
+                 (SELECT site_offline_lease_until IS NOT NULL FROM app.sites WHERE id = $2::uuid),
+                 (SELECT site_offline_lease_until IS NULL FROM app.sites WHERE id = $3::uuid)",
+        )
+        .bind(site1.as_str())
+        .bind(site2.as_str())
+        .bind(site3.as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("rev_leases");
+        assert_eq!(
+            rev_leases,
+            (true, true, true),
+            "revoke_device must clear leases on both d.site_id (Site 3) and active member site (Site 1)"
+        );
+
+        db.close().await;
+        drop(admin);
         database.destroy().await;
     });
 }

@@ -1532,6 +1532,7 @@ fn alert_event(tenant: &Id, alert: &Id, seq: u64, kind: AlertEventKind, now_ms: 
         detail_json: "{}".to_owned(),
         occurred_ms: now_ms,
         notify_eligible: true,
+        notify_after_ms: None,
     }
 }
 
@@ -2078,6 +2079,7 @@ fn mt_131_daily_services_refreshes_the_incident_after_an_acknowledgement() {
                 schedule_notify_at_ms: Some(now),
                 clear_notify: false,
                 delivery_watermark_seq: record.alert_delivery_watermark_seq,
+                opened_or_reopened_seq: 0,
             },
             &[event],
             now,

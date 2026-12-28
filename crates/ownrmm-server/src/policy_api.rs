@@ -1625,6 +1625,13 @@ async fn try_update_device_placement(
     let (compiled_devices, changed_ids, last_saved) =
         persist_delivery_compiles(&mut change.tx, std::mem::take(&mut eval.delivery_compiles), &global, now_ms, state)
             .await?;
+    let site_changed = placement.site_id != req.site_id;
+    if site_changed {
+        // Place 13 (`MT-131.4`): close any active `site_offline_members` row strictly after `Place::Alert`
+        // (`persist_delivery_compiles`) and before audit/commit so moving an offline device never collides on
+        // `site_offline_members_one_active_per_device` (`23505`) or leaves a stale membership open.
+        change.tx.close_device_site_offline_membership(&device_id, now_ms).await.map_err(failed)?;
+    }
     let hash_changed = !changed_ids.is_empty();
     // A device that a limit leaves with the policy it has still has one (`MT-186`, item 8).
     let kept = match last_saved {
@@ -1657,7 +1664,6 @@ async fn try_update_device_placement(
     ordered_tags.sort_by_key(|t| t.priority);
     let (compiled_version, compiled_sha256) = last_saved.map_or(kept, |(v, h)| (Some(v), Some(h)));
 
-    let site_changed = placement.site_id != req.site_id;
     let channels = state.channels.clone();
     let site_offline = state.site_offline.clone();
     change

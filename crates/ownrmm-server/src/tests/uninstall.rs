@@ -1376,7 +1376,8 @@ fn pr_185_al_17_al_42_missing_receipt_and_sudden_power_loss_stay_offline_not_age
         // Re-run `SiteOfflineSweeper` after `dev_removed` confirmed uninstall.
         trigger_site_offline_sweep(world).await;
 
-        // Only `dev_silent` remains an active member of `device_offline`; `dev_removed` is excluded (`AL-17.1`, `AL-42.4`).
+        // Only `dev_silent` remains an active member of `device_offline`; `dev_removed` is excluded (`AL-17.1`, `AL-42.4`),
+        // and the open site incident downgrades from 2-device High to 1-device Warning with `site_group_updated` (`AL-17.2`, `MT-132.2`).
         let members_after: SiteOfflineMembersPage = {
             let r = world
                 .call(
@@ -1391,6 +1392,21 @@ fn pr_185_al_17_al_42_missing_receipt_and_sudden_power_loss_stay_offline_not_age
         };
         assert_eq!(members_after.members.len(), 1);
         assert_eq!(members_after.members[0].device_id, dev_silent);
+
+        let offline_detail: ownrmm_proto::api::AlertDetailResponse = {
+            let r = world
+                .call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{offline_alert_id}"), Some(&cookie), None)
+                .await;
+            assert_eq!(r.status, 200);
+            serde_json::from_slice(&r.body).expect("AlertDetailResponse")
+        };
+        assert_eq!(offline_detail.alert.state, ownrmm_proto::alert::AlertState::Open);
+        assert_eq!(offline_detail.alert.severity, ownrmm_proto::alert::AlertSeverity::Warning);
+        assert_eq!(offline_detail.alert.title, "1 device lost connectivity at site");
+        assert_eq!(offline_detail.detail["offline_device_count"], 1);
+        assert_eq!(offline_detail.detail["sample_device_ids"], serde_json::json!([dev_silent.as_str()]));
+        assert_eq!(offline_detail.events[0].event_kind, ownrmm_proto::alert::AlertEventKind::SiteGroupUpdated);
+        assert!(!offline_detail.events[0].notify_eligible);
 
         let removed_alerts: AlertListResponse = {
             let r = world

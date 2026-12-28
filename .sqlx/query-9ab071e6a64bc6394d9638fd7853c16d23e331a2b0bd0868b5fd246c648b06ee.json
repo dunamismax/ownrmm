@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, min_severity\n               FROM app.alert_routes\n               WHERE tenant_id = $1 AND enabled = true\n               ORDER BY id ASC\n               FOR NO KEY UPDATE",
+  "query": "SELECT id, min_severity\n                   FROM app.alert_routes\n                   WHERE tenant_id = $1 AND enabled = true\n                   ORDER BY id ASC\n                   FOR NO KEY UPDATE",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       false
     ]
   },
-  "hash": "16917177289b7007a4650648ceb2c4b5812b9429c32631015883615bf38925b5"
+  "hash": "9ab071e6a64bc6394d9638fd7853c16d23e331a2b0bd0868b5fd246c648b06ee"
 }

@@ -330,6 +330,9 @@ pub(crate) fn snapshot_from_record(record: &MonitorStateRecord) -> MonitorSnapsh
         last_event_seq: record.alert_last_event_seq,
         delivery_watermark_seq: record.alert_delivery_watermark_seq,
         notify_due_at_ms: record.alert_notify_due_at_ms,
+        opened_or_reopened_seq: record.alert_opened_or_reopened_seq,
+        opened_or_reopened_notify_eligible: record.alert_opened_or_reopened_notify_eligible,
+        opened_or_reopened_notify_after_ms: record.alert_opened_or_reopened_notify_after_ms,
         last_resolved_alert_id: record.last_resolved_alert_id.clone(),
         last_resolved_at_ms: record.last_resolved_at_ms,
         last_resolved_reason: record.last_resolved_reason,
@@ -418,15 +421,21 @@ pub(crate) fn transition_from_mutation(
             observation_stale_at_ms: *observation_stale_at_ms,
             schedule_notify_at_ms: *schedule_notify_at_ms,
         },
-        AlertMutation::Resolve { alert_id, reason, schedule_notify_at_ms, clear_notify, delivery_watermark_seq } => {
-            AlertTransitionWrite::Resolve {
-                alert_id: alert_id.clone(),
-                reason: *reason,
-                schedule_notify_at_ms: *schedule_notify_at_ms,
-                clear_notify: *clear_notify,
-                delivery_watermark_seq: *delivery_watermark_seq,
-            }
-        }
+        AlertMutation::Resolve {
+            alert_id,
+            reason,
+            schedule_notify_at_ms,
+            clear_notify,
+            delivery_watermark_seq,
+            opened_or_reopened_seq,
+        } => AlertTransitionWrite::Resolve {
+            alert_id: alert_id.clone(),
+            reason: *reason,
+            schedule_notify_at_ms: *schedule_notify_at_ms,
+            clear_notify: *clear_notify,
+            delivery_watermark_seq: *delivery_watermark_seq,
+            opened_or_reopened_seq: *opened_or_reopened_seq,
+        },
     };
     Ok(Some(converted))
 }
@@ -457,6 +466,7 @@ pub(crate) fn event_writes_from_planned(
             detail_json: canonical_object_json(&ev.detail)?,
             occurred_ms: ev.occurred_ms,
             notify_eligible: ev.notify_eligible,
+            notify_after_ms: ev.notify_after_ms,
         });
     }
     Ok(out)
@@ -3730,13 +3740,32 @@ async fn reconcile_one_offline_site_once(
 
     let dedup_key = format!("device_offline:site:{}", claimed.id);
     // Place 13 (MonitorState, Hold::Exclusive, FOR NO KEY UPDATE).
-    let existing_record = match tx.lock_monitor_state_by_key(&dedup_key).await {
+    let mut existing_record = match tx.lock_monitor_state_by_key(&dedup_key).await {
         Ok(row) => row,
         Err(error) => {
             let _ = tx.rollback().await;
             state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
             return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
         }
+    };
+
+    // Place 13 (`MT-131.3`, `AL-17.2`): whenever an active site incident exists, lock its `app.alerts` row
+    // (`FOR NO KEY UPDATE`) BEFORE calling `evaluate_site_offline` so live `delivery_watermark_seq`,
+    // `notify_due_at`, `detail->>'offline_device_count'`, and the latest `opened`/`reopened` event metadata
+    // are read atomically against Stage 1 `fanout_alert_deliveries`.
+    let persisted_offline_count = if let Some(record) = existing_record.as_mut()
+        && record.alert_id.is_some()
+    {
+        match tx.lock_site_offline_incident(record).await {
+            Ok(count) => count,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                state.log.warn("site_offline_sweep_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+                return SiteOfflineAttempt::Done(SiteOfflineStep::Error);
+            }
+        }
+    } else {
+        None
     };
 
     let snapshot = existing_record.as_ref().map_or_else(MonitorSnapshot::new, snapshot_from_record);
@@ -3755,6 +3784,7 @@ async fn reconcile_one_offline_site_once(
         &device_inputs,
         &active_members,
         first_offline_at_ms,
+        persisted_offline_count,
         now_ms,
     ) {
         Ok(res) => res,

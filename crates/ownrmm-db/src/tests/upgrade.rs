@@ -29,14 +29,14 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41
+                29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42
             ],
             "update test if a new migration is added"
         );
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=40) stepping forward to 41.
-        for start_version in 0..=40i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=41) stepping forward to 42.
+        for start_version in 0..=41i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();
@@ -168,6 +168,18 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                 .await
                 .expect("seed partitioned job_output");
             }
+            if start_version == 41 {
+                // MT-130.3, MT-132.2: seed a pre-0042 alert_events row omitting notify_after so migration 0042
+                // proves additive NULL compatibility on existing append-only alert_events rows.
+                sqlx::query(
+                    "INSERT INTO app.alert_events
+                         (id, tenant_id, alert_id, seq, event_kind, state_after, severity, actor_kind, occurred_at)
+                     SELECT id, tenant_id, id, 1, 'opened', 'open', 'warning', 'system', now() FROM app.alerts",
+                )
+                .execute(&mut admin)
+                .await
+                .expect("seed pre-0042 alert_events row");
+            }
             if start_version == 39 {
                 // MT-113, MT-127.3, Q-264: seed a pre-0040 device_policy_reports row and verify migration 0040
                 // backfills `collected_offline = false` without fabricating offline flags.
@@ -261,7 +273,7 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             // Before upgrading, candidate readiness MUST fail cleanly.
             let db = crate::Db::connect(&web_url, 1).await.expect("connect web");
             let before = db.check_candidate_readiness(&keys).await;
-            let pre_err = before.expect_err("candidate readiness must fail on a schema older than 41");
+            let pre_err = before.expect_err("candidate readiness must fail on a schema older than 42");
             assert_eq!(pre_err.kind(), ErrorKind::Invalid, "start_version={start_version}: {pre_err}");
 
             // Migrate forward to current (10), then run again (idempotent no-op).
@@ -322,6 +334,21 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                     .await
                     .expect("count job_output");
                 assert_eq!(out_count, 1, "start_version={start_version}");
+            }
+            if start_version == 41 {
+                let notify_after_null: bool = sqlx::query_scalar(
+                    "SELECT notify_after IS NULL
+                     FROM app.alert_events
+                     WHERE tenant_id = $1::uuid AND seq = 1",
+                )
+                .bind(tenant_id.as_str())
+                .fetch_one(&mut verify_conn)
+                .await
+                .expect("verify nullable 0042 alert_events.notify_after");
+                assert!(
+                    notify_after_null,
+                    "migration 0042 must add nullable alert_events.notify_after defaulting to NULL"
+                );
             }
             if start_version == 40 {
                 let nulls: (bool, bool) = sqlx::query_as(

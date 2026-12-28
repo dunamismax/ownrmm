@@ -971,15 +971,34 @@ impl TenantTx {
         .execute(&mut *self.tx)
         .await?;
 
-        // Place 13 (MT-131.4): clear site offline lease -> reset device monitor states -> resolve open device
-        // alerts with resolved_reason = 'device_revoked' -> close active site_offline_members for this device.
-        self.held.take(Place::Site, locked.site_id, Hold::Exclusive)?;
+        // Place 13 (`MT-131.4`, `AL-17.2`): clear site offline lease on `{d.site_id} ∪ active member sites`
+        // in ascending UUID order -> reset device monitor states -> resolve open device alerts with
+        // `resolved_reason = 'device_revoked'` -> close active `site_offline_members` for this device.
+        self.held.take_batch(Place::Site, Hold::Exclusive)?;
         sqlx::query!(
-            "UPDATE app.sites
+            "WITH targets AS MATERIALIZED (
+                 SELECT s.id
+                 FROM app.sites AS s
+                 WHERE s.tenant_id = $1
+                   AND (
+                       s.id = $2
+                       OR EXISTS (
+                           SELECT 1
+                           FROM app.site_offline_members AS m
+                           WHERE m.tenant_id = $1 AND m.device_id = $3
+                             AND m.site_id = s.id AND m.recovered_at IS NULL
+                       )
+                   )
+                 ORDER BY s.id ASC
+                 FOR NO KEY UPDATE OF s
+             )
+             UPDATE app.sites AS s
              SET site_offline_lease_until = NULL
-             WHERE tenant_id = $1 AND id = $2",
+             FROM targets
+             WHERE s.tenant_id = $1 AND s.id = targets.id",
             self.tenant,
             locked.site_id,
+            device_uuid,
         )
         .execute(&mut *self.tx)
         .await?;

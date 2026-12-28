@@ -424,6 +424,7 @@ async fn seed_route_and_due_alert(
             detail_json: r#"{"count":1,"path":"C:\\temp\\evil"}"#.to_owned(),
             occurred_ms: past_ms,
             notify_eligible: true,
+            notify_after_ms: None,
         }],
         past_ms,
     )
@@ -1630,6 +1631,7 @@ fn tm_38_tm_56_al_29_bounded_retries_rate_limits_queue_cap_permanent_visibility_
                     detail_json: r#"{}"#.to_owned(),
                     occurred_ms: past_ms,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 past_ms,
             )
@@ -1750,6 +1752,7 @@ fn tm_38_tm_56_al_29_bounded_retries_rate_limits_queue_cap_permanent_visibility_
                     detail_json: r#"{}"#.to_owned(),
                     occurred_ms: past_ms,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 past_ms,
             )

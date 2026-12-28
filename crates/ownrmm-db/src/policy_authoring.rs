@@ -5,7 +5,7 @@
 //! inside [`TenantTx`] (or platform-scoped inside [`PlatformTx`]), and enforce `MT-95` / `MT-119` lock order
 //! through [`crate::authority::Held`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::encoding::Id;
@@ -1427,16 +1427,33 @@ impl TenantTx {
         if let Some(old_site) = old_site_id
             && old_site != site_uuid
         {
-            self.held.take(Place::Site, old_site, Hold::Exclusive)?;
-            sqlx::query!(
-                "UPDATE app.sites
-                 SET site_offline_lease_until = NULL
-                 WHERE tenant_id = $1 AND id = $2",
+            // Place 13 (`MT-131.4`): lock `{old_site, new_site} ∪ active member sites` in ascending UUID
+            // order to clear `site_offline_lease_until = NULL` on every affected site.
+            let member_sites = sqlx::query_scalar!(
+                "SELECT DISTINCT site_id
+                 FROM app.site_offline_members
+                 WHERE tenant_id = $1 AND device_id = $2 AND recovered_at IS NULL",
                 self.tenant,
-                old_site,
+                device_uuid,
             )
-            .execute(&mut *self.tx)
+            .fetch_all(&mut *self.tx)
             .await?;
+            let mut sites = BTreeSet::new();
+            sites.insert(old_site);
+            sites.insert(site_uuid);
+            sites.extend(member_sites);
+            for sid in sites {
+                self.held.take(Place::Site, sid, Hold::Exclusive)?;
+                sqlx::query!(
+                    "UPDATE app.sites
+                     SET site_offline_lease_until = NULL
+                     WHERE tenant_id = $1 AND id = $2",
+                    self.tenant,
+                    sid,
+                )
+                .execute(&mut *self.tx)
+                .await?;
+            }
         }
 
         self.held.take(Place::DeviceTag, device_uuid, Hold::Exclusive)?;

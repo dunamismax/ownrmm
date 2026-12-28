@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (extract(epoch FROM coalesce(e.notify_after, e.occurred_at)) * 1000)::bigint AS \"due_ms!\"\n                           FROM app.alert_events AS e\n                           WHERE e.tenant_id = $1\n                             AND e.alert_id = $2\n                             AND e.seq > $3\n                             AND e.seq < $4\n                             AND e.notify_eligible = true\n                             AND NOT (\n                                 $5 = 'device_offline'\n                                 AND e.event_kind IN ('opened', 'reopened')\n                                 AND (\n                                     SELECT (b.event_kind = 'recovered' AND b.suppressed AND NOT b.notify_eligible)\n                                     FROM app.alert_events AS b\n                                     WHERE b.tenant_id = e.tenant_id\n                                       AND b.alert_id = e.alert_id\n                                       AND b.seq > e.seq\n                                       AND b.event_kind IN ('opened', 'reopened', 'recovered', 'resolved')\n                                     ORDER BY b.seq ASC\n                                     LIMIT 1\n                                 ) IS TRUE\n                             )\n                           ORDER BY e.seq ASC\n                           LIMIT 1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "due_ms!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c3ef29a203caf35d76cd806a64dfb1378b9a777a6b0d52f90595def9fbff67eb"
+}

@@ -1290,7 +1290,7 @@ impl TenantTx {
         // Place 13: Alert (FOR NO KEY UPDATE).
         self.held.take(Place::Alert, alert_uuid, Hold::Exclusive)?;
         let alert = sqlx::query!(
-            r#"SELECT a.kind, a.severity, a.delivery_watermark_seq,
+            r#"SELECT a.kind, a.severity, a.delivery_watermark_seq, a.last_event_seq,
                       (extract(epoch FROM a.notify_due_at) * 1000)::bigint AS "notify_due_at_ms?"
                FROM app.alerts AS a
                WHERE a.tenant_id = $1 AND a.id = $2
@@ -1333,124 +1333,149 @@ impl TenantTx {
             return Ok(AlertFanoutOutcome { deferred_clock_skew: true, ..AlertFanoutOutcome::default() });
         }
 
-        // Load up to 65 eligible events so we know whether > 64 remain (`AL-29.2`).
-        let mut events = sqlx::query!(
-            r#"SELECT id, seq, event_kind, severity, suppressed
-               FROM app.alert_events
-               WHERE tenant_id = $1
-                 AND alert_id = $2
-                 AND seq > $3
-                 AND notify_eligible = true
-               ORDER BY seq ASC
-               LIMIT $4"#,
+        // Load up to 65 undrained non-coalesced eligible events WITHOUT filtering on `notify_after <= now_ms`
+        // in SQL so strict `seq`-prefix ordering is preserved (`AL-29.2`).
+        let events = sqlx::query!(
+            r#"SELECT e.id,
+                      e.seq,
+                      e.event_kind,
+                      e.severity,
+                      e.suppressed,
+                      (extract(epoch FROM e.notify_after) * 1000)::bigint AS "notify_after_ms?"
+               FROM app.alert_events AS e
+               WHERE e.tenant_id = $1
+                 AND e.alert_id = $2
+                 AND e.seq > $3
+                 AND e.notify_eligible = true
+                 AND NOT (
+                     $4 = 'device_offline'
+                     AND e.event_kind IN ('opened', 'reopened')
+                     AND (
+                         SELECT (b.event_kind = 'recovered' AND b.suppressed AND NOT b.notify_eligible)
+                         FROM app.alert_events AS b
+                         WHERE b.tenant_id = e.tenant_id
+                           AND b.alert_id = e.alert_id
+                           AND b.seq > e.seq
+                           AND b.event_kind IN ('opened', 'reopened', 'recovered', 'resolved')
+                         ORDER BY b.seq ASC
+                         LIMIT 1
+                     ) IS TRUE
+                 )
+               ORDER BY e.seq ASC
+               LIMIT $5"#,
             self.tenant,
             alert_uuid,
             alert.delivery_watermark_seq,
+            alert.kind,
             DELIVERY_FANOUT_EVENTS_PER_PASS + 1,
         )
         .fetch_all(&mut *self.tx)
         .await?;
 
-        let has_more_events = i64::try_from(events.len()).unwrap_or(i64::MAX) > DELIVERY_FANOUT_EVENTS_PER_PASS;
-        if has_more_events {
-            events.truncate(usize::try_from(DELIVERY_FANOUT_EVENTS_PER_PASS).unwrap_or(64));
+        let cap_usize = usize::try_from(DELIVERY_FANOUT_EVENTS_PER_PASS).unwrap_or(64);
+        let mut next_held: Option<(i64, u64)> = None;
+        let mut split_idx = events.len();
+        for (idx, ev) in events.iter().enumerate() {
+            if let Some(after_ms) = opt_ms(ev.notify_after_ms)?
+                && after_ms > now_ms
+            {
+                next_held = Some((ev.seq, after_ms));
+                split_idx = idx;
+                break;
+            }
         }
 
-        if events.is_empty() {
-            sqlx::query!(
-                "UPDATE app.alerts
-                 SET notify_due_at = NULL, lease_until = NULL
-                 WHERE tenant_id = $1 AND id = $2",
-                self.tenant,
-                alert_uuid,
-            )
-            .execute(&mut *self.tx)
-            .await?;
-            return Ok(AlertFanoutOutcome::default());
-        }
-
-        let max_seq = events.last().map_or(alert.delivery_watermark_seq, |row| row.seq);
-
-        // Lock enabled alert routes in ascending id order BEFORE Place::AlertDelivery (`MT-136.3`).
-        let routes = sqlx::query!(
-            r#"SELECT id, min_severity
-               FROM app.alert_routes
-               WHERE tenant_id = $1 AND enabled = true
-               ORDER BY id ASC
-               FOR NO KEY UPDATE"#,
-            self.tenant,
-        )
-        .fetch_all(&mut *self.tx)
-        .await?;
-
-        let mut parsed_routes = Vec::with_capacity(routes.len());
-        for route in routes {
-            self.held.take(Place::AlertRoute, route.id, Hold::Exclusive)?;
-            parsed_routes.push((route.id, convert::id(route.id), parse_severity(&route.min_severity)?));
-        }
+        let has_more_events = next_held.is_none() && events.len() > cap_usize;
+        let due_events = if has_more_events { &events[..cap_usize] } else { &events[..split_idx] };
 
         let mut outcome = AlertFanoutOutcome { has_more_events, ..AlertFanoutOutcome::default() };
 
-        if !parsed_routes.is_empty() {
-            let mut active_count = self.active_delivery_count().await?;
-            // AL-17.2: find all proven receipts for this batch in one bounded lookup.
-            let mut receipts = BTreeMap::new();
-            if alert.kind == "device_offline" {
-                let recoveries: Vec<_> =
-                    events.iter().filter(|e| e.event_kind == "recovered" && !e.suppressed).map(|e| e.id).collect();
-                if !recoveries.is_empty() {
-                    receipts = self.group_opening_receipts(alert_uuid, &recoveries).await?;
-                }
+        if !due_events.is_empty() {
+            // Lock enabled alert routes in ascending id order BEFORE Place::AlertDelivery (`MT-136.3`).
+            let routes = sqlx::query!(
+                r#"SELECT id, min_severity
+                   FROM app.alert_routes
+                   WHERE tenant_id = $1 AND enabled = true
+                   ORDER BY id ASC
+                   FOR NO KEY UPDATE"#,
+                self.tenant,
+            )
+            .fetch_all(&mut *self.tx)
+            .await?;
+
+            let mut parsed_routes = Vec::with_capacity(routes.len());
+            for route in routes {
+                self.held.take(Place::AlertRoute, route.id, Hold::Exclusive)?;
+                parsed_routes.push((route.id, convert::id(route.id), parse_severity(&route.min_severity)?));
             }
 
-            let mut planned = Vec::new();
-            for event in &events {
-                let event_id = convert::id(event.id);
-                // AL-17.2, AL-30.2: the group may have changed during the 60-second hold.
-                let severity = if alert.kind == "device_offline"
-                    && matches!(parse_event_kind(&event.event_kind)?, AlertEventKind::Opened | AlertEventKind::Reopened)
-                {
-                    parse_severity(&alert.severity)?
-                } else {
-                    parse_severity(&event.severity)?
-                };
-                for (route_uuid, route_id, min_sev) in &parsed_routes {
-                    // Explicit integer rank comparison (`AL-29.2`), never SQL text ordering.
-                    let required_revision = if min_sev.rank() > severity.rank() {
-                        let Some(&revision) = receipts.get(&(event.id, *route_uuid)) else { continue };
-                        Some(revision)
-                    } else {
-                        None
-                    };
-                    let delivery_id = alert_delivery_id(&self.tenant_id, &event_id, route_id);
-                    let delivery_uuid = convert::uuid(&delivery_id)?;
-                    let overflow = active_count >= queue_limit_per_tenant;
-                    if !overflow {
-                        active_count = active_count.saturating_add(1);
+            if !parsed_routes.is_empty() {
+                let mut active_count = self.active_delivery_count().await?;
+                // AL-17.2: find all proven receipts for this batch in one bounded lookup.
+                let mut receipts = BTreeMap::new();
+                if alert.kind == "device_offline" {
+                    let recoveries: Vec<_> = due_events
+                        .iter()
+                        .filter(|e| e.event_kind == "recovered" && !e.suppressed)
+                        .map(|e| e.id)
+                        .collect();
+                    if !recoveries.is_empty() {
+                        receipts = self.group_opening_receipts(alert_uuid, &recoveries).await?;
                     }
-                    planned.push(PlannedDelivery {
-                        delivery_uuid,
-                        delivery_id,
-                        event_uuid: event.id,
-                        route_uuid: *route_uuid,
-                        route_id: route_id.clone(),
-                        overflow,
-                        required_revision,
-                    });
                 }
-            }
 
-            // Sort by delivery_uuid ascending so Place::AlertDelivery locks follow strict MT-95 key order.
-            planned.sort_by_key(|item| item.delivery_uuid);
+                let mut planned = Vec::new();
+                for event in due_events {
+                    let event_id = convert::id(event.id);
+                    // AL-17.2, AL-30.2: the group may have changed during the 60-second hold.
+                    let severity = if alert.kind == "device_offline"
+                        && matches!(
+                            parse_event_kind(&event.event_kind)?,
+                            AlertEventKind::Opened | AlertEventKind::Reopened
+                        ) {
+                        parse_severity(&alert.severity)?
+                    } else {
+                        parse_severity(&event.severity)?
+                    };
+                    for (route_uuid, route_id, min_sev) in &parsed_routes {
+                        // Explicit integer rank comparison (`AL-29.2`), never SQL text ordering.
+                        let required_revision = if min_sev.rank() > severity.rank() {
+                            let Some(&revision) = receipts.get(&(event.id, *route_uuid)) else { continue };
+                            Some(revision)
+                        } else {
+                            None
+                        };
+                        let delivery_id = alert_delivery_id(&self.tenant_id, &event_id, route_id);
+                        let delivery_uuid = convert::uuid(&delivery_id)?;
+                        let overflow = active_count >= queue_limit_per_tenant;
+                        if !overflow {
+                            active_count = active_count.saturating_add(1);
+                        }
+                        planned.push(PlannedDelivery {
+                            delivery_uuid,
+                            delivery_id,
+                            event_uuid: event.id,
+                            route_uuid: *route_uuid,
+                            route_id: route_id.clone(),
+                            overflow,
+                            required_revision,
+                        });
+                    }
+                }
 
-            for item in &planned {
-                self.held.take(Place::AlertDelivery, item.delivery_uuid, Hold::Exclusive)?;
+                // Sort by delivery_uuid ascending so Place::AlertDelivery locks follow strict MT-95 key order.
+                planned.sort_by_key(|item| item.delivery_uuid);
+
+                for item in &planned {
+                    self.held.take(Place::AlertDelivery, item.delivery_uuid, Hold::Exclusive)?;
+                }
+                self.insert_planned_deliveries(alert_id, planned, max_attempts_i32, now, &mut outcome).await?;
             }
-            self.insert_planned_deliveries(alert_id, planned, max_attempts_i32, now, &mut outcome).await?;
         }
 
-        // Advance delivery_watermark_seq and clear lease_until (`AL-29.2`).
+        // Advance `delivery_watermark_seq` and update `notify_due_at` strictly from the `LIMIT 65` split (`AL-29.2`).
         if has_more_events {
+            let max_seq = due_events.last().map_or(alert.delivery_watermark_seq, |row| row.seq);
             sqlx::query!(
                 "UPDATE app.alerts
                  SET delivery_watermark_seq = GREATEST(delivery_watermark_seq, $3),
@@ -1464,6 +1489,22 @@ impl TenantTx {
             )
             .execute(&mut *self.tx)
             .await?;
+        } else if let Some((next_seq, next_after_ms)) = next_held {
+            let wm_target = next_seq.saturating_sub(1);
+            let next_after = convert::ms(next_after_ms)?;
+            sqlx::query!(
+                "UPDATE app.alerts
+                 SET delivery_watermark_seq = GREATEST(delivery_watermark_seq, $3),
+                     notify_due_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                     lease_until = NULL
+                 WHERE tenant_id = $1 AND id = $2",
+                self.tenant,
+                alert_uuid,
+                wm_target,
+                next_after,
+            )
+            .execute(&mut *self.tx)
+            .await?;
         } else {
             sqlx::query!(
                 "UPDATE app.alerts
@@ -1473,7 +1514,7 @@ impl TenantTx {
                  WHERE tenant_id = $1 AND id = $2",
                 self.tenant,
                 alert_uuid,
-                max_seq,
+                alert.last_event_seq,
             )
             .execute(&mut *self.tx)
             .await?;

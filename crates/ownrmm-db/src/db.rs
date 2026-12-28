@@ -347,6 +347,12 @@ impl Db {
                        AND attname IN ('agent_finalized_at', 'secret_retry_after')
                        AND NOT attnotnull
                        AND atttypid = 'timestamptz'::regtype) = 2
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.alert_events') AND NOT attisdropped
+                      AND attname = 'notify_after' AND NOT attnotnull
+                      AND atttypid = 'timestamptz'::regtype
+                )
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

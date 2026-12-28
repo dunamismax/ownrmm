@@ -312,6 +312,12 @@ pub struct MonitorSnapshot {
     pub delivery_watermark_seq: u64,
     /// Pending `notify_due_at` timestamp on the active incident, if scheduled.
     pub notify_due_at_ms: Option<u64>,
+    /// Sequence number of the active incident's current `opened` or `reopened` event (`0` when none, `AL-17.2`).
+    pub opened_or_reopened_seq: u64,
+    /// Whether the current `opened` or `reopened` event had `notify_eligible = true` (`AL-6.3`, `AL-17.2`).
+    pub opened_or_reopened_notify_eligible: bool,
+    /// Per-event `notify_after` hold (ms) on the current `opened` or `reopened` event (`AL-6.3`, `AL-17.2`).
+    pub opened_or_reopened_notify_after_ms: Option<u64>,
     /// Most recently resolved incident identifier (cleared on reopen, `AL-6.3`).
     pub last_resolved_alert_id: Option<Id>,
     /// Timestamp when `last_resolved_alert_id` resolved.
@@ -372,6 +378,9 @@ impl MonitorSnapshot {
             last_event_seq: 0,
             delivery_watermark_seq: 0,
             notify_due_at_ms: None,
+            opened_or_reopened_seq: 0,
+            opened_or_reopened_notify_eligible: false,
+            opened_or_reopened_notify_after_ms: None,
             last_resolved_alert_id: None,
             last_resolved_at_ms: None,
             last_resolved_reason: None,
@@ -468,6 +477,8 @@ pub struct PlannedAlertEvent {
     pub suppressed: bool,
     /// Whether outbound delivery should consider this event (`P2.6d`, `P2.6e`).
     pub notify_eligible: bool,
+    /// Optional per-event delivery hold timestamp in ms (`AL-6.3`, `AL-17.2`, `AL-29.2`).
+    pub notify_after_ms: Option<u64>,
     /// Event detail object.
     pub detail: BTreeMap<String, Value>,
     /// Server timestamp (ms) when this event occurred.
@@ -551,6 +562,8 @@ pub enum AlertMutation {
         clear_notify: bool,
         /// Updated `delivery_watermark_seq`.
         delivery_watermark_seq: u64,
+        /// Sequence number of the resolved episode's `opened` or `reopened` event (`0` when unknown, `AL-17.2`).
+        opened_or_reopened_seq: u64,
     },
 }
 
@@ -579,6 +592,7 @@ fn push_event(
     flapping: bool,
     suppressed: bool,
     notify_eligible: bool,
+    notify_after_ms: Option<u64>,
     detail: BTreeMap<String, Value>,
     occurred_ms: u64,
 ) {
@@ -594,6 +608,7 @@ fn push_event(
         flapping,
         suppressed,
         notify_eligible,
+        notify_after_ms,
         detail,
         occurred_ms,
     });
@@ -750,6 +765,7 @@ fn evaluate_monitor_with_coalesce(
             next.flapping,
             next.flapping,
             false,
+            None,
             BTreeMap::new(),
             now_ms,
         );
@@ -842,11 +858,15 @@ fn evaluate_monitor_with_coalesce(
                             next.flapping_since_ms = Some(now_ms);
                             next.flap_stable_since_ms = Some(now_ms);
                         }
-                        let notify_at = Some(now_ms.saturating_add(coalesce_ms));
-                        next.notify_due_at_ms = notify_at;
+                        let open_notify_eligible = !entered_flap;
+                        let open_notify_after_ms =
+                            (coalesce_ms > 0 && open_notify_eligible).then(|| now_ms.saturating_add(coalesce_ms));
+                        let reopen_notify_at = open_notify_after_ms.unwrap_or(now_ms);
                         next.alert_state = Some(AlertState::Open);
 
                         if can_reopen && let Some(reopen_id) = next.last_resolved_alert_id.take() {
+                            next.notify_due_at_ms =
+                                Some(next.notify_due_at_ms.map_or(reopen_notify_at, |prev| prev.min(reopen_notify_at)));
                             next.last_resolved_at_ms = None;
                             next.last_resolved_reason = None;
                             next.alert_id = Some(reopen_id.clone());
@@ -861,10 +881,14 @@ fn evaluate_monitor_with_coalesce(
                                 *severity,
                                 entered_flap,
                                 entered_flap,
-                                !entered_flap,
+                                open_notify_eligible,
+                                open_notify_after_ms,
                                 detail.clone(),
                                 now_ms,
                             );
+                            next.opened_or_reopened_seq = next.last_event_seq;
+                            next.opened_or_reopened_notify_eligible = open_notify_eligible;
+                            next.opened_or_reopened_notify_after_ms = open_notify_after_ms;
                             if entered_flap {
                                 push_event(
                                     &mut events,
@@ -877,6 +901,7 @@ fn evaluate_monitor_with_coalesce(
                                     true,
                                     true,
                                     true,
+                                    None,
                                     BTreeMap::from([(
                                         "transitions_in_window".to_owned(),
                                         Value::Int(i64::try_from(transition_count).unwrap_or(i64::MAX)),
@@ -891,9 +916,10 @@ fn evaluate_monitor_with_coalesce(
                                 detail: detail.clone(),
                                 flapping: next.flapping,
                                 flapping_since_ms: next.flapping_since_ms,
-                                notify_due_at_ms: notify_at,
+                                notify_due_at_ms: Some(reopen_notify_at),
                             }
                         } else {
+                            next.notify_due_at_ms = Some(reopen_notify_at);
                             next.incident_epoch = next.incident_epoch.saturating_add(1);
                             let new_alert_id = alert_incident_id(tenant_id, dedup_key, next.incident_epoch);
                             next.alert_id = Some(new_alert_id.clone());
@@ -912,10 +938,14 @@ fn evaluate_monitor_with_coalesce(
                                 *severity,
                                 entered_flap,
                                 entered_flap,
-                                !entered_flap,
+                                open_notify_eligible,
+                                open_notify_after_ms,
                                 detail.clone(),
                                 now_ms,
                             );
+                            next.opened_or_reopened_seq = next.last_event_seq;
+                            next.opened_or_reopened_notify_eligible = open_notify_eligible;
+                            next.opened_or_reopened_notify_after_ms = open_notify_after_ms;
                             if entered_flap {
                                 push_event(
                                     &mut events,
@@ -928,6 +958,7 @@ fn evaluate_monitor_with_coalesce(
                                     true,
                                     true,
                                     true,
+                                    None,
                                     BTreeMap::from([(
                                         "transitions_in_window".to_owned(),
                                         Value::Int(i64::try_from(transition_count).unwrap_or(i64::MAX)),
@@ -942,7 +973,7 @@ fn evaluate_monitor_with_coalesce(
                                 detail: detail.clone(),
                                 flapping: next.flapping,
                                 flapping_since_ms: next.flapping_since_ms,
-                                notify_due_at_ms: notify_at,
+                                notify_due_at_ms: Some(reopen_notify_at),
                             }
                         }
                     } else {
@@ -983,6 +1014,7 @@ fn evaluate_monitor_with_coalesce(
                                 false,
                                 false,
                                 true,
+                                None,
                                 detail.clone(),
                                 now_ms,
                             );
@@ -1007,6 +1039,7 @@ fn evaluate_monitor_with_coalesce(
                             next.flapping,
                             next.flapping,
                             notify_eligible,
+                            None,
                             detail.clone(),
                             now_ms,
                         );
@@ -1081,6 +1114,7 @@ fn evaluate_monitor_with_coalesce(
                                 false,
                                 false,
                                 false,
+                                None,
                                 BTreeMap::new(),
                                 now_ms,
                             );
@@ -1146,6 +1180,7 @@ fn evaluate_monitor_with_coalesce(
                                     true,
                                     true,
                                     true,
+                                    None,
                                     BTreeMap::from([(
                                         "transitions_in_window".to_owned(),
                                         Value::Int(i64::try_from(transition_count).unwrap_or(i64::MAX)),
@@ -1166,9 +1201,14 @@ fn evaluate_monitor_with_coalesce(
                                     schedule_notify_at_ms: Some(now_ms),
                                 }
                             } else {
-                                let coalesced_away = next
-                                    .notify_due_at_ms
-                                    .is_some_and(|due| due > now_ms && next.delivery_watermark_seq == 0);
+                                let coalesced_away = coalesce_ms > 0
+                                    && next.opened_or_reopened_seq > 0
+                                    && next.opened_or_reopened_notify_eligible
+                                    && next.delivery_watermark_seq < next.opened_or_reopened_seq
+                                    && next
+                                        .opened_or_reopened_notify_after_ms
+                                        .or(next.notify_due_at_ms)
+                                        .is_some_and(|due| due > now_ms);
                                 resolve_active_incident(
                                     tenant_id,
                                     &alert_id,
@@ -1218,6 +1258,7 @@ fn resolve_active_incident(
     now_ms: u64,
     coalesced_away: bool,
 ) -> AlertMutation {
+    let opened_or_reopened_seq = next.opened_or_reopened_seq;
     let event_kind =
         if reason == AlertResolvedReason::Recovered { AlertEventKind::Recovered } else { AlertEventKind::Resolved };
     let notify_eligible = !coalesced_away;
@@ -1234,6 +1275,7 @@ fn resolve_active_incident(
         false,
         coalesced_away,
         notify_eligible,
+        None,
         detail,
         now_ms,
     );
@@ -1243,6 +1285,9 @@ fn resolve_active_incident(
     } else {
         next.notify_due_at_ms = Some(next.notify_due_at_ms.unwrap_or(now_ms));
     }
+    next.opened_or_reopened_seq = 0;
+    next.opened_or_reopened_notify_eligible = false;
+    next.opened_or_reopened_notify_after_ms = None;
     next.phase = MonitorPhase::Healthy;
     next.alert_id = None;
     next.alert_state = Some(AlertState::Resolved);
@@ -1265,6 +1310,7 @@ fn resolve_active_incident(
         schedule_notify_at_ms: if coalesced_away { None } else { Some(now_ms) },
         clear_notify: coalesced_away,
         delivery_watermark_seq: next.delivery_watermark_seq,
+        opened_or_reopened_seq,
     }
 }
 
@@ -1354,6 +1400,7 @@ pub fn expire_stale_monitor(
                     next.flapping,
                     true,
                     false,
+                    None,
                     detail,
                     now_ms,
                 );
@@ -2291,6 +2338,7 @@ pub fn evaluate_site_offline(
     devices: &[SiteOfflineDeviceInput],
     active_member_ids: &BTreeSet<Id>,
     first_offline_at_ms: Option<u64>,
+    persisted_offline_count: Option<u64>,
     now_ms: u64,
 ) -> Result<SiteOfflineEvaluation, MonitorConfigError> {
     if config.offline_threshold_ms == 0 {
@@ -2322,6 +2370,9 @@ pub fn evaluate_site_offline(
     let membership_changed = !newly_offline.is_empty() || !newly_recovered.is_empty();
 
     let offline_count = u64::try_from(offline_devices.len()).unwrap_or(u64::MAX);
+    let count_diverged =
+        snapshot.alert_id.is_some() && offline_count >= 1 && persisted_offline_count != Some(offline_count);
+    let group_changed = membership_changed || count_diverged;
     let verdict = if offline_count == 0 {
         MonitorEval::Healthy
     } else {
@@ -2363,10 +2414,12 @@ pub fn evaluate_site_offline(
         MonitorEval::Failing { severity, title, detail, owners_digest: None }
     };
 
-    // Build a deterministic observation key when membership or state changes so re-running at the same ms with
-    // identical membership is a pure idempotent no-op, while a newly dropped/recovered device at the same ms applies.
+    // Build a deterministic observation key when membership or persisted count changes so re-running at the
+    // same ms with identical state is a pure idempotent no-op, while a newly dropped/recovered device or
+    // count-divergence reconciliation at the same ms applies (`AL-17.2`).
+    let persisted_tag = persisted_offline_count.map_or_else(|| "none".to_owned(), |n| n.to_string());
     let key_input = format!(
-        "site:{site_id}:ms:{now_ms}:offline:{}",
+        "site:{site_id}:ms:{now_ms}:persisted:{persisted_tag}:offline:{}",
         offline_devices.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(",")
     );
     let obs = MonitorObservation {
@@ -2385,10 +2438,11 @@ pub fn evaluate_site_offline(
         config.coalesce_ms,
     )?;
 
-    // If the site incident was ALREADY active and remains active with changed membership (e.g. devices 2..10 drop
-    // or 9 of 10 recover), emit one `site_group_updated` event (notify_eligible = false) and bump version.
+    // If the site incident was ALREADY active and remains active with changed membership or persisted count
+    // divergence (e.g. devices 2..10 drop, 9 of 10 recover, or synchronous member closure shrank active count),
+    // emit one `site_group_updated` event (`notify_eligible = false`) and bump version (`AL-17.2`).
     if eval.outcome == EvalOutcome::Applied
-        && membership_changed
+        && group_changed
         && matches!(eval.alert_mutation, AlertMutation::UpdateActive { .. })
         && let Some(alert_id) = eval.next.alert_id.clone()
         && let MonitorEval::Failing { severity, detail, .. } = verdict
@@ -2405,6 +2459,7 @@ pub fn evaluate_site_offline(
             eval.next.flapping,
             true,
             false,
+            None,
             detail,
             now_ms,
         );

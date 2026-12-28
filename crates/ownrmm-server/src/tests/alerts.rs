@@ -111,6 +111,7 @@ async fn seed_open_alert(world: &World, admin_id: &Id, tenant_id: &Id, seed: See
             detail_json: r#"{"source":"test"}"#.to_owned(),
             occurred_ms: seed.opened_ms,
             notify_eligible: !seed.flapping,
+            notify_after_ms: None,
         }],
         seed.opened_ms,
     )
@@ -132,6 +133,7 @@ async fn resolve_seeded_alert(world: &World, admin_id: &Id, tenant_id: &Id, aler
             schedule_notify_at_ms: Some(now_ms),
             clear_notify: false,
             delivery_watermark_seq: 0,
+            opened_or_reopened_seq: 0,
         },
         &[AlertEventWrite {
             id: ev_id,
@@ -147,6 +149,7 @@ async fn resolve_seeded_alert(world: &World, admin_id: &Id, tenant_id: &Id, aler
             detail_json: r#"{"resolved_reason":"recovered"}"#.to_owned(),
             occurred_ms: now_ms,
             notify_eligible: true,
+            notify_after_ms: None,
         }],
         now_ms,
     )
@@ -3133,7 +3136,7 @@ async fn site_notice(first: usize, at_due: usize, kind: AlertEventKind, routes: 
     world.wall().advance_ms(1);
     let due = run_delivery_sweep_once(world.state(), &rx).await;
     let notices = receiver.take();
-    assert_eq!(site_schedule(&world, &scope, &dedup).await, (seq, None));
+    assert_eq!(site_schedule(&world, &scope, &dedup).await, (current.alert.last_event_seq, None));
     assert_eq!(due.alerts_claimed, 1);
     assert_eq!(due.deliveries_queued, due.delivered);
     assert_eq!(
@@ -4144,5 +4147,440 @@ fn al_1_al_4_al_9_mt_131_concurrent_ack_vs_resolve_returns_persisted_event_ids()
         assert_eq!(det.events[0].id, expected_ev3);
 
         owned.stop().await;
+    });
+}
+
+#[test]
+fn al_6_3_al_17_2_al_29_2_f239_undrained_recovery_delivers_while_reopen_holds_coalesce() {
+    use crate::delivery::run_delivery_sweep_once;
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let receiver = alert_webhooks::MonitorReceiver::start(&world).await;
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        let t_pg = u64::try_from(world.database.clock_ms().await).expect("clock");
+        let t1 = t_pg - 160_000;
+        world.wall().set_ms(t1 - 60_000);
+        let admin = world.operator("f239-op", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "F239 Clinic").await;
+        let _route = monitor_route(&world, &cookie, &tenant, "warning", "warning", true).await;
+        let site = create_site(&world, &cookie, &tenant, "Main").await;
+        let devices = enroll_devices_in_site(&world, &cookie, &tenant, &site.id, 1, 0x71).await;
+        let dev = devices[0].0.clone();
+        let dedup = format!("device_offline:site:{}", site.id);
+        let incident = alert_incident_id(&tenant, &dedup, 1);
+        let url = format!("/api/v1/tenants/{tenant}/alerts/{incident}");
+
+        // Episode 1: open at t1 (`t_pg - 160s`), deliver seq 1 at `t1 + 60s` (`t_pg - 100s`).
+        world.wall().set_ms(t1);
+        flush_presence_rows(
+            &world,
+            &[Presence { tenant: tenant.clone(), device: dev.clone(), seen_ms: t1 - 180_000, connected: false }],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+
+        world.wall().set_ms(t1 + 60_000);
+        let r1 = run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!(r1.delivered, 1);
+        let notices1 = receiver.take();
+        assert_eq!(notices1.len(), 1);
+        assert_eq!(notices1[0].1["event_kind"], "opened");
+        assert_eq!(notices1[0].1["event_seq"], 1);
+
+        // Episode 1 recovers at `t1 + 80s` (`t_pg - 80s`, seq 2), WITHOUT draining delivery yet!
+        let t1_rec = t1 + 80_000;
+        world.wall().set_ms(t1_rec);
+        flush_presence_rows(
+            &world,
+            &[Presence { tenant: tenant.clone(), device: dev.clone(), seen_ms: t1_rec, connected: true }],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+        assert_eq!(monitor_detail(&world, &cookie, &url).await.alert.state, AlertState::Resolved);
+
+        // Episode 2 reopens at `t2 = t1_rec + 10s` (`t_pg - 70s`, seq 3, `notify_after = t2 + 60s = t_pg - 10s`).
+        let t2 = t1_rec + 10_000;
+        world.wall().set_ms(t2);
+        flush_presence_rows(
+            &world,
+            &[Presence { tenant: tenant.clone(), device: dev.clone(), seen_ms: t2 - 180_000, connected: false }],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+        assert_eq!(monitor_detail(&world, &cookie, &url).await.alert.state, AlertState::Open);
+
+        // Fan-out at `t2 + 10s` (`t_pg - 60s`, < `t2 + 60s`): MUST deliver seq 2 (`recovered`) on time while HOLDING seq 3 (`reopened`)!
+        world.wall().set_ms(t2 + 10_000);
+        let r2 = run_delivery_sweep_once(world.state(), &rx).await;
+        let notices2 = receiver.take();
+        assert_eq!(
+            (r2.delivered, notices2.len()),
+            (1, 1),
+            "fanout at T2+10s must deliver only Episode 1 recovered (seq 2) and hold Episode 2 reopened (seq 3), got: {notices2:?}"
+        );
+        assert_eq!(notices2[0].1["event_kind"], "recovered");
+        assert_eq!(notices2[0].1["event_seq"], 2);
+
+        // Fan-out at `t2 + 60s` (`t_pg - 10s`): MUST now deliver seq 3 (`reopened`).
+        world.wall().set_ms(t2 + 60_000);
+        let r3 = run_delivery_sweep_once(world.state(), &rx).await;
+        let notices3 = receiver.take();
+        assert_eq!((r3.delivered, notices3.len()), (1, 1));
+        assert_eq!(notices3[0].1["event_kind"], "reopened");
+        assert_eq!(notices3[0].1["event_seq"], 3);
+
+        world.stop().await;
+    });
+}
+
+#[test]
+fn al_17_2_mt_132_2_h05_02_revoke_shrinks_open_site_incident_to_one_warning_device() {
+    use crate::delivery::run_delivery_sweep_once;
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let receiver = alert_webhooks::MonitorReceiver::start(&world).await;
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        let t0 = u64::try_from(world.database.clock_ms().await).expect("clock") - 100_000;
+        world.wall().set_ms(t0 - 60_000);
+        let admin = world.operator("h05-02-op", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "H05-02 Clinic").await;
+        let _route = monitor_route(&world, &cookie, &tenant, "warning", "warning", true).await;
+        let site = create_site(&world, &cookie, &tenant, "Branch").await;
+        let devices = enroll_devices_in_site(&world, &cookie, &tenant, &site.id, 2, 0x82).await;
+        let dev_a = devices[0].0.clone();
+        let dev_b = devices[1].0.clone();
+        let dedup = format!("device_offline:site:{}", site.id);
+        let incident = alert_incident_id(&tenant, &dedup, 1);
+        let url = format!("/api/v1/tenants/{tenant}/alerts/{incident}");
+
+        // Both A and B drop offline -> 2-device High site alert opens (held 60s).
+        world.wall().set_ms(t0);
+        flush_presence_rows(
+            &world,
+            &[
+                Presence { tenant: tenant.clone(), device: dev_a.clone(), seen_ms: t0 - 180_000, connected: false },
+                Presence { tenant: tenant.clone(), device: dev_b.clone(), seen_ms: t0 - 180_000, connected: false },
+            ],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+        let opened = monitor_detail(&world, &cookie, &url).await;
+        assert_eq!(opened.alert.severity, AlertSeverity::High);
+        assert_eq!(opened.detail["offline_device_count"], 2);
+
+        // Revoke B inside the 60s window -> B's site_offline_members row closes synchronously.
+        world.wall().set_ms(t0 + 20_000);
+        let rev_r = world
+            .call("POST", &format!("/api/v1/tenants/{tenant}/devices/{dev_b}/revoke"), Some(&cookie), Some("{}"))
+            .await;
+        assert_eq!(rev_r.status, 200, "revoke B: {}", rev_r.text());
+
+        // Trigger site-offline sweep: x_due_offline_sites Condition 3(b) MUST claim the site and downgrade alert to 1-device Warning!
+        trigger_site_offline_sweep(&world).await;
+        let shrunk = monitor_detail(&world, &cookie, &url).await;
+        assert_eq!(shrunk.alert.state, AlertState::Open);
+        assert_eq!(
+            shrunk.alert.severity,
+            AlertSeverity::Warning,
+            "open site alert must downgrade to warning after revoking 1 of 2 offline devices"
+        );
+        assert_eq!(shrunk.alert.title, "1 device lost connectivity at site");
+        assert_eq!(shrunk.detail["offline_device_count"], 1);
+        assert_eq!(shrunk.detail["sample_device_ids"], sjson!([dev_a.as_str()]));
+        assert_eq!(shrunk.events[0].event_kind, AlertEventKind::SiteGroupUpdated);
+        assert!(!shrunk.events[0].notify_eligible);
+
+        // At t0 + 60s, outbound delivery must carry Warning + 1-device detail.
+        world.wall().set_ms(t0 + 60_000);
+        let del = run_delivery_sweep_once(world.state(), &rx).await;
+        let notices = receiver.take();
+        assert_eq!((del.delivered, notices.len()), (1, 1));
+        assert_eq!(notices[0].1["severity"], "warning");
+        assert_eq!(notices[0].1["detail"]["offline_device_count"], 1);
+        assert_eq!(notices[0].1["detail"]["sample_device_ids"], sjson!([dev_a.as_str()]));
+
+        world.stop().await;
+    });
+}
+
+#[test]
+fn mt_131_4_h05_05_site_move_closes_membership_and_clears_both_site_leases_synchronously() {
+    ownrmm_db::testing::run(async {
+        let mut bounds = roomy_bounds();
+        bounds.site_offline_sweep_interval = Duration::from_secs(3_600);
+        let Some(world) = World::start(bounds).await else { return };
+        let pg_now = u64::try_from(world.database.clock_ms().await).expect("clock");
+        let t0 = pg_now - 200_000;
+        world.wall().set_ms(t0);
+        let admin = world.operator("h05-05-op", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "H05-05 Clinic").await;
+        let site_a = create_site(&world, &cookie, &tenant, "Site Alpha").await;
+        let site_b = create_site(&world, &cookie, &tenant, "Site Beta").await;
+        // Order destination site BEFORE source site by UUID so `x_due_offline_sites` (`ORDER BY s.id ASC`)
+        // reconciles the destination site FIRST — proving `PUT .../placement` closed B's `site_offline_members`
+        // row synchronously BEFORE the sweep (otherwise destination insert would hit 23505!).
+        let (site2, site1) = if site_a.id.as_str() < site_b.id.as_str() { (site_a, site_b) } else { (site_b, site_a) };
+        let devices = enroll_devices_in_site(&world, &cookie, &tenant, &site1.id, 2, 0x93).await;
+        let dev_a = devices[0].0.clone();
+        let dev_b = devices[1].0.clone();
+        let dedup1 = format!("device_offline:site:{}", site1.id);
+        let dedup2 = format!("device_offline:site:{}", site2.id);
+        let incident1 = alert_incident_id(&tenant, &dedup1, 1);
+        let incident2 = alert_incident_id(&tenant, &dedup2, 1);
+
+        // Both A and B drop offline in Site 1.
+        flush_presence_rows(
+            &world,
+            &[
+                Presence { tenant: tenant.clone(), device: dev_a.clone(), seen_ms: t0 - 180_000, connected: false },
+                Presence { tenant: tenant.clone(), device: dev_b.clone(), seen_ms: t0 - 180_000, connected: false },
+            ],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+
+        // Place active leases on BOTH Site 1 and Site 2 before moving B.
+        let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("lookup").expect("scope");
+        {
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let mut sites = vec![site1.id.clone(), site2.id.clone()];
+            sites.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            for sid in sites {
+                assert!(tx.lock_site_for_offline_check(&sid, Some(pg_now + 300_000)).await.expect("lease"));
+            }
+            tx.commit().await.expect("commit lease");
+        }
+
+        // Move B from Site 1 to Site 2.
+        let move_r = world
+            .call(
+                "PUT",
+                &format!("/api/v1/tenants/{tenant}/devices/{dev_b}/placement"),
+                Some(&cookie),
+                Some(
+                    &sjson!({
+                        "site_id": site2.id.as_str(),
+                        "ring": "standard",
+                        "tag_ids": [],
+                        "base_tenant_revision": null,
+                        "base_global_version": null,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(move_r.status, 200, "move B: {}", move_r.text());
+
+        let url1 = format!("/api/v1/tenants/{tenant}/alerts/{incident1}");
+        let url2 = format!("/api/v1/tenants/{tenant}/alerts/{incident2}");
+        trigger_site_offline_sweep(&world).await;
+        let det1 = monitor_detail(&world, &cookie, &url1).await;
+        assert_eq!(det1.alert.state, AlertState::Open);
+        assert_eq!(det1.alert.severity, AlertSeverity::Warning, "Site 1 must downgrade to 1-device warning");
+        assert_eq!(det1.detail["offline_device_count"], 1);
+        assert_eq!(det1.detail["sample_device_ids"], sjson!([dev_a.as_str()]));
+        assert_eq!(det1.events[0].event_kind, AlertEventKind::SiteGroupUpdated);
+
+        let det2 = monitor_detail(&world, &cookie, &url2).await;
+        assert_eq!(
+            det2.alert.state,
+            AlertState::Open,
+            "Site 2 must open for moved offline device B despite prior lease"
+        );
+        assert_eq!(det2.detail["offline_device_count"], 1);
+        assert_eq!(det2.detail["sample_device_ids"], sjson!([dev_b.as_str()]));
+
+        world.stop().await;
+    });
+}
+
+#[test]
+fn al_17_2_f106_end_to_end_reopened_outage_coalesces_away_at_30s_and_delivers_at_60s() {
+    use crate::delivery::run_delivery_sweep_once;
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let receiver = alert_webhooks::MonitorReceiver::start(&world).await;
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        let t_pg = u64::try_from(world.database.clock_ms().await).expect("clock");
+        // Episode 1 opens at `t1 = t_pg - 1_900_000` (> 30 min ago so `t1` ages out of `flap_window_ms`
+        // before Episode 2 recovers), recovers at `t1_rec = t_pg - 1_750_000` (inside `reopen_window_ms`
+        // of `t2 = t_pg - 100_000`).
+        let t1 = t_pg - 1_900_000;
+        let t1_rec = t_pg - 1_750_000;
+        let t2 = t_pg - 100_000;
+        world.wall().set_ms(t1 - 60_000);
+        let admin = world.operator("f106-e2e-op", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "F106 E2E Clinic").await;
+        let _route = monitor_route(&world, &cookie, &tenant, "warning", "warning", true).await;
+        let site_fast = create_site(&world, &cookie, &tenant, "Fast Site").await;
+        let site_exact = create_site(&world, &cookie, &tenant, "Exact Site").await;
+        let dev_fast = enroll_devices_in_site(&world, &cookie, &tenant, &site_fast.id, 1, 0xa1).await[0].0.clone();
+        let dev_exact = enroll_devices_in_site(&world, &cookie, &tenant, &site_exact.id, 1, 0xa2).await[0].0.clone();
+        let inc_fast = alert_incident_id(&tenant, &format!("device_offline:site:{}", site_fast.id), 1);
+        let inc_exact = alert_incident_id(&tenant, &format!("device_offline:site:{}", site_exact.id), 1);
+
+        // Episode 1 open and deliver both sites.
+        world.wall().set_ms(t1);
+        flush_presence_rows(
+            &world,
+            &[
+                Presence { tenant: tenant.clone(), device: dev_fast.clone(), seen_ms: t1 - 180_000, connected: false },
+                Presence { tenant: tenant.clone(), device: dev_exact.clone(), seen_ms: t1 - 180_000, connected: false },
+            ],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+        world.wall().set_ms(t1 + 60_000);
+        let r1 = run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!(r1.delivered, 2);
+        let _ = receiver.take();
+
+        // Episode 1 recover both sites (`seen_ms = t_pg` so PG Condition 2 sees them online).
+        world.wall().set_ms(t1_rec);
+        flush_presence_rows(
+            &world,
+            &[
+                Presence { tenant: tenant.clone(), device: dev_fast.clone(), seen_ms: t_pg, connected: true },
+                Presence { tenant: tenant.clone(), device: dev_exact.clone(), seen_ms: t_pg, connected: true },
+            ],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+        let r_rec1 = run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!(r_rec1.delivered, 2);
+        let _ = receiver.take();
+
+        // Episode 2 reopen both sites at `t2` (delivery_watermark_seq == 2, reopened is seq 3).
+        world.wall().set_ms(t2);
+        flush_presence_rows(
+            &world,
+            &[
+                Presence { tenant: tenant.clone(), device: dev_fast.clone(), seen_ms: t2 - 180_000, connected: false },
+                Presence { tenant: tenant.clone(), device: dev_exact.clone(), seen_ms: t2 - 180_000, connected: false },
+            ],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+
+        // `site_fast` recovers at `t2 + 30s` -> MUST coalesce away (`suppressed = true, notify_eligible = false`, 0 deliveries).
+        world.wall().set_ms(t2 + 30_000);
+        flush_presence_rows(
+            &world,
+            &[Presence { tenant: tenant.clone(), device: dev_fast.clone(), seen_ms: t_pg, connected: true }],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+        let det_fast = monitor_detail(&world, &cookie, &format!("/api/v1/tenants/{tenant}/alerts/{inc_fast}")).await;
+        assert_eq!(det_fast.alert.state, AlertState::Resolved);
+        assert_eq!(det_fast.events[0].event_kind, AlertEventKind::Recovered);
+        assert!(det_fast.events[0].suppressed && !det_fast.events[0].notify_eligible);
+
+        // `site_exact` recovers at `t2 + 60s` -> MUST NOT coalesce away (`notify_eligible = true`, delivers reopened + recovered).
+        world.wall().set_ms(t2 + 60_000);
+        flush_presence_rows(
+            &world,
+            &[Presence { tenant: tenant.clone(), device: dev_exact.clone(), seen_ms: t_pg, connected: true }],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+        let det_exact = monitor_detail(&world, &cookie, &format!("/api/v1/tenants/{tenant}/alerts/{inc_exact}")).await;
+        assert_eq!(det_exact.alert.state, AlertState::Resolved);
+        assert_eq!(det_exact.events[0].event_kind, AlertEventKind::Recovered);
+        assert!(!det_exact.events[0].suppressed && det_exact.events[0].notify_eligible);
+
+        let r_final = run_delivery_sweep_once(world.state(), &rx).await;
+        let notices = receiver.take();
+        assert_eq!(r_final.delivered, 2, "only site_exact reopened+recovered must deliver; site_fast coalesced away");
+        assert!(notices.iter().all(|(_, body)| body["incident_id"] == inc_exact.as_str()));
+
+        world.stop().await;
+    });
+}
+
+#[test]
+fn al_6_3_al_17_2_al_29_2_f239_coalesced_reopen_preserves_undrained_recovery() {
+    use crate::delivery::run_delivery_sweep_once;
+    ownrmm_db::testing::run(async {
+        let Some(world) = World::start(roomy_bounds()).await else { return };
+        let receiver = alert_webhooks::MonitorReceiver::start(&world).await;
+        let (_stop, rx) = tokio::sync::watch::channel(false);
+        let t_pg = u64::try_from(world.database.clock_ms().await).expect("clock");
+        let t1 = t_pg - 1_900_000;
+        let t1_rec = t_pg - 1_750_000;
+        let t2 = t_pg - 100_000;
+        world.wall().set_ms(t1 - 60_000);
+        let admin = world.operator("f239-b-op", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "F239B Clinic").await;
+        let _route = monitor_route(&world, &cookie, &tenant, "warning", "warning", true).await;
+        let site = create_site(&world, &cookie, &tenant, "Branch").await;
+        let dev = enroll_devices_in_site(&world, &cookie, &tenant, &site.id, 1, 0xb1).await[0].0.clone();
+        let dedup = format!("device_offline:site:{}", site.id);
+        let inc = alert_incident_id(&tenant, &dedup, 1);
+        let url = format!("/api/v1/tenants/{tenant}/alerts/{inc}");
+        let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("lookup").expect("scope");
+
+        // Episode 1 opens and delivers seq 1 (`delivery_watermark_seq = 1`).
+        world.wall().set_ms(t1);
+        flush_presence_rows(
+            &world,
+            &[Presence { tenant: tenant.clone(), device: dev.clone(), seen_ms: t1 - 180_000, connected: false }],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+        world.wall().set_ms(t1 + 60_000);
+        assert_eq!(run_delivery_sweep_once(world.state(), &rx).await.delivered, 1);
+        let _ = receiver.take();
+
+        // Episode 1 recovers at `t1_rec` (seq 2, NOT drained yet!).
+        world.wall().set_ms(t1_rec);
+        flush_presence_rows(
+            &world,
+            &[Presence { tenant: tenant.clone(), device: dev.clone(), seen_ms: t_pg, connected: true }],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+
+        // Episode 2 reopens at `t2` (seq 3, `notify_after = t2 + 60s`), then recovers at `t2 + 30s` (seq 4,
+        // coalesced away) BEFORE seq 2 drains!
+        world.wall().set_ms(t2);
+        flush_presence_rows(
+            &world,
+            &[Presence { tenant: tenant.clone(), device: dev.clone(), seen_ms: t2 - 180_000, connected: false }],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+
+        world.wall().set_ms(t2 + 30_000);
+        flush_presence_rows(
+            &world,
+            &[Presence { tenant: tenant.clone(), device: dev.clone(), seen_ms: t_pg, connected: true }],
+        )
+        .await;
+        trigger_site_offline_sweep(&world).await;
+
+        let det = monitor_detail(&world, &cookie, &url).await;
+        assert_eq!(det.alert.state, AlertState::Resolved);
+        assert_eq!(det.events[0].seq, 4);
+        assert!(det.events[0].suppressed && !det.events[0].notify_eligible);
+
+        // Now fan-out runs: MUST deliver ONLY seq 2 (`recovered`) because `delivery_watermark_seq` was NOT
+        // advanced past undrained seq 2 and `notify_due_at` stayed scheduled for seq 2, while skipping coalesced
+        // seq 3 & seq 4 and advancing watermark to 4 (so a second sweep claims 0 alerts)!
+        let r = run_delivery_sweep_once(world.state(), &rx).await;
+        let notices = receiver.take();
+        assert_eq!((r.delivered, notices.len()), (1, 1));
+        assert_eq!(notices[0].1["event_kind"], "recovered");
+        assert_eq!(notices[0].1["event_seq"], 2);
+        let r_none = run_delivery_sweep_once(world.state(), &rx).await;
+        assert_eq!((r_none.alerts_claimed, r_none.delivered), (0, 0));
+        let _ = scope;
+
+        world.stop().await;
     });
 }

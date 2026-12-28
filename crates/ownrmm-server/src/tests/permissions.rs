@@ -395,6 +395,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                     detail_json: "{}".to_owned(),
                     occurred_ms: now_ms,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 now_ms,
             )
@@ -4476,6 +4477,7 @@ mod integration {
                                     detail_json: "{}".to_owned(),
                                     occurred_ms: now_ms,
                                     notify_eligible: true,
+                                    notify_after_ms: None,
                                 }],
                                 now_ms,
                             )
@@ -8657,6 +8659,7 @@ mod integration {
                     detail_json: "{}".to_owned(),
                     occurred_ms: now_ms,
                     notify_eligible: false,
+                    notify_after_ms: None,
                 }],
                 now_ms,
             )

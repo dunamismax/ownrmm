@@ -1103,6 +1103,7 @@ fn al_17_site_offline_groups_ten_devices_restores_nine_keeps_one_visible_and_nev
         &inputs_online,
         &BTreeSet::new(),
         None,
+        None,
         T0 + DEVICE_OFFLINE_THRESHOLD_MS_DEFAULT - 1,
     )
     .expect("before threshold");
@@ -1111,9 +1112,18 @@ fn al_17_site_offline_groups_ten_devices_restores_nine_keeps_one_visible_and_nev
 
     // 2. All 10 cross 180_000 ms -> ONE site incident opens with 60s coalescing hold & observation-only wording.
     let t_drop = T0 + DEVICE_OFFLINE_THRESHOLD_MS_DEFAULT;
-    let r_drop =
-        evaluate_site_offline(&t_a, &s1, &cfg, &r_before.eval.next, &inputs_online, &BTreeSet::new(), None, t_drop)
-            .expect("10 drop");
+    let r_drop = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg,
+        &r_before.eval.next,
+        &inputs_online,
+        &BTreeSet::new(),
+        None,
+        None,
+        t_drop,
+    )
+    .expect("10 drop");
     assert_eq!(r_drop.offline_devices.len(), 10);
     assert_eq!(r_drop.newly_offline.len(), 10);
     let (alert_id, title, detail, notify_due) = match &r_drop.eval.alert_mutation {
@@ -1140,9 +1150,18 @@ fn al_17_site_offline_groups_ten_devices_restores_nine_keeps_one_visible_and_nev
         dev.last_seen_at_ms = Some(t_partial - 5_000);
     }
     let active_10: BTreeSet<Id> = devs.iter().cloned().collect();
-    let r_partial =
-        evaluate_site_offline(&t_a, &s1, &cfg, &r_drop.eval.next, &inputs_partial, &active_10, Some(t_drop), t_partial)
-            .expect("9 restored");
+    let r_partial = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg,
+        &r_drop.eval.next,
+        &inputs_partial,
+        &active_10,
+        Some(t_drop),
+        Some(10),
+        t_partial,
+    )
+    .expect("9 restored");
     assert_eq!(r_partial.offline_devices.len(), 1);
     assert_eq!(r_partial.offline_devices[0].0, devs[9]);
     assert_eq!(r_partial.newly_recovered.len(), 9);
@@ -1166,9 +1185,18 @@ fn al_17_site_offline_groups_ten_devices_restores_nine_keeps_one_visible_and_nev
     let mut inputs_all = inputs_partial;
     inputs_all[9].last_seen_at_ms = Some(t_all - 5_000);
     let active_1: BTreeSet<Id> = [devs[9].clone()].into_iter().collect();
-    let r_all =
-        evaluate_site_offline(&t_a, &s1, &cfg, &r_partial.eval.next, &inputs_all, &active_1, Some(t_drop), t_all)
-            .expect("all restored");
+    let r_all = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg,
+        &r_partial.eval.next,
+        &inputs_all,
+        &active_1,
+        Some(t_drop),
+        Some(1),
+        t_all,
+    )
+    .expect("all restored");
     assert!(r_all.offline_devices.is_empty());
     assert_eq!(r_all.eval.next.phase, MonitorPhase::Healthy);
     assert!(matches!(
@@ -1195,6 +1223,7 @@ fn al_17_site_offline_groups_ten_devices_restores_nine_keeps_one_visible_and_nev
         &inputs_fast_rec,
         &active_10,
         Some(t_drop),
+        Some(10),
         t_fast_rec,
     )
     .expect("coalesced recovery");
@@ -1516,4 +1545,271 @@ fn al_14_6_df_60_defender_server_undeclared_evaluator_and_drift_staleness() {
     let mut no_defender = sample_policy_report(server_undeclared, obs_server);
     no_defender.defender = None;
     assert_eq!(evaluate_defender_server_undeclared(&dev, &no_defender, &server_profile).1, MonitorEval::NoOpinion);
+}
+
+#[test]
+fn al_17_2_f106_reopened_site_outage_coalesces_away_and_boundaries_hold() {
+    let t_a = tenant_a();
+    let s1 = site_1();
+    let cfg = SiteOfflineConfig::default();
+    let d1 = device_id(1);
+    let active_1: BTreeSet<Id> = [d1.clone()].into_iter().collect();
+
+    let offline_input = |seen_ms: u64| {
+        vec![SiteOfflineDeviceInput {
+            device_id: d1.clone(),
+            last_seen_at_ms: Some(seen_ms),
+            revoked: false,
+            agent_removed: false,
+        }]
+    };
+
+    // Episode 1: open at T1, deliver seq 1, recover at T1 + 120s, deliver seq 2.
+    let t1 = T0 + DEVICE_OFFLINE_THRESHOLD_MS_DEFAULT;
+    let r_open = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg,
+        &MonitorSnapshot::new(),
+        &offline_input(T0),
+        &BTreeSet::new(),
+        None,
+        None,
+        t1,
+    )
+    .expect("open");
+    assert_eq!(r_open.eval.events[0].seq, 1);
+    assert_eq!(r_open.eval.events[0].notify_after_ms, Some(t1 + SITE_OFFLINE_COALESCE_MS_DEFAULT));
+
+    let mut snap = r_open.eval.next;
+    snap.delivery_watermark_seq = 1;
+    snap.notify_due_at_ms = None;
+
+    let t1_rec = t1 + 120_000;
+    let r_rec1 = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg,
+        &snap,
+        &offline_input(t1_rec - 1_000),
+        &active_1,
+        Some(t1),
+        Some(1),
+        t1_rec,
+    )
+    .expect("rec1");
+    assert_eq!(r_rec1.eval.events[0].seq, 2);
+
+    let mut snap2 = r_rec1.eval.next;
+    snap2.delivery_watermark_seq = 2;
+    snap2.notify_due_at_ms = None;
+
+    // Episode 2: reopen in place at T2 (`delivery_watermark_seq == 2`, `reopened` is seq 3).
+    // Place T2 inside `reopen_window_ms` (1_800_000 ms) from `t1_rec`, while `t1` has aged out of
+    // `flap_window_ms` (1_800_000 ms) so recovery stays at 3 transitions (< 4) and does not enter flapping.
+    let t2 = t1_rec + 1_700_000;
+    let r_reopen = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg,
+        &snap2,
+        &offline_input(t2 - DEVICE_OFFLINE_THRESHOLD_MS_DEFAULT),
+        &BTreeSet::new(),
+        None,
+        None,
+        t2,
+    )
+    .expect("reopen");
+    assert_eq!(r_reopen.eval.events[0].event_kind, AlertEventKind::Reopened);
+    assert_eq!(r_reopen.eval.events[0].seq, 3);
+    assert_eq!(r_reopen.eval.events[0].notify_after_ms, Some(t2 + SITE_OFFLINE_COALESCE_MS_DEFAULT));
+    assert_eq!(r_reopen.eval.next.opened_or_reopened_seq, 3);
+    assert!(r_reopen.eval.next.opened_or_reopened_notify_eligible);
+    assert_eq!(r_reopen.eval.next.opened_or_reopened_notify_after_ms, Some(t2 + SITE_OFFLINE_COALESCE_MS_DEFAULT));
+    assert!(matches!(
+        r_reopen.eval.alert_mutation,
+        AlertMutation::Reopen { notify_due_at_ms: Some(due), .. } if due == t2 + SITE_OFFLINE_COALESCE_MS_DEFAULT
+    ));
+
+    // 1. Recover at T2 + 30s (< 60s): MUST coalesce away even though delivery_watermark_seq == 2!
+    let t2_fast = t2 + 30_000;
+    let r_fast = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg,
+        &r_reopen.eval.next,
+        &offline_input(t2_fast - 1_000),
+        &active_1,
+        Some(t2),
+        Some(1),
+        t2_fast,
+    )
+    .expect("fast recovery");
+    assert!(
+        matches!(
+            r_fast.eval.alert_mutation,
+            AlertMutation::Resolve { clear_notify: true, delivery_watermark_seq: 4, opened_or_reopened_seq: 3, .. }
+        ),
+        "reopened outage recovering at +30s must coalesce away: {:?}",
+        r_fast.eval.alert_mutation
+    );
+    assert!(r_fast.eval.events[0].suppressed && !r_fast.eval.events[0].notify_eligible);
+    assert_eq!(r_fast.eval.events[0].notify_after_ms, None);
+
+    // 2. Exact boundary +60s: MUST NOT coalesce away.
+    let t2_exact = t2 + SITE_OFFLINE_COALESCE_MS_DEFAULT;
+    let r_exact = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg,
+        &r_reopen.eval.next,
+        &offline_input(t2_exact - 1_000),
+        &active_1,
+        Some(t2),
+        Some(1),
+        t2_exact,
+    )
+    .expect("exact 60s recovery");
+    assert!(matches!(r_exact.eval.alert_mutation, AlertMutation::Resolve { clear_notify: false, .. }));
+    assert!(!r_exact.eval.events[0].suppressed && r_exact.eval.events[0].notify_eligible);
+
+    // 3. `coalesce_ms = 0` with backward clock (e.g. `notify_due_at_ms > now_ms` from clock step): MUST NOT coalesce away.
+    let mut cfg_zero = cfg;
+    cfg_zero.coalesce_ms = 0;
+    let mut snap_skew = r_reopen.eval.next.clone();
+    snap_skew.notify_due_at_ms = Some(t2 + 120_000);
+    let r_zero = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg_zero,
+        &snap_skew,
+        &offline_input(t2_fast - 1_000),
+        &active_1,
+        Some(t2),
+        Some(1),
+        t2_fast,
+    )
+    .expect("zero coalesce");
+    assert!(matches!(r_zero.eval.alert_mutation, AlertMutation::Resolve { clear_notify: false, .. }));
+    assert!(!r_zero.eval.events[0].suppressed && r_zero.eval.events[0].notify_eligible);
+}
+
+#[test]
+fn al_6_3_al_7_2_f239_flap_entry_on_site_reopen_does_not_delay_flapping_suppressed() {
+    let t_a = tenant_a();
+    let s1 = site_1();
+    let cfg = SiteOfflineConfig::default();
+    let d1 = device_id(1);
+    let active_1: BTreeSet<Id> = [d1.clone()].into_iter().collect();
+
+    let dev = |seen_ms: u64| {
+        vec![SiteOfflineDeviceInput {
+            device_id: d1.clone(),
+            last_seen_at_ms: Some(seen_ms),
+            revoked: false,
+            agent_removed: false,
+        }]
+    };
+
+    let mut cfg_flap = cfg;
+    cfg_flap.state_machine.flap_enter_transitions = 3;
+
+    let t1 = T0 + DEVICE_OFFLINE_THRESHOLD_MS_DEFAULT;
+    let r1 = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg_flap,
+        &MonitorSnapshot::new(),
+        &dev(T0),
+        &BTreeSet::new(),
+        None,
+        None,
+        t1,
+    )
+    .expect("open 1");
+    let t2 = t1 + 120_000;
+    let r2 =
+        evaluate_site_offline(&t_a, &s1, &cfg_flap, &r1.eval.next, &dev(t2 - 1_000), &active_1, Some(t1), Some(1), t2)
+            .expect("rec 1");
+    let t3 = t2 + 200_000;
+    let r3 = evaluate_site_offline(
+        &t_a,
+        &s1,
+        &cfg_flap,
+        &r2.eval.next,
+        &dev(t3 - DEVICE_OFFLINE_THRESHOLD_MS_DEFAULT),
+        &BTreeSet::new(),
+        None,
+        None,
+        t3,
+    )
+    .expect("reopen enters flap");
+    assert!(r3.eval.next.flapping);
+    assert_eq!(r3.eval.events.len(), 2);
+    assert_eq!(r3.eval.events[0].event_kind, AlertEventKind::Reopened);
+    assert!(!r3.eval.events[0].notify_eligible);
+    assert_eq!(r3.eval.events[0].notify_after_ms, None);
+    assert_eq!(r3.eval.events[1].event_kind, AlertEventKind::FlappingSuppressed);
+    assert!(r3.eval.events[1].notify_eligible);
+    assert_eq!(r3.eval.events[1].notify_after_ms, None);
+    assert!(
+        matches!(r3.eval.alert_mutation, AlertMutation::Reopen { notify_due_at_ms: Some(due), .. } if due == t3),
+        "AL-7.2 flap entry on reopen must schedule immediate notification (now_ms={t3}), not +60s: {:?}",
+        r3.eval.alert_mutation
+    );
+}
+
+#[test]
+fn al_17_2_h05_02_persisted_count_divergence_triggers_site_group_updated_without_bumping_occurrences() {
+    let t_a = tenant_a();
+    let s1 = site_1();
+    let cfg = SiteOfflineConfig::default();
+    let d1 = device_id(1);
+    let d2 = device_id(2);
+    let t1 = T0 + DEVICE_OFFLINE_THRESHOLD_MS_DEFAULT;
+    let both = vec![
+        SiteOfflineDeviceInput {
+            device_id: d1.clone(),
+            last_seen_at_ms: Some(T0),
+            revoked: false,
+            agent_removed: false,
+        },
+        SiteOfflineDeviceInput {
+            device_id: d2.clone(),
+            last_seen_at_ms: Some(T0),
+            revoked: false,
+            agent_removed: false,
+        },
+    ];
+    let r_open =
+        evaluate_site_offline(&t_a, &s1, &cfg, &MonitorSnapshot::new(), &both, &BTreeSet::new(), None, None, t1)
+            .expect("open 2");
+    assert!(matches!(r_open.eval.alert_mutation, AlertMutation::Open { severity: AlertSeverity::High, .. }));
+
+    // Simulate synchronous member closure (revoke / confirmed uninstall / site move of d2):
+    // `active_member_ids` already has only `{d1}`, `devices` only has `d1` offline, while persisted alert detail still says `2`.
+    let only_d1 = vec![SiteOfflineDeviceInput {
+        device_id: d1.clone(),
+        last_seen_at_ms: Some(T0),
+        revoked: false,
+        agent_removed: false,
+    }];
+    let active_d1: BTreeSet<Id> = [d1.clone()].into_iter().collect();
+    let r_shrink =
+        evaluate_site_offline(&t_a, &s1, &cfg, &r_open.eval.next, &only_d1, &active_d1, Some(t1), Some(2), t1 + 10_000)
+            .expect("shrink");
+    assert!(r_shrink.newly_offline.is_empty() && r_shrink.newly_recovered.is_empty());
+    assert_eq!(r_shrink.eval.events.len(), 1);
+    assert_eq!(r_shrink.eval.events[0].event_kind, AlertEventKind::SiteGroupUpdated);
+    assert!(!r_shrink.eval.events[0].notify_eligible);
+    assert!(matches!(
+        &r_shrink.eval.alert_mutation,
+        AlertMutation::UpdateActive {
+            severity: AlertSeverity::Warning,
+            title: Some(title),
+            bump_occurrences: false,
+            bump_version: true,
+            ..
+        } if title == "1 device lost connectivity at site"
+    ));
 }

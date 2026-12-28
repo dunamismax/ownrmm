@@ -105,6 +105,7 @@ fn mt_135_mt_136_mt_137_fanout_queue_cap_guarded_commits_and_archive_cancellatio
                     detail_json: r#"{"free_kib":4096}"#.to_owned(),
                     occurred_ms: past_ms,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 past_ms,
             )
@@ -231,6 +232,7 @@ fn mt_135_mt_136_mt_137_fanout_queue_cap_guarded_commits_and_archive_cancellatio
                     detail_json: r#"{"free_kib":128}"#.to_owned(),
                     occurred_ms: past_ms,
                     notify_eligible: true,
+                    notify_after_ms: None,
                 }],
                 past_ms,
             )
@@ -591,10 +593,11 @@ fn q_257_mt_136_late_receipts_bind_one_cycle_and_preserve_the_outcome_guard() {
         .execute(&mut admin)
         .await
         .expect("incident");
-        // The first batch includes a suppressed recovery at 6. In the next batch,
-        // 7 is a suppressed reopening and 8 an eligible recovery. Even though 5
-        // was delivered, the next batch must queue only the new opening at 9.
-        for (batch, openings) in [(1..=6, &[1, 3, 5][..]), (7..=10, &[9][..])] {
+        // Fan out openings 1, 3, and 5 first, then record suppressed recovery 6 before committing 5's
+        // delivery receipt so `AL-29.2`'s coalesced-away skip does not suppress opening 5 while still
+        // proving `Q-257` `late_recovery` ignores suppressed recovery 6. In the next batch, 7 is a
+        // suppressed reopening and 8 an eligible recovery; even though 5 was delivered, only 9 queues.
+        for (batch, openings) in [(1..=5, &[1, 3, 5][..]), (7..=10, &[9][..])] {
             let end = *batch.end();
             for seq in batch {
                 let opening = seq % 2 == 1;
@@ -603,7 +606,7 @@ fn q_257_mt_136_late_receipts_bind_one_cycle_and_preserve_the_outcome_guard() {
                     _ if opening => "reopened",
                     _ => "recovered",
                 };
-                let suppressed = matches!(seq, 6 | 7);
+                let suppressed = seq == 7;
                 sqlx::query(
                     "INSERT INTO app.alert_events
                         (id, tenant_id, alert_id, seq, event_kind, state_after, severity, actor_kind,
@@ -640,6 +643,30 @@ fn q_257_mt_136_late_receipts_bind_one_cycle_and_preserve_the_outcome_guard() {
             assert_eq!(out.queued, u32::try_from(openings.len()).expect("batch"));
             assert!(out.overflow_failures.is_empty());
             tx.commit().await.expect("commit");
+            if end == 5 {
+                sqlx::query(
+                    "INSERT INTO app.alert_events
+                        (id, tenant_id, alert_id, seq, event_kind, state_after, severity, actor_kind,
+                         occurred_at, notify_eligible, suppressed)
+                     VALUES ($1::uuid, $2::uuid, $3::uuid, 6, 'recovered', 'resolved', 'warning',
+                             'system', now(), false, true)",
+                )
+                .bind(event(6).as_str())
+                .bind(tenant.as_str())
+                .bind(alert.as_str())
+                .execute(&mut admin)
+                .await
+                .expect("suppressed recovery 6");
+                sqlx::query(
+                    "UPDATE app.alerts SET last_event_seq = 6, last_event_id = $2::uuid,
+                             delivery_watermark_seq = 6 WHERE id = $1::uuid",
+                )
+                .bind(alert.as_str())
+                .bind(event(6).as_str())
+                .execute(&mut admin)
+                .await
+                .expect("advance to 6");
+            }
             for &seq in openings {
                 let mut read = scope.begin_read(&db).await.expect("read");
                 let snap = read.load_alert_delivery_snapshot(&delivery(seq)).await.expect("snapshot").expect("opening");
@@ -713,6 +740,293 @@ fn q_257_mt_136_late_receipts_bind_one_cycle_and_preserve_the_outcome_guard() {
         .await
         .expect("revisions");
         assert_eq!(revisions, (3, 1));
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn al_29_2_al_17_2_f239_seq_prefix_split_holds_later_event_behind_notify_after_and_resolve_defense_in_depth() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = crate::Db::connect(&database.web_url(), 2).await.expect("connect web");
+        let tenant1 = id(&fixture_id(1, 1));
+        let site1 = id(&fixture_id(1, 2));
+        let alert_id = new_id(0xd1);
+        let route_id = new_id(0xd2);
+
+        let now_ms: i64 = sqlx::query_scalar("SELECT (extract(epoch FROM now()) * 1000)::bigint")
+            .fetch_one(&mut admin)
+            .await
+            .expect("now_ms");
+        let t1 = u64::try_from(now_ms - 180_000).expect("t1");
+        let t2 = u64::try_from(now_ms - 90_000).expect("t2");
+        let t2_hold = t2 + 60_000;
+
+        // Disable fixture routes so only our single test route receives deliveries.
+        sqlx::query("UPDATE app.alert_routes SET enabled = false WHERE tenant_id = $1::uuid")
+            .bind(tenant1.as_str())
+            .execute(&mut admin)
+            .await
+            .expect("disable fixture routes");
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("lock"), Some(false));
+            tx.create_alert_route(&NewAlertRoute {
+                id: route_id.clone(),
+                name: "f239-ops".to_owned(),
+                channel: AlertChannel::Webhook,
+                min_severity: AlertSeverity::Warning,
+                enabled: true,
+                config_json: r#"{"url":"https://ops.example.test/hook"}"#.to_owned(),
+                secret_sealed: None,
+                updated_ms: t1,
+            })
+            .await
+            .expect("create route");
+            tx.commit().await.expect("commit");
+        }
+
+        // Open episode 1 (seq 1), deliver it (`delivery_watermark_seq = 1`), recover (seq 2), deliver it (`wm = 2`),
+        // then reopen episode 2 at `t2` (seq 3, `notify_after = t2 + 60s`), and enter flapping at `t2 + 30s`
+        // (seq 4, `flapping_suppressed`, `notify_after = NULL`, `notify_due_at = t2 + 30s`!).
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Open {
+                    alert_id: alert_id.clone(),
+                    device_id: None,
+                    site_id: Some(site1.clone()),
+                    kind: "device_offline".to_owned(),
+                    dedup_key: format!("device_offline:site:{site1}"),
+                    severity: AlertSeverity::Warning,
+                    title: "1 device lost connectivity at site".to_owned(),
+                    detail_json: r#"{"offline_device_count":1}"#.to_owned(),
+                    flapping: false,
+                    flapping_since_ms: None,
+                    notify_due_at_ms: Some(t1),
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant1, &alert_id, 1),
+                    alert_id: alert_id.clone(),
+                    seq: 1,
+                    event_kind: AlertEventKind::Opened,
+                    state_after: AlertState::Open,
+                    severity: AlertSeverity::Warning,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{"offline_device_count":1}"#.to_owned(),
+                    occurred_ms: t1,
+                    notify_eligible: true,
+                    notify_after_ms: Some(t1),
+                }],
+                t1,
+            )
+            .await
+            .expect("open");
+            let out1 = tx.fanout_alert_deliveries(&alert_id, t1, 5, 100).await.expect("fanout 1");
+            assert_eq!(out1.queued, 1);
+            tx.commit().await.expect("commit 1");
+        }
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Resolve {
+                    alert_id: alert_id.clone(),
+                    reason: ownrmm_proto::alert::AlertResolvedReason::Recovered,
+                    schedule_notify_at_ms: Some(t1 + 60_000),
+                    clear_notify: false,
+                    delivery_watermark_seq: 1,
+                    opened_or_reopened_seq: 1,
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant1, &alert_id, 2),
+                    alert_id: alert_id.clone(),
+                    seq: 2,
+                    event_kind: AlertEventKind::Recovered,
+                    state_after: AlertState::Resolved,
+                    severity: AlertSeverity::Warning,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{"resolved_reason":"recovered"}"#.to_owned(),
+                    occurred_ms: t1 + 60_000,
+                    notify_eligible: true,
+                    notify_after_ms: None,
+                }],
+                t1 + 60_000,
+            )
+            .await
+            .expect("resolve 1");
+            let out2 = tx.fanout_alert_deliveries(&alert_id, t1 + 60_000, 5, 100).await.expect("fanout 2");
+            assert_eq!(out2.queued, 1);
+            tx.commit().await.expect("commit 2");
+        }
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Reopen {
+                    alert_id: alert_id.clone(),
+                    severity: AlertSeverity::Warning,
+                    title: "1 device lost connectivity at site".to_owned(),
+                    detail_json: r#"{"offline_device_count":1}"#.to_owned(),
+                    flapping: false,
+                    flapping_since_ms: None,
+                    notify_due_at_ms: Some(t2_hold),
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant1, &alert_id, 3),
+                    alert_id: alert_id.clone(),
+                    seq: 3,
+                    event_kind: AlertEventKind::Reopened,
+                    state_after: AlertState::Open,
+                    severity: AlertSeverity::Warning,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{"offline_device_count":1}"#.to_owned(),
+                    occurred_ms: t2,
+                    notify_eligible: true,
+                    notify_after_ms: Some(t2_hold),
+                }],
+                t2,
+            )
+            .await
+            .expect("reopen 2");
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::UpdateActive {
+                    alert_id: alert_id.clone(),
+                    severity: AlertSeverity::Warning,
+                    title: None,
+                    detail_json: None,
+                    bump_occurrences: false,
+                    bump_version: true,
+                    flapping: true,
+                    flapping_since_ms: Some(t2 + 30_000),
+                    observation_stale: false,
+                    observation_stale_at_ms: None,
+                    schedule_notify_at_ms: Some(t2 + 30_000),
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant1, &alert_id, 4),
+                    alert_id: alert_id.clone(),
+                    seq: 4,
+                    event_kind: AlertEventKind::FlappingSuppressed,
+                    state_after: AlertState::Open,
+                    severity: AlertSeverity::Warning,
+                    flapping: true,
+                    suppressed: true,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{"transitions_in_window":4}"#.to_owned(),
+                    occurred_ms: t2 + 30_000,
+                    notify_eligible: true,
+                    notify_after_ms: None,
+                }],
+                t2 + 30_000,
+            )
+            .await
+            .expect("flap during hold");
+            tx.commit().await.expect("commit 3");
+        }
+        // Force `notify_due_at = t2 + 30_000` (simulating an earlier wake) and call fanout at `t2 + 30_000`:
+        // Strict `seq`-prefix split MUST split at idx = 0 (seq 3 held until `t2_hold`), fan out 0 rows,
+        // NOT drop seq 3 behind seq 4, keep watermark = 2, and set `notify_due_at = t2_hold`!
+        sqlx::query(
+            "UPDATE app.alerts SET notify_due_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+             WHERE id = $1::uuid",
+        )
+        .bind(alert_id.as_str())
+        .bind(i64::try_from(t2 + 30_000).expect("ms"))
+        .execute(&mut admin)
+        .await
+        .expect("set notify_due_at");
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            let out = tx.fanout_alert_deliveries(&alert_id, t2 + 30_000, 5, 100).await.expect("fanout held");
+            assert_eq!(out.queued, 0, "seq-prefix split must not skip held seq 3 to deliver seq 4");
+            tx.commit().await.expect("commit held");
+        }
+        let wm_due: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT delivery_watermark_seq, (extract(epoch FROM notify_due_at) * 1000)::bigint
+             FROM app.alerts WHERE id = $1::uuid",
+        )
+        .bind(alert_id.as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("check wm_due");
+        assert_eq!(wm_due, (2, Some(i64::try_from(t2_hold).expect("hold"))));
+
+        // At `t2_hold`, fanout delivers BOTH seq 3 and seq 4 in order and advances watermark to 4!
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            let out = tx.fanout_alert_deliveries(&alert_id, t2_hold, 5, 100).await.expect("fanout due");
+            assert_eq!(out.queued, 2, "both seq 3 (reopened) and seq 4 (flapping_suppressed) must fan out");
+            tx.commit().await.expect("commit due");
+        }
+
+        // Defense in depth: Resolve with `clear_notify = true` AFTER `delivery_watermark_seq >= opened_or_reopened_seq`
+        // MUST NOT suppress the recovery event or clear `notify_due_at`.
+        {
+            let scope = tenant_scope(&tenant1);
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Resolve {
+                    alert_id: alert_id.clone(),
+                    reason: ownrmm_proto::alert::AlertResolvedReason::Recovered,
+                    schedule_notify_at_ms: None,
+                    clear_notify: true,
+                    delivery_watermark_seq: 5,
+                    opened_or_reopened_seq: 3,
+                },
+                &[AlertEventWrite {
+                    id: alert_event_id(&tenant1, &alert_id, 5),
+                    alert_id: alert_id.clone(),
+                    seq: 5,
+                    event_kind: AlertEventKind::Recovered,
+                    state_after: AlertState::Resolved,
+                    severity: AlertSeverity::Warning,
+                    flapping: false,
+                    suppressed: true,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: r#"{"resolved_reason":"recovered"}"#.to_owned(),
+                    occurred_ms: t2_hold + 1_000,
+                    notify_eligible: false,
+                    notify_after_ms: None,
+                }],
+                t2_hold + 1_000,
+            )
+            .await
+            .expect("defense-in-depth resolve");
+            tx.commit().await.expect("commit resolve");
+        }
+        let ev5: (bool, bool) = sqlx::query_as(
+            "SELECT suppressed, notify_eligible FROM app.alert_events WHERE alert_id = $1::uuid AND seq = 5",
+        )
+        .bind(alert_id.as_str())
+        .fetch_one(&mut admin)
+        .await
+        .expect("ev5");
+        assert_eq!(ev5, (false, true), "already-fanned-out opening must never allow coalesced-away suppression");
+
         db.close().await;
         drop(admin);
         database.destroy().await;
