@@ -13,7 +13,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessHandleCount, GetProcessTimes, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
-use super::super::tests::handle_measurement_exclusive;
+use super::super::tests::{handle_activity_shared, handle_measurement_exclusive};
 use super::*;
 
 const LONG: TerminalLimits = TerminalLimits { lease_until_ms: u64::MAX, idle_s: 900, life_s: 14_400 };
@@ -798,6 +798,7 @@ fn rt_64_unexpected_helper_kill_ends_as_failed_even_with_full_output_buffer() {
 /// `RT-64`, item 1 & 3: invoking `run_host` directly with extra arguments or without a valid control pipe fails closed.
 #[test]
 fn rt_64_direct_helper_refuses_extra_args_and_invalid_invocation() {
+    let _alone = handle_measurement_exclusive();
     assert!(!run_host(&["extra".to_owned()]));
     // Spawning the trampoline with NUL stdin (not a pipe) and with piped garbage/duplicate handles must fail closed.
     let exe = std::env::current_exe().expect("current_exe");
@@ -886,7 +887,6 @@ fn rt_64_direct_helper_refuses_extra_args_and_invalid_invocation() {
         assert!(!child.wait().expect("wait").success());
 
         // 4. Full live terminal session through the real `ownrmm-agent.exe terminal-host` binary.
-        let _alone = handle_measurement_exclusive();
         let state = State::new("real-bin");
         let mut terminals = Terminals::new(ConPtyHost {
             root: state.0.clone(),
@@ -929,7 +929,7 @@ fn rt_64_fast_exiting_shell_and_baseline_handles() {
     thread::sleep(Duration::from_millis(500));
     let before = handles();
 
-    for code in [0_i64, 1, 42] {
+    for code in [0_i64, 1, 42, i64::from(STATUS_CONTROL_C_EXIT)] {
         let mut terminals = state.terminals();
         let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
         seen.types(&format!("exit {code}\r"));
@@ -977,6 +977,7 @@ fn rt_29_a_start_that_fails_leaves_nothing_on_windows() {
 /// `RT-32`: what an operator has unpacked there goes as well, and what a link names stays.
 #[test]
 fn rt_32_a_folder_goes_with_everything_in_it() {
+    let _shared = handle_activity_shared();
     let state = State::new("full");
     let (full, other) = (state.0.join("full"), state.0.join("other"));
     fs::create_dir_all(&other).expect("a folder");
@@ -1010,6 +1011,7 @@ fn rt_32_a_folder_goes_with_everything_in_it() {
 /// put one there, and the agent deletes as `LocalSystem`.
 #[test]
 fn rt_32_a_link_in_place_of_the_folder_is_never_followed() {
+    let _shared = handle_activity_shared();
     let state = State::new("link");
     let other = state.0.join("other");
     fs::create_dir_all(other.join("below")).expect("folders");

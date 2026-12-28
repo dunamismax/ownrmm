@@ -86,6 +86,14 @@ const DELETE_PAUSE: Duration = Duration::from_millis(50);
 const STARTUP_CLEANUP_WAIT: Duration = Duration::from_secs(5);
 /// Maximum number of `PeekNamedPipe` drain iterations per command batch in the helper (`64 * 64 = 4096` frames).
 const MAX_DRAIN_ROUNDS: usize = 64;
+/// Exit code Windows' `conhost.exe` delivers to attached console shells when its `HPCON` closes (`STATUS_CONTROL_C_EXIT`).
+const STATUS_CONTROL_C_EXIT: u32 = 0xC000_013A;
+/// Poll slice used when confirming whether the helper is also exiting after the shell exits (`RT-64`, item 4).
+const HELPER_EXIT_CHECK_SLICE: Duration = Duration::from_millis(50);
+/// Maximum grace wait when the shell exited with `STATUS_CONTROL_C_EXIT`: if the helper was killed externally, its
+/// `HPCON` closes during kernel teardown and `conhost.exe` can terminate the shell moments before the helper's own
+/// process object becomes signaled.
+const HELPER_EXIT_CHECK_CTRL_C: Duration = Duration::from_millis(1_000);
 
 /// How [`ConPtyHost`] invokes the `terminal-host` helper (`RT-64`, item 5).
 #[derive(Debug, Clone)]
@@ -297,6 +305,7 @@ impl ConPtyHost {
             helper_job,
             input,
             process: shell_process,
+            ending: AtomicBool::new(false),
             folder,
         })
     }
@@ -938,7 +947,41 @@ pub struct ConPty {
     helper_job: OwnedHandle,
     input: OwnedHandle,
     process: OwnedHandle,
+    ending: AtomicBool,
     folder: Folder,
+}
+
+impl ConPty {
+    /// Confirms whether `self.helper` has exited or is finishing kernel teardown right as `self.process` exited
+    /// (`RT-64`, item 4). During a normal shell exit, `terminal-host` remains blocked on `req_read` until `close()`.
+    fn helper_exited_unexpectedly(&self, ctrl_c_exit: bool) -> bool {
+        let budget = if self.ending.load(Ordering::Acquire) {
+            Duration::ZERO
+        } else if ctrl_c_exit {
+            HELPER_EXIT_CHECK_CTRL_C
+        } else {
+            HELPER_EXIT_CHECK_SLICE
+        };
+        let deadline = Instant::now() + budget;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait_ms = if self.ending.load(Ordering::Acquire) || remaining.is_zero() {
+                0
+            } else {
+                u32::try_from(remaining.min(HELPER_EXIT_CHECK_SLICE).as_millis()).unwrap_or(50).max(1)
+            };
+            // SAFETY: `self.helper` is open for `SYNCHRONIZE`.
+            match unsafe { WaitForSingleObject(self.helper.raw(), wait_ms) } {
+                WAIT_TIMEOUT => {
+                    if wait_ms == 0 || self.ending.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        return false;
+                    }
+                }
+                // `WAIT_OBJECT_0` (helper exited) or `WAIT_FAILED`: fail closed as unexpected helper exit.
+                _ => return true,
+            }
+        }
+    }
 }
 
 impl Drop for ConPty {
@@ -981,25 +1024,31 @@ impl Pty for ConPty {
 
     fn wait_for_exit(&self, most: Duration) -> Option<PtyExit> {
         let ms = u32::try_from(most.as_millis()).unwrap_or(1_000);
-        let handles = [self.process.raw(), self.helper.raw()];
+        // Check `helper` at index 0 so a simultaneous helper crash and shell exit always resolves to `Failed` (`RT-64`).
+        let handles = [self.helper.raw(), self.process.raw()];
         // SAFETY: both process handles are open for `SYNCHRONIZE`.
         match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, ms) } {
             WAIT_TIMEOUT => None,
-            WAIT_OBJECT_0 => {
+            // Helper exited unexpectedly (`WAIT_OBJECT_0`) or `WAIT_FAILED`: end `host_job` and fail (`RT-64`, item 4).
+            x if x != WAIT_OBJECT_0 + 1 => {
+                terminate(&self.host_job);
+                Some(PtyExit::Failed)
+            }
+            _ => {
                 let mut code = 0;
                 // SAFETY: `self.process` is open and `code` is a valid out-pointer.
                 let ok = unsafe { GetExitCodeProcess(self.process.raw(), &mut code) };
+                if self.helper_exited_unexpectedly(ok != 0 && code == STATUS_CONTROL_C_EXIT) {
+                    terminate(&self.host_job);
+                    return Some(PtyExit::Failed);
+                }
                 Some(PtyExit::Exited((ok != 0).then_some(i64::from(code))))
-            }
-            // Helper exited unexpectedly (`WAIT_OBJECT_0 + 1`) or `WAIT_FAILED`: end `host_job` and fail (`RT-64`, item 4).
-            _ => {
-                terminate(&self.host_job);
-                Some(PtyExit::Failed)
             }
         }
     }
 
     fn end_tree(&self) {
+        self.ending.store(true, Ordering::Release);
         terminate(&self.shell_job);
     }
 
