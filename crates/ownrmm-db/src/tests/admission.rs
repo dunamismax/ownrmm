@@ -40,7 +40,7 @@ async fn make_clean_tenant(db: &Db, tag: u32, name: &str) -> (Id, Id, TenantScop
     let site = new_id(tag + 1);
     let scope = TenantScope::for_new_tenant(&view, &tenant).expect("scope");
     let mut tx = scope.begin(db).await.expect("tx");
-    tx.create_tenant(name, &admin_id, T0).await.expect("create tenant");
+    tx.create_tenant(name, false, &admin_id, T0).await.expect("create tenant");
     assert!(matches!(
         tx.create_site(&site, "HQ", T0, SITES_PER_TENANT).await.expect("create site"),
         CreatedSite::Created(_)

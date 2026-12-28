@@ -272,7 +272,11 @@ impl Scene {
     }
 
     fn open(&mut self, limits: TerminalLimits) -> Result<TerminalKey, TerminalRefusal> {
-        self.terminals.open(TerminalShell::Cmd, size(80, 25), limits)
+        let driver = crate::sim::SimulatedDriver::new(1);
+        let leave = crate::trust::TrustKeeper::open(&driver, ownrmm_proto::update::Phase::NoUpdate)
+            .terminal_leave()
+            .expect("unsigned test driver mints TerminalLeave");
+        self.terminals.open(TerminalShell::Cmd, size(80, 25), limits, leave)
     }
 
     /// Opens one and waits until it runs.

@@ -31,6 +31,7 @@ use crate::jobs::job_summary;
 use crate::policy_api::DEVICE_PARAMETER;
 use crate::respond::{self, Refusal, UpdateProblem};
 use crate::session::database_refusal;
+use crate::signing::Signers;
 use crate::state::{AppState, Listener, Shared};
 
 /// How long a request lives if the operator does not say (`MT-261`), and the least and the most that they can say.
@@ -192,6 +193,7 @@ async fn try_restart(
     };
     let records = change.tx.job_records_by_ids(&ids).await.map_err(failed)?;
     change.commit(state).await?;
-    let job = records.first().map(job_summary).ok_or(Refusal::Internal)?;
+    let signers = Signers::default();
+    let job = records.first().map(|rec| job_summary(rec, &signers)).ok_or(Refusal::Internal)?;
     Ok(respond::body(StatusCode::CREATED, &RestartDeviceResponse { job }))
 }

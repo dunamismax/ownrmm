@@ -677,7 +677,7 @@ pub async fn drop_signature_withdrawals(db: &Db) -> Result<u64, Error> {
     convert::unsigned(i64::from(dropped))
 }
 
-/// One tenant in a `super_admin`'s list of all of them (MT-44).
+/// One tenant in a `super_admin`'s list of all of them (MT-44, MT-277).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantSummary {
     /// The tenant.
@@ -690,6 +690,8 @@ pub struct TenantSummary {
     pub sites: u64,
     /// How many devices it has that are not revoked.
     pub devices: u64,
+    /// Whether this tenant requires signed scripts (`MT-166`, `MT-277`).
+    pub signed_script_mode: bool,
 }
 
 /// One device in a `super_admin`'s fleet table over every tenant (MT-44).
@@ -843,8 +845,8 @@ impl PlatformTx {
 
         let rows = sqlx::query!(
             r#"SELECT tenant_id AS "tenant_id!", name AS "name!", archived AS "archived!", sites AS "sites!",
-                      devices AS "devices!"
-               FROM app.x_sa_tenants($1, NULL, $2, $3)"#,
+                      devices AS "devices!", signed_script_mode AS "signed_script_mode!"
+               FROM app.x_sa_tenants_v2($1, NULL, $2, $3)"#,
             operator_uuid,
             after.map(convert::uuid).transpose()?,
             i32::try_from(limit.min(200)).unwrap_or(200),
@@ -860,6 +862,7 @@ impl PlatformTx {
                     archived: row.archived,
                     sites: convert::unsigned(row.sites)?,
                     devices: convert::unsigned(row.devices)?,
+                    signed_script_mode: row.signed_script_mode,
                 })
             })
             .collect()

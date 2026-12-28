@@ -21,6 +21,7 @@ use crate::clock::{RandomSource, ServerTimeEstimator};
 use crate::os::{AgentDriver, LogEvent};
 use crate::retry::ConnectionEnding;
 use crate::store::StoreError;
+use crate::trust::UninstallLeave;
 
 const MAX_INT_U64: u64 = MAX_INT as u64;
 
@@ -126,13 +127,16 @@ pub enum UninstallReportOutcome {
 }
 
 /// In-memory retry state kept across reconnects if `agent.uninstall_ack` was lost in transit after a
-/// remote `agent.uninstall` (`PR-184`, `PR-185.7`, `PR-186.3`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// remote `agent.uninstall` (`PR-184`, `PR-185.7`, `PR-186.3`, `SI-62`, `SI-117`).
+#[derive(Debug)]
 pub(crate) struct PendingRemoteUninstall {
     pub(crate) request_id: Id,
     pub(crate) report_id: Id,
     /// Whether the report has left, so that the server may count the agent as removed already (`SI-62`).
     pub(crate) report_sent: bool,
+    /// Linear capability token minted before `agent.uninstall_report` left the wire while `allows_unsigned()`
+    /// was `true` (`SI-62`, `SI-117`). Consumed once on `Confirmed` and dropped on any non-confirmed outcome.
+    pub(crate) leave: Option<UninstallLeave>,
 }
 
 /// Generates a random RFC 4122 version-4 UUID `report_id` from `rng` (`PR-16`, `PR-184`).

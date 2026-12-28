@@ -113,7 +113,12 @@ export type CreateTenantRequest = {
 /**
  * The tenant's name: 1 to 128 bytes, with no control character.
  */
-name: string, };
+name: string, 
+/**
+ * Whether the tenant starts in signed-script mode (`MT-277`, `Q-131`). Omitting defaults to `true`;
+ * passing `null` is refused (`400 bad_request`).
+ */
+signed_script_mode?: boolean, };
 
 export type TenantInfo = { 
 /**
@@ -131,7 +136,11 @@ archived: boolean,
 /**
  * The role of the operator who asked, in this tenant.
  */
-role: Role, };
+role: Role, 
+/**
+ * Whether this tenant requires signed scripts (`MT-166`, `MT-277`).
+ */
+signed_script_mode: boolean, };
 
 export type SetTenantRoleRequest = { 
 /**
@@ -874,7 +883,11 @@ sites: number,
 /**
  * Number of non-revoked devices in this tenant.
  */
-devices: number, };
+devices: number, 
+/**
+ * Whether this tenant requires signed scripts (`MT-166`, `MT-277`).
+ */
+signed_script_mode: boolean, };
 
 export type ArchivedTenant = { 
 /**
@@ -2383,7 +2396,15 @@ output_sha256: string | null,
 /**
  * Whether server-computed output hash or count differed from the agent's report (PR-129).
  */
-output_mismatch: boolean, };
+output_mismatch: boolean, 
+/**
+ * Short 16-hex identifier of the operator key that signed this script job, or `null` (`MT-279`).
+ */
+signed_key_id: string | null, 
+/**
+ * Display name of the signing key from the tenant's stored key list, or `null` (`MT-279`).
+ */
+signed_signer: string | null, };
 
 export type JobInfo = { 
 /**
@@ -2534,7 +2555,15 @@ output_sha256: string | null,
 /**
  * Whether server-computed output hash or count differed from the agent's report (PR-129).
  */
-output_mismatch: boolean, };
+output_mismatch: boolean, 
+/**
+ * Short 16-hex identifier of the operator key that signed this script job, or `null` (`MT-279`).
+ */
+signed_key_id: string | null, 
+/**
+ * Display name of the signing key from the tenant's stored key list, or `null` (`MT-279`).
+ */
+signed_signer: string | null, };
 
 export type CreatedJobs = { 
 /**

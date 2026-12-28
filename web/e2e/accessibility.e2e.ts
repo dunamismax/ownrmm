@@ -336,7 +336,14 @@ async function mountConsoleFixtures(page: Page) {
 			contentType: 'application/json',
 			body: JSON.stringify({
 				items: [
-					{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 2, devices: 1 }
+					{
+						id: TENANT_A,
+						name: 'Harbour Clinic',
+						archived: false,
+						sites: 2,
+						devices: 1,
+						signed_script_mode: false
+					}
 				] satisfies TenantSummary[],
 				next_cursor: null
 			})
@@ -350,7 +357,8 @@ async function mountConsoleFixtures(page: Page) {
 				id: TENANT_A,
 				name: 'Harbour Clinic',
 				archived: false,
-				role: 'super_admin'
+				role: 'super_admin',
+				signed_script_mode: false
 			} satisfies TenantInfo)
 		})
 	);
@@ -669,6 +677,8 @@ async function mountConsoleFixtures(page: Page) {
 		output_kept_bytes: 42,
 		output_sha256: '9'.repeat(64),
 		output_mismatch: false,
+		signed_key_id: null,
+		signed_signer: null,
 		secret_env: [],
 		sent_ms: COLLECTED_MS + 500,
 		acknowledged_ms: COLLECTED_MS + 600,

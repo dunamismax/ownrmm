@@ -145,6 +145,8 @@ function installJob(deviceId: string, body: InstallUpdatesRequest): JobInfo {
 		output_kept_bytes: 0,
 		output_sha256: null,
 		output_mismatch: false,
+		signed_key_id: null,
+		signed_signer: null,
 		secret_env: [],
 		sent_ms: created + 1_000,
 		acknowledged_ms: created + 1_000,

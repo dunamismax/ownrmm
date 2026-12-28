@@ -129,7 +129,13 @@ async function mount(
 		expires_ms: Date.now() + 12 * 60 * 60 * 1000,
 		step_up_until_ms: Date.now() + 5 * 60 * 1000
 	};
-	const tenant: TenantInfo = { id: TENANT, name: 'Harbour Clinic', archived: false, role };
+	const tenant: TenantInfo = {
+		id: TENANT,
+		name: 'Harbour Clinic',
+		archived: false,
+		role,
+		signed_script_mode: false
+	};
 	const device = {
 		id: DEVICE,
 		hostname: 'RECEPTION-1',

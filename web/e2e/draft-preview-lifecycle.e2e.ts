@@ -273,7 +273,8 @@ async function seedDevicePlacementFixture(
 				id: TENANT_A,
 				name: 'Harbour Clinic',
 				archived: false,
-				role: 'tenant_admin'
+				role: 'tenant_admin',
+				signed_script_mode: false
 			} satisfies TenantInfo)
 		})
 	);
@@ -1269,8 +1270,22 @@ async function seedJobsMultiTenantFixture(
 			contentType: 'application/json',
 			body: JSON.stringify({
 				items: [
-					{ id: TENANT_A, name: 'Alpha Clinic', archived: false, sites: 1, devices: 1 },
-					{ id: TENANT_B, name: 'Beta Clinic', archived: false, sites: 1, devices: 1 }
+					{
+						id: TENANT_A,
+						name: 'Alpha Clinic',
+						archived: false,
+						sites: 1,
+						devices: 1,
+						signed_script_mode: false
+					},
+					{
+						id: TENANT_B,
+						name: 'Beta Clinic',
+						archived: false,
+						sites: 1,
+						devices: 1,
+						signed_script_mode: false
+					}
 				],
 				next_cursor: null
 			} satisfies ApiPage<TenantSummary>)
@@ -1326,6 +1341,8 @@ async function seedJobsMultiTenantFixture(
 					output_kept_bytes: 0,
 					output_sha256: null,
 					output_mismatch: false,
+					signed_key_id: null,
+					signed_signer: null,
 					secret_env: (posted.secret_env as string[]) ?? [],
 					sent_ms: null,
 					acknowledged_ms: null,
@@ -1365,6 +1382,8 @@ async function seedJobsMultiTenantFixture(
 					output_kept_bytes: 0,
 					output_sha256: null,
 					output_mismatch: false,
+					signed_key_id: null,
+					signed_signer: null,
 					secret_env: (posted.secret_env as string[]) ?? [],
 					sent_ms: null,
 					acknowledged_ms: null,

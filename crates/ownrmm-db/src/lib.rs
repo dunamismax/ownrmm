@@ -170,7 +170,8 @@ pub use signature_withdrawals::{
     StoredStatement, WaitingWithdrawal, WithdrawalAnswer, withdrawal_ends_ms,
 };
 pub use signing::{
-    JobSignatures, SealedSignature, SigningDevice, TenantSigning, TenantSigningSettings, seal_statement_salt,
+    JobSignatures, RequireSignaturesOutcome, SealedSignature, SigningDevice, TenantSigning, TenantSigningSettings,
+    seal_statement_salt,
 };
 pub use tenants::{
     ArchiveOutcome, ArchivedTenantCounts, CreatedSite, DeletedSite, RenamedSite, SITES_PAGE, SITES_PER_TENANT, Site,

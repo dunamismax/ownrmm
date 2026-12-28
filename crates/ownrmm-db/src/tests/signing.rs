@@ -43,14 +43,20 @@ fn signed_job(n: u32, device: &Id) -> (NewJob, SealedSignature) {
         request_id: Some(new_id(900 + n)),
         request_fingerprint: Some([n as u8; 32]),
     };
-    let salt = seal_statement_salt(&keys(), &id_, [n as u8 + 100; 24], &[9; 32]).expect("sealed");
-    (job, SealedSignature { statement: envelope(n), salt_sealed: Some(salt) })
+    let salt = seal_statement_salt(&keys(), &id_, [(n as u8).wrapping_add(100); 24], &[9; 32]).expect("sealed");
+    (job, SealedSignature { signed_key_id: key_id(n), statement: envelope(n), salt_sealed: Some(salt) })
+}
+
+/// Valid 16-hex signer key identifier (`MT-279`).
+fn key_id(n: u32) -> String {
+    format!("{n:016x}")
 }
 
 /// Something in the form of an envelope. Nothing here looks inside.
 fn envelope(n: u32) -> String {
     let (payload, signature) = (b64_encode(&n.to_be_bytes()), b64_encode(&[7; 64]));
-    format!(r#"{{"key_id":"k{n}","payload":"{payload}","purpose":"ownrmm.v1.script","signature":"{signature}"}}"#)
+    let kid = key_id(n);
+    format!(r#"{{"key_id":"{kid}","payload":"{payload}","purpose":"ownrmm.v1.script","signature":"{signature}"}}"#)
 }
 
 const HELD: &str = "SELECT count(*) FROM app.jobs WHERE statement IS NOT NULL";
@@ -273,7 +279,7 @@ fn mt_167_a_claimed_job_comes_with_its_statement_and_its_salt_or_not_at_all() {
         let signature = claimed.claimed[0].signature.as_ref().expect("signed");
         assert_eq!(
             (signature.statement.key_id.as_str(), &signature.statement.payload.0[..]),
-            ("k1", &[0, 0, 0, 1][..])
+            (key_id(1).as_str(), &[0, 0, 0, 1][..])
         );
         assert_eq!(signature.salt.as_ref().expect("a salt").0.0, [9; 32]);
         tx.commit().await.expect("commit");
@@ -311,10 +317,27 @@ fn mt_166_a_tenant_that_requires_signatures_gets_and_sends_no_unsigned_job() {
         tx.store_job_signature(&signed.id, &signature).await.expect("stored");
         tx.commit().await.expect("commit");
         let mut tx = scope.begin(&db).await.expect("tx");
-        assert_eq!(tx.require_signatures(true, T0).await.expect_err("no lock").kind(), ErrorKind::LockOrder);
+        assert_eq!(
+            tx.require_signatures(true, &id(ADMIN), T0).await.expect_err("no lock").kind(),
+            ErrorKind::LockOrder
+        );
         tx.lock_tenant(Hold::Exclusive).await.expect("lock");
-        tx.require_signatures(true, T0 + 10).await.expect("required");
+        let outcome = tx.require_signatures(true, &id(ADMIN), T0 + 10).await.expect("required");
+        // MT-278: waiting unsigned script job `plain(2)` is cancelled in the same transaction, while `sent`
+        // unsigned `plain(1)` and `queued` signed `signed` are untouched.
+        assert_eq!(outcome.unsigned_jobs_cancelled, 1);
+        assert_eq!(outcome.cancelled_job_ids, vec![new_id(2)]);
         tx.commit().await.expect("commit");
+        let mut tx = scope.begin_read(&db).await.expect("tx");
+        let cancelled = tx.job_record(&new_id(2)).await.expect("read").expect("plain(2)");
+        assert_eq!(cancelled.state, JobState::Cancelled);
+        assert_eq!(cancelled.cancelled_by, Some(id(ADMIN)));
+        assert_eq!(cancelled.finished_ms, Some(T0 + 10));
+        assert_eq!(cancelled.cancel_resolved_ms, Some(T0 + 10));
+        let kept_signed = tx.job_record(&new_id(3)).await.expect("read").expect("signed");
+        assert_eq!(kept_signed.state, JobState::Queued);
+        assert_eq!(kept_signed.signed_key_id.as_deref(), Some(key_id(3).as_str()));
+        drop(tx);
 
         let mut tx = scope.begin(&db).await.expect("tx");
         tx.lock_tenant(Hold::Shared).await.expect("lock");
@@ -470,6 +493,116 @@ fn mt_167_what_the_check_said_is_kept_when_it_is_final_and_only_then() {
         for bad in ["check_reason = '<b>'", "check_reason = ''", "check_reason = NULL, check_detail = 'body'"] {
             exec(&mut admin, &format!("UPDATE app.jobs SET {bad} WHERE id = '{}'", new_id(2))).await.expect_err(bad);
         }
+        db.close().await;
+        drop(admin);
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_278_mt_279_require_signatures_cancels_waiting_unsigned_in_chunks_and_signed_key_id_survives_completion() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        must(&mut admin, "DELETE FROM app.job_output; DELETE FROM app.jobs; DELETE FROM app.audit_events").await;
+        let db = database.connect(2).await;
+        let device = id(&fixture_id(1, 6));
+        let scope = TenantScope::for_device(&db, &device).await.expect("lookup").expect("a tenant");
+
+        // Enqueue 550 queued unsigned script jobs (> 500 chunk size), 1 queued signed script job, and 1 queued
+        // non-script restart job so we exercise multi-chunk MT-278 cancellation and verify non-targets stay queued.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        tx.lock_tenant(Hold::Shared).await.expect("lock");
+        for n in 1..=550u32 {
+            let (base, _) = signed_job(n, &device);
+            let unsigned = NewJob {
+                secret_env: Vec::new(),
+                secret_env_sealed: None,
+                request_id: None,
+                request_fingerprint: None,
+                created_ms: T0 + u64::from(n),
+                ..base
+            };
+            tx.enqueue_job(&unsigned).await.expect("enqueue unsigned");
+        }
+        let (signed, signature) = signed_job(700, &device);
+        tx.enqueue_job(&signed).await.expect("enqueue signed");
+        tx.store_job_signature(&signed.id, &signature).await.expect("store signature");
+        tx.commit().await.expect("commit");
+
+        let admin_sess = new_id(1700);
+        must(
+            &mut admin,
+            &format!(
+                "INSERT INTO app.sessions (id, operator_id, token_sha256, created_at, expires_at, last_seen_at)
+                 VALUES ('{admin_sess}', '{ADMIN}', decode(repeat('d1', 32), 'hex'), now(), now() + interval '1 day', now())"
+            ),
+        )
+        .await;
+        let restart_id = new_id(701);
+        let mut rtx = scope.begin(&db).await.expect("rtx");
+        assert!(rtx.lock_actor(&id(ADMIN), &admin_sess).await.expect("lock actor").is_some());
+        rtx.lock_tenant(Hold::Shared).await.expect("lock tenant");
+        rtx.lock_devices_for_run(std::slice::from_ref(&device)).await.expect("lock device");
+        rtx.enqueue_restart_request(&crate::NewRestartJob {
+            id: restart_id.clone(),
+            device: device.clone(),
+            author: id(ADMIN),
+            away_sessions: ownrmm_proto::policy::AwaySessions::Wait,
+            created_ms: T0 + 701,
+            expires_ms: T0 + 86_400_000,
+            request_id: new_id(1701),
+            request_fingerprint: [0x71; 32],
+        })
+        .await
+        .expect("enqueue restart");
+        rtx.commit().await.expect("commit restart");
+
+        let mut tx = scope.begin(&db).await.expect("tx");
+        tx.lock_tenant(Hold::Exclusive).await.expect("lock");
+        let outcome = tx.require_signatures(true, &id(ADMIN), T0 + 10_000).await.expect("require");
+        tx.commit().await.expect("commit");
+        assert_eq!(outcome.unsigned_jobs_cancelled, 550);
+        assert_eq!(outcome.cancelled_job_ids.len(), 550);
+
+        assert_eq!(
+            count(&mut admin, "SELECT count(*) FROM app.jobs WHERE state = 'cancelled' AND cancel_resolved_at IS NOT NULL AND secret_retry_after IS NULL").await,
+            550
+        );
+        assert_eq!(
+            count(
+                &mut admin,
+                &format!(
+                    "SELECT count(*) FROM app.jobs WHERE id IN ('{}', '{}') AND state = 'queued'",
+                    signed.id, restart_id
+                )
+            )
+            .await,
+            2,
+            "signed script job and non-script restart job must stay queued"
+        );
+
+        // MT-279: `signed_key_id` survives completion after `jobs_erase_statement` erases `statement`, and DB
+        // CHECK rejects non-16-hex values and non-script rows carrying `signed_key_id`.
+        must(
+            &mut admin,
+            &format!("UPDATE app.jobs SET state = 'finished', finished_at = now() WHERE id = '{}'", signed.id),
+        )
+        .await;
+        assert_eq!(count(&mut admin, HELD).await, 0, "statement erased by jobs_erase_statement");
+        let mut tx = scope.begin_read(&db).await.expect("read");
+        let finished = tx.job_record(&signed.id).await.expect("job").expect("present");
+        assert_eq!(finished.state, JobState::Finished);
+        assert_eq!(finished.signed_key_id.as_deref(), Some(key_id(700).as_str()));
+        drop(tx);
+
+        for bad_sql in [
+            format!("UPDATE app.jobs SET signed_key_id = 'not-hex' WHERE id = '{}'", signed.id),
+            format!("UPDATE app.jobs SET signed_key_id = '0123456789ABCDEF' WHERE id = '{}'", signed.id),
+            format!("UPDATE app.jobs SET signed_key_id = '0123456789abcdef' WHERE id = '{restart_id}'"),
+        ] {
+            assert_eq!(sqlstate(&exec(&mut admin, &bad_sql).await.expect_err("CHECK refused")), "23514", "{bad_sql}");
+        }
+
         db.close().await;
         drop(admin);
         database.destroy().await;

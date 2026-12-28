@@ -18,6 +18,8 @@ use ownrmm_proto::terminal::{
     TerminalRefusal, TerminalShell, TerminalSize, terminal_time_is_up,
 };
 
+use crate::trust::TerminalLeave;
+
 pub use session::{LOOK_MS, OpeningFacts, TerminalEngine, TerminalSessionCtx};
 
 /// Input that waits for the pseudo-terminal: one window (`RT-22`).
@@ -150,7 +152,7 @@ pub trait TerminalBackend {
     /// `stopping`, also before a sleep, or `busy` (`RT-15`).
     fn has_room(&self) -> Result<(), TerminalRefusal>;
 
-    /// Begins to start a shell.
+    /// Begins to start a shell, consuming a [`TerminalLeave`] minted by `TrustKeeper` (`SI-117`).
     ///
     /// # Errors
     ///
@@ -160,6 +162,7 @@ pub trait TerminalBackend {
         shell: TerminalShell,
         size: TerminalSize,
         limits: TerminalLimits,
+        leave: TerminalLeave,
     ) -> Result<TerminalKey, TerminalRefusal>;
 
     /// How it is. `None` for one that was forgotten.
@@ -678,6 +681,7 @@ impl<H: PtyHost> TerminalBackend for Terminals<H> {
         shell: TerminalShell,
         size: TerminalSize,
         limits: TerminalLimits,
+        _leave: TerminalLeave,
     ) -> Result<TerminalKey, TerminalRefusal> {
         let mut board = self.board();
         board.has_room(self.0.host.awake_ms())?;

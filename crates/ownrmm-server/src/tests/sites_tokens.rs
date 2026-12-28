@@ -1200,7 +1200,14 @@ fn mt_44_mt_94_mt_100_mt_103_tenants_list_pagination_non_renewal_and_hourly_audi
         assert_eq!(p1.items.len(), 2);
         assert_eq!(
             p1.items[0],
-            TenantSummary { id: t_alpha.clone(), name: "Alpha Corp".to_owned(), archived: false, sites: 2, devices: 1 }
+            TenantSummary {
+                id: t_alpha.clone(),
+                name: "Alpha Corp".to_owned(),
+                archived: false,
+                sites: 2,
+                devices: 1,
+                signed_script_mode: false,
+            }
         );
         assert_eq!(p1.items[1].id, beta_lo);
         let c1 = p1.next_cursor.expect("c1");
@@ -1218,7 +1225,14 @@ fn mt_44_mt_94_mt_100_mt_103_tenants_list_pagination_non_renewal_and_hourly_audi
         assert_eq!(p2.items[0].id, beta_hi);
         assert_eq!(
             p2.items[1],
-            TenantSummary { id: t_gamma.clone(), name: "Gamma Corp".to_owned(), archived: true, sites: 0, devices: 0 }
+            TenantSummary {
+                id: t_gamma.clone(),
+                name: "Gamma Corp".to_owned(),
+                archived: true,
+                sites: 0,
+                devices: 0,
+                signed_script_mode: false,
+            }
         );
         let c2 = p2.next_cursor.expect("c2");
         let p3: Page<TenantSummary> = serde_json::from_slice(

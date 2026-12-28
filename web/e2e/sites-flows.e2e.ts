@@ -7,7 +7,8 @@ const tenant: TenantInfo = {
 	id: '11111111-1111-4111-8111-111111111111',
 	name: 'Harbour Clinic',
 	role: 'super_admin',
-	archived: false
+	archived: false,
+	signed_script_mode: false
 };
 const site: SiteInfo = {
 	id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',

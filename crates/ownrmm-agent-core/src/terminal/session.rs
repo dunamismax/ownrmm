@@ -24,6 +24,7 @@ use crate::agent::{ChannelSession, send_agent_frame};
 use crate::clock::ServerTimeEstimator;
 use crate::os::{AgentDriver, LogEvent};
 use crate::transport::TransportError;
+use crate::trust::TerminalLeave;
 
 /// How long the loop sleeps at most while a terminal is held (`RT-30`).
 pub const LOOK_MS: u64 = 25;
@@ -68,11 +69,9 @@ impl fmt::Debug for TerminalSessionCtx<'_> {
     }
 }
 
-/// What decides about an opening beside the terminals themselves (`RT-15`).
+/// What decides about an opening beside the terminals themselves and [`TerminalLeave`] (`RT-15`, `SI-117`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OpeningFacts {
-    /// This PC runs signed scripts only (`RT-4`).
-    pub signed_mode: bool,
     /// The agent is stopping or being removed.
     pub stopping: bool,
     /// An installation, a restart or an update of the agent holds the machine (`RT-38`).
@@ -195,6 +194,15 @@ impl TerminalEngine {
         }
     }
 
+    /// Marks every open terminal shut (`is_shut = true`) and ends it immediately so no further input or output
+    /// passes through, even before the next session tick (`SI-117`, `PR-152`, `RT-4`).
+    pub fn shut_all(&mut self, driver: &mut dyn AgentDriver, why: TerminalEnd) {
+        for held in self.held.values_mut() {
+            held.is_shut = true;
+        }
+        self.end_all(driver, why);
+    }
+
     /// The agent stops: ends every terminal, and says so as far as that is quick (`RT-36`).
     ///
     /// # Errors
@@ -219,7 +227,10 @@ impl TerminalEngine {
         self.is_open().then(|| mono_now.saturating_add(LOOK_MS))
     }
 
-    /// Acts on a `terminal.*` frame of the server.
+    /// Acts on a `terminal.*` frame of the server (`SI-117`, `RT-4`, `PR-152`).
+    ///
+    /// `leave` comes directly from `TrustKeeper::terminal_leave()` and is `None` whenever the PC is in
+    /// signed-script mode or its trust record is unreadable.
     ///
     /// # Errors
     ///
@@ -228,25 +239,32 @@ impl TerminalEngine {
         &mut self,
         ctx: &mut TerminalSessionCtx<'_>,
         facts: OpeningFacts,
+        leave: Option<TerminalLeave>,
         framed: Framed<ServerFrame>,
         mono_now: u64,
     ) -> Result<(), TransportError> {
         let estimate = ctx.time_estimator.estimate_ms(mono_now);
         match framed.frame {
-            ServerFrame::TerminalOpen(open) => return self.open(ctx, facts, &open, framed.seq, mono_now, estimate),
-            ServerFrame::TerminalInput(input) => {
-                self.act(ctx, &input.terminal_id, estimate, |held, backend| held.take_input(backend, &input))
+            ServerFrame::TerminalOpen(open) => {
+                return self.open(ctx, facts, leave, &open, framed.seq, mono_now, estimate);
             }
-            ServerFrame::TerminalResize(resize) => self.act(ctx, &resize.terminal_id, estimate, |held, backend| {
-                let size = TerminalSize::new(resize.cols, resize.rows).map_err(|_| Broken)?;
-                if !held.is_opened {
-                    return Err(Broken);
-                }
-                backend.resize(held.key, size);
-                Ok(())
-            }),
+            ServerFrame::TerminalInput(input) => {
+                self.act_if_allowed(ctx, &input.terminal_id, estimate, leave.is_some(), |held, backend| {
+                    held.take_input(backend, &input)
+                });
+            }
+            ServerFrame::TerminalResize(resize) => {
+                self.act_if_allowed(ctx, &resize.terminal_id, estimate, leave.is_some(), |held, backend| {
+                    let size = TerminalSize::new(resize.cols, resize.rows).map_err(|_| Broken)?;
+                    if !held.is_opened {
+                        return Err(Broken);
+                    }
+                    backend.resize(held.key, size);
+                    Ok(())
+                });
+            }
             ServerFrame::TerminalLease(lease) => {
-                self.act(ctx, &lease.terminal_id, estimate, |held, backend| {
+                self.act_if_allowed(ctx, &lease.terminal_id, estimate, leave.is_some(), |held, backend| {
                     held.renew(&lease, estimate)?;
                     if held.lease.is_live(estimate) {
                         backend.renew(held.key, on_own_clock(held.lease, mono_now, estimate));
@@ -268,15 +286,23 @@ impl TerminalEngine {
         Ok(())
     }
 
-    /// Does something with a terminal that is held here and whose lease is live. A broken rule ends it (`RT-25`).
-    fn act(
+    /// Does something with a terminal that is held here, not shut, allowed by trust, and whose lease is live.
+    /// Whenever `!allowed || held.is_shut`, ends and shuts the terminal immediately without invoking `what`
+    /// so zero bytes reach the PTY (`SI-117`, `PR-152`). A broken protocol rule ends it (`RT-25`).
+    fn act_if_allowed(
         &mut self,
         ctx: &mut TerminalSessionCtx<'_>,
         id: &Id,
         estimate: Option<u64>,
+        allowed: bool,
         what: impl FnOnce(&mut Held, &mut dyn TerminalBackend) -> Result<(), Broken>,
     ) {
         let (Some(held), Some(backend)) = (self.held.get_mut(id), ctx.driver.terminal_backend()) else { return };
+        if !allowed || held.is_shut {
+            held.is_shut = true;
+            held.end(backend, TerminalEnd::Closed);
+            return;
+        }
         if !held.lease.is_live(estimate) {
             held.end(backend, TerminalEnd::LeaseExpired);
         } else if what(held, backend).is_err() {
@@ -284,16 +310,18 @@ impl TerminalEngine {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "internal terminal open helper")]
     fn open(
         &mut self,
         ctx: &mut TerminalSessionCtx<'_>,
         facts: OpeningFacts,
+        leave: Option<TerminalLeave>,
         open: &TerminalOpen,
         seq: u64,
         mono_now: u64,
         estimate: Option<u64>,
     ) -> Result<(), TransportError> {
-        let begun = self.begin(ctx.driver, facts, open, mono_now, estimate);
+        let begun = self.begin(ctx.driver, facts, leave, open, mono_now, estimate);
         match begun {
             Ok((key, lease)) => {
                 self.held.insert(
@@ -320,18 +348,19 @@ impl TerminalEngine {
         }
     }
 
-    /// The reasons of `RT-15`, in their order.
+    /// The reasons of `RT-15`, in their order (`SI-117`).
     fn begin(
         &self,
         driver: &mut dyn AgentDriver,
         facts: OpeningFacts,
+        leave: Option<TerminalLeave>,
         open: &TerminalOpen,
         mono_now: u64,
         estimate: Option<u64>,
     ) -> Result<(TerminalKey, TerminalLease), TerminalRefusal> {
-        if facts.signed_mode {
+        let Some(leave) = leave else {
             return Err(TerminalRefusal::SignedMode);
-        }
+        };
         let backend = driver.terminal_backend().ok_or(TerminalRefusal::Unsupported)?;
         let room = backend.has_room();
         if facts.stopping || room == Err(TerminalRefusal::Stopping) {
@@ -352,7 +381,7 @@ impl TerminalEngine {
         };
         // Its bounds were checked when the frame was read.
         let size = open.size().map_err(|_| TerminalRefusal::FailedToStart)?;
-        backend.open(open.shell, size, limits).map(|key| (key, lease))
+        backend.open(open.shell, size, limits, leave).map(|key| (key, lease))
     }
 
     /// One look at every terminal: says what became of it, and sends what fits (`RT-54`).

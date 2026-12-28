@@ -262,8 +262,8 @@ fn mt_34_the_policy_does_not_hide_the_tenant_leading_indexes() {
                 "INSERT INTO app.tenants (id, name, created_at)
                      SELECT ('0000000' || t || '-0000-4000-9000-000000000001')::uuid, 'big ' || t, now()
                      FROM generate_series(4, 7) AS t;
-                 INSERT INTO app.tenant_settings (id, tenant_id, updated_at)
-                     SELECT id, id, now() FROM app.tenants WHERE name LIKE 'big %';
+                 INSERT INTO app.tenant_settings (id, tenant_id, signed_script_mode, updated_at)
+                     SELECT id, id, false, now() FROM app.tenants WHERE name LIKE 'big %';
                  INSERT INTO app.sites (id, tenant_id, name, created_at)
                      SELECT ('0000000' || t || '-0000-4000-9000-000000000002')::uuid,
                             ('0000000' || t || '-0000-4000-9000-000000000001')::uuid, 'hq', now()

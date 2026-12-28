@@ -180,6 +180,10 @@ Built and rehearsed on disposable PostgreSQL 18 clusters (`P1.9c`, `deploy/rehea
   - Through Caddy: the answers of the last deploy again. `GET .../devices/{device_id}/terminal` (also as a WebSocket), `GET` and `PUT .../terminal-policy` and `POST .../signature-withdrawals/code` `401` without a session, and `POST /api/v1/signing/withdraw` `400` for a body without a code. From another machine: the site `200`, the agent's name `404` and `400` as intended, the operator's name `200` over the tailnet and `403` over the public address.
   - All 22 names on the host answered as before, Caddy and PostgreSQL were not restarted, and `bin/coverage` passes.
   - Not seen: an operator who signs in, a withdrawal that the signing tool sends, an agent that reconnects, and a terminal, which is off.
+- **Deploy of 2026-12-28 (`aa6a871` -> `41febee`, migrations `0037` to `0043`):**
+  - Pre-deploy check confirmed zero running agent rollouts (`0`) and zero existing `alert_routes` using port `8443` (`Q-111`). `update.sh prepare` (`CARGO_BUILD_JOBS=4`) and `deploy/site/prepare.sh` completed cleanly in 5m 47s outside the deploy lock.
+  - Locked cutovers for both `ownrmm-server` and `ownrmm.com` ran cleanly at 12:50 UTC: synchronized pre-migration dump and audit anchor (3 chains, 0 broken), migrations `0037`–`0043` (`43/43` applied), candidate check on `127.0.0.1:4400`/`4401`, graceful incumbent drain (`drained: true`), atomic `current` swap, and live `https://ownrmm.com` smoke check (both locally and externally from MacBook, serving `41febee`). Unit and Caddy fragments were unchanged, so Caddy and PostgreSQL were not restarted.
+  - After it: `ownrmm-server` started on `epoch: 19` with `event: "releases", count: 0` (no `releases_off` warning — the live server and `ownrmm-cli` now trust both production release public keys `f70ebc75df3fd617` and `e234d5bfdb6bf3f7`); `audit verify` reported `3 chains, 0 broken`; `sealing verify` reported `3 rows checked, 0 failures`.
 
 ## First-time private owner bootstrap (`P1.9d`)
 

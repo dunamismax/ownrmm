@@ -1568,7 +1568,11 @@ impl AgentDriver for WindowsAgentDriver {
         super::uninstall::write_staged_uninstall_status(&self.storage, outcome);
     }
 
-    fn begin_remote_uninstall(&mut self, _request_id: &Id) -> LocalUninstallAction {
+    fn begin_remote_uninstall(
+        &mut self,
+        _request_id: &Id,
+        _leave: ownrmm_agent_core::trust::UninstallLeave,
+    ) -> LocalUninstallAction {
         super::uninstall::begin_windows_remote_uninstall(
             self.service_name.as_deref(),
             &self.storage,

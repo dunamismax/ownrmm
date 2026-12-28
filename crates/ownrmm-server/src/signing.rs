@@ -20,7 +20,7 @@ use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use ownrmm_db::{
-    AuditRecord, Hold, Role, TenantScope, TenantSigning, TenantSigningSettings, secret_env_fits_sealed_bound,
+    AuditRecord, Hold, Role, TenantScope, TenantSigning, TenantSigningSettings, TenantTx, secret_env_fits_sealed_bound,
 };
 use ownrmm_proto::api::{
     CREDENTIAL_REQUEST_BYTES, CreatedJobs, CreatedSigningRequest, EmptyRequest, JOB_REQUEST_BYTES,
@@ -464,6 +464,29 @@ pub(crate) fn stored_list(tenant: &Id, signing: &TenantSigning) -> Option<(KeyLi
     Some((list, envelope))
 }
 
+/// The names of the keys on a tenant's stored key list, keyed by short 16-hex `key_id` (`MT-171`, `MT-279`).
+///
+/// Parsed once per request via [`stored_list`] (not [`list_in_force`]) so an expired stored list still resolves
+/// display names and never errors.
+#[derive(Debug, Default)]
+pub(crate) struct Signers(BTreeMap<String, String>);
+
+impl Signers {
+    /// Reads and parses the tenant's stored key list once on `tx`.
+    pub(crate) async fn read(state: &Shared, tx: &mut TenantTx) -> Result<Self, Refusal> {
+        let settings = tx.tenant_signing().await.map_err(|error| database_refusal(state, &error))?;
+        let list =
+            settings.and_then(|settings| settings.signing).and_then(|signing| stored_list(tx.tenant_id(), &signing));
+        let names = list.map(|(list, _)| list.signers().map(|(key, name)| (key.key_id(), name.to_owned())).collect());
+        Ok(Self(names.unwrap_or_default()))
+    }
+
+    /// Display name for `key_id`, if present on the stored key list.
+    pub(crate) fn name_of(&self, key_id: &str) -> Option<&str> {
+        self.0.get(key_id).map(String::as_str)
+    }
+}
+
 /// The tenant's list, to be sent to its PCs, unless it has ended.
 pub(crate) fn list_to_send(tenant: &Id, signing: &TenantSigning, now_ms: u64) -> Option<Envelope> {
     stored_list(tenant, signing).filter(|(list, _)| list.expires_ms() > now_ms).map(|(_, envelope)| envelope)
@@ -622,25 +645,39 @@ async fn try_require(state: &Shared, granted: Granted, query: Option<&str>, body
     let mut change = cleared.tenant_change(state, Hold::Exclusive).await?;
     let now_ms = change.now_ms;
     let settings = change.tx.tenant_signing().await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let mut cancelled_job_ids = Vec::new();
     if settings.signed_script_mode != required {
         if required {
             list_in_force(&tenant, Some(settings.clone()), now_ms)?;
         }
-        change.tx.require_signatures(required, now_ms).await.map_err(failed)?;
+        let outcome = change.tx.require_signatures(required, &actor, now_ms).await.map_err(failed)?;
+        let mut detail = BTreeMap::from([("required".to_owned(), Value::Bool(required))]);
+        if required {
+            detail.insert(
+                "unsigned_jobs_cancelled".to_owned(),
+                Value::Int(i64::try_from(outcome.unsigned_jobs_cancelled).unwrap_or(i64::MAX)),
+            );
+            cancelled_job_ids = outcome.cancelled_job_ids;
+        }
         change.tx.audit(AuditRecord {
             time_ms: now_ms,
             actor: AuditActor::Operator(actor),
             action: "tenant.signed_mode_update".to_owned(),
             target: Some(("tenant".to_owned(), Some(tenant.clone()))),
-            detail: BTreeMap::from([("required".to_owned(), Value::Bool(required))]),
+            detail,
         });
     }
     // MT-159, item 9: no terminal stays open in a tenant that runs signed scripts only.
     let terminals = required.then(|| state.terminals.announce(Withdrawal::SignedMode(tenant.clone())));
+    let output_hub = state.output_hub.clone();
+    let tenant_for_streams = tenant.clone();
     change
         .commit_then(state, move || {
             if let Some(terminals) = terminals {
                 terminals.carried_out();
+            }
+            for job_id in &cancelled_job_ids {
+                output_hub.notify_job_ended(&tenant_for_streams, job_id);
             }
         })
         .await?;
@@ -832,7 +869,8 @@ async fn try_run(
                 return Err(Refusal::NotFound);
             }
             let records = reading.tx.job_records_by_ids(&ids).await.map_err(failed)?;
-            let jobs = records.iter().map(job_summary).collect();
+            let signers = Signers::read(state, &mut reading.tx).await?;
+            let jobs = records.iter().map(|rec| job_summary(rec, &signers)).collect();
             return Ok(respond::body(StatusCode::CREATED, &CreatedJobs { request_id: id, jobs }));
         }
     };

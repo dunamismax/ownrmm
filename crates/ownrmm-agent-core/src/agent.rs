@@ -1448,12 +1448,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
     }
 
-    /// Lets the rest of the agent go by what the PC trusts now (`SI-60`, `SI-62`).
-    fn follow_trust(&mut self, driver: &dyn AgentDriver) {
+    /// Lets the rest of the agent go by what the PC trusts now (`SI-60`, `SI-62`, `SI-117`).
+    fn follow_trust(&mut self, driver: &mut dyn AgentDriver) {
         if !self.pending_orphan_withdrawals.is_empty() {
             self.next_orphan_withdrawal_mono_ms = 0;
         }
         let allowed = self.trust.allows_unsigned();
+        if !allowed {
+            // `SI-117`, `RT-4`, `PR-152`: immediately mark every open terminal shut and end it without
+            // waiting for the next session tick, closing pipelined `TrustChange(join)` + `TerminalInput`.
+            self.terminals.shut_all(driver, TerminalEnd::Closed);
+        }
         if self.job_handler.on_trust_changed(driver, &mut self.store, &mut self.trust) > 0 {
             driver.log().record(LogEvent::UnsignedRefused { what: "waiting_scripts" });
         }
@@ -2382,15 +2387,13 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             has_uninstall && self.pending_remote_uninstall.is_some() && self.uninstall_has_to_wait();
         if has_uninstall
             && !uninstall_waits
-            && let Some(pending) = self.pending_remote_uninstall.clone()
+            && self.pending_remote_uninstall.is_some()
             && let Some(outcome) = self.execute_remote_uninstall_report(
                 driver,
                 opened.session.as_mut(),
                 &opened.effective_limits,
                 &mut send_seq,
                 &mut recv_seq,
-                pending.request_id,
-                pending.report_id,
             )
         {
             return outcome;
@@ -2815,15 +2818,13 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
             if uninstall_waits && !self.uninstall_has_to_wait() {
                 uninstall_waits = false;
-                if let Some(pending) = self.pending_remote_uninstall.clone()
+                if self.pending_remote_uninstall.is_some()
                     && let Some(outcome) = self.execute_remote_uninstall_report(
                         driver,
                         opened.session.as_mut(),
                         &opened.effective_limits,
                         &mut send_seq,
                         &mut recv_seq,
-                        pending.request_id,
-                        pending.report_id,
                     )
                 {
                     return outcome;
@@ -3156,24 +3157,22 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                     }
                                     continue;
                                 }
-                                let report_id = match &self.pending_remote_uninstall {
+                                let (report_id, report_sent, leave) = match self.pending_remote_uninstall.take() {
                                     Some(existing) if existing.request_id == cmd.request_id => {
-                                        existing.report_id.clone()
+                                        (existing.report_id, existing.report_sent, existing.leave)
                                     }
                                     _ => match generate_report_id(driver.rng()) {
-                                        Ok(id) => id,
+                                        Ok(id) => (id, false, None),
                                         Err(_) => {
                                             return SessionOutcome::Ended(ConnectionEnding::NetworkError);
                                         }
                                     },
                                 };
                                 self.pending_remote_uninstall = Some(PendingRemoteUninstall {
-                                    request_id: cmd.request_id.clone(),
-                                    report_id: report_id.clone(),
-                                    report_sent: self
-                                        .pending_remote_uninstall
-                                        .as_ref()
-                                        .is_some_and(|old| old.report_sent && old.report_id == report_id),
+                                    request_id: cmd.request_id,
+                                    report_id,
+                                    report_sent,
+                                    leave,
                                 });
                                 // It does not wait for a terminal, and ends it (`RT-38`).
                                 self.terminals.end_all(driver, TerminalEnd::Stopping);
@@ -3187,8 +3186,6 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                     &opened.effective_limits,
                                     &mut send_seq,
                                     &mut recv_seq,
-                                    cmd.request_id,
-                                    report_id,
                                 ) {
                                     return outcome;
                                 }
@@ -3234,7 +3231,6 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal remote uninstall helper sharing live session state")]
     fn execute_remote_uninstall_report(
         &mut self,
         driver: &mut dyn AgentDriver,
@@ -3242,9 +3238,23 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         limits: &EffectiveLimits,
         send_seq: &mut u64,
         recv_seq: &mut SeqCheck,
-        request_id: Id,
-        report_id: Id,
     ) -> Option<SessionOutcome> {
+        let mut pending = self.pending_remote_uninstall.take()?;
+        // `SI-62`, `SI-117`: mint `UninstallLeave` right before sending `agent.uninstall_report` while
+        // `allows_unsigned()` is `true`, or consume the stashed linear token from a prior `MissingReceipt`
+        // where the report had already left the wire.
+        let leave = match pending.leave.take() {
+            Some(existing) if pending.report_sent => existing,
+            _ => match self.trust.uninstall_leave() {
+                Some(minted) => minted,
+                None => {
+                    driver.log().record(LogEvent::UnsignedRefused { what: "uninstall" });
+                    return None;
+                }
+            },
+        };
+        let request_id = pending.request_id.clone();
+        let report_id = pending.report_id.clone();
         let actor = driver.uninstall_actor();
         let outcome = send_report_and_wait_ack(
             driver,
@@ -3265,22 +3275,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 stop_on_shutdown: true,
             },
         );
-        if let Some(pending) = &mut self.pending_remote_uninstall {
-            let left_nothing = UninstallReportOutcome::MissingReceipt {
-                report_id: report_id.clone(),
-                reason: UninstallMissingReceiptReason::SendFailed,
-            };
-            pending.report_sent |= outcome != left_nothing;
-        }
-        if !self.trust.allows_unsigned() && !matches!(outcome, UninstallReportOutcome::Confirmed { .. }) {
-            // `SI-62`: a removal from before the PC joined is told once more, and then it is over.
-            self.pending_remote_uninstall = None;
-        }
+        let send_failed = matches!(
+            &outcome,
+            UninstallReportOutcome::MissingReceipt { reason: UninstallMissingReceiptReason::SendFailed, .. }
+        );
+        pending.report_sent |= !send_failed;
         match outcome {
             UninstallReportOutcome::Confirmed { report_id, .. } => {
-                self.pending_remote_uninstall = None;
                 driver.processes().kill_all();
-                match driver.begin_remote_uninstall(&request_id) {
+                match driver.begin_remote_uninstall(&request_id, leave) {
                     LocalUninstallAction::Initiated => {
                         driver.log().record(LogEvent::RemoteUninstallInitiated {
                             request_id: request_id.clone(),
@@ -3297,10 +3300,23 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 Some(SessionOutcome::RemoteUninstalled { request_id, report_id })
             }
             UninstallReportOutcome::Rejected { .. } => {
-                self.pending_remote_uninstall = None;
+                drop(leave);
                 None
             }
             UninstallReportOutcome::MissingReceipt { reason, .. } => {
+                if !self.trust.allows_unsigned() {
+                    // `SI-62`: a removal from before the PC joined is told once more, and then it is over.
+                    drop(leave);
+                } else if send_failed {
+                    // `SI-117`: drop the freshly minted token immediately when nothing left the wire.
+                    drop(leave);
+                    self.pending_remote_uninstall = Some(pending);
+                } else {
+                    // Report left the wire without an ack: stash the linear token inside
+                    // `PendingRemoteUninstall` for reconnect retry (`SI-62`, `SI-117`).
+                    pending.leave = Some(leave);
+                    self.pending_remote_uninstall = Some(pending);
+                }
                 let ending = match reason {
                     UninstallMissingReceiptReason::ConnectFailed(e) => e,
                     UninstallMissingReceiptReason::ClosedBeforeAck(Some(code)) => ConnectionEnding::CloseCode(code),
@@ -3313,7 +3329,10 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 };
                 Some(SessionOutcome::Ended(ending))
             }
-            UninstallReportOutcome::UnsupportedByServer | UninstallReportOutcome::NotEnrolled => None,
+            UninstallReportOutcome::UnsupportedByServer | UninstallReportOutcome::NotEnrolled => {
+                drop(leave);
+                None
+            }
         }
     }
 
@@ -3346,13 +3365,13 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             | ServerFrame::TerminalLease(_)
             | ServerFrame::TerminalClose(_) => {
                 let facts = OpeningFacts {
-                    signed_mode: !self.trust.allows_unsigned(),
                     stopping: driver.is_shutdown_requested() || self.pending_remote_uninstall.is_some(),
                     machine_busy: self.machine_is_held(),
                 };
+                let leave = self.trust.terminal_leave();
                 let mut ctx =
                     TerminalSessionCtx { driver, session, limits, send_seq, time_estimator: &self.time_estimator };
-                let done = self.terminals.on_frame(&mut ctx, facts, framed, frame_mono_ms);
+                let done = self.terminals.on_frame(&mut ctx, facts, leave, framed, frame_mono_ms);
                 done.err().map(|err| err.to_connection_ending())
             }
             ServerFrame::HeartbeatAck(ack) => {

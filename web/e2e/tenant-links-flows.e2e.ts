@@ -81,6 +81,8 @@ const JOB: JobInfo = {
 	output_kept_bytes: 0,
 	output_sha256: null,
 	output_mismatch: false,
+	signed_key_id: null,
+	signed_signer: null,
 	secret_env: [],
 	sent_ms: null,
 	acknowledged_ms: null,
@@ -138,7 +140,8 @@ async function mount(page: Page, fixture: Fixture): Promise<string[]> {
 							name: NAMES[id]!,
 							archived: false,
 							sites: 1,
-							devices: 1
+							devices: 1,
+							signed_script_mode: false
 						}) satisfies TenantSummary
 				),
 				next_cursor: listed.length < fixture.visible.length ? 'more' : null
@@ -154,7 +157,8 @@ async function mount(page: Page, fixture: Fixture): Promise<string[]> {
 				id: tenantId,
 				name: NAMES[tenantId]!,
 				archived: false,
-				role: fixture.superAdmin ? 'super_admin' : 'technician'
+				role: fixture.superAdmin ? 'super_admin' : 'technician',
+				signed_script_mode: false
 			});
 		}
 		if (rest === '/devices') return json(route, { items: [own], next_cursor: null });

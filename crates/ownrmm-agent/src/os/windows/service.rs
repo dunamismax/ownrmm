@@ -1200,7 +1200,11 @@ mod terminal_tests {
 
     fn open(terminals: &mut Terminals<ConPtyHost>) -> Result<TerminalKey, TerminalRefusal> {
         let limits = TerminalLimits { lease_until_ms: u64::MAX, idle_s: 900, life_s: 14_400 };
-        terminals.open(TerminalShell::Cmd, TerminalSize::new(80, 25).expect("a size"), limits)
+        let driver = ownrmm_agent_core::sim::SimulatedDriver::new(1);
+        let leave = ownrmm_agent_core::trust::TrustKeeper::open(&driver, ownrmm_proto::update::Phase::NoUpdate)
+            .terminal_leave()
+            .expect("unsigned test driver mints TerminalLeave");
+        terminals.open(TerminalShell::Cmd, TerminalSize::new(80, 25).expect("a size"), limits, leave)
     }
 
     fn waits_for(terminals: &Terminals<ConPtyHost>, key: TerminalKey, is_so: impl Fn(TerminalStatus) -> bool) {

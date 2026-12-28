@@ -35,7 +35,7 @@ fn tm_33_snapshot_session_isolates_concurrent_writes_and_anchor_catches_rewrites
         let tenant_a = new_id(101);
         let scope_a = TenantScope::for_new_tenant(&view, &tenant_a).expect("scope");
         let mut tx = scope_a.begin(&db).await.expect("tx");
-        tx.create_tenant("Alpha", &id(ADMIN), T0).await.expect("create");
+        tx.create_tenant("Alpha", false, &id(ADMIN), T0).await.expect("create");
         tx.commit().await.expect("commit");
 
         // Open an exported snapshot BEFORE concurrent writes happen.
@@ -270,7 +270,7 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         let tenant = new_id(301);
         let scope = TenantScope::for_new_tenant(&view, &tenant).expect("scope");
         let mut ttx = scope.begin(&db).await.expect("tx");
-        ttx.create_tenant("RestoreCo", &id(ADMIN), T0).await.expect("create");
+        ttx.create_tenant("RestoreCo", false, &id(ADMIN), T0).await.expect("create");
         ttx.commit().await.expect("commit");
 
         // Add TOTP sealed under good_keys for ADMIN, and create a second operator.

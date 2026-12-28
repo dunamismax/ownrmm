@@ -136,7 +136,8 @@ test.describe('role-gated controls (MT-5, MT-48, MT-64, OA-76)', () => {
 					id: TENANT_A,
 					name: 'Harbour Clinic',
 					archived: false,
-					role: 'super_admin'
+					role: 'super_admin',
+					signed_script_mode: false
 				} satisfies TenantInfo)
 			})
 		);
@@ -218,7 +219,8 @@ test.describe('role-gated controls (MT-5, MT-48, MT-64, OA-76)', () => {
 					id: TENANT_A,
 					name: 'Alpha Org',
 					archived: false,
-					role: 'tenant_admin'
+					role: 'tenant_admin',
+					signed_script_mode: false
 				} satisfies TenantInfo)
 			})
 		);
@@ -230,7 +232,8 @@ test.describe('role-gated controls (MT-5, MT-48, MT-64, OA-76)', () => {
 					id: TENANT_B,
 					name: 'Beta Org',
 					archived: false,
-					role: 'technician'
+					role: 'technician',
+					signed_script_mode: false
 				} satisfies TenantInfo)
 			})
 		);
@@ -288,7 +291,8 @@ test.describe('role-gated controls (MT-5, MT-48, MT-64, OA-76)', () => {
 					id: TENANT_A,
 					name: 'Alpha Org',
 					archived: false,
-					role: 'auditor'
+					role: 'auditor',
+					signed_script_mode: false
 				} satisfies TenantInfo)
 			})
 		);
@@ -337,7 +341,8 @@ test.describe('step-up, duplicate prevention, and tenant switching', () => {
 					id: TENANT_A,
 					name: 'Alpha Org',
 					archived: false,
-					role: 'super_admin'
+					role: 'super_admin',
+					signed_script_mode: false
 				} satisfies TenantInfo)
 			})
 		);
@@ -349,7 +354,8 @@ test.describe('step-up, duplicate prevention, and tenant switching', () => {
 					id: TENANT_B,
 					name: 'Beta Org',
 					archived: false,
-					role: 'super_admin'
+					role: 'super_admin',
+					signed_script_mode: false
 				} satisfies TenantInfo)
 			})
 		);
@@ -386,7 +392,8 @@ test.describe('step-up, duplicate prevention, and tenant switching', () => {
 						id: '33333333-3333-4333-8333-333333333333',
 						name: 'Gamma Org',
 						archived: false,
-						role: 'super_admin'
+						role: 'super_admin',
+						signed_script_mode: true
 					} satisfies TenantInfo)
 				});
 			});
@@ -400,7 +407,8 @@ test.describe('step-up, duplicate prevention, and tenant switching', () => {
 					id: '33333333-3333-4333-8333-333333333333',
 					name: 'Gamma Org',
 					archived: false,
-					role: 'super_admin'
+					role: 'super_admin',
+					signed_script_mode: true
 				} satisfies TenantInfo)
 			})
 		);

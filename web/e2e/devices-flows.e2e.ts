@@ -330,7 +330,14 @@ test.describe('P1.8c accessibility, software search, offline services, and XSS s
 				contentType: 'application/json',
 				body: JSON.stringify({
 					items: [
-						{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 2, devices: 3 }
+						{
+							id: TENANT_A,
+							name: 'Harbour Clinic',
+							archived: false,
+							sites: 2,
+							devices: 3,
+							signed_script_mode: false
+						}
 					] satisfies TenantSummary[],
 					next_cursor: null
 				})
@@ -344,7 +351,8 @@ test.describe('P1.8c accessibility, software search, offline services, and XSS s
 					id: TENANT_A,
 					name: 'Harbour Clinic',
 					archived: false,
-					role: 'super_admin'
+					role: 'super_admin',
+					signed_script_mode: false
 				} satisfies TenantInfo)
 			})
 		);
@@ -879,7 +887,8 @@ test.describe('P1.8c accessibility, software search, offline services, and XSS s
 					id: TENANT_A,
 					name: 'Harbour Clinic',
 					archived: false,
-					role: 'technician'
+					role: 'technician',
+					signed_script_mode: false
 				} satisfies TenantInfo)
 			})
 		);
@@ -945,7 +954,8 @@ test.describe('P1.8c accessibility, software search, offline services, and XSS s
 							name: 'Harbour Clinic',
 							archived: archivedState,
 							sites: 1,
-							devices: archivedState ? 0 : 1
+							devices: archivedState ? 0 : 1,
+							signed_script_mode: false
 						}
 					],
 					next_cursor: null
@@ -960,7 +970,8 @@ test.describe('P1.8c accessibility, software search, offline services, and XSS s
 					id: TENANT_A,
 					name: 'Harbour Clinic',
 					archived: archivedState,
-					role: 'super_admin'
+					role: 'super_admin',
+					signed_script_mode: false
 				} satisfies TenantInfo)
 			})
 		);
@@ -1030,7 +1041,13 @@ test.describe('P1.8c accessibility, software search, offline services, and XSS s
 		await page.route(`**/api/v1/tenants/${TENANT_A}/archive`, async (route) => {
 			archivedState = true;
 			const response: ArchivedTenant = {
-				tenant: { id: TENANT_A, name: 'Harbour Clinic', archived: true, role: 'super_admin' },
+				tenant: {
+					id: TENANT_A,
+					name: 'Harbour Clinic',
+					archived: true,
+					role: 'super_admin',
+					signed_script_mode: false
+				},
 				tokens_revoked: 1,
 				devices_revoked: 1,
 				jobs_revoked: 0

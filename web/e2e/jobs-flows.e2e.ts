@@ -86,7 +86,8 @@ async function seedSignedIn(page: Page, session: SessionInfo) {
 			id: TENANT_A,
 			name: 'Harbour Clinic',
 			archived: false,
-			role: session.tenants[0]?.role ?? 'super_admin'
+			role: session.tenants[0]?.role ?? 'super_admin',
+			signed_script_mode: false
 		};
 		await route.fulfill({
 			status: 200,
@@ -223,6 +224,8 @@ function makeJobInfo(overrides: Partial<JobInfo> = {}): JobInfo {
 		output_kept_bytes: 0,
 		output_sha256: null,
 		output_mismatch: false,
+		signed_key_id: null,
+		signed_signer: null,
 		secret_env: ['DIAG_TOKEN'],
 		sent_ms: Date.UTC(2026, 11, 15, 1, 10, 1),
 		acknowledged_ms: Date.UTC(2026, 11, 15, 1, 10, 1),

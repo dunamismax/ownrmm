@@ -91,6 +91,7 @@ impl TerminalBackend for Desk {
         _shell: TerminalShell,
         size: TerminalSize,
         limits: TerminalLimits,
+        _leave: crate::trust::TerminalLeave,
     ) -> Result<TerminalKey, TerminalRefusal> {
         self.has_room()?;
         let mut room = self.room();
@@ -231,6 +232,7 @@ struct Scene {
     seq: u64,
     now: u64,
     facts: OpeningFacts,
+    signed_mode: bool,
     asked: u64,
     limits: EffectiveLimits,
 }
@@ -253,8 +255,18 @@ impl Scene {
             seq: 1,
             now: 1_000,
             facts,
+            signed_mode: false,
             asked: 100,
             limits: EffectiveLimits::BUILT_IN,
+        }
+    }
+
+    fn leave(&self) -> Option<crate::trust::TerminalLeave> {
+        if self.signed_mode {
+            None
+        } else {
+            let unsigned = SimulatedDriver::new(1);
+            crate::trust::TrustKeeper::open(&unsigned, ownrmm_proto::update::Phase::NoUpdate).terminal_leave()
         }
     }
 
@@ -266,6 +278,7 @@ impl Scene {
     fn hears(&mut self, frame: ServerFrame) -> Vec<AgentFrame> {
         self.asked += 1;
         let framed = Framed { seq: self.asked, re: None, frame };
+        let leave = self.leave();
         let mut ctx = TerminalSessionCtx {
             driver: &mut self.driver,
             session: &mut self.wire,
@@ -273,7 +286,7 @@ impl Scene {
             send_seq: &mut self.seq,
             time_estimator: &self.estimator,
         };
-        self.engine.on_frame(&mut ctx, self.facts, framed, self.now).expect("sent");
+        self.engine.on_frame(&mut ctx, self.facts, leave, framed, self.now).expect("sent");
         self.said().into_iter().map(|framed| framed.frame).collect()
     }
 
@@ -292,7 +305,7 @@ impl Scene {
             send_seq: &mut self.seq,
             time_estimator: &self.estimator,
         };
-        self.engine.on_session_tick(&mut ctx, self.facts.signed_mode, self.now).expect("sent");
+        self.engine.on_session_tick(&mut ctx, self.signed_mode, self.now).expect("sent");
         self.said()
     }
 
@@ -366,10 +379,11 @@ fn outputs(frames: &[AgentFrame]) -> Vec<(Id, u64, usize, u64)> {
 fn rt_15_an_opening_is_refused_with_the_first_reason_that_applies() {
     let mut scene = Scene::new();
     // All of them at once, and one after the other goes away.
-    scene.facts = OpeningFacts { signed_mode: true, stopping: true, machine_busy: true };
+    scene.facts = OpeningFacts { stopping: true, machine_busy: true };
+    scene.signed_mode = true;
     scene.runs_none_with(TerminalRefusal::SignedMode, |_| {});
     let terminals = scene.driver.terminals.take();
-    scene.facts.signed_mode = false;
+    scene.signed_mode = false;
     scene.runs_none_with(TerminalRefusal::Unsupported, |_| {});
     scene.driver.terminals = terminals;
     scene.runs_none_with(TerminalRefusal::Stopping, |_| {});
@@ -704,7 +718,7 @@ fn rt_54_the_last_output_needs_a_lease_and_a_pc_outside_signed_mode() {
         let shell = scene.runs(1);
         scene.desk.shell(shell, |shell| shell.printed = vec![b'x'; 20_000]);
         scene.desk.ends(shell, TerminalEnd::Exited, Some(0));
-        scene.facts.signed_mode = signed_mode;
+        scene.signed_mode = signed_mode;
         let said = scene.looks(if signed_mode { 0 } else { 30_000 });
         let [AgentFrame::TerminalClosed(end)] = &said[..] else { panic!("{said:?}") };
         assert_eq!((end.reason, end.output_dropped), (TerminalEnd::Exited, true));
@@ -900,10 +914,11 @@ fn drive(agent: &mut AgentLoop, driver: &mut SimulatedDriver, open: bool) {
         send_seq: &mut seq,
         time_estimator: &estimator,
     };
+    let leave = agent.trust().terminal_leave();
     let terminals = agent.terminals_mut();
     if open {
         let framed = Framed { seq: 1, re: None, frame: opens(1) };
-        terminals.on_frame(&mut ctx, OpeningFacts::default(), framed, 0).expect("sent");
+        terminals.on_frame(&mut ctx, OpeningFacts::default(), leave, framed, 0).expect("sent");
     } else {
         terminals.on_session_tick(&mut ctx, false, 25).expect("sent");
     }
@@ -939,7 +954,7 @@ fn rt_4_the_signed_mode_refuses_a_terminal_and_ends_one_that_is_open() {
     let mut scene = Scene::new();
     let shell = scene.runs(1);
     scene.desk.shell(shell, |shell| shell.printed = b"x".to_vec());
-    scene.facts.signed_mode = true;
+    scene.signed_mode = true;
     assert_eq!(scene.looks(25), [closed(1, TerminalEnd::Closed)]);
 
     // In the agent's loop, by the machine's own administrator.

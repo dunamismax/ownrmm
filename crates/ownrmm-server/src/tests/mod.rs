@@ -58,6 +58,7 @@ mod rules;
 mod secure_boot_alerts;
 mod service_alerts;
 mod signature_withdrawals;
+mod signed_by_default;
 mod signed_jobs;
 mod signed_mode;
 mod signed_rules;

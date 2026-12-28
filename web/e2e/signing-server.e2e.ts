@@ -295,6 +295,15 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			await expect(page.getByText(/created with version 1/)).toBeVisible();
 			await page.getByRole('button', { name: 'Approve for technicians' }).click();
 			await expect(page.getByRole('button', { name: 'Withdraw approval' })).toBeVisible();
+			// MT-277: new tenants start in signed-script mode by default; verify toggling off and back on works.
+			await expect(
+				page.getByRole('button', { name: 'Allow scripts without a signature' })
+			).toBeVisible();
+			await page.getByRole('button', { name: 'Allow scripts without a signature' }).click();
+			await page.getByRole('dialog').getByRole('button', { name: 'Allow them' }).click();
+			await expect(
+				page.getByText('This server sends scripts without a signature again.')
+			).toBeVisible();
 			await page.getByRole('button', { name: 'Require a signature on every script' }).click();
 			await page.getByRole('dialog').getByRole('button', { name: 'Require signatures' }).click();
 			await expect(page.getByText('This server now sends only signed scripts.')).toBeVisible();

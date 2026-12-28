@@ -134,6 +134,7 @@ fn mt_166_a_tenant_that_requires_signatures() {
         let runs = shop.path("jobs");
         let reply = world.call("POST", &runs, Some(&admin), Some(&plain)).await;
         assert_eq!(reply.status, 201, "{}", reply.text());
+        let queued_unsigned: CreatedJobs = serde_json::from_slice(&reply.body).expect("created jobs");
 
         // Another tenant has no list, so nobody could sign there.
         let beta = world.tenant(&admin, "Beta").await;
@@ -157,6 +158,14 @@ fn mt_166_a_tenant_that_requires_signatures() {
         }
         let entries = world.tenant_audit(&shop.tenant, &shop.admin).await;
         assert_eq!(actions(&entries[before..]), ["tenant.signed_mode_update"], "MT-72: once");
+        assert_eq!(
+            entries[before].entry.detail.get("unsigned_jobs_cancelled"),
+            Some(&ownrmm_proto::json::Value::Int(2)),
+            "MT-278: waiting unsigned script jobs cancelled in same transaction"
+        );
+        for cancelled in &queued_unsigned.jobs {
+            assert_eq!(job(world, &shop, &admin, &cancelled.id).await.summary.state, JobState::Cancelled);
+        }
 
         // No unsigned job is made, by either route. What was asked before is still answered.
         let ad_hoc = json!({
@@ -171,14 +180,18 @@ fn mt_166_a_tenant_that_requires_signatures() {
             assert_eq!((reply.status, error_code(&reply).as_str()), (409, "signature_required"), "{path}");
         }
         assert_eq!(world.call("POST", &runs, Some(&admin), Some(&plain)).await.status, 201, "PR-158");
-        // None is sent: the one from before stays, and the signed one behind it goes out.
+        // None is sent: the cancelled ones do not go out, and the signed one goes out.
         let jobs = signed_run(world, &shop, &admin).await;
         let mut pc = Pc::connect(world, &shop, 0, &[START_GRANT_FEATURE, SIGNED_JOB_FEATURE]).await;
         let ServerFrame::JobOffer(JobOffer::Signed(sent)) = pc.next().await.frame else { panic!("a signed job") };
         assert_eq!(sent.offer.job_id, jobs[0]);
         pc.silent().await;
-        // After it is turned off again, what waited is sent (MT-166, item 3).
+        // Turn signed-script mode off, queue a fresh unsigned job, let it be offered (`sent`) without ack,
+        // then turn signed-script mode back on: the `sent` unsigned job is asked about via Reminder (MT-166 item 5).
         assert_eq!(require(world, &shop, &admin, false).await.status, 200);
+        let fresh_unsigned = shop.body(&shop.plain_version, json!({}));
+        let reply = world.call("POST", &runs, Some(&admin), Some(&fresh_unsigned)).await;
+        assert_eq!(reply.status, 201, "{}", reply.text());
         drop(pc);
         let mut pc = Pc::connect(world, &shop, 0, &[START_GRANT_FEATURE, SIGNED_JOB_FEATURE]).await;
         assert!(matches!(pc.next().await.frame, ServerFrame::JobOffer(JobOffer::Signed(_))), "sent and not answered");

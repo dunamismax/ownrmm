@@ -1233,7 +1233,8 @@ impl RealServerHarness {
     }
 
     fn create_tenant(&self, name: &str) -> TenantInfo {
-        let body = json::encode(&CreateTenantRequest { name: name.to_owned() }, 4096).expect("encode");
+        let body = json::encode(&CreateTenantRequest { name: name.to_owned(), signed_script_mode: Some(false) }, 4096)
+            .expect("encode");
         let resp =
             operator_request(self.operator_addr, "POST", "/api/v1/tenants", Some(&self.session_cookie), Some(&body));
         assert_eq!(resp.status, 201, "create tenant: {}", String::from_utf8_lossy(&resp.body));

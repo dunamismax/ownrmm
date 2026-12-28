@@ -1146,6 +1146,25 @@ impl TestDatabase {
         self.change_one_row(statement).await;
     }
 
+    /// Returns whether `app.jobs.statement` is `NULL` for `job` (`SI-51`, `MT-279`).
+    ///
+    /// # Panics
+    ///
+    /// If the database query fails or `job` does not exist.
+    pub async fn job_statement_is_null(&self, job: &ownrmm_proto::encoding::Id) -> bool {
+        let mut admin = self.connect_as_superuser(true).await;
+        let is_null: bool = match sqlx::query_scalar("SELECT statement IS NULL FROM app.jobs WHERE id = $1::uuid")
+            .bind(job.as_str())
+            .fetch_one(&mut admin)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => panic!("read job statement nullness failed: {}", crate::Error::from(error)),
+        };
+        let _ = admin.close().await;
+        is_null
+    }
+
     /// Rewrites `output_retention_days` on a tenant's settings row to test retention purging (`Q-11`).
     ///
     /// # Panics

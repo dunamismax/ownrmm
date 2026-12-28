@@ -49,7 +49,7 @@ async fn setup_tenant_with_site_and_device(
     ptx.rollback().await;
 
     let mut tx = scope.begin(db).await.expect("begin new tenant");
-    tx.create_tenant(tenant_name, &id(ADMIN), T0).await.expect("create tenant");
+    tx.create_tenant(tenant_name, false, &id(ADMIN), T0).await.expect("create tenant");
     tx.create_site(site_id, "HQ", T0, 500).await.expect("create site");
     tx.commit().await.expect("commit tenant");
     add_device(db, tenant_id, site_id, device_id, key_byte, hostname).await;

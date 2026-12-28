@@ -201,7 +201,14 @@ class ConsoleStore {
 			const existing = this.superAdminTenants.find((item) => item.id === tenant.id);
 			if (existing) {
 				this.superAdminTenants = this.superAdminTenants.map((item) =>
-					item.id === tenant.id ? { ...item, name: tenant.name, archived: tenant.archived } : item
+					item.id === tenant.id
+						? {
+								...item,
+								name: tenant.name,
+								archived: tenant.archived,
+								signed_script_mode: tenant.signed_script_mode
+							}
+						: item
 				);
 			} else {
 				this.superAdminTenants = [
@@ -211,7 +218,8 @@ class ConsoleStore {
 						name: tenant.name,
 						archived: tenant.archived,
 						sites: 0,
-						devices: 0
+						devices: 0,
+						signed_script_mode: tenant.signed_script_mode
 					}
 				].sort((a, b) => a.name.localeCompare(b.name));
 			}

@@ -692,8 +692,22 @@ async function mountAlertRoutes(
 			contentType: 'application/json',
 			body: JSON.stringify({
 				items: [
-					{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 1, devices: 2 },
-					{ id: TENANT_B, name: 'Northwood Dental', archived: false, sites: 1, devices: 3 }
+					{
+						id: TENANT_A,
+						name: 'Harbour Clinic',
+						archived: false,
+						sites: 1,
+						devices: 2,
+						signed_script_mode: false
+					},
+					{
+						id: TENANT_B,
+						name: 'Northwood Dental',
+						archived: false,
+						sites: 1,
+						devices: 3,
+						signed_script_mode: false
+					}
 				],
 				next_cursor: null
 			} satisfies ApiPage<TenantSummary>)
@@ -1738,7 +1752,16 @@ test('filters by defender_server_undeclared and renders detail fields and polici
 			status: 200,
 			contentType: 'application/json',
 			body: JSON.stringify({
-				items: [{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 1, devices: 1 }],
+				items: [
+					{
+						id: TENANT_A,
+						name: 'Harbour Clinic',
+						archived: false,
+						sites: 1,
+						devices: 1,
+						signed_script_mode: false
+					}
+				],
 				next_cursor: null
 			} satisfies ApiPage<TenantSummary>)
 		})

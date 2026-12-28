@@ -253,16 +253,21 @@ pub struct SessionInfo {
     pub step_up_until_ms: Option<u64>,
 }
 
-/// What `POST /api/v1/tenants` takes.
+/// What `POST /api/v1/tenants` takes (`MT-277`, `Q-131`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct CreateTenantRequest {
     /// The tenant's name: 1 to 128 bytes, with no control character.
     pub name: String,
+    /// Whether the tenant starts in signed-script mode (`MT-277`, `Q-131`). Omitting defaults to `true`;
+    /// passing `null` is refused (`400 bad_request`).
+    #[serde(default, deserialize_with = "some_non_null", skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    pub signed_script_mode: Option<bool>,
 }
 
-/// A tenant, as an operator who may open it sees it.
+/// A tenant, as an operator who may open it sees it (`MT-277`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct TenantInfo {
@@ -275,6 +280,8 @@ pub struct TenantInfo {
     pub archived: bool,
     /// The role of the operator who asked, in this tenant.
     pub role: Role,
+    /// Whether this tenant requires signed scripts (`MT-166`, `MT-277`).
+    pub signed_script_mode: bool,
 }
 
 /// What `PUT /api/v1/tenants/{tenant_id}/roles` takes: give an operator a role in the tenant, or take it
@@ -1279,7 +1286,7 @@ impl std::fmt::Debug for RustDeskConnectResponse {
     }
 }
 
-/// One tenant in a `super_admin`'s list of all tenants (`GET /api/v1/tenants`, MT-44, MT-102).
+/// One tenant in a `super_admin`'s list of all tenants (`GET /api/v1/tenants`, MT-44, MT-102, MT-277).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 pub struct TenantSummary {
@@ -1294,6 +1301,8 @@ pub struct TenantSummary {
     pub sites: u64,
     /// Number of non-revoked devices in this tenant.
     pub devices: u64,
+    /// Whether this tenant requires signed scripts (`MT-166`, `MT-277`).
+    pub signed_script_mode: bool,
 }
 
 /// The answer of `POST /api/v1/tenants/{tenant_id}/archive` (MT-97, MT-102).
@@ -2466,6 +2475,10 @@ pub struct JobSummary {
     pub output_sha256: Option<String>,
     /// Whether server-computed output hash or count differed from the agent's report (PR-129).
     pub output_mismatch: bool,
+    /// Short 16-hex identifier of the operator key that signed this script job, or `null` (`MT-279`).
+    pub signed_key_id: Option<String>,
+    /// Display name of the signing key from the tenant's stored key list, or `null` (`MT-279`).
+    pub signed_signer: Option<String>,
 }
 
 /// Full non-secret detail of one job (`GET /api/v1/tenants/{tenant_id}/jobs/{job_id}`, PR-155, PR-156, TM-50).
@@ -6824,12 +6837,32 @@ mod tests {
         // Leaving the role out is not the same as `null`: it is refused.
         assert!(role(r#"{"email":"a@b"}"#).is_err());
         // An identifier in an answer is the 36 characters of PR-16.
-        let info =
-            TenantInfo { id: Id::from_bytes([7; 16]), name: "t".to_owned(), archived: false, role: Role::Auditor };
+        let info = TenantInfo {
+            id: Id::from_bytes([7; 16]),
+            name: "t".to_owned(),
+            archived: false,
+            role: Role::Auditor,
+            signed_script_mode: true,
+        };
         assert_eq!(
             serde_json::to_string(&info).expect("json"),
-            r#"{"id":"07070707-0707-0707-0707-070707070707","name":"t","archived":false,"role":"auditor"}"#
+            r#"{"id":"07070707-0707-0707-0707-070707070707","name":"t","archived":false,"role":"auditor","signed_script_mode":true}"#
         );
+
+        // MT-277: CreateTenantRequest defaults signed_script_mode to None (true on server), accepts bool,
+        // refuses null and unknown fields.
+        let create = |text: &str| crate::json::decode::<CreateTenantRequest>(text.as_bytes(), SMALL_REQUEST_BYTES);
+        assert_eq!(create(r#"{"name":"Clinic"}"#).expect("omitted").signed_script_mode, None);
+        assert_eq!(
+            create(r#"{"name":"Clinic","signed_script_mode":true}"#).expect("true").signed_script_mode,
+            Some(true)
+        );
+        assert_eq!(
+            create(r#"{"name":"Clinic","signed_script_mode":false}"#).expect("false").signed_script_mode,
+            Some(false)
+        );
+        assert!(create(r#"{"name":"Clinic","signed_script_mode":null}"#).is_err());
+        assert!(create(r#"{"name":"Clinic","extra":true}"#).is_err());
     }
 
     #[test]

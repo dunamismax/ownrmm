@@ -208,7 +208,16 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 				status: 200,
 				contentType: 'application/json',
 				body: JSON.stringify({
-					items: [{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 2, devices: 1 }],
+					items: [
+						{
+							id: TENANT_A,
+							name: 'Harbour Clinic',
+							archived: false,
+							sites: 2,
+							devices: 1,
+							signed_script_mode: false
+						}
+					],
 					next_cursor: null
 				} satisfies ApiPage<TenantSummary>)
 			})
@@ -522,7 +531,16 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 				status: 200,
 				contentType: 'application/json',
 				body: JSON.stringify({
-					items: [{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 2, devices: 1 }],
+					items: [
+						{
+							id: TENANT_A,
+							name: 'Harbour Clinic',
+							archived: false,
+							sites: 2,
+							devices: 1,
+							signed_script_mode: false
+						}
+					],
 					next_cursor: null
 				} satisfies ApiPage<TenantSummary>)
 			})
@@ -721,7 +739,8 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 					id: TENANT_A,
 					name: 'Harbour Clinic',
 					archived: false,
-					role: 'tenant_admin'
+					role: 'tenant_admin',
+					signed_script_mode: false
 				} satisfies TenantInfo)
 			})
 		);
@@ -969,7 +988,16 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 				status: 200,
 				contentType: 'application/json',
 				body: JSON.stringify({
-					items: [{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 0, devices: 0 }],
+					items: [
+						{
+							id: TENANT_A,
+							name: 'Harbour Clinic',
+							archived: false,
+							sites: 0,
+							devices: 0,
+							signed_script_mode: false
+						}
+					],
 					next_cursor: null
 				} satisfies ApiPage<TenantSummary>)
 			})

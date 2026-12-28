@@ -191,7 +191,13 @@ async function mount(page: Page, role: Role, rules: RuleInfo[]) {
 		expires_ms: Date.now() + 12 * 60 * 60 * 1000,
 		step_up_until_ms: Date.now() + 5 * 60 * 1000
 	};
-	const tenant: TenantInfo = { id: TENANT, name: 'Harbour Clinic', archived: false, role };
+	const tenant: TenantInfo = {
+		id: TENANT,
+		name: 'Harbour Clinic',
+		archived: false,
+		role,
+		signed_script_mode: false
+	};
 	const sent: Sent[] = [];
 	await seedSignedMode(page);
 	await page.addInitScript(() => localStorage.setItem('ownrmm.session', '1'));

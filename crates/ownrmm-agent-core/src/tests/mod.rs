@@ -29,6 +29,7 @@ mod real_server;
 mod remote_access_delivery;
 mod restart;
 mod signed_jobs;
+mod signed_matrix;
 mod signed_rules;
 mod terminal_session;
 mod transport;

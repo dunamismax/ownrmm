@@ -367,6 +367,15 @@ impl Db {
                 )
                 AND has_function_privilege(to_regprocedure('app.x_due_job_expiry_startup(integer)'), 'EXECUTE') IS TRUE
                 AND has_function_privilege(to_regprocedure('app.x_has_due_job_expiry()'), 'EXECUTE') IS TRUE
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.jobs') AND NOT attisdropped
+                      AND attname = 'signed_key_id' AND NOT attnotnull
+                      AND atttypid = 'text'::regtype
+                )
+                AND has_function_privilege(
+                    to_regprocedure('app.x_sa_tenants_v2(uuid,text,uuid,integer)'), 'EXECUTE'
+                ) IS TRUE
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

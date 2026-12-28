@@ -3573,6 +3573,7 @@ mod integration {
                                 assert_eq!(r.status, 201, "{tmpl} {} {proof:?}: {}", m.account.email, r.text());
                                 let created: TenantInfo = serde_json::from_slice(&r.body).expect("TenantInfo");
                                 assert_eq!(created.name, name);
+                                assert!(created.signed_script_mode, "MT-277: default tenant starts in signed-script mode");
                                 // MT-98: tenant creation writes exactly 1 entry in platform chain AND 1 entry in
                                 // the new tenant's own chain!
                                 assert_eq!(actions(&p), ["tenant.create"]);
@@ -3585,6 +3586,32 @@ mod integration {
                                     new_chain[0].entry.target,
                                     Some(("tenant".to_owned(), Some(created.id.clone())))
                                 );
+
+                                // MT-277 / Q-131: creating a tenant with `signed_script_mode: false` demands fresh step-up.
+                                let opt_out_name = format!("Walk OptOut {m_idx}-{p_idx}");
+                                let opt_out = world
+                                    .call(
+                                        "POST",
+                                        tmpl,
+                                        Some(&s),
+                                        Some(&json!({ "name": opt_out_name, "signed_script_mode": false }).to_string()),
+                                    )
+                                    .await;
+                                let (p2, t2) = audit.delta(world, &cast.tenant_a, &admin_account).await;
+                                assert!(t2.is_empty());
+                                if proof.is_fresh() {
+                                    assert_eq!(opt_out.status, 201, "{tmpl} opt-out fresh: {}", opt_out.text());
+                                    let opt_info: TenantInfo = serde_json::from_slice(&opt_out.body).expect("TenantInfo");
+                                    assert!(!opt_info.signed_script_mode);
+                                    assert_eq!(actions(&p2), ["tenant.create"]);
+                                } else {
+                                    assert_eq!(
+                                        (opt_out.status, error_code(&opt_out).as_str()),
+                                        (403, "step_up_required"),
+                                        "{tmpl} opt-out without fresh step-up"
+                                    );
+                                    assert!(p2.is_empty());
+                                }
                             }
                             other => {
                                 assert_gate_refusal(&r, other, &format!("{tmpl} {} {proof:?}", m.account.email));
@@ -5156,9 +5183,9 @@ mod integration {
             assert_eq!(walked_seen, non_open_set);
 
             // Verify every single audit chain written during the walk end-to-end (MT-79).
-            // Exact count: 1 platform + tenant A + tenant B + 4 created tenants + 2 archive-walk tenants = 9.
+            // Exact count: 1 platform + tenant A + tenant B + 5 created tenants + 2 archive-walk tenants = 10.
             let reports = verify_audit_chains(&world.database.migration_url()).await.expect("verify chains");
-            assert_eq!(reports.len(), 9, "platform + tenant A + tenant B + 6 created tenants");
+            assert_eq!(reports.len(), 10, "platform + tenant A + tenant B + 7 created tenants");
             assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
             owned.stop().await;
         }))

@@ -15,7 +15,7 @@ use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::Id;
 
 use crate::access::{Granted, TENANT_PARAMETER};
-use crate::authz::Facts;
+use crate::authz::{Condition, Facts};
 use crate::entropy::new_id;
 use crate::respond::{self, Refusal};
 use crate::session::database_refusal;
@@ -96,12 +96,13 @@ async fn try_list(state: &Shared, granted: Granted, query: Option<&str>) -> Resu
             archived: row.archived,
             sites: row.sites,
             devices: row.devices,
+            signed_script_mode: row.signed_script_mode,
         })
         .collect();
     Ok(respond::body(StatusCode::OK, &Page { items, next_cursor }))
 }
 
-/// `POST /api/v1/tenants`: a `super_admin` creates a tenant (MT-43).
+/// `POST /api/v1/tenants`: a `super_admin` creates a tenant (MT-43, MT-277).
 pub async fn create(
     State(state): State<AppState>,
     Extension(granted): Extension<Granted>,
@@ -111,8 +112,14 @@ pub async fn create(
 }
 
 async fn try_create(state: &Shared, granted: Granted, request_body: Body) -> Result<Response, Refusal> {
-    let cleared = granted.confirm(Facts::none())?;
     let request: CreateTenantRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+    let signed_script_mode = request.signed_script_mode.unwrap_or(true);
+    let facts = if signed_script_mode {
+        Facts::none().rules_out(Condition::CreatesTenantWithoutSignedMode)
+    } else {
+        Facts::none().holds(Condition::CreatesTenantWithoutSignedMode)
+    };
+    let cleared = granted.confirm(facts)?;
     if !is_entity_name(&request.name) {
         return Err(Refusal::BadRequest);
     }
@@ -130,9 +137,16 @@ async fn try_create(state: &Shared, granted: Granted, request_body: Body) -> Res
     let tenant = new_id().map_err(|_| Refusal::Internal)?;
     let scope = TenantScope::for_new_tenant(&view, &tenant).map_err(failed)?;
     let mut change = cleared.tenant_creation(state, &scope).await?;
-    change.tx.create_tenant(&request.name, &operator, change.now_ms).await.map_err(failed)?;
+    let created =
+        change.tx.create_tenant(&request.name, signed_script_mode, &operator, change.now_ms).await.map_err(failed)?;
     change.commit(state).await?;
-    let info = TenantInfo { id: tenant, name: request.name, archived: false, role: api::Role::SuperAdmin };
+    let info = TenantInfo {
+        id: created.id,
+        name: created.name,
+        archived: created.archived,
+        role: api::Role::SuperAdmin,
+        signed_script_mode: created.signed_script_mode,
+    };
     Ok(respond::body(StatusCode::CREATED, &info))
 }
 
@@ -146,7 +160,13 @@ async fn try_show(state: &Shared, granted: Granted) -> Result<Response, Refusal>
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut reading = cleared.tenant_read(state).await?;
     let tenant = reading.tx.tenant().await.map_err(failed)?.ok_or(Refusal::NotFound)?;
-    let info = TenantInfo { id: tenant.id, name: tenant.name, archived: tenant.archived, role: api_role(reading.role) };
+    let info = TenantInfo {
+        id: tenant.id,
+        name: tenant.name,
+        archived: tenant.archived,
+        role: api_role(reading.role),
+        signed_script_mode: tenant.signed_script_mode,
+    };
     Ok(respond::body(StatusCode::OK, &info))
 }
 
@@ -297,6 +317,7 @@ async fn try_archive(
         name: counts.tenant.name,
         archived: counts.tenant.archived,
         role: api::Role::SuperAdmin,
+        signed_script_mode: counts.tenant.signed_script_mode,
     };
     let answer = ArchivedTenant {
         tenant: info,

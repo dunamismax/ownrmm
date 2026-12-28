@@ -64,10 +64,19 @@ struct Seen {
     text: String,
 }
 
+fn test_terminal_leave() -> ownrmm_agent_core::trust::TerminalLeave {
+    let driver = ownrmm_agent_core::sim::SimulatedDriver::new(1);
+    ownrmm_agent_core::trust::TrustKeeper::open(&driver, ownrmm_proto::update::Phase::NoUpdate)
+        .terminal_leave()
+        .expect("unsigned test driver mints TerminalLeave")
+}
+
 impl Seen {
     fn open(terminals: &Terminals<ConPtyHost>, shell: TerminalShell, limits: TerminalLimits) -> Self {
         let mut terminals = terminals.clone();
-        let key = terminals.open(shell, TerminalSize::new(120, 30).expect("a size"), limits).expect("opened");
+        let key = terminals
+            .open(shell, TerminalSize::new(120, 30).expect("a size"), limits, test_terminal_leave())
+            .expect("opened");
         let mut seen = Self { terminals, key, text: String::new() };
         seen.waits_for(if shell == TerminalShell::Cmd { ">" } else { "PS " });
         seen
@@ -567,7 +576,8 @@ fn rt_52_two_at_the_same_moment_and_nothing_is_kept_of_one_that_is_forgotten() {
     let (kept, mut before) = (kept_by_windows(), 0);
     for round in 0..8 {
         let size = TerminalSize::new(80, 25).expect("a size");
-        let keys = [(); 2].map(|()| terminals.open(TerminalShell::Cmd, size, LONG).expect("opened"));
+        let keys =
+            [(); 2].map(|()| terminals.open(TerminalShell::Cmd, size, LONG, test_terminal_leave()).expect("opened"));
         let end = Instant::now() + Duration::from_secs(60);
         while keys.iter().any(|key| terminals.status(*key) != Some(TerminalStatus::Running)) {
             assert!(Instant::now() < end, "{:?}", keys.map(|key| terminals.status(key)));
@@ -601,7 +611,9 @@ fn rt_29_a_start_that_fails_leaves_nothing_on_windows() {
     let state = State::new("fails");
     let not_started = |root: PathBuf, shell| {
         let mut terminals = Terminals::new(ConPtyHost { root, is_strict: false });
-        let key = terminals.open(shell, TerminalSize::new(80, 25).expect("a size"), LONG).expect("begun");
+        let key = terminals
+            .open(shell, TerminalSize::new(80, 25).expect("a size"), LONG, test_terminal_leave())
+            .expect("begun");
         let end = Instant::now() + Duration::from_secs(20);
         while terminals.status(key) == Some(TerminalStatus::Starting) {
             assert!(Instant::now() < end, "it never comes back");

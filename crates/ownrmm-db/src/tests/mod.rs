@@ -169,6 +169,7 @@ pub(crate) const CROSS_TENANT_FUNCTIONS: &[&str] = &[
     "x_sa_devices",
     "x_sa_fleet_devices",
     "x_sa_tenants",
+    "x_sa_tenants_v2",
     "x_waiting_job_tenants",
 ];
 
@@ -310,7 +311,7 @@ pub(crate) async fn seed_tenant(admin: &mut PgConnection, n: u8) {
         "INSERT INTO app.operators (id, email, display_name, created_at)
              VALUES ('{operator}', 'tech{n}@example.test', 'Tech {n}', now());
          INSERT INTO app.tenants (id, name, created_at) VALUES ('{tenant}', 'tenant {n}', now());
-         INSERT INTO app.tenant_settings (id, tenant_id, updated_at) VALUES ('{tenant}', '{tenant}', now());
+         INSERT INTO app.tenant_settings (id, tenant_id, signed_script_mode, updated_at) VALUES ('{tenant}', '{tenant}', false, now());
          INSERT INTO app.audit_chain_heads (id, tenant_id) VALUES ('{tenant}', '{tenant}');
          INSERT INTO app.sites (id, tenant_id, name, created_at) VALUES ('{site}', '{tenant}', 'hq', now());
          INSERT INTO app.tags (id, tenant_id, name, priority, created_at)

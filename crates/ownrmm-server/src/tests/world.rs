@@ -233,13 +233,22 @@ impl World {
         cookie_of(&reply)
     }
 
-    /// Creates a tenant as a `super_admin` would, through the API.
+    /// Creates a tenant as a `super_admin` would, through the API, opting out of signed-script mode so
+    /// legacy tests can exercise unsigned scripts, rules, and terminals (`MT-277`).
     pub(crate) async fn tenant(&self, admin_cookie: &str, name: &str) -> Id {
-        let body = serde_json::json!({ "name": name }).to_string();
+        let body = serde_json::json!({ "name": name, "signed_script_mode": false }).to_string();
         let reply = self.call("POST", "/api/v1/tenants", Some(admin_cookie), Some(&body)).await;
         assert_eq!(reply.status, 201, "{}", reply.text());
         let created: ownrmm_proto::api::TenantInfo = serde_json::from_slice(&reply.body).expect("a tenant");
         created.id
+    }
+
+    /// Creates a tenant with default settings (`signed_script_mode` omitted -> `true`, `MT-277`).
+    pub(crate) async fn tenant_default(&self, admin_cookie: &str, name: &str) -> ownrmm_proto::api::TenantInfo {
+        let body = serde_json::json!({ "name": name }).to_string();
+        let reply = self.call("POST", "/api/v1/tenants", Some(admin_cookie), Some(&body)).await;
+        assert_eq!(reply.status, 201, "{}", reply.text());
+        serde_json::from_slice(&reply.body).expect("a tenant")
     }
 
     /// Gives a role as an earlier request by `by` would have, without going through the API.

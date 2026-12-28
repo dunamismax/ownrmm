@@ -82,7 +82,10 @@ test.describe('addresses that name a tenant, against a real server', { tag: SERV
 
 			// 1. Two tenants. The console selects the first by name when it loads: Aspen, never Willow.
 			const aspen = await ask<TenantInfo>(page, '/tenants', { name: 'Aspen Dental' });
-			const willow = await ask<TenantInfo>(page, '/tenants', { name: 'Willow Clinic' });
+			const willow = await ask<TenantInfo>(page, '/tenants', {
+				name: 'Willow Clinic',
+				signed_script_mode: false
+			});
 			const site = await ask<SiteInfo>(page, `/tenants/${willow.id}/sites`, {
 				name: 'Willow Main'
 			});

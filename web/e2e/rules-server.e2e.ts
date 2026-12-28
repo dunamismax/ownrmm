@@ -156,6 +156,18 @@ test.describe(
 				await page.getByLabel('Tenant name').fill('Rules Lab');
 				await page.getByRole('button', { name: 'Create tenant' }).click();
 				await expect(page.getByText('Tenant "Rules Lab" created.')).toBeVisible();
+				const tenantId = await page.getByLabel('Active tenant').inputValue();
+				expect(tenantId).not.toBe('');
+				// MT-277: new tenants default to signed-script mode; opt out explicitly to exercise unsigned rule flows.
+				const optOutResp = await page.request.fetch(
+					`${origin}/api/v1/tenants/${tenantId}/signed-mode`,
+					{
+						method: 'PUT',
+						headers: { origin },
+						data: { required: false }
+					}
+				);
+				expect(optOutResp.ok(), `disable signed-mode: ${optOutResp.status()}`).toBe(true);
 				const nav = page.getByRole('navigation', { name: 'Console' });
 				await nav.getByRole('link', { name: 'Sites & tokens' }).click();
 				await page.getByLabel('New site name').fill('Main');

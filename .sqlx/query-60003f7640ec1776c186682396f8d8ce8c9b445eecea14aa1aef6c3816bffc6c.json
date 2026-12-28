@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS MATERIALIZED (\n                           SELECT j.id,\n                                  greatest(j.created_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond') AS at\n                           FROM app.jobs AS j\n                           WHERE j.tenant_id = $1\n                             AND j.kind = 'script'\n                             AND j.state = 'queued'\n                             AND j.statement IS NULL\n                             AND j.cancelled_at IS NULL\n                             AND ($2::uuid IS NULL OR j.id > $2)\n                           ORDER BY j.id\n                           LIMIT $5\n                           FOR NO KEY UPDATE OF j\n                       )\n                       UPDATE app.jobs AS j\n                       SET state = 'cancelled',\n                           cancelled_by = $3,\n                           cancelled_at = targets.at,\n                           finished_at = targets.at,\n                           cancel_resolved_at = targets.at,\n                           secret_env_sealed = NULL,\n                           secret_key_version = NULL,\n                           secret_retry_after = NULL,\n                           lease_until = NULL\n                       FROM targets\n                       WHERE j.tenant_id = $1 AND j.id = targets.id\n                       RETURNING j.id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "60003f7640ec1776c186682396f8d8ce8c9b445eecea14aa1aef6c3816bffc6c"
+}

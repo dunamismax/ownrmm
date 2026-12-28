@@ -39,7 +39,7 @@ use crate::library::check_tenant_audit_fits;
 use crate::policy_api::{audit_target_fields, from_api_target, to_api_target};
 use crate::respond::{self, Refusal, RuleProblem};
 use crate::session::database_refusal;
-use crate::signing::stored_list;
+use crate::signing::Signers;
 use crate::signing_rules;
 use crate::state::{AppState, Listener, Shared};
 
@@ -185,7 +185,7 @@ fn rule_info(
         signature: rule.signature.map(|signature| RuleSignatureInfo {
             signed_ms: signature.signed_ms,
             ends_ms: signature.until_ms,
-            signer: signers.0.get(&signature.key_id).cloned(),
+            signer: signers.name_of(&signature.key_id).map(str::to_owned),
             key_id: signature.key_id,
             every_device: signing_rules::is_for_every_device(&definition.trigger, &definition.target),
             left_out,
@@ -198,19 +198,6 @@ fn rule_info(
         updated_ms: rule.updated_ms,
     };
     Ok(RuleInfo { summary, parameters: Some(definition.parameters) })
-}
-
-/// The names of the keys on the tenant's list, by their short names.
-struct Signers(BTreeMap<String, String>);
-
-impl Signers {
-    async fn read(state: &Shared, tx: &mut TenantTx) -> Result<Self, Refusal> {
-        let settings = tx.tenant_signing().await.map_err(|error| database_refusal(state, &error))?;
-        let list =
-            settings.and_then(|settings| settings.signing).and_then(|signing| stored_list(tx.tenant_id(), &signing));
-        let names = list.map(|(list, _)| list.signers().map(|(key, name)| (key.key_id(), name.to_owned())).collect());
-        Ok(Self(names.unwrap_or_default()))
-    }
 }
 
 pub(crate) async fn read_info(state: &Shared, tx: &mut TenantTx, rule: RuleRecord) -> Result<RuleInfo, Refusal> {

@@ -473,8 +473,12 @@ fn mt_44_views_across_tenants_are_for_a_super_admin_and_are_audited_once_an_hour
 
         // Every tenant, archived ones marked, with its counts.
         let tenants = sa_tenants_tx(None, 200, T0).await.expect("the tenants");
-        let summary: Vec<_> = tenants.iter().map(|t| (t.name.as_str(), t.archived, t.sites, t.devices)).collect();
-        assert_eq!(summary, [("tenant 1", false, 1, 1), ("tenant 2", false, 1, 0), ("tenant 3", true, 1, 1)]);
+        let summary: Vec<_> =
+            tenants.iter().map(|t| (t.name.as_str(), t.archived, t.sites, t.devices, t.signed_script_mode)).collect();
+        assert_eq!(
+            summary,
+            [("tenant 1", false, 1, 1, false), ("tenant 2", false, 1, 0, false), ("tenant 3", true, 1, 1, false)]
+        );
         // Paginated by UUID cursor alone: unknown UUID returns empty (MT-103).
         let first = sa_tenants_tx(None, 1, T0).await.expect("a page");
         let last = first.first().expect("a row");
@@ -550,7 +554,7 @@ fn mt_43_a_tenant_is_created_inside_its_own_scope_with_the_first_entry_of_its_ch
         let scope = TenantScope::for_new_tenant(&view, &tenant).expect("a scope");
         let mut tx = scope.begin(&db).await.expect("a transaction");
         assert_eq!(tx.tenant().await.expect("a read"), None);
-        tx.create_tenant("Clinic", &admin_id, T0).await.expect("a tenant");
+        tx.create_tenant("Clinic", true, &admin_id, T0).await.expect("a tenant");
         assert!(matches!(
             tx.create_site(&new_id(8), "Main Street", T0, SITES_PER_TENANT).await.expect("a site"),
             CreatedSite::Created(_)
@@ -559,7 +563,10 @@ fn mt_43_a_tenant_is_created_inside_its_own_scope_with_the_first_entry_of_its_ch
 
         let mut tx = scope.begin(&db).await.expect("a transaction");
         let created = tx.tenant().await.expect("a read").expect("the tenant");
-        assert_eq!((created.name.as_str(), created.created_ms, created.archived), ("Clinic", T0, false));
+        assert_eq!(
+            (created.name.as_str(), created.created_ms, created.archived, created.signed_script_mode),
+            ("Clinic", T0, false, true)
+        );
         assert_eq!(tx.sites(None, 10).await.expect("the sites").len(), 1);
         let entries = tx.audit_entries(0, 10).await.expect("the chain");
         assert_eq!(entries.len(), 1);
@@ -579,7 +586,10 @@ fn mt_43_a_tenant_is_created_inside_its_own_scope_with_the_first_entry_of_its_ch
 
         // Creating it again is refused, and leaves nothing: no second entry in either chain.
         let mut tx = scope.begin(&db).await.expect("a transaction");
-        assert_eq!(tx.create_tenant("Clinic again", &admin_id, T0).await.expect_err("taken").kind(), ErrorKind::Unique);
+        assert_eq!(
+            tx.create_tenant("Clinic again", true, &admin_id, T0).await.expect_err("taken").kind(),
+            ErrorKind::Unique
+        );
         drop(tx);
         assert_eq!(count(&mut admin, "SELECT count(*) FROM app.platform_audit_events").await, 1);
 

@@ -559,6 +559,8 @@ pub struct JobRecord {
     pub agent_output_sha256: Option<[u8; 32]>,
     /// Whether the server's stored output count or hash disagreed with the agent's (PR-129).
     pub output_mismatch: bool,
+    /// Short 16-hex identifier of the signing operator key, if this script job was signed (`MT-279`).
+    pub signed_key_id: Option<String>,
 }
 
 /// Result of [`TenantTx::enqueue_job_request`] (PR-158).
@@ -894,6 +896,7 @@ struct JobRecordRow {
     output_sha256: Option<Vec<u8>>,
     agent_output_sha256: Option<Vec<u8>>,
     output_mismatch: bool,
+    signed_key_id: Option<String>,
 }
 
 fn build_job_record(r: JobRecordRow) -> Result<JobRecord, Error> {
@@ -946,6 +949,7 @@ fn build_job_record(r: JobRecordRow) -> Result<JobRecord, Error> {
         output_sha256: bytes32(r.output_sha256, "a stored output_sha256 is not 32 bytes")?,
         agent_output_sha256: bytes32(r.agent_output_sha256, "a stored agent_output_sha256 is not 32 bytes")?,
         output_mismatch: r.output_mismatch,
+        signed_key_id: r.signed_key_id,
     })
 }
 
@@ -3742,7 +3746,7 @@ impl TenantTx {
                       (extract(epoch FROM restore_lost_at) * 1000)::bigint AS "restore_lost_ms?",
                       restore_reconcile_needed,
                       exit_code, refusal_reason, check_reason, check_detail, output_bytes, output_kept_bytes,
-                      output_sha256, agent_output_sha256, output_mismatch
+                      output_sha256, agent_output_sha256, output_mismatch, signed_key_id
                FROM app.jobs
                WHERE tenant_id = $1 AND id = $2"#,
             self.tenant,
@@ -3787,7 +3791,7 @@ impl TenantTx {
                       (extract(epoch FROM restore_lost_at) * 1000)::bigint AS "restore_lost_ms?",
                       restore_reconcile_needed,
                       exit_code, refusal_reason, check_reason, check_detail, output_bytes, output_kept_bytes,
-                      output_sha256, agent_output_sha256, output_mismatch
+                      output_sha256, agent_output_sha256, output_mismatch, signed_key_id
                FROM app.jobs
                WHERE tenant_id = $1 AND id = ANY($2)
                ORDER BY device_id ASC, id ASC"#,
@@ -3840,7 +3844,7 @@ impl TenantTx {
                               (extract(epoch FROM restore_lost_at) * 1000)::bigint AS "restore_lost_ms?",
                               restore_reconcile_needed,
                               exit_code, refusal_reason, check_reason, check_detail, output_bytes, output_kept_bytes,
-                              output_sha256, agent_output_sha256, output_mismatch
+                              output_sha256, agent_output_sha256, output_mismatch, signed_key_id
                        FROM app.jobs
                        WHERE tenant_id = $1 AND ($2::uuid IS NULL OR device_id = $2)
                        ORDER BY created_at DESC, id DESC
@@ -3890,7 +3894,7 @@ impl TenantTx {
                               (extract(epoch FROM restore_lost_at) * 1000)::bigint AS "restore_lost_ms?",
                               restore_reconcile_needed,
                               exit_code, refusal_reason, check_reason, check_detail, output_bytes, output_kept_bytes,
-                              output_sha256, agent_output_sha256, output_mismatch
+                              output_sha256, agent_output_sha256, output_mismatch, signed_key_id
                        FROM app.jobs
                        WHERE tenant_id = $1
                          AND ($2::uuid IS NULL OR device_id = $2)

@@ -38,7 +38,7 @@ async fn one_real_tenant() -> Option<(TestDatabase, PgConnection, Db, TenantScop
         SuperAdminView::for_session(&db, &id(ADMIN), &id(ADMIN_SESSION)).await.expect("the lookup").expect("a view");
     let scope = TenantScope::for_new_tenant(&view, &new_id(100)).expect("a scope");
     let mut tx = scope.begin(&db).await.expect("a transaction");
-    tx.create_tenant("Chain", &id(ADMIN), T0).await.expect("a tenant");
+    tx.create_tenant("Chain", false, &id(ADMIN), T0).await.expect("a tenant");
     tx.commit().await.expect("a commit");
     Some((database, admin, db, scope))
 }

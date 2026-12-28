@@ -31,6 +31,8 @@ pub enum Condition {
     /// The change turns signed-script mode off or technician terminals on, or changes the root key or the list of
     /// keys that may sign (MT-71, MT-163).
     LoosensTenantSetting,
+    /// The request creates a new tenant with `signed_script_mode: false` (`MT-277`, `Q-131`).
+    CreatesTenantWithoutSignedMode,
     /// The change is to a global script, or to a global policy in a way that weakens Defender or
     /// can begin or stop patching (WU-127).
     GlobalScriptOrWeakerPolicy,
@@ -43,7 +45,7 @@ pub enum Condition {
 
 impl Condition {
     /// Every condition.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::JobATechnicianCouldStart,
         Self::ScriptApprovedForTechnicians,
         Self::TenantAllowsTechnicianTerminals,
@@ -51,6 +53,7 @@ impl Condition {
         Self::CreatesToken,
         Self::TagChangeWeakensDefender,
         Self::LoosensTenantSetting,
+        Self::CreatesTenantWithoutSignedMode,
         Self::GlobalScriptOrWeakerPolicy,
         Self::ChangesSignIn,
         Self::MovesRolloutOn,
@@ -71,6 +74,7 @@ impl Condition {
             Self::LoosensTenantSetting => {
                 "when it turns signed-script mode off or technician terminals on, or changes who may sign (MT-71)"
             }
+            Self::CreatesTenantWithoutSignedMode => "without signed-script mode (Q-131)",
             Self::GlobalScriptOrWeakerPolicy => {
                 "for a script (MT-71); for a policy when it weakens Defender (MT-63) or changes patching (WU-127)"
             }
@@ -389,7 +393,7 @@ pub static TABLE: [Row; 35] = {
             ADMINS,
             When(C::LoosensTenantSetting),
         ),
-        row(A::CreateTenant, Platform, "Create a tenant", PLATFORM, Never),
+        row(A::CreateTenant, Platform, "Create a tenant", PLATFORM, When(C::CreatesTenantWithoutSignedMode)),
         row(A::ArchiveTenant, Platform, "Archive a tenant", PLATFORM, Always),
         row(
             A::ManageOperators,

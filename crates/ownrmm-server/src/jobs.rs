@@ -51,6 +51,7 @@ use crate::entropy::{new_id, random_bytes};
 use crate::library::parse_stored_parameters;
 use crate::respond::{self, Refusal, SigningProblem};
 use crate::session::database_refusal;
+use crate::signing::Signers;
 use crate::state::{AppState, Listener, Shared};
 
 /// The name of the path parameter that names a job.
@@ -106,7 +107,8 @@ const fn library_str(library: ScriptLibrary) -> &'static str {
     }
 }
 
-pub(crate) fn job_summary(rec: &JobRecord) -> JobSummary {
+pub(crate) fn job_summary(rec: &JobRecord, signers: &Signers) -> JobSummary {
+    let signed_signer = rec.signed_key_id.as_deref().and_then(|key_id| signers.name_of(key_id)).map(str::to_owned);
     JobSummary {
         id: rec.id.clone(),
         device_id: rec.device.clone(),
@@ -136,6 +138,8 @@ pub(crate) fn job_summary(rec: &JobRecord) -> JobSummary {
         output_kept_bytes: rec.output_kept_bytes,
         output_sha256: rec.output_sha256.as_ref().map(|h| hex_encode(h)),
         output_mismatch: rec.output_mismatch,
+        signed_key_id: rec.signed_key_id.clone(),
+        signed_signer,
     }
 }
 
@@ -182,8 +186,8 @@ fn job_updates(names: &[UpdateIdentity], answers: Option<&[InstallAnswer]>) -> V
     names.iter().map(row).collect()
 }
 
-fn job_info(rec: JobRecord) -> JobInfo {
-    let summary = job_summary(&rec);
+fn job_info(rec: JobRecord, signers: &Signers) -> JobInfo {
+    let summary = job_summary(&rec, signers);
     JobInfo {
         summary,
         secret_env: rec.secret_env,
@@ -1009,11 +1013,12 @@ pub(crate) async fn queue_run(
     };
 
     let records = plan.change.tx.job_records_by_ids(&job_ids).await.map_err(failed)?;
+    let signers = Signers::read(state, &mut plan.change.tx).await?;
     plan.change.commit_then(state, on_commit).await?;
-    Ok(records.iter().map(job_summary).collect())
+    Ok(records.iter().map(|rec| job_summary(rec, &signers)).collect())
 }
 
-/// What is stored beside a signed job: the statement's envelope, and its salt, sealed (`SI-51`, item 3).
+/// What is stored beside a signed job: the statement's envelope, its key ID, and its salt, sealed (`SI-51`, `MT-279`).
 fn job_signature(state: &Shared, job_id: &Id, accepted: &AcceptedStatement) -> Result<SealedSignature, Refusal> {
     let salt_sealed = match &accepted.salt {
         None => None,
@@ -1023,7 +1028,7 @@ fn job_signature(state: &Shared, job_id: &Id, accepted: &AcceptedStatement) -> R
         }
     };
     let statement = serde_json::to_string(&accepted.envelope).map_err(|_| Refusal::Internal)?;
-    Ok(SealedSignature { statement, salt_sealed })
+    Ok(SealedSignature { signed_key_id: accepted.envelope.key_id.clone(), statement, salt_sealed })
 }
 
 /// `POST /api/v1/tenants/{tenant_id}/jobs/ad-hoc`: runs an ad-hoc script on one or more devices of this
@@ -1093,9 +1098,10 @@ async fn try_list(state: &Shared, granted: Granted, query: Option<&str>) -> Resu
     let page = state.bounds.jobs_page;
     let mut reading = cleared.tenant_read(state).await?;
     let found = reading.tx.jobs_page(query.device_id.as_ref(), query.after.as_ref(), page).await.map_err(failed)?;
+    let signers = Signers::read(state, &mut reading.tx).await?;
     let full = found.len() >= usize::try_from(page).unwrap_or(usize::MAX);
     let next_cursor = found.last().filter(|_| full).map(|last| last.id.as_str().to_owned());
-    let items: Vec<JobSummary> = found.iter().map(job_summary).collect();
+    let items: Vec<JobSummary> = found.iter().map(|rec| job_summary(rec, &signers)).collect();
     Ok(respond::body(StatusCode::OK, &Page { items, next_cursor }))
 }
 
@@ -1115,11 +1121,12 @@ async fn try_show(state: &Shared, granted: Granted, parameters: &RawPathParams) 
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
     let mut reading = cleared.tenant_read(state).await?;
     let found = reading.tx.job_record(&job_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let signers = Signers::read(state, &mut reading.tx).await?;
     let begun = match &found.update_results {
         Some(answers) => reading.tx.begun_outcomes(&found.device, answers).await.map_err(failed)?,
         None => BTreeMap::new(),
     };
-    let mut shown = job_info(found);
+    let mut shown = job_info(found, &signers);
     for update in shown.summary.updates.iter_mut().flatten() {
         let name = UpdateIdentity::new(update.update_id.clone(), update.revision).ok();
         update.outcome = name.and_then(|name| begun.get(&name)).map(|outcome| JobUpdateOutcome {
@@ -1194,6 +1201,7 @@ async fn try_cancel(
     }
 
     let updated = change.tx.job_record(&job_id).await.map_err(failed)?.ok_or(Refusal::NotFound)?;
+    let signers = Signers::read(state, &mut change.tx).await?;
     let channels = state.channels.clone();
     let output_hub = state.output_hub.clone();
     let tenant_for_stream = cleared.scope()?.tenant().clone();
@@ -1229,7 +1237,7 @@ async fn try_cancel(
             }
         })
         .await?;
-    Ok(respond::body(StatusCode::OK, &CancelJobResponse { job: job_info(updated), cancel_owed, changed }))
+    Ok(respond::body(StatusCode::OK, &CancelJobResponse { job: job_info(updated, &signers), cancel_owed, changed }))
 }
 
 pub(crate) fn parse_from_offset(query: Option<&str>) -> Result<u64, Refusal> {

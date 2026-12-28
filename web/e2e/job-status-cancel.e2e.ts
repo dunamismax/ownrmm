@@ -129,6 +129,8 @@ function makeScriptJob(overrides: Partial<JobInfo> = {}): JobInfo {
 		output_kept_bytes: 0,
 		output_sha256: null,
 		output_mismatch: false,
+		signed_key_id: null,
+		signed_signer: null,
 		secret_env: [],
 		sent_ms: NOW_MS - 58_000,
 		acknowledged_ms: NOW_MS - 55_000,
@@ -182,7 +184,8 @@ async function seedBase(page: Page, role: 'tenant_admin' | 'technician' = 'tenan
 			id: TENANT_A,
 			name: 'Harbour Clinic',
 			archived: false,
-			role
+			role,
+			signed_script_mode: false
 		};
 		await route.fulfill({
 			status: 200,

@@ -2825,7 +2825,11 @@ impl TenantTx {
             if let Some(signature) = &run.rule.signature {
                 let statement = run.for_devices.get(&job.device).or(run.for_every_device.as_ref());
                 let statement = statement.ok_or_else(|| stored("a device of a signed run has no statement"))?.clone();
-                self.store_job_signature(&job.id, &SealedSignature { statement, salt_sealed: None }).await?;
+                self.store_job_signature(
+                    &job.id,
+                    &SealedSignature { signed_key_id: signature.key_id.clone(), statement, salt_sealed: None },
+                )
+                .await?;
                 detail.insert("signed_by".to_owned(), Value::Str(signature.key_id.clone()));
             }
             self.audit(AuditRecord {

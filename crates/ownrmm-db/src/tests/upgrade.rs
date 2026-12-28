@@ -29,14 +29,14 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
             versions,
             vec![
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-                29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43
+                29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44
             ],
             "update test if a new migration is added"
         );
         let keys = test_sealing_keys();
 
-        // Rehearse clean install (0) and every historical schema version (1..=42) stepping forward to 43.
-        for start_version in 0..=42i64 {
+        // Rehearse clean install (0) and every historical schema version (1..=43) stepping forward to 44.
+        for start_version in 0..=43i64 {
             let Some(database) = TestDatabase::create_unmigrated().await else { return };
             let mig_url = database.migration_url();
             let web_url = database.web_url();
@@ -167,6 +167,20 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                 .execute(&mut admin)
                 .await
                 .expect("seed partitioned job_output");
+            }
+            if start_version == 43 {
+                // MT-277, MT-279, SI-35: seed a signed queued script job whose statement JSON holds a valid 16-hex
+                // key_id while leaving the existing tenant's signed_script_mode = false untouched.
+                sqlx::query(
+                    r#"UPDATE app.jobs
+                       SET statement = '{"key_id":"0123456789abcdef","purpose":"ownrmm.v1.script","payload":"AA","signature":"AA"}'
+                       WHERE tenant_id = $1::uuid AND id = $2::uuid"#,
+                )
+                .bind(tenant_id.as_str())
+                .bind(job_id.as_str())
+                .execute(&mut admin)
+                .await
+                .expect("seed pre-0044 signed job statement");
             }
             if start_version == 41 {
                 // MT-130.3, MT-132.2: seed a pre-0042 alert_events row omitting notify_after so migration 0042
@@ -334,6 +348,27 @@ fn tm_56_migrate_from_every_old_schema_version_to_current_preserves_data_and_rea
                     .await
                     .expect("count job_output");
                 assert_eq!(out_count, 1, "start_version={start_version}");
+            }
+            if start_version == 43 {
+                let existing_mode: bool =
+                    sqlx::query_scalar("SELECT signed_script_mode FROM app.tenant_settings WHERE tenant_id = $1::uuid")
+                        .bind(tenant_id.as_str())
+                        .fetch_one(&mut verify_conn)
+                        .await
+                        .expect("read existing tenant_settings");
+                assert!(
+                    !existing_mode,
+                    "migration 0044 must leave existing tenant signed_script_mode untouched (SI-35)"
+                );
+                let backfilled_key_id: Option<String> = sqlx::query_scalar(
+                    "SELECT signed_key_id FROM app.jobs WHERE tenant_id = $1::uuid AND id = $2::uuid",
+                )
+                .bind(tenant_id.as_str())
+                .bind(job_id.as_str())
+                .fetch_one(&mut verify_conn)
+                .await
+                .expect("read backfilled signed_key_id");
+                assert_eq!(backfilled_key_id.as_deref(), Some("0123456789abcdef"));
             }
             if start_version == 41 {
                 let notify_after_null: bool = sqlx::query_scalar(

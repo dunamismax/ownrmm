@@ -322,14 +322,16 @@ async function mountRoutes(page: Page) {
 						name: 'Harbour Clinic',
 						archived: false,
 						sites: 1,
-						devices: 2
+						devices: 2,
+						signed_script_mode: false
 					},
 					{
 						id: TENANT_B,
 						name: 'Northwood Dental',
 						archived: false,
 						sites: 1,
-						devices: 2
+						devices: 2,
+						signed_script_mode: false
 					}
 				] satisfies TenantSummary[],
 				next_cursor: null

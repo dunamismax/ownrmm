@@ -1703,8 +1703,12 @@ impl AgentDriver for DevSimulatedDriver {
         self.inner.uninstall_actor()
     }
 
-    fn begin_remote_uninstall(&mut self, request_id: &Id) -> LocalUninstallAction {
-        self.inner.begin_remote_uninstall(request_id)
+    fn begin_remote_uninstall(
+        &mut self,
+        request_id: &Id,
+        leave: ownrmm_agent_core::trust::UninstallLeave,
+    ) -> LocalUninstallAction {
+        self.inner.begin_remote_uninstall(request_id, leave)
     }
 }
 

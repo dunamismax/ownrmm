@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT name, (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      archived_at IS NOT NULL AS \"archived!\"\n               FROM app.tenants\n               WHERE id = $1",
+  "query": "SELECT t.name, (extract(epoch FROM t.created_at) * 1000)::bigint AS \"created_ms!\",\n                      t.archived_at IS NOT NULL AS \"archived!\",\n                      coalesce(ts.signed_script_mode, true) AS \"signed_script_mode!\"\n               FROM app.tenants AS t\n               LEFT JOIN app.tenant_settings AS ts ON ts.tenant_id = t.id AND ts.id = t.id\n               WHERE t.id = $1",
   "describe": {
     "columns": [
       {
@@ -25,6 +25,12 @@
         "name": "archived!",
         "type_info": "Bool",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "signed_script_mode!",
+        "type_info": "Bool",
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -35,8 +41,9 @@
     "nullable": [
       false,
       null,
+      null,
       null
     ]
   },
-  "hash": "593cf1f233dddd9d7d44d322b4770e55c92942de4fdf4ca0ded778d01a052717"
+  "hash": "c23d002c453f3c19e94c53f5d936624ea33bd49b55d9771d18b6c52e45ca06e6"
 }

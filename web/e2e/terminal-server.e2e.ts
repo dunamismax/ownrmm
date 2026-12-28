@@ -54,7 +54,10 @@ test.describe('the interactive terminal against a real server', { tag: SERVER_TA
 			expect(reply.ok(), `${method} ${path}: ${reply.status()} ${await reply.text()}`).toBe(true);
 			return (reply.status() === 204 ? undefined : await reply.json()) as T;
 		};
-		const tenant = await call<TenantInfo>('POST', '/tenants', { name: 'Harbour Clinic' });
+		const tenant = await call<TenantInfo>('POST', '/tenants', {
+			name: 'Harbour Clinic',
+			signed_script_mode: false
+		});
 		const site = await call<{ id: string }>('POST', `/tenants/${tenant.id}/sites`, {
 			name: 'Front desk'
 		});

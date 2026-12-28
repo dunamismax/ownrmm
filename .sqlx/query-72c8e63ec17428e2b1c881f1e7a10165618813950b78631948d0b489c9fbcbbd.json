@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,\n                              request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,\n                      away_sessions, restart_result::text AS restart_json,\n                              interpreter, body_sha256, secret_env,\n                              secret_env_sealed IS NOT NULL AS \"has_sealed_secret!\",\n                              secret_key_version,\n                              timeout_s, output_cap_bytes,\n                              (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                              (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                              (extract(epoch FROM sent_at) * 1000)::bigint AS \"sent_ms?\",\n                              (extract(epoch FROM acknowledged_at) * 1000)::bigint AS \"acknowledged_ms?\",\n                              (extract(epoch FROM granted_at) * 1000)::bigint AS \"granted_ms?\",\n                              start_nonce_sha256,\n                              (extract(epoch FROM started_at) * 1000)::bigint AS \"started_ms?\",\n                              (extract(epoch FROM finished_at) * 1000)::bigint AS \"finished_ms?\",\n                              cancelled_by,\n                              (extract(epoch FROM cancelled_at) * 1000)::bigint AS \"cancelled_ms?\",\n                              (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS \"cancel_resolved_ms?\",\n                              (extract(epoch FROM result_received_at) * 1000)::bigint AS \"result_received_ms?\",\n                              (extract(epoch FROM restore_lost_at) * 1000)::bigint AS \"restore_lost_ms?\",\n                              restore_reconcile_needed,\n                              exit_code, refusal_reason, check_reason, check_detail, output_bytes, output_kept_bytes,\n                              output_sha256, agent_output_sha256, output_mismatch\n                       FROM app.jobs\n                       WHERE tenant_id = $1 AND ($2::uuid IS NULL OR device_id = $2)\n                       ORDER BY created_at DESC, id DESC\n                       LIMIT $3",
+  "query": "SELECT id, device_id, author_operator_id, tenant_script_version_id, global_script_version_id,\n                              request_id, rule_id, state, updates::text AS updates_json, update_results::text AS results_json,\n                      away_sessions, restart_result::text AS restart_json,\n                              interpreter, body_sha256, secret_env,\n                              secret_env_sealed IS NOT NULL AS \"has_sealed_secret!\",\n                              secret_key_version,\n                              timeout_s, output_cap_bytes,\n                              (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                              (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                              (extract(epoch FROM sent_at) * 1000)::bigint AS \"sent_ms?\",\n                              (extract(epoch FROM acknowledged_at) * 1000)::bigint AS \"acknowledged_ms?\",\n                              (extract(epoch FROM granted_at) * 1000)::bigint AS \"granted_ms?\",\n                              start_nonce_sha256,\n                              (extract(epoch FROM started_at) * 1000)::bigint AS \"started_ms?\",\n                              (extract(epoch FROM finished_at) * 1000)::bigint AS \"finished_ms?\",\n                              cancelled_by,\n                              (extract(epoch FROM cancelled_at) * 1000)::bigint AS \"cancelled_ms?\",\n                              (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS \"cancel_resolved_ms?\",\n                              (extract(epoch FROM result_received_at) * 1000)::bigint AS \"result_received_ms?\",\n                              (extract(epoch FROM restore_lost_at) * 1000)::bigint AS \"restore_lost_ms?\",\n                              restore_reconcile_needed,\n                              exit_code, refusal_reason, check_reason, check_detail, output_bytes, output_kept_bytes,\n                              output_sha256, agent_output_sha256, output_mismatch, signed_key_id\n                       FROM app.jobs\n                       WHERE tenant_id = $1\n                         AND ($2::uuid IS NULL OR device_id = $2)\n                         AND (created_at, id) < ('epoch'::timestamptz + $3::bigint * interval '1 microsecond', $4)\n                       ORDER BY created_at DESC, id DESC\n                       LIMIT $5",
   "describe": {
     "columns": [
       {
@@ -389,11 +389,24 @@
             "name": "output_mismatch"
           }
         }
+      },
+      {
+        "ordinal": 42,
+        "name": "signed_key_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "jobs",
+            "name": "signed_key_id"
+          }
+        }
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
+        "Uuid",
+        "Int8",
         "Uuid",
         "Int8"
       ]
@@ -440,8 +453,9 @@
       false,
       true,
       true,
-      false
+      false,
+      true
     ]
   },
-  "hash": "2a7ad00d022fbf04dbb2d4b4df17a1a754f8cf4de66568052572819211c95cfe"
+  "hash": "72c8e63ec17428e2b1c881f1e7a10165618813950b78631948d0b489c9fbcbbd"
 }

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.tenant_settings (id, tenant_id, signed_script_mode, updated_at)\n             VALUES ($1, $1, $2, 'epoch'::timestamptz + $3::bigint * interval '1 millisecond')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "101c7acfd67ff4e733fcb42190dae0e7d56b19f14fd3d21df76b13ba46463648"
+}

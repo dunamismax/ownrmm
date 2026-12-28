@@ -132,7 +132,7 @@ async fn create_clean_tenant_with_device(db: &Db, seed: u32, name: &str) -> (Id,
     let device_id = new_id(seed * 100 + 3);
     let scope = TenantScope::for_new_tenant(&view, &tenant_id).expect("new tenant scope");
     let mut tx = scope.begin(db).await.expect("tx");
-    tx.create_tenant(name, &admin_id, T0 + u64::from(seed)).await.expect("create tenant");
+    tx.create_tenant(name, false, &admin_id, T0 + u64::from(seed)).await.expect("create tenant");
     assert!(matches!(
         tx.create_site(&site_id, "HQ", T0 + u64::from(seed), SITES_PER_TENANT).await.expect("site"),
         CreatedSite::Created(_)

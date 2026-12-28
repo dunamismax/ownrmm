@@ -262,6 +262,18 @@ pub struct OwnIdentity<'a> {
 #[must_use = "it is good only for the process that is created next"]
 pub struct Leave(Because);
 
+/// Linear capability token authorizing the agent to open one interactive terminal shell (`SI-117`, `RT-4`, `Q-133`).
+/// Only [`TrustKeeper::terminal_leave`] can mint one, strictly when [`TrustKeeper::allows_unsigned`] is `true`.
+#[derive(Debug)]
+#[must_use = "consume it when opening a terminal shell"]
+pub struct TerminalLeave(());
+
+/// Linear capability token authorizing the agent to initiate a server-requested remote uninstall (`SI-62`, `SI-117`).
+/// Only [`TrustKeeper::uninstall_leave`] can mint one, strictly when [`TrustKeeper::allows_unsigned`] is `true`.
+#[derive(Debug)]
+#[must_use = "consume it when initiating a confirmed remote uninstall"]
+pub struct UninstallLeave(());
+
 impl Leave {
     /// The rule whose script it is, if it is one's, and when its statement was signed.
     #[must_use]
@@ -398,6 +410,20 @@ impl TrustKeeper {
     #[must_use]
     pub const fn allows_unsigned(&self) -> bool {
         matches!(self.trust, Trust::Out(_))
+    }
+
+    /// Mints a linear [`TerminalLeave`] token strictly when the PC is outside signed-script mode
+    /// (`SI-117`, `RT-4`, `Q-133`). Returns `None` whenever an anchor is held or the trust record is unreadable.
+    #[must_use]
+    pub fn terminal_leave(&self) -> Option<TerminalLeave> {
+        self.allows_unsigned().then_some(TerminalLeave(()))
+    }
+
+    /// Mints a linear [`UninstallLeave`] token strictly when the PC is outside signed-script mode
+    /// (`SI-62`, `SI-117`). Single constructor, never gated on a caller-supplied boolean.
+    #[must_use]
+    pub fn uninstall_leave(&self) -> Option<UninstallLeave> {
+        self.allows_unsigned().then_some(UninstallLeave(()))
     }
 
     /// Grows whenever [`Self::report`] may say something else than before.

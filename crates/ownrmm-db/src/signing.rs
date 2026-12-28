@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use ownrmm_proto::encoding::Id;
+use sqlx::types::Uuid;
 
 use crate::authority::{Hold, Place};
 use crate::convert;
@@ -34,9 +35,27 @@ pub struct TenantSigningSettings {
     pub signing: Option<TenantSigning>,
 }
 
-/// What a job was signed with, stored beside it (`SI-51`, item 3).
+/// Maximum number of cancelled job identifiers collected in memory for post-commit `output_hub` notification
+/// when enabling signed-script mode (`MT-278`, item 3; open streams beyond this cap fall back to periodic status checks).
+const CANCELLED_NOTIFY_CAP: usize = 1024;
+
+/// Maximum waiting unsigned script jobs locked and cancelled per SQL statement (`MT-23`, `MT-278`, item 1).
+const CANCEL_BATCH_SIZE: i64 = 500;
+
+/// Outcome of [`TenantTx::require_signatures`] (`MT-166`, `MT-278`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequireSignaturesOutcome {
+    /// Total number of waiting (`queued`) unsigned script jobs cancelled in the same transaction (`0` when `required == false`).
+    pub unsigned_jobs_cancelled: u64,
+    /// Up to `CANCELLED_NOTIFY_CAP` cancelled job identifiers for post-commit `output_hub` notification.
+    pub cancelled_job_ids: Vec<Id>,
+}
+
+/// What a job was signed with, stored beside it (`SI-51`, item 3; `MT-279`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct SealedSignature {
+    /// Short 16-hex identifier of the signing operator key (`Envelope::key_id`, `MT-279`).
+    pub signed_key_id: String,
     /// The statement's envelope, as text.
     pub statement: String,
     /// The sealed salt of its secret parameters, when it has any ([`seal_statement_salt`]).
@@ -46,6 +65,7 @@ pub struct SealedSignature {
 impl fmt::Debug for SealedSignature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SealedSignature")
+            .field("signed_key_id", &self.signed_key_id)
             .field("statement_bytes", &self.statement.len())
             .field("has_salt", &self.salt_sealed.is_some())
             .finish()
@@ -158,14 +178,82 @@ impl TenantTx {
         Ok(())
     }
 
-    /// Writes whether the tenant requires signatures (`MT-166`). The caller holds the tenant's row exclusively, has read
-    /// [`TenantTx::tenant_signing`] under it, and writes the audit entry.
+    /// Writes whether the tenant requires signatures (`MT-166`, `MT-278`). The caller holds the tenant's row
+    /// exclusively, has read [`TenantTx::tenant_signing`] under it, and writes the audit entry.
+    ///
+    /// When `required` is `true`, cancels every waiting (`queued`) unsigned script job of this tenant in
+    /// ascending `id` chunks of up to 500 rows under `Place::Job` (place 12) before taking `Place::TenantSettings`
+    /// (place 13) (`MT-23`, `MT-95`, `MT-278`).
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::LockOrder`] without the tenant's row, or a database error.
-    pub async fn require_signatures(&mut self, required: bool, now_ms: u64) -> Result<(), Error> {
+    /// [`ErrorKind::LockOrder`] without the tenant's row or out of lock order, or a database error.
+    pub async fn require_signatures(
+        &mut self,
+        required: bool,
+        actor: &Id,
+        now_ms: u64,
+    ) -> Result<RequireSignaturesOutcome, Error> {
         self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        let now = convert::ms(now_ms)?;
+        let mut unsigned_jobs_cancelled: u64 = 0;
+        let mut cancelled_job_ids = Vec::new();
+        if required {
+            let actor_uuid = convert::uuid(actor)?;
+            self.held.take_batch(Place::Job, Hold::Exclusive)?;
+            let mut last_id: Option<Uuid> = None;
+            loop {
+                let batch = sqlx::query_scalar!(
+                    r#"WITH targets AS MATERIALIZED (
+                           SELECT j.id,
+                                  greatest(j.created_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond') AS at
+                           FROM app.jobs AS j
+                           WHERE j.tenant_id = $1
+                             AND j.kind = 'script'
+                             AND j.state = 'queued'
+                             AND j.statement IS NULL
+                             AND j.cancelled_at IS NULL
+                             AND ($2::uuid IS NULL OR j.id > $2)
+                           ORDER BY j.id
+                           LIMIT $5
+                           FOR NO KEY UPDATE OF j
+                       )
+                       UPDATE app.jobs AS j
+                       SET state = 'cancelled',
+                           cancelled_by = $3,
+                           cancelled_at = targets.at,
+                           finished_at = targets.at,
+                           cancel_resolved_at = targets.at,
+                           secret_env_sealed = NULL,
+                           secret_key_version = NULL,
+                           secret_retry_after = NULL,
+                           lease_until = NULL
+                       FROM targets
+                       WHERE j.tenant_id = $1 AND j.id = targets.id
+                       RETURNING j.id"#,
+                    self.tenant,
+                    last_id,
+                    actor_uuid,
+                    now,
+                    CANCEL_BATCH_SIZE,
+                )
+                .fetch_all(&mut *self.tx)
+                .await?;
+                let batch_len = batch.len();
+                unsigned_jobs_cancelled =
+                    unsigned_jobs_cancelled.saturating_add(u64::try_from(batch_len).unwrap_or(u64::MAX));
+                if let Some(max_id) = batch.iter().max().copied() {
+                    last_id = Some(max_id);
+                }
+                if cancelled_job_ids.len() < CANCELLED_NOTIFY_CAP {
+                    let room = CANCELLED_NOTIFY_CAP - cancelled_job_ids.len();
+                    cancelled_job_ids.extend(batch.into_iter().take(room).map(convert::id));
+                }
+                if i64::try_from(batch_len).unwrap_or(i64::MAX) < CANCEL_BATCH_SIZE {
+                    break;
+                }
+            }
+        }
         self.held.take(Place::TenantSettings, self.tenant, Hold::Exclusive)?;
         sqlx::query!(
             r#"UPDATE app.tenant_settings
@@ -174,11 +262,11 @@ impl TenantTx {
                WHERE tenant_id = $1 AND id = $1"#,
             self.tenant,
             required,
-            convert::ms(now_ms)?,
+            now,
         )
         .execute(&mut *self.tx)
         .await?;
-        Ok(())
+        Ok(RequireSignaturesOutcome { unsigned_jobs_cancelled, cancelled_job_ids })
     }
 
     /// Puts a signature beside a job that this transaction has just inserted. No lock is noted: nobody can wait for a
@@ -193,9 +281,9 @@ impl TenantTx {
         // The salt is sealed under the version that `secret_key_version` names: one column says it for both.
         let stored = sqlx::query!(
             r#"UPDATE app.jobs
-               SET statement = $3, statement_salt_sealed = $4
+               SET statement = $3, statement_salt_sealed = $4, signed_key_id = $6
                WHERE tenant_id = $1 AND id = $2
-                 AND state = 'queued' AND statement IS NULL
+                 AND state = 'queued' AND statement IS NULL AND signed_key_id IS NULL
                  AND ($5::integer IS NULL OR secret_key_version = $5)
                  AND ($4::bytea IS NULL) = (secret_env_sealed IS NULL)"#,
             self.tenant,
@@ -203,6 +291,7 @@ impl TenantTx {
             signature.statement,
             signature.salt_sealed.as_ref().map(|sealed| sealed.bytes.as_slice()),
             version,
+            signature.signed_key_id,
         )
         .execute(&mut *self.tx)
         .await?;

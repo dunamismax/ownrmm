@@ -122,7 +122,8 @@ const TENANT_INFO: TenantInfo = {
 	id: TENANT_A,
 	name: 'Harbour Clinic',
 	archived: false,
-	role: 'tenant_admin'
+	role: 'tenant_admin',
+	signed_script_mode: false
 };
 
 const SITES: SiteInfo[] = [

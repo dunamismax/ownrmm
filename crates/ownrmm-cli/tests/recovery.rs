@@ -109,7 +109,7 @@ fn tm_33_tm_53_q_48_cli_sealing_anchor_quarantine_withdrawals_and_release() {
         let tenant_id = Id::from_bytes([0x33; 16]);
         let scope = TenantScope::for_new_tenant(&view, &tenant_id).expect("scope");
         let mut ttx = scope.begin(&db).await.expect("ttx");
-        ttx.create_tenant("Clinic", &admin_id, 1_800_000_000_100).await.expect("tenant");
+        ttx.create_tenant("Clinic", false, &admin_id, 1_800_000_000_100).await.expect("tenant");
         ttx.commit().await.expect("commit tenant");
 
         let site_id = Id::from_bytes([0x44; 16]);

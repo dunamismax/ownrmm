@@ -68,6 +68,17 @@ test.describe(
 				const tenantId = await adminPage.getByLabel('Active tenant').inputValue();
 				expect(tenantId).not.toBe('');
 
+				// MT-277: new tenants default to signed-script mode; opt out explicitly to exercise unsigned job flows.
+				const optOutResp = await adminPage.request.fetch(
+					`${activeStack.origin}/api/v1/tenants/${tenantId}/signed-mode`,
+					{
+						method: 'PUT',
+						headers: { origin: activeStack.origin },
+						data: { required: false }
+					}
+				);
+				expect(optOutResp.ok(), `disable signed-mode: ${optOutResp.status()}`).toBe(true);
+
 				const nav = adminPage.getByRole('navigation', { name: 'Console' });
 				await nav.getByRole('link', { name: 'Sites & tokens' }).click();
 				await adminPage.getByLabel('New site name').fill('Harbour Main');

@@ -369,7 +369,7 @@ fn make_test_wall(ms: u64) -> Wall {
 async fn seed_tenant_without_wall_shift(world: &World, admin_id: &Id, tenant_id: Id, name: &str) -> Id {
     let scope = TenantScope::for_claimed(&Claimed { tenant: tenant_id.clone(), id: tenant_id.clone() }).expect("scope");
     let mut tx = scope.begin(&world.db).await.expect("begin");
-    tx.create_tenant(name, admin_id, world.now_ms()).await.expect("create tenant");
+    tx.create_tenant(name, false, admin_id, world.now_ms()).await.expect("create tenant");
     tx.commit().await.expect("commit tenant");
     tenant_id
 }

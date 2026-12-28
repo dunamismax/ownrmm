@@ -1300,11 +1300,16 @@ pub trait AgentDriver: fmt::Debug {
     fn on_local_uninstall_outcome(&mut self, _outcome: &UninstallReportOutcome) {}
 
     /// Initiates OS-level detached removal of the agent after a confirmed remote `agent.uninstall`
-    /// (`PR-183`, `PR-185`).
+    /// (`PR-183`, `PR-185`, `SI-62`, `SI-117`).
     ///
     /// Called only after `agent.uninstall_ack` (`accepted`, `duplicate`, or `already_removed`) has been
-    /// received and the channel closed `1000`. Invokes only the agent's built-in removal path (`P4.6`).
-    fn begin_remote_uninstall(&mut self, _request_id: &Id) -> LocalUninstallAction {
+    /// received and the channel closed `1000`, consuming a linear [`crate::trust::UninstallLeave`] minted by
+    /// `TrustKeeper`. Invokes only the agent's built-in removal path (`P4.6`).
+    fn begin_remote_uninstall(
+        &mut self,
+        _request_id: &Id,
+        _leave: crate::trust::UninstallLeave,
+    ) -> LocalUninstallAction {
         LocalUninstallAction::NotSupported
     }
 }

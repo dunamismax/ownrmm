@@ -2161,7 +2161,11 @@ impl AgentDriver for SimulatedDriver {
         self.local_uninstall_request.lock().ok().and_then(|mut slot| slot.take())
     }
 
-    fn begin_remote_uninstall(&mut self, request_id: &Id) -> LocalUninstallAction {
+    fn begin_remote_uninstall(
+        &mut self,
+        request_id: &Id,
+        _leave: crate::trust::UninstallLeave,
+    ) -> LocalUninstallAction {
         if let Ok(mut list) = self.remote_uninstall_requests.lock() {
             list.push(request_id.clone());
         }

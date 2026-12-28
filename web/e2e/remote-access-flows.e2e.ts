@@ -179,7 +179,8 @@ const TENANT_INFO: TenantInfo = {
 	id: TENANT_A,
 	name: 'Harbour Clinic',
 	archived: false,
-	role: 'tenant_admin'
+	role: 'tenant_admin',
+	signed_script_mode: false
 };
 
 const SITES: SiteInfo[] = [{ id: SITE_A1, name: 'Harbour North', created_ms: NOW_MS - 86_400_000 }];
@@ -458,7 +459,8 @@ test.describe('P2.6 remote-access policy, device summary, and alert UI (mocked)'
 							name: 'Archived Clinic',
 							archived: true,
 							sites: 1,
-							devices: 0
+							devices: 0,
+							signed_script_mode: false
 						} satisfies TenantSummary
 					],
 					next_cursor: null
