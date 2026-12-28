@@ -1418,3 +1418,86 @@ fn measure_policy_commits_at_2_500_devices() {
         desk.close().await;
     });
 }
+
+/// `MT-186.8`: `PUT .../devices/{device_id}/placement` reports `kept_devices` in the response and records both
+/// `compiled_devices` and `kept_devices` in the `device.placement` audit detail.
+#[test]
+fn mt_186_8_device_placement_reports_kept_devices_in_response_and_audit() {
+    ownrmm_db::testing::run(async {
+        let Some(desk) = Desk::open().await else { return };
+        let world = &desk.world;
+        let site_a = create_site(world, &desk.cookie, &desk.tenant, "Site A").await;
+        let site_b = create_site(world, &desk.cookie, &desk.tenant, "Site B").await;
+        let tag = create_tag(world, &desk.cookie, &desk.tenant, "Extra", 10).await;
+
+        let (over_dev, over_key) = enroll_via_api(world, &desk.cookie, &desk.tenant, &site_a.id, "over-dev", 41).await;
+        let (ok_dev, ok_key) = enroll_via_api(world, &desk.cookie, &desk.tenant, &site_a.id, "ok-dev", 42).await;
+        let _over_ws = desk.connect(&over_dev, &over_key, &BOTH).await;
+        let _ok_ws = desk.connect(&ok_dev, &ok_key, &BOTH).await;
+
+        let paths = |prefix: &str, count: usize| {
+            let members: Vec<_> = (0..count).map(|n| format!("C:\\{prefix}{n}")).collect();
+            json!({ "exclusion_paths": { "values": members, "locked": false } })
+        };
+        let mine = desk.policy(DEFENDER_FAMILY, "OverMine", paths("own", 40)).await;
+        desk.assign(&mine, json!({ "level": "device", "device_id": over_dev.as_str() })).await;
+        let global_body = json!({ "base_version": 0, "document": paths("all", 40) }).to_string();
+        let set_global =
+            world.call("PUT", "/api/v1/policies/global/defender", Some(&desk.admin_cookie), Some(&global_body)).await;
+        assert_eq!(set_global.status, 200, "{}", set_global.text());
+
+        // 1. Over-limit device moved to another site/ring/tag: preview and commit both report kept=1, compiled=0.
+        let preview = desk
+            .preview(json!({
+                "kind": "place_device",
+                "device_id": over_dev.as_str(),
+                "site_id": site_b.id.as_str(),
+                "ring": "critical",
+                "tag_ids": [tag.id.as_str()],
+            }))
+            .await;
+        assert_eq!(preview.kept_device_count, 1);
+
+        let moved_reply = desk.place(&over_dev, &site_b.id, "critical", &[&tag.id]).await;
+        assert_eq!(moved_reply.status, 200, "{}", moved_reply.text());
+        let moved: DevicePlacementResponse =
+            serde_json::from_slice(&moved_reply.body).expect("DevicePlacementResponse");
+        assert!(!moved.hash_changed);
+        assert_eq!(moved.kept_devices, 1, "DevicePlacementResponse must report kept_devices == 1");
+
+        let audit_after_kept = world.tenant_audit(&desk.tenant, &desk.owner).await;
+        let kept_entry = audit_after_kept
+            .iter()
+            .rev()
+            .find(|e| e.entry.action == "device.placement")
+            .expect("device.placement audit entry");
+        assert_eq!(kept_entry.entry.detail.get("compiled_devices"), Some(&Value::Int(0)));
+        assert_eq!(kept_entry.entry.detail.get("kept_devices"), Some(&Value::Int(1)));
+
+        // 2. Zero-control: healthy device already compiled at current global policy moved between sites with the same
+        //    ring (identical compiled policy hash) reports kept_devices == 0, hash_changed == false, compiled_devices == 1.
+        let _ = desk.swept(&ok_dev).await;
+        let ok_reply = desk.place(&ok_dev, &site_b.id, "standard", &[]).await;
+        assert_eq!(ok_reply.status, 200, "{}", ok_reply.text());
+        let ok: DevicePlacementResponse = serde_json::from_slice(&ok_reply.body).expect("DevicePlacementResponse");
+        assert!(!ok.hash_changed);
+        assert_eq!(ok.kept_devices, 0, "DevicePlacementResponse must report kept_devices == 0");
+
+        let audit_after_ok = world.tenant_audit(&desk.tenant, &desk.owner).await;
+        let ok_entry = audit_after_ok
+            .iter()
+            .rev()
+            .find(|e| e.entry.action == "device.placement")
+            .expect("device.placement audit entry");
+        assert_eq!(ok_entry.entry.detail.get("compiled_devices"), Some(&Value::Int(1)));
+        assert_eq!(ok_entry.entry.detail.get("kept_devices"), Some(&Value::Int(0)));
+
+        // 3. No-op placement also returns kept_devices == 0.
+        let noop_reply = desk.place(&ok_dev, &site_b.id, "standard", &[]).await;
+        assert_eq!(noop_reply.status, 200, "{}", noop_reply.text());
+        let noop: DevicePlacementResponse = serde_json::from_slice(&noop_reply.body).expect("DevicePlacementResponse");
+        assert_eq!(noop.kept_devices, 0);
+
+        desk.close().await;
+    });
+}

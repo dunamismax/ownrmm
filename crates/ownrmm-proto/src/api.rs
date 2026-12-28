@@ -1050,7 +1050,7 @@ pub struct DeviceSummary {
     pub revoked_ms: Option<u64>,
     /// When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
     #[serde(default)]
-    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional = nullable))]
     pub agent_removed_ms: Option<u64>,
 }
 
@@ -1096,23 +1096,23 @@ pub struct DeviceInfo {
     pub last_protocol_version: Option<u32>,
     /// When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
     #[serde(default)]
-    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional = nullable))]
     pub agent_removed_ms: Option<u64>,
     /// When the agent last did not see every process of an interactive terminal end (`RT-39`, item 4). They may still run.
     #[serde(default)]
-    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional = nullable))]
     pub terminal_tree_left_ms: Option<u64>,
     /// Confirmed uninstall record when this device is `agent_removed`, or `null` (`MT-141.3`).
     #[serde(default)]
-    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional = nullable))]
     pub agent_removal: Option<DeviceUninstallRecord>,
     /// Pending operator remote uninstall request awaiting confirmation from the agent, or `null` (`MT-141.3`).
     #[serde(default)]
-    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional = nullable))]
     pub pending_uninstall_request: Option<DeviceUninstallRequestInfo>,
     /// Latest bounded remote-access and RustDesk relay observation for this device, or `null` (`MT-145.3`, `P2.6`, `P4.1a`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional = nullable))]
     pub remote_access: Option<DeviceRemoteAccessSummary>,
 }
 
@@ -1277,7 +1277,7 @@ pub struct FleetDeviceInfo {
     pub revoked: bool,
     /// When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
     #[serde(default)]
-    #[cfg_attr(any(test, feature = "typescript"), ts(optional))]
+    #[cfg_attr(any(test, feature = "typescript"), ts(optional = nullable))]
     pub agent_removed_ms: Option<u64>,
 }
 
@@ -4686,6 +4686,9 @@ pub struct DevicePlacementResponse {
     pub changes_patching: bool,
     /// What to know about the policies for Windows updates that the change reaches (`WU-119`).
     pub warnings: Vec<WindowsUpdateWarning>,
+    /// Active devices that miss this change for now: more is set for them than a limit allows, already before it. Each is
+    /// compiled as soon as that is possible again (`MT-186`, item 8).
+    pub kept_devices: u64,
     /// Whether the device's persisted `compiled_policies.sha256` changed (`MT-115`).
     pub hash_changed: bool,
     /// Persisted `compiled_policies.version` after compilation (or existing version on no-op).
@@ -7537,5 +7540,115 @@ mod tests {
         ] {
             assert!(ts.contains(needle), "{needle} is missing from:\n{ts}");
         }
+    }
+
+    #[test]
+    fn mt_141_mt_145_optional_device_fields_allow_null_in_json_and_typescript() {
+        let id = Id::from_bytes([0x11; 16]);
+        let summary = DeviceSummary {
+            id: id.clone(),
+            site_id: id.clone(),
+            hostname: Some("PC-01".to_owned()),
+            os_family: Some(OsFamily::Windows),
+            os_version: Some("10.0.26100".to_owned()),
+            arch: Some(Arch::X86_64),
+            agent_version: Some("0.1.0".to_owned()),
+            ring: DeviceRing::Standard,
+            connected: true,
+            enrolled_ms: 1_800_000_000_000,
+            last_seen_ms: Some(1_800_000_001_000),
+            revoked_ms: None,
+            agent_removed_ms: None,
+        };
+        let summary_json = serde_json::to_value(&summary).expect("serialize DeviceSummary");
+        assert_eq!(summary_json.get("agent_removed_ms"), Some(&serde_json::Value::Null));
+
+        let info = DeviceInfo {
+            id: id.clone(),
+            site_id: id.clone(),
+            hostname: Some("PC-01".to_owned()),
+            os_family: Some(OsFamily::Windows),
+            os_version: Some("10.0.26100".to_owned()),
+            arch: Some(Arch::X86_64),
+            agent_version: Some("0.1.0".to_owned()),
+            ring: DeviceRing::Standard,
+            connected: true,
+            enrolled_ms: 1_800_000_000_000,
+            last_seen_ms: Some(1_800_000_001_000),
+            revoked_ms: None,
+            enrollment_token_id: None,
+            capabilities: BTreeMap::new(),
+            reported_policy_sha256: None,
+            last_protocol_version: Some(1),
+            agent_removed_ms: None,
+            terminal_tree_left_ms: None,
+            agent_removal: None,
+            pending_uninstall_request: None,
+            remote_access: None,
+        };
+        let info_json = serde_json::to_value(&info).expect("serialize DeviceInfo");
+        assert_eq!(info_json.get("agent_removed_ms"), Some(&serde_json::Value::Null));
+        assert_eq!(info_json.get("terminal_tree_left_ms"), Some(&serde_json::Value::Null));
+        assert_eq!(info_json.get("agent_removal"), Some(&serde_json::Value::Null));
+        assert_eq!(info_json.get("pending_uninstall_request"), Some(&serde_json::Value::Null));
+        assert!(info_json.get("remote_access").is_none(), "remote_access omits None on wire");
+
+        let fleet = FleetDeviceInfo {
+            tenant_id: id.clone(),
+            tenant_name: "Clinic".to_owned(),
+            device_id: id.clone(),
+            site_id: id,
+            hostname: Some("PC-01".to_owned()),
+            ring: DeviceRing::Standard,
+            connected: true,
+            last_seen_ms: Some(1_800_000_001_000),
+            revoked: false,
+            agent_removed_ms: None,
+        };
+        let fleet_json = serde_json::to_value(&fleet).expect("serialize FleetDeviceInfo");
+        assert_eq!(fleet_json.get("agent_removed_ms"), Some(&serde_json::Value::Null));
+
+        // Omission and explicit null both decode cleanly (`MT-141.3`, `MT-145.3`).
+        let mut info_omitted = info_json.as_object().expect("object").clone();
+        for key in ["agent_removed_ms", "terminal_tree_left_ms", "agent_removal", "pending_uninstall_request"] {
+            info_omitted.remove(key);
+        }
+        let decoded_omitted: DeviceInfo =
+            serde_json::from_value(serde_json::Value::Object(info_omitted)).expect("decode omitted fields");
+        assert_eq!(decoded_omitted, info);
+
+        let mut info_explicit_null = info_json.as_object().expect("object").clone();
+        info_explicit_null.insert("remote_access".to_owned(), serde_json::Value::Null);
+        let decoded_null: DeviceInfo =
+            serde_json::from_value(serde_json::Value::Object(info_explicit_null)).expect("decode explicit null");
+        assert_eq!(decoded_null, info);
+
+        let ts = typescript();
+        let decl = |name: &str| -> &str {
+            let start = ts.find(&format!("export type {name} =")).expect("type declaration");
+            let rest = &ts[start..];
+            let end = rest.find("};").expect("end of declaration") + 2;
+            &rest[..end]
+        };
+
+        let summary_ts = decl("DeviceSummary");
+        assert!(
+            summary_ts.contains("agent_removed_ms?: number | null"),
+            "DeviceSummary must allow null:\n{summary_ts}"
+        );
+
+        let info_ts = decl("DeviceInfo");
+        for needle in [
+            "agent_removed_ms?: number | null",
+            "terminal_tree_left_ms?: number | null",
+            "agent_removal?: DeviceUninstallRecord | null",
+            "pending_uninstall_request?: DeviceUninstallRequestInfo | null",
+            "remote_access?: DeviceRemoteAccessSummary | null",
+        ] {
+            assert!(info_ts.contains(needle), "DeviceInfo missing `{needle}`:\n{info_ts}");
+        }
+
+        let fleet_ts = decl("FleetDeviceInfo");
+        assert!(fleet_ts.contains("agent_removed_ms?: number | null"), "FleetDeviceInfo must allow null:\n{fleet_ts}");
     }
 }

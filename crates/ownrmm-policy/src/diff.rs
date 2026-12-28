@@ -4,10 +4,8 @@
 //! Both the Windows agent (`P2.2` to `P2.4`) and the server's tests share [`diff_defender`] (`DF-52`).
 //! Actual machine state and time are passed in as data; this module performs no I/O and reads no clock.
 
-use core::net::{Ipv4Addr, Ipv6Addr};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::str::FromStr;
 
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::policy::{
@@ -18,8 +16,8 @@ use ownrmm_proto::policy::{
 pub use ownrmm_proto::policy_report::{ComplianceState, DefenderRunningMode, PolicyOwner};
 
 use crate::applicability::{
-    ASR_RULE_WMI_PERSISTENCE, Applicability, DeviceProfile, NotApplicableReason, WINDOWS_10_1903_BUILD,
-    WINDOWS_1809_BUILD, WindowsRole, evaluate_asr_rule_os_applicability, evaluate_defender_applicability,
+    ASR_RULE_WMI_PERSISTENCE, Applicability, DeviceProfile, NotApplicableReason, WINDOWS_10_1903_BUILD, WindowsRole,
+    evaluate_asr_rule_os_applicability, evaluate_defender_applicability,
 };
 
 /// Minimum Defender platform version required for ASR `warn` mode (`DF-23`).
@@ -238,10 +236,11 @@ pub const fn signature_age_alert_due(
     }
 }
 
-/// Returns whether a Tamper Protection off alert is due (`DF-43`).
+/// Returns whether a Tamper Protection off alert is due (`DF-24`, `DF-43`).
 ///
-/// Built-in `expect_tamper_protection = on` does not alert on Windows Server 2019 (`17763`) or Windows 10 1809
-/// (`< 18362`); an explicit tenant/operator override alerts on every Windows version.
+/// Built-in `expect_tamper_protection = on` alerts only on Windows client builds `>= 18362` (Windows 10 1903+
+/// and Windows 11), never on Windows Server or unknown OS role/build; an explicit tenant/operator override
+/// alerts on every Windows version.
 #[must_use]
 pub const fn tamper_protection_alert_due(
     desired: &MergedScalar<PolicyValue<Toggle>>,
@@ -255,14 +254,9 @@ pub const fn tamper_protection_alert_due(
         return false;
     }
     if matches!(desired.source.level, PolicyLevel::Builtin) {
-        let exempt_server_2019 = matches!(profile.windows_role, Some(WindowsRole::Server))
-            && matches!(profile.windows_build, Some(WINDOWS_1809_BUILD));
-        let exempt_win10_1809 = matches!(profile.windows_role, Some(WindowsRole::Client))
-            && match profile.windows_build {
-                Some(build) => build < WINDOWS_10_1903_BUILD,
-                None => false,
-            };
-        if exempt_server_2019 || exempt_win10_1809 {
+        let supported_client = matches!(profile.windows_role, Some(WindowsRole::Client))
+            && matches!(profile.windows_build, Some(build) if build >= WINDOWS_10_1903_BUILD);
+        if !supported_client {
             return false;
         }
     }
@@ -1738,7 +1732,7 @@ fn asr_rule_dependencies(
 ///
 /// Paths, extensions, processes and ASR paths are compared case-insensitively with trailing `\` and `/`
 /// separators removed; environment variables and wildcards are left as written (`DF-32`). IP addresses and CIDR
-/// prefixes are compared in canonical parsed form when valid.
+/// prefixes are compared case-insensitively without IPv6 canonicalization (`DF-32`, §11 item 7).
 #[must_use]
 pub fn normalize_exclusion_for_compare(kind: ExclusionKind, entry: &str) -> String {
     match kind {
@@ -1746,24 +1740,7 @@ pub fn normalize_exclusion_for_compare(kind: ExclusionKind, entry: &str) -> Stri
             let trimmed = entry.trim_end_matches(['\\', '/']);
             trimmed.to_lowercase()
         }
-        ExclusionKind::IpAddress => {
-            if let Some((addr, prefix)) = entry.split_once('/') {
-                if let Ok(v4) = Ipv4Addr::from_str(addr) {
-                    return format!("{v4}/{prefix}");
-                }
-                if let Ok(v6) = Ipv6Addr::from_str(addr) {
-                    return format!("{v6}/{prefix}");
-                }
-            } else {
-                if let Ok(v4) = Ipv4Addr::from_str(entry) {
-                    return v4.to_string();
-                }
-                if let Ok(v6) = Ipv6Addr::from_str(entry) {
-                    return v6.to_string();
-                }
-            }
-            entry.to_ascii_lowercase()
-        }
+        ExclusionKind::IpAddress => entry.to_ascii_lowercase(),
     }
 }
 

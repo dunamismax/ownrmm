@@ -269,7 +269,9 @@ pub struct AgentRolloutResponse {
     pub rollout: AgentRolloutInfo,
     /// `canary`, `standard` and `critical`.
     pub rings: Vec<AgentRolloutRing>,
-    /// Whether a PC that went back stops every offer until it is set aside (`UP-36`).
+    /// Whether offers are stopped by a rollback: includes a version-level stop after a matched connection rollback or a
+    /// pause under a stopped higher version, even if every PC of this rollout was set aside or another rollout caused
+    /// the stop (`UP-32`, `UP-36`, `MT-193`).
     pub is_stopped: bool,
     /// Whether a PC of `canary` has passed. Until then no other ring opens.
     pub is_proven: bool,

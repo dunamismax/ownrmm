@@ -766,7 +766,7 @@ revoked_ms: number | null,
 /**
  * When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
  */
-agent_removed_ms?: number, };
+agent_removed_ms?: number | null, };
 
 export type DeviceInfo = { 
 /**
@@ -836,23 +836,23 @@ last_protocol_version: number | null,
 /**
  * When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
  */
-agent_removed_ms?: number, 
+agent_removed_ms?: number | null, 
 /**
  * When the agent last did not see every process of an interactive terminal end (`RT-39`, item 4). They may still run.
  */
-terminal_tree_left_ms?: number, 
+terminal_tree_left_ms?: number | null, 
 /**
  * Confirmed uninstall record when this device is `agent_removed`, or `null` (`MT-141.3`).
  */
-agent_removal?: DeviceUninstallRecord, 
+agent_removal?: DeviceUninstallRecord | null, 
 /**
  * Pending operator remote uninstall request awaiting confirmation from the agent, or `null` (`MT-141.3`).
  */
-pending_uninstall_request?: DeviceUninstallRequestInfo, 
+pending_uninstall_request?: DeviceUninstallRequestInfo | null, 
 /**
  * Latest bounded remote-access and RustDesk relay observation for this device, or `null` (`MT-145.3`, `P2.6`, `P4.1a`).
  */
-remote_access?: DeviceRemoteAccessSummary, };
+remote_access?: DeviceRemoteAccessSummary | null, };
 
 export type TenantSummary = { 
 /**
@@ -934,7 +934,7 @@ revoked: boolean,
 /**
  * When a confirmed `agent.uninstall_report` marked this device `agent_removed`, or `null` (`MT-141.3`).
  */
-agent_removed_ms?: number, };
+agent_removed_ms?: number | null, };
 
 export type InventorySection = "hardware" | "os" | "network" | "software" | "services" | "accounts" | "readiness";
 
@@ -5027,6 +5027,11 @@ changes_patching: boolean,
  */
 warnings: Array<WindowsUpdateWarning>, 
 /**
+ * Active devices that miss this change for now: more is set for them than a limit allows, already before it. Each is
+ * compiled as soon as that is possible again (`MT-186`, item 8).
+ */
+kept_devices: number, 
+/**
  * Whether the device's persisted `compiled_policies.sha256` changed (`MT-115`).
  */
 hash_changed: boolean, 
@@ -7098,7 +7103,9 @@ rollout: AgentRolloutInfo,
  */
 rings: Array<AgentRolloutRing>, 
 /**
- * Whether a PC that went back stops every offer until it is set aside (`UP-36`).
+ * Whether offers are stopped by a rollback: includes a version-level stop after a matched connection rollback or a
+ * pause under a stopped higher version, even if every PC of this rollout was set aside or another rollout caused
+ * the stop (`UP-32`, `UP-36`, `MT-193`).
  */
 is_stopped: boolean, 
 /**

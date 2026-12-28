@@ -748,8 +748,12 @@ fn df_12_df_14_df_15_df_23_df_32_df_43_pure_helper_edge_cases() {
         normalize_exclusion_for_compare(ExclusionKind::Path, r"c:\app\folder")
     );
     assert_eq!(
-        normalize_exclusion_for_compare(ExclusionKind::IpAddress, "2001:0DB8::1/64"),
-        normalize_exclusion_for_compare(ExclusionKind::IpAddress, "2001:db8::1/64")
+        normalize_exclusion_for_compare(ExclusionKind::IpAddress, "2001:DB8::1"),
+        normalize_exclusion_for_compare(ExclusionKind::IpAddress, "2001:db8::1")
+    );
+    assert_ne!(
+        normalize_exclusion_for_compare(ExclusionKind::IpAddress, "2001:0DB8:0000:0000:0000:0000:0000:0001"),
+        normalize_exclusion_for_compare(ExclusionKind::IpAddress, "2001:db8::1")
     );
 }
 
@@ -897,4 +901,184 @@ proptest! {
         prop_assert_eq!(diff.cloud_extended_timeout_s.state, ComplianceState::Compliant);
         prop_assert_eq!(diff.asr_rules[&rule_id(4)].state, ComplianceState::Compliant);
     }
+}
+
+#[test]
+fn df_24_df_43_builtin_tamper_protection_uses_client_1903_allowlist() {
+    use ownrmm_policy::{MonitorEval, WindowsRole, evaluate_defender_tamper_protection};
+    use ownrmm_proto::policy_report::DefenderReportObservation;
+
+    let builtin_doc = compile_defender(&DefenderCompileInput::new(id(0x43))).expect("compiles");
+    let builtin_tp = &defender_settings(&builtin_doc.document).expect_tamper_protection;
+
+    let mut explicit_in = DefenderCompileInput::new(id(0x43));
+    explicit_in.layers.push(DefenderLayer::tenant(
+        &id(0x10),
+        id(0x44),
+        1,
+        DefenderPolicyDocument {
+            expect_tamper_protection: Some(ScalarOverride::unlocked(Toggle::On)),
+            ..Default::default()
+        },
+    ));
+    let explicit_doc = compile_defender(&explicit_in).expect("compiles");
+    let explicit_tp = &defender_settings(&explicit_doc.document).expect_tamper_protection;
+
+    let server_2025 =
+        DeviceProfile { windows_role: Some(WindowsRole::Server), windows_build: Some(26100), ..server_2022_profile() };
+    let unknown_role = DeviceProfile { windows_role: None, windows_build: Some(26100), ..win11_profile() };
+    let unknown_build =
+        DeviceProfile { windows_role: Some(WindowsRole::Client), windows_build: None, ..win11_profile() };
+    let client_18361 =
+        DeviceProfile { windows_role: Some(WindowsRole::Client), windows_build: Some(18361), ..win11_profile() };
+    let client_18362 =
+        DeviceProfile { windows_role: Some(WindowsRole::Client), windows_build: Some(18362), ..win11_profile() };
+
+    // Built-in `expect_tamper_protection = on` follows the positive `DF-24`/`DF-43` Client >= 18362 allowlist.
+    for (label, profile) in [
+        ("Server 2019 (17763)", server_2019_profile()),
+        ("Server 2022 (20348)", server_2022_profile()),
+        ("Server 2025 (26100)", server_2025.clone()),
+        ("unknown windows_role", unknown_role.clone()),
+        ("unknown windows_build", unknown_build.clone()),
+        ("Client 18361", client_18361.clone()),
+    ] {
+        assert!(
+            !tamper_protection_alert_due(builtin_tp, Some(false), &profile),
+            "builtin expect_tamper_protection must NOT alert on {label}"
+        );
+        assert!(
+            tamper_protection_alert_due(explicit_tp, Some(false), &profile),
+            "explicit expect_tamper_protection=On MUST alert on {label}"
+        );
+    }
+
+    for (label, profile) in [("Client 18362", client_18362.clone()), ("Win11 26100", win11_profile())] {
+        assert!(
+            tamper_protection_alert_due(builtin_tp, Some(false), &profile),
+            "builtin expect_tamper_protection MUST alert on {label}"
+        );
+        assert!(
+            tamper_protection_alert_due(explicit_tp, Some(false), &profile),
+            "explicit expect_tamper_protection=On MUST alert on {label}"
+        );
+    }
+
+    // `AL-14.5`: missing `tamper_protected` fails closed to `NoOpinion`.
+    let obs_none = DefenderReportObservation {
+        running_mode: DefenderRunningMode::Active,
+        raw_running_mode: Some("Normal".to_owned()),
+        disable_antispyware_gpo: Some(false),
+        tamper_protected: None,
+        tamper_protection_source: None,
+        signature_age_hours: Some(1),
+        signature_never_updated: false,
+        signature_version: None,
+        product_version: None,
+        engine_version: None,
+        managed_defender_product_type: None,
+        controlled_configuration_state: None,
+        security_center_available: Some(true),
+        registered_antivirus: Vec::new(),
+        unmanaged_asr_rules: BTreeMap::new(),
+        unlisted_exclusions: BTreeMap::new(),
+    };
+    assert_eq!(
+        evaluate_defender_tamper_protection(&id(0x99), &obs_none, builtin_tp, &win11_profile()).1,
+        MonitorEval::NoOpinion
+    );
+    assert_eq!(
+        evaluate_defender_tamper_protection(&id(0x99), &obs_none, builtin_tp, &server_2022_profile()).1,
+        MonitorEval::NoOpinion
+    );
+
+    let obs_false = DefenderReportObservation { tamper_protected: Some(false), ..obs_none };
+    assert_eq!(
+        evaluate_defender_tamper_protection(&id(0x99), &obs_false, builtin_tp, &server_2022_profile()).1,
+        MonitorEval::Healthy
+    );
+    assert!(matches!(
+        evaluate_defender_tamper_protection(&id(0x99), &obs_false, explicit_tp, &server_2022_profile()).1,
+        MonitorEval::Failing { .. }
+    ));
+}
+
+#[test]
+fn df_32_df_34_df_63_ip_exclusions_compare_case_insensitively_without_ipv6_canonicalization() {
+    let mut input = DefenderCompileInput::new(id(0x46));
+    input.layers.push(DefenderLayer::tenant(
+        &id(0x10),
+        id(0x47),
+        1,
+        DefenderPolicyDocument {
+            exclusion_ip_addresses: Some(SetOverride::unlocked(["2001:db8::1"])),
+            ..Default::default()
+        },
+    ));
+    let compiled = compile_defender(&input).expect("compiles");
+    let settings = defender_settings(&compiled.document);
+    let profile = win11_profile();
+
+    // 1. Expanded IPv6 spelling is a distinct Defender entry (`DF-32`, §11 item 7): must be reported unlisted.
+    let mut actual = DefenderActualState::compliant_builtin_defaults();
+    actual.exclusion_ip_addresses =
+        ObservedSet::Values(vec!["2001:db8::1".to_owned(), "2001:0DB8:0000:0000:0000:0000:0000:0001".to_owned()]);
+    let diff = diff_defender(settings, &actual, &profile);
+    assert!(diff.exclusion_ip_addresses.to_add.is_empty());
+    assert_eq!(
+        diff.exclusion_ip_addresses.unlisted,
+        vec![UnlistedExclusion { value: "2001:0DB8:0000:0000:0000:0000:0000:0001".to_owned(), owner: None }]
+    );
+
+    // 1b. With GPO ownership + `remove_unlisted_exclusions = on`, expanded entry is attributed to GPO and not removed.
+    let mut remove_in = DefenderCompileInput::new(id(0x46));
+    remove_in.layers.push(DefenderLayer::tenant(
+        &id(0x10),
+        id(0x48),
+        1,
+        DefenderPolicyDocument {
+            exclusion_ip_addresses: Some(SetOverride::unlocked(["2001:db8::1"])),
+            remove_unlisted_exclusions: Some(ScalarOverride::unlocked(Toggle::On)),
+            ..Default::default()
+        },
+    ));
+    let compiled_remove = compile_defender(&remove_in).expect("compiles");
+    let settings_remove = defender_settings(&compiled_remove.document);
+    let mut actual_gpo = actual.clone();
+    actual_gpo.group_policy_exclusions.ip_addresses = vec!["2001:0db8:0000:0000:0000:0000:0000:0001".to_owned()];
+    let diff_gpo = diff_defender(settings_remove, &actual_gpo, &profile);
+    assert_eq!(
+        diff_gpo.exclusion_ip_addresses.unlisted,
+        vec![UnlistedExclusion {
+            value: "2001:0DB8:0000:0000:0000:0000:0000:0001".to_owned(),
+            owner: Some(PolicyOwner::GroupPolicy),
+        }]
+    );
+    assert!(diff_gpo.exclusion_ip_addresses.to_remove_unlisted.is_empty());
+
+    // 2. Same IPv6 spelling differing only in ASCII hex case matches with 0 unlisted and 0 `to_add`.
+    let mut actual_case = DefenderActualState::compliant_builtin_defaults();
+    actual_case.exclusion_ip_addresses = ObservedSet::Values(vec!["2001:DB8::1".to_owned()]);
+    let diff_case = diff_defender(settings, &actual_case, &profile);
+    assert!(diff_case.exclusion_ip_addresses.to_add.is_empty());
+    assert!(diff_case.exclusion_ip_addresses.unlisted.is_empty());
+    assert_eq!(diff_case.exclusion_ip_addresses.state, ComplianceState::Compliant);
+
+    // 3. `DF-63`: `agent_added` removal uses `readback_text` for the dropped entry without colliding with expanded IPv6.
+    let empty_doc = compile_defender(&DefenderCompileInput::new(id(0x46))).expect("compiles");
+    let empty_settings = defender_settings(&empty_doc.document);
+    let mut actual_remove_own = DefenderActualState::compliant_builtin_defaults();
+    actual_remove_own.exclusion_ip_addresses =
+        ObservedSet::Values(vec!["2001:DB8::1".to_owned(), "2001:0DB8:0000:0000:0000:0000:0000:0001".to_owned()]);
+    actual_remove_own.agent_added_exclusions.ip_addresses =
+        vec![AgentAddedExclusion { policy_text: "2001:db8::1".to_owned(), readback_text: "2001:DB8::1".to_owned() }];
+    let diff_remove_own = diff_defender(empty_settings, &actual_remove_own, &profile);
+    assert_eq!(
+        diff_remove_own.exclusion_ip_addresses.to_remove_own,
+        vec![AgentAddedExclusion { policy_text: "2001:db8::1".to_owned(), readback_text: "2001:DB8::1".to_owned() }]
+    );
+    assert_eq!(
+        diff_remove_own.exclusion_ip_addresses.unlisted,
+        vec![UnlistedExclusion { value: "2001:0DB8:0000:0000:0000:0000:0000:0001".to_owned(), owner: None }]
+    );
 }

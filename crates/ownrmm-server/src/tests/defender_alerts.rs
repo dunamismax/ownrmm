@@ -1869,3 +1869,81 @@ fn al_14_q_264_offline_buffered_defender_report_ignored_until_connected_refresh(
         owned.stop().await;
     });
 }
+
+/// `DF-24`, `DF-43`, `AL-14.5`: built-in `expect_tamper_protection = on` does not alert on Windows Server 2022 (`20348`),
+/// while an explicit tenant `expect_tamper_protection = on` override raises a `Warning` alert.
+#[test]
+fn df_43_al_14_5_server_2022_builtin_tamper_protection_exempt_until_explicit_override() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        let t0 = 1_820_500_000_000_u64;
+        world.wall().set_ms(t0);
+
+        let admin = world.operator("srv2022-tp-admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "Server 2022 TP Tenant").await;
+
+        let (dev_srv2022, key_srv2022) = enroll_device(world, &cookie, &tenant, "Server-2022", 0x71).await;
+        let old_boot = t0 - 20_000_000;
+        let srv2022_os = win_server_os("Windows Server 2022 Standard", "20348");
+        let (mut ws, mut seq, sha) =
+            connect_defender_agent(world, &dev_srv2022, &key_srv2022, defender_hello(srv2022_os.clone(), old_boot))
+                .await;
+        send_os_inventory(&mut ws, &mut seq, t0, &srv2022_os, Observed::ok(old_boot), 1).await;
+
+        let mut tp_false_obs = clean_defender_obs();
+        tp_false_obs.tamper_protected = Some(false);
+
+        let rep1 = PolicyReport {
+            report_id: new_id().expect("rid"),
+            sequence: 1,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha),
+            collected_at_ms: t0,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: clean_settings(),
+            defender: Some(tp_false_obs.clone()),
+        };
+        assert_eq!(send_policy_report(&mut ws, &mut seq, rep1).await.status, PolicyReportAckStatus::Accepted);
+        assert!(
+            fetch_alerts(world, &cookie, &tenant, &format!("kind=defender_tamper_protection&device_id={dev_srv2022}"))
+                .await
+                .alerts
+                .is_empty(),
+            "Server 2022 (20348) must be exempt under builtin DF-43"
+        );
+
+        let tenant_doc = DefenderPolicyDocument {
+            expect_tamper_protection: Some(ScalarOverride::unlocked(Toggle::On)),
+            ..DefenderPolicyDocument::default()
+        };
+        assign_tenant_defender_policy(world, &admin.id, &tenant, "Explicit Server TP", &tenant_doc).await;
+
+        world.wall().set_ms(t0 + 60_000);
+        let rep2 = PolicyReport {
+            report_id: new_id().expect("rid"),
+            sequence: 2,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha),
+            collected_at_ms: t0 + 60_000,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: clean_settings(),
+            defender: Some(tp_false_obs),
+        };
+        assert_eq!(send_policy_report(&mut ws, &mut seq, rep2).await.status, PolicyReportAckStatus::Accepted);
+        let alerts =
+            fetch_alerts(world, &cookie, &tenant, &format!("kind=defender_tamper_protection&device_id={dev_srv2022}"))
+                .await
+                .alerts;
+        assert_eq!(alerts.len(), 1, "explicit tenant expect_tamper_protection=On must alert on Server 2022");
+        assert_eq!(alerts[0].severity, AlertSeverity::Warning);
+
+        drop(ws);
+        owned.stop().await;
+    });
+}

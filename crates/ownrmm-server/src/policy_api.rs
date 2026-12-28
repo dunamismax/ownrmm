@@ -1581,6 +1581,7 @@ async fn try_update_device_placement(
             weakened: false,
             changes_patching: false,
             warnings: Vec::new(),
+            kept_devices: 0,
             hash_changed: false,
             compiled_version,
             compiled_sha256,
@@ -1621,7 +1622,7 @@ async fn try_update_device_placement(
     }
     change.tx.update_device_placement(&device_id, &req.site_id, req.ring, &new_tag_rows).await.map_err(failed)?;
     let new_rev = change.tx.bump_tenant_policy_revision().await.map_err(failed)?;
-    let (_compiled_count, changed_ids, last_saved) =
+    let (compiled_devices, changed_ids, last_saved) =
         persist_delivery_compiles(&mut change.tx, std::mem::take(&mut eval.delivery_compiles), &global, now_ms, state)
             .await?;
     let hash_changed = !changed_ids.is_empty();
@@ -1637,7 +1638,9 @@ async fn try_update_device_placement(
         action: "device.placement".to_owned(),
         target: Some(("device".to_owned(), Some(device_id.clone()))),
         detail: BTreeMap::from([
+            ("compiled_devices".to_owned(), Value::Int(i64::try_from(compiled_devices).unwrap_or(i64::MAX))),
             ("hash_changed".to_owned(), Value::Bool(hash_changed)),
+            ("kept_devices".to_owned(), Value::Int(i64::try_from(eval.kept_device_count).unwrap_or(i64::MAX))),
             ("previous_ring".to_owned(), Value::Str(ring_str(placement.ring).to_owned())),
             ("previous_site_id".to_owned(), Value::Str(placement.site_id.as_str().to_owned())),
             ("previous_tag_count".to_owned(), Value::Int(i64::try_from(placement.tags.len()).unwrap_or(i64::MAX))),
@@ -1678,6 +1681,7 @@ async fn try_update_device_placement(
             weakened: eval.weakens_defender,
             changes_patching: eval.changes_patching,
             warnings: eval.warnings,
+            kept_devices: eval.kept_device_count,
             hash_changed,
             compiled_version,
             compiled_sha256,
