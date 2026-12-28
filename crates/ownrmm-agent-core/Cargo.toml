@@ -12,9 +12,10 @@ publish.workspace = true
 # Allows tests and lab builds to pass a development certificate authority root
 # explicitly (PR-3). No release build enables it.
 dev-ca = []
-# Lets a lab build make a permission to download and install updates by hand (`WU-4`, `P3.1c`). No release
-# build enables it, and without it nothing can: scripts/ci-agent-build.sh reads the finished program for it.
-lab-install = []
+# Enables Windows Update policy enforcement, downloads, installs, update holds, and operator-requested restarts
+# (`WU-4`, `WU-147`, `WU-170`, `WU-179`, `P3.2d5`). Off by default until `P3.2d5` flips the default; without it
+# nothing can install, hold or restart, and `scripts/ci-agent-build.sh` checks the finished program for those calls.
+windows-updates = []
 # Trusts the development release key, whose seed is public (`PR-98`). No release build enables it.
 dev-release-key = ["ownrmm-proto/dev-release-key"]
 

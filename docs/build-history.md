@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Tracks P, O · `P4.5` production release public keys (`f70ebc75df3fd617`, `e234d5bfdb6bf3f7`) and MacBook + Bitwarden signing workflow (`Q-9`, `Q-27`, `Q-206`).**
+
+- Embedded the owner's two production release public halves (`P08Df0I7-QkMbwHPV3V_vGjxpqWTfqBD_7tf6iF6dnQ` / `f70ebc75df3fd617` as Key A, `aNICJUoEUycrP79XTiz-JmDtl14UqONpTGXMGh7Hs6Q` / `e234d5bfdb6bf3f7` as Key B) in `crates/ownrmm-proto/src/manifest.rs` (`RELEASE_PUBLIC_KEYS: [&str; 2]`) and their exact `ssh-keygen` lines in `docs/deploying.md` (zero private key material touched).
+- Updated `Q-9` (`docs/decisions.md`), settled `Q-206` (moved from `BUILD.md` Open questions to `docs/decisions.md`), and simplified `docs/release-signing.md` to document the owner's actual FileVault-encrypted MacBook + Bitwarden workflow (off every server, CI runner and git repo, with an honest threat model and zero separate air-gapped laptop ceremony).
+- Ticked `P4.5` criterion 4 in `BUILD.md` and reverted the two previously held `W03` web drafts (`web/e2e/devices-flows.e2e.ts`, `web/src/routes/+page.svelte`) per explicit owner instruction, restoring a completely clean working tree.
+- Fixed `scripts/agent-trusts-no-dev-key.sh` `in_source()` (plus self-test cases covering both wrapped arrays and the live `manifest.rs`) so rustfmt's multi-line wrap of `RELEASE_PUBLIC_KEYS: [&str; 2] =` parses cleanly on Windows CI.
+- Passed the full §4 Rust + Contracts + Scripts + Web + Windows agent cross-check gates (`cargo fmt --check`, workspace & `ownrmm-proto --all-features` clippy/tests, `./scripts/check-workspace.sh`, `./scripts/check-windows-agent.sh`, `shellcheck`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, `./scripts/agent-trusts-no-dev-key.sh --self-test`, `./scripts/test-compare-release.sh`, `cargo test --workspace --locked` on disposable PostgreSQL 18.7, and `web/` `pnpm check && pnpm lint && pnpm test && pnpm build && pnpm e2e --project chromium` 195/195), and rebuilt local `./target/release/ownrmm-cli` with both public keys compiled in.
+
 **2026-12-28 · Tracks P, S, W · `P4.1b · Audit connect` (`MT-273`–`MT-276`, `MT-271`, `SI-33`).**
 
 - Added `MT-273`–`MT-276` and the `2026-12-28 (P4.1b / MT-273–MT-276)` independent-reading log to `docs/spec/multi-tenancy.md` without modifying Section 10's permission table; added strict raw-ASCII `format_rustdesk_launch_uri` / `parse_rustdesk_launch_uri` (`^rustdesk://[0-9]{6,16}$`, leading zeros preserved, never `new URL()`) and `RustDeskConnectRequest` / `RustDeskConnectResponse` (with manual `Debug` redaction) in `crates/ownrmm-proto/src/{remote_access,api}.rs`, regenerated `web/src/lib/api/types.ts`, and exported `ownrmm_policy::remote_access::is_observation_fresh`.

@@ -3554,7 +3554,7 @@ fn some_work(kind: ownrmm_proto::patch::OperationKind) -> ownrmm_agent_core::pat
 }
 
 /// `WU-4`: whatever asks for it, a shipped agent has nothing that could download or install.
-#[cfg(not(feature = "lab-install"))]
+#[cfg(not(feature = "windows-updates"))]
 #[test]
 fn wu_4_the_shipped_backend_refuses_every_download_and_install() {
     use ownrmm_agent_core::patch::{PatchBackend, WorkOrder};
@@ -3573,7 +3573,7 @@ fn wu_4_the_shipped_backend_refuses_every_download_and_install() {
 }
 
 /// Prepares work for an update that does not exist and gives it up. Nothing can be downloaded or installed by it.
-#[cfg(feature = "lab-install")]
+#[cfg(feature = "windows-updates")]
 #[test]
 fn wu_117_work_is_prepared_and_given_up_without_starting_anything() {
     use ownrmm_agent_core::patch::{PatchBackend, PatchEvent};

@@ -5,7 +5,7 @@
 //! operating system for a restart, [`RestartEngine::call`], and the five steps of `WU-158` are the one way to it. Whatever
 //! is not known leads to no restart.
 //!
-//! A build that ships has no policy to act on ([`crate::patch::ACTS_ON_POLICY`]) and so never comes here (`WU-136`).
+//! A build that ships has no policy to act on ([`crate::patch::WINDOWS_UPDATES`]) and so never comes here (`WU-136`).
 
 use ownrmm_policy::windows::Open;
 use ownrmm_policy::{NoticeRules, RestartRules};
@@ -41,9 +41,6 @@ const SHORT_MS: u64 = MINUTE_MS;
 const MAX_QUESTIONS: u8 = 3;
 /// How long an accepted restart has until it counts as not seen (`WU-82`).
 const UNSEEN_MS: u64 = 10 * MINUTE_MS;
-
-/// Whether this build restarts the machine when an operator asks for it (`WU-179`).
-pub const RESTARTS_BY_REQUEST: bool = cfg!(any(test, feature = "lab-install"));
 
 /// A request of an operator that the agent has taken up (`WU-93`, `PR-300`).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -106,19 +106,13 @@ If a VM is off the tailnet but running, look for its address on the host's virtu
 
 #### Install updates on a lab VM (`WU-4`)
 
-No agent that ships can download or install an update, or restart the machine, before `P3.2d5` opens the door: the calls are not in the program, and `scripts/agent-cannot-install.sh` proves it for each build in CI. A lab build has them:
+No agent that ships can download or install an update, hold Windows' own updating, or restart the machine before `P3.2d5` flips `windows-updates` on by default: the calls are not in the program, and `scripts/agent-cannot-install.sh` proves it for each build in CI. A build with `windows-updates` has them:
 
 ```sh
-cargo build --release --locked -p ownrmm-agent --features dev-ca,lab-install
+cargo build --release --locked -p ownrmm-agent --features dev-ca,windows-updates
 ```
 
-It does nothing by itself either. It installs what `C:\ProgramData\OwnRMM\lab-install.json` names, by identity, under every check of `WU-41`, as long as no policy enforces. Get the identities from `ownrmm-agent observe-updates`:
-
-```json
-{"updates": [["<UpdateID>", 200]], "slot": 1, "window_minutes": 240, "accept_licences": false, "minimum_free_mb": 10240}
-```
-
-Without `window_minutes` it only downloads. A revision is tried once in each `slot`, so a new number means a new window. The file needs the same protected DACL as the agent's own files, or the agent refuses to read it: copy the ACL of `patch_state.cache` with `Set-Acl`. Never use such a build on a machine that is not a disposable lab VM, and never on the build VM.
+It acts only on a verified `windows_update` policy from the server whose `enforcement_mode` is `enforce` (under every check of `WU-41` and `WU-150`), and never use such a build on a machine that is not a disposable lab VM or on the build VM.
 
 The same build also takes requests from an operator (`P3.2b5`): it announces `install-updates.v1` and reads the policy of the updates, so *Install now* works on the PC's Updates tab, or `POST .../devices/{id}/updates/install`. The policy has to say `enforce`, and a hold counts. An agent scans for the first time up to 30 minutes after its start, and the console offers nothing before that. After a change of the policy the PC gets it within a minute, and the job waits for that.
 
@@ -244,7 +238,6 @@ It trusts the development release key, whose seed is public, so never use such a
 - **`PeekNamedPipe` also counts the bytes of a write that still waits for room.** Whoever made that write can take it back (`CancelSynchronousIo`), and a read that follows waits. Seen once in 7 million tries on Windows 10. Read with `PIPE_NOWAIT` (`WU-88`, `P3.2c`).
 - **Two threads that write to a full pipe and cancel that write can wait for each other for good** (Windows 11, `P3.2c`). Break the pipe before a test joins them.
 - **Two users on one lab VM without a password in a file or a chat:** a throwaway user with a random password that stays on the VM, and `mstsc /v:127.0.0.2` from the other user's session. On Windows 10 and 11 that session has to be disconnected first (`tsdiscon`), because only one can be active. `tscon <id> /dest:console` as `SYSTEM` brings a session to the console, unlocked. Turn off Windows' first sign-in page first (`DisablePrivacyExperience`), because it covers every window (`P3.2c`).
-- **An idle agent looks at a lab file only when something wakes it.** A build with `lab-install` wakes twice a second for that (`P3.2c`).
 - **A tick that starts a policy cycle has not finished it** (`P4.3b1`). With the Windows driver, tick until `policy_engine().is_asking()` is false. A simulated driver without a `machine` still answers at once.
 - **To see what the agent does when Windows hangs,** freeze the process of the service `winmgmt` and every `WmiPrvSE` with `NtSuspendProcess`, and thaw them later (`P4.3b1`).
 - **To fill a console host with input, change the key each time** (`P4.3b2`). The host counts the same key twice as one that is held down, and 260 MB of one letter cost it nothing.

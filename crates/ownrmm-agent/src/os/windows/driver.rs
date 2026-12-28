@@ -798,9 +798,6 @@ pub struct WindowsAgentDriver {
     updates: super::wua::WuaBackend,
     notices: NoticeThread<super::notice::WindowsDesk>,
     rustdesk_id: super::rustdesk_ask::IdOfRustDesk,
-    /// The slot of `lab-install.json`, and when this process first saw it.
-    #[cfg(feature = "lab-install")]
-    lab_slot: Option<(u64, u64)>,
     service_name: Option<String>,
     exe_path: Option<PathBuf>,
     /// The agent's own update. Only the service has it.
@@ -890,8 +887,6 @@ impl WindowsAgentDriver {
             updates: super::wua::WuaBackend::default(),
             notices: NoticeThread::new(super::notice::WindowsDesk::new),
             rustdesk_id,
-            #[cfg(feature = "lab-install")]
-            lab_slot: None,
             service_name: None,
             exe_path: None,
             own_updates: None,
@@ -1181,11 +1176,11 @@ fn update_event(ts: u64, status: &UpdateStatus) -> String {
 
 /// The policies that this agent enforces, with the highest schema of each (`PR-65`).
 ///
-/// The policy of the updates is among them only in a lab build: a request to install by name is judged by it (`WU-140`,
-/// `WU-147`). `P3.2d` brings it to an agent that ships.
+/// The policy of the updates is among them only when `windows-updates` is enabled (`WU-140`, `WU-147`).
+/// `P3.2d5` turns that feature on by default.
 pub(super) fn policy_schemas() -> BTreeMap<String, u16> {
     let mut schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1)]);
-    if cfg!(feature = "lab-install") {
+    if ownrmm_agent_core::patch::WINDOWS_UPDATES {
         schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
     }
     schemas
@@ -1504,28 +1499,13 @@ impl AgentDriver for WindowsAgentDriver {
     }
 
     // Without the feature the trait's own answer stands: it cannot (`WU-136`).
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     fn restart_machine(&mut self, has_people: bool) -> Result<(), u32> {
         super::restarting::restart_machine(has_people)
     }
 
     fn is_on_battery(&self) -> bool {
         super::local_clock::is_on_battery()
-    }
-
-    /// `lab-install.json` in the agent's own state directory, which only `SYSTEM` can write.
-    #[cfg(feature = "lab-install")]
-    fn lab_patch_permission(&mut self) -> Option<ownrmm_agent_core::patch::PatchPermission> {
-        let raw = self.storage.read_file("lab-install.json", 64 * 1024).ok()?;
-        let permission = ownrmm_agent_core::patch::PatchPermission::from_lab_file(&raw)?;
-        // The window opens when this process first sees its slot, and closes.
-        let (Some(slot), now) = (permission.slot(), self.mono_clock().now_ms()) else { return Some(permission) };
-        let since = match self.lab_slot {
-            Some((id, since)) if id == slot.id => since,
-            _ => now,
-        };
-        self.lab_slot = Some((slot.id, since));
-        Some(permission.after(now.saturating_sub(since)))
     }
 
     fn poll_event_log_matches(
@@ -1586,10 +1566,10 @@ impl AgentDriver for WindowsAgentDriver {
 mod door_tests {
     use super::*;
 
-    /// `WU-147`: a build that ships does not read the policy of the updates. `main.rs` has the rest of it.
+    /// `WU-147`: a build without `windows-updates` does not read the policy of the updates. `main.rs` has the rest of it.
     #[test]
-    fn wu_147_only_a_lab_build_reads_the_policy_of_the_updates() {
-        assert_eq!(policy_schemas().contains_key(WINDOWS_UPDATE_FAMILY), cfg!(feature = "lab-install"));
+    fn wu_147_only_a_windows_updates_build_reads_the_policy_of_the_updates() {
+        assert_eq!(policy_schemas().contains_key(WINDOWS_UPDATE_FAMILY), cfg!(feature = "windows-updates"));
         assert!(policy_schemas().contains_key(DEFENDER_FAMILY));
     }
 }

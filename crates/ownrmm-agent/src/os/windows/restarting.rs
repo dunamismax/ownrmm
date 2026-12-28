@@ -1,6 +1,6 @@
 //! Asking Windows to restart the machine (`docs/spec/patching.md`, `WU-82`; `P3.2d2`).
 //!
-//! **Not part of a shipped agent.** This file is compiled only with the feature `lab-install`, until `P3.2d5` opens the door.
+//! **Not part of a shipped agent yet.** This file is compiled only with the feature `windows-updates`, until `P3.2d5` turns it on by default.
 //! Whether to call it is decided in one place, `ownrmm_agent_core::restart`, after the checks of `WU-158`.
 
 #![expect(unsafe_code, reason = "Win32 calls for a restart live only under crates/ownrmm-agent/src/os/")]

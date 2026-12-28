@@ -4,7 +4,7 @@ set -euo pipefail
 # Fails if an agent executable could download or install a Windows update, or keep
 # Windows from installing its own (docs/spec/patching.md, WU-4, WU-170; P3.1c, P3.2d4).
 #
-# Until P3.2d5 opens the door, only a build with the feature `lab-install` may.
+# Until P3.2d5 opens the door, only a build with the feature `windows-updates` may.
 # The same goes for restarting the machine (WU-136): that call is imported by name.
 # The agent calls the Windows Update Agent by the names of its methods, so a
 # program that can start a download or an install holds those names as text, and
@@ -18,7 +18,7 @@ set -euo pipefail
 #       would let any program pass, and nobody would notice (P3.2d4).
 #   scripts/agent-cannot-install.sh --self-test
 
-FORBIDDEN=(BeginDownload EndDownload BeginInstall EndInstall AcceptEula CreateUpdateDownloader lab-install.json InitiateShutdownW takes-a-hold-on-windows-updates)
+FORBIDDEN=(BeginDownload EndDownload BeginInstall EndInstall AcceptEula CreateUpdateDownloader InitiateShutdownW takes-a-hold-on-windows-updates)
 COUNTER_CHECK=BeginSearch
 
 holds() {

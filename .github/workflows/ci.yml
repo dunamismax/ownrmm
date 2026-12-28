@@ -374,13 +374,13 @@ jobs:
       # The code that downloads and installs updates is in no program that ships (WU-4): the first build above fails
       # if it is. It is checked and tested here, in a directory of its own and after the upload. The tests prepare work
       # for an update that does not exist and give it up.
-      - name: Check and test the update installer (lab feature, never uploaded)
+      - name: Check and test the update installer (windows-updates feature, never uploaded)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         env:
-          CARGO_TARGET_DIR: target/lab-install
+          CARGO_TARGET_DIR: target/windows-updates
         run: |
-          cargo clippy -p ownrmm-agent --features dev-ca,lab-install --all-targets --locked -- -D warnings
-          cargo test -p ownrmm-agent --features dev-ca,lab-install --locked wu_
+          cargo clippy -p ownrmm-agent --features dev-ca,windows-updates --all-targets --locked -- -D warnings
+          cargo test -p ownrmm-agent --features dev-ca,windows-updates --locked wu_
 
       # The package is written with Windows' own msi.dll, twice, and both have to be the same. Then it is checked against
       # its rules and, where the runner's Windows SDK has them, Microsoft's. It is not code-signed (D-22).

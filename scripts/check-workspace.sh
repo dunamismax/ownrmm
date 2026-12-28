@@ -240,7 +240,7 @@ unsafe_use='(^|[^A-Za-z0-9_])unsafe([^A-Za-z0-9_]|$)|unsafe_code|unsafe_op_in_un
 if grep -rnE "$unsafe_use" crates --include='*.rs' | grep -v "^$os_dir" | grep -Ev '^[^:]+:[0-9]+:[[:space:]]*//'; then
   fail "unsafe code lives only under $os_dir (AGENTS.md section 8)"
 fi
-os_cfg='cfg!?[[:space:]]*\(.*(windows|unix|target_os|target_family|target_env|target_vendor)'
+os_cfg='cfg!?[[:space:]]*\((.*[^A-Za-z0-9_"-])?(windows|unix|target_os|target_family|target_env|target_vendor)([^A-Za-z0-9_"-]|$)'
 for crate in $agent_crates; do
   if grep -rnE "$os_cfg" "crates/$crate" --include='*.rs' | grep -v "^$os_dir" | grep -Ev '^[^:]+:[0-9]+:[[:space:]]*//'; then
     fail "$crate names an operating system in cfg outside $os_dir: put the code behind a trait in ownrmm-agent-core and implement it there (AGENTS.md section 8)"

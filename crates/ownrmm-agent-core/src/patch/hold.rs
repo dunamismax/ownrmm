@@ -380,7 +380,7 @@ fn net_time(wall_ms: u64, counted_ms: u64) -> u64 {
 }
 
 /// `WU-161`: the record, the net, then for each value the record and the value, and the record.
-#[cfg(any(test, feature = "lab-install"))]
+#[cfg(any(test, feature = "windows-updates"))]
 fn take(store: &mut dyn HoldStore, wall_ms: u64, counted_ms: u64) -> Result<(), HoldFault> {
     let mut absent = Wrote::new();
     for which in HeldValue::ALL {
@@ -418,7 +418,7 @@ fn take(store: &mut dyn HoldStore, wall_ms: u64, counted_ms: u64) -> Result<(), 
     write(store, &HoldRecord { stage: Stage::Held, ..record })
 }
 
-#[cfg(not(any(test, feature = "lab-install")))]
+#[cfg(not(any(test, feature = "windows-updates")))]
 const fn take(_: &mut dyn HoldStore, _: u64, _: u64) -> Result<(), HoldFault> {
     Err(HoldFault)
 }
@@ -630,7 +630,7 @@ impl UpdatingHold {
         self.owner_since_ms = if has_owner { self.owner_since_ms.or(Some(now)) } else { None };
         let counted_ms = self.counted_ms;
         let back = |why| Some(HoldOrder::GiveBack { why, wall_ms, counted_ms });
-        let may_take = cfg!(any(test, feature = "lab-install")) && wish == HoldWish::Yes && is_alone && is_free;
+        let may_take = super::WINDOWS_UPDATES && wish == HoldWish::Yes && is_alone && is_free;
         let may_take = may_take && !is_candidate && counted_ms < HOLD_LIMIT_MS;
         let taking = may_take.then_some(HoldOrder::Take { wall_ms, counted_ms });
         let (record, intact, theirs, net) = match &self.raw {

@@ -2427,14 +2427,16 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    /// `WU-147`: a build that ships neither says that it installs by name nor has a way to be allowed to.
+    /// `WU-147`, `WU-179`: a build without `windows-updates` neither announces update installs/restarts nor enables the switch.
     #[test]
-    fn wu_147_only_a_lab_build_installs_by_name() {
+    fn wu_147_only_a_windows_updates_build_installs_by_name() {
         let config = AgentLoopConfig::new("agent.test.invalid", AGENT_VERSION);
-        let is_lab = cfg!(feature = "lab-install");
-        let feature = ownrmm_proto::install::INSTALL_FEATURE;
-        assert_eq!(config.features.iter().any(|name| name == feature), is_lab);
-        assert_eq!(ownrmm_agent_core::patch::INSTALLS_BY_NAME, is_lab);
+        let enabled = cfg!(feature = "windows-updates");
+        let install = ownrmm_proto::install::INSTALL_FEATURE;
+        let restart = ownrmm_proto::restart::RESTART_FEATURE;
+        assert_eq!(config.features.iter().any(|name| name == install), enabled);
+        assert_eq!(config.features.iter().any(|name| name == restart), enabled);
+        assert_eq!(ownrmm_agent_core::patch::WINDOWS_UPDATES, enabled);
     }
 
     #[test]

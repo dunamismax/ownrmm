@@ -5,7 +5,7 @@
 //! and the clocks, and gives the permission of this moment. What it finds is what the report says. Every check of `WU-41`
 //! still follows, on what Windows says then.
 //!
-//! **A build that ships does not act on this family** ([`ACTS_ON_POLICY`]), whatever policy lies in its cache. `P3.2d5`
+//! **A build that ships does not act on this family** ([`WINDOWS_UPDATES`]), whatever policy lies in its cache. `P3.2d5`
 //! changes that.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,12 +20,9 @@ use ownrmm_proto::policy::{AutomaticUpdating, CompiledWindowsUpdateSettings, Mai
 
 use super::hold::HoldWish;
 use super::work::{OpenSlot, PatchPermission, among_installed, may_ever_install};
-use super::{HOUR_MS, MAX_INT_U64, MINUTE_MS, PatchEngine, PatchTiming, RawSearch, with_jitter};
+use super::{HOUR_MS, MAX_INT_U64, MINUTE_MS, PatchEngine, PatchTiming, RawSearch, WINDOWS_UPDATES, with_jitter};
 use crate::clock::ServerTimeEstimator;
 use crate::os::AgentDriver;
-
-/// Whether this build acts on a policy of the updates. No build that ships does, before `P3.2d5` (`WU-4`).
-pub const ACTS_ON_POLICY: bool = cfg!(any(test, feature = "lab-install"));
 
 /// The verified policy and the clocks, as they are now.
 pub struct PolicyInput<'a> {
@@ -119,7 +116,7 @@ impl Plan {
 /// What the policy says of Windows' own updating. Doubt is neither yes nor no (`WU-16`, `WU-54`).
 fn wish(settings: Option<&UpdateSettings>, is_absent: bool) -> HoldWish {
     // A build that installs nothing must not keep Windows from it either.
-    if !ACTS_ON_POLICY {
+    if !WINDOWS_UPDATES {
         return HoldWish::No;
     }
     let Some(settings) = settings else { return if is_absent { HoldWish::No } else { HoldWish::Unknown } };
@@ -155,7 +152,7 @@ impl PatchEngine {
         input: &PolicyInput<'_>,
         now: u64,
     ) -> Option<PatchPermission> {
-        let family = input.family.filter(|_| ACTS_ON_POLICY);
+        let family = input.family.filter(|_| WINDOWS_UPDATES);
         if self.plan.policy.as_ref().map(|(sha256, _)| *sha256) != family.map(|(sha256, _)| sha256) {
             self.plan.policy = family.map(|(sha256, settings)| (sha256, UpdateSettings::of(Some(settings))));
             self.plan.is_made = input.has_policy;
@@ -246,7 +243,7 @@ impl PatchEngine {
     }
 
     /// What the policy allows now (`WU-63`, `WU-71`).
-    #[cfg(any(test, feature = "lab-install"))]
+    #[cfg(any(test, feature = "windows-updates"))]
     fn permit(
         &self,
         policy: Option<&(Sha256Hex, UpdateSettings)>,
@@ -260,7 +257,7 @@ impl PatchEngine {
         })
     }
 
-    #[cfg(not(any(test, feature = "lab-install")))]
+    #[cfg(not(any(test, feature = "windows-updates")))]
     #[expect(clippy::unused_self, reason = "the same call in every build")]
     const fn permit(
         &self,
@@ -411,7 +408,7 @@ impl PatchEngine {
             }
         };
         let decided = self.with_evidence(snapshot, server_now_ms, |evidence| decide(settings, evidence));
-        // What a person at a lab machine allows by hand has no policy behind it.
+        // A permission given directly in unit tests has no policy behind it.
         let by_hand = self.allowed.as_ref().filter(|_| !settings.enforce).map(|(_, eligible)| eligible);
         for update in &mut snapshot.updates {
             let Some(Decided { decision, eligible_at_ms, .. }) = decided.get(&update.identity) else { continue };

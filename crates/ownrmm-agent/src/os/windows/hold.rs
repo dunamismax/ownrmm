@@ -66,7 +66,7 @@ const MAX_POLICY_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Only a build that may take a hold has this text, and `scripts/agent-cannot-install.sh` looks for it (`WU-170`). The code
 /// that writes the values uses it, or the linker would leave it out.
-#[cfg(feature = "lab-install")]
+#[cfg(feature = "windows-updates")]
 const TAKES: &str = "takes-a-hold-on-windows-updates";
 
 /// The registry and the task scheduler of this PC. Needs a COM apartment.
@@ -152,7 +152,7 @@ fn make_folder(root: &Object) -> Result<(), HoldFault> {
 }
 
 /// Writes one of the two values, and makes the key if there is none.
-#[cfg(feature = "lab-install")]
+#[cfg(feature = "windows-updates")]
 fn write_policy_value(key: &str, name: &str, data: u32) -> Result<(), HoldFault> {
     use windows_sys::Win32::System::Registry::{REG_OPTION_NON_VOLATILE, RegCreateKeyExW, RegSetValueExW};
     if std::hint::black_box(TAKES).is_empty() {
@@ -262,12 +262,12 @@ impl HoldStore for WindowsHoldStore {
         })
     }
 
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     fn set_value(&mut self, which: HeldValue) -> Result<(), HoldFault> {
         write_policy_value(POLICY_AU_KEY, which.name(), which.data())
     }
 
-    #[cfg(not(feature = "lab-install"))]
+    #[cfg(not(feature = "windows-updates"))]
     fn set_value(&mut self, _: HeldValue) -> Result<(), HoldFault> {
         Err(HoldFault)
     }
@@ -481,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(feature = "lab-install"))]
+    #[cfg(not(feature = "windows-updates"))]
     fn wu_170_a_build_that_ships_writes_neither_value() {
         on_this_pc(|store| {
             let before = HeldValue::ALL.map(|which| store.value(which));

@@ -1,9 +1,9 @@
 //! Downloading and installing (`docs/spec/patching.md`, `WU-26` to `WU-47`, `WU-114`, `WU-117`, `WU-118`; `P3.1c`).
 //!
 //! **Nothing here starts without a [`PatchPermission`],** and nothing outside a test or a build with the feature
-//! `lab-install` can make one. `P3.2d1` works out what a policy allows (`plan`), and `P3.2d5` lets it into the agent that
-//! ships, once the hold on Windows' own updating is there (`WU-16`). So a shipped agent has no way to download or install,
-//! whatever a policy, a frame, a command line or a file says (`WU-4`).
+//! `windows-updates` can make one. `P3.2d1` works out what a policy allows (`plan`), and `P3.2d5` lets it into the
+//! agent that ships, once the hold on Windows' own updating is there (`WU-16`). So a shipped agent has no way to
+//! download or install, whatever a policy, a frame, a command line or a file says (`WU-4`).
 //!
 //! An operation has three parts. The backend finds the live update and reads the machine ([`RawReady`]); this module
 //! makes every check on that, writes the intent and says *go on* in one step (`WU-41`); the backend does it and hands
@@ -112,8 +112,8 @@ impl PatchPermission {
         None
     }
 
-    /// A permission made by hand, for tests and for lab builds. A shipped agent does not have this function.
-    #[cfg(any(test, feature = "lab-install"))]
+    /// A permission made by hand, for tests only. No shipped or feature-gated build has this function.
+    #[cfg(test)]
     #[must_use]
     pub fn by_hand(policy_sha256: Sha256Hex, eligible: BTreeSet<UpdateIdentity>, slot: Option<OpenSlot>) -> Self {
         Self {
@@ -151,7 +151,7 @@ impl PatchPermission {
     /// What a policy allows at this moment (`WU-63`, `WU-71`). `None` if it only observes, or if the free space it asks for
     /// is not known (`WU-54`). A shipped agent does not have this function: `P3.2d` lets it into one, together with the
     /// hold of `WU-16`.
-    #[cfg(any(test, feature = "lab-install"))]
+    #[cfg(any(test, feature = "windows-updates"))]
     #[must_use]
     pub fn by_policy(
         policy_sha256: Sha256Hex,
@@ -165,7 +165,7 @@ impl PatchPermission {
     }
 
     /// The same from decisions that were made already, and without a window.
-    #[cfg(any(test, feature = "lab-install"))]
+    #[cfg(any(test, feature = "windows-updates"))]
     pub(super) fn by_decisions(
         policy_sha256: Sha256Hex,
         settings: &ownrmm_policy::UpdateSettings,
@@ -201,13 +201,6 @@ impl PatchPermission {
         self
     }
 
-    /// The slot this is for, if a window is open.
-    #[cfg(any(test, feature = "lab-install"))]
-    #[must_use]
-    pub const fn slot(&self) -> Option<OpenSlot> {
-        self.slot
-    }
-
     /// Allows downloads over a connection that costs money (`WU-45`).
     #[cfg(test)]
     #[must_use]
@@ -224,56 +217,8 @@ impl PatchPermission {
         self
     }
 
-    /// Takes the time off that the window has been open already.
-    #[cfg(any(test, feature = "lab-install"))]
-    #[must_use]
-    pub const fn after(mut self, open_for_ms: u64) -> Self {
-        if let Some(slot) = &mut self.slot {
-            slot.left_ms = slot.left_ms.saturating_sub(open_for_ms);
-        }
-        self
-    }
-
-    /// Reads what a person wrote for a lab machine:
-    /// `{"updates": [["<UpdateID>", 1]], "slot": 1, "window_minutes": 120, "accept_licences": false, "minimum_free_mb": 10240}`.
-    /// Without `window_minutes` no window is open. Anything it does not understand allows nothing.
-    #[cfg(any(test, feature = "lab-install"))]
-    #[must_use]
-    pub fn from_lab_file(raw: &[u8]) -> Option<Self> {
-        use ownrmm_proto::json::{self, Value};
-        let Value::Object(mut members) = json::parse(raw, 64 * 1024).ok()? else { return None };
-        let mut number = |name: &str| match members.remove(name) {
-            None => Some(None),
-            Some(Value::Int(number)) => u64::try_from(number).ok().map(Some),
-            Some(_) => None,
-        };
-        let (slot, minutes, free) = (number("slot")?, number("window_minutes")?, number("minimum_free_mb")?);
-        let accept = match members.remove("accept_licences") {
-            None => false,
-            Some(Value::Bool(accept)) => accept,
-            Some(_) => return None,
-        };
-        let Some(Value::Array(rows)) = members.remove("updates") else { return None };
-        let mut eligible = BTreeSet::new();
-        for row in rows {
-            let Value::Array(row) = row else { return None };
-            let [Value::Str(update_id), Value::Int(revision)] = row.as_slice() else { return None };
-            eligible.insert(UpdateIdentity::from_windows(update_id, i32::try_from(*revision).ok()?).ok()?);
-        }
-        if !members.is_empty() {
-            return None;
-        }
-        let slot = minutes.map(|minutes| OpenSlot { id: slot.unwrap_or(1), left_ms: minutes.saturating_mul(60_000) });
-        let permission = Self::by_hand(Sha256Hex::of(raw), eligible, slot);
-        let permission = if accept { permission.accepting_licences() } else { permission };
-        Some(match free {
-            Some(megabytes) => permission.with_free_bytes(megabytes.saturating_mul(1024 * 1024)),
-            None => permission,
-        })
-    }
-
     /// Accepts licence terms (`WU-43`).
-    #[cfg(any(test, feature = "lab-install"))]
+    #[cfg(test)]
     #[must_use]
     pub const fn accepting_licences(mut self) -> Self {
         self.accept_licences = true;
@@ -281,7 +226,7 @@ impl PatchPermission {
     }
 
     /// Asks for this much free space on the system drive (`minimum_free_disk_mb`).
-    #[cfg(any(test, feature = "lab-install"))]
+    #[cfg(test)]
     #[must_use]
     pub const fn with_free_bytes(mut self, bytes: u64) -> Self {
         self.minimum_free_bytes = bytes;

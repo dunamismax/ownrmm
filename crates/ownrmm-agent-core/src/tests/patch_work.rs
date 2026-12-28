@@ -1,12 +1,12 @@
 //! Downloading and installing updates, without Windows (`docs/spec/patching.md`, `WU-4`, `WU-26` to `WU-47`, `WU-114`,
 //! `WU-116` to `WU-118`; `docs/spec/protocol.md`, `PR-193`; `P3.1c`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_policy::windows::{self, LocalClock, SeenSlots};
 use ownrmm_policy::{
-    DecisionLayer, Evidence, FoldMode, Offer, UpdateSettings, WindowsUpdateInput, WindowsUpdateLayer,
-    compile_windows_update,
+    DecisionLayer, DefenderBuiltins, DefenderCompileInput, Evidence, FoldMode, Offer, UpdateSettings,
+    WindowsUpdateInput, WindowsUpdateLayer, compile_families, compile_windows_update,
 };
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::channel::{AgentFrame, Framed, PolicySet, ServerFrame};
@@ -15,18 +15,18 @@ use ownrmm_proto::job::JobAck;
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::patch::*;
 use ownrmm_proto::policy::{
-    ApprovalLimit, DecisionSource, EnforcementMode, MaintenanceWindow, PolicyLevel, ScalarOverride, UpdateDecision,
-    UpdateKey, Weekday, WindowsUpdatePolicyDocument,
+    ApprovalLimit, DEFENDER_FAMILY, DecisionSource, EnforcementMode, MaintenanceWindow, PolicyLevel, ScalarOverride,
+    UpdateDecision, UpdateKey, WINDOWS_UPDATE_FAMILY, Weekday, WindowsUpdatePolicyDocument,
 };
 use ownrmm_proto::uninstall::{AgentUninstall, UNINSTALL_FEATURE};
 
 use super::patch::*;
 use crate::agent::{AgentLoop, AgentLoopConfig};
 use crate::clock::{MonotonicClock, ServerTimeEstimator};
-use crate::os::StorageError;
+use crate::os::{AgentDriver, StorageError};
 use crate::patch::*;
 use crate::sim::{FaultRule, ScriptedRecv, SimulatedDriver, SimulatedPatchBackend, SimulatedPatchMachine, WriteFault};
-use crate::store::open_record;
+use crate::store::{AgentStore, SpoolLimits, open_record, validate_policy_set};
 
 pub(super) const MINUTE: u64 = 60_000;
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -2506,6 +2506,51 @@ pub(super) fn willing() -> Loop {
     agent
 }
 
+/// Caches a verified enforcing `windows_update` policy with the given maintenance windows in `driver.storage`.
+pub(super) fn cache_enforcing_policy_windows(
+    driver: &mut SimulatedDriver,
+    version: u64,
+    windows: Vec<MaintenanceWindow>,
+) {
+    let device_id = Id::parse("00000001-0000-4000-8000-000000000411").expect("device id");
+    let document = WindowsUpdatePolicyDocument {
+        enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Enforce)),
+        maintenance_windows: Some(ScalarOverride::unlocked(windows)),
+        ..WindowsUpdatePolicyDocument::default()
+    };
+    let layers = vec![WindowsUpdateLayer::tenant(&Id::from_bytes([2; 16]), Id::from_bytes([3; 16]), 1, document)];
+    let updates = WindowsUpdateInput { ring: DeviceRing::Canary, layers, decisions: Vec::new() };
+    let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1), (WINDOWS_UPDATE_FAMILY.to_owned(), 1)]);
+    let compiled = compile_families(
+        &DefenderCompileInput::new(device_id.clone()),
+        Some(&updates),
+        &schemas,
+        &DefenderBuiltins::v1(),
+    )
+    .expect("a document");
+    let policy_set = compiled.to_policy_set(version);
+    let max_bytes = usize::try_from(EffectiveLimits::BUILT_IN.policy_bytes).expect("usize");
+    let verified = validate_policy_set(&policy_set, Some(&device_id), &schemas, max_bytes).expect("verified");
+    driver.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+    let (mut store, _) =
+        AgentStore::open(&driver.storage, &schemas, SpoolLimits::default(), driver.rng()).expect("store");
+    store.save_policy(&driver.storage, verified, driver.rng()).expect("saved");
+}
+
+/// Caches a verified enforcing `windows_update` policy with an always-open window in `driver.storage`.
+pub(super) fn cache_enforcing_policy(driver: &mut SimulatedDriver, version: u64) {
+    let always = MaintenanceWindow::new(Weekday::ALL.iter().copied(), 0, 1_440).expect("always");
+    cache_enforcing_policy_windows(driver, version, vec![always]);
+}
+
+/// Caches an enforcing `windows_update` policy and re-opens `agent` with it loaded.
+pub(super) fn enforce_updates(agent: &mut Loop) {
+    cache_enforcing_policy(&mut agent.driver, 1);
+    let mut config = AgentLoopConfig::new("agent.example", Version::new(0, 1, 0));
+    config.patch.start_spread_ms = 0;
+    agent.agent = AgentLoop::open(config, &agent.driver).expect("open agent");
+}
+
 #[test]
 fn wu_4_no_policy_frame_or_cached_policy_starts_an_install() {
     let device = "00000001-0000-4000-8000-000000000411";
@@ -2529,11 +2574,10 @@ fn wu_4_no_policy_frame_or_cached_policy_starts_an_install() {
         let machine = agent.machine.0.lock().expect("machine");
         assert_eq!((machine.requests.len(), machine.orders.len()), (0, 0));
     }
-    // Whatever lies in the cache, an agent that starts with it allows itself nothing.
+    // Whatever lies in the cache, an agent that starts without `windows_update` in its policy schemas allows itself nothing.
     for cache in [&b""[..], b"damaged", &document] {
         let mut agent = willing();
         agent.driver.storage.overwrite_raw("policy.cache", cache.to_vec());
-        agent.driver.storage.overwrite_raw("lab-install.json", br#"{"updates":[],"window_minutes":600}"#.to_vec());
         let config = AgentLoopConfig::new("agent.example", Version::new(0, 1, 0));
         agent.agent = AgentLoop::open(config, &agent.driver).expect("open agent");
         agent.connect(&[PATCH_FEATURE], vec![wait(HOUR), wait(HOUR)]);
@@ -2547,7 +2591,7 @@ fn up_19_a_candidate_installs_no_windows_update_until_its_own_is_over() {
     use ownrmm_proto::update::Phase;
     for (phase, installs) in [(Phase::Probation, false), (Phase::Committed, false), (Phase::NoUpdate, true)] {
         let mut agent = willing();
-        agent.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));
+        cache_enforcing_policy(&mut agent.driver, 1);
         *agent.driver.update_phase.lock().expect("a phase") = phase;
         let mut config = AgentLoopConfig::new("agent.example", Version::new(0, 1, 0));
         config.patch.start_spread_ms = 0;
@@ -2561,6 +2605,10 @@ fn up_19_a_candidate_installs_no_windows_update_until_its_own_is_over() {
 fn up_12_no_windows_update_begins_while_a_candidate_is_asked() {
     use super::update::{enrolled as with_updater, offer, release, trusted};
     let mut agent = willing();
+    agent.machine.0.lock().expect("machine").search = Some(found(2, &[], vec![downloaded(2)]));
+    // `NOW_MS` is 00:40 UTC; opening the window at 00:41 lets the candidate start before the window opens.
+    let later = MaintenanceWindow::new(Weekday::ALL.iter().copied(), 41, 60).expect("window");
+    cache_enforcing_policy_windows(&mut agent.driver, 1, vec![later]);
     agent.driver.updates = with_updater(45).updates;
     agent.driver.updates.as_mut().expect("an updater").prints = None;
     let mut config = AgentLoopConfig::new("agent.example", Version::new(1, 5, 0));
@@ -2577,8 +2625,8 @@ fn up_12_no_windows_update_begins_while_a_candidate_is_asked() {
     // `WU-79`, `WU-134`: no notice and no restart either.
     let runs = agent.agent.what_runs();
     assert!(runs.is_changing && runs.is_at_work && !runs.is_briefly_at_work);
-    // Now an update of Windows may be installed.
-    agent.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));
+    // Now the maintenance window opens and an update of Windows would install.
+    agent.driver.clock.advance_both_ms(MINUTE);
     let begins = |agent: &mut Loop| {
         for _ in 0..8 {
             agent.agent.tick_patch(&mut agent.driver);
@@ -2596,8 +2644,12 @@ fn up_12_no_windows_update_begins_while_a_candidate_is_asked() {
 #[test]
 fn wu_39_an_install_and_a_script_never_overlap() {
     let mut agent = willing();
-    agent.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));
-    agent.machine.0.lock().expect("machine").work_hangs = true;
+    enforce_updates(&mut agent);
+    {
+        let mut machine = agent.machine.0.lock().expect("machine");
+        machine.search = Some(found(2, &[], vec![downloaded(2)]));
+        machine.work_hangs = true;
+    }
     let job = Id::parse("00000001-0000-4000-8000-0000000004aa").expect("a job");
     let now = NOW_MS + agent.driver.clock.now_ms();
     let offer = super::journal_and_grant::make_offer(job.clone(), now, now + 24 * HOUR);
@@ -2620,7 +2672,6 @@ fn wu_39_an_install_and_a_script_never_overlap() {
     let frames = agent.connect(&features, vec![wait(1_000); 8]);
     assert!(asked(&frames));
     assert!(!agent.agent.patch_engine().holds_machine());
-    agent.driver.patch_permission = Some(allow(&[who(1, 1)], Some(24 * HOUR)));
     {
         let mut machine = agent.machine.0.lock().expect("machine");
         machine.search = Some(found(2, &[], vec![downloaded(1)]));
@@ -2648,7 +2699,7 @@ fn wu_39_an_install_and_a_script_never_overlap() {
 #[test]
 fn wu_39_a_script_does_not_start_beside_an_install_that_outlived_the_agent() {
     let mut agent = willing();
-    agent.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));
+    enforce_updates(&mut agent);
     agent.machine.0.lock().expect("machine").work_hangs = true;
     let job = Id::parse("00000001-0000-4000-8000-0000000004ab").expect("a job");
     let now = NOW_MS + agent.driver.clock.now_ms();
@@ -2676,7 +2727,7 @@ fn wu_39_a_script_does_not_start_beside_an_install_that_outlived_the_agent() {
 #[test]
 fn wu_39_a_script_that_waits_has_its_turn_between_two_installs() {
     let mut agent = willing();
-    agent.driver.patch_permission = Some(allow(&[who(1, 1), who(2, 1)], Some(24 * HOUR)));
+    enforce_updates(&mut agent);
     {
         let mut machine = agent.machine.0.lock().expect("machine");
         machine.search = Some(found(2, &[], vec![downloaded(1), downloaded(2)]));
@@ -2701,7 +2752,7 @@ fn wu_39_a_script_that_waits_has_its_turn_between_two_installs() {
 fn wu_39_a_remote_uninstall_waits_for_an_install() {
     let mut agent = willing();
     // Two are ready. The uninstall goes before the second.
-    agent.driver.patch_permission = Some(allow(&[who(1, 1), who(2, 1)], Some(24 * HOUR)));
+    enforce_updates(&mut agent);
     {
         let mut machine = agent.machine.0.lock().expect("machine");
         machine.search = Some(found(2, &[], vec![downloaded(1), downloaded(2)]));
@@ -2722,29 +2773,6 @@ fn wu_39_a_remote_uninstall_waits_for_an_install() {
     let frames = agent.connect(&[PATCH_FEATURE, UNINSTALL_FEATURE], vec![wait(1_000); 8]);
     assert!(uninstalls(&frames) >= 1);
     assert_eq!(agent.machine.0.lock().expect("machine").orders.len(), 1);
-}
-
-#[test]
-fn wu_4_a_lab_file_says_exactly_what_it_allows() {
-    let id = update_id(1);
-    let whole = format!(
-        r#"{{"updates":[["{id}",1]],"slot":7,"window_minutes":120,"accept_licences":true,"minimum_free_mb":2048}}"#
-    );
-    let slot = Some(OpenSlot { id: 7, left_ms: 120 * MINUTE });
-    let expected = PatchPermission::by_hand(Sha256Hex::of(whole.as_bytes()), BTreeSet::from([who(1, 1)]), slot);
-    let expected = expected.accepting_licences().with_free_bytes(2 * GIB);
-    assert_eq!(PatchPermission::from_lab_file(whole.as_bytes()), Some(expected));
-    for bad in [
-        String::new(),
-        "{}".to_owned(),
-        format!(r#"{{"updates":[["{id}",1]],"window":1}}"#),
-        format!(r#"{{"updates":[["{id}",-1]]}}"#),
-        format!(r#"{{"updates":[["{id}"]]}}"#),
-        format!(r#"{{"updates":[["{id}",1]],"window_minutes":"all"}}"#),
-        whole.replace("true", "1"),
-    ] {
-        assert_eq!(PatchPermission::from_lab_file(bad.as_bytes()), None, "{bad}");
-    }
 }
 
 // ---------------------------------------------------------------------------------------------------------

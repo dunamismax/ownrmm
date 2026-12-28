@@ -42,9 +42,9 @@ pub mod wmi;
 pub mod wua;
 
 pub use notice_window::run as run_notice;
-#[cfg(feature = "lab-install")]
+#[cfg(feature = "windows-updates")]
 mod restarting;
-#[cfg(feature = "lab-install")]
+#[cfg(feature = "windows-updates")]
 mod wua_work;
 
 #[cfg(test)]

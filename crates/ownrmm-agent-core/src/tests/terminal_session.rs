@@ -12,13 +12,14 @@ use ownrmm_proto::encoding::{Bytes, Id, Version};
 use ownrmm_proto::intent::{SIGNED_MODE_FEATURE, TrustAnchor};
 use ownrmm_proto::limits::EffectiveLimits;
 use ownrmm_proto::patch::PATCH_FEATURE;
+use ownrmm_proto::policy::{MaintenanceWindow, Weekday};
 use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use ownrmm_proto::terminal::*;
 use ownrmm_proto::uninstall::{AgentUninstall, UNINSTALL_FEATURE};
 
 use super::offline_policy::{encode_server_frame, make_welcome, seed_enrolled_driver, test_id};
-use super::patch::{HOUR, NOW_MS, wait};
-use super::patch_work::{allow, who, willing};
+use super::patch::{NOW_MS, found, wait};
+use super::patch_work::{MINUTE, cache_enforcing_policy_windows, downloaded, enforce_updates, willing};
 use crate::agent::{AgentLoop, AgentLoopConfig, ChannelEvent, ChannelSession, LoopStep};
 use crate::clock::{MonotonicClock, RandomSource, ServerTimeEstimator};
 use crate::sim::{ScriptedRecv, SimulatedClock, SimulatedDriver, SimulatedTransport};
@@ -928,12 +929,19 @@ fn drive(agent: &mut AgentLoop, driver: &mut SimulatedDriver, open: bool) {
 #[test]
 fn rt_38_updates_wait_until_a_terminal_is_over() {
     let (desk, mut pc) = (Desk::default(), willing());
+    pc.machine.0.lock().expect("machine").search = Some(found(2, &[], vec![downloaded(2)]));
     pc.driver.terminals = Some(Box::new(desk.clone()));
+    // `NOW_MS` is 00:40 UTC; opening the window at 00:41 keeps step 1 scan-only and opens once the terminal is live.
+    let later = MaintenanceWindow::new(Weekday::ALL.iter().copied(), 41, 60).expect("window");
+    cache_enforcing_policy_windows(&mut pc.driver, 1, vec![later]);
+    let mut config = AgentLoopConfig::new("agent.example", Version::new(0, 1, 0));
+    config.patch.start_spread_ms = 0;
+    pc.agent = AgentLoop::open(config, &pc.driver).expect("open agent");
     pc.connect(&[PATCH_FEATURE], vec![wait(1_000); 8]);
     assert!(!pc.agent.is_at_work(&mut pc.driver));
     drive(&mut pc.agent, &mut pc.driver, true);
     assert!(pc.agent.is_at_work(&mut pc.driver) && pc.agent.what_runs().is_at_work);
-    pc.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));
+    pc.driver.clock.advance_both_ms(MINUTE);
     let machine = pc.machine.clone();
     let begins = |agent: &mut AgentLoop, driver: &mut SimulatedDriver| {
         for _ in 0..8 {
@@ -1054,7 +1062,7 @@ fn rt_36_a_stop_waits_a_second_for_the_goodbye() {
 fn rt_38_no_terminal_opens_while_an_update_is_installed() {
     let (desk, mut pc) = (Desk::default(), willing());
     pc.driver.terminals = Some(Box::new(desk.clone()));
-    pc.driver.patch_permission = Some(allow(&[who(2, 1)], Some(24 * HOUR)));
+    enforce_updates(&mut pc);
     pc.machine.0.lock().expect("machine").work_hangs = true;
     let ServerFrame::TerminalOpen(mut open) = opens(1) else { unreachable!() };
     open.lease_until_ms = NOW_MS + pc.driver.clock.now_ms() + 30_000;

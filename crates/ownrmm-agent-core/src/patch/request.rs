@@ -14,12 +14,9 @@ use ownrmm_proto::patch::{
 };
 
 use super::work::{FRESH_SCAN_MS, PatchPermission, RunningWork};
-use super::{PatchEngine, UNAVAILABLE};
+use super::{PatchEngine, UNAVAILABLE, WINDOWS_UPDATES};
 use crate::clock::ServerTimeEstimator;
 use crate::os::AgentDriver;
-
-/// Whether this build can install by name. No build that ships can, before `P3.2d` (`WU-147`).
-pub const INSTALLS_BY_NAME: bool = cfg!(any(test, feature = "lab-install"));
 
 /// A request that the agent has taken up.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,7 +126,7 @@ fn judge_request(names: &[UpdateIdentity], input: &RequestInput<'_>, machine: &M
             NameVerdict::NotYet => {}
         }
     }
-    let permission = match (INSTALLS_BY_NAME, input.policy_sha256, input.settings.minimum_free_disk_mb) {
+    let permission = match (WINDOWS_UPDATES, input.policy_sha256, input.settings.minimum_free_disk_mb) {
         (true, Some(policy), Some(free_mb)) if input.settings.enforce => {
             Some(PatchPermission::by_request(policy, input.settings, free_mb, may))
         }

@@ -69,7 +69,7 @@ use crate::journal::{KeptSignature, delete_params_file, job_dir_path, orphaned_s
 use crate::notice::NoticeEngine;
 use crate::os::{AgentDriver, KeySlot, LogEvent};
 use crate::patch::{
-    INSTALLS_BY_NAME, InstallRequest, PatchEngine, PatchInputs, PatchSessionCtx, PatchTiming, PolicyInput, RequestInput,
+    InstallRequest, PatchEngine, PatchInputs, PatchSessionCtx, PatchTiming, PolicyInput, RequestInput, WINDOWS_UPDATES,
 };
 use crate::policy_engine::{
     DEFAULT_POLICY_REPORT_ACK_TIMEOUT_MS, DEFAULT_STARTUP_GRACE_MS, PolicyEnforcementEngine, PolicySessionCtx,
@@ -78,7 +78,7 @@ use crate::remote_access::{
     DEFAULT_REMOTE_ACCESS_ACK_TIMEOUT_MS, DEFAULT_REMOTE_ACCESS_CHANGE_CHECK_INTERVAL_MS, RemoteAccessEngine,
     RemoteAccessSessionCtx,
 };
-use crate::restart::{Moment as RestartMoment, RESTARTS_BY_REQUEST, RequestOutcome, RestartEngine, RestartRequest};
+use crate::restart::{Moment as RestartMoment, RequestOutcome, RestartEngine, RestartRequest};
 use crate::retry::{ConnectionEnding, EnrollRetryDecision, ReconnectBackoff};
 use crate::store::{
     AgentStore, IdentityState, MIN_RESULT_RESERVATION_BYTES, PendingAttempt, SpoolLimits, StoragePolicyCache,
@@ -938,12 +938,14 @@ impl AgentLoopConfig {
             ],
             release_keys: trusted_release_keys(),
         }
-        .with_installs(cfg!(feature = "lab-install"))
+        .with_installs(cfg!(feature = "windows-updates"))
     }
 
-    /// Adds the feature by which updates are installed by name, for a build that can (`PR-230`, `WU-147`).
+    /// Adds or removes the features by which updates are installed by name and restarts are requested
+    /// (`PR-230`, `WU-147`, `WU-179`).
     #[must_use]
     pub fn with_installs(mut self, can: bool) -> Self {
+        self.features.retain(|feature| feature != INSTALL_FEATURE && feature != RESTART_FEATURE);
         if can {
             self.features.push(INSTALL_FEATURE.to_owned());
             self.features.push(RESTART_FEATURE.to_owned());
@@ -1107,9 +1109,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         if announces {
             config.features.push(UPDATE_FEATURE.to_owned());
         }
-        // `WU-147`: a build that ships never announces it, whatever its configuration says.
-        config.features.retain(|feature| INSTALLS_BY_NAME || feature != INSTALL_FEATURE);
-        config.features.retain(|feature| RESTARTS_BY_REQUEST || feature != RESTART_FEATURE);
+        // `WU-147`, `WU-179`: a build without `windows-updates` never announces them, whatever its configuration says.
+        config.features.retain(|feature| WINDOWS_UPDATES || (feature != INSTALL_FEATURE && feature != RESTART_FEATURE));
         job_handler.take_restarts(config.features.iter().any(|feature| feature == RESTART_FEATURE));
         job_handler.take_installs(config.features.iter().any(|feature| feature == INSTALL_FEATURE));
         let updates = UpdateEngine::open(driver);
@@ -1522,8 +1523,6 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 wall_ms: (!self.trust.allows_unsigned()).then(|| driver.wall_clock().unix_ms()),
             };
             let permission = self.patch_engine.meet_policy(driver, &self.time_estimator, &mut timing, &input, now);
-            #[cfg(any(test, feature = "lab-install"))]
-            let permission = if self.patch_engine.enforces() { permission } else { driver.lab_patch_permission() };
             // A remote uninstall that waits goes before the next install, as a script does (`WU-39`).
             // So does all that belongs to the agent's own update: a policy that comes before it is over is not in force yet
             // (`UP-19`).

@@ -26,7 +26,7 @@ use ownrmm_agent_core::patch::{
     HoldOrder, MAX_SEARCH_UPDATES, PatchBackend, PatchEvent, RawBoot, RawEnvironment, RawHold, RawPause,
     RawPolicyValue, RawScan, RawSearch, RawUpdate, RawUpdateService, ScanRequest,
 };
-#[cfg(feature = "lab-install")]
+#[cfg(feature = "windows-updates")]
 use ownrmm_agent_core::patch::{WorkOrder, WorkRequest};
 use ownrmm_proto::patch::UpdateIdentity;
 use windows_sys::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK, SysFreeString};
@@ -734,26 +734,26 @@ pub(super) enum Command {
     /// With `IsBusy` or without.
     Look(bool),
     /// Gives this boot a name if it has none, and looks (`WU-152`).
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     NameBoot,
     Hold(HoldOrder),
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     Work(WorkRequest),
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     Go(WorkOrder),
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     StandDown(u64),
 }
 
 /// Does one command. `false` if there is nobody left to tell.
 fn run(command: Command, abort: &AtomicU64, inbox: &Receiver<Command>, outbox: &SyncSender<PatchEvent>) -> bool {
     // An apartment for each command: between two scans nothing of Windows Update stays loaded in the agent.
-    #[cfg(not(feature = "lab-install"))]
+    #[cfg(not(feature = "windows-updates"))]
     let _ = inbox;
     let event = match (command, ComApartmentGuard::init_mta()) {
         (Command::Look(busy), Ok(_apartment)) => PatchEvent::Look(Box::new(read_environment(busy))),
         (Command::Look(_), Err(_)) => PatchEvent::Look(Box::default()),
-        #[cfg(feature = "lab-install")]
+        #[cfg(feature = "windows-updates")]
         (Command::NameBoot, apartment) => {
             super::boot_id::name_boot();
             PatchEvent::Look(apartment.map(|_apartment| Box::new(read_environment(false))).unwrap_or_default())
@@ -769,12 +769,12 @@ fn run(command: Command, abort: &AtomicU64, inbox: &Receiver<Command>, outbox: &
             checks: Vec::new(),
             installed: None,
         })),
-        #[cfg(feature = "lab-install")]
+        #[cfg(feature = "windows-updates")]
         (Command::Work(request), apartment) => {
             return super::wua_work::run(&request, apartment, abort, inbox, outbox);
         }
         // An order for work that has been given up already.
-        #[cfg(feature = "lab-install")]
+        #[cfg(feature = "windows-updates")]
         (Command::Go(_) | Command::StandDown(_), _) => return true,
     };
     outbox.send(event).is_ok()
@@ -839,29 +839,29 @@ impl PatchBackend for WuaBackend {
     }
 
     // Without the feature the trait's own answers stand: it cannot (`WU-4`).
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     fn name_boot(&mut self) -> bool {
         self.send(Command::NameBoot)
     }
 
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     fn name_boot_apart(&mut self) -> RawBoot {
         super::boot_id::name_boot();
         read_boot()
     }
 
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     fn start_work(&mut self, request: WorkRequest) -> bool {
         self.send(Command::Work(request))
     }
 
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     fn go_on(&mut self, order: WorkOrder) -> bool {
         // Only the thread that prepared it can go on. A new one would drop the order.
         self.thread.as_ref().is_some_and(|thread| !thread.handle.is_finished()) && self.send(Command::Go(order))
     }
 
-    #[cfg(feature = "lab-install")]
+    #[cfg(feature = "windows-updates")]
     fn stand_down(&mut self, number: u64) {
         self.send(Command::StandDown(number));
     }

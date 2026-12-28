@@ -25,7 +25,7 @@ use ownrmm_proto::update::Phase;
 
 use super::journal_and_grant::{IdleAction, MockJobSession, ServerJobState, make_offer};
 use super::patch::*;
-use super::patch_work::{allow, boot, downloaded, item, operation, tenant_decides, who};
+use super::patch_work::{boot, downloaded, item, operation, tenant_decides, who};
 use super::signed_jobs::{DEVICE, HOUR as SERVER_HOUR, Machine, job, unsigned};
 use crate::agent::{AgentLoop, AgentLoopConfig, JobOfferHandler, LoopStep};
 use crate::clock::MonotonicClock;
@@ -838,17 +838,6 @@ fn wu_18_the_agent_scans_as_often_as_its_policy_says() {
     }
     let scans = pc.windows.0.lock().expect("machine").started.len() - before;
     assert!((5..=6).contains(&scans), "{scans}");
-}
-
-#[test]
-fn wu_54_what_a_person_allows_by_hand_does_not_count_beside_a_policy_that_enforces() {
-    let mut pc = Pc::new(&[1]);
-    pc.machine.driver.patch_permission = Some(allow(&[who(1, 1)], Some(24 * HOUR)));
-    pc.session(Vec::new());
-    assert_eq!(pc.installs(), [], "the policy has no window");
-    let policy = pc.policy(EnforcementMode::Observe, Vec::new());
-    pc.session(vec![policy]);
-    assert_eq!(pc.installs(), [who(1, 1)]);
 }
 
 #[test]

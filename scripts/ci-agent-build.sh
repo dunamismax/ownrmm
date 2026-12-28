@@ -101,8 +101,8 @@ if [[ "$fixture" == yes ]]; then
   [[ "$windows" == yes ]] || fail "--dynamic-crt is for a Windows target, and this build is for $built_for"
   echo "Building ownrmm-agent for $built_for against the C runtime's DLLs..."
   # RUSTFLAGS replaces the flags of .cargo/config.toml, which link it statically.
-  # With the lab feature, so that the same build shows a second check that it can fail (below).
-  RUSTFLAGS="-C target-feature=-crt-static" "${build[@]}" --features lab-install
+  # With `windows-updates`, so that the same build shows a second check that it can fail (below).
+  RUSTFLAGS="-C target-feature=-crt-static" "${build[@]}" --features windows-updates
   if output="$(./scripts/pe-imports.sh --no-c-runtime "$exe" 2>&1)"; then
     echo "$output"
     fail "the import check passed an executable that was linked against the C runtime's DLLs"

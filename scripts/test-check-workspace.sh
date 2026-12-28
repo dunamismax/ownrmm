@@ -309,6 +309,10 @@ printf '#[cfg(windows)]\npub fn only_here() {}\n' >> "$WORK/crates/ownrmm-agent-
 expect_fail "the agent core naming an operating system in cfg" "names an operating system in cfg outside"
 
 new_case
+printf '#[cfg(all(feature = "windows-updates", windows))]\npub fn mixed() {}\n' >> "$WORK/crates/ownrmm-agent-core/src/lib.rs"
+expect_fail "the agent core combining a Cargo feature with an operating-system cfg" "names an operating system in cfg outside"
+
+new_case
 printf 'pub fn family() -> bool {\n    cfg!(target_os = "macos")\n}\n' >> "$WORK/crates/ownrmm-agent/src/main.rs"
 expect_fail "the agent naming an operating system in cfg! outside src/os/" "names an operating system in cfg outside"
 

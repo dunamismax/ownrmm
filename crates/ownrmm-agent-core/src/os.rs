@@ -1273,13 +1273,6 @@ pub trait AgentDriver: fmt::Debug {
     /// Leaves the answer where whoever asked looks for it.
     fn answer_new_record_request(&mut self, _request_id: &Id, _outcome: NewRecordOutcome) {}
 
-    /// What a person at a lab machine allows by hand, in a build made for that (`WU-4`, `P3.1c`). A shipped agent
-    /// does not have this function.
-    #[cfg(any(test, feature = "lab-install"))]
-    fn lab_patch_permission(&mut self) -> Option<crate::patch::PatchPermission> {
-        None
-    }
-
     /// Returns the endpoint actor identity for the currently running agent process (`PR-184`).
     ///
     /// Defaults to [`UninstallActorReport::unknown`].

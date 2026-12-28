@@ -1173,9 +1173,6 @@ pub struct SimulatedDriver {
     pub restart_error: Option<u32>,
     /// The machine lives on its battery.
     pub on_battery: bool,
-    /// What [`AgentDriver::lab_patch_permission`] answers.
-    #[cfg(any(test, feature = "lab-install"))]
-    pub patch_permission: Option<crate::patch::PatchPermission>,
 }
 
 /// A time zone, by its changes in ascending order.
@@ -1321,8 +1318,6 @@ impl SimulatedDriver {
             restarts: Vec::new(),
             restart_error: None,
             on_battery: false,
-            #[cfg(any(test, feature = "lab-install"))]
-            patch_permission: None,
         }
     }
 
@@ -2137,11 +2132,6 @@ impl AgentDriver for SimulatedDriver {
 
     fn is_on_battery(&self) -> bool {
         self.on_battery
-    }
-
-    #[cfg(any(test, feature = "lab-install"))]
-    fn lab_patch_permission(&mut self) -> Option<crate::patch::PatchPermission> {
-        self.patch_permission.clone()
     }
 
     fn observe_running_processes(&self) -> ObservedProcesses {

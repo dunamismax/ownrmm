@@ -51,13 +51,21 @@ pub use hold::{
 };
 pub use journal::{LastAsked, RestartNotes};
 pub use journal::{MAX_INSTALL_TRIES, MAX_JOURNAL_ENTRIES, PATCH_JOURNAL_PATH};
-pub use plan::{ACTS_ON_POLICY, PolicyInput};
-pub use request::{INSTALLS_BY_NAME, InstallRequest, RequestInput};
+pub use plan::PolicyInput;
+pub use request::{InstallRequest, RequestInput};
 pub use restart_side::{Hold, RestartJudgement, RestartNeed, RestartView};
 pub use work::{
     OpenSlot, PatchInputs, PatchPermission, RawFault, RawItem, RawMachine, RawOperation, RawReady, RawWork, WorkOrder,
     WorkRequest, chosen_entry, lives_on_battery,
 };
+
+/// Whether this build acts on Windows Update policies, installs updates, holds Windows' own updating,
+/// and restarts the machine by policy or by operator request (`WU-4`, `WU-147`, `WU-170`, `WU-179`).
+///
+/// Off in default builds until `P3.2d5`'s final commit enables the `windows-updates` feature by default.
+/// Enabled in `ownrmm-agent-core` unit tests so the engines are tested directly; `ownrmm-agent` compiles
+/// `ownrmm-agent-core` without `cfg(test)`, so the binary and its tests observe the Cargo feature directly.
+pub const WINDOWS_UPDATES: bool = cfg!(any(test, feature = "windows-updates"));
 
 /// The record of the report and the evidence (`WU-116`). The journal is another one.
 pub const PATCH_STATE_PATH: &str = "patch_state.cache";
