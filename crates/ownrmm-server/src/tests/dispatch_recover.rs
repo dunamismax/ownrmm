@@ -1935,3 +1935,210 @@ fn p14e_pr_76_busy_survives_cancel_and_displaced_dispatch_does_not_strand_sent_j
         owned.stop().await;
     });
 }
+
+#[test]
+fn mt_23_mt_99_9_pr_136_pr_156_4_q_56_multipage_quarantined_reconnect_preserves_phase_order_and_64_unreadable_dispatch()
+{
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start_with_pool(p14e_bounds(), 6).await else { return };
+        let world = &owned;
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        step_up(world, &admin, &cookie).await;
+
+        let tenant = world.tenant(&cookie, "Multipage Reconnect Tenant").await;
+        let (dev, key) = enroll_device(world, &cookie, &tenant, "Site MR", 0x65).await;
+        let agent_addr = world.server.running.agent;
+        until("listener connected", || world.state().0.scheduler.listener_connects() >= 1).await;
+
+        let scope = TenantScope::for_device(&world.state().0.db, &dev).await.expect("lookup").expect("tenant");
+        let base_ms = world.now_ms();
+        let author = admin.id.clone();
+
+        // 1. Seed 220 quarantined jobs (exceeding RECONNECT_PAGE = 200), plus 1 early unresolved cancel before
+        //    page 1, 1 late unresolved cancel in page 2, and 1 active `sent` script offer!
+        let mut tx = scope.begin(&world.state().0.db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(ownrmm_db::Hold::Shared).await.expect("tenant"), Some(false));
+        let large_body = "Write-Output '".to_owned() + &"a".repeat(8 * 1024) + "'";
+        for n in 1..=220u32 {
+            let mut b = [0u8; 16];
+            b[0] = 0xAA;
+            b[12..16].copy_from_slice(&n.to_be_bytes());
+            tx.enqueue_job(&ownrmm_db::NewJob {
+                id: Id::from_bytes(b),
+                device: dev.clone(),
+                tenant_script_version: None,
+                global_script_version: None,
+                author: author.clone(),
+                interpreter: ownrmm_proto::job::Interpreter::Powershell,
+                body: large_body.clone(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                stdin: None,
+                secret_env: Vec::new(),
+                secret_env_sealed: None,
+                timeout_s: 60,
+                output_cap_bytes: 4096,
+                created_ms: base_ms - 10_000 + u64::from(n),
+                expires_ms: base_ms + 3_600_000,
+                request_id: None,
+                request_fingerprint: None,
+            })
+            .await
+            .expect("enqueue quarantined");
+        }
+        tx.commit().await.expect("commit 220");
+
+        let mut tx = scope.begin(&world.state().0.db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(ownrmm_db::Hold::Exclusive).await.expect("tenant"), Some(false));
+        assert_eq!(tx.quarantine_restored_jobs(base_ms - 5_000).await.expect("quarantine"), 220);
+        tx.commit().await.expect("commit quarantine");
+
+        let early_cancel_id = Id::from_bytes([0xB1; 16]);
+        let late_cancel_id = Id::from_bytes([0xB2; 16]);
+        let active_sent_id = Id::from_bytes([0xB3; 16]);
+        let keys = world.state().0.sealing_keys.clone();
+        let make_simple = |id: Id, created_ms: u64| ownrmm_db::NewJob {
+            id,
+            device: dev.clone(),
+            tenant_script_version: None,
+            global_script_version: None,
+            author: author.clone(),
+            interpreter: ownrmm_proto::job::Interpreter::Powershell,
+            body: "Write-Output ok".to_owned(),
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            stdin: None,
+            secret_env: Vec::new(),
+            secret_env_sealed: None,
+            timeout_s: 60,
+            output_cap_bytes: 4096,
+            created_ms,
+            expires_ms: base_ms + 3_600_000,
+            request_id: None,
+            request_fingerprint: None,
+        };
+        let mut tx = scope.begin(&world.state().0.db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(ownrmm_db::Hold::Shared).await.expect("tenant"), Some(false));
+        tx.enqueue_job(&make_simple(early_cancel_id.clone(), base_ms - 20_000)).await.expect("e1");
+        tx.enqueue_job(&make_simple(late_cancel_id.clone(), base_ms - 1_000)).await.expect("e2");
+        assert_eq!(tx.claim_queued_jobs(&dev, 2, base_ms - 500, &keys).await.expect("claim 2").claimed.len(), 2);
+        tx.commit().await.expect("commit");
+        for cid in [&early_cancel_id, &late_cancel_id] {
+            let mut tx = scope.begin(&world.state().0.db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(ownrmm_db::Hold::Shared).await.expect("tenant"), Some(false));
+            assert!(matches!(
+                tx.cancel_job(cid, &author, base_ms - 400).await.expect("cancel"),
+                ownrmm_db::CancelJobOutcome::CancelledBeforeGrant { cancel_owed: true, .. }
+            ));
+            tx.commit().await.expect("commit cancel");
+        }
+        let mut tx = scope.begin(&world.state().0.db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(ownrmm_db::Hold::Shared).await.expect("tenant"), Some(false));
+        tx.enqueue_job(&make_simple(active_sent_id.clone(), base_ms - 200)).await.expect("e3");
+        assert_eq!(tx.claim_queued_jobs(&dev, 1, base_ms - 100, &keys).await.expect("claim 3").claimed.len(), 1);
+        tx.commit().await.expect("commit active");
+
+        // Reconnect and assert strict PR-156.4 ordering across ALL pages:
+        // Phase 1: BOTH owed cancels (page 1 early + page 2 late)
+        // Phase 2: ALL 222 reminders (220 quarantined + 2 cancels)
+        // Phase 3: 1 active `sent` FullOffer
+        let journal = Id::from_bytes([0xf5; 16]);
+        let mut ws = connect_and_hello(agent_addr, &dev, &key, world.now_ms(), journal, &[START_GRANT_FEATURE]).await;
+        let mut phase = 0u8;
+        let mut cancels = Vec::new();
+        let mut reminders = Vec::new();
+        let mut offers = Vec::new();
+        for _ in 0..(2 + 222 + 1) {
+            let frame = tokio::time::timeout(Duration::from_secs(10), ws.recv_server_frame())
+                .await
+                .expect("reconnect frame in time")
+                .frame;
+            match frame {
+                ServerFrame::JobCancel(r) => {
+                    assert_eq!(phase, 0, "PR-156.4: cancel arrived after reminders/offers");
+                    cancels.push(r.job_id);
+                }
+                ServerFrame::JobOffer(JobOffer::Reminder(r)) => {
+                    assert!(phase <= 1, "PR-156.4: reminder arrived after full offer");
+                    phase = 1;
+                    reminders.push(r.job_id);
+                }
+                ServerFrame::JobOffer(JobOffer::Full(o)) => {
+                    phase = 2;
+                    offers.push(o.job_id);
+                }
+                other => panic!("unexpected frame during multipage reconnect: {other:?}"),
+            }
+        }
+        assert_eq!(cancels, vec![early_cancel_id.clone(), late_cancel_id.clone()]);
+        assert_eq!(reminders.len(), 222);
+        assert_eq!(offers, vec![active_sent_id.clone()]);
+
+        // 2. End-to-end F385 channel dispatch check: occupy 2 more slots (3 active total with active_sent_id),
+        //    enqueue 64 unreadable-secret jobs + 1 readable job #65, wake device, and assert readable #65 is
+        //    delivered on the live WebSocket without starvation!
+        for _ in 1..=2u8 {
+            let id = create_ad_hoc_job(world, &cookie, &tenant, &dev, "Write-Output slot", None, None).await;
+            assert!(
+                matches!(ws.recv_server_frame().await.frame, ServerFrame::JobOffer(JobOffer::Full(ref f)) if f.job_id == id)
+            );
+        }
+        let foreign_keys = ownrmm_db::credentials::SealingKeys::parse(&format!("9:{}", "99".repeat(32)))
+            .expect("foreign sealing keys");
+        let mut tx = scope.begin(&world.state().0.db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(ownrmm_db::Hold::Shared).await.expect("tenant"), Some(false));
+        let now_unreadable = world.now_ms();
+        for n in 1..=64u32 {
+            let mut b = [0u8; 16];
+            b[0] = 0xCC;
+            b[12..16].copy_from_slice(&n.to_be_bytes());
+            let jid = Id::from_bytes(b);
+            let sealed = ownrmm_db::seal_job_secret_env(
+                &foreign_keys,
+                &jid,
+                [0x77; 24],
+                &std::collections::BTreeMap::from([("SECRET_K".to_owned(), "v".to_owned())]),
+            )
+            .expect("seal");
+            tx.enqueue_job(&ownrmm_db::NewJob {
+                id: jid,
+                device: dev.clone(),
+                tenant_script_version: None,
+                global_script_version: None,
+                author: author.clone(),
+                interpreter: ownrmm_proto::job::Interpreter::Powershell,
+                body: "Write-Output bad".to_owned(),
+                args: Vec::new(),
+                env: std::collections::BTreeMap::new(),
+                stdin: None,
+                secret_env: vec!["SECRET_K".to_owned()],
+                secret_env_sealed: Some(sealed),
+                timeout_s: 60,
+                output_cap_bytes: 4096,
+                created_ms: now_unreadable + u64::from(n),
+                expires_ms: now_unreadable + 3_600_000,
+                request_id: None,
+                request_fingerprint: None,
+            })
+            .await
+            .expect("enqueue unreadable");
+        }
+        let readable_after_64 = Id::from_bytes([0xCD; 16]);
+        tx.enqueue_job(&make_simple(readable_after_64.clone(), now_unreadable + 500)).await.expect("enqueue #65");
+        tx.commit().await.expect("commit 64 unreadable + #65");
+
+        let _ = world.state().0.channels.wake_device(&dev);
+        let delivered = tokio::time::timeout(Duration::from_secs(10), ws.recv_server_frame())
+            .await
+            .expect("F385: readable job #65 behind 64 unreadable jobs must arrive without starvation")
+            .frame;
+        assert!(
+            matches!(&delivered, ServerFrame::JobOffer(JobOffer::Full(o)) if o.job_id == readable_after_64),
+            "expected readable job #65, got {delivered:?}"
+        );
+
+        drop(ws);
+        owned.stop().await;
+    });
+}

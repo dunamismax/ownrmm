@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id, state, updates::text AS updates_json, away_sessions, interpreter, body, body_sha256,\n                      args::text AS \"args_json!\",\n                      env::text AS \"env_json!\",\n                      stdin, secret_env, secret_env_sealed, secret_key_version, statement, statement_salt_sealed,\n                      NOT EXISTS (\n                          SELECT 1 FROM app.tenant_settings AS s\n                          WHERE s.tenant_id = $1 AND NOT s.signed_script_mode\n                      ) AS \"signed_only!\",\n                      timeout_s, output_cap_bytes,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\",\n                      cancelled_at IS NOT NULL AS \"cancelled!\",\n                      cancel_resolved_at IS NOT NULL AS \"cancel_resolved!\",\n                      restore_reconcile_needed,\n                      output_kept_bytes\n               FROM app.jobs\n               WHERE tenant_id = $1 AND device_id = $2\n                 AND (\n                     state IN ('sent', 'acknowledged', 'granted', 'running')\n                     OR (cancelled_at IS NOT NULL AND cancel_resolved_at IS NULL)\n                     OR restore_reconcile_needed\n                 )\n               ORDER BY created_at, id",
+  "query": "SELECT id, updates::text AS updates_json, away_sessions, interpreter, body, body_sha256,\n                      args::text AS \"args_json!\",\n                      env::text AS \"env_json!\",\n                      stdin, secret_env, secret_env_sealed, secret_key_version, statement, statement_salt_sealed,\n                      timeout_s, output_cap_bytes,\n                      (extract(epoch FROM created_at) * 1000)::bigint AS \"created_ms!\",\n                      (extract(epoch FROM expires_at) * 1000)::bigint AS \"expires_ms!\"\n               FROM app.jobs\n               WHERE tenant_id = $1\n                 AND device_id = $2\n                 AND state = 'sent'\n                 AND cancelled_at IS NULL\n                 AND expires_at > 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'\n                 AND CASE kind\n                         WHEN 'script' THEN statement IS NOT NULL OR EXISTS (\n                             SELECT 1 FROM app.tenant_settings AS s\n                             WHERE s.tenant_id = $1 AND NOT s.signed_script_mode\n                         )\n                         WHEN 'install_updates' THEN $4::boolean\n                         WHEN 'restart' THEN $5::boolean\n                         ELSE false\n                     END\n               ORDER BY created_at ASC, id ASC\n               LIMIT $6",
   "describe": {
     "columns": [
       {
@@ -16,23 +16,12 @@
       },
       {
         "ordinal": 1,
-        "name": "state",
-        "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "jobs",
-            "name": "state"
-          }
-        }
-      },
-      {
-        "ordinal": 2,
         "name": "updates_json",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 3,
+        "ordinal": 2,
         "name": "away_sessions",
         "type_info": "Text",
         "origin": {
@@ -43,7 +32,7 @@
         }
       },
       {
-        "ordinal": 4,
+        "ordinal": 3,
         "name": "interpreter",
         "type_info": "Text",
         "origin": {
@@ -54,7 +43,7 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 4,
         "name": "body",
         "type_info": "Text",
         "origin": {
@@ -65,7 +54,7 @@
         }
       },
       {
-        "ordinal": 6,
+        "ordinal": 5,
         "name": "body_sha256",
         "type_info": "Bytea",
         "origin": {
@@ -76,19 +65,19 @@
         }
       },
       {
-        "ordinal": 7,
+        "ordinal": 6,
         "name": "args_json!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 8,
+        "ordinal": 7,
         "name": "env_json!",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 9,
+        "ordinal": 8,
         "name": "stdin",
         "type_info": "Bytea",
         "origin": {
@@ -99,7 +88,7 @@
         }
       },
       {
-        "ordinal": 10,
+        "ordinal": 9,
         "name": "secret_env",
         "type_info": "TextArray",
         "origin": {
@@ -110,7 +99,7 @@
         }
       },
       {
-        "ordinal": 11,
+        "ordinal": 10,
         "name": "secret_env_sealed",
         "type_info": "Bytea",
         "origin": {
@@ -121,7 +110,7 @@
         }
       },
       {
-        "ordinal": 12,
+        "ordinal": 11,
         "name": "secret_key_version",
         "type_info": "Int4",
         "origin": {
@@ -132,7 +121,7 @@
         }
       },
       {
-        "ordinal": 13,
+        "ordinal": 12,
         "name": "statement",
         "type_info": "Text",
         "origin": {
@@ -143,7 +132,7 @@
         }
       },
       {
-        "ordinal": 14,
+        "ordinal": 13,
         "name": "statement_salt_sealed",
         "type_info": "Bytea",
         "origin": {
@@ -154,13 +143,7 @@
         }
       },
       {
-        "ordinal": 15,
-        "name": "signed_only!",
-        "type_info": "Bool",
-        "origin": "Expression"
-      },
-      {
-        "ordinal": 16,
+        "ordinal": 14,
         "name": "timeout_s",
         "type_info": "Int4",
         "origin": {
@@ -171,7 +154,7 @@
         }
       },
       {
-        "ordinal": 17,
+        "ordinal": 15,
         "name": "output_cap_bytes",
         "type_info": "Int4",
         "origin": {
@@ -182,61 +165,30 @@
         }
       },
       {
-        "ordinal": 18,
+        "ordinal": 16,
         "name": "created_ms!",
         "type_info": "Int8",
         "origin": "Expression"
       },
       {
-        "ordinal": 19,
+        "ordinal": 17,
         "name": "expires_ms!",
         "type_info": "Int8",
         "origin": "Expression"
-      },
-      {
-        "ordinal": 20,
-        "name": "cancelled!",
-        "type_info": "Bool",
-        "origin": "Expression"
-      },
-      {
-        "ordinal": 21,
-        "name": "cancel_resolved!",
-        "type_info": "Bool",
-        "origin": "Expression"
-      },
-      {
-        "ordinal": 22,
-        "name": "restore_reconcile_needed",
-        "type_info": "Bool",
-        "origin": {
-          "Table": {
-            "table": "jobs",
-            "name": "restore_reconcile_needed"
-          }
-        }
-      },
-      {
-        "ordinal": 23,
-        "name": "output_kept_bytes",
-        "type_info": "Int8",
-        "origin": {
-          "Table": {
-            "table": "jobs",
-            "name": "output_kept_bytes"
-          }
-        }
       }
     ],
     "parameters": {
       "Left": [
         "Uuid",
-        "Uuid"
+        "Uuid",
+        "Int8",
+        "Bool",
+        "Bool",
+        "Int8"
       ]
     },
     "nullable": [
       false,
-      false,
       null,
       true,
       true,
@@ -250,16 +202,11 @@
       true,
       true,
       true,
-      null,
       true,
       false,
       null,
-      null,
-      null,
-      null,
-      false,
-      false
+      null
     ]
   },
-  "hash": "5a9fb5c237f6979b44e715a66e8a6acac240106948e16f0e7c0f7bc46d06035f"
+  "hash": "88f09211d6d56fc6774ff8261add93eee4462449180d25931d2d908e57851717"
 }

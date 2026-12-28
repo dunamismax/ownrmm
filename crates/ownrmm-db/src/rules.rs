@@ -1521,7 +1521,7 @@ impl TenantTx {
         let rule = convert::uuid(rule)?;
         let (mut found, mut after) = (Vec::new(), None);
         while found.len() <= most {
-            let batch = self.rule_devices(rule, after, None, &[]).await?;
+            let batch = self.rule_devices(rule, after, None, &[], i64::from(RULE_BATCH_DEVICES)).await?;
             let Some(last) = batch.last() else { break };
             after = Some(*last);
             found.extend(batch.into_iter().map(convert::id));
@@ -2154,7 +2154,7 @@ impl TenantTx {
         if self.held.require_exclusive(Place::RuleOccurrence, ALL).is_err() {
             self.held.take_batch(Place::RuleOccurrence, Hold::Exclusive)?;
         }
-        let covered = !self.rule_devices(rule_uuid, None, Some(device), &[]).await?.is_empty();
+        let covered = !self.rule_devices(rule_uuid, None, Some(device), &[], 1).await?.is_empty();
         let found = sqlx::query!(
             "SELECT r.revision, r.late_limit_s
              FROM app.rules AS r
@@ -2206,7 +2206,7 @@ impl TenantTx {
         Ok(if recorded == 1 { RuleEventOutcome::Recorded } else { RuleEventOutcome::AlreadyRecorded })
     }
 
-    /// The next devices a rule's target covers, in ascending order and at most [`RULE_BATCH_DEVICES`]: above
+    /// The next devices a rule's target covers, in ascending order and at most `limit`: above
     /// `after`, only `one` when that is given, and only those of `among` when that is not empty. It locks
     /// nothing. Revoked and uninstalled devices are left out (`MT-139`).
     async fn rule_devices(
@@ -2215,6 +2215,7 @@ impl TenantTx {
         after: Option<Uuid>,
         one: Option<Uuid>,
         among: &[Uuid],
+        limit: i64,
     ) -> Result<Vec<Uuid>, Error> {
         let devices = sqlx::query_scalar!(
             "SELECT d.id
@@ -2243,7 +2244,7 @@ impl TenantTx {
             after,
             one,
             among,
-            i64::from(RULE_BATCH_DEVICES),
+            limit,
         )
         .fetch_all(&mut *self.tx)
         .await?;
@@ -2282,8 +2283,16 @@ impl TenantTx {
         let signed_scripts = self.signed_script_mode().await?;
         let role = if author.is_super_admin { None } else { self.lock_role(&author.id).await? };
 
-        // Place 11: the batch.
-        let picked = self.rule_devices(seen.rule, seen.after, seen.device, &[]).await?;
+        // Place 11: the batch (`MT-148.7`, `MT-153.3`): ask for `batch + 1` when sweeping so an exact
+        // multiple of `RULE_BATCH_DEVICES` knows immediately that no higher-ID matching device remains, and
+        // truncate to `batch` BEFORE locking so at most `RULE_BATCH_DEVICES` devices are locked per batch.
+        let batch = usize::try_from(RULE_BATCH_DEVICES).unwrap_or(usize::MAX);
+        let pick_limit = if seen.device.is_some() { 1 } else { i64::from(RULE_BATCH_DEVICES) + 1 };
+        let mut picked = self.rule_devices(seen.rule, seen.after, seen.device, &[], pick_limit).await?;
+        let has_more = seen.device.is_none() && picked.len() > batch;
+        if has_more {
+            picked.truncate(batch);
+        }
         let locked = if picked.is_empty() {
             Vec::new()
         } else {
@@ -2293,7 +2302,11 @@ impl TenantTx {
         let covered: BTreeSet<Id> = if picked.is_empty() {
             BTreeSet::new()
         } else {
-            self.rule_devices(seen.rule, None, None, &picked).await?.into_iter().map(convert::id).collect()
+            self.rule_devices(seen.rule, None, None, &picked, i64::from(RULE_BATCH_DEVICES))
+                .await?
+                .into_iter()
+                .map(convert::id)
+                .collect()
         };
 
         // Place 13: the version, then the rule, whose row serializes everything about its occurrences.
@@ -2338,7 +2351,6 @@ impl TenantTx {
             return Err(stored("a rule changed without its revision"));
         }
 
-        let batch = usize::try_from(RULE_BATCH_DEVICES).unwrap_or(usize::MAX);
         let (for_every_device, for_devices) = if rule.signature.is_some() {
             self.statements_for(seen.rule, &picked).await?
         } else {
@@ -2380,7 +2392,7 @@ impl TenantTx {
             // The one device of an enrollment or an alert is considered also when it has left the target.
             considered: if seen.device.is_some() { 1 } else { picked.len() },
             last: picked.last().copied(),
-            ends: seen.device.is_some() || picked.len() < batch,
+            ends: seen.device.is_some() || !has_more,
         };
         if run.must_stop().is_none() && now >= current.deadline {
             let ended = self.close_occurrence(occurrence, "missed", now).await?;

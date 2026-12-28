@@ -19,14 +19,15 @@ use axum::http::{Method, StatusCode};
 use axum::response::Response;
 use ownrmm_db::TakenRequests;
 use ownrmm_db::{
-    ClaimedOffer, CommitBackupReportInput, CommitBackupReportOutcome, CommitInventoryInput, CommitInventoryOutcome,
-    CommitPatchReportInput, CommitPatchReportOutcome, CommitPolicyReportInput, CommitPolicyReportOutcome,
-    CommitTrustReportOutcome, CommitUpdateStatusOutcome, ConfirmUninstallInput, ConfirmUninstallOutcome,
-    DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState, DuplicateIdentityEvent, DuplicateTrigger,
-    HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice, HandshakeFailureReason, Hold, JobAckOutcome,
-    JobOutputOutcome, JobResultOutcome, JobStatusOutcome, JournalIdOutcome, RecordHelloPolicyOutcome,
-    RecordPolicyAckOutcome, RecordRemoteAccessObservationInput, RecordRemoteAccessObservationOutcome, SectionCheck,
-    StartGrantOutcome, TenantScope, UpdateNews, WithdrawalAnswer,
+    CLAIM_UNREADABLE_MAX_PASSES, ClaimedOffer, CommitBackupReportInput, CommitBackupReportOutcome,
+    CommitInventoryInput, CommitInventoryOutcome, CommitPatchReportInput, CommitPatchReportOutcome,
+    CommitPolicyReportInput, CommitPolicyReportOutcome, CommitTrustReportOutcome, CommitUpdateStatusOutcome,
+    ConfirmUninstallInput, ConfirmUninstallOutcome, DEVICE_MAX_ACTIVE_JOBS, DevicePolicyDeliveryState,
+    DuplicateIdentityEvent, DuplicateTrigger, ErrorKind, HANDSHAKE_FAILURE_AUDIT_COOLDOWN_MS, HandshakeDevice,
+    HandshakeFailureReason, Hold, JobAckOutcome, JobOutputOutcome, JobResultOutcome, JobStatusOutcome,
+    JournalIdOutcome, RECONNECT_PAGE, ReconnectCursor, ReconnectRemindersPage, ReconnectSentOffers,
+    RecordHelloPolicyOutcome, RecordPolicyAckOutcome, RecordRemoteAccessObservationInput,
+    RecordRemoteAccessObservationOutcome, SectionCheck, StartGrantOutcome, TenantScope, UpdateNews, WithdrawalAnswer,
 };
 use ownrmm_policy::DeviceProfile;
 use ownrmm_proto::api::{JobOutputPiece, TrustChangeState};
@@ -4577,8 +4578,39 @@ fn full_offer(claimed: ClaimedOffer, features: &BTreeSet<String>) -> ServerFrame
     })
 }
 
-/// Reads and writes reconnect work in `PR-156` item 4 order: owed cancels, then reminders, then full offers
-/// (only when `job.start-grant` is negotiated and the server is not quarantined, `PR-145`, `PR-149`).
+/// Reads one bounded, narrow page of reconnect cancels and reminders in its own short read transaction so
+/// no database connection is held across socket writes (`MT-23`, `MT-99.9`, `PR-136`, `Q-56`).
+async fn fetch_reconnect_page(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    now_ms: u64,
+    takes_full: TakenRequests,
+    after: Option<&ReconnectCursor>,
+) -> Result<ReconnectRemindersPage, ErrorKind> {
+    let mut tx = ctx.scope.begin_read(&state.db).await.map_err(|err| err.kind())?;
+    let page =
+        tx.device_reconnect_cancels_and_reminders_page(&ctx.device_id, now_ms, takes_full, after, RECONNECT_PAGE).await;
+    let _ = tx.rollback().await;
+    page.map_err(|err| err.kind())
+}
+
+/// Reads the bounded set of eligible `sent` full offers in its own short read transaction before socket writes.
+async fn fetch_reconnect_sent_offers(
+    state: &Arc<Shared>,
+    ctx: &AuthenticatedCtx,
+    now_ms: u64,
+    takes_full: TakenRequests,
+) -> Result<ReconnectSentOffers, ErrorKind> {
+    let mut tx = ctx.scope.begin_read(&state.db).await.map_err(|err| err.kind())?;
+    let offers = tx.device_reconnect_sent_offers(&ctx.device_id, now_ms, takes_full, &state.sealing_keys).await;
+    let _ = tx.rollback().await;
+    offers.map_err(|err| err.kind())
+}
+
+/// Reads and writes reconnect work in `PR-156` item 4 order: owed cancels across all pages first, then
+/// reminders across all pages (including kind-free reminders for `sent` install/restart jobs when the
+/// connection cannot receive them as full offers, `PR-230.4`, `PR-300.2`, `PR-149`), then bounded full offers
+/// strictly gated on `job.start-grant` and non-quarantine (`PR-145`, `PR-149`, `MT-23`, `Q-56`).
 async fn replay_after_hello(
     state: &Arc<Shared>,
     ctx: &AuthenticatedCtx,
@@ -4596,31 +4628,25 @@ async fn replay_after_hello(
         }
     }
 
-    let mut tx = match ctx.scope.begin_read(&state.db).await {
-        Ok(tx) => tx,
-        Err(err) => {
-            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
-            return JobStep::CloseGoingAway;
+    let takes_full = if can_full_offer {
+        TakenRequests {
+            installs: negotiated_features.contains(INSTALL_FEATURE),
+            restarts: negotiated_features.contains(RESTART_FEATURE),
         }
+    } else {
+        TakenRequests::default()
     };
-    let work = match tx.device_reconnect_work(&ctx.device_id, state.wall.now_ms(), &state.sealing_keys).await {
-        Ok(work) => {
-            let _ = tx.rollback().await;
-            work
-        }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+    let now_ms = state.wall.now_ms();
+    let page1 = match fetch_reconnect_page(state, ctx, now_ms, takes_full, None).await {
+        Ok(page) => page,
+        Err(kind) => {
+            state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{kind:?}")))]);
             return JobStep::CloseGoingAway;
         }
     };
 
-    if !work.unreadable_sent.is_empty() {
-        scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &work.unreadable_sent).await;
-    }
-
-    // 1. Owed `job.cancel` frames first (PR-82, PR-156 item 4).
-    for job_id in work.owed_cancels {
+    // 1. Owed `job.cancel` frames first across all pages (PR-82, PR-156 item 4).
+    for job_id in page1.owed_cancels {
         if ctx.signal.current().is_some() || pending.is_closing() {
             return JobStep::Continue;
         }
@@ -4638,9 +4664,42 @@ async fn replay_after_hello(
             return JobStep::Closed;
         }
     }
+    let mut cancel_cursor = page1.next_cursor.clone();
+    while let Some(cursor) = cancel_cursor {
+        if ctx.signal.current().is_some() || pending.is_closing() {
+            return JobStep::Continue;
+        }
+        let page = match fetch_reconnect_page(state, ctx, now_ms, takes_full, Some(&cursor)).await {
+            Ok(page) => page,
+            Err(kind) => {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{kind:?}")))]);
+                return JobStep::CloseGoingAway;
+            }
+        };
+        for job_id in page.owed_cancels {
+            if ctx.signal.current().is_some() || pending.is_closing() {
+                return JobStep::Continue;
+            }
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                None,
+                ServerFrame::JobCancel(JobRef { job_id }),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return JobStep::Closed;
+            }
+        }
+        cancel_cursor = page.next_cursor;
+    }
 
-    // 2. Reminders second, including one for every unresolved cancel and restore-lost job (PR-136, PR-148).
-    for reminder in work.reminders {
+    // 2. Reminders second across all pages, including unresolved cancels, restore-lost jobs, unsigned scripts
+    //    in signed-only mode, and downgraded `sent` install/restart jobs (PR-136, PR-148, PR-230.4, PR-300.2).
+    for reminder in page1.reminders {
         if ctx.signal.current().is_some() || pending.is_closing() {
             return JobStep::Continue;
         }
@@ -4658,18 +4717,64 @@ async fn replay_after_hello(
             return JobStep::Closed;
         }
     }
+    let mut reminder_cursor = page1.next_cursor;
+    while let Some(cursor) = reminder_cursor {
+        if ctx.signal.current().is_some() || pending.is_closing() {
+            return JobStep::Continue;
+        }
+        let page = match fetch_reconnect_page(state, ctx, now_ms, takes_full, Some(&cursor)).await {
+            Ok(page) => page,
+            Err(kind) => {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{kind:?}")))]);
+                return JobStep::CloseGoingAway;
+            }
+        };
+        for reminder in page.reminders {
+            if ctx.signal.current().is_some() || pending.is_closing() {
+                return JobStep::Continue;
+            }
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                None,
+                ServerFrame::JobOffer(JobOffer::Reminder(reminder)),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                return JobStep::Closed;
+            }
+        }
+        reminder_cursor = page.next_cursor;
+    }
 
     // 3. Unexpired, uncancelled `sent` full offers third, strictly gated on `job.start-grant` (PR-75, PR-149).
     if can_full_offer {
-        let scripts = work.sent_offers.into_iter().map(|claimed| {
+        if ctx.signal.current().is_some() || pending.is_closing() {
+            state.channels.request_sent_replay(&ctx.device_id);
+            return JobStep::Continue;
+        }
+        let offers = match fetch_reconnect_sent_offers(state, ctx, state.wall.now_ms(), takes_full).await {
+            Ok(offers) => offers,
+            Err(kind) => {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{kind:?}")))]);
+                return JobStep::CloseGoingAway;
+            }
+        };
+        if !offers.unreadable_sent.is_empty() {
+            scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &offers.unreadable_sent).await;
+        }
+        let scripts = offers.sent_offers.into_iter().map(|claimed| {
             let job_id = claimed.job_id.clone();
             (job_id, full_offer(claimed, negotiated_features))
         });
-        let installs = work.sent_installs.into_iter().map(|offer| {
+        let installs = offers.sent_installs.into_iter().map(|offer| {
             let job_id = offer.job_id.clone();
             (job_id, install_frame(offer, negotiated_features))
         });
-        let restarts = work.sent_restarts.into_iter().map(|offer| {
+        let restarts = offers.sent_restarts.into_iter().map(|offer| {
             let job_id = offer.job_id.clone();
             (job_id, restart_frame(offer, negotiated_features))
         });
@@ -4693,8 +4798,8 @@ async fn replay_after_hello(
     JobStep::Continue
 }
 
-/// Replays still-unacknowledged `sent` offers when a displaced predecessor connection committed
-/// `claim_queued_jobs` after this connection's initial `replay_after_hello` snapshot.
+/// Replays still-unacknowledged `sent` offers (and any owed reminders) when a displaced predecessor connection
+/// committed `claim_queued_jobs` after this connection's initial `replay_after_hello` snapshot.
 async fn replay_sent_offers_only(
     state: &Arc<Shared>,
     ctx: &AuthenticatedCtx,
@@ -4703,35 +4808,70 @@ async fn replay_sent_offers_only(
     send_seq: &mut u64,
     features: &BTreeSet<String>,
 ) -> JobStep {
-    let mut tx = match ctx.scope.begin_read(&state.db).await {
-        Ok(tx) => tx,
-        Err(err) => {
-            state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+    let takes_full =
+        TakenRequests { installs: features.contains(INSTALL_FEATURE), restarts: features.contains(RESTART_FEATURE) };
+    let now_ms = state.wall.now_ms();
+
+    // MT-166 item 5 & PR-230.4 / PR-300.2: reminders first, paged with no DB connection held across writes.
+    let mut cursor = None;
+    loop {
+        if ctx.signal.current().is_some() || pending.is_closing() {
             state.channels.request_sent_replay(&ctx.device_id);
             return JobStep::Continue;
         }
-    };
-    let work = match tx.device_reconnect_work(&ctx.device_id, state.wall.now_ms(), &state.sealing_keys).await {
-        Ok(work) => {
-            let _ = tx.rollback().await;
-            work
+        let page = match fetch_reconnect_page(state, ctx, now_ms, takes_full, cursor.as_ref()).await {
+            Ok(page) => page,
+            Err(kind) => {
+                state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{kind:?}")))]);
+                state.channels.request_sent_replay(&ctx.device_id);
+                return JobStep::Continue;
+            }
+        };
+        for reminder in page.reminders {
+            if ctx.signal.current().is_some() || pending.is_closing() {
+                state.channels.request_sent_replay(&ctx.device_id);
+                return JobStep::Continue;
+            }
+            if send_server_frame(
+                ws,
+                &ctx.effective_limits,
+                send_seq,
+                None,
+                ServerFrame::JobOffer(JobOffer::Reminder(reminder)),
+                state.bounds.channel_write_timeout,
+            )
+            .await
+            .is_err()
+            {
+                state.channels.request_sent_replay(&ctx.device_id);
+                return JobStep::Closed;
+            }
         }
-        Err(err) => {
-            let _ = tx.rollback().await;
-            state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
-            state.channels.request_sent_replay(&ctx.device_id);
-            return JobStep::Continue;
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
         }
-    };
-    if !work.unreadable_sent.is_empty() {
-        scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &work.unreadable_sent).await;
     }
-    // MT-166, item 5: the reminders too, or a job that is not offered any more would keep its place on the device.
-    let reminders = work.reminders.into_iter().map(|one| ServerFrame::JobOffer(JobOffer::Reminder(one)));
-    let offers = work.sent_offers.into_iter().map(|claimed| full_offer(claimed, features));
-    let installs = work.sent_installs.into_iter().map(|offer| install_frame(offer, features));
-    let restarts = work.sent_restarts.into_iter().map(|offer| restart_frame(offer, features));
-    for frame in reminders.chain(offers).chain(installs).chain(restarts) {
+
+    if ctx.signal.current().is_some() || pending.is_closing() {
+        state.channels.request_sent_replay(&ctx.device_id);
+        return JobStep::Continue;
+    }
+    let offers = match fetch_reconnect_sent_offers(state, ctx, state.wall.now_ms(), takes_full).await {
+        Ok(offers) => offers,
+        Err(kind) => {
+            state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{kind:?}")))]);
+            state.channels.request_sent_replay(&ctx.device_id);
+            return JobStep::Continue;
+        }
+    };
+    if !offers.unreadable_sent.is_empty() {
+        scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &offers.unreadable_sent).await;
+    }
+    let scripts = offers.sent_offers.into_iter().map(|claimed| full_offer(claimed, features));
+    let installs = offers.sent_installs.into_iter().map(|offer| install_frame(offer, features));
+    let restarts = offers.sent_restarts.into_iter().map(|offer| restart_frame(offer, features));
+    for frame in scripts.chain(installs).chain(restarts) {
         if ctx.signal.current().is_some() || pending.is_closing() {
             state.channels.request_sent_replay(&ctx.device_id);
             return JobStep::Continue;
@@ -4837,23 +4977,23 @@ async fn dispatch_device_jobs(
         }
     };
 
-    if claimed.claimed.is_empty() && claimed.installs.is_empty() && claimed.restarts.is_empty() {
+    let has_offers = !claimed.claimed.is_empty() || !claimed.installs.is_empty() || !claimed.restarts.is_empty();
+    let hit_unreadable_pass_cap = claimed.unreadable.len() >= CLAIM_UNREADABLE_MAX_PASSES;
+    if !has_offers && claimed.unreadable.is_empty() {
         let _ = tx.rollback().await;
         drop(permit);
-        if !claimed.unreadable.is_empty() {
-            scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &claimed.unreadable).await;
-        }
         return JobStep::Continue;
     }
 
-    // Avoid committing `sent` on an already-displaced, revoked, or shutting-down connection.
+    // Avoid committing `sent` (or retry backoff) on an already-displaced, revoked, or shutting-down connection.
     if ctx.signal.current().is_some() || pending.is_closing() {
         let _ = tx.rollback().await;
         drop(permit);
         return JobStep::Continue;
     }
 
-    // PR-155: commit `sent` state BEFORE writing any full offer to the wire.
+    // PR-155 / PR-145 / PR-148: commit `sent` state (and any `secret_retry_after` backoff on unreadable rows)
+    // BEFORE writing any full offer to the wire so readable jobs behind 64+ unreadable rows are never starved.
     if let Err(err) = tx.commit().await {
         drop(permit);
         state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
@@ -4863,6 +5003,12 @@ async fn dispatch_device_jobs(
 
     if !claimed.unreadable.is_empty() {
         scheduler::record_unreadable_alerts(state, &ctx.scope, &ctx.device_id, &claimed.unreadable).await;
+    }
+    if hit_unreadable_pass_cap {
+        let _ = state.channels.wake_device(&ctx.device_id);
+    }
+    if !has_offers {
+        return JobStep::Continue;
     }
 
     let scripts = claimed.claimed.into_iter().map(|item| (item.job_id.clone(), full_offer(item, features)));

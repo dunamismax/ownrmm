@@ -342,6 +342,11 @@ impl Db {
                     WHERE attrelid = to_regclass('app.device_policy_reports') AND NOT attisdropped
                       AND attname = 'collected_offline' AND attnotnull AND atttypid = 'boolean'::regtype
                 )
+                AND (SELECT count(*) FROM pg_catalog.pg_attribute
+                     WHERE attrelid = to_regclass('app.jobs') AND NOT attisdropped
+                       AND attname IN ('agent_finalized_at', 'secret_retry_after')
+                       AND NOT attnotnull
+                       AND atttypid = 'timestamptz'::regtype) = 2
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

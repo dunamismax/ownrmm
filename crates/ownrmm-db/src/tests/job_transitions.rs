@@ -2938,3 +2938,570 @@ fn pr_81_pr_145_mt_23_wake_listener_reconcile_query_and_journal_full_alert() {
         database.destroy().await;
     });
 }
+
+#[test]
+fn pr_83_pr_148_pr_156_8_same_label_late_correction_and_single_marker() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        must(&mut admin, "DELETE FROM app.job_output; DELETE FROM app.jobs; DELETE FROM app.audit_events").await;
+        let db = database.connect(4).await;
+        let keys = keys_v1();
+        let device = id(&fixture_id(1, 6));
+        let scope = TenantScope::for_device(&db, &device).await.expect("lookup").expect("tenant 1");
+
+        let make_result = |job_id: Id, state: AgentJobState, finished_ms: u64| JobResult {
+            job_id,
+            state,
+            exit_code: None,
+            started_ms: None,
+            finished_ms,
+            output_bytes: 0,
+            output_kept_bytes: 0,
+            output_sha256: Sha256Hex::of(&[]),
+            check: None,
+            updates: None,
+            restart: None,
+        };
+
+        // Enqueue 5 jobs:
+        // 1: server-cancelled -> direct result(Cancelled) (must emit job.result_corrected with replaced_server_state)
+        // 2: server-expired   -> direct result(Expired)   (must emit job.result_corrected with replaced_server_state)
+        // 3: server-cancelled -> dup_ack(Cancelled) -> result(Cancelled) (1 correction on ack, 0 on result)
+        // 4: server-expired   -> dup_ack(Expired)   -> result(Expired)   (1 correction on ack, 0 on result)
+        // 5: non-server-ended sent -> dup_ack(Cancelled) -> result(Cancelled) (0 corrections on either step)
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        for n in 1..=5u32 {
+            tx.enqueue_job(&base_job(n, &device, T0 + u64::from(n))).await.expect("enqueue");
+        }
+        tx.commit().await.expect("commit");
+
+        // Claim 1..=4, then server-end 1 & 3 as cancelled and 2 & 4 as expired (freeing slots for job 5).
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        assert_eq!(tx.claim_queued_jobs(&device, 4, T0 + 100, &keys).await.expect("claim 1..4").claimed.len(), 4);
+        tx.commit().await.expect("commit");
+
+        for n in [1u32, 3] {
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            assert!(matches!(
+                tx.cancel_job(&new_id(n), &id(ADMIN), T0 + 110).await.expect("cancel"),
+                CancelJobOutcome::CancelledBeforeGrant { cancel_owed: true, .. }
+            ));
+            tx.commit().await.expect("commit");
+        }
+        for n in [2u32, 4] {
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let exp = T0 + u64::from(n) + 3_600_000;
+            assert_eq!(tx.reconcile_due_job(&new_id(n), exp).await.expect("expire"), JobSweepOutcome::Expired);
+            tx.commit().await.expect("commit");
+        }
+
+        // Claim job 5 so it is in `sent` (not server-ended).
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        assert_eq!(tx.claim_queued_jobs(&device, 1, T0 + 120, &keys).await.expect("claim 5").claimed.len(), 1);
+        tx.commit().await.expect("commit");
+
+        // Case 1: server-cancelled -> direct result(Cancelled).
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        assert!(matches!(
+            tx.record_job_result(&device, &make_result(new_id(1), AgentJobState::Cancelled, T0 + 200), T0 + 200)
+                .await
+                .expect("result 1"),
+            JobResultOutcome::Recorded {
+                state: JobState::Cancelled,
+                replaced_server_state: Some(JobState::Cancelled),
+                ..
+            }
+        ));
+        tx.commit().await.expect("commit");
+        // Repeated result is ignored.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        assert_eq!(
+            tx.record_job_result(&device, &make_result(new_id(1), AgentJobState::Cancelled, T0 + 201), T0 + 201)
+                .await
+                .expect("dup result 1"),
+            JobResultOutcome::IgnoredAlreadyHasResult
+        );
+        tx.commit().await.expect("commit");
+
+        assert_eq!(
+            text(
+                &mut admin,
+                &format!(
+                    "SELECT action || ':' || coalesce(detail->>'replaced_server_state', '')
+                     FROM app.audit_events
+                     WHERE target_id = '{}' AND action LIKE 'job.result%'",
+                    new_id(1)
+                )
+            )
+            .await,
+            "job.result_corrected:cancelled"
+        );
+
+        // Case 2: server-expired -> direct result(Expired).
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        assert!(matches!(
+            tx.record_job_result(&device, &make_result(new_id(2), AgentJobState::Expired, T0 + 210), T0 + 210)
+                .await
+                .expect("result 2"),
+            JobResultOutcome::Recorded { state: JobState::Expired, replaced_server_state: Some(JobState::Expired), .. }
+        ));
+        tx.commit().await.expect("commit");
+        assert_eq!(
+            text(
+                &mut admin,
+                &format!(
+                    "SELECT action || ':' || coalesce(detail->>'replaced_server_state', '')
+                     FROM app.audit_events
+                     WHERE target_id = '{}' AND action LIKE 'job.result%'",
+                    new_id(2)
+                )
+            )
+            .await,
+            "job.result_corrected:expired"
+        );
+
+        // Case 3a & 3b: server-cancelled & server-expired -> dup_ack -> result (exactly 1 correction on ack, 0 on result).
+        for (n, agent_state, expected_state, label) in [
+            (3u32, AgentJobState::Cancelled, JobState::Cancelled, "cancelled"),
+            (4u32, AgentJobState::Expired, JobState::Expired, "expired"),
+        ] {
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            assert_eq!(
+                tx.record_job_ack(&device, &JobAck::Duplicate { job_id: new_id(n), state: agent_state }, T0 + 220)
+                    .await
+                    .expect("dup ack"),
+                JobAckOutcome::Finalized { state: expected_state, replaced_server_state: Some(expected_state) }
+            );
+            tx.commit().await.expect("commit");
+
+            // A second duplicate ack before result must NOT emit a second correction.
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            assert_eq!(
+                tx.record_job_ack(&device, &JobAck::Duplicate { job_id: new_id(n), state: agent_state }, T0 + 221)
+                    .await
+                    .expect("second dup ack"),
+                JobAckOutcome::Finalized { state: expected_state, replaced_server_state: None }
+            );
+            tx.commit().await.expect("commit");
+
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            assert!(matches!(
+                tx.record_job_result(&device, &make_result(new_id(n), agent_state, T0 + 222), T0 + 222)
+                    .await
+                    .expect("result after dup ack"),
+                JobResultOutcome::Recorded { state, replaced_server_state: None, .. } if state == expected_state
+            ));
+            tx.commit().await.expect("commit");
+
+            assert_eq!(
+                count(
+                    &mut admin,
+                    &format!(
+                        "SELECT count(*) FROM app.audit_events
+                         WHERE target_id = '{}' AND action = 'job.state_corrected'
+                           AND detail->>'previous_state' = '{label}' AND detail->>'agent_state' = '{label}'",
+                        new_id(n)
+                    )
+                )
+                .await,
+                1,
+                "job {n} must have exactly one job.state_corrected"
+            );
+            assert_eq!(
+                text(
+                    &mut admin,
+                    &format!(
+                        "SELECT action || ':' || coalesce(detail->>'replaced_server_state', 'none')
+                         FROM app.audit_events
+                         WHERE target_id = '{}' AND action LIKE 'job.result%'",
+                        new_id(n)
+                    )
+                )
+                .await,
+                "job.result:none",
+                "job {n} result after dup_ack must not emit a second correction"
+            );
+        }
+
+        // Case 4: non-server-ended `sent` -> dup_ack(Cancelled) -> result(Cancelled) (0 corrections on either step).
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        assert_eq!(
+            tx.record_job_ack(
+                &device,
+                &JobAck::Duplicate { job_id: new_id(5), state: AgentJobState::Cancelled },
+                T0 + 230
+            )
+            .await
+            .expect("dup ack 5"),
+            JobAckOutcome::Finalized { state: JobState::Cancelled, replaced_server_state: None }
+        );
+        tx.commit().await.expect("commit");
+
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        assert!(matches!(
+            tx.record_job_result(&device, &make_result(new_id(5), AgentJobState::Cancelled, T0 + 231), T0 + 231)
+                .await
+                .expect("result 5"),
+            JobResultOutcome::Recorded { state: JobState::Cancelled, replaced_server_state: None, .. }
+        ));
+        tx.commit().await.expect("commit");
+
+        assert_eq!(
+            count(
+                &mut admin,
+                &format!(
+                    "SELECT count(*) FROM app.audit_events
+                     WHERE target_id = '{}' AND action IN ('job.state_corrected', 'job.result_corrected')",
+                    new_id(5)
+                )
+            )
+            .await,
+            0,
+            "non-server-ended job must emit zero correction markers"
+        );
+
+        let reports = maintenance::verify_audit_chains_with(database.migration_options()).await.expect("verify");
+        assert!(reports.iter().all(|r| r.problem.is_none()), "{reports:?}");
+
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn pr_145_pr_148_pr_157_unreadable_secrets_do_not_starve_readable_jobs_behind_64_or_256() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        must(&mut admin, "DELETE FROM app.job_output; DELETE FROM app.jobs; DELETE FROM app.audit_events").await;
+        let db = database.connect(4).await;
+        let keys1 = keys_v1();
+        let keys2 = keys_v2_only();
+        let device = id(&fixture_id(1, 6));
+        let scope = TenantScope::for_device(&db, &device).await.expect("lookup").expect("tenant 1");
+
+        // Helper to clear all jobs on `device`.
+        let clear_jobs = async |admin: &mut sqlx::PgConnection| {
+            must(admin, "DELETE FROM app.job_output; DELETE FROM app.jobs").await;
+        };
+
+        // Case 1 (boundary): 3 occupied slots + 63 unreadable + 1 readable #64 -> claimed in a single call.
+        {
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            for n in 1..=3u32 {
+                tx.enqueue_job(&base_job(n, &device, T0 + u64::from(n))).await.expect("enqueue active");
+            }
+            assert_eq!(tx.claim_queued_jobs(&device, 3, T0 + 50, &keys2).await.expect("claim 3").claimed.len(), 3);
+            for n in 10..73u32 {
+                tx.enqueue_job(&secret_job(n, &device, T0 + 100 + u64::from(n), &keys1, "v1-secret"))
+                    .await
+                    .expect("enqueue unreadable");
+            }
+            tx.enqueue_job(&base_job(99, &device, T0 + 500)).await.expect("enqueue readable #64");
+            tx.commit().await.expect("commit");
+
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let claim = tx.claim_queued_jobs(&device, 4, T0 + 1_000, &keys2).await.expect("claim boundary");
+            assert_eq!(claim.unreadable.len(), 63);
+            assert_eq!(claim.claimed.iter().map(|c| c.job_id.clone()).collect::<Vec<_>>(), [new_id(99)]);
+            tx.commit().await.expect("commit");
+        }
+
+        // Case 2: 3 occupied slots + 64 unreadable + 1 readable #65 -> claimed within 2 bounded calls;
+        // unreadable jobs stay queued (0 slots), reconcile skips backed-off unreadable-only devices,
+        // PR-84 expiry still claims them, and after +5 min retry they open when keys1 returns!
+        clear_jobs(&mut admin).await;
+        {
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            for n in 1..=3u32 {
+                tx.enqueue_job(&base_job(n, &device, T0 + u64::from(n))).await.expect("enqueue active");
+            }
+            assert_eq!(tx.claim_queued_jobs(&device, 3, T0 + 50, &keys2).await.expect("claim 3").claimed.len(), 3);
+            for n in 100..164u32 {
+                tx.enqueue_job(&secret_job(n, &device, T0 + 100 + u64::from(n), &keys1, "v1-secret"))
+                    .await
+                    .expect("enqueue 64 unreadable");
+            }
+            tx.enqueue_job(&base_job(165, &device, T0 + 500)).await.expect("enqueue readable #65");
+            tx.commit().await.expect("commit");
+
+            // Call 1: marks the first 64 unreadable rows backed off for 5 minutes.
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let c1 = tx.claim_queued_jobs(&device, 4, T0 + 1_000, &keys2).await.expect("claim call 1");
+            assert_eq!(c1.unreadable.len(), 64);
+            assert!(c1.claimed.is_empty());
+            tx.commit().await.expect("commit call 1");
+
+            // Reconcile STILL sees the device as eligible because readable #65 has no backoff.
+            let mut rtx = scope.begin_read(&db).await.expect("rtx");
+            assert_eq!(
+                rtx.devices_with_eligible_queued_jobs(std::slice::from_ref(&device), T0 + 1_001).await.expect("due"),
+                vec![device.clone()]
+            );
+            drop(rtx);
+
+            // Call 2: immediately claims readable #65 without re-scanning the 64 backed-off rows!
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let c2 = tx.claim_queued_jobs(&device, 4, T0 + 1_001, &keys2).await.expect("claim call 2");
+            assert!(c2.unreadable.is_empty(), "backed-off unreadable jobs must be skipped: {:?}", c2.unreadable);
+            assert_eq!(c2.claimed.iter().map(|c| c.job_id.clone()).collect::<Vec<_>>(), [new_id(165)]);
+            tx.commit().await.expect("commit call 2");
+
+            // Free 1 slot (cancel #165): device now has ONLY the 64 backed-off unreadable queued jobs.
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let _ = tx.cancel_job(&new_id(165), &id(ADMIN), T0 + 1_002).await.expect("cancel 165");
+            tx.commit().await.expect("commit");
+
+            // Before +5 min (300_000 ms): reconcile does NOT wake the device.
+            let mut rtx = scope.begin_read(&db).await.expect("rtx");
+            assert!(
+                rtx.devices_with_eligible_queued_jobs(std::slice::from_ref(&device), T0 + 1_000 + 299_999)
+                    .await
+                    .expect("due before retry")
+                    .is_empty()
+            );
+            // At +5 min (300_000 ms): reconcile sees it again!
+            assert_eq!(
+                rtx.devices_with_eligible_queued_jobs(std::slice::from_ref(&device), T0 + 1_000 + 300_000)
+                    .await
+                    .expect("due at retry"),
+                vec![device.clone()]
+            );
+            drop(rtx);
+
+            // PR-84 expiry is untouched by secret_retry_after: push job 100 past expires_at on PG clock.
+            must(
+                &mut admin,
+                &format!(
+                    "UPDATE app.jobs SET created_at = now() - interval '2 hours', expires_at = now() - interval '1 hour'
+                     WHERE id = '{}'",
+                    new_id(100)
+                ),
+            )
+            .await;
+            let due_exp = cross_tenant::due_job_expiry(&db, 500).await.expect("due expiry");
+            assert_eq!(due_exp.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), [new_id(100)]);
+
+            // At +5 min with keys1 restored, unreadable job 101 is claimed and opened cleanly!
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let recovered = tx.claim_queued_jobs(&device, 1, T0 + 1_000 + 300_000, &keys1).await.expect("recover");
+            assert!(recovered.unreadable.is_empty());
+            assert_eq!(recovered.claimed.iter().map(|c| c.job_id.clone()).collect::<Vec<_>>(), [new_id(101)]);
+            assert_eq!(recovered.claimed[0].offer.script.env.get("API_SECRET").map(String::as_str), Some("v1-secret"));
+            tx.commit().await.expect("commit recover");
+        }
+
+        // Case 3: 0 occupied slots + 256 unreadable + 1 readable #257 -> claimed within 2 bounded calls.
+        clear_jobs(&mut admin).await;
+        {
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            for n in 1_000..1_256u32 {
+                tx.enqueue_job(&secret_job(n, &device, T0 + 100 + u64::from(n), &keys1, "v1-secret"))
+                    .await
+                    .expect("enqueue 256 unreadable");
+            }
+            tx.enqueue_job(&base_job(1_257, &device, T0 + 5_000)).await.expect("enqueue readable #257");
+            tx.commit().await.expect("commit");
+
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let c1 = tx.claim_queued_jobs(&device, 4, T0 + 10_000, &keys2).await.expect("call 1 (256)");
+            assert_eq!(c1.unreadable.len(), 256);
+            assert!(c1.claimed.is_empty());
+            tx.commit().await.expect("commit call 1");
+
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let c2 = tx.claim_queued_jobs(&device, 4, T0 + 10_001, &keys2).await.expect("call 2 (256)");
+            assert!(c2.unreadable.is_empty());
+            assert_eq!(c2.claimed.iter().map(|c| c.job_id.clone()).collect::<Vec<_>>(), [new_id(1_257)]);
+            tx.commit().await.expect("commit call 2");
+        }
+
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
+#[test]
+fn mt_23_mt_99_9_pr_136_q_56_paged_reconnect_cancels_reminders_and_bounded_sent_offers() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        must(&mut admin, "DELETE FROM app.job_output; DELETE FROM app.jobs; DELETE FROM app.audit_events").await;
+        let db = database.connect(4).await;
+        let keys = keys_v1();
+        let device = id(&fixture_id(1, 6));
+        let scope = TenantScope::for_device(&db, &device).await.expect("lookup").expect("tenant 1");
+
+        // Insert 250 quarantined `queued` jobs with large (~16 KiB) bodies so they span > 1 page.
+        let large_body = "x".repeat(16 * 1024);
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        for n in 1..=250u32 {
+            let mut job = base_job(n, &device, T0 + u64::from(n));
+            job.body.clone_from(&large_body);
+            tx.enqueue_job(&job).await.expect("enqueue quarantined");
+        }
+        tx.commit().await.expect("commit 250");
+
+        // Quarantine all 250 jobs as restored (`state = 'lost'`, `restore_reconcile_needed = true`).
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Exclusive).await.expect("tenant"), Some(false));
+        assert_eq!(tx.quarantine_restored_jobs(T0 + 500).await.expect("quarantine"), 250);
+        tx.commit().await.expect("commit quarantine");
+
+        // Add 2 unresolved cancels (one at T0+0 before page 1, one at T0+600 after page 2) and 2 active `sent`
+        // jobs (one script at T0+700, one install_updates at T0+701).
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        tx.enqueue_job(&base_job(501, &device, T0)).await.expect("enqueue early cancel");
+        tx.enqueue_job(&base_job(502, &device, T0 + 600)).await.expect("enqueue late cancel");
+        assert_eq!(tx.claim_queued_jobs(&device, 2, T0 + 610, &keys).await.expect("claim cancels").claimed.len(), 2);
+        tx.commit().await.expect("commit claim cancels");
+
+        for n in [501u32, 502] {
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            assert!(matches!(
+                tx.cancel_job(&new_id(n), &id(ADMIN), T0 + 620).await.expect("cancel"),
+                CancelJobOutcome::CancelledBeforeGrant { cancel_owed: true, .. }
+            ));
+            tx.commit().await.expect("commit cancel");
+        }
+
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        tx.enqueue_job(&base_job(601, &device, T0 + 700)).await.expect("enqueue active script");
+        tx.commit().await.expect("commit script");
+
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+        assert_eq!(tx.claim_queued_jobs(&device, 1, T0 + 710, &keys).await.expect("claim script").claimed.len(), 1);
+        tx.commit().await.expect("commit claim script");
+
+        // Add a `sent` install_updates job via enqueue_install_request (separate tx from claim_jobs_for).
+        {
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert!(tx.lock_actor(&id(ADMIN), &id(super::ADMIN_SESSION)).await.expect("author").is_some());
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            assert_eq!(tx.lock_devices_for_run(std::slice::from_ref(&device)).await.expect("device").len(), 1);
+            let install = crate::NewInstallJob {
+                id: new_id(602),
+                device: device.clone(),
+                author: id(ADMIN),
+                request_id: new_id(699),
+                request_fingerprint: [0x42; 32],
+                updates: vec![ownrmm_proto::patch::UpdateIdentity::new(new_id(700), 1).expect("update id")],
+                created_ms: T0 + 701,
+                expires_ms: T0 + 701 + 3_600_000,
+            };
+            assert!(matches!(
+                tx.enqueue_install_request(&install).await.expect("enqueue install"),
+                crate::EnqueueRequestOutcome::Created(_)
+            ));
+            tx.commit().await.expect("commit enqueue install");
+        }
+        {
+            let mut tx = scope.begin(&db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
+            let claimed = tx
+                .claim_jobs_for(&device, 4, T0 + 711, &keys, crate::TakenRequests { installs: true, restarts: false })
+                .await
+                .expect("claim install");
+            assert_eq!(claimed.installs.len(), 1);
+            tx.commit().await.expect("commit claim install");
+        }
+
+        // Page with `limit = 100` when `takes_full.installs == false`: 254 matching rows -> 3 bounded pages
+        // (100, 100, 54); zero omissions; exact `(created_at, id)` order; install 602 is downgraded to Reminder!
+        let mut all_cancels = Vec::new();
+        let mut all_reminders = Vec::new();
+        let mut page_count = 0usize;
+        let mut cursor = None;
+        loop {
+            let mut rtx = scope.begin_read(&db).await.expect("rtx");
+            let page = rtx
+                .device_reconnect_cancels_and_reminders_page(
+                    &device,
+                    T0 + 800,
+                    crate::TakenRequests { installs: false, restarts: false },
+                    cursor.as_ref(),
+                    100,
+                )
+                .await
+                .expect("page");
+            drop(rtx);
+            assert!(page.reminders.len() <= 100, "page size must stay bounded");
+            all_cancels.extend(page.owed_cancels);
+            all_reminders.extend(page.reminders.into_iter().map(|r| r.job_id));
+            page_count += 1;
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(page_count, 3, "254 matching rows at limit 100 must take exactly 3 pages");
+        assert_eq!(all_cancels, vec![new_id(501), new_id(502)]);
+        // 501 (early cancel) + 1..=250 (quarantined) + 502 (late cancel) + 602 (downgraded sent install) = 253 reminders
+        // (601 is an active sent script, so it is NOT in reminders).
+        let mut expected_reminders = vec![new_id(501)];
+        expected_reminders.extend((1..=250u32).map(new_id));
+        expected_reminders.push(new_id(502));
+        expected_reminders.push(new_id(602));
+        assert_eq!(all_reminders, expected_reminders);
+
+        // `device_reconnect_sent_offers` with `takes_full.installs == false`: returns ONLY script 601 (never restored
+        // jobs, never downgraded install 602).
+        let mut rtx = scope.begin_read(&db).await.expect("rtx");
+        let offers_no_install = rtx
+            .device_reconnect_sent_offers(&device, T0 + 800, crate::TakenRequests::default(), &keys)
+            .await
+            .expect("offers no install");
+        assert_eq!(
+            offers_no_install.sent_offers.iter().map(|o| o.job_id.clone()).collect::<Vec<_>>(),
+            vec![new_id(601)]
+        );
+        assert!(offers_no_install.sent_installs.is_empty());
+        assert!(offers_no_install.sent_restarts.is_empty());
+
+        // With `takes_full.installs == true`: returns BOTH script 601 and install 602, and install 602 is NOT in reminders.
+        let offers_with_install = rtx
+            .device_reconnect_sent_offers(
+                &device,
+                T0 + 800,
+                crate::TakenRequests { installs: true, restarts: false },
+                &keys,
+            )
+            .await
+            .expect("offers with install");
+        assert_eq!(offers_with_install.sent_offers.len(), 1);
+        assert_eq!(
+            offers_with_install.sent_installs.iter().map(|o| o.job_id.clone()).collect::<Vec<_>>(),
+            vec![new_id(602)]
+        );
+        drop(rtx);
+
+        db.close().await;
+        database.destroy().await;
+    });
+}

@@ -2151,3 +2151,87 @@ fn mt_131_daily_services_refreshes_the_incident_after_an_acknowledgement() {
         bench.end().await;
     });
 }
+
+#[test]
+fn mt_148_7_mt_153_3_exact_batch_multiples_close_immediately_without_becoming_missed_or_cancelled() {
+    run(async {
+        for total in [99u32, 100, 101, 200] {
+            let Some(mut bench) = Bench::new().await else { return };
+            // Fixture already includes 1 Windows device (`bench.device`), so add `total - 1` more.
+            bench.devices(total - 1).await;
+            let rule = bench.create(1, &nightly(), MONDAY).await;
+            let now = MONDAY + 2 * HOUR;
+            bench.record(&rule.id, 100, now).await;
+
+            let expected_batches: Vec<(usize, bool)> = match total {
+                99 => vec![(99, true)],
+                100 => vec![(100, true)],
+                101 => vec![(100, false), (1, true)],
+                200 => vec![(100, false), (100, true)],
+                _ => unreachable!(),
+            };
+
+            let mut first_job = 1_000u32;
+            for (batch_idx, &(expected_jobs, expected_closed)) in expected_batches.iter().enumerate() {
+                let mut tx = bench.tx().await;
+                let RuleRunStep::Ready(run) = tx.begin_rule_run(&new_id(100), now).await.expect("begin run") else {
+                    panic!("total={total} batch={batch_idx}: expected Ready");
+                };
+                assert!(
+                    run.devices() <= usize::try_from(crate::RULE_BATCH_DEVICES).expect("batch"),
+                    "total={total} batch={batch_idx}: never lock > 100 devices"
+                );
+                let outcome = tx.make_rule_jobs(&run, &job_ids(first_job, &run), now).await.expect("make jobs");
+                first_job += 500;
+                tx.commit().await.expect("commit batch");
+                assert!(
+                    matches!(outcome, RuleRunOutcome::Made { ref jobs, closed } if jobs.len() == expected_jobs && closed == expected_closed),
+                    "total={total} batch={batch_idx}: got {outcome:?}, expected ({expected_jobs}, closed={expected_closed})"
+                );
+            }
+
+            assert_eq!(bench.jobs_of(&rule.id).await, i64::from(total), "total={total}");
+            assert_eq!(bench.status(100).await, "dispatched", "total={total}");
+            assert_eq!(bench.counts(100).await, format!("{total}/{total}/0/0"), "total={total}");
+            assert_eq!(
+                count(
+                    &mut bench.admin,
+                    &format!(
+                        "SELECT count(*) FROM app.rule_occurrences WHERE id = '{}' AND closed_at IS NOT NULL",
+                        new_id(100)
+                    )
+                )
+                .await,
+                1,
+                "total={total}: closed_at must be set immediately"
+            );
+            assert_eq!(
+                count(
+                    &mut bench.admin,
+                    &format!(
+                        "SELECT count(*) FROM app.audit_events
+                         WHERE action = 'rule.occurrence' AND target_id = '{}'
+                           AND detail->>'status' = 'dispatched'
+                           AND detail->>'devices_considered' = '{total}' AND detail->>'jobs_made' = '{total}'",
+                        rule.id.as_str()
+                    )
+                )
+                .await,
+                1,
+                "total={total}: exactly one dispatched audit entry with exact counts"
+            );
+
+            // Advancing `now` to `deadline_at` and running a follow-up sweep must NOT flip it to `missed`.
+            let deadline_ms = now + 4 * HOUR;
+            assert_eq!(bench.dispatch(100, 90_000, deadline_ms).await, Dispatched::Nothing, "total={total}");
+            assert_eq!(bench.status(100).await, "dispatched", "total={total}: must not become missed");
+
+            // Disabling the rule right after must NOT flip the already-dispatched occurrence to `cancelled`.
+            let _ = bench.save(&rule, false, &id(ADMIN), now + MINUTE).await;
+            assert_eq!(bench.dispatch(100, 95_000, now + 2 * MINUTE).await, Dispatched::Nothing, "total={total}");
+            assert_eq!(bench.status(100).await, "dispatched", "total={total}: must not become cancelled");
+
+            bench.end().await;
+        }
+    });
+}

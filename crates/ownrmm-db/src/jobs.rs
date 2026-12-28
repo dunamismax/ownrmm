@@ -36,6 +36,20 @@ pub const DEVICE_MAX_ACTIVE_JOBS: u32 = 4;
 /// Default page size for listing a tenant's jobs (`GET /api/v1/tenants/{tenant_id}/jobs`).
 pub const JOBS_PAGE: u32 = 100;
 
+/// Maximum rows returned by one call to [`TenantTx::device_reconnect_cancels_and_reminders_page`]
+/// (`MT-23`, `MT-99.9`, `PR-136`, `Q-56`).
+pub const RECONNECT_PAGE: u32 = 200;
+
+/// Maximum unexpired `sent` full offers returned by [`TenantTx::device_reconnect_sent_offers`].
+pub const RECONNECT_SENT_OFFERS_LIMIT: u32 = 64;
+
+/// Maximum claim passes per [`TenantTx::claim_jobs_for`] call before returning to the caller (`PR-145`, `PR-148`).
+pub const CLAIM_UNREADABLE_MAX_PASSES: usize = 64;
+
+/// Temporary per-job retry backoff (5 minutes) applied when a queued job's sealed secret cannot be opened during claim
+/// (`PR-145`, `PR-148`, `PR-157`).
+const UNREADABLE_SECRET_RETRY_MS: i64 = 300_000;
+
 /// Maximum `job_output` chunks returned by one call to [`TenantTx::job_output`] (PR-90).
 pub const JOB_OUTPUT_PAGE: u32 = 1_000;
 
@@ -596,6 +610,40 @@ pub struct ClaimedJobs {
     pub unreadable: Vec<Id>,
 }
 
+/// Keyset cursor for [`TenantTx::device_reconnect_cancels_and_reminders_page`] ordered by `(created_at, id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectCursor {
+    created_us: i64,
+    id: Uuid,
+}
+
+/// One bounded narrow page of owed cancels and reminders returned by
+/// [`TenantTx::device_reconnect_cancels_and_reminders_page`] (`MT-23`, `MT-99.9`, `PR-136`, `PR-156`, `Q-56`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectRemindersPage {
+    /// Jobs in this page with an unresolved cancellation (`job.cancel` owed in Phase 1).
+    pub owed_cancels: Vec<Id>,
+    /// Reminders owed in Phase 2 (active jobs, unresolved cancels, restore-lost jobs, unsigned scripts in
+    /// signed-only mode, and `sent` install/restart jobs downgraded because the connection cannot take full offers).
+    pub reminders: Vec<Reminder>,
+    /// Cursor to pass for the next page, or `None` when this page reached the end.
+    pub next_cursor: Option<ReconnectCursor>,
+}
+
+/// Bounded full offers for unexpired, uncancelled `sent` jobs returned by
+/// [`TenantTx::device_reconnect_sent_offers`] (`PR-75`, `PR-145`, `PR-148`, `PR-156`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReconnectSentOffers {
+    /// Unexpired, uncancelled `sent` script jobs ready to re-offer in full.
+    pub sent_offers: Vec<ClaimedOffer>,
+    /// Unexpired, uncancelled `sent` install-updates requests ready to re-offer in full.
+    pub sent_installs: Vec<InstallOffer>,
+    /// Unexpired, uncancelled `sent` restart requests ready to re-offer in full.
+    pub sent_restarts: Vec<RestartOffer>,
+    /// `sent` jobs whose sealed secret values could not be opened and are withheld (`PR-148`).
+    pub unreadable_sent: Vec<Id>,
+}
+
 /// Work to deliver to a device immediately after `hello`, in PR-156 item 4 order:
 /// owed cancels first, then reminders, then re-offers of still-unacknowledged `sent` jobs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -919,9 +967,24 @@ struct LockedJobRow {
     started_ms: Option<u64>,
     cancelled_ms: Option<u64>,
     cancel_resolved_ms: Option<u64>,
+    agent_finalized_ms: Option<u64>,
     result_received_ms: Option<u64>,
     restore_lost_ms: Option<u64>,
     output_kept_bytes: u64,
+}
+
+struct ReconnectNarrowRow {
+    id: Uuid,
+    state: String,
+    kind: String,
+    has_statement: bool,
+    signed_only: bool,
+    created_us: i64,
+    expires_ms: i64,
+    cancelled: bool,
+    cancel_resolved: bool,
+    restore_reconcile_needed: bool,
+    output_kept_bytes: i64,
 }
 
 impl LockedJobRow {
@@ -1233,6 +1296,7 @@ impl TenantTx {
                       (extract(epoch FROM started_at) * 1000)::bigint AS "started_ms?",
                       (extract(epoch FROM cancelled_at) * 1000)::bigint AS "cancelled_ms?",
                       (extract(epoch FROM cancel_resolved_at) * 1000)::bigint AS "cancel_resolved_ms?",
+                      (extract(epoch FROM agent_finalized_at) * 1000)::bigint AS "agent_finalized_ms?",
                       (extract(epoch FROM result_received_at) * 1000)::bigint AS "result_received_ms?",
                       (extract(epoch FROM restore_lost_at) * 1000)::bigint AS "restore_lost_ms?",
                       output_kept_bytes
@@ -1261,6 +1325,7 @@ impl TenantTx {
                 started_ms: r.started_ms.map(convert::unsigned).transpose()?,
                 cancelled_ms: r.cancelled_ms.map(convert::unsigned).transpose()?,
                 cancel_resolved_ms: r.cancel_resolved_ms.map(convert::unsigned).transpose()?,
+                agent_finalized_ms: r.agent_finalized_ms.map(convert::unsigned).transpose()?,
                 result_received_ms: r.result_received_ms.map(convert::unsigned).transpose()?,
                 restore_lost_ms: r.restore_lost_ms.map(convert::unsigned).transpose()?,
                 output_kept_bytes: convert::unsigned(r.output_kept_bytes)?,
@@ -1606,10 +1671,10 @@ impl TenantTx {
         let mut skip_ids: Vec<Uuid> = Vec::new();
 
         // In the normal case (every secret opens) this runs once. If a queued job holds an unreadable sealed
-        // secret (PR-148), we revert it to `queued` inside this transaction and continue filling remaining
-        // slots so an unreadable job never starves eligible jobs behind it.
-        const MAX_PASSES: usize = 64;
-        for _ in 0..MAX_PASSES {
+        // secret (PR-148), we revert it to `queued` with a 5-minute `secret_retry_after` backoff inside this
+        // transaction and continue filling remaining slots so unreadable jobs never starve eligible jobs behind
+        // them across bounded calls (PR-145, PR-157).
+        for _ in 0..CLAIM_UNREADABLE_MAX_PASSES {
             let taken = claimed_offers.len().saturating_add(installs.len()).saturating_add(restarts.len());
             let remaining = target.saturating_sub(u32::try_from(taken).unwrap_or(target));
             if remaining == 0 {
@@ -1624,6 +1689,8 @@ impl TenantTx {
                          AND q.state = 'queued'
                          AND q.cancelled_at IS NULL
                          AND q.expires_at > 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
+                         AND (q.secret_retry_after IS NULL
+                              OR q.secret_retry_after <= 'epoch'::timestamptz + $4::bigint * interval '1 millisecond')
                          AND NOT (q.id = ANY($5))
                          AND CASE q.kind
                                  WHEN 'script' THEN q.statement IS NOT NULL OR NOT $6::boolean
@@ -1649,7 +1716,8 @@ impl TenantTx {
                    )
                    UPDATE app.jobs AS j
                    SET state = 'sent',
-                       sent_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
+                       sent_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                       secret_retry_after = NULL
                    FROM claimed
                    WHERE j.tenant_id = $1 AND j.id = claimed.id
                    RETURNING j.id,
@@ -1722,14 +1790,19 @@ impl TenantTx {
                 match assembled {
                     Some(offer) => claimed_offers.push((row.created_us, row.id, offer)),
                     None => {
-                        // PR-148: never offer a job whose sealed secret cannot be opened; revert to queued
-                        // inside this transaction so it consumes no slot and expires under PR-84.
+                        // PR-145, PR-148, PR-157: never offer a job whose sealed secret cannot be opened; revert
+                        // to queued with a 5-minute `secret_retry_after` backoff inside this transaction so it
+                        // consumes no slot, stops starving readable jobs behind it, and still expires under PR-84.
+                        let retry_after = now.saturating_add(UNREADABLE_SECRET_RETRY_MS);
                         sqlx::query!(
                             "UPDATE app.jobs
-                             SET state = 'queued', sent_at = NULL
+                             SET state = 'queued',
+                                 sent_at = NULL,
+                                 secret_retry_after = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
                              WHERE tenant_id = $1 AND id = $2",
                             self.tenant,
                             row.id,
+                            retry_after,
                         )
                         .execute(&mut *self.tx)
                         .await?;
@@ -1956,6 +2029,8 @@ impl TenantTx {
                      AND j.state = 'queued'
                      AND j.cancelled_at IS NULL
                      AND j.expires_at > 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+                     AND (j.secret_retry_after IS NULL
+                          OR j.secret_retry_after <= 'epoch'::timestamptz + $2::bigint * interval '1 millisecond')
                      AND j.device_id = ANY($3)
                      AND CASE j.kind
                              WHEN 'install_updates' THEN d.agent_installs
@@ -1983,59 +2058,116 @@ impl TenantTx {
         Ok(rows.into_iter().map(convert::id).collect())
     }
 
-    /// Reads the work owed to one device after `hello` in PR-156 item 4 order: owed `job.cancel` frames
-    /// first, then reminders (PR-136, PR-148), then unexpired uncancelled `sent` full offers (PR-75).
+    /// Reads one bounded, narrow page of owed cancels and reminders after `hello` (`MT-23`, `MT-99.9`,
+    /// `PR-136`, `PR-148`, `PR-149`, `PR-156`, `PR-230`, `PR-300`, `Q-56`), ordered by `(created_at, id)`.
     ///
-    /// Designed for `begin_read` (takes no locks). Any `sent` job whose sealed secret cannot be opened is
-    /// withheld and listed in [`ReconnectWork::unreadable_sent`] (PR-148).
+    /// Selects no script bodies, arguments, environment maps, stdin, sealed secrets, statements, update lists,
+    /// or restart options. Any uncancelled, unexpired `sent` install/restart job that this connection cannot
+    /// receive as a full offer (`!takes_full.installs` / `!takes_full.restarts`, including when `job.start-grant`
+    /// is absent or the server is quarantined) is returned as a kind-free [`Reminder`] so it is emitted in
+    /// Phase 2 strictly before Phase 3 full offers.
+    ///
+    /// Designed for `begin_read` (takes no locks).
     ///
     /// # Errors
     ///
     /// A database error.
-    pub async fn device_reconnect_work(
+    pub async fn device_reconnect_cancels_and_reminders_page(
         &mut self,
         device: &Id,
         now_ms: u64,
-        keys: &SealingKeys,
-    ) -> Result<ReconnectWork, Error> {
+        takes_full: TakenRequests,
+        after: Option<&ReconnectCursor>,
+        limit: u32,
+    ) -> Result<ReconnectRemindersPage, Error> {
+        if limit == 0 {
+            return Ok(ReconnectRemindersPage { owed_cancels: Vec::new(), reminders: Vec::new(), next_cursor: None });
+        }
         let device_uuid = convert::uuid(device)?;
-        let rows = sqlx::query!(
-            r#"SELECT id, state, updates::text AS updates_json, away_sessions, interpreter, body, body_sha256,
-                      args::text AS "args_json!",
-                      env::text AS "env_json!",
-                      stdin, secret_env, secret_env_sealed, secret_key_version, statement, statement_salt_sealed,
-                      NOT EXISTS (
-                          SELECT 1 FROM app.tenant_settings AS s
-                          WHERE s.tenant_id = $1 AND NOT s.signed_script_mode
-                      ) AS "signed_only!",
-                      timeout_s, output_cap_bytes,
-                      (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
-                      (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
-                      cancelled_at IS NOT NULL AS "cancelled!",
-                      cancel_resolved_at IS NOT NULL AS "cancel_resolved!",
-                      restore_reconcile_needed,
-                      output_kept_bytes
-               FROM app.jobs
-               WHERE tenant_id = $1 AND device_id = $2
-                 AND (
-                     state IN ('sent', 'acknowledged', 'granted', 'running')
-                     OR (cancelled_at IS NOT NULL AND cancel_resolved_at IS NULL)
-                     OR restore_reconcile_needed
-                 )
-               ORDER BY created_at, id"#,
-            self.tenant,
-            device_uuid,
-        )
-        .fetch_all(&mut *self.tx)
-        .await?;
+        let page_size = limit.min(RECONNECT_PAGE);
+        let fetch_limit = i64::from(page_size) + 1;
+
+        let mut rows = match after {
+            None => {
+                sqlx::query_as!(
+                    ReconnectNarrowRow,
+                    r#"SELECT id, state, kind,
+                              statement IS NOT NULL AS "has_statement!",
+                              NOT EXISTS (
+                                  SELECT 1 FROM app.tenant_settings AS s
+                                  WHERE s.tenant_id = $1 AND NOT s.signed_script_mode
+                              ) AS "signed_only!",
+                              (extract(epoch FROM created_at) * 1000000)::bigint AS "created_us!",
+                              (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
+                              cancelled_at IS NOT NULL AS "cancelled!",
+                              cancel_resolved_at IS NOT NULL AS "cancel_resolved!",
+                              restore_reconcile_needed,
+                              output_kept_bytes
+                       FROM app.jobs
+                       WHERE tenant_id = $1 AND device_id = $2
+                         AND (
+                             state IN ('sent', 'acknowledged', 'granted', 'running')
+                             OR (cancelled_at IS NOT NULL AND cancel_resolved_at IS NULL)
+                             OR restore_reconcile_needed
+                         )
+                       ORDER BY created_at ASC, id ASC
+                       LIMIT $3"#,
+                    self.tenant,
+                    device_uuid,
+                    fetch_limit,
+                )
+                .fetch_all(&mut *self.tx)
+                .await?
+            }
+            Some(cursor) => {
+                sqlx::query_as!(
+                    ReconnectNarrowRow,
+                    r#"SELECT id, state, kind,
+                              statement IS NOT NULL AS "has_statement!",
+                              NOT EXISTS (
+                                  SELECT 1 FROM app.tenant_settings AS s
+                                  WHERE s.tenant_id = $1 AND NOT s.signed_script_mode
+                              ) AS "signed_only!",
+                              (extract(epoch FROM created_at) * 1000000)::bigint AS "created_us!",
+                              (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!",
+                              cancelled_at IS NOT NULL AS "cancelled!",
+                              cancel_resolved_at IS NOT NULL AS "cancel_resolved!",
+                              restore_reconcile_needed,
+                              output_kept_bytes
+                       FROM app.jobs
+                       WHERE tenant_id = $1 AND device_id = $2
+                         AND (
+                             state IN ('sent', 'acknowledged', 'granted', 'running')
+                             OR (cancelled_at IS NOT NULL AND cancel_resolved_at IS NULL)
+                             OR restore_reconcile_needed
+                         )
+                         AND (created_at, id) > ('epoch'::timestamptz + $3::bigint * interval '1 microsecond', $4)
+                       ORDER BY created_at ASC, id ASC
+                       LIMIT $5"#,
+                    self.tenant,
+                    device_uuid,
+                    cursor.created_us,
+                    cursor.id,
+                    fetch_limit,
+                )
+                .fetch_all(&mut *self.tx)
+                .await?
+            }
+        };
+
+        let cap = usize::try_from(page_size).unwrap_or(usize::MAX);
+        let has_more = rows.len() > cap;
+        if has_more {
+            rows.truncate(cap);
+        }
+        let next_cursor = if has_more {
+            rows.last().map(|last| ReconnectCursor { created_us: last.created_us, id: last.id })
+        } else {
+            None
+        };
 
         let mut owed_cancels = Vec::new();
         let mut reminders = Vec::new();
-        let mut sent_offers = Vec::new();
-        let mut sent_installs = Vec::new();
-        let mut sent_restarts = Vec::new();
-        let mut unreadable_sent = Vec::new();
-
         for row in rows {
             let job_id = convert::id(row.id);
             let state = JobState::parse(&row.state)?;
@@ -2046,53 +2178,183 @@ impl TenantTx {
             if cancel_owed {
                 owed_cancels.push(job_id.clone());
             }
-            // `MT-166`, item 5: it is not offered again, and must not hold a place on the device until its end.
-            let is_script = row.updates_json.is_none() && row.away_sessions.is_none();
-            let not_offered = state == JobState::Sent && is_script && row.signed_only && row.statement.is_none();
+            // `MT-166`, item 5: an unsigned script in signed-only mode is not offered again and must not hold a slot.
+            let not_offered_script =
+                state == JobState::Sent && row.kind == "script" && row.signed_only && !row.has_statement;
+            // `PR-230.4`, `PR-300.2`, `PR-149`, `PR-156.4`: an unexpired, uncancelled `sent` install or restart job
+            // that cannot be sent as a full offer on this connection is emitted as a kind-free reminder in Phase 2.
+            let downgraded_request = state == JobState::Sent
+                && !row.cancelled
+                && !expired_at(expires_ms, now_ms)
+                && match row.kind.as_str() {
+                    "install_updates" => !takes_full.installs,
+                    "restart" => !takes_full.restarts,
+                    _ => false,
+                };
             if matches!(state, JobState::Acknowledged | JobState::Granted | JobState::Running)
                 || cancel_owed
                 || row.restore_reconcile_needed
-                || not_offered
+                || not_offered_script
+                || downgraded_request
             {
-                reminders.push(Reminder { job_id: job_id.clone(), expires_ms, received });
-            }
-            if state == JobState::Sent && !not_offered && !row.cancelled && !expired_at(expires_ms, now_ms) {
-                if let Some(updates) = &row.updates_json {
-                    sent_installs.push(install_offer(job_id, row.created_ms, row.expires_ms, updates)?);
-                    continue;
-                }
-                if let Some(away) = &row.away_sessions {
-                    sent_restarts.push(restart_offer(job_id, row.created_ms, row.expires_ms, away)?);
-                    continue;
-                }
-                match assemble_offer(
-                    OfferRow {
-                        id: job_id.clone(),
-                        interpreter: row.interpreter,
-                        body: row.body,
-                        body_sha256: row.body_sha256,
-                        args_json: row.args_json,
-                        env_json: row.env_json,
-                        stdin: row.stdin,
-                        secret_env: row.secret_env,
-                        secret_env_sealed: row.secret_env_sealed,
-                        secret_key_version: row.secret_key_version,
-                        statement: row.statement,
-                        statement_salt_sealed: row.statement_salt_sealed,
-                        timeout_s: row.timeout_s,
-                        output_cap_bytes: row.output_cap_bytes,
-                        created_ms: row.created_ms,
-                        expires_ms: row.expires_ms,
-                    },
-                    keys,
-                )? {
-                    Some(offer) => sent_offers.push(offer),
-                    None => unreadable_sent.push(job_id),
-                }
+                reminders.push(Reminder { job_id, expires_ms, received });
             }
         }
 
-        Ok(ReconnectWork { owed_cancels, reminders, sent_offers, sent_installs, sent_restarts, unreadable_sent })
+        Ok(ReconnectRemindersPage { owed_cancels, reminders, next_cursor })
+    }
+
+    /// Reads the bounded set of unexpired, uncancelled `sent` jobs eligible for Phase 3 full offers on reconnect
+    /// (`PR-75`, `PR-145`, `PR-148`, `PR-156`, `MT-23`).
+    ///
+    /// Selects full payload columns ONLY for eligible `sent` rows (at most [`RECONNECT_SENT_OFFERS_LIMIT`],
+    /// never loading bodies for `queued`, `acknowledged`, `granted`, `running`, cancelled, or restore-quarantined
+    /// rows). Any `sent` job whose sealed secret cannot be opened is withheld and returned in
+    /// [`ReconnectSentOffers::unreadable_sent`].
+    ///
+    /// Designed for `begin_read` (takes no locks).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn device_reconnect_sent_offers(
+        &mut self,
+        device: &Id,
+        now_ms: u64,
+        takes_full: TakenRequests,
+        keys: &SealingKeys,
+    ) -> Result<ReconnectSentOffers, Error> {
+        let device_uuid = convert::uuid(device)?;
+        let now = convert::ms(now_ms)?;
+        let rows = sqlx::query!(
+            r#"SELECT id, updates::text AS updates_json, away_sessions, interpreter, body, body_sha256,
+                      args::text AS "args_json!",
+                      env::text AS "env_json!",
+                      stdin, secret_env, secret_env_sealed, secret_key_version, statement, statement_salt_sealed,
+                      timeout_s, output_cap_bytes,
+                      (extract(epoch FROM created_at) * 1000)::bigint AS "created_ms!",
+                      (extract(epoch FROM expires_at) * 1000)::bigint AS "expires_ms!"
+               FROM app.jobs
+               WHERE tenant_id = $1
+                 AND device_id = $2
+                 AND state = 'sent'
+                 AND cancelled_at IS NULL
+                 AND expires_at > 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+                 AND CASE kind
+                         WHEN 'script' THEN statement IS NOT NULL OR EXISTS (
+                             SELECT 1 FROM app.tenant_settings AS s
+                             WHERE s.tenant_id = $1 AND NOT s.signed_script_mode
+                         )
+                         WHEN 'install_updates' THEN $4::boolean
+                         WHEN 'restart' THEN $5::boolean
+                         ELSE false
+                     END
+               ORDER BY created_at ASC, id ASC
+               LIMIT $6"#,
+            self.tenant,
+            device_uuid,
+            now,
+            takes_full.installs,
+            takes_full.restarts,
+            i64::from(RECONNECT_SENT_OFFERS_LIMIT),
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        let mut sent_offers = Vec::new();
+        let mut sent_installs = Vec::new();
+        let mut sent_restarts = Vec::new();
+        let mut unreadable_sent = Vec::new();
+
+        for row in rows {
+            let expires_ms = convert::unsigned(row.expires_ms)?;
+            if expired_at(expires_ms, now_ms) {
+                continue;
+            }
+            let job_id = convert::id(row.id);
+            if let Some(updates) = &row.updates_json {
+                sent_installs.push(install_offer(job_id, row.created_ms, row.expires_ms, updates)?);
+                continue;
+            }
+            if let Some(away) = &row.away_sessions {
+                sent_restarts.push(restart_offer(job_id, row.created_ms, row.expires_ms, away)?);
+                continue;
+            }
+            match assemble_offer(
+                OfferRow {
+                    id: job_id.clone(),
+                    interpreter: row.interpreter,
+                    body: row.body,
+                    body_sha256: row.body_sha256,
+                    args_json: row.args_json,
+                    env_json: row.env_json,
+                    stdin: row.stdin,
+                    secret_env: row.secret_env,
+                    secret_env_sealed: row.secret_env_sealed,
+                    secret_key_version: row.secret_key_version,
+                    statement: row.statement,
+                    statement_salt_sealed: row.statement_salt_sealed,
+                    timeout_s: row.timeout_s,
+                    output_cap_bytes: row.output_cap_bytes,
+                    created_ms: row.created_ms,
+                    expires_ms: row.expires_ms,
+                },
+                keys,
+            )? {
+                Some(offer) => sent_offers.push(offer),
+                None => unreadable_sent.push(job_id),
+            }
+        }
+
+        Ok(ReconnectSentOffers { sent_offers, sent_installs, sent_restarts, unreadable_sent })
+    }
+
+    /// Reads the work owed to one device after `hello` in PR-156 item 4 order: owed `job.cancel` frames
+    /// first, then reminders (PR-136, PR-148), then unexpired uncancelled `sent` full offers (PR-75).
+    ///
+    /// Implemented over [`TenantTx::device_reconnect_cancels_and_reminders_page`] and
+    /// [`TenantTx::device_reconnect_sent_offers`] so full payloads are only loaded for eligible `sent` rows.
+    /// Production channel replay calls the paged methods directly to drop the read transaction between pages.
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn device_reconnect_work(
+        &mut self,
+        device: &Id,
+        now_ms: u64,
+        keys: &SealingKeys,
+    ) -> Result<ReconnectWork, Error> {
+        let takes_full = TakenRequests { installs: true, restarts: true };
+        let mut owed_cancels = Vec::new();
+        let mut reminders = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = self
+                .device_reconnect_cancels_and_reminders_page(
+                    device,
+                    now_ms,
+                    takes_full,
+                    cursor.as_ref(),
+                    RECONNECT_PAGE,
+                )
+                .await?;
+            owed_cancels.extend(page.owed_cancels);
+            reminders.extend(page.reminders);
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        let offers = self.device_reconnect_sent_offers(device, now_ms, takes_full, keys).await?;
+        Ok(ReconnectWork {
+            owed_cancels,
+            reminders,
+            sent_offers: offers.sent_offers,
+            sent_installs: offers.sent_installs,
+            sent_restarts: offers.sent_restarts,
+            unreadable_sent: offers.unreadable_sent,
+        })
     }
 
     /// Records a `job.ack` from `device` under `(Tenant Shared, Device Exclusive, Job Exclusive)`
@@ -2200,13 +2462,9 @@ impl TenantTx {
                     {
                         return Ok(JobAckOutcome::Unchanged);
                     }
-                    let replaced = if matches!(row.state, JobState::Lost | JobState::Expired | JobState::Cancelled)
-                        && row.state != new_state
-                    {
-                        Some(row.state)
-                    } else {
-                        None
-                    };
+                    let replaced = matches!(row.state, JobState::Lost | JobState::Expired | JobState::Cancelled)
+                        .then_some(row.state)
+                        .filter(|_| row.agent_finalized_ms.is_none());
                     sqlx::query!(
                         "UPDATE app.jobs
                          SET state = $3,
@@ -2214,6 +2472,7 @@ impl TenantTx {
                              check_detail = NULL,
                              acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
                              finished_at = coalesce(finished_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
+                             agent_finalized_at = coalesce(agent_finalized_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
                              secret_env_sealed = NULL,
                              secret_key_version = NULL,
                              lease_until = NULL,
@@ -2799,13 +3058,9 @@ impl TenantTx {
         // reports a smaller `output_bytes` than the bytes it already sent.
         let stored_output_bytes = result.output_bytes.max(row.output_kept_bytes);
 
-        let replaced_server_state = if matches!(row.state, JobState::Lost | JobState::Expired | JobState::Cancelled)
-            && row.state != new_state
-        {
-            Some(row.state)
-        } else {
-            None
-        };
+        let replaced_server_state = matches!(row.state, JobState::Lost | JobState::Expired | JobState::Cancelled)
+            .then_some(row.state)
+            .filter(|_| row.agent_finalized_ms.is_none());
         let result_omitted_observed_start = row.started_ms.is_some() && result.started_ms.is_none();
         let started_without_grant =
             row.start_nonce_sha256.is_none() && (row.start_seen() || result.started_ms.is_some());
@@ -2820,6 +3075,7 @@ impl TenantTx {
                  acknowledged_at = coalesce(acknowledged_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
                  started_at = coalesce(started_at, CASE WHEN $5::bigint IS NOT NULL THEN 'epoch'::timestamptz + $5::bigint * interval '1 millisecond' ELSE NULL END),
                  finished_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                 agent_finalized_at = coalesce(agent_finalized_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
                  exit_code = $6,
                  output_bytes = $7,
                  output_sha256 = $8,

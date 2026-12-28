@@ -448,3 +448,151 @@ fn pr_302_an_end_of_a_restart_belongs_to_no_other_kind() {
         office.close().await;
     });
 }
+
+#[test]
+fn pr_136_pr_149_pr_156_4_pr_230_4_pr_300_2_downgraded_install_and_restart_reminders_independent_of_start_grant_and_before_offers()
+ {
+    ownrmm_db::testing::run(async {
+        let Some(mut office) = Office::patched().await else { return };
+
+        // 1. Sent `install_updates` and `restart` jobs: reconnecting WITHOUT `job.start-grant` (and without
+        //    `install-updates.v1`/`restart.v1`) must still emit a kind-free `JobOffer::Reminder` right after `hello`
+        //    with zero full offers, and answering `unknown` transitions each to `lost`, freeing the slot!
+        for is_restart in [false, true] {
+            let (device, key, mut pc) = office.restartable().await;
+            let job_id = if is_restart {
+                let job = office.restarts(&device, &asks(11)).await;
+                assert_eq!(offered(&mut pc).await.job_id, job.id);
+                job.id
+            } else {
+                let updates = vec![kb_offer(1, &office)];
+                office.report(&device, updates, ownrmm_proto::patch::SourceKind::WindowsUpdate).await;
+                let job = office.installs(&device, &installs::asks(12, &[installs::name(1, 1)])).await;
+                let first = pc.next().await.frame;
+                assert!(
+                    matches!(&first, ServerFrame::JobOffer(JobOffer::Install(offer)) if offer.job_id == job.id),
+                    "expected Install offer, got {first:?}"
+                );
+                job.id
+            };
+            // Disconnect without acknowledging so job stays in `sent`.
+            drop(pc);
+
+            // Reconnect with NO features (neither `job.start-grant` nor `install-updates.v1`/`restart.v1`).
+            let mut downgraded = Pc::connect(&office, &device, &key, &[]).await;
+            let frame = tokio::time::timeout(Duration::from_secs(5), downgraded.next())
+                .await
+                .expect("PR-230.4/PR-300.2: downgraded reconnect must send reminder even without job.start-grant")
+                .frame;
+            let ServerFrame::JobOffer(JobOffer::Reminder(rem)) = frame else {
+                panic!("expected kind-free Reminder for is_restart={is_restart}, got {frame:?}");
+            };
+            assert_eq!(rem.job_id, job_id);
+
+            // Answering `unknown` resolves it to `lost`, freeing the slot.
+            downgraded
+                .send(AgentFrame::JobAck(JobAck::Refused { job_id: job_id.clone(), reason: AckReason::Unknown }))
+                .await;
+            downgraded.settle().await;
+            assert_eq!(office.job(&job_id).await.summary.state, JobState::Lost);
+        }
+
+        // 2. Co-existing `sent` script + `sent` install (and separately `sent` restart):
+        //    Reconnecting WITH `job.start-grant` but WITHOUT `install-updates.v1`/`restart.v1` must deliver
+        //    the kind-free `Reminder` for the install/restart STRICTLY BEFORE the `Full` offer for the script (`PR-156.4`).
+        for is_restart in [false, true] {
+            let (device, key, mut pc) = office.restartable().await;
+            // Enqueue & offer a script FIRST (so its `created_at` is earlier than the install/restart!).
+            let script_req = new_id().expect("req id");
+            let script_reply = office
+                .post(
+                    "jobs/ad-hoc",
+                    &office.desk.cookie,
+                    &json!({
+                        "request_id": script_req,
+                        "device_ids": [device],
+                        "interpreter": "powershell",
+                        "body": "Write-Output ok",
+                        "args": [],
+                        "env": {},
+                        "stdin": null,
+                        "secret_env": [],
+                        "timeout_s": 60,
+                        "output_cap_bytes": 4096,
+                        "expires_in_s": null,
+                    }),
+                )
+                .await;
+            assert_eq!(script_reply.status, 201, "{}", script_reply.text());
+            let script_body: Json = serde_json::from_slice(&script_reply.body).expect("json");
+            let script_job_id = Id::parse(script_body["jobs"][0]["id"].as_str().expect("id")).expect("id");
+            let first_script = pc.next().await.frame;
+            assert!(
+                matches!(&first_script, ServerFrame::JobOffer(JobOffer::Full(offer)) if offer.job_id == script_job_id),
+                "expected initial Full script offer, got {first_script:?}"
+            );
+
+            let req_job_id = if is_restart {
+                let job = office.restarts(&device, &asks(21)).await;
+                assert_eq!(offered(&mut pc).await.job_id, job.id);
+                job.id
+            } else {
+                let updates = vec![kb_offer(1, &office)];
+                office.report(&device, updates, ownrmm_proto::patch::SourceKind::WindowsUpdate).await;
+                let job = office.installs(&device, &installs::asks(22, &[installs::name(1, 1)])).await;
+                let f = pc.next().await.frame;
+                assert!(matches!(&f, ServerFrame::JobOffer(JobOffer::Install(offer)) if offer.job_id == job.id));
+                job.id
+            };
+            drop(pc);
+
+            // Reconnect WITH `job.start-grant` only (no install/restart feature).
+            let mut partial = Pc::connect(&office, &device, &key, &[START_GRANT_FEATURE]).await;
+            let frame1 = partial.next().await.frame;
+            let frame2 = partial.next().await.frame;
+            assert!(
+                matches!(&frame1, ServerFrame::JobOffer(JobOffer::Reminder(r)) if r.job_id == req_job_id),
+                "PR-156.4: Reminder for downgraded is_restart={is_restart} must arrive BEFORE script FullOffer; got frame1={frame1:?}, frame2={frame2:?}"
+            );
+            assert!(
+                matches!(&frame2, ServerFrame::JobOffer(JobOffer::Full(o)) if o.job_id == script_job_id),
+                "PR-156.4: script FullOffer must arrive in phase 3 after Reminder; got frame2={frame2:?}"
+            );
+            drop(partial);
+
+            // 3. Healthy control: reconnecting WITH all features delivers Full script + Full Install/Restart in phase 3.
+            let mut full_pc = Pc::connect(&office, &device, &key, &FEATURES).await;
+            let f1 = full_pc.next().await.frame;
+            let f2 = full_pc.next().await.frame;
+            assert!(
+                matches!(&f1, ServerFrame::JobOffer(JobOffer::Full(o)) if o.job_id == script_job_id),
+                "expected Full script offer first in phase 3, got {f1:?}"
+            );
+            if is_restart {
+                assert!(matches!(&f2, ServerFrame::JobOffer(JobOffer::Restart(o)) if o.job_id == req_job_id));
+            } else {
+                assert!(matches!(&f2, ServerFrame::JobOffer(JobOffer::Install(o)) if o.job_id == req_job_id));
+            }
+            drop(full_pc);
+
+            // Cancel the install/restart job (while `sent`) and reconnect: must deliver JobCancel -> Reminder -> Full script.
+            let cancel = office.post(&format!("jobs/{req_job_id}/cancel"), &office.desk.cookie, &json!({})).await;
+            assert_eq!(cancel.status, 200, "{}", cancel.text());
+            let mut after_cancel = Pc::connect(&office, &device, &key, &FEATURES).await;
+            let c1 = after_cancel.next().await.frame;
+            let c2 = after_cancel.next().await.frame;
+            let c3 = after_cancel.next().await.frame;
+            assert!(matches!(&c1, ServerFrame::JobCancel(r) if r.job_id == req_job_id), "phase 1 cancel: {c1:?}");
+            assert!(
+                matches!(&c2, ServerFrame::JobOffer(JobOffer::Reminder(r)) if r.job_id == req_job_id),
+                "phase 2 cancel reminder: {c2:?}"
+            );
+            assert!(
+                matches!(&c3, ServerFrame::JobOffer(JobOffer::Full(o)) if o.job_id == script_job_id),
+                "phase 3 full script: {c3:?}"
+            );
+        }
+
+        office.close().await;
+    });
+}
