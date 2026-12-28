@@ -10,6 +10,7 @@
 	import {
 		describeSigningState,
 		SIGNING_WORDS,
+		signingCommand,
 		type SigningSubject
 	} from '#lib/console/signing.ts';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
@@ -47,6 +48,8 @@
 	let closed = false;
 
 	const words = $derived(SIGNING_WORDS[subject]);
+	const command = $derived(signingCommand(subject));
+	const isTenantWide = $derived(subject === 'protection_exceptions' || request.devices === 0);
 
 	function explain(error: unknown, otherwise: string): string | null {
 		if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError) {
@@ -145,8 +148,8 @@
 		{#if subject === 'withdrawal'}
 			<ol class="sign-steps">
 				<li>
-					On your own PC, start the signing tool: <code>ownrmm-cli signing take-back</code>. Choose
-					there what you take back, and sign it.
+					On your own PC, start the signing tool: <code>{command}</code>. Choose there what you take
+					back, and sign it.
 				</li>
 				<li>
 					When it asks for a code, type this one:
@@ -155,7 +158,10 @@
 			</ol>
 		{:else}
 			<ol class="sign-steps">
-				<li>On your own PC, start the signing tool: <code>ownrmm-cli sign</code></li>
+				<li>
+					On your own PC, start the signing tool:
+					<code data-testid="signing-command">{command}</code>
+				</li>
 				<li>
 					Type this code there:
 					<strong class="sign-code" data-testid="signing-code">{request.code}</strong>
@@ -169,7 +175,7 @@
 		<p class="field-hint">
 			Type the code by hand. Never paste anything from this page into a command line. The code is
 			good until {formatDateTime(request.ends_ms)}{#if subject === 'withdrawal'}, once, and only
-				while you stay signed in.{:else}, for {request.devices === 0
+				while you stay signed in.{:else}, for {isTenantWide
 					? 'every device of the tenant'
 					: `${request.devices} ${request.devices === 1 ? 'device' : 'devices'}`}.{/if}
 		</p>

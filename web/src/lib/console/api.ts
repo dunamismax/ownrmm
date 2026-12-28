@@ -82,12 +82,17 @@ import type {
 	PolicyOwner,
 	PolicyPreviewRequest,
 	PolicyPreviewResponse,
+	PolicyStatementResponse,
 	PolicySummary,
 	PolicyUpdateResponse,
+	PreparePolicyStatementRequest,
+	PrepareProtectionExceptionsRequest,
+	PrepareRemoveAgentRequest,
 	PrepareRuleSigningRequest,
 	PreviewGlobalPolicyRequest,
 	PreviewGlobalUpdateDecisionRequest,
 	PreviewUpdateDecisionRequest,
+	ProtectionExceptionsResponse,
 	RenameSiteRequest,
 	RequireSignaturesRequest,
 	RestartDeviceRequest,
@@ -127,6 +132,7 @@ import type {
 	TagInfo,
 	TagUpdateResponse,
 	TenantInfo,
+	TenantProtectionStatus,
 	TenantRemoteAccessPolicyResponse,
 	TenantSignedModeInfo,
 	TenantSigningInfo,
@@ -2583,6 +2589,120 @@ export class ApiClient {
 			submissionKey: `cancel-signing-request:${requestId}`,
 			tenantScoped: true,
 			expectEmpty: true
+		});
+	}
+
+	// ---- Protection floor exceptions, per-PC statements & signed removal (P4.7, MT-285 to MT-288) ----
+
+	/** Tenant protection-floor status, active exceptions list, refusing/raised/awaiting devices (MT-286). */
+	getTenantProtectionStatus(tenantId: string): Promise<TenantProtectionStatus> {
+		return this.#send({
+			method: 'GET',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/protection-exceptions`,
+			authenticated: true,
+			tenantScoped: true
+		});
+	}
+
+	/** Prepares a tenant exceptions list for `ownrmm-cli signing exceptions` (MT-288). Changes nothing. */
+	prepareProtectionExceptions(
+		tenantId: string,
+		body: PrepareProtectionExceptionsRequest
+	): Promise<CreatedSigningRequest> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/protection-exceptions/signing-requests`,
+			body,
+			authenticated: true,
+			submissionKey: `prepare-protection-exceptions:${tenantId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Stores the signed tenant exceptions list with step-up (MT-288, MT-285). */
+	applyProtectionExceptions(
+		tenantId: string,
+		requestId: string
+	): Promise<ProtectionExceptionsResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/protection-exceptions/signing-requests/${encodeURIComponent(requestId)}/apply`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'store the signed protection exceptions list',
+			submissionKey: `apply-protection-exceptions:${requestId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Prepares a per-PC exception statement for `ownrmm-cli signing pc-exception` (MT-288). Changes nothing. */
+	preparePolicyStatement(
+		tenantId: string,
+		deviceId: string,
+		body: PreparePolicyStatementRequest
+	): Promise<CreatedSigningRequest> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/policy-statement/signing-requests`,
+			body,
+			authenticated: true,
+			submissionKey: `prepare-policy-statement:${deviceId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Attaches the signed per-PC exception statement to the device with step-up (MT-288, MT-285). */
+	applyPolicyStatement(
+		tenantId: string,
+		deviceId: string,
+		requestId: string
+	): Promise<PolicyStatementResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/policy-statement/signing-requests/${encodeURIComponent(requestId)}/apply`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'attach the signed policy exception to this PC',
+			submissionKey: `apply-policy-statement:${requestId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Prepares a signed agent removal for `ownrmm-cli signing remove-agent` (MT-288, PF-23). Step-up always. */
+	prepareRemoveAgent(
+		tenantId: string,
+		deviceId: string,
+		body: PrepareRemoveAgentRequest
+	): Promise<CreatedSigningRequest> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/uninstall/signing-requests`,
+			body,
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'prepare a signed agent removal for this PC',
+			submissionKey: `prepare-remove-agent:${deviceId}`,
+			tenantScoped: true
+		});
+	}
+
+	/** Sends the signed agent removal to the device with step-up (MT-288, MT-283, PF-23). */
+	applyRemoveAgent(
+		tenantId: string,
+		deviceId: string,
+		requestId: string
+	): Promise<DeviceUninstallRequestResponse> {
+		return this.#send({
+			method: 'POST',
+			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/uninstall/signing-requests/${encodeURIComponent(requestId)}/apply`,
+			body: {},
+			authenticated: true,
+			allowStepUp: true,
+			actionLabel: 'send the signed agent removal to this PC',
+			submissionKey: `apply-remove-agent:${requestId}`,
+			tenantScoped: true
 		});
 	}
 }

@@ -15,6 +15,14 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Tracks P, D, S · `P4.7` Part 1: protection-floor status, weakening preview, honest-server gating, and `ownrmm-cli` signing commands.**
+
+- Added `MT-286`–`MT-288` (`docs/spec/multi-tenancy.md`), `SI-118`–`SI-120` (`docs/spec/signed-intent.md`), and §9 updates (`docs/spec/protection-floor.md`), incorporating all 18 findings from the `Q-87` fresh-context second reading before coding.
+- Added `Floor::required_for_transition`, `merge_required_exceptions`, `classify_needed_exceptions`, and `covers_refused_settings` in `ownrmm-policy`; wire contracts in `ownrmm-proto` (`TenantProtectionStatus`, `ProtectionPreview`, `ProtectionSigningRequest`/`Act`, `SubmitProtectionRequest`, regenerated `web/src/lib/api/types.ts` with minimal mock updates in `web/`); and query/attach helpers in `ownrmm-db` with zero new migrations (`.sqlx/` updated).
+- Implemented `GET /api/v1/tenants/{tenant_id}/protection-exceptions` (`PF-13` removed-signer/30-day expiry warnings, `PF-17` unneeded items, `PF-3`/`PF-5`/`PF-22` device summaries), `MT-287` weakening preview on `policies/preview` and `update-decisions/preview` plus honest-server `policy.set` withholding until covered, and `MT-288` signing-request prepare/apply + `POST /api/v1/signing/submit-protection` routes across all three protection kinds (walked across all 4 roles, 5 proof states, and foreign-tenant 404 in `permissions.rs`; `docs/security.md` updated).
+- Implemented `ownrmm-cli signing exceptions`, `ownrmm-cli signing pc-exception`, and `ownrmm-cli signing remove-agent` with full added/unchanged/removed diff display (`PF-13`, `PF-17`), 365-day default / 400-day cap expiry (`Q-155`), `SI-111`–`SI-116` target verification, local history wired into `take-back`, and lying-server tests.
+- Passed the full §4 Rust + Contracts + SQLx + Web gate on `UTF8`/`C` PostgreSQL 18 (`fmt`, workspace + proto clippy, `cargo test --workspace --locked` 53 suites / 2,966 passed / 0 failed, `ownrmm-proto --all-features` 26 suites / 388 passed, `check-workspace.sh`, `sqlx-prepare.sh --check`, fixture checks, and `web/` `check`/`lint`/`test` 394/`build` CSP 18/18/`e2e --project chromium` 200 passed). Console UI (`P4.7` Part 2) and Windows lab + hostile-server proof (`P4.7` Part 3) remain open.
+
 **2026-12-28 · Track O · CI fix: split `Rust gate (Linux)` into parallel workspace and server jobs.**
 
 - Diagnosed the `30m0s` timeouts on `3c65068` (`52356521056`) and `72fae5e` (`52365923586`) as runner-speed variance combined with workspace test growth rather than a test hang or failure: every test passed (2,956 workspace + 387 `ownrmm-proto --all-features` on `72fae5e`), and GitHub cancelled the job during the final `sqlx-prepare.sh --check` step (~30m38s vs 19m47s on fast runner `52355161816`, with `ownrmm-server` alone taking 7m25s–10m42s).

@@ -57,6 +57,12 @@
 			{:else}
 				<li>This tenant has no PCs.</li>
 			{/each}
+			{#if info.contained > 0 || info.protection_enforced > 0}
+				<li data-testid="signed-mode-protection-count">
+					<strong>{info.protection_enforced}</strong>
+					{info.protection_enforced === 1 ? 'is' : 'are'} protected against weakening
+				</li>
+			{/if}
 			{#if info.older_list > 0}
 				<li><strong>{info.older_list}</strong> of them with an older list of signing keys</li>
 			{/if}

@@ -12,6 +12,7 @@
 	} from '../policy.ts';
 	import type { PolicyFamily } from '../policy-family.ts';
 	import { parseCompiledUpdatePolicy, WINDOWS_UPDATE_FAMILY } from '../update-policy.ts';
+	import ProtectionPreviewSection from '../protection/ProtectionPreviewSection.svelte';
 	import EffectivePolicyView from './EffectivePolicyView.svelte';
 	import UpdatePolicyView from './UpdatePolicyView.svelte';
 	import UpdateWarnings from './UpdateWarnings.svelte';
@@ -24,6 +25,8 @@
 		destructive = false,
 		tenantPreview = null,
 		globalPreview = null,
+		tenantId = null,
+		canSignExceptions = false,
 		resolvers = {},
 		stale = false,
 		conflictMessage = null,
@@ -44,6 +47,8 @@
 		destructive?: boolean;
 		tenantPreview?: PolicyPreviewResponse | null;
 		globalPreview?: GlobalPolicyPreviewResponse | null;
+		tenantId?: string | null;
+		canSignExceptions?: boolean;
 		resolvers?: PolicyNameResolvers;
 		stale?: boolean;
 		conflictMessage?: string | null;
@@ -57,6 +62,7 @@
 	} = $props();
 
 	let inspectedKey = $state<string>('');
+	let allowSaveWithoutTenantExceptions = $state(false);
 
 	// Automatically pick the first sample device (or first target baseline when empty scope) when a new preview arrives.
 	$effect(() => {
@@ -84,7 +90,17 @@
 		tenantPreview?.changes_patching ?? globalPreview?.changes_patching ?? false
 	);
 	const warnings = $derived(tenantPreview?.warnings ?? globalPreview?.warnings ?? []);
-	const canConfirm = $derived(!stale && conflictMessage === null && !committing && !refreshing);
+	const protection = $derived(tenantPreview?.protection ?? null);
+	const needsProtectionSignature = $derived(
+		protection !== null && protection.signed_script_mode && protection.needs_signature
+	);
+	const protectionBlocksConfirm = $derived(
+		needsProtectionSignature &&
+			(!allowSaveWithoutTenantExceptions || (protection?.unsignable_settings.length ?? 0) > 0)
+	);
+	const canConfirm = $derived(
+		!stale && conflictMessage === null && !committing && !refreshing && !protectionBlocksConfirm
+	);
 
 	const selectedSampleDevice = $derived.by(() => {
 		if (!tenantPreview || !inspectedKey.startsWith('device:')) return null;
@@ -193,6 +209,16 @@
 	/>
 
 	{#if tenantPreview}
+		<ProtectionPreviewSection
+			{tenantId}
+			protection={tenantPreview.protection}
+			{canSignExceptions}
+			{idPrefix}
+			bind:allowSaveWithoutTenantExceptions
+			disabled={committing || refreshing}
+			onsigned={onrefresh}
+		/>
+
 		{#if tenantPreview.ended_decision_count > 0}
 			<div class="notice notice-warn" data-testid={`${idPrefix}-ended-decisions`}>
 				{tenantPreview.ended_decision_count === 1

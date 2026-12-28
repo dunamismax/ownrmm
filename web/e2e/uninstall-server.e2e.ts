@@ -59,8 +59,10 @@ test.describe(
 				await page.getByRole('button', { name: 'Sign in with password' }).click();
 				await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
 
-				// 2. Create tenant, site, and enrollment token for 3 lab agents.
+				// 2. Create unsigned-mode tenant (MT-277: new tenants default to signed-script mode;
+				// PF-23 signed agent removal is exercised in protection-server.e2e.ts), site, and enrollment token.
 				await page.getByLabel('Tenant name').fill('Cedar Uninstall Lab');
+				await page.getByRole('checkbox', { name: 'Create without signed-script mode' }).check();
 				await page.getByRole('button', { name: 'Create tenant' }).click();
 				await expect(page.getByText('Tenant "Cedar Uninstall Lab" created.')).toBeVisible();
 

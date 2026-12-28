@@ -12,6 +12,7 @@
 	import { ConsoleApiError, DuplicateSubmissionError, RequestCancelledError } from '../api.ts';
 	import { badgeClass, ringLabel } from '../format.ts';
 	import { formatApiTarget, policyLevelLabel, type PolicyNameResolvers } from '../policy.ts';
+	import ProtectionPreviewSection from '../protection/ProtectionPreviewSection.svelte';
 	import { consoleStore } from '../store.svelte.ts';
 	import { RINGS } from '../update-policy.ts';
 	import {
@@ -114,6 +115,7 @@
 	let reasonProblem = $state<string | null>(null);
 
 	let preview = $state.raw<DecisionPreview | null>(null);
+	let allowSaveWithoutTenantExceptions = $state(false);
 	let isStale = $state(false);
 	let previewing = $state(false);
 	let saving = $state(false);
@@ -140,6 +142,14 @@
 	);
 	const mode = $derived(withdraw ? ('withdraw' as const) : kind);
 	const blocked = $derived(preview ? blockedText(preview, mode) : null);
+	const protection = $derived(preview?.protection ?? null);
+	const needsProtectionSignature = $derived(
+		protection !== null && protection.signed_script_mode && protection.needs_signature
+	);
+	const protectionBlocksSave = $derived(
+		needsProtectionSignature &&
+			(!allowSaveWithoutTenantExceptions || (protection?.unsignable_settings.length ?? 0) > 0)
+	);
 	const needsLimitChoice = $derived(mode === 'approve' && (preview?.effect.limits.length ?? 0) > 0);
 	const title = $derived(
 		withdraw
@@ -241,7 +251,7 @@
 
 	async function save(event: SubmitEvent) {
 		event.preventDefault();
-		if (!preview || isStale || blocked || saving || previewing) return;
+		if (!preview || isStale || blocked || protectionBlocksSave || saving || previewing) return;
 		reasonProblem = reasonError(reason);
 		if (reasonProblem) {
 			document.getElementById(`${ID}-reason`)?.focus();
@@ -553,6 +563,18 @@
 				<p>{outerEffectText(preview.outerEffect, mode === 'withdraw')}</p>
 			{/if}
 
+			{#if preview.protection}
+				<ProtectionPreviewSection
+					{tenantId}
+					protection={preview.protection}
+					canSignExceptions={canLock}
+					idPrefix={ID}
+					bind:allowSaveWithoutTenantExceptions
+					disabled={saving || previewing}
+					onsigned={() => void runPreview()}
+				/>
+			{/if}
+
 			{#if lines.length > 0}
 				<div class="notice notice-warn" data-testid={`${ID}-not-reached`}>
 					<strong>What it does not reach, or not yet:</strong>
@@ -689,7 +711,7 @@
 						<button
 							type="submit"
 							class="button {mode === 'approve' ? 'button-primary' : 'button-danger'}"
-							disabled={isStale || saving || previewing}
+							disabled={isStale || saving || previewing || protectionBlocksSave}
 						>
 							{saving ? 'Saving…' : confirmLabel}
 						</button>

@@ -2,6 +2,7 @@ import type { Page } from '@playwright/test';
 import type {
 	DeviceSignedModeInfo,
 	SignatureWithdrawalsPage,
+	TenantProtectionStatus,
 	TenantSignedModeInfo,
 	TenantSigningInfo,
 	TenantTerminalPolicy,
@@ -53,6 +54,20 @@ export const NO_TERMINALS: TenantTerminalPolicy = {
 	offered: false
 };
 
+/** Default protection-floor status for tests that are about something else (MT-286). */
+export const NO_PROTECTION_EXCEPTIONS: TenantProtectionStatus = {
+	signed_script_mode: false,
+	active_device_count: 0,
+	protection_enforced_count: 0,
+	exceptions_list: null,
+	refusing_devices: [],
+	refusing_device_count: 0,
+	raised_devices: [],
+	raised_device_count: 0,
+	awaiting_signature_devices: [],
+	awaiting_signature_device_count: 0
+};
+
 /**
  * Answers how a tenant signs (MT-163, MT-165), and what is known of the updates of a PC's agent (MT-194), on pages that
  * are about something else. A later route wins over it.
@@ -81,5 +96,8 @@ export async function seedSignedMode(page: Page) {
 	);
 	await page.route('**/api/v1/tenants/*/terminal-policy', (route) =>
 		route.fulfill(answer(NO_TERMINALS))
+	);
+	await page.route('**/api/v1/tenants/*/protection-exceptions', (route) =>
+		route.fulfill(answer(NO_PROTECTION_EXCEPTIONS))
 	);
 }

@@ -57,10 +57,30 @@
 		</div>
 	{/if}
 	{#if info !== null && text !== null}
-		<p>
+		<div class="badge-row">
 			<span class={['badge', text.tone !== 'neutral' && `badge-${text.tone}`]}>{text.label}</span>
-		</p>
+			{#if info.enforces_protection}
+				<span class="badge badge-ok" data-testid="device-protection-enforced">
+					Protected against weakening
+				</span>
+			{:else if info.state === 'contained'}
+				<span class="badge badge-warn" data-testid="device-protection-enforced">
+					Not yet protected against weakening
+				</span>
+			{/if}
+		</div>
 		<p>{text.detail}</p>
+		{#if info.enforces_protection}
+			<p>
+				This PC reports enforcing the protection floor and refuses policy changes that weaken
+				protection without an operator signature.
+			</p>
+		{:else if info.state === 'contained'}
+			<p>
+				This PC enforces signed scripts, but has not reported enforcing the protection floor yet
+				(update the agent or wait for probation to finish).
+			</p>
+		{/if}
 		{#if info.newest_list === false}
 			<p>It holds an older list of signing keys than this tenant's newest.</p>
 		{/if}
@@ -86,3 +106,12 @@
 		{/if}
 	{/if}
 </section>
+
+<style>
+	.badge-row {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem;
+	}
+</style>

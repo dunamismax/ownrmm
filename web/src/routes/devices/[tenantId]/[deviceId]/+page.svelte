@@ -6,6 +6,7 @@
 	import { AddressedTenant } from '#lib/console/addressed-tenant.svelte.ts';
 	import type {
 		Capability,
+		CreatedSigningRequest,
 		DeviceDefenderComplianceDetail,
 		DeviceEffectivePolicy,
 		DeviceInfo,
@@ -16,6 +17,7 @@
 		InventorySection,
 		Observed,
 		PolicyPreviewResponse,
+		PolicyStatementResponse,
 		PolicySummary,
 		SiteInfo,
 		TagInfo,
@@ -68,11 +70,13 @@
 		uninstallConflictMessage,
 		uninstallMechanismLabel,
 		uninstallRequestSummary,
-		uninstallSourceLabel
+		uninstallSourceLabel,
+		type NumericInputValue
 	} from '#lib/console/format.ts';
 	import {
 		canDecideUpdates,
 		canManagePolicies,
+		canManageSigningKeys,
 		canOpenTerminal,
 		canPlaceDevice,
 		canRevokeDevice,
@@ -81,6 +85,13 @@
 		canStartRustDesk,
 		canUninstallAgent
 	} from '#lib/console/permissions.ts';
+	import {
+		describeProtectionSigningError,
+		parseStatementDays,
+		STATEMENT_DAYS_DEFAULT,
+		STATEMENT_DAYS_MAX,
+		STATEMENT_DAYS_MIN
+	} from '#lib/console/protection.ts';
 	import {
 		formatRustDeskEndpoint,
 		isRemoteAccessObservationStale,
@@ -108,8 +119,10 @@
 		type PolicyNameResolvers
 	} from '#lib/console/policy.ts';
 	import EffectivePolicyView from '#lib/console/policy/EffectivePolicyView.svelte';
+	import PcExceptionSigner from '#lib/console/protection/PcExceptionSigner.svelte';
 	import DeviceAgentUpdate from '#lib/console/rollouts/DeviceAgentUpdate.svelte';
 	import DeviceSignedModePanel from '#lib/console/signing/DeviceSignedModePanel.svelte';
+	import SignPanel from '#lib/console/signing/SignPanel.svelte';
 	import PolicyPreviewPanel from '#lib/console/policy/PolicyPreviewPanel.svelte';
 	import UpdatePolicyView from '#lib/console/policy/UpdatePolicyView.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
@@ -166,6 +179,10 @@
 	let revoking = $state(false);
 	let uninstallDialog: HTMLDialogElement | undefined = $state();
 	let uninstalling = $state(false);
+	let removeAgentDays = $state<NumericInputValue>(String(STATEMENT_DAYS_DEFAULT));
+	let removeAgentDaysError = $state<string | null>(null);
+	let removeAgentSigningRequest = $state.raw<CreatedSigningRequest | null>(null);
+	let showPcExceptionSigner = $state(false);
 	let connectTarget = $state<RustDeskConnectTarget | null>(null);
 
 	// Section history drawer
@@ -275,6 +292,16 @@
 			!agentRemoved &&
 			canPlaceDevice(session, routeTenantId, tenantInfo?.archived ?? false)
 	);
+	const canSignTenantExceptions = $derived(
+		canManageSigningKeys(session, routeTenantId, tenantInfo?.archived ?? false)
+	);
+	const canSignDevicePolicy = $derived(
+		device !== null &&
+			device.revoked_ms === null &&
+			!agentRemoved &&
+			canManagePolicies(session, routeTenantId, tenantInfo?.archived ?? false)
+	);
+	const tenantInSignedMode = $derived(tenantInfo?.signed_script_mode ?? false);
 	const allowSeeRemoteAccessPolicy = $derived(canSeeRemoteAccessPolicy(session, routeTenantId));
 	const allowRustDeskConnect = $derived(
 		device !== null &&
@@ -430,6 +457,9 @@
 		device = null;
 		inventory = null;
 		connectTarget = null;
+		removeAgentSigningRequest = null;
+		removeAgentDaysError = null;
+		showPcExceptionSigner = false;
 		errorMessage = null;
 		actionNotice = null;
 		actionError = null;
@@ -537,6 +567,7 @@
 		draftSiteId = '';
 		draftRing = 'standard';
 		draftTagIds = [];
+		showPcExceptionSigner = false;
 		dismissPlacementPreview();
 	}
 
@@ -772,6 +803,63 @@
 		}
 	}
 
+	async function handlePrepareSignedUninstall() {
+		const tenantId = routeTenantId;
+		const deviceId = routeDeviceId;
+		if (uninstalling || !tenantId || !deviceId) return;
+		const parsedDays = parseStatementDays(removeAgentDays);
+		if (!parsedDays.ok) {
+			removeAgentDaysError = parsedDays.error;
+			return;
+		}
+		removeAgentDaysError = null;
+		uninstallDialog?.close();
+		actionError = null;
+		actionNotice = null;
+		uninstalling = true;
+		try {
+			removeAgentSigningRequest = await consoleStore.api.prepareRemoveAgent(tenantId, deviceId, {
+				expires_in_days: parsedDays.days
+			});
+		} catch (error) {
+			if (error instanceof DuplicateSubmissionError || error instanceof RequestCancelledError)
+				return;
+			if (error instanceof ConsoleApiError && error.status === 401) return;
+			actionError =
+				error instanceof ConsoleApiError
+					? (uninstallConflictMessage(error.code) ?? describeProtectionSigningError(error))
+					: 'Could not prepare the signed agent removal request.';
+		} finally {
+			uninstalling = false;
+		}
+	}
+
+	async function handleApplySignedUninstall(): Promise<() => void> {
+		const tenantId = routeTenantId;
+		const deviceId = routeDeviceId;
+		if (!removeAgentSigningRequest || !tenantId || !deviceId) return () => {};
+		const response = await consoleStore.api.applyRemoveAgent(
+			tenantId,
+			deviceId,
+			removeAgentSigningRequest.id
+		);
+		return () => {
+			removeAgentSigningRequest = null;
+			if (routeTenantId === tenantId && routeDeviceId === deviceId && device !== null) {
+				device = { ...device, pending_uninstall_request: response.request };
+				void pollDeviceStatus(tenantId, deviceId);
+			}
+			actionNotice = uninstallRequestSummary(response);
+		};
+	}
+
+	function handleDevicePcStatementApplied(response: PolicyStatementResponse) {
+		showPcExceptionSigner = false;
+		policyError = null;
+		policyNotice = `Attached signed per-PC policy exception (${response.exception_count} ${response.exception_count === 1 ? 'item' : 'items'}, key ${response.key_id}). The server will re-push the policy now.`;
+		void loadDevicePolicyData(routeTenantId, routeDeviceId);
+	}
+
 	async function openHistory(section: InventorySection, after?: string) {
 		const tenantId = routeTenantId;
 		const deviceId = routeDeviceId;
@@ -957,6 +1045,21 @@
 				{/if}
 				{#if actionNotice}
 					<div class="notice notice-ok" role="status">{actionNotice}</div>
+				{/if}
+
+				{#if removeAgentSigningRequest}
+					{#key removeAgentSigningRequest.id}
+						<SignPanel
+							tenantId={routeTenantId}
+							request={removeAgentSigningRequest}
+							subject="remove_agent"
+							heading="h3"
+							use={handleApplySignedUninstall}
+							onclosed={() => {
+								removeAgentSigningRequest = null;
+							}}
+						/>
+					{/key}
 				{/if}
 
 				{#if terminalLeftMs !== null}
@@ -2282,8 +2385,37 @@
 												{effectivePolicy.policy_refused_settings.join(', ')}
 											</span>
 										{/if}
+										{#if canSignDevicePolicy && effectivePolicy.compiled_sha256 && !showPcExceptionSigner}
+											<div class="row-actions">
+												<button
+													type="button"
+													class="button button-primary"
+													data-testid="device-sign-pc-exception-btn"
+													onclick={() => {
+														showPcExceptionSigner = true;
+													}}
+												>
+													Sign per-PC exception
+												</button>
+											</div>
+										{/if}
 									{/if}
 								</div>
+							{/if}
+
+							{#if showPcExceptionSigner && effectivePolicy.compiled_sha256}
+								<PcExceptionSigner
+									tenantId={routeTenantId}
+									deviceId={routeDeviceId}
+									hostname={device.hostname}
+									policySha256={effectivePolicy.compiled_sha256}
+									settingNames={effectivePolicy.policy_refused_settings ?? []}
+									effectiveDocument={effectivePolicy.effective_document}
+									onapplied={handleDevicePcStatementApplied}
+									onclose={() => {
+										showPcExceptionSigner = false;
+									}}
+								/>
 							{/if}
 
 							<dl class="kv-grid">
@@ -2521,6 +2653,8 @@
 									actionTitle={`Update placement for ${device.hostname ?? shortId(device.id)}`}
 									confirmLabel="Confirm placement"
 									tenantPreview={placementPreview}
+									tenantId={routeTenantId}
+									canSignExceptions={canSignTenantExceptions}
 									resolvers={policyNameResolvers}
 									stale={placementPreviewStale}
 									conflictMessage={placementPreviewConflict}
@@ -2657,6 +2791,39 @@
 						<strong>{device.hostname ?? shortId(device.id)}</strong>. Fresh second-factor
 						verification is required.
 					</p>
+					{#if tenantInSignedMode}
+						<div class="notice notice-info" role="note" data-testid="signed-uninstall-notice">
+							<strong>Signed removal required in signed-script mode:</strong> A PC in signed-script
+							mode refuses unsigned uninstall commands and remains in signed-script mode until
+							removal completes. Prepare a signing code and sign it with
+							<code>ownrmm-cli signing remove-agent</code>.
+						</div>
+						<div class="field">
+							<label for="remove-agent-days">
+								Signed removal valid for (days, {STATEMENT_DAYS_MIN}–{STATEMENT_DAYS_MAX})
+							</label>
+							<input
+								id="remove-agent-days"
+								type="number"
+								inputmode="numeric"
+								min={STATEMENT_DAYS_MIN}
+								max={STATEMENT_DAYS_MAX}
+								step="1"
+								disabled={uninstalling}
+								aria-invalid={removeAgentDaysError ? 'true' : undefined}
+								aria-describedby={removeAgentDaysError ? 'remove-agent-days-error' : undefined}
+								bind:value={removeAgentDays}
+								oninput={() => {
+									removeAgentDaysError = null;
+								}}
+							/>
+							{#if removeAgentDaysError}
+								<p id="remove-agent-days-error" class="field-error" role="alert">
+									{removeAgentDaysError}
+								</p>
+							{/if}
+						</div>
+					{/if}
 					{#if pendingUninstall}
 						<p class="text-muted">
 							An uninstall request is already pending for this device. Confirming will re-send the
@@ -2673,14 +2840,26 @@
 						<button type="button" class="button" onclick={() => uninstallDialog?.close()}>
 							Cancel
 						</button>
-						<button
-							type="button"
-							class="button button-danger"
-							disabled={uninstalling}
-							onclick={handleConfirmUninstall}
-						>
-							Confirm uninstall
-						</button>
+						{#if tenantInSignedMode}
+							<button
+								type="button"
+								class="button button-danger"
+								disabled={uninstalling}
+								data-testid="prepare-signed-uninstall-btn"
+								onclick={() => void handlePrepareSignedUninstall()}
+							>
+								Prepare signed removal
+							</button>
+						{:else}
+							<button
+								type="button"
+								class="button button-danger"
+								disabled={uninstalling}
+								onclick={handleConfirmUninstall}
+							>
+								Confirm uninstall
+							</button>
+						{/if}
 					</div>
 				</div>
 			</dialog>

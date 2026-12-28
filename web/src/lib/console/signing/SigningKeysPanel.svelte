@@ -1,11 +1,17 @@
 <script lang="ts">
-	import type { TenantSignedModeInfo, TenantSigningInfo } from '#lib/api/types.ts';
+	import { resolve } from '$app/paths';
+	import type {
+		TenantProtectionStatus,
+		TenantSignedModeInfo,
+		TenantSigningInfo
+	} from '#lib/api/types.ts';
 	import {
 		ConsoleApiError,
 		DuplicateSubmissionError,
 		RequestCancelledError
 	} from '#lib/console/api.ts';
 	import { formatDateTime } from '#lib/console/format.ts';
+	import { protectionListWarnings } from '#lib/console/protection.ts';
 	import { KEY_LIST_FILE_BYTES, listStatus } from '#lib/console/signing.ts';
 	import RequireSignatures from '#lib/console/signing/RequireSignatures.svelte';
 	import SignedModeCounts from '#lib/console/signing/SignedModeCounts.svelte';
@@ -37,6 +43,8 @@
 	/** A file under another root key, kept until somebody has said that this is what they want. */
 	let otherRoot = $state<string | null>(null);
 	let modeCounts = $state.raw<TenantSignedModeInfo | null>(null);
+	let protectionStatus = $state.raw<TenantProtectionStatus | null>(null);
+	let protectionLoadSeq = 0;
 
 	const list = $derived(signing.key_list);
 	const status = $derived(listStatus(list, Date.now()));
@@ -44,6 +52,32 @@
 		signing.signed_script_mode &&
 			(list === null || (modeCounts !== null && modeCounts.contained === 0))
 	);
+	const protectionWarnings = $derived(
+		protectionStatus !== null
+			? protectionListWarnings(protectionStatus.exceptions_list, Date.now())
+			: []
+	);
+
+	// Check protection exceptions status whenever signed-script mode is on or the key list changes
+	// (PF-13 item 3: removing a key that signed the exceptions list prompts re-signing).
+	$effect(() => {
+		const activeTenant = tenantId;
+		const signedMode = signing.signed_script_mode;
+		void list?.serial;
+		const seq = ++protectionLoadSeq;
+		if (!signedMode) {
+			protectionStatus = null;
+			return;
+		}
+		void consoleStore.api
+			.getTenantProtectionStatus(activeTenant)
+			.then((read) => {
+				if (seq === protectionLoadSeq) protectionStatus = read;
+			})
+			.catch(() => {
+				if (seq === protectionLoadSeq) protectionStatus = null;
+			});
+	});
 
 	async function upload(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
@@ -164,6 +198,23 @@
 		}}
 	/>
 	<RequireSignatures {tenantId} {tenantName} {signing} {canManage} {onchanged} />
+	{#if signing.signed_script_mode}
+		{#each protectionWarnings as warning (warning.kind)}
+			<div
+				class={['notice', warning.tone === 'critical' ? 'notice-critical' : 'notice-warn']}
+				role="alert"
+				data-testid="signing-keys-protection-warning-{warning.kind}"
+			>
+				<strong>{warning.title}:</strong>
+				{warning.detail}
+				<a href="{resolve('/policies')}?tab=protection">Review protection exceptions</a>.
+			</div>
+		{/each}
+		<p class="field-hint">
+			Protection exceptions, refusing PCs, and per-PC statements are managed under
+			<a href="{resolve('/policies')}?tab=protection">Policies &rarr; Protection floor</a>.
+		</p>
+	{/if}
 	{#if notice}
 		<div class="notice notice-ok" role="status">{notice}</div>
 	{/if}

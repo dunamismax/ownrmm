@@ -81,8 +81,26 @@ export function withoutSecrets(
 	return Object.fromEntries(Object.entries(values).filter(([name]) => !secret.has(name)));
 }
 
-/** What waits for the signing tool: a run of a script, once on each device, a rule, or what an operator takes back. */
-export type SigningSubject = 'run' | 'rule' | 'withdrawal';
+/** What waits for the signing tool: a run, a rule, a withdrawal, or a protection-floor statement. */
+export type SigningSubject =
+	'run' | 'rule' | 'withdrawal' | 'protection_exceptions' | 'pc_exception' | 'remove_agent';
+
+/** The exact `ownrmm-cli` command the operator types on their own PC (`SI-45`, `SI-118`–`SI-120`). */
+export function signingCommand(subject: SigningSubject): string {
+	switch (subject) {
+		case 'run':
+		case 'rule':
+			return 'ownrmm-cli sign';
+		case 'withdrawal':
+			return 'ownrmm-cli signing take-back';
+		case 'protection_exceptions':
+			return 'ownrmm-cli signing exceptions';
+		case 'pc_exception':
+			return 'ownrmm-cli signing pc-exception';
+		case 'remove_agent':
+			return 'ownrmm-cli signing remove-agent';
+	}
+}
 
 export const SIGNING_WORDS = {
 	run: {
@@ -116,6 +134,36 @@ export const SIGNING_WORDS = {
 		notUsed: 'The signing tool has handed it in.',
 		using: 'The signing tool has handed it in.',
 		used: 'The signing tool has handed it in.'
+	},
+	protection_exceptions: {
+		heading: 'Sign the tenant protection exceptions list on your own PC',
+		use: 'Store exceptions list',
+		nothing: 'No protection exceptions were stored.',
+		failed: 'The signed exceptions list could not be stored. Try again.',
+		tooLate: 'It was too late to cancel: the exceptions list is being stored, or was.',
+		notUsed: 'It is signed. You asked to cancel it, so the list was not stored from here.',
+		using: 'Signed. Storing the protection exceptions list…',
+		used: 'Protection exceptions list stored.'
+	},
+	pc_exception: {
+		heading: 'Sign this per-PC policy exception on your own PC',
+		use: 'Attach exception to this PC',
+		nothing: 'No exception was attached to this PC.',
+		failed: 'The signed exception could not be attached. Try again.',
+		tooLate: 'It was too late to cancel: the exception is being attached, or was.',
+		notUsed: 'It is signed. You asked to cancel it, so it was not attached from here.',
+		using: 'Signed. Attaching the exception to this PC…',
+		used: 'Signed exception attached to this PC.'
+	},
+	remove_agent: {
+		heading: 'Sign agent removal on your own PC',
+		use: 'Send signed removal',
+		nothing: 'No removal request was sent.',
+		failed: 'The signed removal request could not be sent. Try again.',
+		tooLate: 'It was too late to cancel: the removal request is being sent, or was.',
+		notUsed: 'It is signed. You asked to cancel it, so the removal was not sent from here.',
+		using: 'Signed. Sending the signed agent removal…',
+		used: 'Signed agent removal requested.'
 	}
 } as const satisfies Record<SigningSubject, Record<string, string>>;
 

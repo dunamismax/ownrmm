@@ -29,6 +29,7 @@ import {
 	NEVER_SAID,
 	NO_CHANGES,
 	NO_PCS,
+	NO_PROTECTION_EXCEPTIONS,
 	NO_TERMINALS,
 	NOTHING_TAKEN_BACK
 } from './lib/signed-mode.ts';
@@ -181,6 +182,12 @@ async function mount(
 	await page.route(`${BASE}/terminal-policy`, (route) => json(route, NO_TERMINALS));
 	await page.route(`${BASE}/trust-changes`, (route) => json(route, NO_CHANGES));
 	await page.route(`${BASE}/signature-withdrawals`, (route) => json(route, NOTHING_TAKEN_BACK));
+	await page.route(`${BASE}/protection-exceptions`, (route) =>
+		json(route, {
+			...NO_PROTECTION_EXCEPTIONS,
+			signed_script_mode: fake.signing.signed_script_mode
+		})
+	);
 	const prepared = (route: Route, path: string) => {
 		fake.sent.push({ path, method: 'POST', body: route.request().postDataJSON() });
 		return json(
@@ -941,7 +948,7 @@ test('MT-165, SI-38: a device page says what the PC said last, and shows no key'
 	for (const [answer, label, detail] of cases) {
 		info = answer;
 		await page.goto(`/devices/${TENANT}/${DEVICE}`, { waitUntil: 'networkidle' });
-		await expect(panel.locator('.badge')).toContainText(label);
+		await expect(panel.locator('.badge').first()).toContainText(label);
 		await expect(panel).toContainText(detail);
 	}
 	info = {

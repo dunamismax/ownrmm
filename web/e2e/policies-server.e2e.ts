@@ -69,8 +69,11 @@ test.describe(
 				await page.getByRole('button', { name: 'Sign in with password' }).click();
 				await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
 
-				// 2. Create tenant, site, enrollment token, and enroll a simulated Windows device.
+				// 2. Create unsigned-mode tenant (MT-277: new tenants default to signed-script mode;
+				// signed policy weakening is exercised in protection-server.e2e.ts), site, enrollment token,
+				// and enroll a simulated Windows device.
 				await page.getByLabel('Tenant name').fill('Policy Cascade Lab');
+				await page.getByRole('checkbox', { name: 'Create without signed-script mode' }).check();
 				await page.getByRole('button', { name: 'Create tenant' }).click();
 				await expect(page.getByText('Tenant "Policy Cascade Lab" created.')).toBeVisible();
 

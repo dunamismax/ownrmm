@@ -21,6 +21,7 @@ import {
 	describeWithdrawalReach,
 	describeWithdrawn,
 	listStatus,
+	signingCommand,
 	walkthroughStepStatuses,
 	withoutSecrets
 } from './signing.ts';
@@ -432,5 +433,22 @@ describe('first-operator signed-script walkthrough (MT-277 item 6)', () => {
 			enrollPc: 'done',
 			firstScript: 'pending'
 		});
+	});
+});
+
+describe('protection-floor signing subjects (MT-288, SI-118 to SI-120)', () => {
+	it('maps each protection subject to its exact CLI command and state wording', () => {
+		expect(signingCommand('run')).toBe('ownrmm-cli sign');
+		expect(signingCommand('rule')).toBe('ownrmm-cli sign');
+		expect(signingCommand('withdrawal')).toBe('ownrmm-cli signing take-back');
+		expect(signingCommand('protection_exceptions')).toBe('ownrmm-cli signing exceptions');
+		expect(signingCommand('pc_exception')).toBe('ownrmm-cli signing pc-exception');
+		expect(signingCommand('remove_agent')).toBe('ownrmm-cli signing remove-agent');
+
+		for (const subject of ['protection_exceptions', 'pc_exception', 'remove_agent'] as const) {
+			for (const state of ['waiting', 'opened', 'signed', 'ran'] as const) {
+				expect(describeSigningState(state, subject)).toMatch(/\.$|…$/);
+			}
+		}
 	});
 });

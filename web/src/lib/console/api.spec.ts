@@ -1000,4 +1000,86 @@ describe('ApiClient invariants (P1.8b)', () => {
 		release(jsonResponse(200, sampleResponse));
 		await expect(first).resolves.toEqual(sampleResponse);
 	});
+
+	it('calls protection-floor status and prepare/apply signing endpoints with step-up replay (P4.7, MT-286 to MT-288)', async () => {
+		const calls: Array<{ method: string; url: string; body: string | null }> = [];
+		const stepUpNeeded = new Set([
+			'/api/v1/tenants/t1/protection-exceptions/signing-requests/req-ex/apply',
+			'/api/v1/tenants/t1/devices/d1/policy-statement/signing-requests/req-pc/apply',
+			'/api/v1/tenants/t1/devices/d1/uninstall/signing-requests',
+			'/api/v1/tenants/t1/devices/d1/uninstall/signing-requests/req-rm/apply'
+		]);
+		const seen = new Set<string>();
+		const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+			const url = String(input);
+			const method = init?.method ?? 'GET';
+			const body = typeof init?.body === 'string' ? init.body : null;
+			calls.push({ method, url, body });
+			if (stepUpNeeded.has(url) && !seen.has(url)) {
+				seen.add(url);
+				return jsonResponse(403, { error: 'step_up_required', message: 'Step up.' });
+			}
+			if (url.endsWith('/protection-exceptions')) {
+				return jsonResponse(200, {
+					signed_script_mode: true,
+					active_device_count: 1,
+					protection_enforced_count: 1,
+					exceptions_list: null,
+					refusing_devices: [],
+					refusing_device_count: 0,
+					raised_devices: [],
+					raised_device_count: 0,
+					awaiting_signature_devices: [],
+					awaiting_signature_device_count: 0
+				});
+			}
+			if (url.endsWith('/signing-requests')) {
+				const id = url.includes('protection-exceptions')
+					? 'req-ex'
+					: url.includes('policy-statement')
+						? 'req-pc'
+						: 'req-rm';
+				return jsonResponse(201, { id, code: 'ABCD-1234', ends_ms: 1_900_000_000_000, devices: 1 });
+			}
+			return jsonResponse(200, { ok: true });
+		});
+		const onStepUpRequired = vi.fn(async () => true);
+		const client = new ApiClient({ fetchFn, onStepUpRequired });
+
+		const status = await client.getTenantProtectionStatus('t1');
+		expect(status.signed_script_mode).toBe(true);
+
+		const exReq = await client.prepareProtectionExceptions('t1', {
+			exceptions: [{ family: 'defender', setting: 'pua_protection', value: 'off' }]
+		});
+		expect(exReq.id).toBe('req-ex');
+		await client.applyProtectionExceptions('t1', 'req-ex');
+
+		const pcReq = await client.preparePolicyStatement('t1', 'd1', {
+			policy_sha256: 'a'.repeat(64),
+			exceptions: [{ family: 'defender', setting: 'realtime_protection', value: 'off' }],
+			expires_in_days: 7
+		});
+		expect(pcReq.id).toBe('req-pc');
+		await client.applyPolicyStatement('t1', 'd1', 'req-pc');
+
+		const rmReq = await client.prepareRemoveAgent('t1', 'd1', { expires_in_days: 5 });
+		expect(rmReq.id).toBe('req-rm');
+		await client.applyRemoveAgent('t1', 'd1', 'req-rm');
+
+		expect(onStepUpRequired).toHaveBeenCalledTimes(4);
+		expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+			'GET /api/v1/tenants/t1/protection-exceptions',
+			'POST /api/v1/tenants/t1/protection-exceptions/signing-requests',
+			'POST /api/v1/tenants/t1/protection-exceptions/signing-requests/req-ex/apply',
+			'POST /api/v1/tenants/t1/protection-exceptions/signing-requests/req-ex/apply',
+			'POST /api/v1/tenants/t1/devices/d1/policy-statement/signing-requests',
+			'POST /api/v1/tenants/t1/devices/d1/policy-statement/signing-requests/req-pc/apply',
+			'POST /api/v1/tenants/t1/devices/d1/policy-statement/signing-requests/req-pc/apply',
+			'POST /api/v1/tenants/t1/devices/d1/uninstall/signing-requests',
+			'POST /api/v1/tenants/t1/devices/d1/uninstall/signing-requests',
+			'POST /api/v1/tenants/t1/devices/d1/uninstall/signing-requests/req-rm/apply',
+			'POST /api/v1/tenants/t1/devices/d1/uninstall/signing-requests/req-rm/apply'
+		]);
+	});
 });

@@ -54,7 +54,10 @@ async function signInAndMakeTenant(page: Page, stack: IsolatedStack) {
 	await page.getByLabel('Authenticator code').fill(await stack.totp.nextCode());
 	await page.getByRole('button', { name: 'Sign in with password' }).click();
 	await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
+	// MT-277: new tenants default to signed-script mode; opt out explicitly to exercise unsigned
+	// update holds/decisions (signed protection exceptions are exercised in protection-server.e2e.ts).
 	await page.getByLabel('Tenant name').fill('Patch Lab');
+	await page.getByRole('checkbox', { name: 'Create without signed-script mode' }).check();
 	await page.getByRole('button', { name: 'Create tenant' }).click();
 	await expect(page.getByText('Tenant "Patch Lab" created.')).toBeVisible();
 	const nav = page.getByRole('navigation', { name: 'Console' });

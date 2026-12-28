@@ -9,6 +9,7 @@ import type {
 	PatchDecision,
 	PatchSeverity,
 	PolicyLevel,
+	PolicyProtectionPreview,
 	ReleaseEvidenceInfo,
 	RingCounts,
 	ScanResult,
@@ -586,6 +587,8 @@ export type DecisionPreview = {
 	/** Only for one tenant. */
 	changedDevices: number | null;
 	keptDevices: number | null;
+	/** Protection-floor analysis for tenant update decisions (`MT-287` item 1). */
+	protection: PolicyProtectionPreview | null;
 	/** Only for all tenants. */
 	tenants: { count: number; hasMore: boolean } | null;
 };
@@ -601,6 +604,7 @@ export function tenantPreview(answer: UpdateDecisionPreviewResponse): DecisionPr
 		effect: answer.effect,
 		changedDevices: answer.changed_device_count,
 		keptDevices: answer.kept_device_count,
+		protection: answer.protection,
 		tenants: null
 	};
 }
@@ -616,6 +620,7 @@ export function globalPreview(answer: GlobalUpdateDecisionPreviewResponse): Deci
 		effect: answer.effect,
 		changedDevices: null,
 		keptDevices: null,
+		protection: null,
 		tenants: { count: answer.tenant_count, hasMore: answer.has_more_tenants }
 	};
 }

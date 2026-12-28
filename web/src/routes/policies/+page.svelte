@@ -31,6 +31,7 @@
 	import {
 		canEditGlobalPolicy,
 		canManagePolicies,
+		canManageSigningKeys,
 		canManageTags,
 		canSeePolicies
 	} from '#lib/console/permissions.ts';
@@ -60,12 +61,13 @@
 	import PolicyFamilyForm from '#lib/console/policy/PolicyFamilyForm.svelte';
 	import PolicyPreviewPanel from '#lib/console/policy/PolicyPreviewPanel.svelte';
 	import UpdateWarnings from '#lib/console/policy/UpdateWarnings.svelte';
+	import ProtectionFloorPanel from '#lib/console/protection/ProtectionFloorPanel.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 	import { WINDOWS_UPDATE_FAMILY } from '#lib/console/update-policy.ts';
 	import AgentsNotice from '#lib/console/updates/AgentsNotice.svelte';
 
-	type TabId = 'policies' | 'assignments' | 'tags' | 'global';
+	type TabId = 'policies' | 'assignments' | 'tags' | 'protection' | 'global';
 
 	type PendingTenantAction =
 		| {
@@ -217,6 +219,9 @@
 
 	const canViewTenant = $derived(canSeePolicies(session, selectedTenantId));
 	const canEditTenant = $derived(canManagePolicies(session, selectedTenantId, isTenantArchived));
+	const canSignTenantExceptions = $derived(
+		canManageSigningKeys(session, selectedTenantId, isTenantArchived)
+	);
 	const canEditTags = $derived(canManageTags(session, selectedTenantId, isTenantArchived));
 	const canEditGlobal = $derived(canEditGlobalPolicy(session));
 
@@ -226,7 +231,8 @@
 			list.push(
 				{ id: 'policies', label: 'Policies' },
 				{ id: 'assignments', label: 'Assignments' },
-				{ id: 'tags', label: 'Tags' }
+				{ id: 'tags', label: 'Tags' },
+				{ id: 'protection', label: 'Protection floor' }
 			);
 		}
 		if (canEditGlobal) {
@@ -269,6 +275,7 @@
 			tabParam === 'policies' ||
 			tabParam === 'assignments' ||
 			tabParam === 'tags' ||
+			tabParam === 'protection' ||
 			tabParam === 'global'
 		) {
 			activeTab = tabParam;
@@ -329,7 +336,7 @@
 		policyLoadSeq += 1;
 		loadingSelectedPolicy = false;
 		clearTenantState();
-		if (tenantId && canSeePolicies(consoleStore.session, tenantId)) {
+		if (tenantId && canViewTenant) {
 			void loadTenantPolicyWorkspace(tenantId);
 		}
 	});
@@ -1243,12 +1250,14 @@
 				{/each}
 			</div>
 
-			{#if pendingTenantAction && tenantPreview && effectiveTab !== 'global'}
+			{#if pendingTenantAction && tenantPreview && effectiveTab !== 'global' && effectiveTab !== 'protection'}
 				<PolicyPreviewPanel
 					actionTitle={pendingTenantAction.title}
 					confirmLabel={pendingTenantAction.confirmLabel}
 					destructive={pendingTenantAction.destructive}
 					{tenantPreview}
+					tenantId={selectedTenantId}
+					canSignExceptions={canSignTenantExceptions}
 					{family}
 					showsBoth={pendingTenantAction.kind === 'update_tag' ||
 						pendingTenantAction.kind === 'delete_tag'}
@@ -1911,6 +1920,21 @@
 							{/if}
 						{/if}
 					</section>
+				</div>
+			{/if}
+
+			{#if effectiveTab === 'protection' && selectedTenantId}
+				<div
+					id="policies-tabpanel-protection"
+					role="tabpanel"
+					aria-labelledby="policies-tab-protection"
+					class="section-grid"
+				>
+					<ProtectionFloorPanel
+						tenantId={selectedTenantId}
+						canManageExceptions={canSignTenantExceptions}
+						canSignPcStatements={canEditTenant}
+					/>
 				</div>
 			{/if}
 
