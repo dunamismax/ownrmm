@@ -1473,3 +1473,205 @@ fn up_24_an_agent_without_a_connection_still_deletes_what_an_update_has_left() {
     assert_eq!(driver.updates.as_ref().and_then(SimulatedUpdates::on_disk), None);
     assert_eq!(engine.looks_again_in(250), None, "and is quiet then");
 }
+
+#[test]
+fn f184_pr_151_up_30_transient_unreadable_record_at_end_emits_outcome_on_same_connection() {
+    let moment = Moment { at_work: false, connected: true, acknowledged_ago_ms: Some(0) };
+    let keys = trusted(&[1, 2]);
+    let own = Own { version: OWN, trusted: &keys };
+
+    // Case 1: Open update finishes while `update-trust.cache` has a transient read error;
+    // when readability returns on the SAME connection (`+AGAIN_MS`), the outcome is emitted once.
+    let mut driver = enrolled(45);
+    *driver.update_phase.lock().expect("phase") = Phase::Beside;
+    let mut engine = UpdateEngine::open(&driver);
+    engine.on_session_start();
+    assert_eq!(engine.next_report(), None);
+
+    let mut record = UpdateRecord::default();
+    record.end(&a_transaction(1), Version::new(1, 6, 0), Outcome::RolledBack(RollbackReason::TimeoutAck));
+    crate::update::write_record(driver.storage(), driver.rng(), &record).expect("written");
+    *driver.update_phase.lock().expect("phase") = Phase::NoUpdate;
+
+    // Persistent read fault during the tick where phase transitions to NoUpdate.
+    driver.storage.inject_read_fault_persistent(UPDATE_RECORD_PATH, StorageError::Io(std::io::ErrorKind::Other));
+    driver.clock.advance_both_ms(10_000);
+    assert!(engine.tick(&mut driver, own, moment, None), "phase changed to NoUpdate");
+    assert_eq!(engine.kept(), &Kept::Unreadable);
+    assert_eq!(engine.next_report(), None, "cannot read outcome yet");
+
+    // Readability returns on the SAME live connection; after AGAIN_MS, keep_up -> read_again recovers and reports.
+    driver.storage.clear_faults();
+    driver.clock.advance_both_ms(MINUTE);
+    engine.tick(&mut driver, own, moment, None);
+    assert_eq!(
+        engine.next_report(),
+        Some(status(6, UpdateState::RolledBack, Some("timeout_ack"))),
+        "recovered outcome must be emitted on the current live connection"
+    );
+    assert_eq!(engine.next_report(), None, "emitted only once on the current connection");
+    // Further ticks on the same connection do not duplicate the report.
+    driver.clock.advance_both_ms(2 * MINUTE);
+    engine.tick(&mut driver, own, moment, None);
+    assert_eq!(engine.next_report(), None);
+    // Subsequent reconnect still reports the last outcome normally (`UP-30`).
+    engine.on_session_start();
+    assert_eq!(engine.next_report(), Some(status(6, UpdateState::RolledBack, Some("timeout_ack"))));
+
+    // Case 2: If identity resets before recovery, the old identity's outcome is never replayed (`UP-3`).
+    let mut driver = enrolled(46);
+    *driver.update_phase.lock().expect("phase") = Phase::Beside;
+    let mut engine = UpdateEngine::open(&driver);
+    engine.on_session_start();
+    let mut record = UpdateRecord::default();
+    record.end(&a_transaction(2), Version::new(1, 6, 0), Outcome::RolledBack(RollbackReason::TimeoutConnect));
+    crate::update::write_record(driver.storage(), driver.rng(), &record).expect("written");
+    *driver.update_phase.lock().expect("phase") = Phase::NoUpdate;
+    driver.storage.inject_read_fault_persistent(UPDATE_RECORD_PATH, StorageError::Io(std::io::ErrorKind::Other));
+    driver.clock.advance_both_ms(10_000);
+    engine.tick(&mut driver, own, moment, None);
+    assert_eq!(engine.next_report(), None);
+    engine.on_new_identity(&driver);
+    driver.storage.clear_faults();
+    driver.clock.advance_both_ms(MINUTE);
+    engine.tick(&mut driver, own, moment, None);
+    assert_eq!(engine.next_report(), None, "old identity outcome must never be replayed");
+
+    // Case 3: An active update's prior outcome is never emitted while working (`UP-30`).
+    let mut driver = enrolled(47);
+    let mut record = UpdateRecord::default();
+    record.end(&a_transaction(3), Version::new(1, 6, 0), Outcome::Failed(UpdateFailure::Interrupted));
+    crate::update::write_record(driver.storage(), driver.rng(), &record).expect("written");
+    driver.storage.inject_read_fault_persistent(UPDATE_RECORD_PATH, StorageError::Io(std::io::ErrorKind::Other));
+    let mut engine = UpdateEngine::open(&driver);
+    engine.on_session_start();
+    driver.storage.clear_faults();
+    driver.clock.advance_both_ms(MINUTE);
+    engine.tick(&mut driver, own, moment, None);
+    assert_eq!(engine.next_report(), None, "not triggered without a pending outcome from an ending update");
+}
+
+#[test]
+fn f552_up_7_pr_7_pr_211_post_rate_limit_terminal_http_errors_fail_immediately() {
+    let moment = Moment { at_work: false, connected: true, acknowledged_ago_ms: Some(0) };
+    let keys = trusted(&[1]);
+    let own = Own { version: OWN, trusted: &keys };
+
+    // Terminal HTTP answers after an initial 503/429 must end the try immediately with Failed(download),
+    // never looping for an hour as NotReached.
+    for follow_up in [
+        TransportError::RedirectRefused { status: 302 },
+        TransportError::CaptivePortal { status: 404 },
+        TransportError::UnsupportedContentEncoding,
+        TransportError::CaptivePortal { status: 503 },
+        TransportError::UnexpectedHttpStatus { status: 404 },
+    ] {
+        let mut driver = enrolled(45);
+        let mut engine = UpdateEngine::open(&driver);
+        engine.on_offer(&sign_manifest(&release_key(1), &release(6, FILE)).expect("signs"), own, &mut driver);
+        let mut requests = 0usize;
+        let mut reports = Vec::new();
+        for _ in 0..200 {
+            let mut fetch = |order: FetchOrder| {
+                requests += 1;
+                let err = if requests == 1 {
+                    TransportError::RateLimited { retry_after_s: Some(30) }
+                } else {
+                    follow_up.clone()
+                };
+                order.carry_out(|_, _, _, _| Err(err));
+            };
+            engine.tick(&mut driver, own, moment, Some(&mut fetch));
+            while let Some(report) = engine.next_report() {
+                reports.push(report);
+            }
+            driver.clock.advance_both_ms(1_000);
+        }
+        assert_eq!(requests, 2, "{follow_up:?}: must not retry past the terminal HTTP response");
+        assert_eq!(
+            reports.last(),
+            Some(&status(6, UpdateState::Failed, Some("download"))),
+            "{follow_up:?}: must fail immediately as download"
+        );
+        assert!(!engine.is_working(), "{follow_up:?}: engine must be idle");
+    }
+
+    // Genuine network non-answers and 5xx with no bytes received still retry after 503/429 and succeed.
+    for transient in [
+        TransportError::TcpFailed(std::io::ErrorKind::ConnectionReset),
+        TransportError::Timeout(crate::transport::TimeoutStage::HttpHeaders),
+        TransportError::UnexpectedHttpStatus { status: 502 },
+    ] {
+        let mut driver = enrolled(45);
+        let mut engine = UpdateEngine::open(&driver);
+        engine.on_offer(&sign_manifest(&release_key(1), &release(6, FILE)).expect("signs"), own, &mut driver);
+        let mut requests = 0usize;
+        let mut reached = UpdateState::Downloading;
+        for _ in 0..200 {
+            let mut fetch = |order: FetchOrder| {
+                requests += 1;
+                order.carry_out(|_, _, file, _| match requests {
+                    1 => Err(TransportError::RateLimited { retry_after_s: Some(30) }),
+                    2 => Err(transient.clone()),
+                    _ => {
+                        file.write_all(FILE).expect("written");
+                        Ok(FILE.len() as u64)
+                    }
+                });
+            };
+            engine.tick(&mut driver, own, moment, Some(&mut fetch));
+            while let Some(report) = engine.next_report() {
+                reached = report.state;
+            }
+            driver.clock.advance_both_ms(1_000);
+        }
+        assert_eq!((requests, reached), (3, UpdateState::Verified), "{transient:?}: must retry and succeed");
+    }
+}
+
+#[test]
+fn f608_up_9_pr_151_missing_identity_cache_refuses_self_check() {
+    use ownrmm_proto::update::SelfCheckNeeds;
+
+    // Case 1: Enrolled PC whose `identity.cache` is missing (both with and without `policy.cache`).
+    for with_policy in [false, true] {
+        let mut pc = Pc::new();
+        if with_policy {
+            let document = policy_for(&pc);
+            let policy = PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document) };
+            pc.session(vec![Next::Sends(ServerFrame::PolicySet(policy)), Next::Waits(1)]);
+        }
+        let schemas = pc.driver.policy_schemas();
+        let storage = &pc.driver.storage;
+        crate::os::Storage::remove_file(storage, "identity.cache").expect("removed identity.cache");
+
+        let unreadable = unreadable_state(storage, None, &schemas);
+        assert!(
+            unreadable.iter().any(|name| name == "identity"),
+            "with_policy={with_policy}: missing identity.cache must appear in unreadable_state: {unreadable:?}"
+        );
+        let candidate_answer = SelfCheckAnswer { unreadable: unreadable.clone(), ..answer(6) };
+        assert_eq!(
+            candidate_answer.judge(&release(6, FILE), SelfCheckNeeds::default(), &[], &unreadable),
+            Err(UpdateFailure::SelfCheck),
+            "with_policy={with_policy}: missing identity.cache must never be excused even when both see it"
+        );
+    }
+
+    // Case 2 (control): Valid `identity.cache` present while all optional state files are absent -> allowed.
+    let pc = Pc::new();
+    let schemas = pc.driver.policy_schemas();
+    let storage = &pc.driver.storage;
+    for path in storage.all_paths() {
+        if path != "identity.cache" {
+            let _ = crate::os::Storage::remove_file(storage, &path);
+        }
+    }
+    let unreadable = unreadable_state(storage, None, &schemas);
+    assert_eq!(unreadable, Vec::<String>::new(), "absent optional files remain excused when identity.cache is valid");
+    assert_eq!(
+        answer(6).judge(&release(6, FILE), SelfCheckNeeds::default(), &[], &unreadable),
+        Ok(()),
+        "self-check passes when identity.cache is present and optional files are absent"
+    );
+}

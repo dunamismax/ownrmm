@@ -255,8 +255,11 @@ const fn why(error: &TransportError, has_begun: bool) -> NotFetched {
         // The agent gave up. Why is known where it did.
         TransportError::SinkIo(io::ErrorKind::TimedOut) => UpdateFailure::Download,
         TransportError::SinkIo(kind) => of_disk(*kind),
-        // The server has an answer, and it will not change soon.
-        TransportError::UnexpectedHttpStatus { status: ..500 } => UpdateFailure::Download,
+        // The server has an answer, and it will not change soon (`UP-7`, `PR-7`).
+        TransportError::UnexpectedHttpStatus { status: ..500 }
+        | TransportError::RedirectRefused { .. }
+        | TransportError::CaptivePortal { .. }
+        | TransportError::UnsupportedContentEncoding => UpdateFailure::Download,
         _ if !has_begun => return NotFetched::NotReached,
         _ => UpdateFailure::Download,
     };
@@ -347,6 +350,8 @@ pub struct UpdateEngine {
     phase: Phase,
     /// The last outcome is one of the identity that this PC had before (`UP-3`).
     outcome_is_anothers: bool,
+    /// An open update ended while the update record was unreadable; emit its outcome once readable on this connection (`UP-30`).
+    pending_outcome_report: bool,
     /// The folder may still hold what an earlier process fetched.
     has_leftovers: bool,
     /// When each download of the last 24 hours began, in awake time. A restart begins a new count (`UP-7`).
@@ -377,6 +382,7 @@ impl UpdateEngine {
             work: Work::Idle,
             phase,
             outcome_is_anothers: false,
+            pending_outcome_report: false,
             has_leftovers: true,
             downloads: VecDeque::with_capacity(DOWNLOADS),
             reports: VecDeque::new(),
@@ -436,6 +442,7 @@ impl UpdateEngine {
     /// update is under way: the server would take it for the outcome of that one, which comes when it is over (`UP-30`).
     pub fn on_session_start(&mut self) {
         self.reports.clear();
+        self.pending_outcome_report = false;
         if !self.is_working() {
             self.reports.extend(self.last_outcome());
         }
@@ -448,6 +455,7 @@ impl UpdateEngine {
     /// This PC has a new identity: what became of an update before that is not said in its name (`UP-3`).
     pub fn on_new_identity(&mut self, driver: &dyn AgentDriver) {
         self.reports.clear();
+        self.pending_outcome_report = false;
         self.outcome_is_anothers = true;
         self.forget_outcome(driver);
     }
@@ -535,6 +543,12 @@ impl UpdateEngine {
     fn read_again(&mut self, driver: &dyn AgentDriver) {
         if matches!(self.kept, Kept::Unreadable) {
             self.kept = Kept::read(driver.storage());
+            if self.kept.record().is_some() && self.pending_outcome_report && !self.is_working() {
+                self.pending_outcome_report = false;
+                if let Some(outcome) = self.last_outcome() {
+                    self.report(driver, outcome);
+                }
+            }
         }
     }
 
@@ -548,6 +562,7 @@ impl UpdateEngine {
     fn fail(&mut self, driver: &mut dyn AgentDriver, version: Version, why: UpdateFailure) {
         self.has_leftovers = driver.update_backend().is_some_and(|backend| !backend.discard());
         self.work = Work::Idle;
+        self.pending_outcome_report = false;
         if let Some(mut record) = self.kept.record().cloned() {
             record.never_prepared(version, why);
             if self.kept.write(driver, record) {
@@ -641,11 +656,16 @@ impl UpdateEngine {
             // An update that the new identity has seen the end of is its own.
             self.outcome_is_anothers = false;
             if let Some(outcome) = self.last_outcome() {
+                self.pending_outcome_report = false;
                 self.report(driver, outcome);
+            } else {
+                self.pending_outcome_report = matches!(self.kept, Kept::Unreadable);
             }
             (self.has_leftovers, self.clean_ms, self.health) = (true, now_ms, None);
             // `UP-3`: 60 seconds outside an update.
             self.opened_ms = now_ms;
+        } else {
+            self.pending_outcome_report = false;
         }
         true
     }
@@ -874,6 +894,7 @@ impl UpdateEngine {
         if !self.kept.write(driver, record) {
             return NewRecordOutcome::NotStored;
         }
+        self.pending_outcome_report = false;
         self.has_leftovers = true;
         NewRecordOutcome::Done
     }

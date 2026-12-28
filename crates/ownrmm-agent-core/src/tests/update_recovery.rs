@@ -4,6 +4,7 @@
 //! The PC knows two programs that differ in one thing: what the candidate does when it runs. Windows is played by [`World`]:
 //! it starts services at boot, starts an agent again that crashed, and refuses to replace a program that runs or is held open.
 
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Mutex};
 
@@ -171,6 +172,13 @@ struct World {
     /// A package of ours has stopped the agent and is not done. So often somebody started it or moved a program meanwhile.
     package_works: bool,
     disturbed: usize,
+    /// Scripted answers for `File::Second` hashes, popped before falling back to `second`.
+    second_hash_script: VecDeque<Hashed>,
+    /// Counts `hash()` calls for `File::Second` and `File::Own`.
+    second_hash_calls: usize,
+    own_hash_calls: usize,
+    /// When `enable_agent(false)` runs, records whether `Transaction::read` already had `disabled == true`.
+    disabled_recorded_before_disable: Vec<bool>,
     /// How long no agent ran, at the longest.
     without_agent_since_ms: Option<u64>,
     longest_gap_ms: u64,
@@ -351,6 +359,10 @@ impl Pc {
             agent_starting_window: None,
             notices: 0,
             woken: 0,
+            second_hash_script: VecDeque::new(),
+            second_hash_calls: 0,
+            own_hash_calls: 0,
+            disabled_recorded_before_disable: Vec::new(),
             without_agent_since_ms: None,
             longest_gap_ms: 0,
         }));
@@ -565,6 +577,18 @@ impl Place for Pc {
     }
     fn hash(&self, file: File) -> Hashed {
         self.change(|world| {
+            match file {
+                File::Second => {
+                    world.second_hash_calls += 1;
+                    if let Some(scripted) = world.second_hash_script.pop_front() {
+                        return scripted;
+                    }
+                }
+                File::Own => {
+                    world.own_hash_calls += 1;
+                }
+                File::Installed | File::Candidate => {}
+            }
             let (code, unreadable_until_ms) = match file {
                 File::Installed => (world.installed, world.unreadable_until_ms),
                 File::Candidate => (world.candidate, 0),
@@ -713,7 +737,11 @@ impl Place for Pc {
     }
     fn enable_agent(&mut self, enabled: bool) -> bool {
         step(&self.world);
+        let persisted_disabled = Transaction::read(&self.updates.files).ok().flatten().is_some_and(|tx| tx.disabled);
         self.change(|world| {
+            if !enabled {
+                world.disabled_recorded_before_disable.push(persisted_disabled);
+            }
             let is_refused = world.refusals > 0;
             world.refusals = world.refusals.saturating_sub(1);
             if !is_refused {
@@ -2742,4 +2770,106 @@ fn up_3_up_24_already_corrupt_update_record_allows_completion_when_disk_is_full(
     assert_eq!(Kept::read(&pc.state.files), Kept::Unreadable);
     assert!(pc.change(|world| world.registered.is_none()));
     assert_eq!(pc.updates.files.all_paths(), Vec::<String>::new());
+}
+
+#[test]
+fn f182_up_23_quarantine_preserves_admin_disabled_and_reenables_own_disable() {
+    // Case 1: Administrator disabled the service before quarantine entered.
+    // Quarantine must leave `record.disabled == false` so restoring a good copy keeps the service disabled.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        world.disabled = true;
+        (world.second, world.own, world.installed) = (Some(Code::Torn), Some(Code::Torn), Some(Code::Torn));
+        world.shuts_down_at_ms = Some(world.now_ms + 30 * MINUTE);
+    });
+    let order = pc.change(|world| world.registered.clone()).expect("registered");
+    assert_eq!(run(&mut pc, &order), End::ShutDown);
+    let tx = Transaction::read(&pc.updates.files).expect("readable").expect("transaction");
+    assert_eq!(tx.state, TransactionState::Quarantined);
+    assert!(!tx.disabled, "admin-disabled service must not be marked disabled by quarantine");
+    assert!(pc.change(|world| world.disabled_recorded_before_disable.is_empty()), "no enable_agent(false) needed");
+
+    pc.boot();
+    pc.change(|world| world.second = Some(Code::Old));
+    let order = pc.change(|world| world.registered.clone()).expect("registered");
+    assert_eq!(run(&mut pc, &order), End::Over);
+    pc.change(|world| {
+        assert_eq!(world.installed, Some(Code::Old), "good predecessor copy restored");
+        assert!(world.disabled, "admin-disabled service stays disabled after recovery");
+        assert!(world.running.is_none(), "admin-disabled service is not started");
+        assert!(world.registered.is_none(), "recovery service deregistered");
+    });
+
+    // Case 2 (control): Service was enabled when entering quarantine; recovery persists `record.disabled = true`
+    // BEFORE calling `enable_agent(false)` (`UP-23`) and re-enables it once a good copy returns.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        (world.second, world.own, world.installed) = (Some(Code::Torn), Some(Code::Torn), Some(Code::Torn));
+        world.shuts_down_at_ms = Some(world.now_ms + 30 * MINUTE);
+    });
+    let order = pc.change(|world| world.registered.clone()).expect("registered");
+    assert_eq!(run(&mut pc, &order), End::ShutDown);
+    let tx = Transaction::read(&pc.updates.files).expect("readable").expect("transaction");
+    assert_eq!(tx.state, TransactionState::Quarantined);
+    assert!(tx.disabled, "quarantine recorded that it disabled the enabled service");
+    assert_eq!(
+        pc.change(|world| world.disabled_recorded_before_disable.clone()),
+        vec![true],
+        "UP-23: record.disabled must be persisted before enable_agent(false)"
+    );
+    assert!(pc.change(|world| world.disabled));
+
+    pc.boot();
+    pc.change(|world| world.second = Some(Code::Old));
+    pc.settle();
+    pc.assert_sound("enabled service disabled by quarantine is re-enabled when good copy returns");
+}
+
+#[test]
+fn f183_up_23_up_25_look_hashes_each_backup_copy_once_and_keeps_transient_unreadable() {
+    // Part 1: A single `look()` hashes each backup copy strictly once (never twice).
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.change(|world| {
+        world.second = None;
+        world.own = Some(Code::Old);
+        world.installed = Some(Code::Torn);
+        world.installer_until_ms = world.now_ms + 5 * MINUTE;
+        world.shuts_down_at_ms = Some(world.now_ms + 500);
+        world.second_hash_calls = 0;
+        world.own_hash_calls = 0;
+    });
+    let order = pc.change(|world| world.registered.clone()).expect("registered");
+    assert_eq!(run(&mut pc, &order), End::ShutDown);
+    pc.change(|world| {
+        assert_eq!(world.second_hash_calls, 1, "look() must hash File::Second at most once");
+        assert_eq!(world.own_hash_calls, 1, "look() must hash File::Own at most once");
+    });
+
+    // Part 2: During rollback with `File::Own` absent, scripting `File::Second` to return `Is(predecessor)`
+    // on call 1 and transient `Unreadable` on call 2 (then `Is(predecessor)` thereafter) must NOT evaluate
+    // `has_a_copy == false` and falsely end with `InstalledWithoutPredecessor`.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    until(&mut pc, TransactionState::Probation);
+    pc.boot();
+    pc.change(|world| {
+        world.own = None;
+        world.second = Some(Code::Old);
+        world.installed = Some(Code::New);
+        world.second_hash_script = VecDeque::from([Hashed::Is(hash_of(Code::Old)), Hashed::Unreadable]);
+        world.second_hash_calls = 0;
+    });
+    pc.settle();
+    assert_eq!(
+        outcome(&pc),
+        said("RolledBack", "restarted"),
+        "transient Unreadable after Is(predecessor) must keep has_a_copy true and roll back"
+    );
+    pc.assert_sound("rollback completed after transient Unreadable on File::Second");
 }

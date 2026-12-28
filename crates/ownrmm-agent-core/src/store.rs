@@ -1730,8 +1730,10 @@ pub(crate) fn can_read<T>(
     }
 }
 
+/// The identity file must exist and decode cleanly (`UP-9`, item 2): without it neither program can connect after a swap.
 pub(crate) fn can_read_identity(storage: &dyn Storage) -> Result<(), StoreError> {
-    can_read(storage, IDENTITY_CACHE_PATH, MAX_IDENTITY_RECORD_BYTES, decode_identity_state)
+    let raw = storage.read_file(IDENTITY_CACHE_PATH, MAX_IDENTITY_RECORD_BYTES)?;
+    decode_identity_state(&raw).map(|_| ())
 }
 
 /// A policy in a schema that this program does not know counts as one that it cannot read.

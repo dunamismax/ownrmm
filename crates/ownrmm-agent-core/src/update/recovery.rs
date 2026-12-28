@@ -563,7 +563,8 @@ impl<'a> Recovery<'a> {
             && self.record.as_ref().is_none_or(|record| place.awake_ms() >= record.prepared_ms);
         // One that cannot be read at this moment may be good. Nothing is decided without it (`UP-23`).
         let may_be_good = |file| {
-            matches!(place.hash(file), Hashed::Unreadable) || place.hash(file) == Hashed::Is(self.order.predecessor)
+            let hash = place.hash(file);
+            hash == Hashed::Unreadable || hash == Hashed::Is(self.order.predecessor)
         };
         let has_a_copy = may_be_good(File::Second) || may_be_good(File::Own);
         // In quarantine there is nothing to do but wait for a good program, and an installation may bring it.
@@ -1006,13 +1007,15 @@ impl<'a> Recovery<'a> {
             self.quarantined = true;
             self.go_by(TransactionState::Quarantined, |record| {
                 record.outcome = Some(outcome);
-                record.disabled = true;
             });
             self.place.notice(Notice::Quarantined);
         }
         // Until both hold: Windows must not start that file at the next boot either.
         if let AgentService::There { doing, disabled, .. } = self.place.agent() {
             if !disabled {
+                if self.record.as_ref().is_some_and(|record| !record.disabled) {
+                    self.note(|record| record.disabled = true);
+                }
                 self.place.enable_agent(false);
             }
             if doing != Doing::Stopped {
