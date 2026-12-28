@@ -23,8 +23,8 @@ use crate::clock::{MonotonicClock, RandomSource, ServerTimeEstimator};
 use crate::defender::{
     AntivirusOwnership, DefenderEnforcementOutcome, DefenderEnforcementScope, DefenderEnforcementState,
     DefenderObservationContext, DefenderObservationSnapshot, Df49NoAntivirusTracker, MAX_ENFORCEMENT_STATE_BYTES,
-    enforce_defender_cycle_with_deadline, evaluate_defender_observation, is_other_antivirus_active,
-    parse_gpo_registry_snapshot,
+    enforce_defender_cycle_with_deadline, evaluate_defender_observation, fit_report_to_limits,
+    is_other_antivirus_active, parse_gpo_registry_snapshot,
 };
 use crate::os::{AgentDriver, DefenderBackend, LogEvent, Storage, StorageError};
 use crate::store::{AgentStore, StoragePolicyCache, StoreError, can_read, open_record, seal_record, write_atomic};
@@ -48,8 +48,12 @@ pub const MAX_POLICY_REPORT_SPOOL_ENTRIES: usize = 64;
 /// Maximum combined canonical JSON bytes of queued `policy.report` entries (`4 MiB`, `DF-50`, `DF-55`).
 pub const MAX_POLICY_REPORT_SPOOL_BYTES: usize = 4 * 1024 * 1024;
 
-/// Maximum on-disk sealed envelope size for `policy_reports.spool` (`5 MiB` headroom over 4 MiB + last_report).
-const MAX_POLICY_REPORTS_RECORD_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum on-disk sealed envelope size for `policy_reports.spool` (`6 MiB` headroom over 4 MiB + `last_report`
+/// after base64 expansion in `seal_record`, `H03-02`).
+const MAX_POLICY_REPORTS_RECORD_BYTES: usize = 6 * 1024 * 1024;
+
+/// Backoff before retrying a failed local spool settlement (`DF-50`, `DF-55`, `PR-174`, `F559`).
+const SPOOL_SETTLEMENT_RETRY_MS: u64 = 30_000;
 
 /// Default Defender drift interval in milliseconds (`30 min`, `DF-50`).
 pub const DEFAULT_DRIFT_INTERVAL_MS: u64 = 30 * 60 * 1_000;
@@ -254,7 +258,27 @@ impl PolicyStore {
         let _ = report_bytes;
 
         let next_last = Some(report);
-        let encoded = encode_policy_reports_record(&next_seq_map, next_last.as_ref(), &next_queued)?;
+        let encoded = loop {
+            match encode_policy_reports_record(&next_seq_map, next_last.as_ref(), &next_queued) {
+                Ok(bytes) => break bytes,
+                Err(StoreError::EncodeFailed) if next_queued.len() > 1 => {
+                    let newest = next_last.as_ref();
+                    let evict_idx = next_queued
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| newest.is_none_or(|n| !(r.family == n.family && r.sequence == n.sequence)))
+                        .min_by_key(|(_, r)| (r.sequence, r.collected_at_ms))
+                        .map(|(idx, _)| idx);
+                    let Some(idx) = evict_idx else {
+                        return Err(StoreError::EncodeFailed);
+                    };
+                    let removed = next_queued.remove(idx);
+                    let removed_len = measure_report_bytes(&removed).unwrap_or(0);
+                    total_bytes = total_bytes.saturating_sub(removed_len);
+                }
+                Err(err) => return Err(err),
+            }
+        };
         write_atomic(storage, POLICY_REPORTS_SPOOL_PATH, &encoded, rng)?;
 
         self.next_sequence = next_seq_map;
@@ -744,6 +768,19 @@ fn is_ready(
     false
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PostRemoveAction {
+    AcceptedOrDuplicate,
+    Rejected,
+    DropOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingSpoolSettlement {
+    Remove { family: String, sequence: u64, post_action: PostRemoveAction },
+    Stale { family: String, accepted_sequence: u64 },
+}
+
 /// Manages monotonic-clock policy enforcement scheduling, `DF-49` startup grace, corrupt-cache reporting,
 /// offline `DF-55` persistence, and `policy.report.v1` upload/acknowledgement (`P2.4b`).
 #[derive(Debug)]
@@ -769,6 +806,8 @@ pub struct PolicyEnforcementEngine {
     active_session: Option<u64>,
     pending_online_refresh: bool,
     in_flight_report: Option<InFlightPolicyReport>,
+    pending_settlement: Option<PendingSpoolSettlement>,
+    settlement_retry_mono_ms: Option<u64>,
     session_upload_paused: bool,
     enforced_count: u64,
 }
@@ -801,6 +840,8 @@ impl PolicyEnforcementEngine {
             active_session: None,
             pending_online_refresh: false,
             in_flight_report: None,
+            pending_settlement: None,
+            settlement_retry_mono_ms: None,
             session_upload_paused: false,
             enforced_count: 0,
         }
@@ -929,6 +970,8 @@ impl PolicyEnforcementEngine {
         self.active_session = None;
         self.pending_online_refresh = false;
         self.in_flight_report = None;
+        self.pending_settlement = None;
+        self.settlement_retry_mono_ms = None;
         self.session_upload_paused = false;
     }
 
@@ -968,7 +1011,9 @@ impl PolicyEnforcementEngine {
         }
 
         if has_policy_report && !self.session_upload_paused && store.policy_store().queued_len() > 0 {
-            if let Some(inflight) = &self.in_flight_report {
+            if let Some(retry_at) = self.settlement_retry_mono_ms {
+                consider(retry_at);
+            } else if let Some(inflight) = &self.in_flight_report {
                 consider(inflight.sent_mono_ms.saturating_add(ack_timeout_ms.max(1)));
             } else {
                 consider(mono_now);
@@ -1329,10 +1374,17 @@ impl PolicyEnforcementEngine {
                     if !collected_offline {
                         self.pending_online_refresh = false;
                     }
-                    if let Err(StoreError::Storage(se)) =
-                        store.policy_store_mut().enqueue_report(driver.storage(), report, driver.rng())
-                    {
-                        driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                    match store.policy_store_mut().enqueue_report(driver.storage(), report, driver.rng()) {
+                        Ok(()) => {}
+                        Err(StoreError::Storage(se)) => {
+                            driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                        }
+                        Err(_) => {
+                            driver.log().record(LogEvent::StoreFailure {
+                                area: "policy_reports",
+                                error: StorageError::Io(std::io::ErrorKind::InvalidData),
+                            });
+                        }
                     }
                 }
 
@@ -1351,6 +1403,91 @@ impl PolicyEnforcementEngine {
         }
     }
 
+    fn apply_post_remove(&mut self, store: &AgentStore, family: &str, post_action: &PostRemoveAction, mono_now: u64) {
+        if family != DEFENDER_FAMILY
+            || store.policy_store().queued_reports().iter().any(|r| r.family == DEFENDER_FAMILY)
+        {
+            return;
+        }
+        match post_action {
+            PostRemoveAction::AcceptedOrDuplicate => {
+                if self.pending_online_refresh && store.policy().is_some() {
+                    self.pending_online_refresh = false;
+                    self.trigger_immediate(mono_now);
+                }
+            }
+            PostRemoveAction::Rejected => {
+                self.pending_online_refresh = false;
+            }
+            PostRemoveAction::DropOnly => {}
+        }
+    }
+
+    fn settle_remove(
+        &mut self,
+        driver: &dyn AgentDriver,
+        store: &mut AgentStore,
+        family: String,
+        sequence: u64,
+        post_action: PostRemoveAction,
+        mono_now: u64,
+    ) -> bool {
+        match store.policy_store_mut().remove_queued_report(driver.storage(), &family, sequence, driver.rng()) {
+            Ok(_) => {
+                self.pending_settlement = None;
+                self.settlement_retry_mono_ms = None;
+                self.apply_post_remove(store, &family, &post_action, mono_now);
+                true
+            }
+            Err(StoreError::Storage(se)) => {
+                driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                self.pending_settlement = Some(PendingSpoolSettlement::Remove { family, sequence, post_action });
+                self.settlement_retry_mono_ms = Some(mono_now.saturating_add(SPOOL_SETTLEMENT_RETRY_MS));
+                false
+            }
+            Err(_) => {
+                self.pending_settlement = None;
+                self.settlement_retry_mono_ms = None;
+                true
+            }
+        }
+    }
+
+    fn settle_stale(
+        &mut self,
+        driver: &dyn AgentDriver,
+        store: &mut AgentStore,
+        family: String,
+        accepted_sequence: u64,
+        mono_now: u64,
+    ) -> bool {
+        match store.policy_store_mut().apply_stale_ack(driver.storage(), &family, accepted_sequence, driver.rng()) {
+            Ok(queue_now_empty) => {
+                self.pending_settlement = None;
+                self.settlement_retry_mono_ms = None;
+                driver.log().record(LogEvent::PolicyReportStale { family, accepted_sequence });
+                if queue_now_empty && store.policy().is_some() {
+                    // `PR-174` item 5: trigger an immediate fresh cycle so the server gets current
+                    // post-reset state without waiting a full drift interval.
+                    self.pending_online_refresh = false;
+                    self.trigger_immediate(mono_now);
+                }
+                true
+            }
+            Err(StoreError::Storage(se)) => {
+                driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
+                self.pending_settlement = Some(PendingSpoolSettlement::Stale { family, accepted_sequence });
+                self.settlement_retry_mono_ms = Some(mono_now.saturating_add(SPOOL_SETTLEMENT_RETRY_MS));
+                false
+            }
+            Err(_) => {
+                self.pending_settlement = None;
+                self.settlement_retry_mono_ms = None;
+                true
+            }
+        }
+    }
+
     /// Uploads queued `policy.report` frames in strict ascending `sequence` order when `policy.report.v1` is
     /// negotiated (`PR-149`, `PR-173`, `PR-174`, `PR-177`).
     ///
@@ -1360,6 +1497,28 @@ impl PolicyEnforcementEngine {
     pub fn flush_reports(&mut self, ctx: &mut PolicySessionCtx<'_>, mono_now: u64) -> Result<(), TransportError> {
         if !ctx.has_policy_report || self.session_upload_paused {
             return Ok(());
+        }
+
+        // `F559`: retry deferred local spool settlement before any wire send; back off without flooding or spinning.
+        if let Some(retry_at) = self.settlement_retry_mono_ms {
+            if mono_now < retry_at {
+                return Ok(());
+            }
+            if let Some(pending) = self.pending_settlement.clone() {
+                let settled = match pending {
+                    PendingSpoolSettlement::Remove { family, sequence, post_action } => {
+                        self.settle_remove(ctx.driver, ctx.store, family, sequence, post_action, mono_now)
+                    }
+                    PendingSpoolSettlement::Stale { family, accepted_sequence } => {
+                        self.settle_stale(ctx.driver, ctx.store, family, accepted_sequence, mono_now)
+                    }
+                };
+                if !settled {
+                    return Ok(());
+                }
+            } else {
+                self.settlement_retry_mono_ms = None;
+            }
         }
 
         if let Some(inflight) = &self.in_flight_report {
@@ -1377,16 +1536,42 @@ impl PolicyEnforcementEngine {
 
         let seq = *ctx.send_seq;
         let framed = Framed { seq, re: None, frame: AgentFrame::PolicyReport(Box::new(report.clone())) };
-        let Ok(bytes) = framed.encode(ctx.limits) else {
-            // A report that cannot encode inside negotiated limits cannot be sent; drop it to prevent
-            // head-of-line blocking (`PR-140`, `PR-174`).
-            let _ = ctx.store.policy_store_mut().remove_queued_report(
-                ctx.driver.storage(),
-                &report.family,
-                report.sequence,
-                ctx.driver.rng(),
-            );
-            return Ok(());
+        let bytes = match framed.encode(ctx.limits) {
+            Ok(bytes) => bytes,
+            Err(ownrmm_proto::error::EncodeError(ownrmm_proto::DecodeError::TooLarge)) => {
+                // `F558`: trim sampled unlisted exclusions to negotiated `frame_bytes_to_server` while preserving
+                // `report_id`, `sequence`, all `settings`, and exact `unlisted_exclusions.*.total_count`.
+                let mut trimmed = report.clone();
+                fit_report_to_limits(&mut trimmed, ctx.limits);
+                let retry = trimmed.validate().ok().and_then(|()| {
+                    Framed { seq, re: None, frame: AgentFrame::PolicyReport(Box::new(trimmed)) }.encode(ctx.limits).ok()
+                });
+                if let Some(bytes) = retry {
+                    bytes
+                } else {
+                    // Still unencodable after maximal trimming: drop via bounded settlement path (`PR-140`, `PR-174`).
+                    let _ = self.settle_remove(
+                        ctx.driver,
+                        ctx.store,
+                        report.family,
+                        report.sequence,
+                        PostRemoveAction::DropOnly,
+                        mono_now,
+                    );
+                    return Ok(());
+                }
+            }
+            Err(_) => {
+                let _ = self.settle_remove(
+                    ctx.driver,
+                    ctx.store,
+                    report.family,
+                    report.sequence,
+                    PostRemoveAction::DropOnly,
+                    mono_now,
+                );
+                return Ok(());
+            }
         };
         *ctx.send_seq = seq.saturating_add(1);
         ctx.session.send_text(&bytes, ctx.driver.rng())?;
@@ -1421,54 +1606,27 @@ impl PolicyEnforcementEngine {
 
         match ack.status {
             PolicyReportAckStatus::Accepted | PolicyReportAckStatus::Duplicate => {
-                if let Err(StoreError::Storage(se)) = ctx.store.policy_store_mut().remove_queued_report(
-                    ctx.driver.storage(),
-                    &ack.family,
-                    ack.sequence,
-                    ctx.driver.rng(),
-                ) {
-                    ctx.driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
-                }
-                let is_defender = ack.family == DEFENDER_FAMILY;
                 ctx.driver.log().record(LogEvent::PolicyReportDelivered {
-                    family: ack.family,
+                    family: ack.family.clone(),
                     sequence: ack.sequence,
                     duplicate: ack.status == PolicyReportAckStatus::Duplicate,
                 });
-                if self.pending_online_refresh
-                    && is_defender
-                    && ctx.store.policy().is_some()
-                    && !ctx.store.policy_store().queued_reports().iter().any(|r| r.family == DEFENDER_FAMILY)
-                {
-                    self.pending_online_refresh = false;
-                    self.trigger_immediate(mono_now);
+                if !self.settle_remove(
+                    ctx.driver,
+                    ctx.store,
+                    ack.family,
+                    ack.sequence,
+                    PostRemoveAction::AcceptedOrDuplicate,
+                    mono_now,
+                ) {
+                    return Ok(());
                 }
             }
             PolicyReportAckStatus::Stale => {
-                if let Some(accepted_seq) = ack.accepted_sequence {
-                    match ctx.store.policy_store_mut().apply_stale_ack(
-                        ctx.driver.storage(),
-                        &ack.family,
-                        accepted_seq,
-                        ctx.driver.rng(),
-                    ) {
-                        Ok(queue_now_empty) => {
-                            ctx.driver.log().record(LogEvent::PolicyReportStale {
-                                family: ack.family,
-                                accepted_sequence: accepted_seq,
-                            });
-                            if queue_now_empty && ctx.store.policy().is_some() {
-                                // `PR-174` item 5: trigger an immediate fresh cycle so the server gets current
-                                // post-reset state without waiting a full drift interval.
-                                self.pending_online_refresh = false;
-                                self.trigger_immediate(mono_now);
-                            }
-                        }
-                        Err(StoreError::Storage(se)) => {
-                            ctx.driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
-                        }
-                        Err(_) => {}
-                    }
+                if let Some(accepted_seq) = ack.accepted_sequence
+                    && !self.settle_stale(ctx.driver, ctx.store, ack.family, accepted_seq, mono_now)
+                {
+                    return Ok(());
                 }
             }
             PolicyReportAckStatus::Rejected => {
@@ -1489,18 +1647,15 @@ impl PolicyEnforcementEngine {
                     | PolicyReportRejectReason::InvalidReport => {
                         // Drop permanently rejected report so it cannot head-of-line block newer reports
                         // or trigger `PR-118` disconnect (`PR-174` item 6).
-                        if let Err(StoreError::Storage(se)) = ctx.store.policy_store_mut().remove_queued_report(
-                            ctx.driver.storage(),
-                            &ack.family,
+                        if !self.settle_remove(
+                            ctx.driver,
+                            ctx.store,
+                            ack.family,
                             ack.sequence,
-                            ctx.driver.rng(),
+                            PostRemoveAction::Rejected,
+                            mono_now,
                         ) {
-                            ctx.driver.log().record(LogEvent::StoreFailure { area: "policy_reports", error: se });
-                        }
-                        if ack.family == DEFENDER_FAMILY
-                            && !ctx.store.policy_store().queued_reports().iter().any(|r| r.family == DEFENDER_FAMILY)
-                        {
-                            self.pending_online_refresh = false;
+                            return Ok(());
                         }
                     }
                 }
@@ -1511,7 +1666,14 @@ impl PolicyEnforcementEngine {
     }
 
     /// Handles a server `error` frame referencing an in-flight `policy.report` (`PR-118`, `PR-174` item 6).
-    pub fn on_server_error(&mut self, driver: &dyn AgentDriver, store: &mut AgentStore, code: &str, re: Option<u64>) {
+    pub fn on_server_error(
+        &mut self,
+        driver: &dyn AgentDriver,
+        store: &mut AgentStore,
+        code: &str,
+        re: Option<u64>,
+        mono_now: u64,
+    ) {
         let Some(re_seq) = re else {
             return;
         };
@@ -1524,12 +1686,8 @@ impl PolicyEnforcementEngine {
         let inflight = self.in_flight_report.take();
         if let Some(item) = inflight {
             if code == ErrorFrame::INVALID {
-                let _ = store.policy_store_mut().remove_queued_report(
-                    driver.storage(),
-                    &item.family,
-                    item.sequence,
-                    driver.rng(),
-                );
+                let _ =
+                    self.settle_remove(driver, store, item.family, item.sequence, PostRemoveAction::DropOnly, mono_now);
             } else {
                 // Transient `internal` or `not_allowed`: keep queued and pause uploads for this session.
                 self.session_upload_paused = true;

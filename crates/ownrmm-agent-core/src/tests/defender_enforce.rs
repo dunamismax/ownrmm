@@ -1030,3 +1030,63 @@ fn p2_2c_df_51_df_46_df_47_two_consecutive_failures_abort_and_handover() {
     );
     assert!(compile_local_defender_policy(Some(br#"{"unknown_key":{"value":1}}"#)).is_err());
 }
+
+#[test]
+fn h02_05_df_10_df_38_df_56_scalar_post_write_readback_failure_reports_error_not_drift() {
+    let profile = win11_profile();
+    let now = base_time_ms();
+    let pol = compile_policy(None);
+
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(prefs) = backend.prefs_mut() {
+        prefs.pua_protection = Some(0); // drifted: write succeeds, post-write read-back fails
+        prefs.cloud_extended_timeout_s = Some(10); // drifted: genuine write failure -> stays Drift
+    }
+    // First scalar write (pua_protection) succeeds, then its post-write read-back fails;
+    // second scalar write (cloud_extended_timeout_s) fails outright -> stays Drift.
+    backend.write_actions.push_back(SimulatedWriteAction::Apply);
+    backend
+        .write_actions
+        .push_back(SimulatedWriteAction::Fail(DefenderWriteError::Failed("wmi write failed".to_owned())));
+    backend.push_pref_read_override(Err("transient WMI preference read failure".to_owned()));
+
+    let mut state = DefenderEnforcementState::default();
+    let out1 = enforce_defender_family1(
+        &mut backend,
+        &pol.settings,
+        pol.sha256,
+        DEFENDER_SCHEMA_V1_0,
+        &profile,
+        &make_ctx(1, now),
+        &mut state,
+    )
+    .expect("cycle 1");
+    assert_wire_valid(&out1.evaluation.report);
+
+    let pua = &out1.evaluation.report.settings["pua_protection"];
+    assert_eq!(pua.state, ComplianceState::Error, "H02-05: failed post-write read-back must report Error, not Drift");
+    assert_eq!(pua.reason.as_deref(), Some("readback_failed"));
+    assert_eq!(pua.owner, None);
+    assert_eq!(pua.actual, None);
+    assert!(
+        !state.suppressed.contains_key("pua_protection"),
+        "H02-05: failed read-back must NOT install managed_elsewhere suppression"
+    );
+
+    let timeout = &out1.evaluation.report.settings["cloud_extended_timeout_s"];
+    assert_eq!(timeout.state, ComplianceState::Drift, "H02-05: genuine failed write must remain Drift");
+
+    // Next cycle with healthy read-back: pua_protection already applied -> Compliant immediately!
+    let out2 = enforce_defender_family1(
+        &mut backend,
+        &pol.settings,
+        pol.sha256,
+        DEFENDER_SCHEMA_V1_0,
+        &profile,
+        &make_ctx(2, now + 60_000),
+        &mut state,
+    )
+    .expect("cycle 2");
+    assert_eq!(out2.evaluation.report.settings["pua_protection"].state, ComplianceState::Compliant);
+    assert_eq!(out2.evaluation.report.settings["cloud_extended_timeout_s"].state, ComplianceState::Repaired);
+}

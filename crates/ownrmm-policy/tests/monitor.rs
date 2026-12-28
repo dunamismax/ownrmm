@@ -1813,3 +1813,40 @@ fn al_17_2_h05_02_persisted_count_divergence_triggers_site_group_updated_without
         } if title == "1 device lost connectivity at site"
     ));
 }
+
+#[test]
+fn h03_04_al_14_3_al_14_4_al_14_6_read_errors_yield_no_opinion() {
+    let dev = device_id(42);
+    let server_profile = DeviceProfile {
+        os_family: ownrmm_proto::encoding::OsFamily::Windows,
+        windows_role: Some(WindowsRole::Server),
+        windows_build: Some(17763),
+        defender_modern_available: true,
+        defender_modern_detail: None,
+        security_center2_available: false,
+        available_wmi_parameters: None,
+        local_asr_rule_exclusions_supported: false,
+    };
+
+    for reason in ["status_read_error", "security_center_read_error"] {
+        let mut settings = BTreeMap::new();
+        settings.insert("realtime_protection".to_owned(), setting_row(ComplianceState::Error, None, Some(reason)));
+        let report = sample_policy_report(settings, sample_defender_obs());
+
+        assert_eq!(
+            evaluate_defender_off(&dev, &report).1,
+            MonitorEval::NoOpinion,
+            "H03-04 AL-14.4: {reason} must yield NoOpinion so open defender_off alerts never falsely resolve"
+        );
+        assert_eq!(
+            evaluate_defender_managed_elsewhere(&dev, &report).1,
+            MonitorEval::NoOpinion,
+            "H03-04 AL-14.3: {reason} must yield NoOpinion so open defender_managed_elsewhere alerts never falsely resolve"
+        );
+        assert_eq!(
+            evaluate_defender_server_undeclared(&dev, &report, &server_profile).1,
+            MonitorEval::NoOpinion,
+            "H03-04 AL-14.6: {reason} must yield NoOpinion so open defender_server_undeclared alerts never falsely resolve"
+        );
+    }
+}

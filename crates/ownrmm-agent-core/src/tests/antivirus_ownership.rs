@@ -47,9 +47,9 @@ use crate::agent::{AgentLoop, AgentLoopConfig};
 use crate::clock::MonotonicClock;
 use crate::defender::{
     AntivirusOwnership, AntivirusUnknownReason, AntivirusUnprotectedReason, DefenderEnforcementScope,
-    DefenderEnforcementState, DefenderObservationContext, Df49NoAntivirusTracker, decode_wsc_product_fields,
-    enforce_defender_cycle, evaluate_defender_observation, is_defender_product_name, is_other_antivirus_active,
-    parse_cim_datetime_utc_ms, report_counts_as_df49_unprotected,
+    DefenderEnforcementState, DefenderObservationContext, Df49NoAntivirusTracker, WscProductDecodeOutcome,
+    decode_wsc_product_fields, enforce_defender_cycle, evaluate_defender_observation, is_defender_product_name,
+    is_other_antivirus_active, parse_cim_datetime_utc_ms, report_counts_as_df49_unprotected,
 };
 use crate::os::{KeyCustody, KeySlot};
 use crate::policy_engine::DEFAULT_STARTUP_GRACE_MS;
@@ -218,36 +218,69 @@ fn seed_enrolled_agent_with_policy(
 #[test]
 fn p2_3a_df_48_wsc_product_field_decoding_and_defender_name_filtering() {
     // All four WSC_SECURITY_PRODUCT_STATE enum values + both WSC_SECURITY_SIGNATURE_STATUS values.
-    let on_fresh = decode_wsc_product_fields("Microsoft Defender Antivirus", Some(0), Some(1)).expect("on");
+    let WscProductDecodeOutcome::Decoded(on_fresh) =
+        decode_wsc_product_fields("Microsoft Defender Antivirus", Some(0), Some(1))
+    else {
+        panic!("expected Decoded(on_fresh)");
+    };
     assert_eq!(on_fresh.name, "Microsoft Defender Antivirus");
     assert_eq!(on_fresh.state, AntivirusRegistrationState::On);
     assert_eq!(on_fresh.signatures_up_to_date, Some(true));
 
-    let off_stale = decode_wsc_product_fields("  CrowdStrike Falcon Sensor \t", Some(1), Some(0)).expect("off");
+    let WscProductDecodeOutcome::Decoded(off_stale) =
+        decode_wsc_product_fields("  CrowdStrike Falcon Sensor \t", Some(1), Some(0))
+    else {
+        panic!("expected Decoded(off_stale)");
+    };
     assert_eq!(off_stale.name, "CrowdStrike Falcon Sensor");
     assert_eq!(off_stale.state, AntivirusRegistrationState::Off);
     assert_eq!(off_stale.signatures_up_to_date, Some(false));
 
-    let snoozed = decode_wsc_product_fields("Bitdefender Endpoint", Some(2), None).expect("snoozed");
+    let WscProductDecodeOutcome::Decoded(snoozed) = decode_wsc_product_fields("Bitdefender Endpoint", Some(2), None)
+    else {
+        panic!("expected Decoded(snoozed)");
+    };
     assert_eq!(snoozed.state, AntivirusRegistrationState::Snoozed);
     assert_eq!(snoozed.signatures_up_to_date, None);
 
-    let expired = decode_wsc_product_fields("Legacy AV", Some(3), Some(0)).expect("expired");
+    let WscProductDecodeOutcome::Decoded(expired) = decode_wsc_product_fields("Legacy AV", Some(3), Some(0)) else {
+        panic!("expected Decoded(expired)");
+    };
     assert_eq!(expired.state, AntivirusRegistrationState::Expired);
     assert_eq!(expired.signatures_up_to_date, Some(false));
 
-    // Unknown/error state code fails safe to `Off` (never assumes an unreadable product is protecting).
-    let unknown_state = decode_wsc_product_fields("Unknown State AV", Some(99), Some(42)).expect("unknown");
-    assert_eq!(unknown_state.state, AntivirusRegistrationState::Off);
-    assert_eq!(unknown_state.signatures_up_to_date, None);
+    // Unrecognized/error `get_SignatureStatus` keeps the product with `signatures_up_to_date: None` (no partial error).
+    let WscProductDecodeOutcome::Decoded(sig_unknown) =
+        decode_wsc_product_fields("Signature Unknown AV", Some(0), Some(42))
+    else {
+        panic!("expected Decoded for unrecognized signature status");
+    };
+    assert_eq!(sig_unknown.state, AntivirusRegistrationState::On);
+    assert_eq!(sig_unknown.signatures_up_to_date, None);
 
-    let err_state = decode_wsc_product_fields("Error State AV", None, None).expect("err");
-    assert_eq!(err_state.state, AntivirusRegistrationState::Off);
-    assert_eq!(err_state.signatures_up_to_date, None);
+    // `H03-04` (`DF-48`): unknown/error state code for non-Defender products never fabricates `Off`.
+    assert_eq!(
+        decode_wsc_product_fields("Unknown State AV", Some(99), Some(42)),
+        WscProductDecodeOutcome::UnreadableProduct
+    );
+    assert_eq!(decode_wsc_product_fields("Error State AV", None, None), WscProductDecodeOutcome::UnreadableProduct);
 
-    // Control characters stripped; empty/whitespace-only names dropped.
-    assert!(decode_wsc_product_fields("   \0\r\n  ", Some(0), Some(1)).is_none());
-    let sanitized = decode_wsc_product_fields("Acme\0AV\nPro", Some(0), Some(1)).expect("sanitized");
+    // `H03-04` (`DF-48`): Defender's own unreadable/unknown WSC state is omitted without setting partial_read_error.
+    assert_eq!(
+        decode_wsc_product_fields("Microsoft Defender Antivirus", None, Some(1)),
+        WscProductDecodeOutcome::UnreadableDefenderState
+    );
+    assert_eq!(
+        decode_wsc_product_fields("Windows Defender", Some(99), Some(1)),
+        WscProductDecodeOutcome::UnreadableDefenderState
+    );
+
+    // Control characters stripped; empty/whitespace-only names return `UnreadableProduct`.
+    assert_eq!(decode_wsc_product_fields("   \0\r\n  ", Some(0), Some(1)), WscProductDecodeOutcome::UnreadableProduct);
+    let WscProductDecodeOutcome::Decoded(sanitized) = decode_wsc_product_fields("Acme\0AV\nPro", Some(0), Some(1))
+    else {
+        panic!("expected Decoded(sanitized)");
+    };
     assert_eq!(sanitized.name, "AcmeAV Pro");
 
     // Defender itself never counts as "another antivirus" (`DF-48`), regardless of case or whitespace.
@@ -1081,4 +1114,322 @@ fn p2_3a_df_49_startup_grace_two_consecutive_cycles_and_server_third_party_exemp
     assert_eq!(srv_def_agent.policy_engine().df49_consecutive_unprotected_cycles(), 2);
     assert!(srv_def_agent.policy_engine().df49_no_antivirus_alert());
     assert!(srv_def_driver.defender_backend.as_ref().expect("backend").recorded_writes.is_empty());
+}
+
+#[test]
+fn h03_04_df_46_df_48_df_49_df_60_df_64_partial_wsc_read_error_precedence_matrix() {
+    use ownrmm_proto::policy::EnforcementMode;
+
+    let now_ms = parse_cim_datetime_utc_ms("20261220120000.000000+000", None).expect("now");
+    let enforce_policy = compile_policy(
+        sample_id(0x34),
+        DefenderPolicyDocument { cloud_extended_timeout_s: Some(ScalarOverride::unlocked(42)), ..Default::default() },
+    );
+    let observe_policy = compile_policy(
+        sample_id(0x35),
+        DefenderPolicyDocument {
+            enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+            ..Default::default()
+        },
+    );
+    let client_profile = win11_profile(true);
+    let server_profile = server_2019_profile();
+
+    // 1. Client, Defender Off, WSC available, no readable non-Defender AV on, partial_read_error = true ->
+    //    Unknown(SecurityCenterReadError), error("security_center_read_error"), 0 writes, NOT DF-49 unprotected!
+    {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.security_center_available = Some(true);
+        backend.snapshot.security_center_partial_read_error = true;
+        backend.snapshot.registered_antivirus.clear();
+        if let Some(st) = backend.status_mut() {
+            st.am_service_enabled = Some(false);
+            st.am_running_mode = Some("Not running".to_owned());
+        }
+        let mut state = DefenderEnforcementState::default();
+        let out = crate::defender::enforce_defender_all(
+            &mut backend,
+            &enforce_policy.settings,
+            enforce_policy.sha256,
+            DEFENDER_SCHEMA_V1_0,
+            &client_profile,
+            &default_ctx(1, now_ms),
+            &mut state,
+        )
+        .expect("cell 1");
+        assert_eq!(out.writes_attempted, 0);
+        assert_eq!(
+            out.evaluation.antivirus_ownership,
+            AntivirusOwnership::Unknown(AntivirusUnknownReason::SecurityCenterReadError)
+        );
+        assert_all_applicable_defender_settings_state(
+            &out.evaluation.report,
+            ComplianceState::Error,
+            None,
+            Some("security_center_read_error"),
+        );
+        assert!(!report_counts_as_df49_unprotected(&out.evaluation.report, &client_profile, &enforce_policy.settings));
+        assert_wire_roundtrip(&out.evaluation.report);
+
+        // Same under `DF-64` `observe` mode: still error("security_center_read_error") with 0 writes!
+        let out_obs = crate::defender::enforce_defender_all(
+            &mut backend,
+            &observe_policy.settings,
+            observe_policy.sha256,
+            DEFENDER_SCHEMA_V1_0,
+            &client_profile,
+            &default_ctx(2, now_ms + 60_000),
+            &mut state,
+        )
+        .expect("cell 1 observe");
+        assert_eq!(out_obs.writes_attempted, 0);
+        assert_eq!(
+            out_obs.evaluation.antivirus_ownership,
+            AntivirusOwnership::Unknown(AntivirusUnknownReason::SecurityCenterReadError)
+        );
+        assert_all_applicable_defender_settings_state(
+            &out_obs.evaluation.report,
+            ComplianceState::Error,
+            None,
+            Some("security_center_read_error"),
+        );
+    }
+
+    // 2. Client, Defender Passive, stale signatures (72h > 48h), partial_read_error = true ->
+    //    Unknown(SecurityCenterReadError), error("security_center_read_error"), AND passive DF-15 signature age still evaluated!
+    {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.security_center_available = Some(true);
+        backend.snapshot.security_center_partial_read_error = true;
+        backend.snapshot.registered_antivirus.clear();
+        if let Some(st) = backend.status_mut() {
+            st.am_running_mode = Some("Passive Mode".to_owned());
+            st.signature_last_updated_raw = Some("20261217120000.000000+000".to_owned()); // 72h old
+        }
+        let mut state = DefenderEnforcementState::default();
+        let out = crate::defender::enforce_defender_all(
+            &mut backend,
+            &enforce_policy.settings,
+            enforce_policy.sha256,
+            DEFENDER_SCHEMA_V1_0,
+            &client_profile,
+            &default_ctx(3, now_ms),
+            &mut state,
+        )
+        .expect("cell 2 passive");
+        assert_eq!(out.writes_attempted, 0);
+        assert_eq!(
+            out.evaluation.antivirus_ownership,
+            AntivirusOwnership::Unknown(AntivirusUnknownReason::SecurityCenterReadError)
+        );
+        assert!(out.evaluation.signature_age_alert, "DF-15 passive signature age must still be evaluated");
+        assert_eq!(out.evaluation.report.defender.as_ref().expect("def").signature_age_hours, Some(72));
+    }
+
+    // 3. Precedence step 3: Defender inactive + readable non-Defender AV `on` + partial_read_error = true ->
+    //    OtherAntivirusActive (`managed_elsewhere(other_antivirus)`), NOT Error!
+    {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.security_center_available = Some(true);
+        backend.snapshot.security_center_partial_read_error = true;
+        backend.snapshot.registered_antivirus = vec![RegisteredAntivirus {
+            name: "CrowdStrike Falcon Sensor".to_owned(),
+            state: AntivirusRegistrationState::On,
+            signatures_up_to_date: Some(true),
+        }];
+        if let Some(st) = backend.status_mut() {
+            st.am_service_enabled = Some(false);
+            st.am_running_mode = Some("Not running".to_owned());
+        }
+        let mut state = DefenderEnforcementState::default();
+        let out = crate::defender::enforce_defender_all(
+            &mut backend,
+            &enforce_policy.settings,
+            enforce_policy.sha256,
+            DEFENDER_SCHEMA_V1_0,
+            &client_profile,
+            &default_ctx(4, now_ms),
+            &mut state,
+        )
+        .expect("cell 3");
+        assert_eq!(out.writes_attempted, 0);
+        assert_eq!(out.evaluation.antivirus_ownership, AntivirusOwnership::OtherAntivirusActive);
+        assert_all_applicable_defender_settings_state(
+            &out.evaluation.report,
+            ComplianceState::ManagedElsewhere,
+            Some(PolicyOwner::OtherAntivirus),
+            None,
+        );
+    }
+
+    // 4. Precedence step 4: `snapshot.status.is_err()` + partial_read_error = true ->
+    //    `status_read_error` takes precedence over `security_center_read_error`!
+    {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.security_center_available = Some(true);
+        backend.snapshot.security_center_partial_read_error = true;
+        backend.snapshot.registered_antivirus.clear();
+        backend.snapshot.status = Err("WMI timeout".to_owned());
+        let mut state = DefenderEnforcementState::default();
+        let out = crate::defender::enforce_defender_all(
+            &mut backend,
+            &enforce_policy.settings,
+            enforce_policy.sha256,
+            DEFENDER_SCHEMA_V1_0,
+            &client_profile,
+            &default_ctx(5, now_ms),
+            &mut state,
+        )
+        .expect("cell 4");
+        assert_eq!(out.writes_attempted, 0);
+        assert_eq!(
+            out.evaluation.antivirus_ownership,
+            AntivirusOwnership::Unknown(AntivirusUnknownReason::DefenderStatusUnreadable)
+        );
+        assert_all_applicable_defender_settings_state(
+            &out.evaluation.report,
+            ComplianceState::Error,
+            None,
+            Some("status_read_error"),
+        );
+    }
+
+    // 5. Precedence step 5: Defender cleanly read as Active + partial_read_error = true ->
+    //    DefenderActive, normal enforcement proceeds!
+    {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.security_center_available = Some(true);
+        backend.snapshot.security_center_partial_read_error = true;
+        backend.prefs_mut().expect("prefs").cloud_extended_timeout_s = Some(10);
+        let mut state = DefenderEnforcementState::default();
+        let out = crate::defender::enforce_defender_all(
+            &mut backend,
+            &enforce_policy.settings,
+            enforce_policy.sha256,
+            DEFENDER_SCHEMA_V1_0,
+            &client_profile,
+            &default_ctx(6, now_ms),
+            &mut state,
+        )
+        .expect("cell 5");
+        assert_eq!(out.evaluation.antivirus_ownership, AntivirusOwnership::DefenderActive);
+        assert_eq!(out.writes_attempted, 1);
+        assert_eq!(out.evaluation.report.settings["cloud_extended_timeout_s"].state, ComplianceState::Repaired);
+    }
+
+    // 6. Precedence step 2: Windows Server (and client with security_center_available == Some(false)) ignores
+    //    `security_center_partial_read_error` and is governed strictly by `DF-60`!
+    for (label, profile_case, sc_avail) in
+        [("server", &server_profile, Some(false)), ("client_wsc_unavailable", &client_profile, Some(false))]
+    {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.security_center_available = sc_avail;
+        backend.snapshot.security_center_partial_read_error = true;
+        backend.snapshot.registered_antivirus.clear();
+        if let Some(st) = backend.status_mut() {
+            st.am_service_enabled = Some(false);
+            st.am_running_mode = Some("Not running".to_owned());
+        }
+        let mut state = DefenderEnforcementState::default();
+        let out = crate::defender::enforce_defender_all(
+            &mut backend,
+            &enforce_policy.settings,
+            enforce_policy.sha256,
+            DEFENDER_SCHEMA_V1_0,
+            profile_case,
+            &default_ctx(7, now_ms),
+            &mut state,
+        )
+        .expect("cell 6");
+        assert_eq!(
+            out.evaluation.antivirus_ownership,
+            AntivirusOwnership::Unprotected(AntivirusUnprotectedReason::DefenderOffNoOtherAv),
+            "{label}: DF-60 governs when requires_server_primary_av_declaration()"
+        );
+        assert_all_applicable_defender_settings_state(&out.evaluation.report, ComplianceState::DefenderOff, None, None);
+    }
+
+    // 7. Precedence step 1: `defender_modern_available == false` -> DefenderUnavailable regardless of partial_read_error.
+    {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.defender_modern_available = false;
+        backend.snapshot.security_center_partial_read_error = true;
+        let mut state = DefenderEnforcementState::default();
+        let out = crate::defender::enforce_defender_all(
+            &mut backend,
+            &enforce_policy.settings,
+            enforce_policy.sha256,
+            DEFENDER_SCHEMA_V1_0,
+            &client_profile,
+            &default_ctx(8, now_ms),
+            &mut state,
+        )
+        .expect("cell 7");
+        assert_eq!(out.evaluation.antivirus_ownership, AntivirusOwnership::DefenderUnavailable);
+    }
+
+    // 8. Control: known inactive non-Defender product (`Off`) without partial_read_error -> still Unprotected / DefenderOff.
+    {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.security_center_available = Some(true);
+        backend.snapshot.security_center_partial_read_error = false;
+        backend.snapshot.registered_antivirus = vec![RegisteredAntivirus {
+            name: "CrowdStrike Falcon Sensor".to_owned(),
+            state: AntivirusRegistrationState::Off,
+            signatures_up_to_date: Some(true),
+        }];
+        if let Some(st) = backend.status_mut() {
+            st.am_service_enabled = Some(false);
+            st.am_running_mode = Some("Not running".to_owned());
+        }
+        let mut state = DefenderEnforcementState::default();
+        let out = crate::defender::enforce_defender_all(
+            &mut backend,
+            &enforce_policy.settings,
+            enforce_policy.sha256,
+            DEFENDER_SCHEMA_V1_0,
+            &client_profile,
+            &default_ctx(9, now_ms),
+            &mut state,
+        )
+        .expect("cell 8");
+        assert_eq!(
+            out.evaluation.antivirus_ownership,
+            AntivirusOwnership::Unprotected(AntivirusUnprotectedReason::DefenderOffNoOtherAv)
+        );
+        assert!(report_counts_as_df49_unprotected(&out.evaluation.report, &client_profile, &enforce_policy.settings));
+    }
+
+    // 9. Startup grace (`policy_engine::is_ready`): partial_read_error while Defender Off does NOT exit grace early
+    //    and once grace expires records Unknown(SecurityCenterReadError) with DF-49 consecutive == 0!
+    {
+        let dev_id = sample_id(0x39);
+        let pol = compile_policy(
+            dev_id.clone(),
+            DefenderPolicyDocument { drift_interval_minutes: Some(ScalarOverride::unlocked(15)), ..Default::default() },
+        );
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.security_center_available = Some(true);
+        backend.snapshot.security_center_partial_read_error = true;
+        backend.snapshot.registered_antivirus.clear();
+        if let Some(st) = backend.status_mut() {
+            st.am_service_enabled = Some(false);
+            st.am_running_mode = Some("Not running".to_owned());
+        }
+        let mut driver = SimulatedDriver::new(3049).with_defender_backend(backend);
+        let mut agent = seed_enrolled_agent_with_policy(&driver, &dev_id, &pol.policy_set, DEFAULT_STARTUP_GRACE_MS);
+
+        agent.tick_policy_offline(&mut driver);
+        assert_eq!(agent.store().policy_store().queued_len(), 0, "still in startup grace");
+
+        driver.clock.advance_both_ms(DEFAULT_STARTUP_GRACE_MS);
+        agent.tick_policy_offline(&mut driver);
+        assert_eq!(agent.store().policy_store().queued_len(), 1);
+        assert_eq!(
+            agent.policy_engine().last_antivirus_ownership(),
+            Some(AntivirusOwnership::Unknown(AntivirusUnknownReason::SecurityCenterReadError))
+        );
+        assert_eq!(agent.policy_engine().df49_consecutive_unprotected_cycles(), 0);
+        assert!(!agent.policy_engine().df49_no_antivirus_alert());
+    }
 }

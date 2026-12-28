@@ -1623,3 +1623,396 @@ fn df_50_df_55_q_264_collected_offline_provenance_persistence_reconnect_refresh_
         assert_eq!(agent.store().policy_store().last_report().expect("last").sequence, 6);
     }
 }
+
+#[test]
+fn f558_df_50_df_57_pr_140_pr_173_queued_report_trimmed_under_reduced_frame_bytes_to_server() {
+    use ownrmm_proto::policy_report::PolicyReport;
+
+    let device_id = test_id(0x58);
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    if let Some(prefs) = backend.prefs_mut() {
+        // Seed large unlisted exclusions across multiple buckets so the offline report (~60 KiB) fits 256 KiB
+        // cleanly but exceeds a reduced negotiated `frame_bytes_to_server = 32 KiB`.
+        let make_entries = |prefix: &str, count: usize| -> Vec<String> {
+            (0..count).map(|i| format!(r"C:\LongExclusionPath\{prefix}\{i:04}\{}", "a".repeat(220))).collect()
+        };
+        prefs.exclusion_paths = Some(make_entries("paths", 64));
+        prefs.exclusion_processes = Some(make_entries("procs", 64));
+        prefs.asr_exclusions = Some(make_entries("asr", 64));
+    }
+
+    let mut driver = SimulatedDriver::new(5580).with_defender_backend(backend);
+    seed_enrolled_driver(&driver, &device_id);
+    let pset = compile_policy_set(&device_id, 1, DefenderPolicyDocument::default());
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+    {
+        let verified =
+            validate_policy_set(&pset, Some(&device_id), &driver.policy_schemas, 262_144).expect("valid policy");
+        agent.store_mut().save_policy(&driver.storage, verified, &*driver.rng).expect("save policy");
+    }
+
+    // Produce offline report against default 256 KiB budget.
+    agent.tick_policy_offline(&mut driver);
+    assert_eq!(agent.store().policy_store().queued_len(), 1);
+    let queued = agent.store().policy_store().queued_reports()[0].clone();
+    let full_len = Framed { seq: 1, re: None, frame: AgentFrame::PolicyReport(Box::new(queued.clone())) }
+        .encode(&EffectiveLimits::BUILT_IN)
+        .expect("fits 256 KiB")
+        .len();
+    assert!(full_len > 32 * 1024, "test setup must exceed 32 KiB (got {full_len} B)");
+
+    let mut reduced_limits = Limits::defaults();
+    reduced_limits.frame_bytes_to_server = Some(32 * 1024);
+    let reduced_eff = EffectiveLimits { frame_bytes_to_server: 32 * 1024, ..EffectiveLimits::BUILT_IN };
+
+    // Session 1: connect with reduced 32 KiB limit, leave ACK undelivered to verify idempotent replay too.
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let mut w1 = make_welcome(1_760_050_000_000, vec![POLICY_REPORT_FEATURE.to_owned()]);
+    w1.limits = reduced_limits;
+    let t1 = transport.push_session(
+        w1,
+        vec![ScriptedRecv::Tick { advance_ms: 10 }, ScriptedRecv::Closed { code: Some(1001), reason: String::new() }],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+
+    let sent_1: Vec<PolicyReport> = t1
+        .sent_frames()
+        .iter()
+        .filter_map(|raw| {
+            assert!(raw.len() <= 32 * 1024, "sent frame exceeded negotiated 32 KiB cap");
+            match decode_agent_frame(raw, &reduced_eff).expect("valid reduced frame").frame {
+                AgentFrame::PolicyReport(r) => Some(*r),
+                _ => None,
+            }
+        })
+        .collect();
+    assert_eq!(sent_1.len(), 1, "F558: queued report MUST be trimmed and sent instead of dropped");
+    let trimmed = &sent_1[0];
+    assert_eq!(trimmed.report_id, queued.report_id, "F558: trimmed report must preserve report_id");
+    assert_eq!(trimmed.sequence, queued.sequence, "F558: trimmed report must preserve sequence");
+    assert_eq!(trimmed.settings.len(), queued.settings.len(), "F558: trimmed report must preserve all settings");
+    let orig_unlisted = &queued.defender.as_ref().expect("orig defender").unlisted_exclusions;
+    let trim_unlisted = &trimmed.defender.as_ref().expect("trim defender").unlisted_exclusions;
+    for kind in [ExclusionKind::Path, ExclusionKind::Process, ExclusionKind::AsrPath] {
+        assert_eq!(
+            trim_unlisted.get(&kind).map(|b| b.total_count),
+            orig_unlisted.get(&kind).map(|b| b.total_count),
+            "F558: exact unlisted total_count must be preserved for {kind:?}"
+        );
+    }
+
+    // Session 2: replay on same reduced limit and ACK; verify idempotent replay and clean spool drain.
+    let mut w2 = make_welcome(1_760_050_005_000, vec![POLICY_REPORT_FEATURE.to_owned()]);
+    w2.limits = reduced_limits;
+    let t2 = transport.push_session(
+        w2,
+        vec![
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Text(encode_server_frame(
+                1,
+                Some(2),
+                ServerFrame::PolicyReportAck(PolicyReportAck {
+                    report_id: queued.report_id.clone(),
+                    family: DEFENDER_FAMILY.to_owned(),
+                    sequence: queued.sequence,
+                    status: PolicyReportAckStatus::Accepted,
+                    accepted_sequence: Some(queued.sequence),
+                    accepted_report_id: Some(queued.report_id.clone()),
+                    reason: None,
+                }),
+            )),
+            ScriptedRecv::Tick { advance_ms: 10 },
+            ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+        ],
+    );
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+    let sent_2: Vec<PolicyReport> = t2
+        .sent_frames()
+        .iter()
+        .filter_map(|raw| match decode_agent_frame(raw, &reduced_eff).expect("valid reduced frame").frame {
+            AgentFrame::PolicyReport(r) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    assert!(!sent_2.is_empty());
+    assert_eq!(sent_2[0].report_id, queued.report_id);
+    assert_eq!(sent_2[0].sequence, queued.sequence);
+    assert_eq!(
+        sent_2[0].defender.as_ref().expect("def").unlisted_exclusions,
+        trimmed.defender.as_ref().expect("def").unlisted_exclusions,
+        "F558: trimming must be deterministic across replays"
+    );
+}
+
+#[test]
+fn f559_df_50_df_55_pr_174_storage_failure_on_ack_or_drop_backs_off_without_flood_or_spin() {
+    use crate::os::StorageError;
+    use crate::sim::{FaultRule, WriteFault};
+    use ownrmm_proto::policy_report::PolicyReport;
+
+    let device_id = test_id(0x59);
+    let run_case = |ack_frame: Box<dyn Fn(&PolicyReport) -> ServerFrame>, label: &str| {
+        let mut driver = SimulatedDriver::new(5590).with_defender_backend(SimulatedDefenderBackend::default_win11());
+        seed_enrolled_driver(&driver, &device_id);
+        let pset = compile_policy_set(&device_id, 1, DefenderPolicyDocument::default());
+        let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+        cfg.policy_startup_grace_ms = 0;
+        let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+        {
+            let verified =
+                validate_policy_set(&pset, Some(&device_id), &driver.policy_schemas, 262_144).expect("valid policy");
+            agent.store_mut().save_policy(&driver.storage, verified, &*driver.rng).expect("save policy");
+        }
+
+        // Enqueue 2 offline reports: seq 1 and seq 2.
+        agent.tick_policy_offline(&mut driver);
+        driver.clock.advance_both_ms(5_000);
+        driver.trigger_wsc_change();
+        agent.tick_policy_offline(&mut driver);
+        assert_eq!(agent.store().policy_store().queued_len(), 2, "{label}: setup 2 queued reports");
+        let rep1 = agent.store().policy_store().queued_reports()[0].clone();
+        let rep2 = agent.store().policy_store().queued_reports()[1].clone();
+        assert_eq!((rep1.sequence, rep2.sequence), (1, 2));
+
+        // Fail spool writes while ACK/error for seq 1 arrives.
+        driver.storage.inject_fault(FaultRule::persistent(
+            POLICY_REPORTS_SPOOL_PATH,
+            WriteFault::SyncFile(StorageError::NoSpace),
+        ));
+
+        let t_before_session = driver.clock.now_ms();
+        let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+        let t1 = transport.push_session(
+            make_welcome(1_760_060_000_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+            vec![
+                ScriptedRecv::Tick { advance_ms: 10 },
+                ScriptedRecv::Text(encode_server_frame(1, Some(2), ack_frame(&rep1))),
+                // Several short ticks well under 30 s must NOT retransmit seq 1 or spin!
+                ScriptedRecv::Tick { advance_ms: 500 },
+                ScriptedRecv::Tick { advance_ms: 500 },
+                ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+            ],
+        );
+        assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+        let sent_1: Vec<u64> = decode_sent_frames(&t1.sent_frames())
+            .into_iter()
+            .filter_map(|f| match f.frame {
+                AgentFrame::PolicyReport(r) => Some(r.sequence),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sent_1,
+            vec![1],
+            "F559 ({label}): storage failure on settlement MUST NOT immediately retransmit seq 1"
+        );
+
+        let probe_now = t_before_session + 500;
+        let wake = agent
+            .policy_engine()
+            .next_wake_mono_ms(probe_now, agent.store(), true, 30_000)
+            .expect("must have bounded settlement wake");
+        assert!(
+            wake >= t_before_session + 30_000,
+            "F559 ({label}): next_wake_mono_ms must back off 30 s instead of 1 ms spin (t_before={t_before_session}, probe_now={probe_now}, wake={wake})"
+        );
+
+        // Restore storage, advance past 30 s backoff, reconnect -> settles seq 1 locally and flushes seq 2 (not seq 1)!
+        driver.storage.clear_faults();
+        driver.clock.advance_both_ms(31_000);
+        let t2 = transport.push_session(
+            make_welcome(1_760_060_040_000, vec![POLICY_REPORT_FEATURE.to_owned()]),
+            vec![
+                ScriptedRecv::Tick { advance_ms: 10 },
+                ScriptedRecv::Closed { code: Some(1001), reason: String::new() },
+            ],
+        );
+        assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::SessionEnded { .. }));
+        let sent_2: Vec<u64> = decode_sent_frames(&t2.sent_frames())
+            .into_iter()
+            .filter_map(|f| match f.frame {
+                AgentFrame::PolicyReport(r) => Some(r.sequence),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !sent_2.contains(&1),
+            "F559 ({label}): after storage recovery, already-settled seq 1 MUST NOT be retransmitted (got {sent_2:?})"
+        );
+        if label != "Stale(2)" {
+            assert!(
+                sent_2.contains(&2),
+                "F559 ({label}): after settling seq 1, seq 2 MUST flush in order (got {sent_2:?})"
+            );
+        }
+    };
+
+    run_case(
+        Box::new(|r| {
+            ServerFrame::PolicyReportAck(PolicyReportAck {
+                report_id: r.report_id.clone(),
+                family: DEFENDER_FAMILY.to_owned(),
+                sequence: r.sequence,
+                status: PolicyReportAckStatus::Accepted,
+                accepted_sequence: Some(r.sequence),
+                accepted_report_id: Some(r.report_id.clone()),
+                reason: None,
+            })
+        }),
+        "Accepted",
+    );
+    run_case(
+        Box::new(|r| {
+            ServerFrame::PolicyReportAck(PolicyReportAck {
+                report_id: r.report_id.clone(),
+                family: DEFENDER_FAMILY.to_owned(),
+                sequence: r.sequence,
+                status: PolicyReportAckStatus::Duplicate,
+                accepted_sequence: Some(r.sequence),
+                accepted_report_id: Some(r.report_id.clone()),
+                reason: None,
+            })
+        }),
+        "Duplicate",
+    );
+    run_case(
+        Box::new(|r| {
+            ServerFrame::PolicyReportAck(PolicyReportAck {
+                report_id: r.report_id.clone(),
+                family: DEFENDER_FAMILY.to_owned(),
+                sequence: r.sequence,
+                status: PolicyReportAckStatus::Stale,
+                accepted_sequence: Some(1),
+                accepted_report_id: Some(r.report_id.clone()),
+                reason: None,
+            })
+        }),
+        "Stale(1)",
+    );
+    run_case(
+        Box::new(|r| {
+            ServerFrame::PolicyReportAck(PolicyReportAck {
+                report_id: r.report_id.clone(),
+                family: DEFENDER_FAMILY.to_owned(),
+                sequence: r.sequence,
+                status: PolicyReportAckStatus::Rejected,
+                accepted_sequence: None,
+                accepted_report_id: None,
+                reason: Some(PolicyReportRejectReason::InvalidReport),
+            })
+        }),
+        "Rejected(InvalidReport)",
+    );
+    run_case(
+        Box::new(|_| {
+            ServerFrame::Error(ErrorFrame { code: ErrorFrame::INVALID.to_owned(), message: "bad report".to_owned() })
+        }),
+        "ErrorFrame::INVALID",
+    );
+}
+
+#[test]
+fn h03_02_df_50_df_55_pr_173_policy_reports_spool_accepts_legal_under_4mib_reports() {
+    use crate::policy_engine::{MAX_POLICY_REPORT_SPOOL_BYTES, PolicyStore};
+    use ownrmm_proto::inventory::InventoryTimeSource;
+    use ownrmm_proto::policy::DEFENDER_SCHEMA_V1_0;
+    use ownrmm_proto::policy_report::{
+        DefenderReportObservation, PolicyReport, PolicySettingReport, UnlistedExclusionBucket, UnlistedExclusionEntry,
+    };
+    use std::collections::BTreeMap;
+
+    let driver = SimulatedDriver::new(3020);
+    let (mut store, load_rep) = PolicyStore::open(&driver.storage);
+    assert!(!load_rep.policy_reports_corrupt);
+
+    // Build a legal ~192 KiB canonical-JSON PolicyReport (well under PR-173's 256 KiB cap):
+    // 4 buckets × 50 entries × ~940 B = ~192 KiB.
+    let make_large_report = |seq: u64| -> PolicyReport {
+        let mut unlisted = BTreeMap::new();
+        for (kind, tag) in [
+            (ExclusionKind::Path, "p"),
+            (ExclusionKind::Process, "r"),
+            (ExclusionKind::Extension, "e"),
+            (ExclusionKind::AsrPath, "a"),
+        ] {
+            let entries: Vec<UnlistedExclusionEntry> = (0..50)
+                .map(|i| UnlistedExclusionEntry {
+                    value: format!(r"C:\SpoolCap\{tag}\{seq:03}\{i:02}\{}", "x".repeat(900)),
+                    owner: None,
+                })
+                .collect();
+            unlisted.insert(kind, UnlistedExclusionBucket { total_count: 50, entries });
+        }
+        let mut settings = BTreeMap::new();
+        settings.insert(
+            "realtime_protection".to_owned(),
+            PolicySettingReport {
+                state: ComplianceState::Compliant,
+                reason: None,
+                owner: None,
+                desired: Some(ownrmm_proto::json::Value::Str("on".to_owned())),
+                actual: Some(ownrmm_proto::json::Value::Str("on".to_owned())),
+                unmet_dependencies: Vec::new(),
+            },
+        );
+        let report = PolicyReport {
+            report_id: Id::from_bytes([u8::try_from(seq & 0xff).unwrap_or(1); 16]),
+            sequence: seq,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: DEFENDER_SCHEMA_V1_0,
+            policy_sha256: Some(Sha256Hex::of(b"h03-02-large-report-policy")),
+            collected_at_ms: 1_760_100_000_000 + seq * 1_000,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: true,
+            settings,
+            defender: Some(DefenderReportObservation {
+                running_mode: ownrmm_policy::DefenderRunningMode::Active,
+                raw_running_mode: Some("Normal".to_owned()),
+                disable_antispyware_gpo: Some(false),
+                tamper_protected: Some(true),
+                tamper_protection_source: Some("Signatures".to_owned()),
+                signature_age_hours: Some(1),
+                signature_never_updated: false,
+                signature_version: Some("1.425.100.0".to_owned()),
+                product_version: Some("4.18.26110.10".to_owned()),
+                engine_version: Some("1.1.26110.10".to_owned()),
+                managed_defender_product_type: Some(0),
+                controlled_configuration_state: None,
+                security_center_available: Some(true),
+                registered_antivirus: Vec::new(),
+                unmanaged_asr_rules: BTreeMap::new(),
+                unlisted_exclusions: unlisted,
+            }),
+        };
+        report.validate().expect("legal PR-173 report");
+        let framed = Framed { seq: 1, re: None, frame: AgentFrame::PolicyReport(Box::new(report.clone())) }
+            .encode(&EffectiveLimits::BUILT_IN)
+            .expect("must fit 256 KiB frame cap");
+        assert!(framed.len() > 180 * 1024 && framed.len() < 240 * 1024, "size={}", framed.len());
+        report
+    };
+
+    // Enqueue 22 legal ~192 KiB reports: report #20 sits around ~3.84 MiB (< 4 MiB) which previously hit the
+    // 5 MiB sealed base64 cap (`StoreError::EncodeFailed`), and #21-#22 exercise clean oldest eviction.
+    for seq in 1..=22u64 {
+        let rep = make_large_report(seq);
+        store.enqueue_report(&driver.storage, rep, &*driver.rng).unwrap_or_else(|e| {
+            panic!("H03-02: enqueue seq {seq} failed with {e:?} (queued_bytes={})", store.queued_bytes())
+        });
+        assert!(store.queued_len() <= MAX_POLICY_REPORT_SPOOL_ENTRIES);
+        assert!(store.queued_bytes() <= MAX_POLICY_REPORT_SPOOL_BYTES);
+    }
+    assert_eq!(store.last_report().expect("last").sequence, 22);
+    assert_eq!(store.peek_next_sequence(DEFENDER_FAMILY), 23);
+
+    // Reopen from disk: zero corruption, ascending sequences, exact last_report & next_sequence preserved.
+    let (reopened, rep_open) = PolicyStore::open(&driver.storage);
+    assert!(!rep_open.policy_reports_corrupt, "H03-02: reopened 6 MiB spool must decode cleanly");
+    assert_eq!(reopened.last_report().expect("last").sequence, 22);
+    assert_eq!(reopened.peek_next_sequence(DEFENDER_FAMILY), 23);
+    assert_eq!(reopened.queued_len(), store.queued_len());
+    assert!(reopened.queued_reports().windows(2).all(|w| w[0].sequence < w[1].sequence));
+    assert_eq!(reopened.queued_reports().last().expect("newest").sequence, 22);
+}

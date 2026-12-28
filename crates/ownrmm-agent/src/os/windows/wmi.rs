@@ -17,11 +17,13 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use ownrmm_agent_core::defender::{RawDefenderPreferences, RawDefenderStatus, decode_wsc_product_fields};
+use ownrmm_agent_core::defender::{
+    RawDefenderPreferences, RawDefenderStatus, WscProductDecodeOutcome, decode_wsc_product_fields,
+};
 use ownrmm_proto::policy_report::{MAX_REPORT_REGISTERED_AV, RegisteredAntivirus};
 use windows_sys::Win32::Foundation::{
-    E_ACCESSDENIED, REGDB_E_CLASSNOTREG, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString, SysStringLen,
-    VARIANT_FALSE, VARIANT_TRUE,
+    E_ACCESSDENIED, E_UNEXPECTED, REGDB_E_CLASSNOTREG, RPC_E_TOO_LATE, S_FALSE, S_OK, SysAllocString, SysFreeString,
+    SysStringLen, VARIANT_FALSE, VARIANT_TRUE,
 };
 use windows_sys::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -2264,13 +2266,24 @@ struct IWscProductVtbl {
     get_product_is_default: *const c_void,
 }
 
+/// Result of querying Windows Security Center `IWSCProductList` for registered antivirus products (`DF-48`,
+/// `H03-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WscAntivirusQuery {
+    /// Cleanly decoded antivirus products (bounded to `MAX_REPORT_REGISTERED_AV`).
+    pub products: Vec<RegisteredAntivirus>,
+    /// `true` if enumeration truncated above `MAX_REPORT_REGISTERED_AV` or any item failed `get_Item`,
+    /// `get_ProductName`, or decoded as [`WscProductDecodeOutcome::UnreadableProduct`].
+    pub partial_read_error: bool,
+}
+
 /// Queries registered antivirus products through Windows Security Center's documented COM interface
 /// (`IWSCProductList` with `WSC_SECURITY_PROVIDER_ANTIVIRUS = 4`) on a bounded COM MTA worker thread
 /// (`DF-48`, §11 item 12).
 ///
 /// On Windows Server (`wscapi.dll` absent), `CoCreateInstance` returns `REGDB_E_CLASSNOTREG`, mapped cleanly
 /// to `Err(WmiError::NotApplicable)` with zero static dependency on `wscapi.dll`.
-pub fn query_wsc_antivirus_products(timeout: Duration) -> Result<Vec<RegisteredAntivirus>, WmiError> {
+pub fn query_wsc_antivirus_products(timeout: Duration) -> Result<WscAntivirusQuery, WmiError> {
     run_on_com_thread(timeout, || {
         let mut raw_list: *mut c_void = ptr::null_mut();
         // SAFETY: COM MTA is initialized; `CLSID_WSC_PRODUCT_LIST` and `IID_IWSC_PRODUCT_LIST` are verified
@@ -2307,8 +2320,13 @@ pub fn query_wsc_antivirus_products(timeout: Duration) -> Result<Vec<RegisteredA
         if count_hr < 0 {
             return Err(WmiError::from_hresult(count_hr));
         }
+        if count < 0 {
+            return Err(WmiError::Unavailable(E_UNEXPECTED));
+        }
 
-        let bounded = usize::try_from(count.max(0)).unwrap_or(0).min(MAX_REPORT_REGISTERED_AV);
+        let raw_count = usize::try_from(count).unwrap_or(0);
+        let mut partial_read_error = raw_count > MAX_REPORT_REGISTERED_AV;
+        let bounded = raw_count.min(MAX_REPORT_REGISTERED_AV);
         let mut out = Vec::with_capacity(bounded);
         for idx in 0..bounded {
             let mut raw_item: *mut c_void = ptr::null_mut();
@@ -2318,9 +2336,11 @@ pub fn query_wsc_antivirus_products(timeout: Duration) -> Result<Vec<RegisteredA
                 ((*vtbl).get_item)(list.as_ptr(), u32::try_from(idx).unwrap_or(0), &mut raw_item)
             };
             if item_hr < 0 {
+                partial_read_error = true;
                 continue;
             }
             let Some(item) = ComPtr::new(raw_item) else {
+                partial_read_error = true;
                 continue;
             };
 
@@ -2331,6 +2351,7 @@ pub fn query_wsc_antivirus_products(timeout: Duration) -> Result<Vec<RegisteredA
                 ((*vtbl).get_product_name)(item.as_ptr(), &mut raw_name)
             };
             let Some(name_bstr) = (name_hr >= 0).then(|| OwnedBstr::from_raw(raw_name)).flatten() else {
+                partial_read_error = true;
                 continue;
             };
             let name = name_bstr.to_rust_string();
@@ -2351,11 +2372,13 @@ pub fn query_wsc_antivirus_products(timeout: Duration) -> Result<Vec<RegisteredA
             };
             let sig_code = (sig_hr >= 0).then_some(raw_sig);
 
-            if let Some(product) = decode_wsc_product_fields(&name, state_code, sig_code) {
-                out.push(product);
+            match decode_wsc_product_fields(&name, state_code, sig_code) {
+                WscProductDecodeOutcome::Decoded(product) => out.push(product),
+                WscProductDecodeOutcome::UnreadableDefenderState => {}
+                WscProductDecodeOutcome::UnreadableProduct => partial_read_error = true,
             }
         }
 
-        Ok(out)
+        Ok(WscAntivirusQuery { products: out, partial_read_error })
     })
 }

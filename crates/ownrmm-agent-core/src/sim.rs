@@ -2201,6 +2201,7 @@ pub fn default_simulated_defender_snapshot() -> DefenderObservationSnapshot {
         defender_modern_available: true,
         defender_modern_detail: None,
         security_center_available: Some(true),
+        security_center_partial_read_error: false,
         registered_antivirus: vec![RegisteredAntivirus {
             name: "Microsoft Defender Antivirus".to_owned(),
             state: AntivirusRegistrationState::On,

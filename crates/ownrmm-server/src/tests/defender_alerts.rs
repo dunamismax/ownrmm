@@ -2524,6 +2524,113 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
         assert_eq!(det_wsc_res.alert.state, AlertState::Resolved);
         assert_eq!(det_wsc_res.alert.resolved_reason, Some(AlertResolvedReason::Recovered));
 
+        // --- 8. `H03-04` (`AL-14.3`, `AL-14.4`, `AL-14.6`): `security_center_read_error` and `status_read_error`
+        //        yield `NoOpinion` so open `defender_off` / `defender_managed_elsewhere` / `defender_server_undeclared`
+        //        incidents stay open and never falsely resolve ---
+        // Open `defender_off` on `dev_wsc` (2 consecutive `DefenderOff` reports: seq 2 already debounced 1, send seq 3).
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_off_2 = PolicyReport {
+            report_id: new_id().expect("rid_off2"),
+            sequence: 3,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_wsc),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: BTreeMap::from([(
+                "realtime_protection".to_owned(),
+                setting_row(ComplianceState::DefenderOff, None, None),
+            )]),
+            defender: Some(clean_defender_obs()),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_off_2).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        let off_alert_id = alert_incident_id(&tenant, &format!("defender_off:{dev_wsc}"), 1);
+        assert_eq!(fetch_alert_detail(world, &cookie, &tenant, &off_alert_id).await.alert.state, AlertState::Open);
+
+        // Send `security_center_read_error` (seq 4) and `status_read_error` (seq 5): `defender_off` MUST stay Open!
+        for (seq_num, reason) in [(4u64, "security_center_read_error"), (5u64, "status_read_error")] {
+            ts += 60_000;
+            world.wall().set_ms(ts);
+            let rep_err = PolicyReport {
+                report_id: new_id().expect("rid_err"),
+                sequence: seq_num,
+                family: DEFENDER_FAMILY.to_owned(),
+                schema_version: SchemaVersion::new(1, 0),
+                policy_sha256: Some(sha_wsc),
+                collected_at_ms: ts,
+                time_source: InventoryTimeSource::ServerEstimate,
+                collected_offline: false,
+                settings: BTreeMap::from([(
+                    "realtime_protection".to_owned(),
+                    setting_row(ComplianceState::Error, None, Some(reason)),
+                )]),
+                defender: Some(clean_defender_obs()),
+            };
+            assert_eq!(
+                send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_err).await.status,
+                PolicyReportAckStatus::Accepted
+            );
+            assert_eq!(
+                fetch_alert_detail(world, &cookie, &tenant, &off_alert_id).await.alert.state,
+                AlertState::Open,
+                "H03-04: {reason} must yield NoOpinion and keep open defender_off alert open"
+            );
+        }
+
+        // Open `defender_managed_elsewhere` on `dev_wsc` (seq 6), then verify `security_center_read_error` (seq 7) keeps it Open.
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_me = PolicyReport {
+            report_id: new_id().expect("rid_me"),
+            sequence: 6,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_wsc),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: BTreeMap::from([(
+                "realtime_protection".to_owned(),
+                setting_row(ComplianceState::ManagedElsewhere, Some(PolicyOwner::OtherAntivirus), None),
+            )]),
+            defender: Some(clean_defender_obs()),
+        };
+        assert_eq!(send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_me).await.status, PolicyReportAckStatus::Accepted);
+        let me_alert_id = alert_incident_id(&tenant, &format!("defender_managed_elsewhere:{dev_wsc}"), 1);
+        assert_eq!(fetch_alert_detail(world, &cookie, &tenant, &me_alert_id).await.alert.state, AlertState::Open);
+
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_me_err = PolicyReport {
+            report_id: new_id().expect("rid_me_err"),
+            sequence: 7,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_wsc),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: BTreeMap::from([(
+                "realtime_protection".to_owned(),
+                setting_row(ComplianceState::Error, None, Some("security_center_read_error")),
+            )]),
+            defender: Some(clean_defender_obs()),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_me_err).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        assert_eq!(
+            fetch_alert_detail(world, &cookie, &tenant, &me_alert_id).await.alert.state,
+            AlertState::Open,
+            "H03-04: security_center_read_error must yield NoOpinion and keep open defender_managed_elsewhere alert open"
+        );
+
         drop(ws_wsc);
         drop(ws_c1);
         drop(ws_obs);

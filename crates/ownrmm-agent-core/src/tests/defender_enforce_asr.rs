@@ -1204,3 +1204,49 @@ fn p2_2c_df_51_unified_families_1_and_2_cycle_enforces_both_without_interference
     assert_eq!(out2.writes_attempted, 0);
     assert!(out2.settings_repaired.is_empty());
 }
+
+#[test]
+fn h02_05_df_10_df_38_df_56_asr_post_write_readback_failure_reports_error_not_drift() {
+    let profile = win11_profile();
+    let now = base_time_ms();
+    let builtin = compile_policy(None);
+
+    let mut backend = SimulatedDefenderBackend::default_win11();
+    set_asr_in_backend(&mut backend, RULE_4_ADOBE, 0);
+    // Batch write succeeds, then post-write preference read-back fails.
+    backend.push_pref_read_override(Err("transient WMI readback failure".to_owned()));
+
+    let mut state = DefenderEnforcementState::default();
+    let out1 = enforce_defender_family2(
+        &mut backend,
+        &builtin.settings,
+        builtin.sha256,
+        DEFENDER_SCHEMA_V1_0,
+        &profile,
+        &make_ctx(1, now),
+        &mut state,
+    )
+    .expect("asr cycle 1");
+    assert_wire_valid(&out1.evaluation.report);
+
+    let r4 = &out1.evaluation.report.settings[&asr_key(RULE_4_ADOBE)];
+    assert_eq!(r4.state, ComplianceState::Error, "H02-05: ASR failed post-write read-back must report Error");
+    assert_eq!(r4.reason.as_deref(), Some("readback_failed"));
+    assert_eq!(r4.owner, None);
+    assert_eq!(r4.actual, None);
+    assert!(!state.suppressed.contains_key(&asr_key(RULE_4_ADOBE)));
+
+    // Next cycle recovers to Compliant with 0 writes.
+    let out2 = enforce_defender_family2(
+        &mut backend,
+        &builtin.settings,
+        builtin.sha256,
+        DEFENDER_SCHEMA_V1_0,
+        &profile,
+        &make_ctx(2, now + 60_000),
+        &mut state,
+    )
+    .expect("asr cycle 2");
+    assert_eq!(out2.writes_attempted, 0);
+    assert_eq!(out2.evaluation.report.settings[&asr_key(RULE_4_ADOBE)].state, ComplianceState::Compliant);
+}

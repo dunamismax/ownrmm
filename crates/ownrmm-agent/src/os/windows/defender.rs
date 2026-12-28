@@ -230,16 +230,18 @@ pub fn collect_defender_registry() -> GpoRegistrySnapshot {
 #[must_use]
 pub fn observe_windows_defender() -> DefenderObservationSnapshot {
     let wmi_bundle = query_defender_wmi_readonly(DEFENDER_WMI_TIMEOUT);
-    let (security_center_available, registered_antivirus) = match query_wsc_antivirus_products(DEFAULT_WMI_TIMEOUT) {
-        Ok(products) => (Some(true), products),
-        Err(_) => (Some(false), Vec::new()),
-    };
+    let (security_center_available, registered_antivirus, security_center_partial_read_error) =
+        match query_wsc_antivirus_products(DEFAULT_WMI_TIMEOUT) {
+            Ok(wsc) => (Some(true), wsc.products, wsc.partial_read_error),
+            Err(_) => (Some(false), Vec::new(), false),
+        };
     let registry = collect_defender_registry();
 
     DefenderObservationSnapshot {
         defender_modern_available: wmi_bundle.defender_modern_available,
         defender_modern_detail: wmi_bundle.defender_modern_detail,
         security_center_available,
+        security_center_partial_read_error,
         registered_antivirus,
         available_wmi_parameters: wmi_bundle.available_wmi_parameters,
         status: wmi_bundle.status,

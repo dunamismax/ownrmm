@@ -1991,6 +1991,15 @@ pub fn evaluate_defender_unauthorized_exclusions(
     out
 }
 
+/// Returns `true` when any setting in `report` reports an antivirus-ownership read error
+/// (`status_read_error` under `DF-10` or `security_center_read_error` under `DF-48` / `H03-04`).
+fn has_av_ownership_read_error(report: &PolicyReport) -> bool {
+    report.settings.values().any(|s| {
+        s.state == ComplianceState::Error
+            && matches!(s.reason.as_deref(), Some("status_read_error" | "security_center_read_error"))
+    })
+}
+
 /// Evaluates `defender_managed_elsewhere` (`AL-14.3`, `DF-41`, `DF-39`, `DF-56`) with a canonical
 /// `owners_digest` so the server notifies once on open or when the `(setting -> owner)` map changes.
 #[must_use]
@@ -2010,6 +2019,9 @@ pub fn evaluate_defender_managed_elsewhere(device_id: &Id, report: &PolicyReport
     }
 
     if owners_map.is_empty() {
+        if has_av_ownership_read_error(report) {
+            return (dedup_key, MonitorEval::NoOpinion);
+        }
         return (dedup_key, MonitorEval::Healthy);
     }
 
@@ -2040,6 +2052,9 @@ pub fn evaluate_defender_off(device_id: &Id, report: &PolicyReport) -> (String, 
     }
     let off_count = report.settings.values().filter(|s| s.state == ComplianceState::DefenderOff).count();
     if off_count == 0 {
+        if has_av_ownership_read_error(report) {
+            return (dedup_key, MonitorEval::NoOpinion);
+        }
         return (dedup_key, MonitorEval::Healthy);
     }
     let mut detail = BTreeMap::new();
@@ -2164,11 +2179,7 @@ pub fn evaluate_defender_server_undeclared(
         );
     }
 
-    if report
-        .settings
-        .values()
-        .any(|s| s.state == ComplianceState::Error && s.reason.as_deref() == Some("status_read_error"))
-    {
+    if has_av_ownership_read_error(report) {
         return (dedup_key, MonitorEval::NoOpinion);
     }
 

@@ -344,6 +344,9 @@ pub struct DefenderObservationSnapshot {
     pub defender_modern_detail: Option<String>,
     /// Whether Windows Security Center (`IWSCProductList`) could be queried (`DF-48`, §11 item 12).
     pub security_center_available: Option<bool>,
+    /// `true` when Windows Security Center enumeration succeeded partially but omitted one or more non-Defender
+    /// entries or truncated above `MAX_REPORT_REGISTERED_AV` (`DF-48`, `H03-04`).
+    pub security_center_partial_read_error: bool,
     /// Registered antivirus products returned by Windows Security Center (`DF-48`).
     pub registered_antivirus: Vec<RegisteredAntivirus>,
     /// `MSFT_MpPreference` WMI schema properties / method `[in]` parameter names discovered via `GetObject`
@@ -366,6 +369,7 @@ impl DefenderObservationSnapshot {
             defender_modern_available: false,
             defender_modern_detail: Some(msg.clone()),
             security_center_available: Some(false),
+            security_center_partial_read_error: false,
             registered_antivirus: Vec::new(),
             available_wmi_parameters: None,
             status: Err(msg.clone()),
@@ -393,45 +397,71 @@ pub fn is_other_antivirus_active(registered: &[RegisteredAntivirus]) -> bool {
     registered.iter().any(|av| av.state == AntivirusRegistrationState::On && !is_defender_product_name(&av.name))
 }
 
-/// Pure decoder for raw Windows Security Center `IWscProduct` fields (`DF-48`, §11 item 12).
+/// Outcome of decoding one raw Windows Security Center `IWscProduct` entry (`DF-48`, `H03-04`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WscProductDecodeOutcome {
+    /// Cleanly decoded antivirus product (`signatures_up_to_date` may be `None` without marking partial error).
+    Decoded(RegisteredAntivirus),
+    /// Defender's own WSC entry had an unreadable or unrecognized `WSC_SECURITY_PRODUCT_STATE`; omitted without
+    /// setting `security_center_partial_read_error`.
+    UnreadableDefenderState,
+    /// Empty/control-only product name or non-Defender product with unreadable/unrecognized
+    /// `WSC_SECURITY_PRODUCT_STATE`; omitted and marks `security_center_partial_read_error = true`.
+    UnreadableProduct,
+}
+
+/// Pure decoder for raw Windows Security Center `IWscProduct` fields (`DF-48`, §11 item 12, `H03-04`).
 ///
-/// Maps `WSC_SECURITY_PRODUCT_STATE` (`0=on`, `1=off`, `2=snoozed`, `3=expired`; failing safe to `off` on
-/// read errors or unknown enum values so an unreadable product is never assumed to be actively protecting)
-/// and `WSC_SECURITY_SIGNATURE_STATUS` (`0=out_of_date`, `1=up_to_date`, other/error=`None`). Returns `None`
-/// if `raw_name` is empty after control-character sanitization.
+/// Maps `WSC_SECURITY_PRODUCT_STATE` (`0=on`, `1=off`, `2=snoozed`, `3=expired`) and
+/// `WSC_SECURITY_SIGNATURE_STATUS` (`0=out_of_date`, `1=up_to_date`, other/error=`None`). Never fabricates
+/// `Off` on read errors or unknown state codes: returns [`WscProductDecodeOutcome::UnreadableDefenderState`]
+/// for Defender's own entry and [`WscProductDecodeOutcome::UnreadableProduct`] for unreadable non-Defender
+/// entries or empty/control-only product names.
 #[must_use]
 pub fn decode_wsc_product_fields(
     raw_name: &str,
     raw_state: Option<i32>,
     raw_signature_status: Option<i32>,
-) -> Option<RegisteredAntivirus> {
-    let name = sanitize_meta_text(Some(raw_name), MAX_REPORT_AV_NAME_BYTES)?;
+) -> WscProductDecodeOutcome {
+    let Some(name) = sanitize_meta_text(Some(raw_name), MAX_REPORT_AV_NAME_BYTES) else {
+        return WscProductDecodeOutcome::UnreadableProduct;
+    };
     let state = match raw_state {
         Some(0) => AntivirusRegistrationState::On,
         Some(1) => AntivirusRegistrationState::Off,
         Some(2) => AntivirusRegistrationState::Snoozed,
         Some(3) => AntivirusRegistrationState::Expired,
-        _ => AntivirusRegistrationState::Off,
+        _ => {
+            return if is_defender_product_name(&name) {
+                WscProductDecodeOutcome::UnreadableDefenderState
+            } else {
+                WscProductDecodeOutcome::UnreadableProduct
+            };
+        }
     };
     let signatures_up_to_date = match raw_signature_status {
         Some(0) => Some(false),
         Some(1) => Some(true),
         _ => None,
     };
-    Some(RegisteredAntivirus { name, state, signatures_up_to_date })
+    WscProductDecodeOutcome::Decoded(RegisteredAntivirus { name, state, signatures_up_to_date })
 }
 
 /// Consecutive unprotected cycles required before `DF-49` raises a high-severity no-antivirus alert.
 pub const DF49_CONSECUTIVE_UNPROTECTED_CYCLES: u32 = 2;
 
 /// Why antivirus protection ownership is **unknown** rather than confirmed unprotected (`DF-48`, `DF-60`,
-/// `P2.3a`).
+/// `P2.3a`, `H03-04`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AntivirusUnknownReason {
     /// `defender_modern` is available, no other AV is visibly `on` or declared `third_party`, and reading
     /// `MSFT_MpComputerStatus` failed (e.g., WMI timeout/access error). Reported as `error(status_read_error)`
     /// rather than `defender_off`.
     DefenderStatusUnreadable,
+    /// `defender_modern` is available, Defender was cleanly read as `Passive` or `Off`, WSC is available, no
+    /// readable non-Defender AV is `on`, and WSC suffered a partial product read error (`DF-46`, `DF-48`,
+    /// `H03-04`). Reported as `error(security_center_read_error)` rather than `defender_off`.
+    SecurityCenterReadError,
     /// Windows Server has `server_primary_antivirus = undeclared` while Defender is active, so OwnRMM cannot
     /// know whether a third-party AV is installed (`DF-60`). Reported as `not_enforced(server_antivirus_undeclared)`.
     ServerAntivirusUndeclared,
@@ -446,6 +476,7 @@ impl AntivirusUnknownReason {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::DefenderStatusUnreadable => "defender_status_unreadable",
+            Self::SecurityCenterReadError => "security_center_read_error",
             Self::ServerAntivirusUndeclared => "server_antivirus_undeclared",
             Self::SecurityCenterUnavailable => "security_center_unavailable",
         }
@@ -524,6 +555,7 @@ impl AntivirusOwnership {
             Self::OtherAntivirusActive => "other_antivirus_active",
             Self::OtherAntivirusDeclared => "other_antivirus_declared",
             Self::Unknown(AntivirusUnknownReason::DefenderStatusUnreadable) => "unknown:defender_status_unreadable",
+            Self::Unknown(AntivirusUnknownReason::SecurityCenterReadError) => "unknown:security_center_read_error",
             Self::Unknown(AntivirusUnknownReason::ServerAntivirusUndeclared) => "unknown:server_antivirus_undeclared",
             Self::Unknown(AntivirusUnknownReason::SecurityCenterUnavailable) => "unknown:security_center_unavailable",
             Self::Unprotected(AntivirusUnprotectedReason::DefenderOffNoOtherAv) => {
@@ -592,6 +624,9 @@ pub fn classify_antivirus_ownership(
 
     match actual.running_mode {
         DefenderRunningMode::Active => AntivirusOwnership::DefenderActive,
+        DefenderRunningMode::Passive | DefenderRunningMode::Off if snapshot.security_center_partial_read_error => {
+            AntivirusOwnership::Unknown(AntivirusUnknownReason::SecurityCenterReadError)
+        }
         DefenderRunningMode::Passive => {
             AntivirusOwnership::Unprotected(AntivirusUnprotectedReason::DefenderPassiveNoOtherAv)
         }
@@ -668,13 +703,12 @@ pub fn report_counts_as_df49_unprotected(
     if obs.running_mode == DefenderRunningMode::Active {
         return false;
     }
-    // `DF-11` (`not_applicable(defender_unavailable)`) and unreadable status (`error(status_read_error)`)
-    // are NOT confirmed unprotected (`P2.3a`: unknown and unprotected reported separately).
-    if report
-        .settings
-        .values()
-        .any(|s| s.state == ComplianceState::Error && s.reason.as_deref() == Some("status_read_error"))
-    {
+    // `DF-11` (`not_applicable(defender_unavailable)`) and unreadable ownership (`error(status_read_error)` or
+    // `error(security_center_read_error)`) are NOT confirmed unprotected (`P2.3a`, `H03-04`).
+    if report.settings.values().any(|s| {
+        s.state == ComplianceState::Error
+            && matches!(s.reason.as_deref(), Some("status_read_error" | "security_center_read_error"))
+    }) {
         return false;
     }
     if !report.settings.is_empty()
@@ -1269,6 +1303,9 @@ pub struct DefenderObservationContext {
     pub suppressed_unlisted_owners: BTreeMap<(String, String), PolicyOwner>,
     /// Setting keys skipped because `DF-50`'s half-drift-interval cycle deadline expired before writing them.
     pub cycle_timeout_keys: BTreeSet<String>,
+    /// Setting keys whose write succeeded (`Ok(())`) but whose mandatory post-write preference read-back failed
+    /// (`DF-10`, `DF-38`, `DF-56`, `DF-62`, `H02-05`).
+    pub readback_error_keys: BTreeSet<String>,
 }
 
 impl DefenderObservationContext {
@@ -1296,6 +1333,7 @@ impl DefenderObservationContext {
             managed_elsewhere_overrides: BTreeMap::new(),
             suppressed_unlisted_owners: BTreeMap::new(),
             cycle_timeout_keys: BTreeSet::new(),
+            readback_error_keys: BTreeSet::new(),
         }
     }
 }
@@ -1521,6 +1559,7 @@ pub fn evaluate_defender_observation(
         diff.as_ref(),
         effective_policy_sha256,
         schema_version,
+        antivirus_ownership,
         ctx,
     )?;
 
@@ -1911,6 +1950,7 @@ fn collect_unlisted(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "explicit report assembly inputs in lockstep with antivirus ownership")]
 fn build_defender_policy_report(
     snapshot: &DefenderObservationSnapshot,
     actual: &DefenderActualState,
@@ -1918,6 +1958,7 @@ fn build_defender_policy_report(
     diff: Option<&DefenderDiff>,
     policy_sha256: Option<Sha256Hex>,
     schema_version: SchemaVersion,
+    antivirus_ownership: AntivirusOwnership,
     ctx: &DefenderObservationContext,
 ) -> Result<PolicyReport, String> {
     let parsed_reg = parse_gpo_registry_snapshot(&snapshot.registry);
@@ -2214,14 +2255,40 @@ fn build_defender_policy_report(
                 entry.reason = Some("cycle_timeout".to_owned());
             }
         }
-        // `P2.3a` / `DF-10` / `DF-56`: keep **unknown** (unreadable Defender status) distinct from confirmed
-        // **unprotected** (`defender_off`). When `defender_modern` is available and `MSFT_MpComputerStatus` failed
-        // to read (and no other AV is visibly `on` or declared `third_party`), report `error(status_read_error)`.
-        if snapshot.defender_modern_available && snapshot.status.is_err() {
+        // `DF-10`, `DF-38`, `DF-56`, `DF-62`, `H02-05`: a write that returned `Ok(())` followed by a failed
+        // post-write preference read-back leaves the setting's current state unknown (`error(readback_failed)`)
+        // rather than stale pre-write `drift`, below higher-precedence `DF-56` states.
+        for key in &ctx.readback_error_keys {
+            if let Some(entry) = settings.get_mut(key)
+                && !matches!(
+                    entry.state,
+                    ComplianceState::NotApplicable
+                        | ComplianceState::NotEnforced
+                        | ComplianceState::DefenderOff
+                        | ComplianceState::NotAuditable
+                        | ComplianceState::Error
+                )
+            {
+                entry.state = ComplianceState::Error;
+                entry.reason = Some("readback_failed".to_owned());
+                entry.owner = None;
+                entry.actual = None;
+            }
+        }
+        // `P2.3a` / `DF-10` / `DF-46` / `DF-48` / `DF-56` / `H03-04`: keep **unknown** ownership distinct from
+        // confirmed **unprotected** (`defender_off`) in exact lockstep with `classify_antivirus_ownership`.
+        let ownership_error_reason = match antivirus_ownership {
+            AntivirusOwnership::Unknown(AntivirusUnknownReason::DefenderStatusUnreadable) => Some("status_read_error"),
+            AntivirusOwnership::Unknown(AntivirusUnknownReason::SecurityCenterReadError) => {
+                Some("security_center_read_error")
+            }
+            _ => None,
+        };
+        if let Some(err_reason) = ownership_error_reason {
             for entry in settings.values_mut() {
                 if entry.state == ComplianceState::DefenderOff {
                     entry.state = ComplianceState::Error;
-                    entry.reason = Some("status_read_error".to_owned());
+                    entry.reason = Some(err_reason.to_owned());
                     entry.owner = None;
                     entry.actual = None;
                 }
@@ -2243,20 +2310,28 @@ fn build_defender_policy_report(
         defender: Some(defender_obs),
     };
 
-    enforce_report_frame_budget(&mut report, ctx.max_frame_bytes.min(FRAME_BYTES_TO_SERVER));
+    let build_limits = EffectiveLimits {
+        frame_bytes_to_server: u64::try_from(ctx.max_frame_bytes.min(FRAME_BYTES_TO_SERVER))
+            .unwrap_or(EffectiveLimits::BUILT_IN.frame_bytes_to_server),
+        ..EffectiveLimits::BUILT_IN
+    };
+    fit_report_to_limits(&mut report, &build_limits);
     report.validate().map_err(|e| format!("assembled policy.report failed PR-173 validation: {e}"))?;
     Ok(report)
 }
 
-/// Ensures the encoded `policy.report` frame stays within `max_frame_bytes` (`PR-140`, `PR-173`, `DF-62`).
+/// Ensures the encoded `policy.report` frame stays within `limits.frame_bytes_to_server` (`PR-140`, `PR-173`,
+/// `DF-62`, `F558`).
 ///
-/// When large unlisted exclusion arrays across several kinds would exceed the frame budget, pops sampled
-/// `entries` from the largest buckets while preserving each bucket's exact `total_count`.
-fn enforce_report_frame_budget(report: &mut PolicyReport, max_frame_bytes: usize) {
-    // Reserve 512 bytes of headroom for the surrounding `Framed<AgentFrame>` envelope (`t`, `seq`).
+/// When large unlisted exclusion arrays across several kinds would exceed the negotiated frame budget, pops
+/// sampled `entries` from the largest buckets while preserving `report_id`, `sequence`, all `settings`, and
+/// each bucket's exact `total_count`.
+pub(crate) fn fit_report_to_limits(report: &mut PolicyReport, limits: &EffectiveLimits) {
+    let max_frame_bytes = usize::try_from(limits.frame_bytes_to_server).unwrap_or(FRAME_BYTES_TO_SERVER);
+    // Reserve headroom for the surrounding `Framed<AgentFrame>` envelope (`t`, up to `MAX_INT` `seq`).
     let payload_budget = max_frame_bytes.saturating_sub(512);
     loop {
-        let Some(encoded_len) = estimate_report_bytes(report) else {
+        let Some(encoded_len) = estimate_report_bytes(report, limits) else {
             return;
         };
         if encoded_len <= payload_budget {
@@ -2311,12 +2386,12 @@ fn enforce_report_frame_budget(report: &mut PolicyReport, max_frame_bytes: usize
     }
 }
 
-fn estimate_report_bytes(report: &PolicyReport) -> Option<usize> {
+fn estimate_report_bytes(report: &PolicyReport, limits: &EffectiveLimits) -> Option<usize> {
     let framed = Framed { seq: 1, re: None, frame: AgentFrame::PolicyReport(Box::new(report.clone())) };
-    match framed.encode(&EffectiveLimits::BUILT_IN) {
+    match framed.encode(limits) {
         Ok(encoded) => Some(encoded.len()),
-        // When the untrimmed frame already exceeds `FRAME_BYTES_TO_SERVER`, return `usize::MAX` so the
-        // budget loop trims entries until encoding succeeds inside `max_frame_bytes`.
+        // When the untrimmed frame already exceeds `limits.frame_bytes_to_server`, return `usize::MAX` so the
+        // budget loop trims entries until encoding succeeds inside the negotiated frame budget.
         Err(ownrmm_proto::error::EncodeError(ownrmm_proto::DecodeError::TooLarge)) => Some(usize::MAX),
         Err(_) => None,
     }
@@ -3186,10 +3261,15 @@ fn verify_asr_readback_batch(
     settings_repaired: &mut Vec<String>,
     settings_failed_readback: &mut Vec<(String, PolicyOwner)>,
     write_errors: &mut Vec<(String, String)>,
+    readback_error_keys: &mut BTreeSet<String>,
 ) {
     if !asr_parallel_lists_aligned(fresh_prefs.asr_rule_ids.as_deref(), fresh_prefs.asr_rule_actions.as_deref()) {
-        // Fail closed on misaligned parallel arrays (`DF-25`, `DF-38`): never treat as repaired or managed_elsewhere.
+        // Fail closed on misaligned parallel arrays (`DF-25`, `DF-38`, `H02-05`): never treat as repaired,
+        // managed_elsewhere, or stale drift.
         for item in batch {
+            repaired_overrides.remove(&item.key);
+            managed_elsewhere_overrides.remove(&item.key);
+            readback_error_keys.insert(item.key.clone());
             write_errors.push((item.key.clone(), "read-back failed: asr_parallel_list_mismatch".to_owned()));
         }
         return;
@@ -3212,6 +3292,9 @@ fn verify_asr_readback_batch(
                 settings_repaired.push(item.key.clone());
             }
             Some(ObservedSetting::ReadError(err)) => {
+                repaired_overrides.remove(&item.key);
+                managed_elsewhere_overrides.remove(&item.key);
+                readback_error_keys.insert(item.key.clone());
                 write_errors.push((item.key.clone(), format!("read-back failed: {err}")));
             }
             _ => {
@@ -3505,6 +3588,7 @@ pub fn enforce_defender_cycle_with_deadline(
         final_ctx.managed_elsewhere_overrides.clear();
         final_ctx.suppressed_unlisted_owners.clear();
         final_ctx.cycle_timeout_keys.clear();
+        final_ctx.readback_error_keys.clear();
         let evaluation = evaluate_defender_observation(
             &snapshot,
             Some(desired),
@@ -3534,6 +3618,7 @@ pub fn enforce_defender_cycle_with_deadline(
     let mut managed_elsewhere_overrides: BTreeMap<String, PolicyOwner> = BTreeMap::new();
     let mut suppressed_unlisted_owners: BTreeMap<(String, String), PolicyOwner> = BTreeMap::new();
     let mut cycle_timeout_keys: BTreeSet<String> = BTreeSet::new();
+    let mut readback_error_keys: BTreeSet<String> = BTreeSet::new();
     let mut consecutive_failures: u32 = 0;
     let mut aborted_defender_inactive = false;
     let mut stopped_on_cycle_deadline = false;
@@ -3623,6 +3708,9 @@ pub fn enforce_defender_cycle_with_deadline(
                 }
                 Err(err) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
+                    repaired_overrides.remove(item.key);
+                    managed_elsewhere_overrides.remove(item.key);
+                    readback_error_keys.insert(item.key.to_owned());
                     write_errors.push((item.key.to_owned(), format!("read-back failed: {err}")));
                     if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
                         if check_defender_inactive_after_failures(backend, &mut snapshot, &parsed_reg) {
@@ -3762,11 +3850,15 @@ pub fn enforce_defender_cycle_with_deadline(
                                     &mut settings_repaired,
                                     &mut settings_failed_readback,
                                     &mut write_errors,
+                                    &mut readback_error_keys,
                                 );
                             }
                             Err(err) => {
                                 consecutive_failures = consecutive_failures.saturating_add(1);
                                 for item in &asr_batch {
+                                    repaired_overrides.remove(&item.key);
+                                    managed_elsewhere_overrides.remove(&item.key);
+                                    readback_error_keys.insert(item.key.clone());
                                     write_errors.push((item.key.clone(), format!("read-back failed: {err}")));
                                 }
                                 if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT
@@ -3849,10 +3941,14 @@ pub fn enforce_defender_cycle_with_deadline(
                                                         &mut settings_repaired,
                                                         &mut settings_failed_readback,
                                                         &mut write_errors,
+                                                        &mut readback_error_keys,
                                                     );
                                                 }
                                                 Err(err) => {
                                                     consecutive_failures = consecutive_failures.saturating_add(1);
+                                                    repaired_overrides.remove(&item.key);
+                                                    managed_elsewhere_overrides.remove(&item.key);
+                                                    readback_error_keys.insert(item.key.clone());
                                                     write_errors
                                                         .push((item.key.clone(), format!("read-back failed: {err}")));
                                                     if consecutive_failures >= CONSECUTIVE_FAILURE_ABORT_LIMIT {
@@ -3897,6 +3993,7 @@ pub fn enforce_defender_cycle_with_deadline(
             time_is_over: &deadline_expired,
             stopped_on_cycle_deadline: &mut stopped_on_cycle_deadline,
             cycle_timeout_keys: &mut cycle_timeout_keys,
+            readback_error_keys: &mut readback_error_keys,
         };
 
         let global_sets: [(&str, ExclusionKind, &MergedSet, &ObservedSet, &SetDiff); 5] = [
@@ -4012,11 +4109,13 @@ pub fn enforce_defender_cycle_with_deadline(
         final_ctx.managed_elsewhere_overrides.clear();
         final_ctx.suppressed_unlisted_owners.clear();
         final_ctx.cycle_timeout_keys.clear();
+        final_ctx.readback_error_keys.clear();
     } else {
         final_ctx.repaired_overrides = repaired_overrides;
         final_ctx.managed_elsewhere_overrides = managed_elsewhere_overrides;
         final_ctx.suppressed_unlisted_owners = suppressed_unlisted_owners;
         final_ctx.cycle_timeout_keys = cycle_timeout_keys;
+        final_ctx.readback_error_keys = readback_error_keys;
     }
 
     let evaluation = evaluate_defender_observation(
@@ -4054,9 +4153,15 @@ struct Family3Accum<'a> {
     time_is_over: &'a dyn Fn() -> bool,
     stopped_on_cycle_deadline: &'a mut bool,
     cycle_timeout_keys: &'a mut BTreeSet<String>,
+    readback_error_keys: &'a mut BTreeSet<String>,
 }
 
 impl Family3Accum<'_> {
+    fn mark_readback_error(&mut self, setting_key: &str) {
+        self.repaired_overrides.remove(setting_key);
+        self.managed_elsewhere_overrides.remove(setting_key);
+        self.readback_error_keys.insert(setting_key.to_owned());
+    }
     /// Whether no write may begin any more, because the time for them is over (`DF-50`) or the cycle was told to stand down
     /// (`RT-51`). What is left of the setting then counts as not done.
     fn is_over(&mut self, setting_key: &str) -> bool {
@@ -4325,6 +4430,7 @@ fn enforce_global_exclusion_set(
                 match backend.read_defender_preferences() {
                     Err(err) => {
                         set_had_error = true;
+                        accum.mark_readback_error(setting_key);
                         if handle_family3_failure(
                             backend,
                             snapshot,
@@ -4349,6 +4455,7 @@ fn enforce_global_exclusion_set(
                             }
                             ObservedSet::ReadError(err) => {
                                 set_had_error = true;
+                                accum.mark_readback_error(setting_key);
                                 accum.write_errors.push((setting_key.to_owned(), format!("read-back failed: {err}")));
                             }
                             ObservedSet::Values(fresh_entries) => {
@@ -4432,6 +4539,7 @@ fn enforce_global_exclusion_set(
                 match backend.read_defender_preferences() {
                     Err(err) => {
                         set_had_error = true;
+                        accum.mark_readback_error(setting_key);
                         if handle_family3_failure(
                             backend,
                             snapshot,
@@ -4456,6 +4564,7 @@ fn enforce_global_exclusion_set(
                             }
                             ObservedSet::ReadError(err) => {
                                 set_had_error = true;
+                                accum.mark_readback_error(setting_key);
                                 accum.write_errors.push((setting_key.to_owned(), format!("read-back failed: {err}")));
                             }
                             ObservedSet::Values(fresh_entries) => {
@@ -4520,6 +4629,7 @@ fn enforce_global_exclusion_set(
                 match backend.read_defender_preferences() {
                     Err(err) => {
                         set_had_error = true;
+                        accum.mark_readback_error(setting_key);
                         if handle_family3_failure(
                             backend,
                             snapshot,
@@ -4544,6 +4654,7 @@ fn enforce_global_exclusion_set(
                             }
                             ObservedSet::ReadError(err) => {
                                 set_had_error = true;
+                                accum.mark_readback_error(setting_key);
                                 accum.write_errors.push((setting_key.to_owned(), format!("read-back failed: {err}")));
                             }
                             ObservedSet::Values(fresh_entries) => {
@@ -4605,6 +4716,7 @@ fn enforce_global_exclusion_set(
                     match backend.read_defender_preferences() {
                         Err(err) => {
                             set_had_error = true;
+                            accum.mark_readback_error(setting_key);
                             if handle_family3_failure(
                                 backend,
                                 snapshot,
@@ -4629,6 +4741,7 @@ fn enforce_global_exclusion_set(
                                 }
                                 ObservedSet::ReadError(err) => {
                                     set_had_error = true;
+                                    accum.mark_readback_error(setting_key);
                                     accum
                                         .write_errors
                                         .push((setting_key.to_owned(), format!("read-back failed: {err}")));
@@ -4653,8 +4766,14 @@ fn enforce_global_exclusion_set(
         }
     }
 
-    // Step C: Finalize per-set reporting (`DF-53`, `DF-56`).
+    // Step C: Finalize per-set reporting (`DF-53`, `DF-56`, `DF-62`, `H02-05`).
     if set_became_hidden {
+        accum.readback_error_keys.remove(setting_key);
+        return;
+    }
+    if accum.readback_error_keys.contains(setting_key) {
+        accum.repaired_overrides.remove(setting_key);
+        accum.managed_elsewhere_overrides.remove(setting_key);
         return;
     }
     if let Some(owner) = set_failed_owner.or(suppressed_unlisted_owner) {
@@ -4809,6 +4928,7 @@ fn enforce_asr_rule_exclusion_set(
                 match backend.read_defender_preferences() {
                     Err(err) => {
                         set_had_error = true;
+                        accum.mark_readback_error(&setting_key);
                         if handle_family3_failure(
                             backend,
                             snapshot,
@@ -4829,6 +4949,7 @@ fn enforce_asr_rule_exclusion_set(
                             }
                             ObservedSet::ReadError(err) => {
                                 set_had_error = true;
+                                accum.mark_readback_error(&setting_key);
                                 accum.write_errors.push((setting_key.clone(), format!("read-back failed: {err}")));
                             }
                             ObservedSet::Values(fresh_entries) => {
@@ -4891,6 +5012,7 @@ fn enforce_asr_rule_exclusion_set(
                 match backend.read_defender_preferences() {
                     Err(err) => {
                         set_had_error = true;
+                        accum.mark_readback_error(&setting_key);
                         if handle_family3_failure(
                             backend,
                             snapshot,
@@ -4911,6 +5033,7 @@ fn enforce_asr_rule_exclusion_set(
                             }
                             ObservedSet::ReadError(err) => {
                                 set_had_error = true;
+                                accum.mark_readback_error(&setting_key);
                                 accum.write_errors.push((setting_key.clone(), format!("read-back failed: {err}")));
                             }
                             ObservedSet::Values(fresh_entries) => {
@@ -4972,6 +5095,7 @@ fn enforce_asr_rule_exclusion_set(
                 match backend.read_defender_preferences() {
                     Err(err) => {
                         set_had_error = true;
+                        accum.mark_readback_error(&setting_key);
                         if handle_family3_failure(
                             backend,
                             snapshot,
@@ -4992,6 +5116,7 @@ fn enforce_asr_rule_exclusion_set(
                             }
                             ObservedSet::ReadError(err) => {
                                 set_had_error = true;
+                                accum.mark_readback_error(&setting_key);
                                 accum.write_errors.push((setting_key.clone(), format!("read-back failed: {err}")));
                             }
                             ObservedSet::Values(fresh_entries) => {
@@ -5025,6 +5150,12 @@ fn enforce_asr_rule_exclusion_set(
     }
 
     if set_became_hidden {
+        accum.readback_error_keys.remove(&setting_key);
+        return;
+    }
+    if accum.readback_error_keys.contains(&setting_key) {
+        accum.repaired_overrides.remove(&setting_key);
+        accum.managed_elsewhere_overrides.remove(&setting_key);
         return;
     }
     if let Some(owner) = set_failed_owner.or(suppressed_unlisted_owner) {

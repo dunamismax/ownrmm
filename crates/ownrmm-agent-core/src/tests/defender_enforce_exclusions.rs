@@ -1391,3 +1391,87 @@ fn rt_51_a_cycle_can_be_cut_off_between_any_two_writes() {
         assert_eq!(cut_state.agent_added_asr_rule_exclusions, whole_state.agent_added_asr_rule_exclusions);
     }
 }
+
+#[test]
+fn h02_05_df_10_df_38_df_56_df_62_exclusion_post_write_readback_failure_reports_error_not_drift() {
+    let r13 = rule_id(13);
+    let (settings, sha256, version) = compile_tenant_doc(DefenderPolicyDocument {
+        exclusion_paths: Some(SetOverride::unlocked([r"C:\Policy\App"])),
+        asr_rule_exclusions: BTreeMap::from([(r13.clone(), SetOverride::unlocked([r"C:\Policy\Tool.exe"]))]),
+        ..Default::default()
+    });
+    let profile = win11_profile();
+
+    // Part A: Global exclusion Add succeeds, post-write read-back fails -> Error("readback_failed"), not Drift!
+    {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend.snapshot.available_wmi_parameters = Some(full_wmi_parameters());
+        // Read-back 1 (global exclusion_paths Add): fails; Read-back 2 (per-rule Add): fails too.
+        backend.push_pref_read_override(Err("transient global exclusion read-back error".to_owned()));
+        backend.push_pref_read_override(Err("transient per-rule exclusion read-back error".to_owned()));
+
+        let mut state = DefenderEnforcementState::default();
+        let out1 = enforce_defender_family3(
+            &mut backend,
+            &settings,
+            sha256,
+            version,
+            &profile,
+            &ctx_at(1, NOW_MS),
+            &mut state,
+        )
+        .expect("family 3 cycle 1");
+        out1.evaluation.report.validate().expect("valid wire report");
+
+        let paths = &out1.evaluation.report.settings["exclusion_paths"];
+        assert_eq!(paths.state, ComplianceState::Error, "H02-05: global exclusion read-back failure must be Error");
+        assert_eq!(paths.reason.as_deref(), Some("readback_failed"));
+        assert_eq!(paths.owner, None);
+        assert_eq!(paths.actual, None);
+
+        let per_rule_key = format!("asr_rule_exclusions.{r13}");
+        let per_rule = &out1.evaluation.report.settings[&per_rule_key];
+        assert_eq!(
+            per_rule.state,
+            ComplianceState::Error,
+            "H02-05: per-rule exclusion read-back failure must be Error"
+        );
+        assert_eq!(per_rule.reason.as_deref(), Some("readback_failed"));
+        assert_eq!(per_rule.owner, None);
+        assert_eq!(per_rule.actual, None);
+
+        // Next cycle with healthy read-back recovers to Compliant!
+        let out2 = enforce_defender_family3(
+            &mut backend,
+            &settings,
+            sha256,
+            version,
+            &profile,
+            &ctx_at(2, NOW_MS + 60_000),
+            &mut state,
+        )
+        .expect("family 3 cycle 2");
+        assert_eq!(out2.evaluation.report.settings["exclusion_paths"].state, ComplianceState::Compliant);
+        assert_eq!(out2.evaluation.report.settings[&per_rule_key].state, ComplianceState::Compliant);
+    }
+
+    // Part B: Genuine exclusion write failure stays Drift (not Error).
+    {
+        let mut backend = SimulatedDefenderBackend::default_win11();
+        backend
+            .exclusion_write_actions
+            .push_back(SimulatedWriteAction::Fail(DefenderWriteError::Failed("wmi add failed".to_owned())));
+        let mut state = DefenderEnforcementState::default();
+        let out = enforce_defender_family3(
+            &mut backend,
+            &settings,
+            sha256,
+            version,
+            &profile,
+            &ctx_at(1, NOW_MS),
+            &mut state,
+        )
+        .expect("genuine write fail");
+        assert_eq!(out.evaluation.report.settings["exclusion_paths"].state, ComplianceState::Drift);
+    }
+}

@@ -432,6 +432,10 @@ pub struct JobSessionCtx<'a> {
     pub silence_limit_ms: u64,
     /// What the PC trusts: it judges every start (`SI-70`).
     pub trust: &'a mut TrustKeeper,
+    /// Policy enforcement engine notified when `poll_resume` consumes an OS resume event (`DF-50`, `F621`).
+    pub policy_engine: &'a mut PolicyEnforcementEngine,
+    /// Set when `poll_resume` observes `ResumeOutcome::Kept` so the session loop sends the `PR-64` resume Ping (`F621`).
+    pub resume_ping_needed: &'a mut bool,
 }
 
 impl JobSessionCtx<'_> {
@@ -464,17 +468,25 @@ impl JobSessionCtx<'_> {
         self.time_estimator.estimate_ms(mono_now_ms)
     }
 
-    /// Polls any pending machine resume event and updates `time_estimator` (`PR-53`, `PR-146`, `TM-52`).
+    /// Polls any pending machine resume event, notifies `policy_engine` (`DF-50`, `F621`), and updates
+    /// `time_estimator` (`PR-53`, `PR-64`, `PR-146`, `TM-52`).
     ///
     /// Returns `true` if an uncertain resume invalidated the server-time estimate.
     pub fn poll_resume(&mut self, mono_now_ms: u64) -> bool {
-        if self.driver.take_resume_event()
-            && let ResumeOutcome::UncertainMustResync(reason) = self.time_estimator.on_resume(mono_now_ms)
-        {
-            if reason == ClockInvalidReason::UncertainResume {
-                self.driver.log().record(LogEvent::UncertainResume);
+        if self.driver.take_resume_event() {
+            self.policy_engine.on_immediate_event(mono_now_ms);
+            match self.time_estimator.on_resume(mono_now_ms) {
+                ResumeOutcome::UncertainMustResync(reason) => {
+                    if reason == ClockInvalidReason::UncertainResume {
+                        self.driver.log().record(LogEvent::UncertainResume);
+                    }
+                    return true;
+                }
+                ResumeOutcome::Kept { .. } => {
+                    *self.resume_ping_needed = true;
+                }
+                ResumeOutcome::NotSynchronized => {}
             }
-            return true;
         }
         false
     }
@@ -2441,6 +2453,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             return SessionOutcome::Ended(err.to_connection_ending());
         }
 
+        let mut resume_ping_needed = false;
+
         // Notify job engine that `hello` has been sent so it can resume unbound attempts, start waiting
         // accepted jobs, stream live output, and flush any newly finalized results (`PR-153`).
         {
@@ -2457,10 +2471,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 last_server_frame_mono_ms,
                 silence_limit_ms,
                 trust: &mut self.trust,
+                policy_engine: &mut self.policy_engine,
+                resume_ping_needed: &mut resume_ping_needed,
             };
             if let Err(err) = self.job_handler.on_session_started(&mut ctx) {
                 return SessionOutcome::Ended(err.to_connection_ending());
             }
+        }
+        if std::mem::take(&mut resume_ping_needed)
+            && let Err(err) = opened.session.send_ping(b"resume", driver.rng())
+        {
+            return SessionOutcome::Ended(err.to_connection_ending());
         }
         if let Err(err) = self.flush_spooled_results(
             driver,
@@ -2644,10 +2665,17 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     last_server_frame_mono_ms,
                     silence_limit_ms,
                     trust: &mut self.trust,
+                    policy_engine: &mut self.policy_engine,
+                    resume_ping_needed: &mut resume_ping_needed,
                 };
                 if let Err(err) = self.job_handler.on_session_tick(&mut ctx) {
                     return SessionOutcome::Ended(err.to_connection_ending());
                 }
+            }
+            if std::mem::take(&mut resume_ping_needed)
+                && let Err(err) = opened.session.send_ping(b"resume", driver.rng())
+            {
+                return SessionOutcome::Ended(err.to_connection_ending());
             }
             if let Err(err) = self.flush_spooled_results(
                 driver,
@@ -2774,9 +2802,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     last_server_frame_mono_ms,
                     silence_limit_ms,
                     mono_now,
+                    &mut resume_ping_needed,
                     framed,
                 ) {
                     return SessionOutcome::Ended(ending);
+                }
+                if std::mem::take(&mut resume_ping_needed)
+                    && let Err(err) = opened.session.send_ping(b"resume", driver.rng())
+                {
+                    return SessionOutcome::Ended(err.to_connection_ending());
                 }
             }
             if uninstall_waits && !self.uninstall_has_to_wait() {
@@ -3051,8 +3085,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                     last_server_frame_mono_ms,
                                     silence_limit_ms,
                                     trust: &mut self.trust,
+                                    policy_engine: &mut self.policy_engine,
+                                    resume_ping_needed: &mut resume_ping_needed,
                                 };
                                 if let Err(err) = self.job_handler.on_known_offer(&job_id, None, &mut ctx) {
+                                    return SessionOutcome::Ended(err.to_connection_ending());
+                                }
+                                if std::mem::take(&mut resume_ping_needed)
+                                    && let Err(err) = opened.session.send_ping(b"resume", driver.rng())
+                                {
                                     return SessionOutcome::Ended(err.to_connection_ending());
                                 }
                                 if let Err(err) = self.flush_spooled_results(
@@ -3176,9 +3217,15 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 last_server_frame_mono_ms,
                                 silence_limit_ms,
                                 frame_mono,
+                                &mut resume_ping_needed,
                                 framed,
                             ) {
                                 return SessionOutcome::Ended(ending);
+                            }
+                            if std::mem::take(&mut resume_ping_needed)
+                                && let Err(err) = opened.session.send_ping(b"resume", driver.rng())
+                            {
+                                return SessionOutcome::Ended(err.to_connection_ending());
                             }
                         }
                     }
@@ -3289,6 +3336,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         last_server_frame_mono_ms: u64,
         silence_limit_ms: u64,
         frame_mono_ms: u64,
+        resume_ping_needed: &mut bool,
         framed: Framed<ServerFrame>,
     ) -> Option<ConnectionEnding> {
         match framed.frame {
@@ -3432,6 +3480,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         last_server_frame_mono_ms,
                         silence_limit_ms,
                         trust: &mut self.trust,
+                        policy_engine: &mut self.policy_engine,
+                        resume_ping_needed,
                     };
                     if let Err(err) = self.job_handler.on_known_offer(&known_id, reminder_received, &mut ctx) {
                         return Some(err.to_connection_ending());
@@ -3456,6 +3506,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         last_server_frame_mono_ms,
                         silence_limit_ms,
                         trust: &mut self.trust,
+                        policy_engine: &mut self.policy_engine,
+                        resume_ping_needed,
                     };
                     if let Err(err) =
                         self.job_handler.on_job_output_ack(&output_ack.job_id, output_ack.received, &mut ctx)
@@ -3520,6 +3572,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         last_server_frame_mono_ms,
                         silence_limit_ms,
                         trust: &mut self.trust,
+                        policy_engine: &mut self.policy_engine,
+                        resume_ping_needed,
                     };
                     if let Err(err) = self.job_handler.on_job_cancel(&job_ref.job_id, &mut ctx) {
                         return Some(err.to_connection_ending());
@@ -3544,6 +3598,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         last_server_frame_mono_ms,
                         silence_limit_ms,
                         trust: &mut self.trust,
+                        policy_engine: &mut self.policy_engine,
+                        resume_ping_needed,
                     };
                     if let Err(err) = self.job_handler.on_job_start_grant(grant, framed.re, &mut ctx) {
                         return Some(err.to_connection_ending());
@@ -3568,6 +3624,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         last_server_frame_mono_ms,
                         silence_limit_ms,
                         trust: &mut self.trust,
+                        policy_engine: &mut self.policy_engine,
+                        resume_ping_needed,
                     };
                     if let Err(err) = self.job_handler.on_job_start_refusal(refusal, framed.re, &mut ctx) {
                         return Some(err.to_connection_ending());
@@ -3592,7 +3650,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 let code = err.code.clone();
                 driver.log().record(LogEvent::ServerError { code: err.code, re: framed.re });
                 self.inventory_engine.on_server_error(framed.re, frame_mono_ms);
-                self.policy_engine.on_server_error(driver, &mut self.store, &code, framed.re);
+                self.policy_engine.on_server_error(driver, &mut self.store, &code, framed.re, frame_mono_ms);
                 self.event_log_engine.on_server_error(&code, framed.re);
                 self.remote_access_engine.on_server_error(&code, framed.re);
                 self.backup_engine.on_server_error(&code, framed.re);
@@ -3611,6 +3669,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         last_server_frame_mono_ms,
                         silence_limit_ms,
                         trust: &mut self.trust,
+                        policy_engine: &mut self.policy_engine,
+                        resume_ping_needed,
                     };
                     if let Err(err) = self.job_handler.on_server_error(&code, framed.re, &mut ctx) {
                         return Some(err.to_connection_ending());
@@ -3696,6 +3756,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         last_server_frame_mono_ms,
                         silence_limit_ms,
                         trust: &mut self.trust,
+                        policy_engine: &mut self.policy_engine,
+                        resume_ping_needed,
                     };
                     // `SI-63`: whatever has that identifier ends as a cancelled job does.
                     if let Err(err) = self.job_handler.on_job_cancel(&job_id, &mut ctx) {

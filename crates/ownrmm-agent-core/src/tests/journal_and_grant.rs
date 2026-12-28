@@ -178,6 +178,8 @@ pub(super) struct MockServerCore {
     pub(super) drop_conn_after_recording_grant: bool,
     /// Optional recorded `(re, nonce)` of the first grant so tests can replay a delayed original grant later.
     recorded_first_grants: BTreeMap<Id, (u64, StartNonce)>,
+    /// Recorded WebSocket ping payloads sent by the agent (`PR-64`).
+    pub(super) sent_pings: Vec<Vec<u8>>,
 }
 
 impl MockServerCore {
@@ -503,6 +505,11 @@ impl ChannelSession for MockJobSession {
         let step = u64::try_from(timeout.as_millis()).unwrap_or(1).max(1);
         self.clock.advance_mono_ms(step);
         Ok(ChannelEvent::Timeout)
+    }
+
+    fn send_ping(&mut self, payload: &[u8], _rng: &dyn RandomSource) -> Result<(), TransportError> {
+        self.core.lock().expect("lock core").sent_pings.push(payload.to_vec());
+        Ok(())
     }
 
     fn send_close(&mut self, _code: u16, _reason: &str, _rng: &dyn RandomSource) -> Result<(), TransportError> {
@@ -2943,4 +2950,129 @@ fn f666_pr_78_pr_80_pr_231_startup_recovery_registers_failed_mark_final_in_endin
         Some(AgentJobState::Interrupted),
         "F666: offline retry after 30 s must persist Interrupted into journal.cache"
     );
+}
+
+#[test]
+fn f621_df_50_pr_53_pr_153_poll_resume_notifies_policy_engine_and_preserves_resume_ping() {
+    use crate::sim::SimulatedDefenderBackend;
+    use crate::store::validate_policy_set;
+    use ownrmm_policy::{DefenderCompileInput, DefenderLayer, compile_defender};
+    use ownrmm_proto::policy::{DefenderPolicyDocument, ScalarOverride};
+
+    let base = 1_761_500_000_000;
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.policy_startup_grace_ms = 0;
+
+    let seed_policy = |driver: &SimulatedDriver, agent: &mut AgentLoop, dev: &Id| {
+        let mut input = DefenderCompileInput::new(dev.clone());
+        input.layers.push(DefenderLayer::tenant(
+            &test_id(0x11),
+            test_id(0x22),
+            1,
+            DefenderPolicyDocument { drift_interval_minutes: Some(ScalarOverride::unlocked(60)), ..Default::default() },
+        ));
+        let compiled = compile_defender(&input).expect("compile");
+        let pset = compiled.to_policy_set(1);
+        let verified = validate_policy_set(&pset, Some(dev), &driver.policy_schemas, 262_144).expect("valid policy");
+        agent.store_mut().save_policy(&driver.storage, verified, &*driver.rng).expect("save policy");
+    };
+
+    // Case A: sleep-pausing clock (`counts_sleep = false`) resumes during durable `journal(Running)` write in
+    // `on_job_start_grant`: Check 2 blocks spawn AND `policy_engine` MUST receive `on_immediate_event`!
+    {
+        let mut driver = SimulatedDriver::new(6210).with_defender_backend(SimulatedDefenderBackend::default_win11());
+        driver.clock.set_counts_sleep(false);
+        let dev = test_id(0xc1);
+        enroll_driver(&driver, &dev, 0xc1);
+        let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("open");
+        seed_policy(&driver, &mut agent, &dev);
+        // Run initial cycle so the next scheduled cycle is ~60 min away.
+        agent.tick_policy_offline(&mut driver);
+        let enforced_before = agent.enforced_count();
+        let next_before = agent.policy_engine().next_cycle_mono_ms().expect("scheduled");
+        assert!(next_before > driver.clock.now_ms() + 30 * 60 * 1_000);
+
+        let job_id = test_id(0xc2);
+        let offer = make_offer(job_id.clone(), base - 1_000, base + 600_000);
+        let resume_flag = Arc::clone(&driver.resume_pending);
+        driver.storage.on_commit_once(JOURNAL_PATH, || {}); // Accepted
+        driver.storage.on_commit_once(JOURNAL_PATH, move || {
+            resume_flag.store(true, Ordering::SeqCst);
+        });
+
+        let core = MockServerCore::new();
+        let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+        {
+            let mut sess = MockJobSession::new(
+                Arc::clone(&core),
+                Arc::clone(&driver.clock),
+                base,
+                Arc::new(AtomicBool::new(true)),
+            );
+            sess.enqueue_offer(offer);
+            sess.max_idle_ticks = 4;
+            transport.push_custom_session(make_welcome(base, 60, true), Box::new(sess));
+            let _ = agent.step(&mut driver, &mut transport);
+        }
+        assert_eq!(driver.processes.launch_count_for(&job_id), 0, "PR-153 check 2 still blocks spawn");
+        assert!(
+            agent.enforced_count() > enforced_before,
+            "F621 (sleep-pausing): resume consumed by JobSessionCtx::poll_resume MUST trigger immediate policy cycle (before={enforced_before}, after={})",
+            agent.enforced_count()
+        );
+    }
+
+    // Case B: sleep-counting clock (`counts_sleep = true`) resumes during `journal(Running)` write:
+    // Check 2 allows spawn, `policy_engine` runs immediate cycle, AND `PR-64` resume Ping (`b"resume"`) is sent!
+    {
+        let mut driver = SimulatedDriver::new(6211).with_defender_backend(SimulatedDefenderBackend::default_win11());
+        driver.clock.set_counts_sleep(true);
+        let dev = test_id(0xc3);
+        enroll_driver(&driver, &dev, 0xc3);
+        let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+        seed_policy(&driver, &mut agent, &dev);
+        agent.tick_policy_offline(&mut driver);
+        let enforced_before = agent.enforced_count();
+        let next_before = agent.policy_engine().next_cycle_mono_ms().expect("scheduled");
+        assert!(next_before > driver.clock.now_ms() + 30 * 60 * 1_000);
+
+        let job_id = test_id(0xc4);
+        let offer = make_offer(job_id.clone(), base - 1_000, base + 600_000);
+        driver.processes.push_plan(SimulatedProcessPlan::Run {
+            output: Vec::new(),
+            exit_after_ms: Some(10),
+            exit: ProcessExit::Exited(0),
+        });
+        let resume_flag = Arc::clone(&driver.resume_pending);
+        driver.storage.on_commit_once(JOURNAL_PATH, || {}); // Accepted
+        driver.storage.on_commit_once(JOURNAL_PATH, move || {
+            resume_flag.store(true, Ordering::SeqCst);
+        });
+
+        let core = MockServerCore::new();
+        let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+        {
+            let mut sess = MockJobSession::new(
+                Arc::clone(&core),
+                Arc::clone(&driver.clock),
+                base,
+                Arc::new(AtomicBool::new(true)),
+            );
+            sess.enqueue_offer(offer);
+            sess.max_idle_ticks = 4;
+            transport.push_custom_session(make_welcome(base, 60, true), Box::new(sess));
+            let _ = agent.step(&mut driver, &mut transport);
+        }
+        assert_eq!(driver.processes.launch_count_for(&job_id), 1, "sleep-counting resume keeps grant valid");
+        assert!(
+            agent.enforced_count() > enforced_before,
+            "F621 (sleep-counting): resume consumed by JobSessionCtx::poll_resume MUST trigger immediate policy cycle (before={enforced_before}, after={})",
+            agent.enforced_count()
+        );
+        let pings = core.lock().expect("lock").sent_pings.clone();
+        assert!(
+            pings.iter().any(|p| p.as_slice() == b"resume"),
+            "F621: PR-64 resume Ping must be preserved on ResumeOutcome::Kept (got {pings:?})"
+        );
+    }
 }
