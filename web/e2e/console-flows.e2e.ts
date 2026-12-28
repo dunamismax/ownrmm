@@ -123,7 +123,16 @@ test.describe('role-gated controls (MT-5, MT-48, MT-64, OA-76)', () => {
 				status: 200,
 				contentType: 'application/json',
 				body: JSON.stringify({
-					items: [{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 1, devices: 2 }],
+					items: [
+						{
+							id: TENANT_A,
+							name: 'Harbour Clinic',
+							archived: false,
+							sites: 1,
+							devices: 2,
+							signed_script_mode: false
+						}
+					],
 					next_cursor: null
 				})
 			});
@@ -371,8 +380,22 @@ test.describe('step-up, duplicate prevention, and tenant switching', () => {
 						contentType: 'application/json',
 						body: JSON.stringify({
 							items: [
-								{ id: TENANT_A, name: 'Alpha Org', archived: false, sites: 0, devices: 0 },
-								{ id: TENANT_B, name: 'Beta Org', archived: false, sites: 0, devices: 0 }
+								{
+									id: TENANT_A,
+									name: 'Alpha Org',
+									archived: false,
+									sites: 0,
+									devices: 0,
+									signed_script_mode: false
+								},
+								{
+									id: TENANT_B,
+									name: 'Beta Org',
+									archived: false,
+									sites: 0,
+									devices: 0,
+									signed_script_mode: false
+								}
 							],
 							next_cursor: null
 						})
@@ -410,6 +433,13 @@ test.describe('step-up, duplicate prevention, and tenant switching', () => {
 					role: 'super_admin',
 					signed_script_mode: true
 				} satisfies TenantInfo)
+			})
+		);
+		await page.route('**/api/v1/tenants/33333333-3333-4333-8333-333333333333/signing', (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ signed_script_mode: true, key_list: null })
 			})
 		);
 

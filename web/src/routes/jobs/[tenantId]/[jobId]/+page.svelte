@@ -49,7 +49,7 @@
 		restartNowText
 	} from '#lib/console/restarts.ts';
 	import { canCancelJob, canReadJobOutput, canReadTenantAudit } from '#lib/console/permissions.ts';
-	import { describeCheck } from '#lib/console/signing.ts';
+	import { describeCheck, describeJobSignature } from '#lib/console/signing.ts';
 	import { kbList, updateTitle } from '#lib/console/updates.ts';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
@@ -463,6 +463,7 @@
 								cancel_resolved_ms: job.cancel_resolved_ms
 							})
 			)}
+			{const signatureView = $derived(describeJobSignature(job))}
 			<section class="panel section-grid" aria-labelledby="job-heading">
 				<div class="heading-row">
 					<div>
@@ -620,6 +621,20 @@
 								{/if}
 							</dd>
 						</div>
+						{#if signatureView.state !== 'not_applicable'}
+							<div class="kv-item" data-testid="job-signature">
+								<dt class="kv-label">Signature</dt>
+								<dd class="kv-value">
+									{#if signatureView.state === 'signed'}
+										{signatureView.signer} (<code>{signatureView.keyId}</code>)
+									{:else if signatureView.state === 'signed_removed'}
+										Signed with key <code>{signatureView.keyId}</code> (not on current list)
+									{:else}
+										Not signed
+									{/if}
+								</dd>
+							</div>
+						{/if}
 					{/if}
 					<div class="kv-item">
 						<dt class="kv-label">Created</dt>

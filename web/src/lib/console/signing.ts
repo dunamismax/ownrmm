@@ -1,5 +1,6 @@
 import type {
 	Containment,
+	JobSummary,
 	RuleSignatureInfo,
 	RuleWithdrawalInfo,
 	ScriptParameter,
@@ -461,6 +462,47 @@ export function describePending(pc: Pick<WithdrawalPendingPc, 'reason'>): string
 		default:
 			return describeTrustRefusal(pc.reason, null).replace(/\.$/, '');
 	}
+}
+
+export type JobSignatureView =
+	| { state: 'signed'; signer: string; keyId: string }
+	| { state: 'signed_removed'; keyId: string }
+	| { state: 'unsigned' }
+	| { state: 'not_applicable' };
+
+/** How a job's durable script signer provenance is presented (MT-279). */
+export function describeJobSignature(
+	job: Pick<JobSummary, 'kind' | 'signed_key_id' | 'signed_signer'>
+): JobSignatureView {
+	if (job.kind !== 'script') return { state: 'not_applicable' };
+	if (job.signed_key_id !== null && job.signed_key_id !== undefined) {
+		if (job.signed_signer !== null && job.signed_signer !== undefined) {
+			return { state: 'signed', signer: job.signed_signer, keyId: job.signed_key_id };
+		}
+		return { state: 'signed_removed', keyId: job.signed_key_id };
+	}
+	return { state: 'unsigned' };
+}
+
+export type WalkthroughStepStatus = 'done' | 'next' | 'pending';
+
+/** Progress across the four first-operator signed-script setup stages (MT-277 item 6). */
+export function walkthroughStepStatuses(
+	hasKeyList: boolean,
+	containedCount: number | null
+): {
+	rootKey: WalkthroughStepStatus;
+	keyList: WalkthroughStepStatus;
+	enrollPc: WalkthroughStepStatus;
+	firstScript: WalkthroughStepStatus;
+} {
+	const hasContained = containedCount !== null && containedCount > 0;
+	return {
+		rootKey: hasKeyList ? 'done' : 'next',
+		keyList: hasKeyList ? 'done' : 'pending',
+		enrollPc: hasContained ? 'done' : hasKeyList ? 'next' : 'pending',
+		firstScript: hasKeyList && hasContained ? 'next' : 'pending'
+	};
 }
 
 /** What became of a rule whose signature was taken back (MT-178, item 2). */

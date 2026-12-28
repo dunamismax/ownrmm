@@ -1,10 +1,12 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page, type Route } from '@playwright/test';
 import type {
+	AccountFactors,
 	DeviceInfo,
 	DeviceInventory,
 	DeviceSignedModeInfo,
 	DeviceSummary,
+	JobInfo,
 	RunLibraryScriptRequest,
 	ScriptInfo,
 	ScriptVersionInfo,
@@ -17,6 +19,7 @@ import type {
 	TenantInfo,
 	TenantSignedModeInfo,
 	TenantSigningInfo,
+	TenantSummary,
 	TrustChangeInfo,
 	TrustChangesPage,
 	WithdrawnSignatures
@@ -512,8 +515,8 @@ test('MT-166: requires signatures, and allows unsigned scripts again, only after
 	fake.signing = signing(keyList(Date.now() + 180 * DAY));
 	await page.reload({ waitUntil: 'networkidle' });
 	await turnOn.click();
+	await expect(dialog).toContainText('Every waiting (queued) unsigned script job is cancelled');
 	await expect(dialog).toContainText('Every rule that is not signed stops');
-	await expect(dialog).toContainText('are not sent');
 	await expect(dialog).toContainText('Nothing changes on a PC');
 	for (const scheme of ['light', 'dark'] as const) {
 		await page.emulateMedia({ colorScheme: scheme });
@@ -535,7 +538,9 @@ test('MT-166: requires signatures, and allows unsigned scripts again, only after
 	await expect(panel).toContainText('A rule runs once somebody has signed it');
 
 	await panel.getByRole('button', { name: 'Allow scripts without a signature' }).click();
-	await expect(dialog).toContainText('every script that still waits');
+	await expect(dialog).toContainText('unsigned scripts can be queued and sent again');
+	await expect(dialog).toContainText('Any unexpired unsigned script job still waiting');
+	await expect(dialog).toContainText('Nothing changes on a PC');
 	await dialog.getByRole('button', { name: 'Allow them' }).click();
 	await expect(panel.getByRole('status')).toContainText('without a signature again');
 	expect(fake.sent.map((one) => one.body)).toEqual([
@@ -1005,5 +1010,375 @@ test('MT-210, SI-110: a code for what is taken back is shown, watched and cancel
 	);
 	await expect(panel.getByTestId('signing-code')).toHaveCount(0);
 	expect(calls).toEqual(['code', 'cancel', 'code']);
+	expect(seen.errors).toEqual([]);
+});
+
+test('MT-277: creates signed-mode tenant by default, warns and requires step-up on opt-out, and shows overview walkthrough', async ({
+	page
+}) => {
+	const seen = watch(page);
+	const SIGNED_TENANT = '22222222-2222-4222-8222-222222222222';
+	const UNSIGNED_TENANT = '33333333-3333-4333-8333-333333333333';
+	let steppedUp = false;
+	const createdPayloads: unknown[] = [];
+	const tenants: TenantSummary[] = [];
+	const tenantInfos: Record<string, TenantInfo> = {};
+
+	const session = (): SessionInfo => ({
+		operator: {
+			id: OPERATOR,
+			email: 'ada@example.test',
+			display_name: 'Synthetic Ada',
+			is_super_admin: true
+		},
+		tenants: [],
+		expires_ms: Date.now() + 12 * 60 * 60 * 1000,
+		step_up_until_ms: steppedUp ? Date.now() + 5 * 60 * 1000 : null
+	});
+	const factors: AccountFactors = { password: true, totp: true, passkeys: [] };
+
+	await page.addInitScript(() => localStorage.setItem('ownrmm.session', '1'));
+	await page.route('**/api/v1/**', (route) => refused(route, 404, 'unmocked'));
+	await page.route('**/api/v1/session', (route) => json(route, session()));
+	await page.route('**/api/v1/account/factors', (route) => json(route, factors));
+	await page.route('**/api/v1/session/step-up', (route) => {
+		steppedUp = true;
+		return json(route, session());
+	});
+	await page.route('**/api/v1/tenants', (route) => {
+		if (route.request().method() === 'GET') {
+			return json(route, listOf(tenants));
+		}
+		const body = route.request().postDataJSON() as { name: string; signed_script_mode?: boolean };
+		createdPayloads.push(body);
+		if (body.signed_script_mode === false && !steppedUp) {
+			return refused(route, 403, 'step_up_required', 'Fresh verification required.');
+		}
+		const signedMode = body.signed_script_mode ?? true;
+		const id = signedMode ? SIGNED_TENANT : UNSIGNED_TENANT;
+		const info: TenantInfo = {
+			id,
+			name: body.name,
+			archived: false,
+			role: 'super_admin',
+			signed_script_mode: signedMode
+		};
+		tenantInfos[id] = info;
+		tenants.push({
+			id,
+			name: body.name,
+			archived: false,
+			sites: 0,
+			devices: 0,
+			signed_script_mode: signedMode
+		});
+		return json(route, info, 201);
+	});
+	await page.route('**/api/v1/tenants/*', (route) => {
+		const id = new URL(route.request().url()).pathname.split('/').at(-1) ?? '';
+		const info = tenantInfos[id];
+		return info ? json(route, info) : refused(route, 404, 'not_found');
+	});
+	await page.route('**/api/v1/tenants/*/signing', (route) => {
+		const id = new URL(route.request().url()).pathname.split('/').at(-2) ?? '';
+		const info = tenantInfos[id];
+		return json(route, {
+			signed_script_mode: info?.signed_script_mode ?? true,
+			key_list: null
+		} satisfies TenantSigningInfo);
+	});
+
+	await page.goto('/', { waitUntil: 'networkidle' });
+	await expect(page.getByText('New tenants start in signed-script mode.')).toBeVisible();
+	const optOut = page.getByRole('checkbox', { name: 'Create without signed-script mode' });
+	await expect(optOut).not.toBeChecked();
+	await expect(page.getByTestId('create-tenant-unsigned-warning')).toHaveCount(0);
+
+	// 1. Default creation omits signed_script_mode, needs no step-up, and shows the overview walkthrough.
+	await page.getByLabel('Tenant name').fill('Signed Clinic');
+	await page.getByRole('button', { name: 'Create tenant' }).click();
+	await expect(page.getByText('Tenant "Signed Clinic" created.')).toBeVisible();
+	await expect(page.getByTestId('tenant-signed-mode-badge')).toHaveText('Signed scripts');
+
+	const walkthrough = page.getByTestId('signing-walkthrough');
+	await expect(walkthrough).toBeVisible();
+	await expect(walkthrough.getByTestId('walkthrough-tenant-id')).toHaveText(SIGNED_TENANT);
+	await expect(walkthrough.getByTestId('walkthrough-trust-warning')).toContainText(
+		'Never trust a trust line shown by a server'
+	);
+	await expect(walkthrough.getByTestId('walkthrough-step-1')).toContainText(
+		'ownrmm-cli signing new-root'
+	);
+	await expect(walkthrough.getByTestId('walkthrough-step-2')).toContainText(
+		'ownrmm-cli signing new-key'
+	);
+	await expect(walkthrough.getByTestId('walkthrough-step-3')).toContainText('contained');
+	await expect(walkthrough.getByTestId('walkthrough-step-4')).toContainText('ownrmm-cli sign');
+	await expect(walkthrough.getByRole('link', { name: 'Sites & tokens' })).toHaveAttribute(
+		'href',
+		'/sites'
+	);
+	await expect(walkthrough.getByRole('link', { name: 'Devices' })).toHaveAttribute(
+		'href',
+		'/devices'
+	);
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `overview walkthrough, ${scheme}`);
+	}
+
+	// 2. Opt-out reveals plain warning, requires step-up, submits signed_script_mode: false, and resets checkbox.
+	await optOut.check();
+	const warning = page.getByTestId('create-tenant-unsigned-warning');
+	await expect(warning).toBeVisible();
+	await expect(warning).toContainText('arbitrary unsigned scripts');
+	await expect(warning).toContainText('interactive terminals as SYSTEM');
+	await expect(warning).toContainText('Fresh step-up verification is required');
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `tenant opt-out warning, ${scheme}`);
+	}
+
+	await page.getByLabel('Tenant name').fill('Unsigned Lab');
+	await page.getByRole('button', { name: 'Create tenant' }).click();
+	const stepUpDialog = page.getByRole('dialog');
+	await expect(stepUpDialog).toBeVisible();
+	await expect(stepUpDialog).toContainText('create a tenant without signed-script mode');
+	await stepUpDialog.getByLabel('Six-digit authenticator code').fill('123456');
+	await stepUpDialog.getByRole('button', { name: 'Verify code' }).click();
+	await expect(stepUpDialog).toBeHidden();
+
+	await expect(page.getByText('Tenant "Unsigned Lab" created.')).toBeVisible();
+	await expect(optOut).not.toBeChecked();
+	await expect(page.getByTestId('tenant-signed-mode-badge')).toHaveText('Unsigned scripts allowed');
+	await expect(page.getByTestId('signing-walkthrough')).toHaveCount(0);
+
+	// All tenants table displays signed-script status for each tenant.
+	const table = page.getByRole('table');
+	await expect(table.locator('tbody tr', { hasText: 'Signed Clinic' })).toContainText(
+		'Signed scripts'
+	);
+	await expect(table.locator('tbody tr', { hasText: 'Unsigned Lab' })).toContainText(
+		'Unsigned scripts allowed'
+	);
+	expect(createdPayloads).toEqual([
+		{ name: 'Signed Clinic' },
+		{ name: 'Unsigned Lab', signed_script_mode: false },
+		{ name: 'Unsigned Lab', signed_script_mode: false }
+	]);
+	expect(seen.errors.filter((error) => !error.includes('403'))).toEqual([]);
+});
+
+test('MT-277: SigningWalkthrough progresses in SigningKeysPanel and passes WCAG 2.2 AA in light and dark themes', async ({
+	page
+}) => {
+	const seen = watch(page);
+	const fake = await mount(page, signing(null, true));
+	await page.goto('/scripts', { waitUntil: 'networkidle' });
+
+	const keys = page.getByTestId('signing-keys');
+	const walkthrough = keys.getByTestId('signing-walkthrough');
+	await expect(walkthrough).toBeVisible();
+	await expect(walkthrough).toContainText('This tenant has no list yet');
+	await expect(walkthrough.getByTestId('walkthrough-tenant-id')).toHaveText(TENANT);
+	await expect(walkthrough.getByTestId('walkthrough-trust-warning')).toContainText(
+		'Never trust a trust line shown by a server'
+	);
+	await expect(walkthrough.getByTestId('walkthrough-step-1')).toContainText('Next');
+	await expect(walkthrough.getByTestId('walkthrough-step-2')).toContainText('Pending');
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `signing keys walkthrough without list, ${scheme}`);
+	}
+
+	// Uploading the first key list marks steps 1 & 2 done while step 3 awaits a contained PC.
+	await keys.getByLabel(/Upload a new list/).setInputFiles({
+		name: 'key-list.json',
+		mimeType: 'application/json',
+		buffer: Buffer.from('a list')
+	});
+	await expect(walkthrough.getByTestId('walkthrough-step-1')).toContainText('Done');
+	await expect(walkthrough.getByTestId('walkthrough-step-2')).toContainText('Done');
+	await expect(walkthrough.getByTestId('walkthrough-step-3')).toContainText('Next');
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `signing keys walkthrough awaiting contained PC, ${scheme}`);
+	}
+
+	// Once at least one PC reports contained and a key list is stored, the walkthrough hides.
+	fake.counts = { ...NO_PCS, contained: 1 };
+	await page.reload({ waitUntil: 'networkidle' });
+	await expect(keys.getByTestId('signing-walkthrough')).toHaveCount(0);
+	expect(seen.errors).toEqual([]);
+});
+
+test('MT-279: job detail and list display durable signer provenance as plain text for every role', async ({
+	page
+}) => {
+	const seen = watch(page);
+	const JOB_SIGNED = '88888888-8888-4888-8888-888888888881';
+	const JOB_REMOVED = '88888888-8888-4888-8888-888888888882';
+	const JOB_UNSIGNED = '88888888-8888-4888-8888-888888888883';
+	const JOB_RESTART = '88888888-8888-4888-8888-888888888884';
+	const NOW = Date.UTC(2026, 11, 28, 12, 0, 0);
+
+	const baseJob = (id: string, overrides: Partial<JobInfo>): JobInfo => ({
+		id,
+		device_id: DEVICE,
+		author_operator_id: OPERATOR,
+		rule_id: null,
+		tenant_script_version_id: VERSION,
+		global_script_version_id: null,
+		request_id: null,
+		state: 'finished',
+		kind: 'script',
+		updates: null,
+		restart: null,
+		interpreter: 'powershell',
+		body_sha256: '1'.repeat(64),
+		timeout_s: 60,
+		output_cap_bytes: 65_536,
+		created_ms: NOW,
+		expires_ms: NOW + DAY,
+		started_ms: NOW + 1_000,
+		finished_ms: NOW + 2_000,
+		cancelled_ms: null,
+		exit_code: 0,
+		output_kept_bytes: 0,
+		output_sha256: '2'.repeat(64),
+		output_mismatch: false,
+		signed_key_id: null,
+		signed_signer: null,
+		secret_env: [],
+		sent_ms: NOW + 500,
+		acknowledged_ms: NOW + 600,
+		granted_ms: NOW + 800,
+		cancelled_by: null,
+		cancel_resolved_ms: null,
+		result_received_ms: NOW + 2_000,
+		restore_lost_ms: null,
+		refusal_reason: null,
+		check_reason: null,
+		check_detail: null,
+		output_bytes: 0,
+		agent_output_sha256: '2'.repeat(64),
+		...overrides
+	});
+
+	const jobs: Record<string, JobInfo> = {
+		[JOB_SIGNED]: baseJob(JOB_SIGNED, {
+			signed_key_id: '0123456789abcdef',
+			signed_signer: `Ada ${HOSTILE}`
+		}),
+		[JOB_REMOVED]: baseJob(JOB_REMOVED, {
+			signed_key_id: 'fedcba9876543210',
+			signed_signer: null
+		}),
+		[JOB_UNSIGNED]: baseJob(JOB_UNSIGNED, {
+			signed_key_id: null,
+			signed_signer: null
+		}),
+		[JOB_RESTART]: baseJob(JOB_RESTART, {
+			kind: 'restart',
+			tenant_script_version_id: null,
+			interpreter: null,
+			body_sha256: null,
+			restart: {
+				away_sessions: 'wait',
+				result: 'restarted',
+				reason: null,
+				blocked: null,
+				error: null
+			}
+		})
+	};
+
+	const auditorSession: SessionInfo = {
+		operator: {
+			id: OPERATOR,
+			email: 'auditor@example.test',
+			display_name: 'Synthetic Auditor',
+			is_super_admin: false
+		},
+		tenants: [{ tenant_id: TENANT, name: 'Harbour Clinic', role: 'auditor' }],
+		expires_ms: Date.now() + 12 * 60 * 60 * 1000,
+		step_up_until_ms: null
+	};
+	const device: DeviceInfo = {
+		id: DEVICE,
+		site_id: '22222222-2222-4222-8222-222222222222',
+		hostname: 'RECEPTION-1',
+		os_family: 'windows',
+		os_version: '10.0.26100',
+		arch: 'x86_64',
+		agent_version: '0.1.0',
+		ring: 'standard',
+		connected: true,
+		enrolled_ms: NOW - DAY,
+		last_seen_ms: NOW,
+		revoked_ms: null,
+		enrollment_token_id: null,
+		capabilities: {},
+		reported_policy_sha256: null,
+		last_protocol_version: 1
+	};
+
+	await page.addInitScript(() => localStorage.setItem('ownrmm.session', '1'));
+	await page.route('**/api/v1/**', (route) => refused(route, 404, 'unmocked'));
+	await page.route('**/api/v1/session', (route) => json(route, auditorSession));
+	await page.route(BASE, (route) =>
+		json(route, {
+			id: TENANT,
+			name: 'Harbour Clinic',
+			archived: false,
+			role: 'auditor',
+			signed_script_mode: true
+		} satisfies TenantInfo)
+	);
+	await page.route(`${BASE}/signing`, (route) =>
+		json(route, signing(keyList(Date.now() + 180 * DAY), true))
+	);
+	await page.route(`${BASE}/devices`, (route) => json(route, listOf([device])));
+	await page.route(`${BASE}/devices?*`, (route) => json(route, listOf([device])));
+	await page.route(`${BASE}/devices/${DEVICE}`, (route) => json(route, device));
+	await page.route(`${BASE}/jobs`, (route) => json(route, listOf(Object.values(jobs))));
+	await page.route(`${BASE}/jobs/*`, (route) => {
+		const id = new URL(route.request().url()).pathname.split('/').at(-1) ?? '';
+		const found = jobs[id];
+		return found ? json(route, found) : refused(route, 404, 'not_found');
+	});
+
+	// 1. Auditor sees signer provenance on the jobs list (MT-88, MT-279) with zero XSS.
+	await page.goto('/jobs', { waitUntil: 'networkidle' });
+	const rows = page.locator('tbody tr');
+	await expect(rows.nth(0)).toContainText(`Ada ${HOSTILE} (0123456789abcdef)`);
+	await expect(rows.nth(1)).toContainText('fedcba9876543210');
+	await expect(rows.nth(2)).toContainText('Not signed');
+	await expect(rows.nth(3)).toContainText('—');
+
+	// 2. Signed job detail shows signer name + key ID as plain text even when output is restricted.
+	await page.goto(`/jobs/${TENANT}/${JOB_SIGNED}`, { waitUntil: 'networkidle' });
+	await expect(page.getByTestId('output-restricted-notice')).toBeVisible();
+	await expect(page.getByTestId('job-signature')).toContainText(
+		`Ada ${HOSTILE} (0123456789abcdef)`
+	);
+	for (const scheme of ['light', 'dark'] as const) {
+		await page.emulateMedia({ colorScheme: scheme });
+		await expectAccessible(page, `signed job provenance, ${scheme}`);
+	}
+
+	// 3. Removed key shows key ID with "(not on current list)".
+	await page.goto(`/jobs/${TENANT}/${JOB_REMOVED}`, { waitUntil: 'networkidle' });
+	await expect(page.getByTestId('job-signature')).toContainText(
+		'Signed with key fedcba9876543210 (not on current list)'
+	);
+
+	// 4. Unsigned script job shows "Not signed".
+	await page.goto(`/jobs/${TENANT}/${JOB_UNSIGNED}`, { waitUntil: 'networkidle' });
+	await expect(page.getByTestId('job-signature')).toContainText('Not signed');
+
+	// 5. Non-script job hides the script signature row.
+	await page.goto(`/jobs/${TENANT}/${JOB_RESTART}`, { waitUntil: 'networkidle' });
+	await expect(page.getByTestId('job-signature')).toHaveCount(0);
 	expect(seen.errors).toEqual([]);
 });

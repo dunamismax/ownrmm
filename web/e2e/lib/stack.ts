@@ -127,6 +127,8 @@ export type IsolatedStack = {
 	makeScheduleDue: (ruleId: string) => void;
 	/** Enables signed-script mode on one tenant directly in the throwaway test database (`SI-33`). */
 	enableSignedScriptMode: (tenantId: string) => void;
+	/** Clears `step_up_at` on active sessions in the throwaway database so the next gated action requires fresh step-up. */
+	expireStepUp: () => void;
 	/** Kills the server's process without a word, as a crash does, and starts it again on the same database and ports. */
 	crash: () => Promise<void>;
 	stop: () => Promise<void>;
@@ -411,6 +413,26 @@ export async function startIsolatedStack(
 				);
 				if (updated.status !== 0 || updated.stdout.trim() !== tenantId) {
 					throw new Error(`could not enable signed-script mode: ${updated.stderr}`);
+				}
+			},
+			expireStepUp: () => {
+				const cleared = spawnSync(
+					'psql',
+					[
+						'-qAt',
+						'-v',
+						'ON_ERROR_STOP=1',
+						'-c',
+						'UPDATE app.sessions SET step_up_at = NULL WHERE revoked_at IS NULL'
+					],
+					{
+						env: cleanEnv({ ...psqlEnv(admin), PGDATABASE: database }),
+						stdio: ['ignore', 'pipe', 'pipe'],
+						encoding: 'utf8'
+					}
+				);
+				if (cleared.status !== 0) {
+					throw new Error(`could not expire step-up: ${cleared.stderr}`);
 				}
 			},
 			crash: async () => {

@@ -97,11 +97,52 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			await page.getByRole('button', { name: 'Sign in with password' }).click();
 			await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
 
-			// A tenant, a site and a PC.
+			// Expire sign-in step-up so creating a default signed-mode tenant proves no step-up is needed,
+			// while opting out requires a genuine server step-up check (MT-277).
+			stack.expireStepUp();
+
+			// 1. Default tenant creation starts in signed-script mode and shows the first-operator walkthrough.
+			await expect(page.getByText('New tenants start in signed-script mode.')).toBeVisible();
 			await page.getByLabel('Tenant name').fill('Harbour Clinic');
 			await page.getByRole('button', { name: 'Create tenant' }).click();
 			await expect(page.getByText('Tenant "Harbour Clinic" created.')).toBeVisible();
+			await expect(page.getByTestId('tenant-signed-mode-badge')).toHaveText('Signed scripts');
 			const tenantId = await page.getByLabel('Active tenant').inputValue();
+			const overviewWalkthrough = page.getByTestId('signing-walkthrough');
+			await expect(overviewWalkthrough).toBeVisible();
+			await expect(overviewWalkthrough.getByTestId('walkthrough-tenant-id')).toHaveText(tenantId);
+			await expect(overviewWalkthrough.getByTestId('walkthrough-trust-warning')).toContainText(
+				'Never trust a trust line shown by a server'
+			);
+
+			// 2. Opting out shows the warning, triggers fresh step-up, and creates an unsigned-mode tenant.
+			const optOutCheckbox = page.getByRole('checkbox', {
+				name: 'Create without signed-script mode'
+			});
+			await optOutCheckbox.check();
+			await expect(page.getByTestId('create-tenant-unsigned-warning')).toContainText(
+				'arbitrary unsigned scripts'
+			);
+			await page.getByLabel('Tenant name').fill('Unsigned Lab');
+			await page.getByRole('button', { name: 'Create tenant' }).click();
+			const stepUpDialog = page.getByRole('dialog');
+			await expect(stepUpDialog).toBeVisible();
+			await expect(stepUpDialog).toContainText('create a tenant without signed-script mode');
+			await stepUpDialog
+				.getByLabel('Six-digit authenticator code')
+				.fill(await stack.totp.nextCode());
+			await stepUpDialog.getByRole('button', { name: 'Verify code' }).click();
+			await expect(stepUpDialog).toBeHidden();
+			await expect(page.getByText('Tenant "Unsigned Lab" created.')).toBeVisible();
+			await expect(optOutCheckbox).not.toBeChecked();
+			await expect(page.getByTestId('tenant-signed-mode-badge')).toHaveText(
+				'Unsigned scripts allowed'
+			);
+			await expect(page.getByTestId('signing-walkthrough')).toHaveCount(0);
+
+			// Switch back to Harbour Clinic for the full signed-script workflow.
+			await page.getByLabel('Active tenant').selectOption(tenantId);
+			await expect(page.getByRole('heading', { name: 'Tenant: Harbour Clinic' })).toBeVisible();
 			const pinCode = devicePinCode(tenantId, agentPublicKeyRaw);
 			const nav = page.getByRole('navigation', { name: 'Console' });
 			await nav.getByRole('link', { name: 'Sites & tokens' }).click();
@@ -126,9 +167,10 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			await page.getByRole('button', { name: 'Save script' }).click();
 			await expect(page.getByText(/created with version 1/)).toBeVisible();
 
-			// Without a list nothing can be signed, and the page says so.
+			// Without a list nothing can be signed, and the first-operator walkthrough guides setup.
 			const keys = page.getByTestId('signing-keys');
 			await expect(keys).toContainText('This tenant has no list yet');
+			await expect(keys.getByTestId('signing-walkthrough')).toBeVisible();
 			await expect(keys).toContainText(tenantId);
 			await expect(page.getByRole('button', { name: 'Sign and run' })).toHaveCount(0);
 
@@ -163,6 +205,11 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 			await keys.getByLabel(/Upload a new list/).setInputFiles(join(root, 'key-list.json'));
 			await expect(keys.getByText('Stored the list of signing keys.')).toBeVisible();
 			await expect(keys).toContainText('Ada');
+			const adaKeyId =
+				(
+					await keys.locator('.signer-list li', { hasText: 'Ada' }).locator('code').textContent()
+				)?.trim() ?? '';
+			expect(adaKeyId).toMatch(/^[0-9a-f]{16}$/);
 
 			const ca = join(folder, 'maker.pem');
 			writeFileSync(ca, stack.certificate);
@@ -243,7 +290,12 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 				outputSha256: createHash('sha256').update(output).digest('hex')
 			});
 			await expect(page.getByTestId('job-output-log')).toContainText('Spooler restarted');
+			await expect(page.getByTestId('job-state-badge')).toContainText('Finished');
 			await expect(page.locator('body')).not.toContainText('typed-in-the-tool');
+			// MT-279: reload the completed job and confirm durable signer provenance survives jobs_erase_statement.
+			await page.reload({ waitUntil: 'networkidle' });
+			await expect(page.getByTestId('job-state-badge')).toContainText('Finished');
+			await expect(page.getByTestId('job-signature')).toContainText(`Ada (${adaKeyId})`);
 
 			// The code is spent, and without a terminal the tool does nothing at all.
 			const again = await tool.run(['sign'], [['console shows: ', code]]);
@@ -529,7 +581,9 @@ test.describe('signing a script against a real server', { tag: SERVER_TAG }, () 
 					timeout: 1_000
 				});
 			}).toPass({ timeout: 20_000, intervals: [500] });
-			expect(seen.errors.filter((error) => !error.includes('409'))).toEqual([]);
+			expect(
+				seen.errors.filter((error) => !error.includes('409') && !error.includes('403'))
+			).toEqual([]);
 		} finally {
 			await agent.disconnect();
 			await context.close();

@@ -45,6 +45,7 @@ export type KnownTenant = {
 	archived?: boolean;
 	sites?: number;
 	devices?: number;
+	signed_script_mode?: boolean;
 };
 
 class ConsoleStore {
@@ -102,7 +103,8 @@ class ConsoleStore {
 					: (existing?.role ?? 'super_admin'),
 				archived: summary.archived,
 				sites: summary.sites,
-				devices: summary.devices
+				devices: summary.devices,
+				signed_script_mode: summary.signed_script_mode
 			};
 		}
 		for (const created of this.extraTenants) {
@@ -191,7 +193,8 @@ class ConsoleStore {
 			tenant_id: tenant.id,
 			name: tenant.name,
 			role: tenant.role,
-			archived: tenant.archived
+			archived: tenant.archived,
+			signed_script_mode: tenant.signed_script_mode
 		};
 		this.extraTenants = [
 			...this.extraTenants.filter((item) => item.tenant_id !== tenant.id),
@@ -232,7 +235,8 @@ class ConsoleStore {
 			tenant_id: tenant.id,
 			name: tenant.name,
 			role: tenant.role,
-			archived: true
+			archived: true,
+			signed_script_mode: tenant.signed_script_mode
 		};
 		this.extraTenants = [
 			...this.extraTenants.filter((item) => item.tenant_id !== tenant.id),
@@ -307,7 +311,13 @@ class ConsoleStore {
 			const tenant = await this.api.getTenant(tenantId);
 			this.extraTenants = [
 				...this.extraTenants.filter((item) => item.tenant_id !== tenant.id),
-				{ tenant_id: tenant.id, name: tenant.name, role: tenant.role, archived: tenant.archived }
+				{
+					tenant_id: tenant.id,
+					name: tenant.name,
+					role: tenant.role,
+					archived: tenant.archived,
+					signed_script_mode: tenant.signed_script_mode
+				}
 			];
 			return 'visible';
 		} catch (error) {

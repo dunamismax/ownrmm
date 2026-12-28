@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
-	import type { Role, TenantInfo } from '#lib/api/types.ts';
+	import type { CreateTenantRequest, Role, TenantInfo, TenantSigningInfo } from '#lib/api/types.ts';
 	import {
 		ConsoleApiError,
 		DuplicateSubmissionError,
@@ -17,6 +17,7 @@
 		effectiveTenantRole,
 		roleLabel
 	} from '#lib/console/permissions.ts';
+	import SigningWalkthrough from '#lib/console/signing/SigningWalkthrough.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
@@ -24,12 +25,14 @@
 
 	// Create tenant form (super_admin only).
 	let newTenantName = $state('');
+	let createWithoutSignedMode = $state(false);
 	let creatingTenant = $state(false);
 	let tenantFormError = $state<string | null>(null);
 	let tenantFormSuccess = $state<string | null>(null);
 
 	// Selected tenant details (GET /api/v1/tenants/{tenant_id}).
 	let activeTenant = $state<TenantInfo | null>(null);
+	let activeTenantSigning = $state<TenantSigningInfo | null>(null);
 	let loadingTenant = $state(false);
 	let tenantLoadError = $state<string | null>(null);
 
@@ -69,6 +72,14 @@
 	);
 	const selectedRole = $derived(effectiveTenantRole(session, selectedTenantId));
 	const allSuperAdminTenants = $derived(consoleStore.superAdminTenants);
+	const showOverviewWalkthrough = $derived(
+		activeTenant !== null &&
+			!activeTenant.archived &&
+			activeTenant.signed_script_mode &&
+			activeTenantSigning !== null &&
+			activeTenantSigning.signed_script_mode &&
+			activeTenantSigning.key_list === null
+	);
 
 	onMount(() => {
 		ready = true;
@@ -80,9 +91,11 @@
 		if (consoleStore.status !== 'signed_in') {
 			tenantLoadSeq += 1;
 			activeTenant = null;
+			activeTenantSigning = null;
 			loadingTenant = false;
 			tenantLoadError = null;
 			newTenantName = '';
+			createWithoutSignedMode = false;
 			tenantFormError = null;
 			tenantFormSuccess = null;
 			roleEmail = '';
@@ -101,6 +114,7 @@
 		roleSuccess = null;
 		archiveError = null;
 		archiveSuccess = null;
+		activeTenantSigning = null;
 		const seq = ++tenantLoadSeq;
 		if (!tenantId) {
 			activeTenant = null;
@@ -115,6 +129,18 @@
 			.then((info) => {
 				if (seq === tenantLoadSeq && consoleStore.selectedTenantId === tenantId) {
 					activeTenant = info;
+					if (info.signed_script_mode && !info.archived) {
+						void consoleStore.api
+							.getTenantSigning(tenantId)
+							.then((signingInfo) => {
+								if (seq === tenantLoadSeq && consoleStore.selectedTenantId === tenantId) {
+									activeTenantSigning = signingInfo;
+								}
+							})
+							.catch(() => {
+								// Walkthrough prompt is supplementary; ignore transient read errors.
+							});
+					}
 				}
 			})
 			.catch((error) => {
@@ -161,8 +187,12 @@
 		}
 		creatingTenant = true;
 		try {
-			const created = await consoleStore.api.createTenant({ name });
+			const payload: CreateTenantRequest = createWithoutSignedMode
+				? { name, signed_script_mode: false }
+				: { name };
+			const created = await consoleStore.api.createTenant(payload);
 			newTenantName = '';
+			createWithoutSignedMode = false;
 			consoleStore.rememberTenant(created);
 			tenantFormSuccess = `Tenant "${created.name}" created.`;
 		} catch (error) {
@@ -332,9 +362,17 @@
 						{/if}
 					</div>
 					{#if activeTenant}
-						<span class="badge {activeTenant.archived ? 'badge-warn' : 'badge-ok'}">
-							{activeTenant.archived ? 'Archived' : 'Active'}
-						</span>
+						<div class="badge-group">
+							<span class="badge {activeTenant.archived ? 'badge-warn' : 'badge-ok'}">
+								{activeTenant.archived ? 'Archived' : 'Active'}
+							</span>
+							<span
+								class="badge {activeTenant.signed_script_mode ? 'badge-info' : 'badge-warn'}"
+								data-testid="tenant-signed-mode-badge"
+							>
+								{activeTenant.signed_script_mode ? 'Signed scripts' : 'Unsigned scripts allowed'}
+							</span>
+						</div>
 					{/if}
 				</div>
 
@@ -374,6 +412,19 @@
 						</button>
 					{/if}
 				</div>
+
+				{#if showOverviewWalkthrough && activeTenant}
+					<div class="subpanel">
+						<SigningWalkthrough
+							tenantId={activeTenant.id}
+							tenantName={activeTenant.name}
+							hasKeyList={false}
+							containedCount={null}
+							heading="h3"
+							context="overview"
+						/>
+					</div>
+				{/if}
 
 				{#if showManageRoles && selectedTenantId}
 					<div class="subpanel">
@@ -434,7 +485,10 @@
 
 		{#if showCreateTenant}
 			<section class="panel section-grid" aria-labelledby="create-tenant-heading">
-				<h2 id="create-tenant-heading">Create tenant</h2>
+				<div>
+					<h2 id="create-tenant-heading">Create tenant</h2>
+					<p class="text-muted">New tenants start in signed-script mode.</p>
+				</div>
 				{#if tenantFormError}
 					<div id="new-tenant-error" class="notice notice-critical" role="alert">
 						{tenantFormError}
@@ -443,22 +497,44 @@
 				{#if tenantFormSuccess}
 					<div class="notice notice-ok" role="status">{tenantFormSuccess}</div>
 				{/if}
-				<form class="inline-form" onsubmit={handleCreateTenant} novalidate>
-					<div class="field">
-						<label for="new-tenant-name">Tenant name</label>
-						<input
-							id="new-tenant-name"
-							type="text"
-							autocomplete="off"
-							disabled={creatingTenant}
-							aria-invalid={tenantFormError ? 'true' : undefined}
-							aria-describedby={tenantFormError ? 'new-tenant-error' : undefined}
-							bind:value={newTenantName}
-						/>
+				<form class="section-grid" onsubmit={handleCreateTenant} novalidate>
+					<div class="inline-form">
+						<div class="field">
+							<label for="new-tenant-name">Tenant name</label>
+							<input
+								id="new-tenant-name"
+								type="text"
+								autocomplete="off"
+								disabled={creatingTenant}
+								aria-invalid={tenantFormError ? 'true' : undefined}
+								aria-describedby={tenantFormError ? 'new-tenant-error' : undefined}
+								bind:value={newTenantName}
+							/>
+						</div>
+						<button type="submit" class="button button-primary" disabled={creatingTenant}>
+							{creatingTenant ? 'Creating…' : 'Create tenant'}
+						</button>
 					</div>
-					<button type="submit" class="button button-primary" disabled={creatingTenant}>
-						{creatingTenant ? 'Creating…' : 'Create tenant'}
-					</button>
+					<label class="check">
+						<input
+							id="create-without-signed-mode"
+							type="checkbox"
+							disabled={creatingTenant}
+							bind:checked={createWithoutSignedMode}
+						/>
+						Create without signed-script mode
+					</label>
+					{#if createWithoutSignedMode}
+						<div
+							class="notice notice-warn"
+							role="alert"
+							data-testid="create-tenant-unsigned-warning"
+						>
+							Without signed-script mode, anyone who controls this server can run arbitrary unsigned
+							scripts and open interactive terminals as <code>SYSTEM</code> on enrolled PCs. Fresh step-up
+							verification is required to create a tenant without signed-script mode.
+						</div>
+					{/if}
 				</form>
 			</section>
 
@@ -486,6 +562,7 @@
 								<tr>
 									<th scope="col">Tenant</th>
 									<th scope="col">Status</th>
+									<th scope="col">Scripts</th>
 									<th scope="col" class="numeric">Sites</th>
 									<th scope="col" class="numeric">Active devices</th>
 									<th scope="col">Action</th>
@@ -498,6 +575,17 @@
 										<td>
 											<span class="badge {item.archived ? 'badge-warn' : 'badge-ok'}">
 												{item.archived ? 'Archived' : 'Active'}
+											</span>
+										</td>
+										<td>
+											<span
+												class="badge {item.signed_script_mode !== false
+													? 'badge-info'
+													: 'badge-warn'}"
+											>
+												{item.signed_script_mode !== false
+													? 'Signed scripts'
+													: 'Unsigned scripts allowed'}
 											</span>
 										</td>
 										<td class="numeric">{item.sites}</td>
@@ -662,5 +750,12 @@
 		flex-wrap: wrap;
 		align-items: center;
 		gap: 0.75rem;
+	}
+
+	.badge-group {
+		display: flex;
+		flex-wrap: wrap;
+		align-items: center;
+		gap: 0.5rem;
 	}
 </style>

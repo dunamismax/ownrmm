@@ -754,7 +754,10 @@ export class ApiClient {
 			body,
 			authenticated: true,
 			allowStepUp: true,
-			actionLabel: 'create a tenant',
+			actionLabel:
+				body.signed_script_mode === false
+					? 'create a tenant without signed-script mode'
+					: 'create a tenant',
 			submissionKey: 'create-tenant'
 		});
 	}

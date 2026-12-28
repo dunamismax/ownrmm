@@ -5,7 +5,15 @@
 	import { consoleStore } from '#lib/console/store.svelte.ts';
 
 	// What a tenant's PCs say about signed-script mode, counted (MT-165, SI-38). Each PC speaks for itself.
-	let { tenantId, listSerial }: { tenantId: string; listSerial: number | null } = $props();
+	let {
+		tenantId,
+		listSerial,
+		onloaded
+	}: {
+		tenantId: string;
+		listSerial: number | null;
+		onloaded?: (info: TenantSignedModeInfo | null) => void;
+	} = $props();
 
 	let info = $state.raw<TenantSignedModeInfo | null>(null);
 	let failed = $state(false);
@@ -22,13 +30,18 @@
 		const seq = ++latest;
 		info = null;
 		failed = false;
+		onloaded?.(null);
 		try {
 			const read = await consoleStore.api.getTenantSignedMode(tenant);
-			if (seq === latest) info = read;
+			if (seq === latest) {
+				info = read;
+				onloaded?.(read);
+			}
 		} catch (error) {
 			if (seq !== latest || error instanceof RequestCancelledError) return;
 			if (error instanceof ConsoleApiError && error.status === 401) return;
 			failed = true;
+			onloaded?.(null);
 		}
 	}
 </script>

@@ -44,6 +44,40 @@ describe('ApiClient invariants (P1.8b)', () => {
 		expect(onWrite).toHaveBeenCalledTimes(2);
 	});
 
+	it('sends signed_script_mode: false with opt-out step-up action label (MT-277)', async () => {
+		const bodies: string[] = [];
+		const labels: string[] = [];
+		let calls = 0;
+		const fetchFn = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+			calls += 1;
+			if (typeof init?.body === 'string') bodies.push(init.body);
+			if (calls === 1) {
+				return jsonResponse(403, { error: 'step_up_required', message: 'Fresh proof needed.' });
+			}
+			return jsonResponse(201, {
+				id: 't2',
+				name: 'Unsigned Lab',
+				archived: false,
+				role: 'super_admin',
+				signed_script_mode: false
+			});
+		});
+		const onStepUpRequired = vi.fn(async (ctx: { actionLabel: string }) => {
+			labels.push(ctx.actionLabel);
+			return true;
+		});
+
+		const client = new ApiClient({ fetchFn, onStepUpRequired });
+		const tenant = await client.createTenant({ name: 'Unsigned Lab', signed_script_mode: false });
+
+		expect(tenant.signed_script_mode).toBe(false);
+		expect(labels).toEqual(['create a tenant without signed-script mode']);
+		expect(bodies).toEqual([
+			JSON.stringify({ name: 'Unsigned Lab', signed_script_mode: false }),
+			JSON.stringify({ name: 'Unsigned Lab', signed_script_mode: false })
+		]);
+	});
+
 	it('does NOT open step-up on 403 permission_denied', async () => {
 		const fetchFn = vi.fn(async () =>
 			jsonResponse(403, { error: 'permission_denied', message: 'Forbidden.' })

@@ -12,6 +12,7 @@ import {
 	containmentCounts,
 	describeCheck,
 	describeContainment,
+	describeJobSignature,
 	describeLeftOut,
 	describePending,
 	describeRuleWithdrawal,
@@ -20,6 +21,7 @@ import {
 	describeWithdrawalReach,
 	describeWithdrawn,
 	listStatus,
+	walkthroughStepStatuses,
 	withoutSecrets
 } from './signing.ts';
 
@@ -347,5 +349,87 @@ describe('what was taken back', () => {
 		expect(new Set(outcomes).size).toBe(5);
 		expect(describeWithdrawn({ rule_id: null, name: 'LAB-1' })).toBe('A script on LAB-1');
 		expect(describeWithdrawn({ rule_id: 'r', name: null })).toContain('does not know');
+	});
+});
+
+describe('durable job signer provenance (MT-279)', () => {
+	it('classifies signed, removed-key, unsigned, and non-script jobs', () => {
+		expect(
+			describeJobSignature({
+				kind: 'script',
+				signed_key_id: '0123456789abcdef',
+				signed_signer: 'Ada <img src=x>'
+			})
+		).toEqual({
+			state: 'signed',
+			signer: 'Ada <img src=x>',
+			keyId: '0123456789abcdef'
+		});
+		expect(
+			describeJobSignature({
+				kind: 'script',
+				signed_key_id: '0123456789abcdef',
+				signed_signer: null
+			})
+		).toEqual({
+			state: 'signed_removed',
+			keyId: '0123456789abcdef'
+		});
+		expect(
+			describeJobSignature({
+				kind: 'script',
+				signed_key_id: null,
+				signed_signer: null
+			})
+		).toEqual({ state: 'unsigned' });
+		expect(
+			describeJobSignature({
+				kind: 'install_updates',
+				signed_key_id: null,
+				signed_signer: null
+			})
+		).toEqual({ state: 'not_applicable' });
+		expect(
+			describeJobSignature({
+				kind: 'restart',
+				signed_key_id: null,
+				signed_signer: null
+			})
+		).toEqual({ state: 'not_applicable' });
+	});
+});
+
+describe('first-operator signed-script walkthrough (MT-277 item 6)', () => {
+	it('advances step statuses as key list and contained PCs become available', () => {
+		expect(walkthroughStepStatuses(false, null)).toEqual({
+			rootKey: 'next',
+			keyList: 'pending',
+			enrollPc: 'pending',
+			firstScript: 'pending'
+		});
+		expect(walkthroughStepStatuses(true, null)).toEqual({
+			rootKey: 'done',
+			keyList: 'done',
+			enrollPc: 'next',
+			firstScript: 'pending'
+		});
+		expect(walkthroughStepStatuses(true, 0)).toEqual({
+			rootKey: 'done',
+			keyList: 'done',
+			enrollPc: 'next',
+			firstScript: 'pending'
+		});
+		expect(walkthroughStepStatuses(true, 1)).toEqual({
+			rootKey: 'done',
+			keyList: 'done',
+			enrollPc: 'done',
+			firstScript: 'next'
+		});
+		expect(walkthroughStepStatuses(false, 2)).toEqual({
+			rootKey: 'next',
+			keyList: 'pending',
+			enrollPc: 'done',
+			firstScript: 'pending'
+		});
 	});
 });

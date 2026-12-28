@@ -101,21 +101,22 @@
 		{#if required}
 			<h2 id="require-signatures-title">Allow scripts without a signature?</h2>
 			<p>
-				For {tenantName}, this server then sends <strong>every script that still waits</strong>
-				without a signature, however old it is, and rules can be enabled without one. A PC in signed-script
-				mode goes on refusing them.
+				For {tenantName}, <strong>unsigned scripts can be queued and sent again</strong>, and rules
+				can be enabled without a signature. Any unexpired unsigned script job still waiting from
+				before this change also becomes sendable. Nothing changes on a PC: a PC in signed-script
+				mode goes on refusing unsigned scripts.
 			</p>
 		{:else}
 			<h2 id="require-signatures-title">Require a signature on every script?</h2>
 			<p>For {tenantName}, from now on:</p>
 			<ul>
 				<li>
-					<strong>Every rule that is not signed stops</strong> within about a minute, and raises an alert.
-					Sign it on the Rules page to switch it on again.
+					<strong>Every waiting (queued) unsigned script job is cancelled</strong> immediately. One that
+					a PC has already accepted still runs there.
 				</li>
 				<li>
-					Scripts that wait without a signature are not sent. One that a PC has already accepted
-					still runs there.
+					<strong>Every rule that is not signed stops</strong> within about a minute, and raises an alert.
+					Sign it on the Rules page to switch it on again.
 				</li>
 				<li>Nothing changes on a PC. One that has not joined signed-script mode checks nothing.</li>
 			</ul>

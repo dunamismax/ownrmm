@@ -46,7 +46,7 @@
 		canRunUnapprovedOrAdHoc,
 		canSeeJobs
 	} from '#lib/console/permissions.ts';
-	import { canSignRuns, SIGNED_EXPIRES_IN_S } from '#lib/console/signing.ts';
+	import { canSignRuns, describeJobSignature, SIGNED_EXPIRES_IN_S } from '#lib/console/signing.ts';
 	import SignRunPanel from '#lib/console/signing/SignRunPanel.svelte';
 	import SignInView from '#lib/console/SignInView.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
@@ -758,6 +758,7 @@
 								<th scope="col">Job</th>
 								<th scope="col">Device</th>
 								<th scope="col">Source</th>
+								<th scope="col">Signature</th>
 								<th scope="col">Interpreter</th>
 								<th scope="col">Status</th>
 								<th scope="col" class="numeric">Exit</th>
@@ -774,6 +775,7 @@
 											? restartBadge(job.state, job.restart)
 											: jobStateBadge(job.state, job.exit_code)
 								)}
+								{const sig = $derived(describeJobSignature(job))}
 								<tr>
 									<th scope="row">
 										<a
@@ -791,6 +793,17 @@
 										{#if job.rule_id}
 											·
 											<a href="{resolve('/rules')}?rule={encodeURIComponent(job.rule_id)}">Rule</a>
+										{/if}
+									</td>
+									<td>
+										{#if sig.state === 'signed'}
+											{sig.signer} (<code>{sig.keyId}</code>)
+										{:else if sig.state === 'signed_removed'}
+											<code>{sig.keyId}</code>
+										{:else if sig.state === 'unsigned'}
+											Not signed
+										{:else}
+											—
 										{/if}
 									</td>
 									<td>{job.interpreter === null ? '—' : interpreterLabel(job.interpreter)}</td>
@@ -812,7 +825,7 @@
 								</tr>
 							{:else}
 								<tr>
-									<td colspan="8" class="text-muted">
+									<td colspan="9" class="text-muted">
 										{loadingJobs ? 'Loading jobs…' : 'No jobs found for this tenant.'}
 									</td>
 								</tr>

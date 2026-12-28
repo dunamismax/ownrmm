@@ -1,5 +1,5 @@
 <script lang="ts">
-	import type { TenantSigningInfo } from '#lib/api/types.ts';
+	import type { TenantSignedModeInfo, TenantSigningInfo } from '#lib/api/types.ts';
 	import {
 		ConsoleApiError,
 		DuplicateSubmissionError,
@@ -9,6 +9,7 @@
 	import { KEY_LIST_FILE_BYTES, listStatus } from '#lib/console/signing.ts';
 	import RequireSignatures from '#lib/console/signing/RequireSignatures.svelte';
 	import SignedModeCounts from '#lib/console/signing/SignedModeCounts.svelte';
+	import SigningWalkthrough from '#lib/console/signing/SigningWalkthrough.svelte';
 	import TakenBack from '#lib/console/signing/TakenBack.svelte';
 	import TrustChanges from '#lib/console/signing/TrustChanges.svelte';
 	import { consoleStore } from '#lib/console/store.svelte.ts';
@@ -35,9 +36,14 @@
 	let problem = $state<string | null>(null);
 	/** A file under another root key, kept until somebody has said that this is what they want. */
 	let otherRoot = $state<string | null>(null);
+	let modeCounts = $state.raw<TenantSignedModeInfo | null>(null);
 
 	const list = $derived(signing.key_list);
 	const status = $derived(listStatus(list, Date.now()));
+	const showWalkthrough = $derived(
+		signing.signed_script_mode &&
+			(list === null || (modeCounts !== null && modeCounts.contained === 0))
+	);
 
 	async function upload(event: Event) {
 		const input = event.currentTarget as HTMLInputElement;
@@ -116,13 +122,23 @@
 			</div>
 		{/if}
 	</dl>
-	{#if status === 'none'}
+	{#if showWalkthrough}
+		<SigningWalkthrough
+			{tenantId}
+			{tenantName}
+			hasKeyList={list !== null}
+			containedCount={modeCounts?.contained ?? null}
+			heading="h3"
+			context="signing-keys"
+		/>
+	{:else if status === 'none'}
 		<div class="notice notice-info" role="note">
 			This tenant has no list yet, so its scripts cannot be signed. The guide <code>
 				docs/signing.md
 			</code> says how to make a root key and the first list.
 		</div>
-	{:else if status === 'ended'}
+	{/if}
+	{#if status === 'ended'}
 		<div class="notice notice-critical" role="note">
 			This list has ended. No script can be signed until the root holder signs a new one.
 		</div>
@@ -140,7 +156,13 @@
 			{/each}
 		</ul>
 	{/if}
-	<SignedModeCounts {tenantId} listSerial={list?.serial ?? null} />
+	<SignedModeCounts
+		{tenantId}
+		listSerial={list?.serial ?? null}
+		onloaded={(read) => {
+			modeCounts = read;
+		}}
+	/>
 	<RequireSignatures {tenantId} {tenantName} {signing} {canManage} {onchanged} />
 	{#if notice}
 		<div class="notice notice-ok" role="status">{notice}</div>
