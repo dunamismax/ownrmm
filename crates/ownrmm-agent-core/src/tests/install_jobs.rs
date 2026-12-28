@@ -464,9 +464,38 @@ fn wu_140_signed_script_mode_stops_scripts_and_not_a_request() {
         if !lists {
             let line = super::signed_jobs::anchor(1).to_string();
             pc.machine.driver.set_trust_text(&crate::trust::TrustText::Line(line)).expect("a configuration");
-            let record = crate::trust::TrustRecord::joining(super::signed_jobs::anchor(1), None, None, 0);
+            let held = pc.machine.agent.store().policy().map(|p| &p.compiled);
+            let (record, _) =
+                crate::trust::TrustRecord::joining_with_policy(super::signed_jobs::anchor(1), None, None, 0, held);
             record.write(pc.machine.driver.storage(), pc.machine.driver.rng(), 0).expect("a record");
             pc = pc.restarted(true);
+        } else {
+            // `Pc::with` runs before a signed `update_plan` exists; establish an enforcing plan under its floor
+            // as if the PC had joined with that policy already held (`protection-floor.md`, section 4).
+            let enforce_doc = {
+                let mut tmp = Pc::with(Machine::outside(), &[1, 2]);
+                let ServerFrame::PolicySet(set) = tmp.policy(EnforcementMode::Enforce, Vec::new()) else {
+                    panic!("policy")
+                };
+                crate::store::validate_policy_set(
+                    &set,
+                    tmp.machine.agent.store().identity().device_id(),
+                    &tmp.machine.driver.policy_schemas,
+                    ownrmm_proto::limits::POLICY_BYTES,
+                )
+                .expect("valid")
+            };
+            let (record, _) = crate::trust::TrustRecord::joining_with_policy(
+                super::signed_jobs::anchor(1),
+                None,
+                None,
+                0,
+                Some(&enforce_doc.compiled),
+            );
+            record.write(pc.machine.driver.storage(), pc.machine.driver.rng(), 0).expect("a record");
+            pc = pc.restarted(true);
+            let policy = pc.policy(EnforcementMode::Enforce, Vec::new());
+            pc.session(vec![policy]);
         }
         let script = unsigned(make_offer(job(3), pc.machine.wall(), pc.machine.wall() + SERVER_HOUR));
         let frame = pc.asks(1, &[who(1, 1)]);
@@ -867,17 +896,37 @@ fn wu_57_an_agent_that_starts_without_a_connection_installs_nothing_from_its_cac
 
 #[test]
 fn pf_27_a_server_that_lies_about_the_day_opens_no_window_in_the_mode() {
-    for (machine, expected) in [(Machine::outside(), vec![who(1, 1)]), (Machine::in_mode(), vec![])] {
-        let mut pc = Pc::with(machine, &[1]);
+    // Helper: accept a policy with the given window, then optionally join signed-script mode over that held policy
+    // so `PF-27` dual-clock checking is exercised under a valid floor (`protection-floor.md`, section 4).
+    for (in_mode, expected) in [(false, vec![who(1, 1)]), (true, vec![])] {
+        let mut pc = Pc::with(Machine::outside(), &[1]);
         let policy = with_window(&mut pc, EnforcementMode::Enforce, &[Weekday::Friday]);
-        pc.machine.lie_ms = 24 * 3_600_000;
         pc.session(vec![policy]);
+        if in_mode {
+            let line = super::signed_jobs::anchor(1).to_string();
+            pc.machine.driver.set_trust_text(&crate::trust::TrustText::Line(line)).expect("a configuration");
+            let held = pc.machine.agent.store().policy().map(|p| &p.compiled);
+            let (record, _) =
+                crate::trust::TrustRecord::joining_with_policy(super::signed_jobs::anchor(1), None, None, 0, held);
+            record.write(pc.machine.driver.storage(), pc.machine.driver.rng(), 0).expect("a record");
+            pc = pc.restarted(true);
+        }
+        pc.machine.lie_ms = 24 * 3_600_000;
+        pc.session(Vec::new());
         assert_eq!(pc.installs(), expected);
     }
     // In the mode an honest server opens it.
-    let mut pc = Pc::with(Machine::in_mode(), &[1]);
+    let mut pc = Pc::with(Machine::outside(), &[1]);
     let policy = with_window(&mut pc, EnforcementMode::Enforce, &[Weekday::Thursday]);
     pc.session(vec![policy]);
+    let line = super::signed_jobs::anchor(1).to_string();
+    pc.machine.driver.set_trust_text(&crate::trust::TrustText::Line(line)).expect("a configuration");
+    let held = pc.machine.agent.store().policy().map(|p| &p.compiled);
+    let (record, _) =
+        crate::trust::TrustRecord::joining_with_policy(super::signed_jobs::anchor(1), None, None, 0, held);
+    record.write(pc.machine.driver.storage(), pc.machine.driver.rng(), 0).expect("a record");
+    pc = pc.restarted(true);
+    pc.session(Vec::new());
     assert_eq!(pc.installs(), [who(1, 1)]);
 }
 

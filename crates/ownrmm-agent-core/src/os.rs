@@ -1069,6 +1069,12 @@ pub trait AgentDriver: fmt::Debug {
     /// Called only with a policy that has already passed hash, JSON, device, and schema verification.
     fn enforce_policy(&mut self, policy: &VerifiedPolicy) -> EnforcementReport;
 
+    /// Records a policy refusal caused by the protection floor (`PF-3`).
+    ///
+    /// Implementations write at most 32 setting names and the total count to the operating system event log,
+    /// never any setting value.
+    fn log_policy_refusal(&mut self, _settings: &[String], _count: u32) {}
+
     /// Returns a configured enrollment token, if one is currently waiting on disk/config (`PR-133`).
     fn pending_enrollment_token(&self) -> Option<EnrollmentToken>;
 

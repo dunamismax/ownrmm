@@ -7,15 +7,18 @@
 //! It is also the only place that gives a [`Leave`] to create a script's process (`SI-70`): for a script that an operator
 //! signed and that is in the ledger, or on a PC that is not in the mode.
 
+use ownrmm_policy::floor::{Floor, SettingName, Values, format_setting_names};
 use ownrmm_proto::encoding::{FixedBytes, Id};
 use ownrmm_proto::intent::ledger::MARK_AHEAD_MS;
 use ownrmm_proto::intent::trust::USE_SCRIPT;
 use ownrmm_proto::intent::{
-    Allowed, Asked, Clocks, KeyList, Ledger, MayStart, Over, Pc, Refusal, SIGNER_CLOCK_MS, SignedFloor, Started,
-    StoredTrust, TRUST_RECORD_BYTES, TakenBack, TrustAnchor, TrustRefusal, TrustReport, TrustReportFrame, TrustState,
-    Withdrawal, WithdrawnRule, check_script, check_start, check_trust_change, check_withdrawal,
+    Allowed, Asked, Clocks, ENFORCES_PROTECTION, KeyList, Ledger, MayStart, NewestList, Over, Pc, Refusal,
+    SIGNER_CLOCK_MS, SignedFloor, Started, StoredTrust, TRUST_RECORD_BYTES, TakenBack, TrustAnchor, TrustRefusal,
+    TrustReport, TrustReportFrame, TrustState, Withdrawal, WithdrawnRule, check_pc_exceptions, check_removal,
+    check_script, check_start, check_tenant_exceptions, check_trust_change, check_withdrawal,
 };
 use ownrmm_proto::json::MAX_INT;
+use ownrmm_proto::policy::{CompiledPolicyDocument, DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY};
 use ownrmm_proto::sign::{Envelope, PublicKey};
 use ownrmm_proto::update::Phase;
 
@@ -35,8 +38,13 @@ const SAVE_AGAIN_MS: u64 = 5 * 60 * 1000;
 /// How often a record that could not be read is looked at again. Another program may only have held it open.
 const READ_AGAIN_MS: u64 = 60 * 1000;
 
-/// What this version enforces in the mode (`SI-38`, `SI-73`), in ascending order.
+/// Policy families covered by the protection floor (`PF-10`).
+pub const FLOOR_FAMILIES: &[&str] = &[DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY];
+
+/// What this version enforces in the mode without a protection floor yet (`SI-38`, `SI-73`, `PF-9`, `PF-22`).
 pub const ENFORCES: &[&str] = &[USE_SCRIPT];
+/// What this version enforces in the mode once a protection floor is durable (`PF-22`), strictly ascending.
+pub const ENFORCES_WITH_FLOOR: &[&str] = &[ENFORCES_PROTECTION, USE_SCRIPT];
 
 /// What the configuration says about the mode (`SI-9`, `SI-59`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -58,6 +66,10 @@ pub struct TrustRecord {
     change_serial: u64,
     floor: SignedFloor,
     ledger: Ledger,
+    protection_floor: Option<Floor>,
+    exceptions_list: Option<Envelope>,
+    newest_exceptions: Option<NewestList>,
+    removal_in_progress: Option<Id>,
 }
 
 impl TrustRecord {
@@ -67,18 +79,41 @@ impl TrustRecord {
     /// goes without one: it makes its key now, and every statement names that key.
     #[must_use]
     pub fn joining(anchor: TrustAnchor, before: Option<Self>, mark_wall_ms: Option<u64>, mono_ms: u64) -> Self {
+        Self::joining_with_policy(anchor, before, mark_wall_ms, mono_ms, None).0
+    }
+
+    /// The record of a PC that joins (`SI-5`, `PF-20`, section 4), initializing its protection floor from
+    /// `held_policy` when present or [`Floor::start`] otherwise. Returns the list of settings where `held_policy` is
+    /// weaker than a fresh PC's start floor.
+    #[must_use]
+    pub fn joining_with_policy(
+        anchor: TrustAnchor,
+        before: Option<Self>,
+        mark_wall_ms: Option<u64>,
+        mono_ms: u64,
+        held_policy: Option<&CompiledPolicyDocument>,
+    ) -> (Self, Vec<SettingName>) {
         let mut record = before.unwrap_or(Self {
             anchor: None,
             key_list: None,
             change_serial: 0,
             floor: SignedFloor::restore(0, mono_ms),
             ledger: Ledger::default(),
+            protection_floor: None,
+            exceptions_list: None,
+            newest_exceptions: None,
+            removal_in_progress: None,
         });
         record.anchor = Some(anchor);
         if let Some(wall_ms) = mark_wall_ms {
             record.ledger.join_at(wall_ms);
         }
-        record
+        let (protection_floor, weaker) = match held_policy {
+            Some(doc) => Floor::joined(FLOOR_FAMILIES, &Values::of(doc)),
+            None => (Floor::start(FLOOR_FAMILIES), Vec::new()),
+        };
+        record.protection_floor = Some(protection_floor);
+        (record, weaker)
     }
 
     /// A new record (`SI-9`, item 5): what the old one still says was used stays, and the mark, the floor and the anchor
@@ -86,23 +121,101 @@ impl TrustRecord {
     /// whoever had the old key could have used up all of them.
     #[must_use]
     pub fn started_anew(anchor: TrustAnchor, before: Option<Self>, wall_ms: u64, mono_ms: u64) -> Self {
-        let (key_list, change_serial, ledger) = before.map_or((None, 0, Ledger::default()), |old| {
-            let same_root = old.anchor.as_ref().is_some_and(|held| same_trust(held, &anchor));
-            (old.key_list, if same_root { old.change_serial } else { 0 }, old.ledger)
-        });
+        Self::started_anew_with_policy(anchor, before, wall_ms, mono_ms, None).0
+    }
+
+    /// A new record (`SI-9` item 5, `PF-20` section 4), keeping the old protection floor if readable and otherwise
+    /// starting as [`Self::joining_with_policy`]. Always clears `removal_in_progress`.
+    #[must_use]
+    pub fn started_anew_with_policy(
+        anchor: TrustAnchor,
+        before: Option<Self>,
+        wall_ms: u64,
+        mono_ms: u64,
+        held_policy: Option<&CompiledPolicyDocument>,
+    ) -> (Self, Vec<SettingName>) {
+        let (key_list, change_serial, ledger, old_floor, exceptions_list, newest_exceptions) =
+            before.map_or((None, 0, Ledger::default(), None, None, None), |old| {
+                let same_root = old.anchor.as_ref().is_some_and(|held| same_trust(held, &anchor));
+                (
+                    old.key_list,
+                    if same_root { old.change_serial } else { 0 },
+                    old.ledger,
+                    old.protection_floor,
+                    if same_root { old.exceptions_list } else { None },
+                    if same_root { old.newest_exceptions } else { None },
+                )
+            });
+        let (protection_floor, weaker) = match old_floor {
+            Some(floor) => (floor, Vec::new()),
+            None => match held_policy {
+                Some(doc) => Floor::joined(FLOOR_FAMILIES, &Values::of(doc)),
+                None => (Floor::start(FLOOR_FAMILIES), Vec::new()),
+            },
+        };
+        (
+            Self {
+                anchor: Some(anchor),
+                key_list,
+                change_serial,
+                floor: SignedFloor::restore(0, mono_ms),
+                ledger: ledger.into_new_record(wall_ms),
+                protection_floor: Some(protection_floor),
+                exceptions_list,
+                newest_exceptions,
+                removal_in_progress: None,
+            },
+            weaker,
+        )
+    }
+
+    /// The same record after the PC has left the mode. It forgets nothing it has learned (`SI-8`), and drops the
+    /// protection floor, exceptions list, newest-list marker, and any removal-in-progress marker (section 4).
+    #[must_use]
+    pub fn left(self) -> Self {
         Self {
-            anchor: Some(anchor),
-            key_list,
-            change_serial,
-            floor: SignedFloor::restore(0, mono_ms),
-            ledger: ledger.into_new_record(wall_ms),
+            anchor: None,
+            protection_floor: None,
+            exceptions_list: None,
+            newest_exceptions: None,
+            removal_in_progress: None,
+            ..self
         }
     }
 
-    /// The same record after the PC has left the mode. It forgets nothing it has learned (`SI-8`).
+    /// The protection floor in force, if initialized (`PF-1`, `PF-9`).
     #[must_use]
-    pub fn left(self) -> Self {
-        Self { anchor: None, ..self }
+    pub const fn protection_floor(&self) -> Option<&Floor> {
+        self.protection_floor.as_ref()
+    }
+
+    /// The stored tenant exceptions list envelope, if any (`PF-13`).
+    #[must_use]
+    pub const fn exceptions_list(&self) -> Option<&Envelope> {
+        self.exceptions_list.as_ref()
+    }
+
+    /// The last accepted tenant exceptions list marker, if any (`PF-13`).
+    #[must_use]
+    pub const fn newest_exceptions(&self) -> Option<&NewestList> {
+        self.newest_exceptions.as_ref()
+    }
+
+    /// The `request_id` of an interrupted signed removal recorded in `trust.cache`, if any (`PF-23`, item 2).
+    #[must_use]
+    pub const fn removal_in_progress(&self) -> Option<&Id> {
+        self.removal_in_progress.as_ref()
+    }
+
+    /// Clears format-3 floor fields so tests can write a pre-`P4.7b` format 1/2 record (`PF-9`, `PF-20`).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn without_floor(mut self) -> Self {
+        self.protection_floor = None;
+        self.exceptions_list = None;
+        self.newest_exceptions = None;
+        self.removal_in_progress = None;
+        self
     }
 
     /// The anchor in force, or `None` when the PC has left the mode.
@@ -171,16 +284,22 @@ impl TrustRecord {
         };
         let inner = open_record(KIND_TRUST, &raw, MAX_FILE_BYTES, TRUST_RECORD_BYTES)?;
         let stored = StoredTrust::from_bytes(&inner).map_err(|_| StoreError::Corrupt)?;
+        let protection_floor =
+            stored.protection_floor.as_ref().map(Floor::from_stored).transpose().map_err(|_| StoreError::Corrupt)?;
         Ok(Some(Self {
             anchor: stored.anchor,
             key_list: stored.key_list,
             change_serial: stored.change_serial,
             floor: SignedFloor::restore(stored.floor_ms, mono_ms),
             ledger: stored.ledger,
+            protection_floor,
+            exceptions_list: stored.exceptions_list,
+            newest_exceptions: stored.newest_exceptions,
+            removal_in_progress: stored.removal_in_progress,
         }))
     }
 
-    /// Writes the record whole, or leaves the old one (`SI-9`).
+    /// Writes the record whole, or leaves the old one (`SI-9`, `SI-56`).
     ///
     /// # Errors
     ///
@@ -192,10 +311,10 @@ impl TrustRecord {
             change_serial: self.change_serial,
             floor_ms: self.floor.at(mono_ms),
             ledger: self.ledger.clone(),
-            protection_floor: None,
-            exceptions_list: None,
-            newest_exceptions: None,
-            removal_in_progress: None,
+            protection_floor: self.protection_floor.as_ref().map(Floor::to_stored),
+            exceptions_list: self.exceptions_list.clone(),
+            newest_exceptions: self.newest_exceptions,
+            removal_in_progress: self.removal_in_progress.clone(),
         };
         let sealed =
             seal_record(KIND_TRUST, &stored.to_bytes().map_err(|_| StoreError::EncodeFailed)?, MAX_FILE_BYTES)?;
@@ -348,12 +467,48 @@ pub enum LocalTrustOutcome {
     NotStored,
 }
 
+/// Why a policy was refused by the protection floor (`PF-3`, `PF-14`, `PF-18`, `PR-273`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloorRefusal {
+    /// Up to 32 ascending setting names (`<family>.<setting>`), zero values.
+    pub weakened_settings: Vec<String>,
+    /// Total unique weakened setting count (`0` when refused before floor diff).
+    pub weakened_count: u32,
+    /// Optional `Refusal` or `TrustRefusal` name when a statement check or record write failed.
+    pub check: Option<String>,
+    /// Optional clock or member name (never a policy value).
+    pub detail: Option<String>,
+}
+
+impl From<TrustRefusal> for FloorRefusal {
+    fn from(refusal: TrustRefusal) -> Self {
+        let detail = match refusal {
+            TrustRefusal::Check(inner) => inner.detail().map(str::to_owned),
+            _ => None,
+        };
+        Self { weakened_settings: Vec::new(), weakened_count: 0, check: Some(refusal.reason().to_owned()), detail }
+    }
+}
+
+/// Accepted protection floor transition persisted atomically with the ledger (`PF-7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FloorAccepted {
+    /// The committed floor.
+    pub floor: Floor,
+    /// Settings raised above the policy because an exception ended (`PF-16`).
+    pub raised: Vec<SettingName>,
+    /// Settings omitted by the policy (`PF-4`, item 3).
+    pub missing: Vec<SettingName>,
+}
+
 /// Keeps the PC's trust: the one writer of the record while the service runs (`SI-57`).
 #[derive(Debug)]
 pub struct TrustKeeper {
     trust: Trust,
     /// The key list of the record, read once and not at each use.
     keys: Option<KeyList>,
+    /// Settings where the held policy was weaker than the fresh start floor during the last `trust join` (section 4).
+    weaker_than_start: Vec<SettingName>,
     /// Counts what a report would say differently.
     changes: u64,
     next_save_ms: u64,
@@ -377,11 +532,72 @@ impl TrustKeeper {
             Trust::Out(_) | Trust::In(_) => {}
         }
         let wait_ms = if matches!(trust, Trust::Unreadable(_)) { READ_AGAIN_MS } else { SAVE_FLOOR_MS };
-        let mut keeper =
-            Self { trust, keys: None, changes: 0, next_save_ms: mono_ms.saturating_add(wait_ms), said: false, phase };
+        let mut keeper = Self {
+            trust,
+            keys: None,
+            weaker_than_start: Vec::new(),
+            changes: 0,
+            next_save_ms: mono_ms.saturating_add(wait_ms),
+            said: false,
+            phase,
+        };
         keeper.keys = keeper.read_keys();
         keeper.say(driver);
         keeper
+    }
+
+    /// Settings where the held policy was weaker than a fresh PC's start floor during the last `trust join`
+    /// (`protection-floor.md`, section 4).
+    #[must_use]
+    pub fn weaker_than_start(&self) -> &[SettingName] {
+        &self.weaker_than_start
+    }
+
+    /// The protection floor in force, if initialized (`PF-1`, `PF-9`).
+    #[must_use]
+    pub fn floor(&self) -> Option<&Floor> {
+        self.trust.record().and_then(TrustRecord::protection_floor)
+    }
+
+    /// The active protection floor and current three clocks for enforcing Defender or Windows Update (`PF-5`, `PF-16`).
+    /// Returns `None` outside signed-script mode, when unreadable, or before a floor is initialized (`PF-9`).
+    #[must_use]
+    pub fn floor_and_clocks(&self, driver: &dyn AgentDriver, time: &ServerTimeEstimator) -> Option<(Floor, Clocks)> {
+        let Trust::In(record) = &self.trust else { return None };
+        let floor = record.protection_floor.as_ref()?.clone();
+        let clocks = Self::clocks(record, driver, time);
+        Some((floor, clocks))
+    }
+
+    /// Upgrades an existing format 1/2 record in signed-script mode to format 3 by initializing its first protection
+    /// floor once, strictly when not on probation (`PF-9`, `PF-20`).
+    ///
+    /// # Errors
+    ///
+    /// [`TrustRefusal::NotStored`] if persisting the upgraded record failed.
+    pub fn ensure_floor(
+        &mut self,
+        driver: &dyn AgentDriver,
+        held_policy: Option<&CompiledPolicyDocument>,
+    ) -> Result<(), TrustRefusal> {
+        if self.phase.on_probation() {
+            return Ok(());
+        }
+        let Trust::In(record) = &self.trust else {
+            return Ok(());
+        };
+        if record.protection_floor.is_some() {
+            return Ok(());
+        }
+        let mut next = record.as_ref().clone();
+        let (floor, weaker) = match held_policy {
+            Some(doc) => Floor::joined(FLOOR_FAMILIES, &Values::of(doc)),
+            None => (Floor::start(FLOOR_FAMILIES), Vec::new()),
+        };
+        next.protection_floor = Some(floor);
+        self.keep(driver, next)?;
+        self.weaker_than_start = weaker;
+        Ok(())
     }
 
     /// The agent's own update has gone on, or is over.
@@ -430,13 +646,62 @@ impl TrustKeeper {
         self.allows_unsigned().then_some(UninstallLeave(()))
     }
 
+    /// Authorizes a remote `agent.uninstall`, consuming its signed `remove_agent` statement and persisting
+    /// `removal_in_progress = Some(request_id)` atomically in `trust.cache` format 3 before minting
+    /// [`UninstallLeave`] (`PF-23`, `PF-25`, `SI-62`, `SI-117` item 3, `PR-274`).
+    ///
+    /// Outside signed-script mode, delegates directly to [`Self::allows_unsigned`].
+    ///
+    /// # Errors
+    ///
+    /// The [`TrustRefusal`] from `PF-18` checks or `trust.cache` persistence.
+    pub fn consume_signed_removal(
+        &mut self,
+        request_id: &Id,
+        statement: Option<&Envelope>,
+        own: OwnIdentity<'_>,
+        driver: &dyn AgentDriver,
+        time: &ServerTimeEstimator,
+    ) -> Result<UninstallLeave, TrustRefusal> {
+        if self.allows_unsigned() {
+            return self.uninstall_leave().ok_or(TrustRefusal::NotInMode);
+        }
+        let record = self.in_mode()?;
+        let pc = Self::pc(record, self.keys.as_ref(), own, Self::clocks(record, driver, time))?;
+        let pc = Pc { on_probation: self.phase.on_probation(), ..pc };
+        let unused = check_removal(statement, request_id, &pc).map_err(TrustRefusal::Check)?;
+        let signed_ms = unused.statement().signed_ms;
+        let mut next = record.clone();
+        let mono_ms = driver.mono_clock().now_ms();
+        next.floor.accept(signed_ms, mono_ms);
+        next.ledger.forget_ended(next.floor.at(mono_ms));
+        let _may_act = next.ledger.use_statement(unused).map_err(TrustRefusal::Check)?;
+        next.removal_in_progress = Some(request_id.clone());
+        self.store(driver, next)?;
+        Ok(UninstallLeave(()))
+    }
+
+    /// Returns the `request_id` of an interrupted signed removal recorded in `trust.cache`, if any
+    /// (`PF-23`, item 2).
+    #[must_use]
+    pub fn resume_removal_in_progress(&self) -> Option<Id> {
+        self.trust.record().and_then(|record| record.removal_in_progress.clone())
+    }
+
+    /// Mints a linear [`UninstallLeave`] strictly to resume a removal already persisted in `trust.cache`
+    /// (`PF-23` item 2, `PF-25`, `SI-117` item 3).
+    #[must_use]
+    pub fn removal_leave_for_resume(&self) -> Option<UninstallLeave> {
+        self.resume_removal_in_progress().map(|_| UninstallLeave(()))
+    }
+
     /// Grows whenever [`Self::report`] may say something else than before.
     #[must_use]
     pub const fn changes(&self) -> u64 {
         self.changes
     }
 
-    /// What the PC says about itself (`PR-202`).
+    /// What the PC says about itself (`PR-202`, `PF-22`).
     #[must_use]
     pub fn report(&self) -> TrustReportFrame {
         let change_serial = self.trust.record().map_or(0, TrustRecord::change_serial);
@@ -445,6 +710,8 @@ impl TrustKeeper {
             Trust::Unreadable(_) => (TrustState::Unreadable, None, None),
             Trust::In(record) => (TrustState::Anchor, record.anchor(), Some(change_serial)),
         };
+        let has_floor = self.floor().is_some();
+        let enforces = if has_floor { ENFORCES_WITH_FLOOR } else { ENFORCES };
         let record_mark = self.trust.record().map_or(0, TrustRecord::mark_ms).min(MAX_INT.unsigned_abs());
         let anchor = anchor.map(|anchor| TrustReport {
             tenant_id: anchor.tenant_id().clone(),
@@ -452,7 +719,7 @@ impl TrustKeeper {
             list_serial: self.keys.as_ref().map(KeyList::serial),
             list_expires_ms: self.keys.as_ref().map(KeyList::expires_ms),
             mark_ms: record_mark,
-            enforces: ENFORCES.iter().map(|name| (*name).to_owned()).collect(),
+            enforces: enforces.iter().map(|name| (*name).to_owned()).collect(),
         });
         TrustReportFrame { state, anchor, change_serial }
     }
@@ -567,12 +834,165 @@ impl TrustKeeper {
             next.key_list = None;
         }
         let leaves = next.anchor.is_none();
+        if leaves {
+            // Section 4: leaving drops the protection floor, exceptions list, marker, and removal-in-progress.
+            next = next.left();
+        }
         self.keep(driver, next)?;
         if leaves {
             clear_text(driver);
         }
         driver.log().record(LogEvent::TrustChanged { what: if leaves { "left" } else { "root_replaced" } });
         Ok(())
+    }
+
+    /// Judges a tenant's exceptions list (`PF-13`, `PF-18`, `PR-271`) and stores it in `trust.cache` format 3.
+    ///
+    /// Refuses with [`TrustRefusal::OnProbation`] while an agent update is on probation (`PF-9`, `UP-19`, `PR-271`).
+    /// Does NOT check the replay mark (`PF-18`).
+    ///
+    /// # Errors
+    ///
+    /// The [`TrustRefusal`]. Any previously stored exceptions list remains unchanged.
+    pub fn receive_exceptions(
+        &mut self,
+        envelope: Envelope,
+        own: OwnIdentity<'_>,
+        driver: &dyn AgentDriver,
+        time: &ServerTimeEstimator,
+        held_policy: Option<&CompiledPolicyDocument>,
+    ) -> Result<(), TrustRefusal> {
+        let record = self.in_mode()?;
+        if self.phase.on_probation() {
+            return Err(TrustRefusal::OnProbation);
+        }
+        let pc = Self::pc(record, self.keys.as_ref(), own, Self::clocks(record, driver, time))?;
+        let (list, newest) =
+            check_tenant_exceptions(&envelope, &pc, record.newest_exceptions.as_ref()).map_err(TrustRefusal::Check)?;
+        let mut next = record.clone();
+        let mono_ms = driver.mono_clock().now_ms();
+        if next.protection_floor.is_none() {
+            let (floor, weaker) = match held_policy {
+                Some(doc) => Floor::joined(FLOOR_FAMILIES, &Values::of(doc)),
+                None => (Floor::start(FLOOR_FAMILIES), Vec::new()),
+            };
+            next.protection_floor = Some(floor);
+            self.weaker_than_start = weaker;
+        }
+        next.floor.accept(list.signed_ms, mono_ms);
+        next.exceptions_list = Some(envelope);
+        next.newest_exceptions = Some(newest);
+        self.keep(driver, next)?;
+        driver.log().record(LogEvent::TrustChanged { what: "exceptions_list" });
+        Ok(())
+    }
+
+    /// Judges `document` against the protection floor and any tenant/per-PC exceptions, committing the ledger entry
+    /// (if any) and new floor in ONE atomic `trust.cache` write before returning (`PF-2`–`PF-7`, `PF-14`, `PF-18`,
+    /// `PF-26`, `PR-272`, `PR-273`).
+    ///
+    /// Returns `Ok(None)` when outside signed-script mode or while on probation without a floor yet (`PF-9`).
+    /// Pass `statement = None` when re-judging the held policy after accepting `trust.exceptions` (`PF-26`).
+    ///
+    /// # Errors
+    ///
+    /// A [`FloorRefusal`] with up to 32 setting names, total count, and zero values. Neither the floor, ledger, nor
+    /// policy cache changes on error.
+    pub fn judge_and_commit_policy(
+        &mut self,
+        document: &CompiledPolicyDocument,
+        statement: Option<&Envelope>,
+        own: OwnIdentity<'_>,
+        driver: &dyn AgentDriver,
+        time: &ServerTimeEstimator,
+    ) -> Result<Option<FloorAccepted>, FloorRefusal> {
+        let record = match &self.trust {
+            Trust::Out(_) => return Ok(None),
+            Trust::Unreadable(_) => {
+                return Err(FloorRefusal {
+                    weakened_settings: Vec::new(),
+                    weakened_count: 0,
+                    check: Some("no_record".to_owned()),
+                    detail: None,
+                });
+            }
+            Trust::In(record) => record,
+        };
+        let had_floor = record.protection_floor.is_some();
+        if !had_floor && self.phase.on_probation() {
+            return Ok(None);
+        }
+        let mono_ms = driver.mono_clock().now_ms();
+        let clocks = Self::clocks(record, driver, time);
+        let pc = Self::pc(record, self.keys.as_ref(), own, clocks).map_err(|refusal| FloorRefusal {
+            weakened_settings: Vec::new(),
+            weakened_count: 0,
+            check: Some(refusal.reason().to_owned()),
+            detail: None,
+        })?;
+        let pc = Pc { on_probation: self.phase.on_probation(), ..pc };
+
+        let unused = match statement {
+            Some(env) => match check_pc_exceptions(env, &pc) {
+                Ok(unused) => Some(unused),
+                Err(refusal) => {
+                    return Err(FloorRefusal {
+                        weakened_settings: Vec::new(),
+                        weakened_count: 0,
+                        check: Some(refusal.reason().to_owned()),
+                        detail: refusal.detail().map(str::to_owned),
+                    });
+                }
+            },
+            None => None,
+        };
+        let stmt_signed_ms = unused.as_ref().map(|u| u.statement().signed_ms);
+
+        // Re-verify the stored tenant list against the current key list and clocks without advancing
+        // `newest_exceptions` (`newest = None`): if a signing key was removed or the list expired, it contributes
+        // zero exceptions (stopping further lowering per `PF-13` item 3) while raising remains free (`PF-2`).
+        let tenant_items = match &record.exceptions_list {
+            Some(env) => check_tenant_exceptions(env, &pc, None).map(|(list, _)| list.exceptions).unwrap_or_default(),
+            None => Vec::new(),
+        };
+
+        let start_floor;
+        let floor = match &record.protection_floor {
+            Some(floor) => floor,
+            None => {
+                start_floor = Floor::start(FLOOR_FAMILIES);
+                &start_floor
+            }
+        };
+        let values = Values::of(document);
+        let commit = floor.judge_for_commit(&values, &tenant_items, unused, &clocks).map_err(|too_weak| {
+            let (names, _) = format_setting_names(&too_weak.settings);
+            let total = u32::try_from(too_weak.count).unwrap_or(u32::MAX);
+            FloorRefusal { weakened_settings: names, weakened_count: total, check: None, detail: None }
+        })?;
+
+        let mut next = record.as_ref().clone();
+        let committed = commit.commit(&mut next.ledger).map_err(|refusal| FloorRefusal {
+            weakened_settings: Vec::new(),
+            weakened_count: 0,
+            check: Some(refusal.reason().to_owned()),
+            detail: refusal.detail().map(str::to_owned),
+        })?;
+        if let Some(signed_ms) = stmt_signed_ms {
+            next.floor.accept(signed_ms, mono_ms);
+            next.ledger.forget_ended(next.floor.at(mono_ms));
+        }
+        next.protection_floor = Some(committed.floor.clone());
+        if next != **record {
+            let res = if had_floor { self.store(driver, next) } else { self.keep(driver, next) };
+            res.map_err(|refusal| FloorRefusal {
+                weakened_settings: Vec::new(),
+                weakened_count: 0,
+                check: Some(refusal.reason().to_owned()),
+                detail: None,
+            })?;
+        }
+        Ok(Some(FloorAccepted { floor: committed.floor, raised: committed.raised, missing: committed.missing }))
     }
 
     /// Judges a withdrawal (`SI-21`) and writes it to the ledger. The caller ends the job it names.
@@ -771,6 +1191,19 @@ impl TrustKeeper {
         driver: &dyn AgentDriver,
         time: &ServerTimeEstimator,
     ) -> LocalTrustOutcome {
+        self.local_with_policy(request, on_probation, driver, time, None)
+    }
+
+    /// Does what an administrator asked for on the PC (`SI-58`, `PF-20`, section 4), initializing or carrying over
+    /// the protection floor against `held_policy` when joining or starting a new record.
+    pub fn local_with_policy(
+        &mut self,
+        request: &LocalTrustRequest,
+        on_probation: bool,
+        driver: &dyn AgentDriver,
+        time: &ServerTimeEstimator,
+        held_policy: Option<&CompiledPolicyDocument>,
+    ) -> LocalTrustOutcome {
         // Before anything is replaced: a record that can be read by now is not thrown away.
         self.read_again(driver);
         let anchor = match &request.action {
@@ -800,10 +1233,10 @@ impl TrustKeeper {
         }
         let before = self.trust.record().cloned();
         let anew = matches!(request.action, LocalTrustAction::NewRecord(_));
-        let record = if anew {
-            TrustRecord::started_anew(anchor.clone(), before, wall_ms, mono_ms)
+        let (record, weaker) = if anew {
+            TrustRecord::started_anew_with_policy(anchor.clone(), before, wall_ms, mono_ms, held_policy)
         } else {
-            TrustRecord::joining(anchor.clone(), before, Some(wall_ms), mono_ms)
+            TrustRecord::joining_with_policy(anchor.clone(), before, Some(wall_ms), mono_ms, held_policy)
         };
         // `SI-9`, item 4: the configuration first, so that a cut leaves a PC that runs nothing and not one that forgot.
         let old_text = driver.trust_text();
@@ -822,6 +1255,7 @@ impl TrustKeeper {
             self.next_save_ms = mono_ms.saturating_add(READ_AGAIN_MS);
             return LocalTrustOutcome::NotStored;
         }
+        self.weaker_than_start = weaker;
         driver.log().record(LogEvent::TrustChanged { what: if anew { "new_record" } else { "joined" } });
         LocalTrustOutcome::Done
     }
@@ -841,6 +1275,10 @@ impl TrustKeeper {
                     change_serial: 0,
                     floor: SignedFloor::restore(0, mono_ms),
                     ledger,
+                    protection_floor: None,
+                    exceptions_list: None,
+                    newest_exceptions: None,
+                    removal_in_progress: None,
                 }
             }
         };
@@ -851,6 +1289,7 @@ impl TrustKeeper {
         if self.keep(driver, record).is_err() {
             return LocalTrustOutcome::NotStored;
         }
+        self.weaker_than_start.clear();
         clear_text(driver);
         driver.log().record(LogEvent::TrustChanged { what: "left" });
         LocalTrustOutcome::Done

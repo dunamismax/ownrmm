@@ -25,6 +25,7 @@ mod patch_request;
 mod patch_work;
 mod pki;
 mod policy_thread;
+mod protection_floor;
 mod real_server;
 mod remote_access_delivery;
 mod restart;

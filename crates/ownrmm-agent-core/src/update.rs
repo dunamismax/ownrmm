@@ -31,6 +31,8 @@ use crate::retry::DEFAULT_RATE_LIMIT_RETRY_S;
 use crate::transport::TransportError;
 
 pub use record::{Kept, UPDATE_RECORD_PATH, read_record, write_record};
+#[cfg(test)]
+pub(crate) use state::needs;
 pub use state::{FILES, can_read_within, knows, unreadable_state};
 pub use transaction::Stage;
 

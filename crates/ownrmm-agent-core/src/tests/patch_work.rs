@@ -3172,6 +3172,7 @@ fn wu_64_q_227_transitive_unreadable_hold_supersedes_unreadable_and_real_offer_c
             has_policy: true,
             local: local.as_ref(),
             wall_ms: None,
+            raised_settings: Vec::new(),
         };
         site.permission = site.engine.meet_policy(&site.driver, &site.estimator, &mut site.timing, &input, now);
     };

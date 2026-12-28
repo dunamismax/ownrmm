@@ -9,9 +9,11 @@ use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::thread;
 use std::time::Duration;
 
+use ownrmm_policy::floor::Floor;
 use ownrmm_policy::{DefenderRunningMode, DeviceProfile};
 use ownrmm_proto::channel::{AgentFrame, Capability, ErrorFrame, Framed, OsInfo};
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::intent::Clocks;
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, FRAME_BYTES_TO_SERVER};
@@ -23,8 +25,8 @@ use crate::clock::{MonotonicClock, RandomSource, ServerTimeEstimator};
 use crate::defender::{
     AntivirusOwnership, DefenderEnforcementOutcome, DefenderEnforcementScope, DefenderEnforcementState,
     DefenderObservationContext, DefenderObservationSnapshot, Df49NoAntivirusTracker, MAX_ENFORCEMENT_STATE_BYTES,
-    enforce_defender_cycle_with_deadline, evaluate_defender_observation, fit_report_to_limits,
-    is_other_antivirus_active, parse_gpo_registry_snapshot,
+    enforce_defender_cycle_with_floor, evaluate_defender_observation, fit_report_to_limits, is_other_antivirus_active,
+    parse_gpo_registry_snapshot,
 };
 use crate::os::{AgentDriver, DefenderBackend, LogEvent, Storage, StorageError};
 use crate::store::{AgentStore, StoragePolicyCache, StoreError, can_read, open_record, seal_record, write_atomic};
@@ -612,6 +614,14 @@ enum What {
     CorruptCache,
     Grace,
     Cycle,
+    FloorOnly,
+}
+
+#[derive(Debug)]
+struct CycleInput {
+    policy: crate::store::VerifiedPolicy,
+    state: DefenderEnforcementState,
+    floor_ctx: Option<(Floor, Clocks)>,
 }
 
 #[derive(Debug)]
@@ -621,7 +631,9 @@ enum Question {
     /// Whether Defender is ready, or will not be (`DF-49`).
     Grace(Box<crate::store::VerifiedPolicy>),
     /// One whole cycle. The state goes with it and comes back changed.
-    Cycle(Box<(crate::store::VerifiedPolicy, DefenderEnforcementState)>),
+    Cycle(Box<CycleInput>),
+    /// Fresh enrollment holding no policy after a `below_floor` refusal: hold Defender to the floor (`PF-3`).
+    FloorOnly(Box<(Floor, Clocks, DefenderEnforcementState)>),
 }
 
 impl Question {
@@ -630,6 +642,7 @@ impl Question {
             Self::CorruptCache => What::CorruptCache,
             Self::Grace(_) => What::Grace,
             Self::Cycle(_) => What::Cycle,
+            Self::FloorOnly(_) => What::FloorOnly,
         }
     }
 }
@@ -695,23 +708,52 @@ impl Asked {
             }
             Question::Grace(policy) => Said::IsReady(is_ready(machine, policy, profile)),
             Question::Cycle(cycle) => {
-                let (policy, state) = &mut **cycle;
+                let CycleInput { policy, state, floor_ctx } = &mut **cycle;
                 let ctx = DefenderObservationContext { max_frame_bytes: FRAME_BYTES_TO_SERVER, ..base };
                 let drift_interval_ms = policy.defender_drift_interval_ms().unwrap_or(DEFAULT_DRIFT_INTERVAL_MS);
                 let write_deadline_mono_ms = self.began_mono_ms.saturating_add(drift_interval_ms / 2);
                 let clock = UntilStandDown { clock: machine.clone_mono_clock(), stands_down };
                 let settings = policy.defender_policy();
                 let outcome = settings.zip(machine.defender_backend()).map(|((schema_version, settings), backend)| {
-                    enforce_defender_cycle_with_deadline(
+                    let floor_ref = floor_ctx.as_ref().map(|(floor, clocks)| (floor, clocks));
+                    enforce_defender_cycle_with_floor(
                         backend,
                         settings,
-                        policy.sha256,
+                        Some(policy.sha256),
                         schema_version,
                         &profile,
                         &ctx,
                         state,
                         DefenderEnforcementScope::All,
                         Some((&clock, write_deadline_mono_ms)),
+                        floor_ref,
+                    )
+                    .map(Box::new)
+                });
+                Said::Cycle(outcome)
+            }
+            Question::FloorOnly(floor_only) => {
+                let (floor, clocks, state) = &mut **floor_only;
+                let ctx = DefenderObservationContext { max_frame_bytes: FRAME_BYTES_TO_SERVER, ..base };
+                let desired = floor.floor_only_defender(clocks);
+                let drift_interval_ms = match desired.drift_interval_minutes.value {
+                    PolicyValue::Known(m) => m.saturating_mul(60_000).max(60_000),
+                    PolicyValue::Unknown(_) => DEFAULT_DRIFT_INTERVAL_MS,
+                };
+                let write_deadline_mono_ms = self.began_mono_ms.saturating_add(drift_interval_ms / 2);
+                let clock = UntilStandDown { clock: machine.clone_mono_clock(), stands_down };
+                let outcome = machine.defender_backend().map(|backend| {
+                    enforce_defender_cycle_with_floor(
+                        backend,
+                        &desired,
+                        None,
+                        DEFENDER_SCHEMA_V1_0,
+                        &profile,
+                        &ctx,
+                        state,
+                        DefenderEnforcementScope::All,
+                        Some((&clock, write_deadline_mono_ms)),
+                        Some((floor, clocks)),
                     )
                     .map(Box::new)
                 });
@@ -791,6 +833,8 @@ pub struct PolicyEnforcementEngine {
     startup_grace_next_poll_mono_ms: u64,
     fallback_enforce_interval_ms: u64,
     corrupt_cache_report_pending: bool,
+    /// Set when a `policy.set` is refused by the protection floor while holding no cached policy (`PF-3`).
+    floor_only_refused: bool,
     /// Not before this, after a try that came to nothing.
     corrupt_cache_next_mono_ms: u64,
     next_cycle_mono_ms: Option<u64>,
@@ -828,6 +872,7 @@ impl PolicyEnforcementEngine {
             startup_grace_next_poll_mono_ms: agent_start_mono_ms,
             fallback_enforce_interval_ms,
             corrupt_cache_report_pending: policy_corrupt_on_open,
+            floor_only_refused: false,
             corrupt_cache_next_mono_ms: 0,
             next_cycle_mono_ms: Some(agent_start_mono_ms),
             pending_immediate_rerun: false,
@@ -930,8 +975,17 @@ impl PolicyEnforcementEngine {
     /// an immediate enforcement cycle (non-overlapping).
     pub fn on_policy_accepted(&mut self, mono_now: u64) {
         self.corrupt_cache_report_pending = false;
+        self.floor_only_refused = false;
         // The old policy writes nothing more, so that an acknowledged change to observation only holds (`DF-64`).
         self.stand_down();
+        self.trigger_immediate(mono_now);
+    }
+
+    /// Marks that a policy was refused by the protection floor while holding no cached policy, so Defender is held to
+    /// the floor until a policy is accepted (`PF-3`).
+    pub fn on_floor_refused_without_policy(&mut self, mono_now: u64) {
+        self.floor_only_refused = true;
+        self.startup_grace_done = true;
         self.trigger_immediate(mono_now);
     }
 
@@ -960,6 +1014,7 @@ impl PolicyEnforcementEngine {
         self.startup_grace_done = self.startup_grace_ms == 0;
         self.startup_grace_next_poll_mono_ms = mono_now;
         self.corrupt_cache_report_pending = false;
+        self.floor_only_refused = false;
         self.next_cycle_mono_ms = Some(mono_now);
         self.pending_immediate_rerun = false;
         self.asking = None;
@@ -999,7 +1054,7 @@ impl PolicyEnforcementEngine {
             consider(self.corrupt_cache_next_mono_ms.max(mono_now));
         }
 
-        if self.asking.is_none() && store.policy().is_some() {
+        if self.asking.is_none() && (store.policy().is_some() || self.floor_only_refused) {
             if self.pending_immediate_rerun {
                 consider(mono_now);
             } else if !self.startup_grace_done {
@@ -1039,6 +1094,7 @@ impl PolicyEnforcementEngine {
         store: &mut AgentStore,
         time_estimator: &ServerTimeEstimator,
         online: bool,
+        floor_ctx: Option<(Floor, Clocks)>,
     ) {
         // Check Windows Security Center provider-change notification (`DF-47`, `DF-50`). Beside a running cycle it asks for
         // another one.
@@ -1067,8 +1123,25 @@ impl PolicyEnforcementEngine {
             }
         }
 
-        // Enforce verified policy if one is held (`PR-93`: no policy -> enforce nothing).
+        // Enforce verified policy if one is held (`PR-93`: no policy -> enforce nothing, except `PF-3` floor-only).
         let Some(policy) = store.policy().cloned() else {
+            if self.floor_only_refused
+                && let Some((floor, clocks)) = floor_ctx
+            {
+                let due =
+                    self.pending_immediate_rerun || self.next_cycle_mono_ms.is_none_or(|deadline| mono_now >= deadline);
+                if due {
+                    self.pending_immediate_rerun = false;
+                    let state = store.policy_store().defender_state().clone();
+                    self.ask(
+                        driver,
+                        store,
+                        Question::FloorOnly(Box::new((floor, clocks, state))),
+                        time_estimator,
+                        online,
+                    );
+                }
+            }
             return;
         };
 
@@ -1101,7 +1174,13 @@ impl PolicyEnforcementEngine {
             return;
         }
         let state = store.policy_store().defender_state().clone();
-        self.ask(driver, store, Question::Cycle(Box::new((policy, state))), time_estimator, online);
+        self.ask(
+            driver,
+            store,
+            Question::Cycle(Box::new(CycleInput { policy, state, floor_ctx })),
+            time_estimator,
+            online,
+        );
     }
 
     /// Tells a running cycle to write no more. A write that has begun is still finished and read back.
@@ -1196,7 +1275,7 @@ impl PolicyEnforcementEngine {
         match asking.what {
             What::Grace => self.look_for_defender_again(now),
             What::CorruptCache => self.corrupt_cache_next_mono_ms = now.saturating_add(STARTUP_GRACE_POLL_INTERVAL_MS),
-            What::Cycle => {
+            What::Cycle | What::FloorOnly => {
                 let interval = store
                     .policy()
                     .and_then(crate::store::VerifiedPolicy::defender_drift_interval_ms)
@@ -1240,7 +1319,7 @@ impl PolicyEnforcementEngine {
                 }
             }
             (Question::Cycle(cycle), Said::Cycle(outcome)) => {
-                let (policy, state) = *cycle;
+                let CycleInput { policy, state, floor_ctx: _ } = *cycle;
                 self.settle_cycle(
                     driver,
                     store,
@@ -1256,6 +1335,18 @@ impl PolicyEnforcementEngine {
                     let soon = driver.mono_clock().now_ms().saturating_add(STARTUP_GRACE_POLL_INTERVAL_MS);
                     self.next_cycle_mono_ms = self.next_cycle_mono_ms.map(|next| next.min(soon));
                 }
+            }
+            (Question::FloorOnly(floor_only), Said::Cycle(outcome)) => {
+                let (_floor, _clocks, state) = *floor_only;
+                Self::remember(driver, store, state);
+                let was_active =
+                    outcome.and_then(Result::ok).map_or(self.last_observed_active.unwrap_or(true), |out| {
+                        let active = out.evaluation.actual.running_mode == DefenderRunningMode::Active;
+                        self.last_observed_active = Some(active);
+                        active
+                    });
+                self.enforced_count = self.enforced_count.saturating_add(1);
+                self.schedule_next(driver, asked.began_mono_ms, DEFAULT_DRIFT_INTERVAL_MS, was_active);
             }
             // Each question has its own answer (`Asked::ask`).
             _ => {}

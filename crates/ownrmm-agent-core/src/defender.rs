@@ -16,11 +16,13 @@ use ownrmm_policy::{
     AgentAddedExclusion, ComplianceDetail, ComplianceState, DefenderActualState, DefenderCompileInput, DefenderDiff,
     DefenderLayer, DefenderRunningMode, ExclusionsByKind, ObservedAsrRuleMode, ObservedCloudBlockLevel, ObservedSet,
     ObservedSetting, PolicyOwner, PolicySettingStatus, ScalarDiff, SetDiff, SignatureAge, UnmetDependency, WindowsRole,
-    classify_running_mode, compile_defender, compute_signature_age, diff_defender, is_hidden_exclusion_sentinel,
-    normalize_exclusion_for_compare,
+    classify_running_mode, compile_defender, compute_signature_age, diff_defender, diff_defender_in_mode,
+    floor::{Floor, format_setting_names},
+    is_hidden_exclusion_sentinel, normalize_exclusion_for_compare,
 };
 use ownrmm_proto::channel::{AgentFrame, Capability, Framed, OsInfo};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
+use ownrmm_proto::intent::Clocks;
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, MAX_INT, Value};
 use ownrmm_proto::limits::{EffectiveLimits, FRAME_BYTES_TO_SERVER};
@@ -1523,6 +1525,20 @@ pub fn evaluate_defender_observation(
     profile: &DeviceProfile,
     ctx: &DefenderObservationContext,
 ) -> Result<DefenderObservationEvaluation, String> {
+    evaluate_defender_observation_with_floor(snapshot, desired, policy_sha256, schema_version, profile, ctx, None, &[])
+}
+
+#[expect(clippy::too_many_arguments, reason = "explicit internal floor evaluation parameters")]
+pub(crate) fn evaluate_defender_observation_with_floor(
+    snapshot: &DefenderObservationSnapshot,
+    desired: Option<&CompiledDefenderSettings>,
+    policy_sha256: Option<Sha256Hex>,
+    schema_version: SchemaVersion,
+    profile: &DeviceProfile,
+    ctx: &DefenderObservationContext,
+    floor_ctx: Option<(&Floor, &Clocks)>,
+    raised_settings: &[String],
+) -> Result<DefenderObservationEvaluation, String> {
     let mut effective_profile = profile.clone();
     effective_profile.defender_modern_available = snapshot.defender_modern_available;
     effective_profile.defender_modern_detail = snapshot.defender_modern_detail.clone();
@@ -1544,7 +1560,13 @@ pub fn evaluate_defender_observation(
     );
 
     let (diff, effective_policy_sha256) = match (desired, policy_sha256) {
-        (Some(compiled), Some(sha)) => (Some(diff_defender(compiled, &actual, &effective_profile)), Some(sha)),
+        (Some(compiled), Some(sha)) => {
+            let diff = match floor_ctx {
+                Some((floor, clocks)) => diff_defender_in_mode(compiled, &actual, &effective_profile, floor, clocks),
+                None => diff_defender(compiled, &actual, &effective_profile),
+            };
+            (Some(diff), Some(sha))
+        }
         _ => (None, None),
     };
 
@@ -1561,6 +1583,7 @@ pub fn evaluate_defender_observation(
         schema_version,
         antivirus_ownership,
         ctx,
+        raised_settings,
     )?;
 
     Ok(DefenderObservationEvaluation {
@@ -1960,6 +1983,7 @@ fn build_defender_policy_report(
     schema_version: SchemaVersion,
     antivirus_ownership: AntivirusOwnership,
     ctx: &DefenderObservationContext,
+    raised_settings: &[String],
 ) -> Result<PolicyReport, String> {
     let parsed_reg = parse_gpo_registry_snapshot(&snapshot.registry);
     let status_opt = snapshot.status.as_ref().ok();
@@ -2308,7 +2332,7 @@ fn build_defender_policy_report(
         collected_offline: false,
         settings,
         defender: Some(defender_obs),
-        raised_settings: Vec::new(),
+        raised_settings: raised_settings.to_vec(),
     };
 
     let build_limits = EffectiveLimits {
@@ -3508,6 +3532,46 @@ pub fn enforce_defender_cycle_with_deadline(
     scope: DefenderEnforcementScope,
     cycle_deadline: Option<(&dyn MonotonicClock, u64)>,
 ) -> Result<DefenderEnforcementOutcome, String> {
+    enforce_defender_cycle_with_floor(
+        backend,
+        desired,
+        Some(policy_sha256),
+        schema_version,
+        profile,
+        base_ctx,
+        state,
+        scope,
+        cycle_deadline,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit deterministic DF-50/DF-51/PF-5/PF-6 cycle inputs without hidden clock or state"
+)]
+pub(crate) fn enforce_defender_cycle_with_floor(
+    backend: &mut dyn DefenderBackend,
+    desired: &CompiledDefenderSettings,
+    policy_sha256: Option<Sha256Hex>,
+    schema_version: SchemaVersion,
+    profile: &DeviceProfile,
+    base_ctx: &DefenderObservationContext,
+    state: &mut DefenderEnforcementState,
+    scope: DefenderEnforcementScope,
+    cycle_deadline: Option<(&dyn MonotonicClock, u64)>,
+    floor_ctx: Option<(&Floor, &Clocks)>,
+) -> Result<DefenderEnforcementOutcome, String> {
+    let raised_desired;
+    let (desired, raised_settings) = match floor_ctx {
+        Some((floor, clocks)) => {
+            let (enforced, raised) = floor.apply_to_defender(desired, clocks);
+            let (wire, _) = format_setting_names(&raised);
+            raised_desired = enforced;
+            (&raised_desired, wire)
+        }
+        None => (desired, Vec::new()),
+    };
     let deadline_expired = || -> bool { cycle_deadline.is_some_and(|(clock, limit)| clock.now_ms() >= limit) };
     // 1. Read Defender's state, preferences, WSC, and registry (`DF-51`).
     let mut snapshot = backend.observe_defender();
@@ -3556,7 +3620,10 @@ pub fn enforce_defender_cycle_with_deadline(
         state.agent_added_asr_rule_exclusions.clone(),
         flapping_set.clone(),
     );
-    let initial_diff = diff_defender(desired, &initial_actual, &effective_profile);
+    let initial_diff = match floor_ctx {
+        Some((floor, clocks)) => diff_defender_in_mode(desired, &initial_actual, &effective_profile, floor, clocks),
+        None => diff_defender(desired, &initial_actual, &effective_profile),
+    };
 
     // 2. Section 8 / `DF-46` / `DF-51` / `DF-60` / `DF-64` gate: zero writes if Defender is
     //    unavailable/inactive, policy selects observation-only (`enforcement_mode != enforce`), or Windows Server
@@ -3590,13 +3657,15 @@ pub fn enforce_defender_cycle_with_deadline(
         final_ctx.suppressed_unlisted_owners.clear();
         final_ctx.cycle_timeout_keys.clear();
         final_ctx.readback_error_keys.clear();
-        let evaluation = evaluate_defender_observation(
+        let evaluation = evaluate_defender_observation_with_floor(
             &snapshot,
             Some(desired),
-            Some(policy_sha256),
+            policy_sha256,
             schema_version,
             profile,
             &final_ctx,
+            floor_ctx,
+            &raised_settings,
         )?;
         return Ok(DefenderEnforcementOutcome {
             evaluation,
@@ -4119,13 +4188,15 @@ pub fn enforce_defender_cycle_with_deadline(
         final_ctx.readback_error_keys = readback_error_keys;
     }
 
-    let evaluation = evaluate_defender_observation(
+    let evaluation = evaluate_defender_observation_with_floor(
         &snapshot,
         Some(desired),
-        Some(policy_sha256),
+        policy_sha256,
         schema_version,
         profile,
         &final_ctx,
+        floor_ctx,
+        &raised_settings,
     )?;
 
     Ok(DefenderEnforcementOutcome {

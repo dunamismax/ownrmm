@@ -521,7 +521,7 @@ fn si_8_a_replaced_root_drops_the_list_and_only_the_new_one_counts() {
     let anchor = report.anchor.expect("it is in the mode");
     assert_eq!(anchor.root.0, root(2).public_key().to_bytes());
     assert_eq!((anchor.list_serial, report.change_serial), (Some(1), Some(1)));
-    assert_eq!(anchor.enforces, ["script"], "SI-73");
+    assert_eq!(anchor.enforces, ["protection", "script"], "SI-73");
 }
 
 #[test]

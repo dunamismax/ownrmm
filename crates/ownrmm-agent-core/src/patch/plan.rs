@@ -38,6 +38,8 @@ pub struct PolicyInput<'a> {
     pub local: &'a dyn LocalClock,
     /// The machine's own wall clock, in signed-script mode only (`PF-27`).
     pub wall_ms: Option<u64>,
+    /// Setting names raised above the held policy by the protection floor (`PF-5`, `PR-275`).
+    pub raised_settings: Vec<String>,
 }
 
 impl std::fmt::Debug for PolicyInput<'_> {
@@ -80,6 +82,8 @@ pub(super) struct Plan {
     pub save_mono_ms: Option<u64>,
     /// The report has something new to say.
     pub is_new: bool,
+    /// Setting names raised above the held policy by the protection floor (`PF-5`, `PR-275`).
+    raised_settings: Vec<String>,
 }
 
 /// What the decisions depend on. They are worked out again when one of these changes, and once a minute for the waits that
@@ -108,6 +112,7 @@ impl Plan {
         report.policy_sha256 = self.policy.as_ref().map(|(sha256, _)| *sha256);
         report.unknown_settings =
             self.policy.as_ref().map(|(_, settings)| settings.unknown_settings.clone()).unwrap_or_default();
+        report.raised_settings = self.raised_settings.clone();
         report.next_window = self.next.filter(can_be_named).map(window);
         if let Some(missed) = self.missed {
             report.missed_window = missed.filter(can_be_named).map(window);
@@ -156,8 +161,13 @@ impl PatchEngine {
     ) -> Option<PatchPermission> {
         let family = input.family.filter(|_| WINDOWS_UPDATES);
         self.plan.has_verified_policy = WINDOWS_UPDATES && (family.is_some() || input.is_absent);
-        if self.plan.policy.as_ref().map(|(sha256, _)| *sha256) != family.map(|(sha256, _)| sha256) {
-            self.plan.policy = family.map(|(sha256, settings)| (sha256, UpdateSettings::of(Some(settings))));
+        let next_settings = family.map(|(_, settings)| UpdateSettings::of(Some(settings)));
+        if self.plan.policy.as_ref().map(|(sha256, _)| *sha256) != family.map(|(sha256, _)| sha256)
+            || self.plan.policy.as_ref().map(|(_, settings)| settings) != next_settings.as_ref()
+            || self.plan.raised_settings != input.raised_settings
+        {
+            self.plan.policy = family.map(|(sha256, _)| sha256).zip(next_settings);
+            self.plan.raised_settings = input.raised_settings.clone();
             self.plan.is_made = family.is_some() && input.has_policy;
             (self.plan.is_new, self.plan.look_mono_ms) = (true, now);
         } else {

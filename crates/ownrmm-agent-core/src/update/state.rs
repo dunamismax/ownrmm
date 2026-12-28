@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use ownrmm_proto::encoding::Id;
-use ownrmm_proto::update::{KNOWS_MODE, SelfCheckNeeds};
+use ownrmm_proto::update::{KNOWS_FLOOR, KNOWS_MODE, SelfCheckNeeds};
 
 use super::record::read_record;
 use crate::inventory::can_read_inventory;
@@ -43,15 +43,20 @@ pub const FILES: [&str; 14] = [
 /// The names of what this version knows and a PC can need.
 #[must_use]
 pub fn knows() -> Vec<String> {
-    vec![KNOWS_MODE.to_owned()]
+    vec![KNOWS_MODE.to_owned(), KNOWS_FLOOR.to_owned()]
 }
 
-/// What this PC needs a candidate to know: signed-script mode, if there is a trust record or a trust text (`SI-10`). In doubt
-/// it needs it. No PC has a protection floor yet (`PF-9`).
-pub(super) fn needs(driver: &dyn AgentDriver) -> SelfCheckNeeds {
-    let record = !matches!(driver.storage().read_file(TRUST_RECORD_PATH, 0), Err(StorageError::NotFound));
+/// What this PC needs a candidate to know: signed-script mode if there is a trust record or a trust text (`SI-10`),
+/// and the protection floor if `trust.cache` carries a floor or cannot be read (`UP-9`, `PF-9`). In doubt it needs both.
+pub(crate) fn needs(driver: &dyn AgentDriver) -> SelfCheckNeeds {
+    let record_exists = !matches!(driver.storage().read_file(TRUST_RECORD_PATH, 0), Err(StorageError::NotFound));
     let text = matches!(driver.trust_text(), TrustText::Line(_));
-    SelfCheckNeeds { mode: record || text, floor: false }
+    let floor = match TrustRecord::read(driver.storage(), 0) {
+        Ok(Some(record)) => record.protection_floor().is_some(),
+        Ok(None) => false,
+        Err(_) => true,
+    };
+    SelfCheckNeeds { mode: record_exists || text || floor, floor }
 }
 
 /// Whether something can be read within a few tries. Another program, or the running agent, may only have held it open.
