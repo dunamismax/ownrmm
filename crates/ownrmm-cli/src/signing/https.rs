@@ -14,8 +14,9 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 const CONNECT: Duration = Duration::from_secs(10);
-/// The whole exchange, handshake included: a server that sends a byte now and then does not hold the tool open.
-const WHOLE: Duration = Duration::from_secs(60);
+/// The whole exchange, connect and handshake included: a slow peer or connect setup does not hold the tool open past
+/// 60 seconds (`SI-50`, item 4; `SI-110`, item 4).
+pub(super) const WHOLE: Duration = Duration::from_secs(60);
 const HEAD_BYTES: usize = 32 * 1024;
 
 /// The address of a server, as the operator typed it: `https://rmm.example.org`, with a port or without.
@@ -132,10 +133,21 @@ impl Write for Until {
     }
 }
 
-fn connect(address: &Address) -> Result<TcpStream, Failure> {
+fn connect(address: &Address, ends: Instant) -> Result<TcpStream, Failure> {
+    if ends.saturating_duration_since(Instant::now()).is_zero() {
+        return Err(Failure::Unreachable);
+    }
     let found = (address.host.as_str(), address.port).to_socket_addrs().map_err(|_| Failure::Unreachable)?;
+    connect_candidates(found, ends)
+}
+
+fn connect_candidates(found: impl Iterator<Item = std::net::SocketAddr>, ends: Instant) -> Result<TcpStream, Failure> {
     for candidate in found.take(4) {
-        if let Ok(stream) = TcpStream::connect_timeout(&candidate, CONNECT) {
+        let left = ends.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Failure::Unreachable);
+        }
+        if let Ok(stream) = TcpStream::connect_timeout(&candidate, CONNECT.min(left)) {
             return Ok(stream);
         }
     }
@@ -143,11 +155,12 @@ fn connect(address: &Address) -> Result<TcpStream, Failure> {
 }
 
 /// Sends a `POST` and returns the body of a success, of at most `most` bytes.
+#[allow(dead_code, reason = "entry point used by default 60s callers and tests")]
 pub fn post(address: &Address, ca: Option<&str>, path: &str, body: &[u8], most: usize) -> Result<Vec<u8>, Failure> {
     post_within(WHOLE, address, ca, path, body, most)
 }
 
-fn post_within(
+pub(super) fn post_within(
     whole: Duration,
     address: &Address,
     ca: Option<&str>,
@@ -155,13 +168,26 @@ fn post_within(
     body: &[u8],
     most: usize,
 ) -> Result<Vec<u8>, Failure> {
+    post_with_connect(whole, address, ca, path, body, most, connect)
+}
+
+fn post_with_connect(
+    whole: Duration,
+    address: &Address,
+    ca: Option<&str>,
+    path: &str,
+    body: &[u8],
+    most: usize,
+    connect_fn: impl FnOnce(&Address, Instant) -> Result<TcpStream, Failure>,
+) -> Result<Vec<u8>, Failure> {
+    let ends = Instant::now() + whole;
     let head = format!(
         "POST {path} HTTP/1.1\r\nhost: {}\r\norigin: {address}\r\ncontent-type: application/json\r\n\
          content-length: {}\r\naccept: application/json\r\nuser-agent: ownrmm-cli\r\nconnection: close\r\n\r\n",
         address.authority(),
         body.len(),
     );
-    let stream = Until { stream: connect(address)?, ends: Instant::now() + whole };
+    let stream = Until { stream: connect_fn(address, ends)?, ends };
     let answer = if address.tls {
         let name = ServerName::try_from(address.host.clone()).map_err(|_| Failure::Tls)?;
         let mut connection = ClientConnection::new(tls_config(ca)?, name).map_err(|_| Failure::Tls)?;
@@ -346,6 +372,44 @@ mod tests {
         let answer = post_within(Duration::from_millis(400), &address, None, "/", b"{}", 100);
         assert_eq!(answer, Err(Failure::NoAnswer));
         assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+    }
+
+    #[test]
+    fn si_50_si_110_zero_budget_stops_before_tcp_connect() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let port = listener.local_addr().expect("an address").port();
+        let address = Address::parse(&format!("http://127.0.0.1:{port}")).expect("an address");
+        let answer = post_within(Duration::ZERO, &address, None, "/", b"{}", 100);
+        assert_eq!(answer, Err(Failure::Unreachable), "budget must govern connect setup");
+        assert!(listener.accept().is_err(), "connect must not run once the exchange budget is exhausted");
+    }
+
+    #[test]
+    fn si_50_si_110_connect_time_counts_against_whole_exchange_budget() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let port = listener.local_addr().expect("an address").port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else { return };
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+            }
+        });
+        let address = Address::parse(&format!("http://127.0.0.1:{port}")).expect("an address");
+
+        // Connect uses 250 ms of a 400 ms budget, leaving ~150 ms; server waits 250 ms -> must time out as NoAnswer.
+        let began = Instant::now();
+        let slow = post_with_connect(Duration::from_millis(400), &address, None, "/", b"{}", 100, |addr, ends| {
+            std::thread::sleep(Duration::from_millis(250));
+            connect(addr, ends)
+        });
+        assert_eq!(slow, Err(Failure::NoAnswer));
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+
+        // Control: ample 2 s budget succeeds despite the 250 ms response delay.
+        let ok = post_within(Duration::from_secs(2), &address, None, "/", b"{}", 100);
+        assert_eq!(ok, Ok(b"ok".to_vec()));
     }
 
     #[test]

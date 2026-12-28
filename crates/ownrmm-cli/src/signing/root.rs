@@ -14,10 +14,10 @@ use ownrmm_proto::sign::{Envelope, PublicKey};
 
 use super::here::{KeyUse, may_use};
 use super::home::{create, make_folder, read, replace};
-use super::screen::{Screen, agrees, ask, show};
+use super::screen::{Screen, Stop, agrees, ask, show};
 use super::text::{Row, one_line};
 use super::time::date;
-use super::{End, Surroundings, new_key_file, open_key};
+use super::{End, Surroundings, after_commit, new_key_file, open_key};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// The life the tool proposes, and the longest a PC accepts (`Q-141`), in days.
@@ -276,14 +276,25 @@ fn sign_list(
     let made = KeyListFile::new(anchor, envelope).map_err(|_| "The list does not verify.")?;
     let path = list_path(folder);
     replace(&path, &made.to_text().map_err(|_| "The list cannot be written.")?)?;
-    screen.print(&format!("Signed. Upload this file in the console (Scripts, Signing keys): {}", path.display()))?;
+    // Write trust-line.txt BEFORE any fallible post-write screen printing so a display failure
+    // cannot skip writing it or falsely claim nothing was signed.
     // The line is longer than many windows are wide, and a line that a window cut in two cannot be copied whole.
     let line_path = folder.join("trust-line.txt");
     replace(&line_path, &made.anchor.to_string())?;
-    screen.print("")?;
-    print_trust(screen, &made.anchor)?;
-    screen.print(&format!("It is also in {}", line_path.display()))?;
-    Ok(())
+    after_commit(
+        screen
+            .print(&format!("Signed. Upload this file in the console (Scripts, Signing keys): {}", path.display()))
+            .and_then(|()| screen.print(""))
+            .and_then(|()| print_trust(screen, &made.anchor))
+            .and_then(|()| screen.print(&format!("It is also in {}", line_path.display()))),
+        || {
+            format!(
+                "Signed: {}. The trust line is in {}. The terminal could not show the rest.",
+                path.display(),
+                line_path.display()
+            )
+        },
+    )
 }
 
 fn operator_line_of(entry: &KeyEntry) -> Option<String> {
@@ -292,7 +303,7 @@ fn operator_line_of(entry: &KeyEntry) -> Option<String> {
     PublicKey::from_bytes(KeyFamily::Operator, &bytes).ok().map(|key| operator_key_line(&key))
 }
 
-fn print_trust(screen: &mut dyn Screen, anchor: &TrustAnchor) -> Result<(), End> {
+fn print_trust(screen: &mut dyn Screen, anchor: &TrustAnchor) -> Result<(), Stop> {
     screen.print("The trust line of this tenant. Each operator enters it in this tool.")?;
     screen.print("Hand it over yourself. Never take it from a server.")?;
     // On one line, however wide: it is copied, and it is ASCII that this tool made.
@@ -306,5 +317,6 @@ pub fn trust(screen: &mut dyn Screen, folder: &Path) -> Result<(), End> {
     let text = read(&list_path(folder))?.ok_or("There is no list beside this root key yet. Sign one first.")?;
     let found = KeyListFile::parse(&text).ok().filter(|found| own_list(&file, &tenant_id, &found.envelope).is_some());
     let found = found.ok_or("The list beside this root key was not signed by it.")?;
-    print_trust(screen, &found.anchor)
+    print_trust(screen, &found.anchor)?;
+    Ok(())
 }

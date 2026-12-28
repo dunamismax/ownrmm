@@ -1,8 +1,8 @@
 //! The daily act: fetch a request, show all of it, and sign it (`SI-45` to `SI-50`).
 
 use std::collections::BTreeMap;
-use std::sync::mpsc::{RecvTimeoutError, channel};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
 use ownrmm_db::credentials::KeyFile;
 use ownrmm_proto::encoding::{FixedBytes, Sha256Hex};
@@ -18,13 +18,13 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::here::KeyUse;
 use super::home::{Home, KnownTenant, Record, repeated_names};
-use super::https::{Address, Failure, post};
+use super::https::{self, Address, Failure, post_within};
 use super::rule::{self, Before};
 use super::screen::{Screen, Stop, ask, ask_hidden, go_on, show, show_and_wait};
 use super::text::{Oddities, Row, numbered, one_line};
 use super::time::{date, moment, span};
 use super::trust_pc::{VerifiedPcs, pc_rows_with_status, verify_targets};
-use super::{End, Surroundings};
+use super::{End, Surroundings, after_commit};
 
 /// From this difference between the two clocks on, the tool says so (`SI-49`, item 3).
 const CLOCK_WARNING_MS: u64 = 5 * 60 * 1000;
@@ -157,6 +157,7 @@ fn choose_server(screen: &mut dyn Screen, tenants: &[KnownTenant]) -> Result<Str
 }
 
 /// Asks the server, and listens to the keyboard meanwhile. Whoever leaves does not wait for the answer.
+/// Enforces an overall 60-second deadline including DNS lookup and TCP connect (`SI-50`, item 4; `SI-110`, item 4).
 pub(super) fn ask_server(
     screen: &mut dyn Screen,
     address: &Address,
@@ -165,19 +166,49 @@ pub(super) fn ask_server(
     body: Zeroizing<Vec<u8>>,
     most: usize,
 ) -> Result<Result<Vec<u8>, Failure>, Stop> {
+    ask_server_within(https::WHOLE, screen, address, ca, path, body, most)
+}
+
+fn ask_server_within(
+    whole: Duration,
+    screen: &mut dyn Screen,
+    address: &Address,
+    ca: Option<&str>,
+    path: &'static str,
+    body: Zeroizing<Vec<u8>>,
+    most: usize,
+) -> Result<Result<Vec<u8>, Failure>, Stop> {
+    let deadline = Instant::now() + whole;
     let (address, ca) = (address.clone(), ca.map(str::to_owned));
     let (answered, answer) = channel();
     let asking = std::thread::Builder::new().spawn(move || {
         // Nobody waits any more when this fails.
-        let _ = answered.send(post(&address, ca.as_deref(), path, &body, most));
+        let _ = answered.send(post_within(whole, &address, ca.as_deref(), path, &body, most));
     });
     if asking.is_err() {
         return Ok(Err(Failure::Unreachable));
     }
+    wait_for_answer(deadline, screen, &answer)
+}
+
+fn wait_for_answer(
+    deadline: Instant,
+    screen: &mut dyn Screen,
+    answer: &Receiver<Result<Vec<u8>, Failure>>,
+) -> Result<Result<Vec<u8>, Failure>, Stop> {
     loop {
-        match answer.recv_timeout(LOOK) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(Err(Failure::NoAnswer));
+        }
+        match answer.recv_timeout(LOOK.min(left)) {
             Ok(answer) => return Ok(answer),
-            Err(RecvTimeoutError::Timeout) => go_on(screen)?,
+            Err(RecvTimeoutError::Timeout) => {
+                go_on(screen)?;
+                if Instant::now() >= deadline {
+                    return Ok(Err(Failure::NoAnswer));
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => return Ok(Err(Failure::NoAnswer)),
         }
     }
@@ -335,19 +366,24 @@ fn check(
         OpenedRequest::Rule(rule) => rule::warnings(rule, list.expires_ms()),
     });
     let record = home.record();
-    if let Err(problem) = &record {
-        warnings.push(format!("What was signed before is not known: {problem}"));
-    }
-    let mut before = if record.is_err() { Before::Unknown } else { Before::New };
-    if let Ok(Some(record)) = &record {
-        warnings.extend(match request {
-            OpenedRequest::Run(run) => remembered(record, run, now_ms),
-            OpenedRequest::Rule(rule) => {
-                let (known, warnings) = rule::remembered(record, rule, now_ms);
-                before = known;
-                warnings
+    let mut before = Before::Unknown;
+    match &record {
+        Ok(Some(record)) => match request {
+            OpenedRequest::Run(run) => {
+                warnings.extend(remembered(record, run, now_ms));
             }
-        });
+            OpenedRequest::Rule(rule) => {
+                let (known, rule_warnings) = rule::remembered(record, rule, now_ms);
+                before = known;
+                warnings.extend(rule_warnings);
+            }
+        },
+        Ok(None) => {
+            warnings.push("There is no record of what this tool signed before; it may be missing.".to_owned());
+        }
+        Err(problem) => {
+            warnings.push(format!("What was signed before is not known: {problem}"));
+        }
     }
     Ok(Checked { tenant: tenant.clone(), warnings, before, verified_pcs })
 }
@@ -709,26 +745,41 @@ fn hand_in(
     match (answer.unwrap_or(Err(Failure::NoAnswer)), request) {
         (Ok(_), OpenedRequest::Run(run)) => {
             let count = pcs(run.targets.len());
-            screen.print(&format!("Signed for {count}. Go back to the console: it starts the script."))?;
-            Ok(())
+            let done = format!("Signed for {count}. Go back to the console: it starts the script.");
+            after_commit(screen.print(&done), || done)
         }
-        (Ok(_), OpenedRequest::Rule(rule)) => rule::done(screen, rule, tenant),
+        (Ok(_), OpenedRequest::Rule(rule)) => after_commit(rule::done(screen, rule, tenant), || {
+            "Signed; the terminal could not show the rest. Go back to the console: it switches the rule on.".to_owned()
+        }),
         (Err(failure), _) => {
-            screen.print(&words(&failure))?;
+            let reason = words(&failure);
+            let mut display_ok = screen.print(&reason).is_ok();
             // `SI-50`, item 4. A server that could not be reached at all, or was not trusted, was sent nothing.
-            if !matches!(failure, Failure::Unreachable | Failure::Tls | Failure::BadCa) {
-                screen
-                    .print(&format!("The server may have your signatures all the same. They are good until {end}."))?;
-                screen.print(match request {
-                    OpenedRequest::Run(_) => {
-                        "Look in the console first. If you prepare this again and sign it, it can run twice."
-                    }
-                    OpenedRequest::Rule(_) => {
-                        "Look in the console. If the rule is not on, sign it again: the newer signature replaces this one."
-                    }
-                })?;
+            let may_have_arrived = !matches!(failure, Failure::Unreachable | Failure::Tls | Failure::BadCa);
+            if may_have_arrived {
+                display_ok &= screen
+                    .print(&format!("The server may have your signatures all the same. They are good until {end}."))
+                    .is_ok();
+                display_ok &= screen
+                    .print(match request {
+                        OpenedRequest::Run(_) => {
+                            "Look in the console first. If you prepare this again and sign it, it can run twice."
+                        }
+                        OpenedRequest::Rule(_) => {
+                            "Look in the console. If the rule is not on, sign it again: the newer signature replaces this one."
+                        }
+                    })
+                    .is_ok();
             }
-            Err(End::Failed)
+            if display_ok {
+                Err(End::Failed)
+            } else if may_have_arrived {
+                Err(End::AfterCommit(format!(
+                    "{reason} The server may have your signatures all the same. They are good until {end}."
+                )))
+            } else {
+                Err(End::AfterCommit(reason))
+            }
         }
     }
 }
@@ -747,5 +798,29 @@ mod tests {
         assert_eq!(said("a"), "1 byte, one line");
         assert_eq!(said("a\nb"), "3 bytes, 2 lines, lines end in LF");
         assert_eq!(said("a\r\n"), "3 bytes, 2 lines, lines end in CR LF");
+    }
+
+    #[test]
+    fn si_50_si_110_ask_server_enforces_overall_deadline_on_stalled_lookup() {
+        use super::super::screen::scripted::Scripted;
+
+        // Simulates a background thread stalled in blocking name resolution: wait_for_answer must stop at deadline
+        // with fail-safe `Failure::NoAnswer`.
+        let (_tx, rx) = channel::<Result<Vec<u8>, Failure>>();
+        let mut screen = Scripted::new([]);
+        let began = Instant::now();
+        let result = wait_for_answer(Instant::now() + Duration::from_millis(250), &mut screen, &rx);
+        assert_eq!(result, Ok(Err(Failure::NoAnswer)));
+        assert!(began.elapsed() >= Duration::from_millis(200), "{:?}", began.elapsed());
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
+
+        // User pressing Esc/Ctrl-C before the deadline still stops promptly with `Stop::Left`.
+        let mut leaving = Scripted::new([]);
+        leaving.lines.push("trigger".to_owned());
+        leaving.leaves_after = Some("trigger");
+        let began = Instant::now();
+        let left = wait_for_answer(Instant::now() + Duration::from_secs(10), &mut leaving, &rx);
+        assert_eq!(left, Err(Stop::Left));
+        assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
     }
 }

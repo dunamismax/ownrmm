@@ -23,10 +23,10 @@ use ownrmm_proto::update::MANIFEST_RETIRED_KEYS;
 
 use super::here::{KeyUse, may_use};
 use super::home::{create, make_folder, read};
-use super::screen::{Screen, ask, show, show_and_wait};
+use super::screen::{Screen, Stop, ask, show, show_and_wait};
 use super::text::Row;
 use super::time::moment;
-use super::{End, Surroundings, new_key_file, open_key};
+use super::{End, Surroundings, after_commit, new_key_file, open_key};
 
 /// The largest manifest file: the envelope around 4 KiB.
 const MANIFEST_FILE_BYTES: usize = 16 * 1024;
@@ -67,14 +67,19 @@ pub fn new_key(
     let file = new_key_file(screen, around, KeyFileKind::Release, params, &|| still_allowed(around))?;
     make_folder(folder)?;
     create(&path, &file.to_text())?;
-    screen.print(&format!("Made the release key: {}", path.display()))?;
-    screen.print("Keep a copy of that file in another place.")?;
-    print_public_half(screen, &file)
+    after_commit(
+        screen
+            .print(&format!("Made the release key: {}", path.display()))
+            .and_then(|()| screen.print("Keep a copy of that file in another place."))
+            .and_then(|()| print_public_half(screen, &file)),
+        || format!("Made the release key: {}. The terminal could not show the rest.", path.display()),
+    )
 }
 
 /// `ownrmm-cli release show-key <folder>`.
 pub fn show_key(screen: &mut dyn Screen, folder: &Path) -> Result<(), End> {
-    print_public_half(screen, &key_file(folder)?)
+    print_public_half(screen, &key_file(folder)?)?;
+    Ok(())
 }
 
 /// `ownrmm-cli release check-key <folder>`: whether this copy of the key and this passphrase still are a key. It signs
@@ -88,10 +93,11 @@ pub fn check_key(screen: &mut dyn Screen, around: &Surroundings, folder: &Path) 
         return Err(End::Nothing);
     }
     screen.print("This copy is good, and so is the passphrase. Nothing was signed.")?;
-    print_public_half(screen, &file)
+    print_public_half(screen, &file)?;
+    Ok(())
 }
 
-fn print_public_half(screen: &mut dyn Screen, file: &KeyFile) -> Result<(), End> {
+fn print_public_half(screen: &mut dyn Screen, file: &KeyFile) -> Result<(), Stop> {
     let key = file.public_key();
     screen.print("Its public half, which goes into the agent. It is no secret.")?;
     screen.print(&format!("  Public key  {}", b64_encode(&key.to_bytes())))?;
@@ -231,9 +237,12 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, folder: &Path, progr
     let bytes = json::encode(&envelope, MANIFEST_FILE_BYTES).map_err(|_| "The manifest cannot be written.")?;
     let text = String::from_utf8(bytes).map_err(|_| "The manifest cannot be written.")?;
     create(&manifest_path, &text)?;
-    show(screen, &[Row::after("Signed: ", manifest_path.display().to_string())])?;
-    screen.print("It is no secret, and good from any server. A signed version cannot be called back.")?;
-    Ok(())
+    after_commit(
+        show(screen, &[Row::after("Signed: ", manifest_path.display().to_string())]).and_then(|()| {
+            screen.print("It is no secret, and good from any server. A signed version cannot be called back.")
+        }),
+        || format!("Signed: {}. The terminal could not show the rest.", manifest_path.display()),
+    )
 }
 
 /// `ownrmm-cli release sign-files <folder> <file>...`: the list of what people download, with its SHA-256 sums (`UP-42`).
@@ -291,10 +300,18 @@ pub fn sign_files(screen: &mut dyn Screen, around: &Surroundings, folder: &Path,
     // `create` ends each file with the line break that both texts have already.
     create(&list_path, list.trim_end())?;
     create(&signature_path, signature.trim_end())?;
-    show(screen, &[Row::after("Signed: ", list_path.display().to_string())])?;
-    show(screen, &[Row::after("Its signature: ", signature_path.display().to_string())])?;
-    screen.print("Neither is a secret. Publish both beside the files.")?;
-    Ok(())
+    after_commit(
+        show(screen, &[Row::after("Signed: ", list_path.display().to_string())])
+            .and_then(|()| show(screen, &[Row::after("Its signature: ", signature_path.display().to_string())]))
+            .and_then(|()| screen.print("Neither is a secret. Publish both beside the files.")),
+        || {
+            format!(
+                "Signed: {} and {}. The terminal could not show the rest.",
+                list_path.display(),
+                signature_path.display()
+            )
+        },
+    )
 }
 
 /// A word beside a key that this tool's own build does not trust. A mistyped key would retire nothing, and nobody would notice.

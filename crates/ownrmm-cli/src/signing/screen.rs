@@ -390,6 +390,10 @@ pub mod scripted {
         pub lines_at_shrink: usize,
         /// Asks to stop, while the tool works, once this was shown or asked.
         pub leaves_after: Option<&'static str>,
+        /// Fails `print` with this [`Stop`] when a printed line contains this text.
+        pub fail_print_on: Option<(&'static str, Stop)>,
+        /// Changes window size right after `ask` answers a question containing this text.
+        pub shrink_after_question: Option<(&'static str, (usize, usize))>,
     }
 
     impl Scripted {
@@ -404,6 +408,8 @@ pub mod scripted {
                 shrinks_to: None,
                 lines_at_shrink: 0,
                 leaves_after: None,
+                fail_print_on: None,
+                shrink_after_question: None,
             }
         }
 
@@ -419,6 +425,11 @@ pub mod scripted {
 
         fn print(&mut self, line: &str) -> Result<(), Stop> {
             assert!(!line.chars().any(char::is_control), "a control character reached the screen: {line:?}");
+            if let Some((needle, stop)) = self.fail_print_on
+                && line.contains(needle)
+            {
+                return Err(stop);
+            }
             self.lines.push(line.to_owned());
             Ok(())
         }
@@ -426,14 +437,21 @@ pub mod scripted {
         fn ask(&mut self, question: &str, hidden: bool) -> Result<Typed, Stop> {
             assert!(!question.chars().any(char::is_control), "{question:?}");
             self.questions.push(question.to_owned());
-            match self.does.pop_front() {
+            let answer = match self.does.pop_front() {
                 Some(Does::Types(text)) if !hidden => Ok(Typed::Text(text.to_owned().into())),
                 Some(Does::TypesOwned(text)) if !hidden => Ok(Typed::Text(text.into())),
                 Some(Does::Hides(text)) if hidden => Ok(Typed::Text(text.to_owned().into())),
                 Some(Does::Pastes) => Ok(Typed::More),
                 Some(Does::Leaves) => Err(Stop::Left),
                 other => panic!("{question:?} (hidden: {hidden}) met {other:?}\n{}", self.text()),
+            };
+            if answer.is_ok()
+                && let Some((needle, new_size)) = self.shrink_after_question
+                && question.contains(needle)
+            {
+                self.size = new_size;
             }
+            answer
         }
 
         fn left(&mut self) -> Result<bool, Stop> {

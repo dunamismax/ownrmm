@@ -72,6 +72,33 @@ pub enum End {
     Failed,
     /// It cannot be done, in the tool's own words.
     Cannot(String),
+    /// The write or network hand-in already happened, but the terminal could not show the rest (`SI-50`, `SI-110`).
+    AfterCommit(String),
+}
+
+/// Runs post-commit display calls without letting a terminal or window-size [`Stop`] escape into [`End::Stopped`],
+/// which would contradict the completed action by printing `"Nothing was signed."`.
+pub(super) fn after_commit(result: Result<(), Stop>, fallback: impl FnOnce() -> String) -> Result<(), End> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(_) => Err(End::AfterCommit(fallback())),
+    }
+}
+
+/// The final line printed after the terminal is restored, if any.
+pub(super) fn final_line(end: &End) -> Option<String> {
+    match end {
+        End::Failed => None,
+        End::Nothing | End::Stopped(Stop::Left) => Some("Stopped. Nothing was signed.".to_owned()),
+        End::Stopped(Stop::SmallWindow) => Some(format!(
+            "This window is too small to show everything. Make it at least {} columns wide and {} lines high. \
+             Nothing was signed.",
+            screen::LEAST_COLUMNS,
+            screen::LEAST_ROWS
+        )),
+        End::Stopped(Stop::Terminal) => Some("The terminal did not answer. Nothing was signed.".to_owned()),
+        End::Cannot(problem) | End::AfterCommit(problem) => Some(problem.clone()),
+    }
 }
 
 impl From<Stop> for End {
@@ -226,17 +253,8 @@ pub fn run(command: &Command) -> ExitCode {
     match end {
         Ok(()) => ExitCode::SUCCESS,
         Err(end) => {
-            match end {
-                End::Failed => {}
-                End::Nothing | End::Stopped(Stop::Left) => println!("Stopped. Nothing was signed."),
-                End::Stopped(Stop::SmallWindow) => println!(
-                    "This window is too small to show everything. Make it at least {} columns wide and {} lines high. \
-                     Nothing was signed.",
-                    screen::LEAST_COLUMNS,
-                    screen::LEAST_ROWS
-                ),
-                End::Stopped(Stop::Terminal) => println!("The terminal did not answer. Nothing was signed."),
-                End::Cannot(problem) => println!("{problem}"),
+            if let Some(line) = final_line(&end) {
+                println!("{line}");
             }
             ExitCode::from(1)
         }
@@ -340,13 +358,21 @@ fn new_key(screen: &mut dyn Screen, around: &Surroundings, home: &Home, params: 
     let file = new_key_file(screen, around, KeyFileKind::Operator, params, &still)?;
     home.make()?;
     create(&path, &file.to_text())?;
-    screen.print(&format!("Made your key: {}", path.display()))?;
-    screen.print("Keep a copy of that file somewhere safe.")?;
-    screen.print("")?;
-    print_own_line(screen, &file)
+    // Seed an empty signing history if none exists yet so a fresh profile is distinct from a missing record (`SI-49.5`).
+    if let Err(problem) = home.init_record() {
+        let _ = screen.print(&format!("Note: this tool could not start its signing record. {problem}"));
+    }
+    after_commit(
+        screen
+            .print(&format!("Made your key: {}", path.display()))
+            .and_then(|()| screen.print("Keep a copy of that file somewhere safe."))
+            .and_then(|()| screen.print(""))
+            .and_then(|()| print_own_line(screen, &file)),
+        || format!("Made your key: {}. The terminal could not show the rest.", path.display()),
+    )
 }
 
-fn print_own_line(screen: &mut dyn Screen, file: &KeyFile) -> Result<(), End> {
+fn print_own_line(screen: &mut dyn Screen, file: &KeyFile) -> Result<(), Stop> {
     screen.print("Your line, for whoever holds the tenant's root key. It is no secret.")?;
     screen.print("Hand it over yourself, or by a message from an account they trust. Not through OwnRMM.")?;
     screen.print(&operator_key_line(file.public_key()))?;
@@ -357,7 +383,8 @@ fn print_own_line(screen: &mut dyn Screen, file: &KeyFile) -> Result<(), End> {
 fn show_key(screen: &mut dyn Screen, home: &Home) -> Result<(), End> {
     let file = home.operator_key()?;
     screen.print(&format!("Your key file: {}", home.key_path().display()))?;
-    print_own_line(screen, &file)
+    print_own_line(screen, &file)?;
+    Ok(())
 }
 
 /// Enters a tenant: the operator's own name for it, the server's address and the trust line (`SI-44`).
@@ -416,9 +443,11 @@ fn add_tenant(screen: &mut dyn Screen, home: &Home, ca: Option<&Path>) -> Result
     }
     tenants.push(KnownTenant { name: name.clone(), server, trust: trust.to_string(), ca });
     home.store_tenants(tenants)?;
-    show(screen, &[Row::after("Entered ", name)])?;
-    screen.print("The address was not tried. The first script shows whether it is right.")?;
-    Ok(())
+    after_commit(
+        show(screen, &[Row::after("Entered ", name.clone())])
+            .and_then(|()| screen.print("The address was not tried. The first script shows whether it is right.")),
+        || format!("Entered {}. The terminal could not show the rest.", one_line(&name)),
+    )
 }
 
 fn show_tenants(screen: &mut dyn Screen, home: &Home) -> Result<(), End> {

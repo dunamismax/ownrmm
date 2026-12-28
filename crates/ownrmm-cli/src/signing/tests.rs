@@ -225,12 +225,13 @@ fn ok(request: &SigningRequest) -> String {
 
 const DONE: &str = "HTTP/1.1 204 No Content\r\n\r\n";
 
-/// Alice's PC: her key, and the tenant she entered.
+/// Alice's PC: her key, an initial empty signing record (as `new-key` writes), and the tenant she entered.
 fn alices_home(folder: &Folder, server: &str) -> Home {
     let home = folder.home();
     let file = KeyFile::seal(KeyFileKind::Operator, &[2; 32], PASSPHRASE.as_bytes(), [7; 16], [8; 24], QUICK);
     home.make().expect("a folder");
     create(&home.key_path(), &file.expect("sealed").to_text()).expect("a key file");
+    home.init_record().expect("initial record");
     home.store_tenants(vec![known(server)]).expect("the tenants");
     home
 }
@@ -864,7 +865,7 @@ fn si_50_who_stops_while_the_tool_works_has_signed_nothing() {
     let outcome = sign_on(screen, &AROUND, vec![ok(&request()), DONE.to_owned()], &folder);
     assert_eq!(outcome.end, Err(End::Stopped(Stop::Left)));
     assert!(outcome.handed_in.is_none() && !outcome.screen.text().contains("Sending"));
-    assert!(folder.home().record().expect("readable").is_none(), "nothing is remembered as signed");
+    assert_eq!(folder.home().record(), Ok(Some(Record::default())), "nothing is remembered as signed");
     // While a server that says nothing is asked for the request.
     let began = Instant::now();
     let mut screen = Scripted::new(typed());
@@ -1093,7 +1094,7 @@ fn si_74_a_pc_that_leaves_the_mode_meanwhile_gets_no_signature() {
         let outcome = sign_on(Scripted::new(typed()), &around, vec![ok(&request()), DONE.to_owned()], &folder);
         let Err(End::Cannot(why)) = outcome.end else { panic!("{looks}: {:?}", outcome.end) };
         assert!(why.contains("Nothing was signed"), "{why}");
-        assert!(outcome.handed_in.is_none() && folder.home().record().expect("readable").is_none());
+        assert!(outcome.handed_in.is_none() && folder.home().record() == Ok(Some(Record::default())));
         let asked = outcome.screen.questions.join("|");
         assert_eq!(asked.contains("signing passphrase"), looks == 3, "{looks}: {asked}");
     }
@@ -1386,4 +1387,292 @@ fn si_52_a_new_root_key_is_for_the_tenant_that_was_typed() {
     let mut again = Scripted::new([]);
     let end = carry_out(&mut again, &AROUND, &folder.home(), &Command::NewRoot(path));
     assert!(matches!(end, Err(End::Cannot(why)) if why.contains("never writes over a key")));
+}
+
+#[test]
+fn si_49_5_missing_signed_json_warns_and_marks_rule_unknown() {
+    // 1. Fresh profile created by `new_key` starts with an empty record (`Ok(Some(Record::default()))`),
+    //    so first use emits zero missing-record warning and shows `A NEW RULE` for a rule.
+    let folder = Folder::new();
+    let home = folder.home();
+    let mut screen = Scripted::new([Does::Hides(PASSPHRASE), Does::Hides(PASSPHRASE)]);
+    assert_eq!(new_key(&mut screen, &AROUND, &home, QUICK), Ok(()));
+    assert_eq!(home.record(), Ok(Some(Record::default())), "new_key must seed an empty history record");
+
+    let mut rule = rules::rule();
+    let fresh_key = home.operator_key().expect("key");
+    let fresh_draft = KeyListDraft {
+        tenant_id: id(9),
+        serial: 5,
+        signed_ms: NOW - DAY,
+        expires_ms: NOW + 299 * DAY,
+        keys: vec![KeyEntry::for_scripts(fresh_key.public_key(), "Fresh")],
+    };
+    rule.key_list = fresh_draft.sign(&root()).expect("list");
+    let (address, _told) = server(vec![http("200 OK", &serde_json::to_string(&rule).expect("json")), DONE.to_owned()]);
+    home.store_tenants(vec![known(&address)]).expect("tenants");
+    let mut fresh_screen = Scripted::new(typed());
+    let fresh_end = carry_out(&mut fresh_screen, &AROUND, &home, &Command::Sign);
+    assert_eq!(fresh_end, Ok(()), "{}", fresh_screen.text());
+    let fresh_text = fresh_screen.text().replace("\n + ", "");
+    assert!(fresh_text.contains("A NEW RULE: this tool has not signed it before."), "{fresh_text}");
+    assert!(!fresh_text.contains("no record of what this tool signed before"), "{fresh_text}");
+
+    // 2. Missing/deleted `signed.json` for a run: still signs, and warns in the summary that history is missing.
+    let folder = Folder::new();
+    let asked = request();
+    pin_request(&folder.home(), &asked);
+    let (address, _told) = server(vec![ok(&asked), DONE.to_owned()]);
+    let home = alices_home(&folder, &address);
+    fs::remove_file(home.folder().join("signed.json")).expect("removed");
+    let mut run_screen = Scripted::new(typed());
+    let run_end = carry_out(&mut run_screen, &AROUND, &home, &Command::Sign);
+    assert_eq!(run_end, Ok(()), "{}", run_screen.text());
+    let text = run_screen.text().replace("\n + ", "");
+    let summary = text.split_once("You sign for").expect("a summary").1;
+    assert!(
+        summary.contains("no record of what this tool signed before") && summary.contains("missing"),
+        "missing-record warning absent for run:\n{summary}"
+    );
+    assert!(home.record().expect("readable").is_some(), "new record written after signing");
+
+    // 3. Missing/deleted `signed.json` for a rule: still signs, warns, and shows Before::Unknown (not A NEW RULE).
+    let folder = Folder::new();
+    let mut rule = rules::rule();
+    let fresh_key = home.operator_key().expect("key");
+    let fresh_draft = KeyListDraft {
+        tenant_id: id(9),
+        serial: 5,
+        signed_ms: NOW - DAY,
+        expires_ms: NOW + 299 * DAY,
+        keys: vec![KeyEntry::for_scripts(fresh_key.public_key(), "Fresh")],
+    };
+    rule.key_list = fresh_draft.sign(&root()).expect("list");
+    let (address, _told) = server(vec![http("200 OK", &serde_json::to_string(&rule).expect("json")), DONE.to_owned()]);
+    let home = alices_home(&folder, &address);
+    fs::remove_file(home.folder().join("signed.json")).expect("removed");
+    let mut screen = Scripted::new(typed());
+    let end = carry_out(&mut screen, &AROUND, &home, &Command::Sign);
+    assert_eq!(end, Ok(()), "{}", screen.text());
+    let text = screen.text().replace("\n + ", "");
+    assert!(text.contains("This tool does not know whether the rule is new."), "{text}");
+    assert!(!text.contains("A NEW RULE"), "must not claim rule is new without history:\n{text}");
+    let summary = text.split_once("You sign a rule for").expect("a summary").1;
+    assert!(
+        summary.contains("no record of what this tool signed before") && summary.contains("missing"),
+        "missing-record warning absent for rule:\n{summary}"
+    );
+
+    // 4. Damaged/unreadable `signed.json` warns, shows Before::Unknown, and puts the damaged file aside on signing.
+    fs::write(home.folder().join("signed.json"), "{corrupt").expect("written");
+    let (address, _told) = server(vec![http("200 OK", &serde_json::to_string(&rule).expect("json")), DONE.to_owned()]);
+    home.store_tenants(vec![known(&address)]).expect("tenants");
+    let mut damaged_screen = Scripted::new(typed());
+    let damaged_end = carry_out(&mut damaged_screen, &AROUND, &home, &Command::Sign);
+    assert_eq!(damaged_end, Ok(()), "{}", damaged_screen.text());
+    let damaged_text = damaged_screen.text().replace("\n + ", "");
+    assert!(damaged_text.contains("This tool does not know whether the rule is new."), "{damaged_text}");
+    assert!(damaged_text.contains("What was signed before is not known"), "{damaged_text}");
+    assert_eq!(
+        fs::read_to_string(home.folder().join(format!("signed-unreadable-{NOW}.json"))).expect("aside"),
+        "{corrupt"
+    );
+}
+
+#[test]
+fn si_50_si_110_post_commit_display_error_never_returns_stopped() {
+    use super::trust_pc::{TrustPcAction, TrustPcCommand};
+
+    let assert_not_nothing_signed = |label: &str, end: &Result<(), End>| {
+        assert!(!matches!(end, Err(End::Stopped(_))), "{label}: {end:?}");
+        if let Err(err) = end
+            && let Some(line) = final_line(err)
+        {
+            assert!(!line.contains("Nothing was signed"), "{label} printed misleading line: {line:?}");
+        }
+    };
+
+    // Pre-commit control: small window before signing returns `End::Stopped(Stop::SmallWindow)` and sends nothing.
+    let folder = Folder::new();
+    pin_request(&folder.home(), &request());
+    let mut screen = Scripted::new(vec![Does::Types("k7qf-2mxd")]);
+    screen.shrink_after_question = Some(("console shows:", (40, 10)));
+    let pre = sign_on(screen, &AROUND, vec![ok(&request()), DONE.to_owned()], &folder);
+    assert_eq!(pre.end, Err(End::Stopped(Stop::SmallWindow)));
+    assert!(final_line(pre.end.as_ref().expect_err("stopped")).expect("line").contains("Nothing was signed."));
+    assert!(pre.handed_in.is_none());
+
+    // 1. `sign` (run, server OK): terminal fails on post-submit print.
+    let folder = Folder::new();
+    pin_request(&folder.home(), &request());
+    let mut screen = Scripted::new(typed());
+    screen.fail_print_on = Some(("Signed for ", Stop::Terminal));
+    let outcome = sign_on(screen, &AROUND, vec![ok(&request()), DONE.to_owned()], &folder);
+    assert!(outcome.handed_in.is_some());
+    assert_not_nothing_signed("sign(run ok)", &outcome.end);
+
+    // 2. `sign` (rule, server OK): terminal fails on post-submit print.
+    let folder = Folder::new();
+    let rule = rules::rule();
+    let (address, told) = server(vec![http("200 OK", &serde_json::to_string(&rule).expect("json")), DONE.to_owned()]);
+    let home = alices_home(&folder, &address);
+    let mut screen = Scripted::new(typed());
+    screen.fail_print_on = Some(("Signed for ", Stop::Terminal));
+    let end = carry_out(&mut screen, &AROUND, &home, &Command::Sign);
+    assert_eq!(told.try_iter().count(), 2);
+    assert_not_nothing_signed("sign(rule ok)", &end);
+
+    // 3. `sign` (run, server error after hand-in): terminal fails while printing uncertainty warning.
+    let folder = Folder::new();
+    pin_request(&folder.home(), &request());
+    let mut screen = Scripted::new(typed());
+    screen.fail_print_on = Some(("may have your signatures", Stop::Terminal));
+    let outcome = sign_on(screen, &AROUND, vec![ok(&request()), http("500 Internal Server Error", "")], &folder);
+    assert!(outcome.handed_in.is_some());
+    assert_not_nothing_signed("sign(run err)", &outcome.end);
+    let line = final_line(outcome.end.as_ref().expect_err("after commit")).expect("line");
+    assert!(line.contains("may have your signatures all the same"), "{line:?}");
+
+    // 4. `root::next_list`: terminal fails on post-write print; `trust-line.txt` must still be written!
+    let folder = Folder::new();
+    let stick = root_folder(&folder, None);
+    let mut screen = Scripted::new([
+        Does::Types(""),
+        Does::Types("yes"),
+        Does::TypesOwned(operator_key_line(&alice().public_key())),
+        Does::Types("Alice"),
+        Does::Types(""),
+        Does::Types(""),
+        Does::Hides(PASSPHRASE),
+    ]);
+    screen.fail_print_on = Some(("Signed. Upload this file", Stop::Terminal));
+    let end = carry_out(&mut screen, &AROUND, &folder.home(), &Command::Keys(stick.clone()));
+    assert!(stick.join("key-list.json").exists());
+    assert!(stick.join("trust-line.txt").exists(), "trust-line.txt must be written before post-write screen printing");
+    assert_not_nothing_signed("root(keys)", &end);
+
+    // 5. `change::leave`: terminal fails on post-write print.
+    let folder = Folder::new();
+    let stick = root_folder(&folder, Some(&good_list()));
+    let pc_one = ownrmm_proto::intent::TrustPc {
+        target: pc_target(1, "RECEPTION-1").target,
+        site: "Front desk".to_owned(),
+        root_key_id: root().public_key().key_id(),
+    };
+    pin_targets_at(&stick, &id(9), &[&pc_one.target], Some(&id(9)));
+    let pcs_path = folder.0.join("pcs.json");
+    let pcs_file = ownrmm_proto::intent::TrustPcsFile { format: 1, tenant_id: id(9), made_ms: NOW, pcs: vec![pc_one] };
+    fs::write(&pcs_path, pcs_file.to_text().expect("text")).expect("written");
+    let mut screen = Scripted::new([
+        Does::Types("yes"),
+        Does::TypesOwned(pcs_path.display().to_string()),
+        Does::Types("RECEPTION-1"),
+        Does::Types(""),
+        Does::Types(""),
+        Does::Hides(PASSPHRASE),
+    ]);
+    screen.fail_print_on = Some(("Signed. Upload this file", Stop::Terminal));
+    let end = carry_out(&mut screen, &AROUND, &folder.home(), &Command::Leave(stick.clone()));
+    assert_not_nothing_signed("change(leave)", &end);
+
+    // 6. `release::sign` and `release::sign_files`: window shrinks below 60x15 right after passphrase.
+    let folder = Folder::new();
+    let (keys, prog) = (folder.0.join("keys"), folder.0.join("ownrmm-agent.exe"));
+    fs::create_dir_all(&keys).expect("dir");
+    let rel_key =
+        KeyFile::seal(KeyFileKind::Release, &[1; 32], PASSPHRASE.as_bytes(), [7; 16], [8; 24], QUICK).expect("sealed");
+    fs::write(keys.join("release-key.json"), rel_key.to_text()).expect("key");
+    let mut pe = vec![0_u8; 0x80];
+    pe[..2].copy_from_slice(b"MZ");
+    pe[0x3c] = 0x80;
+    pe.extend_from_slice(b"PE\0\0");
+    pe.extend_from_slice(&[0x64, 0x86]);
+    pe.extend_from_slice(&[3; 100]);
+    fs::write(&prog, &pe).expect("prog");
+    let mut screen = Scripted::new([Does::Types("1.6.0"), Does::Types(""), Does::Types(""), Does::Hides(PASSPHRASE)]);
+    screen.shrink_after_question = Some(("release key's passphrase", (40, 10)));
+    let end = release::sign(&mut screen, &AROUND, &keys, &prog);
+    assert!(folder.0.join("ownrmm-agent.exe.manifest.json").exists());
+    assert_not_nothing_signed("release(sign)", &end);
+
+    let mut screen = Scripted::new([Does::Types("1.6.0"), Does::Hides(PASSPHRASE)]);
+    screen.shrink_after_question = Some(("release key's passphrase", (40, 10)));
+    let end = release::sign_files(&mut screen, &AROUND, &keys, std::slice::from_ref(&prog));
+    assert!(folder.0.join("SHA256SUMS").exists() && folder.0.join("SHA256SUMS.sig").exists());
+    assert_not_nothing_signed("release(sign_files)", &end);
+
+    // 7. `trust_pc` (`add`, `remove`, `import`): post-save display errors must never return `End::Stopped(_)`.
+    let folder = Folder::new();
+    let home = alices_home(&folder, "https://rmm.example.org");
+    let pin1 = pc_target(1, "RECEPTION-1").target.pin_code(&id(9)).canonical();
+    let mut screen = Scripted::new([Does::Types("RECEPTION-1"), Does::TypesOwned(pin1.clone()), Does::Types("")]);
+    screen.shrink_after_question = Some(("Optional local note", (40, 10)));
+    let end = carry_out(
+        &mut screen,
+        &AROUND,
+        &home,
+        &Command::TrustPc(TrustPcCommand { root: None, action: TrustPcAction::Add }),
+    );
+    assert_eq!(home.verified_pcs().expect("readable").entries().len(), 1);
+    assert_not_nothing_signed("trust_pc(add)", &end);
+
+    let mut screen = Scripted::new([Does::Types("1"), Does::Types("yes")]);
+    screen.shrink_after_question = Some(("Remove this verified PC?", (40, 10)));
+    let end = carry_out(
+        &mut screen,
+        &AROUND,
+        &home,
+        &Command::TrustPc(TrustPcCommand { root: None, action: TrustPcAction::Remove }),
+    );
+    assert!(home.verified_pcs().expect("readable").entries().is_empty());
+    assert_not_nothing_signed("trust_pc(remove)", &end);
+
+    let import_path = folder.0.join("import.json");
+    let mut incoming = VerifiedPcs::empty();
+    incoming.push_for_test(VerifiedPc {
+        tenant_id: id(9),
+        pin_code: pin1,
+        hostname: "RECEPTION-1".to_owned(),
+        device_id: None,
+        device_key: None,
+        note: None,
+        verified_ms: NOW,
+    });
+    incoming.save(&folder.0, &import_path, None).expect("saved import");
+    let mut screen = Scripted::new([Does::Types("yes")]);
+    screen.fail_print_on = Some(("Imported ", Stop::Terminal));
+    let end = carry_out(
+        &mut screen,
+        &AROUND,
+        &home,
+        &Command::TrustPc(TrustPcCommand { root: None, action: TrustPcAction::Import(import_path) }),
+    );
+    assert_eq!(home.verified_pcs().expect("readable").entries().len(), 1);
+    assert_not_nothing_signed("trust_pc(import)", &end);
+
+    // 8. `new_key`, `add_tenant`, and `take_back` (terminal failure inside `by_hand`): never say "Nothing was signed."
+    let folder = Folder::new();
+    let home = folder.home();
+    let mut screen = Scripted::new([Does::Hides(PASSPHRASE), Does::Hides(PASSPHRASE)]);
+    screen.fail_print_on = Some(("Made your key:", Stop::Terminal));
+    let end = new_key(&mut screen, &AROUND, &home, QUICK);
+    assert!(home.key_path().exists());
+    assert_not_nothing_signed("new_key", &end);
+
+    let mut screen = Scripted::new([
+        Does::TypesOwned(anchor().to_string()),
+        Does::Types("Clinic A"),
+        Does::Types("https://rmm.example.org"),
+    ]);
+    screen.shrink_after_question = Some(("console's address", (40, 10)));
+    let end = carry_out(&mut screen, &AROUND, &home, &Command::AddTenant(None));
+    assert_eq!(home.tenants().expect("tenants").len(), 1);
+    assert_not_nothing_signed("add_tenant", &end);
+
+    home.remember(&OpenedRequest::Run(Box::new(request())), NOW - 5 * MINUTE).expect("remembered");
+    let mut screen = Scripted::new([Does::Types("yes"), Does::Types("1"), Does::Types("all"), Does::Hides(PASSPHRASE)]);
+    screen.fail_print_on = Some(("NOTHING IS KNOWN", Stop::Terminal));
+    screen.shrink_after_question = Some(("passphrase", (40, 10)));
+    let end = carry_out(&mut screen, &AROUND, &home, &Command::TakeBack(None));
+    assert_not_nothing_signed("take_back(by_hand terminal err)", &end);
 }

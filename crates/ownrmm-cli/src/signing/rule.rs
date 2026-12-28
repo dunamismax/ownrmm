@@ -6,11 +6,11 @@
 use ownrmm_proto::intent::{RequestProblem, RuleSigningRequest, RuleTimes, SIGNER_CLOCK_MS, SignedTrigger, UtcOffset};
 
 use super::home::{KnownTenant, Record, SignedRule};
+use super::screen;
 use super::sign::{self, field, line, odd_values, pcs, script_rows, warn_of_other_pcs};
 use super::text::{Row, one_line};
 use super::time::{WEEKDAYS, date, length, local, moment, offset, span};
 use super::trust_pc::{VerifiedPcs, pc_rows_with_status};
-use super::{End, screen};
 
 /// How many runs of a schedule are shown, beside the last one.
 const RUNS_SHOWN: usize = 5;
@@ -23,7 +23,7 @@ pub enum Before {
     New,
     /// It did, and this one takes its place.
     Replaces(SignedRule),
-    /// The tool's record cannot be read.
+    /// The tool's record is missing or cannot be read.
     Unknown,
 }
 
@@ -64,10 +64,20 @@ pub fn warnings(request: &RuleSigningRequest, list_ends_ms: u64) -> Vec<String> 
     warnings
 }
 
-/// What the record says (`SI-87`, item 2).
+/// What the record says (`SI-87`, item 2; `SI-103`, item 2).
 pub fn remembered(record: &Record, request: &RuleSigningRequest, now_ms: u64) -> (Before, Vec<String>) {
     let found = record.about_rule(request, now_ms);
     let mut warnings = Vec::new();
+    if let Some(rule) = &found.before
+        && rule.effective_ends_ms() > now_ms
+        && rule.taken_back_ms.is_some()
+    {
+        warnings.push(format!(
+            "You took back the earlier signature of this rule (good until {}), which counts only on a PC that has got \
+             the withdrawal.",
+            date(rule.effective_ends_ms()),
+        ));
+    }
     if found.other_trigger {
         warnings.push(
             "When you signed this rule before, something else set it off. Make sure that this is still the rule you mean."
@@ -237,14 +247,19 @@ pub fn document(
                 "what you signed on {}, then called \"{}\". {}",
                 moment(rule.signed_ms),
                 rule.name,
-                if rule.ends_ms > now_ms {
+                if rule.effective_ends_ms() > now_ms {
                     format!(
                         "A PC goes over to this one when it runs it for the first time. Until then the older one is \
-                         good there, until {}.",
-                        date(rule.ends_ms)
+                         good there, until {}.{}",
+                        date(rule.effective_ends_ms()),
+                        if rule.taken_back_ms.is_some() {
+                            " You took it back, which counts only on a PC that has got the withdrawal."
+                        } else {
+                            ""
+                        }
                     )
                 } else {
-                    format!("It ended on {}.", date(rule.ends_ms))
+                    format!("It ended on {}.", date(rule.effective_ends_ms()))
                 }
             ),
         ),
@@ -300,8 +315,11 @@ pub fn summary(request: &RuleSigningRequest, tenant: &KnownTenant, now_ms: u64) 
 }
 
 /// The last words, when the server took the signature.
-pub fn done(screen: &mut dyn screen::Screen, request: &RuleSigningRequest, tenant: &KnownTenant) -> Result<(), End> {
+pub fn done(
+    screen: &mut dyn screen::Screen,
+    request: &RuleSigningRequest,
+    tenant: &KnownTenant,
+) -> Result<(), screen::Stop> {
     let text = format!("Signed for {}. Go back to the console: it switches the rule on.", for_whom(request, tenant));
-    screen.print(&one_line(&text))?;
-    Ok(())
+    screen.print(&one_line(&text))
 }

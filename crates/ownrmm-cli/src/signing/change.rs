@@ -20,7 +20,7 @@ use super::sign::{field, line, odd_values, pcs};
 use super::text::{Row, one_line};
 use super::time::{date, moment};
 use super::trust_pc::{VERIFIED_PCS_FILE, VerifiedPcs, pc_rows_with_status, verify_targets};
-use super::{End, Surroundings, open_key};
+use super::{End, Surroundings, after_commit, open_key};
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// The longest life of a trust change that the tool offers, in days (`SI-94`, item 2).
@@ -415,15 +415,22 @@ fn sign(
         .ok_or("This does not fit in one file. Choose fewer PCs.")?;
     let path = folder.join(format!("{FILE_START}{serial}{FILE_END}"));
     create(&path, &text)?;
-    screen.print(&format!(
-        "Signed. Upload this file in the console, where the file of PCs came from: {}",
-        path.display()
-    ))?;
-    screen.print("Whatever the server answers, it then has these changes and can use them until they end.")?;
-    screen.print(
-        "Keep the file in this folder: the tool remembers by it what was signed. If you do not upload it, delete it.",
-    )?;
-    Ok(())
+    after_commit(
+        screen
+            .print(&format!(
+                "Signed. Upload this file in the console, where the file of PCs came from: {}",
+                path.display()
+            ))
+            .and_then(|()| {
+                screen.print("Whatever the server answers, it then has these changes and can use them until they end.")
+            })
+            .and_then(|()| {
+                screen.print(
+                    "Keep the file in this folder: the tool remembers by it what was signed. If you do not upload it, delete it.",
+                )
+            }),
+        || format!("Signed: {}. The terminal could not show the rest.", path.display()),
+    )
 }
 
 /// Everything that is signed (`SI-93`).

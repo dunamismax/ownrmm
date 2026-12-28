@@ -10,7 +10,7 @@ use std::path::Path;
 use ownrmm_proto::api::{RuleWithdrawalOutcome, WithdrawnSignatures};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::intent::{
-    CodeText, KeyList, Refusal, SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS, SendWithdrawals, SignedStatement,
+    CodeText, KeyList, RULE_LIFE_MS, Refusal, SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS, SendWithdrawals, SignedStatement,
     SignedWithdrawal, SigningCode, StatementsFile, TakenBack, Withdrawal, WithdrawalsFile, Withdrawn, WithdrawnRule,
 };
 use ownrmm_proto::json;
@@ -75,15 +75,34 @@ pub fn take_back(screen: &mut dyn Screen, around: &Surroundings, home: &Home, fi
     }
     // From here on it is signed, whatever happens. So nobody may read that nothing was (`SI-110`, item 4).
     let known = tenants.iter().find(|known| known.anchor().is_some_and(|anchor| *anchor.tenant_id() == good.tenant_id));
-    let count = WithdrawalsFile::parse(&text).map_or(0, |file| file.withdrawals().len());
-    let sent = Sent { known, path: &path, text: &text, count, good: &good };
+    let (count, keep_until_ms) = WithdrawalsFile::parse(&text).map_or((0, good.ends_ms), |file| {
+        let keep_until_ms = file
+            .withdrawals()
+            .iter()
+            .map(|signed| match &signed.withdrawal.withdrawn {
+                TakenBack::Once(once) => once.expires_ms,
+                TakenBack::Rule(rule) => rule.signed_ms.saturating_add(RULE_LIFE_MS),
+            })
+            .max()
+            .unwrap_or(good.ends_ms)
+            .max(good.ends_ms);
+        (file.withdrawals().len(), keep_until_ms)
+    });
+    let sent = Sent { known, path: &path, text: &text, count, good: &good, keep_until_ms };
     match sent.offer(screen) {
         Ok(true) => Ok(()),
         Ok(false) => Err(End::Failed),
         Err(_) => {
             // The terminal may be gone, or the window too small. What can still be said is said.
-            let _ = sent.by_hand(screen);
-            Err(End::Failed)
+            if sent.by_hand(screen).is_err() {
+                Err(End::AfterCommit(format!(
+                    "Signed; nothing is known to be stopped. Upload {} in the console ({PLACE}) and keep it until {}.",
+                    path.display(),
+                    moment(keep_until_ms),
+                )))
+            } else {
+                Err(End::Failed)
+            }
         }
     }
 }
@@ -97,6 +116,8 @@ struct Sent<'a> {
     /// How many withdrawals are in it.
     count: usize,
     good: &'a Good,
+    /// Conservative end of what was emitted (`SI-100`, item 2; `SI-103`, item 3; `SI-110`, item 6).
+    keep_until_ms: u64,
 }
 
 impl Sent<'_> {
@@ -223,7 +244,7 @@ impl Sent<'_> {
     }
 
     fn keep(&self, screen: &mut dyn Screen) -> Result<(), Stop> {
-        let until = moment(self.good.ends_ms);
+        let until = moment(self.keep_until_ms);
         screen.print(&format!("Keep the file until {until}. A server that is restored from a backup needs it again."))
     }
 }

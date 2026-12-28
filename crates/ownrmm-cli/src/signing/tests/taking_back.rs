@@ -766,3 +766,97 @@ fn si_110_a_tenant_that_the_tool_does_not_know_any_more_has_no_address() {
     contains(&screen, &["no address for this tenant"]);
     is_left_to_the_file(&folder, &Sending { screen, end, got: Vec::new() });
 }
+
+#[test]
+fn si_100_si_103_si_110_keep_until_matches_emitted_withdrawal_end_for_rules_and_widened_runs() {
+    use ownrmm_proto::api::{RuleWithdrawalInfo, RuleWithdrawalOutcome};
+    use ownrmm_proto::intent::RULE_LIFE_MS;
+
+    use super::super::time::moment;
+
+    // 1. Rule taken back from an older file statement expiring at day 10 while the local record runs to day 180.
+    // The emitted rule withdrawal has `signed_ms = NOW`, valid until `NOW + RULE_LIFE_MS`.
+    let folder = Folder::new();
+    let home = alices_home(&folder, "https://rmm.example.org");
+    home.remember(&OpenedRequest::Rule(Box::new(super::rules::rule())), NOW - HOUR).expect("remembered");
+    let mut old = rule_statement(60, NOW - 80 * DAY);
+    old.expires_ms = NOW + 10 * DAY;
+    let file = offered(&folder, good_list(), vec![(old.sign(&alice()).expect("signs"), "Nightly cleanup")]);
+    let expected_rule_keep = format!("Keep the file until {}.", moment(NOW + RULE_LIFE_MS));
+
+    // Enter alone (`by_hand` path).
+    let (screen, end) =
+        run(&folder, vec![Does::Types("yes"), Does::Types("1"), Does::Hides(PASSPHRASE)], Some(file.clone()));
+    assert_eq!(end, Ok(()), "{}", screen.text());
+    contains(&screen, &[&expected_rule_keep]);
+    assert!(!whole(&screen).contains(&format!("Keep the file until {}.", moment(NOW + 10 * DAY))));
+
+    // Successful send (`answered` path).
+    CLOCK.set(NOW + MINUTE);
+    let expected_rule_keep_sent = format!("Keep the file until {}.", moment(NOW + MINUTE + RULE_LIFE_MS));
+    let rule_answer = WithdrawnSignatures {
+        stored: 1,
+        over: 0,
+        no_such_pc: 0,
+        cancelled_jobs: 0,
+        rules: vec![RuleWithdrawalInfo {
+            rule_id: id(60),
+            name: Some("Nightly cleanup".to_owned()),
+            outcome: RuleWithdrawalOutcome::Stopped,
+        }],
+    };
+    let (address, _told) = server(vec![http("200 OK", &serde_json::to_string(&rule_answer).expect("json"))]);
+    home.store_tenants(vec![known(&address)]).expect("stored");
+    let mut screen =
+        Scripted::new([Does::Types("yes"), Does::Types("1"), Does::Hides(PASSPHRASE), Does::Types("k7qf-2mxd")]);
+    let end = carry_out(&mut screen, &around(), &home, &Command::TakeBack(Some(file)));
+    assert_eq!(end, Ok(()), "{}", screen.text());
+    contains(&screen, &[&expected_rule_keep_sent]);
+    CLOCK.set(NOW);
+
+    // 2. Run widened by `home::widen`: entry 1 expires at day 1 originally, widened to day 20 by entry 2.
+    let folder = Folder::new();
+    alices_home(&folder, "https://rmm.example.org");
+    let (short, long) = (statement(0, NOW - HOUR, NOW + DAY), statement(0, NOW - 2 * HOUR, NOW + 20 * DAY));
+    let file = offered(
+        &folder,
+        good_list(),
+        vec![(short.sign(&alice()).expect("signs"), "a"), (long.sign(&alice()).expect("signs"), "a")],
+    );
+    let (screen, end) = run(&folder, vec![Does::Types("yes"), Does::Types("1"), Does::Hides(PASSPHRASE)], Some(file));
+    assert_eq!(end, Ok(()), "{}", screen.text());
+    contains(&screen, &[&format!("Keep the file until {}.", moment(NOW + 20 * DAY))]);
+    assert!(!whole(&screen).contains(&format!("Keep the file until {}.", moment(NOW + DAY))));
+}
+
+#[test]
+fn si_103_2_resigning_same_rule_after_withdrawal_warns_of_withdrawal() {
+    let folder = Folder::new();
+    let home = alices_home(&folder, "https://rmm.example.org");
+    let rule = super::rules::rule();
+    home.remember(&OpenedRequest::Rule(Box::new(rule.clone())), NOW - HOUR).expect("remembered");
+    let what = home.record().expect("read").expect("record").still_good(NOW)[0].what.clone();
+    home.note_taken_back(&id(9), &what, NOW).expect("noted");
+
+    // Unit check of `rule::remembered`.
+    let record = home.record().expect("read").expect("record");
+    let (_before, warnings) = super::super::rule::remembered(&record, &rule, NOW);
+    let joined = warnings.join(" ");
+    assert!(
+        joined.contains("took back") && joined.contains("counts only on a PC that has got the withdrawal"),
+        "missing SI-103.2 warning for same rule_id: {joined:?}"
+    );
+
+    // Full `Command::Sign` check: both document and pre-passphrase summary include the withdrawal notice.
+    let (address, _told) = server(vec![http("200 OK", &serde_json::to_string(&rule).expect("json")), DONE.to_owned()]);
+    home.store_tenants(vec![known(&address)]).expect("stored");
+    let mut screen = Scripted::new(typed());
+    let end = carry_out(&mut screen, &AROUND, &home, &Command::Sign);
+    assert_eq!(end, Ok(()), "{}", screen.text());
+    let text = whole(&screen);
+    let summary = text.split_once("You sign a rule for").expect("a summary").1;
+    assert!(
+        summary.contains("took back") && summary.contains("counts only on a PC that has got the withdrawal"),
+        "missing SI-103.2 summary warning:\n{summary}"
+    );
+}

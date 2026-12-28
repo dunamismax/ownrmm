@@ -119,6 +119,13 @@ pub struct SignedRule {
     pub taken_back_ms: Option<u64>,
 }
 
+impl SignedRule {
+    /// The latest end among what was signed for this rule, including any longer earlier signature.
+    pub fn effective_ends_ms(&self) -> u64 {
+        self.ends_ms.max(self.earlier_ends_ms.unwrap_or(0))
+    }
+}
+
 /// Something that was signed and can be taken back (`SI-101`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Good {
@@ -190,6 +197,9 @@ pub fn widen(goods: &mut [Good]) {
             }
         }
         if let What::Run(into) = &mut good.what {
+            if let Some(max_ends_ms) = pcs.iter().map(|pc| pc.statement.expires_ms).max() {
+                good.ends_ms = good.ends_ms.max(max_ends_ms);
+            }
             *into = std::mem::take(pcs);
         }
     }
@@ -263,7 +273,7 @@ impl Record {
         let before = here().find(|rule| rule.rule_id == request.rule_id).cloned();
         let beside = here().filter(|rule| {
             rule.rule_id != request.rule_id
-                && rule.ends_ms > now_ms
+                && rule.effective_ends_ms() > now_ms
                 && (rule.script == script || same_name(&rule.name, &request.rule_name))
         });
         let pcs = request.pcs.iter().flatten().map(|pc| &pc.target);
@@ -544,6 +554,17 @@ impl Home {
     fn store_record(&self, record: &Record) -> Result<(), Problem> {
         let text = serde_json::to_string(record).map_err(|_| "The record cannot be written.")?;
         replace(&self.record_path(), &text)
+    }
+
+    /// Writes an empty signing record when none exists yet, so a fresh profile is distinct from a missing record
+    /// (`SI-49`, item 5). Never writes over an existing file.
+    pub fn init_record(&self) -> Result<(), Problem> {
+        let path = self.record_path();
+        if fs::symlink_metadata(&path).is_ok() {
+            return Ok(());
+        }
+        self.make()?;
+        self.store_record(&Record::default())
     }
 
     #[cfg(test)]

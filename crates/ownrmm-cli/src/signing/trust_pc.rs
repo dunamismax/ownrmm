@@ -20,7 +20,7 @@ use super::root::root_file;
 use super::screen::{Screen, agrees, ask, show};
 use super::text::{Row, one_line};
 use super::time::date;
-use super::{End, Surroundings};
+use super::{End, Surroundings, after_commit};
 
 /// File name of the local pin store (`SI-112`).
 pub const VERIFIED_PCS_FILE: &str = "verified-pcs.json";
@@ -1021,8 +1021,9 @@ fn add_pc(
         verified_ms: (around.now_ms)(),
     });
     store.save(store_folder, store_path, required_tenant)?;
-    show(screen, &[Row::after("Pinned ", format!("{hostname} ({canonical})."))])?;
-    Ok(())
+    after_commit(show(screen, &[Row::after("Pinned ", format!("{hostname} ({canonical})."))]), || {
+        format!("Pinned {} ({canonical}). The terminal could not show the rest.", one_line(&hostname))
+    })
 }
 
 fn list_pcs(
@@ -1103,8 +1104,16 @@ fn remove_pc(
     }
     let removed = store.pcs.remove(idx);
     store.save(store_folder, store_path, required_tenant)?;
-    show(screen, &[Row::after("Removed ", format!("{} ({}).", removed.hostname, removed.pin_code))])?;
-    Ok(())
+    after_commit(
+        show(screen, &[Row::after("Removed ", format!("{} ({}).", removed.hostname, removed.pin_code))]),
+        || {
+            format!(
+                "Removed {} ({}). The terminal could not show the rest.",
+                one_line(&removed.hostname),
+                removed.pin_code
+            )
+        },
+    )
 }
 
 fn import_pcs(
@@ -1254,6 +1263,6 @@ fn import_pcs(
         return Err(End::Nothing);
     }
     merged.save(store_folder, store_path, required_tenant)?;
-    screen.print(&format!("Imported {} new and {} enriched verified PCs.", added.len(), enriched.len()))?;
-    Ok(())
+    let done = format!("Imported {} new and {} enriched verified PCs.", added.len(), enriched.len());
+    after_commit(screen.print(&done), || format!("{done} The terminal could not show the rest."))
 }

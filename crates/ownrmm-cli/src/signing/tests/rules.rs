@@ -469,7 +469,7 @@ fn si_87_whoever_leaves_before_the_end_signs_no_rule() {
     (screen.size, screen.turns_by_itself) = ((80, 15), false);
     assert_eq!(carry_out(&mut screen, &AROUND, &home, &Command::Sign), Err(End::Stopped(Stop::Left)));
     assert_eq!(told.try_iter().count(), 1, "nothing was handed in");
-    assert_eq!(folder.home().record(), Ok(None), "and nothing is remembered");
+    assert_eq!(folder.home().record(), Ok(Some(Record::default())), "and nothing is remembered");
 }
 
 #[test]
