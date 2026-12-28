@@ -19,7 +19,8 @@ use std::time::Duration;
 use ownrmm_agent_core::clock::{OsRandom, RandomSource};
 use ownrmm_agent_core::os::{Storage, StorageError};
 use ownrmm_agent_core::update::recovery::{
-    AgentService, Doing, End, File, Hashed, Notice, Place, Registration, run as run_recovery,
+    AgentService, Doing, EarlyPlace, End, File, Hashed, MANY_STARTS, Notice, Place, Registration, ServiceRun,
+    run_service_start,
 };
 use ownrmm_agent_core::update::transaction::{CANDIDATE_FILE, OWN_FILE, Order, Process, SECOND_FILE};
 use ownrmm_proto::encoding::{Id, Sha256Hex};
@@ -90,6 +91,53 @@ const START_WINDOW_MS: u64 = 10 * 60_000;
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 /// The number of the event of a quarantine (`UP-23`).
 const EVENT_QUARANTINED: u32 = 140;
+/// The number of the event when the volatile life key cannot be read or written (`UP-11`, `UP-16`).
+const EVENT_LIFE_KEY_ERROR: u32 = 141;
+
+fn life_key_for(service: &str) -> String {
+    format!("{LIFE_KEY}{service}")
+}
+
+fn parse_life(text: &str, now_ms: u64) -> (Option<u64>, Vec<u64>) {
+    let (alive, starts) = text.split_once(';').unwrap_or_default();
+    // What is later than now is from before a restart, or not ours.
+    let time = |text: &str| text.parse::<u64>().ok().filter(|time| *time <= now_ms);
+    (time(alive), starts.split(' ').filter_map(time).collect())
+}
+
+fn format_life(alive: Option<u64>, starts: &[u64]) -> String {
+    let alive = alive.map(|time| time.to_string()).unwrap_or_default();
+    let starts: Vec<String> = starts.iter().map(u64::to_string).collect();
+    format!("{alive};{}", starts.join(" "))
+}
+
+fn record_start_in_window(starts: &mut Vec<u64>, now_ms: u64) -> u32 {
+    starts.retain(|start| now_ms.saturating_sub(*start) < START_WINDOW_MS);
+    starts.push(now_ms);
+    // More than the service ever asks for are not kept.
+    let older = starts.len().saturating_sub(16);
+    starts.drain(..older);
+    u32::try_from(starts.len()).unwrap_or(u32::MAX)
+}
+
+fn read_life(key: &str, now_ms: u64) -> Result<(Option<u64>, Vec<u64>), String> {
+    match read_hklm_string(key, KEY_VALUE) {
+        Ok(Some(text)) => Ok(parse_life(&text, now_ms)),
+        Ok(None) => Ok((None, Vec::new())),
+        Err(error) => Err(format!("read_hklm_string failed: {error:?}")),
+    }
+}
+
+fn write_life(key: &str, alive: Option<u64>, starts: &[u64]) -> Result<(), StorageError> {
+    state_value::say_in(key, &format_life(alive, starts))
+}
+
+fn count_start_in_key(key: &str, now_ms: u64) -> Result<u32, String> {
+    let (alive, mut starts) = read_life(key, now_ms)?;
+    let count = record_start_in_window(&mut starts, now_ms);
+    write_life(key, alive, &starts).map_err(|error| format!("write_life failed: {error}"))?;
+    Ok(count)
+}
 
 /// The PC, from the update folder.
 #[derive(Debug)]
@@ -458,23 +506,16 @@ impl WindowsPlace {
     }
 
     fn life_key(&self) -> String {
-        format!("{LIFE_KEY}{}", self.service)
+        life_key_for(&self.service)
     }
 
     /// The last sign of life and the starts, as `alive;start start ...`.
-    fn life(&self) -> (Option<u64>, Vec<u64>) {
-        let now_ms = self.awake_ms();
-        let text = read_hklm_string(&self.life_key(), KEY_VALUE).ok().flatten().unwrap_or_default();
-        let (alive, starts) = text.split_once(';').unwrap_or_default();
-        // What is later than now is from before a restart, or not ours.
-        let time = |text: &str| text.parse::<u64>().ok().filter(|time| *time <= now_ms);
-        (time(alive), starts.split(' ').filter_map(time).collect())
+    fn life(&self) -> Result<(Option<u64>, Vec<u64>), String> {
+        read_life(&self.life_key(), self.awake_ms())
     }
 
-    fn write_life(&self, alive: Option<u64>, starts: &[u64]) {
-        let alive = alive.map(|time| time.to_string()).unwrap_or_default();
-        let starts: Vec<String> = starts.iter().map(u64::to_string).collect();
-        let _ = state_value::say_in(&self.life_key(), &format!("{alive};{}", starts.join(" ")));
+    fn write_life(&self, alive: Option<u64>, starts: &[u64]) -> Result<(), StorageError> {
+        write_life(&self.life_key(), alive, starts)
     }
 
     fn command(&self, order: &Order) -> RecoveryCommand {
@@ -712,24 +753,43 @@ impl Place for WindowsPlace {
     }
 
     fn give_sign_of_life(&mut self) {
-        let (_, starts) = self.life();
-        self.write_life(Some(self.awake_ms()), &starts);
+        let now_ms = self.awake_ms();
+        match self.life() {
+            Ok((_, starts)) => {
+                if let Err(error) = self.write_life(Some(now_ms), &starts) {
+                    log_event(
+                        EVENTLOG_ERROR_TYPE,
+                        EVENT_LIFE_KEY_ERROR,
+                        &format!("OwnRMMRecovery could not write its sign of life to HKLM: {error}"),
+                    );
+                }
+            }
+            Err(error) => log_event(
+                EVENTLOG_ERROR_TYPE,
+                EVENT_LIFE_KEY_ERROR,
+                &format!("OwnRMMRecovery could not read its sign of life key from HKLM: {error}"),
+            ),
+        }
     }
 
     fn last_sign_of_life(&self) -> Option<u64> {
-        self.life().0
+        self.life().ok().and_then(|(alive, _)| alive)
     }
 
     fn count_start(&mut self) -> u32 {
-        let now_ms = self.awake_ms();
-        let (alive, mut starts) = self.life();
-        starts.retain(|start| now_ms - start < START_WINDOW_MS);
-        starts.push(now_ms);
-        // More than the service ever asks for are not kept.
-        let older = starts.len().saturating_sub(16);
-        starts.drain(..older);
-        self.write_life(alive, &starts);
-        starts.len() as u32
+        match count_start_in_key(&self.life_key(), self.awake_ms()) {
+            Ok(count) => count,
+            Err(error) => {
+                log_event(
+                    EVENTLOG_ERROR_TYPE,
+                    EVENT_LIFE_KEY_ERROR,
+                    &format!(
+                        "OwnRMMRecovery could not persist its start count in HKLM ({error}); resting to avoid a restart loop."
+                    ),
+                );
+                MANY_STARTS
+            }
+        }
     }
 
     fn make_boot_mark(&mut self, id: &Id) -> bool {
@@ -936,22 +996,78 @@ fn fail() -> ! {
     std::process::exit(1)
 }
 
-fn recover(command: &RecoveryCommand, signal: Arc<ServiceSignal>) -> Result<End, String> {
-    let own = std::env::current_exe().map_err(|error| error.to_string())?;
-    verify_path_custody(&own, AclPolicy::ProtectedState, true).map_err(|error| error.to_string())?;
-    let folder = own.parent().ok_or("this program lies in no folder")?;
-    let program = program_beside(folder).ok_or("this is not an update folder")?;
-    let place = WindowsPlace::open(&program, folder, &command.service, &command.state_dir, Some(signal));
-    let mut place = place.inspect_err(|_| {
-        // This service can do nothing now, and Windows starts it again. The PC is not left without an agent meanwhile.
-        let hash = hash_in_time(&program);
-        if [command.order.predecessor, command.order.candidate].iter().any(|good| hash == Hashed::Is(*good))
-            && let Ok(service) = open_service(&command.service, SERVICE_START | SERVICE_QUERY_STATUS)
+struct WindowsEarlyPlace<'a> {
+    service: &'a str,
+    order: &'a Order,
+    program: Option<PathBuf>,
+    signal: Arc<ServiceSignal>,
+}
+
+impl EarlyPlace for WindowsEarlyPlace<'_> {
+    fn awake_ms(&self) -> u64 {
+        awake_ms().unwrap_or_default()
+    }
+
+    fn pause(&mut self, ms: u64) {
+        self.signal.wait_ms(ms);
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.signal.is_shutdown_requested()
+    }
+
+    fn count_start(&mut self) -> Option<u32> {
+        let key = life_key_for(self.service);
+        match count_start_in_key(&key, self.awake_ms()) {
+            Ok(starts) => Some(starts),
+            Err(error) => {
+                log_event(
+                    EVENTLOG_ERROR_TYPE,
+                    EVENT_LIFE_KEY_ERROR,
+                    &format!(
+                        "OwnRMMRecovery could not persist its start count in HKLM ({error}); resting to avoid a restart loop."
+                    ),
+                );
+                None
+            }
+        }
+    }
+
+    fn start_matching_agent(&mut self) {
+        let Some(program) = self.program.as_deref() else { return };
+        let hash = hash_in_time(program);
+        if [self.order.predecessor, self.order.candidate].iter().any(|good| hash == Hashed::Is(*good))
+            && let Ok(service) = open_service(self.service, SERVICE_START | SERVICE_QUERY_STATUS)
         {
             let _ = service.start();
         }
-    })?;
-    Ok(run_recovery(&mut place, &command.order))
+    }
+}
+
+fn resolve_update_paths() -> Result<(PathBuf, PathBuf), String> {
+    let own = std::env::current_exe().map_err(|error| error.to_string())?;
+    verify_path_custody(&own, AclPolicy::ProtectedState, true).map_err(|error| error.to_string())?;
+    let folder = own.parent().ok_or("this program lies in no folder")?.to_path_buf();
+    let program = program_beside(&folder).ok_or("this is not an update folder")?;
+    Ok((program, folder))
+}
+
+fn recover(command: &RecoveryCommand, signal: Arc<ServiceSignal>) -> Result<End, String> {
+    let fallback_program = std::env::current_exe().ok().and_then(|own| own.parent().and_then(program_beside));
+    let mut early = WindowsEarlyPlace {
+        service: &command.service,
+        order: &command.order,
+        program: fallback_program,
+        signal: Arc::clone(&signal),
+    };
+    match run_service_start(&mut early, &command.order, || {
+        let (program, folder) = resolve_update_paths()?;
+        WindowsPlace::open(&program, &folder, &command.service, &command.state_dir, Some(Arc::clone(&signal)))
+    }) {
+        ServiceRun::Ran(end) => Ok(end),
+        ServiceRun::OpenFailed { shut_down: true, .. } => Ok(End::ShutDown),
+        ServiceRun::OpenFailed { error, shut_down: false, .. } => Err(error),
+    }
 }
 
 #[cfg(test)]
@@ -1137,7 +1253,7 @@ mod tests {
         assert!(pc.place.awake_ms().saturating_sub(life_ms) < 60_000);
         assert_eq!(pc.place.count_start(), 3, "neither forgets the other");
         assert_eq!(pc.place.last_sign_of_life(), Some(life_ms));
-        pc.place.write_life(Some(u64::MAX), &[u64::MAX]);
+        pc.place.write_life(Some(u64::MAX), &[u64::MAX]).expect("written");
         assert_eq!((pc.place.last_sign_of_life(), pc.place.count_start()), (None, 1), "later than now is none");
         // Only a volatile key can hold a volatile one, and a key that lasts cannot be made below it.
         for key in [format!("{BOOT_MARK_KEY}{}", order.transaction.as_str()), pc.place.life_key()] {
@@ -1219,5 +1335,80 @@ mod tests {
         assert_eq!(pc.place.hash(File::Second), Hashed::Nothing);
         assert_eq!(pc.place.copy(File::Second, File::Own), Err(StorageError::NotFound));
         assert_eq!(pc.place.hash(File::Own), Hashed::Is(Sha256Hex::of(b"old")), "a copy of nothing replaces nothing");
+    }
+
+    #[test]
+    fn f590_up_11_up_16_life_key_parse_format_and_window_counting() {
+        let now_ms = 20 * 60_000;
+        let text = format_life(Some(now_ms - 5_000), &[now_ms - START_WINDOW_MS, now_ms - 1_000, now_ms + 1]);
+        let (alive, mut starts) = parse_life(&text, now_ms);
+        assert_eq!(alive, Some(now_ms - 5_000));
+        // Future timestamp is ignored as stale/from another boot.
+        assert_eq!(starts, vec![now_ms - START_WINDOW_MS, now_ms - 1_000]);
+        // Exact START_WINDOW_MS boundary is pruned; current start is added -> 2 starts in window.
+        assert_eq!(record_start_in_window(&mut starts, now_ms), 2);
+        assert_eq!(starts, vec![now_ms - 1_000, now_ms]);
+        // Reaching MANY_STARTS (5) within 10 minutes.
+        assert_eq!(record_start_in_window(&mut starts, now_ms + 1_000), 3);
+        assert_eq!(record_start_in_window(&mut starts, now_ms + 2_000), 4);
+        assert_eq!(record_start_in_window(&mut starts, now_ms + 3_000), MANY_STARTS);
+        // Bounded to 16 entries.
+        for i in 4..25 {
+            let _ = record_start_in_window(&mut starts, now_ms + i * 1_000);
+        }
+        assert_eq!(starts.len(), 16);
+    }
+
+    #[test]
+    fn f590_up_11_up_16_early_place_counts_before_open_and_wakes_on_shutdown() {
+        struct LifeKeyGuard(String);
+        impl Drop for LifeKeyGuard {
+            fn drop(&mut self) {
+                state_value::delete_key(&self.0);
+            }
+        }
+
+        let _guard = handle_activity_shared();
+        let service = format!("OwnRMM-f590-{}", std::process::id());
+        let key = life_key_for(&service);
+        state_value::delete_key(&key);
+        let _cleanup = LifeKeyGuard(key.clone());
+
+        let order = Order {
+            transaction: Id::from_bytes([0x59; 16]),
+            version: Version::new(1, 6, 0),
+            predecessor: Sha256Hex::of(b"old"),
+            candidate: Sha256Hex::of(b"new"),
+        };
+
+        // Starts 1–4 with early open failure count in HKLM and return promptly without resting.
+        for expected in 1..MANY_STARTS {
+            let signal = Arc::new(ServiceSignal::new().expect("signal"));
+            let mut early = WindowsEarlyPlace { service: &service, order: &order, program: None, signal };
+            let res = run_service_start(&mut early, &order, || Err::<WindowsPlace, _>("open failed"));
+            assert_eq!(res, ServiceRun::OpenFailed { error: "open failed", rested: false, shut_down: false });
+            let (alive, starts) = read_life(&key, awake_ms().expect("awake")).expect("readable");
+            assert_eq!(alive, None, "early failure gives no sign of life");
+            assert_eq!(starts.len(), expected as usize);
+        }
+
+        // Start 5 enters the 11-minute rest, gives no sign of life, and wakes promptly on OS shutdown.
+        let signal = Arc::new(ServiceSignal::new().expect("signal"));
+        let signal_bg = Arc::clone(&signal);
+        let waker = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(60));
+            signal_bg.request_os_shutdown();
+        });
+        let started = std::time::Instant::now();
+        let mut early = WindowsEarlyPlace { service: &service, order: &order, program: None, signal };
+        let res = run_service_start(&mut early, &order, || Err::<WindowsPlace, _>("open failed"));
+        let elapsed = started.elapsed();
+        waker.join().expect("waker");
+
+        assert_eq!(res, ServiceRun::OpenFailed { error: "open failed", rested: true, shut_down: true });
+        assert!(elapsed < Duration::from_secs(5), "early rest must wake promptly on OS shutdown, took {elapsed:?}");
+        let (alive, starts) = read_life(&key, awake_ms().expect("awake")).expect("readable");
+        assert_eq!(alive, None, "early rest must never write a sign of life");
+        assert_eq!(starts.len(), MANY_STARTS as usize);
     }
 }

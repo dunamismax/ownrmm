@@ -2873,3 +2873,172 @@ fn f183_up_23_up_25_look_hashes_each_backup_copy_once_and_keeps_transient_unread
     );
     pc.assert_sound("rollback completed after transient Unreadable on File::Second");
 }
+
+#[test]
+fn f590_up_11_up_16_early_open_failures_count_rest_and_never_double_count() {
+    use crate::update::recovery::{EarlyPlace, REST_MS, ServiceRun, run_service_start};
+
+    struct SimEarly {
+        world: Shared,
+        order: Order,
+        count_fails: bool,
+        start_agent_calls: usize,
+    }
+
+    impl SimEarly {
+        fn new(pc: &Pc, order: &Order, count_fails: bool) -> Self {
+            Self { world: Arc::clone(&pc.world), order: order.clone(), count_fails, start_agent_calls: 0 }
+        }
+    }
+
+    impl EarlyPlace for SimEarly {
+        fn awake_ms(&self) -> u64 {
+            self.world.lock().expect("the world").now_ms
+        }
+
+        fn pause(&mut self, ms: u64) {
+            assert!(ms > 0, "a wait without time would never end");
+            self.world.lock().expect("the world").now_ms += ms;
+        }
+
+        fn is_shutting_down(&self) -> bool {
+            let world = self.world.lock().expect("the world");
+            world.shuts_down_at_ms.is_some_and(|at| world.now_ms >= at)
+        }
+
+        fn count_start(&mut self) -> Option<u32> {
+            if self.count_fails {
+                return None;
+            }
+            let mut world = self.world.lock().expect("the world");
+            let now_ms = world.now_ms;
+            world.starts.retain(|start| now_ms.saturating_sub(*start) < 10 * MINUTE);
+            world.starts.push(now_ms);
+            Some(u32::try_from(world.starts.len()).expect("few"))
+        }
+
+        fn start_matching_agent(&mut self) {
+            self.start_agent_calls += 1;
+            let mut world = self.world.lock().expect("the world");
+            let installed =
+                (world.now_ms >= world.unreadable_until_ms).then_some(world.installed).flatten().map(hash_of);
+            if installed == Some(self.order.predecessor) || installed == Some(self.order.candidate) {
+                let _ = world.start();
+            }
+        }
+    }
+
+    let reopen = |pc: &Pc| Pc {
+        world: Arc::clone(&pc.world),
+        state: pc.state.clone(),
+        updates: pc.updates.clone(),
+        rng: SimulatedRandom::new(99),
+    };
+
+    // (a) & (b): Starts 1–4 with early open failure exit promptly without resting;
+    // start 5 rests for full REST_MS (11 min) with NO sign of life, and starts the matching agent.
+    let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+    pc.hand_over().expect("handed over");
+    let order = pc
+        .change(|world| {
+            world.running = None;
+            world.registered.clone()
+        })
+        .expect("registered");
+    let initial_life = pc.change(|world| world.life_ms);
+
+    for attempt in 1..=4 {
+        let before = pc.change(|world| world.now_ms);
+        let mut early = SimEarly::new(&pc, &order, false);
+        let res = run_service_start(&mut early, &order, || Err::<Pc, _>("open failed"));
+        assert_eq!(res, ServiceRun::OpenFailed { error: "open failed", rested: false, shut_down: false });
+        assert_eq!(early.start_agent_calls, 1, "attempt {attempt} tries to start matching agent");
+        let after = pc.change(|world| world.now_ms);
+        assert_eq!(after - before, 0, "attempt {attempt} (1..=4) must exit promptly without resting");
+        assert_eq!(pc.change(|world| world.starts.len()), attempt);
+        assert!(pc.change(|world| world.running.is_some()), "matching agent started");
+        pc.change(|world| world.running = None);
+    }
+
+    let before_5th = pc.change(|world| world.now_ms);
+    {
+        let mut early = SimEarly::new(&pc, &order, false);
+        let res = run_service_start(&mut early, &order, || Err::<Pc, _>("open failed"));
+        assert_eq!(res, ServiceRun::OpenFailed { error: "open failed", rested: true, shut_down: false });
+        assert_eq!(early.start_agent_calls, 1);
+    }
+    let elapsed_5th = pc.change(|world| world.now_ms) - before_5th;
+    assert_eq!(elapsed_5th, REST_MS, "5th consecutive early-open failure must rest for full 11 min");
+    assert_eq!(pc.change(|world| world.life_ms), initial_life, "must give NO sign of life during early rest");
+    assert!(pc.change(|world| world.running.is_some()), "matching agent running during 11-min rest");
+
+    // (a2) Shutdown signal during the 5th-start rest interrupts promptly without giving a sign of life.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    let order = pc
+        .change(|world| {
+            world.starts = vec![world.now_ms; 4];
+            world.running = None;
+            world.shuts_down_at_ms = Some(world.now_ms + 30 * SECOND);
+            world.registered.clone()
+        })
+        .expect("registered");
+    let initial_life = pc.change(|world| world.life_ms);
+    let before = pc.change(|world| world.now_ms);
+    {
+        let mut early = SimEarly::new(&pc, &order, false);
+        let res = run_service_start(&mut early, &order, || Err::<Pc, _>("open failed"));
+        assert_eq!(res, ServiceRun::OpenFailed { error: "open failed", rested: true, shut_down: true });
+    }
+    let elapsed = pc.change(|world| world.now_ms) - before;
+    assert_eq!(elapsed, 30 * SECOND, "shutdown must interrupt early rest promptly");
+    assert_eq!(pc.change(|world| world.life_ms), initial_life, "no sign of life when interrupted by shutdown");
+
+    // (a3) Start-counter write failure fails safe to resting rather than spinning in a tight loop.
+    let mut pc = Pc::new(Candidate::NeverConnects);
+    pc.hand_over().expect("handed over");
+    let order = pc.change(|world| world.registered.clone()).expect("registered");
+    let before = pc.change(|world| world.now_ms);
+    {
+        let mut early = SimEarly::new(&pc, &order, true);
+        let res = run_service_start(&mut early, &order, || Err::<Pc, _>("open failed"));
+        assert_eq!(res, ServiceRun::OpenFailed { error: "open failed", rested: true, shut_down: false });
+    }
+    assert_eq!(pc.change(|world| world.now_ms) - before, REST_MS, "counter write failure fails safe to resting");
+
+    // (c) A normal start through `run_service_start` is counted strictly ONCE (never double-counted).
+    let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+    pc.hand_over().expect("handed over");
+    let order = pc.change(|world| world.registered.clone()).expect("registered");
+    let opened = reopen(&pc);
+    {
+        let mut early = SimEarly::new(&pc, &order, false);
+        let res = run_service_start(&mut early, &order, move || Ok::<Pc, &'static str>(opened));
+        assert_eq!(res, ServiceRun::Ran(End::Over));
+    }
+    assert_eq!(pc.change(|world| world.starts.len()), 1, "normal start must be counted strictly once");
+    assert_eq!(outcome(&pc), said("Installed", ""));
+    assert!(clean_up(&mut pc, hash_of(Code::New)));
+    pc.assert_sound("normal start via run_service_start");
+
+    // (d) Recovery resumes normally once `open` succeeds after earlier failures (3 failures then success).
+    let mut pc = Pc::new(Candidate::Healthy(5 * SECOND));
+    pc.hand_over().expect("handed over");
+    let order = pc.change(|world| world.registered.clone()).expect("registered");
+    for _ in 0..3 {
+        let mut early = SimEarly::new(&pc, &order, false);
+        let res = run_service_start(&mut early, &order, || Err::<Pc, _>("transient open failure"));
+        assert_eq!(res, ServiceRun::OpenFailed { error: "transient open failure", rested: false, shut_down: false });
+    }
+    assert_eq!(pc.change(|world| world.starts.len()), 3);
+    let opened = reopen(&pc);
+    {
+        let mut early = SimEarly::new(&pc, &order, false);
+        let res = run_service_start(&mut early, &order, move || Ok::<Pc, &'static str>(opened));
+        assert_eq!(res, ServiceRun::Ran(End::Over));
+    }
+    assert_eq!(pc.change(|world| world.starts.len()), 4, "3 failures + 1 normal open = 4 starts (no double count)");
+    assert_eq!(outcome(&pc), said("Installed", ""));
+    assert!(clean_up(&mut pc, hash_of(Code::New)));
+    pc.assert_sound("recovery resumed after 3 early open failures");
+}

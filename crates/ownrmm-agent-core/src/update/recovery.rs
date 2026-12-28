@@ -44,9 +44,9 @@ const LOOK_MS: u64 = 250;
 /// How long an installation that has just begun may take until it shows whether it is one of ours (`UP-25`).
 const GRACE_MS: u64 = 30_000;
 /// From this start in 10 minutes on, the service leaves the work to the agent (`UP-11`).
-const MANY_STARTS: u32 = 5;
+pub const MANY_STARTS: u32 = 5;
 /// For this long: more than the 10 minutes after which the agent takes over.
-const REST_MS: u64 = 11 * 60_000;
+pub const REST_MS: u64 = 11 * 60_000;
 
 /// One of the programs of an update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,11 +257,99 @@ enum Moved {
     GivesWay,
 }
 
+/// What the recovery service can ask of the operating system before [`Place`] is open (`UP-11`, `UP-16`).
+pub trait EarlyPlace {
+    /// Time that nobody can set and that stands still while the PC sleeps.
+    fn awake_ms(&self) -> u64;
+    /// Waits for this long, waking early if the system is shutting down.
+    fn pause(&mut self, ms: u64);
+    /// Windows is shutting down.
+    fn is_shutting_down(&self) -> bool;
+    /// Counts this start of the recovery service in volatile memory (`UP-11`, `UP-16`).
+    ///
+    /// Returns the number of starts in the last 10 minutes, or `None` if the start counter could not be
+    /// persisted (which fails safe to resting rather than spinning in a tight restart loop).
+    fn count_start(&mut self) -> Option<u32>;
+    /// Starts the agent's service if the program in place matches either the predecessor or the candidate.
+    fn start_matching_agent(&mut self);
+}
+
+/// Outcome of a recovery service start when opening [`Place`] can fail (`UP-11`, `UP-16`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceRun<E> {
+    /// [`Place`] opened and recovery ran to [`End`].
+    Ran(End),
+    /// Opening [`Place`] failed; if `rested` is `true`, the service rested for [`REST_MS`] (or until shutdown)
+    /// without giving a sign of life so the agent can take over (`UP-11`, `UP-24`).
+    OpenFailed {
+        /// The error returned by `open`.
+        error: E,
+        /// Whether this start entered the [`REST_MS`] crash-loop rest before exiting.
+        rested: bool,
+        /// Whether OS shutdown was requested.
+        shut_down: bool,
+    },
+}
+
 /// Runs an update to its end, from wherever it is.
 pub fn run(place: &mut dyn Place, order: &Order) -> End {
-    match Recovery::new(place, order).run() {
+    let starts = place.count_start();
+    run_counted(place, order, starts)
+}
+
+/// Runs an update to its end using a service-start count already recorded before [`Place`] opened,
+/// so normal starts are never double-counted (`UP-11`, `UP-16`).
+pub fn run_counted(place: &mut dyn Place, order: &Order, starts: u32) -> End {
+    match Recovery::new(place, order).run(starts) {
         Ok(()) => End::Over,
         Err(ShutDown) => End::ShutDown,
+    }
+}
+
+/// Rests for [`REST_MS`] without giving any sign of life, checking shutdown promptly (`UP-11`, `UP-24`).
+///
+/// Returns `true` if interrupted by OS shutdown.
+pub fn rest_early(early: &mut dyn EarlyPlace) -> bool {
+    let until = early.awake_ms().saturating_add(REST_MS);
+    loop {
+        if early.is_shutting_down() {
+            return true;
+        }
+        let now_ms = early.awake_ms();
+        if now_ms >= until {
+            return false;
+        }
+        early.pause((until - now_ms).min(LOOK_MS));
+    }
+}
+
+/// Counts a service start before opening [`Place`], runs recovery with that start count if `open` succeeds
+/// (never double-counting), and on `open` failure starts a matching agent and rests for [`REST_MS`] without
+/// giving a sign of life once `starts >= MANY_STARTS` (or when counting fails) (`UP-11`, `UP-16`).
+pub fn run_service_start<P, E>(
+    early: &mut dyn EarlyPlace,
+    order: &Order,
+    open: impl FnOnce() -> Result<P, E>,
+) -> ServiceRun<E>
+where
+    P: Place,
+{
+    let count_result = early.count_start();
+    let must_rest = match count_result {
+        Some(starts) => starts >= MANY_STARTS,
+        None => true,
+    };
+    let starts = count_result.unwrap_or(MANY_STARTS);
+    match open() {
+        Ok(mut place) => ServiceRun::Ran(run_counted(&mut place, order, starts)),
+        Err(error) => {
+            early.start_matching_agent();
+            if !must_rest {
+                return ServiceRun::OpenFailed { error, rested: false, shut_down: early.is_shutting_down() };
+            }
+            let shut_down = rest_early(early);
+            ServiceRun::OpenFailed { error, rested: true, shut_down }
+        }
     }
 }
 
@@ -411,8 +499,7 @@ impl<'a> Recovery<'a> {
         }
     }
 
-    fn run(&mut self) -> Result<(), ShutDown> {
-        let starts = self.place.count_start();
+    fn run(&mut self, starts: u32) -> Result<(), ShutDown> {
         self.signed_ms = Some(self.place.awake_ms());
         self.record = self.patiently(|recovery| match transaction(recovery.place, recovery.order) {
             Ok(record) => Some(record),

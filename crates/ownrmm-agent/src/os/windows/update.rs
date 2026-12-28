@@ -4,13 +4,16 @@
 
 #![expect(unsafe_code, reason = "Win32 calls for free space, awake time and the installer's mutex live under src/os/")]
 
+use std::ffi::{OsStr, c_void};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
+use std::mem::{self, size_of};
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,19 +38,28 @@ use windows_sys::Win32::Foundation::{
     ERROR_SYSTEM_INTEGRITY_REPUTATION_EXPLICIT_DENY_FILE, ERROR_SYSTEM_INTEGRITY_REPUTATION_MALICIOUS,
     ERROR_SYSTEM_INTEGRITY_REPUTATION_OFFLINE, ERROR_SYSTEM_INTEGRITY_REPUTATION_PUA,
     ERROR_SYSTEM_INTEGRITY_REPUTATION_UNATTAINABLE, ERROR_SYSTEM_INTEGRITY_REPUTATION_UNFRIENDLY_FILE,
-    ERROR_VIRUS_DELETED, ERROR_VIRUS_INFECTED, GetLastError,
+    ERROR_VIRUS_DELETED, ERROR_VIRUS_INFECTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE_FLAG_INHERIT,
+    SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetDiskFreeSpaceExW, SYNCHRONIZE,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GetDiskFreeSpaceExW, ReadFile, SYNCHRONIZE,
 };
+use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, TerminateJobObject};
 use windows_sys::Win32::System::Services::{SERVICE_RUNNING, SERVICE_START_PENDING};
-use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, OpenMutexW};
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, OpenMutexW, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, WaitForSingleObject,
+};
 use windows_sys::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
 
 use super::deleting;
 use super::dpapi::WindowsDpapiKeyCustody;
-use super::handle::{OwnedHandle, to_wide_null};
-use super::process::windows_system_directory;
+use super::handle::{OwnedHandle, path_to_wide_null, to_wide_null};
+use super::process::{
+    ProcThreadAttributeList, SPAWN_LOCK, create_anonymous_pipe, create_contained_job, open_nul,
+    windows_system_directory,
+};
 use super::recovery::{WindowsPlace, copy_program, hash_in_time, is_registered, process};
 use super::service::{query_service_config, query_service_current_state, wake_service};
 use super::storage::WindowsStorage;
@@ -123,11 +135,301 @@ impl CandidateFile for Candidate {
     }
 }
 
-/// A candidate that runs its self-check.
+/// Quotes one argument using Windows `CommandLineToArgvW` / Rust `std::process::Command` rules:
+/// only wraps in `"..."` when `force_quote` is true, or when the argument is empty or contains
+/// `' '`, `'\t'`, or `'"'`. Rejects embedded NULs.
+fn quote_windows_arg(arg: &OsStr, force_quote: bool, out: &mut Vec<u16>) -> io::Result<()> {
+    let mut units = Vec::new();
+    let mut needs_quotes = force_quote;
+    for unit in arg.encode_wide() {
+        if unit == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "argument contains an embedded NUL"));
+        }
+        if unit == u16::from(b' ') || unit == u16::from(b'\t') || unit == u16::from(b'"') {
+            needs_quotes = true;
+        }
+        units.push(unit);
+    }
+    if units.is_empty() {
+        needs_quotes = true;
+    }
+    if !needs_quotes {
+        out.extend_from_slice(&units);
+        return Ok(());
+    }
+    out.push(u16::from(b'"'));
+    let mut backslashes = 0usize;
+    for unit in units {
+        if unit == u16::from(b'\\') {
+            backslashes += 1;
+        } else if unit == u16::from(b'"') {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push(u16::from(b'\\'));
+            }
+            out.push(u16::from(b'"'));
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push(u16::from(b'\\'));
+            }
+            out.push(unit);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push(u16::from(b'\\'));
+    }
+    out.push(u16::from(b'"'));
+    Ok(())
+}
+
+fn build_self_check_cmd_line(exe: &Path, args: &[&OsStr]) -> io::Result<Vec<u16>> {
+    let mut wide = Vec::new();
+    quote_windows_arg(exe.as_os_str(), true, &mut wide)?;
+    for arg in args {
+        wide.push(u16::from(b' '));
+        quote_windows_arg(arg, false, &mut wide)?;
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+fn build_system_root_env(windows: &Path) -> io::Result<Vec<u16>> {
+    let mut wide: Vec<u16> = "SystemRoot=".encode_utf16().collect();
+    for unit in windows.as_os_str().encode_wide() {
+        if unit == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "SystemRoot contains an embedded NUL"));
+        }
+        wide.push(unit);
+    }
+    wide.push(0);
+    wide.push(0);
+    Ok(wide)
+}
+
+fn terminate_and_close_job(job: &Mutex<Option<OwnedHandle>>) {
+    let taken = job.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(handle) = taken {
+        // SAFETY: `handle` is an exclusively taken valid Win32 Job Object handle. `TerminateJobObject` initiates
+        // asynchronous termination of every process in the tree without waiting on the caller, and dropping
+        // `handle` closes it (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+        unsafe {
+            let _ = TerminateJobObject(handle.raw(), 1);
+        }
+        drop(handle);
+    }
+}
+
+fn run_self_check_worker(
+    stdout_read: OwnedHandle,
+    process: OwnedHandle,
+    job: &Mutex<Option<OwnedHandle>>,
+    cancel: &AtomicBool,
+) -> io::Result<Vec<u8>> {
+    // One byte more than an answer may have, so that a longer one is refused and not cut.
+    let max_bytes = SELF_CHECK_BYTES + 1;
+    let mut printed = Vec::new();
+    let mut buf = [0u8; 4096];
+    while printed.len() < max_bytes {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let want = (max_bytes - printed.len()).min(buf.len());
+        let mut read_n: u32 = 0;
+        // SAFETY: `stdout_read` is exclusively owned by this worker thread; `buf[..want]` is writable.
+        let ok = unsafe {
+            ReadFile(
+                stdout_read.raw(),
+                buf.as_mut_ptr(),
+                u32::try_from(want).unwrap_or(0),
+                &mut read_n,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 || read_n == 0 {
+            break;
+        }
+        printed.extend_from_slice(&buf[..read_n as usize]);
+    }
+    drop(stdout_read);
+    if cancel.load(Ordering::SeqCst) {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    if printed.len() >= max_bytes {
+        terminate_and_close_job(job);
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    // Wait for the primary child to exit, checking `cancel` periodically so a child that closed stdout
+    // without exiting still responds promptly to cancellation.
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // SAFETY: `process` is exclusively owned by this worker thread.
+        if unsafe { WaitForSingleObject(process.raw(), 50) } == WAIT_OBJECT_0 {
+            break;
+        }
+    }
+    let mut exit_code: u32 = 1;
+    // SAFETY: `process` has exited and `exit_code` is a valid out-pointer.
+    let ok = unsafe { GetExitCodeProcess(process.raw(), &mut exit_code) };
+    drop(process);
+    if ok == 0 || exit_code != 0 {
+        return Err(io::ErrorKind::Other.into());
+    }
+    Ok(printed)
+}
+
+/// A candidate that runs its self-check inside a Win32 Job Object supervised by one dedicated worker thread (`UP-9`).
+///
+/// Neither [`Self::poll`] nor [`Self::cancel_now`] (or [`Drop`]) ever blocks waiting for child exit or thread join on
+/// the agent loop thread.
 #[derive(Debug)]
 struct Checking {
-    child: Child,
-    printed: Option<JoinHandle<io::Result<Vec<u8>>>>,
+    answer: mpsc::Receiver<io::Result<Vec<u8>>>,
+    cancel: Arc<AtomicBool>,
+    job: Arc<Mutex<Option<OwnedHandle>>>,
+}
+
+impl Checking {
+    fn spawn(exe: &Path, args: &[&OsStr], cwd: &Path, system_root: &Path) -> io::Result<Self> {
+        let app_wide = path_to_wide_null(exe).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let mut cmd_wide = build_self_check_cmd_line(exe, args)?;
+        let cwd_wide = path_to_wide_null(cwd).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let env_block = build_system_root_env(system_root)?;
+
+        let job = create_contained_job().map_err(|_| io::Error::other("CreateJobObjectW failed"))?;
+        let (stdout_read, stdout_write) = create_anonymous_pipe().map_err(|_| io::Error::other("CreatePipe failed"))?;
+        let stdin_nul = open_nul(GENERIC_READ).map_err(|_| io::Error::other("open NUL stdin failed"))?;
+        let stderr_nul = open_nul(GENERIC_WRITE).map_err(|_| io::Error::other("open NUL stderr failed"))?;
+
+        // SAFETY: `PROCESS_INFORMATION` is a POD struct initialized by `CreateProcessW`.
+        let mut pi: PROCESS_INFORMATION = unsafe { mem::zeroed() };
+        let create_err = {
+            let _spawn_guard = SPAWN_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            let child_handles = [stdin_nul.raw(), stdout_write.raw(), stderr_nul.raw()];
+            for &h in &child_handles {
+                // SAFETY: `h` is a valid freshly-created pipe or `\Device\Null` handle owned here.
+                if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+                    // SAFETY: thread-local error code read right after the failing call.
+                    let code = unsafe { GetLastError() };
+                    return Err(io::Error::from_raw_os_error(code as i32));
+                }
+            }
+            let mut attr_list = ProcThreadAttributeList::new_handle_list(&child_handles)
+                .map_err(|_| io::Error::other("InitializeProcThreadAttributeList failed"))?;
+            // SAFETY: `STARTUPINFOEXW` is a POD struct whose `cb` is set before `CreateProcessW`.
+            let mut si: STARTUPINFOEXW = unsafe { mem::zeroed() };
+            si.StartupInfo.cb = u32::try_from(size_of::<STARTUPINFOEXW>()).unwrap_or(0);
+            si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+            si.StartupInfo.hStdInput = stdin_nul.raw();
+            si.StartupInfo.hStdOutput = stdout_write.raw();
+            si.StartupInfo.hStdError = stderr_nul.raw();
+            si.lpAttributeList = attr_list.as_mut_ptr();
+
+            let flags = CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+            // SAFETY:
+            // - `app_wide`, `cwd_wide` are NUL-terminated UTF-16; `cmd_wide` is mutable NUL-terminated UTF-16.
+            // - `env_block` is double-NUL-terminated UTF-16 matching `CREATE_UNICODE_ENVIRONMENT`.
+            // - `si` has `cb = size_of::<STARTUPINFOEXW>()` and `child_handles` outlives the call.
+            let ok = unsafe {
+                CreateProcessW(
+                    app_wide.as_ptr(),
+                    cmd_wide.as_mut_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    flags,
+                    env_block.as_ptr().cast::<c_void>(),
+                    cwd_wide.as_ptr(),
+                    &si.StartupInfo,
+                    &mut pi,
+                )
+            };
+            // SAFETY: thread-local error code read immediately before dropping handles.
+            let err = (ok == 0).then(|| unsafe { GetLastError() });
+            drop(attr_list);
+            drop(stdin_nul);
+            drop(stdout_write);
+            drop(stderr_nul);
+            err
+        };
+        if let Some(code) = create_err {
+            return Err(name_a_ban(io::Error::from_raw_os_error(code as i32)));
+        }
+
+        let process_handle = OwnedHandle::new(pi.hProcess).ok_or_else(|| io::Error::other("missing hProcess"))?;
+        let Some(thread_handle) = OwnedHandle::new(pi.hThread) else {
+            // SAFETY: terminate suspended process if `hThread` was unexpectedly null.
+            unsafe {
+                let _ = TerminateProcess(process_handle.raw(), 1);
+            }
+            return Err(io::Error::other("missing hThread"));
+        };
+
+        // Assign the suspended child to the Job Object before it executes a single instruction.
+        // SAFETY: `job` and `process_handle` are valid Win32 handles.
+        if unsafe { AssignProcessToJobObject(job.raw(), process_handle.raw()) } == 0 {
+            // SAFETY: capture error before terminating the suspended child.
+            let code = unsafe { GetLastError() };
+            // SAFETY: `process_handle` is a valid suspended process handle.
+            unsafe {
+                let _ = TerminateProcess(process_handle.raw(), 1);
+            }
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+
+        let job = Arc::new(Mutex::new(Some(job)));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let worker_job = Arc::clone(&job);
+        let worker_cancel = Arc::clone(&cancel);
+        let spawned = thread::Builder::new().spawn(move || {
+            let outcome = run_self_check_worker(stdout_read, process_handle, &worker_job, &worker_cancel);
+            terminate_and_close_job(&worker_job);
+            if !worker_cancel.load(Ordering::SeqCst) {
+                let _ = tx.send(outcome);
+            }
+        });
+        if let Err(error) = spawned {
+            cancel.store(true, Ordering::SeqCst);
+            terminate_and_close_job(&job);
+            return Err(error);
+        }
+
+        // SAFETY: `thread_handle` is the suspended primary thread of the job-assigned child process.
+        if unsafe { ResumeThread(thread_handle.raw()) } == u32::MAX {
+            // SAFETY: thread-local error code read right after the failing call.
+            let code = unsafe { GetLastError() };
+            cancel.store(true, Ordering::SeqCst);
+            terminate_and_close_job(&job);
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        drop(thread_handle);
+
+        Ok(Self { answer: rx, cancel, job })
+    }
+
+    /// Strictly non-blocking check for the self-check result (`UP-9`).
+    fn poll(&self) -> Option<io::Result<Vec<u8>>> {
+        match self.answer.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(io::ErrorKind::Other.into())),
+        }
+    }
+
+    /// Immediately cancels and terminates the Job Object tree without waiting on the caller's thread (`UP-9`).
+    fn cancel_now(&self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        terminate_and_close_job(&self.job);
+    }
+}
+
+impl Drop for Checking {
+    fn drop(&mut self) {
+        self.cancel_now();
+    }
 }
 
 /// Whether there is anything of an update, open or not. Without that the update folder is not made.
@@ -290,57 +592,24 @@ impl UpdateBackend for WindowsUpdates {
         let system = windows_system_directory().map_err(|error| io::Error::other(error.to_string()))?;
         let windows = Path::new(&system).parent().map(Path::to_path_buf).unwrap_or_default();
         // Fixed arguments, nothing from the server, and no environment but what Windows itself needs.
-        let mut child = Command::new(self.folder.join(CANDIDATE_FILE))
-            .arg("update-check")
-            .arg("--state-dir")
-            .arg(&self.state_dir)
-            .env_clear()
-            .env("SystemRoot", windows)
-            .current_dir(&system)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(name_a_ban)?;
-        let printed = child.stdout.take().map(|stdout| {
-            thread::spawn(move || {
-                let mut printed = Vec::new();
-                // One byte more than an answer may have, so that a longer one is refused and not cut.
-                stdout.take(SELF_CHECK_BYTES as u64 + 1).read_to_end(&mut printed)?;
-                Ok(printed)
-            })
-        });
-        self.checking = Some(Checking { child, printed });
+        let exe = self.folder.join(CANDIDATE_FILE);
+        let args = [OsStr::new("update-check"), OsStr::new("--state-dir"), self.state_dir.as_os_str()];
+        self.checking = Some(Checking::spawn(&exe, &args, Path::new(&system), &windows)?);
         Ok(())
     }
 
     fn poll_self_check(&mut self) -> Option<io::Result<Vec<u8>>> {
-        let Some(checking) = &mut self.checking else { return Some(Err(io::ErrorKind::NotFound.into())) };
-        let status = match checking.child.try_wait() {
-            Ok(None) => return None,
-            Ok(Some(status)) => status,
-            Err(error) => {
-                self.stop_self_check();
-                return Some(Err(error));
-            }
+        let Some(checking) = &self.checking else {
+            return Some(Err(io::ErrorKind::NotFound.into()));
         };
-        let printed = self.checking.take().and_then(|checking| checking.printed);
-        if !status.success() {
-            return Some(Err(io::ErrorKind::Other.into()));
-        }
-        // The process has ended, so its end of the pipe is closed.
-        let read = printed.map(JoinHandle::join);
-        Some(match read {
-            Some(Ok(printed)) => printed,
-            _ => Err(io::ErrorKind::Other.into()),
-        })
+        let outcome = checking.poll()?;
+        self.checking = None;
+        Some(outcome)
     }
 
     fn stop_self_check(&mut self) {
-        if let Some(mut checking) = self.checking.take() {
-            let _ = checking.child.kill();
-            let _ = checking.child.wait();
+        if let Some(checking) = self.checking.take() {
+            checking.cancel_now();
         }
     }
 
@@ -698,5 +967,106 @@ mod tests {
         update_local::leave_request(&storage, &rng, &request, 1_000).expect("written");
         assert_eq!(update_local::take_request(&storage, 1_000), Some(request));
         assert_eq!(update_local::take_request(&storage, 1_000), None);
+    }
+
+    #[test]
+    fn f462_up_9_windows_arg_quoting_handles_spaces_quotes_and_trailing_backslashes() {
+        let render = |exe: &Path, args: &[&OsStr]| -> String {
+            let wide = build_self_check_cmd_line(exe, args).expect("quoted");
+            assert_eq!(wide.last(), Some(&0));
+            String::from_utf16(&wide[..wide.len() - 1]).expect("utf16")
+        };
+
+        // Simple flags remain unquoted while spaced/quoted/empty/trailing-backslash-with-space args are quoted.
+        let exe = Path::new(r"C:\Program Files\OwnRMM Update\candidate.exe");
+        assert_eq!(
+            render(
+                exe,
+                &[
+                    OsStr::new("update-check"),
+                    OsStr::new("--state-dir"),
+                    OsStr::new(r"C:\ProgramData\OwnRMM\"),
+                    OsStr::new(r"C:\Program Files\OwnRMM\"),
+                    OsStr::new(r#"say "hi""#),
+                    OsStr::new(""),
+                ],
+            ),
+            r#""C:\Program Files\OwnRMM Update\candidate.exe" update-check --state-dir C:\ProgramData\OwnRMM\ "C:\Program Files\OwnRMM\\" "say \"hi\"" """#
+        );
+
+        // `cmd.exe /D /S /C "<script>"` keeps switches unquoted so `cmd.exe` parses them cleanly.
+        assert_eq!(
+            render(
+                Path::new(r"C:\Windows\System32\cmd.exe"),
+                &[
+                    OsStr::new("/D"),
+                    OsStr::new("/S"),
+                    OsStr::new("/C"),
+                    OsStr::new(r"start /B %SystemRoot%\System32\ping.exe -n 60 127.0.0.1 2> grandchild.lock"),
+                ],
+            ),
+            r#""C:\Windows\System32\cmd.exe" /D /S /C "start /B %SystemRoot%\System32\ping.exe -n 60 127.0.0.1 2> grandchild.lock""#
+        );
+
+        let env = build_system_root_env(Path::new(r"C:\Windows")).expect("env");
+        assert_eq!(env.get(env.len() - 2..), Some(&[0, 0][..]));
+        assert!(build_self_check_cmd_line(Path::new("bad\0exe"), &[]).is_err());
+        assert!(build_self_check_cmd_line(exe, &[OsStr::new("bad\0arg")]).is_err());
+        assert!(build_system_root_env(Path::new("C:\\Win\0dows")).is_err());
+    }
+
+    #[test]
+    fn f462_up_9_grandchild_holding_stdout_never_blocks_poll_or_stop_and_terminates_job_tree() {
+        let _guard = handle_activity_shared();
+        let place = Place::new();
+        let system = windows_system_directory().expect("system directory");
+        let windows = Path::new(&system).parent().map(Path::to_path_buf).unwrap_or_default();
+        let cmd_exe = PathBuf::from(&system).join("cmd.exe");
+        let lock_path = place.0.join("grandchild.lock");
+
+        // Primary `cmd.exe /D /S /C` spawns a 60-second `ping.exe` grandchild inheriting stdout (our pipe) AND holding
+        // `grandchild.lock` open in `place.0` (cwd), then `cmd.exe` itself exits immediately.
+        let script = r"start /B %SystemRoot%\System32\ping.exe -n 60 127.0.0.1 2> grandchild.lock";
+        let args = [OsStr::new("/D"), OsStr::new("/S"), OsStr::new("/C"), OsStr::new(script)];
+        let checking = Checking::spawn(&cmd_exe, &args, &place.0, &windows).expect("spawned in job object");
+
+        // Wait briefly until the grandchild has created and holds `grandchild.lock`.
+        let appeared = Instant::now() + Duration::from_secs(10);
+        while !lock_path.exists() && Instant::now() < appeared {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(lock_path.exists(), "grandchild must start and open lock file");
+
+        // `poll()` must return `None` immediately without blocking in `JoinHandle::join()` even though the
+        // primary `cmd.exe` has exited while the grandchild still holds stdout open.
+        let poll_start = Instant::now();
+        assert!(checking.poll().is_none(), "pending while grandchild holds stdout open");
+        assert!(
+            poll_start.elapsed() < Duration::from_secs(2),
+            "poll() must be strictly non-blocking, took {:?}",
+            poll_start.elapsed()
+        );
+
+        // `cancel_now()` (used by `stop_self_check()` and `Drop`) must return immediately without waiting for
+        // the 60-second grandchild to finish, and must terminate the Job Object tree so `grandchild.lock` unlocks.
+        let stop_start = Instant::now();
+        checking.cancel_now();
+        let stop_elapsed = stop_start.elapsed();
+        assert!(
+            stop_elapsed < Duration::from_secs(5),
+            "stop_self_check() must return promptly without waiting for 60s grandchild, took {stop_elapsed:?}"
+        );
+
+        let removed_deadline = Instant::now() + Duration::from_secs(10);
+        let removed = loop {
+            if fs::remove_file(&lock_path).is_ok() {
+                break true;
+            }
+            if Instant::now() >= removed_deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert!(removed, "Job Object termination must kill the 60s grandchild and release grandchild.lock");
     }
 }

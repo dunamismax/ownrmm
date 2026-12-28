@@ -83,9 +83,13 @@ pub trait UpdateBackend: fmt::Debug {
     fn start_self_check(&mut self) -> io::Result<()>;
 
     /// What the candidate printed, once it has ended well. `None` while it runs.
+    ///
+    /// Must never block the caller (`UP-9`).
     fn poll_self_check(&mut self) -> Option<io::Result<Vec<u8>>>;
 
     /// Ends a self-check that takes too long.
+    ///
+    /// Must return promptly without waiting for child or descendant teardown (`UP-9`).
     fn stop_self_check(&mut self);
 
     /// The state files that this program cannot read either, by the same names. Asked only when a candidate names one.

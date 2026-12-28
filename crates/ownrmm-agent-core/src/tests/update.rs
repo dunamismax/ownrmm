@@ -1675,3 +1675,78 @@ fn f608_up_9_pr_151_missing_identity_cache_refuses_self_check() {
         "self-check passes when identity.cache is present and optional files are absent"
     );
 }
+
+#[test]
+fn f462_up_9_self_check_timeout_stops_cleans_up_and_ignores_late_answer() {
+    use ownrmm_proto::update::SELF_CHECK_MS;
+
+    let moment = Moment { at_work: false, connected: true, acknowledged_ago_ms: Some(0) };
+    let keys = trusted(&[1, 2]);
+    let own = Own { version: OWN, trusted: &keys };
+
+    let mut driver = enrolled(48);
+    {
+        let updates = driver.updates.as_mut().expect("an updater");
+        // Self-check stays pending/unresponsive and the killed binary briefly holds the folder on first discard.
+        updates.prints = None;
+        updates.held_for = 1;
+    }
+
+    let mut engine = UpdateEngine::open(&driver);
+    let manifest_6 = release(6, FILE);
+    engine.on_offer(&sign_manifest(&release_key(1), &manifest_6).expect("signs"), own, &mut driver);
+
+    let mut fetch_ok = |order: FetchOrder| {
+        order.carry_out(|_, _, file, _| {
+            file.write_all(FILE).expect("written");
+            Ok(FILE.len() as u64)
+        });
+    };
+    // Tick 1: Accepted -> Fetching (completes synchronously via closure).
+    engine.tick(&mut driver, own, moment, Some(&mut fetch_ok));
+    // Tick 2: Fetching -> Waiting (copies ready).
+    engine.tick(&mut driver, own, moment, None);
+    // Tick 3: Waiting -> Checking (starts self-check).
+    engine.tick(&mut driver, own, moment, None);
+    assert_eq!(driver.updates.as_ref().expect("an updater").self_checks, 1);
+    assert!(engine.holds_work() && engine.holds_policy() && engine.holds_trust());
+    while engine.next_report().is_some() {}
+
+    // At SELF_CHECK_MS - 1 ms, still waiting without stopping.
+    driver.clock.advance_both_ms(SELF_CHECK_MS - 1);
+    engine.tick(&mut driver, own, moment, None);
+    assert_eq!(driver.updates.as_ref().expect("an updater").stopped, 0);
+    assert_eq!(engine.next_report(), None);
+    assert!(engine.is_working() && engine.holds_work());
+
+    // At exact SELF_CHECK_MS, transitions promptly to Failed(self_check), calls stop_self_check(), and releases holds.
+    driver.clock.advance_both_ms(1);
+    engine.tick(&mut driver, own, moment, None);
+    assert_eq!(driver.updates.as_ref().expect("an updater").stopped, 1);
+    assert_eq!(engine.next_report(), Some(status(6, UpdateState::Failed, Some("self_check"))));
+    assert!(!engine.is_working());
+    assert!(!engine.holds_work() && !engine.holds_policy() && !engine.holds_trust());
+    assert!(driver.updates.as_ref().expect("an updater").handed_over.is_empty());
+
+    // A late valid answer arriving after stop_self_check() is completely ignored, and deferred cleanup finishes.
+    driver.updates.as_mut().expect("an updater").prints = answer(6).to_bytes().ok();
+    driver.clock.advance_both_ms(1_000);
+    engine.tick(&mut driver, own, moment, None);
+    assert_eq!(engine.next_report(), None, "late answer must be ignored");
+    assert!(driver.updates.as_ref().expect("an updater").handed_over.is_empty(), "late answer must not hand over");
+    assert_eq!(
+        driver.updates.as_ref().and_then(SimulatedUpdates::on_disk),
+        None,
+        "deferred discard removes candidate once the terminated tree releases the file"
+    );
+
+    // A subsequent valid offer on the same engine proceeds normally.
+    let manifest_7 = release(7, FILE);
+    driver.updates.as_mut().expect("an updater").prints = answer(7).to_bytes().ok();
+    engine.on_offer(&sign_manifest(&release_key(1), &manifest_7).expect("signs"), own, &mut driver);
+    engine.tick(&mut driver, own, moment, Some(&mut fetch_ok));
+    engine.tick(&mut driver, own, moment, None);
+    engine.tick(&mut driver, own, moment, None);
+    engine.tick(&mut driver, own, moment, None);
+    assert_eq!(driver.updates.as_ref().expect("an updater").handed_over, vec![manifest_7]);
+}
