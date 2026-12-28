@@ -375,6 +375,61 @@ fn mt_87_a_role_is_given_replaced_and_removed_inside_its_tenant() {
     });
 }
 
+/// `MT-72`, `MT-98`: re-granting the same role is a no-op and must not overwrite `granted_by` or `granted_at`
+/// without an audit entry, while changing the role updates both.
+#[test]
+fn mt_72_mt_98_same_role_regrant_preserves_granted_by_and_granted_at() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = database.connect(2).await;
+        let tenant_1 = id(&fixture_id(1, 1));
+        let admin_a = id(ADMIN);
+        let admin_b = id(&fixture_id(1, 0x40));
+        let target = id(&fixture_id(2, 0x40));
+        let scope = TenantScope::for_operator(&db, &admin_a, &tenant_1).await.expect("lookup").expect("role");
+
+        // Admin A grants Technician at T0.
+        let mut tx = scope.begin(&db).await.expect("begin grant 1");
+        let prev = tx.set_operator_role(&new_id(101), &target, Role::Technician, &admin_a, T0).await.expect("grant 1");
+        assert_eq!(prev, None);
+        tx.commit().await.expect("commit grant 1");
+
+        let meta_sql = format!(
+            "SELECT role || '|' || granted_by::text || '|' || (extract(epoch from granted_at) * 1000)::bigint::text
+             FROM app.operator_tenant_roles
+             WHERE tenant_id = '{tenant_1}' AND operator_id = '{target}'"
+        );
+        assert_eq!(super::text(&mut admin, &meta_sql).await, format!("technician|{admin_a}|{T0}"));
+
+        // Admin B re-grants the identical Technician role at T0 + 60_000 -> must leave granted_by/granted_at intact.
+        let mut tx = scope.begin(&db).await.expect("begin regrant");
+        let prev = tx
+            .set_operator_role(&new_id(102), &target, Role::Technician, &admin_b, T0 + 60_000)
+            .await
+            .expect("regrant");
+        assert_eq!(prev, Some(Role::Technician));
+        tx.commit().await.expect("commit regrant");
+        assert_eq!(
+            super::text(&mut admin, &meta_sql).await,
+            format!("technician|{admin_a}|{T0}"),
+            "same-role re-grant must not overwrite granted_by or granted_at"
+        );
+
+        // Real change control: Admin B promotes target to TenantAdmin at T0 + 120_000 -> updates role and metadata.
+        let mut tx = scope.begin(&db).await.expect("begin promote");
+        let prev = tx
+            .set_operator_role(&new_id(103), &target, Role::TenantAdmin, &admin_b, T0 + 120_000)
+            .await
+            .expect("promote");
+        assert_eq!(prev, Some(Role::Technician));
+        tx.commit().await.expect("commit promote");
+        assert_eq!(super::text(&mut admin, &meta_sql).await, format!("tenant_admin|{admin_b}|{}", T0 + 120_000));
+
+        db.close().await;
+        database.destroy().await;
+    });
+}
+
 #[test]
 fn oa_34_a_recovery_from_the_host_needs_no_readable_credential_and_is_dated_after_its_locks() {
     use std::sync::Arc;

@@ -1244,6 +1244,73 @@ fn mt_95_setting_aside_takes_devices_as_the_presence_flush_does() {
     });
 }
 
+/// `MT-192.2`: `lock_tenants_to_start` must abort cleanly with `ErrorKind::Unavailable` once its budget is exhausted
+/// (both mid-loop across tenants and right after the final lock), instead of clamping `statement_timeout` to 1 ms.
+#[test]
+fn mt_192_2_lock_tenants_to_start_aborts_when_budget_is_exhausted() {
+    use std::time::Duration;
+
+    use sqlx::types::Uuid;
+
+    run(async {
+        let Some(mut world) = World::start(&[]).await else { return };
+        // Seed 30 active tenants so locking them uncontended exceeds a 1 ms budget cleanly without lock timeouts.
+        must(
+            &mut world.admin,
+            "INSERT INTO app.tenants (id, name, created_at)
+             SELECT md5('budget-' || n)::uuid, 'Budget ' || n, now()
+             FROM generate_series(1, 30) AS n",
+        )
+        .await;
+        let rows = super::texts(&mut world.admin, "SELECT id::text FROM app.tenants ORDER BY id ASC").await;
+        let tenants: Vec<Uuid> = rows.iter().map(|s| Uuid::parse_str(s).expect("uuid")).collect();
+        assert!(tenants.len() >= 30);
+
+        // 1. Mid-loop exhaustion: 30 uncontended tenants with a 1 ms budget must abort with Unavailable.
+        let mut tx = world.begin().await;
+        let err = tx
+            .lock_tenants_to_start_within(tenants.clone(), Duration::from_millis(1))
+            .await
+            .expect_err("mid-loop exhausted budget must abort with Unavailable");
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+        let _ = tx.rollback().await;
+
+        // 2. Post-final-lock exhaustion: single tenant held past a 20 ms budget (well below PG's ~150 ms timeout grace)
+        //    succeeds on the lock itself, yet must abort with Unavailable before resetting statement_timeout.
+        let single = tenants[0];
+        let single_id = Id::from_bytes(*single.as_bytes());
+        let mut hold = world.db.clone();
+        let hold_scope =
+            TenantScope::for_claimed(&Claimed { tenant: single_id.clone(), id: single_id }).expect("scope");
+        let mut holder = hold_scope.begin(&hold).await.expect("holder");
+        assert_eq!(holder.lock_tenant(Hold::Exclusive).await.expect("hold"), Some(false));
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = holder.rollback().await;
+        });
+        let mut tx = world.begin().await;
+        let err = tx
+            .lock_tenants_to_start_within(vec![single], Duration::from_millis(20))
+            .await
+            .expect_err("post-final-lock exhausted budget must abort with Unavailable");
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+        let _ = tx.rollback().await;
+        releaser.await.expect("release");
+        let _ = &mut hold;
+
+        // 3. Control: generous budget locks all active tenants cleanly.
+        let mut tx = world.begin().await;
+        let locked = tx
+            .lock_tenants_to_start_within(tenants.clone(), Duration::from_secs(3))
+            .await
+            .expect("generous budget succeeds");
+        assert_eq!(locked.len(), tenants.len());
+        let _ = tx.rollback().await;
+
+        world.end().await;
+    });
+}
+
 /// What one look of the worker costs, and a start and a page for an operator, with 10,000 PCs of 40 tenants.
 /// `OWNRMM_MEASURE_ROLLOUTS=1 cargo test -p ownrmm-db --locked --lib measure_rollouts -- --ignored --nocapture`
 #[test]

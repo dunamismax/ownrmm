@@ -671,22 +671,39 @@ impl PlatformTx {
     /// stored under its tenant's row held shared, so it is stored before the start reads the PC, or reads what the start
     /// wrote (`MT-192`, item 2).
     async fn lock_tenants_to_start(&mut self, tenants: Vec<Uuid>) -> Result<Vec<Uuid>, Error> {
+        self.lock_tenants_to_start_within(tenants, ROLLOUT_START_WAIT).await
+    }
+
+    pub(crate) async fn lock_tenants_to_start_within(
+        &mut self,
+        tenants: Vec<Uuid>,
+        budget: Duration,
+    ) -> Result<Vec<Uuid>, Error> {
         let limit = |ms: u128| {
             sqlx::query_scalar!(r#"SELECT set_config('statement_timeout', $1, true) AS "limit!""#, ms.to_string())
         };
+        let expired = || Error::new(ErrorKind::Unavailable, "rollout start tenant lock wait expired");
         let since = Instant::now();
         let mut locked = Vec::with_capacity(tenants.len());
         for tenant in tenants {
+            let Some(remaining) = budget.checked_sub(since.elapsed()) else {
+                return Err(expired());
+            };
+            let left_ms = remaining.as_millis();
+            if left_ms == 0 {
+                return Err(expired());
+            }
             set_tenant(&mut self.tx, Some(tenant)).await?;
-            // Never 0, which is no limit.
-            let left_ms = ROLLOUT_START_WAIT.saturating_sub(since.elapsed()).as_millis().max(1);
             limit(left_ms).fetch_one(&mut *self.tx).await?;
             if authority::lock_tenant(&mut self.tx, &mut self.held, tenant, Hold::Exclusive).await? == Some(false) {
                 locked.push(tenant);
             }
         }
+        if since.elapsed() >= budget {
+            return Err(expired());
+        }
         // Nothing that comes after may wait for long either: every PC waits with it now.
-        limit(ROLLOUT_START_WAIT.as_millis()).fetch_one(&mut *self.tx).await?;
+        limit(budget.as_millis().max(1)).fetch_one(&mut *self.tx).await?;
         Ok(locked)
     }
 

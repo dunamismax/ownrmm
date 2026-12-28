@@ -41,6 +41,171 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 		await rollback(page, 'timeout_ack');
 	});
 
+	test('Q-180, Q-248, Q-254: unmatched rollback bars one PC and late matched rollback pauses a lower version across restart', async ({
+		page
+	}) => {
+		test.setTimeout(180_000);
+		if (!stack) throw new Error('isolated stack not started');
+		const errors: string[] = [];
+		settleBeforeNavigating(page);
+		page.on('pageerror', (error) => errors.push(error.message));
+		page.on('console', (message) => {
+			if (message.type() === 'error') errors.push(message.text());
+		});
+
+		await page.goto(stack.origin, { waitUntil: 'networkidle' });
+		await page.getByLabel('Email address').fill(stack.operator.email);
+		await page.getByLabel('Password').fill(stack.operator.password);
+		await page.getByLabel('Authenticator code').fill(await stack.totp.nextCode());
+		await page.getByRole('button', { name: 'Sign in with password' }).click();
+		await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible();
+		await page.getByLabel('Tenant name').fill('Lower Hold Lab');
+		await page.getByRole('button', { name: 'Create tenant' }).click();
+		await expect(page.getByText('Tenant "Lower Hold Lab" created.')).toBeVisible();
+		const nav = page.getByRole('navigation', { name: 'Console' });
+		await nav.getByRole('link', { name: 'Sites & tokens' }).click();
+		await page.getByLabel('New site name').fill('Main Office');
+		await page.getByRole('button', { name: 'Create site' }).click();
+		await expect(page.getByText('Site "Main Office" created.')).toBeVisible();
+		await page.getByLabel('Max uses').fill('4');
+		await page.getByRole('button', { name: 'Create enrollment token' }).click();
+		const token = (await page.getByTestId('issued-enrollment-token').textContent())?.trim() ?? '';
+		const tenantId = await page.getByLabel('Active tenant').inputValue();
+
+		const genuine = new SimulatedAgent(stack, { hostname: 'ROLL-GENUINE' });
+		const peer = new SimulatedAgent(stack, { hostname: 'ROLL-PEER' });
+		const unmatched = new SimulatedAgent(stack, { hostname: 'ROLL-UNMATCHED' });
+		const standard = new SimulatedAgent(stack, { hostname: 'ROLL-STANDARD' });
+		try {
+			const features = ['inventory.v1', 'job.start-grant', 'update.v1'];
+			for (const agent of [genuine, peer, unmatched, standard]) {
+				expect((await agent.enroll(token)).status).toBe(200);
+				await agent.connect({ features });
+			}
+			const place = async (agent: SimulatedAgent, ring: DeviceRing) => {
+				const status = await page.evaluate(
+					async ([path, wanted]) => {
+						const sites = await (await fetch(`${path?.split('/devices/')[0]}/sites`)).json();
+						const answer = await fetch(`${path}/placement`, {
+							method: 'PUT',
+							headers: { 'content-type': 'application/json' },
+							body: JSON.stringify({
+								site_id: sites.items[0].id,
+								ring: wanted,
+								tag_ids: [],
+								base_tenant_revision: null,
+								base_global_version: null
+							})
+						});
+						return answer.status;
+					},
+					[`/api/v1/tenants/${tenantId}/devices/${agent.deviceId}`, ring] as const
+				);
+				expect(status).toBe(200);
+			};
+			for (const agent of [genuine, peer, unmatched]) await place(agent, 'canary');
+
+			// 1. Unmatched `timeout_connect` for 9.1.0 before any rollout bars only ROLL-UNMATCHED.
+			unmatched.sendUpdateStatus(VERSION, 'rolled_back', 'timeout_connect');
+			await expect(async () => {
+				await page.goto(`${stack!.origin}/devices/${tenantId}/${unmatched.deviceId}`, {
+					waitUntil: 'networkidle'
+				});
+				await expect(page.getByTestId('device-agent-barred')).toContainText(
+					`never offered version ${VERSION} or a lower one again`,
+					{ timeout: 2_000 }
+				);
+			}).toPass({ timeout: 30_000 });
+
+			await nav.getByRole('link', { name: 'Agent rollouts' }).click();
+			await page.getByLabel('Version', { exact: true }).selectOption(VERSION);
+			await expect(async () => {
+				await page.getByRole('button', { name: /^(See which PCs it reaches|Look again)$/ }).click();
+				await expect(
+					page.getByRole('button', { name: `Roll out ${VERSION} to 3 PCs` })
+				).toBeVisible({
+					timeout: 2_000
+				});
+			}).toPass({ timeout: 30_000 });
+			await page.getByLabel('Waiting time in hours').fill('0');
+			await page.getByLabel('Reason').fill('Unmatched check');
+			await page.getByRole('button', { name: `Roll out ${VERSION} to 3 PCs` }).click();
+			await expect(page.getByTestId('rollouts-notice')).toContainText('has started');
+
+			const view = page.getByTestId('rollout-view');
+			const lines = page.getByTestId('rollout-situation');
+			// Setting aside ROLL-UNMATCHED clears its individual bar and proves no version stop was set (`Q-180`).
+			await page
+				.getByRole('row')
+				.filter({ hasText: 'ROLL-UNMATCHED' })
+				.getByRole('checkbox')
+				.check();
+			await page.getByRole('button', { name: 'Set aside (1)…' }).click();
+			await page.getByLabel('Reason').fill('Unmatched prior bar');
+			await page.getByRole('button', { name: 'Set 1 PC aside' }).click();
+			await expect(page.getByTestId('rollout-notice')).toHaveText('1 PC set aside.');
+			await expect(lines).not.toContainText('Stopped');
+
+			// End 9.1.0 so ROLL-GENUINE remains a genuine target of an ended 9.1.0 rollout.
+			await view.getByRole('button', { name: 'End…' }).click();
+			await view.getByRole('button', { name: 'End the rollout' }).click();
+			await expect(lines).toContainText('Ended by a person.');
+
+			// 2. Start lower version 9.0.0; set aside ROLL-UNMATCHED so 9.0.0 is unstopped.
+			await page.getByLabel('Version', { exact: true }).selectOption('9.0.0');
+			await page.getByRole('button', { name: /^(See which PCs it reaches|Look again)$/ }).click();
+			await expect(page.getByRole('button', { name: 'Roll out 9.0.0 to 3 PCs' })).toBeVisible();
+			await page.getByLabel('Waiting time in hours').fill('0');
+			await page.getByLabel('Reason').fill('Lower version check');
+			await page.getByRole('button', { name: 'Roll out 9.0.0 to 3 PCs' }).click();
+			await expect(page.getByTestId('rollouts-notice')).toContainText('has started');
+			await page
+				.getByRole('row')
+				.filter({ hasText: 'ROLL-UNMATCHED' })
+				.getByRole('checkbox')
+				.check();
+			await page.getByRole('button', { name: 'Set aside (1)…' }).click();
+			await page.getByLabel('Reason').fill('Barred from 9.1.0');
+			await page.getByRole('button', { name: 'Set 1 PC aside' }).click();
+			await expect(lines).not.toContainText('Stopped');
+
+			// 3. ROLL-GENUINE reports a LATE matched `timeout_connect` for ended 9.1.0 -> pauses lower 9.0.0 (`Q-248`, `Q-254`).
+			genuine.sendUpdateStatus(VERSION, 'rolled_back', 'timeout_connect');
+			await expect(async () => {
+				await view.getByRole('button', { name: 'Refresh' }).click();
+				await expect(lines).toContainText('Stopped.', { timeout: 2_000 });
+			}).toPass({ timeout: 30_000 });
+
+			// 4. Server restart keeps lower version 9.0.0 paused in the console, and a new 9.0.0 rollout stays stopped.
+			await stack.crash();
+			await page.reload({ waitUntil: 'networkidle' });
+			await expect(lines).toContainText('Stopped.');
+			await view.getByRole('button', { name: 'End…' }).click();
+			await view.getByRole('button', { name: 'End the rollout' }).click();
+			await expect(lines).toContainText('Ended by a person.');
+
+			await page.getByLabel('Version', { exact: true }).selectOption('9.0.0');
+			await page.getByRole('button', { name: /^(See which PCs it reaches|Look again)$/ }).click();
+			await expect(page.getByRole('button', { name: 'Roll out 9.0.0 to 2 PCs' })).toBeVisible();
+			await page.getByLabel('Waiting time in hours').fill('0');
+			await page.getByLabel('Reason').fill('Retry lower after restart');
+			await page.getByRole('button', { name: 'Roll out 9.0.0 to 2 PCs' }).click();
+			await expect(page.getByTestId('rollouts-notice')).toContainText('has started');
+			for (const name of ['ROLL-GENUINE', 'ROLL-UNMATCHED']) {
+				await page.getByRole('row').filter({ hasText: name }).getByRole('checkbox').check();
+			}
+			await page.getByRole('button', { name: 'Set aside (2)…' }).click();
+			await page.getByLabel('Reason').fill('Both barred by 9.1.0');
+			await page.getByRole('button', { name: 'Set 2 PCs aside' }).click();
+			await expect(page.getByTestId('rollout-notice')).toHaveText('2 PCs set aside.');
+			await expect(lines).toContainText('Stopped.');
+
+			expect(errors).toEqual([]);
+		} finally {
+			for (const agent of [genuine, peer, unmatched, standard]) await agent.disconnect();
+		}
+	});
+
 	async function rollback(page: Page, reason: 'timeout_connect' | 'timeout_ack') {
 		test.setTimeout(180_000);
 		if (!stack) throw new Error('isolated stack not started');

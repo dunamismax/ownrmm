@@ -87,6 +87,9 @@ impl TenantTx {
         .fetch_optional(&mut *self.tx)
         .await?;
         let held = held.as_deref().map(Role::from_tenant_role).transpose()?;
+        if held == Some(role) {
+            return Ok(held);
+        }
         sqlx::query!(
             "INSERT INTO app.operator_tenant_roles (id, tenant_id, operator_id, role, granted_by, granted_at)
              VALUES ($1, $2, $3, $4, $5, 'epoch'::timestamptz + $6::bigint * interval '1 millisecond')

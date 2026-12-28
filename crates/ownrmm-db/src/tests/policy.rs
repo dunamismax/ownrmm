@@ -1756,3 +1756,200 @@ fn mt_127_df_65_q_264_offline_buffered_persistence_and_cross_classifier_parity()
         database.destroy().await;
     });
 }
+
+/// `PR-175.4`, `MT-114.3`, `MT-122.3`: under `READ COMMITTED`, `record_policy_ack`, `lock_device_for_recompile`,
+/// and `record_hello_policy` must read `app.compiled_policies` AFTER waiting on `app.devices FOR NO KEY UPDATE`,
+/// never from a stale pre-wait statement snapshot.
+#[test]
+fn pr_175_4_mt_114_3_mt_122_3_locked_reads_see_post_wait_compiled_policy() {
+    use ownrmm_proto::channel::{PolicyAck, PolicyRefusal};
+
+    use crate::{RecompileDeviceCheck, RecordPolicyAckOutcome};
+
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = database.connect(4).await;
+        let tenant1 = id(&fixture_id(1, 1));
+        let dev1 = id(&fixture_id(1, 6));
+        let admin_id = id(ADMIN);
+        let scope1 = TenantScope::for_operator(&db, &admin_id, &tenant1).await.expect("scope").expect("found");
+
+        let hash1 = [0x11u8; 32];
+        let hash2 = [0x22u8; 32];
+        let hello_hash = [0x33u8; 32];
+        let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+
+        // Seed initial hello + compiled policy H1 at global_policy_version = 1, builtin_policy_version = 1.
+        let mut init = scope1.begin(&db).await.expect("init");
+        assert_eq!(init.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        let _ = init.record_hello_policy(&dev1, &schemas, None, hello_hash).await.expect("hello init");
+        init.save_compiled_policy(&SaveCompiledPolicyInput {
+            row_id: new_id(901),
+            device_id: dev1.clone(),
+            sha256: hash1,
+            document: b"{}",
+            unsupported_families: &[],
+            global_policy_version: 1,
+            builtin_policy_version: 1,
+            compiled_ms: T0,
+        })
+        .await
+        .expect("save H1");
+        init.commit().await.expect("commit init");
+
+        // Bump global_policy_version to 2 so H1 is behind platform_state.
+        must(&mut admin, "UPDATE app.platform_state SET global_policy_version = 2").await;
+
+        async fn wait_for_device_lock(admin: &mut sqlx::PgConnection) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while count(admin, "SELECT count(*) FROM pg_locks WHERE NOT granted").await == 0 {
+                assert!(tokio::time::Instant::now() < deadline, "waiter never blocked on device row lock");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        // 1. `record_policy_ack`: Tx1 locks device, saves H2, commits while Tx2 blocks on `record_policy_ack(H1, refused)`.
+        //    Tx2 MUST see H2 (StaleRefused) and leave `policy_refused_sha256` NULL.
+        let mut tx1 = scope1.begin(&db).await.expect("tx1");
+        assert_eq!(tx1.lock_tenant(Hold::Shared).await.expect("t1"), Some(false));
+        assert!(matches!(tx1.lock_device_for_recompile(&dev1).await.expect("lock1"), RecompileDeviceCheck::Due { .. }));
+
+        let db_ack = db.clone();
+        let scope_ack = scope1.clone();
+        let dev_ack = dev1.clone();
+        let ack_task = tokio::spawn(async move {
+            let mut tx2 = scope_ack.begin(&db_ack).await.expect("tx2");
+            assert_eq!(tx2.lock_tenant(Hold::Shared).await.expect("t2"), Some(false));
+            let outcome = tx2
+                .record_policy_ack(
+                    &dev_ack,
+                    &PolicyAck { sha256: Sha256Hex(hash1), accepted: false, reason: Some(PolicyRefusal::Invalid) },
+                )
+                .await
+                .expect("ack");
+            tx2.commit().await.expect("commit tx2");
+            outcome
+        });
+        wait_for_device_lock(&mut admin).await;
+
+        tx1.save_compiled_policy(&SaveCompiledPolicyInput {
+            row_id: new_id(902),
+            device_id: dev1.clone(),
+            sha256: hash2,
+            document: b"{}",
+            unsupported_families: &[],
+            global_policy_version: 2,
+            builtin_policy_version: 1,
+            compiled_ms: T0 + 1000,
+        })
+        .await
+        .expect("save H2");
+        tx1.commit().await.expect("commit tx1");
+
+        let ack_outcome = ack_task.await.expect("ack join");
+        assert_eq!(
+            ack_outcome,
+            RecordPolicyAckOutcome::StaleRefused,
+            "record_policy_ack must read post-wait compiled sha256 H2, not stale pre-wait H1"
+        );
+        let refused_count = count(
+            &mut admin,
+            &format!("SELECT count(*) FROM app.devices WHERE id = '{dev1}' AND policy_refused_sha256 IS NOT NULL"),
+        )
+        .await;
+        assert_eq!(refused_count, 0, "stale refusal must not overwrite policy_refused_sha256");
+
+        // 2. `lock_device_for_recompile`: bump global_policy_version to 3; Tx1 saves v3 while Tx2 blocks on device lock.
+        //    Tx2 MUST see AlreadyCurrent, not Due.
+        must(&mut admin, "UPDATE app.platform_state SET global_policy_version = 3").await;
+        let mut tx1 = scope1.begin(&db).await.expect("tx1 rec");
+        assert_eq!(tx1.lock_tenant(Hold::Shared).await.expect("t1 rec"), Some(false));
+        assert!(matches!(
+            tx1.lock_device_for_recompile(&dev1).await.expect("lock1 rec"),
+            RecompileDeviceCheck::Due { .. }
+        ));
+
+        let db_rec = db.clone();
+        let scope_rec = scope1.clone();
+        let dev_rec = dev1.clone();
+        let rec_task = tokio::spawn(async move {
+            let mut tx2 = scope_rec.begin(&db_rec).await.expect("tx2 rec");
+            assert_eq!(tx2.lock_tenant(Hold::Shared).await.expect("t2 rec"), Some(false));
+            let check = tx2.lock_device_for_recompile(&dev_rec).await.expect("lock2 rec");
+            let _ = tx2.rollback().await;
+            check
+        });
+        wait_for_device_lock(&mut admin).await;
+
+        tx1.save_compiled_policy(&SaveCompiledPolicyInput {
+            row_id: new_id(903),
+            device_id: dev1.clone(),
+            sha256: [0x44u8; 32],
+            document: b"{}",
+            unsupported_families: &[],
+            global_policy_version: 3,
+            builtin_policy_version: 1,
+            compiled_ms: T0 + 2000,
+        })
+        .await
+        .expect("save v3");
+        tx1.commit().await.expect("commit v3");
+
+        let rec_check = rec_task.await.expect("rec join");
+        assert!(
+            matches!(rec_check, RecompileDeviceCheck::AlreadyCurrent { global_policy_version: 3, .. }),
+            "lock_device_for_recompile must see post-wait v3 as AlreadyCurrent, got {rec_check:?}"
+        );
+
+        // 3. `record_hello_policy`: bump global_policy_version to 4; Tx1 saves v4 while Tx2 blocks in `record_hello_policy`.
+        //    Tx2 MUST see `needs_compile == false`.
+        must(&mut admin, "UPDATE app.platform_state SET global_policy_version = 4").await;
+        let mut tx1 = scope1.begin(&db).await.expect("tx1 hello");
+        assert_eq!(tx1.lock_tenant(Hold::Shared).await.expect("t1 hello"), Some(false));
+        assert!(matches!(
+            tx1.lock_device_for_recompile(&dev1).await.expect("lock1 hello"),
+            RecompileDeviceCheck::Due { .. }
+        ));
+
+        let db_hello = db.clone();
+        let scope_hello = scope1.clone();
+        let dev_hello = dev1.clone();
+        let schemas_hello = schemas.clone();
+        let hello_task = tokio::spawn(async move {
+            let mut tx2 = scope_hello.begin(&db_hello).await.expect("tx2 hello");
+            assert_eq!(tx2.lock_tenant(Hold::Shared).await.expect("t2 hello"), Some(false));
+            let outcome = tx2
+                .record_hello_policy(&dev_hello, &schemas_hello, Some([0x44u8; 32]), hello_hash)
+                .await
+                .expect("hello2");
+            tx2.commit().await.expect("commit hello2");
+            outcome
+        });
+        wait_for_device_lock(&mut admin).await;
+
+        tx1.save_compiled_policy(&SaveCompiledPolicyInput {
+            row_id: new_id(904),
+            device_id: dev1.clone(),
+            sha256: [0x55u8; 32],
+            document: b"{}",
+            unsupported_families: &[],
+            global_policy_version: 4,
+            builtin_policy_version: 1,
+            compiled_ms: T0 + 3000,
+        })
+        .await
+        .expect("save v4");
+        tx1.commit().await.expect("commit v4");
+
+        let hello_outcome = hello_task.await.expect("hello join");
+        assert_eq!(
+            hello_outcome,
+            RecordHelloPolicyOutcome::Updated { schemas_changed: false, needs_compile: false },
+            "record_hello_policy must see post-wait v4 as current (needs_compile == false)"
+        );
+
+        admin.close().await.expect("close admin");
+        db.close().await;
+        database.destroy().await;
+    });
+}

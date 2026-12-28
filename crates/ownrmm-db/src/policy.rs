@@ -865,15 +865,7 @@ impl TenantTx {
             r#"SELECT d.revoked_at IS NOT NULL AS "revoked!",
                       d.policy_schemas::text AS "policy_schemas_json!",
                       d.policy_refused_sha256,
-                      (d.policy_lease_until IS NOT NULL AND d.policy_lease_until > now()) AS "lease_active!",
-                      EXISTS (
-                          SELECT 1 FROM app.compiled_policies AS c
-                          CROSS JOIN app.platform_state AS s
-                          WHERE c.tenant_id = d.tenant_id
-                            AND c.device_id = d.id
-                            AND c.global_policy_version >= s.global_policy_version
-                            AND c.builtin_policy_version >= s.builtin_policy_version
-                      ) AS "compiled_current!"
+                      (d.policy_lease_until IS NOT NULL AND d.policy_lease_until > now()) AS "lease_active!"
                FROM app.devices AS d
                WHERE d.tenant_id = $1 AND d.id = $2
                FOR NO KEY UPDATE"#,
@@ -889,6 +881,24 @@ impl TenantTx {
         if dev.revoked {
             return Ok(RecordHelloPolicyOutcome::DeviceRevoked);
         }
+
+        // Read `compiled_policies` in a fresh statement strictly after the lock wait on `app.devices` so
+        // `READ COMMITTED` sees any compilation committed by the transaction we waited behind (`MT-114.3`).
+        let compiled_current = sqlx::query_scalar!(
+            r#"SELECT EXISTS (
+                   SELECT 1 FROM app.compiled_policies AS c
+                   CROSS JOIN app.platform_state AS s
+                   WHERE c.tenant_id = $1
+                     AND c.device_id = $2
+                     AND s.singleton
+                     AND c.global_policy_version >= s.global_policy_version
+                     AND c.builtin_policy_version >= s.builtin_policy_version
+               ) AS "compiled_current!""#,
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
 
         let prev_schemas = parse_policy_schemas_json(&dev.policy_schemas_json)?;
         let schemas_changed = &prev_schemas != policy_schemas;
@@ -937,7 +947,7 @@ impl TenantTx {
 
         Ok(RecordHelloPolicyOutcome::Updated {
             schemas_changed,
-            needs_compile: schemas_changed || (!dev.compiled_current && !dev.lease_active),
+            needs_compile: schemas_changed || (!compiled_current && !dev.lease_active),
         })
     }
 
@@ -952,23 +962,13 @@ impl TenantTx {
         let device_uuid = convert::uuid(device_id)?;
         self.held.take(Place::Device, device_uuid, Hold::Exclusive)?;
 
-        let Some(row) = sqlx::query!(
+        let Some(dev) = sqlx::query!(
             r#"SELECT d.revoked_at IS NOT NULL AS "revoked!",
                       d.agent_removed_at IS NOT NULL AS "agent_removed!",
-                      d.policy_lease_until IS NOT NULL AS "has_lease!",
-                      s.global_policy_version AS "global_policy_version!",
-                      s.builtin_policy_version AS "builtin_policy_version!",
-                      EXISTS (
-                          SELECT 1 FROM app.compiled_policies AS c
-                          WHERE c.tenant_id = d.tenant_id
-                            AND c.device_id = d.id
-                            AND c.global_policy_version >= s.global_policy_version
-                            AND c.builtin_policy_version >= s.builtin_policy_version
-                      ) AS "compiled_current!"
+                      d.policy_lease_until IS NOT NULL AS "has_lease!"
                FROM app.devices AS d
-               CROSS JOIN app.platform_state AS s
-               WHERE d.tenant_id = $1 AND d.id = $2 AND s.singleton
-               FOR NO KEY UPDATE OF d"#,
+               WHERE d.tenant_id = $1 AND d.id = $2
+               FOR NO KEY UPDATE"#,
             self.tenant,
             device_uuid,
         )
@@ -978,14 +978,35 @@ impl TenantTx {
             return Ok(RecompileDeviceCheck::RevokedOrMissing);
         };
 
-        if row.revoked || row.agent_removed {
+        if dev.revoked || dev.agent_removed {
             return Ok(RecompileDeviceCheck::RevokedOrMissing);
         }
+
+        // Read `platform_state` and `compiled_policies` in a fresh statement strictly after waiting on
+        // `app.devices` so `READ COMMITTED` observes any compilation committed ahead of us (`MT-122.3`).
+        let row = sqlx::query!(
+            r#"SELECT s.global_policy_version AS "global_policy_version!",
+                      s.builtin_policy_version AS "builtin_policy_version!",
+                      EXISTS (
+                          SELECT 1 FROM app.compiled_policies AS c
+                          WHERE c.tenant_id = $1
+                            AND c.device_id = $2
+                            AND c.global_policy_version >= s.global_policy_version
+                            AND c.builtin_policy_version >= s.builtin_policy_version
+                      ) AS "compiled_current!"
+               FROM app.platform_state AS s
+               WHERE s.singleton"#,
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_one(&mut *self.tx)
+        .await?;
+
         let global_policy_version = convert::unsigned(row.global_policy_version)?;
         let builtin_policy_version = convert::unsigned(row.builtin_policy_version)?;
         if row.compiled_current {
             Ok(RecompileDeviceCheck::AlreadyCurrent {
-                has_lease: row.has_lease,
+                has_lease: dev.has_lease,
                 global_policy_version,
                 builtin_policy_version,
             })
@@ -1295,13 +1316,10 @@ impl TenantTx {
         let Some(dev) = sqlx::query!(
             r#"SELECT d.revoked_at IS NOT NULL AS "revoked!",
                       d.policy_hello_sha256,
-                      d.policy_refused_sha256,
-                      c.sha256 AS "compiled_sha256?"
+                      d.policy_refused_sha256
                FROM app.devices AS d
-               LEFT JOIN app.compiled_policies AS c
-                 ON c.tenant_id = d.tenant_id AND c.device_id = d.id
                WHERE d.tenant_id = $1 AND d.id = $2
-               FOR NO KEY UPDATE OF d"#,
+               FOR NO KEY UPDATE"#,
             self.tenant,
             device_uuid,
         )
@@ -1315,7 +1333,16 @@ impl TenantTx {
             return Ok(RecordPolicyAckOutcome::DeviceRevoked);
         }
 
-        let Some(compiled_sha256) = dev.compiled_sha256 else {
+        // Read `compiled_policies.sha256` in a fresh statement strictly after the lock wait on `app.devices`
+        // so `READ COMMITTED` never compares against a stale pre-wait snapshot (`PR-175.4`, `MT-114.3`).
+        let Some(compiled_sha256) = sqlx::query_scalar!(
+            "SELECT sha256 FROM app.compiled_policies WHERE tenant_id = $1 AND device_id = $2",
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
             return Ok(RecordPolicyAckOutcome::NoCompiledPolicy);
         };
         let ack_bytes = ack.sha256.0;

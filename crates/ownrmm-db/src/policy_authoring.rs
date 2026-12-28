@@ -906,6 +906,68 @@ impl TenantTx {
         Ok(out)
     }
 
+    /// Bounded read-only variant of [`TenantTx::read_active_devices_for_targets`] for `global` previews
+    /// (`MT-187`, `UP-44.2`). Fetches at most `limit + 1` active devices in ascending `id` order, returning up to
+    /// `limit` decoded devices and whether more active devices exist beyond `limit`. Takes no row lock.
+    ///
+    /// # Errors
+    ///
+    /// A database or stored-data decoding error.
+    pub async fn read_active_devices_for_targets_limited(
+        &mut self,
+        targets: &[PolicyTarget],
+        limit: usize,
+    ) -> Result<(Vec<ActiveDevicePolicyInput>, bool), Error> {
+        if targets.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let fetch_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+        let SplitTargets { include_all, site_ids, rings, tag_ids, device_ids } = split_targets(targets)?;
+        let mut rows = sqlx::query!(
+            r#"SELECT d.id, d.site_id, d.ring, d.policy_schemas::text AS "policy_schemas_json!"
+               FROM app.devices AS d
+               WHERE d.tenant_id = $1
+                 AND d.revoked_at IS NULL
+                 AND d.agent_removed_at IS NULL
+                 AND (
+                     $2::boolean
+                     OR d.site_id = ANY($3::uuid[])
+                     OR d.ring = ANY($4::text[])
+                     OR d.id = ANY($5::uuid[])
+                     OR EXISTS (
+                         SELECT 1 FROM app.device_tags AS dt
+                         WHERE dt.tenant_id = d.tenant_id
+                           AND dt.device_id = d.id
+                           AND dt.tag_id = ANY($6::uuid[])
+                     )
+                 )
+               ORDER BY d.id ASC
+               LIMIT $7"#,
+            self.tenant,
+            include_all,
+            &site_ids,
+            &rings,
+            &device_ids,
+            &tag_ids,
+            fetch_limit,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(ActiveDevicePolicyInput {
+                device_id: convert::id(row.id),
+                site_id: convert::id(row.site_id),
+                ring: parse_ring(&row.ring)?,
+                policy_schemas: parse_policy_schemas_json(&row.policy_schemas_json)?,
+            });
+        }
+        Ok((out, has_more))
+    }
+
     /// Loads `device_tags` for a batch of devices in one SQL query (`MT-117`).
     ///
     /// # Errors

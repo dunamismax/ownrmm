@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                   SELECT 1 FROM app.compiled_policies AS c\n                   CROSS JOIN app.platform_state AS s\n                   WHERE c.tenant_id = $1\n                     AND c.device_id = $2\n                     AND s.singleton\n                     AND c.global_policy_version >= s.global_policy_version\n                     AND c.builtin_policy_version >= s.builtin_policy_version\n               ) AS \"compiled_current!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "compiled_current!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "efd00c7fc677f0bfaa792bd08f35585ff25ef54d14e302b3bab7695715ad6934"
+}

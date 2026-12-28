@@ -1061,9 +1061,9 @@ async fn walk(
         if global.global_policy_version != global_version {
             return Err(Refusal::Conflict);
         }
-        let mut devices = tx.read_active_devices_for_targets(&[PolicyTarget::Tenant]).await.map_err(failed)?;
-        walked.has_more |= devices.len() > room;
-        devices.truncate(room);
+        let (devices, more) =
+            tx.read_active_devices_for_targets_limited(&[PolicyTarget::Tenant], room).await.map_err(failed)?;
+        walked.has_more |= more;
         room -= devices.len();
         walked.tenants += 1;
         let ids = ids_of(&devices);

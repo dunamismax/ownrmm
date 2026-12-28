@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.revoked_at IS NOT NULL AS \"revoked!\",\n                      d.policy_schemas::text AS \"policy_schemas_json!\",\n                      d.policy_refused_sha256,\n                      (d.policy_lease_until IS NOT NULL AND d.policy_lease_until > now()) AS \"lease_active!\"\n               FROM app.devices AS d\n               WHERE d.tenant_id = $1 AND d.id = $2\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revoked!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "policy_schemas_json!",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "policy_refused_sha256",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "policy_refused_sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "lease_active!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      true,
+      null
+    ]
+  },
+  "hash": "d2d988b3c107ae63fdd9d474412dbfec45852f4521c2544e0c7f6128d5323685"
+}

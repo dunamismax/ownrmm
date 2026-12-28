@@ -1,0 +1,48 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT s.global_policy_version AS \"global_policy_version!\",\n                      s.builtin_policy_version AS \"builtin_policy_version!\",\n                      EXISTS (\n                          SELECT 1 FROM app.compiled_policies AS c\n                          WHERE c.tenant_id = $1\n                            AND c.device_id = $2\n                            AND c.global_policy_version >= s.global_policy_version\n                            AND c.builtin_policy_version >= s.builtin_policy_version\n                      ) AS \"compiled_current!\"\n               FROM app.platform_state AS s\n               WHERE s.singleton",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "global_policy_version!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "global_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "builtin_policy_version!",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "platform_state",
+            "name": "builtin_policy_version"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "compiled_current!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "d6aa2fc10372eaa76ae9539ab5703da5d1bff277af085d4bf747e9a5fba22a3e"
+}

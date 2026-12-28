@@ -1725,3 +1725,72 @@ fn wu_125_a_tenant_that_cannot_be_read_stops_no_look_at_every_tenant() {
         office.close().await;
     });
 }
+
+/// `MT-187`, `UP-44.2`: global previews bound the last tenant's device read in SQL (`LIMIT room + 1`) instead of
+/// reading and decoding every device in that tenant before truncating.
+#[test]
+fn mt_187_up_44_2_global_preview_limits_last_tenant_device_query() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { update_preview_devices: 5, ..roomy_bounds() };
+        let Some(mut office) = Office::open(bounds).await else { return };
+        // Tenant 1 ("Patched Clinic"): 3 active devices -> leaves room = 2 for Tenant 2.
+        for _ in 0..3 {
+            let _ = office.device().await;
+        }
+        // Tenant 2 ("Zz Clinic", sorts after Tenant 1): 6 active devices.
+        let t2 = office.desk.world.tenant(&office.desk.admin_cookie, "Zz Clinic").await;
+        let s2 = create_site(&office.desk.world, &office.desk.admin_cookie, &t2, "Branch").await;
+        let mut t2_devices = Vec::new();
+        for i in 0..6u8 {
+            let (dev, _) =
+                enroll_via_api(&office.desk.world, &office.desk.admin_cookie, &t2, &s2.id, &format!("zz-{i}"), 150 + i)
+                    .await;
+            t2_devices.push(dev);
+        }
+        t2_devices.sort();
+        // Corrupt the 6th device (well past `LIMIT room + 1 = 3`): an unbounded query reads and fails to decode it,
+        // whereas SQL `LIMIT 3` never fetches or decodes it.
+        office
+            .desk
+            .world
+            .database
+            .change_device(&t2_devices[5], r#"policy_schemas = '{"defender": "bad"}'::jsonb"#)
+            .await;
+
+        let look = json!({
+            "kind": "decide",
+            "key": "kb:5031234",
+            "decision": "hold",
+            "through_revision": null,
+            "released_through_ms": null,
+            "locked": false
+        });
+        let reply = office.global("/preview", &look).await;
+        assert_eq!(reply.status, 200, "global preview must not read past room in the last tenant: {}", reply.text());
+        let seen: GlobalUpdateDecisionPreviewResponse = serde_json::from_slice(&reply.body).expect("preview");
+        assert_eq!(seen.effect.device_count, 5);
+        assert_eq!(seen.tenant_count, 2);
+        assert!(seen.has_more_tenants);
+
+        // Exact-fit boundary: revoke the last 4 devices of T2 so total active = 3 + 2 = 5 == update_preview_devices.
+        // With no 3rd tenant, `has_more_tenants` must be `false`.
+        for dev in &t2_devices[2..] {
+            office.desk.world.database.change_device(dev, "revoked_at = now()").await;
+        }
+        let exact_reply = office.global("/preview", &look).await;
+        assert_eq!(exact_reply.status, 200, "{}", exact_reply.text());
+        let exact: GlobalUpdateDecisionPreviewResponse = serde_json::from_slice(&exact_reply.body).expect("exact");
+        assert_eq!((exact.effect.device_count, exact.tenant_count, exact.has_more_tenants), (5, 2, false));
+
+        // Adding a 3rd tenant when room is already 0 must set `has_more_tenants = true`.
+        let t3 = office.desk.world.tenant(&office.desk.admin_cookie, "Zzz Third").await;
+        let s3 = create_site(&office.desk.world, &office.desk.admin_cookie, &t3, "Outpost").await;
+        let _ = enroll_via_api(&office.desk.world, &office.desk.admin_cookie, &t3, &s3.id, "zzz-1", 190).await;
+        let third_reply = office.global("/preview", &look).await;
+        assert_eq!(third_reply.status, 200, "{}", third_reply.text());
+        let third: GlobalUpdateDecisionPreviewResponse = serde_json::from_slice(&third_reply.body).expect("third");
+        assert_eq!((third.effect.device_count, third.tenant_count, third.has_more_tenants), (5, 2, true));
+
+        office.close().await;
+    });
+}

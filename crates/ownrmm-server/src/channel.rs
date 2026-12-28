@@ -83,7 +83,9 @@ use crate::monitor_worker::{
 };
 use crate::policy;
 use crate::ratelimit::{Decision, FrameRateLimiter};
-use crate::registry::{BackoffStatus, ChannelRegistry, ChannelSignal, ControlSignal, PolicySendGate, QueuedFrame};
+use crate::registry::{
+    BackoffStatus, ChannelRegistry, ChannelSignal, ControlSignal, PolicySendReservation, QueuedFrame,
+};
 use crate::remote_access::{RemoteAccessEvalTrigger, evaluate_unapproved_remote_access_in_tx};
 use crate::respond::{self, Refusal};
 use crate::scheduler;
@@ -2951,6 +2953,14 @@ async fn handle_hello(
                             );
                             return JobStep::CloseGoingAway;
                         }
+                        if let Err(db_err) = tx.mark_policy_due(&ctx.device_id).await {
+                            let _ = tx.rollback().await;
+                            state.log.error(
+                                "policy_database_error",
+                                &[("kind", Logged::Text(&format!("{:?}", db_err.kind())))],
+                            );
+                            return JobStep::CloseGoingAway;
+                        }
                         match tx.record_policy_compile_limit_alert(&alert_id, &ctx.device_id, &detail, now_ms).await {
                             Ok(opened) => limit_alert_opened = opened,
                             Err(db_err) => {
@@ -2985,6 +2995,25 @@ async fn handle_hello(
                             ],
                         );
                     }
+                }
+                Err(policy::PolicyServiceError::InvalidStoredDocument) => {
+                    // MT-186.8: keep newly persisted `policy_schemas` and any existing compiled policy untouched,
+                    // mark due with a 5-minute lease so the recompiler retries after repair, and keep the channel open.
+                    if let Err(db_err) = tx.set_device_policy_lease(&ctx.device_id).await {
+                        let _ = tx.rollback().await;
+                        state
+                            .log
+                            .error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", db_err.kind())))]);
+                        return JobStep::CloseGoingAway;
+                    }
+                    if let Err(db_err) = tx.mark_policy_due(&ctx.device_id).await {
+                        let _ = tx.rollback().await;
+                        state
+                            .log
+                            .error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", db_err.kind())))]);
+                        return JobStep::CloseGoingAway;
+                    }
+                    state.log.warn("policy_compile_unreadable_document", &[]);
                 }
                 Err(err) => {
                     let _ = tx.rollback().await;
@@ -3426,8 +3455,9 @@ async fn handle_update_status(state: &Shared, ctx: &mut AuthenticatedCtx, status
     if ctx.scope.is_read_only() {
         return UpdateStatusStep::CloseRevoked;
     }
-    // A rollout can have started since a connection rollback was first reported (UP-36).
-    if answered.is_none() && ctx.update_stored.as_ref() == Some(status) && !UpdateNews::is_connection_rollback(status) {
+    // A rollout can have started since an outcome was first reported (`UP-34.1`, `UP-36`).
+    let may_affect_new_rollout = matches!(status.state, UpdateState::Failed | UpdateState::RolledBack);
+    if answered.is_none() && ctx.update_stored.as_ref() == Some(status) && !may_affect_new_rollout {
         return UpdateStatusStep::Taken;
     }
     let Ok(row_id) = new_id() else { return UpdateStatusStep::CloseGoingAway };
@@ -3740,8 +3770,8 @@ async fn deliver_policy_from_state(
     };
     let min_interval_ms = u64::try_from(state.bounds.policy_set_min_interval.as_millis()).unwrap_or(u64::MAX);
     let now_mono = state.clock.monotonic_ms();
-    match state.channels.check_policy_send(&ctx.device_id, now_mono, min_interval_ms) {
-        PolicySendGate::Allowed => {
+    match state.channels.reserve_policy_send(&ctx.device_id, now_mono, min_interval_ms) {
+        PolicySendReservation::Reserved(guard) => {
             if send_server_frame(
                 ws,
                 &ctx.effective_limits,
@@ -3755,11 +3785,11 @@ async fn deliver_policy_from_state(
             {
                 return JobStep::Closed;
             }
-            state.channels.record_policy_sent(&ctx.device_id, now_mono, min_interval_ms);
+            guard.commit(state.clock.monotonic_ms());
             *policy_retry_deadline = None;
             JobStep::Continue
         }
-        PolicySendGate::RateLimited { remaining_ms } => {
+        PolicySendReservation::RateLimited { remaining_ms } => {
             // PR-175 item 3: arm a deferred retry timer so mid-minute policy changes deliver once the minute
             // elapses without waiting for a heartbeat.
             *policy_retry_deadline = Some(Instant::now() + Duration::from_millis(remaining_ms.max(1)));

@@ -68,10 +68,18 @@ fn quiet(bounds: Bounds) -> Bounds {
 
 impl Scene {
     async fn start(bounds: Bounds) -> Option<Self> {
+        Self::start_with_versions(bounds, &[NEW]).await
+    }
+
+    async fn start_with_versions(bounds: Bounds, versions: &[Version]) -> Option<Self> {
         let store = Store::new();
-        store.add(NEW, v(0, 0), b"the agent, version 1.5");
+        for &version in versions {
+            let body = format!("the agent, version {version}");
+            store.add(version, v(0, 0), body.as_bytes());
+        }
         let world = World::start_with_releases(quiet(bounds), store.path(), release_keys()).await?;
-        until("the look", || world.state().0.releases.count() == 1).await;
+        let expected = versions.len();
+        until("the look", || world.state().0.releases.count() == expected).await;
         let admin = world.operator("rollouts", true).await;
         let cookie = world.session(&admin).await;
         let tenants = [world.tenant(&cookie, "Clinic").await, world.tenant(&cookie, "Workshop").await];
@@ -96,10 +104,20 @@ impl Scene {
     }
 
     async fn begin(&self, waiting_hours: u32) -> Id {
-        let body = json!({ "version": "1.5.0", "waiting_hours": waiting_hours, "reason": "the autumn release" });
+        self.begin_version(NEW, waiting_hours).await
+    }
+
+    async fn begin_version(&self, version: Version, waiting_hours: u32) -> Id {
+        let body =
+            json!({ "version": version.to_string(), "waiting_hours": waiting_hours, "reason": "the autumn release" });
         let reply = self.call("POST", ROLLOUTS, Some(&body)).await;
         assert_eq!(reply.status, 201, "{}", reply.text());
         read::<AgentRolloutStartedResponse>(&reply).rollout.id
+    }
+
+    async fn end_rollout(&self, rollout: &Id) {
+        let reply = self.call("POST", &format!("{ROLLOUTS}/{rollout}/end"), Some(&json!({}))).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
     }
 
     async fn look(&self) {
@@ -127,9 +145,10 @@ impl Scene {
     }
 
     async fn restart(self, bounds: Bounds) -> Self {
+        let expected = self.world.state().0.releases.count();
         let Self { world, store, admin, tenants } = self;
         let world = world.restart_with_releases(quiet(bounds), store.path(), release_keys()).await;
-        until("the look", || world.state().0.releases.count() == 1).await;
+        until("the look", || world.state().0.releases.count() == expected).await;
         Self { world, store, admin, tenants }
     }
 }
@@ -137,35 +156,56 @@ impl Scene {
 impl SimPc {
     /// Connects anew, as an agent that restarted does: with the version that runs, and with its last outcome.
     async fn connect(&mut self, scene: &Scene, version: Version, outcome: Option<(UpdateState, Option<&str>)>) {
+        self.connect_with(scene, version, outcome.map(|(state, reason)| (NEW, state, reason))).await;
+    }
+
+    async fn connect_with(
+        &mut self,
+        scene: &Scene,
+        version: Version,
+        outcome: Option<(Version, UpdateState, Option<&str>)>,
+    ) {
         self.agent = Agent::connect(&scene.world, &self.key, version, &[UPDATE_FEATURE], true).await;
-        if let Some((state, reason)) = outcome {
-            self.agent.say(&status(NEW, state, reason)).await;
+        if let Some((of_version, state, reason)) = outcome {
+            self.agent.say(&status(of_version, state, reason)).await;
         }
         assert_eq!(self.agent.hears().await, []);
     }
 
     /// The offers that have come. Each is the owner's own.
     async fn offers(&mut self) -> usize {
+        self.offers_version(NEW).await
+    }
+
+    async fn offers_version(&mut self, expected: Version) -> usize {
         let heard = self.agent.hears().await;
         for frame in &heard {
             let ServerFrame::UpdateOffer(offer) = frame else { panic!("{frame:?}") };
-            assert_eq!(open_manifest(&offer.manifest, &release_keys()).expect("signed").version, NEW);
+            assert_eq!(open_manifest(&offer.manifest, &release_keys()).expect("signed").version, expected);
         }
         heard.len()
     }
 
     async fn answers(&mut self, state: UpdateState, reason: Option<&str>) {
+        self.answers_version(NEW, state, reason).await;
+    }
+
+    async fn answers_version(&mut self, of_version: Version, state: UpdateState, reason: Option<&str>) {
         // Before it knows the key an agent names no version (`UP-6`).
-        let version = if state == UpdateState::Refused { v(0, 0) } else { NEW };
+        let version = if state == UpdateState::Refused { v(0, 0) } else { of_version };
         self.agent.say(&status(version, state, reason)).await;
         assert_eq!(self.agent.hears().await, []);
     }
 
     /// Takes the offer and comes back on the new version.
     async fn updates(&mut self, scene: &Scene) {
-        assert_eq!(self.offers().await, 1);
-        self.answers(UpdateState::Downloading, None).await;
-        self.connect(scene, NEW, Some((UpdateState::Installed, None))).await;
+        self.updates_to(scene, NEW).await;
+    }
+
+    async fn updates_to(&mut self, scene: &Scene, version: Version) {
+        assert_eq!(self.offers_version(version).await, 1);
+        self.answers_version(version, UpdateState::Downloading, None).await;
+        self.connect_with(scene, version, Some((version, UpdateState::Installed, None))).await;
         scene.seen(self).await;
     }
 
@@ -200,6 +240,43 @@ fn q_180_up_36_a_repeat_on_the_same_connection_can_be_the_first_match() {
         let detail = scene.detail(&rollout).await;
         assert_eq!(detail.rings[0].blocking, 1, "the waiting peer alone");
         assert!(detail.is_stopped);
+        scene.world.stop().await;
+    });
+}
+
+/// `PR-212.1`, `UP-34.1`, `MT-179`: repeating an identical `Failed` `update.status` on the same connection after a
+/// rollout begins must transition the waiting rollout target to `failed` while keeping the device's original outcome
+/// timestamp unchanged.
+#[test]
+fn pr_212_1_up_34_1_mt_179_same_connection_failed_repeat_transitions_new_rollout_target() {
+    ownrmm_db::testing::run(async {
+        let Some(scene) = Scene::start(roomy_bounds()).await else { return };
+        let mut pc = scene.pc(0, 226, "canary").await;
+
+        // 1. Report `Failed` for version NEW on this connection BEFORE any rollout exists.
+        pc.answers(UpdateState::Failed, Some("download")).await;
+        let path = format!("/api/v1/tenants/{}/devices/{}/agent-update", pc.tenant, pc.key.0);
+        let before: DeviceAgentUpdateResponse = read(&scene.call("GET", &path, None).await);
+        let original_outcome_ms = before.outcome.expect("original device outcome").reported_ms;
+
+        // 2. Advance wall clock and start a rollout for NEW (target starts waiting, 0 offers).
+        scene.world.wall().advance_ms(10_000);
+        let rollout = scene.begin(0).await;
+        assert_eq!(scene.state(&rollout, &pc).await, (RolloutTargetState::Waiting, None, 0));
+
+        // 3. Repeat the exact same `Failed` status on the same connection with zero offers sent.
+        pc.answers(UpdateState::Failed, Some("download")).await;
+        assert_eq!(
+            scene.state(&rollout, &pc).await,
+            (RolloutTargetState::Failed, Some("download".into()), 0),
+            "same-connection Failed repeat must transition the newly started rollout target to failed"
+        );
+        let after: DeviceAgentUpdateResponse = read(&scene.call("GET", &path, None).await);
+        assert_eq!(
+            after.outcome.map(|o| o.reported_ms),
+            Some(original_outcome_ms),
+            "device-level original outcome timestamp must remain unchanged"
+        );
         scene.world.stop().await;
     });
 }
@@ -1104,5 +1181,492 @@ fn measure_a_start_beside_pcs_and_operators() {
         }
         let Ok(scene) = Arc::try_unwrap(scene) else { panic!("a task still runs") };
         scene.world.stop().await;
+    });
+}
+
+/// `P4.5`, `Q-180`, `Q-248`, `Q-255`, `MT-179`:
+/// - An unmatched `timeout_connect` report (before any rollout or from a PC enrolled after a rollout began)
+///   bars only the reporting PC for that version and lower versions, and never stops offers/promotion for other PCs.
+/// - A PC passed over / barred at rollout start (`was_target = false`) repeating `timeout_connect` never turns a
+///   skipped row into a version stop.
+#[test]
+fn q_180_q_255_unmatched_and_skipped_connection_rollbacks_bar_only_the_reporter() {
+    ownrmm_db::testing::run(async {
+        let v3 = v(1, 5);
+        let v4 = v(1, 6);
+        let store = Store::new();
+        store.add(v3, v(0, 0), b"the agent, version 1.5");
+        store.add(v4, v(1, 2), b"the agent, version 1.6 requiring >= 1.2");
+        let Some(world) = World::start_with_releases(quiet(roomy_bounds()), store.path(), release_keys()).await else {
+            return;
+        };
+        until("the look", || world.state().0.releases.count() == 2).await;
+        let admin = world.operator("rollouts", true).await;
+        let cookie = world.session(&admin).await;
+        let tenants = [world.tenant(&cookie, "Clinic").await, world.tenant(&cookie, "Workshop").await];
+        let scene = Scene { world, store, admin, tenants };
+
+        let mut canary = scene.pc(0, 21, "canary").await;
+        let mut standard = scene.pc(1, 22, "standard").await;
+        let mut unmatched = scene.pc(1, 23, "canary").await;
+        let mut skipped_newer = scene.pc(0, 25, "canary").await;
+        // `skipped_newer` already runs a version higher than v3 and v4 so both rollouts skip it (`passed_over` / `newer`, `was_target = false`).
+        skipped_newer.connect_with(&scene, v(2, 0), None).await;
+
+        // 1. Unmatched `timeout_connect` BEFORE any rollout of v3 exists.
+        unmatched.answers_version(v3, UpdateState::RolledBack, Some("timeout_connect")).await;
+        let unmatched_path = format!("/api/v1/tenants/{}/devices/{}/agent-update", unmatched.tenant, unmatched.key.0);
+        let u_view: DeviceAgentUpdateResponse = read(&scene.call("GET", &unmatched_path, None).await);
+        assert_eq!(u_view.barred_version.as_deref(), Some("1.5.0"), "unmatched report still bars reporter");
+
+        // 2. Start rollout of v3: `unmatched` is already barred (rolled_back with reason None); setting it aside
+        //    clears its individual hold and proves NO version-level connection stop exists (`Q-180`).
+        let r1 = scene.begin_version(v3, 0).await;
+        assert_eq!(scene.state(&r1, &skipped_newer).await.0, RolloutTargetState::PassedOver);
+        let aside_prior = json!({ "pcs": [unmatched.aside("rolled_back", None)], "reason": "prior unmatched bar" });
+        let aside_reply = scene.call("POST", &format!("{ROLLOUTS}/{r1}/set-aside"), Some(&aside_prior)).await;
+        assert_eq!(aside_reply.status, 200, "{}", aside_reply.text());
+        assert!(
+            !read::<AgentRolloutResponse>(&aside_reply).is_stopped,
+            "unmatched report before rollout must never stop other PCs once set aside"
+        );
+
+        // Q-255: a `passed_over` (`was_target = false`) PC (here already running newer v4 > v3) sending
+        // `timeout_connect` twice for v3 must neither turn its skipped row into a version stop nor stop `r1`!
+        skipped_newer.answers_version(v3, UpdateState::RolledBack, Some("timeout_connect")).await;
+        skipped_newer.answers_version(v3, UpdateState::RolledBack, Some("timeout_connect")).await;
+        assert_eq!(scene.state(&r1, &skipped_newer).await.0, RolloutTargetState::PassedOver);
+        assert!(
+            !scene.detail(&r1).await.is_stopped,
+            "Q-255: skipped (passed_over) row repeat must never trigger a version-level connection stop"
+        );
+
+        // `canary` receives offer, installs v3, opens standard, and `standard` finishes; `unmatched` gets 0 offers.
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        assert_eq!(unmatched.offers_version(v3).await, 0, "barred reporter must never be offered v3");
+        canary.updates_to(&scene, v3).await;
+        scene.look().await;
+        assert!(scene.detail(&r1).await.rings[1].opened_ms.is_some(), "standard ring must open");
+        assert_eq!(unmatched.offers_version(v3).await, 0);
+        standard.updates_to(&scene, v3).await;
+        // One look opens the empty `critical` ring; the next finishes the rollout (`UP-40`).
+        scene.look().await;
+        scene.look().await;
+        assert_eq!(scene.detail(&r1).await.rollout.state, AgentRolloutState::Finished);
+
+        // 3. Rollout of v4 (requires min_version 1.2.0):
+        //    - `unmatched` is still running 1.0.0 (< 1.2.0), so `r2` skips it as `passed_over` (`too_old`, `was_target = false`).
+        //    - Even when `unmatched` reports `timeout_connect` for v4 TWICE (transitioning its row to
+        //      `rolled_back`/`timeout_connect` via the bar), setting it aside clears `is_stopped` back to `false` (`Q-255`)!
+        //    - And a brand-new PC enrolled AFTER `r2` started sending `timeout_connect` bars only itself (`Q-180`).
+        let r2 = scene.begin_version(v4, 0).await;
+        assert_eq!(scene.state(&r2, &unmatched).await, (RolloutTargetState::PassedOver, Some("too_old".into()), 0));
+        unmatched.answers_version(v4, UpdateState::RolledBack, Some("timeout_connect")).await;
+        unmatched.answers_version(v4, UpdateState::RolledBack, Some("timeout_connect")).await;
+        assert_eq!(
+            scene.state(&r2, &unmatched).await,
+            (RolloutTargetState::RolledBack, Some("timeout_connect".into()), 0)
+        );
+        let aside_old = json!({
+            "pcs": [unmatched.aside("rolled_back", Some("timeout_connect"))],
+            "reason": "too_old skipped row repeat"
+        });
+        let aside_old_reply = scene.call("POST", &format!("{ROLLOUTS}/{r2}/set-aside"), Some(&aside_old)).await;
+        assert_eq!(aside_old_reply.status, 200, "{}", aside_old_reply.text());
+        assert!(
+            !read::<AgentRolloutResponse>(&aside_old_reply).is_stopped,
+            "Q-255: passed_over (too_old) PC repeating timeout_connect must never create a version stop"
+        );
+
+        let mut late_unmatched = scene.pc(0, 24, "canary").await;
+        late_unmatched.answers_version(v4, UpdateState::RolledBack, Some("timeout_connect")).await;
+        let late_path =
+            format!("/api/v1/tenants/{}/devices/{}/agent-update", late_unmatched.tenant, late_unmatched.key.0);
+        let l_view: DeviceAgentUpdateResponse = read(&scene.call("GET", &late_path, None).await);
+        assert_eq!(l_view.barred_version.as_deref(), Some("1.6.0"));
+        assert!(!scene.detail(&r2).await.is_stopped, "post-start unenrolled PC must never stop active rollout");
+
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        canary.updates_to(&scene, v4).await;
+        scene.look().await;
+        assert!(scene.detail(&r2).await.rings[1].opened_ms.is_some(), "v4 standard must open for eligible PCs");
+        assert_eq!(late_unmatched.offers_version(v4).await, 0);
+
+        scene.world.stop().await;
+    });
+}
+
+/// `P4.5`, `Q-248`, `Q-254`, `Q-255`, `Q-258`, `UP-32`, `UP-36`:
+/// - A late matched `timeout_connect` report for version 3 (even after the rollout ended and a later rollout
+///   skipped that PC under `Q-255`) stops version 3 and pauses earlier version 2 across all rings/tenants
+///   (blocking new offers, repeat offers, and standard-ring promotion) across restarts and new rollouts.
+/// - Promoting a higher replacement (version 4) to committed `standard` lifts the pause on version 2 (whether
+///   the higher opening followed OR preceded the late report per `Q-258`) while version 3 stays stopped.
+#[test]
+fn q_248_q_254_q_258_late_matched_rollback_pauses_lower_versions_until_higher_replacement_opens_standard() {
+    ownrmm_db::testing::run(async {
+        let v2 = v(1, 4);
+        let v3 = v(1, 5);
+        let v4 = v(1, 6);
+        let Some(mut scene) = Scene::start_with_versions(roomy_bounds(), &[v2, v3, v4]).await else { return };
+
+        let mut c_v3 = scene.pc(0, 31, "canary").await;
+        let mut c_v2 = scene.pc(1, 32, "canary").await;
+        let mut s_v2 = scene.pc(0, 33, "standard").await;
+        let mut c_v4 = scene.pc(1, 34, "canary").await;
+        let mut s_v4 = scene.pc(1, 35, "standard").await;
+
+        // 1. Start and end a rollout of v3 so `c_v3` is a genuine target (`was_target = true`) of ended v3.
+        let r_v3 = scene.begin_version(v3, 0).await;
+        scene.end_rollout(&r_v3).await;
+
+        // Q-255: bar `c_v3` with a non-connection rollback and run+end a second v3 rollout where `c_v3` is skipped.
+        // That later skip must NOT hide `c_v3`'s genuine target row in `r_v3`.
+        c_v3.answers_version(v3, UpdateState::RolledBack, Some("exited")).await;
+        let r_v3_skip = scene.begin_version(v3, 0).await;
+        scene.end_rollout(&r_v3_skip).await;
+
+        // 2. Start rollout of lower version v2; set aside `c_v3`'s pre-existing non-connection bar on `r_v2` so
+        //    `r_v2` is running and unstopped, then give `c_v2` and `c_v4` their first offers.
+        let r_v2 = scene.begin_version(v2, 0).await;
+        let aside_c3 = json!({ "pcs": [c_v3.aside("rolled_back", None)], "reason": "barred by earlier exited v3" });
+        let aside_c3_reply = scene.call("POST", &format!("{ROLLOUTS}/{r_v2}/set-aside"), Some(&aside_c3)).await;
+        assert_eq!(aside_c3_reply.status, 200, "{}", aside_c3_reply.text());
+        assert!(!read::<AgentRolloutResponse>(&aside_c3_reply).is_stopped);
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        assert_eq!(c_v2.offers_version(v2).await, 1);
+        assert_eq!(c_v4.offers_version(v2).await, 1);
+
+        // 3. `c_v3` sends a LATE matched `timeout_connect` for v3.
+        c_v3.answers_version(v3, UpdateState::RolledBack, Some("timeout_connect")).await;
+        assert!(
+            scene.detail(&r_v2).await.is_stopped,
+            "late matched timeout_connect for v3 must immediately pause lower version v2"
+        );
+
+        // Individual bar on `c_v3` bars v3 and lower versions (`Q-57`, `MT-179.2`).
+        let c3_path = format!("/api/v1/tenants/{}/devices/{}/agent-update", c_v3.tenant, c_v3.key.0);
+        let c3_view: DeviceAgentUpdateResponse = read(&scene.call("GET", &c3_path, None).await);
+        assert_eq!(c3_view.barred_version.as_deref(), Some("1.5.0"));
+
+        // Repeat offers and new offers for v2 are blocked even after repeat window elapses.
+        scene.world.wall().advance_ms(2 * HOUR);
+        scene.look().await;
+        assert_eq!(c_v2.offers_version(v2).await, 0, "repeat offer for v2 must be stopped while paused by v3");
+        assert_eq!(c_v4.offers_version(v2).await, 0);
+
+        // Even if every waiting canary of v2 reports installed on v2, v2's standard ring MUST NOT open while paused.
+        c_v2.connect_with(&scene, v2, Some((v2, UpdateState::Installed, None))).await;
+        c_v4.connect_with(&scene, v2, Some((v2, UpdateState::Installed, None))).await;
+        scene.seen(&mut c_v2).await;
+        scene.seen(&mut c_v4).await;
+        scene.look().await;
+        assert_eq!(
+            scene.detail(&r_v2).await.rings[1].opened_ms,
+            None,
+            "v2 standard ring must NOT open while paused by higher v3 connection rollback"
+        );
+
+        // 4. Restart server and start a brand-new rollout of v2: hold and bars survive restart and new rollout.
+        scene = scene.restart(roomy_bounds()).await;
+        assert!(scene.detail(&r_v2).await.is_stopped, "lower-version pause must survive server restart");
+        scene.end_rollout(&r_v2).await;
+        let mut c_v2_fresh = scene.pc(0, 36, "canary").await;
+        let r_v2_new = scene.begin_version(v2, 0).await;
+        let aside_c3_new = json!({ "pcs": [c_v3.aside("rolled_back", None)], "reason": "barred by v3" });
+        let aside_new_reply =
+            scene.call("POST", &format!("{ROLLOUTS}/{r_v2_new}/set-aside"), Some(&aside_c3_new)).await;
+        assert_eq!(aside_new_reply.status, 200, "{}", aside_new_reply.text());
+        assert!(
+            read::<AgentRolloutResponse>(&aside_new_reply).is_stopped,
+            "new rollout of v2 must remain paused by v3 even after setting barred PC aside"
+        );
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        assert_eq!(c_v2_fresh.offers_version(v2).await, 0);
+        scene.end_rollout(&r_v2_new).await;
+
+        // 5. Promote higher replacement v4 (1.6.0 > 1.5.0) through canary to committed standard opening (`Q-254`).
+        let r_v4 = scene.begin_version(v4, 0).await;
+        assert!(!scene.detail(&r_v4).await.is_stopped, "higher replacement v4 must not be stopped by v3");
+        c_v3.connect_with(&scene, v(1, 0), None).await;
+        c_v2.connect_with(&scene, v2, None).await;
+        c_v4.connect_with(&scene, v2, None).await;
+        s_v2.connect_with(&scene, v(1, 0), None).await;
+        s_v4.connect_with(&scene, v(1, 0), None).await;
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        for pc in [&mut c_v3, &mut c_v2, &mut c_v4, &mut c_v2_fresh] {
+            pc.updates_to(&scene, v4).await;
+        }
+        scene.look().await;
+        assert!(scene.detail(&r_v4).await.rings[1].opened_ms.is_some(), "v4 must open standard ring");
+        scene.end_rollout(&r_v4).await;
+
+        // 6. Now v2 may proceed when its own checks allow it, while v3 STAYS stopped!
+        let mut c_v2_after = scene.pc(0, 37, "canary").await;
+        let r_v2_after = scene.begin_version(v2, 0).await;
+        assert!(!scene.detail(&r_v2_after).await.is_stopped, "committed v4 standard opening must lift v2 pause");
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        c_v2_after.updates_to(&scene, v2).await;
+        scene.look().await;
+        assert!(
+            scene.detail(&r_v2_after).await.rings[1].opened_ms.is_some(),
+            "v2 standard ring opens once v4 lifted the pause and v2's own canary passed"
+        );
+        scene.end_rollout(&r_v2_after).await;
+
+        let mut c_v3_after = scene.pc(1, 38, "canary").await;
+        let r_v3_after = scene.begin_version(v3, 0).await;
+        assert!(scene.detail(&r_v3_after).await.is_stopped, "v3 itself must stay stopped forever");
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        assert_eq!(c_v3_after.offers_version(v3).await, 0);
+        scene.world.stop().await;
+
+        // 7. Q-258: a committed standard opening on v4 that PRECEDED a late matched timeout_connect for v3
+        //    still lifts the lower-version hold on v2 while v3 itself becomes and stays stopped.
+        let Some(scene2) = Scene::start_with_versions(roomy_bounds(), &[v2, v3, v4]).await else { return };
+        let mut late_c3 = scene2.pc(0, 41, "canary").await;
+        let mut prove_c4 = scene2.pc(1, 42, "canary").await;
+        let _std2 = scene2.pc(0, 43, "standard").await;
+
+        let r3_early = scene2.begin_version(v3, 0).await;
+        scene2.end_rollout(&r3_early).await;
+
+        // Prove v4 to committed standard opening BEFORE `late_c3` reports.
+        let r4_early = scene2.begin_version(v4, 0).await;
+        scene2.world.wall().advance_ms(30_000);
+        scene2.look().await;
+        late_c3.updates_to(&scene2, v4).await;
+        prove_c4.updates_to(&scene2, v4).await;
+        scene2.look().await;
+        assert!(scene2.detail(&r4_early).await.rings[1].opened_ms.is_some());
+        scene2.end_rollout(&r4_early).await;
+
+        // Now `late_c3` sends its late `timeout_connect` for v3 AFTER v4 already opened standard.
+        late_c3.answers_version(v3, UpdateState::RolledBack, Some("timeout_connect")).await;
+
+        let _fresh_v2 = scene2.pc(0, 44, "canary").await;
+        let r2_check = scene2.begin_version(v2, 0).await;
+        assert!(
+            !scene2.detail(&r2_check).await.is_stopped,
+            "Q-258: prior committed standard opening on v4 must keep v2 unpaused"
+        );
+        scene2.end_rollout(&r2_check).await;
+
+        let r3_check = scene2.begin_version(v3, 0).await;
+        assert!(scene2.detail(&r3_check).await.is_stopped, "Q-258: v3 itself must still be stopped");
+        scene2.world.stop().await;
+    });
+}
+
+/// `P4.5`: silence, a rejected/invalid report, or an individual version bar alone (non-connection rollback)
+/// never establishes a connectivity-rollback version stop, while other offer/promotion safeguards stay intact.
+#[test]
+fn p4_5_independent_safeguards_silence_rejected_report_and_bar_alone_never_stop_version() {
+    ownrmm_db::testing::run(async {
+        let v2 = v(1, 4);
+        let v3 = v(1, 5);
+        let Some(scene) = Scene::start_with_versions(roomy_bounds(), &[v2, v3]).await else { return };
+
+        let mut silent = scene.pc(0, 51, "canary").await;
+        let mut non_conn = scene.pc(1, 52, "canary").await;
+        let mut good = scene.pc(0, 53, "canary").await;
+        let _standard = scene.pc(1, 54, "standard").await;
+
+        let r1 = scene.begin_version(v3, 24).await;
+        scene.world.wall().advance_ms(30_000);
+        scene.look().await;
+        assert_eq!((silent.offers_version(v3).await, non_conn.offers_version(v3).await), (1, 1));
+        good.updates_to(&scene, v3).await;
+
+        // 1. Rejected/invalid `update.status` (rolled_back with non-token reason rejected by `UpdateNews::of`)
+        //    returns protocol Error and neither bars the device nor triggers a version stop.
+        silent.agent.say(&status(v3, UpdateState::RolledBack, Some("BAD REASON!"))).await;
+        let rejected = silent.agent.hears().await;
+        assert!(
+            matches!(rejected.as_slice(), [ServerFrame::Error(_)]),
+            "invalid update.status must be rejected with Error, got {rejected:?}"
+        );
+        let silent_path = format!("/api/v1/tenants/{}/devices/{}/agent-update", silent.tenant, silent.key.0);
+        let silent_view: DeviceAgentUpdateResponse = read(&scene.call("GET", &silent_path, None).await);
+        assert_eq!(silent_view.barred_version, None, "rejected report must not bar device");
+        assert!(!scene.detail(&r1).await.is_stopped, "silence + rejected report must not trigger version stop");
+
+        // 2. Non-connection rollback (`exited`) bars `non_conn` for v3, holds its ring individually, and
+        //    does NOT create a version-level stop once set aside.
+        non_conn.answers_version(v3, UpdateState::RolledBack, Some("exited")).await;
+        let nc_path = format!("/api/v1/tenants/{}/devices/{}/agent-update", non_conn.tenant, non_conn.key.0);
+        assert_eq!(
+            read::<DeviceAgentUpdateResponse>(&scene.call("GET", &nc_path, None).await).barred_version.as_deref(),
+            Some("1.5.0")
+        );
+
+        // Waiting-hours safeguard stays intact: advance 12h so `silent`'s unanswered offer expires to `missing`
+        // (while `good` is still within its 24h waiting period). Setting aside `silent` (as `missing`) and
+        // `non_conn` (as `rolled_back`/`exited`) clears the individual holds, proving neither silence nor a
+        // non-connection bar creates a version stop, yet `standard` still waits for `good`'s 24h window.
+        scene.world.wall().advance_ms(12 * HOUR);
+        scene.seen(&mut good).await;
+        scene.look().await;
+        assert_eq!(scene.state(&r1, &silent).await.0, RolloutTargetState::Missing);
+        let word = json!({
+            "pcs": [silent.aside("missing", None), non_conn.aside("rolled_back", Some("exited"))],
+            "reason": "verified independent faults"
+        });
+        let aside_reply = scene.call("POST", &format!("{ROLLOUTS}/{r1}/set-aside"), Some(&word)).await;
+        assert_eq!(aside_reply.status, 200, "{}", aside_reply.text());
+        assert!(!read::<AgentRolloutResponse>(&aside_reply).is_stopped, "bar alone must not leave version stopped");
+        scene.look().await;
+        assert_eq!(scene.detail(&r1).await.rings[1].opened_ms, None, "waiting_hours safeguard must stay enforced");
+
+        // After 24h elapses, standard opens cleanly because no connectivity rollback occurred.
+        scene.world.wall().advance_ms(12 * HOUR);
+        scene.seen(&mut good).await;
+        scene.look().await;
+        assert!(scene.detail(&r1).await.rings[1].opened_ms.is_some(), "standard opens after 24h with no conn stop");
+        scene.end_rollout(&r1).await;
+
+        // Lower version v2 is also unpaused when only non-connection bars exist on v3 (once `non_conn`'s bar is set aside).
+        let r2 = scene.begin_version(v2, 0).await;
+        let aside_nc = json!({ "pcs": [non_conn.aside("rolled_back", None)], "reason": "non-connection bar" });
+        let aside_nc_reply = scene.call("POST", &format!("{ROLLOUTS}/{r2}/set-aside"), Some(&aside_nc)).await;
+        assert_eq!(aside_nc_reply.status, 200, "{}", aside_nc_reply.text());
+        assert!(!read::<AgentRolloutResponse>(&aside_nc_reply).is_stopped);
+        scene.world.stop().await;
+    });
+}
+
+/// `P4.5`, migration `0037` handover from older writers:
+/// - Pre-`0037` `rolled_back`/`timeout_connect` row WITH participation evidence (`offers = 1`) backfills
+///   `was_target = true, connection_rollback = true` and stops its version (and pauses lower versions) via the API.
+/// - Pre-`0037` `passed_over` row and ambiguous `rolled_back`/`timeout_connect` row WITHOUT participation evidence
+///   (`offers = 0, offered_at IS NULL, installed_at IS NULL`) stay `was_target = false, connection_rollback = false`
+///   (confirming migration `0037` cannot reconstruct lost/ambiguous history while preserving individual device bars).
+#[test]
+fn migration_0037_handover_from_older_writers_through_server_api() {
+    use ownrmm_db::testing::{Pre0037RolloutHandoverIds, TestDatabase};
+    use ownrmm_db::{migrate_up_to, migrate_with_lock_timeout};
+
+    ownrmm_db::testing::run(async {
+        let Some(database) = TestDatabase::create_unmigrated().await else { return };
+        let mig_url = database.migration_url();
+        migrate_up_to(&mig_url, 36, Duration::from_secs(5)).await.expect("migrate up to 36");
+
+        let tenant_id = Id::from_bytes([0x60; 16]);
+        let dev_ambiguous = Id::from_bytes([0x65; 16]);
+        let rollout_matched = Id::from_bytes([0x71; 16]);
+        let rollout_passed = Id::from_bytes([0x72; 16]);
+        let ids = Pre0037RolloutHandoverIds {
+            tenant_id: tenant_id.clone(),
+            site_id: Id::from_bytes([0x61; 16]),
+            op_id: Id::from_bytes([0x62; 16]),
+            dev_matched: Id::from_bytes([0x63; 16]),
+            dev_passed: Id::from_bytes([0x64; 16]),
+            dev_ambiguous: dev_ambiguous.clone(),
+            dev_fresh: Id::from_bytes([0x66; 16]),
+            rollout_matched: rollout_matched.clone(),
+            rollout_passed: rollout_passed.clone(),
+            rollout_ambiguous: Id::from_bytes([0x73; 16]),
+        };
+
+        database.seed_pre_0037_rollout_handover(&ids).await;
+
+        // Upgrade through migration 0037 to latest schema and boot a real server on the upgraded database.
+        migrate_with_lock_timeout(&mig_url, Duration::from_secs(5)).await.expect("upgrade through 0037");
+
+        let store = Store::new();
+        for ver in [v(1, 4), v(1, 5), v(1, 6), v(1, 7)] {
+            store.add(ver, v(0, 0), format!("agent {ver}").as_bytes());
+        }
+        let world =
+            World::start_on_database_with_releases(database, quiet(roomy_bounds()), store.path(), release_keys()).await;
+        until("the look", || world.state().0.releases.count() == 4).await;
+        let sa = world.operator("upgraded-sa", true).await;
+        let cookie = world.session(&sa).await;
+
+        let get_rollout = async |rid: &Id| -> AgentRolloutResponse {
+            let reply = world.call("GET", &format!("{ROLLOUTS}/{rid}"), Some(&cookie), None).await;
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            read(&reply)
+        };
+
+        assert!(
+            get_rollout(&rollout_matched).await.is_stopped,
+            "pre-0037 evidence-backed timeout_connect must backfill connection_rollback = true"
+        );
+        // `rollout_passed` is version 1.6.0 (< 1.7.0 `rollout_ambiguous` and > 1.5.0 `rollout_matched`).
+        // Its `is_stopped == false` proves BOTH that `passed_over` did not stop 1.6.0 AND that the ambiguous
+        // pre-0037 `rolled_back` row on 1.7.0 did NOT fabricate `connection_rollback = true`!
+        assert!(
+            !get_rollout(&rollout_passed).await.is_stopped,
+            "pre-0037 passed_over and ambiguous higher 1.7.0 rows must not fabricate a connection stop"
+        );
+
+        // Starting a fresh rollout of 1.7.0 and setting aside `dev_ambiguous`'s individual bar clears `is_stopped`
+        // to `false` (confirming migration 0037 did not fabricate a version stop on 1.7.0), while Device 3's
+        // individual version bar is preserved across migration 0037.
+        let start_v7 = world
+            .call(
+                "POST",
+                ROLLOUTS,
+                Some(&cookie),
+                Some(
+                    &json!({ "version": "1.7.0", "waiting_hours": 0, "reason": "post-0037 ambiguous check" })
+                        .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(start_v7.status, 201, "{}", start_v7.text());
+        let started_v7 = read::<AgentRolloutStartedResponse>(&start_v7).rollout.id;
+        let aside_v7 = json!({
+            "pcs": [{ "tenant_id": tenant_id, "device_id": dev_ambiguous, "state": "rolled_back", "state_reason": null }],
+            "reason": "ambiguous pre-0037 bar"
+        });
+        let aside_v7_reply = world
+            .call("POST", &format!("{ROLLOUTS}/{started_v7}/set-aside"), Some(&cookie), Some(&aside_v7.to_string()))
+            .await;
+        assert_eq!(aside_v7_reply.status, 200, "{}", aside_v7_reply.text());
+        assert!(
+            !read::<AgentRolloutResponse>(&aside_v7_reply).is_stopped,
+            "pre-0037 ambiguous row without participation evidence must not fabricate a version stop on 1.7.0"
+        );
+        let end_v7 = world.call("POST", &format!("{ROLLOUTS}/{started_v7}/end"), Some(&cookie), Some("{}")).await;
+        assert_eq!(end_v7.status, 200, "{}", end_v7.text());
+
+        // Device 3's individual version bar is preserved across migration 0037.
+        let ambig_dev_reply = world
+            .call(
+                "GET",
+                &format!("/api/v1/tenants/{tenant_id}/devices/{dev_ambiguous}/agent-update"),
+                Some(&cookie),
+                None,
+            )
+            .await;
+        assert_eq!(ambig_dev_reply.status, 200, "{}", ambig_dev_reply.text());
+        assert_eq!(read::<DeviceAgentUpdateResponse>(&ambig_dev_reply).barred_version.as_deref(), Some("1.7.0"));
+
+        // Lower version 1.4.0 started after upgrade is paused by rollout_matched's backfilled 1.5.0 stop (`Q-254`).
+        let start_v2 = world
+            .call(
+                "POST",
+                ROLLOUTS,
+                Some(&cookie),
+                Some(&json!({ "version": "1.4.0", "waiting_hours": 0, "reason": "post-0037 check" }).to_string()),
+            )
+            .await;
+        assert_eq!(start_v2.status, 201, "{}", start_v2.text());
+        let started_v2 = read::<AgentRolloutStartedResponse>(&start_v2).rollout.id;
+        assert!(
+            get_rollout(&started_v2).await.is_stopped,
+            "lower version 1.4.0 must be paused by backfilled 1.5.0 connection stop"
+        );
+
+        world.stop().await;
     });
 }

@@ -1060,3 +1060,98 @@ fn mt_55_mt_123_global_overflow_preserves_existing_policy_alerts_deduplicated_an
         owned.stop().await;
     });
 }
+
+/// `MT-122`, `MT-123.1`, `MT-186.8`: when a schema change on `hello` hits a compile limit, the device must be
+/// marked due (`builtin_policy_version = 0`) so `x_due_recompile` retries after the 5-minute lease expires without
+/// requiring another policy edit.
+#[test]
+fn mt_122_mt_123_1_mt_186_8_hello_compile_limit_retries_after_lease_expiry() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(quick_bounds()).await else { return };
+        let world = &owned;
+        let admin = world.operator("admin-f163", true).await;
+        let admin_cookie = world.session(&admin).await;
+        let tenant = world.tenant(&admin_cookie, "Retry Clinic").await;
+
+        let (dev_id, dev_key) = enroll_device(world, &admin_cookie, &tenant, "Main", 0x63).await;
+
+        // Create overflowing Defender cascade: 40 tenant exclusions + 30 global exclusions = 70 > 64.
+        let _pol = create_and_assign_tenant_policy(
+            world,
+            &admin_cookie,
+            &tenant,
+            "Tenant 40",
+            json!({ "exclusion_paths": make_paths("TenantExcl", 40) }),
+        )
+        .await;
+        let global_r = world
+            .call(
+                "PUT",
+                "/api/v1/policies/global/defender",
+                Some(&admin_cookie),
+                Some(
+                    &json!({
+                        "base_version": 0,
+                        "document": { "exclusion_paths": make_paths("GlobalExcl", 30) }
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+        assert_eq!(global_r.status, 200, "{}", global_r.text());
+
+        // First connect with empty `policy_schemas = {}` so the device compiles cleanly at current global/builtin
+        // version (storing a valid empty-families compiled row at the latest versions).
+        let mut ws1 = TestWsClient::connect(world.server.address(Listener::Agent), CLIENT, SUBPROTOCOL_V1).await;
+        let _ = ws1.authenticate(&dev_id, &dev_key, world.now_ms()).await;
+        ws1.send_agent_frame(1, None, AgentFrame::Hello(Box::new(defender_hello(BTreeMap::new(), None)))).await;
+        assert_no_pending_server_frame(&mut ws1).await;
+        drop(ws1);
+
+        let scope = TenantScope::for_device(&world.db, &dev_id).await.expect("scope").expect("found");
+        let before_compiled = {
+            let mut rtx = scope.begin_read(&world.db).await.expect("read");
+            let state = rtx.device_policy_delivery_state(&dev_id).await.expect("state").expect("row");
+            let _ = rtx.rollback().await;
+            state.compiled.expect("compiled at empty schemas")
+        };
+
+        // Reconnect announcing `policy_schemas = {"defender": 1}` -> hits compile limit during `hello`.
+        let mut ws2 = TestWsClient::connect(world.server.address(Listener::Agent), CLIENT, SUBPROTOCOL_V1).await;
+        let _ = ws2.authenticate(&dev_id, &dev_key, world.now_ms()).await;
+        ws2.send_agent_frame(1, None, AgentFrame::Hello(Box::new(defender_hello(defender_v1_schemas(), None)))).await;
+        assert_no_pending_server_frame(&mut ws2).await;
+
+        let alerts_1 = world.database.alert_states_of_kind(&tenant, &dev_id, "policy_compile_limit").await;
+        assert_eq!(alerts_1.len(), 1);
+        assert_eq!(alerts_1[0].occurrences, 1);
+        assert!(world.database.device_policy_lease_active(&dev_id).await);
+
+        // Expire ONLY the 5-minute lease (zero policy edits) and run a recompiler sweep.
+        world.database.make_policy_retry_due(&dev_id).await;
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let report = crate::recompiler::run_recompile_sweep_once(&world.state().0, &stop_rx).await.expect("sweep");
+        assert_eq!(
+            report.claimed, 1,
+            "x_due_recompile must claim the device after lease expiry without another policy edit: {report:?}"
+        );
+        assert_eq!(report.limit_overflowed, 1, "recompiler must retry and hit compile limit again: {report:?}");
+
+        let alerts_2 = world.database.alert_states_of_kind(&tenant, &dev_id, "policy_compile_limit").await;
+        assert_eq!(alerts_2.len(), 1, "must deduplicate onto the single existing alert");
+        assert_eq!(alerts_2[0].occurrences, 2, "retry must bump occurrence count without duplicate opened event");
+        assert!(world.database.device_policy_lease_active(&dev_id).await, "retry must refresh 5-minute lease");
+
+        let after_compiled = {
+            let mut rtx = scope.begin_read(&world.db).await.expect("read");
+            let state = rtx.device_policy_delivery_state(&dev_id).await.expect("state").expect("row");
+            let _ = rtx.rollback().await;
+            state.compiled.expect("old compiled row retained")
+        };
+        assert_eq!(after_compiled.sha256, before_compiled.sha256, "old compiled sha256 must stay untouched");
+        assert_eq!(after_compiled.version, before_compiled.version, "old compiled version must stay untouched");
+
+        drop(ws2);
+        owned.stop().await;
+    });
+}

@@ -135,3 +135,58 @@ fn mt_186_a_device_is_read_with_what_applies_to_it_and_nothing_else() {
         database.destroy().await;
     });
 }
+
+/// `MT-187`, `UP-44.2`: `read_active_devices_for_targets_limited` fetches at most `limit + 1` active devices in
+/// ascending `id` order, truncating before decoding and reporting exact `has_more` across partial, exact, and zero bounds.
+#[test]
+fn mt_187_up_44_2_read_active_devices_for_targets_limited_bounds_sql_and_has_more() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        let db = database.connect(2).await;
+        let tenant = id(&fixture_id(1, 1));
+        let site = fixture_id(1, 2);
+        // Tenant 1 already has 1 seeded active device; insert 9 more for 10 active devices total.
+        for n in 1..=9u32 {
+            let dev_id = new_id(700 + n);
+            must(
+                &mut admin,
+                &format!(
+                    "INSERT INTO app.devices (id, tenant_id, site_id, enrolled_at)
+                     VALUES ('{dev_id}', '{tenant}', '{site}', now())"
+                ),
+            )
+            .await;
+        }
+        let scope = TenantScope::for_claimed(&Claimed { tenant: tenant.clone(), id: tenant.clone() }).expect("scope");
+        let mut tx = scope.begin_read(&db).await.expect("begin_read");
+
+        let (all, all_more) =
+            tx.read_active_devices_for_targets_limited(&[PolicyTarget::Tenant], 10).await.expect("exact limit");
+        assert_eq!(all.len(), 10);
+        assert!(!all_more, "exact fit must report has_more == false");
+
+        let (three, three_more) =
+            tx.read_active_devices_for_targets_limited(&[PolicyTarget::Tenant], 3).await.expect("limit 3");
+        assert_eq!(three.len(), 3);
+        assert!(three_more, "limit 3 on 10 devices must report has_more == true");
+        assert_eq!(
+            three.iter().map(|d| &d.device_id).collect::<Vec<_>>(),
+            all[..3].iter().map(|d| &d.device_id).collect::<Vec<_>>(),
+            "must return devices in ascending id order"
+        );
+
+        let (zero, zero_more) =
+            tx.read_active_devices_for_targets_limited(&[PolicyTarget::Tenant], 0).await.expect("limit 0");
+        assert!(zero.is_empty());
+        assert!(zero_more, "limit 0 on non-empty tenant must report has_more == true");
+
+        // Empty targets -> empty, false.
+        let (none, none_more) = tx.read_active_devices_for_targets_limited(&[], 5).await.expect("empty targets");
+        assert!(none.is_empty());
+        assert!(!none_more);
+
+        let _ = tx.rollback().await;
+        db.close().await;
+        database.destroy().await;
+    });
+}

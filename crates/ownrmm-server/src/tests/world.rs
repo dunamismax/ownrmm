@@ -107,10 +107,20 @@ impl World {
         keys: Vec<ownrmm_proto::sign::PublicKey>,
     ) -> Option<Self> {
         let database = TestDatabase::create().await?;
+        Some(Self::start_on_database_with_releases(database, bounds, store, keys).await)
+    }
+
+    /// Starts a server with a release store on an already-created (and migrated) [`TestDatabase`].
+    pub(crate) async fn start_on_database_with_releases(
+        database: TestDatabase,
+        bounds: Bounds,
+        store: std::path::PathBuf,
+        keys: Vec<ownrmm_proto::sign::PublicKey>,
+    ) -> Self {
         let config = Config { release_dir: Some(store), release_keys: keys, ..config(&database.web_url(), POOL) };
         let server = TestServer::start_configured(&config, bounds, Vec::new(), Vec::new()).await;
         let db = database.connect(2).await;
-        Some(Self { database, server, db })
+        Self { database, server, db }
     }
 
     /// Stops the server and starts another one on the same database and release store. Its clock goes on where this one was.

@@ -1540,6 +1540,113 @@ impl TestDatabase {
             Err(error) => panic!("connecting to a test database as the bypass role failed: {error}"),
         }
     }
+
+    /// Seeds pre-migration-0037 rollout rows (evidence-backed `timeout_connect`, `passed_over`, and an ambiguous
+    /// `rolled_back`/`timeout_connect` row with zero participation evidence) on a database migrated to schema 36
+    /// (`P4.5` handover test).
+    ///
+    /// # Panics
+    ///
+    /// If any seed statement fails.
+    pub async fn seed_pre_0037_rollout_handover(&self, ids: &Pre0037RolloutHandoverIds) {
+        let Pre0037RolloutHandoverIds {
+            tenant_id,
+            site_id,
+            op_id,
+            dev_matched,
+            dev_passed,
+            dev_ambiguous,
+            dev_fresh,
+            rollout_matched,
+            rollout_passed,
+            rollout_ambiguous,
+        } = ids;
+        let mut admin = self.connect_as_superuser(true).await;
+        let programs = r#"{"x86_64-pc-windows-msvc":{"min_version":"0.0.0","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}"#;
+        let statements = vec![
+            format!(
+                "INSERT INTO app.operators (id, email, display_name, is_super_admin, created_at)
+                 VALUES ('{op_id}'::uuid, 'legacy@example.test', 'Legacy', true, now())"
+            ),
+            format!(
+                "INSERT INTO app.tenants (id, name, created_at)
+                 VALUES ('{tenant_id}'::uuid, 'Legacy Clinic', now())"
+            ),
+            format!(
+                "INSERT INTO app.audit_chain_heads (id, tenant_id)
+                 VALUES ('{tenant_id}'::uuid, '{tenant_id}'::uuid)"
+            ),
+            format!(
+                "INSERT INTO app.sites (id, tenant_id, name, created_at)
+                 VALUES ('{site_id}'::uuid, '{tenant_id}'::uuid, 'HQ', now())"
+            ),
+            format!(
+                "INSERT INTO app.devices
+                     (id, tenant_id, site_id, ring, enrolled_at, hostname, agent_version, agent_target, agent_updates)
+                 VALUES
+                     ('{dev_matched}'::uuid, '{tenant_id}'::uuid, '{site_id}'::uuid, 'canary', now(), 'legacy-matched',
+                      '1.0.0', 'x86_64-pc-windows-msvc', true),
+                     ('{dev_passed}'::uuid, '{tenant_id}'::uuid, '{site_id}'::uuid, 'canary', now(), 'legacy-passed',
+                      '1.0.0', 'x86_64-pc-windows-msvc', true),
+                     ('{dev_ambiguous}'::uuid, '{tenant_id}'::uuid, '{site_id}'::uuid, 'canary', now(), 'legacy-ambiguous',
+                      '1.0.0', 'x86_64-pc-windows-msvc', true),
+                     ('{dev_fresh}'::uuid, '{tenant_id}'::uuid, '{site_id}'::uuid, 'canary', now(), 'legacy-fresh',
+                      '1.0.0', 'x86_64-pc-windows-msvc', true)"
+            ),
+            format!(
+                "INSERT INTO app.device_updates (id, tenant_id, device_id, barred_version)
+                 VALUES
+                     ('91919191-9191-4191-8191-919191919191'::uuid, '{tenant_id}'::uuid, '{dev_matched}'::uuid, ARRAY[1,5,0]),
+                     ('92929292-9292-4192-8192-929292929292'::uuid, '{tenant_id}'::uuid, '{dev_ambiguous}'::uuid, ARRAY[1,7,0])"
+            ),
+            format!(
+                "INSERT INTO app.agent_rollouts
+                     (id, version, programs, state, waiting_ms, reason, started_by, started_at, changed_at)
+                 VALUES
+                     ('{rollout_matched}'::uuid, ARRAY[1,5,0], '{programs}'::jsonb, 'ended', 0, 'pre-0037', '{op_id}'::uuid, now(), now()),
+                     ('{rollout_passed}'::uuid, ARRAY[1,6,0], '{programs}'::jsonb, 'ended', 0, 'pre-0037', '{op_id}'::uuid, now(), now()),
+                     ('{rollout_ambiguous}'::uuid, ARRAY[1,7,0], '{programs}'::jsonb, 'ended', 0, 'pre-0037', '{op_id}'::uuid, now(), now())"
+            ),
+            format!(
+                "INSERT INTO app.agent_rollout_targets
+                     (id, tenant_id, rollout_id, device_id, ring, state, reason, offers, offered_at)
+                 VALUES
+                     ('81818181-8181-4181-8181-818181818181'::uuid, '{tenant_id}'::uuid, '{rollout_matched}'::uuid,
+                      '{dev_matched}'::uuid, 'canary', 'rolled_back', 'timeout_connect', 1, now()),
+                     ('82828282-8282-4282-8282-828282828282'::uuid, '{tenant_id}'::uuid, '{rollout_passed}'::uuid,
+                      '{dev_passed}'::uuid, 'canary', 'passed_over', NULL, 0, NULL),
+                     ('83838383-8383-4383-8383-838383838383'::uuid, '{tenant_id}'::uuid, '{rollout_ambiguous}'::uuid,
+                      '{dev_ambiguous}'::uuid, 'canary', 'rolled_back', 'timeout_connect', 0, NULL)"
+            ),
+        ];
+        execute_each(&mut admin, statements).await;
+        let _ = admin.close().await;
+    }
+}
+
+/// Fixture identifiers for [`TestDatabase::seed_pre_0037_rollout_handover`] (`P4.5`).
+#[derive(Debug, Clone)]
+pub struct Pre0037RolloutHandoverIds {
+    /// Tenant identifier.
+    pub tenant_id: ownrmm_proto::encoding::Id,
+    /// Site identifier.
+    pub site_id: ownrmm_proto::encoding::Id,
+    /// Operator identifier.
+    pub op_id: ownrmm_proto::encoding::Id,
+    /// Device with pre-0037 participation evidence and `timeout_connect`.
+    pub dev_matched: ownrmm_proto::encoding::Id,
+    /// Device with pre-0037 `passed_over` row.
+    pub dev_passed: ownrmm_proto::encoding::Id,
+    /// Device with pre-0037 ambiguous `rolled_back` row lacking participation evidence.
+    pub dev_ambiguous: ownrmm_proto::encoding::Id,
+    /// Fresh unbarred canary device.
+    pub dev_fresh: ownrmm_proto::encoding::Id,
+    /// Pre-0037 rollout for `dev_matched` (1.5.0).
+    pub rollout_matched: ownrmm_proto::encoding::Id,
+    /// Pre-0037 rollout for `dev_passed` (1.6.0).
+    pub rollout_passed: ownrmm_proto::encoding::Id,
+    /// Pre-0037 rollout for `dev_ambiguous` (1.7.0).
+    pub rollout_ambiguous: ownrmm_proto::encoding::Id,
 }
 
 /// How many of the web role's other connections to this database are inside a transaction that was begun

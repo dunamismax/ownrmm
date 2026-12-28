@@ -216,16 +216,62 @@ pub enum BackoffStatus {
     ExpiredNow,
 }
 
-/// Outcome of checking the per-device `policy.set` rate limit (`PR-95`, `PR-175` item 3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PolicySendGate {
-    /// Device may be sent a `policy.set` frame right now.
-    Allowed,
-    /// A `policy.set` frame was sent recently; wait `remaining_ms` before retrying.
+/// Outcome of reserving a per-device `policy.set` delivery slot (`PR-95`, `PR-175` item 3, `MT-115`).
+#[derive(Debug)]
+pub enum PolicySendReservation {
+    /// Device has an exclusive in-flight reservation; call [`PolicySendGuard::commit`] after writing the frame.
+    Reserved(PolicySendGuard),
+    /// A `policy.set` frame is already in flight or was sent recently; wait `remaining_ms` before retrying.
     RateLimited {
-        /// Milliseconds remaining until `policy_set_min_interval` elapses.
+        /// Milliseconds remaining until `policy_set_min_interval` elapses (or an in-flight write settles).
         remaining_ms: u64,
     },
+}
+
+/// RAII guard for one in-flight `policy.set` write (`PR-95`, `PR-175` item 3).
+///
+/// Dropping without calling [`Self::commit`] releases the in-flight reservation without advancing `last_sent`.
+pub struct PolicySendGuard {
+    registry: Arc<ChannelRegistry>,
+    device_id: Id,
+    token: u64,
+    min_interval_ms: u64,
+    settled: bool,
+}
+
+impl fmt::Debug for PolicySendGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PolicySendGuard")
+            .field("token", &self.token)
+            .field("settled", &self.settled)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PolicySendGuard {
+    /// Completes the in-flight `policy.set` reservation, recording a monotonic `last_sent` timestamp.
+    pub fn commit(mut self, completed_mono_ms: u64) {
+        self.settled = true;
+        self.registry.inner.lock().unwrap_or_else(PoisonError::into_inner).policy_sends.commit(
+            &self.device_id,
+            self.token,
+            completed_mono_ms,
+            self.min_interval_ms,
+        );
+    }
+}
+
+impl Drop for PolicySendGuard {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.registry
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .policy_sends
+                .release(&self.device_id, self.token);
+        }
+    }
 }
 
 struct LiveEntry {
@@ -317,36 +363,52 @@ impl ReplacementTracker {
 
 /// Bounded per-device rate-limit tracker for `policy.set` (`PR-95`, `PR-175` item 3, `MT-115`).
 ///
-/// Tracks `device_id -> last_sent_mono_ms` across reconnects. When full, prunes all expired entries first
-/// before evicting the single oldest entry.
+/// Tracks `device_id -> last_sent_mono_ms` across reconnects and active in-flight writes so overlapping
+/// connections cannot both pass the gate and late completions never move `last_sent` backward.
 struct PolicySendTracker {
     capacity: usize,
+    next_token: u64,
     last_sent: HashMap<Id, u64>,
+    in_flight: HashMap<Id, (u64, u64)>,
 }
 
 impl PolicySendTracker {
     fn new(capacity: usize) -> Self {
-        Self { capacity: capacity.max(1), last_sent: HashMap::new() }
+        Self { capacity: capacity.max(1), next_token: 1, last_sent: HashMap::new(), in_flight: HashMap::new() }
     }
 
-    fn check(&self, device_id: &Id, now_mono_ms: u64, min_interval_ms: u64) -> PolicySendGate {
+    fn reserve(&mut self, device_id: &Id, now_mono_ms: u64, min_interval_ms: u64) -> Result<u64, u64> {
+        if let Some(&(_, started_ms)) = self.in_flight.get(device_id) {
+            let elapsed = now_mono_ms.saturating_sub(started_ms);
+            return Err(min_interval_ms.saturating_sub(elapsed).max(1));
+        }
+        if min_interval_ms > 0
+            && let Some(&prev) = self.last_sent.get(device_id)
+        {
+            let elapsed = now_mono_ms.saturating_sub(prev);
+            if elapsed < min_interval_ms {
+                return Err(min_interval_ms.saturating_sub(elapsed));
+            }
+        }
+        let token = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        self.in_flight.insert(device_id.clone(), (token, now_mono_ms));
+        Ok(token)
+    }
+
+    fn release(&mut self, device_id: &Id, token: u64) {
+        if self.in_flight.get(device_id).is_some_and(|&(active, _)| active == token) {
+            let _ = self.in_flight.remove(device_id);
+        }
+    }
+
+    fn commit(&mut self, device_id: &Id, token: u64, now_mono_ms: u64, min_interval_ms: u64) {
+        self.release(device_id, token);
         if min_interval_ms == 0 {
-            return PolicySendGate::Allowed;
+            return;
         }
-        let Some(&prev) = self.last_sent.get(device_id) else {
-            return PolicySendGate::Allowed;
-        };
-        let elapsed = now_mono_ms.saturating_sub(prev);
-        if elapsed >= min_interval_ms {
-            PolicySendGate::Allowed
-        } else {
-            PolicySendGate::RateLimited { remaining_ms: min_interval_ms.saturating_sub(elapsed) }
-        }
-    }
-
-    fn record_sent(&mut self, device_id: &Id, now_mono_ms: u64, min_interval_ms: u64) {
         if let Some(slot) = self.last_sent.get_mut(device_id) {
-            *slot = now_mono_ms;
+            *slot = (*slot).max(now_mono_ms);
             return;
         }
         if self.last_sent.len() >= self.capacity {
@@ -699,7 +761,10 @@ impl ChannelRegistry {
         self.enqueue(device_id, Some(re_seq), frame, None)
     }
 
-    /// Enqueues the `update.offer` of a rollout (`UP-37`).
+    /// Enqueues the `update.offer` of a rollout (`UP-37`, `UP-38`).
+    ///
+    /// Checks `session_id`, `hello` state, and `update.v1` negotiation atomically under the same lock that clones
+    /// the session's outbound sender so an offer never leaks onto a replacement connection.
     ///
     /// # Errors
     ///
@@ -712,12 +777,8 @@ impl ChannelRegistry {
         version: Version,
         manifest: Envelope,
     ) -> Result<(), ChannelSendError> {
-        // A newer connection has its own last outcome to tell first (`UP-37`, item 2).
-        if self.hello_of(device_id).is_none_or(|(session, _)| session != *session_id) {
-            return Err(ChannelSendError::NotConnected);
-        }
         let frame = ServerFrame::UpdateOffer(UpdateOffer { manifest });
-        self.enqueue(device_id, None, frame, Some((rollout.clone(), version)))
+        self.enqueue_for_session(device_id, Some(session_id), None, frame, Some((rollout.clone(), version)))
     }
 
     /// The session of a device's connection that speaks `update.v1`, and when its first `hello` came.
@@ -753,6 +814,17 @@ impl ChannelRegistry {
         frame: ServerFrame,
         offer: Option<(Id, Version)>,
     ) -> Result<(), ChannelSendError> {
+        self.enqueue_for_session(device_id, None, re, frame, offer)
+    }
+
+    fn enqueue_for_session(
+        &self,
+        device_id: &Id,
+        expected_session: Option<&Id>,
+        re: Option<u64>,
+        frame: ServerFrame,
+        offer: Option<(Id, Version)>,
+    ) -> Result<(), ChannelSendError> {
         if is_reply_frame(&frame) != re.is_some() {
             return Err(ChannelSendError::InvalidFrame);
         }
@@ -761,7 +833,11 @@ impl ChannelRegistry {
             let Some(entry) = inner.active.get(device_id) else {
                 return Err(ChannelSendError::NotConnected);
             };
-            if !entry.hello_received {
+            // A newer connection has its own last outcome to tell first (`UP-37`, item 2).
+            if expected_session.is_some_and(|expected| entry.session_id != *expected) {
+                return Err(ChannelSendError::NotConnected);
+            }
+            if !entry.hello_received || (expected_session.is_some() && entry.hello_ms.is_none()) {
                 return Err(ChannelSendError::AwaitingHello);
             }
             if let Some(feature) = frame.feature()
@@ -856,24 +932,30 @@ impl ChannelRegistry {
         }
     }
 
-    /// Checks whether `device_id` may be sent a `policy.set` frame right now under `PR-95`'s 1-per-minute
-    /// rate limit (`PR-175` item 3).
+    /// Atomically reserves a per-device `policy.set` delivery slot under `PR-95`'s 1-per-minute rate limit
+    /// (`PR-175` item 3, `MT-115`).
     #[must_use]
-    pub fn check_policy_send(&self, device_id: &Id, now_mono_ms: u64, min_interval_ms: u64) -> PolicySendGate {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).policy_sends.check(
-            device_id,
-            now_mono_ms,
-            min_interval_ms,
-        )
-    }
-
-    /// Records that a `policy.set` frame was just sent to `device_id` at `now_mono_ms` (`PR-95`, `PR-175`).
-    pub fn record_policy_sent(&self, device_id: &Id, now_mono_ms: u64, min_interval_ms: u64) {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner).policy_sends.record_sent(
+    pub fn reserve_policy_send(
+        self: &Arc<Self>,
+        device_id: &Id,
+        now_mono_ms: u64,
+        min_interval_ms: u64,
+    ) -> PolicySendReservation {
+        let reserved = self.inner.lock().unwrap_or_else(PoisonError::into_inner).policy_sends.reserve(
             device_id,
             now_mono_ms,
             min_interval_ms,
         );
+        match reserved {
+            Ok(token) => PolicySendReservation::Reserved(PolicySendGuard {
+                registry: Arc::clone(self),
+                device_id: device_id.clone(),
+                token,
+                min_interval_ms,
+                settled: false,
+            }),
+            Err(remaining_ms) => PolicySendReservation::RateLimited { remaining_ms },
+        }
     }
 
     /// Marks the currently active connection for `device_id` to replay unacknowledged `sent` offers and wakes
@@ -1223,5 +1305,112 @@ mod tests {
             .expect("entry")
             .len();
         assert!(len <= 64, "per-device queue must stay bounded, got {len}");
+    }
+
+    /// `UP-37.2`, `UP-38`: `send_offer` must check `session_id` and enqueue onto that exact session atomically under
+    /// one lock, never leaking an offer onto a replacement connection's outbound channel.
+    #[test]
+    fn up_37_2_up_38_send_offer_checks_session_and_enqueues_atomically() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use ownrmm_proto::encoding::{Bytes, FixedBytes, Version};
+        use ownrmm_proto::sign::Envelope;
+
+        let reg = ChannelRegistry::new(64, 600_000, 3, 16);
+        let (tenant, device, rollout) = (id(1), id(2), id(3));
+        let (s1, s2) = (id(10), id(11));
+        let features = BTreeSet::from([UPDATE_FEATURE.to_owned()]);
+        let manifest = Envelope {
+            purpose: "ownrmm.release.v1".to_owned(),
+            key_id: "test-key".to_owned(),
+            payload: Bytes(b"{}".to_vec()),
+            signature: FixedBytes([0u8; 64]),
+        };
+
+        // 1. Direct stale-session refusal.
+        let (mut rx1, _, _, _) = reg.register(scope(&tenant, &device), device.clone(), s1.clone(), 1, 1000, 100);
+        reg.mark_hello(&device, &s1, features.clone(), 1000);
+        let (mut rx2, _, _, _) = reg.register(scope(&tenant, &device), device.clone(), s2.clone(), 1, 2000, 200);
+        reg.mark_hello(&device, &s2, features.clone(), 2000);
+        assert_eq!(
+            reg.send_offer(&device, &s1, &rollout, Version::new(1, 5, 0), manifest.clone()),
+            Err(ChannelSendError::NotConnected)
+        );
+        assert!(rx2.try_recv().is_err(), "stale session offer must never enqueue on replacement rx2");
+        assert!(rx1.try_recv().is_err());
+
+        // 2. Concurrent handoff stress: thread A swaps s1 -> s2 repeatedly while thread B calls send_offer for s1.
+        //    Any offer meant for s1 must NEVER appear in s2's outbound receiver.
+        let stop = Arc::new(AtomicBool::new(false));
+        let reg_b = Arc::clone(&reg);
+        let stop_b = Arc::clone(&stop);
+        let dev_b = device.clone();
+        let s1_b = s1.clone();
+        let roll_b = rollout.clone();
+        let man_b = manifest.clone();
+        let sender = std::thread::spawn(move || {
+            while !stop_b.load(Ordering::Relaxed) {
+                let _ = reg_b.send_offer(&dev_b, &s1_b, &roll_b, Version::new(1, 5, 0), man_b.clone());
+            }
+        });
+        for i in 0u64..4_000 {
+            let (mut _rx_a, _, _, _) =
+                reg.register(scope(&tenant, &device), device.clone(), s1.clone(), 1, 3000 + i, 300 + i);
+            reg.mark_hello(&device, &s1, features.clone(), 3000 + i);
+            let (mut rx_b, _, _, _) =
+                reg.register(scope(&tenant, &device), device.clone(), s2.clone(), 1, 4000 + i, 400 + i);
+            reg.mark_hello(&device, &s2, features.clone(), 4000 + i);
+            std::thread::yield_now();
+            assert!(
+                rx_b.try_recv().is_err(),
+                "send_offer for s1 leaked an UpdateOffer onto replacement session s2 on iteration {i}"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        sender.join().expect("sender thread");
+    }
+
+    /// `PR-95`, `PR-175.3`, `MT-115`: overlapping `policy.set` deliveries across reconnects must not both pass
+    /// the rate-limit gate, uncommitted drops must release cleanly, and late completions must never move the
+    /// recorded send timestamp backward.
+    #[test]
+    fn pr_95_pr_175_3_mt_115_policy_send_gate_blocks_overlap_and_monotonic_regression() {
+        let reg = ChannelRegistry::new(64, 600_000, 3, 16);
+        let device = id(42);
+
+        // 1. Overlapping reservation while first write is in flight returns RateLimited.
+        let PolicySendReservation::Reserved(g1) = reg.reserve_policy_send(&device, 1_000, 60_000) else {
+            panic!("first reservation must succeed");
+        };
+        assert!(
+            matches!(
+                reg.reserve_policy_send(&device, 1_010, 60_000),
+                PolicySendReservation::RateLimited { remaining_ms: 59_990 }
+            ),
+            "overlapping send must be rate-limited while g1 is in flight"
+        );
+
+        // 2. Dropping an uncommitted guard releases the in-flight lock without advancing last_sent.
+        drop(g1);
+        let PolicySendReservation::Reserved(g2) = reg.reserve_policy_send(&device, 1_020, 60_000) else {
+            panic!("uncommitted drop must release reservation cleanly");
+        };
+        g2.commit(1_050);
+
+        // 3. Monotonic commit: committing an earlier timestamp after 1_050 must never regress last_sent.
+        reg.inner.lock().unwrap_or_else(PoisonError::into_inner).policy_sends.commit(&device, 0, 1_000, 60_000);
+        assert!(
+            matches!(
+                reg.reserve_policy_send(&device, 61_000, 60_000),
+                PolicySendReservation::RateLimited { remaining_ms: 50 }
+            ),
+            "late completion must never move last_sent backward from 1_050 to 1_000"
+        );
+
+        // 4. After 60_000 ms elapsed from 1_050, reservation succeeds again.
+        let PolicySendReservation::Reserved(g3) = reg.reserve_policy_send(&device, 61_050, 60_000) else {
+            panic!("reservation must succeed once min_interval_ms elapses");
+        };
+        g3.commit(61_060);
     }
 }

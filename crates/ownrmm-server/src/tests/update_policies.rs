@@ -1501,3 +1501,104 @@ fn mt_186_8_device_placement_reports_kept_devices_in_response_and_audit() {
         desk.close().await;
     });
 }
+
+/// `MT-186.1`, `MT-186.8`: an unreadable stored `windows_update` policy during `hello` must not drop the connection
+/// or roll back `policy_schemas` for an affected agent (it keeps the old compiled policy, marks due, and sets the
+/// 5-minute lease), and must not block an unaffected Defender-only agent from compiling and receiving Defender policy.
+#[test]
+fn mt_186_1_mt_186_8_unreadable_stored_policy_on_hello_keeps_schemas_and_connection() {
+    ownrmm_db::testing::run(async {
+        let Some(desk) = Desk::open().await else { return };
+        let world = &desk.world;
+        let site = create_site(world, &desk.cookie, &desk.tenant, "Main").await;
+        let (affected, affected_key) =
+            enroll_via_api(world, &desk.cookie, &desk.tenant, &site.id, "wu-hello", 71).await;
+        let (defender_only, defender_only_key) =
+            enroll_via_api(world, &desk.cookie, &desk.tenant, &site.id, "def-hello", 72).await;
+
+        // 1. Give `affected` an initial compiled Defender policy while healthy, then disconnect.
+        let ws_init = desk.connect(&affected, &affected_key, &BOTH[..1]).await;
+        let initial_kept = desk.stored_and_kept(&affected).await;
+        drop(ws_init);
+
+        // 2. Corrupt both a tenant-assigned and global `windows_update` policy.
+        let quiet = json!({ "snooze_limit": { "value": 1, "locked": false } });
+        let broken_tenant = desk.policy(WINDOWS_UPDATE_FAMILY, "BrokenHello", quiet.clone()).await;
+        desk.assign(&broken_tenant, json!({ "level": "tenant" })).await;
+        let global_path = "/api/v1/policies/global/windows_update";
+        let global_body = json!({ "base_version": 0, "document": quiet }).to_string();
+        let global_reply = world.call("PUT", global_path, Some(&desk.admin_cookie), Some(&global_body)).await;
+        assert_eq!(global_reply.status, 200, "{}", global_reply.text());
+        let global_saved: GlobalPolicyUpdateResponse = serde_json::from_slice(&global_reply.body).expect("global");
+        let global_id = global_saved.policy.id.expect("global id");
+
+        let unreadable = r#"{"a_later_setting": {"value": 1, "locked": false}}"#;
+        world.database.set_policy_document(&broken_tenant.id, false, unreadable).await;
+        world.database.set_policy_document(&global_id, true, unreadable).await;
+
+        // 3. Unaffected Defender-only agent connects fresh while global/tenant `windows_update` policies are unreadable:
+        //    must compile and receive its Defender policy cleanly (`MT-186.1`).
+        let mut ws_def =
+            TestWsClient::connect(world.server.address(Listener::Agent), "198.51.100.7", SUBPROTOCOL_V1).await;
+        let _ = ws_def.authenticate(&defender_only, &defender_only_key, world.now_ms()).await;
+        let mut def_hello = sample_hello(&[]);
+        def_hello.policy_schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+        ws_def.send_agent_frame(1, None, AgentFrame::Hello(Box::new(def_hello))).await;
+        let def_doc = next_policy(&mut ws_def).await;
+        assert!(def_doc.families.contains_key(DEFENDER_FAMILY), "Defender-only agent must receive defender family");
+        drop(ws_def);
+
+        // 3b. Direct `compile_from_cascade` check: when a cascade contains unreadable `windows_update` documents
+        //     but `policy_schemas` does not support `windows_update` v1 (e.g., Defender-only or unsupported major 0),
+        //     `input_of` ignores `windows_update` unreadability and compiles Defender cleanly (`MT-186.1`).
+        let scope = desk.scope().await;
+        let mut rtx = scope.begin_read(&world.db).await.expect("read cascade");
+        let mut loaded_cascade = rtx.load_device_policy_cascade(&affected).await.expect("cascade").expect("device");
+        let _ = rtx.rollback().await;
+        loaded_cascade.policy_schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+        let compiled_def_only = compile_from_cascade(&loaded_cascade, &desk.tenant).expect("defender-only compiles");
+        assert!(compiled_def_only.compiled.document.families.contains_key(DEFENDER_FAMILY));
+        assert!(!compiled_def_only.compiled.document.families.contains_key(WINDOWS_UPDATE_FAMILY));
+        loaded_cascade.policy_schemas =
+            BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16), (WINDOWS_UPDATE_FAMILY.to_owned(), 0u16)]);
+        let compiled_zero = compile_from_cascade(&loaded_cascade, &desk.tenant).expect("major 0 compiles defender");
+        assert!(compiled_zero.compiled.document.families.contains_key(DEFENDER_FAMILY));
+        assert!(!compiled_zero.compiled.document.families.contains_key(WINDOWS_UPDATE_FAMILY));
+
+        // 4. Affected agent reconnects adding `windows_update: 1`: must NOT close GoingAway, must persist its new
+        //    `policy_schemas`, keep existing compiled policy untouched, and arm due+lease for recompiler retry (`MT-186.8`).
+        let mut ws_aff =
+            TestWsClient::connect(world.server.address(Listener::Agent), "198.51.100.8", SUBPROTOCOL_V1).await;
+        let _ = ws_aff.authenticate(&affected, &affected_key, world.now_ms()).await;
+        let mut aff_hello = sample_hello(&[]);
+        aff_hello.policy_schemas =
+            BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16), (WINDOWS_UPDATE_FAMILY.to_owned(), 1u16)]);
+        aff_hello.policy_sha256 = Some(ownrmm_proto::encoding::Sha256Hex(initial_kept.1));
+        ws_aff.send_agent_frame(1, None, AgentFrame::Hello(Box::new(aff_hello))).await;
+        nothing_waits(&mut ws_aff).await;
+        assert_eq!(desk.stored_and_kept(&affected).await, initial_kept, "existing compiled policy must stay intact");
+        assert!(world.database.device_policy_lease_active(&affected).await, "5-minute retry lease must be active");
+
+        // Verify `policy_schemas` persisted in DB (includes windows_update: 1).
+        let scope = desk.scope().await;
+        let mut rtx = scope.begin_read(&world.db).await.expect("read cascade");
+        let cascade = rtx.load_device_policy_cascade(&affected).await.expect("cascade").expect("device");
+        let _ = rtx.rollback().await;
+        assert_eq!(cascade.policy_schemas.get(WINDOWS_UPDATE_FAMILY), Some(&1u16), "policy_schemas must persist");
+
+        // 5. Repair stored policies and expire lease -> recompiler compiles and delivers the updated policy cleanly.
+        world.database.set_policy_document(&broken_tenant.id, false, &quiet.to_string()).await;
+        world.database.set_policy_document(&global_id, true, &quiet.to_string()).await;
+        world.database.make_policy_retry_due(&affected).await;
+        let _ = desk.swept(&affected).await;
+        assert_ne!(
+            desk.stored_and_kept(&affected).await.1,
+            initial_kept.1,
+            "repaired policy must compile after lease expiry"
+        );
+        let _ = next_policy(&mut ws_aff).await;
+
+        drop(ws_aff);
+        desk.close().await;
+    });
+}

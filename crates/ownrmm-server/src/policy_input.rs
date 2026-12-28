@@ -14,7 +14,7 @@ use ownrmm_proto::api::{ApiPolicyTarget, DeviceRing, WindowsUpdateWarning};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::policy::{
     DEFENDER_FAMILY, DecisionSource, DefenderPolicyDocument, PolicyLevel, ProvenanceSource, ScalarOverride,
-    UpdateDecision, UpdateKey, WINDOWS_UPDATE_FAMILY, WindowsUpdatePolicyDocument,
+    UpdateDecision, UpdateKey, WINDOWS_UPDATE_FAMILY, WINDOWS_UPDATE_SCHEMA_V1_0, WindowsUpdatePolicyDocument,
 };
 
 use crate::policy_change::map_warning;
@@ -528,7 +528,14 @@ pub(crate) fn input_of(cascade: &DevicePolicyCascade, tenant: &Id) -> Result<Dev
         tags: cascade.tenant.tags.keys().cloned().collect(),
     };
     let input = levels.input(&global, &spot);
-    if input.unreadable.is_empty() { Ok(input.input) } else { Err(Unreadable) }
+    let takes_updates = cascade
+        .policy_schemas
+        .get(WINDOWS_UPDATE_FAMILY)
+        .is_some_and(|major| *major >= WINDOWS_UPDATE_SCHEMA_V1_0.major);
+    if takes_updates && !input.unreadable.is_empty() {
+        return Err(Unreadable);
+    }
+    Ok(input.input)
 }
 
 /// What a device is sent, and the families that its agent does not act on (`PR-95`; `MT-186`, item 7).
