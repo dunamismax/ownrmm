@@ -413,13 +413,14 @@ impl BackupEngine {
                     // It hangs, or it is gone. What it found until then is said once, and that it is not everything. From
                     // then on nothing is known: said again, it would look new while its clock stands still. And whatever
                     // still comes is too old.
-                    let so_far = looking.so_far.take().filter(|_| !looking.is_stale);
+                    let first_stall = !looking.is_stale;
+                    let so_far = looking.so_far.take().filter(|_| first_stall);
                     let moment = if so_far.is_some() { looking.moment } else { Moment::now(ctx, now_ms) };
                     looking.is_stale = true;
                     if why == TryRecvError::Disconnected {
                         self.looking = None;
                     }
-                    if so_far.is_some() || self.is_time(now_ms) {
+                    if first_stall || self.is_time(now_ms) {
                         self.take(ctx, so_far.unwrap_or(Observation::UNAVAILABLE), moment, now_ms);
                     }
                     return;

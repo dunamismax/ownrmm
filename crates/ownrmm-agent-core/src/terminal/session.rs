@@ -246,7 +246,13 @@ impl TerminalEngine {
                 Ok(())
             }),
             ServerFrame::TerminalLease(lease) => {
-                self.act(ctx, &lease.terminal_id, estimate, |held, _| held.renew(&lease, estimate));
+                self.act(ctx, &lease.terminal_id, estimate, |held, backend| {
+                    held.renew(&lease, estimate)?;
+                    if held.lease.is_live(estimate) {
+                        backend.renew(held.key, on_own_clock(held.lease, mono_now, estimate));
+                    }
+                    Ok(())
+                });
             }
             ServerFrame::TerminalClose(terminal) => {
                 // Never judged, by no lease either. A terminal that is not held here is over already (`RT-19`).
@@ -442,25 +448,52 @@ impl TerminalEngine {
     fn say_what_ended(&mut self, ctx: &mut TerminalSessionCtx<'_>, mono_now: u64) -> Result<(), TransportError> {
         let awake_ms = ctx.driver.awake_ms();
         for id in self.held.keys().cloned().collect::<Vec<_>>() {
-            let Some(held) = self.held.get_mut(&id) else { continue };
-            let Some(backend) = ctx.driver.terminal_backend() else { continue };
-            let ending = match (backend.status(held.key), held.told) {
-                (Some(TerminalStatus::Ended(ending)), _) => ending,
-                // Its place stays taken in the backend, and nothing else waits for it.
-                (_, Some(why))
-                    if awake_ms.saturating_sub(*held.told_awake_ms.get_or_insert(awake_ms)) >= ENDS_WITHIN_MS =>
-                {
-                    TerminalEnding { why, exit_code: None, tree_ended: false, output_dropped: false }
+            let (ending, open_seq, is_shut, has_time, mut waiting) = {
+                let Some(held) = self.held.get_mut(&id) else { continue };
+                let Some(backend) = ctx.driver.terminal_backend() else { continue };
+                let ending = match (backend.status(held.key), held.told) {
+                    (Some(TerminalStatus::Ended(ending)), _) => {
+                        held.ending_ms.get_or_insert(mono_now);
+                        ending
+                    }
+                    // Its place stays taken in the backend, and nothing else waits for it.
+                    (_, Some(why))
+                        if awake_ms.saturating_sub(*held.told_awake_ms.get_or_insert(awake_ms)) >= ENDS_WITHIN_MS =>
+                    {
+                        TerminalEnding { why, exit_code: None, tree_ended: false, output_dropped: false }
+                    }
+                    _ => continue,
+                };
+                // A shell that finished transitioning `Ending -> Ended(Exited)` between the first status read
+                // and this one still ran and must announce `terminal.opened` before any output or `terminal.closed`
+                // (`RT-54`, `PR-199`).
+                let open_seq = (!held.is_opened && ending.why == TerminalEnd::Exited).then_some(held.open_seq);
+                if open_seq.is_some() {
+                    held.is_opened = true;
                 }
-                _ => continue,
+                let has_time = mono_now.saturating_sub(held.ending_ms.unwrap_or(mono_now)) < LAST_OUTPUT_MS;
+                let waiting = backend.output_waiting(held.key);
+                (ending, open_seq, held.is_shut, has_time, waiting)
             };
-            let waiting = backend.output_waiting(held.key);
-            let has_time = mono_now.saturating_sub(held.ending_ms.unwrap_or(mono_now)) < LAST_OUTPUT_MS;
-            if waiting > 0 && !held.is_shut && has_time {
+            if let Some(seq) = open_seq {
+                let opened = TerminalRef { terminal_id: id.clone() };
+                ctx.driver.log().record(LogEvent::Terminal { terminal_id: id.clone(), state: "opened" });
+                send(ctx, Some(seq), AgentFrame::TerminalOpened(opened))?;
+                if waiting > 0 && !is_shut && has_time {
+                    self.send_output(ctx, mono_now)?;
+                    waiting = self
+                        .held
+                        .get(&id)
+                        .and_then(|held| ctx.driver.terminal_backend().map(|backend| backend.output_waiting(held.key)))
+                        .unwrap_or(0);
+                }
+            }
+            if waiting > 0 && !is_shut && has_time {
                 continue;
             }
-            backend.forget(held.key);
-            self.held.remove(&id);
+            if let (Some(held), Some(backend)) = (self.held.remove(&id), ctx.driver.terminal_backend()) {
+                backend.forget(held.key);
+            }
             ctx.driver.log().record(LogEvent::Terminal { terminal_id: id.clone(), state: name_of(ending.why) });
             let closed = TerminalClosed {
                 terminal_id: id,
@@ -521,6 +554,9 @@ impl Held {
         mono_now: u64,
     ) -> Option<TerminalOutput> {
         if !self.is_opened || self.is_shut || self.frames.room(TERMINAL_OUTPUT_FRAMES) == 0 {
+            return None;
+        }
+        if self.ending_ms.is_some_and(|at| mono_now.saturating_sub(at) >= LAST_OUTPUT_MS) {
             return None;
         }
         let taken = backend.input_taken(self.key);

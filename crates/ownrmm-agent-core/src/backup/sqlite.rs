@@ -526,6 +526,9 @@ impl<'a> Snapshot<'a> {
             Ok(false)
         })?;
         let (root, sql) = found.ok_or(BackupUnknown::UnsupportedVersion)?;
+        if sql.len() > MAX_DECLARATION_BYTES {
+            return Err(BackupUnknown::TooLarge);
+        }
         let columns = columns(&sql).ok_or(BackupUnknown::UnsupportedVersion)?;
         let mut places = [Column { index: 0, is_row_number: false }; N];
         for (place, name) in places.iter_mut().zip(wanted) {
@@ -916,5 +919,158 @@ mod tests {
         assert_eq!(varint(&[0xff; 9], 0), Ok((u64::MAX, 9)));
         assert_eq!(varint(&[0x81], 0), Err(DAMAGED));
         assert_eq!(varint(&[], usize::MAX), Err(DAMAGED));
+    }
+
+    #[expect(clippy::indexing_slicing, clippy::arithmetic_side_effects, reason = "synthetic SQLite fixture builder")]
+    fn synthetic_db_with_table_sql(sql: &str) -> Vec<u8> {
+        fn push_varint(out: &mut Vec<u8>, mut value: u64) {
+            let mut buf = [0u8; 9];
+            let mut n = 0;
+            loop {
+                buf[n] = (value & 0x7f) as u8;
+                n += 1;
+                value >>= 7;
+                if value == 0 {
+                    break;
+                }
+            }
+            for i in (0..n).rev() {
+                let byte = if i == 0 { buf[i] } else { buf[i] | 0x80 };
+                out.push(byte);
+            }
+        }
+
+        const PAGE_SIZE: usize = 4_096;
+        // Build sqlite_master record: (type="table", name="t", tbl_name="t", rootpage=2, sql=sql).
+        let mut col_types = Vec::new();
+        push_varint(&mut col_types, 5 * 2 + 13); // "table"
+        push_varint(&mut col_types, 15); // "t" (1 * 2 + 13)
+        push_varint(&mut col_types, 15); // "t" (1 * 2 + 13)
+        push_varint(&mut col_types, 1); // 1-byte int rootpage
+        push_varint(&mut col_types, (sql.len() as u64) * 2 + 13);
+
+        let header_len_varint_size = if col_types.len() + 1 < 128 { 1 } else { 2 };
+        let mut record = Vec::new();
+        push_varint(&mut record, (col_types.len() + header_len_varint_size) as u64);
+        record.extend_from_slice(&col_types);
+        record.extend_from_slice(b"table");
+        record.extend_from_slice(b"t");
+        record.extend_from_slice(b"t");
+        record.push(2); // rootpage = 2 (empty leaf table page)
+        record.extend_from_slice(sql.as_bytes());
+
+        // Compute local vs overflow payload per SQLite section 1.6 (usable = PAGE_SIZE = 4096).
+        let most = PAGE_SIZE - 35;
+        let least = (PAGE_SIZE - 12) * 32 / 255 - 23;
+        let here = if record.len() <= most {
+            record.len()
+        } else {
+            let last = (record.len() - least) % (PAGE_SIZE - 4);
+            let fitting = least + last;
+            if fitting <= most { fitting } else { least }
+        };
+
+        let overflow_payload = &record[here..];
+        let overflow_pages = overflow_payload.len().div_ceil(PAGE_SIZE - 4);
+        let total_pages = 2 + overflow_pages; // page 1 = sqlite_master, page 2 = table t, pages 3.. = overflow
+
+        let mut db = vec![0u8; total_pages * PAGE_SIZE];
+        // SQLite file header on page 1.
+        db[..16].copy_from_slice(b"SQLite format 3\0");
+        db[16..18].copy_from_slice(&(PAGE_SIZE as u16).to_be_bytes());
+        db[18] = 1; // write version
+        db[19] = 1; // read version
+        db[20] = 0; // reserved bytes
+        db[21..24].copy_from_slice(&[64, 32, 32]);
+        db[28..32].copy_from_slice(&(total_pages as u32).to_be_bytes());
+        db[44..48].copy_from_slice(&4u32.to_be_bytes()); // schema format 4
+        db[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
+
+        // Build cell for page 1.
+        let mut cell = Vec::new();
+        push_varint(&mut cell, record.len() as u64);
+        push_varint(&mut cell, 1); // rowid = 1
+        cell.extend_from_slice(&record[..here]);
+        if here < record.len() {
+            cell.extend_from_slice(&3u32.to_be_bytes()); // first overflow page = 3
+        }
+        let cell_at = PAGE_SIZE - cell.len();
+        db[cell_at..PAGE_SIZE].copy_from_slice(&cell);
+
+        // Leaf table B-tree header at offset 100 on page 1.
+        db[100] = 0x0d;
+        db[103..105].copy_from_slice(&1u16.to_be_bytes()); // 1 cell
+        db[105..107].copy_from_slice(&(cell_at as u16).to_be_bytes());
+        db[108..110].copy_from_slice(&(cell_at as u16).to_be_bytes()); // cell pointer 0
+
+        // Page 2: empty leaf table page for table `t`.
+        db[PAGE_SIZE] = 0x0d;
+
+        // Pages 3..: overflow chain.
+        for (idx, chunk) in overflow_payload.chunks(PAGE_SIZE - 4).enumerate() {
+            let page_no = 3 + idx;
+            let next_page = if idx + 1 < overflow_pages { (page_no + 1) as u32 } else { 0 };
+            let off = (page_no - 1) * PAGE_SIZE;
+            db[off..off + 4].copy_from_slice(&next_page.to_be_bytes());
+            db[off + 4..off + 4 + chunk.len()].copy_from_slice(chunk);
+        }
+        db
+    }
+
+    struct MemFile(Vec<u8>);
+
+    impl ReadAt for MemFile {
+        fn size(&self) -> io::Result<u64> {
+            Ok(self.0.len() as u64)
+        }
+
+        fn read_at(&self, at: u64, buffer: &mut [u8]) -> io::Result<usize> {
+            let rest = usize::try_from(at).ok().and_then(|at| self.0.get(at..)).unwrap_or_default();
+            let count = rest.len().min(buffer.len());
+            if let (Some(dst), Some(src)) = (buffer.get_mut(..count), rest.get(..count)) {
+                dst.copy_from_slice(src);
+            }
+            Ok(count)
+        }
+    }
+
+    struct OneFileFolder(Vec<u8>);
+
+    impl Folder for OneFileFolder {
+        fn open(&self, name: &str) -> Result<Option<Box<dyn ReadAt>>> {
+            if name == "test.sqlite" { Ok(Some(Box::new(MemFile(self.0.clone())))) } else { Ok(None) }
+        }
+    }
+
+    struct NoLimit;
+
+    impl Pace for NoLimit {
+        fn is_over(&self) -> bool {
+            false
+        }
+
+        fn pause(&self) {}
+    }
+
+    #[test]
+    fn p01_06_bk_5_table_declaration_over_64_kib_reports_too_large() {
+        let make_sql = |target_len: usize| {
+            let prefix = "CREATE TABLE t(a INTEGER PRIMARY KEY, /*";
+            let suffix = "*/ b TEXT)";
+            let pad = target_len.checked_sub(prefix.len().saturating_add(suffix.len())).expect("fits");
+            let sql = format!("{prefix}{}{suffix}", "x".repeat(pad));
+            assert_eq!(sql.len(), target_len);
+            sql
+        };
+
+        // Exact 65_536-byte boundary (MAX_DECLARATION_BYTES) succeeds.
+        let at_limit = OneFileFolder(synthetic_db_with_table_sql(&make_sql(MAX_DECLARATION_BYTES)));
+        let ok = read(&at_limit, "test.sqlite", &NoLimit, |snap| snap.table("t", ["a", "b"]));
+        assert!(matches!(ok, Ok(Some(_))), "65_536 bytes must succeed: {ok:?}");
+
+        // 65_537 bytes (MAX_DECLARATION_BYTES + 1) must report TooLarge, NOT UnsupportedVersion.
+        let over_limit = OneFileFolder(synthetic_db_with_table_sql(&make_sql(MAX_DECLARATION_BYTES.saturating_add(1))));
+        let err = read(&over_limit, "test.sqlite", &NoLimit, |snap| snap.table("t", ["a", "b"]));
+        assert_eq!(err.err(), Some(BackupUnknown::TooLarge));
     }
 }

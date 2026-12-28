@@ -214,25 +214,25 @@ fn bk_4_a_log_with_rubbish_after_its_last_commit_and_one_that_was_cut() {
     let outcome = |disk: &Memory| results(disk).expect("reads").expect("a result").expect("understood").outcome;
     let disk = Memory::with(ALL);
     let log = fixture("LOGGED.sqlite-wal");
-    assert_eq!(outcome(&disk), Some(BackupOutcome::Error));
+    assert_eq!(outcome(&disk), BackupOutcome::Error);
     let mut longer = log.clone();
     longer.extend_from_slice(&log[32..32 + 1048]);
     disk.set("LOGGED.sqlite-wal", longer);
-    assert_eq!(outcome(&disk), Some(BackupOutcome::Error), "a frame out of its order does not count");
+    assert_eq!(outcome(&disk), BackupOutcome::Error, "a frame out of its order does not count");
     // A commit that is not whole is none: every shorter log gives the state before.
     for length in 0..log.len() {
         if length % 131 != 0 && length + 3 < log.len() {
             continue;
         }
         disk.set("LOGGED.sqlite-wal", log[..length].to_vec());
-        assert_eq!(outcome(&disk), Some(BackupOutcome::Success), "{length} bytes");
+        assert_eq!(outcome(&disk), BackupOutcome::Success, "{length} bytes");
     }
     disk.0.lock().expect("disk").files.remove("LOGGED.sqlite-wal");
-    assert_eq!(outcome(&disk), Some(BackupOutcome::Success));
+    assert_eq!(outcome(&disk), BackupOutcome::Success);
     let mut other = log.clone();
     other[10] ^= 4;
     disk.set("LOGGED.sqlite-wal", other);
-    assert_eq!(outcome(&disk), Some(BackupOutcome::Success), "a header that does not add up is no log");
+    assert_eq!(outcome(&disk), BackupOutcome::Success, "a header that does not add up is no log");
 }
 
 #[test]
@@ -313,9 +313,9 @@ fn bk_4_a_log_that_grows_or_starts_again_meanwhile_is_noticed() {
         }));
         seen.push(of(&disk));
     }
-    let old = Some(BackupOutcome::Success);
+    let old = BackupOutcome::Success;
     let turns = seen.windows(2).filter(|pair| pair[0] != pair[1]).count();
-    assert!(seen.first() == Some(&Some(BackupOutcome::Error)) && seen.last() == Some(&old), "{seen:?}");
+    assert!(seen.first() == Some(&BackupOutcome::Error) && seen.last() == Some(&old), "{seen:?}");
     assert_eq!(turns, 1, "from the moment that it was seen, and never a mixture: {seen:?}");
 }
 
@@ -458,7 +458,7 @@ fn bk_4_a_checkpoint_behind_an_empty_log_is_noticed() {
 fn bk_5_only_results_count_among_the_newest_rows() {
     let results = |name: &str| read_results(&Memory::with(&[name]), name, &Free).expect("reads").expect("there");
     let many = results("MESSAGES.sqlite");
-    assert_eq!(many.newest.expect("a result").expect("understood").outcome, Some(BackupOutcome::Success));
+    assert_eq!(many.newest.expect("a result").expect("understood").outcome, BackupOutcome::Success);
     // More results of other operations than are looked at: nobody knows, and it is not said that nothing ran.
     let restores = results("RESTORES.sqlite");
     assert_eq!((restores.newest, restores.is_all), (None, false));
@@ -1479,4 +1479,186 @@ fn pr_260_a_system_where_nobody_looks_reports_nothing() {
     desk.driver.backups = None;
     desk.tick(7);
     assert_eq!(desk.engine.next_wake_mono_ms(7), 7 + LOOK_EVERY_MS, "and the loop does not spin for it");
+}
+
+#[test]
+fn p01_01_bk_16_stalled_second_look_after_healthy_report_emits_at_ten_minutes() {
+    // 1. Healthy report at t = 0, then 2nd look at t = 5 min stalls with no partial data:
+    //    silent at 15m - 1ms, emits Unavailable at exact 15m with fresh clocks, repeats hourly (75m, 135m),
+    //    and discards late answer when unblocked.
+    {
+        let disk = Memory::with(ALL);
+        let mut desk = Desk::new(&disk);
+        desk.driver.clock.set_wall_ms(NOW);
+        desk.settle(0);
+        let (_, healthy) = desk.sent().remove(0);
+        assert_eq!(healthy.state, BackupState::Found);
+        desk.answer(&healthy, BackupAckStatus::Accepted, None);
+
+        let (lets_go, waits) = channel();
+        let (waits, opened) = (Arc::new(Mutex::new(waits)), Arc::new(AtomicU32::new(0)));
+        let begun = Arc::clone(&opened);
+        let held_disk = disk.clone();
+        desk.driver.backups =
+            Some(Arc::new(move || Box::new(HeldMachine(held_disk.clone(), Arc::clone(&waits), Arc::clone(&opened)))));
+
+        // Second look starts at t = 5m and hangs.
+        let t_start = LOOK_EVERY_MS;
+        desk.driver.clock.set_wall_ms(NOW + t_start);
+        desk.tick(t_start);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while begun.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "held second look never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // 15m - 1ms: still silent.
+        let t_stall = t_start + PATIENCE_MS;
+        desk.driver.clock.set_wall_ms(NOW + t_stall - 1);
+        desk.tick(t_stall - 1);
+        assert!(desk.sent().is_empty(), "must remain silent before PATIENCE_MS");
+
+        // Exact 15m: must emit Unavailable immediately with fresh Moment::now clocks.
+        desk.driver.clock.set_wall_ms(NOW + t_stall);
+        desk.tick(t_stall);
+        let sent = desk.sent();
+        assert_eq!(sent.len(), 1, "expected Unavailable at exact 10-minute stall boundary");
+        let (_, unavail) = &sent[0];
+        assert_eq!(
+            (unavail.state, unavail.incomplete, unavail.installations.len()),
+            (BackupState::Unavailable, false, 0)
+        );
+        assert_eq!(unavail.device_now_ms, NOW + t_stall, "Unavailable carries fresh clocks");
+        desk.answer(unavail, BackupAckStatus::Accepted, None);
+
+        // Silent until +60 min (75m), then repeats hourly at 75m and 135m.
+        desk.driver.clock.set_wall_ms(NOW + t_stall + REPORT_EVERY_MS - 1);
+        desk.tick(t_stall + REPORT_EVERY_MS - 1);
+        assert!(desk.sent().is_empty(), "no premature repeat before +60m");
+
+        for hour in [1_u64, 2_u64] {
+            let t_hr = t_stall + hour * REPORT_EVERY_MS;
+            desk.driver.clock.set_wall_ms(NOW + t_hr);
+            desk.tick(t_hr);
+            let sent = desk.sent();
+            assert_eq!(sent.len(), 1, "expected hourly Unavailable at hour {hour}");
+            assert_eq!(sent[0].1.state, BackupState::Unavailable);
+            assert_eq!(sent[0].1.device_now_ms, NOW + t_hr);
+            desk.answer(&sent[0].1, BackupAckStatus::Accepted, None);
+        }
+
+        // Release held reader: late answer is discarded, fresh look starts and reports Found with fresh clocks.
+        let t_unblock = t_stall + 2 * REPORT_EVERY_MS + LOOK_EVERY_MS;
+        desk.driver.clock.set_wall_ms(NOW + t_unblock);
+        drop(lets_go);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let recovered = loop {
+            assert!(Instant::now() < deadline, "fresh recovery look never completed");
+            desk.tick(t_unblock);
+            if let Some((_, report)) = desk.sent().pop() {
+                break report;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(recovered.state, BackupState::Found);
+        assert_eq!(recovered.device_now_ms, NOW + t_unblock);
+    }
+
+    // 2. Partial data on stalled 2nd look after healthy report: emits incomplete at 15m (looking.moment),
+    //    then Unavailable at 75m (fresh clocks).
+    {
+        let disk = Memory::with(ALL);
+        let mut desk = Desk::new(&disk);
+        desk.driver.clock.set_wall_ms(NOW);
+        desk.settle(0);
+        let (_, healthy) = desk.sent().remove(0);
+        desk.answer(&healthy, BackupAckStatus::Accepted, None);
+
+        let (_lets_go, waits) = channel();
+        let (waits, opened) = (Arc::new(Mutex::new(waits)), Arc::new(AtomicU32::new(0)));
+        let begun = Arc::clone(&opened);
+        desk.driver.backups = Some(Arc::new(move || {
+            let held = HeldMachine(Memory::with(ALL), Arc::clone(&waits), Arc::clone(&opened));
+            Box::new(Half(held, Memory::with(ALL)))
+        }));
+
+        let t_start = LOOK_EVERY_MS;
+        desk.driver.clock.set_wall_ms(NOW + t_start);
+        desk.tick(t_start);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while begun.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "half-stalled look never reached second folder");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let t_stall = t_start + PATIENCE_MS;
+        desk.driver.clock.set_wall_ms(NOW + t_stall);
+        desk.tick(t_stall);
+        let (_, partial) = desk.sent().remove(0);
+        assert_eq!((partial.state, partial.incomplete, partial.installations.len()), (BackupState::Found, true, 1));
+        assert_eq!(partial.device_now_ms, NOW + t_start, "incomplete report carries beginning-of-look clocks");
+        desk.answer(&partial, BackupAckStatus::Accepted, None);
+
+        let t_next_hr = t_stall + REPORT_EVERY_MS;
+        desk.driver.clock.set_wall_ms(NOW + t_next_hr);
+        desk.tick(t_next_hr);
+        let (_, unavail) = desk.sent().remove(0);
+        assert_eq!((unavail.state, unavail.installations.len()), (BackupState::Unavailable, 0));
+        assert_eq!(unavail.device_now_ms, NOW + t_next_hr);
+    }
+
+    // 3. Already-unavailable suppression within the hour: a second stalled look before +60m does not emit early.
+    {
+        let disk = Memory::with(ALL);
+        let mut desk = Desk::new(&disk);
+        let (lets_go_1, waits_1) = channel::<()>();
+        let (_lets_go_2, waits_2) = channel::<()>();
+        let call = Arc::new(AtomicU32::new(0));
+        let opened_1 = Arc::new(AtomicU32::new(0));
+        let opened_2 = Arc::new(AtomicU32::new(0));
+        let waits_1 = Arc::new(Mutex::new(waits_1));
+        let waits_2 = Arc::new(Mutex::new(waits_2));
+        let b1 = Arc::clone(&opened_1);
+        let b2 = Arc::clone(&opened_2);
+        desk.driver.backups = Some(Arc::new(move || {
+            if call.fetch_add(1, Ordering::SeqCst) == 0 {
+                Box::new(HeldMachine(disk.clone(), Arc::clone(&waits_1), Arc::clone(&opened_1)))
+            } else {
+                Box::new(HeldMachine(disk.clone(), Arc::clone(&waits_2), Arc::clone(&opened_2)))
+            }
+        }));
+
+        // First look stalls -> Unavailable at t = 10m.
+        desk.tick(0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while b1.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        desk.tick(PATIENCE_MS);
+        let (_, first_unavail) = desk.sent().remove(0);
+        assert_eq!(first_unavail.state, BackupState::Unavailable);
+        desk.answer(&first_unavail, BackupAckStatus::Accepted, None);
+
+        // First look unblocks at t = 15m (late answer discarded) and second look starts and stalls.
+        drop(lets_go_1);
+        let t_second = PATIENCE_MS + LOOK_EVERY_MS;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while b2.load(Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "second stalled look never started");
+            desk.tick(t_second);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(desk.sent().is_empty());
+
+        // Second look hits 10 min at t = 25m (only 15m after first Unavailable): suppressed!
+        desk.tick(t_second + PATIENCE_MS);
+        assert!(desk.sent().is_empty(), "must suppress duplicate Unavailable within the hour");
+
+        // At t = 70m (10m + 60m): emits hourly Unavailable.
+        desk.tick(PATIENCE_MS + REPORT_EVERY_MS);
+        let sent = desk.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].1.state, BackupState::Unavailable);
+    }
 }

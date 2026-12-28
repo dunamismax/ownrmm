@@ -197,10 +197,19 @@ struct CacheRecord {
     outcome: Option<CachedOutcome>,
 }
 
+/// A scheduled ask paired with its monotonic era token so late callbacks from before a service removal,
+/// untrusted look, or program change are ignored (`PR-312.7`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskTicket {
+    /// Trusted program to check and ask.
+    pub program: Program,
+    generation: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AskHold {
-    /// Background check/launch is currently in progress.
-    InFlight { launched: Option<LastAsked> },
+    /// Background check/launch is currently in progress for `generation`.
+    InFlight { generation: u64, launched: Option<LastAsked> },
     /// `rustdesk.exe` was committed to `rustdesk-id.cache` and launched (or interrupted); 6-hour cap applies.
     Launched(LastAsked),
     /// Item 2 trust/signature checks failed before pre-launch write; no disk hold, 6-hour in-memory cadence.
@@ -216,7 +225,7 @@ struct Asked {
     hold: AskHold,
 }
 
-/// What was asked, what came of it, and what rate limits apply (`PR-312.6`, `Q-243`, `Q-265`).
+/// What was asked, what came of it, and what rate limits apply (`PR-312.6`, `PR-312.7`, `Q-243`, `Q-265`).
 #[derive(Default)]
 pub struct Ids {
     asked: Option<Asked>,
@@ -224,6 +233,8 @@ pub struct Ids {
     ran: Option<(ProgramIdentity, u64)>,
     /// Set when `rustdesk-id.cache` existed on disk at startup but was invalid/unreadable (6h fail-closed hold).
     invalid_cache_since_awake_ms: Option<u64>,
+    /// Monotonic era counter tagging each in-flight ask (`PR-312.7`).
+    next_generation: u64,
 }
 
 /// The ID is never written (`MT-271`).
@@ -251,11 +262,11 @@ impl Ids {
             Ok(bytes) => bytes,
             Err(StorageError::NotFound) => return Self::default(),
             Err(_) => {
-                return Self { asked: None, ran: None, invalid_cache_since_awake_ms: Some(now_awake_ms) };
+                return Self { invalid_cache_since_awake_ms: Some(now_awake_ms), ..Self::default() };
             }
         };
         let Ok(record) = decode_cache_record(&raw, now_awake_ms) else {
-            return Self { asked: None, ran: None, invalid_cache_since_awake_ms: Some(now_awake_ms) };
+            return Self { invalid_cache_since_awake_ms: Some(now_awake_ms), ..Self::default() };
         };
         // Expired cache on startup is never reused (`PR-312.6`).
         if !record.last_asked.is_cap_active(boot_id, now_awake_ms, now_wall_ms) {
@@ -268,14 +279,52 @@ impl Ids {
         };
         Self {
             asked: Some(Asked { identity: record.identity, said, hold: AskHold::Launched(record.last_asked) }),
-            ran: None,
-            invalid_cache_since_awake_ms: None,
+            ..Self::default()
         }
     }
 
-    /// Returns the program to check/ask now, if all `PR-312.6` running-window and rate-limit rules allow it.
+    /// Invalidates any cached answer or in-flight ask when the service disappears (`NotRegistered`) or its
+    /// registered program is no longer trusted (`program == None && state != Unknown`), while preserving
+    /// `Q-243`'s 6-hour launch cap for a committed launch (`PR-312.7`).
+    fn invalidate_for_disappearance(&mut self) {
+        self.ran = None;
+        let Some(asked) = self.asked.take() else {
+            return;
+        };
+        match asked.hold {
+            AskHold::Launched(last) | AskHold::InFlight { launched: Some(last), .. } => {
+                self.asked = Some(Asked {
+                    identity: asked.identity,
+                    said: Some(Err(RustDeskIdProblem::NoAnswer)),
+                    hold: AskHold::Launched(last),
+                });
+            }
+            AskHold::InFlight { launched: None, .. } | AskHold::NotTrusted { .. } | AskHold::RetryCooldown { .. } => {
+                self.asked = None;
+            }
+        }
+    }
+
+    fn in_flight(&self, ask: &AskTicket) -> Option<&Asked> {
+        let ident = ProgramIdentity::from_program(&ask.program);
+        self.asked.as_ref().filter(|asked| {
+            asked.identity == ident
+                && matches!(asked.hold, AskHold::InFlight { generation, .. } if generation == ask.generation)
+        })
+    }
+
+    fn in_flight_mut(&mut self, ask: &AskTicket) -> Option<&mut Asked> {
+        let ident = ProgramIdentity::from_program(&ask.program);
+        self.asked.as_mut().filter(|asked| {
+            asked.identity == ident
+                && matches!(asked.hold, AskHold::InFlight { generation, .. } if generation == ask.generation)
+        })
+    }
+
+    /// Returns the program and era token to check/ask now, if all `PR-312.6` running-window and rate-limit
+    /// rules allow it.
     ///
-    /// Callers must finish each returned program via one of:
+    /// Callers must finish each returned ticket via one of:
     /// - [`Self::not_ready`] (pipe or `RustDesk.toml` missing/untrusted before launch),
     /// - [`Self::not_trusted`] (item 2 program custody or signature failure before pre-launch write),
     /// - [`Self::prepare_pre_launch`] + `write_atomic` + [`Self::mark_launched`] + [`Self::finish_launched`],
@@ -286,14 +335,11 @@ impl Ids {
         boot_id: Option<&str>,
         now_awake_ms: u64,
         now_wall_ms: u64,
-    ) -> Option<Program> {
-        if service.state == RustDeskServiceState::NotRegistered {
-            self.ran = None;
-            if let Some(asked) = self.asked.as_mut()
-                && matches!(asked.said, Some(Ok(_)))
-            {
-                asked.said = Some(Err(RustDeskIdProblem::NoAnswer));
-            }
+    ) -> Option<AskTicket> {
+        if service.state == RustDeskServiceState::NotRegistered
+            || (service.program.is_none() && service.state != RustDeskServiceState::Unknown)
+        {
+            self.invalidate_for_disappearance();
             return None;
         }
 
@@ -301,6 +347,7 @@ impl Ids {
             let ident = ProgramIdentity::from_program(program);
             if self.asked.as_ref().is_some_and(|asked| asked.identity != ident) {
                 self.asked = None;
+                self.ran = None;
             }
         }
 
@@ -345,50 +392,52 @@ impl Ids {
         }
 
         let standing_said = self.asked.take().and_then(|asked| asked.said);
-        self.asked = Some(Asked { identity: ident, said: standing_said, hold: AskHold::InFlight { launched: None } });
-        Some(program.clone())
+        self.next_generation = self.next_generation.wrapping_add(1);
+        let generation = self.next_generation;
+        self.asked = Some(Asked {
+            identity: ident,
+            said: standing_said,
+            hold: AskHold::InFlight { generation, launched: None },
+        });
+        Some(AskTicket { program: program.clone(), generation })
     }
 
     /// Prepares the sealed pre-launch `rustdesk-id.cache` record right before spawning `rustdesk.exe` (`PR-312.6`).
     ///
-    /// Returns `Ok(None)` if `program` is no longer the current in-flight program (program changed while checks ran),
-    /// `Ok(Some(write))` with the exact bytes to persist via `write_atomic`, or `Err(StoreError)` if encoding failed.
+    /// Returns `Ok(None)` if `ask` is no longer the current in-flight ask (program changed, service disappeared,
+    /// or became untrusted while checks ran), `Ok(Some(write))` with the exact bytes to persist via `write_atomic`,
+    /// or `Err(StoreError)` if encoding failed.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::EncodeFailed`] if timestamps or path cannot be encoded within bounds.
     pub fn prepare_pre_launch(
         &self,
-        program: &Program,
+        ask: &AskTicket,
         boot_id: Option<String>,
         now_awake_ms: u64,
         now_wall_ms: u64,
     ) -> Result<Option<PreLaunchWrite>, StoreError> {
-        let ident = ProgramIdentity::from_program(program);
-        let Some(asked) =
-            self.asked.as_ref().filter(|a| a.identity == ident && matches!(a.hold, AskHold::InFlight { .. }))
-        else {
+        let Some(asked) = self.in_flight(ask) else {
             return Ok(None);
         };
         let standing_outcome = asked.said.as_ref().and_then(CachedOutcome::from_said);
         let last_asked =
             LastAsked { boot_id, asked_awake_ms: now_awake_ms, asked_wall_ms: now_wall_ms, loaded_at_awake_ms: None };
-        let record = CacheRecord { identity: ident, last_asked: last_asked.clone(), outcome: standing_outcome };
+        let record =
+            CacheRecord { identity: asked.identity.clone(), last_asked: last_asked.clone(), outcome: standing_outcome };
         let sealed_bytes = encode_cache_record(&record)?;
         Ok(Some(PreLaunchWrite { last_asked, sealed_bytes }))
     }
 
     /// Records that the pre-launch atomic write succeeded and `rustdesk.exe` is about to spawn.
     ///
-    /// Returns `false` if the program already changed while writing (caller must not spawn `rustdesk.exe`).
-    pub fn mark_launched(&mut self, program: &Program, last_asked: LastAsked) -> bool {
-        let ident = ProgramIdentity::from_program(program);
-        let Some(asked) =
-            self.asked.as_mut().filter(|a| a.identity == ident && matches!(a.hold, AskHold::InFlight { .. }))
-        else {
+    /// Returns `false` if `ask` is no longer current (caller must not spawn `rustdesk.exe`).
+    pub fn mark_launched(&mut self, ask: &AskTicket, last_asked: LastAsked) -> bool {
+        let Some(asked) = self.in_flight_mut(ask) else {
             return false;
         };
-        asked.hold = AskHold::InFlight { launched: Some(last_asked) };
+        asked.hold = AskHold::InFlight { generation: ask.generation, launched: Some(last_asked) };
         true
     }
 
@@ -402,26 +451,26 @@ impl Ids {
     #[cfg(test)]
     pub fn commit_pre_launch(
         &mut self,
-        program: &Program,
+        ask: &AskTicket,
         storage: &dyn Storage,
         rng: &dyn RandomSource,
         boot_id: Option<String>,
         now_awake_ms: u64,
         now_wall_ms: u64,
     ) -> Result<Option<LastAsked>, StoreError> {
-        let pre = match self.prepare_pre_launch(program, boot_id, now_awake_ms, now_wall_ms) {
+        let pre = match self.prepare_pre_launch(ask, boot_id, now_awake_ms, now_wall_ms) {
             Ok(Some(pre)) => pre,
             Ok(None) => return Ok(None),
             Err(err) => {
-                self.pre_launch_write_failed(program, now_awake_ms);
+                self.pre_launch_write_failed(ask, now_awake_ms);
                 return Err(err);
             }
         };
         if let Err(err) = write_atomic(storage, RUSTDESK_ID_CACHE_PATH, &pre.sealed_bytes, rng) {
-            self.pre_launch_write_failed(program, now_awake_ms);
+            self.pre_launch_write_failed(ask, now_awake_ms);
             return Err(err);
         }
-        if !self.mark_launched(program, pre.last_asked.clone()) {
+        if !self.mark_launched(ask, pre.last_asked.clone()) {
             return Ok(None);
         }
         Ok(Some(pre.last_asked))
@@ -429,19 +478,18 @@ impl Ids {
 
     /// Records a pre-launch cache write failure (`PR-312.6`): fails closed, replaces any prior outcome with
     /// `no_answer`, and waits [`RETRY_COOLDOWN_MS`] without consuming the 6-hour launch cap.
-    pub fn pre_launch_write_failed(&mut self, program: &Program, now_awake_ms: u64) {
-        let ident = ProgramIdentity::from_program(program);
-        if let Some(asked) = self.asked.as_mut().filter(|asked| asked.identity == ident) {
+    pub fn pre_launch_write_failed(&mut self, ask: &AskTicket, now_awake_ms: u64) {
+        if let Some(asked) = self.in_flight_mut(ask) {
             asked.said = Some(Err(RustDeskIdProblem::NoAnswer));
             asked.hold = AskHold::RetryCooldown { at_awake_ms: now_awake_ms };
         }
     }
 
     /// Records the outcome after `rustdesk.exe` finished and returns the sealed post-launch `rustdesk-id.cache`
-    /// bytes to write atomically (if `program` is still current).
-    pub fn finish_launched(&mut self, program: &Program, said: Said, last_asked: LastAsked) -> Option<Vec<u8>> {
-        let ident = ProgramIdentity::from_program(program);
-        let asked = self.asked.as_mut().filter(|asked| asked.identity == ident)?;
+    /// bytes to write atomically (if `ask` is still the current in-flight ask).
+    pub fn finish_launched(&mut self, ask: &AskTicket, said: Said, last_asked: LastAsked) -> Option<Vec<u8>> {
+        let asked = self.in_flight_mut(ask)?;
+        let ident = asked.identity.clone();
         let outcome = CachedOutcome::from_said(&said);
         asked.said = Some(said);
         asked.hold = AskHold::Launched(last_asked.clone());
@@ -453,33 +501,31 @@ impl Ids {
     #[cfg(test)]
     pub fn heard_and_persist(
         &mut self,
-        program: &Program,
+        ask: &AskTicket,
         said: Said,
         last_asked: LastAsked,
         storage: &dyn Storage,
         rng: &dyn RandomSource,
     ) {
-        if let Some(bytes) = self.finish_launched(program, said, last_asked) {
+        if let Some(bytes) = self.finish_launched(ask, said, last_asked) {
             let _ = write_atomic(storage, RUSTDESK_ID_CACHE_PATH, &bytes, rng);
         }
     }
 
-    /// `program` was not started because RustDesk's pipe or `RustDesk.toml` was not ready (`PR-312.6`).
+    /// `ask` was not started because RustDesk's pipe or `RustDesk.toml` was not ready (`PR-312.6`).
     /// Does not write a 6-hour hold and waits [`RETRY_COOLDOWN_MS`] of monotonic awake time before retrying.
-    pub fn not_ready(&mut self, program: &Program, now_awake_ms: u64) {
-        let ident = ProgramIdentity::from_program(program);
-        if let Some(asked) = self.asked.as_mut().filter(|asked| asked.identity == ident) {
+    pub fn not_ready(&mut self, ask: &AskTicket, now_awake_ms: u64) {
+        if let Some(asked) = self.in_flight_mut(ask) {
             asked.said = Some(Err(RustDeskIdProblem::NoAnswer));
             asked.hold = AskHold::RetryCooldown { at_awake_ms: now_awake_ms };
         }
     }
 
-    /// `program` failed item 2's custody or signature checks before the pre-launch write (`PR-312.6`).
+    /// `ask` failed item 2's custody or signature checks before the pre-launch write (`PR-312.6`).
     /// Replaces any prior answer with `not_trusted`, writes no disk hold, and waits 6 hours in memory until
     /// the program changes.
-    pub fn not_trusted(&mut self, program: &Program, now_awake_ms: u64) {
-        let ident = ProgramIdentity::from_program(program);
-        if let Some(asked) = self.asked.as_mut().filter(|asked| asked.identity == ident) {
+    pub fn not_trusted(&mut self, ask: &AskTicket, now_awake_ms: u64) {
+        if let Some(asked) = self.in_flight_mut(ask) {
             asked.said = Some(Err(RustDeskIdProblem::NotTrusted));
             asked.hold = AskHold::NotTrusted { at_awake_ms: now_awake_ms };
         }
@@ -722,7 +768,7 @@ mod tests {
 
     fn run_successful_ask(
         ids: &mut Ids,
-        program: &Program,
+        ask: &AskTicket,
         said: Said,
         storage: &SimulatedStorage,
         rng: &SimulatedRandom,
@@ -730,10 +776,10 @@ mod tests {
     ) {
         let (boot_id, awake_ms, wall_ms) = at;
         let last = ids
-            .commit_pre_launch(program, storage, rng, boot_id.map(str::to_owned), awake_ms, wall_ms)
+            .commit_pre_launch(ask, storage, rng, boot_id.map(str::to_owned), awake_ms, wall_ms)
             .expect("pre-launch write succeeds")
             .expect("program still current");
-        ids.heard_and_persist(program, said, last, storage, rng);
+        ids.heard_and_persist(ask, said, last, storage, rng);
     }
 
     #[test]
@@ -795,12 +841,13 @@ mod tests {
         );
 
         let t2 = MIN_RUNNING_MS + ASK_AGAIN_MS;
-        assert_eq!(ids.due(&service, Some(BOOT_1), t2, WALL_BASE + t2), Some(program.clone()));
+        let refresh = ids.due(&service, Some(BOOT_1), t2, WALL_BASE + t2).expect("asked at 6h");
+        assert_eq!(refresh.program, program.program);
         // The answer from before stands until there is a new one. A failure replaces it, and waits as long.
         assert_eq!(ids.say(&service), Some(Ok("123456789".to_owned())));
         run_successful_ask(
             &mut ids,
-            &program,
+            &refresh,
             Err(RustDeskIdProblem::NoAnswer),
             &storage,
             &rng,
@@ -866,10 +913,11 @@ mod tests {
         );
         // After 60,000 ms awake while still running, retry succeeds without waiting 6 hours.
         let t_retry = MIN_RUNNING_MS + RETRY_COOLDOWN_MS;
-        assert_eq!(ids.due(&service, Some(BOOT_1), t_retry, WALL_BASE + t_retry), Some(program.clone()));
+        let retry = ids.due(&service, Some(BOOT_1), t_retry, WALL_BASE + t_retry).expect("retried at 60s");
+        assert_eq!(retry.program, program.program);
         run_successful_ask(
             &mut ids,
-            &program,
+            &retry,
             Ok("123456789".to_owned()),
             &storage,
             &rng,
@@ -890,8 +938,9 @@ mod tests {
             None
         );
         assert_eq!(
-            ids.due(&service, Some(BOOT_1), t_refresh + RETRY_COOLDOWN_MS, WALL_BASE + t_refresh + RETRY_COOLDOWN_MS),
-            Some(program)
+            ids.due(&service, Some(BOOT_1), t_refresh + RETRY_COOLDOWN_MS, WALL_BASE + t_refresh + RETRY_COOLDOWN_MS)
+                .map(|ask| ask.program),
+            Some(program.program)
         );
     }
 
@@ -998,8 +1047,9 @@ mod tests {
             None
         );
         assert_eq!(
-            p2.due(&service, Some(BOOT_1), MIN_RUNNING_MS + ASK_AGAIN_MS, WALL_BASE + MIN_RUNNING_MS + ASK_AGAIN_MS),
-            Some(program)
+            p2.due(&service, Some(BOOT_1), MIN_RUNNING_MS + ASK_AGAIN_MS, WALL_BASE + MIN_RUNNING_MS + ASK_AGAIN_MS)
+                .map(|ask| ask.program),
+            Some(program.program)
         );
     }
 
@@ -1035,7 +1085,10 @@ mod tests {
 
         // Same boot, wall clock jumped backward -24 hours, but awake time reached exact 6h -> allowed!
         let wall_minus_24h = WALL_BASE - 24 * 60 * 60 * 1_000;
-        assert_eq!(p2.due(&service, Some(BOOT_1), MIN_RUNNING_MS + ASK_AGAIN_MS, wall_minus_24h), Some(program));
+        assert_eq!(
+            p2.due(&service, Some(BOOT_1), MIN_RUNNING_MS + ASK_AGAIN_MS, wall_minus_24h).map(|ask| ask.program),
+            Some(program.program)
+        );
     }
 
     #[test]
@@ -1067,7 +1120,10 @@ mod tests {
         // Once UTC reaches asked_wall_ms + 6h, eligible!
         let wall_6h = WALL_BASE + MIN_RUNNING_MS + ASK_AGAIN_MS;
         assert_eq!(p2.due(&service, Some(BOOT_2), 70_000, wall_6h - 1), None);
-        assert_eq!(p2.due(&service, Some(BOOT_2), 70_001, wall_6h), Some(program.clone()));
+        assert_eq!(
+            p2.due(&service, Some(BOOT_2), 70_001, wall_6h).map(|ask| ask.program),
+            Some(program.program.clone())
+        );
 
         // Reboot to boot 2 with backward wall-clock jump (1 hour earlier than asked_wall_ms): fail closed!
         let wall_back = WALL_BASE - 3_600_000;
@@ -1077,8 +1133,8 @@ mod tests {
         assert_eq!(p3.due(&service, Some(BOOT_2), 10_000 + ASK_AGAIN_MS - 1, wall_back + ASK_AGAIN_MS - 1), None);
         // Released after 6 hours of awake time since loading the cache in this process.
         assert_eq!(
-            p3.due(&service, Some(BOOT_2), 10_000 + ASK_AGAIN_MS, wall_back + ASK_AGAIN_MS),
-            Some(program.clone())
+            p3.due(&service, Some(BOOT_2), 10_000 + ASK_AGAIN_MS, wall_back + ASK_AGAIN_MS).map(|ask| ask.program),
+            Some(program.program.clone())
         );
 
         // Unavailable boot_id across restart also uses UTC + backward fail-closed.
@@ -1086,7 +1142,7 @@ mod tests {
         assert_eq!(p4.due(&service, None, 10_000, wall_back), None);
         assert_eq!(p4.due(&service, None, 10_000 + ASK_AGAIN_MS - 1, wall_back + 60_000), None);
         // Or released early if wall clock jumps forward past asked_wall_ms + 6h.
-        assert_eq!(p4.due(&service, None, 70_000, wall_6h), Some(program));
+        assert_eq!(p4.due(&service, None, 70_000, wall_6h).map(|ask| ask.program), Some(program.program));
     }
 
     #[test]
@@ -1127,8 +1183,9 @@ mod tests {
             None
         );
         assert_eq!(
-            p2.due(&service, Some(BOOT_1), MIN_RUNNING_MS + ASK_AGAIN_MS, WALL_BASE + MIN_RUNNING_MS + ASK_AGAIN_MS),
-            Some(program)
+            p2.due(&service, Some(BOOT_1), MIN_RUNNING_MS + ASK_AGAIN_MS, WALL_BASE + MIN_RUNNING_MS + ASK_AGAIN_MS)
+                .map(|ask| ask.program),
+            Some(program.program)
         );
     }
 
@@ -1201,8 +1258,9 @@ mod tests {
             None
         );
         assert_eq!(
-            ids.due(&service, Some(BOOT_1), t_refresh + RETRY_COOLDOWN_MS, WALL_BASE + t_refresh + RETRY_COOLDOWN_MS),
-            Some(refresh_prog)
+            ids.due(&service, Some(BOOT_1), t_refresh + RETRY_COOLDOWN_MS, WALL_BASE + t_refresh + RETRY_COOLDOWN_MS)
+                .map(|ask| ask.program),
+            Some(refresh_prog.program)
         );
     }
 
@@ -1234,8 +1292,9 @@ mod tests {
         assert_eq!(p2.due(&service, Some(BOOT_1), t_late, WALL_BASE + t_late), None);
         assert_eq!(p2.due(&service, Some(BOOT_1), t_late + MIN_RUNNING_MS - 1, WALL_BASE + t_late + 59_999), None);
         assert_eq!(
-            p2.due(&service, Some(BOOT_1), t_late + MIN_RUNNING_MS, WALL_BASE + t_late + MIN_RUNNING_MS),
-            Some(program)
+            p2.due(&service, Some(BOOT_1), t_late + MIN_RUNNING_MS, WALL_BASE + t_late + MIN_RUNNING_MS)
+                .map(|ask| ask.program),
+            Some(program.program)
         );
     }
 
@@ -1262,8 +1321,9 @@ mod tests {
             None
         );
         assert_eq!(
-            ids.due(&service, Some(BOOT_1), MIN_RUNNING_MS + ASK_AGAIN_MS, WALL_BASE + MIN_RUNNING_MS + ASK_AGAIN_MS),
-            Some(program)
+            ids.due(&service, Some(BOOT_1), MIN_RUNNING_MS + ASK_AGAIN_MS, WALL_BASE + MIN_RUNNING_MS + ASK_AGAIN_MS)
+                .map(|ask| ask.program),
+            Some(program.program)
         );
 
         // Changing the program clears the in-memory `not_trusted` hold immediately.
@@ -1271,7 +1331,8 @@ mod tests {
         let t_change = MIN_RUNNING_MS + ASK_AGAIN_MS + 1_000;
         assert_eq!(ids.due(&newer, Some(BOOT_1), t_change, WALL_BASE + t_change), None);
         assert_eq!(
-            ids.due(&newer, Some(BOOT_1), t_change + MIN_RUNNING_MS, WALL_BASE + t_change + MIN_RUNNING_MS),
+            ids.due(&newer, Some(BOOT_1), t_change + MIN_RUNNING_MS, WALL_BASE + t_change + MIN_RUNNING_MS)
+                .map(|ask| ask.program),
             newer.program
         );
     }
@@ -1353,7 +1414,8 @@ mod tests {
             None
         );
         assert_eq!(
-            ids.due(&service, Some(BOOT_1), 2_000 + ASK_AGAIN_MS, WALL_BASE + 2_000 + ASK_AGAIN_MS),
+            ids.due(&service, Some(BOOT_1), 2_000 + ASK_AGAIN_MS, WALL_BASE + 2_000 + ASK_AGAIN_MS)
+                .map(|ask| ask.program),
             service.program
         );
     }
@@ -1385,7 +1447,7 @@ mod tests {
         assert_eq!(p2.due(&new_service, Some(BOOT_1), 120_000, WALL_BASE + 120_000), None);
         assert_eq!(p2.due(&new_service, Some(BOOT_1), 120_000 + MIN_RUNNING_MS - 1, WALL_BASE + 179_999), None);
         assert_eq!(
-            p2.due(&new_service, Some(BOOT_1), 120_000 + MIN_RUNNING_MS, WALL_BASE + 180_000),
+            p2.due(&new_service, Some(BOOT_1), 120_000 + MIN_RUNNING_MS, WALL_BASE + 180_000).map(|ask| ask.program),
             new_service.program
         );
     }
@@ -1442,6 +1504,227 @@ mod tests {
         assert_eq!(p3.say(&service), Some(Ok("321654987".to_owned())));
         assert_eq!(p3.due(&service, Some(BOOT_1), 5_000, WALL_BASE + t_refresh + 30_000), None);
         assert_eq!(p3.due(&service, Some(BOOT_1), 65_000, WALL_BASE + t_refresh + ASK_AGAIN_MS - 1), None);
-        assert_eq!(p3.due(&service, Some(BOOT_1), 70_000, WALL_BASE + t_refresh + ASK_AGAIN_MS), Some(prog));
+        assert_eq!(
+            p3.due(&service, Some(BOOT_1), 70_000, WALL_BASE + t_refresh + ASK_AGAIN_MS).map(|ask| ask.program),
+            Some(prog.program)
+        );
+    }
+
+    #[test]
+    fn f437_pr_312_7_stale_id_invalidated_on_removal_program_change_untrusted_and_late_reply() {
+        let storage = SimulatedStorage::new();
+        let rng = SimulatedRandom::new(14);
+        let service1 = installed(1);
+        let service2 = installed(2);
+
+        // 1. Removal (`NotRegistered`) and return of same Program: never repeats stale ID, respects Q-243 6h cap.
+        {
+            let mut ids = Ids::default();
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 0, WALL_BASE), None);
+            let p1 = ids.due(&service1, Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS).expect("ask 1");
+            run_successful_ask(
+                &mut ids,
+                &p1,
+                Ok("123456789".to_owned()),
+                &storage,
+                &rng,
+                (Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS),
+            );
+            assert_eq!(ids.say(&service1), Some(Ok("123456789".to_owned())));
+
+            let gone = RustDeskService::only(RustDeskServiceState::NotRegistered);
+            assert_eq!(ids.due(&gone, Some(BOOT_1), 120_000, WALL_BASE + 120_000), None);
+            assert_eq!(ids.say(&gone), Some(Err(RustDeskIdProblem::NoService)));
+            // Same Program returns: must NOT repeat stale ID, and Q-243 6-hour cap still applies.
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 130_000, WALL_BASE + 130_000), None);
+            assert_eq!(ids.say(&service1), Some(Err(RustDeskIdProblem::NoAnswer)));
+            assert_eq!(
+                ids.due(
+                    &service1,
+                    Some(BOOT_1),
+                    MIN_RUNNING_MS + ASK_AGAIN_MS - 1,
+                    WALL_BASE + MIN_RUNNING_MS + ASK_AGAIN_MS - 1
+                ),
+                None
+            );
+            let t_fresh = MIN_RUNNING_MS + ASK_AGAIN_MS;
+            let p1_fresh = ids.due(&service1, Some(BOOT_1), t_fresh, WALL_BASE + t_fresh).expect("fresh ask at 6h");
+            assert_eq!(ids.say(&service1), Some(Err(RustDeskIdProblem::NoAnswer)));
+            run_successful_ask(
+                &mut ids,
+                &p1_fresh,
+                Ok("222222222".to_owned()),
+                &storage,
+                &rng,
+                (Some(BOOT_1), t_fresh, WALL_BASE + t_fresh),
+            );
+            assert_eq!(ids.say(&service1), Some(Ok("222222222".to_owned())));
+        }
+
+        // 2. Single intervening look of a different Program (running or stopped) clears stale ID on return.
+        for other_state in [RustDeskServiceState::Running, RustDeskServiceState::Stopped] {
+            let mut ids = Ids::default();
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 0, WALL_BASE), None);
+            let p1 = ids.due(&service1, Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS).expect("ask 1");
+            run_successful_ask(
+                &mut ids,
+                &p1,
+                Ok("123456789".to_owned()),
+                &storage,
+                &rng,
+                (Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS),
+            );
+            let other = RustDeskService { state: other_state, ..service2.clone() };
+            assert_eq!(ids.due(&other, Some(BOOT_1), 120_000, WALL_BASE + 120_000), None);
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 130_000, WALL_BASE + 130_000), None);
+            assert_eq!(ids.say(&service1), None, "other_state={other_state:?}");
+        }
+
+        // 3. `program == None && state != Unknown` clears stale ID when trusted Program returns, while `Unknown` preserves it.
+        for untrusted_state in [RustDeskServiceState::Running, RustDeskServiceState::Stopped] {
+            let mut ids = Ids::default();
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 0, WALL_BASE), None);
+            let p1 = ids.due(&service1, Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS).expect("ask 1");
+            run_successful_ask(
+                &mut ids,
+                &p1,
+                Ok("123456789".to_owned()),
+                &storage,
+                &rng,
+                (Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS),
+            );
+            // Transient Unknown (SCM error) must NOT clear a valid cached ID.
+            let unknown = RustDeskService::only(RustDeskServiceState::Unknown);
+            assert_eq!(ids.due(&unknown, Some(BOOT_1), 90_000, WALL_BASE + 90_000), None);
+            assert_eq!(ids.say(&service1), Some(Ok("123456789".to_owned())));
+
+            // Untrusted program (`program == None && state != Unknown`) MUST invalidate the cached ID.
+            let untrusted = RustDeskService { state: untrusted_state, program: None, version: None };
+            assert_eq!(ids.due(&untrusted, Some(BOOT_1), 120_000, WALL_BASE + 120_000), None);
+            assert_eq!(ids.say(&untrusted), Some(Err(RustDeskIdProblem::NotTrusted)));
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 130_000, WALL_BASE + 130_000), None);
+            assert_eq!(
+                ids.say(&service1),
+                Some(Err(RustDeskIdProblem::NoAnswer)),
+                "untrusted_state={untrusted_state:?}: must NOT repeat stale ID"
+            );
+        }
+
+        // 5. Control: Stopped (same Program) -> Running (same Program) keeps returning the cached ID cleanly.
+        {
+            let mut ids = Ids::default();
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 0, WALL_BASE), None);
+            let p1 = ids.due(&service1, Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS).expect("ask 1");
+            run_successful_ask(
+                &mut ids,
+                &p1,
+                Ok("123456789".to_owned()),
+                &storage,
+                &rng,
+                (Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS),
+            );
+            let stopped = RustDeskService { state: RustDeskServiceState::Stopped, ..service1.clone() };
+            assert_eq!(ids.due(&stopped, Some(BOOT_1), 120_000, WALL_BASE + 120_000), None);
+            assert_eq!(ids.say(&stopped), Some(Ok("123456789".to_owned())));
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 130_000, WALL_BASE + 130_000), None);
+            assert_eq!(ids.say(&service1), Some(Ok("123456789".to_owned())));
+        }
+    }
+
+    #[test]
+    fn f437_pr_312_7_late_inflight_reply_ignored_after_removal_program_change_or_untrusted() {
+        let storage = SimulatedStorage::new();
+        let rng = SimulatedRandom::new(15);
+        let service1 = installed(1);
+        let service2 = installed(2);
+
+        // 4a. Late reply from an in-flight ask started before `NotRegistered` removal must be ignored.
+        {
+            let mut ids = Ids::default();
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 0, WALL_BASE), None);
+            let p1 = ids.due(&service1, Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS).expect("ask 1");
+            let last1 = ids
+                .commit_pre_launch(
+                    &p1,
+                    &storage,
+                    &rng,
+                    Some(BOOT_1.to_owned()),
+                    MIN_RUNNING_MS,
+                    WALL_BASE + MIN_RUNNING_MS,
+                )
+                .expect("pre-launch")
+                .expect("current");
+            let gone = RustDeskService::only(RustDeskServiceState::NotRegistered);
+            assert_eq!(ids.due(&gone, Some(BOOT_1), 70_000, WALL_BASE + 70_000), None);
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 80_000, WALL_BASE + 80_000), None);
+            assert_eq!(ids.finish_launched(&p1, Ok("111111111".to_owned()), last1), None);
+            assert_eq!(ids.say(&service1), Some(Err(RustDeskIdProblem::NoAnswer)));
+        }
+
+        // 4b. Late reply from ask 1 started before P1 -> P2 -> P1 program change while ask 2 is in flight must be ignored.
+        {
+            let mut ids = Ids::default();
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 0, WALL_BASE), None);
+            let p1_first = ids.due(&service1, Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS).expect("ask 1");
+            let last1 = ids
+                .commit_pre_launch(
+                    &p1_first,
+                    &storage,
+                    &rng,
+                    Some(BOOT_1.to_owned()),
+                    MIN_RUNNING_MS,
+                    WALL_BASE + MIN_RUNNING_MS,
+                )
+                .expect("pre-launch 1")
+                .expect("current");
+            assert_eq!(ids.due(&service2, Some(BOOT_1), 70_000, WALL_BASE + 70_000), None);
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 80_000, WALL_BASE + 80_000), None);
+            let p1_second = ids
+                .due(&service1, Some(BOOT_1), 80_000 + MIN_RUNNING_MS, WALL_BASE + 80_000 + MIN_RUNNING_MS)
+                .expect("ask 2");
+            assert_eq!(ids.finish_launched(&p1_first, Ok("111111111".to_owned()), last1), None);
+            assert_eq!(ids.say(&service1), None);
+            run_successful_ask(
+                &mut ids,
+                &p1_second,
+                Ok("222222222".to_owned()),
+                &storage,
+                &rng,
+                (Some(BOOT_1), 80_000 + MIN_RUNNING_MS, WALL_BASE + 80_000 + MIN_RUNNING_MS),
+            );
+            assert_eq!(ids.say(&service1), Some(Ok("222222222".to_owned())));
+        }
+
+        // 4c. Late reply from an unlaunched in-flight ask started before untrusted look (`program == None && state != Unknown`)
+        //     must be ignored and must not block a fresh ask when the trusted program returns.
+        {
+            let mut ids = Ids::default();
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 0, WALL_BASE), None);
+            let p1_first = ids.due(&service1, Some(BOOT_1), MIN_RUNNING_MS, WALL_BASE + MIN_RUNNING_MS).expect("ask 1");
+            let untrusted = RustDeskService { state: RustDeskServiceState::Running, program: None, version: None };
+            assert_eq!(ids.due(&untrusted, Some(BOOT_1), 70_000, WALL_BASE + 70_000), None);
+            assert_eq!(ids.due(&service1, Some(BOOT_1), 80_000, WALL_BASE + 80_000), None);
+            let p1_second = ids
+                .due(&service1, Some(BOOT_1), 80_000 + MIN_RUNNING_MS, WALL_BASE + 80_000 + MIN_RUNNING_MS)
+                .expect("ask 2");
+            // Stale worker 1 tries prepare_pre_launch / not_ready / not_trusted: all must be ignored!
+            assert!(
+                ids.prepare_pre_launch(&p1_first, Some(BOOT_1.to_owned()), 145_000, WALL_BASE + 145_000)
+                    .expect("ok")
+                    .is_none()
+            );
+            ids.not_ready(&p1_first, 145_000);
+            ids.not_trusted(&p1_first, 145_000);
+            assert_eq!(ids.say(&service1), None);
+            run_successful_ask(
+                &mut ids,
+                &p1_second,
+                Ok("333333333".to_owned()),
+                &storage,
+                &rng,
+                (Some(BOOT_1), 80_000 + MIN_RUNNING_MS, WALL_BASE + 80_000 + MIN_RUNNING_MS),
+            );
+            assert_eq!(ids.say(&service1), Some(Ok("333333333".to_owned())));
+        }
     }
 }

@@ -417,8 +417,8 @@ pub fn database_name(path: &str, folder: &str) -> Result<String> {
 /// One result of a backup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Finished {
-    /// What it says. `None` for a word that is not known.
-    pub outcome: Option<BackupOutcome>,
+    /// What it says.
+    pub outcome: BackupOutcome,
     /// When it began.
     pub started_ms: Option<u64>,
     /// When it ended.
@@ -487,9 +487,7 @@ pub fn read_results(folder: &dyn Folder, name: &str, pace: &dyn Pace) -> Result<
             if let Ok(Finished { ended_ms, .. }) = result {
                 begun = begun.filter(|&(id, at_ms)| of != Value::Int(id) || ended_ms.saturating_add(SAME_MS) <= at_ms);
             }
-            if let Ok(Finished { outcome: Some(BackupOutcome::Success | BackupOutcome::Warning), ended_ms, .. }) =
-                result
-            {
+            if let Ok(Finished { outcome: BackupOutcome::Success | BackupOutcome::Warning, ended_ms, .. }) = result {
                 results.completed_ms = results.completed_ms.or(Some(ended_ms));
             }
             results.newest.get_or_insert(result);
@@ -515,13 +513,13 @@ fn backup_result(message: &str) -> Result<Option<Finished>> {
         return Ok(None);
     }
     let outcome = match members.result.ok_or(NOT_UNDERSTOOD)? {
-        _ if members.interrupted == Some(true) => Some(BackupOutcome::Interrupted),
-        "Error" => Some(BackupOutcome::Error),
-        "Fatal" => Some(BackupOutcome::Failed),
-        "Success" | "Warning" if is_partial => Some(BackupOutcome::Interrupted),
-        "Success" => Some(BackupOutcome::Success),
-        "Warning" => Some(BackupOutcome::Warning),
-        _ => None,
+        _ if members.interrupted == Some(true) => BackupOutcome::Interrupted,
+        "Error" => BackupOutcome::Error,
+        "Fatal" => BackupOutcome::Failed,
+        "Success" | "Warning" if is_partial => BackupOutcome::Interrupted,
+        "Success" => BackupOutcome::Success,
+        "Warning" => BackupOutcome::Warning,
+        _ => return Err(NOT_UNDERSTOOD),
     };
     let ended_ms = members.ended.and_then(long_time).flatten().ok_or(NOT_UNDERSTOOD)?;
     let started_ms = match members.started {
@@ -806,14 +804,14 @@ pub fn judge(job: &Job, results: &Result<Option<Results>>, now_ms: u64) -> Verdi
         }
     };
     // 3. Bad news needs less proof than good: it is enough that nothing is newer.
-    if let Some((run, outcome)) = found.and_then(|run| run.outcome.map(|outcome| (run, outcome)))
-        && matches!(outcome, Error | Failed | Interrupted)
+    if let Some(run) = found
+        && matches!(run.outcome, Error | Failed | Interrupted)
         && begun.is_none()
         && finished.is_none_or(|at| at < run.ended_ms.saturating_add(SAME_MS))
         && started.is_none_or(|at| at < run.ended_ms.saturating_add(SAME_MS))
         && error.is_none_or(|at| at <= run.ended_ms.saturating_add(NOTED_MS))
     {
-        return verdict(as_it_says(run, outcome));
+        return verdict(as_it_says(run, run.outcome));
     }
     // 4.
     if let Some(error) = error {
@@ -838,18 +836,17 @@ pub fn judge(job: &Job, results: &Result<Option<Results>>, now_ms: u64) -> Verdi
         return verdict(BackupRun { started_ms: Some(begun), ..BackupRun::unknown(BackupUnknown::NotFinished) });
     }
     // 7. The only way to a good word.
-    if let Some((run, outcome)) = found.and_then(|run| run.outcome.map(|outcome| (run, outcome)))
-        && matches!(outcome, Success | Warning)
+    if let Some(run) = found
+        && matches!(run.outcome, Success | Warning)
         && is_this_run
         && matches!(results, Ok(Some(Results { has_begun: true, .. })))
     {
-        return verdict(as_it_says(run, outcome));
+        return verdict(as_it_says(run, run.outcome));
     }
     // 8.
-    let why = match (results, found) {
-        (Err(why), _) => *why,
-        (Ok(_), Some(run)) if run.outcome.is_none() => BackupUnknown::NotUnderstood,
-        (Ok(_), _) => BackupUnknown::ResultMissing,
+    let why = match results {
+        Err(why) => *why,
+        Ok(_) => BackupUnknown::ResultMissing,
     };
     if finished.is_some() {
         let run = BackupRun::unknown(why);
@@ -910,20 +907,20 @@ mod tests {
             "Messages": ["a \" } b", {"EndTime": "x"}]}, "MainOperation": "Backup", "ParsedResult": "Warning",
             "Interrupted": false, "Dryrun": false, "PartialBackup": false, "EndTime": "2021-05-24T21:46:51.4772148Z", "BeginTime": "2021-05-24T21:45:17Z"}"#;
         let result = backup_result(nested).expect("understood").expect("a backup");
-        assert_eq!(result.outcome, Some(BackupOutcome::Warning));
+        assert_eq!(result.outcome, BackupOutcome::Warning);
         assert_eq!(result.ended_ms, at("20210524T214651Z") + 477);
         assert_eq!(result.started_ms, Some(at("20210524T214517Z")));
         let of = |text: &str| backup_result(text);
         assert_eq!(of(r#"{"MainOperation":"Restore"}"#), Ok(None));
         let end = r#""Dryrun":false,"PartialBackup":false,"EndTime":"2021-05-24T21:46:51Z""#;
         let outcome = |rest: &str| {
-            of(&format!(r#"{{"MainOperation":"Backup",{end},{rest}}}"#)).map(|one| one.and_then(|one| one.outcome))
+            of(&format!(r#"{{"MainOperation":"Backup",{end},{rest}}}"#)).map(|one| one.map(|one| one.outcome))
         };
         assert_eq!(outcome(r#""ParsedResult":"Success""#), Ok(Some(BackupOutcome::Success)));
         assert_eq!(outcome(r#""ParsedResult":"Success","Interrupted":true"#), Ok(Some(BackupOutcome::Interrupted)));
         assert_eq!(outcome(r#""ParsedResult":"Fatal""#), Ok(Some(BackupOutcome::Failed)));
-        assert_eq!(outcome(r#""ParsedResult":"Unknown""#), Ok(None));
-        assert_eq!(outcome(r#""ParsedResult":"success""#), Ok(None));
+        assert_eq!(outcome(r#""ParsedResult":"Unknown""#), Err(BackupUnknown::NotUnderstood));
+        assert_eq!(outcome(r#""ParsedResult":"success""#), Err(BackupUnknown::NotUnderstood));
         for wrong in [
             r#""ParsedResult":"Success","ParsedResult":"Fatal""#,
             r#""ParsedResult":0"#,
@@ -938,7 +935,7 @@ mod tests {
             of(&format!(
                 r#"{{"MainOperation":"Backup","ParsedResult":"{word}",{dry}{partial}"EndTime":"2021-05-24T21:46:51Z"}}"#
             ))
-            .map(|one| one.and_then(|one| one.outcome))
+            .map(|one| one.map(|one| one.outcome))
         };
         let (whole, real) = (r#""PartialBackup":false,"#, r#""Dryrun":false,"#);
         assert_eq!(run(real, whole, "Success"), Ok(Some(BackupOutcome::Success)));
@@ -982,7 +979,7 @@ mod tests {
     }
 
     /// `S`, `F` and `X` as minutes of a day, and the newest result with its begin and end.
-    struct Case(Option<u32>, Option<u32>, Option<u32>, Option<(Option<BackupOutcome>, u32, u32)>);
+    struct Case(Option<u32>, Option<u32>, Option<u32>, Option<(Result<BackupOutcome>, u32, u32)>);
 
     fn minute(minute: u32) -> String {
         format!("20261220T{:02}{:02}00Z", minute / 60, minute % 60)
@@ -999,7 +996,7 @@ mod tests {
         };
         // The fraction of a second that the metadata do not have.
         let newest = case.3.map(|(outcome, from, to)| {
-            Ok(Finished { outcome, started_ms: Some(ms(from) + 480), ended_ms: ms(to) + 990 })
+            outcome.map(|outcome| Finished { outcome, started_ms: Some(ms(from) + 480), ended_ms: ms(to) + 990 })
         });
         judge(
             &job,
@@ -1012,27 +1009,38 @@ mod tests {
     #[test]
     fn bk_8_every_line_of_the_table() {
         use BackupOutcome::{Error, Failed, Interrupted, Never, Success, Unknown};
-        let good = |from, to| Some((Some(Success), from, to));
+        let good = |from, to| Some((Ok(Success), from, to));
         let missing = Some(BackupUnknown::ResultMissing);
         for (line, case, outcome, reason) in [
-            (3, Case(Some(1), Some(2), None, Some((Some(Error), 1, 2))), Error, None),
-            (3, Case(Some(1), Some(2), None, Some((Some(Failed), 5, 6))), Failed, None),
-            (3, Case(Some(1), Some(2), Some(2), Some((Some(Interrupted), 1, 2))), Interrupted, None),
-            (3, Case(None, None, None, Some((Some(Error), 1, 2))), Error, None),
+            (
+                1,
+                Case(Some(1), Some(2), None, Some((Err(BackupUnknown::NotUnderstood), 1, 2))),
+                Unknown,
+                Some(BackupUnknown::NotUnderstood),
+            ),
+            (
+                1,
+                Case(Some(1), Some(2), Some(3), Some((Err(BackupUnknown::NotUnderstood), 1, 2))),
+                Unknown,
+                Some(BackupUnknown::NotUnderstood),
+            ),
+            (3, Case(Some(1), Some(2), None, Some((Ok(Error), 1, 2))), Error, None),
+            (3, Case(Some(1), Some(2), None, Some((Ok(Failed), 5, 6))), Failed, None),
+            (3, Case(Some(1), Some(2), Some(2), Some((Ok(Interrupted), 1, 2))), Interrupted, None),
+            (3, Case(None, None, None, Some((Ok(Error), 1, 2))), Error, None),
             (4, Case(Some(1), Some(2), Some(3), good(1, 2)), Failed, None),
             (4, Case(None, None, Some(3), None), Failed, None),
             (4, Case(Some(1), Some(2), Some(2), None), Failed, None),
             (4, Case(Some(0), Some(3), Some(2), good(0, 3)), Failed, None),
-            (4, Case(Some(1), Some(2), Some(500), Some((Some(Error), 1, 2))), Failed, None),
+            (4, Case(Some(1), Some(2), Some(500), Some((Ok(Error), 1, 2))), Failed, None),
             (5, Case(Some(5), Some(2), None, good(1, 2)), Unknown, Some(BackupUnknown::NotFinished)),
             (5, Case(Some(5), None, None, None), Unknown, Some(BackupUnknown::NotFinished)),
-            (5, Case(Some(5), Some(2), Some(1), Some((Some(Error), 1, 2))), Unknown, Some(BackupUnknown::NotFinished)),
+            (5, Case(Some(5), Some(2), Some(1), Some((Ok(Error), 1, 2))), Unknown, Some(BackupUnknown::NotFinished)),
             (6, Case(Some(1), Some(2), None, good(1, 2)), Success, None),
             (6, Case(Some(3), Some(4), Some(0), good(3, 4)), Success, None),
             (7, Case(Some(3), Some(4), None, good(1, 2)), Unknown, missing),
-            (7, Case(Some(3), Some(4), None, Some((Some(Error), 1, 2))), Unknown, missing),
+            (7, Case(Some(3), Some(4), None, Some((Ok(Error), 1, 2))), Unknown, missing),
             (7, Case(Some(1), Some(2), None, None), Unknown, missing),
-            (7, Case(Some(1), Some(2), None, Some((None, 1, 2))), Unknown, Some(BackupUnknown::NotUnderstood)),
             (8, Case(None, None, None, None), Never, None),
             (9, Case(None, None, None, good(1, 2)), Unknown, missing),
         ] {
@@ -1046,7 +1054,7 @@ mod tests {
     fn bk_9_a_result_of_a_real_duplicati_is_understood() {
         let result = backup_result(include_str!("../../fixtures/duplicati/result-2.4.1.2.json")).expect("understood");
         let run = result.expect("a backup");
-        assert_eq!(run.outcome, Some(BackupOutcome::Success));
+        assert_eq!(run.outcome, BackupOutcome::Success);
         assert_eq!((run.started_ms, run.ended_ms), (Some(1_798_257_435_534), 1_798_257_437_125));
         // The metadata of that run, as the server's database had them.
         let job = Job {
@@ -1065,7 +1073,7 @@ mod tests {
     fn bk_8_a_run_that_began_and_has_no_result_is_not_finished() {
         let ms = |m: u32| at(&minute(m));
         let good = |from, to| {
-            let outcome = Some(BackupOutcome::Success);
+            let outcome = BackupOutcome::Success;
             Some(Ok(Finished { outcome, started_ms: Some(ms(from) + 480), ended_ms: ms(to) + 990 }))
         };
         let of = |s: Option<u32>, f: Option<u32>, x: Option<u32>, newest, begun: u64| {
@@ -1085,7 +1093,7 @@ mod tests {
         );
         assert_eq!(of(None, None, None, None, ms(5)), not_finished, "the first run ever");
         let stopped =
-            Some(Ok(Finished { outcome: Some(BackupOutcome::Interrupted), started_ms: Some(ms(3)), ended_ms: ms(4) }));
+            Some(Ok(Finished { outcome: BackupOutcome::Interrupted, started_ms: Some(ms(3)), ended_ms: ms(4) }));
         assert_eq!(of(Some(1), Some(2), None, stopped, ms(5)), not_finished, "after one that was stopped");
         // A dry run: the metadata are its own, and it has no result.
         let missing = (BackupOutcome::Unknown, Some(BackupUnknown::ResultMissing));
@@ -1102,7 +1110,7 @@ mod tests {
     /// What the independent reading found: a good result that belongs to another run.
     #[test]
     fn bk_8_a_good_result_of_another_run_is_no_success() {
-        let good = Some((Some(BackupOutcome::Success), 599, 600));
+        let good = Some((Ok(BackupOutcome::Success), 599, 600));
         for case in [
             // A second run right after a good one, whose result is missing.
             Case(Some(601), Some(602), None, good),
@@ -1129,11 +1137,11 @@ mod tests {
         let minutes = [None, Some(1), Some(2), Some(3)];
         let words = [
             None,
-            Some(None),
-            Some(Some(BackupOutcome::Warning)),
-            Some(Some(BackupOutcome::Error)),
-            Some(Some(BackupOutcome::Failed)),
-            Some(Some(BackupOutcome::Interrupted)),
+            Some(Err(BackupUnknown::NotUnderstood)),
+            Some(Ok(BackupOutcome::Warning)),
+            Some(Ok(BackupOutcome::Error)),
+            Some(Ok(BackupOutcome::Failed)),
+            Some(Ok(BackupOutcome::Interrupted)),
         ];
         for s in minutes {
             for f in minutes {
@@ -1164,11 +1172,8 @@ mod tests {
 
     #[test]
     fn bk_8_a_time_that_cannot_be_is_no_good_run() {
-        let ran = Finished {
-            outcome: Some(BackupOutcome::Success),
-            started_ms: Some(at(&minute(1))),
-            ended_ms: at(&minute(2)),
-        };
+        let ran =
+            Finished { outcome: BackupOutcome::Success, started_ms: Some(at(&minute(1))), ended_ms: at(&minute(2)) };
         let results = Ok(Some(Results {
             newest: Some(Ok(ran)),
             completed_ms: None,
@@ -1187,6 +1192,48 @@ mod tests {
         assert_eq!(judge(&odd, &results, at(&minute(2))).run.reason, Some(BackupUnknown::NotUnderstood));
         let unreadable = Ok(Some(Results { newest: Some(Err(BackupUnknown::NotUnderstood)), ..Results::default() }));
         assert_eq!(judge(&job, &unreadable, at(&minute(2))).run.reason, Some(BackupUnknown::NotUnderstood));
+    }
+
+    #[test]
+    fn p01_07_bk_8_bk_9_q_220_unknown_parsed_result_returns_not_understood_under_last_error_date() {
+        let ms = |m: u32| at(&minute(m));
+        // Concurrent/newer LastErrorDate (`X >= S`) beside an in-range finished run.
+        let job =
+            Job { started: Some(minute(1)), finished: Some(minute(2)), error_at: Some(minute(3)), ..Job::default() };
+        let judge_msg = |msg: &str| {
+            let newest = match backup_result(msg) {
+                Ok(Some(res)) => Some(Ok(res)),
+                Ok(None) => None,
+                Err(why) => Some(Err(why)),
+            };
+            let results =
+                Ok(Some(Results { newest, completed_ms: None, unfinished_ms: None, has_begun: true, is_all: true }));
+            judge(&job, &results, ms(1_000)).run
+        };
+
+        // 1. Unrecognized ParsedResult ("Unknown") must return Unknown(NotUnderstood) even with newer LastErrorDate.
+        let unknown_msg = r#"{"MainOperation":"Backup","ParsedResult":"Unknown","Dryrun":false,"PartialBackup":false,"BeginTime":"2026-12-20T00:01:00Z","EndTime":"2026-12-20T00:02:00Z"}"#;
+        let run_unknown = judge_msg(unknown_msg);
+        assert_eq!(
+            (run_unknown.outcome, run_unknown.reason),
+            (BackupOutcome::Unknown, Some(BackupUnknown::NotUnderstood))
+        );
+        assert_ne!(run_unknown.outcome, BackupOutcome::Success);
+
+        // 2. Missing Dryrun or PartialBackup also returns Unknown(NotUnderstood) under newer LastErrorDate.
+        for missing_flag_msg in [
+            r#"{"MainOperation":"Backup","ParsedResult":"Success","PartialBackup":false,"BeginTime":"2026-12-20T00:01:00Z","EndTime":"2026-12-20T00:02:00Z"}"#,
+            r#"{"MainOperation":"Backup","ParsedResult":"Success","Dryrun":false,"BeginTime":"2026-12-20T00:01:00Z","EndTime":"2026-12-20T00:02:00Z"}"#,
+        ] {
+            let run = judge_msg(missing_flag_msg);
+            assert_eq!((run.outcome, run.reason), (BackupOutcome::Unknown, Some(BackupUnknown::NotUnderstood)));
+            assert_ne!(run.outcome, BackupOutcome::Success);
+        }
+
+        // 3. Q-220 control: valid ParsedResult ("Success") + newer LastErrorDate still returns Failed (line 4).
+        let valid_msg = r#"{"MainOperation":"Backup","ParsedResult":"Success","Dryrun":false,"PartialBackup":false,"BeginTime":"2026-12-20T00:01:00Z","EndTime":"2026-12-20T00:02:00Z"}"#;
+        let run_q220 = judge_msg(valid_msg);
+        assert_eq!((run_q220.outcome, run_q220.reason), (BackupOutcome::Failed, None));
     }
 
     #[test]

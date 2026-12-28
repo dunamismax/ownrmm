@@ -1,8 +1,9 @@
 //! The terminals of one connection (`RT-13` to `RT-15`, `RT-18` to `RT-28`, `RT-34` to `RT-38`, `RT-53` to `RT-55`), over
 //! shells that do what the test says.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -30,6 +31,7 @@ const SERVER: u64 = 1_760_000_000_000;
 #[derive(Debug)]
 struct Shell {
     status: TerminalStatus,
+    status_queue: VecDeque<TerminalStatus>,
     printed: Vec<u8>,
     typed: Vec<u8>,
     taken: u64,
@@ -50,6 +52,7 @@ struct Room {
     shells: BTreeMap<TerminalKey, Shell>,
     refuses: Option<TerminalRefusal>,
     fails: bool,
+    no_revival_clock: Option<Arc<AtomicU64>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -96,6 +99,7 @@ impl TerminalBackend for Desk {
         let status = if room.fails { TerminalStatus::NotStarted } else { TerminalStatus::Starting };
         let shell = Shell {
             status,
+            status_queue: VecDeque::new(),
             printed: Vec::new(),
             typed: Vec::new(),
             taken: 0,
@@ -112,7 +116,12 @@ impl TerminalBackend for Desk {
     }
 
     fn status(&self, key: TerminalKey) -> Option<TerminalStatus> {
-        self.room().shells.get(&key).filter(|shell| !shell.is_forgotten).map(|shell| shell.status)
+        let mut room = self.room();
+        let shell = room.shells.get_mut(&key).filter(|shell| !shell.is_forgotten)?;
+        if let Some(next) = shell.status_queue.pop_front() {
+            shell.status = next;
+        }
+        Some(shell.status)
     }
 
     fn offer_input(&mut self, key: TerminalKey, bytes: &[u8]) -> usize {
@@ -142,7 +151,12 @@ impl TerminalBackend for Desk {
     }
 
     fn renew(&mut self, key: TerminalKey, lease_until_ms: u64) {
-        self.shell(key.0, |shell| shell.limits.lease_until_ms = shell.limits.lease_until_ms.max(lease_until_ms));
+        let now = self.room().no_revival_clock.as_ref().map(|clock| clock.load(Ordering::SeqCst));
+        self.shell(key.0, |shell| {
+            if now.is_none_or(|now_ms| now_ms < shell.limits.lease_until_ms) {
+                shell.limits.lease_until_ms = shell.limits.lease_until_ms.max(lease_until_ms);
+            }
+        });
     }
 
     fn act(&mut self, key: TerminalKey) {
@@ -265,6 +279,10 @@ impl Scene {
 
     /// One look, this much later.
     fn looks(&mut self, later_ms: u64) -> Vec<AgentFrame> {
+        self.looks_framed(later_ms).into_iter().map(|framed| framed.frame).collect()
+    }
+
+    fn looks_framed(&mut self, later_ms: u64) -> Vec<Framed<AgentFrame>> {
         self.now += later_ms;
         self.driver.clock.advance_mono_ms(later_ms);
         let mut ctx = TerminalSessionCtx {
@@ -275,7 +293,7 @@ impl Scene {
             time_estimator: &self.estimator,
         };
         self.engine.on_session_tick(&mut ctx, self.facts.signed_mode, self.now).expect("sent");
-        self.said().into_iter().map(|framed| framed.frame).collect()
+        self.said()
     }
 
     fn said(&mut self) -> Vec<Framed<AgentFrame>> {
@@ -1069,4 +1087,229 @@ fn rt_38_an_uninstall_ends_a_terminal_and_waits_only_until_it_is_over() {
         place("terminal.closed").is_some() && place("terminal.closed") < place("agent.uninstall_report"),
         "{sent:?}"
     );
+}
+
+#[test]
+fn f440_rt_34_4_rt_54_last_output_stopped_at_and_after_five_second_cutoff() {
+    // At t == 4_999 ms after first seeing the end, restored window room still delivers remaining output.
+    {
+        let mut scene = Scene::new();
+        let shell = scene.runs(1);
+        scene.desk.shell(shell, |shell| shell.printed = vec![b'x'; 65_537]);
+        scene.desk.ends(shell, TerminalEnd::Exited, Some(7));
+        assert_eq!(outputs(&scene.looks(25)).len(), 4);
+        scene.now += 4_999;
+        scene.driver.clock.advance_mono_ms(4_999);
+        let lease = scene.lease(1, 65_536, 4);
+        scene.hears(lease);
+        let said = scene.looks(0);
+        assert_eq!(outputs(&said), [(test_id(1), 65_536, 1, 0)]);
+        let AgentFrame::TerminalClosed(end) = &said[1] else { panic!("{said:?}") };
+        assert_eq!(
+            (end.reason, end.exit_code, end.tree_ended, end.output_dropped),
+            (TerminalEnd::Exited, Some(7), true, false)
+        );
+    }
+
+    // At t == 5_000 ms and t == 5_001 ms, restored window room must NOT send remaining output;
+    // output is dropped and `TerminalClosed` preserves `exit_code` and `tree_ended` with `output_dropped: true`.
+    for elapsed_ms in [5_000_u64, 5_001_u64] {
+        let mut scene = Scene::new();
+        let shell = scene.runs(1);
+        scene.desk.shell(shell, |shell| shell.printed = vec![b'x'; 65_537]);
+        scene.desk.ends(shell, TerminalEnd::Exited, Some(7));
+        assert_eq!(outputs(&scene.looks(25)).len(), 4);
+        scene.now += elapsed_ms;
+        scene.driver.clock.advance_mono_ms(elapsed_ms);
+        let lease = scene.lease(1, 65_536, 4);
+        scene.hears(lease);
+        let said = scene.looks(0);
+        assert!(outputs(&said).is_empty(), "elapsed_ms={elapsed_ms}: unexpected output {said:?}");
+        let [AgentFrame::TerminalClosed(end)] = &said[..] else { panic!("elapsed_ms={elapsed_ms}: {said:?}") };
+        assert_eq!(
+            (end.reason, end.exit_code, end.tree_ended, end.output_dropped),
+            (TerminalEnd::Exited, Some(7), true, true),
+            "elapsed_ms={elapsed_ms}"
+        );
+    }
+}
+
+#[test]
+fn f441_rt_54_pr_199_fast_exit_ending_to_ended_mid_tick_emits_opened_first() {
+    // 1. Mid-tick Ending -> Ended(Exited) with no buffered output: must emit [TerminalOpened(re=open_seq), TerminalClosed].
+    {
+        let mut scene = Scene::new();
+        let open = scene.open(1);
+        assert_eq!(scene.hears(open), []);
+        let open_seq = scene.asked;
+        scene.desk.shell(1, |shell| {
+            shell.status_queue.push_back(TerminalStatus::Ending);
+            shell.status_queue.push_back(TerminalStatus::Ended(TerminalEnding {
+                why: TerminalEnd::Exited,
+                exit_code: Some(0),
+                tree_ended: true,
+                output_dropped: false,
+            }));
+        });
+        let framed = scene.looks_framed(25);
+        let summary: Vec<_> = framed.iter().map(|f| (f.frame.type_name(), f.re)).collect();
+        assert_eq!(summary, [("terminal.opened", Some(open_seq)), ("terminal.closed", None)]);
+        assert!(matches!(
+            &framed[1].frame,
+            AgentFrame::TerminalClosed(end)
+                if end.reason == TerminalEnd::Exited && end.exit_code == Some(0) && end.tree_ended && !end.output_dropped
+        ));
+    }
+
+    // 2. Mid-tick Ending -> Ended(Exited) with buffered output: [TerminalOpened, TerminalOutput, TerminalClosed].
+    {
+        let mut scene = Scene::new();
+        let open = scene.open(2);
+        assert_eq!(scene.hears(open), []);
+        let open_seq = scene.asked;
+        scene.desk.shell(1, |shell| {
+            shell.printed = b"fast".to_vec();
+            shell.status_queue.push_back(TerminalStatus::Ending);
+            shell.status_queue.push_back(TerminalStatus::Ended(TerminalEnding {
+                why: TerminalEnd::Exited,
+                exit_code: Some(42),
+                tree_ended: true,
+                output_dropped: false,
+            }));
+        });
+        let framed = scene.looks_framed(25);
+        let summary: Vec<_> = framed.iter().map(|f| (f.frame.type_name(), f.re)).collect();
+        assert_eq!(
+            summary,
+            [("terminal.opened", Some(open_seq)), ("terminal.output", None), ("terminal.closed", None)]
+        );
+        assert!(matches!(
+            &framed[1].frame,
+            AgentFrame::TerminalOutput(out) if out.data.0 == b"fast" && out.offset == 0
+        ));
+        assert!(matches!(
+            &framed[2].frame,
+            AgentFrame::TerminalClosed(end)
+                if end.reason == TerminalEnd::Exited && end.exit_code == Some(42) && !end.output_dropped
+        ));
+    }
+
+    // 3. Interrupted starts (why != Exited): still emit TerminalClosed alone with no TerminalOpened.
+    for why in [TerminalEnd::Closed, TerminalEnd::LeaseExpired] {
+        let mut scene = Scene::new();
+        let open = scene.open(3);
+        assert_eq!(scene.hears(open), []);
+        scene.desk.shell(1, |shell| {
+            shell.status_queue.push_back(TerminalStatus::Ending);
+            shell.status_queue.push_back(TerminalStatus::Ended(TerminalEnding {
+                why,
+                exit_code: None,
+                tree_ended: true,
+                output_dropped: false,
+            }));
+        });
+        let framed = scene.looks_framed(25);
+        let summary: Vec<_> = framed.iter().map(|f| (f.frame.type_name(), f.re)).collect();
+        assert_eq!(summary, [("terminal.closed", None)], "{why:?}");
+    }
+
+    // 4. Normal already-opened run transitioning Ending -> Ended(Exited) never duplicates TerminalOpened.
+    {
+        let mut scene = Scene::new();
+        let shell = scene.runs(4);
+        scene.desk.shell(shell, |shell| {
+            shell.status_queue.push_back(TerminalStatus::Ending);
+            shell.status_queue.push_back(TerminalStatus::Ended(TerminalEnding {
+                why: TerminalEnd::Exited,
+                exit_code: Some(0),
+                tree_ended: true,
+                output_dropped: false,
+            }));
+        });
+        let framed = scene.looks_framed(25);
+        let summary: Vec<_> = framed.iter().map(|f| (f.frame.type_name(), f.re)).collect();
+        assert_eq!(summary, [("terminal.closed", None)]);
+    }
+}
+
+#[test]
+fn f442_rt_13_4_rt_53_accepted_lease_renewal_forwards_to_backend_immediately() {
+    // 1. Accepted TerminalLease pushes renewed monotonic deadline to backend on receipt (before next tick),
+    //    so a backend enforcing terminal.rs's no-revival rule stays alive past the original deadline.
+    {
+        let mut scene = Scene::new();
+        let backend_clock = Arc::new(AtomicU64::new(scene.now));
+        scene.desk.room().no_revival_clock = Some(Arc::clone(&backend_clock));
+
+        // Open with lease expiring at monotonic t = 10_000 ms (server() + 9_000 ms at now = 1_000).
+        let open = ServerFrame::TerminalOpen(TerminalOpen {
+            terminal_id: test_id(1),
+            shell: TerminalShell::Cmd,
+            cols: 80,
+            rows: 25,
+            lease_until_ms: scene.server() + 9_000,
+            idle_s: 900,
+            life_s: 14_400,
+        });
+        assert_eq!(scene.hears(open), []);
+        scene.desk.shell(1, |shell| shell.status = TerminalStatus::Running);
+        assert_eq!(scene.looks(0), [AgentFrame::TerminalOpened(TerminalRef { terminal_id: test_id(1) })]);
+        assert_eq!(scene.desk.shell(1, |shell| shell.limits.lease_until_ms), 10_000);
+
+        // At t = 9_900 ms, receive valid renewal extending to monotonic t = 20_000 ms (without ticking yet).
+        scene.now = 9_900;
+        backend_clock.store(9_900, Ordering::SeqCst);
+        let renew = ServerFrame::TerminalLease(TerminalLeaseFrame {
+            terminal_id: test_id(1),
+            lease_until_ms: SERVER + (20_000 - 1_000),
+            output_received: 0,
+            frames_received: 0,
+        });
+        assert_eq!(scene.hears(renew), []);
+
+        // Advance past old deadline to t = 10_050 ms BEFORE calling on_session_tick.
+        scene.now = 10_050;
+        backend_clock.store(10_050, Ordering::SeqCst);
+        assert_eq!(
+            scene.desk.shell(1, |shell| shell.limits.lease_until_ms),
+            20_000,
+            "backend watcher deadline must be renewed on TerminalLease receipt before the old deadline passes"
+        );
+        assert_eq!(scene.looks(0), []);
+        assert_eq!(scene.desk.shell(1, |shell| shell.limits.lease_until_ms), 20_000);
+    }
+
+    // 2. Negative control: lease arriving at exact equality (now == lease_until_ms) is rejected -> LeaseExpired,
+    //    and never revives the backend deadline.
+    {
+        let mut scene = Scene::new();
+        let backend_clock = Arc::new(AtomicU64::new(scene.now));
+        scene.desk.room().no_revival_clock = Some(Arc::clone(&backend_clock));
+
+        let open = ServerFrame::TerminalOpen(TerminalOpen {
+            terminal_id: test_id(2),
+            shell: TerminalShell::Cmd,
+            cols: 80,
+            rows: 25,
+            lease_until_ms: scene.server() + 9_000,
+            idle_s: 900,
+            life_s: 14_400,
+        });
+        assert_eq!(scene.hears(open), []);
+        scene.desk.shell(1, |shell| shell.status = TerminalStatus::Running);
+        assert_eq!(scene.looks(0), [AgentFrame::TerminalOpened(TerminalRef { terminal_id: test_id(2) })]);
+
+        scene.now = 10_000;
+        backend_clock.store(10_000, Ordering::SeqCst);
+        let late_renew = ServerFrame::TerminalLease(TerminalLeaseFrame {
+            terminal_id: test_id(2),
+            lease_until_ms: SERVER + (20_000 - 1_000),
+            output_received: 0,
+            frames_received: 0,
+        });
+        assert_eq!(scene.hears(late_renew), []);
+        assert_eq!(scene.desk.shell(1, |shell| shell.limits.lease_until_ms), 10_000);
+        assert_eq!(scene.desk.shell(1, |shell| shell.why), Some(TerminalEnd::LeaseExpired));
+        assert_eq!(scene.looks(0), [closed(2, TerminalEnd::LeaseExpired)]);
+    }
 }

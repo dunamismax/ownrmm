@@ -56,8 +56,12 @@ use windows_sys::core::GUID;
 
 use super::super::process_env::build_unicode_environment_block;
 use super::super::remote_access_parse::RUSTDESK_CONFIG_DIR_SEGMENTS;
-use super::super::rustdesk_id::{ANSWER_MS, ARGUMENT, ASKS_FOR_THE_ID, Ids, MAX_ANSWER_BYTES, Said, read_answer};
-use super::super::rustdesk_service::{Program, RustDeskService};
+use super::super::rustdesk_id::{
+    ANSWER_MS, ARGUMENT, ASKS_FOR_THE_ID, AskTicket, Ids, MAX_ANSWER_BYTES, Said, read_answer,
+};
+#[cfg(test)]
+use super::super::rustdesk_service::Program;
+use super::super::rustdesk_service::RustDeskService;
 use super::acl::{AclPolicy, SidBuf, handle_is_directory, open_no_follow, verify_handle_custody};
 use super::handle::{OwnedHandle, OwnedLocalAlloc, path_to_wide_null, to_wide_null};
 use super::process::{
@@ -123,17 +127,17 @@ impl IdOfRustDesk {
             return None;
         }
         let mut ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(program) = ids.due(service, self.boot_id.as_deref(), now_awake_ms, now_wall_ms) {
+        if let Some(ask) = ids.due(service, self.boot_id.as_deref(), now_awake_ms, now_wall_ms) {
             let answers = Arc::clone(&self.ids);
             let storage = Arc::clone(&self.storage);
             let rng = Arc::clone(&self.rng);
             let boot_id = self.boot_id.clone();
-            let asked = program.clone();
+            let asked = ask.clone();
             let started = thread::Builder::new().name("rustdesk-id".to_owned()).spawn(move || {
                 run_ask_worker(&answers, storage.as_ref(), rng.as_ref(), boot_id, &asked);
             });
             if started.is_err() {
-                ids.not_ready(&program, now_awake_ms);
+                ids.not_ready(&ask, now_awake_ms);
             }
         }
         ids.say(service)
@@ -151,7 +155,7 @@ fn run_ask_worker(
     storage: &dyn Storage,
     rng: &dyn RandomSource,
     boot_id: Option<String>,
-    asked: &Program,
+    asked: &AskTicket,
 ) {
     // 1. Pre-launch readiness (`PR-312`, item 2): without the service's own file or trusted pipe, do not launch
     //    and do not write a 6-hour hold (`PR-312.6`).
@@ -162,8 +166,8 @@ fn run_ask_worker(
     };
 
     // 2. Hold the executable open and verify custody + signature before the pre-launch write (`PR-312.2`, `PR-312.6`).
-    let path = Path::new(&asked.path);
-    let Some(file) = hold(path).filter(|(_, stamp)| *stamp == asked.stamp).map(|(file, _)| file) else {
+    let path = Path::new(&asked.program.path);
+    let Some(file) = hold(path).filter(|(_, stamp)| *stamp == asked.program.stamp).map(|(file, _)| file) else {
         let now_awake = current_awake_ms();
         answers.lock().unwrap_or_else(PoisonError::into_inner).not_trusted(asked, now_awake);
         return;
