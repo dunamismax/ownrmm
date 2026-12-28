@@ -1783,3 +1783,83 @@ fn pr_55_to_pr_64_pr_106_pr_115_established_bounds_queues_silence_and_shutdown()
         database.destroy().await;
     });
 }
+
+/// `PR-51`, `PR-160`, `MT-105` (`F539`): when `rapid_replace` triggers on the 3rd replacement and its DB
+/// write fails, the displaced connection's `live_pong` fallback must still persist a durable
+/// `duplicate_identity` alert; when `rapid_replace` succeeds, `live_pong` must not double-write.
+#[test]
+fn pr_51_pr_160_failed_rapid_replace_falls_back_to_live_pong_without_double_writing() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { channel_duplicate_ping_timeout: Duration::from_millis(400), ..roomy_bounds() };
+        let Some(owned) = World::start(bounds).await else { return };
+        let world = &owned;
+        let admin = world.operator("admin", true).await;
+        let admin_s = world.session(&admin).await;
+        let tenant = world.tenant(&admin_s, "Tenant F539").await;
+        let (device, key) = enroll_device(world, &admin_s, &tenant, "Site F539", 0x69).await;
+        let agent_addr = world.server.running.agent;
+
+        // C1 connects, then C2 and C3 displace silently (2 replacements in window, 0 alerts).
+        let mut c1 = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
+        let _ = c1.authenticate(&device, &key, world.now_ms()).await;
+        let mut c2 = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
+        let _ = c2.authenticate(&device, &key, world.now_ms()).await;
+        assert!(matches!(c1.recv().await, ClientWsEvent::Ping(_)));
+        let _ = c1.recv_server_frame().await;
+        assert_eq!(c1.expect_close(close::REPLACED).await, "replaced");
+        drop(c1);
+
+        let mut c3 = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
+        let w3 = c3.authenticate(&device, &key, world.now_ms()).await;
+        assert!(matches!(c2.recv().await, ClientWsEvent::Ping(_)));
+        let _ = c2.recv_server_frame().await;
+        assert_eq!(c2.expect_close(close::REPLACED).await, "replaced");
+        drop(c2);
+        until("C1/C2 teardown finished", || world.state().0.channels.superseded_count() == 0).await;
+        assert!(duplicate_alerts_for(world, &tenant, &device).await.is_empty());
+
+        // 3rd replacement (C4 displaces C3): rapid_replace triggers AND fails its DB write, while C3 answers Pong.
+        world.state().0.fail_next_rapid_replace.store(true, std::sync::atomic::Ordering::Release);
+        let mut c4 = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
+        let w4 = c4.authenticate(&device, &key, world.now_ms()).await;
+        let ping3 = match c3.recv().await {
+            ClientWsEvent::Ping(p) => p,
+            other => panic!("expected Ping on C3, got {other:?}"),
+        };
+        c3.send_pong(&ping3).await;
+        let bye3 = c3.recv_server_frame().await;
+        assert_eq!(bye3.frame, ServerFrame::Bye(Bye { reason: ByeReason::Replaced, retry_after_s: 0 }));
+        assert_eq!(c3.expect_close(close::REPLACED).await, "replaced");
+        drop(c3);
+        until("C3 teardown finished", || world.state().0.channels.superseded_count() == 0).await;
+
+        let alerts = duplicate_alerts_for(world, &tenant, &device).await;
+        assert_eq!(alerts.len(), 1, "F539: LivePong fallback must persist duplicate_identity when RapidReplace fails");
+        assert_eq!(alerts[0].2, 1);
+        let det: serde_json::Value = serde_json::from_str(&alerts[0].3).expect("detail json");
+        assert_eq!(det["trigger"], "live_pong");
+        assert_eq!(det["new_session_id"], w4.session_id.as_str());
+        assert_eq!(det["previous_session_id"], w3.session_id.as_str());
+
+        // 4th replacement (C5 displaces C4): rapid_replace succeeds AND C4 answers Pong -> exactly 1 increment (1 -> 2)!
+        let mut c5 = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
+        let _w5 = c5.authenticate(&device, &key, world.now_ms()).await;
+        let ping4 = match c4.recv().await {
+            ClientWsEvent::Ping(p) => p,
+            other => panic!("expected Ping on C4, got {other:?}"),
+        };
+        c4.send_pong(&ping4).await;
+        let _ = c4.recv_server_frame().await;
+        assert_eq!(c4.expect_close(close::REPLACED).await, "replaced");
+        drop((c4, c5));
+        until("C4 teardown finished", || world.state().0.channels.superseded_count() == 0).await;
+
+        let alerts2 = duplicate_alerts_for(world, &tenant, &device).await;
+        assert_eq!(alerts2.len(), 1);
+        assert_eq!(alerts2[0].2, 2, "concurrent RapidReplace + LivePong must never double-write");
+        let det2: serde_json::Value = serde_json::from_str(&alerts2[0].3).expect("detail json");
+        assert_eq!(det2["trigger"], "rapid_replace");
+
+        owned.stop().await;
+    });
+}

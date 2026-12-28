@@ -308,9 +308,10 @@ impl OutputHub {
         }
     }
 
-    /// Wakes every live subscriber of `(tenant_id, job_id)` so it drains any remaining stored chunks from
-    /// PostgreSQL and emits `End` once the job's final state is committed (`PR-90`, `MT-112`).
-    pub(crate) fn notify_job_ended(&self, tenant_id: &Id, job_id: &Id) {
+    /// Wakes every live subscriber of `(tenant_id, job_id)` so it drains any stored chunks from PostgreSQL
+    /// (used both when the job ends and after an uncertain `job.output` commit so caught-up viewers recover
+    /// immediately, `PR-87`, `PR-89`, `PR-90`, `MT-112.4`).
+    pub(crate) fn mark_refresh_needed(&self, tenant_id: &Id, job_id: &Id) {
         let targets: Vec<(Arc<Mutex<SubscriberQueue>>, Arc<Notify>)> = {
             let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(ids) = inner.by_job.get(&(tenant_id.clone(), job_id.clone())) else {
@@ -325,6 +326,12 @@ impl OutputHub {
             }
             wake.notify_one();
         }
+    }
+
+    /// Wakes every live subscriber of `(tenant_id, job_id)` so it drains any remaining stored chunks from
+    /// PostgreSQL and emits `End` once the job's final state is committed (`PR-90`, `MT-112`).
+    pub(crate) fn notify_job_ended(&self, tenant_id: &Id, job_id: &Id) {
+        self.mark_refresh_needed(tenant_id, job_id);
     }
 
     /// Wakes every live subscriber watching any job on `(tenant_id, device_id)` (for bulk device
@@ -1254,9 +1261,11 @@ async fn stream_job_output(
                 Event::Recheck => {
                     match recheck_snapshot(state, &mut ctx, None).await {
                         SnapshotOutcome::Authorized { job, .. } => {
-                            if job.state.is_final() {
-                                let _ = drain_stored_and_maybe_end(state, &mut ctx, ws, &rev_rx, &pending).await;
-                                return;
+                            if job.state.is_final() || job.output_kept_bytes > ctx.cursor_offset {
+                                match drain_stored_and_maybe_end(state, &mut ctx, ws, &rev_rx, &pending).await {
+                                    Ok(Some(_)) => {}
+                                    Ok(None) | Err(()) => return,
+                                }
                             }
                         }
                         SnapshotOutcome::Revoked(reason) => {

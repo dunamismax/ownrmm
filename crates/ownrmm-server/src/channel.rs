@@ -344,6 +344,34 @@ pub(crate) type JobHook =
     Arc<dyn Fn(JobHookPoint, &Id) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
 #[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommitFault {
+    /// Actually commit in PostgreSQL, then return `Err(Unavailable)` as if the commit reply was lost.
+    CommitThenError,
+    /// Roll back in PostgreSQL and return `Err(Unavailable)` as a confirmed failed commit.
+    RollbackAndError,
+}
+
+#[cfg(test)]
+async fn commit_with_fault(
+    tx: ownrmm_db::TenantTx,
+    slot: &std::sync::Mutex<Option<CommitFault>>,
+) -> Result<(), ownrmm_db::ErrorKind> {
+    let fault = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    match fault {
+        None => tx.commit().await.map_err(|err| err.kind()),
+        Some(CommitFault::CommitThenError) => {
+            tx.commit().await.map_err(|err| err.kind())?;
+            Err(ownrmm_db::ErrorKind::Unavailable)
+        }
+        Some(CommitFault::RollbackAndError) => {
+            let _ = tx.rollback().await;
+            Err(ownrmm_db::ErrorKind::Unavailable)
+        }
+    }
+}
+
+#[cfg(test)]
 async fn fire_job_hook(state: &Shared, point: JobHookPoint, id: &Id) {
     let hook = state.job_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     if let Some(hook) = hook {
@@ -660,7 +688,7 @@ async fn run_handshake(
     fire_hook(state, HandshakeHookPoint::BeforeRegister, &device.id).await;
 
     // PR-51, PR-134, PR-160: register the new connection BEFORE the second revocation check.
-    let (outbound_rx, signal, job_wake, registered) = state.channels.register(
+    let (outbound_rx, signal, job_wake, mut registered) = state.channels.register(
         scope.clone(),
         device.id.clone(),
         session_id.clone(),
@@ -722,11 +750,11 @@ async fn run_handshake(
     }
 
     // PR-51, PR-160: if this replacement reached 3+ within 10 minutes, persist durable `duplicate_identity`
-    // alert and audit entry before sending `welcome`.
-    if let Some(disp) = &registered.displaced
-        && disp.rapid_replace_triggered
+    // alert and audit entry before sending `welcome`, and report the commit outcome to displaced `C1`.
+    if let Some(disp) = registered.displaced.take()
+        && let Some(reporter) = disp.rapid_replace_outcome
     {
-        persist_duplicate_identity(
+        let persisted = persist_duplicate_identity(
             state,
             &scope,
             &device.id,
@@ -736,6 +764,7 @@ async fn run_handshake(
             &disp.previous_session_id,
         )
         .await;
+        reporter.finish(persisted);
     }
 
     // Release DB admission and slowdown permits before writing `welcome` and entering the session loop.
@@ -954,6 +983,7 @@ async fn audit_handshake_failure(
 }
 
 /// PR-51, PR-160, MT-105: durably upserts the `duplicate_identity` alert and writes its audit entry when due.
+/// Returns `true` iff the transaction committed durably.
 async fn persist_duplicate_identity(
     state: &Shared,
     scope: &TenantScope,
@@ -962,21 +992,27 @@ async fn persist_duplicate_identity(
     replacements_in_window: u32,
     new_session_id: &Id,
     previous_session_id: &Id,
-) {
+) -> bool {
     if scope.is_read_only() {
-        return;
+        return false;
+    }
+    #[cfg(test)]
+    if trigger == DuplicateTrigger::RapidReplace
+        && state.fail_next_rapid_replace.swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        return false;
     }
     let Ok(alert_id) = new_id() else {
-        return;
+        return false;
     };
     let Ok(mut tx) = scope.begin(&state.db).await else {
-        return;
+        return false;
     };
     match tx.lock_tenant(Hold::Shared).await {
         Ok(Some(false)) => {}
         _ => {
             let _ = tx.rollback().await;
-            return;
+            return false;
         }
     }
     let event = DuplicateIdentityEvent {
@@ -991,12 +1027,18 @@ async fn persist_duplicate_identity(
     match tx.record_duplicate_identity(&event).await {
         Ok(Some(recorded)) => {
             // AL-29.2: a new alert does not wait for the delivery sweep.
-            if tx.commit().await.is_ok() && recorded.opened {
-                state.delivery.request_fanout();
+            if tx.commit().await.is_ok() {
+                if recorded.opened {
+                    state.delivery.request_fanout();
+                }
+                true
+            } else {
+                false
             }
         }
         Ok(None) | Err(_) => {
             let _ = tx.rollback().await;
+            false
         }
     }
 }
@@ -1137,7 +1179,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     close_with(ws, close::REVOKED, "revoked").await;
                     return;
                 }
-                ControlSignal::Displaced { new_session_id, replacements_in_window, rapid_replace_reported } => {
+                ControlSignal::Displaced { new_session_id, replacements_in_window, rapid_replace_outcome } => {
                     assembler.clear();
                     drop(assembly_permit.take());
                     run_displaced_probe(
@@ -1148,7 +1190,7 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                         &mut send_seq,
                         &new_session_id,
                         replacements_in_window,
-                        rapid_replace_reported,
+                        rapid_replace_outcome,
                     )
                     .await;
                     return;
@@ -4994,9 +5036,18 @@ async fn dispatch_device_jobs(
 
     // PR-155 / PR-145 / PR-148: commit `sent` state (and any `secret_retry_after` backoff on unreadable rows)
     // BEFORE writing any full offer to the wire so readable jobs behind 64+ unreadable rows are never starved.
-    if let Err(err) = tx.commit().await {
+    #[cfg(test)]
+    let commit_res = commit_with_fault(tx, &state.dispatch_commit_fault).await;
+    #[cfg(not(test))]
+    let commit_res = tx.commit().await.map_err(|err| err.kind());
+    if let Err(kind) = commit_res {
         drop(permit);
-        state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+        state.log.warn("job_dispatch_db_error", &[("kind", Logged::Text(&format!("{kind:?}")))]);
+        if has_offers {
+            // PR-75 / PR-145 / PR-155 / MT-42: an uncertain commit error may have committed `sent`; request
+            // a read-only `sent` replay on this active channel so committed offers never strand.
+            state.channels.request_sent_replay(&ctx.device_id);
+        }
         return JobStep::Continue;
     }
     drop(permit);
@@ -5500,8 +5551,17 @@ async fn handle_job_output(
                 JobOutputOutcome::Duplicate { received } => (received, false),
                 _ => unreachable!(),
             };
-            if let Err(err) = tx.commit().await {
-                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+            #[cfg(test)]
+            let commit_res = commit_with_fault(tx, &state.output_commit_fault).await;
+            #[cfg(not(test))]
+            let commit_res = tx.commit().await.map_err(|err| err.kind());
+            if let Err(kind) = commit_res {
+                state.log.error("job_database_error", &[("kind", Logged::Text(&format!("{kind:?}")))]);
+                if stored {
+                    // PR-87 / PR-89 / PR-90 / MT-112.4: an uncertain commit error may have committed the
+                    // piece in PostgreSQL; wake caught-up viewers to re-drain stored output immediately.
+                    state.output_hub.mark_refresh_needed(ctx.scope.tenant(), &output.job_id);
+                }
                 return JobStep::CloseGoingAway;
             }
             // PR-90 / MT-112: publish newly committed piece non-blockingly (never publish duplicates).
@@ -5723,7 +5783,7 @@ async fn run_displaced_probe(
     send_seq: &mut u64,
     new_session_id: &Id,
     replacements_in_window: u32,
-    rapid_replace_reported: bool,
+    mut rapid_replace_outcome: Option<tokio::sync::watch::Receiver<Option<bool>>>,
 ) {
     // Keep the established `max_recv_bytes` limit during the bounded 5-second displaced probe so a legitimate
     // in-flight `hello` or `job.output` frame from C1 does not abort the Ping/Pong check (`PR-51`, `PR-160`).
@@ -5787,17 +5847,53 @@ async fn run_displaced_probe(
         }
     }
 
-    if answered && !rapid_replace_reported {
-        persist_duplicate_identity(
-            state,
-            &ctx.scope,
-            &ctx.device_id,
-            DuplicateTrigger::LivePong,
-            replacements_in_window,
-            new_session_id,
-            &ctx.session_id,
-        )
-        .await;
+    if answered {
+        let already_persisted = match rapid_replace_outcome.as_mut() {
+            None => false,
+            Some(rx) => {
+                let wait = async {
+                    match rx.wait_for(Option::is_some).await {
+                        Ok(value) => (*value).unwrap_or(false),
+                        Err(_) => false,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = ctx.signal.wait_revoked() => {
+                        close_with(ws, close::REVOKED, "revoked").await;
+                        return;
+                    }
+                    () = pending.closing() => {
+                        send_bye_and_close(
+                            ws,
+                            &ctx.effective_limits,
+                            send_seq,
+                            ByeReason::Replaced,
+                            0,
+                            close::REPLACED,
+                            "replaced",
+                        )
+                        .await;
+                        return;
+                    }
+                    persisted = tokio::time::timeout(state.bounds.channel_duplicate_ping_timeout, wait) => {
+                        persisted.unwrap_or(false)
+                    }
+                }
+            }
+        };
+        if !already_persisted {
+            let _ = persist_duplicate_identity(
+                state,
+                &ctx.scope,
+                &ctx.device_id,
+                DuplicateTrigger::LivePong,
+                replacements_in_window,
+                new_session_id,
+                &ctx.session_id,
+            )
+            .await;
+        }
     }
 
     if ctx.signal.is_revoked() {

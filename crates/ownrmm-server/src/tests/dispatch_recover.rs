@@ -2142,3 +2142,95 @@ fn mt_23_mt_99_9_pr_136_pr_156_4_q_56_multipage_quarantined_reconnect_preserves_
         owned.stop().await;
     });
 }
+
+/// `PR-75`, `PR-145`, `PR-155`, `MT-42` (`F538`): an uncertain `tx.commit()` error after `claim_jobs_for`
+/// committed `sent` must request a `sent` replay on the active channel so the offer delivers immediately
+/// without stranding, while a confirmed rollback re-claims and delivers once without pre-commit sends.
+#[test]
+fn pr_75_pr_145_pr_155_uncertain_claim_commit_replays_sent_offer_on_active_channel() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start_with_pool(p14e_bounds(), 6).await else { return };
+        let world = &owned;
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        step_up(world, &admin, &cookie).await;
+
+        let tenant = world.tenant(&cookie, "Uncertain Claim Commit Tenant").await;
+        let (dev, key) = enroll_device(world, &cookie, &tenant, "Site F538", 0x67).await;
+        let agent_addr = world.server.running.agent;
+        until("listener connected", || world.state().0.scheduler.listener_connects() >= 1).await;
+
+        let journal = Id::from_bytes([0x68; 16]);
+        let mut ws = connect_and_hello(agent_addr, &dev, &key, world.now_ms(), journal, &[START_GRANT_FEATURE]).await;
+
+        // 1. Uncertain commit: PG commits `sent`, `tx.commit()` returns Err(Unavailable).
+        *world.state().0.dispatch_commit_fault.lock().expect("fault") =
+            Some(crate::channel::CommitFault::CommitThenError);
+        let j_uncertain =
+            create_ad_hoc_job(world, &cookie, &tenant, &dev, "Write-Output f538-commit", None, None).await;
+
+        // Same active channel must receive `JobOffer::Full` promptly without reconnecting or waiting 30 s.
+        let offer = tokio::time::timeout(Duration::from_secs(3), ws.recv_server_frame())
+            .await
+            .expect("F538: committed sent offer must replay on active channel without stranding")
+            .frame;
+        assert!(
+            matches!(&offer, ServerFrame::JobOffer(JobOffer::Full(f)) if f.job_id == j_uncertain),
+            "expected full offer for {j_uncertain}, got {offer:?}"
+        );
+
+        // Complete job 1 cleanly to verify single-grant proof (PR-75).
+        let now = world.now_ms();
+        ws.send_agent_frame(
+            2,
+            None,
+            AgentFrame::JobStartRequest(StartRequest {
+                job_id: j_uncertain.clone(),
+                nonce: StartNonce(FixedBytes([0x84; 32])),
+            }),
+        )
+        .await;
+        assert!(
+            matches!(ws.recv_server_frame().await.frame, ServerFrame::JobStartGrant(ref g) if g.job_id == j_uncertain)
+        );
+        ws.send_agent_frame(
+            3,
+            None,
+            AgentFrame::JobResult(JobResult {
+                job_id: j_uncertain.clone(),
+                state: AgentJobState::Finished,
+                exit_code: Some(0),
+                started_ms: Some(now),
+                finished_ms: now,
+                output_bytes: 0,
+                output_kept_bytes: 0,
+                output_sha256: Sha256Hex::of(b""),
+                check: None,
+                updates: None,
+                restart: None,
+            }),
+        )
+        .await;
+        assert!(
+            matches!(ws.recv_server_frame().await.frame, ServerFrame::JobResultAck(ref r) if r.job_id == j_uncertain)
+        );
+
+        // 2. Confirmed rollback control: PG rolls back (job stays queued), `tx.commit()` returns Err(Unavailable).
+        //    No offer is sent before commit; replay finds nothing sent, then re-claim delivers once cleanly.
+        *world.state().0.dispatch_commit_fault.lock().expect("fault") =
+            Some(crate::channel::CommitFault::RollbackAndError);
+        let j_rollback =
+            create_ad_hoc_job(world, &cookie, &tenant, &dev, "Write-Output f538-rollback", None, None).await;
+        let offer2 = tokio::time::timeout(Duration::from_secs(3), ws.recv_server_frame())
+            .await
+            .expect("rollback control must claim and deliver on replay wake")
+            .frame;
+        assert!(
+            matches!(&offer2, ServerFrame::JobOffer(JobOffer::Full(f)) if f.job_id == j_rollback),
+            "expected full offer for {j_rollback}, got {offer2:?}"
+        );
+
+        drop(ws);
+        owned.stop().await;
+    });
+}

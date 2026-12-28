@@ -158,6 +158,9 @@ struct Farewell {
     text: &'static str,
     /// The frames that wait go first: the last output of a shell that exited.
     after_the_rest: bool,
+    /// What to send instead if `!after_the_rest` and `carry` never sent `TerminalToBrowser::Opened`
+    /// to the browser socket (`RT-48`).
+    before_opened: Option<Box<Farewell>>,
 }
 
 /// What the terminal's task gives to the connection.
@@ -370,6 +373,8 @@ async fn carry(
     let mut pings = tokio::time::interval_at(Instant::now() + ping_every, ping_every);
     // The frame that goes next. What was printed waits here while nobody has said that it may be shown.
     let mut next = None;
+    let mut sent_opened = false;
+    let mut unsent_output_discarded = false;
     loop {
         if let Some(hand) = task.hand.borrow().as_ref()
             && let Some(size) = early_size.take()
@@ -379,6 +384,7 @@ async fn carry(
         let farewell = task.farewell.borrow_and_update().clone();
         let has_waited = |word: &Farewell| !word.after_the_rest || next.is_none() && task.frames.is_empty();
         if let Some(word) = farewell.filter(has_waited) {
+            let word = prepare_farewell(word, sent_opened, unsent_output_discarded, &mut next, &mut task.frames);
             say_farewell(state, ws, &word).await;
             return;
         }
@@ -398,7 +404,18 @@ async fn carry(
                 match withdrawn_close(reason) {
                     Some((code, text)) => goodbye(ws, code, text).await,
                     // The server stops, or does not know: the task has the words for it.
-                    None => await_farewell(state, ws, &mut task.farewell).await,
+                    None => {
+                        await_farewell(
+                            state,
+                            ws,
+                            &mut task.farewell,
+                            sent_opened,
+                            unsent_output_discarded,
+                            &mut next,
+                            &mut task.frames,
+                        )
+                        .await;
+                    }
                 }
                 return;
             }
@@ -406,14 +423,27 @@ async fn carry(
                 // The task is gone. It had the last word, or it failed (RT-48).
                 let word = task.farewell.borrow().clone();
                 match word {
-                    Some(word) => say_farewell(state, ws, &word).await,
+                    Some(word) => {
+                        let word =
+                            prepare_farewell(word, sent_opened, unsent_output_discarded, &mut next, &mut task.frames);
+                        say_farewell(state, ws, &word).await;
+                    }
                     None => goodbye(ws, stream_close::GOING_AWAY, "internal").await,
                 }
                 return;
             },
             () = pending.closing() => {
                 // The server ended every terminal before it says this (RT-42).
-                await_farewell(state, ws, &mut task.farewell).await;
+                await_farewell(
+                    state,
+                    ws,
+                    &mut task.farewell,
+                    sent_opened,
+                    unsent_output_discarded,
+                    &mut next,
+                    &mut task.frames,
+                )
+                .await;
                 return;
             }
             () = tokio::time::sleep_until(silent_at) => {
@@ -469,9 +499,35 @@ async fn carry(
                 None => tokio::task::yield_now().await,
             },
             () = std::future::ready(()), if may_go => {
-                let Some(bytes) = next.take().and_then(|frame| serde_json::to_vec(&frame).ok()) else { return };
+                #[cfg(test)]
+                {
+                    let hold = state
+                        .terminal_hook
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                        .and_then(|hook| hook.carry_hold.clone());
+                    if let Some(hold) = hold {
+                        let matched = matches!(
+                            (&next, hold.kind),
+                            (Some(TerminalToBrowser::Opened { .. }), CarryHoldKind::Opened)
+                                | (Some(TerminalToBrowser::Output { .. }), CarryHoldKind::Output)
+                        );
+                        if matched && !hold.fired.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            hold.entered.notify_one();
+                            hold.proceed.notified().await;
+                        }
+                    }
+                }
+                let Some(frame) = next.take() else { return };
+                let is_opened = matches!(frame, TerminalToBrowser::Opened { .. });
+                let is_output = matches!(frame, TerminalToBrowser::Output { .. });
+                let Ok(bytes) = serde_json::to_vec(&frame) else { return };
                 let is_over = task.farewell.borrow().as_ref().is_some_and(|word| !word.after_the_rest);
                 if is_over || task.withdrawn.borrow().is_some() {
+                    if is_output {
+                        unsent_output_discarded = true;
+                    }
                     // It came just now, and nothing has begun: the next turn has the word for it.
                     continue;
                 }
@@ -498,6 +554,9 @@ async fn carry(
                 if written.is_err() {
                     speaks.say(Browser::Lost);
                     return;
+                }
+                if is_opened {
+                    sent_opened = true;
                 }
             }
             // A held frame waits for the next judgement.
@@ -575,11 +634,57 @@ async fn withdrawal(withdrawn: &mut watch::Receiver<Option<TerminalEndReason>>) 
     }
 }
 
-async fn await_farewell(state: &Shared, ws: &mut ServerWs<Stream>, farewell: &mut watch::Receiver<Option<Farewell>>) {
+fn discard_unsent_output(next: &mut Option<TerminalToBrowser>, frames: &mut mpsc::Receiver<TerminalToBrowser>) -> bool {
+    let mut discarded = matches!(next.take(), Some(TerminalToBrowser::Output { .. }));
+    while let Ok(frame) = frames.try_recv() {
+        if matches!(frame, TerminalToBrowser::Output { .. }) {
+            discarded = true;
+        }
+    }
+    discarded
+}
+
+/// Applies `RT-12`/`RT-43`/`RT-48`/`RT-63` browser-delivery adjustments right before `say_farewell`:
+/// - if `Opened` was never written to the browser socket and a pre-open fallback exists, emit `refused` + `1001`;
+/// - if any queued `Output` frame sitting in `next` or `frames` was discarded, mark `output_dropped = true` on `Ended`.
+fn prepare_farewell(
+    word: Farewell,
+    sent_opened: bool,
+    unsent_output_discarded: bool,
+    next: &mut Option<TerminalToBrowser>,
+    frames: &mut mpsc::Receiver<TerminalToBrowser>,
+) -> Farewell {
+    let discarded = unsent_output_discarded || discard_unsent_output(next, frames);
+    let mut chosen = if !sent_opened {
+        match word.before_opened {
+            Some(before) => *before,
+            None => word,
+        }
+    } else {
+        word
+    };
+    if discarded && let Some(TerminalToBrowser::Ended { output_dropped, .. }) = &mut chosen.frame {
+        *output_dropped = true;
+    }
+    chosen
+}
+
+async fn await_farewell(
+    state: &Shared,
+    ws: &mut ServerWs<Stream>,
+    farewell: &mut watch::Receiver<Option<Farewell>>,
+    sent_opened: bool,
+    unsent_output_discarded: bool,
+    next: &mut Option<TerminalToBrowser>,
+    frames: &mut mpsc::Receiver<TerminalToBrowser>,
+) {
     let _ = tokio::time::timeout(GOODBYE, last_word(farewell)).await;
     let word = farewell.borrow().clone();
     match word.filter(|word| !word.after_the_rest) {
-        Some(word) => say_farewell(state, ws, &word).await,
+        Some(word) => {
+            let word = prepare_farewell(word, sent_opened, unsent_output_discarded, next, frames);
+            say_farewell(state, ws, &word).await;
+        }
         None => goodbye(ws, stream_close::GOING_AWAY, "going away").await,
     }
 }
@@ -642,7 +747,7 @@ impl From<NotOpened> for NotBegun {
 
 fn refused(reason: &str, code: u16) -> Farewell {
     let frame = Some(TerminalToBrowser::Refused { reason: reason.to_owned() });
-    Farewell { frame, code, text: "refused", after_the_rest: false }
+    Farewell { frame, code, text: "refused", after_the_rest: false, before_opened: None }
 }
 
 fn not_recorded(why: NotBegun) -> Farewell {
@@ -654,7 +759,7 @@ fn not_recorded(why: NotBegun) -> Farewell {
         NotBegun::Unsupported => refused("unsupported", stream_close::NORMAL),
         NotBegun::ServerError => refused("server_error", stream_close::GOING_AWAY),
         NotBegun::Falls(reason) => match withdrawn_close(reason) {
-            Some((code, text)) => Farewell { frame: None, code, text, after_the_rest: false },
+            Some((code, text)) => Farewell { frame: None, code, text, after_the_rest: false, before_opened: None },
             None => refused("server_error", stream_close::GOING_AWAY),
         },
     }
@@ -665,7 +770,7 @@ fn farewell(ending: &TerminalEnding, output_dropped: bool, was_told_open: bool) 
     use TerminalEndReason as Why;
     let reason = ending.reason;
     if let Some((code, text)) = withdrawn_close(reason) {
-        return Some(Farewell { frame: None, code, text, after_the_rest: false });
+        return Some(Farewell { frame: None, code, text, after_the_rest: false, before_opened: None });
     }
     let code = match reason {
         Why::OperatorClosed | Why::Exited | Why::Idle | Why::LifeOver => stream_close::NORMAL,
@@ -685,9 +790,12 @@ fn farewell(ending: &TerminalEnding, output_dropped: bool, was_told_open: bool) 
         _ if !was_told_open => return Some(refused("server_error", stream_close::GOING_AWAY)),
         _ => {}
     }
+    let before_opened = (was_told_open && reason != Why::OperatorClosed)
+        .then(|| farewell(ending, false, false).map(Box::new))
+        .flatten();
     let frame =
         TerminalToBrowser::Ended { reason: reason.as_str().to_owned(), exit_code: ending.exit_code, output_dropped };
-    Some(Farewell { frame: Some(frame), code, text: "ended", after_the_rest: reason == Why::Exited })
+    Some(Farewell { frame: Some(frame), code, text: "ended", after_the_rest: reason == Why::Exited, before_opened })
 }
 
 /// The last word when something ended the delivery of what a shell that had exited had printed: the code of that cause and no
@@ -697,7 +805,7 @@ fn cut_short(cause: TerminalEndReason) -> Farewell {
         TerminalEndReason::OperatorClosed => (stream_close::NORMAL, "closed"),
         _ => (stream_close::GOING_AWAY, "going away"),
     });
-    Farewell { frame: None, code, text, after_the_rest: false }
+    Farewell { frame: None, code, text, after_the_rest: false, before_opened: None }
 }
 
 /// What the device's connection said, as the record names it (`RT-48`).
@@ -883,7 +991,13 @@ impl Task {
 
     fn tells(&self, word: Option<Farewell>) {
         // Where the browser hears nothing its connection is over.
-        let nothing = Farewell { frame: None, code: stream_close::GOING_AWAY, text: "gone", after_the_rest: false };
+        let nothing = Farewell {
+            frame: None,
+            code: stream_close::GOING_AWAY,
+            text: "gone",
+            after_the_rest: false,
+            before_opened: None,
+        };
         self.to_browser.farewell.send_replace(Some(word.unwrap_or(nothing)));
     }
 
@@ -960,7 +1074,7 @@ impl Task {
         #[cfg(test)]
         {
             let hook = self.state.terminal_hook.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            if let Some(hook) = hook {
+            if let Some(hook) = hook.filter(|hook| hook.pause_after_open_commit) {
                 assert!(!hook.panics, "a test wants this task to fail");
                 hook.entered.notify_one();
                 hook.proceed.notified().await;
@@ -1361,16 +1475,102 @@ impl<'a, T> Slot<'a, T> {
     }
 }
 
+/// Which browser-bound frame a [`CarryHold`] pauses in `carry` right before writing (`F597`/`F598` tests).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CarryHoldKind {
+    Opened,
+    Output,
+}
+
+/// Pauses `carry` once when a matching frame sits in `next`, before checking `is_over` or writing to `ws`.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct CarryHold {
+    pub(crate) kind: CarryHoldKind,
+    pub(crate) entered: Arc<Notify>,
+    pub(crate) proceed: Arc<Notify>,
+    pub(crate) fired: Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Holds a terminal's task for a test: its opening is committed, and the device's connection has not got it yet.
 #[cfg(test)]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(crate) struct TerminalHook {
     /// Told when a task is there.
     pub(crate) entered: Arc<Notify>,
     /// Awaited by it.
     pub(crate) proceed: Arc<Notify>,
+    /// Whether `Task::opens` pauses right after commit (default `true` for existing tests).
+    pub(crate) pause_after_open_commit: bool,
     /// It fails there instead.
     pub(crate) panics: bool,
     /// Once this is set, every task fails that has an open terminal.
     pub(crate) fails: Arc<std::sync::atomic::AtomicBool>,
+    /// Optional pause inside `carry` right before writing `Opened` or `Output`.
+    pub(crate) carry_hold: Option<CarryHold>,
+}
+
+#[cfg(test)]
+impl Default for TerminalHook {
+    fn default() -> Self {
+        Self {
+            entered: Arc::new(Notify::new()),
+            proceed: Arc::new(Notify::new()),
+            pause_after_open_commit: true,
+            panics: false,
+            fails: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            carry_hold: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `RT-12`, `RT-43`, `RT-48`, `RT-63` (`F597`, `F598`): `prepare_farewell` flags `output_dropped` when
+    /// `Output` frames remain queued in `frames` (even with `next == None`) and switches non-operator-closed
+    /// `Ended` farewells to `Refused` + `1001` when `Opened` was never written to the browser socket.
+    #[test]
+    fn rt_12_rt_48_prepare_farewell_handles_queued_frames_and_before_opened_fallback() {
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.try_send(TerminalToBrowser::Ack { received: 1 }).expect("ack");
+        tx.try_send(TerminalToBrowser::Output { offset: 0, data_b64: TerminalBytes(Bytes(b"queued".to_vec())) })
+            .expect("output");
+        let ending =
+            TerminalEnding { reason: TerminalEndReason::AgentLost, detail: None, exit_code: None, ended_ms: 1 };
+        let word = farewell(&ending, false, true).expect("farewell");
+        let mut next = None;
+
+        // Post-open: queued Output in `frames` sets `output_dropped = true` on `Ended`.
+        let post = prepare_farewell(word.clone(), true, false, &mut next, &mut rx);
+        assert_eq!(
+            post.frame,
+            Some(TerminalToBrowser::Ended { reason: "agent_lost".to_owned(), exit_code: None, output_dropped: true })
+        );
+        assert_eq!(post.code, stream_close::GOING_AWAY);
+
+        // Pre-open: switches to `Refused { reason: "device_offline" }` + `1001`.
+        let (_tx2, mut rx2) = mpsc::channel(4);
+        let pre = prepare_farewell(word, false, false, &mut next, &mut rx2);
+        assert_eq!(pre.frame, Some(TerminalToBrowser::Refused { reason: "device_offline".to_owned() }));
+        assert_eq!(pre.code, stream_close::GOING_AWAY);
+
+        // OperatorClosed keeps `Ended` even before `Opened` was sent (`RT-48`).
+        let closed =
+            TerminalEnding { reason: TerminalEndReason::OperatorClosed, detail: None, exit_code: None, ended_ms: 2 };
+        let op_word = farewell(&closed, false, true).expect("op farewell");
+        let (_tx3, mut rx3) = mpsc::channel(4);
+        let pre_op = prepare_farewell(op_word, false, false, &mut next, &mut rx3);
+        assert_eq!(
+            pre_op.frame,
+            Some(TerminalToBrowser::Ended {
+                reason: "operator_closed".to_owned(),
+                exit_code: None,
+                output_dropped: false
+            })
+        );
+        assert_eq!(pre_op.code, stream_close::NORMAL);
+    }
 }

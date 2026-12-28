@@ -2391,3 +2391,179 @@ fn mt_112_a_page_that_is_still_sending_hears_why_its_stream_was_closed() {
         owned.stop().await;
     });
 }
+
+/// `PR-87`, `PR-89`, `PR-90`, `MT-112.4` (`F546`): a caught-up viewer on a non-final job must recover a
+/// committed output chunk whose commit reply was lost — both via periodic `Event::Recheck` when
+/// `output_kept_bytes > cursor_offset` and immediately via `OutputHub::mark_refresh_needed` on uncertain
+/// `handle_job_output` commit — with zero duplicates and nothing sent on a rolled-back write.
+#[test]
+fn pr_87_pr_89_pr_90_mt_112_4_caught_up_viewer_recovers_after_lost_output_commit_reply() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds { stream_auth_recheck_interval: Duration::from_millis(120), ..p14f_bounds() };
+        let Some(owned) = World::start_with_pool(bounds, 6).await else { return };
+        let world = &owned;
+        let admin = world.operator("admin", true).await;
+        let cookie = world.session(&admin).await;
+        step_up(world, &admin, &cookie).await;
+        let tenant = world.tenant(&cookie, "F546 Stream Tenant").await;
+        let (dev, key) = enroll_device(world, &cookie, &tenant, "Site F546", 0x73).await;
+        let op_addr = world.server.running.operator;
+        let journal = Id::from_bytes([0x74; 16]);
+        let mut agent =
+            connect_and_hello(world.server.running.agent, &dev, &key, world.now_ms(), journal.clone()).await;
+        let job_id = create_ad_hoc_job_capped(world, &cookie, &tenant, &dev, "Write-Output f546", 4096).await;
+        let _ = start_job_on_agent(&world.server, &cookie, &tenant, &mut agent, &job_id, world.now_ms(), 2).await;
+
+        let path = stream_path(&tenant, &job_id, "");
+        let mut viewer = TestWsClient::connect_operator(op_addr, CLIENT, &path, &cookie).await;
+        assert!(matches!(
+            recv_stream_frame(&mut viewer).await,
+            JobOutputStreamFrame::CaughtUp { next_offset: 0, state: JobState::Running }
+        ));
+
+        // 1. Direct DB commit without `output_hub.publish_piece` (non-final job): Event::Recheck MUST drain it
+        //    and keep the live stream open!
+        {
+            let scope = TenantScope::for_device(&world.db, &dev).await.expect("lookup").expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(ownrmm_db::Hold::Shared).await.expect("t"), Some(false));
+            assert!(matches!(
+                tx.append_job_output(
+                    &dev,
+                    &Id::from_bytes([0x75; 16]),
+                    &JobOutput {
+                        job_id: job_id.clone(),
+                        stream: Stream::Stdout,
+                        offset: 0,
+                        data: Bytes(b"recheck-0".to_vec()),
+                    },
+                    world.now_ms(),
+                )
+                .await
+                .expect("append"),
+                ownrmm_db::JobOutputOutcome::Stored { received: 9, .. }
+            ));
+            tx.commit().await.expect("commit");
+        }
+        let p0 = tokio::time::timeout(Duration::from_secs(2), recv_stream_frame(&mut viewer))
+            .await
+            .expect("F546: Event::Recheck must drain stored output on non-final job");
+        match p0 {
+            JobOutputStreamFrame::Piece(p) => {
+                assert_eq!(p.offset_bytes, 0);
+                assert_eq!(decode_piece(&p.data_b64), b"recheck-0");
+            }
+            other => panic!("expected Piece at offset 0, got {other:?}"),
+        }
+
+        // 2. Uncertain `handle_job_output` commit (CommitThenError) with long recheck interval: viewer MUST
+        //    recover immediately via `mark_refresh_needed` without waiting for recheck!
+        //    Test with a fresh server whose recheck interval is 60 s so Event::Recheck cannot mask a missing wake.
+        drop(viewer);
+        drop(agent);
+        owned.stop().await;
+
+        let slow_bounds = Bounds { stream_auth_recheck_interval: Duration::from_secs(60), ..p14f_bounds() };
+        let Some(owned2) = World::start_with_pool(slow_bounds, 6).await else { return };
+        let world2 = &owned2;
+        let admin2 = world2.operator("admin2", true).await;
+        let cookie2 = world2.session(&admin2).await;
+        step_up(world2, &admin2, &cookie2).await;
+        let tenant2 = world2.tenant(&cookie2, "F546 Uncertain Tenant").await;
+        let (dev2, key2) = enroll_device(world2, &cookie2, &tenant2, "Site F546B", 0x76).await;
+        let op_addr2 = world2.server.running.operator;
+        let mut agent2 =
+            connect_and_hello(world2.server.running.agent, &dev2, &key2, world2.now_ms(), journal.clone()).await;
+        let job2 = create_ad_hoc_job_capped(world2, &cookie2, &tenant2, &dev2, "Write-Output f546b", 4096).await;
+        let mut seq2 =
+            start_job_on_agent(&world2.server, &cookie2, &tenant2, &mut agent2, &job2, world2.now_ms(), 2).await;
+
+        let path2 = stream_path(&tenant2, &job2, "");
+        let mut viewer2 = TestWsClient::connect_operator(op_addr2, CLIENT, &path2, &cookie2).await;
+        assert!(matches!(recv_stream_frame(&mut viewer2).await, JobOutputStreamFrame::CaughtUp { next_offset: 0, .. }));
+
+        // Negative control: rolled-back commit sends nothing spurious to viewer.
+        *world2.state().0.output_commit_fault.lock().expect("fault") =
+            Some(crate::channel::CommitFault::RollbackAndError);
+        agent2
+            .send_agent_frame(
+                seq2,
+                None,
+                AgentFrame::JobOutput(JobOutput {
+                    job_id: job2.clone(),
+                    stream: Stream::Stdout,
+                    offset: 0,
+                    data: Bytes(b"rolled-back".to_vec()),
+                }),
+            )
+            .await;
+        let _ = agent2.expect_close(ownrmm_proto::channel::close::GOING_AWAY).await;
+        drop(agent2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), viewer2.recv()).await.is_err(),
+            "rolled-back output must never be sent to viewer"
+        );
+
+        // Uncertain commit (PG commits, reply lost): viewer receives chunk immediately despite 60 s recheck!
+        let mut agent3 =
+            connect_and_hello(world2.server.running.agent, &dev2, &key2, world2.now_ms(), journal.clone()).await;
+        // Drain the PR-136 reconnect reminder for the running job (received == 0 before uncertain commit).
+        assert!(matches!(
+            agent3.recv_server_frame().await.frame,
+            ServerFrame::JobOffer(JobOffer::Reminder(ref r)) if r.job_id == job2 && r.received == 0
+        ));
+        seq2 = 2;
+        *world2.state().0.output_commit_fault.lock().expect("fault") =
+            Some(crate::channel::CommitFault::CommitThenError);
+        agent3
+            .send_agent_frame(
+                seq2,
+                None,
+                AgentFrame::JobOutput(JobOutput {
+                    job_id: job2.clone(),
+                    stream: Stream::Stdout,
+                    offset: 0,
+                    data: Bytes(b"committed-0".to_vec()),
+                }),
+            )
+            .await;
+        let _ = agent3.expect_close(ownrmm_proto::channel::close::GOING_AWAY).await;
+        drop(agent3);
+
+        let p_uncertain = tokio::time::timeout(Duration::from_secs(2), recv_stream_frame(&mut viewer2))
+            .await
+            .expect("F546: uncertain output commit must wake viewer immediately via mark_refresh_needed");
+        match p_uncertain {
+            JobOutputStreamFrame::Piece(p) => {
+                assert_eq!(p.offset_bytes, 0);
+                assert_eq!(decode_piece(&p.data_b64), b"committed-0");
+            }
+            other => panic!("expected Piece committed-0, got {other:?}"),
+        }
+
+        // Agent reconnects, receives reminder with received=11, resends offset 0 (duplicate -> ack received=11,
+        // NOT republished), then sends offset 11.
+        let mut agent4 = connect_and_hello(world2.server.running.agent, &dev2, &key2, world2.now_ms(), journal).await;
+        assert!(matches!(
+            agent4.recv_server_frame().await.frame,
+            ServerFrame::JobOffer(JobOffer::Reminder(ref r)) if r.job_id == job2 && r.received == 11
+        ));
+        let mut seq4 = 2_u64;
+        assert_eq!(send_chunk_and_wait_ack(&mut agent4, &mut seq4, &job2, 0, Stream::Stdout, b"committed-0").await, 11);
+        assert_eq!(send_chunk_and_wait_ack(&mut agent4, &mut seq4, &job2, 11, Stream::Stdout, b"-next").await, 16);
+        let p_next = tokio::time::timeout(Duration::from_secs(2), recv_stream_frame(&mut viewer2))
+            .await
+            .expect("next piece after resume");
+        match p_next {
+            JobOutputStreamFrame::Piece(p) => {
+                assert_eq!(p.offset_bytes, 11);
+                assert_eq!(decode_piece(&p.data_b64), b"-next");
+            }
+            other => panic!("expected Piece at offset 11 with zero duplicate of offset 0, got {other:?}"),
+        }
+
+        drop(viewer2);
+        drop(agent4);
+        owned2.stop().await;
+    });
+}

@@ -2082,3 +2082,130 @@ fn rt_57_every_row_of_the_table_has_its_test() {
         assert!(tests.contains(&format!("fn {name}()")), "RT-57 names {name}, which is not there");
     }
 }
+
+/// `RT-12`, `RT-43`, `RT-63` (`F597`): a non-exit end that discards queued `TerminalToBrowser::Output` frames
+/// sitting in `carry` (`next` or `task.frames`) must NOT deliver the stale output and MUST report
+/// `output_dropped: true` on `ended`, while empty-queue and `exited` controls stay unchanged.
+#[test]
+fn rt_12_rt_43_rt_63_non_exit_end_after_discarding_queued_output_sets_output_dropped() {
+    on_a_stage(bounds(), |mut stage| async move {
+        let cookie = stage.cookie.clone();
+        // 1. Non-exit `Failed` while an `Output` frame is queued in `carry` (Held.output already drained).
+        let (mut page, terminal) = stage.opens(&cookie).await;
+        let hold = crate::terminal_route::CarryHold {
+            kind: crate::terminal_route::CarryHoldKind::Output,
+            entered: Arc::new(tokio::sync::Notify::new()),
+            proceed: Arc::new(tokio::sync::Notify::new()),
+            fired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        *stage.world.state().0.terminal_hook.lock().expect("hook") = Some(TerminalHook {
+            pause_after_open_commit: false,
+            carry_hold: Some(hold.clone()),
+            ..TerminalHook::default()
+        });
+        stage.pc.prints(&terminal, 0, b"STALE-OUTPUT").await;
+        tokio::time::timeout(PATIENCE, hold.entered.notified()).await.expect("carry paused on Output");
+        stage.pc.closes(&terminal, TerminalEnd::Failed, true).await;
+        stage.is_recorded(&terminal, "failed").await;
+        hold.proceed.notify_one();
+        *stage.world.state().0.terminal_hook.lock().expect("hook") = None;
+
+        let (heard, code) = page.hears_to_the_end().await;
+        assert_eq!(
+            (heard, code),
+            (
+                vec![json!({ "type": "ended", "reason": "failed", "exit_code": null, "output_dropped": true })],
+                Some(1001),
+            ),
+            "F597: stale Output must be discarded and ended.output_dropped must be true"
+        );
+
+        // 2. Control: ordinary `Exited` drains queued output first and reports `output_dropped: false`.
+        let (mut page2, terminal2) = stage.opens(&cookie).await;
+        stage.pc.prints(&terminal2, 0, b"FINAL-OK").await;
+        stage.pc.closes(&terminal2, TerminalEnd::Exited, true).await;
+        let (heard2, code2) = page2.hears_to_the_end().await;
+        assert_eq!(heard2.len(), 2, "{heard2:?}");
+        assert_eq!(heard2[0]["type"], "output");
+        assert_eq!(heard2[1], json!({ "type": "ended", "reason": "exited", "exit_code": 7, "output_dropped": false }));
+        assert_eq!(code2, Some(1000));
+
+        // 3. Control: non-exit `Failed` with empty output queue still reports `output_dropped: false`.
+        let (mut page3, terminal3) = stage.opens(&cookie).await;
+        stage.pc.closes(&terminal3, TerminalEnd::Failed, true).await;
+        let (heard3, code3) = page3.hears_to_the_end().await;
+        assert_eq!(
+            (heard3, code3),
+            (
+                vec![json!({ "type": "ended", "reason": "failed", "exit_code": null, "output_dropped": false })],
+                Some(1001),
+            )
+        );
+        stage.over().await;
+    });
+}
+
+/// `RT-48` (`F598`): when a non-exit failure (`agent_lost`, `agent_stopping`, `failed`) occurs after the agent
+/// sent `terminal.opened` and `Task` queued `Opened`, but before `carry` wrote `Opened` to the browser socket,
+/// the browser must receive `refused` (`device_offline` or `server_error`) + `1001` (never `ended` without
+/// `opened`), while the DB/audit record keeps the table's reason.
+#[test]
+fn rt_48_non_exit_failure_before_opened_written_sends_refused_and_keeps_recorded_reason() {
+    on_a_stage(bounds(), |mut stage| async move {
+        let cookie = stage.cookie.clone();
+        for (kind, db_reason, expected_refusal) in [
+            ("failed", "failed", "server_error"),
+            ("agent_stopping", "agent_stopping", "device_offline"),
+            ("agent_lost", "agent_lost", "device_offline"),
+        ] {
+            let hold = crate::terminal_route::CarryHold {
+                kind: crate::terminal_route::CarryHoldKind::Opened,
+                entered: Arc::new(tokio::sync::Notify::new()),
+                proceed: Arc::new(tokio::sync::Notify::new()),
+                fired: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            };
+            *stage.world.state().0.terminal_hook.lock().expect("hook") = Some(TerminalHook {
+                pause_after_open_commit: false,
+                carry_hold: Some(hold.clone()),
+                ..TerminalHook::default()
+            });
+            let mut page = stage.asks(&cookie).await;
+            let terminal = stage.pc.opens().await;
+            tokio::time::timeout(PATIENCE, hold.entered.notified()).await.expect("carry paused on Opened");
+            match kind {
+                "failed" => stage.pc.closes(&terminal, TerminalEnd::Failed, true).await,
+                "agent_stopping" => stage.pc.closes(&terminal, TerminalEnd::Stopping, true).await,
+                _ => {
+                    let replacement =
+                        TestWsClient::connect(stage.world.server.running.agent, CLIENT, SUBPROTOCOL_V1).await;
+                    drop(std::mem::replace(&mut stage.pc.ws, replacement));
+                }
+            }
+            stage.is_recorded(&terminal, db_reason).await;
+            hold.proceed.notify_one();
+            *stage.world.state().0.terminal_hook.lock().expect("hook") = None;
+
+            let (heard, code) = page.hears_to_the_end().await;
+            assert_eq!(
+                (heard, code),
+                (vec![json!({ "type": "refused", "reason": expected_refusal })], Some(1001)),
+                "F598 ({kind}): browser never received opened so must get refused({expected_refusal}) + 1001"
+            );
+            if kind == "agent_lost" {
+                stage.pc = Pc::connects(&stage.world, &stage.device, &stage.key).await;
+            }
+        }
+        // Control: once `Opened` IS delivered to the browser, `Failed` still sends `ended`.
+        let (mut page, terminal) = stage.opens(&cookie).await;
+        stage.pc.closes(&terminal, TerminalEnd::Failed, true).await;
+        let (heard, code) = page.hears_to_the_end().await;
+        assert_eq!(
+            (heard, code),
+            (
+                vec![json!({ "type": "ended", "reason": "failed", "exit_code": null, "output_dropped": false })],
+                Some(1001),
+            )
+        );
+        stage.over().await;
+    });
+}

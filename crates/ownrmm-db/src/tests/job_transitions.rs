@@ -3505,3 +3505,187 @@ fn mt_23_mt_99_9_pr_136_q_56_paged_reconnect_cancels_reminders_and_bounded_sent_
         database.destroy().await;
     });
 }
+
+/// `Q-29`, `D-15`, `TM-50`, `PR-144.5` (`F527`): every per-job audit record must list declared `secret_env`
+/// parameter names and never any secret value or digest, across all 6 transition builders.
+#[test]
+fn pr_144_5_tm_50_all_per_job_audit_records_include_secret_env_names_only() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        must(&mut admin, "DELETE FROM app.job_output; DELETE FROM app.jobs; DELETE FROM app.audit_events").await;
+        let db = database.connect(4).await;
+        let keys = keys_v1();
+        let device = id(&fixture_id(1, 6));
+        let scope = TenantScope::for_device(&db, &device).await.expect("lookup").expect("tenant 1");
+
+        let secret_val = "f527-clinic-secret-never-logged";
+        let secret_sha = hex_encode(&sha256(secret_val.as_bytes()));
+
+        // Enqueue 6 jobs declaring secret_env = ["API_SECRET"]:
+        // 1: job.state_corrected (final duplicate job.ack after server-side expire)
+        // 2: job.lost (AckReason::Unknown)
+        // 3: job.expired (AckReason::Expired)
+        // 4: job.refused (AckReason::Unsupported)
+        // 5: job.refused (JobAck::Unauthorized { passes: false })
+        // 6: job.lost (30-day sweep in reconcile_due_job)
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        for n in 1..=6u32 {
+            tx.enqueue_job(&secret_job(n, &device, T0 + u64::from(n), &keys, secret_val)).await.expect("enqueue");
+        }
+        tx.commit().await.expect("commit");
+
+        // Claim jobs 1..=4 (active slots = 4).
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        assert_eq!(tx.claim_queued_jobs(&device, 4, T0 + 100, &keys).await.expect("claim 1..4").claimed.len(), 4);
+        tx.commit().await.expect("commit");
+
+        // Job 1: expire server-side, then agent sends final Duplicate(Finished) -> job.state_corrected.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        assert_eq!(
+            tx.reconcile_due_job(&new_id(1), T0 + 1 + 3_600_000).await.expect("expire 1"),
+            JobSweepOutcome::Expired
+        );
+        tx.commit().await.expect("commit");
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        assert_eq!(
+            tx.record_job_ack(
+                &device,
+                &JobAck::Duplicate { job_id: new_id(1), state: AgentJobState::Finished },
+                T0 + 200
+            )
+            .await
+            .expect("dup final 1"),
+            JobAckOutcome::Finalized { state: JobState::Finished, replaced_server_state: Some(JobState::Expired) }
+        );
+        tx.commit().await.expect("commit");
+
+        // Job 2: AckReason::Unknown -> job.lost.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        assert_eq!(
+            tx.record_job_ack(&device, &JobAck::Refused { job_id: new_id(2), reason: AckReason::Unknown }, T0 + 201)
+                .await
+                .expect("unknown 2"),
+            JobAckOutcome::Lost
+        );
+        tx.commit().await.expect("commit");
+
+        // Job 3: AckReason::Expired -> job.expired.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        assert_eq!(
+            tx.record_job_ack(&device, &JobAck::Refused { job_id: new_id(3), reason: AckReason::Expired }, T0 + 202)
+                .await
+                .expect("expired 3"),
+            JobAckOutcome::Expired
+        );
+        tx.commit().await.expect("commit");
+
+        // Job 4: AckReason::Unsupported -> job.refused.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        assert_eq!(
+            tx.record_job_ack(
+                &device,
+                &JobAck::Refused { job_id: new_id(4), reason: AckReason::Unsupported },
+                T0 + 203
+            )
+            .await
+            .expect("unsupported 4"),
+            JobAckOutcome::Refused { reason: AckReason::Unsupported }
+        );
+        tx.commit().await.expect("commit");
+
+        // Claim jobs 5 and 6 now that slots are free.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        assert_eq!(tx.claim_queued_jobs(&device, 4, T0 + 210, &keys).await.expect("claim 5..6").claimed.len(), 2);
+        tx.commit().await.expect("commit");
+
+        // Job 5: JobAck::Unauthorized { passes: false } -> job.refused.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        assert_eq!(
+            tx.record_job_ack(
+                &device,
+                &JobAck::Unauthorized {
+                    job_id: new_id(5),
+                    passes: false,
+                    check: ownrmm_proto::job::CheckRefusal {
+                        reason: "unsigned_in_signed_mode".to_owned(),
+                        detail: None,
+                    },
+                },
+                T0 + 211
+            )
+            .await
+            .expect("unauth 5"),
+            JobAckOutcome::Unauthorized
+        );
+        tx.commit().await.expect("commit");
+
+        // Job 6: grant, then 30-day sweep -> job.lost.
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        assert!(matches!(
+            tx.request_job_start(&device, &StartRequest { job_id: new_id(6), nonce: nonce_from(6) }, T0 + 220)
+                .await
+                .expect("grant 6"),
+            StartGrantOutcome::Granted(_)
+        ));
+        tx.commit().await.expect("commit");
+        let mut tx = scope.begin(&db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("t"), Some(false));
+        let thirty_days_ms = 30_u64 * 24 * 60 * 60 * 1_000;
+        assert_eq!(
+            tx.reconcile_due_job(&new_id(6), T0 + 6 + 3_600_000 + thirty_days_ms).await.expect("sweep lost 6"),
+            JobSweepOutcome::LostAfterThirtyDays
+        );
+        tx.commit().await.expect("commit");
+
+        // Verify all 6 per-job audit records carry `detail["secret_env"] == ["API_SECRET"]`.
+        let expected = [
+            (new_id(1), "job.state_corrected"),
+            (new_id(2), "job.lost"),
+            (new_id(3), "job.expired"),
+            (new_id(4), "job.refused"),
+            (new_id(5), "job.refused"),
+            (new_id(6), "job.lost"),
+        ];
+        for (job_id, action) in expected {
+            let detail_text = text(
+                &mut admin,
+                &format!(
+                    "SELECT detail::text FROM app.audit_events WHERE target_id = '{job_id}' AND action = '{action}' ORDER BY seq DESC LIMIT 1"
+                ),
+            )
+            .await;
+            let parsed = ownrmm_proto::json::parse(detail_text.as_bytes(), 65_536).expect("valid audit json");
+            let ownrmm_proto::json::Value::Object(map) = parsed else {
+                panic!("expected audit object for {action}: {detail_text}");
+            };
+            assert_eq!(
+                map.get("secret_env"),
+                Some(&ownrmm_proto::json::Value::Array(vec![ownrmm_proto::json::Value::Str("API_SECRET".to_owned())])),
+                "missing or wrong secret_env on {action} for {job_id}: {detail_text}"
+            );
+        }
+
+        // Zero secret values or digests anywhere in audit_events.
+        let leaked = count(
+            &mut admin,
+            &format!(
+                "SELECT count(*) FROM app.audit_events WHERE detail::text LIKE '%{secret_val}%' OR detail::text LIKE '%{secret_sha}%'"
+            ),
+        )
+        .await;
+        assert_eq!(leaked, 0, "secret value or digest leaked into audit_events");
+
+        db.close().await;
+        database.destroy().await;
+    });
+}

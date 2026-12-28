@@ -5,6 +5,7 @@ use ownrmm_proto::api::SessionInfo;
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::encoding::sha256;
 
+use super::authority::until;
 use super::world::{Account, World, actions, cookie_of, detail_of};
 use super::*;
 use crate::ratelimit::Rule;
@@ -639,6 +640,85 @@ fn mt_71_a_password_is_changed_only_with_a_fresh_proof_and_ends_every_other_sess
         assert_eq!(detail_of(changed[0], "other_sessions_ended"), Some("1"));
         assert!(!format!("{audit:?}").contains("longer password"));
         assert!(!world.server.log.lines().join("\n").contains("longer password"));
+        owned.stop().await;
+    });
+}
+
+/// `OA-22`, `MT-37`, `MT-95` (`F504`): password sign-in and TOTP step-up responses must return the
+/// operator's fresh fields read under `lock_operator` / `lock_actor`, not stale pre-lock fields.
+#[test]
+fn oa_22_mt_37_mt_95_sign_in_and_step_up_return_locked_operator_fields() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        let admin = world.operator("admin", true).await;
+        let admin_cookie = world.session(&admin).await;
+        let ada = world.operator("ada", false).await;
+
+        // 1. Password sign-in: hold Ada's turn so sign-in reads pre-edit display_name, hashes, and waits on
+        //    her turn while admin updates her display_name to "Ada Renamed".
+        let hold = world.state().0.turns.take(&ada.id).await.expect("hold ada turn");
+        let sign_in_body = World::sign_in_body(&ada, &ada.password, &world.next_code(&ada));
+        let op_addr = world.server.running.operator;
+        let sign_in_task = tokio::spawn(async move {
+            let built = World::build("POST", "/api/v1/session", None, Some(&sign_in_body));
+            super::client::send(op_addr, &built.mark(OPERATOR_MARK).from(CLIENT)).await
+        });
+        until("sign-in queued on ada's turn", || world.state().0.turns.waiting_for(&ada.id) == 1).await;
+
+        let rename1 = serde_json::json!({
+            "email": ada.email,
+            "display_name": "Ada Renamed",
+            "is_super_admin": false,
+            "disabled": false,
+        })
+        .to_string();
+        let edit1 =
+            world.call("PUT", &format!("/api/v1/operators/{}", ada.id), Some(&admin_cookie), Some(&rename1)).await;
+        assert_eq!(edit1.status, 200, "{}", edit1.text());
+
+        drop(hold);
+        let sign_in_reply = sign_in_task.await.expect("sign-in join");
+        assert_eq!(sign_in_reply.status, 200, "{}", sign_in_reply.text());
+        let ada_cookie = cookie_of(&sign_in_reply);
+        let sign_in_info = info(&sign_in_reply);
+        let get1_info = info(&world.call("GET", "/api/v1/session", Some(&ada_cookie), None).await);
+        assert_eq!(sign_in_info.operator.display_name, "Ada Renamed", "POST /session returned stale pre-lock operator");
+        assert_eq!(sign_in_info.operator.display_name, get1_info.operator.display_name);
+
+        // 2. TOTP step-up: hold Ada's turn so step-up clears the gate with "Ada Renamed" and waits on her turn
+        //    while admin updates her display_name to "Ada Stepped".
+        let hold2 = world.state().0.turns.take(&ada.id).await.expect("hold ada turn 2");
+        let step_up_body = serde_json::json!({ "totp": world.next_code(&ada) }).to_string();
+        let step_up_cookie = ada_cookie.clone();
+        let step_up_task = tokio::spawn(async move {
+            let built = World::build("POST", "/api/v1/session/step-up", Some(&step_up_cookie), Some(&step_up_body));
+            super::client::send(op_addr, &built.mark(OPERATOR_MARK).from(CLIENT)).await
+        });
+        until("step-up queued on ada's turn", || world.state().0.turns.waiting_for(&ada.id) == 1).await;
+
+        let rename2 = serde_json::json!({
+            "email": ada.email,
+            "display_name": "Ada Stepped",
+            "is_super_admin": false,
+            "disabled": false,
+        })
+        .to_string();
+        let edit2 =
+            world.call("PUT", &format!("/api/v1/operators/{}", ada.id), Some(&admin_cookie), Some(&rename2)).await;
+        assert_eq!(edit2.status, 200, "{}", edit2.text());
+
+        drop(hold2);
+        let step_up_reply = step_up_task.await.expect("step-up join");
+        assert_eq!(step_up_reply.status, 200, "{}", step_up_reply.text());
+        let step_up_info = info(&step_up_reply);
+        let get2_info = info(&world.call("GET", "/api/v1/session", Some(&ada_cookie), None).await);
+        assert_eq!(
+            step_up_info.operator.display_name, "Ada Stepped",
+            "POST /session/step-up returned stale pre-lock operator"
+        );
+        assert_eq!(step_up_info.operator.display_name, get2_info.operator.display_name);
+
         owned.stop().await;
     });
 }

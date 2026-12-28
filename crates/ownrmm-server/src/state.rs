@@ -1005,6 +1005,15 @@ pub(crate) struct Shared {
     /// Test-only deterministic synchronization hook for proving `P1.4e` cancel-vs-grant and restart races.
     #[cfg(test)]
     pub(crate) job_hook: std::sync::Mutex<Option<crate::channel::JobHook>>,
+    /// Test-only one-shot commit fault for proving `F538` uncertain `claim_jobs_for` commits.
+    #[cfg(test)]
+    pub(crate) dispatch_commit_fault: std::sync::Mutex<Option<crate::channel::CommitFault>>,
+    /// Test-only one-shot commit fault for proving `F546` uncertain `append_job_output` commits.
+    #[cfg(test)]
+    pub(crate) output_commit_fault: std::sync::Mutex<Option<crate::channel::CommitFault>>,
+    /// Test-only one-shot failure toggle for proving `F539` `rapid_replace` fallback to `live_pong`.
+    #[cfg(test)]
+    pub(crate) fail_next_rapid_replace: std::sync::atomic::AtomicBool,
     /// Test-only deterministic synchronization hook for proving `MT-112` upgrade-window withdrawal races.
     #[cfg(test)]
     pub(crate) stream_hook: std::sync::Mutex<Option<crate::stream::StreamHook>>,
@@ -1299,6 +1308,12 @@ impl AppState {
             handshake_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             job_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            dispatch_commit_fault: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            output_commit_fault: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fail_next_rapid_replace: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             stream_hook: std::sync::Mutex::new(None),
             #[cfg(test)]

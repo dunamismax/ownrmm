@@ -340,20 +340,33 @@ impl Waiting {
     async fn wait(mut self) -> Result<Turn, Refusal> {
         let turns = self.turns.clone();
         let mut stopping = turns.stopping.subscribe();
+        let deadline = tokio::time::Instant::now() + turns.wait;
         let Some(asking) = self.asking.as_mut() else { return Err(Refusal::Internal) };
         let got = tokio::select! {
             biased;
-            permit = asking => Some(permit),
-            () = tokio::time::sleep(turns.wait) => {
+            _ = stopping.wait_for(|stopping| *stopping) => None,
+            () = tokio::time::sleep_until(deadline) => {
                 turns.note(Met::Wait, turns.table().waiting);
                 None
             }
-            _ = stopping.wait_for(|stopping| *stopping) => None,
+            permit = asking => Some(permit),
         };
         match got {
             // The turn is made before this stops counting as waiting, so the operator's queue is never
             // seen idle in between.
-            Some(Ok(permit)) => Ok(Turn::new(&turns, &self.operator, permit)),
+            Some(Ok(permit)) => {
+                let turn = Turn::new(&turns, &self.operator, permit);
+                if *stopping.borrow() {
+                    drop(turn);
+                    return Err(Refusal::Unavailable);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    turns.note(Met::Wait, turns.table().waiting);
+                    drop(turn);
+                    return Err(Refusal::Unavailable);
+                }
+                Ok(turn)
+            }
             Some(Err(_)) => Err(Refusal::Internal),
             None => Err(Refusal::Unavailable),
         }
@@ -801,6 +814,58 @@ mod tests {
             drop(turns.take(&bea).await.expect("a free turn"));
             drop(adas);
             assert_eq!((turns.held(), turns.waiting(), turns.remembered()), (0, 0, 0));
+        });
+    }
+
+    /// `MT-95`, `P1.2q`, `Q-82`, `Q-83` (`F520`): when shutdown or wait timeout becomes ready simultaneously
+    /// with a released semaphore permit before the waiter polls again, `Waiting::wait` must refuse with
+    /// `Refusal::Unavailable` (503) rather than granting a new turn.
+    #[test]
+    fn mt_95_shutdown_and_timeout_take_priority_over_simultaneously_ready_permit() {
+        ownrmm_db::testing::run(async {
+            // 1. Shutdown vs simultaneously ready permit.
+            let (t1, _log1) = turns(PATIENCE, 8, 8);
+            let ada = new_id().expect("an identifier");
+            let held = t1.take(&ada).await.expect("free turn");
+            let mut waiter = std::pin::pin!(t1.take(&ada));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(waiter.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(t1.waiting_for(&ada), 1);
+
+            // Signal stop AND release the permit before polling the waiter again.
+            t1.stop();
+            drop(held);
+            let answer = waiter.await;
+            assert_eq!(
+                answer.err(),
+                Some(Refusal::Unavailable),
+                "F520: stop() must beat a simultaneously ready permit"
+            );
+            assert_eq!((t1.held(), t1.waiting(), t1.remembered()), (0, 0, 0));
+
+            // 2. Timeout vs simultaneously ready permit.
+            let (t2, log2) = turns(Duration::from_millis(40), 8, 8);
+            let bea = new_id().expect("an identifier");
+            let held2 = t2.take(&bea).await.expect("free turn");
+            let mut waiter2 = std::pin::pin!(t2.take(&bea));
+            assert!(matches!(waiter2.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(t2.waiting_for(&bea), 1);
+
+            // Let deadline pass without polling waiter2, then drop held2 right before polling waiter2.
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            drop(held2);
+            let answer2 = waiter2.await;
+            assert_eq!(
+                answer2.err(),
+                Some(Refusal::Unavailable),
+                "F520: expired deadline must beat a simultaneously ready permit"
+            );
+            assert_eq!((t2.held(), t2.waiting(), t2.remembered()), (0, 0, 0));
+            let saw_wait_log = log2
+                .lines()
+                .iter()
+                .any(|line| line.contains("\"event\":\"turn_refused\"") && line.contains("\"bound\":\"wait\""));
+            assert!(saw_wait_log, "F520: timeout refusal must log Met::Wait");
         });
     }
 }

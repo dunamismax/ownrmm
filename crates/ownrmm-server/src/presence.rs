@@ -59,6 +59,9 @@ struct DevicePresence {
     flushed: Option<FlushedSnapshot>,
 }
 
+#[cfg(test)]
+type AfterBatchHook = Box<dyn FnMut(u64, usize) + Send>;
+
 /// Process-wide in-memory presence table flushed to PostgreSQL in bounded batches.
 pub struct PresenceTracker {
     /// `0` until the server took one, on the connection that holds its fence.
@@ -67,6 +70,8 @@ pub struct PresenceTracker {
     batch_max: usize,
     entries: Mutex<HashMap<Id, DevicePresence>>,
     flush_gate: AsyncMutex<()>,
+    #[cfg(test)]
+    after_batch_hook: Mutex<Option<AfterBatchHook>>,
 }
 
 impl fmt::Debug for PresenceTracker {
@@ -93,6 +98,8 @@ impl PresenceTracker {
             batch_max: batch_max.clamp(1, MAX_PRESENCE_BATCH),
             entries: Mutex::new(HashMap::new()),
             flush_gate: AsyncMutex::new(()),
+            #[cfg(test)]
+            after_batch_hook: Mutex::new(None),
         })
     }
 
@@ -228,11 +235,11 @@ impl PresenceTracker {
 
     /// Records that `chunk` was durably committed at `now_mono_ms` and prunes devices that are still
     /// disconnected with no newer activity since `chunk` was collected. What was written under an epoch that is not the
-    /// server's any more counts for nothing.
-    fn mark_flushed(&self, chunk: &[Presence], epoch: u64, now_mono_ms: u64) {
+    /// server's any more counts for nothing. Returns `false` if the epoch has already been lost or changed.
+    fn mark_flushed(&self, chunk: &[Presence], epoch: u64, now_mono_ms: u64) -> bool {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         if self.epoch() != Some(epoch) {
-            return;
+            return false;
         }
         for item in chunk {
             let should_remove = if let Some(entry) = entries.get_mut(&item.device) {
@@ -249,6 +256,7 @@ impl PresenceTracker {
                 let _ = entries.remove(&item.device);
             }
         }
+        true
     }
 
     /// Flushes every due entry in batches of at most `batch_max` (`<= 5,000`, `MT-40`, `MT-104`), under the server's epoch, and
@@ -274,11 +282,21 @@ impl PresenceTracker {
 
         let mut report = FlushReport { epoch, batches: 0, attempted: 0, updated: 0 };
         for chunk in due.chunks(self.batch_max) {
+            if self.epoch() != Some(epoch) {
+                break;
+            }
             let updated = cross_tenant::presence_flush(db, epoch, chunk).await?;
-            self.mark_flushed(chunk, epoch, now_mono_ms);
+            #[cfg(test)]
+            if let Some(hook) = self.after_batch_hook.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+                hook(epoch, chunk.len());
+            }
+            let kept = self.mark_flushed(chunk, epoch, now_mono_ms);
             report.batches += 1;
             report.attempted += chunk.len();
             report.updated += updated;
+            if !kept || self.epoch() != Some(epoch) {
+                break;
+            }
         }
         Ok(report)
     }
@@ -480,5 +498,56 @@ mod tests {
         assert_eq!(tracker.collect_due(60_000), vec![]);
         tracker.note_disconnected(&device, &id(11), 1_400);
         assert_eq!(tracker.collect_due(60_000), vec![written(false)]);
+    }
+
+    /// `MT-241` items 1-2 (`F476`): losing the active fence during batch 1 of a multi-batch flush must stop
+    /// batch 2+ immediately rather than issuing more writes with the revoked epoch, while keeping all items
+    /// dirty for the next epoch.
+    #[test]
+    fn mt_241_fence_loss_stops_subsequent_presence_batches_and_keeps_entries_dirty() {
+        ownrmm_db::testing::run(async {
+            let Some(database) = ownrmm_db::testing::TestDatabase::create().await else { return };
+            let db = database.connect(4).await;
+            let epoch1 = cross_tenant::take_presence_epoch(&db).await.expect("epoch 1");
+
+            let tracker = PresenceTracker::new(Duration::from_secs(60), 2);
+            tracker.begin_epoch(epoch1);
+            let tenant = id(1);
+            for dev in 10u8..14 {
+                tracker.note_connected(tenant.clone(), id(dev), id(dev + 100), 1, 1_000 + u64::from(dev));
+            }
+            assert_eq!(tracker.collect_due(0).len(), 4);
+
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            {
+                let calls = Arc::clone(&calls);
+                let tracker_ref = Arc::clone(&tracker);
+                *tracker.after_batch_hook.lock().expect("hook") = Some(Box::new(move |epoch, len| {
+                    calls.lock().expect("calls").push((epoch, len));
+                    // Fence loss while batch 1 was in flight.
+                    tracker_ref.end_epoch();
+                }));
+            }
+
+            let report = tracker.flush_once(&db, 0).await.expect("flush_once");
+            *tracker.after_batch_hook.lock().expect("hook") = None;
+
+            let recorded = calls.lock().expect("calls").clone();
+            assert_eq!(report.batches, 1, "F476: must stop after batch 1 once fence is lost: {recorded:?}");
+            assert_eq!(report.attempted, 2);
+            assert_eq!(recorded, vec![(epoch1, 2)]);
+            assert!(tracker.has_pending(), "entries must stay dirty after fence loss");
+            assert_eq!(tracker.collect_due(10).len(), 4);
+
+            // Re-acquiring a newer epoch flushes all 4 entries in 2 batches under epoch 2.
+            let epoch2 = cross_tenant::take_presence_epoch(&db).await.expect("epoch 2");
+            tracker.begin_epoch(epoch2);
+            let report2 = tracker.flush_once(&db, 10).await.expect("flush_once epoch 2");
+            assert_eq!((report2.epoch, report2.batches, report2.attempted), (epoch2, 2, 4));
+            assert!(!tracker.has_pending());
+
+            db.close().await;
+            database.destroy().await;
+        });
     }
 }

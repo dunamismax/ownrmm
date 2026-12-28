@@ -32,20 +32,22 @@ use crate::terminals::{Moment, NotOpened, Opening, Terminal, TerminalLink};
 ///
 /// Priority order: [`Self::Revoked`] > [`Self::Displaced`] > [`Self::QueueOverflow`]. A higher-priority
 /// signal always overwrites a lower-priority one and wakes the connection immediately.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum ControlSignal {
     /// Device was revoked or its tenant was archived: close immediately with `4403` (`PR-110`, `MT-97`).
     Revoked,
     /// Displaced by a newer authenticated connection: stop protocol frames, ping for up to 5 seconds,
-    /// record `duplicate_identity` (`live_pong`) if answered and not already reported, then close `4409`
-    /// (`PR-51`, `PR-160`).
+    /// record `duplicate_identity` (`live_pong`) if answered and `rapid_replace` did not durably commit,
+    /// then close `4409` (`PR-51`, `PR-160`).
     Displaced {
         /// The replacing connection's `session_id`.
         new_session_id: Id,
         /// Replacement count in the 10-minute window when this displacement happened.
         replacements_in_window: u32,
-        /// `true` when `rapid_replace` already fired for this exact replacement pair (`PR-160` dedup).
-        rapid_replace_reported: bool,
+        /// Outcome of `C2`'s `rapid_replace` persistence when `rapid_replace` triggered (`Some`), or `None`
+        /// when `rapid_replace` did not trigger. Resolves to `Some(true)` iff `C2` durably committed, or
+        /// `Some(false)` if `C2` failed or exited early (`PR-51`, `PR-160`).
+        rapid_replace_outcome: Option<watch::Receiver<Option<bool>>>,
     },
     /// The per-connection outbound queue was full when a server frame was offered: send `bye`
     /// (`rate_limited`) and close `4429` (`PR-115`).
@@ -152,7 +154,7 @@ pub struct LiveConnectionInfo {
 }
 
 /// Outcome of registering a newly authenticated connection in [`ChannelRegistry`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RegisteredChannel {
     /// Strictly monotonic registration generation assigned under the registry lock, so out-of-order
     /// handshake completions can never overwrite a newer connection's presence (`MT-40`).
@@ -167,8 +169,39 @@ pub struct RegisteredChannel {
     pub displaced: Option<DisplacedInfo>,
 }
 
+/// Reports whether the replacing connection's `rapid_replace` alert durably committed (`PR-51`, `PR-160`).
+///
+/// Dropping without calling [`Self::finish`] signals `Some(false)` so the displaced connection's `live_pong`
+/// fallback still persists the alert if `C2` exits early.
+pub struct RapidReplaceReporter {
+    tx: Option<watch::Sender<Option<bool>>>,
+}
+
+impl fmt::Debug for RapidReplaceReporter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RapidReplaceReporter").field("pending", &self.tx.is_some()).finish()
+    }
+}
+
+impl RapidReplaceReporter {
+    /// Records the durable commit outcome of `C2`'s `rapid_replace` persistence attempt.
+    pub(crate) fn finish(mut self, persisted: bool) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(persisted));
+        }
+    }
+}
+
+impl Drop for RapidReplaceReporter {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(false));
+        }
+    }
+}
+
 /// Details returned when a newly authenticated connection displaced an existing live connection.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct DisplacedInfo {
     /// The displaced connection's `session_id`.
     pub previous_session_id: Id,
@@ -176,6 +209,8 @@ pub struct DisplacedInfo {
     pub replacements_in_window: u32,
     /// `true` when this replacement reached or exceeded the `rapid_replace` threshold (`PR-51`, `PR-160`).
     pub rapid_replace_triggered: bool,
+    /// Reporter wired to the displaced connection's `ControlSignal::Displaced` when `rapid_replace_triggered`.
+    pub rapid_replace_outcome: Option<RapidReplaceReporter>,
 }
 
 /// One outbound server frame queued for transmission over a live channel.
@@ -564,12 +599,23 @@ impl ChannelRegistry {
                 tenant_id: old.tenant_id,
                 signal: old.signal,
             });
+            let (rapid_replace_tx, rapid_replace_rx) = if rapid_replace_triggered {
+                let (tx, rx) = watch::channel(None);
+                (Some(RapidReplaceReporter { tx: Some(tx) }), Some(rx))
+            } else {
+                (None, None)
+            };
             old_signal.trigger(ControlSignal::Displaced {
                 new_session_id: session_id,
                 replacements_in_window,
-                rapid_replace_reported: rapid_replace_triggered,
+                rapid_replace_outcome: rapid_replace_rx,
             });
-            DisplacedInfo { previous_session_id: old_session_id, replacements_in_window, rapid_replace_triggered }
+            DisplacedInfo {
+                previous_session_id: old_session_id,
+                replacements_in_window,
+                rapid_replace_triggered,
+                rapid_replace_outcome: rapid_replace_tx,
+            }
         });
 
         drop(inner);
@@ -1175,7 +1221,7 @@ mod tests {
         assert_eq!((disp.replacements_in_window, disp.rapid_replace_triggered), (1, false));
         assert_eq!((reg.active_count(), reg.superseded_count()), (1, 1));
         assert!(matches!(sig1.current(), Some(ControlSignal::Displaced { .. })));
-        assert_eq!(sig2.current(), None);
+        assert!(sig2.current().is_none());
 
         // Late close of C1 removes only superseded C1 and keeps C2 active.
         reg.unregister(&tenant, &device, &s1);
@@ -1280,7 +1326,7 @@ mod tests {
             reg.send_frame(&device, ServerFrame::JobCancel(JobRef { job_id: id(3) })),
             Err(ChannelSendError::QueueFull)
         );
-        assert_eq!(sig.current(), Some(ControlSignal::QueueOverflow));
+        assert!(matches!(sig.current(), Some(ControlSignal::QueueOverflow)));
     }
 
     #[test]
@@ -1412,5 +1458,39 @@ mod tests {
             panic!("reservation must succeed once min_interval_ms elapses");
         };
         g3.commit(61_060);
+    }
+
+    /// `PR-51`, `PR-160` (`F539`): `RapidReplaceReporter` signals `Some(false)` on early drop and `Some(true)`
+    /// only when `finish(true)` commits, while non-rapid displacements carry `None`.
+    #[test]
+    fn pr_51_pr_160_rapid_replace_reporter_signals_false_on_early_drop_and_true_on_finish() {
+        let reg = ChannelRegistry::new(64, 600_000, 3, 16);
+        let (tenant, device) = (id(7), id(8));
+
+        let (_, sig0, _, _) = reg.register(scope(&tenant, &device), device.clone(), id(10), 1, 1000, 0);
+        let (_, sig1, _, r1) = reg.register(scope(&tenant, &device), device.clone(), id(11), 1, 1000, 10);
+        assert!(r1.displaced.as_ref().expect("d1").rapid_replace_outcome.is_none());
+        assert!(matches!(sig0.current(), Some(ControlSignal::Displaced { rapid_replace_outcome: None, .. })));
+
+        let (_, sig2, _, r2) = reg.register(scope(&tenant, &device), device.clone(), id(12), 1, 1000, 20);
+        assert!(r2.displaced.as_ref().expect("d2").rapid_replace_outcome.is_none());
+        assert!(matches!(sig1.current(), Some(ControlSignal::Displaced { rapid_replace_outcome: None, .. })));
+
+        // 3rd replacement: dropping `r3` without calling `finish` resolves receiver to `Some(false)`.
+        let (_, sig3, _, r3) = reg.register(scope(&tenant, &device), device.clone(), id(13), 1, 1000, 30);
+        let Some(ControlSignal::Displaced { rapid_replace_outcome: Some(rx3), .. }) = sig2.current() else {
+            panic!("expected rapid_replace_outcome receiver on 3rd replacement");
+        };
+        assert_eq!(*rx3.borrow(), None);
+        drop(r3);
+        assert_eq!(*rx3.borrow(), Some(false));
+
+        // 4th replacement: calling `finish(true)` resolves receiver to `Some(true)`.
+        let (_, _, _, r4) = reg.register(scope(&tenant, &device), device.clone(), id(14), 1, 1000, 40);
+        let Some(ControlSignal::Displaced { rapid_replace_outcome: Some(rx4), .. }) = sig3.current() else {
+            panic!("expected rapid_replace_outcome receiver on 4th replacement");
+        };
+        r4.displaced.expect("d4").rapid_replace_outcome.expect("reporter").finish(true);
+        assert_eq!(*rx4.borrow(), Some(true));
     }
 }

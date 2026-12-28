@@ -2499,6 +2499,7 @@ impl TenantTx {
                                 ("agent_state".to_owned(), Value::Str(new_state.as_str().to_owned())),
                                 ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
                                 ("previous_state".to_owned(), Value::Str(prev.as_str().to_owned())),
+                                ("secret_env".to_owned(), secret_env_value(&row.secret_env)),
                                 ("source".to_owned(), Value::Str("job.ack".to_owned())),
                             ]),
                         });
@@ -2540,6 +2541,7 @@ impl TenantTx {
                                 ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
                                 ("previous_state".to_owned(), Value::Str(row.state.as_str().to_owned())),
                                 ("reason".to_owned(), Value::Str("unknown".to_owned())),
+                                ("secret_env".to_owned(), secret_env_value(&row.secret_env)),
                             ]),
                         });
                         Ok(JobAckOutcome::Lost)
@@ -2596,6 +2598,7 @@ impl TenantTx {
                                 ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
                                 ("previous_state".to_owned(), Value::Str("sent".to_owned())),
                                 ("reason".to_owned(), Value::Str("agent_refused_expired".to_owned())),
+                                ("secret_env".to_owned(), secret_env_value(&row.secret_env)),
                             ]),
                         });
                         Ok(JobAckOutcome::Expired)
@@ -2637,6 +2640,7 @@ impl TenantTx {
                             detail: BTreeMap::from([
                                 ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
                                 ("reason".to_owned(), Value::Str(reason_str.to_owned())),
+                                ("secret_env".to_owned(), secret_env_value(&row.secret_env)),
                             ]),
                         });
                         Ok(JobAckOutcome::Refused { reason: *reason })
@@ -2677,6 +2681,7 @@ impl TenantTx {
                 let mut detail = BTreeMap::from([
                     ("device_id".to_owned(), Value::Str(device.as_str().to_owned())),
                     ("reason".to_owned(), Value::Str("unauthorized".to_owned())),
+                    ("secret_env".to_owned(), secret_env_value(&row.secret_env)),
                 ]);
                 note_check(&mut detail, check);
                 self.audit(AuditRecord {
@@ -3448,6 +3453,7 @@ impl TenantTx {
                     ("device_id".to_owned(), Value::Str(device_id.as_str().to_owned())),
                     ("previous_state".to_owned(), Value::Str(row.state.as_str().to_owned())),
                     ("reason".to_owned(), Value::Str("thirty_days_past_expiry".to_owned())),
+                    ("secret_env".to_owned(), secret_env_value(&row.secret_env)),
                 ]),
             });
 
@@ -3952,4 +3958,10 @@ impl TenantTx {
             })
             .collect()
     }
+}
+
+/// Encodes declared `secret_env` parameter names only (never values or digests) for per-job audit records
+/// (`Q-29`, `D-15`, `TM-50`, `PR-144` item 5).
+fn secret_env_value(names: &[String]) -> Value {
+    Value::Array(names.iter().cloned().map(Value::Str).collect())
 }

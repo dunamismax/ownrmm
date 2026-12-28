@@ -188,16 +188,17 @@ async fn try_sign_in(state: &Shared, client: ClientKey, request_body: Body) -> R
         Some(operator) => {
             let locked = tx.lock_operator(&operator.id).await.map_err(failed)?;
             let stored = tx.password_hash(&operator.id).await.map_err(failed)?;
-            let reason = if locked.as_ref().is_none_or(|locked| locked.disabled) {
-                "disabled"
-            } else if !password_matches || stored != hash {
-                "password"
-            } else {
-                // The code is judged against the clock read after the TOTP row is locked, and the session
-                // and its proof are dated then, whatever the transaction waits for afterwards.
-                match accepted_step(state, &mut tx, &operator.id, &request.totp).await? {
-                    Some((step, now_ms)) => return open_session(state, tx, &operator, step, now_ms).await,
-                    None => "totp",
+            let reason = match locked {
+                None => "disabled",
+                Some(locked) if locked.disabled => "disabled",
+                Some(_) if !password_matches || stored != hash => "password",
+                Some(locked) => {
+                    // The code is judged against the clock read after the TOTP row is locked, and the session
+                    // and its proof are dated then, whatever the transaction waits for afterwards.
+                    match accepted_step(state, &mut tx, &locked.id, &request.totp).await? {
+                        Some((step, now_ms)) => return open_session(state, tx, &locked, step, now_ms).await,
+                        None => "totp",
+                    }
                 }
             };
             (reason, Some(operator.id))
@@ -625,11 +626,12 @@ async fn try_step_up(state: &Shared, signed: &Signed, request_body: Body) -> Res
         return Err(Refusal::Internal);
     }
     change.tx.audit(record(now_ms, actor, "operator.step_up", Some(&operator.id), &detail));
+    let locked_operator = change.session().operator.clone();
     let expires_ms = change.session().expires_ms;
     change.commit(state).await?;
 
     let until = now_ms.saturating_add(ms(state.bounds.step_up_window));
-    let info = session_info(state, operator, expires_ms, Some(until)).await?;
+    let info = session_info(state, &locked_operator, expires_ms, Some(until)).await?;
     Ok(respond::body(StatusCode::OK, &info))
 }
 
