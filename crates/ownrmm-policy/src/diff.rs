@@ -8,10 +8,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::intent::Clocks;
 use ownrmm_proto::policy::{
-    AsrRuleMode, CloudBlockLevel, CompiledDefenderSettings, EnforcementMode, ExclusionKind, MergedScalar, MergedSet,
-    PolicyLevel, PolicyValue, ProtectionMode, ProvenanceSource, SampleSubmission, ServerPrimaryAntivirus, Toggle,
-    asr_rule_by_guid,
+    AsrRuleMode, CloudBlockLevel, CompiledDefenderSettings, DEFENDER_FAMILY, EnforcementMode, ExclusionKind,
+    MergedScalar, MergedSet, PolicyLevel, PolicyValue, ProtectionMode, ProvenanceSource, SampleSubmission,
+    ServerPrimaryAntivirus, Toggle, asr_rule_by_guid,
 };
 pub use ownrmm_proto::policy_report::{ComplianceState, DefenderRunningMode, PolicyOwner};
 
@@ -19,6 +20,7 @@ use crate::applicability::{
     ASR_RULE_WMI_PERSISTENCE, Applicability, DeviceProfile, NotApplicableReason, WINDOWS_10_1903_BUILD, WindowsRole,
     evaluate_asr_rule_os_applicability, evaluate_defender_applicability,
 };
+use crate::floor::{Floor, SettingName};
 
 /// Minimum Defender platform version required for ASR `warn` mode (`DF-23`).
 pub const ASR_WARN_MIN_PLATFORM: (u32, u32, u32, u32) = (4, 18, 2008, 9);
@@ -780,6 +782,31 @@ pub fn diff_defender(
     actual: &DefenderActualState,
     profile: &DeviceProfile,
 ) -> DefenderDiff {
+    diff_defender_inner(desired, actual, profile, None)
+}
+
+/// Computes the pure desired-against-actual diff in signed-script mode (`PF-6`).
+///
+/// Every graded Defender setting behaves as a floor (leaving stronger local machine values alone regardless of
+/// `source.level`), **except** settings for which `floor.is_named` is `true` at `clocks` — those are written exact.
+#[must_use]
+pub fn diff_defender_in_mode(
+    desired: &CompiledDefenderSettings,
+    actual: &DefenderActualState,
+    profile: &DeviceProfile,
+    floor: &Floor,
+    clocks: &Clocks,
+) -> DefenderDiff {
+    let is_named = |setting_name: &str| floor.is_named(&SettingName::new(DEFENDER_FAMILY, setting_name), clocks);
+    diff_defender_inner(desired, actual, profile, Some(&is_named))
+}
+
+fn diff_defender_inner(
+    desired: &CompiledDefenderSettings,
+    actual: &DefenderActualState,
+    profile: &DeviceProfile,
+    exact_if_named: Option<&dyn Fn(&str) -> bool>,
+) -> DefenderDiff {
     let app = evaluate_defender_applicability(desired, profile);
     let gate = determine_machine_gate(desired, actual, profile);
     let remove_unlisted = matches!(desired.remove_unlisted_exclusions.value, PolicyValue::Known(Toggle::On));
@@ -793,6 +820,7 @@ pub fn diff_defender(
         actual,
         |a, b| a.cmp(b),
         Vec::new(),
+        exact_if_named,
     );
     let behavior_monitoring = diff_graded_scalar(
         "behavior_monitoring",
@@ -803,6 +831,7 @@ pub fn diff_defender(
         actual,
         |a, b| a.cmp(b),
         Vec::new(),
+        exact_if_named,
     );
     let ioav_protection = diff_graded_scalar(
         "ioav_protection",
@@ -813,6 +842,7 @@ pub fn diff_defender(
         actual,
         |a, b| a.cmp(b),
         Vec::new(),
+        exact_if_named,
     );
     let script_scanning = diff_graded_scalar(
         "script_scanning",
@@ -823,6 +853,7 @@ pub fn diff_defender(
         actual,
         |a, b| a.cmp(b),
         Vec::new(),
+        exact_if_named,
     );
     let network_protection = diff_network_protection(
         &desired.network_protection,
@@ -832,6 +863,7 @@ pub fn diff_defender(
         gate,
         actual,
         profile,
+        exact_if_named,
     );
     let pua_protection = diff_graded_scalar(
         "pua_protection",
@@ -842,6 +874,7 @@ pub fn diff_defender(
         actual,
         |a, b| a.cmp(b),
         Vec::new(),
+        exact_if_named,
     );
     let cloud_protection = diff_graded_scalar(
         "cloud_protection",
@@ -852,6 +885,7 @@ pub fn diff_defender(
         actual,
         |a, b| a.cmp(b),
         Vec::new(),
+        exact_if_named,
     );
     let block_at_first_sight = diff_graded_scalar(
         "block_at_first_sight",
@@ -862,6 +896,7 @@ pub fn diff_defender(
         actual,
         |a, b| a.cmp(b),
         Vec::new(),
+        exact_if_named,
     );
     let sample_submission = diff_graded_scalar(
         "sample_submission",
@@ -872,6 +907,7 @@ pub fn diff_defender(
         actual,
         |a, b| a.cmp(b),
         Vec::new(),
+        exact_if_named,
     );
     let cloud_block_level = diff_graded_scalar(
         "cloud_block_level",
@@ -882,6 +918,7 @@ pub fn diff_defender(
         actual,
         |actual_val, desired_val| actual_val.cmp(&ObservedCloudBlockLevel::from(*desired_val)),
         cloud_block_dependencies(actual),
+        exact_if_named,
     );
     let cloud_extended_timeout_s = diff_graded_scalar(
         "cloud_extended_timeout_s",
@@ -892,6 +929,7 @@ pub fn diff_defender(
         actual,
         |a, b| a.cmp(b),
         cloud_timeout_dependencies(actual),
+        exact_if_named,
     );
 
     let mut asr_rules = BTreeMap::new();
@@ -903,7 +941,7 @@ pub fn diff_defender(
             .unwrap_or(Applicability::NotApplicable(NotApplicableReason::UnknownSetting));
         let observed =
             actual.asr_rules.get(guid).cloned().unwrap_or(ObservedSetting::Value(ObservedAsrRuleMode::NotConfigured));
-        let diff = diff_asr_rule(guid, entry, &observed, &rule_app, gate, actual);
+        let diff = diff_asr_rule(guid, entry, &observed, &rule_app, gate, actual, exact_if_named);
         asr_rules.insert(guid.clone(), diff);
     }
 
@@ -1119,6 +1157,7 @@ fn diff_graded_scalar<D: Copy + Eq, A: Clone>(
     actual_state: &DefenderActualState,
     cmp_actual_to_desired: impl Fn(&A, &D) -> Ordering,
     unmet_dependencies: Vec<UnmetDependency>,
+    exact_if_named: Option<&dyn Fn(&str) -> bool>,
 ) -> ScalarDiff<D, A> {
     if let Applicability::NotApplicable(reason) = app {
         return ScalarDiff {
@@ -1200,14 +1239,14 @@ fn diff_graded_scalar<D: Copy + Eq, A: Clone>(
         };
     }
 
-    let cmp = cmp_actual_to_desired(actual_val, &desired_val);
-    let is_compliant = if desired.source.level == PolicyLevel::Builtin {
-        // `DF-61`: built-in value is a floor; equal or strictly stronger is compliant and left alone.
-        cmp != Ordering::Less
-    } else {
-        // `DF-61`: explicit operator override is held exact.
-        cmp == Ordering::Equal
+    let is_exact = match exact_if_named {
+        // `DF-61`: outside signed-script mode, explicit operator override is held exact.
+        None => desired.source.level != PolicyLevel::Builtin,
+        // `PF-6`: in signed-script mode, leave stronger local state alone unless explicitly named by signature.
+        Some(is_named) => is_named(setting_name),
     };
+    let cmp = cmp_actual_to_desired(actual_val, &desired_val);
+    let is_compliant = if is_exact { cmp == Ordering::Equal } else { cmp != Ordering::Less };
 
     if is_compliant {
         return ScalarDiff {
@@ -1247,6 +1286,7 @@ fn diff_graded_scalar<D: Copy + Eq, A: Clone>(
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "pure DF-19/PF-6 evaluator carries explicit inputs")]
 fn diff_network_protection(
     desired: &MergedScalar<PolicyValue<ProtectionMode>>,
     actual_obs: &ObservedSetting<ProtectionMode>,
@@ -1255,6 +1295,7 @@ fn diff_network_protection(
     gate: MachineGate,
     actual_state: &DefenderActualState,
     profile: &DeviceProfile,
+    exact_if_named: Option<&dyn Fn(&str) -> bool>,
 ) -> ScalarDiff<ProtectionMode> {
     if let Applicability::NotApplicable(reason) = app {
         return ScalarDiff {
@@ -1296,6 +1337,7 @@ fn diff_network_protection(
             actual_state,
             |a, b| a.cmp(b),
             deps,
+            exact_if_named,
         );
     }
 
@@ -1313,8 +1355,17 @@ fn diff_network_protection(
         };
     }
 
-    let mut diff =
-        diff_graded_scalar("network_protection", desired, actual_obs, app, gate, actual_state, |a, b| a.cmp(b), deps);
+    let mut diff = diff_graded_scalar(
+        "network_protection",
+        desired,
+        actual_obs,
+        app,
+        gate,
+        actual_state,
+        |a, b| a.cmp(b),
+        deps,
+        exact_if_named,
+    );
 
     // `DF-19`: on Windows Server with an explicit `audit` or `block`, `AllowNetworkProtectionOnWinServer` must
     // also be `true`.
@@ -1345,6 +1396,7 @@ fn diff_asr_rule(
     app: &Applicability,
     gate: MachineGate,
     actual_state: &DefenderActualState,
+    exact_if_named: Option<&dyn Fn(&str) -> bool>,
 ) -> ScalarDiff<AsrRuleMode, ObservedAsrRuleMode> {
     if let Applicability::NotApplicable(reason) = app {
         return ScalarDiff {
@@ -1454,6 +1506,7 @@ fn diff_asr_rule(
         actual_state,
         |actual_mode, desired_mode| actual_mode.as_effective_mode().cmp(desired_mode),
         deps,
+        exact_if_named,
     )
 }
 

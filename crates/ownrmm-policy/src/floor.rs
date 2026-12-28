@@ -10,17 +10,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use ownrmm_proto::DecodeError;
 use ownrmm_proto::encoding::Id;
-use ownrmm_proto::intent::{Clocks, Exception};
+use ownrmm_proto::intent::{
+    Clocks, Exception, Ledger, MAX_FLOOR_SETTING_NAMES, MayAct, Refusal, StoredEntry, StoredFloor, StoredOne, Unused,
+};
 use ownrmm_proto::json::Value;
 use ownrmm_proto::policy::{
-    ASR_RULES, CompiledDefenderSettings, CompiledFamily, CompiledPolicyDocument, CompiledWindowsUpdateSettings,
-    DEFENDER_FAMILY, MaintenanceWindow, MergedScalar, MergedSet, PolicyLevel, PolicyValue, UnknownPolicyValue,
-    UpdateDecision, UpdateKey, asr_rule_by_guid, read_notice_message,
+    ASR_RULES, AsrRuleMode, AutomaticUpdating, AwaySessions, CloudBlockLevel, CompiledDefenderSettings, CompiledFamily,
+    CompiledPolicyDocument, CompiledWindowsUpdateSettings, DEFENDER_FAMILY, EnforcementMode, Inclusion, LicenceTerms,
+    MaintenanceWindow, MergedScalar, MergedSet, MeteredDownloads, PolicyLevel, PolicyValue, ProtectionMode,
+    ProvenanceSource, RestartPolicy, RingApproval, SampleSubmission, ServerPrimaryAntivirus, Toggle,
+    UnknownPolicyValue, UpdateDecision, UpdateKey, asr_rule_by_guid, read_notice_message,
 };
 
 pub use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
 
+use crate::defender::{DefenderCompileInput, compile_defender};
 use crate::updates::{ring_name, says_approve};
 
 /// The nine settings that are signed as one value, the update plan (`PF-10`).
@@ -356,6 +362,46 @@ impl fmt::Display for SettingName {
     }
 }
 
+const fn is_wire_name_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+fn require(condition: bool) -> Result<(), DecodeError> {
+    condition.then_some(()).ok_or(DecodeError::Invalid)
+}
+
+fn is_wire_name(text: &str) -> bool {
+    (1..=128).contains(&text.len()) && text.bytes().all(is_wire_name_byte)
+}
+
+fn is_setting_name_part(text: &str) -> bool {
+    is_wire_name(text)
+}
+
+/// Formats a [`SettingName`] into its canonical wire name (`<family>.<setting>`), never including any value
+/// (`PR-273`, `PR-275`).
+#[must_use]
+pub fn setting_wire_name(name: &SettingName) -> String {
+    format!("{}.{}", name.family, name.setting)
+}
+
+/// Formats setting names for `policy.ack` (`PR-273`) or `policy.report` / `patch.report` (`PR-275`): deduplicated,
+/// strictly ascending, filtered to valid `[a-z0-9_.-]{1,128}` names, capped at 32, alongside the total unique count.
+/// Never includes any setting value.
+#[must_use]
+pub fn format_setting_names(names: &[SettingName]) -> (Vec<String>, u32) {
+    let mut unique = BTreeSet::new();
+    for name in names {
+        let wire = setting_wire_name(name);
+        if is_wire_name(&wire) {
+            unique.insert(wire);
+        }
+    }
+    let total = u32::try_from(unique.len()).unwrap_or(u32::MAX);
+    let truncated = unique.into_iter().take(MAX_FLOOR_SETTING_NAMES).collect();
+    (truncated, total)
+}
+
 /// What a policy says about one setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setting {
@@ -602,6 +648,15 @@ impl One {
         let scope = !matches!(rule, Rule::GradedWithScope(_)) || operator_set || !self.operator_set;
         scope && rule.at_least(value, &self.value)
     }
+
+    fn to_stored(&self) -> StoredOne {
+        StoredOne { value: self.value.clone(), operator_set: self.operator_set, named: self.named }
+    }
+
+    fn from_stored(stored: &StoredOne) -> Result<Self, DecodeError> {
+        require(stored.value != Value::Null)?;
+        Ok(Self { value: stored.value.clone(), operator_set: stored.operator_set, named: stored.named })
+    }
 }
 
 /// How long something is allowed. `None` is for good, which outlasts every end.
@@ -683,6 +738,44 @@ pub struct Judgement {
     pub missing: Vec<SettingName>,
 }
 
+/// A judged policy transition whose new floor cannot be read until its statement (if any) is consumed in the ledger
+/// (`PF-7`, `PF-14`, `PF-25`).
+#[derive(Debug)]
+#[must_use = "commit the floor against the ledger before applying the policy"]
+pub struct FloorCommit {
+    floor: Floor,
+    raised: Vec<SettingName>,
+    missing: Vec<SettingName>,
+    statement: Option<Unused>,
+}
+
+/// A floor transition whose accompanying per-PC statement (if any) has been consumed in the ledger
+/// (`PF-7`, `PF-14`, `PF-25`).
+#[derive(Debug)]
+pub struct CommittedFloor {
+    /// The floor from now on. Persist it together with the updated ledger before applying the policy (`PF-7`).
+    pub floor: Floor,
+    /// Settings in which the policy is weaker than what is enforced, because an exception is over (`PF-16`).
+    pub raised: Vec<SettingName>,
+    /// Settings the policy does not mention. They stay as they are (`PF-4`, item 3).
+    pub missing: Vec<SettingName>,
+    /// The consumed statement receipt, if a per-PC statement accompanied the policy.
+    pub used: Option<MayAct>,
+}
+
+impl FloorCommit {
+    /// Consumes the accompanying per-PC statement (if any) in `ledger` **before** releasing the new floor
+    /// (`PF-7`, `PF-14`, `PF-25`).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`] when `ledger.use_statement` rejects the statement; the new floor is dropped.
+    pub fn commit(self, ledger: &mut Ledger) -> Result<CommittedFloor, Refusal> {
+        let used = self.statement.map(|unused| ledger.use_statement(unused)).transpose()?;
+        Ok(CommittedFloor { floor: self.floor, raised: self.raised, missing: self.missing, used })
+    }
+}
+
 /// The weakest policy a PC takes without a signature (`PF-1`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Floor {
@@ -746,6 +839,10 @@ impl Floor {
     /// Judges a policy (`PF-2` to `PF-6`, `PF-15` to `PF-17`). `items` are those of the tenant's list and of the statement
     /// for this PC, each checked at this moment (`PF-18`), and none when there is no such list: raising needs none.
     ///
+    /// Production callers should use [`Floor::judge_for_commit`] and [`FloorCommit::commit`] so the type system
+    /// prevents releasing the new floor before any per-PC statement is consumed in the ledger (`PF-7`, `PF-14`,
+    /// `PF-25`).
+    ///
     /// The PC asks when a policy arrives, and for the policy it holds when a tenant's list arrives (`PF-26`). A statement
     /// for one PC is judged only with the policy it came with, and the caller uses it up before it keeps the new floor
     /// (`PF-14`).
@@ -790,6 +887,450 @@ impl Floor {
         }
         let missing = self.entries.keys().filter(|name| policy.get(name).is_none()).cloned().collect();
         Ok(Judgement { floor, raised, missing })
+    }
+
+    /// Judges a policy and binds any per-PC statement to a [`FloorCommit`] so the new floor cannot be accessed before
+    /// the statement is consumed in the ledger (`PF-7`, `PF-14`, `PF-25`).
+    ///
+    /// Pass `Some(unused)` **only** with the policy it accompanied; never pass it when re-judging the held policy on
+    /// `trust.exceptions` (`PF-26`). On [`Err`], `statement` is dropped without being used up.
+    ///
+    /// # Errors
+    ///
+    /// [`TooWeak`]. The PC keeps its floor and its policy.
+    pub fn judge_for_commit(
+        &self,
+        policy: &Values,
+        tenant_items: &[Exception],
+        statement: Option<Unused>,
+        clocks: &Clocks,
+    ) -> Result<FloorCommit, TooWeak> {
+        let judgement = match statement.as_ref() {
+            Some(unused) => {
+                let mut combined = Vec::with_capacity(tenant_items.len().saturating_add(unused.exceptions().len()));
+                combined.extend_from_slice(tenant_items);
+                combined.extend_from_slice(unused.exceptions());
+                self.judge(policy, &combined, clocks)?
+            }
+            None => self.judge(policy, tenant_items, clocks)?,
+        };
+        Ok(FloorCommit { floor: judgement.floor, raised: judgement.raised, missing: judgement.missing, statement })
+    }
+
+    /// Serializes this floor into the persisted record shape (`SI-56` item 2, `PF-1`, `PF-4`, `PF-6`, `PF-16`).
+    #[must_use]
+    pub fn to_stored(&self) -> StoredFloor {
+        let mut entries: BTreeMap<String, BTreeMap<String, StoredEntry>> = BTreeMap::new();
+        for (name, entry) in &self.entries {
+            let stored_entry = match entry {
+                Entry::One { base, exception, over } => StoredEntry::One {
+                    base: base.to_stored(),
+                    exception: exception.as_ref().map(|(one, until_ms)| (one.to_stored(), *until_ms)),
+                    over: over.as_ref().map(One::to_stored),
+                },
+                Entry::List(members) => StoredEntry::List(members.clone()),
+            };
+            entries.entry(name.family.clone()).or_default().insert(name.setting.clone(), stored_entry);
+        }
+        StoredFloor { entries }
+    }
+
+    /// Restores a protection floor from its persisted record (`SI-56` item 2, `PF-1`, `PF-4`, `PF-6`, `PF-16`).
+    ///
+    /// Unknown families and settings are preserved without error for rollback safety (`PF-4`).
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`] if a family or setting name is not non-empty ASCII `[a-z0-9_.-]` (at most 128 bytes),
+    /// any scalar value is `null`, or a known setting has the wrong entry shape (`List` for a scalar or `One` for a
+    /// list).
+    pub fn from_stored(stored: &StoredFloor) -> Result<Self, DecodeError> {
+        let mut entries = BTreeMap::new();
+        for (family, settings) in &stored.entries {
+            require(is_setting_name_part(family))?;
+            for (setting, stored_entry) in settings {
+                require(is_setting_name_part(setting))?;
+                let name = SettingName::new(family, setting);
+                let entry = match (name.row().map(|row| row.rule), stored_entry) {
+                    (Some(Rule::List), StoredEntry::One { .. }) => return Err(DecodeError::Invalid),
+                    (Some(rule), StoredEntry::List(_)) if rule != Rule::List => return Err(DecodeError::Invalid),
+                    (_, StoredEntry::One { base, exception, over }) => Entry::One {
+                        base: One::from_stored(base)?,
+                        exception: exception
+                            .as_ref()
+                            .map(|(one, until_ms)| Ok((One::from_stored(one)?, *until_ms)))
+                            .transpose()?,
+                        over: over.as_ref().map(One::from_stored).transpose()?,
+                    },
+                    (_, StoredEntry::List(members)) => Entry::List(members.clone()),
+                };
+                entries.insert(name, entry);
+            }
+        }
+        Ok(Self { entries })
+    }
+
+    /// Raises a compiled Defender policy to at least this floor at `clocks` (`PF-5`, `PF-16` item 5, `PR-275`).
+    ///
+    /// Only settings present in `settings` are checked and potentially added to the returned `raised` list (`PF-4`
+    /// item 3). Returned names are sorted, unique, and capped at [`MAX_FLOOR_SETTING_NAMES`] (32).
+    ///
+    /// For [`Rule::GradedWithScope`] settings (`network_protection`, `asr_rules.<rule 3>`,
+    /// `expect_tamper_protection`), if the floor has `operator_set == true` and the policy came from
+    /// [`PolicyLevel::Builtin`], the enforced field's `source` is raised to a non-builtin [`ProvenanceSource`]
+    /// (`Global`) so the enforced scope matches the floor while preserving any value already at or above the floor.
+    #[must_use]
+    pub fn apply_to_defender(
+        &self,
+        settings: &CompiledDefenderSettings,
+        clocks: &Clocks,
+    ) -> (CompiledDefenderSettings, Vec<SettingName>) {
+        let floor_now = self.now(clocks);
+        let mut enforced = settings.clone();
+        let mut raised = Vec::new();
+        let text = |v: &str| Value::Str(v.to_owned());
+        let number = |v: &u64| Value::Int(i64::try_from(*v).unwrap_or(i64::MAX));
+
+        raise_defender_scalar(
+            "realtime_protection",
+            &mut enforced.realtime_protection,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_toggle,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "behavior_monitoring",
+            &mut enforced.behavior_monitoring,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_toggle,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "ioav_protection",
+            &mut enforced.ioav_protection,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_toggle,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "script_scanning",
+            &mut enforced.script_scanning,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_toggle,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "network_protection",
+            &mut enforced.network_protection,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_protection_mode,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "pua_protection",
+            &mut enforced.pua_protection,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_protection_mode,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "cloud_protection",
+            &mut enforced.cloud_protection,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_toggle,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "block_at_first_sight",
+            &mut enforced.block_at_first_sight,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_toggle,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "sample_submission",
+            &mut enforced.sample_submission,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_sample_submission,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "cloud_block_level",
+            &mut enforced.cloud_block_level,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_cloud_block_level,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "cloud_extended_timeout_s",
+            &mut enforced.cloud_extended_timeout_s,
+            &floor_now,
+            number,
+            parse_u64,
+            &mut raised,
+        );
+        for (guid, merged) in &mut enforced.asr_rules {
+            if asr_rule_by_guid(guid.as_str()).is_none() {
+                continue;
+            }
+            raise_defender_scalar(
+                &format!("asr_rules.{guid}"),
+                merged,
+                &floor_now,
+                |v| text(v.as_str()),
+                parse_asr_rule_mode,
+                &mut raised,
+            );
+        }
+        raise_defender_list("asr_exclusions", &mut enforced.asr_exclusions, &floor_now, &mut raised);
+        raise_defender_list("exclusion_paths", &mut enforced.exclusion_paths, &floor_now, &mut raised);
+        raise_defender_list("exclusion_extensions", &mut enforced.exclusion_extensions, &floor_now, &mut raised);
+        raise_defender_list("exclusion_processes", &mut enforced.exclusion_processes, &floor_now, &mut raised);
+        raise_defender_list("exclusion_ip_addresses", &mut enforced.exclusion_ip_addresses, &floor_now, &mut raised);
+        for (guid, set) in &mut enforced.asr_rule_exclusions {
+            if asr_rule_by_guid(guid.as_str()).is_none() {
+                continue;
+            }
+            raise_defender_list(&format!("asr_rule_exclusions.{guid}"), set, &floor_now, &mut raised);
+        }
+        raise_defender_scalar(
+            "remove_unlisted_exclusions",
+            &mut enforced.remove_unlisted_exclusions,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_toggle,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "server_primary_antivirus",
+            &mut enforced.server_primary_antivirus,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_server_primary_av,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "enforcement_mode",
+            &mut enforced.enforcement_mode,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_enforcement_mode,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "expect_tamper_protection",
+            &mut enforced.expect_tamper_protection,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_toggle,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "signature_max_age_hours",
+            &mut enforced.signature_max_age_hours,
+            &floor_now,
+            number,
+            parse_u64,
+            &mut raised,
+        );
+        raise_defender_scalar(
+            "drift_interval_minutes",
+            &mut enforced.drift_interval_minutes,
+            &floor_now,
+            number,
+            parse_u64,
+            &mut raised,
+        );
+
+        finish_raised_list(&mut raised);
+        (enforced, raised)
+    }
+
+    /// Builds a [`CompiledDefenderSettings`] holding Defender to this floor when the PC refuses a policy and holds
+    /// none (`PF-3`).
+    #[must_use]
+    pub fn floor_only_defender(&self, clocks: &Clocks) -> CompiledDefenderSettings {
+        #[expect(clippy::expect_used, reason = "empty DefenderCompileInput with v1 builtins always compiles")]
+        let compiled =
+            compile_defender(&DefenderCompileInput::new(Id::from_bytes([0; 16]))).expect("built-in compiles");
+        let CompiledFamily::Defender { settings, .. } = compiled
+            .document
+            .families
+            .get(DEFENDER_FAMILY)
+            .cloned()
+            .unwrap_or_else(|| unreachable!("compile_defender always produces the defender family"))
+        else {
+            unreachable!("compile_defender always produces CompiledFamily::Defender");
+        };
+        let (enforced, _) = self.apply_to_defender(&settings, clocks);
+        enforced
+    }
+
+    /// Raises a compiled Windows Update policy to at least this floor at `clocks` (`PF-5`, `PF-16` item 4, `PR-275`).
+    ///
+    /// Only settings present in `settings` are checked and potentially added to the returned `raised` list (`PF-4`
+    /// item 3). Returned names are sorted, unique, and capped at [`MAX_FLOOR_SETTING_NAMES`] (32).
+    #[must_use]
+    pub fn apply_to_windows_update(
+        &self,
+        settings: &CompiledWindowsUpdateSettings,
+        ring_name: &str,
+        clocks: &Clocks,
+    ) -> (CompiledWindowsUpdateSettings, Vec<SettingName>) {
+        let floor_now = self.now(clocks);
+        let mut enforced = settings.clone();
+        let mut raised = Vec::new();
+        let text = |v: &str| Value::Str(v.to_owned());
+        let number = |v: &u64| Value::Int(i64::try_from(*v).unwrap_or(i64::MAX));
+
+        // 1. `update_plan` (all nine fields as one unit).
+        let plan_name = SettingName::new(WINDOWS_UPDATE_FAMILY, "update_plan");
+        if let Some(Setting::One { value: floor_val, operator_set: floor_op }) = floor_now.get(&plan_name)
+            && let Some(row) = classified(WINDOWS_UPDATE_FAMILY, "update_plan")
+        {
+            let current_plan = Value::Object(BTreeMap::from([
+                ("away_sessions".to_owned(), value_of(&enforced.away_sessions, |v| text(v.as_str()))),
+                ("enforcement_mode".to_owned(), value_of(&enforced.enforcement_mode, |v| text(v.as_str()))),
+                (
+                    "maintenance_windows".to_owned(),
+                    value_of(&enforced.maintenance_windows, |v| MaintenanceWindow::write_list(v)),
+                ),
+                ("notice_message".to_owned(), value_of(&enforced.notice_message, |v| text(v))),
+                ("notice_minutes".to_owned(), value_of(&enforced.notice_minutes, number)),
+                ("restart_policy".to_owned(), value_of(&enforced.restart_policy, |v| text(v.as_str()))),
+                ("snooze_limit".to_owned(), value_of(&enforced.snooze_limit, number)),
+                ("snooze_minutes".to_owned(), value_of(&enforced.snooze_minutes, number)),
+                (
+                    "windows_automatic_updates".to_owned(),
+                    value_of(&enforced.windows_automatic_updates, |v| text(v.as_str())),
+                ),
+            ]));
+            if !row.rule.at_least(&current_plan, floor_val) {
+                if let Some(plan) = ParsedUpdatePlan::parse(floor_val) {
+                    apply_plan_field(&mut enforced.away_sessions, plan.away_sessions, *floor_op);
+                    apply_plan_field(&mut enforced.enforcement_mode, plan.enforcement_mode, *floor_op);
+                    apply_plan_field(&mut enforced.maintenance_windows, plan.maintenance_windows, *floor_op);
+                    apply_plan_field(&mut enforced.notice_message, plan.notice_message, *floor_op);
+                    apply_plan_field(&mut enforced.notice_minutes, plan.notice_minutes, *floor_op);
+                    apply_plan_field(&mut enforced.restart_policy, plan.restart_policy, *floor_op);
+                    apply_plan_field(&mut enforced.snooze_limit, plan.snooze_limit, *floor_op);
+                    apply_plan_field(&mut enforced.snooze_minutes, plan.snooze_minutes, *floor_op);
+                    apply_plan_field(
+                        &mut enforced.windows_automatic_updates,
+                        plan.windows_automatic_updates,
+                        *floor_op,
+                    );
+                }
+                raised.push(plan_name);
+            }
+        }
+
+        // 2. `classifications.*`.
+        for (class_name, merged) in &mut enforced.classifications {
+            let setting = format!("classifications.{class_name}");
+            raise_scalar(
+                WINDOWS_UPDATE_FAMILY,
+                &setting,
+                merged,
+                &floor_now,
+                |v| text(v.as_str()),
+                parse_inclusion,
+                &mut raised,
+            );
+        }
+
+        // 3. `own_ring_approval` for `ring_name`.
+        if let Some(merged) = enforced.ring_approval.get_mut(ring_name) {
+            raise_scalar(
+                WINDOWS_UPDATE_FAMILY,
+                "own_ring_approval",
+                merged,
+                &floor_now,
+                |v| text(v.as_str()),
+                parse_ring_approval,
+                &mut raised,
+            );
+        }
+
+        // 4. `own_ring_wait_days` for `ring_name` (clamped down to `floor_wait_days`).
+        if let Some(merged) = enforced.ring_wait_days.get_mut(ring_name) {
+            raise_scalar(
+                WINDOWS_UPDATE_FAMILY,
+                "own_ring_wait_days",
+                merged,
+                &floor_now,
+                number,
+                parse_u64,
+                &mut raised,
+            );
+        }
+
+        // 5. `held_updates` (strip any hold/decline/unknown decision not allowed by floor; preserve approvals).
+        let held_name = SettingName::new(WINDOWS_UPDATE_FAMILY, "held_updates");
+        if let Some(Setting::List(allowed_held)) = floor_now.get(&held_name) {
+            let mut held_raised = false;
+            enforced.update_decisions.retain(|key, decision| {
+                if allowed_held.contains(key) {
+                    return true;
+                }
+                if decision_is_approve(key, &decision.merged.value) {
+                    let before = decision.otherwise.len();
+                    decision.otherwise.retain(|wider| decision_is_approve(key, &wider.value));
+                    if decision.otherwise.len() != before {
+                        held_raised = true;
+                    }
+                    true
+                } else {
+                    held_raised = true;
+                    false
+                }
+            });
+            if held_raised {
+                raised.push(held_name);
+            }
+        }
+
+        // 6. `metered_downloads`, `minimum_free_disk_mb`, `licence_terms`.
+        raise_scalar(
+            WINDOWS_UPDATE_FAMILY,
+            "metered_downloads",
+            &mut enforced.metered_downloads,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_metered_downloads,
+            &mut raised,
+        );
+        raise_scalar(
+            WINDOWS_UPDATE_FAMILY,
+            "minimum_free_disk_mb",
+            &mut enforced.minimum_free_disk_mb,
+            &floor_now,
+            number,
+            parse_u64,
+            &mut raised,
+        );
+        raise_scalar(
+            WINDOWS_UPDATE_FAMILY,
+            "licence_terms",
+            &mut enforced.licence_terms,
+            &floor_now,
+            |v| text(v.as_str()),
+            parse_licence_terms,
+            &mut raised,
+        );
+
+        finish_raised_list(&mut raised);
+        (enforced, raised)
     }
 
     /// What the floor is now, setting by setting.
@@ -902,4 +1443,197 @@ fn judge_list(
     // A member that the policy no longer has is gone from the floor as well.
     let entry = Entry::List(entries);
     if raised { Verdict::Raised(entry) } else { Verdict::Accepted(entry) }
+}
+
+fn floor_operator_source() -> ProvenanceSource {
+    ProvenanceSource::global(Id::from_bytes([0; 16]), 1)
+}
+
+fn value_of<T>(merged: &MergedScalar<PolicyValue<T>>, write: impl Fn(&T) -> Value) -> Value {
+    match one(merged, write) {
+        Setting::One { value, .. } => value,
+        Setting::List(_) => unreachable!("one() always returns Setting::One"),
+    }
+}
+
+fn raise_defender_scalar<T>(
+    setting: &str,
+    merged: &mut MergedScalar<PolicyValue<T>>,
+    floor_now: &Values,
+    write: impl Fn(&T) -> Value,
+    parse: impl Fn(&Value) -> Option<T>,
+    raised: &mut Vec<SettingName>,
+) {
+    raise_scalar(DEFENDER_FAMILY, setting, merged, floor_now, write, parse, raised);
+}
+
+fn raise_scalar<T>(
+    family: &str,
+    setting: &str,
+    merged: &mut MergedScalar<PolicyValue<T>>,
+    floor_now: &Values,
+    write: impl Fn(&T) -> Value,
+    parse: impl Fn(&Value) -> Option<T>,
+    raised: &mut Vec<SettingName>,
+) {
+    let name = SettingName::new(family, setting);
+    let (Some(row), Some(Setting::One { value: floor_val, operator_set: floor_op })) =
+        (classified(family, setting), floor_now.get(&name))
+    else {
+        return;
+    };
+    let Setting::One { value: pol_val, operator_set: pol_op } = one(merged, write) else {
+        return;
+    };
+    let least = One { value: floor_val.clone(), operator_set: *floor_op, named: false };
+    if least.allows(row.rule, &pol_val, pol_op) {
+        return;
+    }
+    if *floor_op && merged.source.level == PolicyLevel::Builtin {
+        merged.source = floor_operator_source();
+    }
+    if !row.rule.at_least(&pol_val, floor_val)
+        && let Some(known) = parse(floor_val)
+    {
+        merged.value = PolicyValue::Known(known);
+        merged.lock = None;
+        merged.refused = Vec::new();
+    }
+    raised.push(name);
+}
+
+fn raise_defender_list(setting: &str, set: &mut MergedSet, floor_now: &Values, raised: &mut Vec<SettingName>) {
+    let name = SettingName::new(DEFENDER_FAMILY, setting);
+    let Some(Setting::List(allowed)) = floor_now.get(&name) else {
+        return;
+    };
+    let before = set.members.len();
+    set.members.retain(|member| allowed.contains(&member.value));
+    if set.members.len() != before {
+        raised.push(name);
+    }
+}
+
+fn finish_raised_list(raised: &mut Vec<SettingName>) {
+    raised.sort();
+    raised.dedup();
+    raised.truncate(MAX_FLOOR_SETTING_NAMES);
+}
+
+fn decision_is_approve(key: &str, value: &PolicyValue<UpdateDecision>) -> bool {
+    if UpdateKey::parse(key).is_ok() {
+        matches!(value.as_known(), Some(UpdateDecision::Approve(_)))
+    } else {
+        says_approve(value)
+    }
+}
+
+fn apply_plan_field<T>(merged: &mut MergedScalar<PolicyValue<T>>, value: T, floor_op: bool) {
+    merged.value = PolicyValue::Known(value);
+    merged.lock = None;
+    merged.refused = Vec::new();
+    if floor_op && merged.source.level == PolicyLevel::Builtin {
+        merged.source = floor_operator_source();
+    }
+}
+
+struct ParsedUpdatePlan {
+    away_sessions: AwaySessions,
+    enforcement_mode: EnforcementMode,
+    maintenance_windows: Vec<MaintenanceWindow>,
+    notice_message: String,
+    notice_minutes: u64,
+    restart_policy: RestartPolicy,
+    snooze_limit: u64,
+    snooze_minutes: u64,
+    windows_automatic_updates: AutomaticUpdating,
+}
+
+impl ParsedUpdatePlan {
+    fn parse(value: &Value) -> Option<Self> {
+        let Value::Object(map) = value else {
+            return None;
+        };
+        Some(Self {
+            away_sessions: parse_away_sessions(map.get("away_sessions")?)?,
+            enforcement_mode: parse_enforcement_mode(map.get("enforcement_mode")?)?,
+            maintenance_windows: MaintenanceWindow::read_list(map.get("maintenance_windows")?).ok()?,
+            notice_message: read_notice_message(map.get("notice_message")?).ok()?,
+            notice_minutes: parse_u64(map.get("notice_minutes")?)?,
+            restart_policy: parse_restart_policy(map.get("restart_policy")?)?,
+            snooze_limit: parse_u64(map.get("snooze_limit")?)?,
+            snooze_minutes: parse_u64(map.get("snooze_minutes")?)?,
+            windows_automatic_updates: parse_automatic_updating(map.get("windows_automatic_updates")?)?,
+        })
+    }
+}
+
+fn parse_str_enum<T>(value: &Value, parse: fn(&str) -> Result<T, DecodeError>) -> Option<T> {
+    match value {
+        Value::Str(text) => parse(text).ok(),
+        _ => None,
+    }
+}
+
+fn parse_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Int(number) => u64::try_from(*number).ok(),
+        _ => None,
+    }
+}
+
+fn parse_toggle(value: &Value) -> Option<Toggle> {
+    parse_str_enum(value, Toggle::parse)
+}
+
+fn parse_protection_mode(value: &Value) -> Option<ProtectionMode> {
+    parse_str_enum(value, ProtectionMode::parse)
+}
+
+fn parse_sample_submission(value: &Value) -> Option<SampleSubmission> {
+    parse_str_enum(value, SampleSubmission::parse)
+}
+
+fn parse_cloud_block_level(value: &Value) -> Option<CloudBlockLevel> {
+    parse_str_enum(value, CloudBlockLevel::parse)
+}
+
+fn parse_asr_rule_mode(value: &Value) -> Option<AsrRuleMode> {
+    parse_str_enum(value, AsrRuleMode::parse)
+}
+
+fn parse_server_primary_av(value: &Value) -> Option<ServerPrimaryAntivirus> {
+    parse_str_enum(value, ServerPrimaryAntivirus::parse)
+}
+
+fn parse_enforcement_mode(value: &Value) -> Option<EnforcementMode> {
+    parse_str_enum(value, EnforcementMode::parse)
+}
+
+fn parse_inclusion(value: &Value) -> Option<Inclusion> {
+    parse_str_enum(value, Inclusion::parse)
+}
+
+fn parse_ring_approval(value: &Value) -> Option<RingApproval> {
+    parse_str_enum(value, RingApproval::parse)
+}
+
+fn parse_away_sessions(value: &Value) -> Option<AwaySessions> {
+    parse_str_enum(value, AwaySessions::parse)
+}
+
+fn parse_restart_policy(value: &Value) -> Option<RestartPolicy> {
+    parse_str_enum(value, RestartPolicy::parse)
+}
+
+fn parse_automatic_updating(value: &Value) -> Option<AutomaticUpdating> {
+    parse_str_enum(value, AutomaticUpdating::parse)
+}
+
+fn parse_metered_downloads(value: &Value) -> Option<MeteredDownloads> {
+    parse_str_enum(value, MeteredDownloads::parse)
+}
+
+fn parse_licence_terms(value: &Value) -> Option<LicenceTerms> {
+    parse_str_enum(value, LicenceTerms::parse)
 }

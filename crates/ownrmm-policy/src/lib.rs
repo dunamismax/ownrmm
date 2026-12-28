@@ -51,12 +51,13 @@ pub use diff::{
     MANAGED_DEFENDER_CONFIGMGR, NotAuditableReason, NotEnforcedReason, ObservedAsrRuleMode, ObservedCloudBlockLevel,
     ObservedSet, ObservedSetting, PolicyOwner, PolicySettingStatus, SIGNATURE_ALERT_GRACE_MS, ScalarDiff, SetDiff,
     SettingErrorReason, SignatureAge, UnlistedExclusion, UnmetDependency, classify_running_mode, compute_signature_age,
-    diff_defender, is_hidden_exclusion_sentinel, normalize_exclusion_for_compare, signature_age_alert_due,
-    tamper_protection_alert_due, version_at_least,
+    diff_defender, diff_defender_in_mode, is_hidden_exclusion_sentinel, normalize_exclusion_for_compare,
+    signature_age_alert_due, tamper_protection_alert_due, version_at_least,
 };
 pub use floor::{
-    CLASSIFIED, Classified, FREE_WAIT_DAYS, Floor, Judgement, Rule, Scale, Setting, SettingName, Start, TooWeak,
-    UPDATE_PLAN, UPDATE_SETTINGS, Values, WINDOWS_UPDATE_FAMILY, classified,
+    CLASSIFIED, Classified, CommittedFloor, FREE_WAIT_DAYS, Floor, FloorCommit, Judgement, Rule, Scale, Setting,
+    SettingName, Start, TooWeak, UPDATE_PLAN, UPDATE_SETTINGS, Values, WINDOWS_UPDATE_FAMILY, classified,
+    format_setting_names, setting_wire_name,
 };
 pub use fold::{FoldMode, SetGrowth, fold_choice, fold_graded, fold_map_graded, fold_map_set, fold_set};
 pub use monitor::{

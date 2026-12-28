@@ -5,23 +5,31 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ownrmm_policy::{
-    CLASSIFIED, DecisionLayer, DefenderBuiltins, DefenderCompileInput, DefenderLayer, FREE_WAIT_DAYS, Floor, Judgement,
-    Rule, Setting, SettingName, Start, TooWeak, UPDATE_PLAN, UPDATE_SETTINGS, Values, WINDOWS_UPDATE_FAMILY,
-    WeakeningKind, WeakeningPass, WindowsUpdateInput, WindowsUpdateLayer, classified, compare_defender_device,
-    compile_defender, compile_families,
+    CAP_DEFENDER_MODERN, CAP_SECURITY_CENTER2, CLASSIFIED, CommittedFloor, DecisionLayer, DefenderActualState,
+    DefenderBuiltins, DefenderCompileInput, DefenderLayer, DeviceProfile, FREE_WAIT_DAYS, Floor, FloorCommit,
+    Judgement, ObservedAsrRuleMode, ObservedSetting, Rule, Setting, SettingName, Start, TooWeak, UPDATE_PLAN,
+    UPDATE_SETTINGS, Values, WINDOWS_UPDATE_FAMILY, WeakeningKind, WeakeningPass, WindowsUpdateInput,
+    WindowsUpdateLayer, classified, compare_defender_device, compile_defender, compile_families, diff_defender,
+    diff_defender_in_mode, format_setting_names, setting_wire_name,
 };
 use ownrmm_proto::api::DeviceRing;
-use ownrmm_proto::encoding::Id;
-use ownrmm_proto::intent::{Clocks, Exception};
+use ownrmm_proto::channel::{Capability, OsInfo};
+use ownrmm_proto::encoding::{Arch, FixedBytes, Id, OsFamily};
+use ownrmm_proto::intent::{
+    Clocks, Exception, KeyEntry, KeyList, KeyListDraft, Ledger, Pc, PcAct, PcStatement, Refusal, StoredEntry,
+    StoredFloor, StoredOne, StoredTrust, Target, TrustAnchor, check_pc_exceptions,
+};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::patch::Classification;
 use ownrmm_proto::policy::{
-    ASR_RULES, ApprovalLimit, AsrRuleMode, AutomaticUpdating, AwaySessions, CloudBlockLevel, CompiledFamily,
-    CompiledPolicyDocument, CompiledWindowsUpdateSettings, DEFENDER_FAMILY, DecisionSource, DefenderPolicyDocument,
-    EnforcementMode, Inclusion, LicenceTerms, MaintenanceWindow, MeteredDownloads, PolicyLevel, PolicyValue,
-    ProtectionMode, RestartPolicy, RingApproval, SampleSubmission, ScalarOverride, ServerPrimaryAntivirus, SetOverride,
-    Toggle, UnknownPolicyValue, UpdateDecision, UpdateKey, Weekday, WindowsUpdatePolicyDocument,
+    ASR_RULES, ApprovalLimit, AsrRuleMode, AutomaticUpdating, AwaySessions, CloudBlockLevel, CompiledDefenderSettings,
+    CompiledFamily, CompiledPolicyDocument, CompiledWindowsUpdateSettings, DEFENDER_FAMILY, DecisionSource,
+    DefenderPolicyDocument, EnforcementMode, Inclusion, LicenceTerms, MaintenanceWindow, MeteredDownloads, PolicyLevel,
+    PolicyValue, ProtectionMode, RestartPolicy, RingApproval, SampleSubmission, ScalarOverride, ServerPrimaryAntivirus,
+    SetOverride, Toggle, UnknownPolicyValue, UpdateDecision, UpdateKey, Weekday, WiderDecision,
+    WindowsUpdatePolicyDocument,
 };
+use ownrmm_proto::sign::{KeyFamily, SigningKey};
 use proptest::prelude::*;
 
 const NOW: u64 = 1_800_000_000_000;
@@ -1170,4 +1178,567 @@ proptest! {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// P4.7b Commit 3: StoredFloor, FloorCommit, apply_to_defender, floor_only_defender, apply_to_windows_update,
+// diff_defender_in_mode (`PF-1`, `PF-3`, `PF-4`, `PF-5`, `PF-6`, `PF-7`, `PF-14`, `PF-16`, `PF-25`, `PR-273`,
+// `PR-275`, `SI-56`).
+// ---------------------------------------------------------------------------------------------------------
+
+fn compiled_defender_settings(document: DefenderPolicyDocument) -> CompiledDefenderSettings {
+    let mut input = DefenderCompileInput::new(Id::from_bytes([1; 16]));
+    input.layers.push(DefenderLayer::tenant(&Id::from_bytes([2; 16]), Id::from_bytes([3; 16]), 1, document));
+    let doc = compile_defender(&input).expect("compiles").document;
+    match doc.families.into_values().next().expect("defender family") {
+        CompiledFamily::Defender { settings, .. } => *settings,
+        CompiledFamily::WindowsUpdate { .. } => panic!("expected defender family"),
+    }
+}
+
+fn compiled_update_settings(
+    document: WindowsUpdatePolicyDocument,
+    decisions: Vec<DecisionLayer>,
+) -> CompiledWindowsUpdateSettings {
+    let doc = update_policy(DeviceRing::Standard, document, decisions, |_: &mut CompiledWindowsUpdateSettings| {});
+    match doc.families.get(WINDOWS_UPDATE_FAMILY).expect("windows_update family").clone() {
+        CompiledFamily::WindowsUpdate { settings, .. } => *settings,
+        CompiledFamily::Defender { .. } => panic!("expected windows_update family"),
+    }
+}
+
+fn win11_profile() -> DeviceProfile {
+    let os = OsInfo {
+        family: OsFamily::Windows,
+        name: "Microsoft Windows 11 Pro".to_owned(),
+        version: "10.0".to_owned(),
+        build: "26100.2314".to_owned(),
+        edition: "Professional".to_owned(),
+        arch: Arch::X86_64,
+    };
+    let caps = BTreeMap::from([
+        (CAP_DEFENDER_MODERN.to_owned(), Capability { available: true, value: None, detail: None }),
+        (CAP_SECURITY_CENTER2.to_owned(), Capability { available: true, value: None, detail: None }),
+    ]);
+    DeviceProfile::from_hello(&os, &caps)
+}
+
+#[test]
+fn pf_1_pf_4_stored_floor_round_trip_unknown_preservation_and_malformed_refusal() {
+    let mut floor = Floor::start(BOTH);
+    // Create a floor with base (named=true), timed exception (named=true, until_ms), ended `over`, and list entries
+    // with both None and Some(until_ms).
+    let exc_pua = item(DEFENDER_FAMILY, "pua_protection", text("off"), Some(NOW + DAY));
+    floor = take(&floor, &pua(ProtectionMode::Off), &[exc_pua], NOW).floor;
+    // Let the timed exception expire so `over` is recorded.
+    floor = take(&floor, &pua(ProtectionMode::Off), &[], NOW + 2 * DAY).floor;
+    // Named permanent exception on network_protection.
+    let exc_np = item(DEFENDER_FAMILY, "network_protection", text("block"), None);
+    let np_doc = policy(DefenderPolicyDocument {
+        network_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+        ..DefenderPolicyDocument::default()
+    });
+    floor = take(&floor, &np_doc, &[exc_np], NOW + 2 * DAY).floor;
+    // List entries: one permanent, one timed (keep network_protection set so its operator scope does not drop).
+    let exc_perm = item(DEFENDER_FAMILY, "exclusion_paths", text(r"C:\Perm"), None);
+    let exc_temp = item(DEFENDER_FAMILY, "exclusion_paths", text(r"C:\Temp"), Some(NOW + 10 * DAY));
+    let np_and_paths = policy(DefenderPolicyDocument {
+        network_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+        exclusion_paths: Some(SetOverride::unlocked([r"C:\Perm", r"C:\Temp"])),
+        ..DefenderPolicyDocument::default()
+    });
+    floor = take(&floor, &np_and_paths, &[exc_perm, exc_temp], NOW + 2 * DAY).floor;
+
+    let mut stored = floor.to_stored();
+    // Preserve unknown family and unknown setting for rollback safety (`PF-4`).
+    stored.entries.entry("future_family".to_owned()).or_default().insert(
+        "future_setting".to_owned(),
+        StoredEntry::One {
+            base: StoredOne { value: text("mystery"), operator_set: true, named: true },
+            exception: None,
+            over: None,
+        },
+    );
+    stored
+        .entries
+        .entry(DEFENDER_FAMILY.to_owned())
+        .or_default()
+        .insert("future_list".to_owned(), StoredEntry::List(BTreeMap::from([("alpha".to_owned(), Some(NOW + DAY))])));
+
+    // Verify full round-trip through `Floor::from_stored` AND `StoredTrust` format 3 JSON bytes.
+    let trust = StoredTrust {
+        anchor: None,
+        key_list: None,
+        change_serial: 0,
+        floor_ms: NOW,
+        ledger: Ledger::default(),
+        protection_floor: Some(stored.clone()),
+        exceptions_list: None,
+        newest_exceptions: None,
+        removal_in_progress: None,
+    };
+    let bytes = trust.to_bytes().expect("StoredTrust encodes");
+    let decoded_trust = StoredTrust::from_bytes(&bytes).expect("StoredTrust decodes");
+    let restored_stored = decoded_trust.protection_floor.expect("protection_floor present");
+    let restored = Floor::from_stored(&restored_stored).expect("from_stored");
+    assert_eq!(restored.to_stored(), stored);
+    assert!(restored.is_named(&defender("network_protection"), &at(NOW + 2 * DAY)));
+    assert_eq!(
+        restored.now(&at(NOW + 3 * DAY)).get(&defender("exclusion_paths")),
+        Some(&members(&[r"C:\Perm", r"C:\Temp"]))
+    );
+    assert_eq!(restored.now(&at(NOW + 11 * DAY)).get(&defender("exclusion_paths")), Some(&members(&[r"C:\Perm"])));
+
+    // Malformed: List for a known scalar.
+    let mut bad = StoredFloor::default();
+    bad.entries
+        .entry(DEFENDER_FAMILY.to_owned())
+        .or_default()
+        .insert("pua_protection".to_owned(), StoredEntry::List(BTreeMap::new()));
+    assert!(Floor::from_stored(&bad).is_err());
+
+    // Malformed: One for a known list.
+    let mut bad = StoredFloor::default();
+    bad.entries.entry(DEFENDER_FAMILY.to_owned()).or_default().insert(
+        "exclusion_paths".to_owned(),
+        StoredEntry::One {
+            base: StoredOne { value: text("x"), operator_set: false, named: false },
+            exception: None,
+            over: None,
+        },
+    );
+    assert!(Floor::from_stored(&bad).is_err());
+
+    // Malformed: invalid setting name (uppercase, empty, invalid char).
+    for bad_name in ["", "UpperCase", "bad space", "a/b"] {
+        let mut bad = StoredFloor::default();
+        bad.entries.entry(DEFENDER_FAMILY.to_owned()).or_default().insert(
+            bad_name.to_owned(),
+            StoredEntry::One {
+                base: StoredOne { value: text("on"), operator_set: false, named: false },
+                exception: None,
+                over: None,
+            },
+        );
+        assert!(Floor::from_stored(&bad).is_err(), "should reject {bad_name:?}");
+    }
+
+    // Malformed: Value::Null inside StoredOne.
+    let mut bad = StoredFloor::default();
+    bad.entries.entry(DEFENDER_FAMILY.to_owned()).or_default().insert(
+        "future_null".to_owned(),
+        StoredEntry::One {
+            base: StoredOne { value: Value::Null, operator_set: false, named: false },
+            exception: None,
+            over: None,
+        },
+    );
+    assert!(Floor::from_stored(&bad).is_err());
+
+    // Helper: `setting_wire_name` and `format_setting_names` (dedup, sorted, capped at 32, total count preserved).
+    assert_eq!(setting_wire_name(&defender("pua_protection")), "defender.pua_protection");
+    let mut many: Vec<SettingName> = (0..40).map(|i| defender(&format!("s_{i:02}"))).collect();
+    many.push(defender("s_00")); // duplicate
+    many.push(defender("INVALID NAME")); // skipped
+    let (formatted, total) = format_setting_names(&many);
+    assert_eq!(total, 40);
+    assert_eq!(formatted.len(), 32);
+    assert_eq!(formatted[0], "defender.s_00");
+    assert_eq!(formatted[31], "defender.s_31");
+    assert!(formatted.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn pf_7_pf_14_pf_25_floor_commit_consumes_statement_and_blocks_replay() {
+    let tenant_id = Id::from_bytes([0x10; 16]);
+    let device_id = Id::from_bytes([0x20; 16]);
+    let root = SigningKey::from_seed(KeyFamily::TenantRoot, &[1; 32]);
+    let op = SigningKey::from_seed(KeyFamily::Operator, &[2; 32]);
+    let dev = SigningKey::from_seed(KeyFamily::Device, &[3; 32]);
+    let anchor = TrustAnchor::new(tenant_id.clone(), root.public_key(), 1).expect("anchor");
+    let list_env = KeyListDraft {
+        tenant_id: tenant_id.clone(),
+        serial: 1,
+        signed_ms: NOW - DAY,
+        expires_ms: NOW + 10 * DAY,
+        keys: vec![KeyEntry::for_scripts(&op.public_key(), "Alice")],
+    }
+    .sign(&root)
+    .expect("sign key list");
+    let keys = KeyList::read(&list_env, &anchor).expect("read key list");
+
+    let stmt = PcStatement {
+        tenant_id,
+        target: Target {
+            device_id: device_id.clone(),
+            device_key: FixedBytes(dev.public_key().to_bytes()),
+            hostname: "LAB-PC".to_owned(),
+        },
+        statement_id: Id::from_bytes([0x30; 16]),
+        signed_ms: NOW - 60_000,
+        expires_ms: NOW + DAY,
+        act: PcAct::Exceptions(vec![item(DEFENDER_FAMILY, "pua_protection", text("off"), None)]),
+    };
+    let stmt_env = stmt.sign(&op).expect("sign statement");
+    let mut ledger = Ledger::default();
+    let clocks = at(NOW);
+    let pc = Pc {
+        anchor: &anchor,
+        keys: Some(&keys),
+        ledger: &ledger,
+        clocks,
+        device_id: &device_id,
+        device_key: &dev.public_key(),
+        hostname: Some("LAB-PC"),
+        on_probation: false,
+    };
+
+    let floor = Floor::start(DEFENDER);
+
+    // 1. Policy too weak even with statement -> Err(TooWeak), statement dropped unused, ledger untouched.
+    let too_weak_policy = policy(DefenderPolicyDocument {
+        pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Off)),
+        realtime_protection: Some(ScalarOverride::unlocked(Toggle::Off)),
+        ..DefenderPolicyDocument::default()
+    });
+    let unused = check_pc_exceptions(&stmt_env, &pc).expect("valid unused");
+    assert!(floor.judge_for_commit(&too_weak_policy, &[], Some(unused), &clocks).is_err());
+    assert!(ledger.is_empty());
+
+    // 2. Matching policy -> judge_for_commit returns FloorCommit -> commit consumes statement into ledger first.
+    let allowed_policy = pua(ProtectionMode::Off);
+    let unused = check_pc_exceptions(&stmt_env, &pc).expect("still unused after refusal");
+    let commit: FloorCommit = floor.judge_for_commit(&allowed_policy, &[], Some(unused), &clocks).expect("accepted");
+    let committed: CommittedFloor = commit.commit(&mut ledger).expect("commit succeeds");
+    assert!(committed.used.is_some());
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(committed.floor.now(&clocks).get(&defender("pua_protection")), Some(&one(text("off"))));
+
+    // 3. Replay of the same statement is refused by ledger check.
+    let pc_after = Pc {
+        anchor: &anchor,
+        keys: Some(&keys),
+        ledger: &ledger,
+        clocks,
+        device_id: &device_id,
+        device_key: &dev.public_key(),
+        hostname: Some("LAB-PC"),
+        on_probation: false,
+    };
+    assert_eq!(check_pc_exceptions(&stmt_env, &pc_after), Err(Refusal::AlreadyUsed));
+}
+
+#[test]
+fn pf_5_pf_16_apply_to_defender_raises_weaker_expired_scoped_and_unknown() {
+    let rule3 = Id::parse(ASR_RULES[2].guid).expect("rule 3");
+    let rule4 = Id::parse(ASR_RULES[3].guid).expect("rule 4");
+    let mut floor = Floor::start(DEFENDER);
+
+    // Raise floor: pua=block, network_protection=audit (operator_set), rule3=block (operator_set),
+    // exclusion_paths={Keep (perm), Exp (timed)}, asr_rule_exclusions.rule4={RuleKeep (perm), RuleExp (timed)}.
+    let raised_doc = policy(DefenderPolicyDocument {
+        pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+        network_protection: Some(ScalarOverride::unlocked(ProtectionMode::Audit)),
+        asr_rules: BTreeMap::from([(rule3.clone(), ScalarOverride::unlocked(AsrRuleMode::Block))]),
+        exclusion_paths: Some(SetOverride::unlocked([r"C:\Keep", r"C:\Exp"])),
+        asr_rule_exclusions: BTreeMap::from([(rule4.clone(), SetOverride::unlocked([r"C:\RKeep", r"C:\RExp"]))]),
+        ..DefenderPolicyDocument::default()
+    });
+    let excs = [
+        item(DEFENDER_FAMILY, "exclusion_paths", text(r"C:\Keep"), None),
+        item(DEFENDER_FAMILY, "exclusion_paths", text(r"C:\Exp"), Some(NOW + DAY)),
+        item(DEFENDER_FAMILY, &format!("asr_rule_exclusions.{rule4}"), text(r"C:\RKeep"), None),
+        item(DEFENDER_FAMILY, &format!("asr_rule_exclusions.{rule4}"), text(r"C:\RExp"), Some(NOW + DAY)),
+    ];
+    floor = take(&floor, &raised_doc, &excs, NOW).floor;
+
+    // After NOW + DAY, Exp and RExp have ended.
+    let after = at(NOW + 2 * DAY);
+    let mut settings = compiled_defender_settings(DefenderPolicyDocument {
+        pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Off)),
+        exclusion_paths: Some(SetOverride::unlocked([r"C:\Keep", r"C:\Exp", r"C:\Rogue"])),
+        asr_rule_exclusions: BTreeMap::from([(rule4.clone(), SetOverride::unlocked([r"C:\RKeep", r"C:\RExp"]))]),
+        ..DefenderPolicyDocument::default()
+    });
+    // Force network_protection to a stronger value but Builtin scope (should raise source to non-builtin while
+    // keeping Block).
+    settings.network_protection.value = PolicyValue::Known(ProtectionMode::Block);
+    settings.network_protection.source = ownrmm_proto::policy::ProvenanceSource::builtin(1);
+    // Force cloud_block_level to an unknown future value (must fall back to floor `High`).
+    settings.cloud_block_level.value = PolicyValue::Unknown(UnknownPolicyValue::String("future_level".to_owned()));
+
+    let (enforced, raised) = floor.apply_to_defender(&settings, &after);
+    assert_eq!(enforced.pua_protection.value, PolicyValue::Known(ProtectionMode::Block));
+    assert_eq!(enforced.network_protection.value, PolicyValue::Known(ProtectionMode::Block));
+    assert_ne!(enforced.network_protection.source.level, PolicyLevel::Builtin);
+    assert_eq!(enforced.cloud_block_level.value, PolicyValue::Known(CloudBlockLevel::High));
+    assert_eq!(enforced.exclusion_paths.members.iter().map(|m| m.value.as_str()).collect::<Vec<_>>(), vec![r"C:\Keep"]);
+    assert_eq!(
+        enforced
+            .asr_rule_exclusions
+            .get(&rule4)
+            .expect("rule4 present")
+            .members
+            .iter()
+            .map(|m| m.value.as_str())
+            .collect::<Vec<_>>(),
+        vec![r"C:\RKeep"]
+    );
+    // Omitted asr_rule_exclusions rules must NOT appear in `raised` (`PF-4` item 3), while rule3 IS raised because
+    // the floor holds operator_set scope on rule 3 (`GradedWithScope`).
+    assert_eq!(
+        raised,
+        vec![
+            defender(&format!("asr_rule_exclusions.{rule4}")),
+            defender(&format!("asr_rules.{rule3}")),
+            defender("cloud_block_level"),
+            defender("exclusion_paths"),
+            defender("network_protection"),
+            defender("pua_protection"),
+        ]
+    );
+    assert!(raised.windows(2).all(|w| w[0] < w[1]));
+
+    // Cap at 32 when more than 32 Defender settings are raised.
+    let mut weak_all = compiled_defender_settings(DefenderPolicyDocument {
+        realtime_protection: Some(ScalarOverride::unlocked(Toggle::Off)),
+        behavior_monitoring: Some(ScalarOverride::unlocked(Toggle::Off)),
+        ioav_protection: Some(ScalarOverride::unlocked(Toggle::Off)),
+        script_scanning: Some(ScalarOverride::unlocked(Toggle::Off)),
+        network_protection: Some(ScalarOverride::unlocked(ProtectionMode::Off)),
+        pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Off)),
+        cloud_protection: Some(ScalarOverride::unlocked(Toggle::Off)),
+        block_at_first_sight: Some(ScalarOverride::unlocked(Toggle::Off)),
+        sample_submission: Some(ScalarOverride::unlocked(SampleSubmission::Never)),
+        cloud_block_level: Some(ScalarOverride::unlocked(CloudBlockLevel::Default)),
+        cloud_extended_timeout_s: Some(ScalarOverride::unlocked(0)),
+        enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Observe)),
+        expect_tamper_protection: Some(ScalarOverride::unlocked(Toggle::Off)),
+        signature_max_age_hours: Some(ScalarOverride::unlocked(168)),
+        drift_interval_minutes: Some(ScalarOverride::unlocked(60)),
+        exclusion_paths: Some(SetOverride::unlocked([r"C:\Bad"])),
+        exclusion_extensions: Some(SetOverride::unlocked([".bad"])),
+        exclusion_processes: Some(SetOverride::unlocked([r"C:\bad.exe"])),
+        exclusion_ip_addresses: Some(SetOverride::unlocked(["1.2.3.4"])),
+        asr_exclusions: Some(SetOverride::unlocked([r"C:\bad_asr"])),
+        asr_rules: ASR_RULES
+            .iter()
+            .map(|r| (Id::parse(r.guid).expect("guid"), ScalarOverride::unlocked(AsrRuleMode::Off)))
+            .collect(),
+        ..DefenderPolicyDocument::default()
+    });
+    weak_all.server_primary_antivirus.value = PolicyValue::Known(ServerPrimaryAntivirus::ThirdParty);
+    let (_, capped) = Floor::start(DEFENDER).apply_to_defender(&weak_all, &at(NOW));
+    assert_eq!(capped.len(), 32);
+    assert!(capped.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn pf_3_floor_only_defender_matches_floor() {
+    let mut floor = Floor::start(DEFENDER);
+    let strong = policy(DefenderPolicyDocument {
+        pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+        network_protection: Some(ScalarOverride::unlocked(ProtectionMode::Block)),
+        cloud_extended_timeout_s: Some(ScalarOverride::unlocked(50)),
+        ..DefenderPolicyDocument::default()
+    });
+    floor = take(&floor, &strong, &[], NOW).floor;
+
+    let enforced = floor.floor_only_defender(&at(NOW));
+    assert_eq!(enforced.pua_protection.value, PolicyValue::Known(ProtectionMode::Block));
+    assert_eq!(enforced.network_protection.value, PolicyValue::Known(ProtectionMode::Block));
+    assert_ne!(enforced.network_protection.source.level, PolicyLevel::Builtin);
+    assert_eq!(enforced.cloud_extended_timeout_s.value, PolicyValue::Known(50));
+    assert!(enforced.exclusion_paths.members.is_empty());
+}
+
+#[test]
+fn pf_5_pf_16_apply_to_windows_update_raises_all_categories() {
+    let clocks = at(NOW);
+    let mut floor = Floor::start(BOTH);
+    let approve_key = "update:0a0a0a0a-0a0a-0a0a-0a0a-0a0a0a0a0a0a";
+    let approve = UpdateDecision::Approve(ApprovalLimit::ThroughRevision(200));
+
+    // Raise metered_downloads=allow, licence_terms=accept, and add held_updates: one permanent, one expiring.
+    let initial_decisions = vec![
+        decided(PolicyLevel::Tenant, "kb:5000001", UpdateDecision::Hold),
+        decided(PolicyLevel::Tenant, "kb:5000002", UpdateDecision::Hold),
+    ];
+    let raised_doc = update_policy(
+        DeviceRing::Standard,
+        WindowsUpdatePolicyDocument {
+            metered_downloads: Some(ScalarOverride::unlocked(MeteredDownloads::Allow)),
+            licence_terms: Some(ScalarOverride::unlocked(LicenceTerms::Accept)),
+            ..WindowsUpdatePolicyDocument::default()
+        },
+        initial_decisions,
+        |_: &mut CompiledWindowsUpdateSettings| {},
+    );
+    let excs = [
+        item(WINDOWS_UPDATE_FAMILY, "held_updates", text("kb:5000001"), None),
+        item(WINDOWS_UPDATE_FAMILY, "held_updates", text("kb:5000002"), Some(NOW + DAY)),
+    ];
+    floor = take(&floor, &Values::of(&raised_doc), &excs, NOW).floor;
+
+    // Build a weaker Windows Update policy (one field of update_plan modified -> all 9 fields restored).
+    let after = at(NOW + 2 * DAY);
+    let mut weak_wu = compiled_update_settings(
+        WindowsUpdatePolicyDocument {
+            notice_minutes: Some(ScalarOverride::unlocked(15)),
+            enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Enforce)),
+            classifications: BTreeMap::from([(
+                Classification::CriticalUpdates,
+                ScalarOverride::unlocked(Inclusion::Exclude),
+            )]),
+            ring_approval: BTreeMap::from([(DeviceRing::Standard, ScalarOverride::unlocked(RingApproval::Manual))]),
+            ring_wait_days: BTreeMap::from([(DeviceRing::Standard, ScalarOverride::unlocked(21))]),
+            metered_downloads: Some(ScalarOverride::unlocked(MeteredDownloads::Pause)),
+            minimum_free_disk_mb: Some(ScalarOverride::unlocked(20_480)),
+            licence_terms: Some(ScalarOverride::unlocked(LicenceTerms::NeedsAttention)),
+            ..WindowsUpdatePolicyDocument::default()
+        },
+        vec![
+            decided(PolicyLevel::Tenant, "kb:5000001", UpdateDecision::Hold),
+            decided(PolicyLevel::Tenant, "kb:5000002", UpdateDecision::Hold),
+            decided(PolicyLevel::Tenant, "kb:5000003", UpdateDecision::Decline),
+            decided(PolicyLevel::Tenant, approve_key, approve),
+        ],
+    );
+    // Also test a hold behind an approval (`WU-61`): approval must stay while the underlying hold is stripped.
+    let approved_with_hold = weak_wu.update_decisions.get_mut(approve_key).expect("approved");
+    approved_with_hold.otherwise.push(WiderDecision {
+        value: PolicyValue::Known(UpdateDecision::Hold),
+        source: DecisionSource {
+            level: PolicyLevel::Global,
+            target: None,
+            tag_priority: None,
+            decision_id: Id::from_bytes([25; 16]),
+            decision_version: 1,
+        },
+    });
+    // Also add an unknown key with an unknown decision value (must be stripped).
+    let mut unknown_decision = approved_with_hold.clone();
+    unknown_decision.merged.value = PolicyValue::Unknown(UnknownPolicyValue::String("future_hold".to_owned()));
+    unknown_decision.otherwise.clear();
+    weak_wu.update_decisions.insert("future:unknown".to_owned(), unknown_decision);
+
+    let (enforced, raised) = floor.apply_to_windows_update(&weak_wu, "standard", &after);
+    // All 9 fields of update_plan restored to observing defaults.
+    assert_eq!(enforced.enforcement_mode.value, PolicyValue::Known(EnforcementMode::Observe));
+    assert_eq!(enforced.notice_minutes.value, PolicyValue::Known(30));
+    assert_eq!(enforced.windows_automatic_updates.value, PolicyValue::Known(AutomaticUpdating::Hold));
+    assert_eq!(enforced.restart_policy.value, PolicyValue::Known(RestartPolicy::Suppress));
+    assert_eq!(enforced.away_sessions.value, PolicyValue::Known(AwaySessions::Wait));
+    assert_eq!(enforced.snooze_limit.value, PolicyValue::Known(3));
+    assert_eq!(enforced.snooze_minutes.value, PolicyValue::Known(60));
+    assert_eq!(enforced.notice_message.value, PolicyValue::Known(String::new()));
+    assert_eq!(enforced.maintenance_windows.value, PolicyValue::Known(Vec::<MaintenanceWindow>::new()));
+    // Scalar fields raised / clamped.
+    assert_eq!(
+        enforced.classifications.get("critical_updates").expect("critical").value,
+        PolicyValue::Known(Inclusion::Include)
+    );
+    assert_eq!(
+        enforced.ring_approval.get("standard").expect("standard").value,
+        PolicyValue::Known(RingApproval::Automatic)
+    );
+    // `raised_doc` used `DeviceRing::Standard` whose built-in wait is 7 days, so the floor moved to 7; 21 clamps to 7.
+    assert_eq!(enforced.ring_wait_days.get("standard").expect("standard").value, PolicyValue::Known(7));
+    assert_eq!(enforced.metered_downloads.value, PolicyValue::Known(MeteredDownloads::Allow));
+    assert_eq!(enforced.minimum_free_disk_mb.value, PolicyValue::Known(10_240));
+    assert_eq!(enforced.licence_terms.value, PolicyValue::Known(LicenceTerms::Accept));
+    // Decisions: keep stays, exp/unlisted/future:unknown removed, approved preserved without underlying Hold.
+    assert!(enforced.update_decisions.contains_key("kb:5000001"));
+    assert!(!enforced.update_decisions.contains_key("kb:5000002"));
+    assert!(!enforced.update_decisions.contains_key("kb:5000003"));
+    assert!(!enforced.update_decisions.contains_key("future:unknown"));
+    let kept_approved = enforced.update_decisions.get(approve_key).expect("approved preserved");
+    assert!(matches!(kept_approved.merged.value, PolicyValue::Known(UpdateDecision::Approve(_))));
+    assert!(kept_approved.otherwise.is_empty());
+
+    let wu = |s: &str| SettingName::new(WINDOWS_UPDATE_FAMILY, s);
+    assert_eq!(
+        raised,
+        vec![
+            wu("classifications.critical_updates"),
+            wu("held_updates"),
+            wu("licence_terms"),
+            wu("metered_downloads"),
+            wu("minimum_free_disk_mb"),
+            wu("own_ring_approval"),
+            wu("own_ring_wait_days"),
+            wu("update_plan"),
+        ]
+    );
+    assert!(raised.windows(2).all(|w| w[0] < w[1]));
+
+    // A wait_days within FREE_WAIT_DAYS (10 <= 14) is NOT raised.
+    let ok_wait = compiled_update_settings(
+        WindowsUpdatePolicyDocument {
+            ring_wait_days: BTreeMap::from([(DeviceRing::Standard, ScalarOverride::unlocked(10))]),
+            metered_downloads: Some(ScalarOverride::unlocked(MeteredDownloads::Allow)),
+            licence_terms: Some(ScalarOverride::unlocked(LicenceTerms::Accept)),
+            ..WindowsUpdatePolicyDocument::default()
+        },
+        Vec::new(),
+    );
+    let (_, none_raised) = floor.apply_to_windows_update(&ok_wait, "standard", &clocks);
+    assert!(none_raised.is_empty());
+}
+
+#[test]
+fn pf_6_diff_defender_in_mode_respects_is_named() {
+    let rule = Id::parse(ASR_RULES[3].guid).expect("rule");
+    let profile = win11_profile();
+    let mut actual = DefenderActualState::compliant_builtin_defaults();
+    actual.pua_protection = ObservedSetting::Value(ProtectionMode::Block);
+    actual.cloud_extended_timeout_s = ObservedSetting::Value(50);
+    actual.sample_submission = ObservedSetting::Value(SampleSubmission::Safe);
+    actual.asr_rules.insert(rule.clone(), ObservedSetting::Value(ObservedAsrRuleMode::Block));
+
+    let desired_doc = DefenderPolicyDocument {
+        pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Audit)),
+        cloud_extended_timeout_s: Some(ScalarOverride::unlocked(20)),
+        sample_submission: Some(ScalarOverride::unlocked(SampleSubmission::Prompt)),
+        asr_rules: BTreeMap::from([(rule.clone(), ScalarOverride::unlocked(AsrRuleMode::Audit))]),
+        ..DefenderPolicyDocument::default()
+    };
+    let desired = compiled_defender_settings(desired_doc.clone());
+    let desired_values = policy(desired_doc);
+
+    // Outside mode (`diff_defender`): DF-61 writes operator-set weaker values on all four.
+    let outside = diff_defender(&desired, &actual, &profile);
+    assert_eq!(outside.pua_protection.write_value, Some(ProtectionMode::Audit));
+    assert_eq!(outside.cloud_extended_timeout_s.write_value, Some(20));
+    assert_eq!(outside.sample_submission.write_value, Some(SampleSubmission::Prompt));
+    assert_eq!(outside.asr_rules.get(&rule).expect("rule").write_value, Some(AsrRuleMode::Audit));
+
+    // In mode when floor already allows them WITHOUT `named`: leaves stronger local values alone.
+    let (unnamed_floor, _) = Floor::joined(DEFENDER, &desired_values);
+    let in_mode_unnamed = diff_defender_in_mode(&desired, &actual, &profile, &unnamed_floor, &at(NOW));
+    assert_eq!(in_mode_unnamed.pua_protection.write_value, None);
+    assert_eq!(in_mode_unnamed.cloud_extended_timeout_s.write_value, None);
+    assert_eq!(in_mode_unnamed.sample_submission.write_value, None);
+    assert_eq!(in_mode_unnamed.asr_rules.get(&rule).expect("rule").write_value, None);
+
+    // In mode with timed `named` exceptions for pua_protection, cloud_extended_timeout_s, and asr_rules.<rule>
+    // (NOT sample_submission): writes the three named settings exact, leaves sample_submission alone.
+    let named_excs = [
+        item(DEFENDER_FAMILY, "pua_protection", text("audit"), Some(NOW + DAY)),
+        item(DEFENDER_FAMILY, "cloud_extended_timeout_s", Value::Int(20), Some(NOW + DAY)),
+        item(DEFENDER_FAMILY, &format!("asr_rules.{rule}"), text("audit"), Some(NOW + DAY)),
+    ];
+    let named_floor = take(&unnamed_floor, &desired_values, &named_excs, NOW).floor;
+    let in_mode_named = diff_defender_in_mode(&desired, &actual, &profile, &named_floor, &at(NOW));
+    assert_eq!(in_mode_named.pua_protection.write_value, Some(ProtectionMode::Audit));
+    assert_eq!(in_mode_named.cloud_extended_timeout_s.write_value, Some(20));
+    assert_eq!(in_mode_named.asr_rules.get(&rule).expect("rule").write_value, Some(AsrRuleMode::Audit));
+    assert_eq!(in_mode_named.sample_submission.write_value, None);
+
+    // Once the timed `named` exceptions expire, stronger local state is left alone again.
+    let in_mode_expired = diff_defender_in_mode(&desired, &actual, &profile, &named_floor, &at(NOW + 2 * DAY));
+    assert_eq!(in_mode_expired.pua_protection.write_value, None);
+    assert_eq!(in_mode_expired.cloud_extended_timeout_s.write_value, None);
+    assert_eq!(in_mode_expired.asr_rules.get(&rule).expect("rule").write_value, None);
+    assert_eq!(in_mode_expired.sample_submission.write_value, None);
 }
