@@ -177,8 +177,12 @@ test.describe('rolling out the agent against a real server', { tag: SERVER_TAG }
 			}).toPass({ timeout: 30_000 });
 
 			// 4. Server restart keeps lower version 9.0.0 paused in the console, and a new 9.0.0 rollout stays stopped.
+			// Leave the page before crashing the server so `settleBeforeNavigating` lets Refresh's
+			// follow-up requests settle and no page request hits the dead backend during restart.
+			const rolloutUrl = page.url();
+			await page.goto('about:blank');
 			await stack.crash();
-			await page.reload({ waitUntil: 'networkidle' });
+			await page.goto(rolloutUrl, { waitUntil: 'networkidle' });
 			await expect(lines).toContainText('Stopped.');
 			await view.getByRole('button', { name: 'End…' }).click();
 			await view.getByRole('button', { name: 'End the rollout' }).click();
