@@ -378,6 +378,12 @@ impl Unknown {
 }
 
 impl UpdateSettings {
+    /// The built-in notice promise when no Windows Update policy reaches a PC (`WU-53`, `WU-93`, `Q-240`).
+    #[must_use]
+    pub fn builtin_notice() -> NoticeRules {
+        NoticeRules { minutes: 30, snooze_minutes: 60, snooze_limit: 3, message: String::new() }
+    }
+
     /// Reads a compiled family. `None` is a device without one: it takes the built-in values, and has no ring (`WU-63`).
     #[must_use]
     pub fn of(settings: Option<&CompiledWindowsUpdateSettings>) -> Self {

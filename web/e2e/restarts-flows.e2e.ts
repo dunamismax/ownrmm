@@ -155,6 +155,10 @@ test.describe('P3.2d3 restarting a PC on request', () => {
 		await openRestart(page).press('Enter');
 		const panel = panelOf(page);
 		await expect(panel.getByRole('heading', { name: 'Restart HARBOUR-DESK-01' })).toBeFocused();
+		await expect(panel).toContainText(
+			'standard 30-minute notice if no Windows Update policy applies'
+		);
+		await expect(panel).toContainText('Choosing this asks for fresh verification.');
 		await expect(panel).toContainText('You cannot shorten that');
 		await expect(panel).toContainText('restarts soon after somebody has turned it on');
 		await expect(panel).toContainText('With nobody signed in it restarts at once');
@@ -259,6 +263,60 @@ test.describe('P3.2d3 restarting a PC on request', () => {
 		await expect(page.getByText('The PC is asked to restart.')).toBeFocused();
 		expect(mock.restarts.map((one) => one.away_sessions)).toEqual(['wait', 'after_notice']);
 		expect(new Set(mock.restarts.map((one) => one.request_id)).size).toBe(2);
+	});
+
+	test('Q-239: after_notice prompts for fresh step-up and replays, while wait needs none', async ({
+		page
+	}) => {
+		const mock = await mount(page, 'technician');
+		let stepUpDone = false;
+		await page.route('**/api/v1/session/step-up', (route) => {
+			stepUpDone = true;
+			return route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					operator: {
+						id: '00000000-0000-4000-8000-000000000001',
+						email: 'technician@example.test',
+						display_name: 'Synthetic technician',
+						is_super_admin: false
+					},
+					tenants: [{ tenant_id: TENANT, name: 'Harbour Clinic', role: 'technician' }],
+					expires_ms: Date.now() + 12 * 60 * 60 * 1000,
+					step_up_until_ms: Date.now() + 5 * 60 * 1000
+				})
+			});
+		});
+		await page.route(`**/api/v1/tenants/${TENANT}/devices/${DEVICE}/restart`, (route) => {
+			const body = route.request().postDataJSON() as { away_sessions?: string; request_id: string };
+			if (body.away_sessions === 'after_notice' && !stepUpDone) {
+				return route.fulfill({
+					status: 403,
+					contentType: 'application/json',
+					body: JSON.stringify({
+						error: 'step_up_required',
+						message: 'Fresh verification required.'
+					})
+				});
+			}
+			return route.fallback();
+		});
+
+		await page.goto(PC, { waitUntil: 'networkidle' });
+		await openRestart(page).click();
+		await panelOf(page).getByRole('radio', { name: 'Restart after the same time' }).check();
+		await ask(page).click();
+
+		const dialog = page.getByRole('dialog', { name: 'Confirm your identity' });
+		await expect(dialog).toBeVisible();
+		await expect(dialog).toContainText('restart this PC while signed-in users are away');
+		await dialog.getByLabel('Six-digit authenticator code').fill('123456');
+		await dialog.getByRole('button', { name: 'Verify code' }).click();
+
+		await expect(page.getByText('The PC is asked to restart.')).toBeFocused();
+		expect(stepUpDone).toBe(true);
+		expect(mock.restarts.map((one) => one.away_sessions)).toEqual(['after_notice']);
 	});
 
 	test('answers who restarted the PC, also to an auditor', async ({ page }) => {

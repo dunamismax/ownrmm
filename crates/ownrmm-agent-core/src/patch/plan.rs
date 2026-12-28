@@ -50,6 +50,8 @@ impl std::fmt::Debug for PolicyInput<'_> {
 #[derive(Debug, Default)]
 pub(super) struct Plan {
     policy: Option<(Sha256Hex, UpdateSettings)>,
+    /// A verified compiled policy is held (and `windows_update` was not omitted in signed-script mode, `PF-4`, `Q-240`).
+    has_verified_policy: bool,
     /// What it says of Windows' own updating (`WU-16`).
     pub wish: HoldWish,
     /// Somebody made it. The built-in values alone are no policy (`WU-93`).
@@ -153,10 +155,13 @@ impl PatchEngine {
         now: u64,
     ) -> Option<PatchPermission> {
         let family = input.family.filter(|_| WINDOWS_UPDATES);
+        self.plan.has_verified_policy = WINDOWS_UPDATES && (family.is_some() || input.is_absent);
         if self.plan.policy.as_ref().map(|(sha256, _)| *sha256) != family.map(|(sha256, _)| sha256) {
             self.plan.policy = family.map(|(sha256, settings)| (sha256, UpdateSettings::of(Some(settings))));
-            self.plan.is_made = input.has_policy;
+            self.plan.is_made = family.is_some() && input.has_policy;
             (self.plan.is_new, self.plan.look_mono_ms) = (true, now);
+        } else {
+            self.plan.is_made = family.is_some() && input.has_policy;
         }
         // Taken out for as long as it is read.
         let policy = self.plan.policy.take();
@@ -228,6 +233,12 @@ impl PatchEngine {
     /// Whether somebody's policy for this family reaches the machine, and not the built-in values alone (`WU-93`).
     pub(super) fn has_policy(&self) -> bool {
         self.plan.policy.is_some() && self.plan.is_made
+    }
+
+    /// Whether a verified compiled policy has reached this agent (and `windows_update` was not omitted in
+    /// signed-script mode per `PF-4`, `Q-240`).
+    pub(super) const fn has_verified_policy(&self) -> bool {
+        self.plan.has_verified_policy
     }
 
     /// The window that is open now, by every clock that counts (`WU-71`, `PF-27`).

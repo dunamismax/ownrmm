@@ -4321,33 +4321,67 @@ fn lone_pc(harness: &RealServerHarness, tenant: &Id, name: &str) -> LonePc {
     LonePc { agent, driver, device, windows, _state: state }
 }
 
-/// `WU-93`: where nobody has made a policy, the real server compiles the built-in values, and both it and the real agent that
-/// holds them say that there is no policy, and not that one observes.
+/// `WU-93`, `Q-240`: where nobody has made a Windows Update policy, the real server compiles the built-in values, and
+/// both the real server and the real agent allow an operator restart request using the 30-minute built-in notice and
+/// proactively name the boot.
 #[test]
 fn wu_93_a_real_server_and_a_real_agent_know_a_pc_that_no_policy_reaches() {
-    use crate::patch::RestartJudgement;
-    use ownrmm_proto::api::DeviceUpdatesResponse;
+    use crate::patch::{RawBoot, RestartJudgement};
+    use ownrmm_policy::UpdateSettings;
+    use ownrmm_proto::api::{DeviceUpdatesResponse, JobState, RestartDeviceResponse};
     use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
-    use ownrmm_proto::restart::RestartReason;
 
     let Some(harness) = RealServerHarness::start() else {
         return;
     };
     let tenant = harness.create_tenant("P32d5 No Policy").id;
-    let LonePc { agent, driver, device, _state, .. } = lone_pc(&harness, &tenant, "p32d5-agent");
+    let LonePc { agent, driver, device, windows, _state } = lone_pc(&harness, &tenant, "p32d5-agent");
+    {
+        let mut inside = windows.0.lock().expect("machine");
+        inside.environment.boot = RawBoot::Absent;
+        inside.next_boot = Some(Id::from_bytes([9; 16]));
+    }
     let path = format!("/api/v1/tenants/{tenant}/devices/{device}/updates");
     let updates_of = || -> DeviceUpdatesResponse {
         let reply = operator_request(harness.operator_addr, "GET", &path, Some(&harness.session_cookie), None);
         assert_eq!(reply.status, 200);
         json::decode(&reply.body, 1 << 20).expect("its updates")
     };
-    // The report comes after the policy, and says how many requests are left.
-    let is_told = || updates_of().restarts_left == Some(4);
-    let (agent, _) = run_agent_until(&harness, agent, driver, "a report", &is_told);
+    // The report comes after the policy, and says how many requests are left; the boot is named proactively.
+    let is_told = || {
+        updates_of().restarts_left == Some(4)
+            && matches!(windows.0.lock().expect("machine").environment.boot, RawBoot::Is(_))
+    };
+    let (agent, driver) = run_agent_until(&harness, agent, driver, "a report and boot name", &is_told);
     let held = agent.store().policy().expect("a policy");
     assert!(held.windows_update().is_some() && !held.compiled.has_policy_for(WINDOWS_UPDATE_FAMILY));
-    assert_eq!(agent.patch_engine().judge_restart(), RestartJudgement::Refused(RestartReason::NoPolicy));
-    assert_eq!(updates_of().restart_refusal.as_deref(), Some("no_policy"));
+    assert_eq!(agent.patch_engine().judge_restart(), RestartJudgement::Allowed(UpdateSettings::builtin_notice()));
+    assert_eq!(updates_of().restart_refusal, None);
+
+    // Operator restart succeeds end-to-end with no Windows Update policy assigned.
+    let body = format!(r#"{{"request_id":"{}"}}"#, Id::from_bytes([0x40; 16]));
+    let reply = operator_request(
+        harness.operator_addr,
+        "POST",
+        &format!("/api/v1/tenants/{tenant}/devices/{device}/restart"),
+        Some(&harness.session_cookie),
+        Some(body.as_bytes()),
+    );
+    assert_eq!(reply.status, 201, "{}", String::from_utf8_lossy(&reply.body));
+    let job_id = json::decode::<RestartDeviceResponse>(&reply.body, 65_536).expect("a job").job.id;
+    let log = driver.inner.log.clone();
+    let is_asked = || log.events().iter().any(|event| matches!(event, LogEvent::Restart { .. }));
+    let (agent, mut driver) = run_agent_until(&harness, agent, driver, "restart with no policy", &is_asked);
+    assert_eq!(driver.inner.restarts, [false]);
+    assert_eq!(harness.get_job(&tenant, &job_id).summary.state, JobState::Running);
+    drop(agent);
+
+    windows.0.lock().expect("machine").environment.boot = RawBoot::Absent;
+    driver.inner.enrollment_token = None;
+    let agent = AgentLoop::open(restarting_config(), &driver).expect("an agent");
+    let is_done = || harness.get_job(&tenant, &job_id).summary.state == JobState::Finished;
+    let _ = run_agent_until(&harness, agent, driver, "restart finished", &is_done);
+    assert_eq!(harness.get_job(&tenant, &job_id).summary.restart.expect("an end").result.as_deref(), Some("restarted"));
 }
 
 /// `P3.2d3`: from the operator's request to the call of Windows and, after the boot, back to the job, with the real server, its

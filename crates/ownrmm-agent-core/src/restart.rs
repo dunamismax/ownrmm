@@ -290,8 +290,8 @@ impl RestartEngine {
             // Whatever this process or the one before asked for in this boot has had its time (`WU-180`).
             patch.miss_last_restart(driver);
         }
-        if moment.takes_requests && moment.rules.is_some() {
-            // Now, so that a request need not wait for the name (`WU-172`).
+        if moment.takes_requests && matches!(patch.judge_restart(), RestartJudgement::Allowed(_)) {
+            // Now, so that a request need not wait for the name (`WU-172`, `Q-240`).
             patch.want_boot_name(now);
         }
         if let Some(request) = moment.request.filter(|request| !self.has_outcome(request)) {

@@ -1871,21 +1871,14 @@ fn wu_93_what_the_policy_does_not_let_happen_is_refused_and_shows_nothing() {
     house.pc.take(observing, Vec::new());
     house.ask(AwaySessions::Wait);
     assert_eq!(house.until_end(MINUTE), not(RestartReason::Observe));
-    // Where no policy reaches, the server sends the built-in values.
-    house.pc.is_made = false;
-    house.pc.take(WindowsUpdatePolicyDocument::default(), Vec::new());
-    house.ask(AwaySessions::Wait);
-    assert_eq!(house.until_end(MINUTE), not(RestartReason::NoPolicy));
+    // A Windows Update policy that does not say `enforce` defaults to `observe` -> refused `Observe`.
     house.pc.is_made = true;
     house.pc.take(WindowsUpdatePolicyDocument::default(), Vec::new());
     house.ask(AwaySessions::Wait);
     assert_eq!(house.until_end(MINUTE), not(RestartReason::Observe), "somebody made one that does not say enforce");
-    let policy = house.pc.policy.take();
-    house.ask(AwaySessions::Wait);
-    assert_eq!(house.until_end(MINUTE), not(RestartReason::NoPolicy));
-    house.pc.policy = policy;
-    house.pc.take(document(RestartPolicy::Notify), Vec::new());
-    // Another product looks after its updates, and so after its restarts.
+    // Another product looks after its updates, and so after its restarts — even with no Windows Update policy (`Q-240`).
+    house.pc.is_made = false;
+    house.pc.take(WindowsUpdatePolicyDocument::default(), Vec::new());
     let mut elsewhere = with_policy(&wsus_policy());
     elsewhere.services = Some(vec![service(WSUS, true, true)]);
     house.pc.site.set(|machine| machine.environment = elsewhere);
@@ -1895,6 +1888,76 @@ fn wu_93_what_the_policy_does_not_let_happen_is_refused_and_shows_nothing() {
     assert_eq!((house.shows().len(), house.restarts()), (0, 0));
     // None of them has used one of the four.
     assert_eq!(house.pc.site.report().restarts_left, Some(MAX_RESTARTS_A_DAY));
+}
+
+#[test]
+fn wu_93_q_240_no_windows_update_policy_allows_restart_with_builtin_notice_and_unverified_never_fails_open() {
+    // 1. Built-in-only compiled family (`is_made = false`) allows restart with the 30-min built-in notice
+    //    and proactively names an unnamed boot (`WU-172`, `Q-240`).
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.pc.is_made = false;
+    house.pc.take(WindowsUpdatePolicyDocument::default(), Vec::new());
+    house.pc.site.set(|machine| {
+        machine.environment.boot = RawBoot::Absent;
+        machine.next_boot = Some(Id::from_bytes([9; 16]));
+    });
+    house.run(20 * MINUTE);
+    assert!(
+        matches!(house.pc.site.see(|machine| machine.environment.boot.clone()), RawBoot::Is(_)),
+        "Q-240: boot must be named proactively when no Windows Update policy reaches the PC"
+    );
+    assert_eq!(
+        house.pc.site.engine.judge_restart(),
+        crate::patch::RestartJudgement::Allowed(ownrmm_policy::UpdateSettings::builtin_notice())
+    );
+    house.ask(AwaySessions::Wait);
+    let took = house.until_restart(HOUR);
+    assert!((28 * MINUTE..32 * MINUTE).contains(&took), "built-in 30-min notice must apply, got {took} ms");
+
+    // 2. Verified policy with absent `windows_update` family outside signed-script mode (`is_absent = true`, `policy = None`)
+    //    also uses built-in 30-min notice (never `UnknownSetting`).
+    let mut house = at_rest(&[1], document(RestartPolicy::Notify));
+    house.pc.policy = None;
+    house.pc.is_made = false;
+    house.pc.is_absent = true;
+    house.step(MINUTE);
+    assert_eq!(
+        house.pc.site.engine.judge_restart(),
+        crate::patch::RestartJudgement::Allowed(ownrmm_policy::UpdateSettings::builtin_notice())
+    );
+    house.ask(AwaySessions::Wait);
+    let took = house.until_restart(HOUR);
+    assert!((28 * MINUTE..32 * MINUTE).contains(&took), "absent family uses 30-min built-in notice: {took}");
+
+    // 3. Unverified/missing policy (`policy = None, is_absent = false`, which is also the PF-4 state when
+    //    `windows_update` is stripped in signed-script mode): NEVER fails open, NEVER proactively names boot!
+    let mut house = at_rest(&[], document(RestartPolicy::Notify));
+    house.pc.policy = None;
+    house.pc.is_made = false;
+    house.pc.is_absent = false;
+    house.pc.site.set(|machine| {
+        machine.environment.boot = RawBoot::Absent;
+        machine.next_boot = Some(Id::from_bytes([10; 16]));
+    });
+    house.run(20 * MINUTE);
+    assert_eq!(
+        house.pc.site.see(|machine| machine.environment.boot.clone()),
+        RawBoot::Absent,
+        "PF-4 / Q-240: unverified/absent policy must NEVER proactively name the boot"
+    );
+    assert_eq!(house.pc.site.engine.judge_restart(), crate::patch::RestartJudgement::NotYet);
+    house.ask(AwaySessions::Wait);
+    let end = house.until_end(5 * HOUR);
+    assert_eq!(
+        end,
+        RequestOutcome::Ended(RestartEnd::NotRestarted {
+            reason: RestartReason::OutOfTime.as_str().to_owned(),
+            blocked: Some(RestartBlocked::Settling.as_str().to_owned()),
+            error: None,
+        }),
+        "must never fail open without a verified policy"
+    );
+    assert_eq!(house.restarts(), 0);
 }
 
 #[test]

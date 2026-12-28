@@ -84,6 +84,7 @@ pub(super) fn update(n: u32, revision: i32) -> RawUpdate {
         max_download_bytes: Some(1_594_518_896),
         changed_ms: Some(PATCH_TUESDAY),
         supersedes: Vec::new(),
+        supersedes_unreadable: false,
         software: Some(true),
         installed: Some(false),
         restart_required: Some(false),

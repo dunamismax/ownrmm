@@ -46,6 +46,8 @@ const MAX_BEGAN: usize = 256;
 const BEGAN_FOR_MS: u64 = 17 * 86_400_000;
 /// Most installs of one revision that the policy starts (`WU-36`).
 pub const MAX_INSTALL_TRIES: u8 = 3;
+/// Consecutive qualifying `unreadable_only` scans before eligible updates proceed (`WU-64`, `Q-227`).
+pub(super) const MAX_UNREADABLE_ONLY_SCANS: u8 = 3;
 
 /// One download or install, from its intent on (`WU-38`), or something that a scan observed (`WU-34`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,6 +206,8 @@ pub(super) struct Journal {
     learned: BTreeMap<Id, u64>,
     /// The updates whose install was verified here and that replace something. Older ones have smaller numbers.
     verified: BTreeMap<UpdateIdentity, u64>,
+    /// Consecutive qualifying `unreadable_only` scans (`WU-64`, `WU-150`, `Q-227`), `0..=3`.
+    pub unreadable_only_scans: u8,
 }
 
 fn uint(value: &Value) -> Option<u64> {
@@ -370,6 +374,9 @@ impl Journal {
             Value::Array(vec![text(identity.update_id()), number(u64::from(identity.revision())), number(*order)])
         });
         put("verified", verified.collect());
+        if self.unreadable_only_scans > 0 {
+            members.insert("unreadable_only_scans".to_owned(), number(u64::from(self.unreadable_only_scans)));
+        }
     }
 
     fn decode_notes(&mut self, members: &mut BTreeMap<String, Value>) -> Option<()> {
@@ -407,6 +414,13 @@ impl Journal {
             Some((UpdateIdentity::new(id(update_id)?, u32::try_from(uint(revision)?).ok()?).ok()?, uint(order)?))
         };
         self.verified = take("verified")?.iter().map(verified).collect::<Option<_>>()?;
+        self.unreadable_only_scans = match members.remove("unreadable_only_scans") {
+            None => 0,
+            Some(value) => {
+                let count = small(&value)?;
+                (count <= MAX_UNREADABLE_ONLY_SCANS).then_some(count)?
+            }
+        };
         Some(())
     }
 
@@ -1266,8 +1280,17 @@ mod tests {
         }
         journal.learned = (0..MAX_REPLACING).map(|n| (id_of(n), latest)).collect();
         journal.verified = (0..MAX_VERIFIED).map(|n| (identity(n), latest)).collect();
+        journal.unreadable_only_scans = MAX_UNREADABLE_ONLY_SCANS;
         assert_eq!(journal.save(driver.storage(), driver.rng()), Ok(()));
         assert_eq!(Journal::open(driver.storage()).0, journal);
+
+        // `Q-227`: corrupt `unreadable_only_scans > 3` is rejected and resets to 0 on open, and `forget_device` resets it.
+        let mut bad_journal = Journal { unreadable_only_scans: MAX_UNREADABLE_ONLY_SCANS + 1, ..Journal::default() };
+        let raw_bad = bad_journal.encode().expect("encode");
+        assert!(Journal::decode(&raw_bad).is_none(), "values above 3 must fail decode");
+        bad_journal.unreadable_only_scans = MAX_UNREADABLE_ONLY_SCANS;
+        bad_journal.forget_device();
+        assert_eq!(bad_journal.unreadable_only_scans, 0);
 
         // What is not remembered gives nothing new, and neither do more approvals than are kept.
         assert!(!journal.renew(&identity(MAX_FAILED), &approvals(1)));

@@ -1691,7 +1691,7 @@ export class ApiClient {
 		});
 	}
 
-	/** Asks one PC to restart, with the notice that its policy promises (`MT-261`). It needs no fresh proof (`Q-239`). */
+	/** Asks one PC to restart, with the notice that its policy promises (`MT-261`). `after_notice` asks for fresh verification (`Q-239`). */
 	restartDevice(
 		tenantId: string,
 		deviceId: string,
@@ -1702,6 +1702,8 @@ export class ApiClient {
 			path: `/api/v1/tenants/${encodeURIComponent(tenantId)}/devices/${encodeURIComponent(deviceId)}/restart`,
 			body,
 			authenticated: true,
+			allowStepUp: body.away_sessions === 'after_notice',
+			actionLabel: 'restart this PC while signed-in users are away',
 			submissionKey: `restart-device:${body.request_id}`,
 			tenantScoped: true
 		});

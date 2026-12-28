@@ -78,6 +78,41 @@ describe('ApiClient invariants (P1.8b)', () => {
 		]);
 	});
 
+	it('allows step-up replay ONLY for away_sessions=after_notice on restartDevice (Q-239, MT-261)', async () => {
+		const labels: string[] = [];
+		let afterNoticeCalls = 0;
+		const fetchFn = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+			const body = JSON.parse(String(init?.body ?? '{}')) as { away_sessions?: string };
+			if (body.away_sessions === 'after_notice') {
+				afterNoticeCalls += 1;
+				if (afterNoticeCalls === 1) {
+					return jsonResponse(403, { error: 'step_up_required', message: 'Fresh proof needed.' });
+				}
+				return jsonResponse(201, { job: { id: 'j-after', kind: 'restart' } });
+			}
+			// Even if a server returned 403 step_up_required for wait, wait must NOT open step-up.
+			return jsonResponse(403, { error: 'step_up_required', message: 'Fresh proof needed.' });
+		});
+		const onStepUpRequired = vi.fn(async (ctx: { actionLabel: string }) => {
+			labels.push(ctx.actionLabel);
+			return true;
+		});
+
+		const client = new ApiClient({ fetchFn, onStepUpRequired });
+		const after = await client.restartDevice('t1', 'd1', {
+			request_id: 'r1',
+			away_sessions: 'after_notice'
+		});
+		expect(after.job.id).toBe('j-after');
+		expect(labels).toEqual(['restart this PC while signed-in users are away']);
+		expect(onStepUpRequired).toHaveBeenCalledTimes(1);
+
+		await expect(
+			client.restartDevice('t1', 'd1', { request_id: 'r2', away_sessions: 'wait' })
+		).rejects.toMatchObject({ status: 403, code: 'step_up_required' });
+		expect(onStepUpRequired).toHaveBeenCalledTimes(1);
+	});
+
 	it('does NOT open step-up on 403 permission_denied', async () => {
 		const fetchFn = vi.fn(async () =>
 			jsonResponse(403, { error: 'permission_denied', message: 'Forbidden.' })

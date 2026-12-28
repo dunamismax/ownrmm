@@ -1824,7 +1824,7 @@ Paired with [patching.md](patching.md#13-what-an-operator-does) (WU-92, WU-140 t
   | Member | Value |
   | --- | --- |
   | `result` | `restarted`: Windows was asked, and the machine has booted since. `not_observed`: Windows was asked, or was about to be when the agent ended, and for 10 minutes nobody saw the machine boot. It may still do it. `not_restarted`: Windows was not asked, or refused each time |
-  | `reason` | only with `not_restarted`, and always there: `observe`, `no_policy`, `managed_elsewhere`, `unknown_setting`, `too_many`, `cancelled`, `out_of_time` or `notice_too_long`, or a word of that form that a newer agent knows |
+  | `reason` | only with `not_restarted`, and always there: `observe`, `no_policy` (retained on the wire for older agents; no longer emitted for absent policy under Q-240), `managed_elsewhere`, `unknown_setting`, `too_many`, `cancelled`, `out_of_time` or `notice_too_long`, or a word of that form that a newer agent knows |
   | `blocked` | only with `out_of_time`: what was in the way last: `settling`, `boot_unnamed`, `work_running`, `windows_busy`, `session_away`, `snoozed`, `notice_failed`, `restart_refused`, or `too_little_time` when a whole notice no longer fitted, or a word of that form that a newer agent knows |
   | `error` | only with `not_restarted`: Windows' last refusal of the call, as an unsigned 32-bit number, if there was one |
 

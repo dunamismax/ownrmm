@@ -24,7 +24,7 @@ use ownrmm_proto::policy::{AwaySessions, WINDOWS_UPDATE_FAMILY};
 use ownrmm_proto::restart::{RESTART_LIFE_MS, RestartReason, notice_fits};
 
 use crate::access::Granted;
-use crate::authz::Facts;
+use crate::authz::{Condition, Facts};
 use crate::entropy::new_id;
 use crate::installs::{document_in_force, family_in_force, updates_of};
 use crate::jobs::job_summary;
@@ -40,28 +40,35 @@ const DEFAULT_LIFE_S: u64 = 14_400;
 const NOTICE_SPARE_S: u64 = 3_600;
 const LIFE_S: std::ops::RangeInclusive<u64> = 900..=86_400;
 
-/// Why a device would refuse a request to restart now (`MT-261`, item 3), by the policy that is in force for it and its last
-/// report.
+/// Why a device would refuse a request to restart now (`MT-261`, item 3; `Q-240`), by the policy that is in force for it
+/// and its last report.
 pub(crate) fn refusal(
     device: &Id,
     compiled: Option<&CompiledPolicyRow>,
     stored: Option<&StoredPatchReport>,
     now_ms: u64,
 ) -> Option<RestartReason> {
-    let Some(document) = document_in_force(device, compiled) else { return Some(RestartReason::NoPolicy) };
-    let Some(settings) = updates_of(&document) else { return Some(RestartReason::NoPolicy) };
-    let settings = UpdateSettings::of(Some(&settings));
-    if !settings.enforce {
-        // Without a policy the family is compiled from the built-in values, and those only observe as well (`WU-93`).
-        let has_policy = document.has_policy_for(WINDOWS_UPDATE_FAMILY);
-        return Some(if has_policy { RestartReason::Observe } else { RestartReason::NoPolicy });
-    }
+    let compiled = compiled?;
+    let Some(document) = document_in_force(device, Some(compiled)) else {
+        return Some(RestartReason::UnknownSetting);
+    };
+    let has_policy = document.has_policy_for(WINDOWS_UPDATE_FAMILY);
+    let notice = match updates_of(&document) {
+        Some(family) => {
+            let settings = UpdateSettings::of(Some(&family));
+            if has_policy && !settings.enforce {
+                return Some(RestartReason::Observe);
+            }
+            settings.restarts.notice
+        }
+        None => Some(UpdateSettings::builtin_notice()),
+    };
     // The manager itself: `control` says first that Windows Update is off or hangs, which hides this.
     let manager = stored.map(|stored| stored.report.manager);
     if manager.is_some_and(|manager| matches!(manager, UpdateManager::Elsewhere | UpdateManager::Unknown)) {
         return Some(RestartReason::ManagedElsewhere);
     }
-    match &settings.restarts.notice {
+    match notice {
         None => return Some(RestartReason::UnknownSetting),
         Some(notice) if !notice_fits(notice.minutes) => return Some(RestartReason::NoticeTooLong),
         Some(_) => {}
@@ -72,10 +79,13 @@ pub(crate) fn refusal(
     (left == Some(0)).then_some(RestartReason::TooMany)
 }
 
-/// How long a request lives if nobody says: 4 hours, or an hour more than the notice if that is longer (`MT-261`).
+/// How long a request lives if nobody says: 4 hours, or an hour more than the notice if that is longer (`MT-261`, `Q-240`).
 fn default_life_s(device: &Id, compiled: Option<&CompiledPolicyRow>) -> u64 {
-    let settings = UpdateSettings::of(family_in_force(device, compiled).as_ref());
-    let notice_s = settings.restarts.notice.map_or(0, |notice| notice.minutes.saturating_mul(60));
+    let notice = family_in_force(device, compiled).map_or_else(
+        || Some(UpdateSettings::builtin_notice()),
+        |family| UpdateSettings::of(Some(&family)).restarts.notice,
+    );
+    let notice_s = notice.map_or(0, |notice| notice.minutes.saturating_mul(60));
     notice_s.saturating_add(NOTICE_SPARE_S).max(DEFAULT_LIFE_S).min(*LIFE_S.end())
 }
 
@@ -111,13 +121,17 @@ async fn try_restart(
     parameters: &RawPathParams,
     request_body: Body,
 ) -> Result<Response, Refusal> {
-    // `Q-239`: a fresh proof is not asked for. If it ever is, the row of `Action::RequestReboot` is the one place.
-    let cleared = granted.confirm(Facts::none())?;
-    let device = parameters.iter().find(|(name, _)| *name == DEVICE_PARAMETER).map(|(_, value)| Id::parse(value));
-    let device = device.and_then(Result::ok).ok_or(Refusal::NotFound)?;
     let request: RestartDeviceRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
     let away = request.away_sessions.as_deref().map_or(Ok(AwaySessions::Wait), AwaySessions::parse);
     let away = away.map_err(|_| Refusal::BadRequest)?;
+    // `Q-239`: fresh step-up is required only when `away_sessions` is `after_notice` (`MT-261`).
+    let facts = match away {
+        AwaySessions::AfterNotice => Facts::none().holds(Condition::RestartInterruptsAway),
+        AwaySessions::Wait => Facts::none().rules_out(Condition::RestartInterruptsAway),
+    };
+    let cleared = granted.confirm(facts)?;
+    let device = parameters.iter().find(|(name, _)| *name == DEVICE_PARAMETER).map(|(_, value)| Id::parse(value));
+    let device = device.and_then(Result::ok).ok_or(Refusal::NotFound)?;
     if request.expires_in_s.is_some_and(|life_s| !LIFE_S.contains(&life_s)) {
         return Err(Refusal::BadRequest);
     }

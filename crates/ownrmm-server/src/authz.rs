@@ -41,11 +41,13 @@ pub enum Condition {
     /// The request starts a rollout, goes on with one, or sets a PC aside. Reading, pausing and ending need no step-up
     /// (MT-193, UP-40).
     MovesRolloutOn,
+    /// The restart request uses `away_sessions = "after_notice"` (`MT-261`, `Q-239`).
+    RestartInterruptsAway,
 }
 
 impl Condition {
     /// Every condition.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::JobATechnicianCouldStart,
         Self::ScriptApprovedForTechnicians,
         Self::TenantAllowsTechnicianTerminals,
@@ -57,6 +59,7 @@ impl Condition {
         Self::GlobalScriptOrWeakerPolicy,
         Self::ChangesSignIn,
         Self::MovesRolloutOn,
+        Self::RestartInterruptsAway,
     ];
 
     /// The cell's text in the document, exactly.
@@ -80,6 +83,7 @@ impl Condition {
             }
             Self::ChangesSignIn => "for how operators sign in (MT-71)",
             Self::MovesRolloutOn => "to start one, to go on with one, or to set a PC aside (UP-35)",
+            Self::RestartInterruptsAway => "when away_sessions is after_notice (Q-239)",
         }
     }
 
@@ -354,7 +358,7 @@ pub static TABLE: [Row; 35] = {
             [YES, YES, Grant::When(C::TenantAllowsTechnicianTerminals), NO],
             Always,
         ),
-        row(A::RequestReboot, Tenant, "Request a reboot", NOT_AUDITOR, Never),
+        row(A::RequestReboot, Tenant, "Request a reboot", NOT_AUDITOR, When(C::RestartInterruptsAway)),
         row(A::StartRustDesk, Tenant, "Start a RustDesk session", NOT_AUDITOR, Never),
         row(A::InstallRustDesk, Tenant, "Install or repair RustDesk from the verified installer", NOT_AUDITOR, Never),
         row(A::DecideUpdate, Tenant, "Approve, decline or hold an update", NOT_AUDITOR, Never),
@@ -710,8 +714,17 @@ mod tests {
             Verdict::Allowed { step_up: false }
         );
         // Q-32: an auditor does not read output; Q-25: a technician reboots and installs RustDesk.
+        // Q-239: RequestReboot fails closed on Facts::none(), demands step-up for after_notice, and needs none for wait.
         assert_eq!(decide(Action::ReadJobOutput, Role::Auditor, Facts::none()), Verdict::Denied);
-        assert_eq!(decide(Action::RequestReboot, Role::Technician, Facts::none()), Verdict::Allowed { step_up: false });
+        assert_eq!(decide(Action::RequestReboot, Role::Technician, Facts::none()), Verdict::Allowed { step_up: true });
+        assert_eq!(
+            decide(Action::RequestReboot, Role::Technician, Facts::none().holds(Condition::RestartInterruptsAway)),
+            Verdict::Allowed { step_up: true }
+        );
+        assert_eq!(
+            decide(Action::RequestReboot, Role::Technician, Facts::none().rules_out(Condition::RestartInterruptsAway)),
+            Verdict::Allowed { step_up: false }
+        );
         assert_eq!(
             decide(Action::InstallRustDesk, Role::Technician, Facts::none()),
             Verdict::Allowed { step_up: false }

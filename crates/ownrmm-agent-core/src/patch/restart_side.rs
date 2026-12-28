@@ -4,7 +4,7 @@
 //! This engine knows the needs, the boot and whether Windows is at work. It decides nothing about a restart: that is
 //! [`crate::restart`].
 
-use ownrmm_policy::NoticeRules;
+use ownrmm_policy::{NoticeRules, UpdateSettings};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::patch::{
     LastRestart, LastRestartKind, LastRestartResult, OperationKind, PatchControl, PatchReport, PeopleCount,
@@ -182,29 +182,39 @@ impl PatchEngine {
         }
     }
 
-    /// What the policy says of a request to restart now (`WU-93`, `WU-172`). `suppress`, the windows and the battery do not
-    /// count, and neither does an operation that hangs.
+    /// What the policy says of a request to restart now (`WU-93`, `WU-172`, `Q-240`). `suppress`, the windows and the
+    /// battery do not count, and neither does an operation that hangs.
     #[must_use]
     pub fn judge_restart(&self) -> RestartJudgement {
-        let Some(settings) = self.policy_settings() else {
-            return RestartJudgement::Refused(RestartReason::NoPolicy);
-        };
-        if !settings.enforce {
-            // Without a policy the server sends the built-in values, and those only observe as well.
-            let why = if self.has_policy() { RestartReason::Observe } else { RestartReason::NoPolicy };
-            return RestartJudgement::Refused(why);
+        if !self.has_verified_policy() {
+            // Never fail open before a verified policy arrives or when `windows_update` is omitted in signed-script
+            // mode (`PF-4`, `Q-240`).
+            return RestartJudgement::NotYet;
+        }
+        if let Some(settings) = self.policy_settings()
+            && self.has_policy()
+            && !settings.enforce
+        {
+            return RestartJudgement::Refused(RestartReason::Observe);
         }
         let Some(report) = self.state.report.as_ref() else { return RestartJudgement::NotYet };
         // The manager itself, and not `control`: that says first that Windows Update is off or hangs, which hides this.
         if matches!(report.manager, UpdateManager::Elsewhere | UpdateManager::Unknown) {
             return RestartJudgement::Refused(RestartReason::ManagedElsewhere);
         }
-        match &settings.restarts.notice {
+        let notice = match self.policy_settings() {
+            Some(settings) => match &settings.restarts.notice {
+                Some(notice) => notice.clone(),
+                None => return RestartJudgement::Refused(RestartReason::UnknownSetting),
+            },
+            // Verified policy with no `windows_update` family outside signed-script mode (`Q-240`).
+            None => UpdateSettings::builtin_notice(),
+        };
+        if !notice_fits(notice.minutes) {
             // The longest life of a request has no room for it (`WU-174`).
-            Some(notice) if !notice_fits(notice.minutes) => RestartJudgement::Refused(RestartReason::NoticeTooLong),
-            Some(notice) => RestartJudgement::Allowed(notice.clone()),
-            None => RestartJudgement::Refused(RestartReason::UnknownSetting),
+            return RestartJudgement::Refused(RestartReason::NoticeTooLong);
         }
+        RestartJudgement::Allowed(notice)
     }
 
     /// How the restart stands, as it was told last.

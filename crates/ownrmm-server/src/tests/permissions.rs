@@ -6662,6 +6662,25 @@ mod integration {
                         GateExpect::Allow => {
                             let heard = super::super::update_decisions::code(&reply);
                             assert_eq!(heard, (409, refusal.to_owned()), "{who}");
+                            if last == "restart" {
+                                // Q-239 / MT-261: `away_sessions = "after_notice"` demands fresh step-up.
+                                let after_body = json!({
+                                    "request_id": new_id().expect("an id").as_str(),
+                                    "away_sessions": "after_notice",
+                                })
+                                .to_string();
+                                let after_reply = world.call("POST", &filled, Some(&s), Some(&after_body)).await;
+                                if proof.is_fresh() {
+                                    let heard = super::super::update_decisions::code(&after_reply);
+                                    assert_eq!(heard, (409, refusal.to_owned()), "after_notice fresh {who}");
+                                } else {
+                                    assert_eq!(
+                                        (after_reply.status, error_code(&after_reply).as_str()),
+                                        (403, "step_up_required"),
+                                        "after_notice stale {who}"
+                                    );
+                                }
+                            }
                         }
                         other => assert_gate_refusal(&reply, other, &format!("{last} {who}")),
                     }

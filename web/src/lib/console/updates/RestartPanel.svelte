@@ -36,7 +36,7 @@
 		{
 			away: 'after_notice',
 			label: 'Restart after the same time',
-			hint: 'They may never see the notice, and lose what they have not saved.'
+			hint: 'They may never see the notice, and lose what they have not saved. Choosing this asks for fresh verification.'
 		}
 	];
 
@@ -120,9 +120,9 @@
 	{/if}
 	<p>
 		Everybody who is signed in on the PC, also by Remote Desktop, sees that their administrator has
-		asked for a restart. They get the whole time that the PC’s policy promises, and can ask for more
-		as often as it allows. You cannot shorten that. The PC restarts sooner only if each of them
-		agrees.
+		asked for a restart. They get the notice time set by the PC’s Windows Update policy, or the
+		standard 30-minute notice if no Windows Update policy applies, and can ask for more as often as
+		it allows. You cannot shorten that. The PC restarts sooner only if each of them agrees.
 	</p>
 	<p>
 		With nobody signed in it restarts at once, at any hour and outside its maintenance window too.

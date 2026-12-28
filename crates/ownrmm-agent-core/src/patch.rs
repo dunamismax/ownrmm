@@ -42,7 +42,7 @@ use crate::store::{StoreError, can_read, open_record, seal_record, write_atomic}
 use crate::transport::TransportError;
 
 use hold::{HoldFacts, SaidOf, UpdatingHold};
-use journal::{Journal, Watched};
+use journal::{Journal, MAX_UNREADABLE_ONLY_SCANS, Watched};
 use work::{INHERITED_LOOK_MS, INHERITED_SCAN_MS, Rest, RunningWork};
 
 pub use hold::{
@@ -241,6 +241,8 @@ pub struct RawUpdate {
     pub changed_ms: Option<u64>,
     /// `SupersededUpdateIDs`.
     pub supersedes: Vec<String>,
+    /// Reading `SupersededUpdateIDs` failed via COM (`WU-37`, `Q-227`).
+    pub supersedes_unreadable: bool,
     /// `Type` is `utSoftware`.
     pub software: Option<bool>,
     /// `IsInstalled`.
@@ -270,6 +272,7 @@ impl RawUpdate {
             || self.beta.is_none()
             || self.hidden.is_none()
             || self.downloaded.is_none()
+            || self.supersedes_unreadable
     }
 }
 
@@ -337,6 +340,43 @@ fn is_whole(search: &RawSearch) -> bool {
         && search.warnings.as_ref().is_some_and(Vec::is_empty)
         && usize::try_from(search.returned) == Ok(search.updates.len())
         && search.updates.iter().all(known)
+}
+
+/// Whether a scan qualifies as `unreadable_only` (`WU-28`, `WU-64`, `Q-227`):
+/// code 2, zero warnings, not search-truncated at `MAX_SEARCH_UPDATES`, not paused before or after
+/// (with unreadable pause counting as paused), zero entries dropped with a missing identity,
+/// at least one readable update, and at least one unreadable entry (required property or `SupersededUpdateIDs`).
+fn is_unreadable_only(search: &RawSearch, before: &RawEnvironment, after: &RawEnvironment, wall_ms: u64) -> bool {
+    if search.code != 2
+        || !search.warnings.as_ref().is_some_and(Vec::is_empty)
+        || usize::try_from(search.returned) != Ok(search.updates.len())
+        || is_paused(&before.pause, wall_ms)
+        || is_paused(&after.pause, wall_ms)
+    {
+        return false;
+    }
+    let mut by_id: BTreeMap<UpdateIdentity, bool> = BTreeMap::new();
+    for raw in &search.updates {
+        let Some(id) = identity(raw) else { return false };
+        by_id.entry(id).and_modify(|bad| *bad |= raw.unreadable()).or_insert_with(|| raw.unreadable());
+    }
+    by_id.values().any(|bad| !bad) && by_id.values().any(|bad| *bad)
+}
+
+/// Whether a classification belongs to the Windows quality-update group (`WU-64`, `Q-227`).
+const fn is_quality_group(classification: Classification) -> bool {
+    matches!(
+        classification,
+        Classification::SecurityUpdates
+            | Classification::CriticalUpdates
+            | Classification::UpdateRollups
+            | Classification::Updates
+    )
+}
+
+/// Whether two classifications share a supersession fallback group when `SupersededUpdateIDs` cannot be read (`Q-227`).
+fn same_supersession_group(a: Classification, b: Classification) -> bool {
+    a == b || (is_quality_group(a) && is_quality_group(b))
 }
 
 /// What the backend's thread has finished.
@@ -675,6 +715,8 @@ struct Merged<'a> {
     licence_open: bool,
     asks_user: bool,
     unreadable: bool,
+    supersedes: BTreeSet<Id>,
+    supersedes_unreadable: bool,
     software: bool,
     installed: Option<bool>,
     restart_required: Option<bool>,
@@ -691,6 +733,7 @@ fn any(one: Option<bool>, other: Option<bool>) -> Option<bool> {
 
 impl<'a> Merged<'a> {
     fn new(raw: &'a RawUpdate) -> Self {
+        let supersedes = raw.supersedes.iter().filter_map(|id| Id::parse(&id.to_ascii_lowercase()).ok()).collect();
         Self {
             chosen: raw,
             title: clean_title(&raw.title),
@@ -701,6 +744,8 @@ impl<'a> Merged<'a> {
             licence_open: raw.licence_accepted != Some(true),
             asks_user: raw.can_request_input != Some(false),
             unreadable: raw.unreadable(),
+            supersedes,
+            supersedes_unreadable: raw.supersedes_unreadable,
             software: raw.software == Some(true),
             installed: raw.installed,
             restart_required: raw.restart_required,
@@ -715,6 +760,8 @@ impl<'a> Merged<'a> {
             order => order.is_gt(),
         };
         let (chosen, title) = if other_wins { (other.chosen, other.title) } else { (self.chosen, self.title) };
+        let mut supersedes = self.supersedes;
+        supersedes.extend(other.supersedes);
         Self {
             chosen,
             title,
@@ -725,6 +772,8 @@ impl<'a> Merged<'a> {
             licence_open: self.licence_open || other.licence_open,
             asks_user: self.asks_user || other.asks_user,
             unreadable: self.unreadable || other.unreadable,
+            supersedes,
+            supersedes_unreadable: self.supersedes_unreadable || other.supersedes_unreadable,
             software: self.software && other.software,
             installed: any(self.installed, other.installed),
             restart_required: any(self.restart_required, other.restart_required),
@@ -1374,7 +1423,7 @@ impl PatchEngine {
                 RawScan { number: op, before: env.clone(), after: env, search, checks: Vec::new(), installed: None };
             let running =
                 RunningScan { trigger, started, started_mono_ms: now, limit_passed: false, settled: self.settled };
-            self.finish(driver, estimator, timing, running, raw, now);
+            self.finish(driver, estimator, timing, running, raw, false, now);
         }
     }
 
@@ -1395,6 +1444,11 @@ impl PatchEngine {
         if self.blocked == Some(BlockedReason::RestartFirst) {
             self.blocked = Some(BlockedReason::RescanRequired);
         }
+        // `WU-64`, `Q-227`: a timed-out scan resets the consecutive `unreadable_only` streak.
+        if self.journal.unreadable_only_scans != 0 {
+            self.journal.unreadable_only_scans = 0;
+            self.save_journal(driver);
+        }
         let Some(running) = &mut self.running else { return };
         running.limit_passed = true;
         let running = running.clone();
@@ -1407,7 +1461,7 @@ impl PatchEngine {
             source: report.source.clone(),
             hresult: None,
         });
-        self.after_attempt(driver, timing, ScanResult::TimedOut, false, now);
+        self.after_attempt(driver, timing, ScanResult::TimedOut, false, false, now);
         self.keep(driver, report);
     }
 
@@ -1419,20 +1473,36 @@ impl PatchEngine {
         raw: RawScan,
         now: u64,
     ) {
-        let settles = raw.search.as_ref().is_ok_and(is_whole);
+        if self.worker.current_number() != Some(raw.number) || self.worker.current_kind() != Some(OperationKind::Scan) {
+            return;
+        }
+        if self.running.as_ref().is_some_and(|running| running.limit_passed) {
+            // `WU-20`, `WU-64`: a late end changes nothing about the attempt, never updates `unreadable_only_scans`,
+            // and never clears `rescan_required`. It may end `stuck`.
+            let _ = self.worker.completed(raw.number, Completion::Scan { complete: false }, now);
+            self.running = None;
+            self.refresh_control(driver, estimator, now);
+            return;
+        }
+        let wall_ms = driver.wall_clock().unix_ms();
+        let whole = raw.search.as_ref().is_ok_and(is_whole);
+        let unreadable_only =
+            raw.search.as_ref().is_ok_and(|search| is_unreadable_only(search, &raw.before, &raw.after, wall_ms));
+        let next_unreadable = if unreadable_only {
+            self.journal.unreadable_only_scans.saturating_add(1).min(MAX_UNREADABLE_ONLY_SCANS)
+        } else {
+            0
+        };
+        let settles = whole || (unreadable_only && next_unreadable == MAX_UNREADABLE_ONLY_SCANS);
         if !self.worker.completed(raw.number, Completion::Scan { complete: settles }, now) {
             return;
         }
         let Some(running) = self.running.take() else { return };
-        if running.limit_passed {
-            // `WU-20`: a late end changes nothing about the attempt. It may end `stuck`.
-            self.refresh_control(driver, estimator, now);
-        } else {
-            self.finish(driver, estimator, timing, running, raw, now);
-        }
+        self.finish(driver, estimator, timing, running, raw, unreadable_only, now);
     }
 
     /// Turns a scan that ended in time into an attempt and, if it is good enough, a snapshot (`WU-20` to `WU-22`).
+    #[expect(clippy::too_many_arguments, reason = "internal scan-completion handler")]
     fn finish(
         &mut self,
         driver: &mut dyn AgentDriver,
@@ -1440,11 +1510,26 @@ impl PatchEngine {
         timing: &PatchTiming,
         running: RunningScan,
         raw: RawScan,
+        unreadable_only: bool,
         now: u64,
     ) {
+        // `WU-64`, `Q-227`: track consecutive qualifying `unreadable_only` scans before `settle` reads the count.
+        let before_unreadable = self.journal.unreadable_only_scans;
+        self.journal.unreadable_only_scans = if unreadable_only {
+            before_unreadable.saturating_add(1).min(MAX_UNREADABLE_ONLY_SCANS)
+        } else if raw.search.as_ref().is_ok_and(|search| {
+            SearchQuality::of(search.code, search.warnings.as_deref()) == SearchQuality::RestartWarning
+        }) {
+            if before_unreadable == MAX_UNREADABLE_ONLY_SCANS { before_unreadable } else { 0 }
+        } else {
+            0
+        };
+        if self.journal.unreadable_only_scans != before_unreadable {
+            self.save_journal(driver);
+        }
         self.meet_boot(driver, estimator, &raw.after, now);
         self.see_environment(driver, &raw.after);
-        self.settle(driver, estimator, &raw, &running, now);
+        self.settle(driver, estimator, &raw, &running, unreadable_only, now);
         self.observe(driver, estimator, &raw, &running, now);
         self.close_inherited(driver);
         let (before, after) = (judge_source(&raw.before), judge_source(&raw.after));
@@ -1503,7 +1588,8 @@ impl PatchEngine {
             source: source.kind.as_str(),
             hresult,
         });
-        self.after_attempt(driver, timing, result, only_restart, now);
+        let retry_unreadable = unreadable_only && self.journal.unreadable_only_scans < MAX_UNREADABLE_ONLY_SCANS;
+        self.after_attempt(driver, timing, result, only_restart, retry_unreadable, now);
         report.control = self.control(&report);
         // At once: what an install has just earned must not be lost with this process (`WU-165`).
         self.meet_hold(driver, &raw.after, report.manager, now);
@@ -1519,6 +1605,7 @@ impl PatchEngine {
         estimator: &ServerTimeEstimator,
         raw: &RawScan,
         running: &RunningScan,
+        unreadable_only: bool,
         now: u64,
     ) {
         let at = moment(driver, estimator, now);
@@ -1562,8 +1649,10 @@ impl PatchEngine {
             SearchQuality::Unusable => None,
         };
         self.see_sign(driver, warns, None);
-        self.looked_after_boot |= running.settled && is_whole(search);
-        if self.worker.state() == WorkerState::Idle && is_whole(search) {
+        let settles =
+            is_whole(search) || (unreadable_only && self.journal.unreadable_only_scans == MAX_UNREADABLE_ONLY_SCANS);
+        self.looked_after_boot |= running.settled && settles;
+        if self.worker.state() == WorkerState::Idle && settles {
             self.last_full_scan_ms = Some(running.started_mono_ms);
             // Once it is too old, the same slot may have another one (`WU-18`).
             self.scanned_slot = None;
@@ -1648,9 +1737,11 @@ impl PatchEngine {
         timing: &PatchTiming,
         result: ScanResult,
         only_restart: bool,
+        retry_unreadable: bool,
         now: u64,
     ) {
-        if result == ScanResult::Succeeded || (result == ScanResult::Incomplete && only_restart) {
+        if !retry_unreadable && (result == ScanResult::Succeeded || (result == ScanResult::Incomplete && only_restart))
+        {
             self.failures = 0;
             return;
         }
@@ -1716,11 +1807,11 @@ impl PatchEngine {
             let classification = Classification::from_category_ids(raw.category_ids.iter().map(String::as_str));
             let key = SeenKey { identity: identity.clone(), kind: source.kind, service_id: source.service_id.clone() };
             let first_ms = self.state.seen.get(&key).and_then(|seen| seen.first_ms);
-            let supersedes: BTreeSet<Id> = raw
+            let supersedes: BTreeSet<Id> = update
                 .supersedes
                 .iter()
-                .filter_map(|id| Id::parse(&id.to_ascii_lowercase()).ok())
-                .filter(|id| id != identity.update_id() && offered_before.contains(id.as_str()))
+                .filter(|id| *id != identity.update_id() && offered_before.contains(id.as_str()))
+                .cloned()
                 .collect();
             let attention = if update.licence_open {
                 Some(AttentionReason::LicenceTerms)
@@ -1772,9 +1863,48 @@ impl PatchEngine {
         if unread > 0 || updates.len() > MAX_PATCH_UPDATES {
             incomplete.insert(IncompleteReason::Cut);
         }
+        // `WU-64`, `Q-227`: before truncating the snapshot to 128 updates (and using the full `WU-115`-merged
+        // `supersedes` plus `journal.replaces()` before `MAX_SUPERSEDES` truncation), mark every directly unreadable
+        // update (and any `kbs.truncated` update), every update reachable from it via supersession or sharing its
+        // `UpdateID`, and for `supersedes_unreadable` every update sharing a KB or classification group.
+        let mut edges: BTreeMap<Id, BTreeSet<Id>> = self.journal.replaces().clone();
+        for (identity, from) in &merged {
+            let older = from.supersedes.iter().filter(|id| *id != identity.update_id()).cloned();
+            edges.entry(identity.update_id().clone()).or_default().extend(older);
+        }
+        let mut unreadable_ids: BTreeSet<Id> = BTreeSet::new();
+        for update in &updates {
+            let Some(from) = merged.get(&update.identity) else { continue };
+            if from.unreadable || update.kbs.truncated {
+                unreadable_ids.insert(update.identity.update_id().clone());
+            }
+            if from.supersedes_unreadable {
+                for other in &updates {
+                    let shares_kb = !update.kbs.numbers.is_empty()
+                        && update.kbs.numbers.iter().any(|kb| other.kbs.numbers.contains(kb));
+                    if update.classification == Classification::Unknown
+                        || shares_kb
+                        || same_supersession_group(update.classification, other.classification)
+                    {
+                        unreadable_ids.insert(other.identity.update_id().clone());
+                    }
+                }
+            }
+        }
+        let mut stack: Vec<Id> = unreadable_ids.iter().cloned().collect();
+        while let Some(newer) = stack.pop() {
+            for older in edges.get(&newer).into_iter().flatten() {
+                if unreadable_ids.insert(older.clone()) {
+                    stack.push(older.clone());
+                }
+            }
+        }
         cut(&mut updates, MAX_PATCH_UPDATES);
-        let is_unreadable = |update: &&OfferedUpdate| merged.get(&update.identity).is_some_and(|from| from.unreadable);
-        let unreadable = updates.iter().filter(is_unreadable).map(|update| update.identity.clone()).collect();
+        let unreadable = updates
+            .iter()
+            .filter(|update| unreadable_ids.contains(update.identity.update_id()))
+            .map(|update| update.identity.clone())
+            .collect();
         let snapshot = PatchSnapshot {
             observed,
             source: source.clone(),

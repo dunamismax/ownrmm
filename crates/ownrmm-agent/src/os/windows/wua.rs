@@ -82,6 +82,10 @@ const MAX_POLICY_VALUES: usize = 512;
 const MAX_POLICY_TEXT_BYTES: u32 = 8 * 1024;
 /// Most entries read from a list inside one update.
 const MAX_LIST: usize = 512;
+/// Most superseded update identifiers read from one update (`WU-37`, `WU-150`, `Q-227`).
+/// Defender definitions routinely exceed `MAX_LIST`; capping cleanly at the relation bound avoids falsely
+/// marking a healthy large list as a COM read error.
+const MAX_SUPERSEDED_IDS: usize = 5_000;
 const MAX_WARNINGS: usize = 64;
 const MAX_SERVICES: usize = 64;
 /// How often the thread looks at the cancellation flag while a search runs.
@@ -290,6 +294,13 @@ impl Object {
         let (items, count) = self.object(name).ok()?.items(MAX_LIST).ok()?;
         let texts = items.iter().map(|item| item.extract().as_str().map(str::to_owned)).collect::<Option<Vec<_>>>()?;
         (texts.len() == count).then_some(texts)
+    }
+
+    /// Reads a collection of strings up to `most` entries. Returns `None` only when COM fails or an item is not a
+    /// string; a healthy collection larger than `most` returns the first `most` entries (`WU-37`, `Q-227`).
+    fn texts_bounded(&self, name: &str, most: usize) -> Option<Vec<String>> {
+        let (items, _) = self.object(name).ok()?.items(most).ok()?;
+        items.iter().map(|item| item.extract().as_str().map(str::to_owned)).collect()
     }
 }
 
@@ -580,6 +591,10 @@ pub(super) fn read_update(item: &OwnedVariant) -> RawUpdate {
                 .collect()
         })
         .unwrap_or_default();
+    let (supersedes, supersedes_unreadable) = match update.texts_bounded("SupersededUpdateIDs", MAX_SUPERSEDED_IDS) {
+        Some(ids) => (ids, false),
+        None => (Vec::new(), true),
+    };
     RawUpdate {
         update_id: identity.as_ref().and_then(|identity| identity.text("UpdateID")),
         revision: identity.as_ref().and_then(|identity| identity.int("RevisionNumber")),
@@ -599,7 +614,8 @@ pub(super) fn read_update(item: &OwnedVariant) -> RawUpdate {
             .and_then(|behavior| behavior.flag("CanRequestUserInput")),
         max_download_bytes: update.property("MaxDownloadSize").ok().as_ref().and_then(whole_number),
         changed_ms: update.property("LastDeploymentChangeTime").ok().as_ref().and_then(date_ms),
-        supersedes: update.texts("SupersededUpdateIDs").unwrap_or_default(),
+        supersedes,
+        supersedes_unreadable,
         software: update.int("Type").map(|kind| kind == TYPE_SOFTWARE),
         installed: update.flag("IsInstalled"),
         restart_required: update.flag("RebootRequired"),

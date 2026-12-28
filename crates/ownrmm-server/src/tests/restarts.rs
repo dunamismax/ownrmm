@@ -280,27 +280,153 @@ fn mt_261_an_operator_hears_at_once_why_the_pc_would_refuse() {
 }
 
 #[test]
-fn wu_93_a_pc_that_no_policy_reaches_says_so_and_not_that_a_policy_observes() {
+fn wu_93_q_240_a_pc_that_no_policy_reaches_is_allowed_and_one_that_observes_is_refused() {
     ownrmm_db::testing::run(async {
         let Some(mut office) = Office::open(roomy_bounds()).await else { return };
-        let (device, _, _pc) = office.restartable().await;
+        let (device, _, mut pc) = office.restartable().await;
         let refused = (409, "restart_refused".to_owned());
         let ask = async |byte: u8| code(&office.restart(&office.desk.cookie, &device, &asks(byte)).await);
-        assert_eq!(office.restart_refusal(&device).await.as_deref(), Some("no_policy"));
+
+        // Q-240: with no Windows Update policy assigned, the PC is allowed to restart with the built-in 30-min notice
+        // (14,400 s default expiry), NOT refused with `no_policy`.
+        assert_eq!(office.restart_refusal(&device).await, None);
+        // Managed elsewhere is still refused even with no Windows Update policy.
+        office.tells(&device, |report| report.manager = UpdateManager::Elsewhere).await;
+        assert_eq!(office.restart_refusal(&device).await.as_deref(), Some("managed_elsewhere"));
         assert_eq!(ask(1).await, refused);
-        // A decision about an update is no policy.
+        office.says(&device, PatchControl::Observe, Some(MAX_RESTARTS_A_DAY)).await;
+        assert_eq!(office.restart_refusal(&device).await, None);
+
+        // Actually create, grant, and cancel a restart job with no Windows Update policy (PC confirmed its built-in policy).
+        let job = office.restarts(&device, &asks(2)).await;
+        assert_eq!(job.expires_ms - job.created_ms, 14_400_000, "built-in 30-min notice uses 14,400 s default");
+        assert_eq!(offered(&mut pc).await.job_id, job.id);
+        pc.accept(&job.id).await;
+        assert!(matches!(pc.asks_to_start(&job.id, 1).await, ServerFrame::JobStartGrant(_)));
+        let reply = office.post(&format!("jobs/{}/cancel", job.id), &office.desk.cookie, &json!({})).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert!(matches!(pc.next().await.frame, ServerFrame::JobCancel(_)));
+        assert!(matches!(pc.next().await.frame, ServerFrame::JobOffer(JobOffer::Reminder(_))));
+        ends(&mut pc, &job.id, AgentJobState::Cancelled, Some(RestartEnd::not_restarted(RestartReason::Cancelled)))
+            .await;
+
+        // A decision about an update is no policy, so restart remains allowed.
         office.decide(&hold(&format!("update:{}", update_id(1)), at_device(&device))).await;
-        assert_eq!(office.restart_refusal(&device).await.as_deref(), Some("no_policy"));
-        // One of another family is none for this one.
+        assert_eq!(office.restart_refusal(&device).await, None);
+        // A policy of another family (Defender only) is no Windows Update policy, so restart remains allowed.
         let defender = office.desk.policy("defender", "Defender", json!({})).await;
         office.desk.assign(&defender, json!({ "level": "tenant" })).await;
-        assert_eq!(office.restart_refusal(&device).await.as_deref(), Some("no_policy"));
-        // Whoever made one and did not say `enforce` has one that observes.
+        assert_eq!(office.restart_refusal(&device).await, None);
+
+        // Whoever made a Windows Update policy and did not say `enforce` has one that observes -> refused `observe`.
         let notice = json!({ "notice_minutes": { "value": 60, "locked": false } });
         let policy = office.desk.policy(WINDOWS_UPDATE_FAMILY, "Notice only", notice).await;
         office.desk.assign(&policy, json!({ "level": "tenant" })).await;
         assert_eq!(office.restart_refusal(&device).await.as_deref(), Some("observe"));
-        assert_eq!(ask(2).await, refused);
+        assert_eq!(ask(3).await, refused);
+        office.close().await;
+    });
+}
+
+#[test]
+fn mt_261_mt_262_q_239_step_up_only_for_after_notice_across_roles_and_idempotent_repeat() {
+    ownrmm_db::testing::run(async {
+        let Some(mut office) = Office::patched().await else { return };
+        let (device, _, mut pc) = office.restartable().await;
+        let world = &office.desk.world;
+        let super_op = office.desk.admin.clone();
+        let tenant_admin = world.operator("q239-ta", false).await;
+        let tech = world.operator("q239-tech", false).await;
+        let auditor = world.operator("q239-aud", false).await;
+        for (op, role) in [(&tenant_admin, Role::TenantAdmin), (&tech, Role::Technician), (&auditor, Role::Auditor)] {
+            world.give(&office.desk.tenant, &office.desk.admin, op, role).await;
+        }
+        let sa_cookie = world.session(&super_op).await;
+        let ta_cookie = world.session(&tenant_admin).await;
+        let tech_cookie = world.session(&tech).await;
+        let aud_cookie = world.session(&auditor).await;
+
+        // Age every session's step-up proof past 5 minutes so all four are stale.
+        world.wall().advance_ms(301_000);
+
+        let step_up = async |op: &super::world::Account, cookie: &str| {
+            let body = json!({ "totp": world.next_code(op) }).to_string();
+            let reply = world.call("POST", "/api/v1/session/step-up", Some(cookie), Some(&body)).await;
+            assert_eq!(reply.status, 200, "{}", reply.text());
+        };
+        let cancel_and_finish = async |pc: &mut Pc, cookie: &str, job_id: &Id| {
+            let reply = office.post(&format!("jobs/{job_id}/cancel"), cookie, &json!({})).await;
+            assert_eq!(reply.status, 200, "{}", reply.text());
+            assert!(matches!(pc.next().await.frame, ServerFrame::JobCancel(c) if c.job_id == *job_id));
+            assert!(matches!(pc.next().await.frame, ServerFrame::JobOffer(JobOffer::Reminder(_))));
+            ends(pc, job_id, AgentJobState::Cancelled, Some(RestartEnd::not_restarted(RestartReason::Cancelled))).await;
+        };
+
+        // Auditor is always 403 permission_denied for both wait and after_notice.
+        for body in [asks(1), json!({ "request_id": Id::from_bytes([2; 16]), "away_sessions": "after_notice" })] {
+            assert_eq!(code(&office.restart(&aud_cookie, &device, &body).await), (403, "permission_denied".to_owned()));
+        }
+
+        // For super_admin, tenant_admin, and technician:
+        // 1) `wait` succeeds with a stale proof (no step-up),
+        // 2) `after_notice` fails with 403 step_up_required when stale (even with invalid expires_in_s),
+        // 3) `after_notice` succeeds with 201 after fresh step-up,
+        // 4) cancel works without step-up (MT-262).
+        for (idx, (op, cookie)) in
+            [(&super_op, &sa_cookie), (&tenant_admin, &ta_cookie), (&tech, &tech_cookie)].into_iter().enumerate()
+        {
+            let base = u8::try_from(10 + idx * 10).expect("small");
+            // 1. Stale `wait` succeeds.
+            let wait_reply = office.restart(cookie, &device, &asks(base)).await;
+            assert_eq!(wait_reply.status, 201, "stale wait for idx={idx}: {}", wait_reply.text());
+            let wait_job = serde_json::from_slice::<RestartDeviceResponse>(&wait_reply.body).expect("job").job;
+            assert_eq!(offered(&mut pc).await.job_id, wait_job.id);
+            pc.accept(&wait_job.id).await;
+            // Cancel with stale session succeeds (MT-262).
+            cancel_and_finish(&mut pc, cookie, &wait_job.id).await;
+
+            // 2. Stale `after_notice` fails with 403 step_up_required BEFORE expires_in_s validation.
+            let bad_expiry_after = json!({
+                "request_id": Id::from_bytes([base + 1; 16]),
+                "away_sessions": "after_notice",
+                "expires_in_s": 1,
+            });
+            assert_eq!(
+                code(&office.restart(cookie, &device, &bad_expiry_after).await),
+                (403, "step_up_required".to_owned()),
+                "stale after_notice must fail step-up before expires_in_s check"
+            );
+
+            // 3. Fresh step-up lets `after_notice` succeed.
+            step_up(op, cookie).await;
+            let after_req = json!({
+                "request_id": Id::from_bytes([base + 2; 16]),
+                "away_sessions": "after_notice",
+            });
+            let after_reply = office.restart(cookie, &device, &after_req).await;
+            assert_eq!(after_reply.status, 201, "fresh after_notice for idx={idx}: {}", after_reply.text());
+            let after_job = serde_json::from_slice::<RestartDeviceResponse>(&after_reply.body).expect("job").job;
+            assert_eq!(offered(&mut pc).await.job_id, after_job.id);
+            pc.accept(&after_job.id).await;
+
+            // 4. Idempotent repeat of `after_notice` with stale proof returns 403 step_up_required,
+            //    and once verified again returns 201 with the existing job (MT-261).
+            world.wall().advance_ms(301_000);
+            assert_eq!(
+                code(&office.restart(cookie, &device, &after_req).await),
+                (403, "step_up_required".to_owned()),
+                "idempotent repeat of after_notice with stale proof must return 403 step_up_required"
+            );
+            step_up(op, cookie).await;
+            let repeat_reply = office.restart(cookie, &device, &after_req).await;
+            assert_eq!(repeat_reply.status, 201, "{}", repeat_reply.text());
+            let repeat_job = serde_json::from_slice::<RestartDeviceResponse>(&repeat_reply.body).expect("job").job;
+            assert_eq!(repeat_job.id, after_job.id);
+
+            // Age again so next role starts stale and cancel runs stale.
+            world.wall().advance_ms(301_000);
+            cancel_and_finish(&mut pc, cookie, &after_job.id).await;
+        }
         office.close().await;
     });
 }

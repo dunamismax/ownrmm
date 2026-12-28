@@ -2873,3 +2873,441 @@ fn pr_193_one_outcome_that_the_server_refuses_does_not_block_the_others() {
     site.run(20 * MINUTE);
     assert_eq!(site.report().outcomes.len(), 1);
 }
+
+#[test]
+fn wu_64_q_227_persistent_unreadable_scans_proceed_after_three_and_retry_at_1h_2h() {
+    let readable = downloaded(1);
+    let broken = RawUpdate { downloaded: None, ..downloaded(2) };
+    let mut site = Site::new(vec![readable.clone(), broken.clone()]);
+    site.permission = Some(allow(&[who(1, 1), who(2, 1)], Some(HOUR)));
+
+    // Scan 1: unreadable_only_scans becomes 1 -> stays RescanRequired, nothing installs, schedules 1h retry (`WU-18`).
+    site.settle();
+    assert_eq!(site.scans(), 1);
+    assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired);
+    assert_eq!(snapshot(&site.report()).incomplete, [IncompleteReason::Unreadable]);
+    assert_eq!(snapshot(&site.report()).last_complete, None);
+    assert!(site.orders().is_empty(), "scan 1 must not allow installs");
+
+    // Advance 90 minutes -> 1h (±10%) retry fires Scan 2 -> unreadable_only_scans becomes 2 -> still RescanRequired.
+    site.run(90 * MINUTE);
+    assert_eq!(site.scans(), 2, "WU-18: scan 1 must schedule a ~1h retry");
+    assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired);
+    assert!(site.orders().is_empty(), "scan 2 must not allow installs");
+
+    // Simulate process restart: `unreadable_only_scans = 2` persists in `patch_journal.cache`.
+    site.engine = PatchEngine::open(&site.driver);
+    site.settle();
+    // Scan 3 (startup scan in new process) reaches 3 -> clears RescanRequired -> Idle -> installs `who(1, 1)`
+    // immediately -> runs post-install verify scan (scan #4)!
+    assert_eq!(site.scans(), 4);
+    assert_eq!(site.engine.worker_state(), WorkerState::Idle);
+    let report = site.report();
+    let snap = snapshot(&report);
+    assert_eq!(snap.incomplete, [IncompleteReason::Unreadable], "still reports incomplete: [unreadable]");
+    assert_eq!(snap.last_complete, None, "must never advance last_complete");
+    // Eligible readable update proceeds to install, while the unreadable update stays held (`WU-63` line 3).
+    assert_eq!(site.orders(), vec![vec![who(1, 1)]]);
+    assert_eq!(site.kinds(), [OperationKind::Install]);
+    // Verify rapid retry stopped once count hit 3: advancing 5 hours does NOT trigger another retry scan
+    // (only the post-install verify scan ran right after the install).
+    let scans_after_install = site.scans();
+    site.permission = None;
+    site.run(5 * HOUR);
+    assert_eq!(site.scans(), scans_after_install, "WU-18: rapid retries must stop at unreadable_only_scans == 3");
+
+    // Verify operator `install_updates` (`WU-141`) also accepts the 3rd unreadable_only scan for eligible updates,
+    // while refusing the unreadable update as `held`.
+    let mut op_site = Site::new(vec![readable, broken]);
+    let enforce_doc = WindowsUpdatePolicyDocument {
+        enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Enforce)),
+        ring_wait_days: BTreeMap::from([(DeviceRing::Standard, ScalarOverride::unlocked(0))]),
+        ..WindowsUpdatePolicyDocument::default()
+    };
+    let (compiled, _) = compile_windows_update(
+        &Id::from_bytes([1; 16]),
+        &WindowsUpdateInput {
+            ring: DeviceRing::Standard,
+            layers: vec![WindowsUpdateLayer::tenant(&Id::from_bytes([2; 16]), Id::from_bytes([3; 16]), 1, enforce_doc)],
+            decisions: Vec::new(),
+        },
+        FoldMode::EnforceLocks,
+    )
+    .expect("compile");
+    let settings = UpdateSettings::of(Some(&compiled));
+    for _ in 0..3 {
+        op_site.engine.rescan();
+        op_site.settle();
+    }
+    assert_eq!(op_site.engine.worker_state(), WorkerState::Idle);
+    let req = InstallRequest {
+        job_id: Id::from_bytes([0x55; 16]),
+        updates: vec![who(1, 1), who(2, 1)],
+        expires_ms: NOW_MS + HOUR,
+        cancelled: false,
+    };
+    op_site.request = Some((req.clone(), settings));
+    op_site.settle();
+    let answers = op_site.engine.request_answers(&req).expect("answers");
+    assert_eq!(answers.len(), 2);
+    assert!(matches!(answers[0].end, ownrmm_proto::install::InstallEnd::Began(_)), "{:?}", answers[0]);
+    assert_eq!(
+        answers[1].end,
+        ownrmm_proto::install::InstallEnd::NotTried { reason: "held".to_owned(), blocked: None }
+    );
+}
+
+#[test]
+fn wu_64_q_227_disqualifiers_restart_warning_late_completion_and_reset() {
+    let readable = downloaded(1);
+    let broken = RawUpdate { downloaded: None, ..downloaded(2) };
+
+    // 1. Missing identity, search-truncated (> MAX_SEARCH_UPDATES), paused (before/after/unreadable),
+    //    and zero readable updates NEVER qualify as `unreadable_only` — even after 4 scans.
+    let cases: Vec<(&str, RawEnvironment, RawEnvironment, RawSearch)> = vec![
+        (
+            "missing_identity",
+            RawEnvironment { boot: boot(1), ..plain() },
+            RawEnvironment { boot: boot(1), ..plain() },
+            RawSearch {
+                code: 2,
+                warnings: Some(vec![]),
+                updates: vec![readable.clone(), broken.clone(), RawUpdate::default()],
+                returned: 3,
+            },
+        ),
+        (
+            "search_truncated",
+            RawEnvironment { boot: boot(1), ..plain() },
+            RawEnvironment { boot: boot(1), ..plain() },
+            RawSearch { code: 2, warnings: Some(vec![]), updates: vec![readable.clone(), broken.clone()], returned: 3 },
+        ),
+        (
+            "paused_after",
+            RawEnvironment { boot: boot(1), ..plain() },
+            RawEnvironment { boot: boot(1), pause: RawPause::Until("2027-01-01T00:00:00Z".to_owned()), ..plain() },
+            RawSearch { code: 2, warnings: Some(vec![]), updates: vec![readable.clone(), broken.clone()], returned: 2 },
+        ),
+        (
+            "paused_unreadable",
+            RawEnvironment { boot: boot(1), pause: RawPause::Unreadable, ..plain() },
+            RawEnvironment { boot: boot(1), ..plain() },
+            RawSearch { code: 2, warnings: Some(vec![]), updates: vec![readable.clone(), broken.clone()], returned: 2 },
+        ),
+        (
+            "zero_readable",
+            RawEnvironment { boot: boot(1), ..plain() },
+            RawEnvironment { boot: boot(1), ..plain() },
+            RawSearch { code: 2, warnings: Some(vec![]), updates: vec![broken.clone()], returned: 1 },
+        ),
+    ];
+    for (name, before, after, search) in cases {
+        let mut site = Site::new(vec![]);
+        site.set(|machine| {
+            machine.hangs = true;
+            machine.environment = after.clone();
+        });
+        for _ in 0..4 {
+            site.engine.rescan();
+            site.tick();
+            site.tick();
+            let number = site.see(|machine| machine.started.last().copied()).expect("started");
+            site.machine.push(PatchEvent::Scan(Box::new(RawScan {
+                number,
+                before: before.clone(),
+                after: after.clone(),
+                search: Ok(search.clone()),
+                checks: Vec::new(),
+                installed: None,
+            })));
+            site.settle();
+        }
+        assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired, "disqualifier {name} must never settle");
+    }
+
+    // 2. Report-level > 128 cut (returned == updates.len() == 135) DOES qualify as `unreadable_only`.
+    let mut over_128: Vec<RawUpdate> = (1..=134).map(downloaded).collect();
+    over_128.push(RawUpdate { downloaded: None, ..downloaded(135) });
+    let mut site_cut = Site::new(over_128);
+    for expected in [WorkerState::RescanRequired, WorkerState::RescanRequired, WorkerState::Idle] {
+        site_cut.engine.rescan();
+        site_cut.settle();
+        assert_eq!(site_cut.engine.worker_state(), expected, "report-level 128-cut must still qualify");
+    }
+    assert!(snapshot(&site_cut.report()).incomplete.contains(&IncompleteReason::Cut));
+    assert!(snapshot(&site_cut.report()).incomplete.contains(&IncompleteReason::Unreadable));
+
+    // 3. `RestartWarning` (0x00240005): resets streak when < 3, preserves streak when == 3.
+    let mut site = Site::new(vec![readable.clone(), broken.clone()]);
+    for _ in 0..2 {
+        site.engine.rescan();
+        site.settle();
+    }
+    assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired);
+    // RestartWarning at count 2 resets to 0.
+    site.set(|m| m.search = Some(found(2, &[RESTART], vec![readable.clone(), broken.clone()])));
+    site.engine.rescan();
+    site.settle();
+    assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired);
+    // Now needs 3 full unreadable_only scans again (2 is not enough).
+    site.set(|m| m.search = Some(found(2, &[], vec![readable.clone(), broken.clone()])));
+    for _ in 0..2 {
+        site.engine.rescan();
+        site.settle();
+        assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired);
+    }
+    site.engine.rescan();
+    site.settle();
+    assert_eq!(site.engine.worker_state(), WorkerState::Idle, "3rd scan after reset settles");
+    // Now at count == 3: reopen into RescanRequired (as after reboot/restart) and run a RestartWarning scan:
+    // it keeps RescanRequired / RestartFirst while preserving `unreadable_only_scans == 3` in the journal, so the
+    // very next `unreadable_only` scan settles immediately to Idle!
+    site.engine = PatchEngine::open(&site.driver);
+    assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired);
+    site.permission = Some(allow(&[who(1, 1)], Some(HOUR)));
+    site.set(|m| m.search = Some(found(2, &[RESTART], vec![readable.clone(), broken.clone()])));
+    site.engine.rescan();
+    site.settle();
+    assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired);
+    assert_eq!(site.report().blocked, Some(BlockedReason::RestartFirst));
+    site.permission = None;
+    site.set(|m| m.search = Some(found(2, &[], vec![readable.clone(), broken.clone()])));
+    site.engine.rescan();
+    site.settle();
+    assert_eq!(site.engine.worker_state(), WorkerState::Idle, "preserved count 3 settles on next unreadable_only scan");
+
+    // 4. Late completion (`limit_passed`) resets streak at timeout and NEVER increments or clears `rescan_required`.
+    site.set(|m| m.hangs = true); // hang scan
+    site.engine.rescan();
+    site.settle();
+    // Advance past scan timeout (`WU-27`: 1 hour).
+    site.run(65 * MINUTE);
+    assert_eq!(site.report().attempt.as_ref().map(|a| a.result), Some(ScanResult::TimedOut));
+    // Now deliver late completion for that timed-out scan!
+    let hung_num = site.see(|m| m.started.last().copied()).expect("hung scan");
+    site.machine.push(PatchEvent::Scan(Box::new(RawScan {
+        number: hung_num,
+        before: RawEnvironment { boot: boot(1), ..plain() },
+        after: RawEnvironment { boot: boot(1), ..plain() },
+        search: found(2, &[], vec![readable.clone(), broken.clone()]),
+        checks: Vec::new(),
+        installed: None,
+    })));
+    site.set(|m| m.hangs = false);
+    site.settle();
+    assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired, "late completion must never clear doubt");
+    // Because timeout reset the streak to 0 and late completion did not increment it, 2 more scans still stay RescanRequired.
+    site.set(|m| m.search = Some(found(2, &[], vec![readable.clone(), broken.clone()])));
+    for _ in 0..2 {
+        site.engine.rescan();
+        site.settle();
+        assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired);
+    }
+    site.engine.rescan();
+    site.settle();
+    assert_eq!(site.engine.worker_state(), WorkerState::Idle);
+
+    // 5. Complete (`is_whole`) scan resets streak to 0, and `reset()` (re-enrollment) resets streak to 0.
+    site.set(|m| m.search = Some(found(2, &[], vec![readable.clone()])));
+    site.engine.rescan();
+    site.settle();
+    assert_eq!(site.engine.worker_state(), WorkerState::Idle);
+    // Reopen into RescanRequired: if `is_whole` reset `unreadable_only_scans` to 0, 2 unreadable_only scans stay RescanRequired.
+    site.engine = PatchEngine::open(&site.driver);
+    site.set(|m| m.search = Some(found(2, &[], vec![readable.clone(), broken.clone()])));
+    for _ in 0..2 {
+        site.engine.rescan();
+        site.settle();
+        assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired);
+    }
+    site.engine.reset(&site.driver);
+    site.settle();
+    assert_eq!(site.engine.worker_state(), WorkerState::RescanRequired, "reset clears unreadable_only_scans to 0");
+}
+
+#[test]
+fn wu_64_q_227_transitive_unreadable_hold_supersedes_unreadable_and_real_offer_counts() {
+    const CRITICAL: &str = "e6cf1350-c01b-414d-a61f-263d14d133b4";
+    const ROLLUPS: &str = "28bc880e-0592-4cbf-8f95-c79b17911d5f";
+    const TOOLS: &str = "b4832bd8-e735-4761-8daf-37f882276dab";
+    const UPGRADES: &str = "3689bdc8-b205-4af4-8d4a-a63924c5e9d5";
+
+    let enforce_all = |site: &mut Site| {
+        let mut classes = BTreeMap::new();
+        for kind in [
+            Classification::SecurityUpdates,
+            Classification::CriticalUpdates,
+            Classification::UpdateRollups,
+            Classification::Updates,
+            Classification::DefinitionUpdates,
+            Classification::Tools,
+        ] {
+            classes.insert(kind, ScalarOverride::unlocked(ownrmm_proto::policy::Inclusion::Include));
+        }
+        let doc = WindowsUpdatePolicyDocument {
+            enforcement_mode: Some(ScalarOverride::unlocked(EnforcementMode::Enforce)),
+            ring_wait_days: BTreeMap::from([(DeviceRing::Standard, ScalarOverride::unlocked(0))]),
+            classifications: classes,
+            ..WindowsUpdatePolicyDocument::default()
+        };
+        let (compiled, _) = compile_windows_update(
+            &Id::from_bytes([1; 16]),
+            &WindowsUpdateInput {
+                ring: DeviceRing::Standard,
+                layers: vec![WindowsUpdateLayer::tenant(&Id::from_bytes([2; 16]), Id::from_bytes([3; 16]), 1, doc)],
+                decisions: Vec::new(),
+            },
+            FoldMode::EnforceLocks,
+        )
+        .expect("compile");
+        let now = site.driver.clock.now_ms();
+        let local = site.driver.local_clock();
+        let input = PolicyInput {
+            family: Some((policy(), &compiled)),
+            is_absent: false,
+            is_candidate: false,
+            has_policy: true,
+            local: local.as_ref(),
+            wall_ms: None,
+        };
+        site.permission = site.engine.meet_policy(&site.driver, &site.estimator, &mut site.timing, &input, now);
+    };
+    let decision_of = |site: &Site, id: UpdateIdentity| {
+        snapshot(&site.report()).updates.iter().find(|u| u.identity == id).expect("listed").decision
+    };
+
+    // 1. Transitive reachability across `raw.supersedes` (past MAX_SUPERSEDES=64!) + `WU-115` duplicate merge
+    //    + same UpdateID other revision + `WU-63` lines 1-2 precedence (`beta` / `Upgrades` / `Unknown` stay Excluded).
+    let mut long_supersedes: Vec<String> = (100..170).map(update_id).collect();
+    long_supersedes.push(update_id(2)); // past index 64 (MAX_SUPERSEDES)!
+    let u1_a = RawUpdate { supersedes: long_supersedes, ..downloaded(1) };
+    let u1_b = RawUpdate { downloaded: None, ..downloaded(1) }; // duplicate entry (WU-115) makes (1,1) unreadable!
+    let u1_rev2 = RawUpdate { revision: Some(2), ..downloaded(1) }; // other revision sharing UpdateID(1)
+    let u2_mid = RawUpdate { supersedes: vec![update_id(3)], ..downloaded(2) }; // reached past MAX_SUPERSEDES
+    let u3_old = downloaded(3); // transitively reached via u1 -> u2 -> u3
+    let u4_clean = downloaded(4); // unrelated -> Eligible!
+    let u5_beta = RawUpdate { beta: Some(true), downloaded: None, ..downloaded(5) }; // line 1 Excluded beats line 3 Held!
+    let u6_upgrade = RawUpdate { category_ids: vec![UPGRADES.to_owned()], downloaded: None, ..downloaded(6) };
+    let u7_unknown = RawUpdate { category_ids: vec![], downloaded: None, ..downloaded(7) }; // line 2 Excluded beats line 3 Held!
+
+    let mut site = Site::new(vec![u1_a, u1_b, u1_rev2, u2_mid, u3_old, u4_clean, u5_beta, u6_upgrade, u7_unknown]);
+    enforce_all(&mut site);
+    site.settle();
+    assert_eq!(decision_of(&site, who(1, 1)), PatchDecision::Held, "directly unreadable via WU-115 duplicate");
+    assert_eq!(decision_of(&site, who(1, 2)), PatchDecision::Held, "other revision sharing UpdateID");
+    assert_eq!(decision_of(&site, who(2, 1)), PatchDecision::Held, "superseded past MAX_SUPERSEDES=64");
+    assert_eq!(decision_of(&site, who(3, 1)), PatchDecision::Held, "transitively superseded");
+    assert_eq!(decision_of(&site, who(4, 1)), PatchDecision::Eligible, "unrelated readable update stays eligible");
+    assert_eq!(decision_of(&site, who(5, 1)), PatchDecision::Excluded, "WU-63 line 1 beta beats line 3");
+    assert_eq!(decision_of(&site, who(6, 1)), PatchDecision::Excluded, "WU-63 line 1 Upgrades beats line 3");
+    assert_eq!(decision_of(&site, who(7, 1)), PatchDecision::Excluded, "WU-63 line 2 Unknown beats line 3");
+
+    // 2. Pre-128-cut tainting: an unreadable optional update cut out of the 128-update report still holds its
+    //    superseded non-optional predecessor kept in the report!
+    let mut pre_cut: Vec<RawUpdate> = (1..=128).map(downloaded).collect();
+    pre_cut.push(RawUpdate {
+        browse_only: Some(true),
+        downloaded: None,
+        supersedes: vec![update_id(1)],
+        ..downloaded(200)
+    });
+    let mut cut_site = Site::new(pre_cut);
+    enforce_all(&mut cut_site);
+    cut_site.settle();
+    let cut_report = cut_site.report();
+    let snap = snapshot(&cut_report);
+    assert_eq!(snap.updates.len(), MAX_PATCH_UPDATES);
+    assert!(snap.updates.iter().all(|u| u.identity != who(200, 1)), "optional unreadable update was cut");
+    assert_eq!(decision_of(&cut_site, who(1, 1)), PatchDecision::Held, "predecessor kept in report is held");
+    assert_eq!(decision_of(&cut_site, who(2, 1)), PatchDecision::Eligible, "other updates remain eligible");
+
+    // 3. `supersedes_unreadable` fallback + Real-offer count check (`BUILD.md:322`):
+    //    Realistic 5-update Windows Update offer:
+    //    1: Defender Security Intelligence Update (DefinitionUpdates)
+    //    2: .NET Framework Cumulative Update (UpdateRollups)
+    //    3: 2026-12 Windows Cumulative Update (SecurityUpdates) -> unreadable
+    //    4: 2026-11 Windows Cumulative Update (SecurityUpdates, superseded by #3)
+    //    5: Malicious Software Removal Tool (Tools)
+    let real_offer = |supersedes_unreadable: bool| {
+        vec![
+            RawUpdate {
+                category_ids: vec![DEFINITIONS.to_owned()],
+                title: "Security Intelligence Update for Microsoft Defender Antivirus".to_owned(),
+                ..downloaded(1)
+            },
+            RawUpdate {
+                category_ids: vec![ROLLUPS.to_owned()],
+                title: "2026-12 Cumulative Update for .NET Framework".to_owned(),
+                ..downloaded(2)
+            },
+            RawUpdate {
+                category_ids: vec![SECURITY.to_owned()],
+                title: "2026-12 Cumulative Update for Windows".to_owned(),
+                downloaded: if supersedes_unreadable { Some(true) } else { None },
+                supersedes: if supersedes_unreadable { Vec::new() } else { vec![update_id(4)] },
+                supersedes_unreadable,
+                ..downloaded(3)
+            },
+            RawUpdate {
+                category_ids: vec![SECURITY.to_owned()],
+                title: "2026-11 Cumulative Update for Windows".to_owned(),
+                ..downloaded(4)
+            },
+            RawUpdate {
+                category_ids: vec![TOOLS.to_owned()],
+                title: "Windows Malicious Software Removal Tool".to_owned(),
+                ..downloaded(5)
+            },
+        ]
+    };
+
+    // Case A: required property unreadable on #3 (knowing supersedes = [#4]) -> 3 of 5 eligible, 2 of 5 held.
+    let mut real_a = Site::new(real_offer(false));
+    enforce_all(&mut real_a);
+    real_a.settle();
+    let decisions_a: Vec<PatchDecision> = (1..=5).map(|n| decision_of(&real_a, who(n, 1))).collect();
+    assert_eq!(
+        decisions_a,
+        vec![
+            PatchDecision::Eligible, // #1 Defender
+            PatchDecision::Eligible, // #2 .NET Rollup
+            PatchDecision::Held,     // #3 2026-12 Cumulative (unreadable)
+            PatchDecision::Held,     // #4 2026-11 Cumulative (superseded by #3)
+            PatchDecision::Eligible, // #5 MSRT
+        ]
+    );
+    let eligible_a = decisions_a.iter().filter(|d| **d == PatchDecision::Eligible).count();
+    assert_eq!(eligible_a, 3, "3 of 5 remain eligible when supersession list is known");
+
+    // Case B: `supersedes_unreadable = true` on #3 (SecurityUpdates -> quality group holds Rollups + SecurityUpdates)
+    // -> 2 of 5 eligible (#1 Defender, #5 MSRT), 3 of 5 held (#2 .NET Rollup, #3, #4).
+    let mut real_b = Site::new(real_offer(true));
+    enforce_all(&mut real_b);
+    real_b.settle();
+    let decisions_b: Vec<PatchDecision> = (1..=5).map(|n| decision_of(&real_b, who(n, 1))).collect();
+    assert_eq!(
+        decisions_b,
+        vec![
+            PatchDecision::Eligible, // #1 Defender (DefinitionUpdates)
+            PatchDecision::Held,     // #2 .NET Rollup (quality group)
+            PatchDecision::Held,     // #3 2026-12 Cumulative (supersedes_unreadable)
+            PatchDecision::Held,     // #4 2026-11 Cumulative (quality group)
+            PatchDecision::Eligible, // #5 MSRT (Tools)
+        ]
+    );
+    let eligible_b = decisions_b.iter().filter(|d| **d == PatchDecision::Eligible).count();
+    assert_eq!(eligible_b, 2, "2 of 5 remain eligible when quality-group fallback applies");
+
+    // Case C: `supersedes_unreadable` on an update with `Unknown` classification holds ALL other offered updates,
+    // while the Unknown-classification update itself stays `Excluded` (WU-63 line 2).
+    let mut real_c = Site::new(vec![
+        RawUpdate { category_ids: vec![DEFINITIONS.to_owned()], ..downloaded(1) },
+        RawUpdate { category_ids: vec![CRITICAL.to_owned()], ..downloaded(2) },
+        RawUpdate { category_ids: vec![], supersedes_unreadable: true, ..downloaded(3) },
+    ]);
+    enforce_all(&mut real_c);
+    real_c.settle();
+    assert_eq!(decision_of(&real_c, who(1, 1)), PatchDecision::Held);
+    assert_eq!(decision_of(&real_c, who(2, 1)), PatchDecision::Held);
+    assert_eq!(decision_of(&real_c, who(3, 1)), PatchDecision::Excluded);
+}
