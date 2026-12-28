@@ -77,8 +77,8 @@ pub(super) async fn page(world: &World, shop: &Shop, cookie: &str) -> Vec<Signat
     read::<SignatureWithdrawalsPage>(&reply).items
 }
 
-fn counts(one: &SignatureWithdrawalInfo) -> (u32, u32, u32) {
-    (one.accepted, one.pending, one.outside)
+fn counts(one: &SignatureWithdrawalInfo) -> (u32, u32, u32, u32, u32) {
+    (one.accepted, one.pending, one.outside, one.unknown, one.other_tenant)
 }
 
 async fn ack(pc: &mut Pc, re: u64, reason: Option<&str>) {
@@ -169,13 +169,13 @@ fn mt_178_a_run_is_taken_back_here_and_on_its_pcs() {
         let listed = page(world, &shop, &admin).await;
         assert_eq!(listed.len(), 2);
         let first = listed.iter().find(|one| one.job_id.as_ref() == Some(&jobs[0])).expect("the first PC's");
-        assert_eq!((counts(first), first.name.as_deref()), ((0, 1, 0), Some("RECEPTION-1")));
+        assert_eq!((counts(first), first.name.as_deref()), ((0, 1, 0, 0, 0), Some("RECEPTION-1")));
         assert_eq!((first.signer.as_deref(), first.ends_ms), (Some("Bob"), now_ms + 3 * DAY));
         ack(&mut pc, seq, None).await;
         pc.silent().await;
         let listed = page(world, &shop, &admin).await;
         let of = |id: &Id| listed.iter().find(|one| one.job_id.as_ref() == Some(id)).map(counts);
-        assert_eq!((of(&jobs[0]), of(&jobs[1])), (Some((1, 0, 0)), Some((0, 0, 1))));
+        assert_eq!((of(&jobs[0]), of(&jobs[1])), (Some((1, 0, 0, 0, 0)), Some((0, 0, 0, 1, 0))));
 
         // One entry for each cancel and each withdrawal. The same file once more writes nothing.
         let entries = world.tenant_audit(&shop.tenant, &shop.admin).await;
@@ -227,7 +227,7 @@ fn pr_208_what_a_pc_does_not_take_comes_again_and_holds_up_nothing() {
         pc.silent().await;
         let listed = page(world, &shop, &admin).await;
         assert_eq!(listed[0].pending_pcs[0].reason.as_deref(), Some("malformed"));
-        assert_eq!((counts(&listed[0]), counts(&listed[1])), ((0, 1, 1), (0, 1, 1)));
+        assert_eq!((counts(&listed[0]), counts(&listed[1])), ((0, 1, 0, 1, 0), (0, 1, 0, 1, 0)));
 
         // What can pass comes again by itself. The other waits until the PC says something else, a newer list or a mark.
         let (withdrawn, seq) = next_withdrawal(&mut pc).await;
@@ -245,7 +245,7 @@ fn pr_208_what_a_pc_does_not_take_comes_again_and_holds_up_nothing() {
             ack(&mut pc, seq, None).await;
         }
         pc.silent().await;
-        assert_eq!(counts(&page(world, &shop, &admin).await[0]), (1, 0, 1));
+        assert_eq!(counts(&page(world, &shop, &admin).await[0]), (1, 0, 0, 1, 0));
         // The PC has nothing to wait for now, so only the upload itself can wake this connection.
         let third = Id::from_bytes([43; 16]);
         stored(world, &shop, &admin, &file(&[rule_back(&shop.tenant, &third, world.now_ms())], 2)).await;
@@ -663,5 +663,84 @@ fn mt_177_a_job_that_is_named_is_judged_also_when_it_is_of_a_rule_or_has_ended()
         }
         assert_eq!(page(world, shop, &tech).await.len(), 1);
         bench.world.stop().await;
+    });
+}
+
+#[test]
+fn mt_177_si_38_withdrawal_counts_partition_all_five_trust_states() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(bounds()).await else { return };
+        let world = &owned;
+        let shop = Shop::open(world).await;
+        let admin = world.session(&shop.admin).await;
+        let rule = Id::from_bytes([55; 16]);
+        stored(world, &shop, &admin, &file(&[rule_back(&shop.tenant, &rule, world.now_ms())], 2)).await;
+
+        // Neither PC has sent `trust.report` yet -> both are `unknown`, never `outside`.
+        assert_eq!(counts(&page(world, &shop, &admin).await[0]), (0, 0, 0, 2, 0));
+
+        // PC 0 reports `none` -> moves from `unknown` to `outside`.
+        let mut pc0 = Pc::connect(world, &shop, 0, &[SIGNED_MODE_FEATURE]).await;
+        let list0 = pc0.expect_list(&shop).await;
+        ack(&mut pc0, list0, None).await;
+        pc0.report(ownrmm_proto::intent::TrustReportFrame {
+            state: ownrmm_proto::intent::TrustState::None,
+            anchor: None,
+            change_serial: Some(0),
+        })
+        .await;
+        pc0.silent().await;
+        assert_eq!(counts(&page(world, &shop, &admin).await[0]), (0, 0, 1, 1, 0));
+
+        // PC 1 reports an anchor for another tenant -> moves from `unknown` to `other_tenant`, gets no withdrawal.
+        let mut pc1 = Pc::connect(world, &shop, 1, &[SIGNED_MODE_FEATURE]).await;
+        let list1 = pc1.expect_list(&shop).await;
+        ack(&mut pc1, list1, None).await;
+        let foreign_tenant = Id::from_bytes([88; 16]);
+        let mut foreign = holds(&foreign_tenant, 9, Some(1), world.now_ms() + DAY);
+        foreign.anchor.as_mut().expect("anchor").mark_ms = 7;
+        pc1.report(foreign.clone()).await;
+        pc1.silent().await;
+        assert_eq!(counts(&page(world, &shop, &admin).await[0]), (0, 0, 1, 0, 1));
+
+        // PC 0 joins this tenant under a different root key -> pending, receives withdrawal (PR-208), then accepted.
+        let mut alt_root = holds(&shop.tenant, 9, Some(5), world.now_ms() + DAY);
+        alt_root.anchor.as_mut().expect("anchor").mark_ms = 7;
+        pc0.report(alt_root).await;
+        let (withdrawn, seq) = next_withdrawal(&mut pc0).await;
+        assert_eq!(id_of(&withdrawn), rule);
+        assert_eq!(counts(&page(world, &shop, &admin).await[0]), (0, 1, 0, 0, 1));
+        ack(&mut pc0, seq, None).await;
+        pc0.silent().await;
+        assert_eq!(counts(&page(world, &shop, &admin).await[0]), (1, 0, 0, 0, 1));
+
+        // PC 0 turns unreadable after accepting -> moves from accepted to pending with reason `no_record`.
+        pc0.report(ownrmm_proto::intent::TrustReportFrame {
+            state: ownrmm_proto::intent::TrustState::Unreadable,
+            anchor: None,
+            change_serial: None,
+        })
+        .await;
+        pc0.silent().await;
+        let listed = page(world, &shop, &admin).await;
+        assert_eq!(counts(&listed[0]), (0, 1, 0, 0, 1));
+        assert_eq!(listed[0].pending_pcs.len(), 1);
+        assert_eq!(listed[0].pending_pcs[0].reason.as_deref(), Some("no_record"));
+
+        // PC 0 switches to foreign tenant with the same mark_ms = 7 -> moves to other_tenant (never stays accepted).
+        pc0.report(foreign).await;
+        pc0.silent().await;
+        assert_eq!(counts(&page(world, &shop, &admin).await[0]), (0, 0, 0, 0, 2));
+
+        // PC 0 leaves signed-script mode -> moves to outside.
+        pc0.report(ownrmm_proto::intent::TrustReportFrame {
+            state: ownrmm_proto::intent::TrustState::None,
+            anchor: None,
+            change_serial: Some(1),
+        })
+        .await;
+        pc0.silent().await;
+        assert_eq!(counts(&page(world, &shop, &admin).await[0]), (0, 0, 1, 0, 1));
+        owned.stop().await;
     });
 }

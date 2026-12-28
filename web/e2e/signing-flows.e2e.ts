@@ -729,6 +729,8 @@ test('MT-177, SI-105: what was taken back is stored, and only the PCs say who ha
 		accepted: 1,
 		pending: 1,
 		outside: 2,
+		unknown: 0,
+		other_tenant: 0,
 		pending_pcs: [{ device_id: DEVICE, hostname: 'RECEPTION-1', reason: 'no_room' }],
 		...edit
 	});
@@ -809,13 +811,50 @@ test('MT-177, SI-105: what was taken back is stored, and only the PCs say who ha
 		await page.emulateMedia({ colorScheme: scheme });
 		await expectAccessible(page, `taken back, ${scheme}`);
 	}
+	const unknownId = '88888888-8888-4888-8888-888888888888';
+	const emptyId = '77777777-7777-4777-8777-777777777777';
 	shown = {
-		items: [taken({ id: DEVICE, pending: 0, pending_pcs: [], outside: 0 })],
+		items: [
+			taken({ id: DEVICE, pending: 0, pending_pcs: [], outside: 0 }),
+			taken({
+				id: unknownId,
+				name: 'Offline rule',
+				accepted: 0,
+				pending: 0,
+				outside: 0,
+				unknown: 2,
+				other_tenant: 1,
+				signer: null,
+				pending_pcs: []
+			}),
+			taken({
+				id: emptyId,
+				name: 'Empty tenant rule',
+				accepted: 0,
+				pending: 0,
+				outside: 0,
+				unknown: 0,
+				other_tenant: 0,
+				pending_pcs: []
+			})
+		],
 		next_cursor: null
 	};
 	await panel.getByRole('button', { name: 'Show older ones' }).click();
-	await expect(panel.locator('[data-withdrawal]')).toHaveCount(3);
+	await expect(panel.locator('[data-withdrawal]')).toHaveCount(5);
 	await expect(panel.locator(`[data-withdrawal="${DEVICE}"]`)).toContainText('1 PC has it');
+	const unknownRow = panel.locator(`[data-withdrawal="${unknownId}"]`);
+	await expect(unknownRow.locator('.badge-critical')).toHaveText('2 PCs have not said');
+	await expect(unknownRow).toContainText(
+		'2 PCs have not said whether they are in signed-script mode.'
+	);
+	await expect(unknownRow).toContainText(
+		'The key that signed this has left the list, so any of them that are in the mode would not be sent it. Take it back once more with another key.'
+	);
+	await expect(unknownRow).toContainText(
+		"1 PC trusts another tenant's anchor, so this withdrawal is not sent there."
+	);
+	await expect(panel.locator(`[data-withdrawal="${emptyId}"]`)).toContainText('No active PCs');
 	expect(asked.at(-1)).toBe(`?after=${second}`);
 	expect(sent).toEqual(['not one', 'signed']);
 	expect(seen.errors.filter((error) => !error.includes('400'))).toEqual([]);

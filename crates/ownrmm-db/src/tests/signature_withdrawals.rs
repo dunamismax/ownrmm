@@ -73,9 +73,13 @@ impl World {
         });
         let state = if anchor.is_some() { TrustState::Anchor } else { TrustState::None };
         let report = TrustReportFrame { state, anchor, change_serial: Some(0) };
+        self.report_for(&self.device, &report).await;
+    }
+
+    async fn report_for(&self, device: &Id, report: &TrustReportFrame) {
         let mut tx = self.scope.begin(&self.db).await.expect("begin");
         tx.lock_tenant(Hold::Shared).await.expect("tenant");
-        tx.commit_trust_report(&self.row(), &self.device, &report, T0).await.expect("stored");
+        tx.commit_trust_report(&self.row(), device, report, T0).await.expect("stored");
         tx.commit().await.expect("commit");
     }
 
@@ -101,10 +105,14 @@ impl World {
     }
 
     async fn says(&self, withdrawal: &Id, answer: WithdrawalAnswer<'_>) {
+        self.says_for(&self.device, withdrawal, answer).await;
+    }
+
+    async fn says_for(&self, device: &Id, withdrawal: &Id, answer: WithdrawalAnswer<'_>) {
         let mut tx = self.scope.begin(&self.db).await.expect("begin");
         tx.lock_tenant(Hold::Shared).await.expect("tenant");
-        tx.lock_devices_for_trust_changes(std::slice::from_ref(&self.device)).await.expect("locked");
-        tx.note_withdrawal_answer(&self.row(), &self.device, withdrawal, answer, T0 + 5).await.expect("noted");
+        tx.lock_devices_for_trust_changes(std::slice::from_ref(device)).await.expect("locked");
+        tx.note_withdrawal_answer(&self.row(), device, withdrawal, answer, T0 + 5).await.expect("noted");
         tx.commit().await.expect("commit");
     }
 
@@ -135,8 +143,8 @@ impl World {
     }
 }
 
-fn counts(one: &ListedWithdrawal) -> (u32, u32, u32) {
-    (one.accepted, one.pending, one.outside)
+fn counts(one: &ListedWithdrawal) -> (u32, u32, u32, u32, u32) {
+    (one.accepted, one.pending, one.outside, one.unknown, one.other_tenant)
 }
 
 #[test]
@@ -210,7 +218,7 @@ fn mt_176_a_later_one_takes_the_place_of_an_earlier_one_and_never_the_reverse() 
         assert!(world.store(world.run(1, T0 - HOUR, T0 + 3 * DAY), "by somebody else", T0 + 3).await);
         assert_eq!(world.due(&device, &[], T0).await, None);
         let listed = world.listed().await;
-        assert_eq!(listed.iter().map(counts).collect::<Vec<_>>(), [(1, 0, 0)]);
+        assert_eq!(listed.iter().map(counts).collect::<Vec<_>>(), [(1, 0, 0, 0, 0)]);
         assert_ne!(listed[0].id, run, "a new name, so that no connection leaves it alone");
         // Who refused the first is sent the second.
         assert!(world.store(world.run(3, T0 - HOUR, T0 + DAY), "by one", T0 + 3).await);
@@ -252,31 +260,38 @@ fn mt_177_the_list_counts_who_has_it_and_names_who_does_not() {
         assert_eq!((rule.run.as_ref(), rule.rule.as_ref(), rule.name.as_ref()), (None, Some(&new_id(2)), None));
         assert_eq!((run.withdrawn_signed_ms, run.ends_ms), (T0 - HOUR, T0 + DAY));
         assert_eq!((rule.ends_ms, rule.key_id.as_str()), (T0 - DAY + RULE_LIFE_MS, KEY));
-        assert_eq!((counts(run), counts(rule)), ((0, 1, 0), (0, 1, 1)), "the other device is not in the mode");
+        assert_eq!(
+            (counts(run), counts(rule)),
+            ((0, 1, 0, 0, 0), (0, 1, 0, 1, 0)),
+            "the other device has not reported yet"
+        );
         assert_eq!(rule.pending_devices.iter().map(|pc| &pc.device).collect::<Vec<_>>(), [&world.device]);
         assert_eq!(run.name.as_ref(), Some(&rule.pending_devices[0].hostname));
 
         world.says(&run.id, WithdrawalAnswer::Accepted).await;
         world.says(&rule.id, WithdrawalAnswer::Refused("expired", Some("wall"))).await;
         let listed = world.listed().await;
-        assert_eq!((counts(&listed[1]), counts(&listed[0])), ((1, 0, 0), (0, 1, 1)));
+        assert_eq!((counts(&listed[1]), counts(&listed[0])), ((1, 0, 0, 0, 0), (0, 1, 0, 1, 0)));
         assert_eq!(listed[0].pending_devices[0].reason.as_deref(), Some("expired"));
-        // A device that left the mode keeps what it knows. One with another mark may not.
+        // A device that left the mode moves to outside; one with another mark is pending again.
         world.report(None).await;
-        assert_eq!(counts(&world.listed().await[1]), (1, 0, 0));
+        assert_eq!(counts(&world.listed().await[1]), (0, 0, 1, 0, 0));
         world.report(Some(8)).await;
-        assert_eq!(counts(&world.listed().await[1]), (0, 1, 0));
-        // A record that cannot be read is in the mode.
+        assert_eq!(counts(&world.listed().await[1]), (0, 1, 0, 0, 0));
+        // A record that cannot be read is pending with reason `no_record`, even if it accepted before.
         must(
             &mut world.admin,
             "UPDATE app.device_trust SET state = 'unreadable', anchor_tenant_id = NULL, root_key = NULL, mark_ms = NULL,
                     enforces = NULL, change_serial = NULL",
         )
         .await;
-        assert_eq!(counts(&world.listed().await[0]), (0, 1, 1));
+        let unreadable = world.listed().await;
+        assert_eq!((counts(&unreadable[0]), counts(&unreadable[1])), ((0, 1, 0, 1, 0), (0, 1, 0, 0, 0)));
+        assert_eq!(unreadable[0].pending_devices[0].reason.as_deref(), Some("no_record"));
+        assert_eq!(unreadable[1].pending_devices[0].reason.as_deref(), Some("no_record"));
         let gone = format!("UPDATE app.devices SET revoked_at = now() WHERE id = '{}'", world.other.as_str());
         must(&mut world.admin, &gone).await;
-        assert_eq!(counts(&world.listed().await[0]), (0, 1, 0), "a revoked device is not counted");
+        assert_eq!(counts(&world.listed().await[0]), (0, 1, 0, 0, 0), "a revoked device is not counted");
 
         // Pages, the last stored first.
         let mut tx = world.scope.begin_read(&world.db).await.expect("begin");
@@ -379,6 +394,127 @@ fn mt_176_the_table_refuses_what_no_withdrawal_is_and_the_layer_asks_for_the_loc
         let answer = tx.note_withdrawal_answer(&row, &world.device, &withdrawal, WithdrawalAnswer::Accepted, T0).await;
         assert_eq!(answer.expect_err("no device's row").kind(), ErrorKind::LockOrder);
         drop(tx);
+        world.end().await;
+    });
+}
+
+#[test]
+fn mt_177_si_38_five_bucket_partition_post_accept_transitions_and_answer_guard() {
+    run(async {
+        let Some(mut world) = World::start().await else { return };
+        // Add four more active devices plus one agent-removed device to exercise every bucket simultaneously.
+        let (outside_dev, unreadable_dev, foreign_dev, alt_root_dev, removed_dev) =
+            (new_id(61), new_id(62), new_id(63), new_id(64), new_id(65));
+        for (dev, name, removed) in [
+            (&outside_dev, "OUTSIDE-EXPLICIT", false),
+            (&unreadable_dev, "UNREADABLE-1", false),
+            (&foreign_dev, "FOREIGN-1", false),
+            (&alt_root_dev, "ALT-ROOT-1", false),
+            (&removed_dev, "REMOVED-1", true),
+        ] {
+            let removed_sql = if removed { "now()" } else { "NULL" };
+            must(
+                &mut world.admin,
+                &format!(
+                    "INSERT INTO app.devices (id, tenant_id, site_id, ring, hostname, enrolled_at, agent_removed_at)
+                     SELECT '{dev}', tenant_id, site_id, ring, '{name}', enrolled_at, {removed_sql}
+                     FROM app.devices WHERE id = '{}'",
+                    world.device
+                ),
+            )
+            .await;
+        }
+        let anchor_report = |tenant_id: Id, root_byte: u8, mark_ms: u64| TrustReportFrame {
+            state: TrustState::Anchor,
+            anchor: Some(TrustReport {
+                tenant_id,
+                root: FixedBytes([root_byte; 32]),
+                list_serial: None,
+                list_expires_ms: None,
+                mark_ms,
+                enforces: vec!["script".to_owned()],
+            }),
+            change_serial: Some(0),
+        };
+
+        world
+            .report_for(
+                &outside_dev,
+                &TrustReportFrame { state: TrustState::None, anchor: None, change_serial: Some(0) },
+            )
+            .await;
+        world
+            .report_for(
+                &unreadable_dev,
+                &TrustReportFrame { state: TrustState::Unreadable, anchor: None, change_serial: None },
+            )
+            .await;
+        world.report_for(&foreign_dev, &anchor_report(id(&fixture_id(2, 1)), 2, 7)).await;
+        // Same tenant, different root key: still receives withdrawals under PR-208 and starts in pending.
+        world.report_for(&alt_root_dev, &anchor_report(world.tenant.clone(), 9, 11)).await;
+        // Removed device has a trust row too, and must still be excluded from every bucket.
+        world.report_for(&removed_dev, &anchor_report(world.tenant.clone(), 0, 7)).await;
+
+        assert!(world.store(world.rule(20, T0 - DAY), "partition rule", T0).await);
+        let rule_id = world.listed().await[0].id.clone();
+
+        // Guard (MT-177 / Q-87 Minor 2): Accepted ack must never fabricate mark_ms = 0 when not anchored to this tenant.
+        for non_anchored in [&world.other, &outside_dev, &unreadable_dev, &foreign_dev] {
+            world.says_for(non_anchored, &rule_id, WithdrawalAnswer::Accepted).await;
+        }
+        assert_eq!(
+            count(&mut world.admin, "SELECT count(*) FROM app.signature_withdrawal_devices").await,
+            0,
+            "Accepted without same-tenant anchor must write nothing"
+        );
+        // Refusal is still recorded when not anchored.
+        world.says_for(&unreadable_dev, &rule_id, WithdrawalAnswer::Refused("no_time", None)).await;
+        assert_eq!(count(&mut world.admin, "SELECT count(*) FROM app.signature_withdrawal_devices").await, 1);
+
+        // `world.device` accepts -> 1 accepted, 2 pending (unreadable + alt_root), 1 outside, 1 unknown, 1 other_tenant.
+        world.says_for(&world.device, &rule_id, WithdrawalAnswer::Accepted).await;
+        let listed = world.listed().await;
+        assert_eq!(counts(&listed[0]), (1, 2, 1, 1, 1));
+        assert_eq!(listed[0].pending_devices.len(), 2);
+        let alt_entry =
+            listed[0].pending_devices.iter().find(|pc| pc.device == alt_root_dev).expect("alt root pending");
+        let unr_entry =
+            listed[0].pending_devices.iter().find(|pc| pc.device == unreadable_dev).expect("unreadable pending");
+        assert_eq!(alt_entry.reason, None);
+        // Unreadable reports `no_record`, overriding any earlier refusal reason.
+        assert_eq!(unr_entry.reason.as_deref(), Some("no_record"));
+
+        // Same-tenant different-root-key PC receives the withdrawal under PR-208 and moves from pending to accepted.
+        assert_eq!(world.due(&alt_root_dev, &[], T0).await.map(|due| due.1), Some(rule_id.clone()));
+        world.says_for(&alt_root_dev, &rule_id, WithdrawalAnswer::Accepted).await;
+        assert_eq!(counts(&world.listed().await[0]), (2, 1, 1, 1, 1));
+
+        // Post-accept downgrade transitions on `world.device` (previously accepted at mark_ms = 7):
+        // 1. Leaves signed-script mode -> moves from accepted to outside.
+        world
+            .report_for(
+                &world.device,
+                &TrustReportFrame { state: TrustState::None, anchor: None, change_serial: Some(1) },
+            )
+            .await;
+        assert_eq!(counts(&world.listed().await[0]), (1, 1, 2, 1, 1));
+        // 2. Becomes unreadable -> moves to pending with reason `no_record`.
+        world
+            .report_for(
+                &world.device,
+                &TrustReportFrame { state: TrustState::Unreadable, anchor: None, change_serial: None },
+            )
+            .await;
+        let listed = world.listed().await;
+        assert_eq!(counts(&listed[0]), (1, 2, 1, 1, 1));
+        let dev_entry = listed[0].pending_devices.iter().find(|pc| pc.device == world.device).expect("device pending");
+        assert_eq!(dev_entry.reason.as_deref(), Some("no_record"));
+        // 3. Switches to foreign tenant with the SAME mark_ms = 7 -> moves to other_tenant (never accepted).
+        world.report_for(&world.device, &anchor_report(id(&fixture_id(2, 1)), 2, 7)).await;
+        assert_eq!(counts(&world.listed().await[0]), (1, 1, 1, 1, 2));
+        // 4. Loses trust row (`t.state IS NULL`) -> moves to unknown (never accepted or outside).
+        must(&mut world.admin, &format!("DELETE FROM app.device_trust WHERE device_id = '{}'", world.device)).await;
+        assert_eq!(counts(&world.listed().await[0]), (1, 1, 1, 2, 1));
         world.end().await;
     });
 }

@@ -91,12 +91,16 @@ pub struct ListedWithdrawal {
     pub signed_ms: u64,
     /// When it was stored.
     pub stored_ms: u64,
-    /// The devices that have it.
+    /// The devices reporting an anchor for this tenant that accepted this withdrawal at their current mark.
     pub accepted: u32,
-    /// Those that are in the mode under this tenant and do not have it.
+    /// The devices reporting an unreadable record or an anchor for this tenant without acceptance at their current mark.
     pub pending: u32,
-    /// Those that are not in the mode, and check nothing.
+    /// The devices that explicitly reported `none` (not in signed-script mode).
     pub outside: u32,
+    /// The devices with no stored `trust.report` (`SI-38`).
+    pub unknown: u32,
+    /// The devices reporting an anchor for another tenant.
+    pub other_tenant: u32,
     /// Some of those that do not have it.
     pub pending_devices: Vec<PendingDevice>,
 }
@@ -453,10 +457,11 @@ impl TenantTx {
             r#"INSERT INTO app.signature_withdrawal_devices
                    (id, tenant_id, withdrawal_id, device_id, answered_at, mark_ms, reason, detail)
                SELECT $1, w.tenant_id, w.id, $4, 'epoch'::timestamptz + $5::bigint * interval '1 millisecond',
-                      CASE WHEN $6::boolean THEN coalesce(t.mark_ms, 0) END, $7, $8
+                      CASE WHEN $6::boolean THEN t.mark_ms END, $7, $8
                FROM app.signature_withdrawals AS w
                LEFT JOIN app.device_trust AS t ON t.tenant_id = w.tenant_id AND t.device_id = $4
                WHERE w.tenant_id = $2 AND w.id = $3
+                 AND (NOT $6::boolean OR (t.state = 'anchor' AND t.anchor_tenant_id = w.tenant_id))
                ON CONFLICT (tenant_id, withdrawal_id, device_id) DO UPDATE
                SET answered_at = EXCLUDED.answered_at, mark_ms = EXCLUDED.mark_ms, reason = EXCLUDED.reason,
                    detail = EXCLUDED.detail"#,
@@ -514,25 +519,31 @@ impl TenantTx {
                       round(extract(epoch FROM p.ends_at) * 1000)::bigint AS "ends_ms!",
                       round(extract(epoch FROM p.signed_at) * 1000)::bigint AS "signed_ms!",
                       round(extract(epoch FROM p.stored_at) * 1000)::bigint AS "stored_ms!",
-                      c.accepted AS "accepted!", c.pending AS "pending!", c.outside AS "outside!"
+                      c.accepted AS "accepted!", c.pending AS "pending!", c.outside AS "outside!",
+                      c.unknown AS "unknown!", c.other_tenant AS "other_tenant!"
                FROM page AS p
                LEFT JOIN app.devices AS d ON d.tenant_id = p.tenant_id AND d.id = p.device_id
                LEFT JOIN app.rules AS r ON r.tenant_id = p.tenant_id AND r.id = p.rule_id
                CROSS JOIN LATERAL (
-                   SELECT count(*) FILTER (WHERE s.has_it) AS accepted,
-                          count(*) FILTER (WHERE NOT s.has_it AND s.in_mode) AS pending,
-                          count(*) FILTER (WHERE NOT s.has_it AND NOT s.in_mode) AS outside
-                   FROM (
-                       SELECT a.mark_ms IS NOT NULL AND (t.mark_ms IS NULL OR a.mark_ms = t.mark_ms) AS has_it,
-                              coalesce(t.state = 'unreadable'
-                                       OR (t.state = 'anchor' AND t.anchor_tenant_id = v.tenant_id), false) AS in_mode
-                       FROM app.devices AS v
-                       LEFT JOIN app.device_trust AS t ON t.tenant_id = v.tenant_id AND t.device_id = v.id
-                       LEFT JOIN app.signature_withdrawal_devices AS a
-                           ON a.tenant_id = v.tenant_id AND a.withdrawal_id = p.id AND a.device_id = v.id
-                       WHERE v.tenant_id = $1 AND v.revoked_at IS NULL AND v.agent_removed_at IS NULL
-                         AND (p.device_id IS NULL OR v.id = p.device_id)
-                   ) AS s
+                   SELECT count(*) FILTER (
+                              WHERE t.state = 'anchor' AND t.anchor_tenant_id = v.tenant_id AND a.mark_ms = t.mark_ms
+                          ) AS accepted,
+                          count(*) FILTER (
+                              WHERE t.state = 'unreadable'
+                                 OR (t.state = 'anchor' AND t.anchor_tenant_id = v.tenant_id
+                                     AND (a.mark_ms IS NULL OR a.mark_ms <> t.mark_ms))
+                          ) AS pending,
+                          count(*) FILTER (WHERE t.state = 'none') AS outside,
+                          count(*) FILTER (WHERE t.state IS NULL) AS unknown,
+                          count(*) FILTER (
+                              WHERE t.state = 'anchor' AND t.anchor_tenant_id <> v.tenant_id
+                          ) AS other_tenant
+                   FROM app.devices AS v
+                   LEFT JOIN app.device_trust AS t ON t.tenant_id = v.tenant_id AND t.device_id = v.id
+                   LEFT JOIN app.signature_withdrawal_devices AS a
+                       ON a.tenant_id = v.tenant_id AND a.withdrawal_id = p.id AND a.device_id = v.id
+                   WHERE v.tenant_id = $1 AND v.revoked_at IS NULL AND v.agent_removed_at IS NULL
+                     AND (p.device_id IS NULL OR v.id = p.device_id)
                ) AS c
                ORDER BY p.stored_at DESC, p.id DESC"#,
             self.tenant,
@@ -559,19 +570,23 @@ impl TenantTx {
                 accepted: count(row.accepted),
                 pending: count(row.pending),
                 outside: count(row.outside),
+                unknown: count(row.unknown),
+                other_tenant: count(row.other_tenant),
                 pending_devices: Vec::new(),
             };
             if one.pending > 0 {
                 let pending = sqlx::query!(
-                    r#"SELECT v.id, coalesce(v.hostname, '') AS "hostname!", a.reason AS "reason?"
+                    r#"SELECT v.id, coalesce(v.hostname, '') AS "hostname!",
+                              CASE WHEN t.state = 'unreadable' THEN 'no_record' ELSE a.reason END AS "reason?"
                        FROM app.devices AS v
                        JOIN app.device_trust AS t ON t.tenant_id = v.tenant_id AND t.device_id = v.id
                        LEFT JOIN app.signature_withdrawal_devices AS a
                            ON a.tenant_id = v.tenant_id AND a.withdrawal_id = $2 AND a.device_id = v.id
                        WHERE v.tenant_id = $1 AND v.revoked_at IS NULL AND v.agent_removed_at IS NULL
                          AND ($3::uuid IS NULL OR v.id = $3)
-                         AND (t.state = 'unreadable' OR (t.state = 'anchor' AND t.anchor_tenant_id = $1))
-                         AND (a.mark_ms IS NULL OR a.mark_ms <> coalesce(t.mark_ms, a.mark_ms))
+                         AND (t.state = 'unreadable'
+                              OR (t.state = 'anchor' AND t.anchor_tenant_id = $1
+                                  AND (a.mark_ms IS NULL OR a.mark_ms <> t.mark_ms)))
                        ORDER BY lower(v.hostname), v.hostname, v.id
                        LIMIT $4"#,
                     self.tenant,

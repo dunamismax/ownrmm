@@ -226,7 +226,15 @@ describe('trust changes (MT-174, MT-175)', () => {
 
 describe('what was taken back', () => {
 	const reach = (edit: Partial<SignatureWithdrawalInfo>) =>
-		describeWithdrawalReach({ accepted: 0, pending: 0, outside: 0, signer: 'Ada', ...edit });
+		describeWithdrawalReach({
+			accepted: 0,
+			pending: 0,
+			outside: 0,
+			unknown: 0,
+			other_tenant: 0,
+			signer: 'Ada',
+			...edit
+		});
 
 	it('counts only the PCs that say that they have it, and never calls a script stopped', () => {
 		expect(reach({ accepted: 2, pending: 3 })).toEqual({
@@ -234,15 +242,88 @@ describe('what was taken back', () => {
 			tone: 'warn',
 			more: ''
 		});
-		expect(reach({ accepted: 1 })).toMatchObject({ label: '1 PC has it', tone: 'ok' });
-		expect(reach({ accepted: 4 })).toMatchObject({ label: '4 PCs have it', tone: 'ok' });
-		expect(reach({ outside: 1 })).toMatchObject({ label: 'No PC checks it', tone: 'neutral' });
-		expect(reach({ outside: 1 }).more).toContain('1 PC is not in signed-script mode');
-		expect(reach({ pending: 2, signer: null })).toMatchObject({
-			label: 'Not sent',
-			tone: 'critical'
+		expect(reach({ accepted: 1 })).toEqual({ label: '1 PC has it', tone: 'ok', more: '' });
+		expect(reach({ accepted: 4 })).toEqual({ label: '4 PCs have it', tone: 'ok', more: '' });
+		expect(reach({ accepted: 2, outside: 1 })).toEqual({
+			label: '2 PCs have it',
+			tone: 'ok',
+			more: '1 PC is not in signed-script mode and checks no signature. Only this server keeps it from running there.'
 		});
 		expect(reach({ accepted: 2, signer: null }).tone).toBe('ok');
+		expect(reach({ outside: 1 })).toEqual({
+			label: 'No PC checks it',
+			tone: 'neutral',
+			more: '1 PC is not in signed-script mode and checks no signature. Only this server keeps it from running there.'
+		});
+		expect(reach({ outside: 2 }).more).toBe(
+			'2 PCs are not in signed-script mode and check no signature. Only this server keeps it from running there.'
+		);
+		expect(reach({})).toEqual({ label: 'No active PCs', tone: 'neutral', more: '' });
+		expect(reach({ signer: null })).toEqual({ label: 'No active PCs', tone: 'neutral', more: '' });
+	});
+
+	it('partitions unknown and foreign-tenant PCs with escalated tones (MT-177, SI-38)', () => {
+		// Pending with removed signer stays critical and appends unknown/other_tenant/outside clauses without duplicating removed-key advice.
+		const notSent = reach({
+			pending: 2,
+			unknown: 1,
+			other_tenant: 1,
+			outside: 1,
+			signer: null
+		});
+		expect(notSent).toEqual({
+			label: 'Not sent',
+			tone: 'critical',
+			more: "The key that signed this has left the list, so 2 PCs would refuse it. Take it back once more with another key. 1 PC has not said whether it is in signed-script mode. 1 PC trusts another tenant's anchor, so this withdrawal is not sent there. 1 PC is not in signed-script mode and checks no signature. Only this server keeps it from running there."
+		});
+
+		// Pending with active signer includes secondary clauses.
+		expect(reach({ accepted: 1, pending: 1, unknown: 2, other_tenant: 2 })).toEqual({
+			label: '1 of 2 PCs have it',
+			tone: 'warn',
+			more: "2 PCs have not said whether they are in signed-script mode. 2 PCs trust another tenant's anchor, so this withdrawal is not sent there."
+		});
+
+		// Accepted alongside unknown or other_tenant downgrades from ok to warn (or critical when unknown + signer null).
+		expect(reach({ accepted: 1, unknown: 1 })).toEqual({
+			label: '1 PC has it',
+			tone: 'warn',
+			more: '1 PC has not said whether it is in signed-script mode.'
+		});
+		expect(reach({ accepted: 2, unknown: 1, signer: null })).toEqual({
+			label: '2 PCs have it',
+			tone: 'critical',
+			more: '1 PC has not said whether it is in signed-script mode. The key that signed this has left the list, so any of them that are in the mode would not be sent it. Take it back once more with another key.'
+		});
+		expect(reach({ accepted: 1, other_tenant: 1, signer: null })).toEqual({
+			label: '1 PC has it',
+			tone: 'warn',
+			more: "1 PC trusts another tenant's anchor, so this withdrawal is not sent there."
+		});
+
+		// Unknown without accepted/pending.
+		expect(reach({ unknown: 1 })).toEqual({
+			label: '1 PC has not said',
+			tone: 'warn',
+			more: '1 PC has not said whether it is in signed-script mode.'
+		});
+		expect(reach({ unknown: 3, other_tenant: 2, outside: 1, signer: null })).toEqual({
+			label: '3 PCs have not said',
+			tone: 'critical',
+			more: "3 PCs have not said whether they are in signed-script mode. The key that signed this has left the list, so any of them that are in the mode would not be sent it. Take it back once more with another key. 2 PCs trust another tenant's anchor, so this withdrawal is not sent there. 1 PC is not in signed-script mode and checks no signature. Only this server keeps it from running there."
+		});
+
+		// Other tenant without accepted/pending/unknown.
+		expect(reach({ other_tenant: 1 })).toEqual({
+			label: '1 PC trusts another tenant',
+			tone: 'warn',
+			more: "1 PC trusts another tenant's anchor, so this withdrawal is not sent there."
+		});
+		expect(reach({ other_tenant: 2, outside: 2, signer: null })).toEqual({
+			label: '2 PCs trust another tenant',
+			tone: 'warn',
+			more: "2 PCs trust another tenant's anchor, so this withdrawal is not sent there. 2 PCs are not in signed-script mode and check no signature. Only this server keeps it from running there."
+		});
 	});
 
 	it('has words for every reason and every outcome', () => {

@@ -381,15 +381,34 @@ export function describeWithdrawn(
 		: `A script on ${withdrawal.name}`;
 }
 
-/** Which PCs have a withdrawal, by their own word (MT-177, item 5; SI-105). */
+/** Which PCs have a withdrawal, by their own word (MT-177, item 5; SI-38; SI-105). */
 export function describeWithdrawalReach(
-	withdrawal: Pick<SignatureWithdrawalInfo, 'accepted' | 'pending' | 'outside' | 'signer'>
+	withdrawal: Pick<
+		SignatureWithdrawalInfo,
+		'accepted' | 'pending' | 'outside' | 'unknown' | 'other_tenant' | 'signer'
+	>
 ): { label: string; tone: ContainmentText['tone']; more: string } {
-	const { accepted, pending, outside, signer } = withdrawal;
-	const more =
-		outside === 0
-			? ''
-			: `${pcs(outside)} ${outside === 1 ? 'is' : 'are'} not in signed-script mode and ${outside === 1 ? 'checks' : 'check'} no signature. Only this server keeps it from running there.`;
+	const { accepted, pending, outside, unknown, other_tenant, signer } = withdrawal;
+	const clauses: string[] = [];
+	if (unknown > 0) {
+		const unknownClause = `${pcs(unknown)} ${unknown === 1 ? 'has' : 'have'} not said whether ${unknown === 1 ? 'it is' : 'they are'} in signed-script mode.`;
+		clauses.push(
+			pending === 0 && signer === null
+				? `${unknownClause} The key that signed this has left the list, so any of them that are in the mode would not be sent it. Take it back once more with another key.`
+				: unknownClause
+		);
+	}
+	if (other_tenant > 0) {
+		clauses.push(
+			`${pcs(other_tenant)} ${other_tenant === 1 ? 'trusts' : 'trust'} another tenant's anchor, so this withdrawal is not sent there.`
+		);
+	}
+	if (outside > 0) {
+		clauses.push(
+			`${pcs(outside)} ${outside === 1 ? 'is' : 'are'} not in signed-script mode and ${outside === 1 ? 'checks' : 'check'} no signature. Only this server keeps it from running there.`
+		);
+	}
+	const more = clauses.join(' ');
 	if (pending > 0 && signer === null)
 		return {
 			label: 'Not sent',
@@ -398,9 +417,31 @@ export function describeWithdrawalReach(
 		};
 	if (pending > 0)
 		return { label: `${accepted} of ${pcs(accepted + pending)} have it`, tone: 'warn', more };
-	if (accepted > 0)
+	if (accepted > 0 && unknown === 0 && other_tenant === 0)
 		return { label: accepted === 1 ? '1 PC has it' : `${accepted} PCs have it`, tone: 'ok', more };
-	return { label: 'No PC checks it', tone: 'neutral', more };
+	if (accepted > 0)
+		return {
+			label: accepted === 1 ? '1 PC has it' : `${accepted} PCs have it`,
+			tone: unknown > 0 && signer === null ? 'critical' : 'warn',
+			more
+		};
+	if (unknown > 0)
+		return {
+			label: unknown === 1 ? '1 PC has not said' : `${unknown} PCs have not said`,
+			tone: signer === null ? 'critical' : 'warn',
+			more
+		};
+	if (other_tenant > 0)
+		return {
+			label:
+				other_tenant === 1
+					? '1 PC trusts another tenant'
+					: `${other_tenant} PCs trust another tenant`,
+			tone: 'warn',
+			more
+		};
+	if (outside > 0) return { label: 'No PC checks it', tone: 'neutral', more };
+	return { label: 'No active PCs', tone: 'neutral', more: '' };
 }
 
 /** Why a PC does not have a withdrawal yet (PR-208). */

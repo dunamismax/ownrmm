@@ -3100,12 +3100,16 @@ pub struct SignatureWithdrawalInfo {
     pub key_id: String,
     /// When it was stored.
     pub stored_ms: u64,
-    /// How many PCs say that they have it.
+    /// How many PCs reporting an anchor for this tenant have accepted this withdrawal at their current mark.
     pub accepted: u32,
-    /// How many PCs in signed-script mode do not have it.
+    /// How many PCs reporting an unreadable record or an anchor for this tenant do not have this withdrawal at their current mark.
     pub pending: u32,
-    /// How many PCs are not in the mode, and check nothing.
+    /// How many PCs explicitly reported that they are not in signed-script mode and check no signature.
     pub outside: u32,
+    /// How many PCs have not reported whether they are in signed-script mode (`SI-38`).
+    pub unknown: u32,
+    /// How many PCs reported an anchor for another tenant, so this tenant's withdrawal is not sent there.
+    pub other_tenant: u32,
     /// Some of those that do not have it, by name.
     pub pending_pcs: Vec<WithdrawalPendingPc>,
 }
@@ -7650,5 +7654,55 @@ mod tests {
 
         let fleet_ts = decl("FleetDeviceInfo");
         assert!(fleet_ts.contains("agent_removed_ms?: number | null"), "FleetDeviceInfo must allow null:\n{fleet_ts}");
+    }
+
+    #[test]
+    fn mt_177_si_38_signature_withdrawal_info_requires_all_five_buckets() {
+        let id = Id::from_bytes([0x22; 16]);
+        let item = SignatureWithdrawalInfo {
+            id: id.clone(),
+            device_id: None,
+            job_id: None,
+            rule_id: Some(id),
+            name: Some("Nightly".to_owned()),
+            withdrawn_signed_ms: 1_800_000_000_000,
+            ends_ms: 1_800_086_400_000,
+            signed_ms: 1_800_000_001_000,
+            signer: Some("Ada".to_owned()),
+            key_id: "0123456789abcdef".to_owned(),
+            stored_ms: 1_800_000_002_000,
+            accepted: 1,
+            pending: 2,
+            outside: 3,
+            unknown: 4,
+            other_tenant: 5,
+            pending_pcs: Vec::new(),
+        };
+        let encoded = serde_json::to_value(&item).expect("serialize SignatureWithdrawalInfo");
+        let roundtrip: SignatureWithdrawalInfo = serde_json::from_value(encoded.clone()).expect("round-trip");
+        assert_eq!(roundtrip, item);
+
+        // Both `unknown` and `other_tenant` are required non-default fields on the wire.
+        for required in ["unknown", "other_tenant"] {
+            let mut missing = encoded.as_object().expect("object").clone();
+            missing.remove(required);
+            assert!(
+                serde_json::from_value::<SignatureWithdrawalInfo>(serde_json::Value::Object(missing)).is_err(),
+                "omitting `{required}` must fail decoding"
+            );
+        }
+
+        let ts = typescript();
+        let start = ts.find("export type SignatureWithdrawalInfo =").expect("type declaration");
+        let rest = &ts[start..];
+        let end = rest.find("};").expect("end of declaration") + 2;
+        let decl = &rest[..end];
+        for needle in
+            ["accepted: number,", "pending: number,", "outside: number,", "unknown: number,", "other_tenant: number,"]
+        {
+            assert!(decl.contains(needle), "SignatureWithdrawalInfo missing `{needle}`:\n{decl}");
+        }
+        assert!(!decl.contains("unknown?:"), "unknown must not be optional:\n{decl}");
+        assert!(!decl.contains("other_tenant?:"), "other_tenant must not be optional:\n{decl}");
     }
 }

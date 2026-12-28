@@ -2954,17 +2954,25 @@ key_id: string,
  */
 stored_ms: number, 
 /**
- * How many PCs say that they have it.
+ * How many PCs reporting an anchor for this tenant have accepted this withdrawal at their current mark.
  */
 accepted: number, 
 /**
- * How many PCs in signed-script mode do not have it.
+ * How many PCs reporting an unreadable record or an anchor for this tenant do not have this withdrawal at their current mark.
  */
 pending: number, 
 /**
- * How many PCs are not in the mode, and check nothing.
+ * How many PCs explicitly reported that they are not in signed-script mode and check no signature.
  */
 outside: number, 
+/**
+ * How many PCs have not reported whether they are in signed-script mode (`SI-38`).
+ */
+unknown: number, 
+/**
+ * How many PCs reported an anchor for another tenant, so this tenant's withdrawal is not sent there.
+ */
+other_tenant: number, 
 /**
  * Some of those that do not have it, by name.
  */

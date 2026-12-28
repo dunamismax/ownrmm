@@ -102,6 +102,8 @@ fn info(row: ListedWithdrawal, list: Option<&KeyList>) -> SignatureWithdrawalInf
         accepted: row.accepted,
         pending: row.pending,
         outside: row.outside,
+        unknown: row.unknown,
+        other_tenant: row.other_tenant,
         pending_pcs: row
             .pending_devices
             .into_iter()
