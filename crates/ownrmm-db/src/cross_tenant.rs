@@ -233,6 +233,33 @@ pub async fn due_job_expiry(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> 
     Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
 }
 
+/// PR-146, PR-157, TM-56: claims up to `limit` (at most 500) due expired jobs on startup under the active
+/// fence, reclaiming stale predecessor leases immediately instead of waiting for `lease_until`.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn due_job_expiry_startup(db: &Db, limit: u32) -> Result<Vec<Claimed>, Error> {
+    let rows = sqlx::query!(
+        r#"SELECT tenant_id AS "tenant_id!", id AS "id!" FROM app.x_due_job_expiry_startup($1)"#,
+        sweep_limit(limit)
+    )
+    .fetch_all(&db.pool)
+    .await?;
+    Ok(rows.into_iter().map(|row| Claimed { tenant: convert::id(row.tenant_id), id: convert::id(row.id) }).collect())
+}
+
+/// PR-146, PR-157: reports whether ANY non-archived job is still due for expiry or 30-day reconciliation,
+/// ignoring `lease_until`, so neither startup nor periodic sweeps declare readiness prematurely.
+///
+/// # Errors
+///
+/// A database error.
+pub async fn has_due_job_expiry(db: &Db) -> Result<bool, Error> {
+    let has_due = sqlx::query_scalar!(r#"SELECT app.x_has_due_job_expiry() AS "has_due!""#).fetch_one(&db.pool).await?;
+    Ok(has_due)
+}
+
 /// MT-41: claims up to `limit` alerts that are waiting to be sent (`P2.6d` fans them out into
 /// `app.alert_deliveries`).
 ///

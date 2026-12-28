@@ -433,12 +433,12 @@ fn wu_121_offers_are_read_by_key_and_limit_and_only_of_active_devices_of_the_ten
         assert_eq!((listed.len(), &listed[0].update), (1, &offers[0]));
         assert_eq!(listed[0].rings.iter().map(|(_, devices)| devices).sum::<u64>(), 1);
 
-        // A report that this server cannot read.
+        // A report that this server cannot read is always `Offers::Unreadable`, regardless of key (`WU-125`).
         let change = |set: &str| format!("UPDATE app.{set} = '{device}'");
         let mut admin = world.database.connect_as_superuser(true).await;
         super::must(&mut admin, &change("device_patch_reports SET report = report - 'manager' WHERE device_id")).await;
         assert_eq!(read(&world.scope, &kb, None).await[0].offers, Offers::Unreadable);
-        assert_eq!(read(&world.scope, &UpdateKey::Kb(1), None).await[0].offers, Offers::None);
+        assert_eq!(read(&world.scope, &UpdateKey::Kb(1), None).await[0].offers, Offers::Unreadable);
         // A device whose agent was removed, and one that is revoked.
         for column in ["agent_removed_at", "revoked_at"] {
             super::must(&mut admin, &change(&format!("devices SET {column} = now() WHERE id"))).await;

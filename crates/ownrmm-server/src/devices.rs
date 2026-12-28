@@ -16,10 +16,8 @@ use axum::body::Body;
 use axum::extract::{RawPathParams, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use ownrmm_db::cross_tenant::Claimed;
 use ownrmm_db::{
-    AuditRecord, DeviceDetail, DeviceSummaryRow, Hold, RequestUninstallOutcome, RevokedDevice, TenantScope,
-    UninstallHistoryFilter,
+    AuditRecord, DeviceDetail, DeviceSummaryRow, Hold, RequestUninstallOutcome, RevokedDevice, UninstallHistoryFilter,
 };
 use ownrmm_proto::api::{
     DeviceInfo, DeviceRing, DeviceSummary, DeviceUninstallRequestResponse, EmptyRequest, Page, SMALL_REQUEST_BYTES,
@@ -343,7 +341,7 @@ async fn try_uninstall(
 
     let mut change = cleared.tenant_change(state, Hold::Shared).await?;
     let now_ms = change.now_ms;
-    let (mut info, already_pending) =
+    let (info, already_pending) =
         match change.tx.request_device_uninstall(&request_id, &device_id, &actor, now_ms).await.map_err(failed)? {
             RequestUninstallOutcome::Created(info) => (info, false),
             RequestUninstallOutcome::AlreadyPending(info) => (info, true),
@@ -394,31 +392,8 @@ async fn try_uninstall(
     let (device_connected, agent_supports_uninstall, dispatched) =
         *dispatch_outcome.lock().unwrap_or_else(PoisonError::into_inner);
 
-    // Best-effort `dispatched_at` update after the operator transaction and turn have released (`MT-95`,
-    // `MT-140.2`, `MT-141.1`). The channel task also records `dispatched_at` when flushing the frame.
-    if dispatched && info.dispatched_at_ms.is_none() {
-        let dispatch_ms = state.wall.now_ms();
-        if let Ok(scope) = TenantScope::for_claimed(&Claimed { tenant: tenant_id, id: device_id.clone() })
-            && let Ok(mut tx) = scope.begin(&state.db).await
-        {
-            let marked = match tx.lock_tenant(Hold::Shared).await {
-                Ok(Some(false)) => tx
-                    .mark_uninstall_request_dispatched(&device_id, &info.id, dispatch_ms)
-                    .await
-                    .ok()
-                    .filter(|&updated| updated),
-                _ => None,
-            };
-            if marked.is_some() {
-                if tx.commit().await.is_ok() {
-                    info.dispatched_at_ms = Some(dispatch_ms);
-                }
-            } else {
-                let _ = tx.rollback().await;
-            }
-        }
-    }
-
+    // `channel.rs` is the sole writer of `dispatched_at` once `agent.uninstall` is actually written onto the
+    // wire (`MT-140.2`, `MT-141.1`, `PR-183`).
     Ok(respond::body(
         StatusCode::OK,
         &DeviceUninstallRequestResponse {

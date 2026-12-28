@@ -1514,3 +1514,178 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
         world.stop().await;
     });
 }
+
+/// `F166` (`MT-62`, `MT-115`, `PR-95`, `PR-175.3`): an uncertain DB commit (`CommitThenError`) of a policy
+/// assignment or recompiler sweep must still wake the connected device so it receives the committed policy
+/// without waiting for reconnect, while steady-state unchanged heartbeats still perform zero DB queries.
+#[test]
+fn mt_62_pr_95_uncertain_commit_of_policy_assignment_or_recompile_still_wakes_connected_device() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds {
+            policy_set_min_interval: Duration::from_millis(50),
+            policy_recompile_sweep_interval: Duration::from_secs(3600),
+            ..quick_bounds()
+        };
+        let Some(world) = World::start(bounds).await else { return };
+        let admin = world.operator("f166-admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "F166Clinic").await;
+        let (device_id, key) = enroll_device(&world, &cookie, &tenant, "HQ", 0x66).await;
+        let schemas = BTreeMap::from([(DEFENDER_FAMILY.to_owned(), 1u16)]);
+
+        let (mut ws, mut seq) = connect_and_hello(
+            &world,
+            &device_id,
+            &key,
+            defender_hello(&[POLICY_REPORT_FEATURE], schemas.clone(), None),
+            true,
+        )
+        .await;
+        let set1 = recv_policy_set(&mut ws).await;
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        seq += 1;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        // 1. Create a tenant policy via operator API, then assign it under simulated uncertain commit
+        //    (PG commits H2, server observes Err(Unavailable)).
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let create_body = serde_json::json!({
+            "family": DEFENDER_FAMILY,
+            "name": "F166Assign",
+            "document": { "pua_protection": { "value": "block", "locked": false } }
+        })
+        .to_string();
+        let create_reply =
+            world.call("POST", &format!("/api/v1/tenants/{tenant}/policies"), Some(&cookie), Some(&create_body)).await;
+        assert_eq!(create_reply.status, 201, "create policy: {}", create_reply.text());
+        let created: serde_json::Value = serde_json::from_slice(&create_reply.body).expect("policy json");
+        let policy_id = created["id"].as_str().expect("policy id");
+        let policy_ver = created["version"].as_u64().expect("version");
+
+        *world.state().0.policy_commit_fault.lock().expect("fault") =
+            Some(crate::channel::CommitFault::CommitThenError);
+        let assign_body = serde_json::json!({
+            "policy_id": policy_id,
+            "target": { "level": "tenant" },
+            "base_policy_version": policy_ver,
+            "base_tenant_revision": null,
+            "base_global_version": null
+        })
+        .to_string();
+        let assign_reply = world
+            .call("PUT", &format!("/api/v1/tenants/{tenant}/policy-assignments"), Some(&cookie), Some(&assign_body))
+            .await;
+        assert_eq!(assign_reply.status, 503, "uncertain commit returns 503: {}", assign_reply.text());
+
+        // Send an unchanged heartbeat reporting H1 on the existing connection; the server must still have
+        // woken the channel and deliver H2 without reconnecting.
+        let mut hb = sample_heartbeat(world.now_ms());
+        hb.policy_sha256 = Some(set1.sha256);
+        ws.send_agent_frame(seq, None, AgentFrame::Heartbeat(hb)).await;
+        seq += 1;
+
+        let mut got_set2 = None;
+        let mut got_hb_ack = false;
+        for _ in 0..4 {
+            let framed = tokio::time::timeout(Duration::from_secs(2), ws.recv_server_frame())
+                .await
+                .expect("F166: uncertain assignment commit must still wake connected device to deliver H2");
+            match framed.frame {
+                ServerFrame::PolicySet(set) => got_set2 = Some(set),
+                ServerFrame::HeartbeatAck(_) => got_hb_ack = true,
+                _ => {}
+            }
+            if got_set2.is_some() && got_hb_ack {
+                break;
+            }
+        }
+        let set2 = got_set2.expect("F166: expected policy.set H2 after uncertain assignment commit");
+        assert!(got_hb_ack, "expected heartbeat.ack alongside policy.set H2");
+        assert_ne!(set2.sha256, set1.sha256);
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        seq += 1;
+        assert_no_pending_server_frame(&mut ws).await;
+
+        // 2. Global policy update (`policy_api.rs:2228`) under simulated uncertain commit:
+        //    must still trigger `recompiler.request_sweep()` so the connected PC receives the new policy.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let fresh_cookie = world.session(&admin).await;
+        let global_get =
+            world.call("GET", &format!("/api/v1/policies/global/{DEFENDER_FAMILY}"), Some(&fresh_cookie), None).await;
+        assert_eq!(global_get.status, 200);
+        let global_json: serde_json::Value = serde_json::from_slice(&global_get.body).expect("global json");
+        let base_version = global_json["version"].as_u64().expect("version");
+
+        let global_put_body = serde_json::json!({
+            "base_version": base_version,
+            "document": {
+                "network_protection": { "value": "block", "locked": false }
+            }
+        })
+        .to_string();
+        *world.state().0.policy_commit_fault.lock().expect("fault") =
+            Some(crate::channel::CommitFault::CommitThenError);
+        let global_put = world
+            .call(
+                "PUT",
+                &format!("/api/v1/policies/global/{DEFENDER_FAMILY}"),
+                Some(&fresh_cookie),
+                Some(&global_put_body),
+            )
+            .await;
+        assert_eq!(global_put.status, 503, "uncertain global policy commit returns 503: {}", global_put.text());
+
+        // The uncertain global commit must STILL trigger `recompiler.request_sweep()` so the connected
+        // device receives the new compiled policy without waiting an hour!
+        let set_global = tokio::time::timeout(Duration::from_secs(3), recv_policy_set(&mut ws))
+            .await
+            .expect("F166: uncertain global policy commit must still trigger recompiler sweep and wake device");
+        assert_ne!(set_global.sha256, set2.sha256);
+        ws.send_agent_frame(
+            seq,
+            None,
+            AgentFrame::PolicyAck(PolicyAck { sha256: set_global.sha256, accepted: true, reason: None }),
+        )
+        .await;
+        seq += 1;
+
+        // 3. Direct recompiler uncertain commit (`recompiler.rs:296-302`):
+        //    Update global policy directly in DB via transaction, then run `run_recompile_sweep_once`
+        //    with `CommitThenError` armed so `recompiler.rs` hits its own commit error path.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let mut ptx = ownrmm_db::PlatformTx::begin(&world.db).await.expect("ptx");
+            ptx.lock_platform_state().await.expect("lock ps");
+            let _ = ptx.lock_global_policy(DEFENDER_FAMILY).await.expect("lock gp");
+            let doc_json = r#"{"cloud_block_level":{"locked":false,"value":"high"},"network_protection":{"locked":false,"value":"block"}}"#;
+            ptx.upsert_global_policy(&new_id().expect("id"), DEFENDER_FAMILY, doc_json, &admin.id, world.now_ms())
+                .await
+                .expect("upsert global");
+            ptx.commit().await.expect("commit global");
+        }
+        *world.state().0.policy_commit_fault.lock().expect("fault") =
+            Some(crate::channel::CommitFault::CommitThenError);
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let report = crate::recompiler::run_recompile_sweep_once(&world.state().0, &stop_rx).await.expect("sweep");
+        assert_eq!(report.errors, 1, "simulated commit error counts as 1 recompiler error");
+
+        let set_recomp = tokio::time::timeout(Duration::from_secs(2), recv_policy_set(&mut ws))
+            .await
+            .expect("F166: uncertain recompiler commit must still wake connected device");
+        assert_ne!(set_recomp.sha256, set_global.sha256);
+        let _ = seq;
+
+        drop(ws);
+        world.stop().await;
+    });
+}

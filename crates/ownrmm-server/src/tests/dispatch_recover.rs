@@ -2234,3 +2234,107 @@ fn pr_75_pr_145_pr_155_uncertain_claim_commit_replays_sent_offer_on_active_chann
         owned.stop().await;
     });
 }
+
+/// `F307` (`PR-146`, `PR-157`): startup expiry sweep must reclaim stale predecessor leases under the
+/// active fence and must never declare startup expiry done while any due expired job remains unreconciled.
+#[test]
+fn pr_146_pr_157_startup_expiry_reclaims_predecessor_lease_and_never_declares_ready_while_due() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(p14e_bounds()).await else { return };
+        let web_url = owned.database.web_url();
+        let db = owned.database.connect(4).await;
+        let admin = owned.operator("f307-admin", true).await;
+        let cookie = owned.session(&admin).await;
+        let tenant = owned.tenant(&cookie, "F307Clinic").await;
+        let (dev, _key) = enroll_device(&owned, &cookie, &tenant, "HQ", 0xF3).await;
+
+        let j_leased_expired = create_ad_hoc_job(
+            &owned,
+            &cookie,
+            &tenant,
+            &dev,
+            "Write-Output f307-leased",
+            Some("f307-top-secret"),
+            None,
+        )
+        .await;
+        let j_locked_expired =
+            create_ad_hoc_job(&owned, &cookie, &tenant, &dev, "Write-Output f307-locked", None, None).await;
+
+        // Stop the first server (keeping the test database alive) so we can move `j_leased_expired` into
+        // the past and simulate an interrupted predecessor expiry sweep leaving a 5-minute lease.
+        let World { database, server, db: world_db } = owned;
+        assert!(server.stop().await);
+        world_db.close().await;
+
+        database.set_job_expires_ms(&tenant, &j_leased_expired, 1_700_000_000_000).await;
+        let claimed = ownrmm_db::cross_tenant::due_job_expiry(&db, 10).await.expect("pre-claim");
+        assert_eq!(claimed.len(), 1, "predecessor sweep claimed the expired job and left a 5-minute lease");
+        assert_eq!(claimed[0].id, j_leased_expired);
+
+        // Start a fresh server on the same database: its startup expiry sweep runs under the active fence
+        // and MUST reclaim the stale predecessor lease and expire the job BEFORE marking startup expiry done.
+        let server2 = TestServer::start_sized(p14e_bounds(), &web_url, 6, Vec::new(), Vec::new()).await;
+        let state2 = &server2.running.state.0;
+        assert!(state2.scheduler.is_startup_expiry_done(), "startup expiry sweep completed");
+
+        let scope = TenantScope::for_device(&db, &dev).await.expect("scope").expect("found");
+        {
+            let mut tx = scope.begin_read(&db).await.expect("read");
+            let rec = tx.job_record(&j_leased_expired).await.expect("rec").expect("exists");
+            let _ = tx.rollback().await;
+            assert_eq!(
+                rec.state,
+                DbJobState::Expired,
+                "F307: startup expiry must reclaim predecessor lease and expire due job before declaring ready"
+            );
+            assert!(!rec.has_sealed_secret, "PR-144: expired job secret must be erased before startup ready");
+        }
+        assert!(server2.stop().await);
+
+        // Part 2: expire `j_locked_expired`, pre-lease it, and hold a row lock on `app.jobs` (so
+        // `x_due_job_expiry_startup` skips it via `SKIP LOCKED` and `run_periodic`'s `x_due_job_expiry`
+        // returns 0 rows). Neither `run_startup_expiry` nor `run_periodic` may declare startup expiry done
+        // until the row lock is released and `j_locked_expired` is actually reconciled.
+        database.set_job_expires_ms(&tenant, &j_locked_expired, 1_700_000_000_000).await;
+        let claimed2 = ownrmm_db::cross_tenant::due_job_expiry(&db, 10).await.expect("pre-claim2");
+        assert_eq!(claimed2.len(), 1);
+        let mut hold_tx = scope.begin(&db).await.expect("hold tx");
+        assert_eq!(hold_tx.lock_tenant(ownrmm_db::Hold::Shared).await.expect("lock tenant"), Some(false));
+        let _ = hold_tx.reconcile_due_job(&j_locked_expired, 1_700_000_000_001).await.expect("lock job row");
+        // Keep `hold_tx` uncommitted (will roll back) so `j_locked_expired` stays locked & due!
+
+        let bounds3 = Bounds {
+            job_expiry_sweep_interval: Duration::from_millis(50),
+            job_listen_reconnect_initial: Duration::from_millis(50),
+            job_listen_reconnect_max: Duration::from_millis(100),
+            health_timeout: Duration::from_millis(200),
+            ..p14e_bounds()
+        };
+        let server3 = TestServer::start_sized(bounds3, &web_url, 6, Vec::new(), Vec::new()).await;
+        // Let both startup retry and periodic expiry tick several times while `j_locked_expired` is locked.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !server3.running.state.0.scheduler.is_startup_expiry_done(),
+            "F307: neither startup nor periodic sweep may mark startup expiry done while a due job remains"
+        );
+
+        // Release the lock (rolling back so the job is still `queued` and due) -> startup expiry finishes!
+        let _ = hold_tx.rollback().await;
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !server3.running.state.0.scheduler.is_startup_expiry_done() {
+            assert!(std::time::Instant::now() < ready_deadline, "startup expiry did not complete after lock release");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        {
+            let mut tx = scope.begin_read(&db).await.expect("read2");
+            let rec = tx.job_record(&j_locked_expired).await.expect("rec2").expect("exists");
+            let _ = tx.rollback().await;
+            assert_eq!(rec.state, DbJobState::Expired);
+        }
+
+        assert!(server3.stop().await);
+        db.close().await;
+        database.destroy().await;
+    });
+}

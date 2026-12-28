@@ -496,3 +496,52 @@ mod serving {
         });
     }
 }
+
+/// `F262` (`P1.1`, `docs/security.md`): malformed non-empty database URLs must fail fast with exit code 2
+/// (`config_invalid`, naming the variable) and must never echo the URL or embedded secrets.
+#[test]
+fn p1_1_malformed_database_urls_exit_2_config_invalid_without_leaking_secrets() {
+    let bad_web_url = "not-a-url://user:super-secret-web-pw-999@bad:notaport/ownrmm";
+    for args in [&["serve"][..], &["serve", "--candidate"][..]] {
+        let output = program()
+            .args(args)
+            .env("OWNRMM_DATABASE_URL", bad_web_url)
+            .env("OWNRMM_AGENT_LISTEN", "127.0.0.1:0")
+            .env("OWNRMM_OPERATOR_LISTEN", "127.0.0.1:0")
+            .env("OWNRMM_AGENT_PROXY_SECRET", AGENT_MARK)
+            .env("OWNRMM_OPERATOR_PROXY_SECRET", OPERATOR_MARK)
+            .env("OWNRMM_OPERATOR_ORIGIN", "https://rmm.example.test")
+            .env("OWNRMM_AGENT_ORIGIN", "rmm-agent.example.test")
+            .env("OWNRMM_SEALING_KEYS", SEALING_KEYS)
+            .output()
+            .expect("program runs");
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "F262: malformed OWNRMM_DATABASE_URL for {args:?} must exit 2: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let lines = log_lines(&output.stderr);
+        assert_eq!(events(&lines), ["config_invalid"], "{args:?}");
+        assert_eq!(lines[0]["variable"], "OWNRMM_DATABASE_URL");
+        let printed = String::from_utf8_lossy(&output.stderr);
+        assert!(!printed.contains("super-secret-web-pw-999"), "secret leaked: {printed}");
+        assert!(!printed.contains("not-a-url"), "raw url leaked: {printed}");
+    }
+
+    let bad_mig_url = "not-a-url://user:super-secret-mig-pw-888@bad:notaport/ownrmm";
+    let output =
+        program().arg("migrate").env("OWNRMM_MIGRATION_DATABASE_URL", bad_mig_url).output().expect("program runs");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "F262: malformed OWNRMM_MIGRATION_DATABASE_URL must exit 2: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let lines = log_lines(&output.stderr);
+    assert_eq!(events(&lines), ["config_invalid"]);
+    assert_eq!(lines[0]["variable"], "OWNRMM_MIGRATION_DATABASE_URL");
+    let printed = String::from_utf8_lossy(&output.stderr);
+    assert!(!printed.contains("super-secret-mig-pw-888"), "secret leaked: {printed}");
+    assert!(!printed.contains("not-a-url"), "raw url leaked: {printed}");
+}

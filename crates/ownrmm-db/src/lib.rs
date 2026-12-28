@@ -79,7 +79,7 @@ pub use compliance::{
     ComplianceDiffRow, ComplianceSiteRollupRow, ComplianceSummaryRows, DeviceComplianceDetailRow,
     StoredReportRollupMetrics,
 };
-pub use db::{Db, RolledBack};
+pub use db::{Db, RolledBack, validate_database_url};
 pub use deliveries::{
     ALERT_DELIVERIES_PAGE, ALERT_DELIVERIES_PAGE_MAX, ALERT_ROUTES_PAGE, ALERT_ROUTES_PER_TENANT, AlertDeliveriesPage,
     AlertDeliveryRecord, AlertDeliverySnapshot, AlertDeliveryTransition, AlertDeliveryWithRoute, AlertFanoutOutcome,

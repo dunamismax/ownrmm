@@ -1502,3 +1502,253 @@ impl MonitorReceiver {
         notices
     }
 }
+
+/// `H06-01` (`AL-29.1`, `TM-56`): shutdown must NOT abort `run_delivery_sweep_once` while a worker has
+/// already received HTTP `200 OK` and is completing Stage 3 `commit_transition`, while still cancelling
+/// slow Stage 2 outbound HTTP I/O promptly.
+#[test]
+fn al_29_1_shutdown_preserves_in_flight_stage3_delivery_commit_and_cancels_stage2_io() {
+    run(async {
+        let bounds = Bounds { delivery_sweep_interval: Duration::from_secs(3600), ..roomy_bounds() };
+        let Some(owned) = World::start(bounds).await else { return };
+        let world = &owned;
+        world.wall().set_ms(VALID_WALL_MS);
+        world.state().0.delivery.set_paused(true);
+
+        let admin = world.operator("h0601-admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "H0601Clinic").await;
+
+        let ca = TestCa::generate([0x61; 32], "ownrmm-h0601-ca");
+        let leaf = ca.issue_server_cert([0x62; 32], &["hooks.example.com"], &[], "200101000000Z", "350101000000Z");
+        let receiver_state = Arc::new(Mutex::new(TicketingState::default()));
+        let receiver =
+            MockTicketingWebhookReceiver::start(leaf.server_config_tls13(), Arc::clone(&receiver_state)).await;
+        let dialer = RoutedDialer::to(receiver.addr);
+        let client = make_outbound_client(
+            &ca,
+            world.wall().clone(),
+            ScriptedResolver::constant(vec![PUBLIC_V4]),
+            dialer as Arc<dyn TcpDialer>,
+        );
+        world.state().0.delivery.set_outbound(client);
+
+        // Create webhook route.
+        let route_body = r#"{"name":"H0601 Hook","min_severity":"info","enabled":true,"config":{"channel":"webhook","url":"https://hooks.example.com/h0601"}}"#;
+        let r_route = world
+            .call("POST", &format!("/api/v1/tenants/{tenant}/alert-routes"), Some(&cookie), Some(route_body))
+            .await;
+        assert_eq!(r_route.status, 201, "{}", r_route.text());
+
+        // Open an alert and fan out 1 pending delivery.
+        let alert_id = new_id().expect("alert id");
+        {
+            let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("op").expect("scope");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock");
+            let now_ms = world.now_ms();
+            let ev_id = alert_event_id(&tenant, &alert_id, 1);
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Open {
+                    alert_id: alert_id.clone(),
+                    device_id: None,
+                    site_id: None,
+                    kind: "disk_space".to_owned(),
+                    dedup_key: format!("disk_space:h0601:{alert_id}"),
+                    severity: AlertSeverity::Critical,
+                    title: "Disk critical".to_owned(),
+                    detail_json: "{}".to_owned(),
+                    flapping: false,
+                    flapping_since_ms: None,
+                    notify_due_at_ms: Some(now_ms.saturating_sub(1_000)),
+                },
+                &[AlertEventWrite {
+                    id: ev_id,
+                    alert_id: alert_id.clone(),
+                    seq: 1,
+                    event_kind: AlertEventKind::Opened,
+                    state_after: AlertState::Open,
+                    severity: AlertSeverity::Critical,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: "{}".to_owned(),
+                    occurred_ms: now_ms,
+                    notify_eligible: true,
+                    notify_after_ms: None,
+                }],
+                now_ms,
+            )
+            .await
+            .expect("open alert");
+            let fanout = tx.fanout_alert_deliveries(&alert_id, now_ms, 5, 1000).await.expect("fanout");
+            assert_eq!(fanout.queued, 1);
+            tx.commit().await.expect("commit");
+        }
+
+        // Read the delivery id via API.
+        let r_del = world
+            .call("GET", &format!("/api/v1/tenants/{tenant}/alerts/{alert_id}/deliveries"), Some(&cookie), None)
+            .await;
+        assert_eq!(r_del.status, 200);
+        let del_list: AlertDeliveryListResponse = serde_json::from_slice(&r_del.body).expect("deliveries");
+        assert_eq!(del_list.deliveries.len(), 1);
+        let delivery_id = del_list.deliveries[0].id.clone();
+
+        // Hold an exclusive lock on the tenant row in a separate transaction. Stage 2 claim
+        // (`x_due_alert_delivery_attempts`), read-only snapshot (`begin_read`), and outbound HTTP 200 OK
+        // do NOT lock `app.tenants`, whereas Stage 3 `commit_transition` calls `tx.lock_tenant(Hold::Shared)`
+        // and blocks cleanly until we roll back!
+        let lock_scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("op").expect("scope");
+        let mut lock_tx = lock_scope.begin(&world.db).await.expect("lock_tx");
+        assert_eq!(lock_tx.lock_tenant(Hold::Exclusive).await.expect("lock tenant"), Some(false));
+
+        // Unpause the server's real background `delivery::run_periodic` worker and trigger dispatch.
+        world.state().0.delivery.set_paused(false);
+        world.state().0.delivery.request_dispatch();
+
+        // Wait until the webhook receiver has received and answered HTTP 200 OK (worker is now in Stage 3
+        // blocked on our `app.tenants` lock inside `commit_transition`).
+        super::authority::until("webhook 200 OK delivered", || {
+            receiver_state.lock().expect("lock").captured.len() == 1
+        })
+        .await;
+        // Wait until the Stage 3 commit transaction is visibly waiting on PostgreSQL's lock.
+        let lock_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while ownrmm_db::testing::waiting_for_a_lock(&world.db).await < 1 {
+            assert!(std::time::Instant::now() < lock_deadline, "stage 3 did not block on tenant lock in time");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Trigger REAL server shutdown (`serve.rs` 5-second stop budget) while Stage 3 commit is blocked!
+        let World { database, server, db } = owned;
+        let stop_task = tokio::spawn(async move { server.stop().await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !stop_task.is_finished(),
+            "H06-01: server shutdown must wait for in-flight Stage 3 commit instead of aborting delivery sweep"
+        );
+
+        // Release the DB lock within the 5-second stop budget -> Stage 3 commits and server stops cleanly!
+        let _ = lock_tx.rollback().await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(4), stop_task)
+                .await
+                .expect("server stops within budget")
+                .expect("stop join"),
+            "server drained cleanly"
+        );
+
+        // Verify the already-delivered webhook committed durably as `delivered` (NOT stranded `pending`)!
+        {
+            let mut rtx = lock_scope.begin_read(&db).await.expect("read");
+            let deliveries = rtx.list_alert_deliveries(&alert_id, 10).await.expect("list deliveries");
+            let _ = rtx.rollback().await;
+            assert_eq!(deliveries.len(), 1);
+            assert_eq!(deliveries[0].id, delivery_id);
+            assert_eq!(
+                deliveries[0].status,
+                AlertDeliveryStatus::Delivered,
+                "H06-01: shutdown must let in-flight Stage 3 commit finish so delivered webhook is not replayed"
+            );
+        }
+        db.close().await;
+        drop(receiver);
+        database.destroy().await;
+
+        // Part B: slow outbound HTTP receiver stalls mid-request; shutdown cancels Stage 2 I/O promptly.
+        let bounds2 = Bounds { delivery_sweep_interval: Duration::from_secs(3600), ..roomy_bounds() };
+        let Some(owned2) = World::start(bounds2).await else { return };
+        owned2.wall().set_ms(VALID_WALL_MS);
+        owned2.state().0.delivery.set_paused(true);
+        let admin2 = owned2.operator("h0601-admin2", true).await;
+        let cookie2 = owned2.session(&admin2).await;
+        let tenant2 = owned2.tenant(&cookie2, "H0601StallClinic").await;
+
+        let stall_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stall");
+        let stall_addr = stall_listener.local_addr().expect("addr");
+        let stall_accepted = Arc::new(AtomicUsize::new(0));
+        let stall_accepted_bg = Arc::clone(&stall_accepted);
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((tcp, _)) = stall_listener.accept().await {
+                stall_accepted_bg.fetch_add(1, Ordering::SeqCst);
+                // Hold the TCP socket open without speaking TLS/HTTP so outbound I/O stalls.
+                held.push(tcp);
+            }
+        });
+        let stall_dialer = RoutedDialer::to(stall_addr);
+        let stall_client = make_outbound_client(
+            &ca,
+            owned2.wall().clone(),
+            ScriptedResolver::constant(vec![PUBLIC_V4]),
+            stall_dialer as Arc<dyn TcpDialer>,
+        );
+        owned2.state().0.delivery.set_outbound(stall_client);
+
+        let r_route2 = owned2
+            .call("POST", &format!("/api/v1/tenants/{tenant2}/alert-routes"), Some(&cookie2), Some(route_body))
+            .await;
+        assert_eq!(r_route2.status, 201, "{}", r_route2.text());
+
+        let alert2 = new_id().expect("alert2");
+        {
+            let scope = TenantScope::for_operator(&owned2.db, &admin2.id, &tenant2).await.expect("op").expect("scope");
+            let mut tx = scope.begin(&owned2.db).await.expect("tx");
+            tx.lock_tenant(Hold::Shared).await.expect("lock");
+            let now_ms = owned2.now_ms();
+            let ev_id = alert_event_id(&tenant2, &alert2, 1);
+            tx.apply_alert_transition(
+                &AlertTransitionWrite::Open {
+                    alert_id: alert2.clone(),
+                    device_id: None,
+                    site_id: None,
+                    kind: "disk_space".to_owned(),
+                    dedup_key: format!("disk_space:h0601-stall:{alert2}"),
+                    severity: AlertSeverity::Critical,
+                    title: "Disk stall".to_owned(),
+                    detail_json: "{}".to_owned(),
+                    flapping: false,
+                    flapping_since_ms: None,
+                    notify_due_at_ms: Some(now_ms.saturating_sub(1_000)),
+                },
+                &[AlertEventWrite {
+                    id: ev_id,
+                    alert_id: alert2.clone(),
+                    seq: 1,
+                    event_kind: AlertEventKind::Opened,
+                    state_after: AlertState::Open,
+                    severity: AlertSeverity::Critical,
+                    flapping: false,
+                    suppressed: false,
+                    actor_kind: AlertActorKind::System,
+                    actor_id: None,
+                    detail_json: "{}".to_owned(),
+                    occurred_ms: now_ms,
+                    notify_eligible: true,
+                    notify_after_ms: None,
+                }],
+                now_ms,
+            )
+            .await
+            .expect("open alert2");
+            tx.fanout_alert_deliveries(&alert2, now_ms, 5, 1000).await.expect("fanout2");
+            tx.commit().await.expect("commit2");
+        }
+
+        owned2.state().0.delivery.set_paused(false);
+        owned2.state().0.delivery.request_dispatch();
+        super::authority::until("stalled outbound connected", || stall_accepted.load(Ordering::SeqCst) >= 1).await;
+
+        let started_stop = std::time::Instant::now();
+        owned2.stop().await;
+        assert!(
+            started_stop.elapsed() < Duration::from_secs(2),
+            "Stage 2 stalled HTTP must cancel promptly on shutdown (elapsed={:?})",
+            started_stop.elapsed()
+        );
+
+        stall_task.abort();
+    });
+}

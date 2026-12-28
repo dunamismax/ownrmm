@@ -421,8 +421,8 @@ impl TenantTx {
         let now = convert::ms(now_ms)?;
         let updated = sqlx::query!(
             "UPDATE app.device_uninstall_requests
-             SET dispatched_at = coalesce(dispatched_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond')
-             WHERE tenant_id = $1 AND device_id = $2 AND id = $3 AND status = 'pending'",
+             SET dispatched_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
+             WHERE tenant_id = $1 AND device_id = $2 AND id = $3 AND status = 'pending' AND dispatched_at IS NULL",
             self.tenant,
             device_uuid,
             request_uuid,

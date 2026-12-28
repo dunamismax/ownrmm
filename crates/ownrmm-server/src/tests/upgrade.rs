@@ -277,3 +277,83 @@ fn tm_56_active_server_fences_successor_until_incumbent_stops_cleanly() {
         database.destroy().await;
     });
 }
+
+/// `F265` (`P1.9c`, `TM-56`): once `acquire_active_fence` has observed `FenceAttempt::Busy` (proving an
+/// incumbent active server holds the lock), a subsequent transient DB/network error must NEVER fall through
+/// to unfenced `Ok(None)` startup; it must retry until deadline and fail with `StartError::ActiveFenceBusy`.
+#[test]
+fn tm_56_acquire_active_fence_never_falls_through_after_observing_busy() {
+    run(async {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let Some(database) = TestDatabase::create().await else { return };
+        let web_url = database.web_url();
+
+        // Start incumbent holding the active fence.
+        let incumbent_cfg = config(&web_url, 4);
+        let incumbent = TestServer::start_configured(&incumbent_cfg, generous_bounds(), Vec::new(), Vec::new()).await;
+
+        // Parse real PostgreSQL host:port from `web_url` (`postgres://user:pass@host:port/db`).
+        let after_at = web_url.split_once('@').expect("url has @").1;
+        let (host_port, db_suffix) = after_at.split_once('/').expect("url has /");
+        let pg_addr = if host_port.contains(':') { host_port.to_owned() } else { format!("{host_port}:5432") };
+        let before_at = web_url.split_once('@').expect("url has @").0;
+
+        // Start a loopback TCP proxy that forwards to PG while `allow_connect` is true, and immediately
+        // closes incoming connections once `allow_connect` is flipped false.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind proxy");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let allow_connect = Arc::new(AtomicBool::new(true));
+        let allow_bg = Arc::clone(&allow_connect);
+        let pg_addr_bg = pg_addr.clone();
+        let proxy_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut inbound, _)) = listener.accept().await else { break };
+                if !allow_bg.load(Ordering::Acquire) {
+                    drop(inbound);
+                    continue;
+                }
+                let target = pg_addr_bg.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut outbound) = TcpStream::connect(&target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+
+        let proxy_url = format!("{before_at}@{proxy_addr}/{db_suffix}");
+        let mut successor_cfg = config(&proxy_url, 2);
+        successor_cfg.agent_listen = "127.0.0.1:0".parse().expect("addr");
+        successor_cfg.operator_listen = "127.0.0.1:0".parse().expect("addr");
+        let bounds = Bounds { active_fence_timeout: Duration::from_millis(600), ..generous_bounds() };
+        let (log, captured) = Log::captured();
+
+        let start_handle = tokio::spawn(async move { start(&successor_cfg, bounds, log).await });
+
+        // Wait until the successor observes `FenceAttempt::Busy` against the real incumbent.
+        super::authority::until("active_fence_waiting logged", || {
+            parsed_lines(&captured).iter().any(|l| l["event"] == "active_fence_waiting")
+        })
+        .await;
+
+        // Inject transient DB/network errors after Busy was observed.
+        allow_connect.store(false, Ordering::Release);
+
+        let result = start_handle.await.expect("join successor");
+        match result {
+            Err(StartError::ActiveFenceBusy) => {}
+            Ok(unfenced) => {
+                let _ = unfenced.stop().await;
+                panic!("F265: successor fell through to unfenced startup after observing Busy!");
+            }
+            Err(other) => panic!("expected ActiveFenceBusy, got {other:?}"),
+        }
+
+        proxy_task.abort();
+        assert!(incumbent.stop().await);
+        database.destroy().await;
+    });
+}

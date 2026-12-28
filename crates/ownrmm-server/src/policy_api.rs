@@ -704,7 +704,7 @@ async fn try_update_policy(
     let info = policy_info(updated, new_rev)?;
     let channels = state.channels.clone();
     change
-        .commit_then(state, move || {
+        .commit_then_or_uncertain(state, move || {
             wake_devices(&channels, &changed_ids);
         })
         .await?;
@@ -856,7 +856,7 @@ async fn try_delete_policy(
 
     let channels = state.channels.clone();
     change
-        .commit_then(state, move || {
+        .commit_then_or_uncertain(state, move || {
             wake_devices(&channels, &changed_ids);
         })
         .await?;
@@ -1091,7 +1091,7 @@ async fn try_assign_policy(state: &Shared, granted: Granted, request_body: Body)
     let info = assignment_info(created);
     let channels = state.channels.clone();
     change
-        .commit_then(state, move || {
+        .commit_then_or_uncertain(state, move || {
             wake_devices(&channels, &changed_ids);
         })
         .await?;
@@ -1230,7 +1230,7 @@ async fn try_delete_assignment(
 
     let channels = state.channels.clone();
     change
-        .commit_then(state, move || {
+        .commit_then_or_uncertain(state, move || {
             wake_devices(&channels, &changed_ids);
         })
         .await?;
@@ -1667,7 +1667,7 @@ async fn try_update_device_placement(
     let channels = state.channels.clone();
     let site_offline = state.site_offline.clone();
     change
-        .commit_then(state, move || {
+        .commit_then_or_uncertain(state, move || {
             wake_devices(&channels, &changed_ids);
             if site_changed {
                 site_offline.request_sweep();
@@ -1926,7 +1926,7 @@ async fn try_update_tag(
 
     let channels = state.channels.clone();
     change
-        .commit_then(state, move || {
+        .commit_then_or_uncertain(state, move || {
             wake_devices(&channels, &changed_ids);
         })
         .await?;
@@ -2040,7 +2040,7 @@ async fn try_delete_tag(
 
     let channels = state.channels.clone();
     change
-        .commit_then(state, move || {
+        .commit_then_or_uncertain(state, move || {
             wake_devices(&channels, &changed_ids);
         })
         .await?;
@@ -2225,7 +2225,7 @@ async fn try_update_global_policy(
     let info = global_policy_info(family, &updated_snap)?;
     let recompiler = state.recompiler.clone();
     change
-        .commit_then(state, move || {
+        .commit_then_or_uncertain(state, move || {
             recompiler.request_sweep();
         })
         .await?;

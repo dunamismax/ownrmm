@@ -181,7 +181,7 @@ impl<T: Ends> Change<T> {
     /// The gate's answer for a session that has ended or a proof that has gone stale, or a database
     /// failure. In every case the transaction is rolled back.
     pub(crate) async fn commit(self, state: &Shared) -> Result<(), Refusal> {
-        self.commit_checked(state, None, || {}).await
+        self.commit_checked(state, None, || {}, false).await
     }
 
     /// As [`Change::commit`], running a non-blocking `on_commit` hook inside the commit task immediately
@@ -194,7 +194,21 @@ impl<T: Ends> Change<T> {
     where
         F: FnOnce() + Send + 'static,
     {
-        self.commit_checked(state, None, on_commit).await
+        self.commit_checked(state, None, on_commit, false).await
+    }
+
+    /// As [`Change::commit_then`], also running `on_commit` when `tx.finish()` returns an uncertain failure
+    /// (for idempotent read-only wakeups such as `wake_policy` and `recompiler.request_sweep`, `MT-62`,
+    /// `MT-115`, `PR-95`, `PR-175.3`). Never fires if authority/lock checks fail before `tx.finish()`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Change::commit`].
+    pub(crate) async fn commit_then_or_uncertain<F>(self, state: &Shared, on_commit: F) -> Result<(), Refusal>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.commit_checked(state, None, on_commit, true).await
     }
 
     /// [`Change::commit`], and also checks that the ceremony this request finished is still within its
@@ -212,7 +226,7 @@ impl<T: Ends> Change<T> {
         expires_ms: u64,
         refusal: Refusal,
     ) -> Result<(), Refusal> {
-        self.commit_checked(state, Some((begun_ms, expires_ms, refusal)), || {}).await
+        self.commit_checked(state, Some((begun_ms, expires_ms, refusal)), || {}, false).await
     }
 
     /// As [`Change::commit_ceremony`], running a non-blocking `on_commit` hook inside the commit task
@@ -232,7 +246,7 @@ impl<T: Ends> Change<T> {
     where
         F: FnOnce() + Send + 'static,
     {
-        self.commit_checked(state, Some((begun_ms, expires_ms, refusal)), on_commit).await
+        self.commit_checked(state, Some((begun_ms, expires_ms, refusal)), on_commit, false).await
     }
 
     /// [`Change::commit_ceremony`], returning the held [`Turn`] after rolling back when the ceremony is
@@ -264,6 +278,7 @@ impl<T: Ends> Change<T> {
         state: &Shared,
         ceremony: Option<(u64, u64, Refusal)>,
         on_commit: F,
+        run_on_uncertain: bool,
     ) -> Result<(), Refusal>
     where
         F: FnOnce() + Send + 'static,
@@ -280,7 +295,11 @@ impl<T: Ends> Change<T> {
             return Err(refusal);
         }
         // From here the request's end cannot stop the commit, its post-commit hook or freeing the turn.
-        self.tx.commit_then(state, on_commit).await
+        if run_on_uncertain {
+            self.tx.commit_then_or_uncertain(state, on_commit).await
+        } else {
+            self.tx.commit_then(state, on_commit).await
+        }
     }
 
     /// Waits for the chains that this change appends to, which a commit does otherwise (MT-95, "Before the commit"). The clock

@@ -1425,16 +1425,21 @@ pub(crate) async fn run_fanout_pass(state: &Shared, stop: &watch::Receiver<bool>
     let batch_limit = state.bounds.delivery_fanout_batch_limit.clamp(1, 500);
     let max_batches = state.bounds.delivery_fanout_max_batches_per_pass.max(1);
 
+    let mut stop_rx = stop.clone();
     for _ in 0..max_batches {
-        if *stop.borrow() {
+        if *stop_rx.borrow() {
             break;
         }
-        let claimed = match cross_tenant::due_alert_delivery(&state.db, batch_limit).await {
-            Ok(rows) => rows,
-            Err(err) => {
-                state.log.warn("alert_delivery_fanout_failed", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
-                break;
-            }
+        let claimed = tokio::select! {
+            biased;
+            _ = stop_rx.wait_for(|stopped| *stopped) => break,
+            res = cross_tenant::due_alert_delivery(&state.db, batch_limit) => match res {
+                Ok(rows) => rows,
+                Err(err) => {
+                    state.log.warn("alert_delivery_fanout_failed", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                    break;
+                }
+            },
         };
         if claimed.is_empty() {
             break;
@@ -1537,6 +1542,9 @@ enum WorkerOutcome {
 }
 
 async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch::Receiver<bool>) -> WorkerOutcome {
+    if *stop.borrow() {
+        return WorkerOutcome::Skipped;
+    }
     // Stage 2: short read-only snapshot transaction — release DB connection BEFORE any rate check or network I/O!
     let snapshot = {
         let Ok(scope) = TenantScope::for_claimed(&claimed) else {
@@ -1881,16 +1889,17 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
     // Execute constrained outbound HTTP/TLS or SMTP/TLS request with ZERO DB connections held (`MT-23`),
     // cancelled promptly on shutdown (`AL-29.1`). Drop credentials/requests immediately after I/O before
     // Stage 3 DB commits (`AL-40.2`, `AL-41.3`, `TM-34`).
+    if *stop.borrow() {
+        drop(prepared);
+        return WorkerOutcome::Skipped;
+    }
     let verified_result: Result<Option<u16>, OutboundError> = match prepared {
         PreparedDelivery::Http(request) => {
             let send_result = tokio::select! {
                 biased;
-                _ = stop.changed() => {
-                    if *stop.borrow() {
-                        drop(request);
-                        return WorkerOutcome::Skipped;
-                    }
-                    client.send_http(&request).await
+                _ = stop.wait_for(|stopped| *stopped) => {
+                    drop(request);
+                    return WorkerOutcome::Skipped;
                 }
                 res = client.send_http(&request) => res,
             };
@@ -1906,16 +1915,12 @@ async fn process_one_delivery(state: AppState, claimed: Claimed, mut stop: watch
         PreparedDelivery::Smtp(msg) => {
             let send_fut = send_smtp_message(&client, msg);
             tokio::pin!(send_fut);
-            let send_result = loop {
-                tokio::select! {
-                    biased;
-                    _ = stop.changed() => {
-                        if *stop.borrow() {
-                            return WorkerOutcome::Skipped;
-                        }
-                    }
-                    res = &mut send_fut => break res,
+            let send_result = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopped| *stopped) => {
+                    return WorkerOutcome::Skipped;
                 }
+                res = &mut send_fut => res,
             };
             send_result.map(|()| None)
         }
@@ -2102,25 +2107,33 @@ pub(crate) async fn run_delivery_sweep_once(state: &AppState, stop: &watch::Rece
         let bk = state.0.delivery.bookkeeping.lock().unwrap_or_else(PoisonError::into_inner);
         queue_cap.saturating_sub(bk.queued.len().saturating_add(bk.in_flight_ids.len()))
     };
-    if free_slots > 0 {
+    if free_slots > 0 && !*stop.borrow() {
         let want = u32::try_from(free_slots.min(usize::try_from(claim_cap).unwrap_or(usize::MAX))).unwrap_or(claim_cap);
-        match cross_tenant::due_alert_delivery_attempts(&state.0.db, want).await {
-            Ok(claimed) => {
-                report.attempts_claimed = u64::try_from(claimed.len()).unwrap_or(u64::MAX);
-                let mut bk = state.0.delivery.bookkeeping.lock().unwrap_or_else(PoisonError::into_inner);
-                for item in claimed {
-                    if bk.in_flight_ids.contains(&item.id) || bk.queued_ids.contains(&item.id) {
-                        continue;
+        let mut stop_rx = stop.clone();
+        let claimed_res = tokio::select! {
+            biased;
+            _ = stop_rx.wait_for(|stopped| *stopped) => None,
+            res = cross_tenant::due_alert_delivery_attempts(&state.0.db, want) => Some(res),
+        };
+        if let Some(res) = claimed_res {
+            match res {
+                Ok(claimed) => {
+                    report.attempts_claimed = u64::try_from(claimed.len()).unwrap_or(u64::MAX);
+                    let mut bk = state.0.delivery.bookkeeping.lock().unwrap_or_else(PoisonError::into_inner);
+                    for item in claimed {
+                        if bk.in_flight_ids.contains(&item.id) || bk.queued_ids.contains(&item.id) {
+                            continue;
+                        }
+                        bk.queued_ids.insert(item.id.clone());
+                        bk.queued.push_back(item);
                     }
-                    bk.queued_ids.insert(item.id.clone());
-                    bk.queued.push_back(item);
                 }
-            }
-            Err(err) => {
-                state
-                    .0
-                    .log
-                    .warn("alert_delivery_claim_failed", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                Err(err) => {
+                    state
+                        .0
+                        .log
+                        .warn("alert_delivery_claim_failed", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                }
             }
         }
     }
@@ -2265,15 +2278,13 @@ pub(crate) async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool
             continue;
         }
 
+        // AL-29.1, TM-56: do not abort `run_delivery_sweep_once` on stop — let Stage 1/2 skip new work and
+        // cancel outbound I/O promptly while already-completed Stage 3 DB commits drain cleanly inside
+        // `serve.rs`'s 5-second stop budget.
         let stop_for_pass = stop.clone();
-        tokio::select! {
-            biased;
-            changed = stop.changed() => {
-                if changed.is_err() || *stop.borrow() {
-                    return;
-                }
-            }
-            _report = run_delivery_sweep_once(&state, &stop_for_pass) => {}
+        let _report = run_delivery_sweep_once(&state, &stop_for_pass).await;
+        if *stop.borrow() {
+            return;
         }
     }
 }

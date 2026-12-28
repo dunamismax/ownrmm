@@ -58,7 +58,7 @@ pub async fn migrate(url: &str) -> Result<(), Error> {
 pub async fn migrate_with_lock_timeout(url: &str, lock_timeout: Duration) -> Result<(), Error> {
     let lock_timeout_ms = validate_lock_timeout(lock_timeout)?;
     let options = PgConnectOptions::from_str(url)
-        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+        .map_err(|_| Error::new(ErrorKind::Invalid, "the connection settings are not valid"))?;
     migrate_with_timeout(options, lock_timeout_ms).await
 }
 
@@ -97,7 +97,7 @@ async fn migrate_with_timeout(options: PgConnectOptions, lock_timeout_ms: u64) -
 pub async fn migrate_up_to(url: &str, max_version: i64, lock_timeout: Duration) -> Result<(), Error> {
     let lock_timeout_ms = validate_lock_timeout(lock_timeout)?;
     let options = PgConnectOptions::from_str(url)
-        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+        .map_err(|_| Error::new(ErrorKind::Invalid, "the connection settings are not valid"))?;
     let selected: Vec<sqlx::migrate::Migration> =
         MIGRATOR.iter().filter(|migration| migration.version <= max_version).cloned().collect();
     let partial = sqlx::migrate::Migrator {

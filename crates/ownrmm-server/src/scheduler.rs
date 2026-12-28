@@ -210,18 +210,44 @@ pub async fn run_startup_expiry(state: AppState, mut stop: watch::Receiver<bool>
                 }
                 continue;
             }
-            res = run_expiry_sweep_once(shared) => res,
+            res = run_expiry_sweep_once_mode(shared, true) => res,
         };
         match sweep {
             Ok(report) if report.completed_cleanly() => {
-                if report.expired > 0 || report.lost > 0 {
-                    shared.log.info(
-                        "job_startup_expiry",
-                        &[("expired", Logged::Number(report.expired)), ("lost", Logged::Number(report.lost))],
-                    );
+                let remaining_check = tokio::select! {
+                    biased;
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                    res = cross_tenant::has_due_job_expiry(&shared.db) => res,
+                };
+                match remaining_check {
+                    Ok(false) => {
+                        if report.expired > 0 || report.lost > 0 {
+                            shared.log.info(
+                                "job_startup_expiry",
+                                &[("expired", Logged::Number(report.expired)), ("lost", Logged::Number(report.lost))],
+                            );
+                        }
+                        shared.scheduler.mark_startup_expiry_done();
+                        return;
+                    }
+                    Ok(true) => {
+                        shared.log.warn(
+                            "job_startup_expiry_incomplete",
+                            &[("errors", Logged::Number(0)), ("truncated", Logged::Text("false"))],
+                        );
+                    }
+                    Err(error) => {
+                        shared.log.warn(
+                            "job_startup_expiry_deferred",
+                            &[("kind", Logged::Text(&format!("{:?}", error.kind())))],
+                        );
+                    }
                 }
-                shared.scheduler.mark_startup_expiry_done();
-                return;
             }
             Ok(report) => {
                 shared.log.warn(
@@ -307,18 +333,40 @@ async fn emergency_erase_job_secret(state: &Shared, scope: &TenantScope, job_id:
 /// A database error from `app.x_due_job_expiry`. Individual per-job errors are logged, counted in
 /// [`ExpirySweepReport::errors`], and skipped so one failing tenant or row never halts the sweep.
 pub(crate) async fn run_expiry_sweep_once(state: &Shared) -> Result<ExpirySweepReport, ownrmm_db::Error> {
+    run_expiry_sweep_once_mode(state, false).await
+}
+
+/// Runs one expiry sweep pass in either startup mode (`app.x_due_job_expiry_startup`, reclaiming stale
+/// predecessor leases under the active fence) or periodic mode (`app.x_due_job_expiry`).
+async fn run_expiry_sweep_once_mode(state: &Shared, startup: bool) -> Result<ExpirySweepReport, ownrmm_db::Error> {
     let mut report = ExpirySweepReport::default();
     let batch_cap = usize::try_from(EXPIRY_SWEEP_BATCH_LIMIT).unwrap_or(500);
+    let mut failed_ids = HashSet::new();
     for batch_idx in 0..MAX_EXPIRY_BATCHES_PER_PASS {
-        let due = cross_tenant::due_job_expiry(&state.db, EXPIRY_SWEEP_BATCH_LIMIT).await?;
+        let due = if startup {
+            cross_tenant::due_job_expiry_startup(&state.db, EXPIRY_SWEEP_BATCH_LIMIT).await?
+        } else {
+            cross_tenant::due_job_expiry(&state.db, EXPIRY_SWEEP_BATCH_LIMIT).await?
+        };
         let batch_len = due.len();
+        let mut attempted_new = false;
         for claimed in &due {
+            if startup && failed_ids.contains(&claimed.id) {
+                continue;
+            }
+            attempted_new = true;
             let Ok(scope) = TenantScope::for_claimed(claimed) else {
                 report.errors = report.errors.saturating_add(1);
+                if startup {
+                    let _ = failed_ids.insert(claimed.id.clone());
+                }
                 continue;
             };
             let Ok(mut tx) = scope.begin(&state.db).await else {
                 report.errors = report.errors.saturating_add(1);
+                if startup {
+                    let _ = failed_ids.insert(claimed.id.clone());
+                }
                 continue;
             };
             match tx.lock_tenant(Hold::Shared).await {
@@ -330,6 +378,9 @@ pub(crate) async fn run_expiry_sweep_once(state: &Shared) -> Result<ExpirySweepR
                 Err(error) => {
                     let _ = tx.rollback().await;
                     report.errors = report.errors.saturating_add(1);
+                    if startup {
+                        let _ = failed_ids.insert(claimed.id.clone());
+                    }
                     state
                         .log
                         .warn("job_expiry_reconcile_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
@@ -345,6 +396,9 @@ pub(crate) async fn run_expiry_sweep_once(state: &Shared) -> Result<ExpirySweepR
                 Err(error) => {
                     let _ = tx.rollback().await;
                     report.errors = report.errors.saturating_add(1);
+                    if startup {
+                        let _ = failed_ids.insert(claimed.id.clone());
+                    }
                     state
                         .log
                         .warn("job_expiry_reconcile_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
@@ -375,6 +429,9 @@ pub(crate) async fn run_expiry_sweep_once(state: &Shared) -> Result<ExpirySweepR
                     }
                     Err(error) => {
                         report.errors = report.errors.saturating_add(1);
+                        if startup {
+                            let _ = failed_ids.insert(claimed.id.clone());
+                        }
                         state.log.warn(
                             "job_expiry_commit_failed",
                             &[("kind", Logged::Text(&format!("{:?}", error.kind())))],
@@ -385,6 +442,10 @@ pub(crate) async fn run_expiry_sweep_once(state: &Shared) -> Result<ExpirySweepR
             }
         }
         if batch_len < batch_cap {
+            break;
+        }
+        if startup && !attempted_new {
+            report.truncated = true;
             break;
         }
         if batch_idx + 1 == MAX_EXPIRY_BATCHES_PER_PASS {
@@ -711,7 +772,9 @@ pub async fn run_periodic(state: AppState, mut stop: watch::Receiver<bool>) {
                     }
                     res = run_expiry_sweep_once(shared) => {
                         if let Ok(report) = res
+                            && !shared.scheduler.is_startup_expiry_done()
                             && report.completed_cleanly()
+                            && matches!(cross_tenant::has_due_job_expiry(&shared.db).await, Ok(false))
                         {
                             shared.scheduler.mark_startup_expiry_done();
                         }

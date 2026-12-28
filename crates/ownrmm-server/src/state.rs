@@ -1011,6 +1011,8 @@ pub(crate) struct Shared {
     /// Test-only one-shot commit fault for proving `F546` uncertain `append_job_output` commits.
     #[cfg(test)]
     pub(crate) output_commit_fault: std::sync::Mutex<Option<crate::channel::CommitFault>>,
+    #[cfg(test)]
+    pub(crate) policy_commit_fault: std::sync::Mutex<Option<crate::channel::CommitFault>>,
     /// Test-only one-shot failure toggle for proving `F539` `rapid_replace` fallback to `live_pong`.
     #[cfg(test)]
     pub(crate) fail_next_rapid_replace: std::sync::atomic::AtomicBool,
@@ -1312,6 +1314,8 @@ impl AppState {
             dispatch_commit_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
             output_commit_fault: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            policy_commit_fault: std::sync::Mutex::new(None),
             #[cfg(test)]
             fail_next_rapid_replace: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]

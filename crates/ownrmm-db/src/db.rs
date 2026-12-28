@@ -62,6 +62,18 @@ impl fmt::Debug for Db {
     }
 }
 
+/// Validates that `url` parses as a PostgreSQL connection string without opening a connection or exposing
+/// any part of `url` in the error (`P1.1`, `docs/security.md`).
+///
+/// # Errors
+///
+/// [`ErrorKind::Invalid`] when `url` cannot be parsed as PostgreSQL connection settings.
+pub fn validate_database_url(url: &str) -> Result<(), Error> {
+    PgConnectOptions::from_str(url)
+        .map(|_| ())
+        .map_err(|_| Error::new(ErrorKind::Invalid, "the connection settings are not valid"))
+}
+
 impl Db {
     /// Opens a pool of at most `max_connections` connections, which must be between 1 and
     /// [`crate::MAX_POOL_CONNECTIONS`]. `url` is the web role's connection string; it is a secret and is never
@@ -69,10 +81,11 @@ impl Db {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Unavailable`] when the settings are not valid or the database cannot be reached.
+    /// [`ErrorKind::Invalid`] when the settings are not valid or the pool size is out of range, and
+    /// [`ErrorKind::Unavailable`] when the database cannot be reached.
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self, Error> {
         let options = PgConnectOptions::from_str(url)
-            .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+            .map_err(|_| Error::new(ErrorKind::Invalid, "the connection settings are not valid"))?;
         Self::connect_with(options, max_connections).await
     }
 
@@ -87,11 +100,10 @@ impl Db {
     ///
     /// # Errors
     ///
-    /// [`ErrorKind::Unavailable`] when the settings are not valid, and [`ErrorKind::Invalid`] when the pool
-    /// size is out of range.
+    /// [`ErrorKind::Invalid`] when the settings are not valid or the pool size is out of range.
     pub fn connect_lazy(url: &str, max_connections: u32) -> Result<Self, Error> {
         let options = PgConnectOptions::from_str(url)
-            .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+            .map_err(|_| Error::new(ErrorKind::Invalid, "the connection settings are not valid"))?;
         let pool = Self::pool_options(max_connections)?.connect_lazy_with(options.application_name("ownrmm-server"));
         Ok(Self { pool })
     }
@@ -353,6 +365,8 @@ impl Db {
                       AND attname = 'notify_after' AND NOT attnotnull
                       AND atttypid = 'timestamptz'::regtype
                 )
+                AND has_function_privilege(to_regprocedure('app.x_due_job_expiry_startup(integer)'), 'EXECUTE') IS TRUE
+                AND has_function_privilege(to_regprocedure('app.x_has_due_job_expiry()'), 'EXECUTE') IS TRUE
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

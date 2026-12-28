@@ -248,7 +248,14 @@ impl Config {
     ///
     /// The first [`ConfigError`] found.
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let database_url = Secret(required(&lookup, DATABASE_URL)?);
+        let database_url_raw = required(&lookup, DATABASE_URL)?;
+        if ownrmm_db::validate_database_url(&database_url_raw).is_err() {
+            return Err(ConfigError {
+                variable: DATABASE_URL,
+                problem: "must be a valid PostgreSQL connection string",
+            });
+        }
+        let database_url = Secret(database_url_raw);
         let pool_size = match lookup(DATABASE_POOL) {
             None => ownrmm_db::MAX_POOL_CONNECTIONS,
             Some(text) => match text.parse::<u32>() {

@@ -463,26 +463,47 @@ async fn verify_state_dir_read_only_for_candidate(
 /// presence epoch, runs sweeps, or binds listeners (`TM-56`, `P1.9c`).
 ///
 /// - Returns `Ok(Some(listener))` once the lock is held.
-/// - Returns `Ok(None)` if PostgreSQL itself is unreachable at startup (preserving DB-down startup without
+/// - Returns `Ok(None)` if PostgreSQL itself is unreachable from the start (preserving DB-down startup without
 ///   `OWNRMM_STATE_DIR` watermark).
-/// - Returns `Err(StartError::ActiveFenceBusy)` if an incumbent holds the lock past `timeout`.
+/// - Once `FenceAttempt::Busy` has been observed (proving an incumbent holds the fence), transient DB errors
+///   are retried until `timeout` and never fall through to unfenced startup (`Ok(None)`), returning
+///   `Err(StartError::ActiveFenceBusy)` on timeout.
 async fn acquire_active_fence(
     database_url: &str,
     timeout: Duration,
     log: &Log,
 ) -> Result<Option<JobWakeListener>, StartError> {
-    let deadline = Instant::now() + timeout;
-    let mut logged_wait = false;
-    loop {
+    acquire_active_fence_with(timeout, log, || async {
         match JobWakeListener::try_connect_fenced(database_url).await {
-            Ok(FenceAttempt::Acquired(listener)) => {
+            Ok(FenceAttempt::Acquired(listener)) => Ok(Some(listener)),
+            Ok(FenceAttempt::Busy) => Ok(None),
+            Err(_) => Err(()),
+        }
+    })
+    .await
+}
+
+async fn acquire_active_fence_with<T, F, Fut>(
+    timeout: Duration,
+    log: &Log,
+    mut try_acquire: F,
+) -> Result<Option<T>, StartError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<T>, ()>>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut seen_busy = false;
+    loop {
+        match try_acquire().await {
+            Ok(Some(listener)) => {
                 log.info("active_fence_acquired", &[]);
                 return Ok(Some(listener));
             }
-            Ok(FenceAttempt::Busy) => {
-                if !logged_wait {
+            Ok(None) => {
+                if !seen_busy {
                     log.info("active_fence_waiting", &[]);
-                    logged_wait = true;
+                    seen_busy = true;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -491,8 +512,16 @@ async fn acquire_active_fence(
                 }
                 tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
             }
-            Err(_) => {
-                return Ok(None);
+            Err(()) => {
+                if !seen_busy {
+                    return Ok(None);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    log.error("active_fence_busy", &[]);
+                    return Err(StartError::ActiveFenceBusy);
+                }
+                tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
             }
         }
     }
@@ -1166,4 +1195,49 @@ pub async fn run_in_mode(config: &Config, bounds: Bounds, log: Log, mode: Server
     log.info("stopping", &[("signal", Value::Text(signal.as_ref().copied().unwrap_or("none")))]);
     running.stop().await;
     signal.map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::time::Duration;
+
+    use super::{StartError, acquire_active_fence_with};
+    use crate::log::Log;
+
+    #[tokio::test]
+    async fn tm_56_acquire_active_fence_with_retries_transient_errors_after_busy_and_preserves_db_down_start() {
+        // 1. Immediate initial DB error (!seen_busy) preserves DB-down startup (`Ok(None)`).
+        let (log, _) = Log::captured();
+        let mut seq1 = VecDeque::from([Err(())]);
+        let res1: Result<Option<u32>, StartError> = acquire_active_fence_with(Duration::from_millis(200), &log, || {
+            let next = seq1.pop_front().unwrap_or(Err(()));
+            async move { next }
+        })
+        .await;
+        assert!(matches!(res1, Ok(None)), "initial DB error must preserve Ok(None), got {res1:?}");
+
+        // 2. Busy followed by transient errors until deadline must return `Err(ActiveFenceBusy)`, never `Ok(None)`.
+        let (log, _) = Log::captured();
+        let mut seq2 = VecDeque::from([Ok(None), Err(()), Err(())]);
+        let res2: Result<Option<u32>, StartError> = acquire_active_fence_with(Duration::from_millis(120), &log, || {
+            let next = seq2.pop_front().unwrap_or(Err(()));
+            async move { next }
+        })
+        .await;
+        assert!(
+            matches!(res2, Err(StartError::ActiveFenceBusy)),
+            "must fail closed with ActiveFenceBusy, got {res2:?}"
+        );
+
+        // 3. Busy -> transient error -> Acquired within deadline succeeds with `Ok(Some(_))`.
+        let (log, _) = Log::captured();
+        let mut seq3 = VecDeque::from([Ok(None), Err(()), Ok(Some(7u32))]);
+        let res3: Result<Option<u32>, StartError> = acquire_active_fence_with(Duration::from_millis(500), &log, || {
+            let next = seq3.pop_front().unwrap_or(Err(()));
+            async move { next }
+        })
+        .await;
+        assert!(matches!(res3, Ok(Some(7))), "must retry and acquire after transient error, got {res3:?}");
+    }
 }

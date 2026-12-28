@@ -293,8 +293,30 @@ async fn recompile_one_device(state: &Shared, claimed: &ownrmm_db::cross_tenant:
                 state.log.warn("policy_recompile_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
                 return DeviceStep::Error;
             }
-            if let Err(error) = tx.commit().await {
-                state.log.warn("policy_recompile_failed", &[("kind", Logged::Text(&format!("{:?}", error.kind())))]);
+            #[cfg(test)]
+            let commit_fault = state.policy_commit_fault.lock().unwrap_or_else(PoisonError::into_inner).take();
+            #[cfg(test)]
+            let commit_err = match commit_fault {
+                None => tx.commit().await.err().map(|error| format!("{:?}", error.kind())),
+                Some(crate::channel::CommitFault::CommitThenError) => {
+                    let _ = tx.commit().await;
+                    Some("Unavailable".to_owned())
+                }
+                Some(crate::channel::CommitFault::RollbackAndError) => {
+                    let _ = tx.rollback().await;
+                    Some("Unavailable".to_owned())
+                }
+            };
+            #[cfg(not(test))]
+            let commit_err = tx.commit().await.err().map(|error| format!("{:?}", error.kind()));
+            if let Some(kind) = commit_err {
+                // MT-62, MT-115, PR-95, PR-175.3: wake on uncertain commit too; `wake_policy` is a
+                // cheap read-only no-op if PostgreSQL actually rolled back, and prevents stranding a
+                // connected PC on its old policy when the commit ACK was lost.
+                if saved.hash_changed {
+                    state.channels.wake_policy(&claimed.id);
+                }
+                state.log.warn("policy_recompile_failed", &[("kind", Logged::Text(&kind))]);
                 return DeviceStep::Error;
             }
             if saved.hash_changed {

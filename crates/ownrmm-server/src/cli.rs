@@ -79,6 +79,16 @@ fn migrate(lookup: impl Fn(&str) -> Option<String>, log: &Log) -> ExitCode {
         );
         return cannot_start();
     };
+    if ownrmm_db::validate_database_url(&url).is_err() {
+        log.error(
+            "config_invalid",
+            &[
+                ("variable", Value::Text(MIGRATION_DATABASE_URL)),
+                ("problem", Value::Text("must be a valid PostgreSQL connection string")),
+            ],
+        );
+        return cannot_start();
+    }
     let lock_timeout = match parse_migrate_lock_timeout(&lookup) {
         Ok(timeout) => timeout,
         Err(error) => {

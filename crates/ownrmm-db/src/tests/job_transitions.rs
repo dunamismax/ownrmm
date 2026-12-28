@@ -3689,3 +3689,55 @@ fn pr_144_5_tm_50_all_per_job_audit_records_include_secret_env_names_only() {
         database.destroy().await;
     });
 }
+
+/// `F307` (`PR-146`, `PR-157`, `MT-93`): `x_due_job_expiry_startup` reclaims stale predecessor leases
+/// immediately while `x_due_job_expiry` respects `lease_until`, and `x_has_due_job_expiry` reports `true`
+/// while any due expired job remains unreconciled regardless of `lease_until`.
+#[test]
+fn pr_146_pr_157_startup_job_expiry_functions_reclaim_leases_and_report_remaining_due() {
+    run(async {
+        let Some((database, mut admin)) = two_tenants().await else { return };
+        must(&mut admin, "DELETE FROM app.job_output; DELETE FROM app.jobs; DELETE FROM app.audit_events").await;
+        let db = database.connect(4).await;
+        let device = id(&fixture_id(1, 6));
+        let now_ms = pg_now_ms(&mut admin).await;
+        let scope = TenantScope::for_device(&db, &device).await.expect("scope").expect("found");
+
+        let mut job = base_job(307, &device, now_ms - 120_000);
+        job.expires_ms = now_ms - 60_000;
+        let job_id = job.id.clone();
+        {
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            tx.enqueue_job(&job).await.expect("enqueue expired job");
+            tx.commit().await.expect("commit");
+        }
+
+        // Before claiming: `has_due_job_expiry` is true; regular `due_job_expiry` claims and leases for 5m.
+        assert!(cross_tenant::has_due_job_expiry(&db).await.expect("has_due"));
+        let regular = cross_tenant::due_job_expiry(&db, 10).await.expect("regular claim");
+        assert_eq!(regular.len(), 1);
+        assert_eq!(regular[0].id, job_id);
+
+        // Immediately after leasing: regular `due_job_expiry` returns empty, yet `has_due_job_expiry` is
+        // STILL true and `due_job_expiry_startup` immediately reclaims the leased expired job!
+        assert!(cross_tenant::due_job_expiry(&db, 10).await.expect("second regular").is_empty());
+        assert!(cross_tenant::has_due_job_expiry(&db).await.expect("has_due while leased"));
+        let reclaimed = cross_tenant::due_job_expiry_startup(&db, 10).await.expect("startup reclaim");
+        assert_eq!(reclaimed.len(), 1);
+        assert_eq!(reclaimed[0].id, job_id);
+
+        // Reconcile the job -> `has_due_job_expiry` becomes false.
+        {
+            let mut tx = scope.begin(&db).await.expect("begin");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            assert_eq!(tx.reconcile_due_job(&job_id, now_ms).await.expect("reconcile"), JobSweepOutcome::Expired);
+            tx.commit().await.expect("commit");
+        }
+        assert!(!cross_tenant::has_due_job_expiry(&db).await.expect("has_due after reconcile"));
+        assert!(cross_tenant::due_job_expiry_startup(&db, 10).await.expect("startup after").is_empty());
+
+        db.close().await;
+        database.destroy().await;
+    });
+}

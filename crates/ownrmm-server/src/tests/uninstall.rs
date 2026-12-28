@@ -438,7 +438,7 @@ fn pr_182_to_186_al_42_mt_141_step_up_remote_uninstall_receipt_alert_delivery_an
         assert_eq!(req_resp.request.requested_by, admin.id);
         assert_eq!(req_resp.request.requested_by_display_name.as_deref(), Some("uninstall-admin"));
         assert_eq!(req_resp.request.status, DeviceUninstallRequestStatus::Pending);
-        assert!(req_resp.request.dispatched_at_ms.is_some());
+        assert_eq!(req_resp.request.dispatched_at_ms, None, "dispatched_at is stamped by channel.rs on wire write");
         assert_eq!(req_resp.request.resolved_at_ms, None);
 
         // Exactly 1 `device.uninstall_request` audit entry written.
@@ -487,6 +487,22 @@ fn pr_182_to_186_al_42_mt_141_step_up_remote_uninstall_receipt_alert_delivery_an
         let cmd = received_cmd.expect("agent received live agent.uninstall frame");
         assert_eq!(cmd.request_id, req_resp.request.id);
         assert_eq!(cmd.requested_at_ms, req_resp.request.requested_at_ms);
+
+        // Once the wire frame has been written, `channel.rs` records `dispatched_at_ms` in PostgreSQL (`MT-140.2`).
+        let mut stamped = false;
+        for _ in 0..40 {
+            let r = world
+                .call("GET", &format!("/api/v1/tenants/{tenant_a}/devices/{dev_a}"), Some(&fresh_cookie), None)
+                .await;
+            assert_eq!(r.status, 200);
+            let info: DeviceInfo = serde_json::from_slice(&r.body).expect("DeviceInfo");
+            if info.pending_uninstall_request.as_ref().and_then(|p| p.dispatched_at_ms).is_some() {
+                stamped = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(stamped, "channel.rs must record dispatched_at_ms after writing agent.uninstall on wire");
 
         // Agent sends authenticated `agent.uninstall_report` referencing `cmd.request_id`.
         // Even if the endpoint supplies a bogus local actor, server must attribute authoritatively to the operator (`PR-185.4`).
@@ -1561,6 +1577,162 @@ fn pr_149_pr_182_old_agent_new_server_compatibility_and_reconnect_dispatch() {
         let hist: DeviceUninstallHistoryResponse = serde_json::from_slice(&hist_r.body).expect("hist");
         assert_eq!(hist.items.len(), 1);
         assert_eq!(hist.items[0].uninstall_request_id, Some(resp.request.id));
+        owned.stop().await;
+    });
+}
+
+/// `F477` (`MT-140.2`, `MT-141.1`, `PR-183`): `POST .../uninstall` must not stamp `dispatched_at` before
+/// `channel.rs` writes `agent.uninstall` onto the wire, and repeat pushes at later clocks must preserve the
+/// canonical first `dispatched_at` timestamp (agreeing between `POST` and `GET`) with `AND dispatched_at IS NULL`.
+#[test]
+fn mt_140_2_pr_183_uninstall_post_does_not_stamp_dispatched_at_before_wire_write_or_disagree_with_get() {
+    run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        let admin = world.operator("f477-admin", true).await;
+        let cookie = world.session(&admin).await;
+        let tenant = world.tenant(&cookie, "F477Clinic").await;
+
+        // 1. Queue-then-disconnect: channel is registered with `uninstall.v1`, `POST` enqueues into its
+        //    outbound queue, and the channel drops before ever writing the frame onto any wire.
+        let (dev_drop, _key_drop) = enroll_device(world, &cookie, &tenant, "HQ", 0x71).await;
+        let scope_drop = TenantScope::for_device(&world.db, &dev_drop).await.expect("scope").expect("found");
+        let sess_id = new_id().expect("sess");
+        let reg = world.state().0.channels.register(
+            scope_drop.clone(),
+            dev_drop.clone(),
+            sess_id.clone(),
+            1,
+            world.now_ms(),
+            world.state().0.clock.monotonic_ms(),
+        );
+        world.state().0.channels.mark_hello(
+            &dev_drop,
+            &sess_id,
+            std::collections::BTreeSet::from([UNINSTALL_FEATURE.to_owned()]),
+            world.now_ms(),
+        );
+
+        let fresh_cookie = world.session(&admin).await;
+        let r_drop = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{tenant}/devices/{dev_drop}/uninstall"),
+                Some(&fresh_cookie),
+                Some("{}"),
+            )
+            .await;
+        assert_eq!(r_drop.status, 200, "{}", r_drop.text());
+        let drop_resp: DeviceUninstallRequestResponse = serde_json::from_slice(&r_drop.body).expect("resp");
+        assert!(drop_resp.dispatched, "enqueued onto outbound channel");
+        assert_eq!(
+            drop_resp.request.dispatched_at_ms, None,
+            "F477: POST must not stamp dispatched_at before wire write"
+        );
+        // Drop the registered channel without ever flushing `reg.0` (`outbound_rx`) to a wire.
+        drop(reg);
+
+        let r_dev_drop =
+            world.call("GET", &format!("/api/v1/tenants/{tenant}/devices/{dev_drop}"), Some(&fresh_cookie), None).await;
+        assert_eq!(r_dev_drop.status, 200);
+        let dev_drop_info: DeviceInfo = serde_json::from_slice(&r_dev_drop.body).expect("DeviceInfo");
+        assert_eq!(
+            dev_drop_info.pending_uninstall_request.as_ref().and_then(|r| r.dispatched_at_ms),
+            None,
+            "F477: DB/GET must keep dispatched_at_ms = None when wire write never happened"
+        );
+
+        // 2. Real channel write at T1 followed by repeat POST at T2 > T1: canonical T1 preserved everywhere,
+        //    second wire frame still pushed, and DB `mark_uninstall_request_dispatched` returns false once set.
+        let (dev_live, key_live) = enroll_device(world, &cookie, &tenant, "Branch", 0x72).await;
+        let agent_addr = world.server.address(Listener::Agent);
+        let mut ws = TestWsClient::connect(agent_addr, CLIENT, SUBPROTOCOL_V1).await;
+        let _welcome = ws.authenticate(&dev_live, &key_live, world.now_ms()).await;
+        ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(sample_hello(&[UNINSTALL_FEATURE])))).await;
+        until("dev_live hello received", || {
+            world.state().0.channels.connection_info(&dev_live).is_some_and(|i| i.hello_received)
+        })
+        .await;
+
+        let fresh_cookie2 = world.session(&admin).await;
+        let path_live = format!("/api/v1/tenants/{tenant}/devices/{dev_live}/uninstall");
+        let r1 = world.call("POST", &path_live, Some(&fresh_cookie2), Some("{}")).await;
+        assert_eq!(r1.status, 200, "{}", r1.text());
+        let resp1: DeviceUninstallRequestResponse = serde_json::from_slice(&r1.body).expect("resp1");
+        assert!(resp1.dispatched);
+        assert_eq!(resp1.request.dispatched_at_ms, None);
+
+        // Read first `agent.uninstall` frame on wire.
+        let mut got_first = false;
+        for _ in 0..4 {
+            let raw = ws.expect_text().await;
+            let framed =
+                ownrmm_proto::channel::decode_server_frame(&raw, &ownrmm_proto::limits::Limits::defaults().effective())
+                    .expect("decode");
+            if let ServerFrame::AgentUninstall(cmd) = framed.frame {
+                assert_eq!(cmd.request_id, resp1.request.id);
+                got_first = true;
+                break;
+            }
+        }
+        assert!(got_first, "agent received first agent.uninstall frame");
+
+        // Poll GET until channel.rs finishes stamping `dispatched_at_ms`.
+        let mut t_first = None;
+        for _ in 0..40 {
+            let r_get = world
+                .call("GET", &format!("/api/v1/tenants/{tenant}/devices/{dev_live}"), Some(&fresh_cookie2), None)
+                .await;
+            let info: DeviceInfo = serde_json::from_slice(&r_get.body).expect("DeviceInfo");
+            if let Some(ts) = info.pending_uninstall_request.and_then(|r| r.dispatched_at_ms) {
+                t_first = Some(ts);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let t_first = t_first.expect("channel.rs stamped dispatched_at after wire write");
+
+        // Advance wall clock by 60 seconds and send repeat POST.
+        world.wall().advance_ms(60_000);
+        let t_second = world.now_ms();
+        assert!(t_second > t_first);
+
+        let r2 = world.call("POST", &path_live, Some(&fresh_cookie2), Some("{}")).await;
+        assert_eq!(r2.status, 200, "{}", r2.text());
+        let resp2: DeviceUninstallRequestResponse = serde_json::from_slice(&r2.body).expect("resp2");
+        assert!(resp2.already_pending);
+        assert!(resp2.dispatched);
+        assert_eq!(
+            resp2.request.dispatched_at_ms,
+            Some(t_first),
+            "repeat POST must return canonical first dispatched_at_ms"
+        );
+
+        // Second `agent.uninstall` frame must still be pushed on the wire.
+        let mut got_second = false;
+        for _ in 0..4 {
+            let raw = ws.expect_text().await;
+            let framed =
+                ownrmm_proto::channel::decode_server_frame(&raw, &ownrmm_proto::limits::Limits::defaults().effective())
+                    .expect("decode");
+            if let ServerFrame::AgentUninstall(cmd) = framed.frame {
+                assert_eq!(cmd.request_id, resp1.request.id);
+                got_second = true;
+                break;
+            }
+        }
+        assert!(got_second, "repeat POST must still push agent.uninstall frame");
+
+        // Direct DB invariant: `mark_uninstall_request_dispatched` returns `false` once stamped (`AND dispatched_at IS NULL`).
+        let scope_live = TenantScope::for_device(&world.db, &dev_live).await.expect("scope").expect("found");
+        let mut tx = scope_live.begin(&world.db).await.expect("tx");
+        assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+        let marked_again =
+            tx.mark_uninstall_request_dispatched(&dev_live, &resp1.request.id, t_second).await.expect("mark again");
+        assert!(!marked_again, "F477: second mark_uninstall_request_dispatched must return false");
+        let _ = tx.rollback().await;
+
+        drop(ws);
         owned.stop().await;
     });
 }

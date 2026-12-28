@@ -248,6 +248,40 @@ impl Turns {
         self.stopping.send_replace(true);
     }
 
+    /// Subscribes to this turn table's stop signal so callers waiting on downstream semaphores (such as
+    /// `update_previews` / `update_preview_of_all`, `MT-187`) fail promptly during shutdown.
+    pub(crate) fn subscribe_stop(&self) -> watch::Receiver<bool> {
+        self.stopping.subscribe()
+    }
+
+    /// Reserves one slot in this table's shared aggregate wait cap (`in_all`) for a caller that holds its
+    /// operator turn and must now wait on a downstream semaphore (`MT-187`). The slot is released when the
+    /// returned [`WaitSlot`] is dropped (on acquire, cancel, timeout, or shutdown).
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Unavailable`] when stopping or when `in_all` waiters are already active across both
+    /// per-operator waits and downstream semaphore waits.
+    pub(crate) fn reserve_wait(self: &Arc<Self>) -> Result<WaitSlot, Refusal> {
+        let mut table = self.table();
+        if table.stopping {
+            return Err(Refusal::Unavailable);
+        }
+        if table.waiting >= self.in_all {
+            let waiting = table.waiting;
+            drop(table);
+            self.note(Met::Server, waiting);
+            return Err(Refusal::Unavailable);
+        }
+        table.waiting += 1;
+        Ok(WaitSlot { turns: self.clone() })
+    }
+
+    /// Records a wait-timeout refusal for a downstream wait that shares this table's aggregate cap (`MT-187`).
+    pub(crate) fn note_wait_timeout(&self) {
+        self.note(Met::Wait, self.table().waiting);
+    }
+
     /// Gives a turn back: to whoever has waited longest for it, or to nobody. The permit is dropped under
     /// the table's lock, so that an operator's queue is found, made and removed under one lock, and no
     /// request can come to a second turn of the same operator.
@@ -389,6 +423,18 @@ impl Drop for Waiting {
     }
 }
 
+/// One aggregate wait slot reserved in [`Turns::table`] for a downstream semaphore wait (`MT-187`).
+pub(crate) struct WaitSlot {
+    turns: Arc<Turns>,
+}
+
+impl Drop for WaitSlot {
+    fn drop(&mut self) {
+        let mut table = self.turns.table();
+        table.waiting = table.waiting.saturating_sub(1);
+    }
+}
+
 /// One operator's turn, held until this is dropped.
 pub(crate) struct Turn {
     turns: Arc<Turns>,
@@ -498,7 +544,29 @@ impl<T: Ends> Kept<T> {
     /// # Errors
     ///
     /// As [`Kept::commit`]. On error, `on_commit` is not called.
-    pub(crate) async fn commit_then<F>(mut self, state: &Shared, on_commit: F) -> Result<(), Refusal>
+    pub(crate) async fn commit_then<F>(self, state: &Shared, on_commit: F) -> Result<(), Refusal>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.commit_inner(state, on_commit, false).await
+    }
+
+    /// As [`Kept::commit_then`], also running `on_commit` when `tx.finish()` returns an uncertain failure
+    /// (such as a lost `COMMIT` acknowledgment). Use ONLY for idempotent read-only wakeups (`wake_policy`,
+    /// `request_sweep`) so an uncertain commit never strands a connected PC on an old policy (`MT-62`,
+    /// `MT-115`, `PR-95`, `PR-175.3`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Kept::commit`].
+    pub(crate) async fn commit_then_or_uncertain<F>(self, state: &Shared, on_commit: F) -> Result<(), Refusal>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.commit_inner(state, on_commit, true).await
+    }
+
+    async fn commit_inner<F>(mut self, state: &Shared, on_commit: F, run_on_uncertain: bool) -> Result<(), Refusal>
     where
         F: FnOnce() + Send + 'static,
     {
@@ -509,28 +577,43 @@ impl<T: Ends> Kept<T> {
         let counted = turns.as_ref().map(|turns| Counted::begin(turns, |seen| &seen.committing));
         #[cfg(test)]
         let hook = state.commit_hook.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        #[cfg(test)]
+        let commit_fault = state.policy_commit_fault.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let watermark_notify = state.watermark_notify.clone();
         let committing = tokio::spawn(async move {
             #[cfg(test)]
             if let Some(hook) = hook {
                 hook().await;
             }
-            let committed = tx.finish().await;
-            if committed.is_ok() {
+            #[cfg(test)]
+            let (committed, simulated_unavailable) = match commit_fault {
+                None => (tx.finish().await, false),
+                Some(crate::channel::CommitFault::CommitThenError) => (tx.finish().await, true),
+                Some(crate::channel::CommitFault::RollbackAndError) => {
+                    let _ = tx.abandon().await;
+                    (Ok(()), true)
+                }
+            };
+            #[cfg(not(test))]
+            let (committed, simulated_unavailable) = (tx.finish().await, false);
+            if committed.is_ok() && !simulated_unavailable {
                 on_commit();
                 if let Some(notify) = watermark_notify {
                     notify.notify_one();
                 }
+            } else if run_on_uncertain {
+                on_commit();
             }
             // The count goes down before the turn is given back.
             drop(counted);
             drop(turn);
-            committed
+            (committed, simulated_unavailable)
         });
         let _answering = turns.as_ref().map(|turns| Counted::begin(turns, |seen| &seen.answering));
         match committing.await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => Err(database_refusal(state, &error)),
+            Ok((Ok(()), false)) => Ok(()),
+            Ok((Ok(()), true)) => Err(Refusal::Unavailable),
+            Ok((Err(error), _)) => Err(database_refusal(state, &error)),
             Err(_) => Err(Refusal::Internal),
         }
     }

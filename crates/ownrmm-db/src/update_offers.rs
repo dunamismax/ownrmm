@@ -145,7 +145,8 @@ impl TenantTx {
                       (r.report #>> '{snapshot,observed,at_ms}')::bigint AS observed_ms,
                       r.report #>> '{snapshot,observed,time_source}' AS time_source,
                       round(extract(epoch FROM r.snapshot_received_at) * 1000)::bigint AS received_ms,
-                      CASE WHEN r.report @> $3::text::jsonb THEN r.report::text END AS matching
+                      (r.report @> $3::text::jsonb) AS matches,
+                      r.report::text AS report_text
                FROM app.devices AS d
                LEFT JOIN app.device_patch_reports AS r ON r.tenant_id = d.tenant_id AND r.device_id = d.id
                WHERE d.tenant_id = $1 AND d.id = ANY($2::uuid[])
@@ -166,12 +167,16 @@ impl TenantTx {
                     }
                     _ => None,
                 };
-                let offers = match row.matching.as_deref().map(read_stored) {
+                // WU-125: decode every non-null stored report so an unreadable report always counts as
+                // `Offers::Unreadable` regardless of whether `r.report @> $3` matched the selected key.
+                let offers = match row.report_text.as_deref().map(read_stored) {
                     None => Offers::None,
-                    Some(Ok(PatchReport { snapshot: Some(snapshot), .. })) => {
+                    Some(Err(_)) => Offers::Unreadable,
+                    Some(Ok(PatchReport { snapshot: Some(snapshot), .. })) if row.matches == Some(true) => {
                         Offers::Some(snapshot.source.kind, snapshot.updates)
                     }
-                    Some(_) => Offers::Unreadable,
+                    Some(Ok(PatchReport { snapshot: None, .. })) if row.matches == Some(true) => Offers::Unreadable,
+                    Some(Ok(_)) => Offers::None,
                 };
                 Ok(DeviceOffers { device_id: convert::id(row.id), snapshot, offers })
             })

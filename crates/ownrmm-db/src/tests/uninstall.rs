@@ -323,7 +323,8 @@ fn mt_140_pr_183_remote_operator_request_dispatch_authoritative_attribution_and_
         assert_eq!(detail.pending_uninstall_request.as_ref().map(|r| &r.id), Some(&req_id));
         drop(rtx);
 
-        // Mark dispatched once; second call preserves the original first-dispatch timestamp (`coalesce`).
+        // Mark dispatched once; second call returns false (`AND dispatched_at IS NULL`) and preserves the
+        // original first-dispatch timestamp (`MT-140.2`, `PR-183`).
         let mut tx = scope.begin(&db).await.expect("begin dispatch");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock tenant"), Some(false));
         assert!(tx.mark_uninstall_request_dispatched(&dev_remote, &req_id, T0 + 3_000).await.expect("dispatch 1"));
@@ -331,7 +332,7 @@ fn mt_140_pr_183_remote_operator_request_dispatch_authoritative_attribution_and_
 
         let mut tx = scope.begin(&db).await.expect("begin dispatch 2");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock tenant"), Some(false));
-        assert!(tx.mark_uninstall_request_dispatched(&dev_remote, &req_id, T0 + 4_000).await.expect("dispatch 2"));
+        assert!(!tx.mark_uninstall_request_dispatched(&dev_remote, &req_id, T0 + 4_000).await.expect("dispatch 2"));
         tx.commit().await.expect("commit dispatch 2");
         {
             let mut rtx = scope.begin_read(&db).await.expect("read dispatched");

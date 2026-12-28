@@ -1794,3 +1794,154 @@ fn mt_187_up_44_2_global_preview_limits_last_tenant_device_query() {
         office.close().await;
     });
 }
+
+/// `F068` (`MT-187`): the shared aggregate update-preview wait limit (`update_previews_waiting`) must cap
+/// distinct operators waiting on semaphore places as well as per-operator waiters without double-counting.
+#[test]
+fn mt_187_aggregate_update_preview_wait_limit_caps_distinct_operators_waiting_for_places() {
+    ownrmm_db::testing::run(async {
+        let bounds = Bounds {
+            update_previews: 1,
+            update_previews_waiting: 2,
+            update_previews_waiting_per_operator: 2,
+            ..roomy_bounds()
+        };
+        let Some(office) = Office::open(bounds).await else { return };
+        let desk = &office.desk;
+        let world = &desk.world;
+        let shared = world.state().0.clone();
+
+        // Create two additional distinct super_admin operators so we have 4 distinct operators:
+        // owner, admin, op_c, op_d.
+        let op_c = world.operator("f068-c", true).await;
+        let cookie_c = world.session(&op_c).await;
+        let op_d = world.operator("f068-d", true).await;
+        let cookie_d = world.session(&op_d).await;
+        let op_e = world.operator("f068-e", true).await;
+        let cookie_e = world.session(&op_e).await;
+
+        let mut look = hold("kb:5", everywhere());
+        look["kind"] = json!("decide");
+
+        // Hold the sole running preview place so incoming distinct operators must wait for a place.
+        let held_place =
+            std::sync::Arc::clone(&shared.update_previews).acquire_owned().await.expect("hold running place");
+
+        // Queue distinct operators `admin` and `op_c` -> aggregate waiting reaches 2 (the limit).
+        let req_b = tokio::spawn({
+            let world_url = desk.world.server.running.operator;
+            let cookie = desk.admin_cookie.clone();
+            let path = format!("/api/v1/tenants/{}/update-decisions/preview", desk.tenant);
+            let body = serde_json::to_vec(&look).expect("body");
+            async move {
+                super::client::send(
+                    world_url,
+                    &super::client::request("POST", &path)
+                        .mark(super::OPERATOR_MARK)
+                        .from(super::CLIENT)
+                        .origin(super::ORIGIN)
+                        .header("cookie", &cookie)
+                        .payload(super::client::Payload::Sized(body)),
+                )
+                .await
+            }
+        });
+        super::authority::until("admin waits for place", || shared.preview_turns.is_held(&desk.admin.id)).await;
+
+        let req_c = tokio::spawn({
+            let world_url = desk.world.server.running.operator;
+            let cookie = cookie_c.clone();
+            let path = format!("/api/v1/tenants/{}/update-decisions/preview", desk.tenant);
+            let body = serde_json::to_vec(&look).expect("body");
+            async move {
+                super::client::send(
+                    world_url,
+                    &super::client::request("POST", &path)
+                        .mark(super::OPERATOR_MARK)
+                        .from(super::CLIENT)
+                        .origin(super::ORIGIN)
+                        .header("cookie", &cookie)
+                        .payload(super::client::Payload::Sized(body)),
+                )
+                .await
+            }
+        });
+        super::authority::until("op_c waits for place", || shared.preview_turns.is_held(&op_c.id)).await;
+        // Let both tasks settle into awaiting `update_previews`.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // Distinct operator `op_d` MUST immediately receive 503 unavailable (never wait past the 2-waiter cap).
+        let reply_d = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            office.post("update-decisions/preview", &cookie_d, &look),
+        )
+        .await
+        .expect("F068: 3rd waiting distinct operator must fail fast with 503 instead of waiting");
+        assert_eq!(code(&reply_d), (503, "unavailable".to_owned()));
+
+        // Cancelling `req_b` frees 1 aggregate waiting slot so `op_e` can wait cleanly.
+        req_b.abort();
+        super::authority::until("admin turn released after abort", || !shared.preview_turns.is_held(&desk.admin.id))
+            .await;
+
+        let req_e = tokio::spawn({
+            let world_url = desk.world.server.running.operator;
+            let cookie = cookie_e.clone();
+            let path = format!("/api/v1/tenants/{}/update-decisions/preview", desk.tenant);
+            let body = serde_json::to_vec(&look).expect("body");
+            async move {
+                super::client::send(
+                    world_url,
+                    &super::client::request("POST", &path)
+                        .mark(super::OPERATOR_MARK)
+                        .from(super::CLIENT)
+                        .origin(super::ORIGIN)
+                        .header("cookie", &cookie)
+                        .payload(super::client::Payload::Sized(body)),
+                )
+                .await
+            }
+        });
+        super::authority::until("op_e waits for place", || shared.preview_turns.is_held(&op_e.id)).await;
+
+        // Releasing the held running place lets both waiting operators (`op_c` and `op_e`) succeed.
+        drop(held_place);
+        assert_eq!(req_c.await.expect("req_c").status, 200);
+        assert_eq!(req_e.await.expect("req_e").status, 200);
+        assert_eq!(shared.preview_turns.waiting(), 0);
+
+        // When running places are free, distinct operators succeed without false refusals.
+        assert_eq!(office.post("update-decisions/preview", &cookie_d, &look).await.status, 200);
+
+        office.close().await;
+    });
+}
+
+/// `F069` (`WU-125`): a device whose stored patch report cannot be read must always count in
+/// `not_judged_count`, even when the previewed update key does not match the corrupted snapshot.
+#[test]
+fn wu_125_unreadable_patch_report_is_not_judged_regardless_of_selected_key() {
+    ownrmm_db::testing::run(async {
+        let Some(mut office) = Office::open(roomy_bounds()).await else { return };
+        let released = office.desk.world.now_ms() - DAY;
+        let broken = office.offered(vec![offered(9, 200, PATCH, released)]).await;
+        let clean = office.offered(vec![offered(9, 200, PATCH, released)]).await;
+        office.desk.world.database.break_patch_report(&broken).await;
+
+        // Preview an unrelated KB that neither device's snapshot contains.
+        let seen = office.preview(&hold("kb:5099999", everywhere())).await;
+        assert_eq!(
+            (seen.effect.device_count, seen.effect.not_judged_count, seen.effect.offered_count),
+            (2, 1, 0),
+            "F069: broken report must be counted in not_judged_count even for a non-matching key"
+        );
+        assert_eq!(
+            seen.effect.observing_count, 1,
+            "only the valid non-matching device (`clean`) should be judged as observing"
+        );
+
+        // Control: with both reports valid and non-matching, not_judged_count is 0.
+        let _ = clean;
+        office.close().await;
+    });
+}

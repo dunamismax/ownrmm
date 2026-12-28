@@ -123,20 +123,53 @@ struct PreviewPlace {
 
 /// Waits for a place among the previews, first behind the operator's own and then behind the others. The caller holds no
 /// connection and no turn of a change. Nobody can fill the queue for everybody: one operator has one preview that runs and a
-/// few that wait, and a look at every tenant leaves the other places free.
+/// few that wait, at most `bounds.update_previews_waiting` wait altogether across both per-operator turns and semaphore
+/// places (`MT-187`), and a look at every tenant leaves the other places free.
 async fn preview_place(state: &Shared, operator: &Id, is_of_all: bool) -> Result<PreviewPlace, Refusal> {
     let since = tokio::time::Instant::now();
+    // Per-operator 429 is checked before aggregate 503 inside `preview_turns.take`.
     let turn = state.preview_turns.take(operator).await?;
+    let mut of_all = if is_of_all { Arc::clone(&state.update_preview_of_all).try_acquire_owned().ok() } else { None };
+    let need_of_all = is_of_all && of_all.is_none();
+    if !need_of_all && let Ok(place) = Arc::clone(&state.update_previews).try_acquire_owned() {
+        return Ok(PreviewPlace { _of_all: of_all, _place: place, _turn: turn });
+    }
+    // We must wait for a running place: reserve 1 slot in the shared aggregate wait cap (`MT-187`)
+    // without double-counting (the operator's `preview_turns` wait already ended when `turn` was acquired).
+    let _wait = state.preview_turns.reserve_wait()?;
+    let mut stopping = state.preview_turns.subscribe_stop();
+    let deadline = since + state.bounds.turn_wait;
     let places = async {
-        let of_all = match is_of_all {
-            true => Some(Arc::clone(&state.update_preview_of_all).acquire_owned().await?),
-            false => None,
-        };
-        Ok::<_, tokio::sync::AcquireError>((of_all, Arc::clone(&state.update_previews).acquire_owned().await?))
+        if need_of_all {
+            of_all = Some(Arc::clone(&state.update_preview_of_all).acquire_owned().await?);
+        }
+        let place = Arc::clone(&state.update_previews).acquire_owned().await?;
+        Ok::<_, tokio::sync::AcquireError>((of_all, place))
     };
-    // Both waits together are no longer than one for a turn.
-    let places = tokio::time::timeout_at(since + state.bounds.turn_wait, places).await;
-    let (of_all, place) = places.map_err(|_| Refusal::Unavailable)?.map_err(|_| Refusal::Unavailable)?;
+    tokio::pin!(places);
+    let got = tokio::select! {
+        biased;
+        _ = stopping.wait_for(|stopping| *stopping) => None,
+        () = tokio::time::sleep_until(deadline) => {
+            state.preview_turns.note_wait_timeout();
+            None
+        }
+        res = &mut places => Some(res),
+    };
+    let (of_all, place) = match got {
+        Some(Ok((of_all, place))) => {
+            if *stopping.borrow() {
+                return Err(Refusal::Unavailable);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                state.preview_turns.note_wait_timeout();
+                return Err(Refusal::Unavailable);
+            }
+            (of_all, place)
+        }
+        Some(Err(_)) | None => return Err(Refusal::Unavailable),
+    };
+    // `_wait` drops here as the caller transitions from waiting to running.
     Ok(PreviewPlace { _of_all: of_all, _place: place, _turn: turn })
 }
 
@@ -842,7 +875,7 @@ async fn finish(
         detail,
     });
     let channels = state.channels.clone();
-    change.commit_then(state, move || wake_devices(&channels, &changed_ids)).await?;
+    change.commit_then_or_uncertain(state, move || wake_devices(&channels, &changed_ids)).await?;
     Ok(Done { revision, compiled, kept, changed })
 }
 
@@ -1311,7 +1344,7 @@ async fn try_decide_global(state: &Shared, granted: Granted, request_body: Body)
         detail,
     });
     let recompiler = state.recompiler.clone();
-    change.commit_then(state, move || recompiler.request_sweep()).await?;
+    change.commit_then_or_uncertain(state, move || recompiler.request_sweep()).await?;
     let answer = GlobalUpdateDecisionResponse { decision: decision_info(None, &after), changed: true, global_version };
     Ok(respond::body(StatusCode::OK, &answer))
 }
@@ -1358,7 +1391,7 @@ async fn try_withdraw_global(
         detail,
     });
     let recompiler = state.recompiler.clone();
-    change.commit_then(state, move || recompiler.request_sweep()).await?;
+    change.commit_then_or_uncertain(state, move || recompiler.request_sweep()).await?;
     Ok(respond::body(StatusCode::OK, &GlobalUpdateDecisionWithdrawalResponse { global_version }))
 }
 
