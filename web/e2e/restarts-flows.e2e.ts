@@ -110,6 +110,7 @@ async function mount(
 	await page.addInitScript(() => localStorage.setItem('ownrmm.session', '1'));
 	await seedSignedMode(page);
 	await answer('**/api/v1/session', session);
+	await answer('**/api/v1/account/factors', { password: true, totp: true, passkeys: [] });
 	await answer('**/api/v1/tenants', list([tenant]));
 	await answer(`**/api/v1/tenants/${TENANT}`, tenant);
 	await answer(
