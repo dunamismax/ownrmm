@@ -15,6 +15,12 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Tracks A, O · `P3.2d5` Commit 3: single `windows-updates` feature switch (off by default) and `lab-install.json` removal.**
+
+- Renamed Cargo feature `lab-install` to `windows-updates` (still off by default) across `ownrmm-agent-core`, `ownrmm-agent`, `.github/workflows/ci.yml`, `scripts/check-windows-agent.sh`, `scripts/ci-agent-build.sh`, and `scripts/agent-cannot-install.sh`, and consolidated `ACTS_ON_POLICY`, `INSTALLS_BY_NAME`, `RESTARTS_BY_REQUEST`, and `may_take` behind one central `ownrmm_agent_core::patch::WINDOWS_UPDATES` constant.
+- Removed `lab-install.json` completely (`from_lab_file`, `lab_patch_permission`, `lab_slot`, `sim.rs`, `agent-cannot-install.sh` entry, docs), migrated the 8 loop tests to real enforcing `windows_update` policies, tightened `scripts/check-workspace.sh` `os_cfg` boundaries so `feature = "windows-updates"` never false-positives outside `os/` (with regression case in `test-check-workspace.sh`, 40/40), and cleared the stale `P3.2b2` (`Q-260`) bullet in `BUILD.md`.
+- Passed the full §4 Rust + Windows agent + Scripts/CI gates (`cargo fmt --check`, workspace clippy, `./scripts/check-workspace.sh`, `./scripts/test-check-workspace.sh`, `./scripts/check-windows-agent.sh` across all 4 feature sets, `shellcheck`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-ci-filter.sh`, `./scripts/test-check-workflows.sh`, `./scripts/agent-cannot-install.sh` + `--self-test`, and agent/core/policy/proto tests with default and `--features windows-updates`).
+
 **2026-12-28 · Track W · `P4.6` Commit 2 console UI: tenant opt-out warning/step-up, first-operator walkthrough, durable job signer provenance (`MT-277` item 6, `MT-278`, `MT-279` item 3).**
 
 - Updated tenant creation in `web/src/routes/+page.svelte`, `api.ts`, and `store.svelte.ts`: defaults to signed-script mode without step-up, adds an unchecked-by-default `"Create without signed-script mode"` checkbox that reveals a plain `role="alert"` warning and submits `signed_script_mode: false` through `StepUpDialog` with automatic replay, and renders `"Signed scripts"` / `"Unsigned scripts allowed"` badges on both the selected tenant panel and the All tenants table.

@@ -37,8 +37,8 @@ set -euo pipefail
 # tools the runner had, and on Windows the DLLs the executable imports.
 
 # Expected door position for the plain Windows build (`WU-4`, `P3.2d5`):
-# `closed` while `windows-updates` is off by default; flip to `open` when it becomes a default feature.
-EXPECTED_DOOR=closed
+# `open` now that `windows-updates` is a default feature of `ownrmm-agent` (revert to `closed` if reverted).
+EXPECTED_DOOR=open
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"

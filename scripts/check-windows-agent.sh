@@ -95,12 +95,13 @@ SQLX_OFFLINE=true cargo clippy \
   --target "$TARGET" \
   -- -D warnings
 
-echo "Checking Windows target (${TARGET}) for ownrmm-agent --features dev-ca,windows-updates (all targets)..."
+echo "Checking Windows target (${TARGET}) for ownrmm-agent --no-default-features --features dev-ca (all targets)..."
 SQLX_OFFLINE=true cargo clippy \
   --config "$cfg_override" \
   --config "$inc_override" \
   -p ownrmm-agent \
-  --features dev-ca,windows-updates \
+  --no-default-features \
+  --features dev-ca \
   --all-targets \
   --locked \
   --target "$TARGET" \

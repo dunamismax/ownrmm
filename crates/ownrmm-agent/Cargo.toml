@@ -9,12 +9,14 @@ repository.workspace = true
 publish.workspace = true
 
 [features]
+default = ["windows-updates"]
 # Allows local developer and lab runs to supply a development certificate authority and port
 # explicitly (`PR-1`, `PR-3`). No release build enables it.
 dev-ca = ["ownrmm-agent-core/dev-ca"]
 # Enables Windows Update policy enforcement, downloads, installs, update holds, and operator-requested restarts
-# (`WU-4`, `WU-147`, `WU-170`, `WU-179`, `P3.2d5`). Off by default until `P3.2d5` flips the default;
-# `scripts/ci-agent-build.sh` fails if a default build holds any of those calls.
+# (`WU-4`, `WU-147`, `WU-170`, `WU-179`, `P3.2d5`). On by default (`default = ["windows-updates"]`);
+# `scripts/ci-agent-build.sh` verifies that a default build has all eight markers (`--expect-open`) and that
+# `--no-default-features` strips all eight (`--expect-closed`).
 windows-updates = ["ownrmm-agent-core/windows-updates"]
 # Trusts the development release key, whose seed is public, and so takes updates that anybody can sign (`PR-98`, `P4.5b`). No
 # release build enables it: scripts/agent-trusts-no-dev-key.sh fails if the finished program does.
