@@ -1635,3 +1635,208 @@ test('test-send surfaces 503 unavailable capacity feedback cleanly (AL-34)', asy
 	expect(pageErrors).toEqual([]);
 	expect(requests.filter((u) => new URL(u).origin !== new URL(baseURL ?? '').origin)).toEqual([]);
 });
+
+test('filters by defender_server_undeclared and renders detail fields and policies link under strict CSP (AL-14.6, Q-267)', async ({
+	page,
+	baseURL
+}) => {
+	const seen = watch(page);
+	const alertId = 'aaaa0000-0000-4000-8000-000000000067';
+	const serverDeviceId = 'dddddddd-dddd-4ddd-8ddd-000000000067';
+
+	const undeclaredSummary: AlertSummary = {
+		id: alertId,
+		tenant_id: TENANT_A,
+		tenant_name: 'Harbour Clinic',
+		site_id: SITE_A1,
+		site_name: 'Main Clinic',
+		device_id: serverDeviceId,
+		device_hostname: 'SRV-FILE-<img src=x onerror=window.__xss=67>',
+		kind: 'defender_server_undeclared',
+		severity: 'warning',
+		state: 'open',
+		effective_status: 'open',
+		flapping: false,
+		flapping_since_ms: null,
+		observation_stale: false,
+		observation_stale_ms: null,
+		title: 'Primary antivirus is undeclared; Defender is not enforced',
+		occurrences: 2,
+		reopen_count: 0,
+		opened_ms: NOW_MS - 120_000,
+		last_seen_ms: NOW_MS - 30_000,
+		acknowledged_by: null,
+		acknowledged_ms: null,
+		resolved_ms: null,
+		resolved_reason: null,
+		last_event_id: 'eeee0000-0000-4000-8000-000000000671',
+		last_event_seq: 1,
+		version: 1,
+		offline_member_count: 0
+	};
+
+	const undeclaredDetail: AlertDetailResponse = {
+		alert: undeclaredSummary,
+		detail: {
+			reason: 'server_antivirus_undeclared',
+			undeclared_settings: 14,
+			server_primary_antivirus: 'undeclared',
+			windows_role: 'server',
+			action_required:
+				'Declare server_primary_antivirus as defender or third_party in a Defender policy targeting this device, tag, or site.'
+		},
+		acknowledged_note: null,
+		events: [
+			{
+				id: 'eeee0000-0000-4000-8000-000000000671',
+				alert_id: alertId,
+				seq: 1,
+				event_kind: 'opened',
+				state_after: 'open',
+				severity: 'warning',
+				flapping: false,
+				suppressed: false,
+				actor_kind: 'device',
+				actor_id: serverDeviceId,
+				detail: {
+					reason: 'server_antivirus_undeclared',
+					undeclared_settings: 14,
+					server_primary_antivirus: 'undeclared',
+					windows_role: 'server'
+				},
+				occurred_ms: NOW_MS - 120_000,
+				notify_eligible: true
+			}
+		],
+		events_truncated: false,
+		offline_members: [],
+		offline_members_truncated: false
+	};
+
+	await page.addInitScript(() => {
+		localStorage.setItem('ownrmm.session', '1');
+	});
+
+	await page.route('**/api/v1/**', (route) =>
+		route.fulfill({
+			status: 404,
+			contentType: 'application/json',
+			body: JSON.stringify({ error: 'not_found', message: 'Unmocked route' })
+		})
+	);
+
+	await page.route('**/api/v1/session', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(makeSession('super_admin'))
+		})
+	);
+
+	await page.route('**/api/v1/tenants', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [{ id: TENANT_A, name: 'Harbour Clinic', archived: false, sites: 1, devices: 1 }],
+				next_cursor: null
+			} satisfies ApiPage<TenantSummary>)
+		})
+	);
+
+	await page.route('**/api/v1/tenants/*/sites', (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				items: [{ id: SITE_A1, name: 'Main Clinic', created_ms: NOW_MS - 86_400_000 }],
+				next_cursor: null
+			} satisfies ApiPage<SiteInfo>)
+		})
+	);
+
+	const seenKindQueries: string[] = [];
+	await page.route('**/api/v1/fleet/alerts**', (route) => {
+		const url = new URL(route.request().url());
+		const kind = url.searchParams.get('kind') ?? '';
+		seenKindQueries.push(kind);
+		const matched = !kind || kind === 'defender_server_undeclared' ? [undeclaredSummary] : [];
+		return route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				alerts: matched,
+				next_cursor: null,
+				totals: { open: matched.length, acknowledged: 0, suppressed: 0, resolved: 0 }
+			} satisfies AlertListResponse)
+		});
+	});
+
+	await page.route(`**/api/v1/tenants/${TENANT_A}/alerts/${alertId}`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify(undeclaredDetail)
+		})
+	);
+
+	await page.route(`**/api/v1/tenants/${TENANT_A}/alerts/${alertId}/deliveries**`, (route) =>
+		route.fulfill({
+			status: 200,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				deliveries: [],
+				truncated: false
+			} satisfies AlertDeliveryListResponse)
+		})
+	);
+
+	await page.goto('/alerts', { waitUntil: 'networkidle' });
+	await expect(page.locator('[data-alerts-table="true"]')).toBeVisible();
+
+	// Filter explicitly by `defender_server_undeclared` via the Kind dropdown.
+	await page.locator('#alerts-kind-filter').selectOption('defender_server_undeclared');
+	await expect.poll(() => seenKindQueries.includes('defender_server_undeclared')).toBe(true);
+
+	const row = page.locator(`[data-alert-row="${alertId}"]`);
+	await expect(row).toBeVisible();
+	await expect(row).toContainText('Defender server antivirus undeclared');
+	await expect(row).toContainText('Primary antivirus is undeclared; Defender is not enforced');
+	await expect(row).toContainText('SRV-FILE-<img src=x onerror=window.__xss=67>');
+
+	// Inspect detail drawer: verify formatted plain-text fields and `/policies` link.
+	await row.getByRole('button', { name: 'Inspect' }).click();
+	const drawer = page.locator('[data-alert-detail-panel="true"]');
+	await expect(drawer).toBeVisible();
+	await expect(drawer).toContainText('Defender server antivirus undeclared');
+	await expect(drawer.locator('[data-alert-structured-detail="true"]')).toContainText(
+		'Primary antivirus is undeclared'
+	);
+	await expect(drawer.locator('[data-alert-structured-detail="true"]')).toContainText(
+		'Undeclared settings'
+	);
+	await expect(drawer.locator('[data-alert-structured-detail="true"]')).toContainText('14');
+	await expect(drawer.locator('[data-alert-structured-detail="true"]')).toContainText(
+		'Server primary antivirus'
+	);
+	await expect(drawer.locator('[data-alert-structured-detail="true"]')).toContainText(
+		'Windows Server'
+	);
+
+	const hint = drawer.locator('[data-defender-server-undeclared-hint="true"]');
+	await expect(hint).toBeVisible();
+	const policiesLink = hint.getByRole('link', { name: 'Open policies' });
+	await expect(policiesLink).toHaveAttribute('href', '/policies');
+
+	// Verify strict CSP and zero XSS execution.
+	const xssFlag = await page.evaluate(() => (window as unknown as { __xss?: number }).__xss);
+	expect(xssFlag).toBeUndefined();
+	const inline = await page.evaluate(() => ({
+		scripts: document.querySelectorAll('script:not([src])').length,
+		styles: document.querySelectorAll('style').length,
+		styleAttributes: document.querySelectorAll('[style]').length
+	}));
+	expect(inline).toEqual({ scripts: 0, styles: 0, styleAttributes: 0 });
+	expect(seen.errors).toEqual([]);
+	expect(seen.foreign(baseURL)).toEqual([]);
+});

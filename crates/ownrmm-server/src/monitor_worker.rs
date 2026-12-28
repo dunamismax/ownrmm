@@ -4,10 +4,11 @@
 //!
 //! - [`evaluate_monitor_in_tx`] and [`evaluate_and_commit_monitor`] bridge `ownrmm_policy::monitor`
 //!   and `ownrmm_db` inside strict `MT-131` lock order (`Tenant (8, S) -> [Device (11, E)] -> MonitorState (13, E) -> Alert (13, E)`).
-//! - [`evaluate_defender_policy_report`] wires all five `AL-14` Defender findings monitors
+//! - [`evaluate_defender_policy_report`] wires all six `AL-14` Defender findings monitors
 //!   (`defender_signature_age`, `defender_unauthorized_exclusion`, `defender_managed_elsewhere` `DF-41`,
-//!   `defender_off` `DF-49`, and `defender_tamper_protection` `DF-43`) into `policy.report` ingestion using
-//!   short per-monitor `MT-131.3` transactions and idempotent `policy_report:<report_id>` replay keys (`AL-4`).
+//!   `defender_off` `DF-49`, `defender_tamper_protection` `DF-43`, and `defender_server_undeclared` `DF-60`)
+//!   into `policy.report` ingestion using short per-monitor `MT-131.3` transactions and idempotent
+//!   `policy_report:<report_id>` replay keys (`AL-4`).
 //! - [`evaluate_services_inventory`] wires the `AL-11` `service_state` monitor into `inventory.chunk`
 //!   (`services` section) ingestion using short per-service `MT-131.3` transactions and idempotent
 //!   `inventory:services:<generation>:<section_sha256>` replay keys (`AL-4.3`, `IN-10`, `Q-109`).
@@ -53,10 +54,10 @@ use ownrmm_policy::monitor::{
     MAX_MONITOR_WINDOW_MS, MonitorConfigError, MonitorEval, MonitorObservation, MonitorPolicyConfig, MonitorSnapshot,
     PENDING_REBOOT_THRESHOLD_MS_DEFAULT, PlannedAlertEvent, ServiceWatchRule, SiteOfflineConfig,
     SiteOfflineDeviceInput, UNEXPECTED_ADMIN_DETAIL_MAX, evaluate_defender_managed_elsewhere, evaluate_defender_off,
-    evaluate_defender_signature_age, evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions,
-    evaluate_disk_space, evaluate_event_log_matches, evaluate_monitor, evaluate_pending_reboot,
-    evaluate_secure_boot_2023, evaluate_service_state, evaluate_site_offline, evaluate_unexpected_local_admins,
-    expire_stale_monitor, parse_windows_domain_rid,
+    evaluate_defender_server_undeclared, evaluate_defender_signature_age, evaluate_defender_tamper_protection,
+    evaluate_defender_unauthorized_exclusions, evaluate_disk_space, evaluate_event_log_matches, evaluate_monitor,
+    evaluate_pending_reboot, evaluate_secure_boot_2023, evaluate_service_state, evaluate_site_offline,
+    evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
 };
 use ownrmm_policy::{DefenderBuiltins, DeviceProfile, WindowsRole};
 use ownrmm_proto::alert::{AlertActorKind, AlertResolvedReason, MonitorKind, MonitorPhase};
@@ -1271,9 +1272,10 @@ async fn evaluate_and_commit_defender_signature_age(
     })
 }
 
-/// Evaluates all five `AL-14` Defender findings monitors (`defender_signature_age`,
-/// `defender_unauthorized_exclusion`, `defender_managed_elsewhere` `DF-41`, `defender_off` `DF-49`, and
-/// `defender_tamper_protection` `DF-43`) for a committed or replayed Defender `policy.report`.
+/// Evaluates all six `AL-14` Defender findings monitors (`defender_signature_age`,
+/// `defender_unauthorized_exclusion`, `defender_managed_elsewhere` `DF-41`, `defender_off` `DF-49`,
+/// `defender_tamper_protection` `DF-43`, and `defender_server_undeclared` `DF-60`) for a committed or
+/// replayed Defender `policy.report`.
 ///
 /// Each monitor runs in its own short `MT-131.3` transaction (`Tenant (8, S) -> Device (11, E) ->
 /// MonitorState (13, E) -> Alert (13, E)`) using the idempotent replay key `policy_report:<report_id>`
@@ -1434,8 +1436,33 @@ pub async fn evaluate_defender_policy_report(
             config: MonitorPolicyConfig::for_kind_with_defender_drift(MonitorKind::DefenderTamperProtection, drift),
             observation: MonitorObservation {
                 observed_at_ms: obs_ms,
-                observation_key: Some(obs_key),
+                observation_key: Some(obs_key.clone()),
                 verdict: tp_verdict,
+            },
+            actor: MonitorEventActor::Device(device_id.clone()),
+            last_detail_override: None,
+        };
+        let res = evaluate_and_commit_monitor(state, tenant_id, &req, now_ms).await?;
+        if !summary.record(res) {
+            return Ok(summary);
+        }
+    }
+
+    // 6. AL-14.6 / DF-60 / DF-48 / Q-267: Primary antivirus undeclared; Defender is not enforced.
+    let (undeclared_key, undeclared_verdict) = evaluate_defender_server_undeclared(device_id, report, &ctx.profile);
+    if matches!(undeclared_verdict, MonitorEval::NoOpinion) {
+        summary.ignored = summary.ignored.saturating_add(1);
+    } else {
+        let req = MonitorEvalRequest {
+            device_id: Some(device_id.clone()),
+            site_id: None,
+            kind: MonitorKind::DefenderServerUndeclared.as_str().to_owned(),
+            dedup_key: undeclared_key,
+            config: MonitorPolicyConfig::for_kind_with_defender_drift(MonitorKind::DefenderServerUndeclared, drift),
+            observation: MonitorObservation {
+                observed_at_ms: obs_ms,
+                observation_key: Some(obs_key),
+                verdict: undeclared_verdict,
             },
             actor: MonitorEventActor::Device(device_id.clone()),
             last_detail_override: None,
@@ -3231,6 +3258,7 @@ fn is_defender_monitor_kind(kind: MonitorKind) -> bool {
             | MonitorKind::DefenderManagedElsewhere
             | MonitorKind::DefenderOff
             | MonitorKind::DefenderTamperProtection
+            | MonitorKind::DefenderServerUndeclared
     )
 }
 

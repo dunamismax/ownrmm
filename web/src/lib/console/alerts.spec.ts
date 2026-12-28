@@ -439,4 +439,53 @@ describe('alert formatting, filtering, and validation helpers (AL-1 to AL-20)', 
 			expect(entry.value).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
 		}
 	});
+
+	it('includes defender_server_undeclared in ALERT_KINDS and formats AL-14.6 detail fields cleanly as plain text (Q-267)', () => {
+		expect(ALERT_KINDS.some((k) => k.kind === 'defender_server_undeclared')).toBe(true);
+		expect(alertKindLabel('defender_server_undeclared')).toBe(
+			'Defender server antivirus undeclared'
+		);
+
+		const serverEntries = formatDetailEntries({
+			reason: 'server_antivirus_undeclared',
+			undeclared_settings: 14,
+			server_primary_antivirus: 'undeclared',
+			windows_role: 'server',
+			action_required:
+				'Declare server_primary_antivirus as defender or third_party in a Defender policy targeting this device, tag, or site.'
+		});
+		const byKey = new Map(serverEntries.map((entry) => [entry.key, entry]));
+		expect(byKey.get('reason')?.label).toBe('Reason');
+		expect(byKey.get('reason')?.value).toBe('Primary antivirus is undeclared');
+		expect(byKey.get('undeclared_settings')?.label).toBe('Undeclared settings');
+		expect(byKey.get('undeclared_settings')?.value).toBe('14');
+		expect(byKey.get('server_primary_antivirus')?.label).toBe('Server primary antivirus');
+		expect(byKey.get('server_primary_antivirus')?.value).toBe('Undeclared');
+		expect(byKey.get('windows_role')?.label).toBe('Windows role');
+		expect(byKey.get('windows_role')?.value).toBe('Windows Server');
+		expect(byKey.get('action_required')?.label).toBe('Action required');
+		expect(byKey.get('action_required')?.value).toContain('server_primary_antivirus');
+
+		const clientEntries = formatDetailEntries({
+			reason: 'server_antivirus_undeclared',
+			undeclared_settings: 1,
+			server_primary_antivirus: 'unknown',
+			security_center_available: false,
+			windows_role: 'client',
+			action_required:
+				'Restore the Windows Security Center service on this client, or declare server_primary_antivirus as defender or third_party in a Defender policy targeting this device, tag, or site.'
+		});
+		const clientByKey = new Map(clientEntries.map((entry) => [entry.key, entry]));
+		expect(clientByKey.get('server_primary_antivirus')?.value).toBe('Unknown');
+		expect(clientByKey.get('security_center_available')?.label).toBe(
+			'Windows Security Center available'
+		);
+		expect(clientByKey.get('security_center_available')?.value).toBe('No');
+		expect(clientByKey.get('windows_role')?.value).toBe('Windows client');
+
+		for (const entry of [...serverEntries, ...clientEntries]) {
+			expect(entry.label).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
+			expect(entry.value).not.toMatch(/\b(?:PR|MT|AL|TM|OA|DF|IN)-\d+/);
+		}
+	});
 });

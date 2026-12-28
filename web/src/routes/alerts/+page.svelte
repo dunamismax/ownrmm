@@ -1497,6 +1497,17 @@
 						<!-- Structured details (strictly plain text, AL-2) -->
 						<div class="sub-panel" aria-labelledby="alert-structured-detail-heading">
 							<h3 id="alert-structured-detail-heading">Structured details</h3>
+							{#if detail.alert.kind === 'defender_server_undeclared'}
+								<div
+									class="notice notice-info"
+									role="status"
+									data-defender-server-undeclared-hint="true"
+								>
+									Declare <code>server_primary_antivirus</code> as <code>defender</code> or
+									<code>third_party</code> in a Defender policy for this device, tag, or site.
+									<a href={resolve('/policies')}>Open policies</a>
+								</div>
+							{/if}
 							{#if structuredDetailEntries.length > 0}
 								<dl class="kv-grid" data-alert-structured-detail="true">
 									{#each structuredDetailEntries as entry (entry.key)}

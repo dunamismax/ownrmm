@@ -11,10 +11,11 @@ use ownrmm_policy::{
     EventLogRuleConfig, HEARTBEAT_STALE_AFTER_MS, LocalAdminAllowlist, MonitorEval, MonitorObservation,
     MonitorPolicyConfig, MonitorSnapshot, PENDING_REBOOT_THRESHOLD_MS_DEFAULT, SITE_OFFLINE_COALESCE_MS_DEFAULT,
     ServiceWatchRule, SiteOfflineConfig, SiteOfflineDeviceInput, WindowsRole, evaluate_defender_managed_elsewhere,
-    evaluate_defender_off, evaluate_defender_signature_age, evaluate_defender_tamper_protection,
-    evaluate_defender_unauthorized_exclusions, evaluate_disk_space, evaluate_event_log_matches, evaluate_monitor,
-    evaluate_pending_reboot, evaluate_secure_boot_2023, evaluate_service_state, evaluate_site_offline,
-    evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
+    evaluate_defender_off, evaluate_defender_server_undeclared, evaluate_defender_signature_age,
+    evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions, evaluate_disk_space,
+    evaluate_event_log_matches, evaluate_monitor, evaluate_pending_reboot, evaluate_secure_boot_2023,
+    evaluate_service_state, evaluate_site_offline, evaluate_unexpected_local_admins, expire_stale_monitor,
+    parse_windows_domain_rid,
 };
 use ownrmm_proto::alert::{
     AlertEventKind, AlertResolvedReason, AlertSeverity, AlertState, MonitorKind, MonitorPhase, alert_event_id,
@@ -1202,4 +1203,317 @@ fn al_17_site_offline_groups_ten_devices_restores_nine_keeps_one_visible_and_nev
         AlertMutation::Resolve { clear_notify: true, delivery_watermark_seq: 2, .. }
     ));
     assert!(!r_coalesced.eval.events[0].notify_eligible);
+}
+
+#[test]
+fn al_14_6_df_60_defender_server_undeclared_evaluator_and_drift_staleness() {
+    let dev = device_id(0x60);
+
+    let server_profile = DeviceProfile {
+        os_family: OsFamily::Windows,
+        windows_role: Some(WindowsRole::Server),
+        windows_build: Some(20_348),
+        defender_modern_available: true,
+        defender_modern_detail: None,
+        security_center2_available: false,
+        available_wmi_parameters: None,
+        local_asr_rule_exclusions_supported: false,
+    };
+    let client_profile = DeviceProfile {
+        os_family: OsFamily::Windows,
+        windows_role: Some(WindowsRole::Client),
+        windows_build: Some(26_100),
+        defender_modern_available: true,
+        defender_modern_detail: None,
+        security_center2_available: true,
+        available_wmi_parameters: None,
+        local_asr_rule_exclusions_supported: false,
+    };
+
+    let setting_with_desired =
+        |state: ComplianceState, reason: Option<&str>, desired: Option<Value>| PolicySettingReport {
+            state,
+            reason: reason.map(str::to_owned),
+            owner: None,
+            desired,
+            actual: None,
+            unmet_dependencies: Vec::new(),
+        };
+
+    // 1. Pinned defaults & DF-65 drift-interval staleness (`15m -> 33m`, `30m -> 66m`, `60m -> 132m`).
+    let cfg_default = MonitorPolicyConfig::for_kind(MonitorKind::DefenderServerUndeclared);
+    assert_eq!(cfg_default.debounce_samples, 1);
+    assert_eq!(cfg_default.debounce_ms, 0);
+    assert_eq!(cfg_default.recovery_samples, 1);
+    assert_eq!(cfg_default.recovery_ms, 0);
+    assert_eq!(cfg_default.reopen_window_ms, 3_600_000);
+    assert_eq!(cfg_default.flap_window_ms, 7_200_000);
+    assert_eq!(cfg_default.flap_enter_transitions, 4);
+    assert_eq!(cfg_default.flap_clear_ms, 3_600_000);
+    assert_eq!(cfg_default.stale_after_ms, 3_960_000);
+    assert_eq!(
+        MonitorPolicyConfig::for_kind_with_defender_drift(MonitorKind::DefenderServerUndeclared, 15).stale_after_ms,
+        1_980_000
+    );
+    assert_eq!(
+        MonitorPolicyConfig::for_kind_with_defender_drift(MonitorKind::DefenderServerUndeclared, 60).stale_after_ms,
+        7_920_000
+    );
+
+    // 2. Windows Server undeclared + enforce -> Warning with expected flat plain-text detail.
+    let mut server_undeclared = BTreeMap::new();
+    server_undeclared.insert(
+        "realtime_protection".to_owned(),
+        setting_row(ComplianceState::NotEnforced, None, Some("server_antivirus_undeclared")),
+    );
+    server_undeclared.insert(
+        "behavior_monitoring".to_owned(),
+        setting_row(ComplianceState::NotEnforced, None, Some("server_antivirus_undeclared")),
+    );
+    server_undeclared.insert(
+        "server_primary_antivirus".to_owned(),
+        setting_with_desired(ComplianceState::Compliant, None, Some(Value::Str("undeclared".to_owned()))),
+    );
+    let mut obs_server = sample_defender_obs();
+    obs_server.security_center_available = None;
+    let (dedup_key, verdict) = evaluate_defender_server_undeclared(
+        &dev,
+        &sample_policy_report(server_undeclared.clone(), obs_server.clone()),
+        &server_profile,
+    );
+    assert_eq!(dedup_key, format!("defender_server_undeclared:{dev}"));
+    match verdict {
+        MonitorEval::Failing { severity, title, detail, owners_digest } => {
+            assert_eq!(severity, AlertSeverity::Warning);
+            assert_eq!(title, "Primary antivirus is undeclared; Defender is not enforced");
+            assert_eq!(owners_digest, None);
+            assert_eq!(detail.get("reason"), Some(&Value::Str("server_antivirus_undeclared".to_owned())));
+            assert_eq!(detail.get("undeclared_settings"), Some(&Value::Int(2)));
+            assert_eq!(detail.get("server_primary_antivirus"), Some(&Value::Str("undeclared".to_owned())));
+            assert_eq!(detail.get("security_center_available"), None);
+            assert_eq!(detail.get("windows_role"), Some(&Value::Str("server".to_owned())));
+            assert_eq!(
+                detail.get("action_required"),
+                Some(&Value::Str(
+                    "Declare server_primary_antivirus as defender or third_party in a Defender policy targeting this device, tag, or site.".to_owned()
+                ))
+            );
+        }
+        other => panic!("expected Failing for server undeclared, got {other:?}"),
+    }
+
+    // 3. Unknown or non-string `server_primary_antivirus.desired` sanitizes to `"unknown"` (`AL-2`, `DF-58`).
+    for bad_desired in [Value::Str("<script>alert(1)</script>".to_owned()), Value::Bool(true), Value::Int(42)] {
+        let mut s = server_undeclared.clone();
+        s.insert(
+            "server_primary_antivirus".to_owned(),
+            setting_with_desired(ComplianceState::Compliant, None, Some(bad_desired)),
+        );
+        match evaluate_defender_server_undeclared(&dev, &sample_policy_report(s, obs_server.clone()), &server_profile).1
+        {
+            MonitorEval::Failing { detail, .. } => {
+                assert_eq!(detail.get("server_primary_antivirus"), Some(&Value::Str("unknown".to_owned())));
+            }
+            other => panic!("expected Failing with sanitized unknown, got {other:?}"),
+        }
+    }
+
+    // 4. Declaring `defender` or `third_party` recovers cleanly to Healthy.
+    let mut s_defender = BTreeMap::new();
+    s_defender.insert("realtime_protection".to_owned(), setting_row(ComplianceState::Compliant, None, None));
+    s_defender.insert(
+        "server_primary_antivirus".to_owned(),
+        setting_with_desired(ComplianceState::Compliant, None, Some(Value::Str("defender".to_owned()))),
+    );
+    assert_eq!(
+        evaluate_defender_server_undeclared(
+            &dev,
+            &sample_policy_report(s_defender, obs_server.clone()),
+            &server_profile
+        )
+        .1,
+        MonitorEval::Healthy
+    );
+
+    let mut s_third_party = BTreeMap::new();
+    s_third_party.insert(
+        "realtime_protection".to_owned(),
+        setting_row(ComplianceState::ManagedElsewhere, Some(PolicyOwner::OtherAntivirus), None),
+    );
+    s_third_party.insert(
+        "server_primary_antivirus".to_owned(),
+        setting_with_desired(ComplianceState::Compliant, None, Some(Value::Str("third_party".to_owned()))),
+    );
+    assert_eq!(
+        evaluate_defender_server_undeclared(
+            &dev,
+            &sample_policy_report(s_third_party, obs_server.clone()),
+            &server_profile
+        )
+        .1,
+        MonitorEval::Healthy
+    );
+
+    // 5. `observe` mode (`DF-64`) reports `NotEnforced(observation_only)` -> Healthy (suppresses & recovers).
+    let mut s_observe = BTreeMap::new();
+    s_observe.insert(
+        "realtime_protection".to_owned(),
+        setting_row(ComplianceState::NotEnforced, None, Some("observation_only")),
+    );
+    s_observe.insert(
+        "server_primary_antivirus".to_owned(),
+        setting_with_desired(ComplianceState::Compliant, None, Some(Value::Str("undeclared".to_owned()))),
+    );
+    assert_eq!(
+        evaluate_defender_server_undeclared(
+            &dev,
+            &sample_policy_report(s_observe, obs_server.clone()),
+            &server_profile
+        )
+        .1,
+        MonitorEval::Healthy
+    );
+
+    // 6. `DefenderOff` while undeclared -> NoOpinion; `DefenderOff` with `defender`/`third_party` declared -> Healthy.
+    let mut s_off_undeclared = BTreeMap::new();
+    s_off_undeclared.insert("realtime_protection".to_owned(), setting_row(ComplianceState::DefenderOff, None, None));
+    s_off_undeclared.insert(
+        "server_primary_antivirus".to_owned(),
+        setting_with_desired(ComplianceState::Compliant, None, Some(Value::Str("undeclared".to_owned()))),
+    );
+    assert_eq!(
+        evaluate_defender_server_undeclared(
+            &dev,
+            &sample_policy_report(s_off_undeclared, obs_server.clone()),
+            &server_profile
+        )
+        .1,
+        MonitorEval::NoOpinion
+    );
+
+    for declared in ["defender", "third_party"] {
+        let mut s_off_declared = BTreeMap::new();
+        s_off_declared.insert("realtime_protection".to_owned(), setting_row(ComplianceState::DefenderOff, None, None));
+        s_off_declared.insert(
+            "server_primary_antivirus".to_owned(),
+            setting_with_desired(ComplianceState::Compliant, None, Some(Value::Str(declared.to_owned()))),
+        );
+        assert_eq!(
+            evaluate_defender_server_undeclared(
+                &dev,
+                &sample_policy_report(s_off_declared, obs_server.clone()),
+                &server_profile
+            )
+            .1,
+            MonitorEval::Healthy
+        );
+    }
+
+    // 7. `DF-48` Windows client with WSC unavailable -> Failing with client-WSC static `action_required`.
+    let mut obs_client_no_wsc = sample_defender_obs();
+    obs_client_no_wsc.security_center_available = Some(false);
+    let mut s_client_no_wsc = BTreeMap::new();
+    s_client_no_wsc.insert(
+        "realtime_protection".to_owned(),
+        setting_row(ComplianceState::NotEnforced, None, Some("server_antivirus_undeclared")),
+    );
+    match evaluate_defender_server_undeclared(
+        &dev,
+        &sample_policy_report(s_client_no_wsc, obs_client_no_wsc),
+        &client_profile,
+    )
+    .1
+    {
+        MonitorEval::Failing { severity, detail, .. } => {
+            assert_eq!(severity, AlertSeverity::Warning);
+            assert_eq!(detail.get("security_center_available"), Some(&Value::Bool(false)));
+            assert_eq!(detail.get("windows_role"), Some(&Value::Str("client".to_owned())));
+            assert_eq!(detail.get("server_primary_antivirus"), Some(&Value::Str("undeclared".to_owned())));
+            assert_eq!(
+                detail.get("action_required"),
+                Some(&Value::Str(
+                    "Restore the Windows Security Center service on this client, or declare server_primary_antivirus as defender or third_party in a Defender policy targeting this device, tag, or site.".to_owned()
+                ))
+            );
+        }
+        other => panic!("expected Failing for client with WSC unavailable, got {other:?}"),
+    }
+
+    // 8. `DF-48` client whose WSC recovered (`security_center_available = Some(true)` + `server_primary_antivirus`
+    //    `NotApplicable(server_only)`) resolves cleanly even while Defender is `DefenderOff`!
+    let mut obs_client_wsc_ok = sample_defender_obs();
+    obs_client_wsc_ok.security_center_available = Some(true);
+    let mut s_client_wsc_off = BTreeMap::new();
+    s_client_wsc_off.insert("realtime_protection".to_owned(), setting_row(ComplianceState::DefenderOff, None, None));
+    s_client_wsc_off.insert(
+        "server_primary_antivirus".to_owned(),
+        setting_with_desired(
+            ComplianceState::NotApplicable,
+            Some("server_only"),
+            Some(Value::Str("undeclared".to_owned())),
+        ),
+    );
+    assert_eq!(
+        evaluate_defender_server_undeclared(
+            &dev,
+            &sample_policy_report(s_client_wsc_off, obs_client_wsc_ok.clone()),
+            &client_profile
+        )
+        .1,
+        MonitorEval::Healthy
+    );
+
+    // Without WSC available (e.g. `Some(false)`), a client reporting `DefenderOff` while undeclared stays `NoOpinion`.
+    let mut obs_client_wsc_down = obs_client_wsc_ok;
+    obs_client_wsc_down.security_center_available = Some(false);
+    let mut s_client_wsc_down_off = BTreeMap::new();
+    s_client_wsc_down_off
+        .insert("realtime_protection".to_owned(), setting_row(ComplianceState::DefenderOff, None, None));
+    s_client_wsc_down_off.insert(
+        "server_primary_antivirus".to_owned(),
+        setting_with_desired(
+            ComplianceState::NotApplicable,
+            Some("server_only"),
+            Some(Value::Str("undeclared".to_owned())),
+        ),
+    );
+    assert_eq!(
+        evaluate_defender_server_undeclared(
+            &dev,
+            &sample_policy_report(s_client_wsc_down_off, obs_client_wsc_down),
+            &client_profile
+        )
+        .1,
+        MonitorEval::NoOpinion
+    );
+
+    // 9. `status_read_error` (`DF-10`) yields `NoOpinion` so transient errors never falsely clear.
+    let mut s_read_err = BTreeMap::new();
+    s_read_err
+        .insert("realtime_protection".to_owned(), setting_row(ComplianceState::Error, None, Some("status_read_error")));
+    assert_eq!(
+        evaluate_defender_server_undeclared(
+            &dev,
+            &sample_policy_report(s_read_err, obs_server.clone()),
+            &server_profile
+        )
+        .1,
+        MonitorEval::NoOpinion
+    );
+
+    // 10. `DF-55` empty / missing `policy_sha256` / wrong `family` / missing `defender` all yield `NoOpinion`.
+    let empty_report = sample_policy_report(BTreeMap::new(), obs_server.clone());
+    assert_eq!(evaluate_defender_server_undeclared(&dev, &empty_report, &server_profile).1, MonitorEval::NoOpinion);
+
+    let mut no_sha = sample_policy_report(server_undeclared.clone(), obs_server.clone());
+    no_sha.policy_sha256 = None;
+    assert_eq!(evaluate_defender_server_undeclared(&dev, &no_sha, &server_profile).1, MonitorEval::NoOpinion);
+
+    let mut wrong_family = sample_policy_report(server_undeclared.clone(), obs_server.clone());
+    wrong_family.family = "windows_update".to_owned();
+    assert_eq!(evaluate_defender_server_undeclared(&dev, &wrong_family, &server_profile).1, MonitorEval::NoOpinion);
+
+    let mut no_defender = sample_policy_report(server_undeclared, obs_server);
+    no_defender.defender = None;
+    assert_eq!(evaluate_defender_server_undeclared(&dev, &no_defender, &server_profile).1, MonitorEval::NoOpinion);
 }

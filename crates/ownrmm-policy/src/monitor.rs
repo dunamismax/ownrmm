@@ -22,10 +22,10 @@ use ownrmm_proto::inventory::{
     ServiceState, TriState,
 };
 use ownrmm_proto::json::{self, Value};
-use ownrmm_proto::policy::{ExclusionKind, MergedScalar, PolicyValue, Toggle};
+use ownrmm_proto::policy::{DEFENDER_FAMILY, ExclusionKind, MergedScalar, PolicyValue, Toggle};
 use ownrmm_proto::policy_report::{ComplianceState, DefenderReportObservation, DefenderRunningMode, PolicyReport};
 
-use crate::applicability::DeviceProfile;
+use crate::applicability::{DeviceProfile, WindowsRole};
 use crate::compliance::defender_stale_after_ms;
 use crate::diff::{SignatureAge, signature_age_alert_due, tamper_protection_alert_due};
 
@@ -182,7 +182,8 @@ impl MonitorPolicyConfig {
             MonitorKind::DefenderSignatureAge
             | MonitorKind::DefenderUnauthorizedExclusion
             | MonitorKind::DefenderManagedElsewhere
-            | MonitorKind::DefenderTamperProtection => Self {
+            | MonitorKind::DefenderTamperProtection
+            | MonitorKind::DefenderServerUndeclared => Self {
                 debounce_samples: 1,
                 debounce_ms: 0,
                 recovery_samples: 1,
@@ -2043,6 +2044,101 @@ pub fn evaluate_defender_tamper_protection(
     } else {
         (dedup_key, MonitorEval::Healthy)
     }
+}
+
+/// Evaluates `defender_server_undeclared` (`AL-14.6`, `DF-60`, `DF-48`, `DF-64`, `Q-31`, `Q-267`).
+///
+/// Fails closed (`NoOpinion`) on non-Defender/missing-observation/`DF-55` empty reports, `status_read_error`,
+/// and `DefenderOff` while primary antivirus remains undeclared (except a Windows client whose Security Center
+/// has recovered with `server_primary_antivirus = NotApplicable(server_only)`).
+#[must_use]
+pub fn evaluate_defender_server_undeclared(
+    device_id: &Id,
+    report: &PolicyReport,
+    profile: &DeviceProfile,
+) -> (String, MonitorEval) {
+    let dedup_key = format!("defender_server_undeclared:{device_id}");
+    if report.family != DEFENDER_FAMILY || report.policy_sha256.is_none() || report.settings.is_empty() {
+        return (dedup_key, MonitorEval::NoOpinion);
+    }
+    let Some(defender) = &report.defender else {
+        return (dedup_key, MonitorEval::NoOpinion);
+    };
+
+    let spa_entry = report.settings.get("server_primary_antivirus");
+    let spa_desired = spa_entry.and_then(|s| s.desired.as_ref());
+    let undeclared_settings = report
+        .settings
+        .values()
+        .filter(|s| {
+            s.state == ComplianceState::NotEnforced && s.reason.as_deref() == Some("server_antivirus_undeclared")
+        })
+        .count();
+
+    if undeclared_settings >= 1 {
+        let mut detail = BTreeMap::new();
+        detail.insert("reason".to_owned(), Value::Str("server_antivirus_undeclared".to_owned()));
+        detail.insert(
+            "undeclared_settings".to_owned(),
+            Value::Int(i64::try_from(undeclared_settings).unwrap_or(i64::MAX)),
+        );
+        let spa_value = match spa_desired {
+            None => "undeclared",
+            Some(Value::Str(v)) if v == "undeclared" => "undeclared",
+            _ => "unknown",
+        };
+        detail.insert("server_primary_antivirus".to_owned(), Value::Str(spa_value.to_owned()));
+        if let Some(wsc) = defender.security_center_available {
+            detail.insert("security_center_available".to_owned(), Value::Bool(wsc));
+        }
+        if let Some(role) = profile.windows_role {
+            let role_str = match role {
+                WindowsRole::Server => "server",
+                WindowsRole::Client => "client",
+            };
+            detail.insert("windows_role".to_owned(), Value::Str(role_str.to_owned()));
+        }
+        let action_required = if profile.windows_role == Some(WindowsRole::Client)
+            && defender.security_center_available == Some(false)
+        {
+            "Restore the Windows Security Center service on this client, or declare server_primary_antivirus as defender or third_party in a Defender policy targeting this device, tag, or site."
+        } else {
+            "Declare server_primary_antivirus as defender or third_party in a Defender policy targeting this device, tag, or site."
+        };
+        detail.insert("action_required".to_owned(), Value::Str(action_required.to_owned()));
+        return (
+            dedup_key,
+            MonitorEval::Failing {
+                severity: AlertSeverity::Warning,
+                title: "Primary antivirus is undeclared; Defender is not enforced".to_owned(),
+                detail,
+                owners_digest: None,
+            },
+        );
+    }
+
+    if report
+        .settings
+        .values()
+        .any(|s| s.state == ComplianceState::Error && s.reason.as_deref() == Some("status_read_error"))
+    {
+        return (dedup_key, MonitorEval::NoOpinion);
+    }
+
+    if report.settings.values().any(|s| s.state == ComplianceState::DefenderOff) {
+        let spa_declared = matches!(spa_desired, Some(Value::Str(v)) if v == "defender" || v == "third_party");
+        let client_wsc_recovered = profile.windows_role == Some(WindowsRole::Client)
+            && defender.security_center_available == Some(true)
+            && spa_entry.is_some_and(|s| {
+                s.state == ComplianceState::NotApplicable && s.reason.as_deref() == Some("server_only")
+            });
+        if spa_declared || client_wsc_recovered {
+            return (dedup_key, MonitorEval::Healthy);
+        }
+        return (dedup_key, MonitorEval::NoOpinion);
+    }
+
+    (dedup_key, MonitorEval::Healthy)
 }
 
 /// Evaluates `pending_reboot` from the canonical heartbeat flag (`AL-15`), attaching optional OS inventory

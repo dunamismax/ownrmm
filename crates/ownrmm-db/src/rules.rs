@@ -888,6 +888,7 @@ const fn sets_off_rules(kind: AlertKind) -> bool {
         | AlertKind::DefenderManagedElsewhere
         | AlertKind::DefenderOff
         | AlertKind::DefenderTamperProtection
+        | AlertKind::DefenderServerUndeclared
         | AlertKind::PendingReboot
         | AlertKind::SecureBoot2023Missing
         | AlertKind::DuplicateIdentity

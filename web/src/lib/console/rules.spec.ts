@@ -342,6 +342,7 @@ describe('the form of a rule (MT-146, MT-151, MT-155)', () => {
 	it('offers no alert that may not set off a rule', () => {
 		const kinds = RULE_ALERT_KINDS.map((entry) => entry.kind);
 		expect(kinds).toContain('disk_space');
+		expect(kinds).toContain('defender_server_undeclared');
 		for (const kind of ['rule_stopped', 'device_offline', 'agent_removed']) {
 			expect(kinds).not.toContain(kind);
 		}

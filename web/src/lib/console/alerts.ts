@@ -121,6 +121,7 @@ export const ALERT_KINDS: readonly AlertKindOption[] = [
 	{ kind: 'defender_managed_elsewhere', label: 'Defender managed elsewhere' },
 	{ kind: 'defender_off', label: 'Defender off' },
 	{ kind: 'defender_tamper_protection', label: 'Defender Tamper Protection' },
+	{ kind: 'defender_server_undeclared', label: 'Defender server antivirus undeclared' },
 	{ kind: 'pending_reboot', label: 'Pending reboot' },
 	{ kind: 'secure_boot_2023_missing', label: 'Secure Boot 2023 missing' },
 	{ kind: 'duplicate_identity', label: 'Duplicate device identity' },
@@ -325,6 +326,11 @@ const DETAIL_LABELS: Record<string, string> = {
 	exclusion_kind: 'Exclusion kind',
 	total_count: 'Total count',
 	owners_digest: 'Owners digest',
+	undeclared_settings: 'Undeclared settings',
+	server_primary_antivirus: 'Server primary antivirus',
+	security_center_available: 'Windows Security Center available',
+	windows_role: 'Windows role',
+	action_required: 'Action required',
 	source: 'Removal source',
 	mechanism: 'Uninstall mechanism',
 	actor_kind: 'Removed by (type)',
@@ -438,8 +444,19 @@ export function formatDetailValue(key: string, value: unknown): string {
 			if (value === 'unknown') return 'Unknown';
 		}
 		if (key === 'reason') {
+			if (value === 'server_antivirus_undeclared') {
+				return 'Primary antivirus is undeclared';
+			}
 			const reason = RULE_STOP_REASONS.get(value);
 			if (reason) return reason;
+		}
+		if (key === 'server_primary_antivirus') {
+			if (value === 'undeclared') return 'Undeclared';
+			if (value === 'unknown') return 'Unknown';
+		}
+		if (key === 'windows_role') {
+			if (value === 'server') return 'Windows Server';
+			if (value === 'client') return 'Windows client';
 		}
 		if (key === 'time_source') {
 			if (value === 'server_estimate') return 'Server-estimated time';

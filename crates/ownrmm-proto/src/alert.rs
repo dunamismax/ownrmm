@@ -489,7 +489,7 @@ impl MonitorPhase {
     }
 }
 
-/// Canonical built-in monitor kinds specified in `AL-10` to `AL-17`.
+/// Canonical built-in monitor kinds specified in `AL-10` to `AL-17` and `AL-43`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -512,6 +512,8 @@ pub enum MonitorKind {
     DefenderOff,
     /// Microsoft Defender Tamper Protection off (`AL-14.5`, `DF-43`).
     DefenderTamperProtection,
+    /// Primary antivirus is undeclared; Defender is not enforced (`AL-14.6`, `DF-60`, `DF-48`, `Q-267`).
+    DefenderServerUndeclared,
     /// Sustained pending reboot (`AL-15`).
     PendingReboot,
     /// Missing 2023 Secure Boot UEFI CA certificates (`AL-16`, `IN-11`).
@@ -537,6 +539,7 @@ impl MonitorKind {
             Self::DefenderManagedElsewhere => "defender_managed_elsewhere",
             Self::DefenderOff => "defender_off",
             Self::DefenderTamperProtection => "defender_tamper_protection",
+            Self::DefenderServerUndeclared => "defender_server_undeclared",
             Self::PendingReboot => "pending_reboot",
             Self::SecureBoot2023Missing => "secure_boot_2023_missing",
             Self::DeviceOffline => "device_offline",
@@ -557,6 +560,7 @@ impl MonitorKind {
             "defender_managed_elsewhere" => Some(Self::DefenderManagedElsewhere),
             "defender_off" => Some(Self::DefenderOff),
             "defender_tamper_protection" => Some(Self::DefenderTamperProtection),
+            "defender_server_undeclared" => Some(Self::DefenderServerUndeclared),
             "pending_reboot" => Some(Self::PendingReboot),
             "secure_boot_2023_missing" => Some(Self::SecureBoot2023Missing),
             "device_offline" => Some(Self::DeviceOffline),
@@ -566,9 +570,9 @@ impl MonitorKind {
     }
 }
 
-/// Complete catalog of built-in `app.alerts.kind` values: the 12 continuous polling monitors of
-/// [`MonitorKind`] (`AL-10`–`AL-17`), the 4 direct operational/security alerts of `AL-18`, and
-/// [`AlertKind::AgentRemoved`] (`AL-42`, `P2.6f`) and [`AlertKind::RuleStopped`] (`AL-45`, `P2.7b`).
+/// Complete catalog of built-in `app.alerts.kind` values: the 14 continuous polling monitors of
+/// [`MonitorKind`] (`AL-10`–`AL-17`, `AL-43`), the 4 direct operational/security alerts of `AL-18`,
+/// [`AlertKind::AgentRemoved`] (`AL-42`, `P2.6f`), and [`AlertKind::RuleStopped`] (`AL-45`, `P2.7b`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -591,6 +595,8 @@ pub enum AlertKind {
     DefenderOff,
     /// Microsoft Defender Tamper Protection off (`AL-14.5`, `DF-43`).
     DefenderTamperProtection,
+    /// Primary antivirus is undeclared; Defender is not enforced (`AL-14.6`, `DF-60`, `DF-48`, `Q-267`).
+    DefenderServerUndeclared,
     /// Sustained pending reboot (`AL-15`).
     PendingReboot,
     /// Missing 2023 Secure Boot UEFI CA certificates (`AL-16`, `IN-11`).
@@ -628,6 +634,7 @@ impl AlertKind {
             Self::DefenderManagedElsewhere => "defender_managed_elsewhere",
             Self::DefenderOff => "defender_off",
             Self::DefenderTamperProtection => "defender_tamper_protection",
+            Self::DefenderServerUndeclared => "defender_server_undeclared",
             Self::PendingReboot => "pending_reboot",
             Self::SecureBoot2023Missing => "secure_boot_2023_missing",
             Self::DeviceOffline => "device_offline",
@@ -654,6 +661,7 @@ impl AlertKind {
             "defender_managed_elsewhere" => Some(Self::DefenderManagedElsewhere),
             "defender_off" => Some(Self::DefenderOff),
             "defender_tamper_protection" => Some(Self::DefenderTamperProtection),
+            "defender_server_undeclared" => Some(Self::DefenderServerUndeclared),
             "pending_reboot" => Some(Self::PendingReboot),
             "secure_boot_2023_missing" => Some(Self::SecureBoot2023Missing),
             "device_offline" => Some(Self::DeviceOffline),
@@ -681,6 +689,7 @@ impl From<MonitorKind> for AlertKind {
             MonitorKind::DefenderManagedElsewhere => Self::DefenderManagedElsewhere,
             MonitorKind::DefenderOff => Self::DefenderOff,
             MonitorKind::DefenderTamperProtection => Self::DefenderTamperProtection,
+            MonitorKind::DefenderServerUndeclared => Self::DefenderServerUndeclared,
             MonitorKind::PendingReboot => Self::PendingReboot,
             MonitorKind::SecureBoot2023Missing => Self::SecureBoot2023Missing,
             MonitorKind::DeviceOffline => Self::DeviceOffline,
@@ -1012,9 +1021,11 @@ mod tests {
             MonitorKind::DefenderManagedElsewhere,
             MonitorKind::DefenderOff,
             MonitorKind::DefenderTamperProtection,
+            MonitorKind::DefenderServerUndeclared,
             MonitorKind::PendingReboot,
             MonitorKind::SecureBoot2023Missing,
             MonitorKind::DeviceOffline,
+            MonitorKind::UnapprovedRemoteAccess,
         ];
         for kind in kinds {
             let expected_json = format!("\"{}\"", kind.as_str());

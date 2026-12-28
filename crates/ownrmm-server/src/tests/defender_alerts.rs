@@ -1,9 +1,10 @@
-//! Real-socket + agent WebSocket integration tests for `P2.6c` Session 6: all five `AL-14` Defender findings
-//! monitors (`defender_signature_age`, `defender_unauthorized_exclusion`, `defender_managed_elsewhere` `DF-41`,
-//! `defender_off` `DF-49`, and `defender_tamper_protection` `DF-43`) wired into `policy.report` ingestion
-//! (`docs/spec/alerting.md`, `AL-1` to `AL-9`, `AL-14`, `AL-19`, `AL-20`; `docs/spec/defender-baseline.md`,
-//! `DF-14`, `DF-15`, `DF-34`, `DF-36`, `DF-39`, `DF-41`, `DF-43`, `DF-46`, `DF-49`, `DF-55`, `DF-56`, `DF-59`,
-//! `DF-62`, `DF-65`; `docs/spec/multi-tenancy.md`, `MT-7`, `MT-95`, `MT-131`, `MT-132`).
+//! Real-socket + agent WebSocket integration tests for `P2.6c` Session 6 and `Q-267`: all six `AL-14` Defender
+//! findings monitors (`defender_signature_age`, `defender_unauthorized_exclusion`, `defender_managed_elsewhere`
+//! `DF-41`, `defender_off` `DF-49`, `defender_tamper_protection` `DF-43`, and `defender_server_undeclared` `DF-60`)
+//! wired into `policy.report` ingestion (`docs/spec/alerting.md`, `AL-1` to `AL-9`, `AL-14`, `AL-19`, `AL-20`;
+//! `docs/spec/defender-baseline.md`, `DF-14`, `DF-15`, `DF-34`, `DF-36`, `DF-39`, `DF-41`, `DF-43`, `DF-46`,
+//! `DF-48`, `DF-49`, `DF-55`, `DF-56`, `DF-59`, `DF-60`, `DF-62`, `DF-64`, `DF-65`; `docs/spec/multi-tenancy.md`,
+//! `MT-7`, `MT-95`, `MT-131`, `MT-132`).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -1944,6 +1945,590 @@ fn df_43_al_14_5_server_2022_builtin_tamper_protection_exempt_until_explicit_ove
         assert_eq!(alerts[0].severity, AlertSeverity::Warning);
 
         drop(ws);
+        owned.stop().await;
+    });
+}
+
+/// `AL-14.6`, `AL-9`, `AL-42.1`, `DF-48`, `DF-60`, `DF-64`, `DF-65`, `Q-264`, `Q-267`:
+/// End-to-end lifecycle for `defender_server_undeclared` over real agent WebSockets + PostgreSQL 18 + operator API:
+/// - Windows Server undeclared opens `warning` alert with expected detail, deduplicates repeats, and replays
+///   idempotently on duplicate `report_id`;
+/// - `DF-55` empty, `status_read_error`, `DefenderOff` while undeclared, `device_wall_clock`, and
+///   `collected_offline = true` (`Q-264`) all leave the open alert untouched;
+/// - declaring `defender` or `third_party`, or switching to `observe` (`DF-64`), resolves cleanly;
+/// - healthy Windows 11 client opens zero alerts and creates zero `monitor_states` rows;
+/// - client with `security_center_available = Some(false)` opens `warning` with client `action_required` and
+///   recovers even while Defender is `DefenderOff` once WSC recovers (`DF-48`);
+/// - `StaleMonitorSweeper` marks stale at custom `15 min -> 33 min` (`1_980_000 ms`) drift interval (`DF-65`);
+/// - `/api/v1/fleet/alerts?kind=defender_server_undeclared`, `/api/v1/tenants/{t}/alerts?kind=...`,
+///   operator acknowledgement (`AL-9`), and `is_safe_alert_kind("defender_server_undeclared")`.
+#[test]
+fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
+    assert!(crate::delivery::is_safe_alert_kind("defender_server_undeclared"));
+
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(roomy_bounds()).await else { return };
+        let world = &owned;
+        // Start 45 minutes in the past so advancing +33 min for `StaleMonitorSweeper` stays <= PG `now()`.
+        let mut ts = world.now_ms().saturating_sub(45 * 60 * 1_000);
+        world.wall().set_ms(ts);
+
+        let admin = world.operator("q267-admin", true).await;
+        let cookie = world.session(&admin).await;
+        ts = world.now_ms();
+        let tenant = world.tenant(&cookie, "Q-267 Server Undeclared Tenant").await;
+
+        // Configure 15-minute drift interval on the tenant so `DF-65` stale_after_ms = 1_980_000 ms (33 min).
+        let drift_doc = DefenderPolicyDocument {
+            drift_interval_minutes: Some(ScalarOverride::unlocked(15)),
+            ..DefenderPolicyDocument::default()
+        };
+        assign_tenant_defender_policy(world, &admin.id, &tenant, "15m Drift Baseline", &drift_doc).await;
+
+        // Enroll all five lab devices while the initial session's step-up proof is fresh (`D-14`).
+        let (dev_srv, key_srv) = enroll_device(world, &cookie, &tenant, "Server-Undeclared", 0x61).await;
+        let (dev_obs, key_obs) = enroll_device(world, &cookie, &tenant, "Server-Observe", 0x62).await;
+        let (dev_win11, key_win11) = enroll_device(world, &cookie, &tenant, "Client-Healthy-11", 0x63).await;
+        let (dev_wsc, key_wsc) = enroll_device(world, &cookie, &tenant, "Client-WSC-Down", 0x64).await;
+        let (dev_3p, key_3p) = enroll_device(world, &cookie, &tenant, "Server-ThirdParty", 0x65).await;
+
+        let setting_desired = |state: ComplianceState, reason: Option<&str>, desired: &str| PolicySettingReport {
+            state,
+            reason: reason.map(str::to_owned),
+            owner: None,
+            desired: Some(ownrmm_proto::json::Value::Str(desired.to_owned())),
+            actual: None,
+            unmet_dependencies: Vec::new(),
+        };
+
+        let server_undeclared_settings = || {
+            BTreeMap::from([
+                (
+                    "realtime_protection".to_owned(),
+                    setting_row(ComplianceState::NotEnforced, None, Some("server_antivirus_undeclared")),
+                ),
+                (
+                    "behavior_monitoring".to_owned(),
+                    setting_row(ComplianceState::NotEnforced, None, Some("server_antivirus_undeclared")),
+                ),
+                (
+                    "server_primary_antivirus".to_owned(),
+                    setting_desired(ComplianceState::Compliant, None, "undeclared"),
+                ),
+            ])
+        };
+
+        // --- 1. Windows Server 2022 undeclared + enforce + Active ---
+        let srv_os = win_server_os("Windows Server 2022 Standard", "20348");
+        let (mut ws_srv, mut seq_srv, sha_srv) =
+            connect_defender_agent(world, &dev_srv, &key_srv, defender_hello(srv_os.clone(), ts - 20_000_000)).await;
+        send_os_inventory(&mut ws_srv, &mut seq_srv, ts, &srv_os, Observed::ok(ts - 20_000_000), 1).await;
+
+        let mut srv_obs = clean_defender_obs();
+        srv_obs.security_center_available = None;
+
+        let rep1_id = new_id().expect("rid1");
+        let rep1 = PolicyReport {
+            report_id: rep1_id.clone(),
+            sequence: 1,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_srv),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: server_undeclared_settings(),
+            defender: Some(srv_obs.clone()),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws_srv, &mut seq_srv, rep1.clone()).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+
+        let srv_dedup = format!("defender_server_undeclared:{dev_srv}");
+        let srv_alert_id = alert_incident_id(&tenant, &srv_dedup, 1);
+
+        // Verify both `/api/v1/fleet/alerts?kind=defender_server_undeclared` and `/api/v1/tenants/{t}/alerts?kind=...`.
+        let fleet_reply =
+            world.call("GET", "/api/v1/fleet/alerts?kind=defender_server_undeclared", Some(&cookie), None).await;
+        assert_eq!(fleet_reply.status, 200, "fleet alerts: {}", fleet_reply.text());
+        let fleet_alerts: AlertListResponse = serde_json::from_slice(&fleet_reply.body).expect("fleet list");
+        assert_eq!(fleet_alerts.alerts.len(), 1);
+        assert_eq!(fleet_alerts.alerts[0].id, srv_alert_id);
+        assert_eq!(fleet_alerts.alerts[0].kind, "defender_server_undeclared");
+        assert_eq!(fleet_alerts.alerts[0].severity, AlertSeverity::Warning);
+
+        let tenant_alerts = fetch_alerts(world, &cookie, &tenant, "kind=defender_server_undeclared").await;
+        assert_eq!(tenant_alerts.alerts.len(), 1);
+        assert_eq!(tenant_alerts.alerts[0].id, srv_alert_id);
+
+        let det1 = fetch_alert_detail(world, &cookie, &tenant, &srv_alert_id).await;
+        assert_eq!(det1.alert.state, AlertState::Open);
+        assert_eq!(det1.alert.severity, AlertSeverity::Warning);
+        assert_eq!(det1.alert.title, "Primary antivirus is undeclared; Defender is not enforced");
+        assert_eq!(det1.alert.occurrences, 1);
+        assert_eq!(det1.detail["reason"], "server_antivirus_undeclared");
+        assert_eq!(det1.detail["undeclared_settings"], 2);
+        assert_eq!(det1.detail["server_primary_antivirus"], "undeclared");
+        assert_eq!(det1.detail["windows_role"], "server");
+        assert!(det1.detail.get("security_center_available").is_none());
+        assert_eq!(
+            det1.detail["action_required"],
+            "Declare server_primary_antivirus as defender or third_party in a Defender policy targeting this device, tag, or site."
+        );
+
+        // Duplicate `report_id` replay is idempotent (no occurrence bump, no duplicate event).
+        assert_eq!(send_policy_report(&mut ws_srv, &mut seq_srv, rep1).await.status, PolicyReportAckStatus::Duplicate);
+        let det_dup = fetch_alert_detail(world, &cookie, &tenant, &srv_alert_id).await;
+        assert_eq!(det_dup.alert.occurrences, 1);
+        assert_eq!(det_dup.events.len(), 1);
+
+        // Fresh repeat report deduplicates (occurrences -> 2, still 1 event).
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep2 = PolicyReport {
+            report_id: new_id().expect("rid2"),
+            sequence: 2,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_srv),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: server_undeclared_settings(),
+            defender: Some(srv_obs.clone()),
+        };
+        assert_eq!(send_policy_report(&mut ws_srv, &mut seq_srv, rep2).await.status, PolicyReportAckStatus::Accepted);
+        let det2 = fetch_alert_detail(world, &cookie, &tenant, &srv_alert_id).await;
+        assert_eq!(det2.alert.occurrences, 2);
+        assert_eq!(det2.events.len(), 1);
+
+        // Operator acknowledges (`AL-9`) before negative-hold checks.
+        let ack_reply = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{tenant}/alerts/{srv_alert_id}/acknowledge"),
+                Some(&cookie),
+                Some(&sjson!({ "note": "Reviewing server primary AV policy" }).to_string()),
+            )
+            .await;
+        assert_eq!(ack_reply.status, 200, "acknowledge AL-14.6 alert: {}", ack_reply.text());
+        let ack_resp: AcknowledgeAlertResponse = serde_json::from_slice(&ack_reply.body).expect("ack resp");
+        assert_eq!(ack_resp.alert.state, AlertState::Acknowledged);
+        let ack_event_count = fetch_alert_detail(world, &cookie, &tenant, &srv_alert_id).await.events.len();
+        assert_eq!(ack_event_count, 2);
+
+        // --- 2. Non-clearing / ignored reports must leave open/acknowledged alert untouched ---
+        let mut r_seq = 3u64;
+        // 2a. `DF-55` empty settings
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_empty = PolicyReport {
+            report_id: new_id().expect("rid_empty"),
+            sequence: r_seq,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: None,
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: BTreeMap::new(),
+            defender: Some(srv_obs.clone()),
+        };
+        r_seq += 1;
+        assert_eq!(
+            send_policy_report(&mut ws_srv, &mut seq_srv, rep_empty).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+
+        // 2b. `status_read_error` (`DF-10`)
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_err = PolicyReport {
+            report_id: new_id().expect("rid_err"),
+            sequence: r_seq,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_srv),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: BTreeMap::from([(
+                "realtime_protection".to_owned(),
+                setting_row(ComplianceState::Error, None, Some("status_read_error")),
+            )]),
+            defender: Some(srv_obs.clone()),
+        };
+        r_seq += 1;
+        assert_eq!(
+            send_policy_report(&mut ws_srv, &mut seq_srv, rep_err).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+
+        // 2c. `DefenderOff` while `server_primary_antivirus = undeclared`
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_off = PolicyReport {
+            report_id: new_id().expect("rid_off"),
+            sequence: r_seq,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_srv),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: BTreeMap::from([
+                ("realtime_protection".to_owned(), setting_row(ComplianceState::DefenderOff, None, None)),
+                (
+                    "server_primary_antivirus".to_owned(),
+                    setting_desired(ComplianceState::Compliant, None, "undeclared"),
+                ),
+            ]),
+            defender: Some(srv_obs.clone()),
+        };
+        r_seq += 1;
+        assert_eq!(
+            send_policy_report(&mut ws_srv, &mut seq_srv, rep_off).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+
+        // 2d. `device_wall_clock` (`Q-50`) claiming healthy
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_clock = PolicyReport {
+            report_id: new_id().expect("rid_clock"),
+            sequence: r_seq,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_srv),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::DeviceWallClock,
+            collected_offline: false,
+            settings: clean_settings(),
+            defender: Some(srv_obs.clone()),
+        };
+        r_seq += 1;
+        assert_eq!(
+            send_policy_report(&mut ws_srv, &mut seq_srv, rep_clock).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+
+        // 2e. `collected_offline = true` (`Q-264`) claiming healthy
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_offline = PolicyReport {
+            report_id: new_id().expect("rid_offline"),
+            sequence: r_seq,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_srv),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: true,
+            settings: clean_settings(),
+            defender: Some(srv_obs.clone()),
+        };
+        r_seq += 1;
+        assert_eq!(
+            send_policy_report(&mut ws_srv, &mut seq_srv, rep_offline).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+
+        let det_after_holds = fetch_alert_detail(world, &cookie, &tenant, &srv_alert_id).await;
+        assert_eq!(det_after_holds.alert.state, AlertState::Acknowledged);
+        assert_eq!(det_after_holds.events.len(), ack_event_count, "none of the held/ignored reports may resolve");
+
+        // --- 3. `StaleMonitorSweeper` marks stale at exact `15m -> 33m` (`1_980_000 ms`) drift interval (`DF-65`) ---
+        // Last accepted observation was rep2 (at `ts - 5 * 60_000`), so advance to `rep2_ts + 1_980_000`.
+        ts += 28 * 60 * 1_000;
+        world.wall().set_ms(ts);
+        let (_stx, srx) = tokio::sync::watch::channel(false);
+        let sweep = run_stale_monitor_sweep_once(&world.state().0, &srx).await.expect("stale sweep");
+        assert!(sweep.marked_stale >= 1, "expected defender_server_undeclared marked stale: {sweep:?}");
+        let det_stale = fetch_alert_detail(world, &cookie, &tenant, &srv_alert_id).await;
+        assert!(det_stale.alert.observation_stale, "defender_server_undeclared must be observation_stale");
+        assert_eq!(det_stale.events[0].event_kind, AlertEventKind::StaleMarked);
+        assert_eq!(
+            det_stale.events[0].detail["stale_after_ms"], 1_980_000,
+            "StaleMonitorSweeper must use 15m drift threshold (1_980_000 ms)"
+        );
+
+        // --- 4. Declaring `defender` clears `observation_stale` and resolves cleanly ---
+        let mut s_declared_defender = clean_settings();
+        s_declared_defender.insert(
+            "server_primary_antivirus".to_owned(),
+            setting_desired(ComplianceState::Compliant, None, "defender"),
+        );
+        let rep_resolve_def = PolicyReport {
+            report_id: new_id().expect("rid_res_def"),
+            sequence: r_seq,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_srv),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: s_declared_defender,
+            defender: Some(srv_obs.clone()),
+        };
+        r_seq += 1;
+        assert_eq!(
+            send_policy_report(&mut ws_srv, &mut seq_srv, rep_resolve_def).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        let det_resolved = fetch_alert_detail(world, &cookie, &tenant, &srv_alert_id).await;
+        assert_eq!(det_resolved.alert.state, AlertState::Resolved);
+        assert_eq!(det_resolved.alert.resolved_reason, Some(AlertResolvedReason::Recovered));
+        assert!(!det_resolved.alert.observation_stale);
+
+        // Separate server device opens undeclared and resolves via `third_party` (`ManagedElsewhere(OtherAntivirus)`).
+        let (mut ws_3p, mut seq_3p, sha_3p) =
+            connect_defender_agent(world, &dev_3p, &key_3p, defender_hello(srv_os.clone(), ts - 20_000_000)).await;
+        send_os_inventory(&mut ws_3p, &mut seq_3p, ts, &srv_os, Observed::ok(ts - 20_000_000), 1).await;
+
+        let rep_3p_open = PolicyReport {
+            report_id: new_id().expect("rid_3p_open"),
+            sequence: 1,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_3p),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: server_undeclared_settings(),
+            defender: Some(srv_obs.clone()),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws_3p, &mut seq_3p, rep_3p_open).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        let srv_3p_alert_id = alert_incident_id(&tenant, &format!("defender_server_undeclared:{dev_3p}"), 1);
+        assert_eq!(fetch_alert_detail(world, &cookie, &tenant, &srv_3p_alert_id).await.alert.state, AlertState::Open);
+
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_third_party = PolicyReport {
+            report_id: new_id().expect("rid_3p"),
+            sequence: 2,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_3p),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: BTreeMap::from([
+                (
+                    "realtime_protection".to_owned(),
+                    setting_row(ComplianceState::ManagedElsewhere, Some(PolicyOwner::OtherAntivirus), None),
+                ),
+                (
+                    "server_primary_antivirus".to_owned(),
+                    setting_desired(ComplianceState::Compliant, None, "third_party"),
+                ),
+            ]),
+            defender: Some(srv_obs.clone()),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws_3p, &mut seq_3p, rep_third_party).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        assert_eq!(
+            fetch_alert_detail(world, &cookie, &tenant, &srv_3p_alert_id).await.alert.state,
+            AlertState::Resolved
+        );
+        drop(ws_3p);
+
+        // --- 5. `observe` mode (`DF-64`): opens zero alerts initially, and switching to `observe` resolves ---
+        let (mut ws_obs, mut seq_obs, sha_obs) =
+            connect_defender_agent(world, &dev_obs, &key_obs, defender_hello(srv_os.clone(), ts - 20_000_000)).await;
+        send_os_inventory(&mut ws_obs, &mut seq_obs, ts, &srv_os, Observed::ok(ts - 20_000_000), 1).await;
+
+        let observe_settings = BTreeMap::from([
+            (
+                "realtime_protection".to_owned(),
+                setting_row(ComplianceState::NotEnforced, None, Some("observation_only")),
+            ),
+            ("server_primary_antivirus".to_owned(), setting_desired(ComplianceState::Compliant, None, "undeclared")),
+        ]);
+        let rep_obs_1 = PolicyReport {
+            report_id: new_id().expect("rid_obs1"),
+            sequence: 1,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_obs),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: observe_settings.clone(),
+            defender: Some(srv_obs.clone()),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws_obs, &mut seq_obs, rep_obs_1).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        assert!(
+            fetch_alerts(world, &cookie, &tenant, &format!("kind=defender_server_undeclared&device_id={dev_obs}"))
+                .await
+                .alerts
+                .is_empty(),
+            "observe mode must open zero defender_server_undeclared alerts"
+        );
+
+        // Switch to undeclared enforce -> opens; switch back to observe -> resolves!
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_obs_2 = PolicyReport {
+            report_id: new_id().expect("rid_obs2"),
+            sequence: 2,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_obs),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: server_undeclared_settings(),
+            defender: Some(srv_obs.clone()),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws_obs, &mut seq_obs, rep_obs_2).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        let obs_alert_id = alert_incident_id(&tenant, &format!("defender_server_undeclared:{dev_obs}"), 1);
+        assert_eq!(fetch_alert_detail(world, &cookie, &tenant, &obs_alert_id).await.alert.state, AlertState::Open);
+
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let rep_obs_3 = PolicyReport {
+            report_id: new_id().expect("rid_obs3"),
+            sequence: 3,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_obs),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: observe_settings,
+            defender: Some(srv_obs),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws_obs, &mut seq_obs, rep_obs_3).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        assert_eq!(fetch_alert_detail(world, &cookie, &tenant, &obs_alert_id).await.alert.state, AlertState::Resolved);
+
+        // --- 6. Healthy Windows 11 client opens zero alerts and creates zero `monitor_states` rows ---
+        let client_os = win11_os();
+        let (mut ws_c1, mut seq_c1, sha_c1) =
+            connect_defender_agent(world, &dev_win11, &key_win11, defender_hello(client_os.clone(), ts - 20_000_000))
+                .await;
+        send_os_inventory(&mut ws_c1, &mut seq_c1, ts, &client_os, Observed::ok(ts - 20_000_000), 1).await;
+
+        let rep_c1 = PolicyReport {
+            report_id: new_id().expect("rid_c1"),
+            sequence: 1,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_c1),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: clean_settings(),
+            defender: Some(clean_defender_obs()),
+        };
+        assert_eq!(send_policy_report(&mut ws_c1, &mut seq_c1, rep_c1).await.status, PolicyReportAckStatus::Accepted);
+        assert!(
+            fetch_alerts(world, &cookie, &tenant, &format!("kind=defender_server_undeclared&device_id={dev_win11}"))
+                .await
+                .alerts
+                .is_empty()
+        );
+        {
+            let scope = TenantScope::for_operator(&world.db, &admin.id, &tenant).await.expect("scope").expect("t");
+            let mut tx = scope.begin(&world.db).await.expect("tx");
+            assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
+            let row = tx
+                .lock_monitor_state_by_key(&format!("defender_server_undeclared:{dev_win11}"))
+                .await
+                .expect("lock ms");
+            assert!(row.is_none(), "healthy Windows client must create zero idle monitor_states rows");
+            tx.rollback().await;
+        }
+
+        // --- 7. `DF-48` Windows client with WSC unavailable opens warning with client `action_required`,
+        //        and recovers even while Defender is `DefenderOff` once WSC recovers ---
+        let (mut ws_wsc, mut seq_wsc, sha_wsc) =
+            connect_defender_agent(world, &dev_wsc, &key_wsc, defender_hello(client_os.clone(), ts - 20_000_000)).await;
+        send_os_inventory(&mut ws_wsc, &mut seq_wsc, ts, &client_os, Observed::ok(ts - 20_000_000), 1).await;
+
+        let mut obs_wsc_down = clean_defender_obs();
+        obs_wsc_down.security_center_available = Some(false);
+        let rep_wsc_1 = PolicyReport {
+            report_id: new_id().expect("rid_wsc1"),
+            sequence: 1,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_wsc),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: BTreeMap::from([(
+                "realtime_protection".to_owned(),
+                setting_row(ComplianceState::NotEnforced, None, Some("server_antivirus_undeclared")),
+            )]),
+            defender: Some(obs_wsc_down),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_wsc_1).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        let wsc_alert_id = alert_incident_id(&tenant, &format!("defender_server_undeclared:{dev_wsc}"), 1);
+        let det_wsc_open = fetch_alert_detail(world, &cookie, &tenant, &wsc_alert_id).await;
+        assert_eq!(det_wsc_open.alert.state, AlertState::Open);
+        assert_eq!(det_wsc_open.alert.severity, AlertSeverity::Warning);
+        assert_eq!(det_wsc_open.detail["security_center_available"], false);
+        assert_eq!(det_wsc_open.detail["windows_role"], "client");
+        assert_eq!(
+            det_wsc_open.detail["action_required"],
+            "Restore the Windows Security Center service on this client, or declare server_primary_antivirus as defender or third_party in a Defender policy targeting this device, tag, or site."
+        );
+
+        // WSC recovers (`security_center_available = Some(true)` + `server_primary_antivirus = NotApplicable(server_only)`)
+        // while Defender is `DefenderOff` -> resolves `defender_server_undeclared` cleanly!
+        ts += 60_000;
+        world.wall().set_ms(ts);
+        let mut obs_wsc_ok = clean_defender_obs();
+        obs_wsc_ok.security_center_available = Some(true);
+        let rep_wsc_2 = PolicyReport {
+            report_id: new_id().expect("rid_wsc2"),
+            sequence: 2,
+            family: DEFENDER_FAMILY.to_owned(),
+            schema_version: SchemaVersion::new(1, 0),
+            policy_sha256: Some(sha_wsc),
+            collected_at_ms: ts,
+            time_source: InventoryTimeSource::ServerEstimate,
+            collected_offline: false,
+            settings: BTreeMap::from([
+                ("realtime_protection".to_owned(), setting_row(ComplianceState::DefenderOff, None, None)),
+                (
+                    "server_primary_antivirus".to_owned(),
+                    setting_desired(ComplianceState::NotApplicable, Some("server_only"), "undeclared"),
+                ),
+            ]),
+            defender: Some(obs_wsc_ok),
+        };
+        assert_eq!(
+            send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_wsc_2).await.status,
+            PolicyReportAckStatus::Accepted
+        );
+        let det_wsc_res = fetch_alert_detail(world, &cookie, &tenant, &wsc_alert_id).await;
+        assert_eq!(det_wsc_res.alert.state, AlertState::Resolved);
+        assert_eq!(det_wsc_res.alert.resolved_reason, Some(AlertResolvedReason::Recovered));
+
+        drop(ws_wsc);
+        drop(ws_c1);
+        drop(ws_obs);
+        drop(ws_srv);
+        let _ = r_seq;
         owned.stop().await;
     });
 }

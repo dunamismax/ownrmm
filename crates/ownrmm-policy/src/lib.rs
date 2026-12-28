@@ -68,10 +68,10 @@ pub use monitor::{
     PENDING_REBOOT_THRESHOLD_MS_DEFAULT, PlannedAlertEvent, SITE_OFFLINE_COALESCE_MS_DEFAULT,
     SITE_OFFLINE_SAMPLE_IDS_MAX, ServiceWatchRule, SiteOfflineConfig, SiteOfflineDeviceInput, SiteOfflineEvaluation,
     UNEXPECTED_ADMIN_DETAIL_MAX, evaluate_defender_managed_elsewhere, evaluate_defender_off,
-    evaluate_defender_signature_age, evaluate_defender_tamper_protection, evaluate_defender_unauthorized_exclusions,
-    evaluate_disk_space, evaluate_event_log_matches, evaluate_monitor, evaluate_pending_reboot,
-    evaluate_secure_boot_2023, evaluate_service_state, evaluate_site_offline, evaluate_unexpected_local_admins,
-    expire_stale_monitor, parse_windows_domain_rid,
+    evaluate_defender_server_undeclared, evaluate_defender_signature_age, evaluate_defender_tamper_protection,
+    evaluate_defender_unauthorized_exclusions, evaluate_disk_space, evaluate_event_log_matches, evaluate_monitor,
+    evaluate_pending_reboot, evaluate_secure_boot_2023, evaluate_service_state, evaluate_site_offline,
+    evaluate_unexpected_local_admins, expire_stale_monitor, parse_windows_domain_rid,
 };
 pub use remote_access::{
     REMOTE_ACCESS_CATALOG, REMOTE_ACCESS_CATALOG_VERSION, RUSTDESK_PRODUCT_ID, RemoteAccessEvidenceHit,

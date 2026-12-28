@@ -220,6 +220,7 @@ fn al_42_al_45_alert_kind_catalog_roundtrips_and_covers_the_direct_alerts() {
         AlertKind::DefenderManagedElsewhere,
         AlertKind::DefenderOff,
         AlertKind::DefenderTamperProtection,
+        AlertKind::DefenderServerUndeclared,
         AlertKind::PendingReboot,
         AlertKind::SecureBoot2023Missing,
         AlertKind::DeviceOffline,
@@ -241,7 +242,9 @@ fn al_42_al_45_alert_kind_catalog_roundtrips_and_covers_the_direct_alerts() {
     }
     assert_eq!(AlertKind::AgentRemoved.as_str(), "agent_removed");
     assert_eq!(AlertKind::RuleStopped.as_str(), "rule_stopped");
+    assert_eq!(AlertKind::DefenderServerUndeclared.as_str(), "defender_server_undeclared");
     assert_eq!(AlertKind::from(MonitorKind::DeviceOffline), AlertKind::DeviceOffline);
+    assert_eq!(AlertKind::from(MonitorKind::DefenderServerUndeclared), AlertKind::DefenderServerUndeclared);
     assert_eq!(
         serde_json::to_string(&AlertKind::SecureBoot2023Missing).expect("serialize"),
         "\"secure_boot_2023_missing\""
