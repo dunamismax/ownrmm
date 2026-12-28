@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n             SET policy_statement = $3,\n                 policy_statement_id = $4,\n                 policy_statement_sha256 = $5,\n                 policy_refused_statement_id = CASE\n                     WHEN policy_refused_statement_id IS DISTINCT FROM $4 THEN NULL\n                     ELSE policy_refused_statement_id\n                 END\n             WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "215cb86faf11541abbb5c0f3b535126deab34b808cc11a73865e3275f260bce0"
+}

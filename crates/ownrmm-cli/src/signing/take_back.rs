@@ -10,15 +10,18 @@ use std::path::Path;
 use ownrmm_proto::api::{RuleWithdrawalOutcome, WithdrawnSignatures};
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::intent::{
-    CodeText, KeyList, RULE_LIFE_MS, Refusal, SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS, SendWithdrawals, SignedStatement,
-    SignedWithdrawal, SigningCode, StatementsFile, TakenBack, Withdrawal, WithdrawalsFile, Withdrawn, WithdrawnRule,
+    CodeText, KeyList, PcAct, PcStatement, RULE_LIFE_MS, Refusal, SIGNED_REQUEST_BYTES, SIGNER_CLOCK_MS,
+    SendWithdrawals, SignedStatement, SignedWithdrawal, SigningCode, StatementsFile, TakenBack, Withdrawal,
+    WithdrawalsFile, Withdrawn, WithdrawnRule,
 };
 use ownrmm_proto::json;
 use ownrmm_proto::sign::SigningKey;
 
 use super::change::{right_time, still_that_time};
 use super::here::KeyUse;
-use super::home::{Good, GoodPc, Home, KnownTenant, What, create, read, same_name, trigger_kind, widen};
+use super::home::{
+    Good, GoodPc, Home, KnownTenant, ProtectionKind, What, create, read, same_name, trigger_kind, widen,
+};
 use super::https::{Address, Failure};
 use super::screen::{Screen, Stop, ask, show, show_and_wait};
 use super::sign::{ask_server, field, line, pcs, words};
@@ -62,7 +65,7 @@ pub fn take_back(screen: &mut dyn Screen, around: &Surroundings, home: &Home, fi
         What::Rule { rule_id, .. } => {
             home.record().ok().flatten().and_then(|record| record.rule_signed_ms(&good.tenant_id, rule_id))
         }
-        What::Run(_) => None,
+        What::Run(_) | What::Protection { .. } => None,
     };
     let text = signed(&good, &key, known_ms, now_ms)?;
     drop(key);
@@ -185,7 +188,7 @@ impl Sent<'_> {
     fn is_about_this(&self, answer: &WithdrawnSignatures) -> bool {
         let of = [answer.stored, answer.over, answer.no_such_pc].map(u64::from).iter().sum::<u64>();
         let of_a_rule = match &self.good.what {
-            What::Run(_) => answer.rules.is_empty(),
+            What::Run(_) | What::Protection { .. } => answer.rules.is_empty(),
             What::Rule { rule_id, .. } => matches!(answer.rules.as_slice(), [rule] if rule.rule_id == *rule_id),
         };
         of == self.count as u64 && of_a_rule
@@ -282,11 +285,19 @@ fn from_file(screen: &mut dyn Screen, tenants: &[KnownTenant], path: &Path, now_
 
     let (mut goods, mut unsigned, mut over) = (Vec::<Good>::new(), 0_usize, 0_usize);
     for offered in file.statements {
-        let Ok((statement, signer)) = list.statement(&offered.statement) else {
+        let good = if let Ok((statement, signer)) = list.statement(&offered.statement) {
+            read_statement(statement, signer.to_owned(), offered.called)
+        } else if let Ok(statement) = list.protection_statement(&offered.statement) {
+            let signer = list
+                .signers()
+                .find(|(key, _)| key.key_id() == offered.statement.key_id)
+                .map(|(_, name)| name.to_owned())
+                .unwrap_or_default();
+            read_protection_statement(statement, signer, offered.called)
+        } else {
             unsigned += 1;
             continue;
         };
-        let good = read_statement(statement, signer.to_owned(), offered.called);
         if good.ends_ms <= now_ms {
             over += 1;
             continue;
@@ -357,6 +368,33 @@ fn read_statement(statement: SignedStatement, signer: String, called: String) ->
     Good { tenant_id, signed_ms, ends_ms, script, what, signer, called, taken_back_ms: None }
 }
 
+fn read_protection_statement(statement: PcStatement, signer: String, called: String) -> Good {
+    let kind = match statement.act {
+        PcAct::Exceptions(_) => ProtectionKind::Policy,
+        PcAct::RemoveAgent => ProtectionKind::RemoveAgent,
+    };
+    let pc = GoodPc {
+        device_id: statement.target.device_id,
+        hostname: statement.target.hostname,
+        statement: Withdrawn {
+            statement_id: statement.statement_id,
+            signed_ms: statement.signed_ms,
+            expires_ms: statement.expires_ms,
+        },
+        taken_back_ms: None,
+    };
+    Good {
+        tenant_id: statement.tenant_id,
+        signed_ms: statement.signed_ms,
+        ends_ms: statement.expires_ms,
+        script: None,
+        what: What::Protection { kind, pc },
+        signer: Some(signer),
+        called: Some(called),
+        taken_back_ms: None,
+    }
+}
+
 fn tenant_name(tenants: &[KnownTenant], tenant_id: &Id) -> String {
     let known = tenants.iter().find(|known| known.anchor().is_some_and(|anchor| anchor.tenant_id() == tenant_id));
     known.map_or_else(|| tenant_id.to_string(), |known| known.name.clone())
@@ -385,6 +423,12 @@ fn title(good: &Good) -> String {
     match &good.what {
         What::Run(list) => format!("a script for {}: {}", pcs(list.len()), names(list)),
         What::Rule { trigger, .. } => format!("a rule, which runs {}", trigger_words(trigger)),
+        What::Protection { kind: ProtectionKind::Policy, pc } => {
+            format!("protection exceptions for {}", pc.hostname)
+        }
+        What::Protection { kind: ProtectionKind::RemoveAgent, pc } => {
+            format!("signed agent removal for {}", pc.hostname)
+        }
     }
 }
 
@@ -480,6 +524,10 @@ fn document(good: &Good, tenant: &str, key_id: &str) -> Vec<Row> {
     let heading = match &good.what {
         What::Run(list) => format!("TAKE BACK A SCRIPT FOR {}", pcs(list.len()).to_uppercase()),
         What::Rule { .. } => "TAKE BACK A RULE, ON EVERY PC OF THE TENANT".to_owned(),
+        What::Protection { kind: ProtectionKind::Policy, .. } => "TAKE BACK PROTECTION EXCEPTIONS FOR 1 PC".to_owned(),
+        What::Protection { kind: ProtectionKind::RemoveAgent, .. } => {
+            "TAKE BACK A SIGNED AGENT REMOVAL FOR 1 PC".to_owned()
+        }
     };
     let mut rows = vec![Row::own(""), line(), Row::own(heading), line()];
     rows.push(field("Tenant", tenant.to_owned()));
@@ -495,6 +543,13 @@ fn document(good: &Good, tenant: &str, key_id: &str) -> Vec<Row> {
                 rows.push(Row::after("    PC   ", pc.hostname.clone()));
                 rows.push(Row::after("         id   ", pc.device_id.as_str()));
             }
+        }
+        What::Protection { pc, .. } => {
+            rows.push(Row::own(""));
+            rows.push(Row::own("On this PC:"));
+            rows.push(Row::after("    PC   ", pc.hostname.clone()));
+            rows.push(Row::after("         id   ", pc.device_id.as_str()));
+            rows.push(field("Identifier", pc.statement.statement_id.as_str().to_owned()));
         }
         What::Rule { rule_id, trigger, names } => {
             rows.push(field("Runs", trigger_words(trigger).to_owned()));
@@ -518,9 +573,15 @@ fn summary(good: &Good, tenant: &str) -> Vec<Row> {
     let what = match &good.what {
         What::Run(list) => format!("You take back a script for {} of {tenant}.", pcs(list.len())),
         What::Rule { .. } => format!("You take back a rule on every PC of {tenant}."),
+        What::Protection { kind: ProtectionKind::Policy, .. } => {
+            format!("You take back protection exceptions for 1 PC of {tenant}.")
+        }
+        What::Protection { kind: ProtectionKind::RemoveAgent, .. } => {
+            format!("You take back a signed agent removal for 1 PC of {tenant}.")
+        }
     };
     let until = match &good.what {
-        What::Run(_) => moment(good.ends_ms),
+        What::Run(_) | What::Protection { .. } => moment(good.ends_ms),
         What::Rule { .. } => format!("the last signature ends, {} by what is known here", moment(good.ends_ms)),
     };
     vec![
@@ -556,6 +617,9 @@ fn signed(good: &Good, key: &SigningKey, known_ms: Option<u64>, now_ms: u64) -> 
                 once.insert((pc.device_id.clone(), pc.statement.statement_id.clone()), withdrawal);
             }
             once.into_values().collect()
+        }
+        What::Protection { pc, .. } => {
+            vec![base(Some(pc.device_id.clone()), TakenBack::Once(pc.statement.clone()))]
         }
         What::Rule { rule_id, .. } => {
             // `SI-100`, item 2: until now, or until the latest signature that is known if a clock was ahead.

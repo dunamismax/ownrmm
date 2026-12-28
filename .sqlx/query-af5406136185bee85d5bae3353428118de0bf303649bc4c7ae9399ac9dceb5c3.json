@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT r.id,\n                      r.device_id,\n                      r.requested_by,\n                      o.display_name AS \"requested_by_display_name?\",\n                      r.status,\n                      round(extract(epoch FROM r.requested_at) * 1000)::bigint AS \"requested_at_ms!\",\n                      round(extract(epoch FROM r.dispatched_at) * 1000)::bigint AS \"dispatched_at_ms?\",\n                      round(extract(epoch FROM r.resolved_at) * 1000)::bigint AS \"resolved_at_ms?\"\n               FROM app.device_uninstall_requests AS r\n               LEFT JOIN app.operators AS o ON o.id = r.requested_by\n               WHERE r.tenant_id = $1 AND r.device_id = $2 AND r.status = 'pending'",
+  "query": "SELECT r.id,\n                      r.device_id,\n                      r.requested_by,\n                      o.display_name AS \"requested_by_display_name?\",\n                      r.status,\n                      round(extract(epoch FROM r.requested_at) * 1000)::bigint AS \"requested_at_ms!\",\n                      round(extract(epoch FROM r.dispatched_at) * 1000)::bigint AS \"dispatched_at_ms?\",\n                      round(extract(epoch FROM r.resolved_at) * 1000)::bigint AS \"resolved_at_ms?\",\n                      r.statement\n               FROM app.device_uninstall_requests AS r\n               LEFT JOIN app.operators AS o ON o.id = r.requested_by\n               WHERE r.tenant_id = $1 AND r.device_id = $2 AND r.status = 'pending'",
   "describe": {
     "columns": [
       {
@@ -75,6 +75,17 @@
         "name": "resolved_at_ms?",
         "type_info": "Int8",
         "origin": "Expression"
+      },
+      {
+        "ordinal": 8,
+        "name": "statement",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_uninstall_requests",
+            "name": "statement"
+          }
+        }
       }
     ],
     "parameters": {
@@ -91,8 +102,9 @@
       false,
       null,
       null,
-      null
+      null,
+      true
     ]
   },
-  "hash": "a665bac40319513c7b5a4e8e1d916007f1210901ab5eb051216dafb80427b94c"
+  "hash": "af5406136185bee85d5bae3353428118de0bf303649bc4c7ae9399ac9dceb5c3"
 }

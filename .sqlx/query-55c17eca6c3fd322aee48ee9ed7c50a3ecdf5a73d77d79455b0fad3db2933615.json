@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (revoked_at IS NULL AND agent_removed_at IS NULL) AS \"active!\"\n               FROM app.devices\n               WHERE tenant_id = $1 AND id = $2\n               FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "active!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "55c17eca6c3fd322aee48ee9ed7c50a3ecdf5a73d77d79455b0fad3db2933615"
+}

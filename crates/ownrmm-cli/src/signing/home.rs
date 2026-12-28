@@ -147,6 +147,15 @@ pub struct Good {
     pub taken_back_ms: Option<u64>,
 }
 
+/// Which kind of per-PC protection statement is being withdrawn (`MT-284` item 5, `PF-14`, `PF-23`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectionKind {
+    /// A `kind = "pc"` policy-exception statement (`PF-14`).
+    Policy,
+    /// A `kind = "remove_agent"` signed removal statement (`PF-23`).
+    RemoveAgent,
+}
+
 /// What was signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum What {
@@ -160,6 +169,13 @@ pub enum What {
         trigger: String,
         /// The one PC that this statement names, if it names one.
         names: Option<String>,
+    },
+    /// A per-PC protection or signed-removal statement (`MT-284` item 5).
+    Protection {
+        /// Whether it covers a policy exception or an agent removal.
+        kind: ProtectionKind,
+        /// The PC and statement being withdrawn.
+        pc: GoodPc,
     },
 }
 
@@ -182,7 +198,7 @@ pub fn widen(goods: &mut [Good]) {
     let mut widest: BTreeMap<(Id, Id), (u64, u64)> = BTreeMap::new();
     let pcs = |good: &mut Good| match &mut good.what {
         What::Run(pcs) => std::mem::take(pcs),
-        What::Rule { .. } => Vec::new(),
+        What::Rule { .. } | What::Protection { .. } => Vec::new(),
     };
     let mut taken: Vec<Vec<GoodPc>> = goods.iter_mut().map(pcs).collect();
     let of = |pc: &GoodPc| (pc.device_id.clone(), pc.statement.statement_id.clone());
@@ -448,6 +464,7 @@ impl Record {
                     }
                 }
             }
+            What::Protection { .. } => {}
         }
     }
 

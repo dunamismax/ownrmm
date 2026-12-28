@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT protection_exceptions, protection_exceptions_signed_ms\n               FROM app.tenant_settings\n               WHERE tenant_id = $1 AND id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "protection_exceptions",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "protection_exceptions"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "protection_exceptions_signed_ms",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "tenant_settings",
+            "name": "protection_exceptions_signed_ms"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "dcfa18313d63bc7742623d7da3df9ec147347b0dbce1abad8510cf2895dc714d"
+}

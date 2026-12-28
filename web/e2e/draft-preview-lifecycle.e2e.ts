@@ -400,7 +400,11 @@ async function seedDevicePlacementFixture(
 				tenant_revision: place.tenant_revision,
 				reported_policy_sha256: 'a'.repeat(64),
 				policy_refused_sha256: null,
-				policy_refused_reason: null
+				policy_refused_reason: null,
+				policy_refused_settings: null,
+				policy_refused_count: null,
+				policy_refused_check: null,
+				policy_refused_detail: null
 			} satisfies DeviceEffectivePolicy)
 		});
 	});

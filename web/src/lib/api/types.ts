@@ -5137,7 +5137,23 @@ policy_refused_sha256: string | null,
 /**
  * Reason for the last policy refusal, if any (`PR-93`).
  */
-policy_refused_reason: PolicyRefusal | null, };
+policy_refused_reason: PolicyRefusal | null, 
+/**
+ * Weakened setting names reported in a `below_floor` refusal (at most 32 names, zero values; `MT-282`, `PR-273`).
+ */
+policy_refused_settings: Array<string> | null, 
+/**
+ * Total count of weakened settings in a `below_floor` refusal (`0` when refused before diff; `PR-273`).
+ */
+policy_refused_count: number | null, 
+/**
+ * Short refusal check name when a `below_floor` refusal occurred before diff (`PR-273`).
+ */
+policy_refused_check: string | null, 
+/**
+ * Optional clock or member name on a `below_floor` refusal (zero values; `PR-273`).
+ */
+policy_refused_detail: string | null, };
 
 export type PolicyPreviewRequest = { "kind": "update_policy", 
 /**
@@ -6713,6 +6729,72 @@ dispatched_at_ms: number | null,
  * When the request reached a terminal status, or `null` while `pending`.
  */
 resolved_at_ms: number | null, };
+
+export type UninstallDeviceRequest = { 
+/**
+ * Optional signed `ownrmm.v1.protection` (`kind = "remove_agent"`) envelope (`PF-23`, `PR-274`).
+ */
+statement?: Record<string, unknown> | undefined, };
+
+export type ProtectionExceptionsRequest = { 
+/**
+ * Signed `ownrmm.v1.protection` (`kind = "tenant"`) envelope (`PF-13`).
+ */
+exceptions_list: Record<string, unknown>, };
+
+export type ProtectionExceptionsResponse = { 
+/**
+ * Signer timestamp from the stored exceptions list (ms).
+ */
+signed_ms: number, 
+/**
+ * Expiration timestamp from the stored exceptions list (ms).
+ */
+expires_ms: number, 
+/**
+ * Short 16-hex identifier of the signing operator key.
+ */
+key_id: string, 
+/**
+ * Number of exceptions in the list.
+ */
+exception_count: number, };
+
+export type PolicyStatementRequest = { 
+/**
+ * Exact lowercase hex SHA-256 of the device's compiled effective policy this statement covers.
+ */
+policy_sha256: string, 
+/**
+ * Signed `ownrmm.v1.protection` (`kind = "pc"`) envelope (`PF-14`).
+ */
+statement: Record<string, unknown>, };
+
+export type PolicyStatementResponse = { 
+/**
+ * Statement identifier from the stored `kind = "pc"` envelope.
+ */
+statement_id: string, 
+/**
+ * Short 16-hex identifier of the signing operator key.
+ */
+key_id: string, 
+/**
+ * Exact lowercase hex SHA-256 of the compiled policy it is bound to.
+ */
+policy_sha256: string, 
+/**
+ * Signer timestamp (ms).
+ */
+signed_ms: number, 
+/**
+ * Expiration timestamp (ms).
+ */
+expires_ms: number, 
+/**
+ * Number of exceptions in the statement.
+ */
+exception_count: number, };
 
 export type DeviceUninstallRequestResponse = { 
 /**

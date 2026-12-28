@@ -42,6 +42,8 @@ pub enum RequestUninstallOutcome {
     DeviceAlreadyRemoved,
     /// No device of this tenant has that identifier (`404 not_found`).
     NotFound,
+    /// A pending request already exists with a different `request_id` than the supplied signed removal statement (`MT-283`).
+    StatementConflict,
 }
 
 /// Input to [`TenantTx::confirm_device_uninstall`] (`PR-184`, `PR-185`, `MT-139`, `MT-140`).
@@ -220,6 +222,28 @@ impl TenantTx {
         requested_by: &Id,
         now_ms: u64,
     ) -> Result<RequestUninstallOutcome, Error> {
+        self.request_device_uninstall_with_statement(request_id, device_id, requested_by, None, now_ms).await
+    }
+
+    /// Creates a pending operator-initiated remote uninstall request, optionally carrying a verified
+    /// `ownrmm.v1.protection` `kind = "remove_agent"` envelope (`MT-283`, `PF-23`, `PR-274`).
+    ///
+    /// If a pending request already exists (`AlreadyPending(existing)`): a supplied `statement` attaches only
+    /// when `statement_id == existing.id`; otherwise returns [`RequestUninstallOutcome::StatementConflict`].
+    ///
+    /// Lock order: `Tenant (8, S)` held -> `Device (11, E)` -> `DeviceUninstallRequest (13, E, batch)`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] if the tenant row is not held or locks are out of order, or a database error.
+    pub async fn request_device_uninstall_with_statement(
+        &mut self,
+        request_id: &Id,
+        device_id: &Id,
+        requested_by: &Id,
+        statement: Option<(&Id, &str)>,
+        now_ms: u64,
+    ) -> Result<RequestUninstallOutcome, Error> {
         self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
         let device_uuid = convert::uuid(device_id)?;
         let request_uuid = convert::uuid(request_id)?;
@@ -272,19 +296,36 @@ impl TenantTx {
         .await?;
 
         if let Some(existing) = existing {
-            return Ok(RequestUninstallOutcome::AlreadyPending(request_from_raw(existing)?));
+            let info = request_from_raw(existing)?;
+            if let Some((stmt_id, stmt_json)) = statement {
+                if *stmt_id != info.id {
+                    return Ok(RequestUninstallOutcome::StatementConflict);
+                }
+                let existing_uuid = convert::uuid(&info.id)?;
+                sqlx::query!(
+                    "UPDATE app.device_uninstall_requests SET statement = $3 WHERE tenant_id = $1 AND id = $2",
+                    self.tenant,
+                    existing_uuid,
+                    stmt_json,
+                )
+                .execute(&mut *self.tx)
+                .await?;
+            }
+            return Ok(RequestUninstallOutcome::AlreadyPending(info));
         }
 
+        let stmt_json = statement.map(|(_, s)| s);
         let now = convert::ms(now_ms)?;
         sqlx::query!(
             "INSERT INTO app.device_uninstall_requests
-                 (id, tenant_id, device_id, requested_by, status, requested_at)
-             VALUES ($1, $2, $3, $4, 'pending', 'epoch'::timestamptz + $5::bigint * interval '1 millisecond')",
+                 (id, tenant_id, device_id, requested_by, status, requested_at, statement)
+             VALUES ($1, $2, $3, $4, 'pending', 'epoch'::timestamptz + $5::bigint * interval '1 millisecond', $6)",
             request_uuid,
             self.tenant,
             device_uuid,
             operator_uuid,
             now,
+            stmt_json,
         )
         .execute(&mut *self.tx)
         .await?;
@@ -293,12 +334,16 @@ impl TenantTx {
             .fetch_optional(&mut *self.tx)
             .await?;
 
+        let mut detail = BTreeMap::from([("request_id".to_owned(), Value::Str(request_id.as_str().to_owned()))]);
+        if statement.is_some() {
+            detail.insert("signed".to_owned(), Value::Bool(true));
+        }
         self.audit(AuditRecord {
             time_ms: now_ms,
             actor: AuditActor::Operator(requested_by.clone()),
             action: "device.uninstall_request".to_owned(),
             target: Some(("device".to_owned(), Some(device_id.clone()))),
-            detail: BTreeMap::from([("request_id".to_owned(), Value::Str(request_id.as_str().to_owned()))]),
+            detail,
         });
 
         Ok(RequestUninstallOutcome::Created(DeviceUninstallRequestInfo {
@@ -322,9 +367,21 @@ impl TenantTx {
         &mut self,
         device_id: &Id,
     ) -> Result<Option<DeviceUninstallRequestInfo>, Error> {
+        Ok(self.pending_uninstall_request_with_statement(device_id).await?.map(|(info, _)| info))
+    }
+
+    /// Reads the currently `pending` remote uninstall request for `device_id` together with its optional signed
+    /// `remove_agent` envelope (`MT-283`, `PR-274`).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn pending_uninstall_request_with_statement(
+        &mut self,
+        device_id: &Id,
+    ) -> Result<Option<(DeviceUninstallRequestInfo, Option<String>)>, Error> {
         let device_uuid = convert::uuid(device_id)?;
-        let row = sqlx::query_as!(
-            RequestRowRaw,
+        let row = sqlx::query!(
             r#"SELECT r.id,
                       r.device_id,
                       r.requested_by,
@@ -332,7 +389,8 @@ impl TenantTx {
                       r.status,
                       round(extract(epoch FROM r.requested_at) * 1000)::bigint AS "requested_at_ms!",
                       round(extract(epoch FROM r.dispatched_at) * 1000)::bigint AS "dispatched_at_ms?",
-                      round(extract(epoch FROM r.resolved_at) * 1000)::bigint AS "resolved_at_ms?"
+                      round(extract(epoch FROM r.resolved_at) * 1000)::bigint AS "resolved_at_ms?",
+                      r.statement
                FROM app.device_uninstall_requests AS r
                LEFT JOIN app.operators AS o ON o.id = r.requested_by
                WHERE r.tenant_id = $1 AND r.device_id = $2 AND r.status = 'pending'"#,
@@ -341,7 +399,21 @@ impl TenantTx {
         )
         .fetch_optional(&mut *self.tx)
         .await?;
-        row.map(request_from_raw).transpose()
+        row.map(|r| {
+            let statement = r.statement;
+            let info = request_from_raw(RequestRowRaw {
+                id: r.id,
+                device_id: r.device_id,
+                requested_by: r.requested_by,
+                requested_by_display_name: r.requested_by_display_name,
+                status: r.status,
+                requested_at_ms: r.requested_at_ms,
+                dispatched_at_ms: r.dispatched_at_ms,
+                resolved_at_ms: r.resolved_at_ms,
+            })?;
+            Ok((info, statement))
+        })
+        .transpose()
     }
 
     /// Reads the confirmed uninstall record for `device_id`, if any (`MT-139.3`, `MT-141.3`).
@@ -577,7 +649,8 @@ impl TenantTx {
                  UPDATE app.device_uninstall_requests AS r
                  SET status = 'confirmed',
                      dispatched_at = coalesce(r.dispatched_at, 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'),
-                     resolved_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
+                     resolved_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond',
+                     statement = NULL
                  FROM targets
                  WHERE r.tenant_id = $1 AND r.id = targets.id",
                 self.tenant,
@@ -601,7 +674,8 @@ impl TenantTx {
                  )
                  UPDATE app.device_uninstall_requests AS r
                  SET status = 'superseded_local',
-                     resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond'
+                     resolved_at = 'epoch'::timestamptz + $3::bigint * interval '1 millisecond',
+                     statement = NULL
                  FROM targets
                  WHERE r.tenant_id = $1 AND r.id = targets.id",
                 self.tenant,

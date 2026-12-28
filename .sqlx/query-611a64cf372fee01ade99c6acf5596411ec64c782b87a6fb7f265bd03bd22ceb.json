@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO app.device_uninstall_requests\n                 (id, tenant_id, device_id, requested_by, status, requested_at, statement)\n             VALUES ($1, $2, $3, $4, 'pending', 'epoch'::timestamptz + $5::bigint * interval '1 millisecond', $6)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "611a64cf372fee01ade99c6acf5596411ec64c782b87a6fb7f265bd03bd22ceb"
+}

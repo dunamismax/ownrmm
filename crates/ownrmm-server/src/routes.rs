@@ -20,9 +20,9 @@ use crate::authz::Action;
 use crate::state::AppState;
 use crate::{
     account, alert_routes, alerts, audit_log, channel, compliance, devices, enroll, enrollment_tokens, fleet, health,
-    installs, inventory, jobs, library, operators, policy_api, releases, remote_access, restarts, rollouts, rules,
-    setup, signature_withdrawals, signed_mode, signin, signing, signing_rules, sites, stream, tenants, terminal_policy,
-    terminal_route, trust_changes, update_decisions, update_views,
+    installs, inventory, jobs, library, operators, policy_api, protection, releases, remote_access, restarts, rollouts,
+    rules, setup, signature_withdrawals, signed_mode, signin, signing, signing_rules, sites, stream, tenants,
+    terminal_policy, terminal_route, trust_changes, update_decisions, update_views,
 };
 
 /// The methods a route may take.
@@ -658,6 +658,19 @@ pub fn operator_routes() -> Vec<Route> {
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode",
             action(Action::SeeDevices),
             signed_mode::device,
+        ),
+        // Protection floor signed exceptions and per-PC policy statements (`MT-285`).
+        route(
+            Verb::Put,
+            "/api/v1/tenants/{tenant_id}/protection-exceptions",
+            action(Action::ChangeTenantSettings),
+            protection::put_exceptions,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement",
+            action(Action::EditPolicy),
+            protection::post_policy_statement,
         ),
         // Trust changes that a root holder signed (MT-174, MT-175).
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/trust-changes", action(Action::SeeDevices), trust_changes::list),

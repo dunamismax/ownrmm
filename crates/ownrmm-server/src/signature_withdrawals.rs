@@ -4,7 +4,7 @@
 //! The server carries each withdrawal, and each PC judges it by `SI-21`. What this server stops by itself protects
 //! nobody from another one that has the same statements.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::Extension;
@@ -25,11 +25,12 @@ use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::channel::ServerFrame;
 use ownrmm_proto::encoding::Id;
 use ownrmm_proto::intent::{
-    CALLED_BYTES, KeyList, OfferedStatement, SIGNED_OFFER_BYTES, SIGNER_CLOCK_MS, STATEMENTS, STATEMENTS_FILE_BYTES,
-    SendWithdrawals, SigningCode, StatementsFile, TakenBack, Withdrawal, WithdrawalsFile,
+    CALLED_BYTES, KeyList, OfferedStatement, SIGNER_CLOCK_MS, STATEMENTS, STATEMENTS_FILE_BYTES, SendWithdrawals,
+    SigningCode, StatementsFile, TakenBack, Withdrawal, WithdrawalsFile,
 };
 use ownrmm_proto::job::{JobOffer, JobRef, Reminder};
 use ownrmm_proto::json::{self, Value};
+use ownrmm_proto::limits::KIB;
 
 use crate::access::{Change, Cleared, Granted};
 use crate::authz::Facts;
@@ -143,6 +144,10 @@ async fn try_statements(state: &Shared, granted: Granted, query: Option<&str>) -
     Ok(respond::body(StatusCode::OK, &SignedStatementsDownload { file, statements, left_out }))
 }
 
+/// Single-statement decode ceiling in `StatementsFile` (`MT-284` item 2): accommodates 128 KiB `kind = "pc"`
+/// protection envelopes encoded inside JSON.
+const MAX_STATEMENT_DECODE_BYTES: usize = 192 * KIB;
+
 /// Adds the statements in their order, as many as fit into a file of this size.
 fn fill(
     file: &mut StatementsFile,
@@ -151,11 +156,11 @@ fn fill(
 ) -> Result<(), ownrmm_proto::error::EncodeError> {
     let mut room = bytes.saturating_sub(file.to_text()?.len());
     for one in found {
-        let Ok(statement) = json::decode(one.statement.as_bytes(), SIGNED_OFFER_BYTES) else { continue };
+        let Ok(statement) = json::decode(one.statement.as_bytes(), MAX_STATEMENT_DECODE_BYTES) else { continue };
         let end = one.called.floor_char_boundary(CALLED_BYTES);
         let offered = OfferedStatement { statement, called: one.called.get(..end).unwrap_or_default().to_owned() };
         // With the comma. An escape in a name can make it longer than the name.
-        let size = json::encode(&offered, SIGNED_OFFER_BYTES * 2).map_or(usize::MAX, |bytes| bytes.len() + 1);
+        let size = json::encode(&offered, MAX_STATEMENT_DECODE_BYTES * 2).map_or(usize::MAX, |bytes| bytes.len() + 1);
         let Some(left) = room.checked_sub(size) else { break };
         room = left;
         file.statements.push(offered);
@@ -294,13 +299,44 @@ async fn store_file(
         return Err(Refusal::PermissionDenied);
     }
 
-    // What ends here: the jobs first, in the order of MT-95.
+    // What ends here: the jobs first, in the order of MT-95 (`Device` -> `Job` -> `DeviceUninstallRequest` ->
+    // `TenantScriptVersion` / `GlobalScriptVersion` -> `Rule`).
     let withdrawn: Vec<Withdrawal> = file.withdrawals().iter().map(|signed| signed.withdrawal.clone()).collect();
     let jobs = change.tx.jobs_taken_back(&withdrawn).await.map_err(failed)?;
+    let once_pairs: Vec<(Id, Id)> = withdrawn
+        .iter()
+        .filter_map(|one| match (&one.withdrawn, &one.device_id) {
+            (TakenBack::Once(once), Some(device)) => Some((device.clone(), once.statement_id.clone())),
+            _ => None,
+        })
+        .collect();
+    let protection_matches = change.tx.protection_statements_matching(&once_pairs).await.map_err(failed)?;
+    if technician {
+        // MT-284 item 3: withdrawing any non-job (`pc`, `remove_agent`, or unknown) statement requires admin
+        // (`403 permission_denied` for technician, closing the zero-matched-jobs bypass while preserving MT-178
+        // prepared technician signing requests).
+        if !protection_matches.is_empty() {
+            return Err(Refusal::PermissionDenied);
+        }
+        let matched_jobs: BTreeSet<(Id, Id)> = jobs.iter().cloned().collect();
+        let now_mono = state.clock.monotonic_ms();
+        for (device_id, statement_id) in &once_pairs {
+            if !matched_jobs.contains(&(statement_id.clone(), device_id.clone()))
+                && !state.signing.has_technician_job(&tenant, device_id, statement_id, now_mono)
+            {
+                return Err(Refusal::PermissionDenied);
+            }
+        }
+    }
     let named = withdrawn.iter().filter_map(|one| one.device_id.clone());
     let devices: Vec<Id> = named.chain(jobs.iter().map(|(_, device)| device.clone())).collect();
     let there = change.tx.lock_devices_for_withdrawals(&devices).await.map_err(failed)?;
     let cancelled = change.tx.cancel_taken_back(&jobs, &actor, now_ms).await.map_err(failed)?;
+    // MT-284 item 4: clear matching unused `policy_statement*` and pending `device_uninstall_requests.statement`
+    // after `Device` + `Job` locks and strictly before `TenantScriptVersion` / `GlobalScriptVersion` / `Rule`.
+    let clear_pairs: Vec<(Id, Id)> =
+        protection_matches.into_iter().filter(|(device, _)| there.contains(device)).collect();
+    let _ = change.tx.clear_withdrawn_protection_statements(&clear_pairs).await.map_err(failed)?;
     if technician {
         require_technicians_jobs(state, &mut change, &jobs).await?;
     }
@@ -485,5 +521,34 @@ mod tests {
         fill(&mut file, found, size - 1).expect("written");
         assert_eq!(file.statements.len(), 2);
         assert!(file.to_text().expect("a text").len() < size);
+    }
+
+    #[test]
+    fn mt_284_fill_accepts_large_pc_protection_envelope_up_to_192_kib() {
+        let base_env = json!({
+            "purpose": "ownrmm.v1.protection",
+            "key_id": "0123456789abcdef",
+            "payload": "e30",
+            "signature": "A".repeat(86)
+        });
+        let key_list = serde_json::from_value(base_env).expect("envelope");
+        let mut file = StatementsFile {
+            format: 1,
+            tenant_id: Id::from_bytes([1; 16]),
+            made_ms: 1,
+            key_list,
+            statements: Vec::new(),
+        };
+        // Payload larger than old 48 KiB SIGNED_OFFER_BYTES ceiling, well under new 192 KiB ceiling.
+        let large_env = json!({
+            "purpose": "ownrmm.v1.protection",
+            "key_id": "0123456789abcdef",
+            "payload": "A".repeat(120 * 1024),
+            "signature": "A".repeat(86)
+        });
+        let found =
+            vec![StoredStatement { statement: large_env.to_string(), called: "PC-1 (protection policy)".to_owned() }];
+        fill(&mut file, found, STATEMENTS_FILE_BYTES).expect("written");
+        assert_eq!(file.statements.len(), 1, "120 KiB protection envelope must fit under 192 KiB decode ceiling");
     }
 }

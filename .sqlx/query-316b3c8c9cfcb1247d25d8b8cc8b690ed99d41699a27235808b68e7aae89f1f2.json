@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices SET patch_raised_settings = $3::text::jsonb WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "316b3c8c9cfcb1247d25d8b8cc8b690ed99d41699a27235808b68e7aae89f1f2"
+}

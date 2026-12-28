@@ -1463,6 +1463,10 @@ async fn try_show_device_policy(
             reported_policy_sha256: delivery.reported_policy_sha256.map(|b| hex_encode(&b)),
             policy_refused_sha256: delivery.policy_refused_sha256.map(|b| hex_encode(&b)),
             policy_refused_reason: delivery.policy_refused_reason,
+            policy_refused_settings: delivery.policy_refused_settings,
+            policy_refused_count: delivery.policy_refused_count,
+            policy_refused_check: delivery.policy_refused_check,
+            policy_refused_detail: delivery.policy_refused_detail,
         },
     ))
 }

@@ -2266,6 +2266,23 @@
 									{#if effectivePolicy.policy_refused_sha256}
 										(<code>{shortId(effectivePolicy.policy_refused_sha256)}</code>)
 									{/if}
+									{#if effectivePolicy.policy_refused_reason === 'below_floor'}
+										{#if effectivePolicy.policy_refused_check}
+											<span>
+												— check <code>{effectivePolicy.policy_refused_check}</code>
+												{#if effectivePolicy.policy_refused_detail}
+													(<code>{effectivePolicy.policy_refused_detail}</code>)
+												{/if}
+											</span>
+										{/if}
+										{#if effectivePolicy.policy_refused_settings && effectivePolicy.policy_refused_settings.length > 0}
+											<span>
+												— weakened settings ({effectivePolicy.policy_refused_count ??
+													effectivePolicy.policy_refused_settings.length}):
+												{effectivePolicy.policy_refused_settings.join(', ')}
+											</span>
+										{/if}
+									{/if}
 								</div>
 							{/if}
 

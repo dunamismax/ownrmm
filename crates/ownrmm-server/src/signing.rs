@@ -176,6 +176,19 @@ pub(crate) struct Entry<P, S> {
 /// Every signing request for a run (`MT-164`).
 pub(crate) type Runs = Registry<Prepared, Signed>;
 
+impl Registry<Prepared, Signed> {
+    /// Whether an in-memory, not-yet-run signing request holds a technician-allowed job statement for
+    /// `(device_id, job_id)` (`MT-284` item 3, `MT-178`).
+    pub(crate) fn has_technician_job(&self, tenant: &Id, device_id: &Id, job_id: &Id, now_mono_ms: u64) -> bool {
+        self.living(now_mono_ms).iter().any(|entry| {
+            entry.tenant == *tenant
+                && !matches!(entry.phase, Phase::Ran)
+                && entry.prepared.asked.is_for(Role::Technician)
+                && entry.prepared.view.targets.iter().any(|t| t.target.device_id == *device_id && t.job_id == *job_id)
+        })
+    }
+}
+
 /// Signing requests of one kind: bounded, in memory, gone with the process (`MT-164`).
 pub struct Registry<P, S>(Mutex<Vec<Entry<P, S>>>);
 

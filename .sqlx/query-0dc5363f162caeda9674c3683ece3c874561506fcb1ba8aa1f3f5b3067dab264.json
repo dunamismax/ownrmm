@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n                         SET reported_policy_sha256 = $3,\n                             policy_statement = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement END,\n                             policy_statement_id = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement_id END,\n                             policy_statement_sha256 = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement_sha256 END\n                         WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0dc5363f162caeda9674c3683ece3c874561506fcb1ba8aa1f3f5b3067dab264"
+}

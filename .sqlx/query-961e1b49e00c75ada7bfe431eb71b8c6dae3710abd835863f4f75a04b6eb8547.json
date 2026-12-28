@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n                     SET policy_refused_sha256 = $3,\n                         policy_refused_reason = $4,\n                         policy_refused_hello_sha256 = $5,\n                         policy_refused_settings = $6::text::jsonb,\n                         policy_refused_count = $7,\n                         policy_refused_check = $8,\n                         policy_refused_detail = $9\n                     WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Text",
+        "Bytea",
+        "Text",
+        "Int4",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "961e1b49e00c75ada7bfe431eb71b8c6dae3710abd835863f4f75a04b6eb8547"
+}

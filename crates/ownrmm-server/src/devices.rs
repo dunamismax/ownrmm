@@ -21,10 +21,12 @@ use ownrmm_db::{
 };
 use ownrmm_proto::api::{
     DeviceInfo, DeviceRing, DeviceSummary, DeviceUninstallRequestResponse, EmptyRequest, Page, SMALL_REQUEST_BYTES,
+    UninstallDeviceRequest,
 };
 use ownrmm_proto::audit::AuditActor;
 use ownrmm_proto::channel::{Capability, ServerFrame};
 use ownrmm_proto::encoding::{Id, hex_encode};
+use ownrmm_proto::intent::{PROTECTION_FLOOR_FEATURE, PcAct, SIGNER_CLOCK_MS};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::FRAME_BYTES_TO_SERVER;
 use ownrmm_proto::uninstall::{AgentUninstall, UNINSTALL_FEATURE, UninstallHistoryCursor, UninstallSource};
@@ -34,8 +36,9 @@ use crate::alerts::{decode_cursor_param, parse_limit};
 use crate::authz::{Action, Facts};
 use crate::entropy::new_id;
 use crate::remote_access::device_remote_access_summary;
-use crate::respond::{self, Refusal};
+use crate::respond::{self, Refusal, SigningProblem};
 use crate::session::database_refusal;
+use crate::signing::list_in_force;
 use crate::state::{AppState, Listener, Shared};
 use crate::terminal_registry::Withdrawal;
 
@@ -332,23 +335,75 @@ async fn try_uninstall(
         return Err(Refusal::BadRequest);
     }
     let device_id = named(parameters)?;
-    let _: EmptyRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+    let req: UninstallDeviceRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
+    let raw_statement = req.statement;
+    let raw_statement_json =
+        raw_statement.as_ref().map(serde_json::to_string).transpose().map_err(|_| Refusal::Internal)?;
 
-    let request_id = new_id().map_err(|_| Refusal::Internal)?;
+    let fallback_request_id = new_id().map_err(|_| Refusal::Internal)?;
     let actor = cleared.operator().id.clone();
     let tenant_id = cleared.scope()?.tenant().clone();
     let failed = |error: ownrmm_db::Error| database_refusal(state, &error);
 
     let mut change = cleared.tenant_change(state, Hold::Shared).await?;
     let now_ms = change.now_ms;
-    let (info, already_pending) =
-        match change.tx.request_device_uninstall(&request_id, &device_id, &actor, now_ms).await.map_err(failed)? {
-            RequestUninstallOutcome::Created(info) => (info, false),
-            RequestUninstallOutcome::AlreadyPending(info) => (info, true),
-            RequestUninstallOutcome::DeviceRevoked => return Err(Refusal::DeviceRevoked),
-            RequestUninstallOutcome::DeviceAlreadyRemoved => return Err(Refusal::DeviceAlreadyRemoved),
-            RequestUninstallOutcome::NotFound => return Err(Refusal::NotFound),
+
+    // MT-283: verify optional signed `remove_agent` statement before storing.
+    let (request_id, verified_statement) =
+        if let (Some(envelope), Some(stmt_json)) = (&raw_statement, raw_statement_json.as_deref()) {
+            let settings = change.tx.tenant_signing().await.map_err(failed)?;
+            let (list, _) = list_in_force(&tenant_id, settings, now_ms)?;
+            let stmt = list.protection_statement(envelope).map_err(|refusal| match refusal {
+                ownrmm_proto::intent::Refusal::UnknownSigner => Refusal::Signing(SigningProblem::KeyUnknown),
+                ownrmm_proto::intent::Refusal::NoKeyList | ownrmm_proto::intent::Refusal::KeyListExpired(_) => {
+                    Refusal::Signing(SigningProblem::NoKeyList)
+                }
+                _ => Refusal::Signing(SigningProblem::Mismatch),
+            })?;
+            if !matches!(stmt.act, PcAct::RemoveAgent) {
+                return Err(Refusal::Signing(SigningProblem::Mismatch));
+            }
+            if stmt.signed_ms > now_ms.saturating_add(SIGNER_CLOCK_MS) || stmt.expires_ms <= now_ms {
+                return Err(Refusal::Signing(SigningProblem::Clock));
+            }
+            let device = change
+                .tx
+                .signing_devices(std::slice::from_ref(&device_id))
+                .await
+                .map_err(failed)?
+                .into_iter()
+                .next()
+                .ok_or(Refusal::NotFound)?;
+            if stmt.target.device_id != device.id
+                || stmt.target.device_key.0 != device.public_key
+                || stmt.target.hostname != device.hostname
+            {
+                return Err(Refusal::Signing(SigningProblem::Mismatch));
+            }
+            (stmt.statement_id.clone(), Some((stmt.statement_id, stmt_json)))
+        } else {
+            (fallback_request_id, None)
         };
+
+    let (info, already_pending) = match change
+        .tx
+        .request_device_uninstall_with_statement(
+            &request_id,
+            &device_id,
+            &actor,
+            verified_statement.as_ref().map(|(id, json)| (id, *json)),
+            now_ms,
+        )
+        .await
+        .map_err(failed)?
+    {
+        RequestUninstallOutcome::Created(info) => (info, false),
+        RequestUninstallOutcome::AlreadyPending(info) => (info, true),
+        RequestUninstallOutcome::DeviceRevoked => return Err(Refusal::DeviceRevoked),
+        RequestUninstallOutcome::DeviceAlreadyRemoved => return Err(Refusal::DeviceAlreadyRemoved),
+        RequestUninstallOutcome::NotFound => return Err(Refusal::NotFound),
+        RequestUninstallOutcome::StatementConflict => return Err(Refusal::Conflict),
+    };
 
     let channels = state.channels.clone();
     let scheduler = state.scheduler.clone();
@@ -356,6 +411,7 @@ async fn try_uninstall(
     let push_device = device_id.clone();
     let push_req_id = info.id.clone();
     let push_req_ms = info.requested_at_ms;
+    let push_statement = raw_statement;
     let dispatch_outcome = Arc::new(Mutex::new((false, None, false)));
     let dispatch_outcome_hook = dispatch_outcome.clone();
 
@@ -365,6 +421,7 @@ async fn try_uninstall(
                 Some(conn) if conn.tenant_id == push_tenant => {
                     if conn.hello_received {
                         let supports = conn.negotiated_features.contains(UNINSTALL_FEATURE);
+                        let pf = conn.negotiated_features.contains(PROTECTION_FLOOR_FEATURE);
                         let dispatched = if supports && !scheduler.is_quarantined() {
                             channels
                                 .send_frame(
@@ -372,7 +429,8 @@ async fn try_uninstall(
                                     ServerFrame::AgentUninstall(AgentUninstall {
                                         request_id: push_req_id,
                                         requested_at_ms: push_req_ms,
-                                        statement: None,
+                                        // MT-283 item 2: attach statement only when protection-floor.v1 is negotiated.
+                                        statement: if pf { push_statement } else { None },
                                     }),
                                 )
                                 .is_ok()

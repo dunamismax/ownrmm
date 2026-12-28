@@ -22,7 +22,7 @@ use ownrmm_proto::encoding::{Arch, Bytes, FixedBytes, Id, OsFamily, Sha256Hex, V
 use ownrmm_proto::enroll::{EnrollFacts, EnrollResponse, EnrollmentToken, ErrorBody, build_enroll_request};
 use ownrmm_proto::event_log::EVENT_LOG_FEATURE;
 use ownrmm_proto::install::INSTALL_FEATURE;
-use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
+use ownrmm_proto::intent::{PROTECTION_FLOOR_FEATURE, SIGNED_MODE_FEATURE};
 use ownrmm_proto::inventory::{
     DAILY_SERVICES_FEATURE, INVENTORY_FEATURE, InventoryChunk, InventorySection, InventoryTimeSource,
 };
@@ -672,6 +672,7 @@ fn pr_42_to_pr_50_pr_127_pr_161_channel_handshake_wrong_signatures_revoked_archi
                 BACKUP_FEATURE.to_owned(),
                 SIGNED_MODE_FEATURE.to_owned(),
                 SIGNED_JOB_FEATURE.to_owned(),
+                PROTECTION_FLOOR_FEATURE.to_owned(),
                 INSTALL_FEATURE.to_owned(),
                 RESTART_FEATURE.to_owned(),
                 TERMINAL_FEATURE.to_owned(),
@@ -1396,6 +1397,7 @@ fn pr_149_pr_122_version_pairs_feature_negotiation_and_180_day_reconnect() {
                 BACKUP_FEATURE.to_owned(),
                 SIGNED_MODE_FEATURE.to_owned(),
                 SIGNED_JOB_FEATURE.to_owned(),
+                PROTECTION_FLOOR_FEATURE.to_owned(),
                 INSTALL_FEATURE.to_owned(),
                 RESTART_FEATURE.to_owned(),
                 TERMINAL_FEATURE.to_owned(),

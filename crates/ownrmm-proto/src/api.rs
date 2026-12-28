@@ -56,6 +56,7 @@ pub use crate::remote_access::{
     RustDeskConfigSource, RustDeskIdProblem, RustDeskObservationStatus, RustDeskRelayConfig, RustDeskRelayVerdictCode,
     RustDeskServiceState,
 };
+use crate::sign::Envelope;
 pub use crate::uninstall::{
     DeviceUninstallRequestStatus, UninstallMechanism, UninstallRecordActorKind, UninstallSource,
 };
@@ -1396,6 +1397,76 @@ pub struct DeviceUninstallRequestInfo {
     pub dispatched_at_ms: Option<u64>,
     /// When the request reached a terminal status, or `null` while `pending`.
     pub resolved_at_ms: Option<u64>,
+}
+
+/// Optional body for `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall` (`MT-141.1`, `MT-283`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct UninstallDeviceRequest {
+    /// Optional signed `ownrmm.v1.protection` (`kind = "remove_agent"`) envelope (`PF-23`, `PR-274`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown> | undefined"))]
+    pub statement: Option<Envelope>,
+}
+
+/// Request body for `PUT /api/v1/tenants/{tenant_id}/protection-exceptions` (`MT-285` item 1, `PF-13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct ProtectionExceptionsRequest {
+    /// Signed `ownrmm.v1.protection` (`kind = "tenant"`) envelope (`PF-13`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub exceptions_list: Envelope,
+}
+
+/// Response of `PUT /api/v1/tenants/{tenant_id}/protection-exceptions` (`MT-285` item 1). Contains metadata only,
+/// never setting values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ProtectionExceptionsResponse {
+    /// Signer timestamp from the stored exceptions list (ms).
+    pub signed_ms: u64,
+    /// Expiration timestamp from the stored exceptions list (ms).
+    pub expires_ms: u64,
+    /// Short 16-hex identifier of the signing operator key.
+    pub key_id: String,
+    /// Number of exceptions in the list.
+    pub exception_count: u32,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement` (`MT-285` item 2, `PF-14`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PolicyStatementRequest {
+    /// Exact lowercase hex SHA-256 of the device's compiled effective policy this statement covers.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub policy_sha256: Sha256Hex,
+    /// Signed `ownrmm.v1.protection` (`kind = "pc"`) envelope (`PF-14`).
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "Record<string, unknown>"))]
+    pub statement: Envelope,
+}
+
+/// Response of `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement` (`MT-285` item 2). Contains
+/// metadata only, never setting values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PolicyStatementResponse {
+    /// Statement identifier from the stored `kind = "pc"` envelope.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub statement_id: Id,
+    /// Short 16-hex identifier of the signing operator key.
+    pub key_id: String,
+    /// Exact lowercase hex SHA-256 of the compiled policy it is bound to.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub policy_sha256: Sha256Hex,
+    /// Signer timestamp (ms).
+    pub signed_ms: u64,
+    /// Expiration timestamp (ms).
+    pub expires_ms: u64,
+    /// Number of exceptions in the statement.
+    pub exception_count: u32,
 }
 
 /// Response of `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall` (`MT-141.1`, `PR-182.4`).
@@ -4808,6 +4879,14 @@ pub struct DeviceEffectivePolicy {
     pub policy_refused_sha256: Option<String>,
     /// Reason for the last policy refusal, if any (`PR-93`).
     pub policy_refused_reason: Option<PolicyRefusal>,
+    /// Weakened setting names reported in a `below_floor` refusal (at most 32 names, zero values; `MT-282`, `PR-273`).
+    pub policy_refused_settings: Option<Vec<String>>,
+    /// Total count of weakened settings in a `below_floor` refusal (`0` when refused before diff; `PR-273`).
+    pub policy_refused_count: Option<u32>,
+    /// Short refusal check name when a `below_floor` refusal occurred before diff (`PR-273`).
+    pub policy_refused_check: Option<String>,
+    /// Optional clock or member name on a `below_floor` refusal (zero values; `PR-273`).
+    pub policy_refused_detail: Option<String>,
 }
 
 /// Request body for `POST /api/v1/tenants/{tenant_id}/policies/preview` (`MT-117`, `MT-118`).
@@ -6627,6 +6706,11 @@ pub fn typescript() -> String {
         DeviceUninstallRequestStatus::decl(&config),
         UninstallActorInfo::decl(&config),
         DeviceUninstallRequestInfo::decl(&config),
+        UninstallDeviceRequest::decl(&config),
+        ProtectionExceptionsRequest::decl(&config),
+        ProtectionExceptionsResponse::decl(&config),
+        PolicyStatementRequest::decl(&config),
+        PolicyStatementResponse::decl(&config),
         DeviceUninstallRequestResponse::decl(&config),
         DeviceUninstallRecord::decl(&config),
         DeviceUninstallHistoryResponse::decl(&config),

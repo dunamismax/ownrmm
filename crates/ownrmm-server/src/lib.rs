@@ -80,6 +80,7 @@ pub mod policy_api;
 mod policy_change;
 mod policy_input;
 pub mod presence;
+pub mod protection;
 pub mod pushover;
 pub mod ratelimit;
 pub mod recompiler;

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n             SET policy_refused_exceptions_signed_ms = coalesce($3, policy_refused_exceptions_signed_ms),\n                 policy_refused_statement_id = coalesce($4, policy_refused_statement_id)\n             WHERE tenant_id = $1 AND id = $2\n               AND policy_refused_settings IS NOT NULL",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d4cf1371d9e43754338cff4432bb72425331f9bc48450f5e628014357deef698"
+}

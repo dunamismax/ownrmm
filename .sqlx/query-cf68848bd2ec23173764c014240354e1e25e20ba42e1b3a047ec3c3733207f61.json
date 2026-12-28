@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices\n                         SET reported_policy_sha256 = $3,\n                             policy_refused_sha256 = NULL,\n                             policy_refused_reason = NULL,\n                             policy_refused_hello_sha256 = NULL,\n                             policy_refused_settings = NULL,\n                             policy_refused_count = NULL,\n                             policy_refused_check = NULL,\n                             policy_refused_detail = NULL,\n                             policy_refused_exceptions_signed_ms = NULL,\n                             policy_refused_statement_id = NULL,\n                             policy_statement = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement END,\n                             policy_statement_id = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement_id END,\n                             policy_statement_sha256 = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement_sha256 END\n                         WHERE tenant_id = $1 AND id = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Bytea",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cf68848bd2ec23173764c014240354e1e25e20ba42e1b3a047ec3c3733207f61"
+}

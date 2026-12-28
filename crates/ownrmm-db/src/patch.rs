@@ -189,6 +189,25 @@ impl TenantTx {
 
         let passed_over = self.store_patch_outcomes(device, input.outcome_row_ids, &report.outcomes, received).await?;
 
+        // Persist `raised_settings` onto `app.devices` (already locked exclusively at place 11; `MT-282` item 2, `PR-275`).
+        let raised_json: Option<String> = if report.raised_settings.is_empty() {
+            None
+        } else {
+            let arr = Value::Array(report.raised_settings.iter().cloned().map(Value::Str).collect());
+            Some(
+                String::from_utf8(json::to_canonical(&arr))
+                    .map_err(|_| invalid("raised_settings JSON is not UTF-8"))?,
+            )
+        };
+        sqlx::query!(
+            "UPDATE app.devices SET patch_raised_settings = $3::text::jsonb WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            device,
+            raised_json,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+
         sqlx::query!(
             r#"INSERT INTO app.device_patch_reports
                    (id, tenant_id, device_id, report_id, sequence, collected_at, time_source, received_at,

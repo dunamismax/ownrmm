@@ -134,8 +134,8 @@ pub use platform::PlatformTx;
 pub use policy::{
     CommitPolicyReportInput, CommitPolicyReportOutcome, CompiledPolicyRow, DevicePolicyDeliveryState,
     PolicyCompileLimitDetail, PolicyTarget, RecompileDeviceCheck, RecordHelloPolicyOutcome, RecordPolicyAckOutcome,
-    SaveCompiledPolicyInput, SaveCompiledPolicyOutcome, StoredComplianceSetting, StoredPolicyReport,
-    ring_str as ring_name,
+    SaveCompiledPolicyInput, SaveCompiledPolicyOutcome, StorePolicyStatementOutcome, StoredComplianceSetting,
+    StoredPolicyReport, ring_str as ring_name,
 };
 pub use policy_authoring::{
     ActiveDevicePolicyInput, CreatedPolicy, CreatedTag, DeletedTag, DevicePlacementRow, GlobalPolicyRow,
@@ -170,8 +170,8 @@ pub use signature_withdrawals::{
     StoredStatement, WaitingWithdrawal, WithdrawalAnswer, withdrawal_ends_ms,
 };
 pub use signing::{
-    JobSignatures, RequireSignaturesOutcome, SealedSignature, SigningDevice, TenantSigning, TenantSigningSettings,
-    seal_statement_salt,
+    JobSignatures, RequireSignaturesOutcome, SealedSignature, SigningDevice, TenantProtectionExceptions, TenantSigning,
+    TenantSigningSettings, seal_statement_salt,
 };
 pub use tenants::{
     ArchiveOutcome, ArchivedTenantCounts, CreatedSite, DeletedSite, RenamedSite, SITES_PAGE, SITES_PER_TENANT, Site,

@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Tracks P, S, A, W · `P3.2d5` Commit 4: `Q-239`, `Q-240`, and `Q-227` with `Q-87` twenty-fifth reading.**
+
+- Completed `Q-87` fresh-context independent second reading of `Section 10`, `MT-261`, `MT-262`, `PR-302`, and `WU-18`/`WU-22`/`WU-28`/`WU-37`/`WU-63`/`WU-64`/`WU-93`/`WU-141`/`WU-150`/`WU-172` (all 4 critical, 5 major, and 4 minor findings incorporated and logged in `docs/spec/patching.md` and `docs/spec/multi-tenancy.md`).
+- Implemented `Q-239` (`Condition::RestartInterruptsAway`, `StepUp::When` on `Action::RequestReboot`, body decoded before `granted.confirm` and rechecked at commit, `api.ts` `allowStepUp` for `after_notice`, `RestartPanel.svelte` copy) and `Q-240` (`UpdateSettings::builtin_notice()` 30-min / 3 × 60-min notice when no Windows Update policy reaches a PC, `Observe` refusal for any Windows Update policy with effective `observe`, `has_verified_policy` + `PF-4` fail-closed guard on agent, `has_confirmed_its_policy` kept strict on server, decoupled `want_boot_name`).
+- Implemented `Q-227`: raised WUA `SupersededUpdateIDs` read cap from 512 to 5,000 (`texts_bounded`) so healthy Defender definitions never trigger false `supersedes_unreadable`; persisted `unreadable_only_scans` (`0..=3`) in `patch_journal.cache`; wired `WU-18` 1h/2h retries while `< 3`, `rescan_required` -> `Idle` at 3 while keeping `incomplete: ["unreadable"]` and `WU-34`/`WU-164` strictly on `is_whole`; implemented pre-truncation `WU-115`-merged transitive supersession and quality-group `supersedes_unreadable` holds (3 of 5 realistic Windows updates remain eligible; 2 of 5 under `supersedes_unreadable`).
+- Passed full §4 Rust + Windows agent cross-check + Web gates (`cargo fmt --check`, workspace clippy, `./scripts/check-workspace.sh`, `./scripts/check-windows-agent.sh`, `cargo test --workspace --locked` on disposable PG 18.7: 2,914 passed / 0 failed / 14 ignored, and `web/` `pnpm check && pnpm lint && pnpm test && pnpm build && pnpm e2e --project=chromium`).
+
 **2026-12-28 · Tracks A, O · `P3.2d5` Commit 3: single `windows-updates` feature switch (off by default) and `lab-install.json` removal.**
 
 - Renamed Cargo feature `lab-install` to `windows-updates` (still off by default) across `ownrmm-agent-core`, `ownrmm-agent`, `.github/workflows/ci.yml`, `scripts/check-windows-agent.sh`, `scripts/ci-agent-build.sh`, and `scripts/agent-cannot-install.sh`, and consolidated `ACTS_ON_POLICY`, `INSTALLS_BY_NAME`, `RESTARTS_BY_REQUEST`, and `may_take` behind one central `ownrmm_agent_core::patch::WINDOWS_UPDATES` constant.

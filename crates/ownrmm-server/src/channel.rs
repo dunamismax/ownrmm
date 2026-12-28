@@ -34,16 +34,17 @@ use ownrmm_proto::api::{JobOutputPiece, TrustChangeState};
 use ownrmm_proto::backup::{BackupAckStatus, BackupRejectReason, BackupReport, BackupReportAck};
 use ownrmm_proto::channel::{
     AgentFrame, Auth, Bye, ByeReason, Challenge, ErrorFrame, FrameError, Framed, HandshakeError, HandshakeExpectation,
-    HeartbeatAck, Hello, PROTOCOL_V1, PolicyAck, SUBPROTOCOL_V1, SeqCheck, ServerFrame, UpdateState, UpdateStatus,
-    Welcome, close, decode_agent_frame,
+    HeartbeatAck, Hello, PROTOCOL_V1, PolicyAck, PolicyRefusal, SUBPROTOCOL_V1, SeqCheck, ServerFrame, UpdateState,
+    UpdateStatus, Welcome, close, decode_agent_frame,
 };
 use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex, Version, b64_encode};
 use ownrmm_proto::enroll::ErrorBody;
 use ownrmm_proto::event_log::{EventLogReport, EventLogReportAck, EventLogReportAckStatus, EventLogReportRejectReason};
 use ownrmm_proto::install::{INSTALL_FEATURE, InstallOffer};
+use ownrmm_proto::intent::protection::EXCEPTIONS_BYTES;
 use ownrmm_proto::intent::{
-    SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustReportFrame, TrustWithdraw, stored_trust_change,
-    stored_withdrawal,
+    PROTECTION_FLOOR_FEATURE, SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustExceptions, TrustKeys,
+    TrustReportFrame, TrustWithdraw, stored_trust_change, stored_withdrawal,
 };
 use ownrmm_proto::inventory::{
     AssemblyOutcome, CompletedSection, DAILY_SERVICES_FEATURE, INVENTORY_FEATURE, InventoryAck, InventoryAckStatus,
@@ -54,6 +55,7 @@ use ownrmm_proto::job::{
     AckReason, JobAck, JobOffer, JobOutput, JobOutputAck, JobRef, JobResult, JobStatus, Reminder, SIGNED_JOB_FEATURE,
     START_GRANT_FEATURE, SignedOffer, StartRequest,
 };
+use ownrmm_proto::json;
 use ownrmm_proto::limits::{EffectiveLimits, HANDSHAKE_FRAME_BYTES};
 use ownrmm_proto::patch::{PatchAckStatus, PatchRejectReason, PatchReport, PatchReportAck};
 use ownrmm_proto::policy::DEFENDER_FAMILY;
@@ -1294,6 +1296,8 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                     &mut send_seq,
                     &mut last_compiled_policy_sha256,
                     &mut policy_retry_deadline,
+                    negotiated_features.contains(PROTECTION_FLOOR_FEATURE),
+                    &mut trust,
                 )
                 .await
                 {
@@ -1310,8 +1314,13 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                 }
             }
             () = ctx.trust_wake.notified(), if !ctx.agent_removed && hello_received && negotiated_features.contains(SIGNED_MODE_FEATURE) => {
-                match deliver_trust_if_due(state, &ctx, ws, &mut send_seq, &mut trust).await {
-                    JobStep::Continue => {}
+                let pf_negotiated = negotiated_features.contains(PROTECTION_FLOOR_FEATURE);
+                match deliver_trust_if_due(state, &ctx, ws, &mut send_seq, pf_negotiated, &mut trust).await {
+                    JobStep::Continue => {
+                        if !trust.gates_policy() && std::mem::take(&mut trust.policy_deferred) {
+                            ctx.policy_wake.notify_one();
+                        }
+                    }
                     JobStep::CloseRevoked => {
                         close_with(ws, close::REVOKED, "revoked").await;
                         return;
@@ -1729,6 +1738,8 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                     &mut last_reported_policy_sha256,
                                     &mut last_compiled_policy_sha256,
                                     &mut policy_retry_deadline,
+                                    negotiated_features.contains(PROTECTION_FLOOR_FEATURE),
+                                    &mut trust,
                                 )
                                 .await
                                 {
@@ -1929,6 +1940,8 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                 &mut last_reported_policy_sha256,
                                 &mut last_compiled_policy_sha256,
                                 &mut policy_retry_deadline,
+                                negotiated_features.contains(PROTECTION_FLOOR_FEATURE),
+                                &mut trust,
                             )
                             .await
                             {
@@ -2223,11 +2236,13 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                             }
                         }
                         AgentFrame::TrustAck(ack) => {
+                            let pf_negotiated = negotiated_features.contains(PROTECTION_FLOOR_FEATURE);
                             // An answer to nothing that was sent says nothing, and is not worth a line in the log.
                             let answered = trust.answered(framed.re, &ack, state.bounds.trust_list_retry);
                             if let (Some(carried), Some(reason)) = (&answered, &ack.reason) {
                                 let what = match carried {
                                     Carried::List(_) => "key_list_refused",
+                                    Carried::Exceptions(_) => "protection_exceptions_refused",
                                     Carried::Change(_) => "trust_change_refused",
                                     Carried::Withdrawal(_) => "signature_withdrawal_refused",
                                 };
@@ -2238,21 +2253,28 @@ async fn run_established(state: &Arc<Shared>, mut ctx: AuthenticatedCtx, ws: &mu
                                     store_change_refusal(state, &ctx, *serial, &ack).await
                                 }
                                 Some(Carried::Withdrawal(id)) => store_withdrawal_answer(state, &ctx, id, &ack).await,
-                                Some(Carried::List(_)) | None => JobStep::Continue,
+                                Some(Carried::List(_) | Carried::Exceptions(_)) | None => JobStep::Continue,
                             };
                             if matches!(stored, JobStep::CloseGoingAway) {
                                 close_with(ws, close::GOING_AWAY, "going away").await;
                                 return;
                             }
                             // Nothing else was looked for while it was on its way. A list that was taken is followed by a
-                            // report, and only that says that the PC holds it.
+                            // report, and only that says that the PC holds it; under `protection-floor.v1`, advance to
+                            // `trust.exceptions` immediately and wake `policy.set` once gating clears (`MT-281`).
                             let look = match &answered {
-                                Some(Carried::List(_)) => !ack.accepted || trust.look_again,
+                                Some(Carried::List(_)) => !ack.accepted || trust.look_again || pf_negotiated,
+                                Some(Carried::Exceptions(_)) => {
+                                    ctx.policy_wake.notify_one();
+                                    true
+                                }
                                 Some(Carried::Change(_) | Carried::Withdrawal(_)) => true,
                                 None => false,
                             };
                             if look {
                                 ctx.trust_wake.notify_one();
+                            } else if !trust.gates_policy() && std::mem::take(&mut trust.policy_deferred) {
+                                ctx.policy_wake.notify_one();
                             }
                         }
                         AgentFrame::UpdateStatus(status) => {
@@ -3085,9 +3107,10 @@ async fn handle_hello(
     let lacks_terminals = hello.capabilities.get("conpty").is_some_and(|capability| !capability.available);
     state.channels.note_lacks_terminals(&ctx.device_id, &ctx.session_id, lacks_terminals);
 
-    // PR-201: the key list goes before any `job.offer`, and is read after `mark_hello`, so none stored since is missed.
+    let pf_negotiated = negotiated_features.contains(PROTECTION_FLOOR_FEATURE);
+    // PR-201 & PF-18 item 2: key list and tenant exceptions go before any `job.offer` / `policy.set`.
     if negotiated_features.contains(SIGNED_MODE_FEATURE) {
-        let step = deliver_trust_if_due(state, ctx, ws, send_seq, trust).await;
+        let step = deliver_trust_if_due(state, ctx, ws, send_seq, pf_negotiated, trust).await;
         if !matches!(step, JobStep::Continue) {
             return step;
         }
@@ -3099,10 +3122,19 @@ async fn handle_hello(
         return step;
     }
 
-    // PR-95, PR-175, MT-122.3: read fresh delivery state AFTER `mark_hello` so no concurrent compile can slip
+    // PR-95, PR-175, MT-122.3, MT-281: read fresh delivery state AFTER `mark_hello` so no concurrent compile can slip
     // through a lost-wakeup window or send a stale pre-commit snapshot on the wire.
-    let pstep =
-        deliver_policy_if_due(state, ctx, ws, send_seq, last_compiled_policy_sha256, policy_retry_deadline).await;
+    let pstep = deliver_policy_if_due(
+        state,
+        ctx,
+        ws,
+        send_seq,
+        last_compiled_policy_sha256,
+        policy_retry_deadline,
+        pf_negotiated,
+        trust,
+    )
+    .await;
     if !matches!(pstep, JobStep::Continue) {
         return pstep;
     }
@@ -3110,7 +3142,7 @@ async fn handle_hello(
     // PR-183: if this device has a pending remote uninstall request and negotiated `uninstall.v1`, dispatch
     // `agent.uninstall` on reconnect whenever the server is not in restore quarantine (`TM-53`).
     if negotiated_features.contains(UNINSTALL_FEATURE) && !state.scheduler.is_quarantined() {
-        let ustep = dispatch_pending_uninstall_if_any(state, ctx, ws, send_seq).await;
+        let ustep = dispatch_pending_uninstall_if_any(state, ctx, ws, send_seq, pf_negotiated).await;
         if !matches!(ustep, JobStep::Continue) {
             return ustep;
         }
@@ -3137,8 +3169,18 @@ struct TrustOnItsWay {
     /// The PC refused the list with this serial. It is left alone until the PC reports again or its time comes, so that
     /// the withdrawals behind it are not held up.
     list_left_alone: Option<u64>,
+    /// Key list serial accepted on this connection (`trust.ack { accepted: true }`), avoiding re-send while awaiting `trust.report`.
+    accepted_list_serial: Option<u64>,
     /// When to look again for a list: after a refusal that can pass, or when no answer has come by then.
     list_retry_at: Option<Instant>,
+    /// Refused tenant exceptions list `signed_ms` left alone on this connection (`PR-271`).
+    exceptions_left_alone: Option<u64>,
+    /// Accepted tenant exceptions list `signed_ms` on this connection (`MT-281` item 2).
+    accepted_exceptions_signed_ms: Option<u64>,
+    /// When to retry `trust.exceptions` after a passing refusal (e.g. `on_probation`).
+    exceptions_retry_at: Option<Instant>,
+    /// Whether a `policy.set` evaluation was deferred behind pending `trust.keys` or `trust.exceptions` (`MT-281` item 1).
+    policy_deferred: bool,
     /// The same for the trust change with this serial. Until then that one is left alone, and any other is not.
     change_retry_at: Option<(Instant, u64)>,
     /// The withdrawals that the PC did not take: when to send each again, or `None` until it reports something else.
@@ -3152,6 +3194,8 @@ struct TrustOnItsWay {
 enum Carried {
     /// The tenant's list with this serial.
     List(u64),
+    /// The tenant's protection exceptions list with this `signed_ms` (`PR-271`).
+    Exceptions(u64),
     /// The trust change with this serial.
     Change(u64),
     /// The withdrawal in this row.
@@ -3161,13 +3205,22 @@ enum Carried {
 impl TrustOnItsWay {
     /// The reasons that can pass by themselves.
     const PASSING: [&str; 5] = ["no_time", "not_stored", "no_record", "signed_in_future", "expired"];
-    /// Those that can pass for a withdrawal alone (`PR-208`, item 4).
+    /// Those that can pass for a withdrawal or exceptions list alone (`PR-208` item 4, `PR-271` item 3).
     const PASSING_FOR_WITHDRAWALS: [&str; 3] = ["no_key_list", "on_probation", "no_room"];
+
+    /// Whether `policy.set` must wait for an in-flight `trust.keys` or `trust.exceptions` (`MT-281` item 1).
+    fn gates_policy(&self) -> bool {
+        matches!(self.unanswered, Some((_, Carried::List(_) | Carried::Exceptions(_))))
+    }
 
     /// When there is something to do that nobody will wake this connection for.
     fn next_retry(&self) -> Option<Instant> {
         let withdrawals = self.withdrawals_left_alone.iter().filter_map(|(_, at)| *at);
-        [self.list_retry_at, self.change_retry_at.map(|(at, _)| at)].into_iter().flatten().chain(withdrawals).min()
+        [self.list_retry_at, self.exceptions_retry_at, self.change_retry_at.map(|(at, _)| at)]
+            .into_iter()
+            .flatten()
+            .chain(withdrawals)
+            .min()
     }
 
     /// Goes on after a time that has come. Whether there is something to look for.
@@ -3176,12 +3229,17 @@ impl TrustOnItsWay {
         if list {
             self.list_left_alone = None;
         }
+        let exceptions = self.exceptions_retry_at.take_if(|at| now >= *at).is_some();
+        if exceptions {
+            self.exceptions_left_alone = None;
+        }
         let change = self.change_retry_at.take_if(|(at, _)| now >= *at).is_some();
         let before = self.withdrawals_left_alone.len();
         self.withdrawals_left_alone.retain(|(_, at)| at.is_none_or(|at| now < at));
         let withdrawal = self.withdrawals_left_alone.len() < before;
         let over = match &self.unanswered {
             Some((_, Carried::List(_))) => list,
+            Some((_, Carried::Exceptions(_))) => exceptions,
             Some((_, Carried::Change(_))) => change,
             Some((_, Carried::Withdrawal(id))) => !self.withdrawals_left_alone.iter().any(|(left, _)| left == id),
             None => false,
@@ -3192,7 +3250,7 @@ impl TrustOnItsWay {
         if change {
             self.taken = None;
         }
-        list || change || withdrawal
+        list || exceptions || change || withdrawal
     }
 
     /// Leaves a withdrawal alone until then, or until the PC reports something else.
@@ -3214,6 +3272,20 @@ impl TrustOnItsWay {
             Carried::List(serial) => {
                 self.list_retry_at = again;
                 self.list_left_alone = (!ack.accepted).then_some(*serial);
+                if ack.accepted {
+                    self.accepted_list_serial = Some(*serial);
+                }
+            }
+            Carried::Exceptions(signed_ms) if ack.accepted => {
+                self.exceptions_retry_at = None;
+                self.exceptions_left_alone = None;
+                self.accepted_exceptions_signed_ms = Some(*signed_ms);
+            }
+            Carried::Exceptions(signed_ms) => {
+                let reason = ack.reason.as_deref().unwrap_or_default();
+                let passes = again.is_some() || Self::PASSING_FOR_WITHDRAWALS.contains(&reason);
+                self.exceptions_retry_at = passes.then(|| Instant::now() + retry);
+                self.exceptions_left_alone = Some(*signed_ms);
             }
             Carried::Withdrawal(id) if ack.accepted => self.withdrawals_left_alone.retain(|(left, _)| left != id),
             Carried::Withdrawal(id) => {
@@ -3243,12 +3315,14 @@ impl TrustOnItsWay {
 }
 
 /// Sends the PC what there is for it of what others signed: first its trust change (`PR-207`), then the tenant's newest key
-/// list (`PR-201`, `MT-165`), and then what operators took back (`PR-208`).
+/// list (`PR-201`, `MT-165`), then the tenant's protection exceptions list (`PR-271`, `PF-18` item 2), and then what
+/// operators took back (`PR-208`).
 async fn deliver_trust_if_due(
     state: &Shared,
     ctx: &AuthenticatedCtx,
     ws: &mut ServerWs<Stream>,
     send_seq: &mut u64,
+    pf_negotiated: bool,
     trust: &mut TrustOnItsWay,
 ) -> JobStep {
     if trust.unanswered.is_some() || trust.taken.is_some() {
@@ -3265,9 +3339,19 @@ async fn deliver_trust_if_due(
                 return Ok(change);
             }
         }
-        let list = list_due(state, ctx, trust.list_left_alone, now_ms).await?;
-        if list.is_some() || !trust.reported {
+        let list = list_due(state, ctx, trust.list_left_alone, trust.accepted_list_serial, now_ms).await?;
+        if list.is_some() {
             return Ok(list);
+        }
+        if pf_negotiated {
+            let exceptions =
+                exceptions_due(state, ctx, trust.exceptions_left_alone, trust.accepted_exceptions_signed_ms).await?;
+            if exceptions.is_some() {
+                return Ok(exceptions);
+            }
+        }
+        if !trust.reported {
+            return Ok(None);
         }
         withdrawal_due(state, ctx, &trust.withdrawals_left_alone, now_ms).await
     };
@@ -3288,6 +3372,7 @@ async fn deliver_trust_if_due(
     let retry_at = Some(Instant::now() + state.bounds.trust_list_retry);
     match &carried {
         Carried::List(_) => trust.list_retry_at = retry_at,
+        Carried::Exceptions(_) => trust.exceptions_retry_at = retry_at,
         Carried::Change(serial) => trust.change_retry_at = retry_at.map(|at| (at, *serial)),
         Carried::Withdrawal(id) => trust.leave_alone(id, retry_at),
     }
@@ -3295,11 +3380,13 @@ async fn deliver_trust_if_due(
     JobStep::Continue
 }
 
-/// The tenant's newest list, unless the PC's last report shows that it is not for it or it is the one that is left alone.
+/// The tenant's newest list, unless the PC's last report shows that it is not for it, it was already accepted on this
+/// connection, or it is the one that is left alone.
 async fn list_due(
     state: &Shared,
     ctx: &AuthenticatedCtx,
     left_alone: Option<u64>,
+    accepted_serial: Option<u64>,
     now_ms: u64,
 ) -> Result<Option<(Carried, ServerFrame)>, ownrmm_db::Error> {
     let mut tx = ctx.scope.begin_read(&state.db).await?;
@@ -3307,10 +3394,37 @@ async fn list_due(
     let stored = if signing.is_some() { tx.device_trust_report(&ctx.device_id).await? } else { None };
     let _ = tx.rollback().await;
     let tenant = ctx.scope.tenant();
-    let list =
-        signing.filter(|signing| Some(signing.serial) != left_alone && wants_list(tenant, signing, stored.as_ref()));
+    let list = signing.filter(|signing| {
+        Some(signing.serial) != left_alone
+            && Some(signing.serial) != accepted_serial
+            && wants_list(tenant, signing, stored.as_ref())
+    });
     let list = list.and_then(|signing| Some((signing.serial, list_to_send(tenant, &signing, now_ms)?)));
     Ok(list.map(|(serial, key_list)| (Carried::List(serial), ServerFrame::TrustKeys(Box::new(TrustKeys { key_list })))))
+}
+
+/// The tenant's signed protection exceptions list, if stored and not yet accepted or left alone on this connection
+/// (`PR-271`, `PF-18` item 2, `MT-281` item 1).
+async fn exceptions_due(
+    state: &Shared,
+    ctx: &AuthenticatedCtx,
+    left_alone: Option<u64>,
+    accepted_signed_ms: Option<u64>,
+) -> Result<Option<(Carried, ServerFrame)>, ownrmm_db::Error> {
+    let mut tx = ctx.scope.begin_read(&state.db).await?;
+    let stored = tx.protection_exceptions().await?;
+    let _ = tx.rollback().await;
+    let Some(exc) = stored.filter(|exc| Some(exc.signed_ms) != left_alone && Some(exc.signed_ms) != accepted_signed_ms)
+    else {
+        return Ok(None);
+    };
+    let Ok(exceptions_list) = json::decode(exc.exceptions_list.as_bytes(), EXCEPTIONS_BYTES * 2) else {
+        return Ok(None);
+    };
+    Ok(Some((
+        Carried::Exceptions(exc.signed_ms),
+        ServerFrame::TrustExceptions(Box::new(TrustExceptions { exceptions_list })),
+    )))
 }
 
 /// The PC's trust change, if it waits (`PR-207`, item 2) and is not the one that is left alone, once it is noted that it is
@@ -3575,6 +3689,7 @@ async fn dispatch_pending_uninstall_if_any(
     ctx: &AuthenticatedCtx,
     ws: &mut ServerWs<Stream>,
     send_seq: &mut u64,
+    pf_negotiated: bool,
 ) -> JobStep {
     let mut tx = match ctx.scope.begin_read(&state.db).await {
         Ok(tx) => tx,
@@ -3603,7 +3718,7 @@ async fn dispatch_pending_uninstall_if_any(
         let _ = tx.rollback().await;
         return JobStep::Continue;
     }
-    let pending_req = match tx.pending_uninstall_request(&ctx.device_id).await {
+    let pending_req = match tx.pending_uninstall_request_with_statement(&ctx.device_id).await {
         Ok(req) => req,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -3613,9 +3728,12 @@ async fn dispatch_pending_uninstall_if_any(
     };
     let _ = tx.rollback().await;
 
-    let Some(req) = pending_req else {
+    let Some((req, raw_statement)) = pending_req else {
         return JobStep::Continue;
     };
+    // MT-283 item 2: attach `statement` only when `protection-floor.v1` is negotiated.
+    let statement =
+        if pf_negotiated { raw_statement.and_then(|text| json::decode(text.as_bytes(), 8192).ok()) } else { None };
     if send_server_frame(
         ws,
         &ctx.effective_limits,
@@ -3624,7 +3742,7 @@ async fn dispatch_pending_uninstall_if_any(
         ServerFrame::AgentUninstall(AgentUninstall {
             request_id: req.id.clone(),
             requested_at_ms: req.requested_at_ms,
-            statement: None,
+            statement,
         }),
         state.bounds.channel_write_timeout,
     )
@@ -3795,6 +3913,7 @@ async fn handle_uninstall_report(
 
 /// Evaluates delivery of `policy.set` from an already-loaded [`DevicePolicyDeliveryState`] (`PR-95`,
 /// `PR-175` item 3).
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection policy and trust gating explicit")]
 async fn deliver_policy_from_state(
     state: &Arc<Shared>,
     ctx: &AuthenticatedCtx,
@@ -3803,15 +3922,58 @@ async fn deliver_policy_from_state(
     delivery: &DevicePolicyDeliveryState,
     last_compiled_policy_sha256: &mut Option<Sha256Hex>,
     policy_retry_deadline: &mut Option<Instant>,
+    pf_negotiated: bool,
+    accepted_exceptions_signed_ms: Option<u64>,
 ) -> JobStep {
     if delivery.revoked {
         return JobStep::CloseRevoked;
     }
     *last_compiled_policy_sha256 = delivery.compiled.as_ref().map(|c| Sha256Hex(c.sha256));
-    let Some(policy_set) = policy::pending_policy_set(delivery) else {
+    let Some(pending) = policy::pending_policy_set_for_channel(delivery, pf_negotiated, accepted_exceptions_signed_ms)
+    else {
         *policy_retry_deadline = None;
         return JobStep::Continue;
     };
+
+    if pending.below_floor_repush {
+        // MT-281 item 2: override `policy_set_min_interval` for a `below_floor` re-push triggered by new exceptions
+        // or a new matching per-PC statement.
+        if send_server_frame(
+            ws,
+            &ctx.effective_limits,
+            send_seq,
+            None,
+            ServerFrame::PolicySet(pending.frame),
+            state.bounds.channel_write_timeout,
+        )
+        .await
+        .is_err()
+        {
+            return JobStep::Closed;
+        }
+        if (pending.repush_exceptions_signed_ms.is_some() || pending.repush_statement_id.is_some())
+            && !ctx.scope.is_read_only()
+            && let Ok(mut tx) = ctx.scope.begin(&state.db).await
+        {
+            if tx.lock_tenant(Hold::Shared).await.ok() == Some(Some(false))
+                && tx
+                    .note_below_floor_repush(
+                        &ctx.device_id,
+                        pending.repush_exceptions_signed_ms,
+                        pending.repush_statement_id.as_deref(),
+                    )
+                    .await
+                    .is_ok()
+            {
+                let _ = tx.commit().await;
+            } else {
+                let _ = tx.rollback().await;
+            }
+        }
+        *policy_retry_deadline = None;
+        return JobStep::Continue;
+    }
+
     let min_interval_ms = u64::try_from(state.bounds.policy_set_min_interval.as_millis()).unwrap_or(u64::MAX);
     let now_mono = state.clock.monotonic_ms();
     match state.channels.reserve_policy_send(&ctx.device_id, now_mono, min_interval_ms) {
@@ -3821,7 +3983,7 @@ async fn deliver_policy_from_state(
                 &ctx.effective_limits,
                 send_seq,
                 None,
-                ServerFrame::PolicySet(policy_set),
+                ServerFrame::PolicySet(pending.frame),
                 state.bounds.channel_write_timeout,
             )
             .await
@@ -3830,6 +3992,25 @@ async fn deliver_policy_from_state(
                 return JobStep::Closed;
             }
             guard.commit(state.clock.monotonic_ms());
+            if (pending.repush_exceptions_signed_ms.is_some() || pending.repush_statement_id.is_some())
+                && !ctx.scope.is_read_only()
+                && let Ok(mut tx) = ctx.scope.begin(&state.db).await
+            {
+                if tx.lock_tenant(Hold::Shared).await.ok() == Some(Some(false))
+                    && tx
+                        .note_below_floor_repush(
+                            &ctx.device_id,
+                            pending.repush_exceptions_signed_ms,
+                            pending.repush_statement_id.as_deref(),
+                        )
+                        .await
+                        .is_ok()
+                {
+                    let _ = tx.commit().await;
+                } else {
+                    let _ = tx.rollback().await;
+                }
+            }
             *policy_retry_deadline = None;
             JobStep::Continue
         }
@@ -3842,7 +4023,8 @@ async fn deliver_policy_from_state(
     }
 }
 
-/// Reads current delivery state on a read-only snapshot and sends `policy.set` if due (`PR-95`, `MT-115`).
+/// Reads current delivery state on a read-only snapshot and sends `policy.set` if due (`PR-95`, `MT-115`, `MT-281`).
+#[expect(clippy::too_many_arguments, reason = "keeps per-connection policy and trust gating explicit")]
 async fn deliver_policy_if_due(
     state: &Arc<Shared>,
     ctx: &AuthenticatedCtx,
@@ -3850,7 +4032,14 @@ async fn deliver_policy_if_due(
     send_seq: &mut u64,
     last_compiled_policy_sha256: &mut Option<Sha256Hex>,
     policy_retry_deadline: &mut Option<Instant>,
+    pf_negotiated: bool,
+    trust: &mut TrustOnItsWay,
 ) -> JobStep {
+    // MT-281 item 1: when `protection-floor.v1` is negotiated, wait for pending `trust.keys` / `trust.exceptions`.
+    if pf_negotiated && trust.gates_policy() {
+        trust.policy_deferred = true;
+        return JobStep::Continue;
+    }
     let mut tx = match ctx.scope.begin_read(&state.db).await {
         Ok(tx) => tx,
         Err(err) => {
@@ -3880,6 +4069,8 @@ async fn deliver_policy_if_due(
                 &delivery,
                 last_compiled_policy_sha256,
                 policy_retry_deadline,
+                pf_negotiated,
+                trust.accepted_exceptions_signed_ms,
             )
             .await
         }
@@ -3898,6 +4089,8 @@ async fn handle_heartbeat_policy(
     last_reported_policy_sha256: &mut Option<Sha256Hex>,
     last_compiled_policy_sha256: &mut Option<Sha256Hex>,
     policy_retry_deadline: &mut Option<Instant>,
+    pf_negotiated: bool,
+    trust: &mut TrustOnItsWay,
 ) -> JobStep {
     if reported != *last_reported_policy_sha256 {
         if ctx.scope.is_read_only() {
@@ -3940,19 +4133,37 @@ async fn handle_heartbeat_policy(
         }
         *last_reported_policy_sha256 = reported;
         // MT-122.3: read fresh post-commit delivery state so a concurrent compile never loses to a pre-commit snapshot.
-        return deliver_policy_if_due(state, ctx, ws, send_seq, last_compiled_policy_sha256, policy_retry_deadline)
-            .await;
+        return deliver_policy_if_due(
+            state,
+            ctx,
+            ws,
+            send_seq,
+            last_compiled_policy_sha256,
+            policy_retry_deadline,
+            pf_negotiated,
+            trust,
+        )
+        .await;
     }
 
     if last_compiled_policy_sha256.is_some_and(|compiled| Some(compiled) != reported) {
-        return deliver_policy_if_due(state, ctx, ws, send_seq, last_compiled_policy_sha256, policy_retry_deadline)
-            .await;
+        return deliver_policy_if_due(
+            state,
+            ctx,
+            ws,
+            send_seq,
+            last_compiled_policy_sha256,
+            policy_retry_deadline,
+            pf_negotiated,
+            trust,
+        )
+        .await;
     }
 
     JobStep::Continue
 }
 
-/// Processes a `policy.ack` frame (`PR-93`, `PR-94`, `PR-95`, `PR-175` item 4).
+/// Processes a `policy.ack` frame (`PR-93`, `PR-94`, `PR-95`, `PR-175` item 4, `PR-270` item 2, `PR-273`).
 #[expect(clippy::too_many_arguments, reason = "keeps per-connection ack and error accounting explicit")]
 async fn handle_policy_ack(
     state: &Arc<Shared>,
@@ -3967,9 +4178,32 @@ async fn handle_policy_ack(
     last_reported_policy_sha256: &mut Option<Sha256Hex>,
     last_compiled_policy_sha256: &mut Option<Sha256Hex>,
     policy_retry_deadline: &mut Option<Instant>,
+    pf_negotiated: bool,
+    trust: &mut TrustOnItsWay,
 ) -> JobStep {
     if ctx.scope.is_read_only() {
         return JobStep::CloseRevoked;
+    }
+    // PR-270 item 2: refuse `below_floor` unless `protection-floor.v1` was negotiated.
+    if ack.reason == Some(PolicyRefusal::BelowFloor) && !pf_negotiated {
+        return if send_error_bounded(
+            ws,
+            &ctx.effective_limits,
+            send_seq,
+            errors_sent,
+            max_errors_per_minute,
+            now_mono,
+            frame_seq,
+            ErrorFrame::NOT_ALLOWED,
+            "protection-floor.v1 not negotiated",
+            state.bounds.channel_write_timeout,
+        )
+        .await
+        {
+            JobStep::Continue
+        } else {
+            JobStep::Closed
+        };
     }
     let mut tx = match ctx.scope.begin(&state.db).await {
         Ok(tx) => tx,
@@ -4050,11 +4284,31 @@ async fn handle_policy_ack(
                 return JobStep::CloseGoingAway;
             }
             *last_reported_policy_sha256 = Some(ack.sha256);
-            deliver_policy_if_due(state, ctx, ws, send_seq, last_compiled_policy_sha256, policy_retry_deadline).await
+            deliver_policy_if_due(
+                state,
+                ctx,
+                ws,
+                send_seq,
+                last_compiled_policy_sha256,
+                policy_retry_deadline,
+                pf_negotiated,
+                trust,
+            )
+            .await
         }
         RecordPolicyAckOutcome::StaleRefused => {
             let _ = tx.rollback().await;
-            deliver_policy_if_due(state, ctx, ws, send_seq, last_compiled_policy_sha256, policy_retry_deadline).await
+            deliver_policy_if_due(
+                state,
+                ctx,
+                ws,
+                send_seq,
+                last_compiled_policy_sha256,
+                policy_retry_deadline,
+                pf_negotiated,
+                trust,
+            )
+            .await
         }
     }
 }

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.devices AS d\n             SET policy_statement = NULL,\n                 policy_statement_id = NULL,\n                 policy_statement_sha256 = NULL\n             FROM unnest($2::uuid[], $3::text[]) AS p(device_id, stmt_id)\n             WHERE d.tenant_id = $1 AND d.id = p.device_id AND d.policy_statement_id = p.stmt_id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "78c485417b113599250bf22418bac361efa0dc76be1b8bce4d534961aa356ee7"
+}

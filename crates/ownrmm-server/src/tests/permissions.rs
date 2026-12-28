@@ -615,7 +615,10 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                                 && (row.step_up == StepUp::Always
                                     || (*method == "POST" && path.ends_with("/enrollment-tokens"))
                                     || (*method == "PUT"
-                                        && (path.ends_with("/signing") || path.ends_with("/signed-mode")))
+                                        && (path.ends_with("/signing")
+                                            || path.ends_with("/signed-mode")
+                                            || path.ends_with("/protection-exceptions")))
+                                    || (*method == "POST" && path.ends_with("/policy-statement"))
                                     || (*method == "POST" && path.contains("/trust-changes"))
                                     || (*method == "POST"
                                         && path.starts_with("/api/v1/agent-rollouts")
@@ -2077,7 +2080,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 164] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 166] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2232,6 +2235,8 @@ mod integration {
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode"),
+                (Verb::Put, "/api/v1/tenants/{tenant_id}/protection-exceptions"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signature-withdrawals"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signature-withdrawals/statements"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/signature-withdrawals"),
@@ -9094,6 +9099,12 @@ mod integration {
                 let (p, t) = audit.delta(world, tenant, admin_account).await;
                 assert!(p.is_empty(), "{who}");
                 match gate_expect(store, m, proof) {
+                    GateExpect::Allow if m.role_in_a == Some(Role::Technician) && !m.is_super_admin => {
+                        // MT-284 item 3: withdrawing any non-job (pc, remove_agent, or unknown) statement
+                        // requires tenant_admin or super_admin.
+                        assert_eq!((r.status, error_code(&r).as_str()), (403, "permission_denied"), "{who}");
+                        assert!(t.is_empty(), "{who}");
+                    }
                     GateExpect::Allow => {
                         assert_eq!(r.status, 200, "{who}: {}", r.text());
                         assert_eq!(actions(&t), ["signature.withdraw"], "{who}");
@@ -9477,6 +9488,41 @@ mod integration {
             assert_eq!((r.status, error_code(&r).as_str()), (401, "unauthenticated"), "{path}");
         }
         audit.sync(world, tenant, admin_account).await;
+
+        // Protection floor signed exceptions and per-PC policy statements (MT-285): both ALWAYS require step-up.
+        let put_exc = access_of(Verb::Put, "/api/v1/tenants/{tenant_id}/protection-exceptions");
+        let post_stmt = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement");
+        let exc_path = format!("/api/v1/tenants/{tenant}/protection-exceptions");
+        let stmt_path = format!("/api/v1/tenants/{tenant}/devices/{device}/policy-statement");
+        assert_eq!(world.call("PUT", &exc_path, None, Some("{}")).await.status, 401);
+        assert_eq!(world.call("POST", &stmt_path, None, Some("{}")).await.status, 401);
+        let expect_always = |access: Access, m: &Member, proof: Proof| -> GateExpect {
+            match gate_expect(access, m, proof) {
+                GateExpect::Allow if !matches!(proof, Proof::FreshTotp | Proof::FreshPasskey) => {
+                    GateExpect::StepUpRequired
+                }
+                other => other,
+            }
+        };
+        for m in members.iter_mut() {
+            for proof in all_proofs {
+                let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
+                let who = format!("protection-floor {} {proof:?}", m.account.email);
+                let r_exc = world.call("PUT", &exc_path, Some(&s), Some("{}")).await;
+                let r_stmt = world.call("POST", &stmt_path, Some(&s), Some("{}")).await;
+                match expect_always(put_exc, m, proof) {
+                    GateExpect::Allow => assert_eq!(r_exc.status, 400, "{who}: {}", r_exc.text()),
+                    other => assert_gate_refusal(&r_exc, other, &who),
+                }
+                match expect_always(post_stmt, m, proof) {
+                    GateExpect::Allow => assert_eq!(r_stmt.status, 400, "{who}: {}", r_stmt.text()),
+                    other => assert_gate_refusal(&r_stmt, other, &who),
+                }
+                let (p, t) = audit.delta(world, tenant, admin_account).await;
+                assert!(p.is_empty() && t.is_empty(), "{who}");
+            }
+        }
+
         for m in members.iter_mut() {
             for proof in all_proofs {
                 let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;

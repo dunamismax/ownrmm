@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH targets AS MATERIALIZED (\n                 SELECT r.id\n                 FROM app.device_uninstall_requests AS r\n                 JOIN unnest($2::uuid[], $3::uuid[]) AS p(device_id, stmt_id)\n                   ON p.device_id = r.device_id AND p.stmt_id = r.id\n                 WHERE r.tenant_id = $1 AND r.status = 'pending' AND r.statement IS NOT NULL\n                 ORDER BY r.id ASC\n                 FOR NO KEY UPDATE OF r\n             )\n             UPDATE app.device_uninstall_requests AS r\n             SET statement = NULL\n             FROM targets\n             WHERE r.tenant_id = $1 AND r.id = targets.id",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e661e316b93838c9c4abe19e70000e2d6e6b7e6aa2ec12cec172e691ea609050"
+}

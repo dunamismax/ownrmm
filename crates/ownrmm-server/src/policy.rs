@@ -8,11 +8,13 @@ use ownrmm_db::{
 };
 use ownrmm_policy::{CompileError, CompiledPolicy, DefenderBuiltins};
 use ownrmm_proto::channel::PolicySet;
-use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex};
+use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, hex_encode};
+use ownrmm_proto::intent::protection::EXCEPTIONS_BYTES;
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::POLICY_BYTES;
 use ownrmm_proto::policy::{DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, DefenderPolicyDocument};
 use ownrmm_proto::policy_report::{PolicyReport, PolicyReportRejectReason, is_valid_defender_v1_0_setting_key};
+use ownrmm_proto::sign::Envelope;
 
 use crate::entropy::{EntropyError, new_id};
 use crate::policy_input::{Unreadable, compile_for_delivery, input_of};
@@ -337,11 +339,35 @@ fn compiled_document_has_families(document: &[u8]) -> bool {
     matches!(root.get("families"), Some(Value::Object(families)) if !families.is_empty())
 }
 
+/// Policy delivery decision for the live agent channel (`PR-95`, `MT-281` item 2, `PR-272`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPolicy {
+    /// Frame to transmit.
+    pub frame: PolicySet,
+    /// `true` when this send overrides `PR-95` suppression and `policy_set_min_interval` for a `below_floor` refusal.
+    pub below_floor_repush: bool,
+    /// Accepted tenant exceptions `signed_ms` observed for this `below_floor` re-push (persisted on send).
+    pub repush_exceptions_signed_ms: Option<u64>,
+    /// Matching per-PC statement ID observed for this `below_floor` re-push (persisted on send).
+    pub repush_statement_id: Option<String>,
+}
+
 /// Decides whether `policy.set` should be delivered to a device given its persisted delivery state (`PR-95`,
 /// `PR-108`, `PR-149`, `PR-175` item 3). Rate limiting (`policy_set_min_interval`) is checked separately by
 /// the channel via [`crate::registry::ChannelRegistry`].
 #[must_use]
 pub fn pending_policy_set(delivery: &DevicePolicyDeliveryState) -> Option<PolicySet> {
+    pending_policy_set_for_channel(delivery, false, None).map(|pending| pending.frame)
+}
+
+/// Channel-aware policy delivery decision incorporating `protection-floor.v1` statement attachment and the
+/// `MT-281` item 2 `PR-95` re-push override for `below_floor` refusals.
+#[must_use]
+pub fn pending_policy_set_for_channel(
+    delivery: &DevicePolicyDeliveryState,
+    protection_floor_negotiated: bool,
+    accepted_exceptions_signed_ms: Option<u64>,
+) -> Option<PendingPolicy> {
     if delivery.revoked {
         return None;
     }
@@ -354,18 +380,61 @@ pub fn pending_policy_set(delivery: &DevicePolicyDeliveryState) -> Option<Policy
     if delivery.reported_policy_sha256 == Some(compiled.sha256) {
         return None;
     }
-    // PR-95: suppress resending a refused document until either the document or `policy_hello_sha256` changes.
+
+    let compiled_hex = hex_encode(&compiled.sha256);
+    let matching_statement_id = delivery
+        .policy_statement_id
+        .as_deref()
+        .filter(|_| delivery.policy_statement_sha256.as_deref() == Some(compiled_hex.as_str()));
+
     let refused_this_doc = delivery.policy_refused_sha256 == Some(compiled.sha256);
     let same_hello =
         delivery.policy_hello_sha256.is_some() && delivery.policy_refused_hello_sha256 == delivery.policy_hello_sha256;
+    let is_below_floor = delivery.policy_refused_settings.is_some();
+
+    let mut below_floor_repush = false;
+    let mut repush_exceptions_signed_ms = None;
+    let mut repush_statement_id = None;
+
     if refused_this_doc && same_hello {
-        return None;
+        if !protection_floor_negotiated || !is_below_floor {
+            return None;
+        }
+        // MT-281 item 2: override PR-95 suppression and rate limit when newer exceptions were accepted on this
+        // device or a different matching per-PC statement was attached.
+        let newer_exceptions = accepted_exceptions_signed_ms
+            .filter(|ms| delivery.policy_refused_exceptions_signed_ms.is_none_or(|prev| *ms > prev));
+        let newer_statement =
+            matching_statement_id.filter(|id| delivery.policy_refused_statement_id.as_deref() != Some(*id));
+        if newer_exceptions.is_none() && newer_statement.is_none() {
+            return None;
+        }
+        below_floor_repush = true;
+        repush_exceptions_signed_ms = accepted_exceptions_signed_ms;
+        repush_statement_id = matching_statement_id.map(str::to_owned);
+    } else if refused_this_doc && is_below_floor && protection_floor_negotiated {
+        repush_exceptions_signed_ms = accepted_exceptions_signed_ms;
+        repush_statement_id = matching_statement_id.map(str::to_owned);
     }
-    Some(PolicySet {
-        version: compiled.version,
-        sha256: Sha256Hex(compiled.sha256),
-        document: Bytes(compiled.document.clone()),
-        statement: None,
+
+    let statement: Option<Envelope> = if protection_floor_negotiated
+        && delivery.policy_statement_sha256.as_deref() == Some(compiled_hex.as_str())
+    {
+        delivery.policy_statement.as_deref().and_then(|text| json::decode(text.as_bytes(), EXCEPTIONS_BYTES * 2).ok())
+    } else {
+        None
+    };
+
+    Some(PendingPolicy {
+        frame: PolicySet {
+            version: compiled.version,
+            sha256: Sha256Hex(compiled.sha256),
+            document: Bytes(compiled.document.clone()),
+            statement,
+        },
+        below_floor_repush,
+        repush_exceptions_signed_ms,
+        repush_statement_id,
     })
 }
 

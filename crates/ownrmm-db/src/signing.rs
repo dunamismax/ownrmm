@@ -26,6 +26,15 @@ pub struct TenantSigning {
     pub expires_ms: u64,
 }
 
+/// The tenant's signed protection exceptions list (`MT-280`, `MT-285`, `PF-13`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantProtectionExceptions {
+    /// Canonical `ownrmm.v1.protection` `kind = "tenant"` envelope JSON text.
+    pub exceptions_list: String,
+    /// Signer timestamp (`signed_ms`) from the stored list.
+    pub signed_ms: u64,
+}
+
 /// The tenant's settings that say who may sign, and whether it is in signed-script mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TenantSigningSettings {
@@ -176,6 +185,61 @@ impl TenantTx {
         .execute(&mut *self.tx)
         .await?;
         Ok(())
+    }
+
+    /// Reads the tenant's stored protection exceptions list, if any (`MT-280`, `MT-281`, `PF-13`).
+    ///
+    /// # Errors
+    ///
+    /// A database or stored-value error.
+    pub async fn protection_exceptions(&mut self) -> Result<Option<TenantProtectionExceptions>, Error> {
+        let row = sqlx::query!(
+            r#"SELECT protection_exceptions, protection_exceptions_signed_ms
+               FROM app.tenant_settings
+               WHERE tenant_id = $1 AND id = $1"#,
+            self.tenant,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        match row.and_then(|r| r.protection_exceptions.zip(r.protection_exceptions_signed_ms)) {
+            Some((exceptions_list, signed_ms)) => {
+                Ok(Some(TenantProtectionExceptions { exceptions_list, signed_ms: convert::unsigned(signed_ms)? }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Stores a tenant's protection exceptions list when its `signed_ms` is strictly greater than any stored list
+    /// (`MT-280`, `MT-285` item 1, `PF-13` item 1). Returns `false` if the stored list has `signed_ms >=` the new one.
+    /// The caller holds the tenant's row exclusively and writes the audit entry.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] without the tenant's row, [`ErrorKind::Check`] for a value the table refuses, or a
+    /// database error.
+    pub async fn store_protection_exceptions(
+        &mut self,
+        exceptions_list: &str,
+        signed_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        self.held.take(Place::TenantSettings, self.tenant, Hold::Exclusive)?;
+        let updated = sqlx::query!(
+            r#"UPDATE app.tenant_settings
+               SET protection_exceptions = $2,
+                   protection_exceptions_signed_ms = $3,
+                   updated_at = 'epoch'::timestamptz + $4::bigint * interval '1 millisecond'
+               WHERE tenant_id = $1 AND id = $1
+                 AND (protection_exceptions_signed_ms IS NULL OR protection_exceptions_signed_ms < $3)"#,
+            self.tenant,
+            exceptions_list,
+            convert::ms(signed_ms)?,
+            convert::ms(now_ms)?,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(updated.rows_affected() == 1)
     }
 
     /// Writes whether the tenant requires signatures (`MT-166`, `MT-278`). The caller holds the tenant's row

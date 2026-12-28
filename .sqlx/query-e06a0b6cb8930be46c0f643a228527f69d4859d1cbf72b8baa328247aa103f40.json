@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id AS \"device_id!\", d.policy_statement_id AS \"statement_id!\"\n               FROM app.devices AS d\n               JOIN unnest($2::uuid[], $3::text[]) AS p(device_id, stmt_id)\n                 ON p.device_id = d.id AND p.stmt_id = d.policy_statement_id\n               WHERE d.tenant_id = $1 AND d.policy_statement_id IS NOT NULL\n               UNION\n               SELECT r.device_id AS \"device_id!\", r.id::text AS \"statement_id!\"\n               FROM app.device_uninstall_requests AS r\n               JOIN unnest($2::uuid[], $4::uuid[]) AS p(device_id, stmt_id)\n                 ON p.device_id = r.device_id AND p.stmt_id = r.id\n               WHERE r.tenant_id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "device_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "statement_id!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "TextArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null
+    ]
+  },
+  "hash": "e06a0b6cb8930be46c0f643a228527f69d4859d1cbf72b8baa328247aa103f40"
+}

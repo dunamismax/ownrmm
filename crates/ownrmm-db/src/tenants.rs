@@ -528,7 +528,8 @@ impl TenantTx {
              )
              UPDATE app.device_uninstall_requests AS r
              SET status = 'tenant_archived',
-                 resolved_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond'
+                 resolved_at = 'epoch'::timestamptz + $2::bigint * interval '1 millisecond',
+                 statement = NULL
              FROM targets
              WHERE r.tenant_id = $1 AND r.id = targets.id",
             self.tenant,

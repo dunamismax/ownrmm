@@ -26,7 +26,7 @@ use ownrmm_proto::api::{
 use ownrmm_proto::backup::BACKUP_FEATURE;
 use ownrmm_proto::event_log::{DEFAULT_EVENT_LOG_WATCH_SPECS, EVENT_LOG_FEATURE, StaticEventLogWatchSpec};
 use ownrmm_proto::install::INSTALL_FEATURE;
-use ownrmm_proto::intent::SIGNED_MODE_FEATURE;
+use ownrmm_proto::intent::{PROTECTION_FLOOR_FEATURE, SIGNED_MODE_FEATURE};
 use ownrmm_proto::inventory::{
     DAILY_SERVICES_FEATURE, INVENTORY_ASSEMBLIES_IN_FLIGHT, INVENTORY_ASSEMBLY_TIMEOUT_MS, INVENTORY_FEATURE,
 };
@@ -656,6 +656,7 @@ const CHANNEL_FEATURES: &[&str] = &[
     BACKUP_FEATURE,
     SIGNED_MODE_FEATURE,
     SIGNED_JOB_FEATURE,
+    PROTECTION_FLOOR_FEATURE,
     INSTALL_FEATURE,
     RESTART_FEATURE,
     TERMINAL_FEATURE,
@@ -1470,6 +1471,7 @@ mod tests {
                 BACKUP_FEATURE,
                 SIGNED_MODE_FEATURE,
                 SIGNED_JOB_FEATURE,
+                PROTECTION_FLOOR_FEATURE,
                 INSTALL_FEATURE,
                 RESTART_FEATURE,
                 TERMINAL_FEATURE,

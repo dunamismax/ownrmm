@@ -376,6 +376,24 @@ impl Db {
                 AND has_function_privilege(
                     to_regprocedure('app.x_sa_tenants_v2(uuid,text,uuid,integer)'), 'EXECUTE'
                 ) IS TRUE
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.tenant_settings') AND NOT attisdropped
+                      AND attname = 'protection_exceptions' AND NOT attnotnull
+                      AND atttypid = 'text'::regtype
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.devices') AND NOT attisdropped
+                      AND attname = 'policy_statement' AND NOT attnotnull
+                      AND atttypid = 'text'::regtype
+                )
+                AND EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute
+                    WHERE attrelid = to_regclass('app.device_uninstall_requests') AND NOT attisdropped
+                      AND attname = 'statement' AND NOT attnotnull
+                      AND atttypid = 'text'::regtype
+                )
             ) AS "ready!""#
         )
         .fetch_one(&self.pool)

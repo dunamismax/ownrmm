@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ownrmm_proto::alert::{AlertKind, alert_event_id};
 use ownrmm_proto::api::DeviceRing;
 use ownrmm_proto::channel::{AgentInfo, PolicyAck, PolicyRefusal};
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::encoding::{Id, hex_encode};
 use ownrmm_proto::inventory::InventoryTimeSource;
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::POLICY_BYTES;
@@ -218,12 +218,42 @@ pub struct DevicePolicyDeliveryState {
     pub policy_hello_sha256: Option<[u8; 32]>,
     /// Refused document hash, if any (`PR-95`).
     pub policy_refused_sha256: Option<[u8; 32]>,
-    /// Refusal reason, if any (`PR-93`).
+    /// Refusal reason, if any (`PR-93`). For `below_floor`, `policy_refused_reason` is stored as `'invalid'`
+    /// in SQL (`MT-282`) and mapped back to `PolicyRefusal::BelowFloor` when `policy_refused_settings` is non-null.
     pub policy_refused_reason: Option<PolicyRefusal>,
     /// `policy_hello_sha256` in force when the refusal was recorded (`PR-95`, `PR-175`).
     pub policy_refused_hello_sha256: Option<[u8; 32]>,
+    /// Weakened setting names reported in a `below_floor` refusal (≤ 32 names, zero values; `MT-282`, `PR-273`).
+    pub policy_refused_settings: Option<Vec<String>>,
+    /// Total count of weakened settings in a `below_floor` refusal (`0` when refused before diff; `PR-273`).
+    pub policy_refused_count: Option<u32>,
+    /// Short refusal check name when a `below_floor` refusal occurred before diff (`PR-273`).
+    pub policy_refused_check: Option<String>,
+    /// Optional clock or member name on a `below_floor` refusal (zero values; `PR-273`).
+    pub policy_refused_detail: Option<String>,
+    /// Accepted tenant exceptions `signed_ms` last used when sending a `below_floor` policy (`MT-281` item 2).
+    pub policy_refused_exceptions_signed_ms: Option<u64>,
+    /// Statement ID last used when sending a `below_floor` policy (`MT-281` item 2).
+    pub policy_refused_statement_id: Option<String>,
+    /// Optional per-PC `ownrmm.v1.protection` `kind = "pc"` envelope JSON attached to this device (`MT-280`, `PF-14`).
+    pub policy_statement: Option<String>,
+    /// Statement ID of `policy_statement`, if attached.
+    pub policy_statement_id: Option<String>,
+    /// Lowercase hex SHA-256 of the compiled policy `policy_statement` targets, if attached.
+    pub policy_statement_sha256: Option<String>,
     /// Device's current compiled policy, if any.
     pub compiled: Option<CompiledPolicyRow>,
+}
+
+/// Outcome of [`TenantTx::store_policy_statement`] (`MT-285` item 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorePolicyStatementOutcome {
+    /// Stored and bound to the device's current compiled policy SHA-256.
+    Stored,
+    /// No active (non-revoked, non-removed) device of this tenant has that identifier.
+    DeviceNotFound,
+    /// Device has no compiled policy or its compiled `sha256` does not match `policy_sha256`.
+    PolicyMismatch,
 }
 
 /// Outcome of [`TenantTx::record_hello_policy`].
@@ -439,6 +469,32 @@ pub struct StoredComplianceSetting {
     pub time_source: Option<InventoryTimeSource>,
     /// Server receipt timestamp (ms).
     pub reported_at_ms: u64,
+}
+
+fn parse_settings_json_array(text: &str) -> Result<Vec<String>, Error> {
+    let wrapped = format!("{{\"s\":{text}}}");
+    let val = json::parse(wrapped.as_bytes(), 16 * 1024)
+        .map_err(|_| Error::new(ErrorKind::Invalid, "stored setting names array is not valid JSON"))?;
+    let Value::Object(mut map) = val else {
+        return Err(Error::new(ErrorKind::Invalid, "stored setting names wrapper is not an object"));
+    };
+    let Some(Value::Array(items)) = map.remove("s") else {
+        return Err(Error::new(ErrorKind::Invalid, "stored setting names value is not an array"));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Value::Str(name) = item else {
+            return Err(Error::new(ErrorKind::Invalid, "stored setting name is not a string"));
+        };
+        out.push(name);
+    }
+    Ok(out)
+}
+
+fn encode_settings_json_array(names: &[String]) -> Result<String, Error> {
+    let arr = Value::Array(names.iter().cloned().map(Value::Str).collect());
+    String::from_utf8(json::to_canonical(&arr))
+        .map_err(|_| Error::new(ErrorKind::Invalid, "setting names JSON is not UTF-8"))
 }
 
 impl TenantTx {
@@ -919,7 +975,13 @@ impl TenantTx {
                      policy_hello_sha256 = $5,
                      policy_refused_sha256 = NULL,
                      policy_refused_reason = NULL,
-                     policy_refused_hello_sha256 = NULL
+                     policy_refused_hello_sha256 = NULL,
+                     policy_refused_settings = NULL,
+                     policy_refused_count = NULL,
+                     policy_refused_check = NULL,
+                     policy_refused_detail = NULL,
+                     policy_refused_exceptions_signed_ms = NULL,
+                     policy_refused_statement_id = NULL
                  WHERE tenant_id = $1 AND id = $2",
                 self.tenant,
                 device_uuid,
@@ -1274,7 +1336,13 @@ impl TenantTx {
                      SET reported_policy_sha256 = $3,
                          policy_refused_sha256 = NULL,
                          policy_refused_reason = NULL,
-                         policy_refused_hello_sha256 = NULL
+                         policy_refused_hello_sha256 = NULL,
+                         policy_refused_settings = NULL,
+                         policy_refused_count = NULL,
+                         policy_refused_check = NULL,
+                         policy_refused_detail = NULL,
+                         policy_refused_exceptions_signed_ms = NULL,
+                         policy_refused_statement_id = NULL
                      WHERE tenant_id = $1 AND id = $2",
                     self.tenant,
                     device_uuid,
@@ -1347,20 +1415,32 @@ impl TenantTx {
             return Ok(RecordPolicyAckOutcome::NoCompiledPolicy);
         };
         let ack_bytes = ack.sha256.0;
+        let ack_hex = hex_encode(&ack_bytes);
         let is_current = compiled_sha256.as_slice() == ack_bytes.as_slice();
 
         match (is_current, ack.accepted) {
             (true, true) => {
+                // MT-281 item 3 & PF-14: clear all refusal state and single-use policy_statement when sha256 matches.
                 sqlx::query!(
                     "UPDATE app.devices
                      SET reported_policy_sha256 = $3,
                          policy_refused_sha256 = NULL,
                          policy_refused_reason = NULL,
-                         policy_refused_hello_sha256 = NULL
+                         policy_refused_hello_sha256 = NULL,
+                         policy_refused_settings = NULL,
+                         policy_refused_count = NULL,
+                         policy_refused_check = NULL,
+                         policy_refused_detail = NULL,
+                         policy_refused_exceptions_signed_ms = NULL,
+                         policy_refused_statement_id = NULL,
+                         policy_statement = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement END,
+                         policy_statement_id = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement_id END,
+                         policy_statement_sha256 = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement_sha256 END
                      WHERE tenant_id = $1 AND id = $2",
                     self.tenant,
                     device_uuid,
                     &ack_bytes[..],
+                    ack_hex,
                 )
                 .execute(&mut *self.tx)
                 .await?;
@@ -1376,17 +1456,36 @@ impl TenantTx {
                 let Some(reason) = ack.reason else {
                     return Err(Error::new(ErrorKind::Invalid, "refused policy.ack missing reason"));
                 };
+                let (settings_json, count_i32, check_str, detail_str) = if reason == PolicyRefusal::BelowFloor {
+                    let count = i32::try_from(ack.weakened_count.unwrap_or(0)).unwrap_or(i32::MAX);
+                    (
+                        Some(encode_settings_json_array(&ack.weakened_settings)?),
+                        Some(count),
+                        ack.check.as_deref(),
+                        ack.detail.as_deref(),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
                 sqlx::query!(
                     "UPDATE app.devices
                      SET policy_refused_sha256 = $3,
                          policy_refused_reason = $4,
-                         policy_refused_hello_sha256 = $5
+                         policy_refused_hello_sha256 = $5,
+                         policy_refused_settings = $6::text::jsonb,
+                         policy_refused_count = $7,
+                         policy_refused_check = $8,
+                         policy_refused_detail = $9
                      WHERE tenant_id = $1 AND id = $2",
                     self.tenant,
                     device_uuid,
                     &ack_bytes[..],
                     refusal_str(reason),
                     hello_sha.as_slice(),
+                    settings_json,
+                    count_i32,
+                    check_str,
+                    detail_str,
                 )
                 .execute(&mut *self.tx)
                 .await?;
@@ -1400,22 +1499,36 @@ impl TenantTx {
                          SET reported_policy_sha256 = $3,
                              policy_refused_sha256 = NULL,
                              policy_refused_reason = NULL,
-                             policy_refused_hello_sha256 = NULL
+                             policy_refused_hello_sha256 = NULL,
+                             policy_refused_settings = NULL,
+                             policy_refused_count = NULL,
+                             policy_refused_check = NULL,
+                             policy_refused_detail = NULL,
+                             policy_refused_exceptions_signed_ms = NULL,
+                             policy_refused_statement_id = NULL,
+                             policy_statement = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement END,
+                             policy_statement_id = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement_id END,
+                             policy_statement_sha256 = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement_sha256 END
                          WHERE tenant_id = $1 AND id = $2",
                         self.tenant,
                         device_uuid,
                         &ack_bytes[..],
+                        ack_hex,
                     )
                     .execute(&mut *self.tx)
                     .await?;
                 } else {
                     sqlx::query!(
                         "UPDATE app.devices
-                         SET reported_policy_sha256 = $3
+                         SET reported_policy_sha256 = $3,
+                             policy_statement = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement END,
+                             policy_statement_id = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement_id END,
+                             policy_statement_sha256 = CASE WHEN policy_statement_sha256 = $4 THEN NULL ELSE policy_statement_sha256 END
                          WHERE tenant_id = $1 AND id = $2",
                         self.tenant,
                         device_uuid,
                         &ack_bytes[..],
+                        ack_hex,
                     )
                     .execute(&mut *self.tx)
                     .await?;
@@ -1424,6 +1537,108 @@ impl TenantTx {
             }
             (false, false) => Ok(RecordPolicyAckOutcome::StaleRefused),
         }
+    }
+
+    /// Stores a verified per-PC `ownrmm.v1.protection` `kind = "pc"` statement bound to `policy_sha256_hex`
+    /// (`MT-280`, `MT-285` item 2, `PF-14`). Replaces any prior unused statement and clears
+    /// `policy_refused_statement_id` when different so `MT-281` item 2 re-pushes.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`], [`ErrorKind::Check`], or a database error.
+    pub async fn store_policy_statement(
+        &mut self,
+        device_id: &Id,
+        policy_sha256_hex: &str,
+        statement_id: &str,
+        statement: &str,
+    ) -> Result<StorePolicyStatementOutcome, Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device_uuid = convert::uuid(device_id)?;
+        self.held.take(Place::Device, device_uuid, Hold::Exclusive)?;
+
+        let Some(dev) = sqlx::query!(
+            r#"SELECT (revoked_at IS NULL AND agent_removed_at IS NULL) AS "active!"
+               FROM app.devices
+               WHERE tenant_id = $1 AND id = $2
+               FOR NO KEY UPDATE"#,
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
+            return Ok(StorePolicyStatementOutcome::DeviceNotFound);
+        };
+        if !dev.active {
+            return Ok(StorePolicyStatementOutcome::DeviceNotFound);
+        }
+
+        let Some(compiled_sha) = sqlx::query_scalar!(
+            "SELECT sha256 FROM app.compiled_policies WHERE tenant_id = $1 AND device_id = $2",
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?
+        else {
+            return Ok(StorePolicyStatementOutcome::PolicyMismatch);
+        };
+        if hex_encode(&compiled_sha) != policy_sha256_hex {
+            return Ok(StorePolicyStatementOutcome::PolicyMismatch);
+        }
+
+        sqlx::query!(
+            "UPDATE app.devices
+             SET policy_statement = $3,
+                 policy_statement_id = $4,
+                 policy_statement_sha256 = $5,
+                 policy_refused_statement_id = CASE
+                     WHEN policy_refused_statement_id IS DISTINCT FROM $4 THEN NULL
+                     ELSE policy_refused_statement_id
+                 END
+             WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            device_uuid,
+            statement,
+            statement_id,
+            policy_sha256_hex,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(StorePolicyStatementOutcome::Stored)
+    }
+
+    /// Updates the `below_floor` re-push trackers on `app.devices` when sending an overridden `policy.set`
+    /// (`MT-281` item 2), so a still-refused unchanged policy does not loop.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] or a database error.
+    pub async fn note_below_floor_repush(
+        &mut self,
+        device_id: &Id,
+        exceptions_signed_ms: Option<u64>,
+        statement_id: Option<&str>,
+    ) -> Result<(), Error> {
+        self.held.require_held(Place::Tenant, self.tenant, Hold::Shared)?;
+        let device_uuid = convert::uuid(device_id)?;
+        self.held.take(Place::Device, device_uuid, Hold::Exclusive)?;
+        let exc_ms = exceptions_signed_ms.map(convert::ms).transpose()?;
+        sqlx::query!(
+            "UPDATE app.devices
+             SET policy_refused_exceptions_signed_ms = coalesce($3, policy_refused_exceptions_signed_ms),
+                 policy_refused_statement_id = coalesce($4, policy_refused_statement_id)
+             WHERE tenant_id = $1 AND id = $2
+               AND policy_refused_settings IS NOT NULL",
+            self.tenant,
+            device_uuid,
+            exc_ms,
+            statement_id,
+        )
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
     }
 
     /// Reads one device's current policy delivery state and compiled policy row (lock-free read).
@@ -1444,6 +1659,15 @@ impl TenantTx {
                       d.policy_refused_sha256,
                       d.policy_refused_reason,
                       d.policy_refused_hello_sha256,
+                      d.policy_refused_settings::text AS "policy_refused_settings_json?",
+                      d.policy_refused_count,
+                      d.policy_refused_check,
+                      d.policy_refused_detail,
+                      d.policy_refused_exceptions_signed_ms,
+                      d.policy_refused_statement_id,
+                      d.policy_statement,
+                      d.policy_statement_id,
+                      d.policy_statement_sha256,
                       c.id AS "compiled_id?",
                       c.version AS "compiled_version?",
                       c.sha256 AS "compiled_sha256?",
@@ -1491,6 +1715,26 @@ impl TenantTx {
             _ => None,
         };
 
+        let policy_refused_settings =
+            row.policy_refused_settings_json.as_deref().map(parse_settings_json_array).transpose()?;
+        // MT-282 item 1: `policy_refused_settings IS NOT NULL` identifies `below_floor` while keeping
+        // `policy_refused_reason = 'invalid'` for rolling-upgrade compatibility with pre-0045 servers.
+        let policy_refused_reason = match (
+            row.policy_refused_reason.as_deref().map(parse_refusal).transpose()?,
+            policy_refused_settings.is_some(),
+        ) {
+            (Some(PolicyRefusal::Invalid), true) => Some(PolicyRefusal::BelowFloor),
+            (other, _) => other,
+        };
+        let policy_refused_count = row
+            .policy_refused_count
+            .map(|c| {
+                u32::try_from(c).map_err(|_| Error::new(ErrorKind::Invalid, "stored policy_refused_count negative"))
+            })
+            .transpose()?;
+        let policy_refused_exceptions_signed_ms =
+            row.policy_refused_exceptions_signed_ms.map(convert::unsigned).transpose()?;
+
         Ok(Some(DevicePolicyDeliveryState {
             device_id: device_id.clone(),
             revoked: row.revoked,
@@ -1498,12 +1742,21 @@ impl TenantTx {
             reported_policy_sha256: row.reported_policy_sha256.as_deref().map(convert::bytes32).transpose()?,
             policy_hello_sha256: row.policy_hello_sha256.as_deref().map(convert::bytes32).transpose()?,
             policy_refused_sha256: row.policy_refused_sha256.as_deref().map(convert::bytes32).transpose()?,
-            policy_refused_reason: row.policy_refused_reason.as_deref().map(parse_refusal).transpose()?,
+            policy_refused_reason,
             policy_refused_hello_sha256: row
                 .policy_refused_hello_sha256
                 .as_deref()
                 .map(convert::bytes32)
                 .transpose()?,
+            policy_refused_settings,
+            policy_refused_count,
+            policy_refused_check: row.policy_refused_check,
+            policy_refused_detail: row.policy_refused_detail,
+            policy_refused_exceptions_signed_ms,
+            policy_refused_statement_id: row.policy_refused_statement_id,
+            policy_statement: row.policy_statement,
+            policy_statement_id: row.policy_statement_id,
+            policy_statement_sha256: row.policy_statement_sha256,
             compiled,
         }))
     }
@@ -1800,6 +2053,21 @@ impl TenantTx {
             .execute(&mut *self.tx)
             .await?;
         }
+
+        // Persist `raised_settings` onto `app.devices` (already locked exclusively at place 11; `MT-282` item 2, `PR-275`).
+        let raised_json: Option<String> = if input.report.raised_settings.is_empty() {
+            None
+        } else {
+            Some(encode_settings_json_array(&input.report.raised_settings)?)
+        };
+        sqlx::query!(
+            "UPDATE app.devices SET policy_raised_settings = $3::text::jsonb WHERE tenant_id = $1 AND id = $2",
+            self.tenant,
+            device_uuid,
+            raised_json,
+        )
+        .execute(&mut *self.tx)
+        .await?;
 
         Ok(CommitPolicyReportOutcome::Accepted {
             sequence: input.report.sequence,

@@ -610,9 +610,10 @@ impl TenantTx {
         Ok(Some((listed, more)))
     }
 
-    /// The statements that are stored here, the newest first, at most `limit`, and how many there are (`MT-177`, item 4):
-    /// one for each rule that is signed first, and then that of each run that has not ended. A `technician` gets the runs
-    /// that a technician could have started, and no rule.
+    /// The statements that are stored here, the newest first, at most `limit`, and how many there are (`MT-177`, item 4;
+    /// `MT-284` item 2): one for each rule that is signed first, then each run that has not ended, and (for admins)
+    /// unused per-PC `policy_statement` and pending `device_uninstall_requests.statement` rows. A `technician` gets the
+    /// runs that a technician could have started, and no rule or protection statement.
     ///
     /// # Errors
     ///
@@ -624,7 +625,7 @@ impl TenantTx {
     ) -> Result<(Vec<StoredStatement>, u64), Error> {
         let rows = sqlx::query!(
             r#"WITH stored AS (
-                   SELECT j.statement, j.created_at AS at, j.id, false AS of_rule,
+                   SELECT j.statement, j.created_at AS at, j.id, 1 AS grp,
                           coalesce(ts.name, gs.name, 'a one-off script') AS called
                    FROM app.jobs AS j
                    LEFT JOIN app.tenant_script_versions AS tv ON tv.tenant_id = j.tenant_id
@@ -635,7 +636,7 @@ impl TenantTx {
                    WHERE j.tenant_id = $1 AND j.statement IS NOT NULL AND j.rule_id IS NULL
                      AND (NOT $2 OR tv.approved_for_technicians OR gv.approved_for_technicians)
                    UNION ALL
-                   SELECT s.statement, r.signed_at, r.id, true, r.name
+                   SELECT s.statement, r.signed_at, r.id, 2, r.name
                    FROM app.rules AS r
                    CROSS JOIN LATERAL (
                        SELECT s.statement FROM app.rule_statements AS s
@@ -643,10 +644,22 @@ impl TenantTx {
                        ORDER BY s.id LIMIT 1
                    ) AS s
                    WHERE r.tenant_id = $1 AND r.signed_at IS NOT NULL AND NOT $2
+                   UNION ALL
+                   SELECT d.policy_statement, d.enrolled_at, d.id, 0,
+                          coalesce(d.hostname, 'a PC') || ' (protection policy)'
+                   FROM app.devices AS d
+                   WHERE d.tenant_id = $1 AND d.policy_statement IS NOT NULL
+                     AND d.revoked_at IS NULL AND d.agent_removed_at IS NULL AND NOT $2
+                   UNION ALL
+                   SELECT u.statement, u.requested_at, u.id, 0,
+                          coalesce(d.hostname, 'a PC') || ' (agent removal)'
+                   FROM app.device_uninstall_requests AS u
+                   JOIN app.devices AS d ON d.tenant_id = u.tenant_id AND d.id = u.device_id
+                   WHERE u.tenant_id = $1 AND u.status = 'pending' AND u.statement IS NOT NULL AND NOT $2
                )
                SELECT statement AS "statement!", called AS "called!", count(*) OVER () AS "all!"
                FROM stored
-               ORDER BY of_rule DESC, at DESC, id
+               ORDER BY grp DESC, at DESC, id
                LIMIT $3"#,
             self.tenant,
             technician,
@@ -657,5 +670,119 @@ impl TenantTx {
         let all = rows.first().map_or(Ok(0), |row| convert::unsigned(row.all))?;
         let stored = rows.into_iter().map(|row| StoredStatement { statement: row.statement, called: row.called });
         Ok((stored.collect(), all))
+    }
+
+    /// Returns any `(device_id, statement_id)` pairs from `pairs` that match a stored `policy_statement_id` on
+    /// `app.devices` or any `id` in `app.device_uninstall_requests` (`MT-284` item 3).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn protection_statements_matching(&mut self, pairs: &[(Id, Id)]) -> Result<Vec<(Id, Id)>, Error> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut device_uuids = Vec::with_capacity(pairs.len());
+        let mut stmt_uuids = Vec::with_capacity(pairs.len());
+        let mut stmt_texts = Vec::with_capacity(pairs.len());
+        for (device_id, statement_id) in pairs {
+            device_uuids.push(convert::uuid(device_id)?);
+            stmt_uuids.push(convert::uuid(statement_id)?);
+            stmt_texts.push(statement_id.as_str().to_owned());
+        }
+        let rows = sqlx::query!(
+            r#"SELECT d.id AS "device_id!", d.policy_statement_id AS "statement_id!"
+               FROM app.devices AS d
+               JOIN unnest($2::uuid[], $3::text[]) AS p(device_id, stmt_id)
+                 ON p.device_id = d.id AND p.stmt_id = d.policy_statement_id
+               WHERE d.tenant_id = $1 AND d.policy_statement_id IS NOT NULL
+               UNION
+               SELECT r.device_id AS "device_id!", r.id::text AS "statement_id!"
+               FROM app.device_uninstall_requests AS r
+               JOIN unnest($2::uuid[], $4::uuid[]) AS p(device_id, stmt_id)
+                 ON p.device_id = r.device_id AND p.stmt_id = r.id
+               WHERE r.tenant_id = $1"#,
+            self.tenant,
+            &device_uuids,
+            &stmt_texts,
+            &stmt_uuids,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(stmt_id) = Id::parse(&row.statement_id) {
+                out.push((convert::id(row.device_id), stmt_id));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Clears matching unused `policy_statement*` on `app.devices` and matching pending
+    /// `device_uninstall_requests.statement` inside the withdrawal transaction (`MT-284` item 4).
+    ///
+    /// Lock order: caller holds `Tenant (8, E)` and all matching `Device (11, E)` rows; this takes
+    /// `Place::DeviceUninstallRequest (13, E, batch)` before `TenantScriptVersion`/`GlobalScriptVersion`/`Rule`.
+    ///
+    /// Returns `(policy_statements_cleared, uninstall_statements_cleared)`.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorKind::LockOrder`] or a database error.
+    pub async fn clear_withdrawn_protection_statements(&mut self, pairs: &[(Id, Id)]) -> Result<(u64, u64), Error> {
+        self.held.require_exclusive(Place::Tenant, self.tenant)?;
+        if pairs.is_empty() {
+            return Ok((0, 0));
+        }
+        let mut device_uuids = Vec::with_capacity(pairs.len());
+        let mut stmt_uuids = Vec::with_capacity(pairs.len());
+        let mut stmt_texts = Vec::with_capacity(pairs.len());
+        for (device_id, statement_id) in pairs {
+            let d = convert::uuid(device_id)?;
+            self.held.require_exclusive(Place::Device, d)?;
+            device_uuids.push(d);
+            stmt_uuids.push(convert::uuid(statement_id)?);
+            stmt_texts.push(statement_id.as_str().to_owned());
+        }
+
+        let policy_cleared = sqlx::query!(
+            "UPDATE app.devices AS d
+             SET policy_statement = NULL,
+                 policy_statement_id = NULL,
+                 policy_statement_sha256 = NULL
+             FROM unnest($2::uuid[], $3::text[]) AS p(device_id, stmt_id)
+             WHERE d.tenant_id = $1 AND d.id = p.device_id AND d.policy_statement_id = p.stmt_id",
+            self.tenant,
+            &device_uuids,
+            &stmt_texts,
+        )
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
+
+        self.held.take_batch(Place::DeviceUninstallRequest, Hold::Exclusive)?;
+        let uninstall_cleared = sqlx::query!(
+            "WITH targets AS MATERIALIZED (
+                 SELECT r.id
+                 FROM app.device_uninstall_requests AS r
+                 JOIN unnest($2::uuid[], $3::uuid[]) AS p(device_id, stmt_id)
+                   ON p.device_id = r.device_id AND p.stmt_id = r.id
+                 WHERE r.tenant_id = $1 AND r.status = 'pending' AND r.statement IS NOT NULL
+                 ORDER BY r.id ASC
+                 FOR NO KEY UPDATE OF r
+             )
+             UPDATE app.device_uninstall_requests AS r
+             SET statement = NULL
+             FROM targets
+             WHERE r.tenant_id = $1 AND r.id = targets.id",
+            self.tenant,
+            &device_uuids,
+            &stmt_uuids,
+        )
+        .execute(&mut *self.tx)
+        .await?
+        .rows_affected();
+
+        Ok((policy_cleared, uninstall_cleared))
     }
 }

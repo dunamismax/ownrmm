@@ -491,7 +491,7 @@ fn si_101_the_record_joins_and_marks_only_what_is_one() {
     let goods = record.still_good(NOW);
     let runs = |good: &Good| match &good.what {
         What::Run(pcs) => pcs.clone(),
-        What::Rule { .. } => panic!("a run"),
+        What::Rule { .. } | What::Protection { .. } => panic!("a run"),
     };
     let here: Vec<&Good> = goods.iter().filter(|good| good.tenant_id == id(9)).collect();
     assert_eq!(here.len(), 2);
@@ -859,4 +859,64 @@ fn si_103_2_resigning_same_rule_after_withdrawal_warns_of_withdrawal() {
         summary.contains("took back") && summary.contains("counts only on a PC that has got the withdrawal"),
         "missing SI-103.2 summary warning:\n{summary}"
     );
+}
+
+#[test]
+fn mt_284_take_back_recognizes_and_withdraws_pc_and_remove_agent_statements() {
+    use ownrmm_proto::intent::protection::{Exception, PcAct, PcStatement};
+    use ownrmm_proto::json::Value;
+
+    let folder = Folder::new();
+    let home = alices_home(&folder, "https://rmm.example.org");
+    let target = request().targets[0].target.clone();
+    let pc_id = id(71);
+    let rm_id = id(72);
+    let pc_env = PcStatement {
+        tenant_id: id(9),
+        target: target.clone(),
+        statement_id: pc_id.clone(),
+        signed_ms: NOW - HOUR,
+        expires_ms: NOW + 3 * DAY,
+        act: PcAct::Exceptions(vec![Exception {
+            family: "defender".to_owned(),
+            setting: "realtime_protection".to_owned(),
+            value: Value::Str("off".to_owned()),
+            until_ms: None,
+        }]),
+    }
+    .sign(&alice())
+    .expect("sign pc");
+    let rm_env = PcStatement {
+        tenant_id: id(9),
+        target: target.clone(),
+        statement_id: rm_id.clone(),
+        signed_ms: NOW - HOUR,
+        expires_ms: NOW + 3 * DAY,
+        act: PcAct::RemoveAgent,
+    }
+    .sign(&alice())
+    .expect("sign rm");
+    let file =
+        offered(&folder, good_list(), vec![(pc_env, "PC-1 (protection policy)"), (rm_env, "PC-1 (agent removal)")]);
+
+    let (screen, end) = run(
+        &folder,
+        vec![Does::Types("yes"), Does::Types("1"), Does::Hides(PASSPHRASE), Does::Types("no")],
+        Some(file.clone()),
+    );
+    assert_eq!(end, Ok(()), "{}", screen.text());
+    contains(&screen, &["protection exceptions for", "signed agent removal for"]);
+    let saved = std::fs::read_dir(home.folder())
+        .expect("home dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("taken-back-")))
+        .expect("taken-back file");
+    let parsed = WithdrawalsFile::parse(&std::fs::read_to_string(saved).expect("read")).expect("parse");
+    assert_eq!(parsed.withdrawals().len(), 1);
+    assert_eq!(parsed.withdrawals()[0].withdrawal.device_id.as_ref(), Some(&target.device_id));
+    match &parsed.withdrawals()[0].withdrawal.withdrawn {
+        TakenBack::Once(once) => assert!(once.statement_id == pc_id || once.statement_id == rm_id),
+        TakenBack::Rule(_) => panic!("expected Once"),
+    }
 }
