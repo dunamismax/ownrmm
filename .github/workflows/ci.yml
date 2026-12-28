@@ -191,6 +191,13 @@ jobs:
       - name: Check the test database is the PostgreSQL the image line records
         run: ./scripts/ci-postgres-version.sh
 
+      # ownrmm-agent-core's real_server tests spawn ownrmm-server and ownrmm-cli
+      # from target/debug beside the test binary. Because ownrmm-server is
+      # excluded from the test command below, build both binaries fresh here so
+      # a cached target/ never supplies a stale server binary.
+      - name: Build ownrmm-server and ownrmm-cli for agent-core real-server tests
+        run: cargo build --bin ownrmm-server --bin ownrmm-cli --locked
+
       # ownrmm-server runs on a runner of its own below (rust-linux-server), so
       # the two halves finish in parallel well inside their timeout budgets.
       - name: cargo test (workspace except ownrmm-server)

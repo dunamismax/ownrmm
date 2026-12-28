@@ -15,6 +15,12 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Tracks P, D, S, A, W · `P4.7b` complete in code (Commits 1–6: `protection-floor.v1`, migration `0045`, `PF-1`–`PF-27`).**
+
+- Landed all 6 commits of `P4.7b`: specs (`PR-270`–`PR-275`, `MT-280`–`MT-285`, `SI-56`/`SI-62`/`SI-117`/`SI-33` with `Q-87` second reading folding 16 findings), contracts & `PF-24` removal (`ownrmm-proto`, 311,120 decode fuzz runs / 0 crashes), `ownrmm-policy` (`StoredFloor`, `FloorCommit`, `apply_to_defender`/`floor_only_defender`/`apply_to_windows_update`, `diff_defender_in_mode`), `ownrmm-agent-core` (format 3 `trust.cache`, probation refusal `on_probation`, atomic ledger-before-floor commits, `PF-23` signed removal & startup resume, `PF-5`/`PR-275` `raised_settings`, `UP-9` `KNOWS_FLOOR`), `ownrmm-agent` (`EVENT_POLICY_REFUSED=150`, three-pass `finish_console_removal`, `trust show`/`trust join` floor & weaker-name display), and Commit 6 (`0045_protection_floor.sql`, `MT-280`–`MT-285`, `ownrmm-cli signing take-back` for `pc`/`remove_agent`, minimal `web/` `BelowFloor` display).
+- Kept `0045_protection_floor.sql` strictly additive and rolling-upgrade safe (no widening of `devices_policy_refused_reason` or `device_uninstall_requests_status`; `below_floor` maps through `'invalid'` in SQL and `policy_refused_settings IS NOT NULL`). `CHANNEL_FEATURES` lands at exact **16/16** cap with `UPDATE_FEATURE` enabled.
+- Passed the full §4 Rust + Contracts + SQLx + Windows cross-check + Web gates on disposable `UTF8`/`C` PG 18.7 (`cargo fmt --check`, workspace clippy, `ownrmm-proto --all-features` clippy, `check-workspace.sh`, `check-windows-agent.sh`, `sqlx-prepare.sh --check`, `ownrmm-agent` 176, `ownrmm-agent-core` 981+1, `ownrmm-cli` 139+7, `ownrmm-db` 362, `ownrmm-policy` 156, `ownrmm-proto` 125+258, `ownrmm-server` 736+11 incl. 166-route walk, `web/` `check`/`lint`/`test` 394/`build`/Chromium E2E 200). Top `P4.7b` checkboxes remain `[ ]` pending the consolidated Windows 10/11/Server lab pass.
+
 **2026-12-28 · Tracks A, O · `P3.2d5` Commit 6: open the door (`default = ["windows-updates"]` in `ownrmm-agent`).**
 
 - Enabled `default = ["windows-updates"]` in `crates/ownrmm-agent/Cargo.toml` and flipped `EXPECTED_DOOR=open` in `scripts/ci-agent-build.sh` in its own isolated, cleanly revertible commit (leaving `P3.2d5`'s top checkboxes open until the Windows 10, 11, and Server 2019 lab pass completes; releases with `windows-updates` remain lab-only until `P4.7b` lands).

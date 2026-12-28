@@ -149,7 +149,7 @@ gh run list --limit 3 && gh run view <run-id> --log-failed
 | --- | --- | --- |
 | Path filter | Always | `test-ci-filter.sh`, then `ci-filter.sh --last-pass` |
 | Scripts and workflows | `ops` | `shellcheck`, `actionlint`, `check-workflows.sh`, script tests, the offline test of `compare-release.sh` |
-| Rust gate (Linux) | `rust` | `fmt`, workspace clippy, workspace tests excluding `ownrmm-server` on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), `ownrmm-proto --all-features`, `sqlx-prepare.sh --check` |
+| Rust gate (Linux) | `rust` | `fmt`, workspace clippy, builds fresh `ownrmm-server` and `ownrmm-cli` binaries for `ownrmm-agent-core`'s real-server tests, workspace tests excluding `ownrmm-server` on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), `ownrmm-proto --all-features`, `sqlx-prepare.sh --check` |
 | Rust gate (Linux, server) | `rust` | `ownrmm-server` tests on pinned PG 18 (`OWNRMM_TEST_DATABASE_REQUIRED=1`), in parallel with `Rust gate (Linux)` |
 | Workspace rules | `rust` | `check-workspace.sh` and its test, beside the Linux gate because they compile nothing |
 | Rust gate (Windows) | `rust` | Workspace clippy and tests |

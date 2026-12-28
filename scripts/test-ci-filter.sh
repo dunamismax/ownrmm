@@ -1114,7 +1114,10 @@ fi
 # The Rust gate on Linux splits ownrmm-server onto a runner of its own beside
 # the rest of the workspace so both halves finish in parallel. Together they
 # must cover every crate and check, with OWNRMM_TEST_DATABASE_REQUIRED set on
-# both so database tests never skip silently.
+# both so database tests never skip silently, and rust-linux must build fresh
+# ownrmm-server and ownrmm-cli binaries before running the excluded workspace
+# tests so ownrmm-agent-core's real_server tests never spawn a stale cached
+# server binary.
 cases=$((cases + 1))
 linux_gate="$(awk '
   /^  (rust-linux|rust-linux-server):$/ { job = $1; next }
@@ -1131,6 +1134,7 @@ rust-linux: run: ./scripts/ci-rust-toolchain.sh
 rust-linux: run: cargo fmt --check
 rust-linux: run: cargo clippy --workspace --all-targets --locked -- -D warnings
 rust-linux: run: ./scripts/ci-postgres-version.sh
+rust-linux: run: cargo build --bin ownrmm-server --bin ownrmm-cli --locked
 rust-linux: run: cargo test --workspace --exclude ownrmm-server --locked
 rust-linux: run: |
 rust-linux: cargo clippy -p ownrmm-proto --all-targets --all-features --locked -- -D warnings
