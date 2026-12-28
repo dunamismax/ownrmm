@@ -25,7 +25,7 @@ SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/crates/ownrmm-proto/src
 # How many release keys the source names.
 in_source() {
   local count
-  count="$(sed -n 's/^const RELEASE_PUBLIC_KEYS: \[&str; \([0-3]\)\] = .*/\1/p' "$1")"
+  count="$(sed -n 's/^const RELEASE_PUBLIC_KEYS: \[&str; \([0-3]\)\] =.*/\1/p' "$1")"
   [[ "$count" =~ ^[0-3]$ ]] || { echo "ERROR: $1 does not say how many release keys there are" >&2; return 1; }
   echo "$count"
 }
@@ -78,6 +78,8 @@ self_test() {
       exit 1
     fi
   }
+  # The real manifest.rs must always parse cleanly (including rustfmt's wrapped array).
+  in_source "$SOURCE" > /dev/null || { echo "ERROR: the real $SOURCE does not parse" >&2; exit 1; }
   SOURCE="$dir/manifest.rs"
   names() { echo "const RELEASE_PUBLIC_KEYS: [&str; $1] = [" > "$SOURCE"; }
   program none "echo 'trusted release keys: 0'"
@@ -86,6 +88,9 @@ self_test() {
   passes none
   fails two
   names 2
+  passes two
+  fails none
+  printf 'const RELEASE_PUBLIC_KEYS: [&str; 2] =\n    ["a", "b"];\n' > "$SOURCE"
   passes two
   fails none
   names 4

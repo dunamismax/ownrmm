@@ -12,16 +12,15 @@ use crate::limits::{MANIFEST_PAYLOAD_BYTES, RELEASE_FILE_BYTES};
 use crate::sign::{Envelope, KeyFamily, PublicKey, Purpose, SignatureError, SigningKey};
 use crate::update::MANIFEST_RETIRED_KEYS;
 
-/// The release public keys a release build trusts (PR-98): between one and three, once the owner has made
-/// them (Q-9, Q-27, `P4.5`).
-///
-/// **It is empty today**, because no release key exists yet. A build with no key here accepts no update at
-/// all, which is the safe side of the rule. Only the owner adds a key, and only its public half.
+/// The release public keys a release build trusts (PR-98): between one and three, made by the owner
+/// (Q-9, Q-27, `P4.5`). Only the owner holds the private halves, off every server and repository; only
+/// the public halves are compiled in here (`f70ebc75df3fd617` = Key A, `e234d5bfdb6bf3f7` = Key B).
 ///
 /// Each is what `ownrmm-cli release show-key` prints as **Public key**: 43 characters, in the order of their use. Its line
 /// for `ssh-keygen` goes into `docs/deploying.md` in the same change, and a test compares the two. The steps are in
 /// `docs/release-signing.md`. `scripts/agent-trusts-no-dev-key.sh` reads the number from this line.
-const RELEASE_PUBLIC_KEYS: [&str; 0] = [];
+const RELEASE_PUBLIC_KEYS: [&str; 2] =
+    ["P08Df0I7-QkMbwHPV3V_vGjxpqWTfqBD_7tf6iF6dnQ", "aNICJUoEUycrP79XTiz-JmDtl14UqONpTGXMGh7Hs6Q"];
 
 fn release_key(text: &str) -> Option<PublicKey> {
     let bytes = b64_decode(text, 32).ok()?;

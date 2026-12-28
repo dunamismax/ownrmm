@@ -28,15 +28,16 @@ Get-FileHash .\ownrmm-agent-x64.msi, .\install-agent.ps1, .\write-input.ps1
 
 ### From the first release on: a signed list
 
-There is no release yet, so this is how it will be. Beside the files lie `SHA256SUMS`, the list of their sums, and `SHA256SUMS.sig`. The owner of the project signs the list on a computer that is never online ([how](release-signing.md)). `ssh-keygen` checks it. That program comes with Windows 10, 11 and Server 2019 and is signed by Microsoft, so you need nothing of ours for this. It has to be of version 8.1 or later (`ssh -V`); the PCs that we tried with current updates had 9.5. If it is missing, it is Windows' optional feature **OpenSSH Client**. One check on one PC is enough for all.
+Beside the files lie `SHA256SUMS`, the list of their sums, and `SHA256SUMS.sig`. The owner of the project signs the list with an Ed25519 release key kept off every server, CI runner and repository ([how](release-signing.md)). `ssh-keygen` checks it. That program comes with Windows 10, 11 and Server 2019 and is signed by Microsoft, so you need nothing of ours for this. It has to be of version 8.1 or later (`ssh -V`); the PCs that we tried with current updates had 9.5. If it is missing, it is Windows' optional feature **OpenSSH Client**. One check on one PC is enough for all.
 
 1. Write the project's keys into the file `ownrmm-keys.txt` in your own user folder (`%USERPROFILE%`), once, and keep it. **Not into the folder with the download:** what lies there comes from whoever made the download. One line is one key:
 
    ```text
-   ownrmm-release ssh-ed25519 <a key>
+   ownrmm-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID9PA39CO/kJDG8Bz1d1f7xo8aalk36gQ/+7X+ohenZ0
+   ownrmm-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGjSAiVKBFMnKz+/V04s/iZg7ZdeFKjjaUxlzBoex7Ok
    ```
 
-   **There is no key yet.** They will stand here. Take them from this page at GitHub, not from a file beside the package. Then compare them with another place where the project shows them. **Look at this page again before each check,** and take out what it no longer shows: whoever has stolen a key can sign a false list, and your file would still call it good.
+   Take these lines from this page at GitHub, not from a file beside the package, and compare them with another place where the project shows them (such as the Codeberg mirror). **Look at this page again before each check,** and take out any key that it no longer shows: whoever has stolen a key can sign a false list, and your file would still call it good.
 2. In the folder with the files, in PowerShell. Type the first line as it stands, with the whole path: a download can bring a false `ssh-keygen` of its own, and `cmd` would take that one. It is a line for `cmd` because PowerShell changes the bytes of what it hands on:
 
    ```powershell
