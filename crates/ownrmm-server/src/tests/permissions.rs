@@ -550,7 +550,7 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                 || path.ends_with("/cancel")
                 || path.ends_with("/acknowledge")
                 || path.ends_with("/test")
-                || (path.contains("/signing-requests/") && path.ends_with("/run"))
+                || (path.contains("/signing-requests/") && (path.ends_with("/run") || path.ends_with("/apply")))
             {
                 Some(r#"{"unexpected":true}"#)
             } else {
@@ -618,7 +618,12 @@ fn mt_80_every_route_is_behind_the_row_it_names() {
                                         && (path.ends_with("/signing")
                                             || path.ends_with("/signed-mode")
                                             || path.ends_with("/protection-exceptions")))
-                                    || (*method == "POST" && path.ends_with("/policy-statement"))
+                                    || (*method == "POST"
+                                        && (path.ends_with("/policy-statement")
+                                            || (path.contains("/protection-exceptions/signing-requests/")
+                                                && path.ends_with("/apply"))
+                                            || (path.contains("/policy-statement/signing-requests/")
+                                                && path.ends_with("/apply"))))
                                     || (*method == "POST" && path.contains("/trust-changes"))
                                     || (*method == "POST"
                                         && path.starts_with("/api/v1/agent-rollouts")
@@ -1257,8 +1262,8 @@ mod integration {
     #[test]
     fn oa_70_oa_87_mt_98_open_routes_allowlist_and_authentication_protocols() {
         ownrmm_db::testing::run(async {
-            // 1. Exact open-route allowlist (MT-98, OA-70, OA-87, MT-164).
-            const EXPECTED_OPEN: [(Verb, &str); 13] = [
+            // 1. Exact open-route allowlist (MT-98, OA-70, OA-87, MT-164, MT-288).
+            const EXPECTED_OPEN: [(Verb, &str); 14] = [
                 (Verb::Get, "/healthz"),
                 (Verb::Post, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/passkey/options"),
@@ -1268,11 +1273,12 @@ mod integration {
                 (Verb::Post, "/api/v1/setup/passkey/confirm"),
                 (Verb::Post, "/api/v1/setup/password"),
                 (Verb::Post, "/api/v1/setup/password/confirm"),
-                // The signing tool's four, which its code authenticates (MT-164, MT-211). `tests/signing.rs`,
-                // `tests/signed_rules.rs` and `tests/withdrawal_codes.rs` test them.
+                // The signing tool's five, which its code authenticates (MT-164, MT-211, MT-288). `tests/signing.rs`,
+                // `tests/signed_rules.rs`, `tests/protection_floor.rs` and `tests/withdrawal_codes.rs` test them.
                 (Verb::Post, "/api/v1/signing/open"),
                 (Verb::Post, "/api/v1/signing/submit"),
                 (Verb::Post, "/api/v1/signing/submit-rule"),
+                (Verb::Post, "/api/v1/signing/submit-protection"),
                 (Verb::Post, "/api/v1/signing/withdraw"),
             ];
             let all_routes = operator_routes();
@@ -2080,7 +2086,7 @@ mod integration {
             .spawn(|| ownrmm_db::testing::run(async {
             // Every non-open route in operator_routes() MUST appear here; adding a new route without a
             // valid-resource case in this walk fails immediately (MT-98).
-            const WALKED_NON_OPEN: [(Verb, &str); 166] = [
+            const WALKED_NON_OPEN: [(Verb, &str); 173] = [
                 (Verb::Get, "/api/v1/session"),
                 (Verb::Delete, "/api/v1/session"),
                 (Verb::Post, "/api/v1/session/activity"),
@@ -2235,8 +2241,21 @@ mod integration {
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signed-mode"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/devices/{device_id}/signed-mode"),
+                (Verb::Get, "/api/v1/tenants/{tenant_id}/protection-exceptions"),
                 (Verb::Put, "/api/v1/tenants/{tenant_id}/protection-exceptions"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/protection-exceptions/signing-requests"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/protection-exceptions/signing-requests/{request_id}/apply"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement"),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement/signing-requests"),
+                (
+                    Verb::Post,
+                    "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement/signing-requests/{request_id}/apply",
+                ),
+                (Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall/signing-requests"),
+                (
+                    Verb::Post,
+                    "/api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall/signing-requests/{request_id}/apply",
+                ),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signature-withdrawals"),
                 (Verb::Get, "/api/v1/tenants/{tenant_id}/signature-withdrawals/statements"),
                 (Verb::Post, "/api/v1/tenants/{tenant_id}/signature-withdrawals"),
@@ -9489,13 +9508,47 @@ mod integration {
         }
         audit.sync(world, tenant, admin_account).await;
 
-        // Protection floor signed exceptions and per-PC policy statements (MT-285): both ALWAYS require step-up.
+        // Protection floor status, signed exceptions, per-PC policy statements, and signing requests (MT-285, MT-286, MT-288).
+        let get_exc = access_of(Verb::Get, "/api/v1/tenants/{tenant_id}/protection-exceptions");
         let put_exc = access_of(Verb::Put, "/api/v1/tenants/{tenant_id}/protection-exceptions");
+        let prep_exc = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/protection-exceptions/signing-requests");
+        let apply_exc = access_of(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/protection-exceptions/signing-requests/{request_id}/apply",
+        );
         let post_stmt = access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement");
+        let prep_stmt =
+            access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement/signing-requests");
+        let apply_stmt = access_of(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement/signing-requests/{request_id}/apply",
+        );
+        let prep_rm =
+            access_of(Verb::Post, "/api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall/signing-requests");
+        let apply_rm = access_of(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall/signing-requests/{request_id}/apply",
+        );
+        let fake_req = "00000000-0000-4000-8000-000000000000";
         let exc_path = format!("/api/v1/tenants/{tenant}/protection-exceptions");
+        let prep_exc_path = format!("{exc_path}/signing-requests");
+        let apply_exc_path = format!("{prep_exc_path}/{fake_req}/apply");
         let stmt_path = format!("/api/v1/tenants/{tenant}/devices/{device}/policy-statement");
+        let prep_stmt_path = format!("{stmt_path}/signing-requests");
+        let apply_stmt_path = format!("{prep_stmt_path}/{fake_req}/apply");
+        let prep_rm_path = format!("/api/v1/tenants/{tenant}/devices/{device}/uninstall/signing-requests");
+        let apply_rm_path = format!("{prep_rm_path}/{fake_req}/apply");
+
+        assert_eq!(world.call("GET", &exc_path, None, None).await.status, 401);
         assert_eq!(world.call("PUT", &exc_path, None, Some("{}")).await.status, 401);
+        assert_eq!(world.call("POST", &prep_exc_path, None, Some("{}")).await.status, 401);
+        assert_eq!(world.call("POST", &apply_exc_path, None, Some("{}")).await.status, 401);
         assert_eq!(world.call("POST", &stmt_path, None, Some("{}")).await.status, 401);
+        assert_eq!(world.call("POST", &prep_stmt_path, None, Some("{}")).await.status, 401);
+        assert_eq!(world.call("POST", &apply_stmt_path, None, Some("{}")).await.status, 401);
+        assert_eq!(world.call("POST", &prep_rm_path, None, Some("{}")).await.status, 401);
+        assert_eq!(world.call("POST", &apply_rm_path, None, Some("{}")).await.status, 401);
+
         let expect_always = |access: Access, m: &Member, proof: Proof| -> GateExpect {
             match gate_expect(access, m, proof) {
                 GateExpect::Allow if !matches!(proof, Proof::FreshTotp | Proof::FreshPasskey) => {
@@ -9508,8 +9561,22 @@ mod integration {
             for proof in all_proofs {
                 let (s, _) = session_in_proof(world, m, proof, audit, tenant, admin_account).await;
                 let who = format!("protection-floor {} {proof:?}", m.account.email);
+
+                let r_get = world.call("GET", &exc_path, Some(&s), None).await;
+                match gate_expect(get_exc, m, proof) {
+                    GateExpect::Allow => assert_eq!(r_get.status, 200, "{who}: {}", r_get.text()),
+                    other => assert_gate_refusal(&r_get, other, &who),
+                }
+
                 let r_exc = world.call("PUT", &exc_path, Some(&s), Some("{}")).await;
                 let r_stmt = world.call("POST", &stmt_path, Some(&s), Some("{}")).await;
+                let r_apply_exc = world.call("POST", &apply_exc_path, Some(&s), Some("{}")).await;
+                let r_apply_stmt = world.call("POST", &apply_stmt_path, Some(&s), Some("{}")).await;
+                let r_prep_exc = world.call("POST", &prep_exc_path, Some(&s), Some("{}")).await;
+                let r_prep_stmt = world.call("POST", &prep_stmt_path, Some(&s), Some("{}")).await;
+                let r_prep_rm = world.call("POST", &prep_rm_path, Some(&s), Some(r#"{"expires_in_days": 0}"#)).await;
+                let r_apply_rm = world.call("POST", &apply_rm_path, Some(&s), Some("{}")).await;
+
                 match expect_always(put_exc, m, proof) {
                     GateExpect::Allow => assert_eq!(r_exc.status, 400, "{who}: {}", r_exc.text()),
                     other => assert_gate_refusal(&r_exc, other, &who),
@@ -9517,6 +9584,30 @@ mod integration {
                 match expect_always(post_stmt, m, proof) {
                     GateExpect::Allow => assert_eq!(r_stmt.status, 400, "{who}: {}", r_stmt.text()),
                     other => assert_gate_refusal(&r_stmt, other, &who),
+                }
+                match gate_expect(prep_exc, m, proof) {
+                    GateExpect::Allow => assert_eq!(r_prep_exc.status, 400, "{who}: {}", r_prep_exc.text()),
+                    other => assert_gate_refusal(&r_prep_exc, other, &who),
+                }
+                match expect_always(apply_exc, m, proof) {
+                    GateExpect::Allow => assert_eq!(r_apply_exc.status, 404, "{who}: {}", r_apply_exc.text()),
+                    other => assert_gate_refusal(&r_apply_exc, other, &who),
+                }
+                match gate_expect(prep_stmt, m, proof) {
+                    GateExpect::Allow => assert_eq!(r_prep_stmt.status, 400, "{who}: {}", r_prep_stmt.text()),
+                    other => assert_gate_refusal(&r_prep_stmt, other, &who),
+                }
+                match expect_always(apply_stmt, m, proof) {
+                    GateExpect::Allow => assert_eq!(r_apply_stmt.status, 404, "{who}: {}", r_apply_stmt.text()),
+                    other => assert_gate_refusal(&r_apply_stmt, other, &who),
+                }
+                match gate_expect(prep_rm, m, proof) {
+                    GateExpect::Allow => assert_eq!(r_prep_rm.status, 400, "{who}: {}", r_prep_rm.text()),
+                    other => assert_gate_refusal(&r_prep_rm, other, &who),
+                }
+                match gate_expect(apply_rm, m, proof) {
+                    GateExpect::Allow => assert_eq!(r_apply_rm.status, 404, "{who}: {}", r_apply_rm.text()),
+                    other => assert_gate_refusal(&r_apply_rm, other, &who),
                 }
                 let (p, t) = audit.delta(world, tenant, admin_account).await;
                 assert!(p.is_empty() && t.is_empty(), "{who}");

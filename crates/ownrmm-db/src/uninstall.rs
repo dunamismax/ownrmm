@@ -36,6 +36,8 @@ pub enum RequestUninstallOutcome {
     Created(DeviceUninstallRequestInfo),
     /// A pending request already existed for this device; nothing was written and no audit entry was queued.
     AlreadyPending(DeviceUninstallRequestInfo),
+    /// A signed `remove_agent` statement was attached to an existing pending request (`MT-283`, `MT-288`, `MT-72`).
+    StatementAttached(DeviceUninstallRequestInfo),
     /// The device is already revoked (`409 device_revoked`).
     DeviceRevoked,
     /// The device is already confirmed `agent_removed` (`409 device_already_removed`).
@@ -225,6 +227,26 @@ impl TenantTx {
         self.request_device_uninstall_with_statement(request_id, device_id, requested_by, None, now_ms).await
     }
 
+    /// Looks up the identifier of any currently `pending` uninstall request for `device_id` (`MT-288` item 2).
+    ///
+    /// # Errors
+    ///
+    /// A database error.
+    pub async fn pending_uninstall_request_id(&mut self, device_id: &Id) -> Result<Option<Id>, Error> {
+        let device_uuid = convert::uuid(device_id)?;
+        let id = sqlx::query_scalar!(
+            "SELECT id FROM app.device_uninstall_requests
+             WHERE tenant_id = $1 AND device_id = $2 AND status = 'pending'
+             ORDER BY id ASC
+             LIMIT 1",
+            self.tenant,
+            device_uuid,
+        )
+        .fetch_optional(&mut *self.tx)
+        .await?;
+        Ok(id.map(convert::id))
+    }
+
     /// Creates a pending operator-initiated remote uninstall request, optionally carrying a verified
     /// `ownrmm.v1.protection` `kind = "remove_agent"` envelope (`MT-283`, `PF-23`, `PR-274`).
     ///
@@ -302,14 +324,20 @@ impl TenantTx {
                     return Ok(RequestUninstallOutcome::StatementConflict);
                 }
                 let existing_uuid = convert::uuid(&info.id)?;
-                sqlx::query!(
-                    "UPDATE app.device_uninstall_requests SET statement = $3 WHERE tenant_id = $1 AND id = $2",
+                let updated = sqlx::query!(
+                    "UPDATE app.device_uninstall_requests
+                     SET statement = $3
+                     WHERE tenant_id = $1 AND id = $2 AND statement IS DISTINCT FROM $3",
                     self.tenant,
                     existing_uuid,
                     stmt_json,
                 )
                 .execute(&mut *self.tx)
-                .await?;
+                .await?
+                .rows_affected();
+                if updated > 0 {
+                    return Ok(RequestUninstallOutcome::StatementAttached(info));
+                }
             }
             return Ok(RequestUninstallOutcome::AlreadyPending(info));
         }

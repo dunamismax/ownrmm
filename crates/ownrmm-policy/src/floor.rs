@@ -12,6 +12,7 @@ use std::fmt;
 
 use ownrmm_proto::DecodeError;
 use ownrmm_proto::encoding::Id;
+use ownrmm_proto::intent::protection::in_order;
 use ownrmm_proto::intent::{
     Clocks, Exception, Ledger, MAX_FLOOR_SETTING_NAMES, MayAct, Refusal, StoredEntry, StoredFloor, StoredOne, Unused,
 };
@@ -1375,6 +1376,301 @@ impl Floor {
             Some(Entry::List(_)) | None => false,
         }
     }
+
+    /// Computes what settings in `after` weaken relative to `before` (falling back to [`Floor::start`] when `before`
+    /// is `None`, e.g. on a new PC or `MT-55`/`PR-92` overflow recovery) and are not covered by `active_items`
+    /// (`MT-287` item 1, `PF-1`–`PF-4`, `PF-10`–`PF-15`).
+    ///
+    /// A change that only strengthens or stays at/above `before` (including `PF-11` ring moves within
+    /// `FREE_WAIT_DAYS`) always yields empty `weakened_settings`, `required_exceptions`, and `unsignable_settings`.
+    #[must_use]
+    pub fn required_for_transition(
+        before: Option<&Values>,
+        after: &Values,
+        families: &[&str],
+        active_items: &[Exception],
+        clocks: &Clocks,
+    ) -> TransitionNeed {
+        let baseline = match before {
+            Some(before) => Self::joined(families, before).0,
+            None => Self::start(families),
+        };
+        let mut weakened = BTreeSet::new();
+        let mut unsignable = BTreeSet::new();
+        let mut required = Vec::new();
+        let mut any_covered_by_existing = false;
+
+        for (name, setting) in after.iter() {
+            let Some(row) = name.row() else {
+                weakened.insert(name.clone());
+                unsignable.insert(name.clone());
+                continue;
+            };
+            if row.rule == Rule::Free {
+                continue;
+            }
+            let started = row.start.entry();
+            let Some(entry) = baseline.entries.get(name).or(started.as_ref()) else {
+                weakened.insert(name.clone());
+                unsignable.insert(name.clone());
+                continue;
+            };
+            let live_items: Vec<&Exception> = active_items
+                .iter()
+                .filter(|item| {
+                    item.family == name.family && item.setting == name.setting && is_live(item.until_ms, clocks)
+                })
+                .collect();
+            match (entry, setting) {
+                (Entry::One { base, .. }, Setting::One { value, operator_set }) if row.rule != Rule::List => {
+                    if base.allows(row.rule, value, *operator_set) {
+                        continue;
+                    }
+                    if !row.rule.knows(value) {
+                        weakened.insert(name.clone());
+                        unsignable.insert(name.clone());
+                        continue;
+                    }
+                    if live_items.iter().any(|item| row.rule.at_least(value, &item.value)) {
+                        any_covered_by_existing = true;
+                        continue;
+                    }
+                    weakened.insert(name.clone());
+                    let exc = Exception {
+                        family: name.family.clone(),
+                        setting: name.setting.clone(),
+                        value: value.clone(),
+                        until_ms: None,
+                    };
+                    if exc.is_valid_form() {
+                        required.push(exc);
+                    } else {
+                        unsignable.insert(name.clone());
+                    }
+                }
+                (Entry::List(floor_members), Setting::List(after_members)) if row.rule == Rule::List => {
+                    let mut setting_weakened = false;
+                    for member in after_members {
+                        if floor_members.contains_key(member) {
+                            continue;
+                        }
+                        if live_items.iter().any(|item| matches!(&item.value, Value::Str(text) if text == member)) {
+                            any_covered_by_existing = true;
+                            continue;
+                        }
+                        setting_weakened = true;
+                        let exc = Exception {
+                            family: name.family.clone(),
+                            setting: name.setting.clone(),
+                            value: Value::Str(member.clone()),
+                            until_ms: None,
+                        };
+                        if exc.is_valid_form() {
+                            required.push(exc);
+                        } else {
+                            unsignable.insert(name.clone());
+                        }
+                    }
+                    if setting_weakened {
+                        weakened.insert(name.clone());
+                    }
+                }
+                _ => {
+                    weakened.insert(name.clone());
+                    unsignable.insert(name.clone());
+                }
+            }
+        }
+
+        TransitionNeed {
+            weakened_settings: weakened.into_iter().collect(),
+            required_exceptions: merge_required_exceptions(required),
+            unsignable_settings: unsignable.into_iter().collect(),
+            any_covered_by_existing,
+        }
+    }
+}
+
+/// Result of [`Floor::required_for_transition`] (`MT-287` item 1).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TransitionNeed {
+    /// Settings in `after` weakened relative to `before` and not covered by `active_items`.
+    pub weakened_settings: Vec<SettingName>,
+    /// Uncovered [`Exception`] items required, deduplicated and canonically ordered.
+    pub required_exceptions: Vec<Exception>,
+    /// Settings whose candidate value is unknown/unclassified (`PF-4` item 1) and cannot be signed.
+    pub unsignable_settings: Vec<SettingName>,
+    /// `true` iff at least one setting weakened relative to `before` and was already covered by `active_items`.
+    pub any_covered_by_existing: bool,
+}
+
+/// Deduplicates and minimizes required [`Exception`] items across multiple devices or targets (`MT-287` item 1,
+/// `PF-15`): for graded and `UpTo` settings, collapses redundant stronger permanent items to the weakest required
+/// value, while preserving every distinct `List` member and every distinct `AsSigned` `update_plan`.
+#[must_use]
+pub fn merge_required_exceptions(items: Vec<Exception>) -> Vec<Exception> {
+    let mut grouped: BTreeMap<(String, String), Vec<Exception>> = BTreeMap::new();
+    for item in items {
+        grouped.entry((item.family.clone(), item.setting.clone())).or_default().push(item);
+    }
+    let mut kept = Vec::new();
+    for ((family, setting), group) in grouped {
+        let collapsible = classified(&family, &setting)
+            .map(|row| row.rule)
+            .filter(|rule| matches!(rule, Rule::Graded(_) | Rule::GradedWithScope(_) | Rule::UpTo(_, _)));
+        let Some(rule) = collapsible else {
+            kept.extend(group);
+            continue;
+        };
+        let (perm, timed): (Vec<_>, Vec<_>) = group.into_iter().partition(|item| item.until_ms.is_none());
+        let mut weakest: Option<Exception> = None;
+        for candidate in perm {
+            match &weakest {
+                None => weakest = Some(candidate),
+                Some(current) => {
+                    // If `current` is at least as strong as `candidate` (`at_least(current, candidate)`), then
+                    // `candidate` is weaker and covers `current`.
+                    if rule.at_least(&current.value, &candidate.value) {
+                        weakest = Some(candidate);
+                    } else if !rule.at_least(&candidate.value, &current.value) {
+                        // Incomparable values (e.g. unknown): preserve both.
+                        kept.push(candidate);
+                    }
+                }
+            }
+        }
+        if let Some(best) = weakest {
+            kept.push(best);
+        }
+        kept.extend(timed);
+    }
+    in_order(kept)
+}
+
+/// Classifies each item in `items` as `needed` (`true`) or `unneeded` (`false`) against the tenant's active compiled
+/// policies, target baselines, and refusing devices (`MT-286` item 2, `PF-15`, `PF-17`).
+///
+/// Uses the `PF-15` winning-item rule (longest `until_ms`, where `None` outlasts every finite end, breaking ties by
+/// earliest index in `items`) so overlapping items never falsely mark each other unneeded. Expired items always
+/// return `false`; live items for unclassified settings return `true` conservatively.
+#[must_use]
+pub fn classify_needed_exceptions(
+    items: &[Exception],
+    policies: &[(&Values, Option<&[String]>)],
+    clocks: &Clocks,
+) -> Vec<bool> {
+    let mut needed = vec![false; items.len()];
+    for (idx, item) in items.iter().enumerate() {
+        if classified(&item.family, &item.setting).is_none() {
+            needed[idx] = is_live(item.until_ms, clocks);
+        }
+    }
+    let start_floor = Floor::start(&[DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY]);
+
+    let mut mark_winner = |name: &SettingName, rule: Rule, target_value: &Value| {
+        let mut best: Option<(usize, u64)> = None;
+        for (idx, item) in items.iter().enumerate() {
+            if item.family != name.family || item.setting != name.setting || !is_live(item.until_ms, clocks) {
+                continue;
+            }
+            let covers = match rule {
+                Rule::List => item.value == *target_value,
+                _ => rule.at_least(target_value, &item.value),
+            };
+            if !covers {
+                continue;
+            }
+            let rank = item.until_ms.unwrap_or(u64::MAX);
+            if best.is_none_or(|(_, best_rank)| rank > best_rank) {
+                best = Some((idx, rank));
+            }
+        }
+        if let Some((winner, _)) = best {
+            needed[winner] = true;
+        }
+    };
+
+    for (policy, refused_opt) in policies {
+        let refused_set: BTreeSet<&str> =
+            refused_opt.map_or(&[][..], |slice| slice).iter().map(String::as_str).collect();
+        for (name, setting) in policy.iter() {
+            let Some(row) = name.row() else {
+                continue;
+            };
+            if row.rule == Rule::Free {
+                continue;
+            }
+            let wire = setting_wire_name(name);
+            let is_refused = refused_set.contains(wire.as_str());
+            match (start_floor.entries.get(name), setting) {
+                (Some(Entry::One { base, .. }), Setting::One { value, operator_set }) if row.rule != Rule::List => {
+                    if !base.allows(row.rule, value, *operator_set) || is_refused {
+                        mark_winner(name, row.rule, value);
+                    }
+                }
+                (Some(Entry::List(_)), Setting::List(members)) if row.rule == Rule::List => {
+                    for member in members {
+                        mark_winner(name, row.rule, &Value::Str(member.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    needed
+}
+
+/// Checks whether `items` cover every setting listed in `refused_settings` for `compiled` at `clocks`
+/// (`MT-287` item 2, `MT-281` item 2).
+///
+/// When `refused_settings` is empty (device refused before setting diff, e.g. expired key list), returns `true` so
+/// re-push is allowed once exceptions or a statement update.
+#[must_use]
+pub fn covers_refused_settings(
+    compiled: &Values,
+    refused_settings: &[String],
+    items: &[Exception],
+    clocks: &Clocks,
+) -> bool {
+    if refused_settings.is_empty() {
+        return true;
+    }
+    for wire in refused_settings {
+        let Some((family, setting)) = wire.split_once('.') else {
+            return false;
+        };
+        let name = SettingName::new(family, setting);
+        let Some(row) = name.row() else {
+            return false;
+        };
+        if row.rule == Rule::Free {
+            continue;
+        }
+        let Some(setting_val) = compiled.get(&name) else {
+            continue;
+        };
+        let live_items: Vec<&Exception> = items
+            .iter()
+            .filter(|item| item.family == family && item.setting == setting && is_live(item.until_ms, clocks))
+            .collect();
+        match setting_val {
+            Setting::One { value, .. } => {
+                if !row.rule.knows(value) || !live_items.iter().any(|item| row.rule.at_least(value, &item.value)) {
+                    return false;
+                }
+            }
+            Setting::List(members) => {
+                if !members.is_empty()
+                    && !members.iter().any(|member| {
+                        live_items.iter().any(|item| matches!(&item.value, Value::Str(text) if text == member))
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn judge_setting(rule: Rule, entry: &Entry, setting: &Setting, items: &[&Exception], clocks: &Clocks) -> Verdict {

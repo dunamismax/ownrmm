@@ -85,6 +85,7 @@ impl Bench {
         match OpenedRequest::read(&reply.body, SIGNING_REQUEST_BYTES).expect("a request") {
             OpenedRequest::Rule(request) => *request,
             OpenedRequest::Run(_) => panic!("a run"),
+            OpenedRequest::Protection(_) => panic!("a protection request"),
         }
     }
 

@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::ledger::Ledger;
+use super::request::{CodeText, RequestProblem};
 use super::script::{Pc, Target};
 use super::trust::KeyList;
 use super::{
@@ -50,6 +51,7 @@ const KINDS: [&str; 3] = [KIND_TENANT, KIND_PC, KIND_REMOVE];
 
 /// One item: a setting may be as low as `value` (`PF-15`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(deny_unknown_fields)]
 pub struct Exception {
     /// The policy family.
@@ -58,6 +60,7 @@ pub struct Exception {
     pub setting: String,
     /// What it may be lowered to: a string, an integer, or an object for the update plan. For a list, one member.
     #[serde(with = "wire_value")]
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "unknown"))]
     pub value: Value,
     /// When it ends by itself, if it does (`PF-16`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,7 +84,9 @@ pub(super) mod wire_value {
 }
 
 impl Exception {
-    fn is_valid(&self, signed_ms: u64) -> bool {
+    /// Whether this item has valid family, setting, and value form (independent of any signing timestamp, `PF-13`).
+    #[must_use]
+    pub fn is_valid_form(&self) -> bool {
         let named = |text: &str| {
             is_name(text, 128, |byte| {
                 byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.')
@@ -92,9 +97,13 @@ impl Exception {
             Value::Int(_) | Value::Object(_) => true,
             Value::Null | Value::Bool(_) | Value::Array(_) => false,
         };
-        named(&self.family)
-            && named(&self.setting)
-            && value
+        named(&self.family) && named(&self.setting) && value
+    }
+
+    /// Whether this item is valid when signed at `signed_ms` (`PF-13`, `PF-16`).
+    #[must_use]
+    pub fn is_valid(&self, signed_ms: u64) -> bool {
+        self.is_valid_form()
             && self.until_ms.is_none_or(|until_ms| life_is_valid(signed_ms, until_ms, EXCEPTIONS_LIFE_MS))
     }
 
@@ -172,6 +181,20 @@ impl TenantExceptions {
         }
         super::in_one_form(bytes, list.to_payload())?;
         Ok(list)
+    }
+
+    /// Decodes a `kind = "tenant"` envelope payload **without** verifying its signature.
+    ///
+    /// Strictly for `SI-118` item 2 (`UnknownSigner`, after a previous signer key was removed from the key list) and
+    /// read-only status inspection (`MT-286`) where signature validity is reported separately. Never trust the
+    /// returned items as an authorization!
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`] if the envelope purpose, size, format, kind, or canonical payload form is invalid.
+    pub fn decode_unverified_envelope(envelope: &Envelope) -> Result<Self, Refusal> {
+        check_envelope(envelope, Purpose::Protection, EXCEPTIONS_BYTES)?;
+        Self::from_payload(&envelope.payload.0)
     }
 }
 
@@ -420,4 +443,160 @@ impl Ledger {
         self.write(&statement.statement_id, statement.signed_ms, statement.expires_ms)?;
         Ok(MayAct(statement))
     }
+}
+
+/// What a protection signing request asks an operator to sign (`MT-288`, `SI-118`–`SI-120`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProtectionSigningAct {
+    /// Replace the tenant's protection exceptions list (`PF-13`, `PF-17`, `SI-118`).
+    TenantExceptions {
+        /// Currently stored `kind = "tenant"` envelope on the server, if any (verified by the tool against `key_list`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        current_exceptions: Option<Envelope>,
+        /// Full desired exceptions list for the tenant.
+        desired_exceptions: Vec<Exception>,
+    },
+    /// Sign a single-use per-PC policy exception statement (`PF-14`, `SI-119`).
+    PcException {
+        /// Target PC identity (`SI-15`, verified via `SI-111`–`SI-114`).
+        target: Target,
+        /// Site name as reported by the server (untrusted; labelled as the server's word).
+        site: String,
+        /// Unique statement identifier (`PF-14`).
+        statement_id: Id,
+        /// Lowercase hex SHA-256 of the compiled policy this statement is bound to.
+        policy_sha256: Sha256Hex,
+        /// One or more exception items (`1..=1,024`).
+        exceptions: Vec<Exception>,
+        /// Statement expiration timestamp (ms, within `STATEMENT_LIFE_MS`).
+        expires_ms: u64,
+    },
+    /// Sign a remote agent removal statement (`PF-23`, `SI-120`).
+    RemoveAgent {
+        /// Target PC identity (`SI-15`, verified via `SI-111`–`SI-114`).
+        target: Target,
+        /// Site name as reported by the server (untrusted; labelled as the server's word).
+        site: String,
+        /// The `device_uninstall_requests.id` (`statement_id` of `remove_agent`, distinct from `request_id`).
+        uninstall_request_id: Id,
+        /// Statement expiration timestamp (ms, within `STATEMENT_LIFE_MS`).
+        expires_ms: u64,
+    },
+}
+
+/// A protection signing request delivered by `POST /api/v1/signing/open` or read from an offline file
+/// (`MT-288`, `SI-118`–`SI-120`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProtectionSigningRequest {
+    /// In-memory signing request identifier (`Entry.id`, always fresh).
+    pub request_id: Id,
+    /// Tenant identifier.
+    pub tenant_id: Id,
+    /// Server wall clock when opened or exported (ms).
+    pub server_ms: u64,
+    /// Tenant's `KeyList` envelope (verified by the tool against its local `TrustAnchor`).
+    pub key_list: Envelope,
+    /// The specific protection act being signed.
+    pub protection_act: ProtectionSigningAct,
+}
+
+impl ProtectionSigningRequest {
+    /// Pre-display structural and bound validation at `now_ms` (`SI-118`–`SI-120`).
+    ///
+    /// # Errors
+    ///
+    /// The first [`RequestProblem`] found.
+    pub fn check(&self, now_ms: u64) -> Result<(), RequestProblem> {
+        match &self.protection_act {
+            ProtectionSigningAct::TenantExceptions { current_exceptions: _, desired_exceptions } => {
+                if desired_exceptions.len() > EXCEPTION_ITEMS {
+                    return Err(RequestProblem::Form);
+                }
+                if !desired_exceptions.iter().all(|item| item.is_valid(now_ms)) {
+                    return Err(RequestProblem::Form);
+                }
+                let probe = TenantExceptions {
+                    tenant_id: self.tenant_id.clone(),
+                    signed_ms: now_ms,
+                    expires_ms: now_ms.saturating_add(EXCEPTIONS_LIFE_MS),
+                    exceptions: in_order(desired_exceptions.clone()),
+                };
+                if !probe.is_valid() || probe.to_payload().is_err() {
+                    return Err(RequestProblem::Form);
+                }
+            }
+            ProtectionSigningAct::PcException {
+                target,
+                site: _,
+                statement_id,
+                policy_sha256: _,
+                exceptions,
+                expires_ms,
+            } => {
+                if !target.is_valid() {
+                    return Err(RequestProblem::Form);
+                }
+                if !(1..=EXCEPTION_ITEMS).contains(&exceptions.len()) {
+                    return Err(RequestProblem::Form);
+                }
+                if *expires_ms <= now_ms {
+                    return Err(RequestProblem::Ended);
+                }
+                if *expires_ms > now_ms.saturating_add(STATEMENT_LIFE_MS) {
+                    return Err(RequestProblem::TooLong);
+                }
+                if !exceptions.iter().all(|item| item.is_valid(now_ms)) {
+                    return Err(RequestProblem::Form);
+                }
+                let probe = PcStatement {
+                    tenant_id: self.tenant_id.clone(),
+                    target: target.clone(),
+                    statement_id: statement_id.clone(),
+                    signed_ms: now_ms,
+                    expires_ms: *expires_ms,
+                    act: PcAct::Exceptions(in_order(exceptions.clone())),
+                };
+                if !probe.is_valid() || probe.to_payload().is_err() {
+                    return Err(RequestProblem::Form);
+                }
+            }
+            ProtectionSigningAct::RemoveAgent { target, site: _, uninstall_request_id, expires_ms } => {
+                if !target.is_valid() {
+                    return Err(RequestProblem::Form);
+                }
+                if *expires_ms <= now_ms {
+                    return Err(RequestProblem::Ended);
+                }
+                if *expires_ms > now_ms.saturating_add(STATEMENT_LIFE_MS) {
+                    return Err(RequestProblem::TooLong);
+                }
+                let probe = PcStatement {
+                    tenant_id: self.tenant_id.clone(),
+                    target: target.clone(),
+                    statement_id: uninstall_request_id.clone(),
+                    signed_ms: now_ms,
+                    expires_ms: *expires_ms,
+                    act: PcAct::RemoveAgent,
+                };
+                if !probe.is_valid() || probe.to_payload().is_err() {
+                    return Err(RequestProblem::Form);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Hand-in body for `POST /api/v1/signing/submit-protection` (`MT-288` item 3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedProtectionRequest {
+    /// The 8-character console code.
+    pub code: CodeText,
+    /// The in-memory signing request identifier.
+    pub request_id: Id,
+    /// The signed `ownrmm.v1.protection` envelope (`kind = "tenant"`, `"pc"`, or `"remove_agent"`).
+    pub envelope: Envelope,
 }

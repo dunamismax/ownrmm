@@ -436,7 +436,7 @@ fn mt_283_mt_284_signed_uninstall_lifecycle_and_withdrawal_clearing() {
                 .expect("conflict"),
                 RequestUninstallOutcome::StatementConflict
             );
-            // Matching statement_id attaches onto existing pending request.
+            // Matching statement_id attaches onto existing pending request (`MT-288`: emits attach audit).
             assert!(matches!(
                 tx.request_device_uninstall_with_statement(
                     &req1,
@@ -447,6 +447,19 @@ fn mt_283_mt_284_signed_uninstall_lifecycle_and_withdrawal_clearing() {
                 )
                 .await
                 .expect("attach"),
+                RequestUninstallOutcome::StatementAttached(_)
+            ));
+            // Re-attaching once a statement is already present is idempotent `AlreadyPending`.
+            assert!(matches!(
+                tx.request_device_uninstall_with_statement(
+                    &req1,
+                    &dev1,
+                    &id(ADMIN),
+                    Some((&req1, "{\"rm\":1}")),
+                    T0 + 3
+                )
+                .await
+                .expect("re-attach"),
                 RequestUninstallOutcome::AlreadyPending(_)
             ));
             assert_eq!(

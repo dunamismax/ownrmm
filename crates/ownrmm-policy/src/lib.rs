@@ -56,8 +56,9 @@ pub use diff::{
 };
 pub use floor::{
     CLASSIFIED, Classified, CommittedFloor, FREE_WAIT_DAYS, Floor, FloorCommit, Judgement, Rule, Scale, Setting,
-    SettingName, Start, TooWeak, UPDATE_PLAN, UPDATE_SETTINGS, Values, WINDOWS_UPDATE_FAMILY, classified,
-    format_setting_names, setting_wire_name,
+    SettingName, Start, TooWeak, TransitionNeed, UPDATE_PLAN, UPDATE_SETTINGS, Values, WINDOWS_UPDATE_FAMILY,
+    classified, classify_needed_exceptions, covers_refused_settings, format_setting_names, merge_required_exceptions,
+    setting_wire_name,
 };
 pub use fold::{FoldMode, SetGrowth, fold_choice, fold_graded, fold_map_graded, fold_map_set, fold_set};
 pub use monitor::{

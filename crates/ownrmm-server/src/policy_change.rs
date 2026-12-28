@@ -9,16 +9,19 @@ use std::collections::btree_map::{BTreeMap, Entry};
 use std::sync::Arc;
 
 use ownrmm_db::{ActiveDevicePolicyInput, PolicyTarget};
+use ownrmm_policy::floor::{Floor, TransitionNeed, Values, merge_required_exceptions};
 use ownrmm_policy::{
     CompileError, CompiledPolicy, DefenderBuiltins, DeviceInput, IMAGINED_DEVICE_ID_BYTES, SharedPolicy,
     UpdatePolicyWarning, WeakeningKind, WeakeningPass, WeakeningReport, changes_patching,
     compare_defender_device_with_builtins,
 };
 use ownrmm_proto::api::{
-    ApiPolicyTarget, DevicePolicyPreview, DeviceRing, PolicyPreviewFinding, PolicyWeakeningKind, PolicyWeakeningPass,
-    TargetPolicyPreview, WindowsUpdateWarning,
+    ApiPolicyTarget, DevicePolicyPreview, DeviceRing, PolicyPreviewFinding, PolicyProtectionPreview,
+    PolicyWeakeningKind, PolicyWeakeningPass, ProtectionWeakenedDevice, TargetPolicyPreview, WindowsUpdateWarning,
 };
 use ownrmm_proto::encoding::{Id, Sha256Hex};
+use ownrmm_proto::intent::protection::Exception;
+use ownrmm_proto::intent::{Clocks, EXCEPTION_ITEMS};
 use ownrmm_proto::policy::{DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, WINDOWS_UPDATE_FAMILY, WINDOWS_UPDATE_SCHEMA_V1_0};
 
 use crate::policy_api::to_api_target;
@@ -99,6 +102,17 @@ impl DeliveryCompile {
     }
 }
 
+/// Tenant protection-floor context passed into preview evaluation (`MT-287` item 1).
+#[derive(Debug, Clone)]
+pub(crate) struct ProtectionPreviewInput {
+    pub(crate) signed_script_mode: bool,
+    pub(crate) exceptions_list_valid: bool,
+    pub(crate) tenant_exceptions: Vec<Exception>,
+    pub(crate) now_ms: u64,
+    /// Per-device `(hostname, enforces_protection)` for active devices in `Change::devices`.
+    pub(crate) device_meta: BTreeMap<Id, (Option<String>, bool)>,
+}
+
 /// What a change does.
 #[derive(Default)]
 pub(crate) struct Judged {
@@ -119,6 +133,7 @@ pub(crate) struct Judged {
     pub(crate) target_previews: Vec<TargetPolicyPreview>,
     pub(crate) target_previews_truncated: bool,
     pub(crate) delivery_compiles: Vec<DeliveryCompile>,
+    pub(crate) protection: PolicyProtectionPreview,
 }
 
 impl Judged {
@@ -190,6 +205,10 @@ struct Class {
     changes: bool,
     /// The policy to send.
     delivery: DeliveryCompile,
+    /// Whether any setting weakened relative to `before` regardless of tenant exceptions (`MT-287` item 1).
+    protection_weakens_raw: bool,
+    /// Uncovered protection-floor weakening need after applying active valid tenant exceptions (`MT-287` item 1).
+    protection_uncovered: TransitionNeed,
 }
 
 /// A compiled policy, and the families that its agent does not take.
@@ -203,6 +222,7 @@ struct Judge<'a> {
     change: &'a Change,
     builtins: &'a DefenderBuiltins,
     bounds: &'a Bounds,
+    protection: Option<&'a ProtectionPreviewInput>,
 }
 
 impl Judge<'_> {
@@ -291,17 +311,43 @@ impl Judge<'_> {
         let effect = self.effect(before, after, takes_updates)?;
         // A preview compiles it as well, so that it refuses what the commit would refuse.
         let delivery = self.delivery(before, after, device)?;
-        let hash = |input| -> Result<Option<Sha256Hex>, Refusal> {
-            Ok(self.shown(input, &device.policy_schemas)?.map(|policy| policy.sha256))
+        let before_shown = if self.change.is_preview && (before != after || self.protection.is_some()) {
+            self.shown(before, &device.policy_schemas)?
+        } else {
+            None
+        };
+        let after_shown = if self.change.is_preview && (before != after || self.protection.is_some()) {
+            self.shown(after, &device.policy_schemas)?
+        } else {
+            None
         };
         // One that keeps what it has is sent nothing.
         let changes = self.change.is_preview
             && before != after
-            && match hash(after)? {
-                Some(after) => hash(before)? != Some(after),
+            && match &after_shown {
+                Some(after) => before_shown.as_ref().map(|p| p.sha256) != Some(after.sha256),
                 None => false,
             };
-        Ok(Class { effect, changes, delivery })
+        let protection_uncovered = match (self.protection, &after_shown) {
+            (Some(prot), Some(after_policy)) if prot.signed_script_mode => {
+                let before_vals = before_shown.as_ref().map(|p| Values::of(&p.document));
+                let after_vals = Values::of(&after_policy.document);
+                let families: Vec<&str> = after_policy.document.families.keys().map(String::as_str).collect();
+                let clocks =
+                    Clocks { signed_floor_ms: prot.now_ms, server_ms: Some(prot.now_ms), wall_ms: prot.now_ms };
+                Floor::required_for_transition(
+                    before_vals.as_ref(),
+                    &after_vals,
+                    &families,
+                    &prot.tenant_exceptions,
+                    &clocks,
+                )
+            }
+            _ => TransitionNeed::default(),
+        };
+        let protection_weakens_raw =
+            protection_uncovered.any_covered_by_existing || !protection_uncovered.weakened_settings.is_empty();
+        Ok(Class { effect, changes, delivery, protection_weakens_raw, protection_uncovered })
     }
 
     /// What a device is to be sent. It keeps what it has if it could not be compiled before either: the change does not make
@@ -375,6 +421,13 @@ impl Judge<'_> {
         let mut findings: BTreeMap<_, (u64, bool)> = BTreeMap::new();
         let mut warnings = BTreeSet::new();
         let mut known: BTreeMap<_, Class> = BTreeMap::new();
+        let mut prot_any_weakened = false;
+        let mut prot_target_needs = false;
+        let mut prot_weakened_devices: u64 = 0;
+        let mut prot_enforced_weakened_devices: u64 = 0;
+        let mut prot_affected_devices: BTreeMap<Id, ProtectionWeakenedDevice> = BTreeMap::new();
+        let mut prot_required: Vec<Exception> = Vec::new();
+        let mut prot_unsignable: BTreeSet<String> = BTreeSet::new();
 
         for device in &change.devices {
             let tags = change.tags.get(&device.device_id).cloned().unwrap_or_default();
@@ -406,6 +459,36 @@ impl Judge<'_> {
             warnings.extend(effect.warnings.iter().copied());
             for finding in &effect.findings {
                 findings.entry(finding.clone()).or_default().0 += 1;
+            }
+            if let Some(prot) = self.protection
+                && prot.signed_script_mode
+            {
+                prot_any_weakened |= class.protection_weakens_raw;
+                if !class.protection_uncovered.weakened_settings.is_empty() {
+                    prot_weakened_devices += 1;
+                    let (hostname, enforces_protection) =
+                        prot.device_meta.get(&device.device_id).cloned().unwrap_or((None, false));
+                    if enforces_protection {
+                        prot_enforced_weakened_devices += 1;
+                    }
+                    prot_required.extend(class.protection_uncovered.required_exceptions.iter().cloned());
+                    prot_unsignable
+                        .extend(class.protection_uncovered.unsignable_settings.iter().map(ToString::to_string));
+                    let mut settings: Vec<String> =
+                        class.protection_uncovered.weakened_settings.iter().map(ToString::to_string).collect();
+                    let count = u32::try_from(settings.len()).unwrap_or(u32::MAX);
+                    settings.truncate(32);
+                    prot_affected_devices.insert(
+                        device.device_id.clone(),
+                        ProtectionWeakenedDevice {
+                            device_id: device.device_id.clone(),
+                            hostname,
+                            enforces_protection,
+                            weakened_settings: settings,
+                            weakened_count: count,
+                        },
+                    );
+                }
             }
             if !change.is_preview {
                 let own = match class.delivery.document {
@@ -443,6 +526,7 @@ impl Judge<'_> {
         let mut target_weakens = false;
         let mut target_patches = false;
         let mut imagined = BTreeMap::new();
+        let mut prot_imagined: BTreeMap<(Spot, Spot), (bool, TransitionNeed)> = BTreeMap::new();
         for (api_target, target) in targets {
             let empty_scope = !change.devices.iter().any(|device| self.is_at(device, target));
             // An active device was judged above, whole.
@@ -453,12 +537,59 @@ impl Judge<'_> {
             let Some(first) = spots.next() else { continue };
             let (old, new) = self.inputs(&first, &first);
             let mut effect = self.imagined_effect(&first, &mut imagined)?;
+            let mut eval_spot_protection = |spot: &Spot| -> Result<(), Refusal> {
+                let Some(prot) = self.protection.filter(|p| p.signed_script_mode) else {
+                    return Ok(());
+                };
+                let place = (self.change.before.standing(spot), self.change.after.standing(spot));
+                let (raw_weak, uncovered) = match prot_imagined.entry(place) {
+                    Entry::Occupied(found) => found.into_mut(),
+                    Entry::Vacant(empty) => {
+                        let (s_old, s_new) = self.inputs(spot, spot);
+                        let after_doc = self.shown_at_target(&s_new)?;
+                        let before_doc = self.shown_at_target(&s_old)?;
+                        let computed = match after_doc {
+                            Some(after_policy) => {
+                                let b = before_doc.as_ref().map(|p| Values::of(&p.document));
+                                let a = Values::of(&after_policy.document);
+                                let families: Vec<&str> =
+                                    after_policy.document.families.keys().map(String::as_str).collect();
+                                let clocks = Clocks {
+                                    signed_floor_ms: prot.now_ms,
+                                    server_ms: Some(prot.now_ms),
+                                    wall_ms: prot.now_ms,
+                                };
+                                let uncov = Floor::required_for_transition(
+                                    b.as_ref(),
+                                    &a,
+                                    &families,
+                                    &prot.tenant_exceptions,
+                                    &clocks,
+                                );
+                                let raw_weak = uncov.any_covered_by_existing || !uncov.weakened_settings.is_empty();
+                                (raw_weak, uncov)
+                            }
+                            None => (false, TransitionNeed::default()),
+                        };
+                        empty.insert(computed)
+                    }
+                };
+                prot_any_weakened |= *raw_weak;
+                if !uncovered.weakened_settings.is_empty() {
+                    prot_target_needs = true;
+                    prot_required.extend(uncovered.required_exceptions.iter().cloned());
+                    prot_unsignable.extend(uncovered.unsignable_settings.iter().map(ToString::to_string));
+                }
+                Ok(())
+            };
+            eval_spot_protection(&first)?;
             // Only Windows updates can differ in the others.
             if change.kind != Kind::Defender {
                 for spot in spots {
                     let combined = self.imagined_effect(&spot, &mut imagined)?;
                     effect.patching |= combined.patching;
                     effect.warnings.extend(combined.warnings);
+                    eval_spot_protection(&spot)?;
                 }
             }
             target_weakens |= effect.weakens;
@@ -504,6 +635,38 @@ impl Judge<'_> {
                 includes_target_baseline,
             })
             .collect();
+        if let Some(prot) = self.protection {
+            if prot.signed_script_mode {
+                let merged = merge_required_exceptions(prot_required);
+                let required_exceptions_truncated = merged.len() > EXCEPTION_ITEMS;
+                let required_exceptions = merged.into_iter().take(EXCEPTION_ITEMS).collect();
+                let unsignable_settings = prot_unsignable.into_iter().take(32).collect();
+                let needs_signature = prot_weakened_devices > 0 || prot_target_needs;
+                let covered_by_tenant_exceptions = prot_any_weakened && !needs_signature;
+                let sample_cap = self.bounds.policy_preview_sample_devices_max;
+                let affected_devices_truncated = prot_affected_devices.len() > sample_cap;
+                let affected_devices = prot_affected_devices.into_values().take(sample_cap).collect();
+                judged.protection = PolicyProtectionPreview {
+                    signed_script_mode: true,
+                    exceptions_list_valid: prot.exceptions_list_valid,
+                    needs_signature,
+                    covered_by_tenant_exceptions,
+                    weakened_device_count: prot_weakened_devices,
+                    protected_weakened_device_count: prot_enforced_weakened_devices,
+                    affected_devices,
+                    affected_devices_truncated,
+                    required_exceptions,
+                    required_exceptions_truncated,
+                    unsignable_settings,
+                };
+            } else {
+                judged.protection = PolicyProtectionPreview {
+                    signed_script_mode: false,
+                    exceptions_list_valid: prot.exceptions_list_valid,
+                    ..PolicyProtectionPreview::default()
+                };
+            }
+        }
         Ok(judged)
     }
 
@@ -528,10 +691,20 @@ impl Change {
     ///
     /// [`Refusal::Conflict`] for a change that a bound refuses.
     pub(crate) async fn judge(self, state: &Shared) -> Result<Judged, Refusal> {
+        self.judge_with_protection(state, None).await
+    }
+
+    /// Like [`Self::judge`], also computing [`PolicyProtectionPreview`] when `protection` is `Some` (`MT-287` item 1).
+    pub(crate) async fn judge_with_protection(
+        self,
+        state: &Shared,
+        protection: Option<ProtectionPreviewInput>,
+    ) -> Result<Judged, Refusal> {
         let permit = Arc::clone(&state.policy_judges).acquire_owned().await.map_err(|_| Refusal::Unavailable)?;
         let (builtins, bounds) = (state.builtins.clone(), state.bounds);
         let judged = tokio::task::spawn_blocking(move || {
-            let judged = Judge { change: &self, builtins: &builtins, bounds: &bounds }.judge();
+            let judged =
+                Judge { change: &self, builtins: &builtins, bounds: &bounds, protection: protection.as_ref() }.judge();
             drop(permit);
             judged
         });

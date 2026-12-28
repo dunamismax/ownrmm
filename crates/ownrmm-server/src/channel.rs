@@ -3912,7 +3912,7 @@ async fn handle_uninstall_report(
 }
 
 /// Evaluates delivery of `policy.set` from an already-loaded [`DevicePolicyDeliveryState`] (`PR-95`,
-/// `PR-175` item 3).
+/// `PR-175` item 3, `MT-287` item 2).
 #[expect(clippy::too_many_arguments, reason = "keeps per-connection policy and trust gating explicit")]
 async fn deliver_policy_from_state(
     state: &Arc<Shared>,
@@ -3924,12 +3924,14 @@ async fn deliver_policy_from_state(
     policy_retry_deadline: &mut Option<Instant>,
     pf_negotiated: bool,
     accepted_exceptions_signed_ms: Option<u64>,
+    gate: Option<policy::ProtectionDeliveryGate<'_>>,
 ) -> JobStep {
     if delivery.revoked {
         return JobStep::CloseRevoked;
     }
     *last_compiled_policy_sha256 = delivery.compiled.as_ref().map(|c| Sha256Hex(c.sha256));
-    let Some(pending) = policy::pending_policy_set_for_channel(delivery, pf_negotiated, accepted_exceptions_signed_ms)
+    let Some(pending) =
+        policy::pending_policy_set_for_channel_with_gate(delivery, pf_negotiated, accepted_exceptions_signed_ms, gate)
     else {
         *policy_retry_deadline = None;
         return JobStep::Continue;
@@ -4023,7 +4025,8 @@ async fn deliver_policy_from_state(
     }
 }
 
-/// Reads current delivery state on a read-only snapshot and sends `policy.set` if due (`PR-95`, `MT-115`, `MT-281`).
+/// Reads current delivery state on a read-only snapshot and sends `policy.set` if due (`PR-95`, `MT-115`, `MT-281`,
+/// `MT-287` item 2).
 #[expect(clippy::too_many_arguments, reason = "keeps per-connection policy and trust gating explicit")]
 async fn deliver_policy_if_due(
     state: &Arc<Shared>,
@@ -4048,33 +4051,78 @@ async fn deliver_policy_if_due(
         }
     };
     let delivery = match tx.device_policy_delivery_state(&ctx.device_id).await {
-        Ok(delivery) => {
-            let _ = tx.rollback().await;
-            delivery
-        }
+        Ok(delivery) => delivery,
         Err(err) => {
             let _ = tx.rollback().await;
             state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
             return JobStep::CloseGoingAway;
         }
     };
-    match delivery {
-        None => JobStep::CloseRevoked,
-        Some(delivery) => {
-            deliver_policy_from_state(
-                state,
-                ctx,
-                ws,
-                send_seq,
-                &delivery,
-                last_compiled_policy_sha256,
-                policy_retry_deadline,
-                pf_negotiated,
-                trust.accepted_exceptions_signed_ms,
-            )
-            .await
-        }
-    }
+    let Some(delivery) = delivery else {
+        let _ = tx.rollback().await;
+        return JobStep::CloseRevoked;
+    };
+    let now_ms = state.wall.now_ms();
+    let gate_data = if pf_negotiated && !delivery.revoked {
+        let settings = match tx.tenant_signing().await {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+        };
+        let stored_exc = match tx.protection_exceptions().await {
+            Ok(e) => e,
+            Err(err) => {
+                let _ = tx.rollback().await;
+                state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                return JobStep::CloseGoingAway;
+            }
+        };
+        let signing_device = if delivery.policy_statement.is_some() {
+            match tx.signing_devices(std::slice::from_ref(&ctx.device_id)).await {
+                Ok(mut list) => list.pop(),
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    state.log.error("policy_database_error", &[("kind", Logged::Text(&format!("{:?}", err.kind())))]);
+                    return JobStep::CloseGoingAway;
+                }
+            }
+        } else {
+            None
+        };
+        Some(crate::protection::build_delivery_gate(
+            ctx.scope.tenant(),
+            settings,
+            stored_exc.as_ref(),
+            &delivery,
+            signing_device.as_ref(),
+            now_ms,
+        ))
+    } else {
+        None
+    };
+    let _ = tx.rollback().await;
+    let gate = gate_data.as_ref().map(|d| policy::ProtectionDeliveryGate {
+        signed_script_mode: d.signed_script_mode,
+        tenant_exceptions: &d.tenant_exceptions,
+        verified_statement: d.verified_statement.clone(),
+        now_ms,
+    });
+    deliver_policy_from_state(
+        state,
+        ctx,
+        ws,
+        send_seq,
+        &delivery,
+        last_compiled_policy_sha256,
+        policy_retry_deadline,
+        pf_negotiated,
+        trust.accepted_exceptions_signed_ms,
+        gate,
+    )
+    .await
 }
 
 /// Persists a changed `heartbeat.policy_sha256` and evaluates `policy.set` delivery (`PR-95`, `PR-175` item 3).

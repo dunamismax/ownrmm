@@ -8,6 +8,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::protection::ProtectionSigningRequest;
 use super::request::{CodeText, RequestProblem, SigningCode, SigningRequest};
 use super::rule::{RULE_LIFE_MS, RuleStatement, SignedTrigger};
 use super::script::{Action, Target};
@@ -85,25 +86,36 @@ impl fmt::Debug for RuleSigningRequest {
     }
 }
 
-/// What a code opens: a run, or a rule.
+/// What a code opens: a run, a rule, or a protection signing request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenedRequest {
     /// A run of a script on some PCs, once on each.
     Run(Box<SigningRequest>),
     /// A rule.
     Rule(Box<RuleSigningRequest>),
+    /// A protection exceptions list, per-PC exception, or signed agent removal (`MT-288`).
+    Protection(Box<ProtectionSigningRequest>),
 }
 
 impl OpenedRequest {
-    /// Reads what the server answered. A rule is told by its `rule_id`: a run has none.
+    /// Reads what the server answered. A protection request carries `protection_act`, a rule carries `rule_id`, and
+    /// carrying both is refused (`MT-288` item 3).
     ///
     /// # Errors
     ///
-    /// [`DecodeError`] when it is neither.
+    /// [`DecodeError`] when it is none of the three or carries conflicting discriminators.
     pub fn read(bytes: &[u8], max_bytes: usize) -> Result<Self, DecodeError> {
         let value = json::parse(bytes, max_bytes)?;
-        let is_rule = matches!(&value, Value::Object(members) if members.contains_key("rule_id"));
-        Ok(if is_rule {
+        let (is_rule, is_protection) = match &value {
+            Value::Object(members) => (members.contains_key("rule_id"), members.contains_key("protection_act")),
+            _ => (false, false),
+        };
+        if is_rule && is_protection {
+            return Err(DecodeError::Invalid);
+        }
+        Ok(if is_protection {
+            Self::Protection(Box::new(json::from_value(value)?))
+        } else if is_rule {
             Self::Rule(Box::new(json::from_value(value)?))
         } else {
             Self::Run(Box::new(json::from_value(value)?))

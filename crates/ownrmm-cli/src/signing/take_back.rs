@@ -584,18 +584,35 @@ fn summary(good: &Good, tenant: &str) -> Vec<Row> {
         What::Run(_) | What::Protection { .. } => moment(good.ends_ms),
         What::Rule { .. } => format!("the last signature ends, {} by what is known here", moment(good.ends_ms)),
     };
-    vec![
-        Row::own(""),
-        line(),
-        Row::after("", what),
-        Row::after(
-            "! ",
+    let (limit_warning, undo_warning) = match &good.what {
+        What::Protection { kind: ProtectionKind::Policy, .. } => (
+            format!(
+                "It counts on the PC only once that PC has it. If whoever controls the server keeps it back, those \
+                 exceptions stay usable until {until}. The console cannot prove that it arrived."
+            ),
+            "It undoes nothing that the PC has already accepted.",
+        ),
+        What::Protection { kind: ProtectionKind::RemoveAgent, .. } => (
+            format!(
+                "It counts on the PC only once that PC has it. If whoever controls the server keeps it back, the agent \
+                 can still be removed until {until}. The console cannot prove that it arrived."
+            ),
+            "It undoes nothing if the agent has already been removed.",
+        ),
+        What::Run(_) | What::Rule { .. } => (
             format!(
                 "It counts on a PC only once that PC has it. If whoever controls the server keeps it back, the script can \
                  run there until {until}. The console cannot prove that it arrived."
             ),
+            "It undoes nothing that the script has done already.",
         ),
-        Row::after("! ", "It undoes nothing that the script has done already."),
+    };
+    vec![
+        Row::own(""),
+        line(),
+        Row::after("", what),
+        Row::after("! ", limit_warning),
+        Row::after("! ", undo_warning),
         line(),
     ]
 }

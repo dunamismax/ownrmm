@@ -349,6 +349,7 @@ async fn try_sign(
     let (prepared, signed, running) = match state.signing_rules.begin(&operator, &tenant, &request_id, now_mono_ms) {
         Begun::Run { prepared, signed, running } if prepared.rule == id => (prepared, signed, running),
         Begun::NotSigned => return Err(Refusal::Signing(SigningProblem::NotSigned)),
+        Begun::Busy => return Err(Refusal::Conflict),
         Begun::Run { .. } => return Err(Refusal::NotFound),
         // An answer that was lost: the rule is signed, and this is it.
         Begun::Gone => {

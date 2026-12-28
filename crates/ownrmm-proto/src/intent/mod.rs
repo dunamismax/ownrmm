@@ -54,8 +54,10 @@ pub use frames::{
 };
 pub use ledger::{Ledger, Over, Started};
 pub use protection::{
-    ENFORCES_PROTECTION, Exception, MAX_FLOOR_SETTING_NAMES, MayAct, NewestList, PcAct, PcStatement, TenantExceptions,
-    Unused, check_pc_exceptions, check_removal, check_tenant_exceptions, validate_floor_setting_names,
+    ENFORCES_PROTECTION, EXCEPTION_ITEMS, EXCEPTIONS_BYTES, EXCEPTIONS_LIFE_MS, Exception, MAX_FLOOR_SETTING_NAMES,
+    MayAct, NewestList, PcAct, PcStatement, ProtectionSigningAct, ProtectionSigningRequest, SignedProtectionRequest,
+    TenantExceptions, Unused, check_pc_exceptions, check_removal, check_tenant_exceptions,
+    validate_floor_setting_names,
 };
 pub use record::{
     KEPT_STATEMENT_BYTES, KeptStatement, StoredEntry, StoredFloor, StoredOne, StoredTrust, TRUST_RECORD_BYTES,
@@ -549,10 +551,12 @@ pub(crate) fn fuzz(data: &[u8]) {
         Ok(OpenedRequest::Rule(request)) if request.check(request.server_ms).is_ok() => {
             assert!(request.pcs.is_none_or(|pcs| (1..=RULE_SIGNING_TARGETS).contains(&pcs.len())));
         }
+        Ok(OpenedRequest::Protection(request)) if request.check(request.server_ms).is_ok() => {}
         _ => {}
     }
     let _ = json::decode::<SignedRequest>(data, SIGNED_REQUEST_BYTES);
     let _ = json::decode::<SignedRuleRequest>(data, SIGNED_REQUEST_BYTES);
+    let _ = json::decode::<SignedProtectionRequest>(data, SIGNED_REQUEST_BYTES);
     if let Ok(stored) = StoredTrust::from_bytes(data) {
         let again = stored.to_bytes().and_then(|bytes| StoredTrust::from_bytes(&bytes).map_err(EncodeError));
         assert_eq!(again, Ok(stored), "a record reads as it was written");

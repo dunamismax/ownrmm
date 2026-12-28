@@ -24,6 +24,7 @@ use crate::convert;
 use crate::error::{Error, ErrorKind};
 use crate::jobs::TakenRequests;
 use crate::scope::TenantTx;
+use crate::trust::{Row as TrustRow, StoredTrustReport};
 
 /// Target slot for a tenant policy assignment (`MT-50`, `MT-51`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +255,61 @@ pub enum StorePolicyStatementOutcome {
     DeviceNotFound,
     /// Device has no compiled policy or its compiled `sha256` does not match `policy_sha256`.
     PolicyMismatch,
+}
+
+/// Active device metadata for `GET /api/v1/tenants/{tenant_id}/protection-exceptions` (`MT-286`).
+/// Never loads raw 256 KiB `compiled_policies.document` blobs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtectionDeviceState {
+    /// Device identifier.
+    pub device_id: Id,
+    /// Last reported hostname (`None` before first `hello`).
+    pub hostname: Option<String>,
+    /// Current site identifier.
+    pub site_id: Id,
+    /// Current update ring.
+    pub ring: DeviceRing,
+    /// Agent's latest announced `policy_schemas`.
+    pub policy_schemas: BTreeMap<String, u16>,
+    /// Agent's latest reported `policy_sha256`, if any.
+    pub reported_policy_sha256: Option<[u8; 32]>,
+    /// Current `compiled_policies.sha256`, if compiled.
+    pub compiled_sha256: Option<[u8; 32]>,
+    /// Attached per-PC statement envelope JSON (only loaded when `reported_policy_sha256 IS NULL`).
+    pub policy_statement: Option<String>,
+    /// Attached per-PC statement ID, if any.
+    pub policy_statement_id: Option<String>,
+    /// Lowercase hex SHA-256 bound to `policy_statement`, if any.
+    pub policy_statement_sha256: Option<String>,
+    /// Device public key (32 bytes, only needed to verify `policy_statement.target`).
+    pub public_key: Option<[u8; 32]>,
+    /// Refused policy hash, if any.
+    pub policy_refused_sha256: Option<[u8; 32]>,
+    /// Refused setting names (`Some` identifies a `below_floor` refusal; `MT-282`).
+    pub policy_refused_settings: Option<Vec<String>>,
+    /// Total count of weakened settings reported on `below_floor`.
+    pub policy_refused_count: Option<u32>,
+    /// Short refusal check name on `below_floor`.
+    pub policy_refused_check: Option<String>,
+    /// Optional refusal detail on `below_floor`.
+    pub policy_refused_detail: Option<String>,
+    /// Defender settings currently raised above the policy (`PF-5`).
+    pub policy_raised_settings: Option<Vec<String>>,
+    /// Windows Update settings currently raised above the policy (`PF-5`).
+    pub patch_raised_settings: Option<Vec<String>>,
+    /// Latest `device_trust` report for `PF-22` classification.
+    pub trust: Option<StoredTrustReport>,
+}
+
+/// Lightweight per-device hostname and trust report for policy/update-decision previews (`MT-287`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceProtectionMeta {
+    /// Device identifier.
+    pub device_id: Id,
+    /// Last reported hostname (`None` before first `hello`).
+    pub hostname: Option<String>,
+    /// Latest `device_trust` report for `PF-22` classification.
+    pub trust: Option<StoredTrustReport>,
 }
 
 /// Outcome of [`TenantTx::record_hello_policy`].
@@ -2211,6 +2267,179 @@ impl TenantTx {
                 time_source,
                 reported_at_ms: convert::unsigned(row.reported_at_ms)?,
             });
+        }
+        Ok(out)
+    }
+
+    /// Reads protection-floor state for every active (non-revoked, non-removed) device in the tenant, ordered by
+    /// `device_id ASC`, without loading raw `compiled_policies.document` blobs (`MT-286` item 2).
+    ///
+    /// # Errors
+    ///
+    /// A database or stored-data decoding error.
+    pub async fn protection_device_states(&mut self) -> Result<Vec<ProtectionDeviceState>, Error> {
+        let rows = sqlx::query!(
+            r#"SELECT d.id,
+                      d.hostname,
+                      d.site_id,
+                      d.ring,
+                      d.policy_schemas::text AS "policy_schemas_json!",
+                      d.reported_policy_sha256,
+                      c.sha256 AS "compiled_sha256?",
+                      CASE WHEN d.reported_policy_sha256 IS NULL THEN d.policy_statement ELSE NULL END AS "policy_statement?",
+                      d.policy_statement_id,
+                      d.policy_statement_sha256,
+                      dk.public_key AS "public_key?",
+                      d.policy_refused_sha256,
+                      d.policy_refused_settings::text AS "policy_refused_settings_json?",
+                      d.policy_refused_count,
+                      d.policy_refused_check,
+                      d.policy_refused_detail,
+                      d.policy_raised_settings::text AS "policy_raised_settings_json?",
+                      d.patch_raised_settings::text AS "patch_raised_settings_json?",
+                      t.state AS "trust_state?",
+                      t.anchor_tenant_id AS "trust_anchor_tenant_id?",
+                      t.root_key AS "trust_root_key?",
+                      t.list_serial AS "trust_list_serial?",
+                      t.list_expires_ms AS "trust_list_expires_ms?",
+                      t.mark_ms AS "trust_mark_ms?",
+                      t.enforces AS "trust_enforces?",
+                      t.change_serial AS "trust_change_serial?",
+                      round(extract(epoch FROM t.reported_at) * 1000)::bigint AS "trust_reported_ms?"
+               FROM app.devices AS d
+               LEFT JOIN app.compiled_policies AS c
+                 ON c.tenant_id = d.tenant_id AND c.device_id = d.id
+               LEFT JOIN app.device_keys AS dk
+                 ON dk.tenant_id = d.tenant_id AND dk.device_id = d.id
+               LEFT JOIN app.device_trust AS t
+                 ON t.tenant_id = d.tenant_id AND t.device_id = d.id
+               WHERE d.tenant_id = $1
+                 AND d.revoked_at IS NULL
+                 AND d.agent_removed_at IS NULL
+               ORDER BY d.id ASC"#,
+            self.tenant,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let trust = match (row.trust_state, row.trust_reported_ms) {
+                (Some(state), Some(reported_ms)) => Some(
+                    TrustRow {
+                        state,
+                        anchor_tenant_id: row.trust_anchor_tenant_id,
+                        root_key: row.trust_root_key,
+                        list_serial: row.trust_list_serial,
+                        list_expires_ms: row.trust_list_expires_ms,
+                        mark_ms: row.trust_mark_ms,
+                        enforces: row.trust_enforces,
+                        change_serial: row.trust_change_serial,
+                        reported_ms,
+                    }
+                    .read()?,
+                ),
+                _ => None,
+            };
+            let policy_refused_count = row
+                .policy_refused_count
+                .map(|c| {
+                    u32::try_from(c).map_err(|_| Error::new(ErrorKind::Invalid, "stored policy_refused_count negative"))
+                })
+                .transpose()?;
+            out.push(ProtectionDeviceState {
+                device_id: convert::id(row.id),
+                hostname: row.hostname,
+                site_id: convert::id(row.site_id),
+                ring: parse_ring(&row.ring)?,
+                policy_schemas: parse_policy_schemas_json(&row.policy_schemas_json)?,
+                reported_policy_sha256: row.reported_policy_sha256.as_deref().map(convert::bytes32).transpose()?,
+                compiled_sha256: row.compiled_sha256.as_deref().map(convert::bytes32).transpose()?,
+                policy_statement: row.policy_statement,
+                policy_statement_id: row.policy_statement_id,
+                policy_statement_sha256: row.policy_statement_sha256,
+                public_key: row.public_key.as_deref().map(convert::bytes32).transpose()?,
+                policy_refused_sha256: row.policy_refused_sha256.as_deref().map(convert::bytes32).transpose()?,
+                policy_refused_settings: row
+                    .policy_refused_settings_json
+                    .as_deref()
+                    .map(parse_settings_json_array)
+                    .transpose()?,
+                policy_refused_count,
+                policy_refused_check: row.policy_refused_check,
+                policy_refused_detail: row.policy_refused_detail,
+                policy_raised_settings: row
+                    .policy_raised_settings_json
+                    .as_deref()
+                    .map(parse_settings_json_array)
+                    .transpose()?,
+                patch_raised_settings: row
+                    .patch_raised_settings_json
+                    .as_deref()
+                    .map(parse_settings_json_array)
+                    .transpose()?,
+                trust,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Reads hostname and latest `device_trust` report for a batch of active devices in this tenant (`MT-287`).
+    ///
+    /// # Errors
+    ///
+    /// A database or stored-data decoding error.
+    pub async fn device_protection_meta(
+        &mut self,
+        device_ids: &[Id],
+    ) -> Result<BTreeMap<Id, DeviceProtectionMeta>, Error> {
+        if device_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let uuids: Vec<sqlx::types::Uuid> = device_ids.iter().map(convert::uuid).collect::<Result<_, _>>()?;
+        let rows = sqlx::query!(
+            r#"SELECT d.id,
+                      d.hostname,
+                      t.state AS "trust_state?",
+                      t.anchor_tenant_id AS "trust_anchor_tenant_id?",
+                      t.root_key AS "trust_root_key?",
+                      t.list_serial AS "trust_list_serial?",
+                      t.list_expires_ms AS "trust_list_expires_ms?",
+                      t.mark_ms AS "trust_mark_ms?",
+                      t.enforces AS "trust_enforces?",
+                      t.change_serial AS "trust_change_serial?",
+                      round(extract(epoch FROM t.reported_at) * 1000)::bigint AS "trust_reported_ms?"
+               FROM app.devices AS d
+               LEFT JOIN app.device_trust AS t
+                 ON t.tenant_id = d.tenant_id AND t.device_id = d.id
+               WHERE d.tenant_id = $1 AND d.id = ANY($2)"#,
+            self.tenant,
+            &uuids,
+        )
+        .fetch_all(&mut *self.tx)
+        .await?;
+
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let device_id = convert::id(row.id);
+            let trust = match (row.trust_state, row.trust_reported_ms) {
+                (Some(state), Some(reported_ms)) => Some(
+                    TrustRow {
+                        state,
+                        anchor_tenant_id: row.trust_anchor_tenant_id,
+                        root_key: row.trust_root_key,
+                        list_serial: row.trust_list_serial,
+                        list_expires_ms: row.trust_list_expires_ms,
+                        mark_ms: row.trust_mark_ms,
+                        enforces: row.trust_enforces,
+                        change_serial: row.trust_change_serial,
+                        reported_ms,
+                    }
+                    .read()?,
+                ),
+                _ => None,
+            };
+            out.insert(device_id.clone(), DeviceProtectionMeta { device_id, hostname: row.hostname, trust });
         }
         Ok(out)
     }

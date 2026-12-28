@@ -27,10 +27,10 @@ use super::trust_pc::{VerifiedPcs, pc_rows_with_status, verify_targets};
 use super::{End, Surroundings, after_commit};
 
 /// From this difference between the two clocks on, the tool says so (`SI-49`, item 3).
-const CLOCK_WARNING_MS: u64 = 5 * 60 * 1000;
+pub(super) const CLOCK_WARNING_MS: u64 = 5 * 60 * 1000;
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// How long before its end the key list is mentioned (`Q-141`).
-const LIST_WARNING_MS: u64 = 30 * DAY_MS;
+pub(super) const LIST_WARNING_MS: u64 = 30 * DAY_MS;
 /// How often the tool looks at the keyboard while it waits for the server.
 const LOOK: Duration = Duration::from_millis(100);
 /// Wrong passphrases before the tool stops.
@@ -65,6 +65,7 @@ const fn good_until(request: &OpenedRequest) -> u64 {
     match request {
         OpenedRequest::Run(run) => run.expires_ms,
         OpenedRequest::Rule(rule) => rule.signature_ends_ms,
+        OpenedRequest::Protection(_) => 0,
     }
 }
 
@@ -84,6 +85,14 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, home: &Home) -> Resu
         }
     };
     let request = fetch(screen, &address, ca.as_deref(), &code)?;
+    if let OpenedRequest::Protection(ref prot) = request {
+        let cmd = match prot.protection_act {
+            ownrmm_proto::intent::ProtectionSigningAct::TenantExceptions { .. } => "ownrmm-cli signing exceptions",
+            ownrmm_proto::intent::ProtectionSigningAct::PcException { .. } => "ownrmm-cli signing pc-exception",
+            ownrmm_proto::intent::ProtectionSigningAct::RemoveAgent { .. } => "ownrmm-cli signing remove-agent",
+        };
+        return Err(format!("That code is not for a script or a rule. Sign it with: {cmd}").into());
+    }
     let mut checked = check(screen, around, home, &key_file, &tenants, &server, &request)?;
     let reviewed = Reviewed::by(screen, around, &checked, request)?;
     // `SI-74`, item 4: somebody may have read for ten minutes, and the PC can have changed meanwhile.
@@ -97,6 +106,7 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, home: &Home) -> Resu
         OpenedRequest::Rule(rule) => {
             (&rule.tenant_id, rule.pcs.iter().flatten().map(|pc| (&pc.target, pc.site.as_str())).collect())
         }
+        OpenedRequest::Protection(_) => return Err("That code is not for a script or a rule.".into()),
     };
     verify_targets(
         screen,
@@ -111,7 +121,7 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, home: &Home) -> Resu
     let secrets = match &reviewed.request {
         OpenedRequest::Run(run) => ask_secrets(screen, run)?,
         // A rule has no secret (`Q-39`): nobody is there to type it.
-        OpenedRequest::Rule(_) => BTreeMap::new(),
+        OpenedRequest::Rule(_) | OpenedRequest::Protection(_) => BTreeMap::new(),
     };
     let Some(key) = summary_and_passphrase(screen, around, &still, &checked.tenant, &key_file, &reviewed, &secrets)?
     else {
@@ -134,7 +144,7 @@ pub fn sign(screen: &mut dyn Screen, around: &Surroundings, home: &Home) -> Resu
 }
 
 /// The server to ask. With one there is nothing to choose.
-fn choose_server(screen: &mut dyn Screen, tenants: &[KnownTenant]) -> Result<String, End> {
+pub(super) fn choose_server(screen: &mut dyn Screen, tenants: &[KnownTenant]) -> Result<String, End> {
     let mut servers: Vec<&String> = tenants.iter().map(|tenant| &tenant.server).collect();
     servers.sort();
     servers.dedup();
@@ -214,7 +224,7 @@ fn wait_for_answer(
     }
 }
 
-fn fetch(
+pub(super) fn fetch(
     screen: &mut dyn Screen,
     address: &Address,
     ca: Option<&str>,
@@ -246,6 +256,8 @@ pub(super) fn words(failure: &Failure) -> String {
             "signing_clock" => "The server says that this PC's clock is ahead.",
             "signing_secret" => "The server says that a secret is not one that this script takes.",
             "signing_stale" => "The server says that the request has ended.",
+            "signing_list_old" => "The server already has a newer exceptions list for this tenant.",
+            "conflict" => "The server already has a different signature for this request.",
             "withdrawals_file" => "The server says that the file is not one of the code's tenant.",
             "withdrawals_time" => "The server says that this PC's clock is ahead.",
             "withdrawals_full" => "The server says that it has no room for more that was taken back in this tenant.",
@@ -272,6 +284,7 @@ fn check(
     let (tenant_id, server_ms, key_list) = match request {
         OpenedRequest::Run(run) => (&run.tenant_id, run.server_ms, &run.key_list),
         OpenedRequest::Rule(rule) => (&rule.tenant_id, rule.server_ms, &rule.key_list),
+        OpenedRequest::Protection(_) => return Err("That code is not for a script or a rule.".into()),
     };
     let tenant = tenants
         .iter()
@@ -314,6 +327,7 @@ fn check(
             _ => "The request is not one that a PC would run. Nothing is signed.",
         })?,
         OpenedRequest::Rule(rule) => rule.check(now_ms).map_err(|problem| rule::problem(&problem))?,
+        OpenedRequest::Protection(_) => return Err("That code is not for a script or a rule.".into()),
     }
 
     let list = KeyList::read(key_list, &anchor).map_err(|refusal| match refusal {
@@ -339,6 +353,7 @@ fn check(
     let targets: Vec<&Target> = match request {
         OpenedRequest::Run(run) => run.targets.iter().map(|one| &one.target).collect(),
         OpenedRequest::Rule(rule) => rule.pcs.iter().flatten().map(|pc| &pc.target).collect(),
+        OpenedRequest::Protection(_) => Vec::new(),
     };
     let repeated = repeated_names(targets.iter().copied());
     for name in &repeated {
@@ -364,6 +379,7 @@ fn check(
     warnings.extend(match request {
         OpenedRequest::Run(run) => about_values(run),
         OpenedRequest::Rule(rule) => rule::warnings(rule, list.expires_ms()),
+        OpenedRequest::Protection(_) => Vec::new(),
     });
     let record = home.record();
     let mut before = Before::Unknown;
@@ -377,6 +393,7 @@ fn check(
                 before = known;
                 warnings.extend(rule_warnings);
             }
+            OpenedRequest::Protection(_) => {}
         },
         Ok(None) => {
             warnings.push("There is no record of what this tool signed before; it may be missing.".to_owned());
@@ -606,6 +623,7 @@ impl Reviewed {
             OpenedRequest::Rule(rule) => {
                 rule::document(rule, tenant, &checked.before, &checked.verified_pcs, now_ms, &mut warnings)
             }
+            OpenedRequest::Protection(_) => return Err("That code is not for a script or a rule.".into()),
         };
         show_and_wait(screen, &rows)?;
         Ok(Self { request, warnings })
@@ -667,6 +685,7 @@ fn summary_and_passphrase(
             ]
         }
         OpenedRequest::Rule(rule) => rule::summary(rule, tenant, now_ms),
+        OpenedRequest::Protection(_) => return Err("That code is not for a script or a rule.".into()),
     });
     rows.extend(reviewed.warnings.iter().map(|warning| Row::after("!! ", warning.clone())));
     rows.push(line());
@@ -711,6 +730,7 @@ fn sign_reviewed(
             run.sign(key, code, now_ms, secrets, &salts).map(Signed::Run)
         }
         OpenedRequest::Rule(rule) => rule.sign(key, code, now_ms).map(Signed::Rule),
+        OpenedRequest::Protection(_) => return Err("That code is not for a script or a rule.".into()),
     };
     signed.map_err(|problem| match problem {
         RequestProblem::Ended => "The request ended while it was read. Prepare it again in the console.".into(),
@@ -751,6 +771,7 @@ fn hand_in(
         (Ok(_), OpenedRequest::Rule(rule)) => after_commit(rule::done(screen, rule, tenant), || {
             "Signed; the terminal could not show the rest. Go back to the console: it switches the rule on.".to_owned()
         }),
+        (Ok(_), OpenedRequest::Protection(_)) => Err("That code is not for a script or a rule.".into()),
         (Err(failure), _) => {
             let reason = words(&failure);
             let mut display_ok = screen.print(&reason).is_ok();
@@ -768,6 +789,7 @@ fn hand_in(
                         OpenedRequest::Rule(_) => {
                             "Look in the console. If the rule is not on, sign it again: the newer signature replaces this one."
                         }
+                        OpenedRequest::Protection(_) => "Look in the console.",
                     })
                     .is_ok();
             }

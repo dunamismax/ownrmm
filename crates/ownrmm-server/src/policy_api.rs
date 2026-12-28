@@ -1363,10 +1363,15 @@ async fn try_preview_policy_change(state: &Shared, granted: Granted, request_bod
         }
         None => 0,
     };
+    let device_ids: Vec<Id> = devices.iter().map(|d| d.device_id.clone()).collect();
+    let now_ms = state.wall.now_ms();
+    let protection_input =
+        crate::protection::load_preview_input(&mut reading.tx, &tenant_id, &device_ids, now_ms, state).await?;
     // Nothing more is read, and the connection need not wait for the judging.
     drop(reading);
-    let eval =
-        Change { kind, global, before, after, devices, tags, moved, targets, is_preview: true }.judge(state).await?;
+    let eval = Change { kind, global, before, after, devices, tags, moved, targets, is_preview: true }
+        .judge_with_protection(state, Some(protection_input))
+        .await?;
 
     Ok(respond::body(
         StatusCode::OK,
@@ -1393,6 +1398,7 @@ async fn try_preview_policy_change(state: &Shared, granted: Granted, request_bod
             sample_devices_truncated: eval.sample_devices_truncated,
             target_previews: eval.target_previews,
             target_previews_truncated: eval.target_previews_truncated,
+            protection: eval.protection,
         },
     ))
 }

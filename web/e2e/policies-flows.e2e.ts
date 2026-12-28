@@ -454,7 +454,20 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 						after_document: buildCompiledDocument({ enforcementMode: 'observe' })
 					}
 				],
-				target_previews_truncated: false
+				target_previews_truncated: false,
+				protection: {
+					signed_script_mode: false,
+					exceptions_list_valid: false,
+					needs_signature: false,
+					covered_by_tenant_exceptions: false,
+					weakened_device_count: 0,
+					protected_weakened_device_count: 0,
+					affected_devices: [],
+					affected_devices_truncated: false,
+					required_exceptions: [],
+					required_exceptions_truncated: false,
+					unsignable_settings: []
+				}
 			};
 			await route.fulfill({
 				status: 200,
@@ -698,7 +711,20 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 							after_document: buildCompiledDocument({ enforcementMode: 'observe' })
 						}
 					],
-					target_previews_truncated: false
+					target_previews_truncated: false,
+					protection: {
+						signed_script_mode: false,
+						exceptions_list_valid: false,
+						needs_signature: false,
+						covered_by_tenant_exceptions: false,
+						weakened_device_count: 0,
+						protected_weakened_device_count: 0,
+						affected_devices: [],
+						affected_devices_truncated: false,
+						required_exceptions: [],
+						required_exceptions_truncated: false,
+						unsignable_settings: []
+					}
 				} satisfies PolicyPreviewResponse)
 			})
 		);

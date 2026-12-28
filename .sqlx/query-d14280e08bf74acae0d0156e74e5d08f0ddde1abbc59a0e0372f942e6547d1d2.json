@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE app.device_uninstall_requests\n                     SET statement = $3\n                     WHERE tenant_id = $1 AND id = $2 AND statement IS DISTINCT FROM $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d14280e08bf74acae0d0156e74e5d08f0ddde1abbc59a0e0372f942e6547d1d2"
+}

@@ -374,7 +374,20 @@ test.describe('P3.2b4 deciding about Windows updates', () => {
 								after_document: compiled
 							}
 						],
-						target_previews_truncated: false
+						target_previews_truncated: false,
+						protection: {
+							signed_script_mode: false,
+							exceptions_list_valid: false,
+							needs_signature: false,
+							covered_by_tenant_exceptions: false,
+							weakened_device_count: 0,
+							protected_weakened_device_count: 0,
+							affected_devices: [],
+							affected_devices_truncated: false,
+							required_exceptions: [],
+							required_exceptions_truncated: false,
+							unsignable_settings: []
+						}
 					} satisfies PolicyPreviewResponse
 				});
 			}

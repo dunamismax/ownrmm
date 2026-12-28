@@ -24,6 +24,10 @@ const NAMES: usize = 10_000;
 const SIGNED_PCS: usize = 10_000;
 /// The rules that are remembered. The oldest go first. A tenant has at most 200.
 const RULES: usize = 5_000;
+/// Per-PC protection and removal statements remembered (`SI-119`, `SI-120`).
+const PROTECTIONS: usize = 5_000;
+/// Tenant exceptions lists remembered (`SI-118`).
+const TENANT_EXCEPTIONS: usize = 500;
 
 /// Something about the tool's own files that stops it, in words for whoever sits there.
 pub type Problem = String;
@@ -148,12 +152,39 @@ pub struct Good {
 }
 
 /// Which kind of per-PC protection statement is being withdrawn (`MT-284` item 5, `PF-14`, `PF-23`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ProtectionKind {
     /// A `kind = "pc"` policy-exception statement (`PF-14`).
     Policy,
     /// A `kind = "remove_agent"` signed removal statement (`PF-23`).
     RemoveAgent,
+}
+
+/// One per-PC protection or signed-removal statement remembered locally (`SI-119`, `SI-120`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedProtection {
+    pub tenant_id: Id,
+    pub kind: ProtectionKind,
+    pub statement_id: Id,
+    pub device_id: Id,
+    pub device_key: FixedBytes<32>,
+    pub hostname: String,
+    pub signed_ms: u64,
+    pub expires_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taken_back_ms: Option<u64>,
+}
+
+/// Metadata of a signed tenant exceptions list remembered locally (`SI-118`, zero setting values).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedTenantExceptions {
+    pub tenant_id: Id,
+    pub signed_ms: u64,
+    pub expires_ms: u64,
+    pub count: u32,
 }
 
 /// What was signed.
@@ -192,31 +223,46 @@ pub struct GoodPc {
     pub taken_back_ms: Option<u64>,
 }
 
-/// Gives each statement for one run the latest times that any of these has for the same identifier and PC (`SI-101`, item 1),
-/// so that a PC does not forget it before the last of them has ended.
+/// Gives each statement for one run or per-PC protection act the latest times that any of these has for the same
+/// identifier and PC (`SI-101`, item 1; `SI-119`, `SI-120`), so that a PC does not forget it before the last of them
+/// has ended.
 pub fn widen(goods: &mut [Good]) {
     let mut widest: BTreeMap<(Id, Id), (u64, u64)> = BTreeMap::new();
-    let pcs = |good: &mut Good| match &mut good.what {
-        What::Run(pcs) => std::mem::take(pcs),
-        What::Rule { .. } | What::Protection { .. } => Vec::new(),
-    };
-    let mut taken: Vec<Vec<GoodPc>> = goods.iter_mut().map(pcs).collect();
     let of = |pc: &GoodPc| (pc.device_id.clone(), pc.statement.statement_id.clone());
-    for pc in taken.iter().flatten() {
-        let times = widest.entry(of(pc)).or_default();
-        *times = (times.0.max(pc.statement.signed_ms), times.1.max(pc.statement.expires_ms));
-    }
-    for (good, pcs) in goods.iter_mut().zip(&mut taken) {
-        for pc in pcs.iter_mut() {
-            if let Some((signed_ms, expires_ms)) = widest.get(&of(pc)) {
-                (pc.statement.signed_ms, pc.statement.expires_ms) = (*signed_ms, *expires_ms);
+    for good in goods.iter() {
+        match &good.what {
+            What::Run(pcs) => {
+                for pc in pcs {
+                    let times = widest.entry(of(pc)).or_default();
+                    *times = (times.0.max(pc.statement.signed_ms), times.1.max(pc.statement.expires_ms));
+                }
             }
+            What::Protection { pc, .. } => {
+                let times = widest.entry(of(pc)).or_default();
+                *times = (times.0.max(pc.statement.signed_ms), times.1.max(pc.statement.expires_ms));
+            }
+            What::Rule { .. } => {}
         }
-        if let What::Run(into) = &mut good.what {
-            if let Some(max_ends_ms) = pcs.iter().map(|pc| pc.statement.expires_ms).max() {
-                good.ends_ms = good.ends_ms.max(max_ends_ms);
+    }
+    for good in goods.iter_mut() {
+        match &mut good.what {
+            What::Run(pcs) => {
+                for pc in pcs.iter_mut() {
+                    if let Some((signed_ms, expires_ms)) = widest.get(&of(pc)) {
+                        (pc.statement.signed_ms, pc.statement.expires_ms) = (*signed_ms, *expires_ms);
+                    }
+                }
+                if let Some(max_ends_ms) = pcs.iter().map(|pc| pc.statement.expires_ms).max() {
+                    good.ends_ms = good.ends_ms.max(max_ends_ms);
+                }
             }
-            *into = std::mem::take(pcs);
+            What::Protection { pc, .. } => {
+                if let Some((signed_ms, expires_ms)) = widest.get(&of(pc)) {
+                    (pc.statement.signed_ms, pc.statement.expires_ms) = (*signed_ms, *expires_ms);
+                    good.ends_ms = good.ends_ms.max(*expires_ms);
+                }
+            }
+            What::Rule { .. } => {}
         }
     }
 }
@@ -231,6 +277,12 @@ pub struct Record {
     /// Not in a record that was written before rules could be signed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rules: Vec<SignedRule>,
+    /// Per-PC protection and signed-removal statements (`SI-119`, `SI-120`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    protections: Vec<SignedProtection>,
+    /// Tenant exceptions lists signed here (`SI-118`, metadata only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tenant_exceptions: Vec<SignedTenantExceptions>,
 }
 
 /// What the record says about a request that is about to be shown.
@@ -260,7 +312,14 @@ pub struct RememberedRule {
 
 impl Default for Record {
     fn default() -> Self {
-        Self { format: 1, acts: Vec::new(), names: Vec::new(), rules: Vec::new() }
+        Self {
+            format: 1,
+            acts: Vec::new(),
+            names: Vec::new(),
+            rules: Vec::new(),
+            protections: Vec::new(),
+            tenant_exceptions: Vec::new(),
+        }
     }
 }
 
@@ -433,9 +492,80 @@ impl Record {
                 });
             }
         }
+        for prot in self.protections.iter().filter(|prot| prot.expires_ms > now_ms) {
+            let pc = GoodPc {
+                device_id: prot.device_id.clone(),
+                hostname: prot.hostname.clone(),
+                statement: Withdrawn {
+                    statement_id: prot.statement_id.clone(),
+                    signed_ms: prot.signed_ms,
+                    expires_ms: prot.expires_ms,
+                },
+                taken_back_ms: prot.taken_back_ms,
+            };
+            goods.push(Good {
+                tenant_id: prot.tenant_id.clone(),
+                signed_ms: prot.signed_ms,
+                ends_ms: prot.expires_ms,
+                script: None,
+                what: What::Protection { kind: prot.kind, pc },
+                signer: None,
+                called: None,
+                taken_back_ms: prot.taken_back_ms,
+            });
+        }
         goods.sort_by_key(|good| std::cmp::Reverse(good.signed_ms));
         widen(&mut goods);
         goods
+    }
+
+    /// The latest tenant exceptions list that this tool signed for `tenant_id` (`SI-118`).
+    pub fn last_tenant_exceptions(&self, tenant_id: &Id) -> Option<&SignedTenantExceptions> {
+        self.tenant_exceptions.iter().filter(|entry| entry.tenant_id == *tenant_id).max_by_key(|entry| entry.signed_ms)
+    }
+
+    /// Whether `target`'s hostname belonged to another device key the last time this tool signed for it.
+    pub fn other_pc_of(&self, tenant_id: &Id, target: &Target) -> Vec<(String, u64)> {
+        self.other_pcs(tenant_id, std::iter::once(target))
+    }
+
+    /// Records a signed per-PC protection or agent-removal statement (`SI-119`, `SI-120`).
+    pub fn add_protection(
+        &mut self,
+        tenant_id: &Id,
+        kind: ProtectionKind,
+        statement_id: &Id,
+        target: &Target,
+        signed_ms: u64,
+        expires_ms: u64,
+    ) {
+        self.protections.retain(|entry| entry.expires_ms > signed_ms);
+        self.see(tenant_id, &[target], signed_ms);
+        self.protections.push(SignedProtection {
+            tenant_id: tenant_id.clone(),
+            kind,
+            statement_id: statement_id.clone(),
+            device_id: target.device_id.clone(),
+            device_key: target.device_key,
+            hostname: target.hostname.clone(),
+            signed_ms,
+            expires_ms,
+            taken_back_ms: None,
+        });
+        let over = self.protections.len().saturating_sub(PROTECTIONS);
+        self.protections.drain(..over);
+    }
+
+    /// Records metadata of a signed tenant exceptions list (`SI-118`, zero setting values).
+    pub fn add_tenant_exceptions(&mut self, tenant_id: &Id, signed_ms: u64, expires_ms: u64, count: u32) {
+        self.tenant_exceptions.push(SignedTenantExceptions {
+            tenant_id: tenant_id.clone(),
+            signed_ms,
+            expires_ms,
+            count,
+        });
+        let over = self.tenant_exceptions.len().saturating_sub(TENANT_EXCEPTIONS);
+        self.tenant_exceptions.drain(..over);
     }
 
     /// The latest time at which this rule was signed here.
@@ -464,7 +594,16 @@ impl Record {
                     }
                 }
             }
-            What::Protection { .. } => {}
+            What::Protection { pc, .. } => {
+                for prot in &mut self.protections {
+                    if prot.tenant_id == *tenant_id
+                        && prot.device_id == pc.device_id
+                        && prot.statement_id == pc.statement.statement_id
+                    {
+                        prot.taken_back_ms = Some(back_ms);
+                    }
+                }
+            }
         }
     }
 
@@ -554,6 +693,21 @@ impl Home {
         self.0.join(format!("taken-back-{back_ms}.json"))
     }
 
+    /// The file of a signed tenant exceptions list (`SI-118`).
+    pub fn protection_exceptions_path(&self, signed_ms: u64) -> PathBuf {
+        self.0.join(format!("protection-exceptions-{signed_ms}.json"))
+    }
+
+    /// The file of a signed per-PC policy-exception statement (`SI-119`).
+    pub fn pc_exception_path(&self, statement_id: &Id, signed_ms: u64) -> PathBuf {
+        self.0.join(format!("pc-exception-{statement_id}-{signed_ms}.json"))
+    }
+
+    /// The file of a signed agent-removal statement (`SI-120`).
+    pub fn remove_agent_path(&self, uninstall_request_id: &Id, signed_ms: u64) -> PathBuf {
+        self.0.join(format!("remove-agent-{uninstall_request_id}-{signed_ms}.json"))
+    }
+
     /// The operator's key file.
     pub fn key_path(&self) -> PathBuf {
         self.0.join("operator-key.json")
@@ -638,9 +792,7 @@ impl Home {
             .ok_or_else(|| format!("{} cannot be read.", path.display()))
     }
 
-    /// Adds what is signed to the record. A record that cannot be read is put aside and never written over: it may
-    /// hold what somebody needs to take a statement back (`SI-53`).
-    pub fn remember(&self, request: &OpenedRequest, signed_ms: u64) -> Result<(), Problem> {
+    fn update_record(&self, signed_ms: u64, mutate: impl FnOnce(&mut Record)) -> Result<(), Problem> {
         self.make()?;
         let path = self.record_path();
         let mut record = match self.record() {
@@ -652,11 +804,46 @@ impl Home {
                 Record::default()
             }
         };
-        match request {
+        mutate(&mut record);
+        self.store_record(&record)
+    }
+
+    /// Adds what is signed to the record. A record that cannot be read is put aside and never written over: it may
+    /// hold what somebody needs to take a statement back (`SI-53`).
+    pub fn remember(&self, request: &OpenedRequest, signed_ms: u64) -> Result<(), Problem> {
+        self.update_record(signed_ms, |record| match request {
             OpenedRequest::Run(run) => record.add(run, signed_ms),
             OpenedRequest::Rule(rule) => record.add_rule(rule, signed_ms),
-        }
-        self.store_record(&record)
+            OpenedRequest::Protection(_) => {}
+        })
+    }
+
+    /// Adds a signed per-PC protection or agent-removal statement to the record (`SI-119`, `SI-120`).
+    pub fn remember_protection(
+        &self,
+        tenant_id: &Id,
+        kind: ProtectionKind,
+        statement_id: &Id,
+        target: &Target,
+        signed_ms: u64,
+        expires_ms: u64,
+    ) -> Result<(), Problem> {
+        self.update_record(signed_ms, |record| {
+            record.add_protection(tenant_id, kind, statement_id, target, signed_ms, expires_ms);
+        })
+    }
+
+    /// Adds metadata of a signed tenant exceptions list to the record (`SI-118`).
+    pub fn remember_tenant_exceptions(
+        &self,
+        tenant_id: &Id,
+        signed_ms: u64,
+        expires_ms: u64,
+        count: u32,
+    ) -> Result<(), Problem> {
+        self.update_record(signed_ms, |record| {
+            record.add_tenant_exceptions(tenant_id, signed_ms, expires_ms, count);
+        })
     }
 }
 

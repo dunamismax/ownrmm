@@ -15,6 +15,12 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Tracks A, O · `P3.2d5` Commit 6: open the door (`default = ["windows-updates"]` in `ownrmm-agent`).**
+
+- Enabled `default = ["windows-updates"]` in `crates/ownrmm-agent/Cargo.toml` and flipped `EXPECTED_DOOR=open` in `scripts/ci-agent-build.sh` in its own isolated, cleanly revertible commit (leaving `P3.2d5`'s top checkboxes open until the Windows 10, 11, and Server 2019 lab pass completes; releases with `windows-updates` remain lab-only until `P4.7b` lands).
+- Updated `scripts/check-windows-agent.sh` to clippy-check `--no-default-features --features dev-ca` alongside the default open-door feature sets so both door positions stay verified on `x86_64-pc-windows-msvc`.
+- Passed the full §4 Rust + Windows agent cross-check + Scripts/CI gates (`cargo fmt --check`, workspace clippy, `./scripts/check-workspace.sh`, `./scripts/check-windows-agent.sh`, `shellcheck`, `actionlint`, `./scripts/check-workflows.sh`, `./scripts/test-check-workflows.sh`, `./scripts/test-ci-filter.sh`, `./scripts/agent-cannot-install.sh --self-test`, `ownrmm-agent` unit tests with both default and `--no-default-features`, and `cargo test --workspace --locked` on disposable PG 18.7).
+
 **2026-12-28 · Tracks A, W, O · `P3.2d5` Commit 5: dual-position `agent-cannot-install.sh`, `WU-73` console help text, and real-server proofs for both `P3.2d5` criteria.**
 
 - Added explicit `--expect-closed` / `--expect-open` modes (keeping `--can` alias and `--windows`) with expanded `--self-test` in `scripts/agent-cannot-install.sh`, and parameterized `scripts/ci-agent-build.sh` via `EXPECTED_DOOR=closed` so Commit 6 flips `EXPECTED_DOOR=open` and `default = ["windows-updates"]` alone (`crates/ownrmm-agent/Cargo.toml` unchanged in this commit).

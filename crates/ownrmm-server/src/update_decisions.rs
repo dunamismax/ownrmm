@@ -39,7 +39,7 @@ use crate::policy_api::{
     audit_target_fields, from_api_target, load_global, persist_delivery_compiles, reached, read_levels, to_api_target,
     wake_devices,
 };
-use crate::policy_change::{Change, Judged, Kind};
+use crate::policy_change::{Change, Judged, Kind, ProtectionPreviewInput};
 use crate::policy_input::{GlobalLevel, Spot, TenantLevels};
 use crate::respond::{self, Refusal, UpdateProblem};
 use crate::session::database_refusal;
@@ -426,6 +426,7 @@ impl Deciding {
         devices: Vec<ActiveDevicePolicyInput>,
         tags: BTreeMap<Id, Vec<Id>>,
         is_preview: bool,
+        protection: Option<ProtectionPreviewInput>,
         state: &Shared,
     ) -> Result<Judged, Refusal> {
         // Where nobody stands, only a bound can speak, and none does about a withdrawal.
@@ -444,7 +445,7 @@ impl Deciding {
             targets,
             is_preview,
         };
-        change.judge(state).await.map_err(|refusal| match refusal {
+        change.judge_with_protection(state, protection).await.map_err(|refusal| match refusal {
             Refusal::Conflict => Refusal::Update(UpdateProblem::NoRoom),
             other => other,
         })
@@ -641,11 +642,20 @@ async fn try_preview(state: &Shared, granted: Granted, request_body: Body) -> Re
         }
     };
     let tally = add_effect(Arc::new(stage), &mut reading.tx, Tally::default(), now_ms, state).await?;
+    let device_ids = ids_of(&devices);
+    let protection_input =
+        crate::protection::load_preview_input(&mut reading.tx, &tenant, &device_ids, now_ms, state).await?;
     let (mut judged, mut outer) = (Judged::default(), DecisionEffect { outer: None, refused_by: None });
     if changes_anything && !deciding.is_in_force() {
         outer = deciding.outer(&mut reading.tx, &ground, state).await?;
         drop(reading);
-        judged = deciding.judge(&ground, devices, tags, true, state).await?;
+        judged = deciding.judge(&ground, devices, tags, true, Some(protection_input), state).await?;
+    } else {
+        judged.protection = ownrmm_proto::api::PolicyProtectionPreview {
+            signed_script_mode: protection_input.signed_script_mode,
+            exceptions_list_valid: protection_input.exceptions_list_valid,
+            ..ownrmm_proto::api::PolicyProtectionPreview::default()
+        };
     }
     let judged_limit = deciding.after.as_ref().and_then(|made| limit_of(made.decision));
     let (through_revision, released_through_ms) = limit_fields(judged_limit);
@@ -663,6 +673,7 @@ async fn try_preview(state: &Shared, granted: Granted, request_body: Body) -> Re
             effect: tally.into_effect(&limits, state),
             changed_device_count: judged.changed_device_count,
             kept_device_count: judged.kept_device_count,
+            protection: judged.protection,
         },
     ))
 }
@@ -734,7 +745,7 @@ async fn try_decide(state: &Shared, granted: Granted, request_body: Body) -> Res
     if deciding.before.is_none() && ground.rows.decisions.len() >= count(most) {
         return Err(Refusal::Update(UpdateProblem::Full));
     }
-    let judged = deciding.judge(&ground, devices, tags, false, state).await?;
+    let judged = deciding.judge(&ground, devices, tags, false, None, state).await?;
     let outer = deciding.outer(&mut change.tx, &ground, state).await?;
     let new = NewDecision {
         id: &after.id,
@@ -806,7 +817,7 @@ async fn try_withdraw(
         return Err(Refusal::Conflict);
     }
     let (devices, tags) = reached(&mut change.tx, std::slice::from_ref(&deciding.target), false, state).await?;
-    let judged = deciding.judge(&ground, devices, tags, false, state).await?;
+    let judged = deciding.judge(&ground, devices, tags, false, None, state).await?;
     let outer = deciding.outer(&mut change.tx, &ground, state).await?;
     let gone = change.tx.withdraw_update_decision(&id, &reason, &by, now_ms).await.map_err(failed)?;
     gone.ok_or(Refusal::NotFound)?;

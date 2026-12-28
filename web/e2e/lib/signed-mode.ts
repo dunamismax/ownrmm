@@ -12,6 +12,7 @@ import { NOTHING_KNOWN } from './rollouts-mock.ts';
 /** What a PC that has never spoken of signed-script mode is shown as (MT-165). */
 export const NEVER_SAID: DeviceSignedModeInfo = {
 	state: 'unknown',
+	enforces_protection: false,
 	reported_ms: null,
 	list_serial: null,
 	list_expires_ms: null,
@@ -28,7 +29,8 @@ export const NO_PCS: TenantSignedModeInfo = {
 	not_enforcing: 0,
 	no_key_list: 0,
 	contained: 0,
-	older_list: 0
+	older_list: 0,
+	protection_enforced: 0
 };
 
 export const NO_CHANGES: TrustChangesPage = {

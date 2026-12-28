@@ -166,10 +166,11 @@ pub fn operator_routes() -> Vec<Route> {
         route(Verb::Post, "/api/v1/setup/passkey/confirm", Open, setup::passkey_confirm),
         route(Verb::Post, "/api/v1/setup/password", Open, setup::password),
         route(Verb::Post, "/api/v1/setup/password/confirm", Open, setup::password_confirm),
-        // The signing tool on an operator's own PC. The code it carries is these routes' authentication (MT-164).
+        // The signing tool on an operator's own PC. The code it carries is these routes' authentication (MT-164, MT-288).
         route(Verb::Post, "/api/v1/signing/open", Open, signing::open),
         route(Verb::Post, "/api/v1/signing/submit", Open, signing::submit),
         route(Verb::Post, "/api/v1/signing/submit-rule", Open, signing_rules::submit),
+        route(Verb::Post, "/api/v1/signing/submit-protection", Open, protection::submit_protection),
         route(Verb::Post, "/api/v1/signing/withdraw", Open, signature_withdrawals::store_by_code),
         // Tenants, sites, enrollment tokens and who may open them (MT-100).
         route(Verb::Get, "/api/v1/tenants", action(Action::ReadAcrossTenants), tenants::list),
@@ -659,7 +660,13 @@ pub fn operator_routes() -> Vec<Route> {
             action(Action::SeeDevices),
             signed_mode::device,
         ),
-        // Protection floor signed exceptions and per-PC policy statements (`MT-285`).
+        // Protection floor status, signed exceptions, per-PC policy statements, and signing requests (`MT-285`, `MT-286`, `MT-288`).
+        route(
+            Verb::Get,
+            "/api/v1/tenants/{tenant_id}/protection-exceptions",
+            action(Action::SeePolicies),
+            protection::show_status,
+        ),
         route(
             Verb::Put,
             "/api/v1/tenants/{tenant_id}/protection-exceptions",
@@ -668,9 +675,45 @@ pub fn operator_routes() -> Vec<Route> {
         ),
         route(
             Verb::Post,
+            "/api/v1/tenants/{tenant_id}/protection-exceptions/signing-requests",
+            action(Action::ChangeTenantSettings),
+            protection::prepare_exceptions,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/protection-exceptions/signing-requests/{request_id}/apply",
+            action(Action::ChangeTenantSettings),
+            protection::apply_exceptions,
+        ),
+        route(
+            Verb::Post,
             "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement",
             action(Action::EditPolicy),
             protection::post_policy_statement,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement/signing-requests",
+            action(Action::EditPolicy),
+            protection::prepare_policy_statement,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement/signing-requests/{request_id}/apply",
+            action(Action::EditPolicy),
+            protection::apply_policy_statement,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall/signing-requests",
+            action(Action::UninstallAgent),
+            protection::prepare_remove_agent,
+        ),
+        route(
+            Verb::Post,
+            "/api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall/signing-requests/{request_id}/apply",
+            action(Action::UninstallAgent),
+            protection::apply_remove_agent,
         ),
         // Trust changes that a root holder signed (MT-174, MT-175).
         route(Verb::Get, "/api/v1/tenants/{tenant_id}/trust-changes", action(Action::SeeDevices), trust_changes::list),
@@ -869,8 +912,8 @@ mod tests {
         use crate::access::TENANT_PARAMETER;
         use crate::authz::Section;
 
-        /// Every open route of the operator API, and nothing else is open (OA-70, OA-87, MT-164).
-        const OPEN: [(Verb, &str); 13] = [
+        /// Every open route of the operator API, and nothing else is open (OA-70, OA-87, MT-164, MT-288).
+        const OPEN: [(Verb, &str); 14] = [
             (Verb::Get, "/healthz"),
             (Verb::Post, "/api/v1/session"),
             (Verb::Post, "/api/v1/session/passkey/options"),
@@ -883,6 +926,7 @@ mod tests {
             (Verb::Post, "/api/v1/signing/open"),
             (Verb::Post, "/api/v1/signing/submit"),
             (Verb::Post, "/api/v1/signing/submit-rule"),
+            (Verb::Post, "/api/v1/signing/submit-protection"),
             (Verb::Post, "/api/v1/signing/withdraw"),
         ];
         let open: Vec<_> = operator_routes()

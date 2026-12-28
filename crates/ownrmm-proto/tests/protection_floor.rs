@@ -504,3 +504,103 @@ fn mt_284_key_list_protection_statement_and_pf_24_removal() {
     assert_eq!(list.protection_statement(&restart_env), Err(Refusal::Unsupported));
     let _ = Clock::Server;
 }
+
+#[test]
+fn mt_288_si_118_to_si_120_protection_signing_request_and_opened_request_discrimination() {
+    use ownrmm_proto::encoding::Sha256Hex;
+    use ownrmm_proto::intent::{
+        OpenedRequest, ProtectionSigningAct, ProtectionSigningRequest, RequestProblem, SIGNING_REQUEST_BYTES,
+        STATEMENT_LIFE_MS,
+    };
+
+    let tenant = id(0x10);
+    let key_list_env = KeyListDraft {
+        tenant_id: tenant.clone(),
+        serial: 1,
+        signed_ms: NOW - DAY,
+        expires_ms: NOW + 10 * DAY,
+        keys: vec![KeyEntry::for_scripts(&alice().public_key(), "Alice")],
+    }
+    .sign(&root())
+    .expect("sign key list");
+    let current_env = tenant_exceptions(tenant.clone()).sign(&alice()).expect("sign current");
+    let target = || Target {
+        device_id: id(0x20),
+        device_key: ownrmm_proto::encoding::FixedBytes(device_key().public_key().to_bytes()),
+        hostname: "LAB-PC".to_owned(),
+    };
+    let exc = |setting: &str, val: &str| Exception {
+        family: DEFENDER_FAMILY.to_owned(),
+        setting: setting.to_owned(),
+        value: Value::Str(val.to_owned()),
+        until_ms: None,
+    };
+
+    // 1. TenantExceptions signing request round-trip through OpenedRequest::read.
+    let req_tenant = ProtectionSigningRequest {
+        request_id: id(0x50),
+        tenant_id: tenant.clone(),
+        server_ms: NOW,
+        key_list: key_list_env.clone(),
+        protection_act: ProtectionSigningAct::TenantExceptions {
+            current_exceptions: Some(current_env.clone()),
+            desired_exceptions: vec![exc("realtime_protection", "off")],
+        },
+    };
+    let raw = serde_json::to_vec(&req_tenant).expect("json");
+    assert_eq!(
+        OpenedRequest::read(&raw, SIGNING_REQUEST_BYTES).expect("read"),
+        OpenedRequest::Protection(Box::new(req_tenant.clone()))
+    );
+    assert_eq!(req_tenant.check(NOW), Ok(()));
+
+    // 2. PcException and RemoveAgent enforce STATEMENT_LIFE_MS strictly (no double-added SIGNER_CLOCK_MS).
+    let req_pc = ProtectionSigningRequest {
+        request_id: id(0x51),
+        tenant_id: tenant.clone(),
+        server_ms: NOW,
+        key_list: key_list_env.clone(),
+        protection_act: ProtectionSigningAct::PcException {
+            target: target(),
+            site: "HQ".to_owned(),
+            statement_id: id(0x52),
+            policy_sha256: Sha256Hex([0xab; 32]),
+            exceptions: vec![exc("pua_protection", "off")],
+            expires_ms: NOW + STATEMENT_LIFE_MS,
+        },
+    };
+    assert_eq!(req_pc.check(NOW), Ok(()));
+    let mut req_pc_too_long = req_pc.clone();
+    if let ProtectionSigningAct::PcException { expires_ms, .. } = &mut req_pc_too_long.protection_act {
+        *expires_ms = NOW + STATEMENT_LIFE_MS + 1;
+    }
+    assert_eq!(req_pc_too_long.check(NOW), Err(RequestProblem::TooLong));
+
+    let req_remove = ProtectionSigningRequest {
+        request_id: id(0x53),
+        tenant_id: tenant.clone(),
+        server_ms: NOW,
+        key_list: key_list_env,
+        protection_act: ProtectionSigningAct::RemoveAgent {
+            target: target(),
+            site: "HQ".to_owned(),
+            uninstall_request_id: id(0x54),
+            expires_ms: NOW + DAY,
+        },
+    };
+    assert_eq!(req_remove.check(NOW), Ok(()));
+
+    // 3. OpenedRequest::read rejects conflicting discriminators (`rule_id` + `protection_act`).
+    let mut conflict: serde_json::Value = serde_json::from_slice(&raw).expect("val");
+    conflict["rule_id"] = serde_json::json!(id(0x99).as_str());
+    let conflict_bytes = serde_json::to_vec(&conflict).expect("bytes");
+    assert!(OpenedRequest::read(&conflict_bytes, SIGNING_REQUEST_BYTES).is_err());
+
+    // 4. TenantExceptions::decode_unverified_envelope reads UnknownSigner payloads without trusting them,
+    //    while rejecting wrong purpose/kind/malformed payloads.
+    let unknown_env = tenant_exceptions(tenant.clone()).sign(&mallory()).expect("sign mallory");
+    let decoded = TenantExceptions::decode_unverified_envelope(&unknown_env).expect("decode unverified");
+    assert_eq!(decoded.tenant_id, tenant);
+    let pc_env = pc_exceptions(tenant).sign(&mallory()).expect("sign pc");
+    assert_eq!(TenantExceptions::decode_unverified_envelope(&pc_env), Err(Refusal::Mismatch(Field::Kind)));
+}

@@ -16,6 +16,7 @@ mod change;
 mod here;
 mod home;
 mod https;
+mod protection;
 mod release;
 mod root;
 mod rule;
@@ -127,6 +128,12 @@ pub enum Command {
     NewKey,
     /// `signing take-back [<file of statements>]`
     TakeBack(Option<PathBuf>),
+    /// `signing exceptions [<file>]` (`SI-118`)
+    Exceptions(Option<PathBuf>),
+    /// `signing pc-exception [<file>]` (`SI-119`)
+    PcException(Option<PathBuf>),
+    /// `signing remove-agent [<file>]` (`SI-120`)
+    RemoveAgent(Option<PathBuf>),
     /// `signing show-key`
     ShowKey,
     /// `signing add-tenant [--ca <file>]`
@@ -166,6 +173,12 @@ impl Command {
             ["signing", "new-key"] => Self::NewKey,
             ["signing", "take-back"] => Self::TakeBack(None),
             ["signing", "take-back", file] => Self::TakeBack(Some(folder(file))),
+            ["signing", "exceptions"] => Self::Exceptions(None),
+            ["signing", "exceptions", file] => Self::Exceptions(Some(folder(file))),
+            ["signing", "pc-exception"] => Self::PcException(None),
+            ["signing", "pc-exception", file] => Self::PcException(Some(folder(file))),
+            ["signing", "remove-agent"] => Self::RemoveAgent(None),
+            ["signing", "remove-agent", file] => Self::RemoveAgent(Some(folder(file))),
             ["signing", "show-key"] => Self::ShowKey,
             ["signing", "add-tenant"] => Self::AddTenant(None),
             ["signing", "add-tenant", "--ca", file] => Self::AddTenant(Some(folder(file))),
@@ -190,7 +203,12 @@ impl Command {
     /// The private key that it makes or uses, if it does.
     const fn key_use(&self) -> Option<KeyUse> {
         match self {
-            Self::Sign | Self::NewKey | Self::TakeBack(_) => Some(KeyUse::Operator),
+            Self::Sign
+            | Self::NewKey
+            | Self::TakeBack(_)
+            | Self::Exceptions(_)
+            | Self::PcException(_)
+            | Self::RemoveAgent(_) => Some(KeyUse::Operator),
             Self::NewRoot(_) | Self::Keys(_) | Self::Leave(_) | Self::ReplaceRoot(..) => Some(KeyUse::Root),
             Self::NewReleaseKey(_) | Self::CheckReleaseKey(_) | Self::SignRelease(..) | Self::SignReleaseFiles(..) => {
                 Some(KeyUse::Release)
@@ -269,6 +287,9 @@ fn carry_out(screen: &mut dyn Screen, around: &Surroundings, home: &Home, comman
         Command::Sign => sign::sign(screen, around, home),
         Command::NewKey => new_key(screen, around, home, KEY_FILE_PARAMS),
         Command::TakeBack(file) => take_back::take_back(screen, around, home, file.as_deref()),
+        Command::Exceptions(file) => protection::exceptions(screen, around, home, file.as_deref()),
+        Command::PcException(file) => protection::pc_exception(screen, around, home, file.as_deref()),
+        Command::RemoveAgent(file) => protection::remove_agent(screen, around, home, file.as_deref()),
         Command::ShowKey => show_key(screen, home),
         Command::AddTenant(ca) => add_tenant(screen, home, ca.as_deref()),
         Command::Tenants => show_tenants(screen, home),

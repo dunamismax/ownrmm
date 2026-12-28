@@ -1,0 +1,144 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT d.id,\n                      d.hostname,\n                      t.state AS \"trust_state?\",\n                      t.anchor_tenant_id AS \"trust_anchor_tenant_id?\",\n                      t.root_key AS \"trust_root_key?\",\n                      t.list_serial AS \"trust_list_serial?\",\n                      t.list_expires_ms AS \"trust_list_expires_ms?\",\n                      t.mark_ms AS \"trust_mark_ms?\",\n                      t.enforces AS \"trust_enforces?\",\n                      t.change_serial AS \"trust_change_serial?\",\n                      round(extract(epoch FROM t.reported_at) * 1000)::bigint AS \"trust_reported_ms?\"\n               FROM app.devices AS d\n               LEFT JOIN app.device_trust AS t\n                 ON t.tenant_id = d.tenant_id AND t.device_id = d.id\n               WHERE d.tenant_id = $1 AND d.id = ANY($2)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "hostname",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "devices",
+            "name": "hostname"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "trust_state?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "trust_anchor_tenant_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "anchor_tenant_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "trust_root_key?",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "root_key"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "trust_list_serial?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "list_serial"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "trust_list_expires_ms?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "list_expires_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "trust_mark_ms?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "mark_ms"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "trust_enforces?",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "enforces"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "trust_change_serial?",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "device_trust",
+            "name": "change_serial"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "trust_reported_ms?",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "3bd437c626c8fabd1054dad511b007d9a86c5b6adf02de7d1089205839adc848"
+}

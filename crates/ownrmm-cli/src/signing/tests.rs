@@ -29,6 +29,7 @@ use super::trust_pc::{VERIFIED_PCS_FILE, VerifiedPc, VerifiedPcs};
 use super::*;
 
 mod changes;
+mod protection;
 mod release_key;
 mod rules;
 mod taking_back;

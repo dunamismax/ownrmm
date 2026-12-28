@@ -5,17 +5,21 @@
 use std::time::Duration;
 
 use ownrmm_proto::api::{
-    DeviceEffectivePolicy, DeviceUninstallRequestResponse, JOB_REQUEST_BYTES, PolicyStatementResponse,
-    ProtectionExceptionsResponse, SignedStatementsDownload, WithdrawnSignatures,
+    CreatedSigningRequest, DeviceEffectivePolicy, DeviceSignedModeInfo, DeviceUninstallRequestResponse,
+    JOB_REQUEST_BYTES, PolicyInfo, PolicyPreviewResponse, PolicyStatementResponse, ProtectionExceptionsResponse,
+    SignedStatementsDownload, SigningRequestInfo, SigningRequestState, TenantProtectionStatus, TenantSignedModeInfo,
+    WithdrawnSignatures,
 };
 use ownrmm_proto::channel::{AgentFrame, Framed, Hello, PolicyAck, PolicyRefusal, SUBPROTOCOL_V1, ServerFrame};
 use ownrmm_proto::encoding::{FixedBytes, Id, Sha256Hex};
 use ownrmm_proto::intent::protection::{Exception, PcAct, PcStatement, TenantExceptions, in_order};
 use ownrmm_proto::intent::{
-    KeyList, PROTECTION_FLOOR_FEATURE, SIGNED_MODE_FEATURE, SignedWithdrawal, StatementsFile, TakenBack, Target,
-    TrustAck, TrustAnchor, Withdrawal, WithdrawalsFile, Withdrawn,
+    CodeText, KeyList, OpenedRequest, PROTECTION_FLOOR_FEATURE, ProtectionSigningAct, SIGNED_MODE_FEATURE,
+    SIGNING_REQUEST_BYTES, SignedProtectionRequest, SignedWithdrawal, StatementsFile, TakenBack, Target, TrustAck,
+    TrustAnchor, TrustReport, TrustReportFrame, TrustState, Withdrawal, WithdrawalsFile, Withdrawn,
 };
 use ownrmm_proto::json::Value;
+use ownrmm_proto::policy::{DefenderPolicyDocument, ProtectionMode, ScalarOverride, Toggle};
 use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
 use ownrmm_proto::sign::{Envelope, KeyFamily};
 use ownrmm_proto::uninstall::UNINSTALL_FEATURE;
@@ -24,7 +28,7 @@ use serde_json::json;
 
 use super::channel::{TestWsClient, sample_hello};
 use super::output_stream::step_up;
-use super::signing::{Shop, key};
+use super::signing::{Shop, key, list_file};
 use super::world::{World, actions, detail_of};
 use super::*;
 use crate::entropy::new_id;
@@ -466,6 +470,562 @@ fn pr_270_below_floor_ack_refused_without_negotiated_feature() {
             "PR-270 item 2: expected error not_allowed, got {:?}",
             reply.frame
         );
+        owned.stop().await;
+    });
+}
+
+fn sign_exceptions_days(tenant: &Id, key_byte: u8, signed_ms: u64, days: u64, exceptions: Vec<Exception>) -> Envelope {
+    let list = TenantExceptions {
+        tenant_id: tenant.clone(),
+        signed_ms,
+        expires_ms: signed_ms + days * DAY_MS,
+        exceptions: in_order(exceptions),
+    };
+    list.sign(&key(KeyFamily::Operator, key_byte)).expect("sign exceptions")
+}
+
+async fn create_and_assign_defender_policy(
+    world: &World,
+    cookie: &str,
+    tenant: &Id,
+    name: &str,
+    document: &DefenderPolicyDocument,
+) -> PolicyInfo {
+    let doc_json: serde_json::Value = document.to_json_value().into();
+    let create_body =
+        serde_json::to_string(&json!({ "family": "defender", "name": name, "document": doc_json })).expect("json");
+    let r = world.call("POST", &format!("/api/v1/tenants/{tenant}/policies"), Some(cookie), Some(&create_body)).await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let policy: PolicyInfo = serde_json::from_slice(&r.body).expect("PolicyInfo");
+
+    let assign_body = serde_json::to_string(&json!({
+        "policy_id": policy.id,
+        "base_policy_version": policy.version,
+        "target": { "level": "tenant" },
+        "base_tenant_revision": null,
+        "base_global_version": null
+    }))
+    .expect("json");
+    let r2 = world
+        .call("PUT", &format!("/api/v1/tenants/{tenant}/policy-assignments"), Some(cookie), Some(&assign_body))
+        .await;
+    assert_eq!(r2.status, 200, "{}", r2.text());
+    policy
+}
+
+#[test]
+fn mt_286_protection_status_signer_removed_expiring_unneeded_awaiting_and_pf_22() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(bounds()).await else { return };
+        let world = &owned;
+        let shop = Shop::open(world).await;
+        let admin = world.session(&shop.admin).await;
+        step_up(world, &shop.admin, &admin).await;
+        let mode_r = world
+            .call(
+                "PUT",
+                &format!("/api/v1/tenants/{}/signed-mode", shop.tenant),
+                Some(&admin),
+                Some(r#"{"required":true}"#),
+            )
+            .await;
+        assert_eq!(mode_r.status, 200, "{}", mode_r.text());
+
+        let dev0 = &shop.devices[0];
+        let status_path = format!("/api/v1/tenants/{}/protection-exceptions", shop.tenant);
+
+        // PC0 connects, sends `trust.report` proving `Containment::Contained` + `enforces: ["script", "protection"]`.
+        let (mut ws0, _) = connect_ws(world, &shop, 0, &PF_FEATURES).await;
+        let first = recv(&mut ws0).await;
+        assert!(matches!(first.frame, ServerFrame::TrustKeys(_)));
+        ws0.send_agent_frame(
+            2,
+            Some(first.seq),
+            AgentFrame::TrustAck(TrustAck { accepted: true, reason: None, detail: None }),
+        )
+        .await;
+        // Consume initial floor-level PolicySet so channel is idle, then report trust with `protection`.
+        let _initial_ps = recv(&mut ws0).await;
+        let report = TrustReportFrame {
+            state: TrustState::Anchor,
+            anchor: Some(TrustReport {
+                tenant_id: shop.tenant.clone(),
+                root: FixedBytes(key(KeyFamily::TenantRoot, 1).public_key().to_bytes()),
+                list_serial: Some(5),
+                list_expires_ms: Some(world.now_ms() + 90 * DAY_MS),
+                mark_ms: 1,
+                enforces: vec!["protection".to_owned(), "script".to_owned()],
+            }),
+            change_serial: Some(0),
+        };
+        ws0.send_agent_frame(3, None, AgentFrame::TrustReport(Box::new(report))).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Verify `PF-22` alignment on `/signed-mode` routes (`MT-286` item 3).
+        let sm_tenant: TenantSignedModeInfo = serde_json::from_slice(
+            &world.call("GET", &format!("/api/v1/tenants/{}/signed-mode", shop.tenant), Some(&admin), None).await.body,
+        )
+        .expect("TenantSignedModeInfo");
+        assert_eq!(sm_tenant.protection_enforced, 1);
+        let sm_dev0: DeviceSignedModeInfo = serde_json::from_slice(
+            &world
+                .call("GET", &format!("/api/v1/tenants/{}/devices/{dev0}/signed-mode", shop.tenant), Some(&admin), None)
+                .await
+                .body,
+        )
+        .expect("DeviceSignedModeInfo");
+        assert!(sm_dev0.enforces_protection);
+
+        // Assign a weakened Defender policy (`realtime_protection: "off"`).
+        // Because PC0 never accepted a policy (`reported_policy_sha256 IS NULL`), it appears in `awaiting_signature_devices`!
+        let _pol = create_and_assign_defender_policy(
+            world,
+            &admin,
+            &shop.tenant,
+            "Relaxed RT",
+            &DefenderPolicyDocument {
+                realtime_protection: Some(ScalarOverride::unlocked(Toggle::Off)),
+                ..DefenderPolicyDocument::default()
+            },
+        )
+        .await;
+
+        let st1: TenantProtectionStatus =
+            serde_json::from_slice(&world.call("GET", &status_path, Some(&admin), None).await.body)
+                .expect("TenantProtectionStatus");
+        assert!(st1.signed_script_mode);
+        assert_eq!(st1.active_device_count, 2);
+        assert_eq!(st1.protection_enforced_count, 1);
+        assert!(st1.exceptions_list.is_none());
+        assert_eq!(st1.awaiting_signature_device_count, 1);
+        assert_eq!(st1.awaiting_signature_devices[0].device_id, *dev0);
+        assert!(st1.awaiting_signature_devices[0].enforces_protection);
+        assert_eq!(st1.awaiting_signature_devices[0].missing_settings, vec!["defender.realtime_protection"]);
+
+        // Upload tenant exceptions list (expiring in 15 days -> `expiring_soon == true`) containing:
+        // - `realtime_protection: "off"` (needed),
+        // - `cloud_protection: "off"` (unneeded -> `PF-17`).
+        let now_ms = world.now_ms();
+        let exc_env = sign_exceptions_days(
+            &shop.tenant,
+            2,
+            now_ms,
+            15,
+            vec![exc_item("realtime_protection", "off"), exc_item("cloud_protection", "off")],
+        );
+        let put_r = world
+            .call(
+                "PUT",
+                &status_path,
+                Some(&admin),
+                Some(&serde_json::to_string(&json!({ "exceptions_list": exc_env })).expect("json")),
+            )
+            .await;
+        assert_eq!(put_r.status, 200, "{}", put_r.text());
+
+        let st2: TenantProtectionStatus =
+            serde_json::from_slice(&world.call("GET", &status_path, Some(&admin), None).await.body)
+                .expect("TenantProtectionStatus");
+        let list_status = st2.exceptions_list.expect("exceptions_list");
+        assert!(list_status.signer_key_active);
+        assert!(!list_status.expired);
+        assert!(list_status.expiring_soon, "15 days left must set expiring_soon (`PF-13` item 4)");
+        assert_eq!(list_status.unneeded_count, 1, "cloud_protection is unneeded (`PF-17`)");
+        assert_eq!(st2.awaiting_signature_device_count, 0, "valid exceptions cover awaiting device");
+        for item in &list_status.items {
+            if item.item.setting == "realtime_protection" {
+                assert!(item.needed, "realtime_protection is needed");
+            } else if item.item.setting == "cloud_protection" {
+                assert!(!item.needed, "cloud_protection is unneeded");
+            }
+        }
+
+        // Remove signer key 2 from the tenant's key list (`PF-13` item 3) -> `signer_key_active` flips to `false`!
+        let next_list = list_file(&shop.tenant, 1, 6, world.now_ms(), &[(3, "Bob")]);
+        let key_r = world
+            .call(
+                "PUT",
+                &format!("/api/v1/tenants/{}/signing", shop.tenant),
+                Some(&admin),
+                Some(&serde_json::to_string(&json!({ "file": next_list, "replace_root": false })).expect("json")),
+            )
+            .await;
+        assert_eq!(key_r.status, 200, "{}", key_r.text());
+
+        let st3: TenantProtectionStatus =
+            serde_json::from_slice(&world.call("GET", &status_path, Some(&admin), None).await.body)
+                .expect("TenantProtectionStatus");
+        let list_after_removal = st3.exceptions_list.expect("exceptions_list");
+        assert!(
+            !list_after_removal.signer_key_active,
+            "PF-13 item 3: removed signer key must flip signer_key_active=false"
+        );
+        assert_eq!(st3.awaiting_signature_device_count, 1, "invalid exceptions no longer cover awaiting device");
+
+        // Advance past 15-day expiry -> `expired == true`, `expiring_soon == false`.
+        world.wall().advance_ms(16 * DAY_MS);
+        let admin_later = world.session(&shop.admin).await;
+        let r_exp = world.call("GET", &status_path, Some(&admin_later), None).await;
+        assert_eq!(r_exp.status, 200, "{}", r_exp.text());
+        let st4: TenantProtectionStatus = serde_json::from_slice(&r_exp.body).expect("TenantProtectionStatus");
+        let list_expired = st4.exceptions_list.expect("exceptions_list");
+        assert!(list_expired.expired);
+        assert!(!list_expired.expiring_soon);
+
+        drop(ws0);
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn mt_287_preview_weakening_vs_strengthening_and_honest_server_delivery_gating() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(bounds()).await else { return };
+        let world = &owned;
+        let shop = Shop::open(world).await;
+        let admin = world.session(&shop.admin).await;
+        step_up(world, &shop.admin, &admin).await;
+        let mode_r = world
+            .call(
+                "PUT",
+                &format!("/api/v1/tenants/{}/signed-mode", shop.tenant),
+                Some(&admin),
+                Some(r#"{"required":true}"#),
+            )
+            .await;
+        assert_eq!(mode_r.status, 200, "{}", mode_r.text());
+
+        let preview_path = format!("/api/v1/tenants/{}/policies/preview", shop.tenant);
+        let exc_path = format!("/api/v1/tenants/{}/protection-exceptions", shop.tenant);
+
+        // Start with a baseline Defender policy already having `pua_protection: "off"` (below Floor::start = "audit").
+        let pol = create_and_assign_defender_policy(
+            world,
+            &admin,
+            &shop.tenant,
+            "Clinic Base",
+            &DefenderPolicyDocument {
+                pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Off)),
+                ..DefenderPolicyDocument::default()
+            },
+        )
+        .await;
+
+        // 1. Strengthening-only preview (raising `behavior_monitoring` while keeping `pua_protection: off`):
+        // MUST report `needs_signature == false` and `required_exceptions == []` (`MT-287` item 1).
+        let strengthen_doc: serde_json::Value = DefenderPolicyDocument {
+            pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Off)),
+            behavior_monitoring: Some(ScalarOverride::unlocked(Toggle::On)),
+            ..DefenderPolicyDocument::default()
+        }
+        .to_json_value()
+        .into();
+        let strengthen_body = serde_json::to_string(&json!({
+            "kind": "update_policy",
+            "policy_id": pol.id,
+            "document": strengthen_doc
+        }))
+        .expect("json");
+        let r_str = world.call("POST", &preview_path, Some(&admin), Some(&strengthen_body)).await;
+        assert_eq!(r_str.status, 200, "{}", r_str.text());
+        let p_str: PolicyPreviewResponse = serde_json::from_slice(&r_str.body).expect("PolicyPreviewResponse");
+        assert!(p_str.protection.signed_script_mode);
+        assert!(!p_str.protection.needs_signature, "strengthening alone must NEVER require a signature");
+        assert!(p_str.protection.required_exceptions.is_empty());
+        assert_eq!(p_str.protection.weakened_device_count, 0);
+
+        // 2. Weakening preview (`realtime_protection: "off"`): MUST report `needs_signature == true` and required exception.
+        let weaken_doc: serde_json::Value = DefenderPolicyDocument {
+            pua_protection: Some(ScalarOverride::unlocked(ProtectionMode::Off)),
+            realtime_protection: Some(ScalarOverride::unlocked(Toggle::Off)),
+            ..DefenderPolicyDocument::default()
+        }
+        .to_json_value()
+        .into();
+        let weaken_body = serde_json::to_string(&json!({
+            "kind": "update_policy",
+            "policy_id": pol.id,
+            "document": weaken_doc
+        }))
+        .expect("json");
+        let r_weak = world.call("POST", &preview_path, Some(&admin), Some(&weaken_body)).await;
+        assert_eq!(r_weak.status, 200, "{}", r_weak.text());
+        let p_weak: PolicyPreviewResponse = serde_json::from_slice(&r_weak.body).expect("PolicyPreviewResponse");
+        assert!(p_weak.protection.needs_signature);
+        assert!(!p_weak.protection.covered_by_tenant_exceptions);
+        assert_eq!(p_weak.protection.weakened_device_count, 2);
+        assert_eq!(p_weak.protection.required_exceptions.len(), 1);
+        assert_eq!(p_weak.protection.required_exceptions[0].setting, "realtime_protection");
+        assert_eq!(p_weak.protection.required_exceptions[0].value, Value::Str("off".to_owned()));
+
+        // 3. Honest-server `policy.set` withholding on a new PC (`MT-287` item 2):
+        // PC0 connects with `protection-floor.v1`. Because its compiled policy has `pua_protection: "off"` (below
+        // `Floor::start = "audit"`) and no exceptions list is stored yet, `policy.set` MUST BE WITHHELD after `TrustKeys` ack!
+        let (mut ws0, _) = connect_ws(world, &shop, 0, &PF_FEATURES).await;
+        let tk = recv(&mut ws0).await;
+        assert!(matches!(tk.frame, ServerFrame::TrustKeys(_)));
+        ws0.send_agent_frame(
+            2,
+            Some(tk.seq),
+            AgentFrame::TrustAck(TrustAck { accepted: true, reason: None, detail: None }),
+        )
+        .await;
+        let withheld = tokio::time::timeout(Duration::from_millis(250), ws0.recv_server_frame()).await;
+        assert!(withheld.is_err(), "new PC below Floor::start must have policy.set withheld, got {withheld:?}");
+
+        // 4. Upload covering tenant exceptions (`pua_protection: "off"` + `realtime_protection: "off"`):
+        // - preview now reports `needs_signature == false` and `covered_by_tenant_exceptions == true`;
+        // - PC0 receives `TrustExceptions`, acks it, and IMMEDIATELY receives the previously withheld `PolicySet`!
+        let exc_env = sign_exceptions(
+            &shop.tenant,
+            2,
+            world.now_ms(),
+            vec![exc_item("pua_protection", "off"), exc_item("realtime_protection", "off")],
+        );
+        let r_put = world
+            .call(
+                "PUT",
+                &exc_path,
+                Some(&admin),
+                Some(&serde_json::to_string(&json!({ "exceptions_list": exc_env })).expect("json")),
+            )
+            .await;
+        assert_eq!(r_put.status, 200, "{}", r_put.text());
+
+        let r_cov = world.call("POST", &preview_path, Some(&admin), Some(&weaken_body)).await;
+        assert_eq!(r_cov.status, 200);
+        let p_cov: PolicyPreviewResponse = serde_json::from_slice(&r_cov.body).expect("PolicyPreviewResponse");
+        assert!(!p_cov.protection.needs_signature);
+        assert!(p_cov.protection.covered_by_tenant_exceptions);
+        assert_eq!(p_cov.protection.weakened_device_count, 0);
+        assert!(p_cov.protection.affected_devices.is_empty());
+
+        let te = recv(&mut ws0).await;
+        assert!(matches!(te.frame, ServerFrame::TrustExceptions(_)), "got {:?}", te.frame);
+        ws0.send_agent_frame(
+            3,
+            Some(te.seq),
+            AgentFrame::TrustAck(TrustAck { accepted: true, reason: None, detail: None }),
+        )
+        .await;
+        let released = recv(&mut ws0).await;
+        assert!(matches!(released.frame, ServerFrame::PolicySet(_)), "policy.set must release after exceptions ack");
+
+        drop(ws0);
+        owned.stop().await;
+    });
+}
+
+#[test]
+fn mt_288_protection_signing_requests_all_three_kinds_idempotent_taken_back_and_attach_audit() {
+    ownrmm_db::testing::run(async {
+        let Some(owned) = World::start(bounds()).await else { return };
+        let world = &owned;
+        let shop = Shop::open(world).await;
+        let admin = world.session(&shop.admin).await;
+        step_up(world, &shop.admin, &admin).await;
+        let dev0 = &shop.devices[0];
+
+        // Connect PC0 once so it has a compiled policy + hostname.
+        let (mut ws0, _) = connect_ws(world, &shop, 0, &PF_FEATURES).await;
+        let tk = recv(&mut ws0).await;
+        ws0.send_agent_frame(
+            2,
+            Some(tk.seq),
+            AgentFrame::TrustAck(TrustAck { accepted: true, reason: None, detail: None }),
+        )
+        .await;
+        let ps = recv(&mut ws0).await;
+        let ServerFrame::PolicySet(set0) = ps.frame else { panic!("expected PolicySet") };
+        drop(ws0);
+
+        let open_request = |code: String| async move {
+            let body = serde_json::to_string(&json!({ "code": code })).expect("json");
+            let r = world.call("POST", "/api/v1/signing/open", None, Some(&body)).await;
+            assert_eq!(r.status, 200, "{}", r.text());
+            match OpenedRequest::read(&r.body, SIGNING_REQUEST_BYTES).expect("OpenedRequest") {
+                OpenedRequest::Protection(req) => *req,
+                other => panic!("expected Protection, got {other:?}"),
+            }
+        };
+
+        // --- 1. TenantExceptions signing request: prepare -> open -> submit (dup=204, diff=409) -> apply (replay=200) ---
+        let prep_exc_path = format!("/api/v1/tenants/{}/protection-exceptions/signing-requests", shop.tenant);
+        let r_prep = world
+            .call(
+                "POST",
+                &prep_exc_path,
+                Some(&admin),
+                Some(
+                    &serde_json::to_string(&json!({ "exceptions": [exc_item("realtime_protection", "off")] }))
+                        .expect("j"),
+                ),
+            )
+            .await;
+        assert_eq!(r_prep.status, 201, "{}", r_prep.text());
+        let created_exc: CreatedSigningRequest = serde_json::from_slice(&r_prep.body).expect("CreatedSigningRequest");
+
+        // Status poll via `/signing-requests/{id}` sees `waiting` -> `opened` -> `signed` -> `ran`.
+        let status_url = format!("/api/v1/tenants/{}/signing-requests/{}", shop.tenant, created_exc.id);
+        let st_wait: SigningRequestInfo =
+            serde_json::from_slice(&world.call("GET", &status_url, Some(&admin), None).await.body).expect("info");
+        assert_eq!(st_wait.state, SigningRequestState::Waiting);
+
+        let opened_exc = open_request(created_exc.code.clone()).await;
+        assert_eq!(opened_exc.request_id, created_exc.id);
+        assert!(matches!(opened_exc.protection_act, ProtectionSigningAct::TenantExceptions { .. }));
+
+        let exc_env = sign_exceptions(&shop.tenant, 2, world.now_ms(), vec![exc_item("realtime_protection", "off")]);
+        let sub_body = serde_json::to_string(&SignedProtectionRequest {
+            code: CodeText(created_exc.code.clone()),
+            request_id: created_exc.id.clone(),
+            envelope: exc_env.clone(),
+        })
+        .expect("json");
+        assert_eq!(world.call("POST", "/api/v1/signing/submit-protection", None, Some(&sub_body)).await.status, 204);
+        // Identical re-submit is idempotent 204.
+        assert_eq!(world.call("POST", "/api/v1/signing/submit-protection", None, Some(&sub_body)).await.status, 204);
+        // Different envelope after already signed returns 409 conflict (`MT-288` item 3).
+        let exc_env_other =
+            sign_exceptions(&shop.tenant, 2, world.now_ms() + 1, vec![exc_item("realtime_protection", "off")]);
+        let diff_body = serde_json::to_string(&SignedProtectionRequest {
+            code: CodeText(created_exc.code.clone()),
+            request_id: created_exc.id.clone(),
+            envelope: exc_env_other,
+        })
+        .expect("json");
+        assert_eq!(world.call("POST", "/api/v1/signing/submit-protection", None, Some(&diff_body)).await.status, 409);
+
+        // Cross-kind apply fails 404.
+        let wrong_apply = format!(
+            "/api/v1/tenants/{}/devices/{dev0}/policy-statement/signing-requests/{}/apply",
+            shop.tenant, created_exc.id
+        );
+        assert_eq!(world.call("POST", &wrong_apply, Some(&admin), Some("{}")).await.status, 404);
+
+        // Apply succeeds 200 AND idempotent replay on `Phase::Ran` also returns 200 with the same response!
+        let apply_exc_url = format!("{prep_exc_path}/{}/apply", created_exc.id);
+        let r_apply1 = world.call("POST", &apply_exc_url, Some(&admin), Some("{}")).await;
+        assert_eq!(r_apply1.status, 200, "{}", r_apply1.text());
+        let resp1: ProtectionExceptionsResponse = serde_json::from_slice(&r_apply1.body).expect("resp1");
+        let r_apply2 = world.call("POST", &apply_exc_url, Some(&admin), Some("{}")).await;
+        assert_eq!(r_apply2.status, 200, "idempotent replay on Phase::Ran must succeed");
+        let resp2: ProtectionExceptionsResponse = serde_json::from_slice(&r_apply2.body).expect("resp2");
+        assert_eq!(resp1.signed_ms, resp2.signed_ms);
+
+        // --- 2. PcException signing request: withdrawn statement before apply returns `409 signing_stale` ---
+        let prep_pc_path = format!("/api/v1/tenants/{}/devices/{dev0}/policy-statement/signing-requests", shop.tenant);
+        let r_prep_pc = world
+            .call(
+                "POST",
+                &prep_pc_path,
+                Some(&admin),
+                Some(
+                    &serde_json::to_string(&json!({
+                        "policy_sha256": set0.sha256,
+                        "exceptions": [exc_item("realtime_protection", "off")],
+                        "expires_in_days": 7
+                    }))
+                    .expect("json"),
+                ),
+            )
+            .await;
+        assert_eq!(r_prep_pc.status, 201, "{}", r_prep_pc.text());
+        let created_pc: CreatedSigningRequest = serde_json::from_slice(&r_prep_pc.body).expect("created_pc");
+        let opened_pc = open_request(created_pc.code.clone()).await;
+        let ProtectionSigningAct::PcException { target, statement_id, expires_ms, exceptions, .. } =
+            opened_pc.protection_act
+        else {
+            panic!("expected PcException");
+        };
+        let pc_env = PcStatement {
+            tenant_id: shop.tenant.clone(),
+            target,
+            statement_id: statement_id.clone(),
+            signed_ms: world.now_ms(),
+            expires_ms,
+            act: PcAct::Exceptions(exceptions),
+        }
+        .sign(&key(KeyFamily::Operator, 2))
+        .expect("sign");
+        let sub_pc = serde_json::to_string(&SignedProtectionRequest {
+            code: CodeText(created_pc.code.clone()),
+            request_id: created_pc.id.clone(),
+            envelope: pc_env,
+        })
+        .expect("json");
+        assert_eq!(world.call("POST", "/api/v1/signing/submit-protection", None, Some(&sub_pc)).await.status, 204);
+
+        // Withdraw `statement_id` BEFORE applying -> `apply` MUST return `409 signing_stale` (`MT-288` item 2)!
+        let wb_text = withdraw_file(&shop.tenant, dev0, &statement_id, world.now_ms(), 2);
+        let r_wb = world
+            .call(
+                "POST",
+                &format!("/api/v1/tenants/{}/signature-withdrawals", shop.tenant),
+                Some(&admin),
+                Some(&serde_json::to_string(&json!({ "file": wb_text })).expect("json")),
+            )
+            .await;
+        assert_eq!(r_wb.status, 200, "{}", r_wb.text());
+
+        let r_apply_stale =
+            world.call("POST", &format!("{prep_pc_path}/{}/apply", created_pc.id), Some(&admin), Some("{}")).await;
+        assert_eq!((r_apply_stale.status, error_code(&r_apply_stale).as_str()), (409, "signing_stale"));
+
+        // --- 3. RemoveAgent signing request with existing pending unsigned uninstall:
+        // reuses `pending_id` while `Entry.id != pending_id`, and writes `device.uninstall_statement_attach` (`MT-72`)! ---
+        let uninst_path = format!("/api/v1/tenants/{}/devices/{dev0}/uninstall", shop.tenant);
+        let r_un = world.call("POST", &uninst_path, Some(&admin), Some("{}")).await;
+        assert_eq!(r_un.status, 200, "{}", r_un.text());
+        let pending_un: DeviceUninstallRequestResponse = serde_json::from_slice(&r_un.body).expect("un");
+
+        let prep_rm_path = format!("{uninst_path}/signing-requests");
+        let r_prep_rm = world.call("POST", &prep_rm_path, Some(&admin), Some("{}")).await;
+        assert_eq!(r_prep_rm.status, 201, "{}", r_prep_rm.text());
+        let created_rm: CreatedSigningRequest = serde_json::from_slice(&r_prep_rm.body).expect("created_rm");
+        assert_ne!(created_rm.id, pending_un.request.id, "MT-288: Entry.id must be distinct from uninstall_request_id");
+
+        let opened_rm = open_request(created_rm.code.clone()).await;
+        let ProtectionSigningAct::RemoveAgent { target, uninstall_request_id, expires_ms, .. } =
+            opened_rm.protection_act
+        else {
+            panic!("expected RemoveAgent");
+        };
+        assert_eq!(uninstall_request_id, pending_un.request.id, "must reuse existing pending uninstall_request_id");
+
+        let rm_env = PcStatement {
+            tenant_id: shop.tenant.clone(),
+            target,
+            statement_id: uninstall_request_id,
+            signed_ms: world.now_ms(),
+            expires_ms,
+            act: PcAct::RemoveAgent,
+        }
+        .sign(&key(KeyFamily::Operator, 2))
+        .expect("sign");
+        let sub_rm = serde_json::to_string(&SignedProtectionRequest {
+            code: CodeText(created_rm.code.clone()),
+            request_id: created_rm.id.clone(),
+            envelope: rm_env,
+        })
+        .expect("json");
+        assert_eq!(world.call("POST", "/api/v1/signing/submit-protection", None, Some(&sub_rm)).await.status, 204);
+
+        let r_apply_rm =
+            world.call("POST", &format!("{prep_rm_path}/{}/apply", created_rm.id), Some(&admin), Some("{}")).await;
+        assert_eq!(r_apply_rm.status, 200, "{}", r_apply_rm.text());
+        let applied_rm: DeviceUninstallRequestResponse = serde_json::from_slice(&r_apply_rm.body).expect("applied_rm");
+        assert_eq!(applied_rm.request.id, pending_un.request.id);
+        assert!(applied_rm.already_pending);
+
+        // Verify `device.uninstall_statement_attach` audit entry was written (`MT-288`, `MT-72`).
+        let audit_entries = world.tenant_audit(&shop.tenant, &shop.admin).await;
+        assert!(
+            actions(&audit_entries).contains(&"device.uninstall_statement_attach"),
+            "expected device.uninstall_statement_attach audit entry, got {:?}",
+            actions(&audit_entries)
+        );
+
         owned.stop().await;
     });
 }

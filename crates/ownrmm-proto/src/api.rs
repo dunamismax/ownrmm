@@ -25,7 +25,7 @@ pub use crate::alert::{
 pub use crate::channel::{Capability, PolicyRefusal, Timezone};
 pub use crate::encoding::{Arch, OsFamily};
 use crate::encoding::{Id, Sha256Hex};
-use crate::intent::Containment;
+use crate::intent::{Containment, Exception};
 pub use crate::inventory::{
     AccountSource, AccountsInventory, ActivationStatus, AdapterKind, AdapterStatus, BiosInfo,
     BitLockerConversionStatus, BitLockerLockStatus, BitLockerProtectionStatus, BitLockerVolume, CpuInfo, DirectoryJoin,
@@ -1467,6 +1467,218 @@ pub struct PolicyStatementResponse {
     pub expires_ms: u64,
     /// Number of exceptions in the statement.
     pub exception_count: u32,
+}
+
+/// One exception item on the tenant's stored protection exceptions list annotated with usage status
+/// (`MT-286` item 2, `PF-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TenantExceptionItemStatus {
+    /// The exception item (family, setting, value, optional `until_ms`).
+    pub item: Exception,
+    /// `true` iff at least one active device, refusing device, or assigned target baseline currently needs this item.
+    pub needed: bool,
+    /// `true` iff `item.until_ms` is present and `<= now_ms`.
+    pub expired: bool,
+}
+
+/// Status of the tenant's currently stored protection exceptions list (`MT-286` item 2, `PF-13`, `PF-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TenantExceptionsStatus {
+    /// Signer timestamp from the stored exceptions list (ms).
+    pub signed_ms: u64,
+    /// Expiration timestamp from the stored exceptions list (ms).
+    pub expires_ms: u64,
+    /// Short 16-hex identifier of the signing operator key.
+    pub key_id: String,
+    /// Display name of the signing key from the current stored key list, or `null` if removed.
+    pub signer: Option<String>,
+    /// `true` iff `key_id` is currently active on the tenant's non-expired `signing_key_list` and verifies the list
+    /// (`PF-13` item 3).
+    pub signer_key_active: bool,
+    /// `true` iff `expires_ms <= now_ms` (`PF-13` item 4).
+    pub expired: bool,
+    /// `true` iff `!expired` and `expires_ms - now_ms <= 30 days` (`PF-13` item 4, `Q-155`).
+    pub expiring_soon: bool,
+    /// Every item on the stored list in canonical order, annotated with `needed` and `expired` (`PF-17`).
+    pub items: Vec<TenantExceptionItemStatus>,
+    /// Count of items on the stored list with `needed == false` (`PF-17`).
+    pub unneeded_count: u32,
+    /// Raw canonical envelope JSON text as stored on the server (`SI-118`).
+    pub envelope: String,
+}
+
+/// Active device currently refusing its compiled policy with `below_floor` (`MT-286` item 2, `PF-3`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ProtectionRefusingDevice {
+    /// Device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Last reported hostname (`null` before first `hello`).
+    pub hostname: Option<String>,
+    /// Lowercase hex SHA-256 of the device's current compiled policy, if any (for per-PC `PF-14` statements).
+    pub policy_sha256: Option<String>,
+    /// Lowercase hex SHA-256 of the policy hash the device actually refused, if any.
+    pub refused_policy_sha256: Option<String>,
+    /// Whether this device currently reports `protection` enforced (`PF-22`).
+    pub enforces_protection: bool,
+    /// Weakened setting names reported by the device (at most 32 names, zero values; `PF-3`).
+    pub refused_settings: Vec<String>,
+    /// Total count of weakened settings reported (`0` when refused before setting diff).
+    pub refused_count: u32,
+    /// Short refusal check name if refused before setting diff (`PR-273`).
+    pub refused_check: Option<String>,
+    /// Optional clock or member detail (zero values; `PR-273`).
+    pub refused_detail: Option<String>,
+    /// Whether a per-PC `kind = "pc"` statement is currently attached for `policy_sha256`.
+    pub has_matching_statement: bool,
+}
+
+/// Active device currently enforcing settings raised above its stored policy (`MT-286` item 2, `PF-5`, `PF-16`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ProtectionRaisedDevice {
+    /// Device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Last reported hostname (`null` before first `hello`).
+    pub hostname: Option<String>,
+    /// Defender setting names currently raised to the floor (at most 32 names, zero values).
+    pub policy_raised_settings: Vec<String>,
+    /// Windows Update setting names currently raised to the floor (at most 32 names, zero values).
+    pub patch_raised_settings: Vec<String>,
+}
+
+/// Active device whose initial compiled policy is withheld by the honest server awaiting a signature
+/// (`MT-286` item 2, `MT-287` item 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ProtectionAwaitingDevice {
+    /// Device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Last reported hostname (`null` before first `hello`).
+    pub hostname: Option<String>,
+    /// Lowercase hex SHA-256 of the compiled policy awaiting a signature.
+    pub policy_sha256: String,
+    /// Whether this device currently reports `protection` enforced (`PF-22`).
+    pub enforces_protection: bool,
+    /// Setting names below `Floor::start` not covered by active exceptions (at most 32 names, zero values).
+    pub missing_settings: Vec<String>,
+    /// Total count of uncovered settings below `Floor::start`.
+    pub missing_count: u32,
+}
+
+/// Response of `GET /api/v1/tenants/{tenant_id}/protection-exceptions` (`MT-286`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct TenantProtectionStatus {
+    /// Whether the tenant is in signed-script mode.
+    pub signed_script_mode: bool,
+    /// Total count of active (non-revoked, non-removed) devices in the tenant.
+    pub active_device_count: u32,
+    /// Active devices reporting `Containment::Contained` with `protection` enforced (`PF-22`).
+    pub protection_enforced_count: u32,
+    /// Stored tenant exceptions list status, or `null` if none is stored.
+    pub exceptions_list: Option<TenantExceptionsStatus>,
+    /// Active devices currently refusing their policy with `below_floor`, capped at 500.
+    pub refusing_devices: Vec<ProtectionRefusingDevice>,
+    /// Total count of active devices refusing with `below_floor`.
+    pub refusing_device_count: u32,
+    /// Active devices currently enforcing raised settings, capped at 500.
+    pub raised_devices: Vec<ProtectionRaisedDevice>,
+    /// Total count of active devices enforcing raised settings.
+    pub raised_device_count: u32,
+    /// Active devices whose initial compiled policy is withheld awaiting a signature, capped at 500.
+    pub awaiting_signature_devices: Vec<ProtectionAwaitingDevice>,
+    /// Total count of active devices awaiting a signature.
+    pub awaiting_signature_device_count: u32,
+}
+
+/// One active device that would have uncovered weakened settings under a previewed policy change (`MT-287` item 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct ProtectionWeakenedDevice {
+    /// Device identifier.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub device_id: Id,
+    /// Last reported hostname (`null` before first `hello`).
+    pub hostname: Option<String>,
+    /// Whether this device currently reports `protection` enforced (`PF-22`).
+    pub enforces_protection: bool,
+    /// Canonical `<family>.<setting>` names needing a signature (at most 32 names, zero values).
+    pub weakened_settings: Vec<String>,
+    /// Total count of uncovered weakened settings on this device.
+    pub weakened_count: u32,
+}
+
+/// Protection-floor analysis attached to `PolicyPreviewResponse` and `UpdateDecisionPreviewResponse`
+/// (`MT-287` item 1, `PF-1`–`PF-4`, `PF-10`–`PF-15`, `PF-22`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+pub struct PolicyProtectionPreview {
+    /// Whether the tenant is in signed-script mode.
+    pub signed_script_mode: bool,
+    /// Whether the tenant currently holds a valid, unexpired `protection_exceptions` list signed by an active key.
+    pub exceptions_list_valid: bool,
+    /// `true` iff `signed_script_mode` is on and at least one device or target baseline weakens relative to `before`
+    /// without being covered by the active valid tenant exceptions list (always `false` on strengthening-only changes).
+    pub needs_signature: bool,
+    /// `true` iff `signed_script_mode` is on, at least one setting weakened relative to `before`, and every weakened
+    /// setting is already covered by the active valid tenant exceptions list (`needs_signature == false`).
+    pub covered_by_tenant_exceptions: bool,
+    /// Active devices with at least one uncovered weakened setting needing a signature (`0` when covered).
+    pub weakened_device_count: u64,
+    /// Subset of `weakened_device_count` currently reporting `protection` enforced (`PF-22`).
+    pub protected_weakened_device_count: u64,
+    /// Bounded sample of affected devices needing a signature, ordered by `device_id ASC`.
+    pub affected_devices: Vec<ProtectionWeakenedDevice>,
+    /// `true` when more devices needed a signature than `policy_preview_sample_devices_max`.
+    pub affected_devices_truncated: bool,
+    /// Deduplicated minimum set of `Exception` items not yet covered by the active valid tenant exceptions list.
+    pub required_exceptions: Vec<Exception>,
+    /// `true` when more required exceptions existed than `EXCEPTION_ITEMS` (1,024).
+    pub required_exceptions_truncated: bool,
+    /// Setting names with unknown/unclassified candidate values (`PF-4` item 1) that no exception can cover (<= 32).
+    pub unsignable_settings: Vec<String>,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/protection-exceptions/signing-requests` (`MT-288` item 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PrepareProtectionExceptionsRequest {
+    /// Full desired tenant exceptions list (0..=1,024 valid items).
+    pub exceptions: Vec<Exception>,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/policy-statement/signing-requests`
+/// (`MT-288` item 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PreparePolicyStatementRequest {
+    /// Exact lowercase hex SHA-256 of the device's compiled policy.
+    #[cfg_attr(any(test, feature = "typescript"), ts(type = "string"))]
+    pub policy_sha256: Sha256Hex,
+    /// One or more exceptions (1..=1,024 valid items).
+    pub exceptions: Vec<Exception>,
+    /// Statement lifetime in days (`1..=30`, default `7`).
+    #[serde(default)]
+    pub expires_in_days: Option<u32>,
+}
+
+/// Request body for `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall/signing-requests`
+/// (`MT-288` item 2).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
+#[serde(deny_unknown_fields)]
+pub struct PrepareRemoveAgentRequest {
+    /// Statement lifetime in days (`1..=30`, default `7`).
+    #[serde(default)]
+    pub expires_in_days: Option<u32>,
 }
 
 /// Response of `POST /api/v1/tenants/{tenant_id}/devices/{device_id}/uninstall` (`MT-141.1`, `PR-182.4`).
@@ -2926,6 +3138,8 @@ pub struct TenantSignedModeInfo {
     pub no_key_list: u32,
     /// They run only what an operator of this tenant signed.
     pub contained: u32,
+    /// Subset of `contained` that also report enforcing `protection` (`PF-22`, `MT-286` item 3).
+    pub protection_enforced: u32,
     /// Those of them, in whatever state, that hold an older key list than the tenant's newest.
     pub older_list: u32,
 }
@@ -2937,6 +3151,8 @@ pub struct TenantSignedModeInfo {
 pub struct DeviceSignedModeInfo {
     /// The state it counts as now.
     pub state: Containment,
+    /// Whether this PC is `Contained` and also reports enforcing `protection` (`PF-22`, `MT-286` item 3).
+    pub enforces_protection: bool,
     /// When the server heard it last, or `null` when it never did.
     pub reported_ms: Option<u64>,
     /// The number of the key list that it holds.
@@ -4351,6 +4567,8 @@ pub struct UpdateDecisionPreviewResponse {
     pub changed_device_count: u64,
     /// Devices that would keep the policy they have for now (`MT-186`, item 8).
     pub kept_device_count: u64,
+    /// Protection-floor analysis for holding or declining updates in signed-script mode (`MT-287` item 1).
+    pub protection: PolicyProtectionPreview,
 }
 
 /// Answer to `POST /api/v1/update-decisions/global/preview` (`WU-125`).
@@ -5062,6 +5280,8 @@ pub struct PolicyPreviewResponse {
     pub target_previews: Vec<TargetPolicyPreview>,
     /// `true` when more target baselines existed than `policy_preview_targets_max`.
     pub target_previews_truncated: bool,
+    /// Protection-floor weakening analysis and required signed exceptions (`MT-287` item 1).
+    pub protection: PolicyProtectionPreview,
 }
 
 /// Global policy representation (`GET /api/v1/policies/global/{family}`, `MT-118`).
@@ -6711,6 +6931,18 @@ pub fn typescript() -> String {
         ProtectionExceptionsResponse::decl(&config),
         PolicyStatementRequest::decl(&config),
         PolicyStatementResponse::decl(&config),
+        Exception::decl(&config),
+        TenantExceptionItemStatus::decl(&config),
+        TenantExceptionsStatus::decl(&config),
+        ProtectionRefusingDevice::decl(&config),
+        ProtectionRaisedDevice::decl(&config),
+        ProtectionAwaitingDevice::decl(&config),
+        TenantProtectionStatus::decl(&config),
+        ProtectionWeakenedDevice::decl(&config),
+        PolicyProtectionPreview::decl(&config),
+        PrepareProtectionExceptionsRequest::decl(&config),
+        PreparePolicyStatementRequest::decl(&config),
+        PrepareRemoveAgentRequest::decl(&config),
         DeviceUninstallRequestResponse::decl(&config),
         DeviceUninstallRecord::decl(&config),
         DeviceUninstallHistoryResponse::decl(&config),

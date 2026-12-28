@@ -40,9 +40,20 @@ ON AN OPERATOR'S OWN PC (docs/signing.md)
                  shows everything that will run and where, and asks for your passphrase.
 
   signing take-back [<file>]
-                 Take back a signature that is still good: a script that has not run, or a rule. Writes a file,
-                 and sends it with a code from the console. Without a code, upload the file there. <file> is
-                 the console's file of what is signed, for a signature that this tool did not make.
+                 Take back a signature that is still good: a script that has not run, a rule, or a per-PC
+                 protection or removal statement. Writes a file, and sends it with a code from the console.
+                 Without a code, upload the file there. <file> is the console's file of what is signed, for
+                 a signature that this tool did not make.
+  signing exceptions [<file>]
+                 Sign a tenant's protection exceptions list. Shows every added, unchanged, and removed item
+                 against the verified current list, proposes 365 days expiry (up to 400), writes a copy, and
+                 hands it in with a console code (or reads <file> offline).
+  signing pc-exception [<file>]
+                 Sign a single-use per-PC protection exception statement. Verifies the target PC against
+                 verified-pcs.json, writes a copy, and hands it in with a console code (or reads <file> offline).
+  signing remove-agent [<file>]
+                 Sign a single-use remote agent removal statement for one PC. Verifies the target PC against
+                 verified-pcs.json, writes a copy, and hands it in with a console code (or reads <file> offline).
 
   signing new-key
                  Make your signing key on this PC, and print the line for whoever holds the root key.

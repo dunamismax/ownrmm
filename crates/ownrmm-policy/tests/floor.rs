@@ -1742,3 +1742,142 @@ fn pf_6_diff_defender_in_mode_respects_is_named() {
     assert_eq!(in_mode_expired.asr_rules.get(&rule).expect("rule").write_value, None);
     assert_eq!(in_mode_expired.sample_submission.write_value, None);
 }
+
+#[test]
+fn pf_10_pf_11_pf_13_pf_15_required_for_transition_covers_all_rules_and_never_flags_strengthening() {
+    use ownrmm_policy::{classify_needed_exceptions, covers_refused_settings, merge_required_exceptions};
+
+    let families = &[DEFENDER_FAMILY, WINDOWS_UPDATE_FAMILY];
+    let mut base = Values::default();
+    base.set(DEFENDER_FAMILY, "realtime_protection", Setting::One { value: text("on"), operator_set: false });
+    base.set(DEFENDER_FAMILY, "network_protection", Setting::One { value: text("block"), operator_set: true });
+    base.set(DEFENDER_FAMILY, "pua_protection", Setting::One { value: text("audit"), operator_set: true });
+    base.set(DEFENDER_FAMILY, "exclusion_paths", Setting::List(BTreeSet::from(["C:\\Keep".to_owned()])));
+    base.set(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days", Setting::One { value: Value::Int(7), operator_set: true });
+    base.set(WINDOWS_UPDATE_FAMILY, "optional_updates", Setting::One { value: text("ignore"), operator_set: true });
+    base.set(WINDOWS_UPDATE_FAMILY, "held_updates", Setting::List(BTreeSet::new()));
+
+    // 1. Strengthening-only + PF-11 ring move (7 -> 14) + Free setting change: needs zero exceptions,
+    //    even if `before` ALREADY had a permanently accepted exception (`realtime_protection = off`).
+    let mut pre_weak = base.clone();
+    pre_weak.set(DEFENDER_FAMILY, "realtime_protection", Setting::One { value: text("off"), operator_set: true });
+    let mut stronger = pre_weak.clone();
+    stronger.set(DEFENDER_FAMILY, "pua_protection", Setting::One { value: text("block"), operator_set: true });
+    stronger.set(DEFENDER_FAMILY, "exclusion_paths", Setting::List(BTreeSet::new()));
+    stronger.set(
+        WINDOWS_UPDATE_FAMILY,
+        "own_ring_wait_days",
+        Setting::One { value: Value::Int(14), operator_set: true },
+    );
+    stronger.set(
+        WINDOWS_UPDATE_FAMILY,
+        "optional_updates",
+        Setting::One { value: text("install"), operator_set: true },
+    );
+    let need_strong = Floor::required_for_transition(Some(&pre_weak), &stronger, families, &[], &at(NOW));
+    assert!(need_strong.weakened_settings.is_empty(), "strengthening + PF-11 must not weaken: {need_strong:?}");
+    assert!(need_strong.required_exceptions.is_empty());
+    assert!(need_strong.unsignable_settings.is_empty());
+    assert!(!need_strong.any_covered_by_existing);
+
+    // 2. Weakening across Graded, GradedWithScope (returning to Builtin!), List, UpTo (>14), AsSigned (update_plan),
+    //    and unknown value (PF-4 item 1).
+    let mut weaker = base.clone();
+    weaker.set(DEFENDER_FAMILY, "realtime_protection", Setting::One { value: text("off"), operator_set: true });
+    // GradedWithScope: same value `block`, but reverting `operator_set` true -> false weakens!
+    weaker.set(DEFENDER_FAMILY, "network_protection", Setting::One { value: text("block"), operator_set: false });
+    weaker.set(
+        DEFENDER_FAMILY,
+        "exclusion_paths",
+        Setting::List(BTreeSet::from(["C:\\Keep".to_owned(), "C:\\New".to_owned()])),
+    );
+    weaker.set(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days", Setting::One { value: Value::Int(21), operator_set: true });
+    weaker.set(WINDOWS_UPDATE_FAMILY, "held_updates", Setting::List(BTreeSet::from(["kb:5000001".to_owned()])));
+    weaker.set(DEFENDER_FAMILY, "pua_protection", Setting::One { value: text("future_unknown"), operator_set: true });
+
+    let need_weak = Floor::required_for_transition(Some(&base), &weaker, families, &[], &at(NOW));
+    assert_eq!(need_weak.weakened_settings.len(), 6, "{need_weak:?}");
+    assert_eq!(need_weak.unsignable_settings, vec![SettingName::new(DEFENDER_FAMILY, "pua_protection")]);
+    assert_eq!(need_weak.required_exceptions.len(), 5);
+    assert!(need_weak.required_exceptions.contains(&item(DEFENDER_FAMILY, "realtime_protection", text("off"), None)));
+    assert!(need_weak.required_exceptions.contains(&item(DEFENDER_FAMILY, "network_protection", text("block"), None)));
+    assert!(need_weak.required_exceptions.contains(&item(DEFENDER_FAMILY, "exclusion_paths", text("C:\\New"), None)));
+    assert!(need_weak.required_exceptions.contains(&item(
+        WINDOWS_UPDATE_FAMILY,
+        "own_ring_wait_days",
+        Value::Int(21),
+        None
+    )));
+    assert!(need_weak.required_exceptions.contains(&item(
+        WINDOWS_UPDATE_FAMILY,
+        "held_updates",
+        text("kb:5000001"),
+        None
+    )));
+
+    // 3. When active tenant exceptions already cover realtime_protection and C:\New, only uncovered items remain.
+    let active = vec![
+        item(DEFENDER_FAMILY, "realtime_protection", text("off"), None),
+        item(DEFENDER_FAMILY, "exclusion_paths", text("C:\\New"), Some(NOW + DAY)),
+        // Expired item must NOT cover own_ring_wait_days!
+        item(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days", Value::Int(21), Some(NOW - 1)),
+    ];
+    let need_partial = Floor::required_for_transition(Some(&base), &weaker, families, &active, &at(NOW));
+    assert!(need_partial.any_covered_by_existing);
+    assert!(!need_partial.required_exceptions.contains(&item(
+        DEFENDER_FAMILY,
+        "realtime_protection",
+        text("off"),
+        None
+    )));
+    assert!(!need_partial.required_exceptions.contains(&item(
+        DEFENDER_FAMILY,
+        "exclusion_paths",
+        text("C:\\New"),
+        None
+    )));
+    assert!(need_partial.required_exceptions.contains(&item(
+        WINDOWS_UPDATE_FAMILY,
+        "own_ring_wait_days",
+        Value::Int(21),
+        None
+    )));
+
+    // 4. `merge_required_exceptions` collapses graded/UpTo to weakest permanent value, keeping distinct list/plan items.
+    let merged = merge_required_exceptions(vec![
+        item(DEFENDER_FAMILY, "pua_protection", text("audit"), None),
+        item(DEFENDER_FAMILY, "pua_protection", text("off"), None),
+        item(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days", Value::Int(18), None),
+        item(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days", Value::Int(21), None),
+        item(DEFENDER_FAMILY, "exclusion_paths", text("C:\\A"), None),
+        item(DEFENDER_FAMILY, "exclusion_paths", text("C:\\B"), None),
+    ]);
+    assert_eq!(merged.len(), 4, "{merged:?}");
+    assert!(merged.contains(&item(DEFENDER_FAMILY, "pua_protection", text("off"), None)));
+    assert!(!merged.contains(&item(DEFENDER_FAMILY, "pua_protection", text("audit"), None)));
+    assert!(merged.contains(&item(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days", Value::Int(21), None)));
+    assert!(!merged.contains(&item(WINDOWS_UPDATE_FAMILY, "own_ring_wait_days", Value::Int(18), None)));
+
+    // 5. `classify_needed_exceptions` (PF-15 winning-item rule + PF-17 unneeded items):
+    //    Overlapping items never drop both; expired items are unneeded; refusing devices keep their covering item;
+    //    unclassified live items stay needed conservatively.
+    let list_items = vec![
+        item(DEFENDER_FAMILY, "exclusion_paths", text("C:\\Used"), Some(NOW + DAY)), // 0: loses to permanent #1
+        item(DEFENDER_FAMILY, "exclusion_paths", text("C:\\Used"), None),            // 1: PF-15 winner -> needed
+        item(DEFENDER_FAMILY, "exclusion_paths", text("C:\\Unused"), None),          // 2: unused -> unneeded
+        item(DEFENDER_FAMILY, "realtime_protection", text("off"), Some(NOW - 10)),   // 3: expired -> unneeded
+        item(DEFENDER_FAMILY, "network_protection", text("audit"), None),            // 4: needed by refusing PC
+        item(DEFENDER_FAMILY, "future_setting", text("x"), None),                    // 5: unclassified live -> needed
+    ];
+    let mut pol = Values::default();
+    pol.set(DEFENDER_FAMILY, "exclusion_paths", Setting::List(BTreeSet::from(["C:\\Used".to_owned()])));
+    pol.set(DEFENDER_FAMILY, "network_protection", Setting::One { value: text("audit"), operator_set: true });
+    let refused = vec!["defender.network_protection".to_owned()];
+    let needed = classify_needed_exceptions(&list_items, &[(&pol, Some(refused.as_slice()))], &at(NOW));
+    assert_eq!(needed, vec![false, true, false, false, true, true]);
+
+    // 6. `covers_refused_settings` checks refused wire names against compiled policy values.
+    assert!(covers_refused_settings(&pol, &[], &[], &at(NOW)));
+    assert!(!covers_refused_settings(&pol, &refused, &[], &at(NOW)));
+    assert!(covers_refused_settings(&pol, &refused, &[list_items[4].clone()], &at(NOW)));
+}

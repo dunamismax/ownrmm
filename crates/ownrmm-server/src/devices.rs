@@ -336,7 +336,20 @@ async fn try_uninstall(
     }
     let device_id = named(parameters)?;
     let req: UninstallDeviceRequest = respond::read_json(request_body, SMALL_REQUEST_BYTES).await?;
-    let raw_statement = req.statement;
+    let resp = commit_uninstall(state, &cleared, &device_id, req.statement, false, |_| ()).await?;
+    Ok(respond::body(StatusCode::OK, &resp))
+}
+
+/// Commits an operator-initiated remote uninstall request (with optional verified `remove_agent` statement) and
+/// pushes `agent.uninstall` post-commit (`MT-140`, `MT-283`, `MT-288`).
+pub(crate) async fn commit_uninstall(
+    state: &Shared,
+    cleared: &crate::access::Cleared,
+    device_id: &Id,
+    raw_statement: Option<ownrmm_proto::sign::Envelope>,
+    check_taken_back: bool,
+    on_commit: impl FnOnce(DeviceUninstallRequestResponse) + Send + 'static,
+) -> Result<DeviceUninstallRequestResponse, Refusal> {
     let raw_statement_json =
         raw_statement.as_ref().map(serde_json::to_string).transpose().map_err(|_| Refusal::Internal)?;
 
@@ -349,7 +362,7 @@ async fn try_uninstall(
     let now_ms = change.now_ms;
 
     // MT-283: verify optional signed `remove_agent` statement before storing.
-    let (request_id, verified_statement) =
+    let (request_id, verified_statement, stmt_audit_meta) =
         if let (Some(envelope), Some(stmt_json)) = (&raw_statement, raw_statement_json.as_deref()) {
             let settings = change.tx.tenant_signing().await.map_err(failed)?;
             let (list, _) = list_in_force(&tenant_id, settings, now_ms)?;
@@ -366,9 +379,14 @@ async fn try_uninstall(
             if stmt.signed_ms > now_ms.saturating_add(SIGNER_CLOCK_MS) || stmt.expires_ms <= now_ms {
                 return Err(Refusal::Signing(SigningProblem::Clock));
             }
+            if check_taken_back
+                && change.tx.any_taken_back(std::slice::from_ref(&stmt.statement_id)).await.map_err(failed)?
+            {
+                return Err(Refusal::Signing(SigningProblem::Stale));
+            }
             let device = change
                 .tx
-                .signing_devices(std::slice::from_ref(&device_id))
+                .signing_devices(std::slice::from_ref(device_id))
                 .await
                 .map_err(failed)?
                 .into_iter()
@@ -380,16 +398,17 @@ async fn try_uninstall(
             {
                 return Err(Refusal::Signing(SigningProblem::Mismatch));
             }
-            (stmt.statement_id.clone(), Some((stmt.statement_id, stmt_json)))
+            let meta = (envelope.key_id.clone(), stmt.signed_ms, stmt.expires_ms);
+            (stmt.statement_id.clone(), Some((stmt.statement_id, stmt_json)), Some(meta))
         } else {
-            (fallback_request_id, None)
+            (fallback_request_id, None, None)
         };
 
     let (info, already_pending) = match change
         .tx
         .request_device_uninstall_with_statement(
             &request_id,
-            &device_id,
+            device_id,
             &actor,
             verified_statement.as_ref().map(|(id, json)| (id, *json)),
             now_ms,
@@ -399,6 +418,24 @@ async fn try_uninstall(
     {
         RequestUninstallOutcome::Created(info) => (info, false),
         RequestUninstallOutcome::AlreadyPending(info) => (info, true),
+        RequestUninstallOutcome::StatementAttached(info) => {
+            if let Some((key_id, signed_ms, expires_ms)) = stmt_audit_meta {
+                let num = |v: u64| Value::Int(i64::try_from(v).unwrap_or(i64::MAX));
+                change.tx.audit(AuditRecord {
+                    time_ms: now_ms,
+                    actor: AuditActor::Operator(actor),
+                    action: "device.uninstall_statement_attach".to_owned(),
+                    target: Some(("device".to_owned(), Some(device_id.clone()))),
+                    detail: BTreeMap::from([
+                        ("expires_ms".to_owned(), num(expires_ms)),
+                        ("key_id".to_owned(), Value::Str(key_id)),
+                        ("request_id".to_owned(), Value::Str(info.id.as_str().to_owned())),
+                        ("signed_ms".to_owned(), num(signed_ms)),
+                    ]),
+                });
+            }
+            (info, true)
+        }
         RequestUninstallOutcome::DeviceRevoked => return Err(Refusal::DeviceRevoked),
         RequestUninstallOutcome::DeviceAlreadyRemoved => return Err(Refusal::DeviceAlreadyRemoved),
         RequestUninstallOutcome::NotFound => return Err(Refusal::NotFound),
@@ -412,6 +449,7 @@ async fn try_uninstall(
     let push_req_id = info.id.clone();
     let push_req_ms = info.requested_at_ms;
     let push_statement = raw_statement;
+    let info_for_hook = info.clone();
     let dispatch_outcome = Arc::new(Mutex::new((false, None, false)));
     let dispatch_outcome_hook = dispatch_outcome.clone();
 
@@ -445,6 +483,13 @@ async fn try_uninstall(
                 _ => (false, None, false),
             };
             *dispatch_outcome_hook.lock().unwrap_or_else(PoisonError::into_inner) = result;
+            on_commit(DeviceUninstallRequestResponse {
+                request: info_for_hook,
+                already_pending,
+                dispatched: result.2,
+                device_connected: result.0,
+                agent_supports_uninstall: result.1,
+            });
         })
         .await?;
 
@@ -453,16 +498,13 @@ async fn try_uninstall(
 
     // `channel.rs` is the sole writer of `dispatched_at` once `agent.uninstall` is actually written onto the
     // wire (`MT-140.2`, `MT-141.1`, `PR-183`).
-    Ok(respond::body(
-        StatusCode::OK,
-        &DeviceUninstallRequestResponse {
-            request: info,
-            already_pending,
-            dispatched,
-            device_connected,
-            agent_supports_uninstall,
-        },
-    ))
+    Ok(DeviceUninstallRequestResponse {
+        request: info,
+        already_pending,
+        dispatched,
+        device_connected,
+        agent_supports_uninstall,
+    })
 }
 
 /// Strict query parser for `GET /api/v1/tenants/{tenant_id}/uninstall-history` (`MT-141.2`).

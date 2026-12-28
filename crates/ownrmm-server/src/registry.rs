@@ -961,6 +961,22 @@ impl ChannelRegistry {
         }
     }
 
+    /// Wakes every connected post-`hello` device of `tenant` to re-evaluate policy delivery (`MT-287` item 2).
+    pub fn wake_policy_of_tenant(&self, tenant: &Id) {
+        let wakes: Vec<_> = {
+            let inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            let devices = inner.by_tenant.get(tenant).into_iter().flatten();
+            devices
+                .filter_map(|device| inner.active.get(device))
+                .filter(|entry| entry.hello_received)
+                .map(|entry| entry.policy_wake.clone())
+                .collect()
+        };
+        for wake in wakes {
+            wake.notify_one();
+        }
+    }
+
     /// Wakes the connections of `tenant`'s PCs that speak the feature, to be sent its new key list (`MT-165`, item 5).
     /// One that has not sent `hello` yet reads the list right after it.
     pub fn wake_trust_of_tenant(&self, tenant: &Id) {

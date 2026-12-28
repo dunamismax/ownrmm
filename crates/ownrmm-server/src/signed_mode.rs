@@ -47,6 +47,24 @@ impl Beside {
         let held = anchor.list_serial.filter(|_| own)?;
         self.serial.map(|newest| held >= newest)
     }
+
+    /// Whether a PC reports enforcing the protection floor under this tenant's current root key (`PF-22`, `MT-286`).
+    fn enforces_protection(&self, stored: Option<&StoredTrustReport>, now_ms: u64) -> bool {
+        self.state(stored, now_ms) == Containment::Contained
+            && stored
+                .and_then(|stored| stored.report.anchor.as_ref())
+                .is_some_and(|anchor| anchor.enforces.iter().any(|name| name == "protection"))
+    }
+}
+
+/// Whether a PC's latest trust report satisfies `PF-22` (`Containment::Contained` and enforcing `"protection"`).
+pub(crate) fn enforces_protection(
+    tenant: &Id,
+    signing: Option<&TenantSigning>,
+    stored: Option<&StoredTrustReport>,
+    now_ms: u64,
+) -> bool {
+    Beside::new(tenant.clone(), signing).enforces_protection(stored, now_ms)
 }
 
 /// Whether a PC may be sent the tenant's list (`PR-201`): unless its last report shows that it has it, that it is not in
@@ -108,6 +126,9 @@ async fn try_tenant(state: &Shared, granted: Granted, query: Option<&str>) -> Re
         if beside.newest(stored.as_ref()) == Some(false) {
             info.older_list = info.older_list.saturating_add(1);
         }
+        if beside.enforces_protection(stored.as_ref(), now_ms) {
+            info.protection_enforced = info.protection_enforced.saturating_add(1);
+        }
     }
     Ok(respond::body(StatusCode::OK, &info))
 }
@@ -154,6 +175,7 @@ async fn try_device(
         StatusCode::OK,
         &DeviceSignedModeInfo {
             state: beside.state(stored, now_ms),
+            enforces_protection: beside.enforces_protection(stored, now_ms),
             reported_ms: stored.map(|stored| stored.reported_at_ms),
             list_serial: anchor.and_then(|anchor| anchor.list_serial),
             list_expires_ms: anchor.and_then(|anchor| anchor.list_expires_ms),

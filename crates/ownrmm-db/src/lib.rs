@@ -133,9 +133,9 @@ pub use patch::{
 pub use platform::PlatformTx;
 pub use policy::{
     CommitPolicyReportInput, CommitPolicyReportOutcome, CompiledPolicyRow, DevicePolicyDeliveryState,
-    PolicyCompileLimitDetail, PolicyTarget, RecompileDeviceCheck, RecordHelloPolicyOutcome, RecordPolicyAckOutcome,
-    SaveCompiledPolicyInput, SaveCompiledPolicyOutcome, StorePolicyStatementOutcome, StoredComplianceSetting,
-    StoredPolicyReport, ring_str as ring_name,
+    DeviceProtectionMeta, PolicyCompileLimitDetail, PolicyTarget, ProtectionDeviceState, RecompileDeviceCheck,
+    RecordHelloPolicyOutcome, RecordPolicyAckOutcome, SaveCompiledPolicyInput, SaveCompiledPolicyOutcome,
+    StorePolicyStatementOutcome, StoredComplianceSetting, StoredPolicyReport, ring_str as ring_name,
 };
 pub use policy_authoring::{
     ActiveDevicePolicyInput, CreatedPolicy, CreatedTag, DeletedTag, DevicePlacementRow, GlobalPolicyRow,

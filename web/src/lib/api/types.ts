@@ -2679,6 +2679,10 @@ no_key_list: number,
  */
 contained: number, 
 /**
+ * Subset of `contained` that also report enforcing `protection` (`PF-22`, `MT-286` item 3).
+ */
+protection_enforced: number, 
+/**
  * Those of them, in whatever state, that hold an older key list than the tenant's newest.
  */
 older_list: number, };
@@ -2688,6 +2692,10 @@ export type DeviceSignedModeInfo = {
  * The state it counts as now.
  */
 state: Containment, 
+/**
+ * Whether this PC is `Contained` and also reports enforcing `protection` (`PF-22`, `MT-286` item 3).
+ */
+enforces_protection: boolean, 
 /**
  * When the server heard it last, or `null` when it never did.
  */
@@ -4407,7 +4415,11 @@ changed_device_count: number,
 /**
  * Devices that would keep the policy they have for now (`MT-186`, item 8).
  */
-kept_device_count: number, };
+kept_device_count: number, 
+/**
+ * Protection-floor analysis for holding or declining updates in signed-script mode (`MT-287` item 1).
+ */
+protection: PolicyProtectionPreview, };
 
 export type GlobalUpdateDecisionPreviewResponse = { 
 /**
@@ -5383,7 +5395,11 @@ target_previews: Array<TargetPolicyPreview>,
 /**
  * `true` when more target baselines existed than `policy_preview_targets_max`.
  */
-target_previews_truncated: boolean, };
+target_previews_truncated: boolean, 
+/**
+ * Protection-floor weakening analysis and required signed exceptions (`MT-287` item 1).
+ */
+protection: PolicyProtectionPreview, };
 
 export type GlobalPolicyInfo = { 
 /**
@@ -6795,6 +6811,305 @@ expires_ms: number,
  * Number of exceptions in the statement.
  */
 exception_count: number, };
+
+export type Exception = { 
+/**
+ * The policy family.
+ */
+family: string, 
+/**
+ * A name of `protection-floor.md`, section 3.
+ */
+setting: string, 
+/**
+ * What it may be lowered to: a string, an integer, or an object for the update plan. For a list, one member.
+ */
+value: unknown, 
+/**
+ * When it ends by itself, if it does (`PF-16`).
+ */
+until_ms?: number | null, };
+
+export type TenantExceptionItemStatus = { 
+/**
+ * The exception item (family, setting, value, optional `until_ms`).
+ */
+item: Exception, 
+/**
+ * `true` iff at least one active device, refusing device, or assigned target baseline currently needs this item.
+ */
+needed: boolean, 
+/**
+ * `true` iff `item.until_ms` is present and `<= now_ms`.
+ */
+expired: boolean, };
+
+export type TenantExceptionsStatus = { 
+/**
+ * Signer timestamp from the stored exceptions list (ms).
+ */
+signed_ms: number, 
+/**
+ * Expiration timestamp from the stored exceptions list (ms).
+ */
+expires_ms: number, 
+/**
+ * Short 16-hex identifier of the signing operator key.
+ */
+key_id: string, 
+/**
+ * Display name of the signing key from the current stored key list, or `null` if removed.
+ */
+signer: string | null, 
+/**
+ * `true` iff `key_id` is currently active on the tenant's non-expired `signing_key_list` and verifies the list
+ * (`PF-13` item 3).
+ */
+signer_key_active: boolean, 
+/**
+ * `true` iff `expires_ms <= now_ms` (`PF-13` item 4).
+ */
+expired: boolean, 
+/**
+ * `true` iff `!expired` and `expires_ms - now_ms <= 30 days` (`PF-13` item 4, `Q-155`).
+ */
+expiring_soon: boolean, 
+/**
+ * Every item on the stored list in canonical order, annotated with `needed` and `expired` (`PF-17`).
+ */
+items: Array<TenantExceptionItemStatus>, 
+/**
+ * Count of items on the stored list with `needed == false` (`PF-17`).
+ */
+unneeded_count: number, 
+/**
+ * Raw canonical envelope JSON text as stored on the server (`SI-118`).
+ */
+envelope: string, };
+
+export type ProtectionRefusingDevice = { 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Last reported hostname (`null` before first `hello`).
+ */
+hostname: string | null, 
+/**
+ * Lowercase hex SHA-256 of the device's current compiled policy, if any (for per-PC `PF-14` statements).
+ */
+policy_sha256: string | null, 
+/**
+ * Lowercase hex SHA-256 of the policy hash the device actually refused, if any.
+ */
+refused_policy_sha256: string | null, 
+/**
+ * Whether this device currently reports `protection` enforced (`PF-22`).
+ */
+enforces_protection: boolean, 
+/**
+ * Weakened setting names reported by the device (at most 32 names, zero values; `PF-3`).
+ */
+refused_settings: Array<string>, 
+/**
+ * Total count of weakened settings reported (`0` when refused before setting diff).
+ */
+refused_count: number, 
+/**
+ * Short refusal check name if refused before setting diff (`PR-273`).
+ */
+refused_check: string | null, 
+/**
+ * Optional clock or member detail (zero values; `PR-273`).
+ */
+refused_detail: string | null, 
+/**
+ * Whether a per-PC `kind = "pc"` statement is currently attached for `policy_sha256`.
+ */
+has_matching_statement: boolean, };
+
+export type ProtectionRaisedDevice = { 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Last reported hostname (`null` before first `hello`).
+ */
+hostname: string | null, 
+/**
+ * Defender setting names currently raised to the floor (at most 32 names, zero values).
+ */
+policy_raised_settings: Array<string>, 
+/**
+ * Windows Update setting names currently raised to the floor (at most 32 names, zero values).
+ */
+patch_raised_settings: Array<string>, };
+
+export type ProtectionAwaitingDevice = { 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Last reported hostname (`null` before first `hello`).
+ */
+hostname: string | null, 
+/**
+ * Lowercase hex SHA-256 of the compiled policy awaiting a signature.
+ */
+policy_sha256: string, 
+/**
+ * Whether this device currently reports `protection` enforced (`PF-22`).
+ */
+enforces_protection: boolean, 
+/**
+ * Setting names below `Floor::start` not covered by active exceptions (at most 32 names, zero values).
+ */
+missing_settings: Array<string>, 
+/**
+ * Total count of uncovered settings below `Floor::start`.
+ */
+missing_count: number, };
+
+export type TenantProtectionStatus = { 
+/**
+ * Whether the tenant is in signed-script mode.
+ */
+signed_script_mode: boolean, 
+/**
+ * Total count of active (non-revoked, non-removed) devices in the tenant.
+ */
+active_device_count: number, 
+/**
+ * Active devices reporting `Containment::Contained` with `protection` enforced (`PF-22`).
+ */
+protection_enforced_count: number, 
+/**
+ * Stored tenant exceptions list status, or `null` if none is stored.
+ */
+exceptions_list: TenantExceptionsStatus | null, 
+/**
+ * Active devices currently refusing their policy with `below_floor`, capped at 500.
+ */
+refusing_devices: Array<ProtectionRefusingDevice>, 
+/**
+ * Total count of active devices refusing with `below_floor`.
+ */
+refusing_device_count: number, 
+/**
+ * Active devices currently enforcing raised settings, capped at 500.
+ */
+raised_devices: Array<ProtectionRaisedDevice>, 
+/**
+ * Total count of active devices enforcing raised settings.
+ */
+raised_device_count: number, 
+/**
+ * Active devices whose initial compiled policy is withheld awaiting a signature, capped at 500.
+ */
+awaiting_signature_devices: Array<ProtectionAwaitingDevice>, 
+/**
+ * Total count of active devices awaiting a signature.
+ */
+awaiting_signature_device_count: number, };
+
+export type ProtectionWeakenedDevice = { 
+/**
+ * Device identifier.
+ */
+device_id: string, 
+/**
+ * Last reported hostname (`null` before first `hello`).
+ */
+hostname: string | null, 
+/**
+ * Whether this device currently reports `protection` enforced (`PF-22`).
+ */
+enforces_protection: boolean, 
+/**
+ * Canonical `<family>.<setting>` names needing a signature (at most 32 names, zero values).
+ */
+weakened_settings: Array<string>, 
+/**
+ * Total count of uncovered weakened settings on this device.
+ */
+weakened_count: number, };
+
+export type PolicyProtectionPreview = { 
+/**
+ * Whether the tenant is in signed-script mode.
+ */
+signed_script_mode: boolean, 
+/**
+ * Whether the tenant currently holds a valid, unexpired `protection_exceptions` list signed by an active key.
+ */
+exceptions_list_valid: boolean, 
+/**
+ * `true` iff `signed_script_mode` is on and at least one device or target baseline weakens relative to `before`
+ * without being covered by the active valid tenant exceptions list (always `false` on strengthening-only changes).
+ */
+needs_signature: boolean, 
+/**
+ * `true` iff `signed_script_mode` is on, at least one setting weakened relative to `before`, and every weakened
+ * setting is already covered by the active valid tenant exceptions list (`needs_signature == false`).
+ */
+covered_by_tenant_exceptions: boolean, 
+/**
+ * Active devices with at least one uncovered weakened setting needing a signature (`0` when covered).
+ */
+weakened_device_count: number, 
+/**
+ * Subset of `weakened_device_count` currently reporting `protection` enforced (`PF-22`).
+ */
+protected_weakened_device_count: number, 
+/**
+ * Bounded sample of affected devices needing a signature, ordered by `device_id ASC`.
+ */
+affected_devices: Array<ProtectionWeakenedDevice>, 
+/**
+ * `true` when more devices needed a signature than `policy_preview_sample_devices_max`.
+ */
+affected_devices_truncated: boolean, 
+/**
+ * Deduplicated minimum set of `Exception` items not yet covered by the active valid tenant exceptions list.
+ */
+required_exceptions: Array<Exception>, 
+/**
+ * `true` when more required exceptions existed than `EXCEPTION_ITEMS` (1,024).
+ */
+required_exceptions_truncated: boolean, 
+/**
+ * Setting names with unknown/unclassified candidate values (`PF-4` item 1) that no exception can cover (<= 32).
+ */
+unsignable_settings: Array<string>, };
+
+export type PrepareProtectionExceptionsRequest = { 
+/**
+ * Full desired tenant exceptions list (0..=1,024 valid items).
+ */
+exceptions: Array<Exception>, };
+
+export type PreparePolicyStatementRequest = { 
+/**
+ * Exact lowercase hex SHA-256 of the device's compiled policy.
+ */
+policy_sha256: string, 
+/**
+ * One or more exceptions (1..=1,024 valid items).
+ */
+exceptions: Array<Exception>, 
+/**
+ * Statement lifetime in days (`1..=30`, default `7`).
+ */
+expires_in_days: number | null, };
+
+export type PrepareRemoveAgentRequest = { 
+/**
+ * Statement lifetime in days (`1..=30`, default `7`).
+ */
+expires_in_days: number | null, };
 
 export type DeviceUninstallRequestResponse = { 
 /**

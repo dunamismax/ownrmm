@@ -6,13 +6,15 @@ use ownrmm_db::{
     DevicePolicyCascade, DevicePolicyDeliveryState, Error as DbError, Hold, PolicyCompileLimitDetail, PolicyTarget,
     SaveCompiledPolicyInput, SaveCompiledPolicyOutcome, TenantScope, TenantTx,
 };
+use ownrmm_policy::floor::{Floor, Values, covers_refused_settings};
 use ownrmm_policy::{CompileError, CompiledPolicy, DefenderBuiltins};
 use ownrmm_proto::channel::PolicySet;
 use ownrmm_proto::encoding::{Bytes, Id, Sha256Hex, hex_encode};
-use ownrmm_proto::intent::protection::EXCEPTIONS_BYTES;
+use ownrmm_proto::intent::Clocks;
+use ownrmm_proto::intent::protection::{EXCEPTIONS_BYTES, Exception};
 use ownrmm_proto::json::{self, Value};
 use ownrmm_proto::limits::POLICY_BYTES;
-use ownrmm_proto::policy::{DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, DefenderPolicyDocument};
+use ownrmm_proto::policy::{CompiledPolicyDocument, DEFENDER_FAMILY, DEFENDER_SCHEMA_V1_0, DefenderPolicyDocument};
 use ownrmm_proto::policy_report::{PolicyReport, PolicyReportRejectReason, is_valid_defender_v1_0_setting_key};
 use ownrmm_proto::sign::Envelope;
 
@@ -352,6 +354,19 @@ pub struct PendingPolicy {
     pub repush_statement_id: Option<String>,
 }
 
+/// Verified tenant and per-PC protection context for honest-server `policy.set` gating (`MT-287` item 2).
+#[derive(Debug)]
+pub struct ProtectionDeliveryGate<'a> {
+    /// Whether the tenant is currently in signed-script mode.
+    pub signed_script_mode: bool,
+    /// Verified, unexpired tenant `protection_exceptions` items (empty when missing, expired, or signer key removed).
+    pub tenant_exceptions: &'a [Exception],
+    /// Verified, unexpired per-PC `policy_statement` matching `compiled.sha256` and this device's target, if any.
+    pub verified_statement: Option<(Envelope, Vec<Exception>)>,
+    /// Server wall-clock timestamp in milliseconds.
+    pub now_ms: u64,
+}
+
 /// Decides whether `policy.set` should be delivered to a device given its persisted delivery state (`PR-95`,
 /// `PR-108`, `PR-149`, `PR-175` item 3). Rate limiting (`policy_set_min_interval`) is checked separately by
 /// the channel via [`crate::registry::ChannelRegistry`].
@@ -368,6 +383,17 @@ pub fn pending_policy_set_for_channel(
     protection_floor_negotiated: bool,
     accepted_exceptions_signed_ms: Option<u64>,
 ) -> Option<PendingPolicy> {
+    pending_policy_set_for_channel_with_gate(delivery, protection_floor_negotiated, accepted_exceptions_signed_ms, None)
+}
+
+/// Channel-aware policy delivery decision with `MT-287` item 2 honest-server gating and statement verification.
+#[must_use]
+pub fn pending_policy_set_for_channel_with_gate(
+    delivery: &DevicePolicyDeliveryState,
+    protection_floor_negotiated: bool,
+    accepted_exceptions_signed_ms: Option<u64>,
+    gate: Option<ProtectionDeliveryGate<'_>>,
+) -> Option<PendingPolicy> {
     if delivery.revoked {
         return None;
     }
@@ -382,10 +408,10 @@ pub fn pending_policy_set_for_channel(
     }
 
     let compiled_hex = hex_encode(&compiled.sha256);
-    let matching_statement_id = delivery
-        .policy_statement_id
-        .as_deref()
-        .filter(|_| delivery.policy_statement_sha256.as_deref() == Some(compiled_hex.as_str()));
+    let statement_matches_doc = delivery.policy_statement_sha256.as_deref() == Some(compiled_hex.as_str());
+    let statement_verified = gate.as_ref().map_or(statement_matches_doc, |g| g.verified_statement.is_some());
+    let matching_statement_id =
+        delivery.policy_statement_id.as_deref().filter(|_| statement_matches_doc && statement_verified);
 
     let refused_this_doc = delivery.policy_refused_sha256 == Some(compiled.sha256);
     let same_hello =
@@ -417,9 +443,47 @@ pub fn pending_policy_set_for_channel(
         repush_statement_id = matching_statement_id.map(str::to_owned);
     }
 
-    let statement: Option<Envelope> = if protection_floor_negotiated
-        && delivery.policy_statement_sha256.as_deref() == Some(compiled_hex.as_str())
+    // MT-287 item 2: when `protection-floor.v1` is negotiated in signed-script mode, withhold `policy.set`
+    // for new PCs (`reported_policy_sha256.is_none()`) below `Floor::start` and for uncovered `below_floor`
+    // re-pushes. Already-enrolled PCs not refusing this document are never falsely withheld.
+    if protection_floor_negotiated
+        && let Some(ref gate) = gate
+        && gate.signed_script_mode
+        && let Ok(compiled_doc) = CompiledPolicyDocument::decode_canonical_bytes(
+            &compiled.document,
+            &Sha256Hex(compiled.sha256),
+            &delivery.device_id,
+            &delivery.policy_schemas,
+        )
     {
+        let mut combined: Vec<Exception> = gate.tenant_exceptions.to_vec();
+        if let Some((_, pc_items)) = &gate.verified_statement {
+            combined.extend(pc_items.iter().cloned());
+        }
+        let clocks = Clocks { signed_floor_ms: gate.now_ms, server_ms: Some(gate.now_ms), wall_ms: gate.now_ms };
+        let values = Values::of(&compiled_doc);
+        if delivery.reported_policy_sha256.is_none() {
+            let present: Vec<&str> = compiled_doc.families.keys().map(String::as_str).collect();
+            let floor = Floor::start(&present);
+            if floor.judge(&values, &combined, &clocks).is_err() {
+                return None;
+            }
+        }
+        if refused_this_doc
+            && is_below_floor
+            && let Some(refused) = delivery.policy_refused_settings.as_deref()
+            && !refused.is_empty()
+            && !covers_refused_settings(&values, refused, &combined, &clocks)
+        {
+            return None;
+        }
+    }
+
+    let statement: Option<Envelope> = if !protection_floor_negotiated {
+        None
+    } else if let Some(gate) = gate {
+        gate.verified_statement.map(|(envelope, _)| envelope)
+    } else if statement_matches_doc {
         delivery.policy_statement.as_deref().and_then(|text| json::decode(text.as_bytes(), EXCEPTIONS_BYTES * 2).ok())
     } else {
         None

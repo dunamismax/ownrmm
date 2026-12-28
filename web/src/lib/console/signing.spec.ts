@@ -143,7 +143,8 @@ describe('what the PCs say (SI-38, MT-165)', () => {
 			not_enforcing: 0,
 			no_key_list: 0,
 			contained: 4,
-			older_list: 3
+			older_list: 3,
+			protection_enforced: 0
 		};
 		expect(containmentCounts(info)).toEqual([
 			{ state: 'needs_repair', count: 1 },

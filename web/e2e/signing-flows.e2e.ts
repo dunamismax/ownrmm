@@ -921,6 +921,7 @@ test('MT-165, SI-38: a device page says what the PC said last, and shows no key'
 	);
 	const panel = page.getByTestId('device-signed-mode');
 	const anchored = {
+		enforces_protection: false,
 		reported_ms: Date.now() - 60_000,
 		list_serial: 5,
 		list_expires_ms: Date.now() + 90 * DAY,
