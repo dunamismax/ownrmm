@@ -170,7 +170,7 @@ enum FramePhase {
     Header { buf: [u8; 2], read: usize },
     ExtLen { fin: bool, opcode: u8, buf: [u8; 8], need: usize, read: usize },
     ControlPayload { opcode: u8, payload: Vec<u8>, read: usize },
-    PendingPong { payload: Vec<u8> },
+    PendingPong { frame: Vec<u8>, written: usize },
     DataPayload { fin: bool, start: usize, need: usize, read: usize },
 }
 
@@ -377,15 +377,7 @@ impl<S: DeadlineIo> WsStream<S> {
         loop {
             match &mut self.recv_state.phase {
                 FramePhase::PendingPong { .. } => {
-                    let FramePhase::PendingPong { payload } = std::mem::take(&mut self.recv_state.phase) else {
-                        unreachable!();
-                    };
-                    if let Err(err) = self.send_pong_until(&payload, deadline, rng) {
-                        if err == WsError::Timeout {
-                            self.recv_state.phase = FramePhase::PendingPong { payload };
-                        }
-                        return Err(err);
-                    }
+                    self.flush_pending_pong_until(deadline)?;
                     continue;
                 }
                 FramePhase::Header { .. } => {
@@ -474,13 +466,11 @@ impl<S: DeadlineIo> WsStream<S> {
                     }
                     match opcode {
                         0x9 => {
-                            // PR-64: answer Ping with Pong carrying identical payload; does not reset deadline.
-                            if let Err(err) = self.send_pong_until(&payload, deadline, rng) {
-                                if err == WsError::Timeout {
-                                    self.recv_state.phase = FramePhase::PendingPong { payload };
-                                }
-                                return Err(err);
-                            }
+                            // PR-64 / F553: encode the masked Pong once so a timeout mid-write or mid-flush
+                            // resumes from the exact byte offset without re-masking or duplicating the frame.
+                            let frame = encode_masked_frame(0xA, &payload, rng)?;
+                            self.recv_state.phase = FramePhase::PendingPong { frame, written: 0 };
+                            self.flush_pending_pong_until(deadline)?;
                             continue;
                         }
                         0xA => {
@@ -640,40 +630,33 @@ impl<S: DeadlineIo> WsStream<S> {
         Ok(())
     }
 
-    fn write_frame_until(
+    fn flush_pending_pong_until(&mut self, deadline: Option<Instant>) -> Result<(), WsError> {
+        if !matches!(self.recv_state.phase, FramePhase::PendingPong { .. }) {
+            return Ok(());
+        }
+        let FramePhase::PendingPong { frame, mut written } = std::mem::take(&mut self.recv_state.phase) else {
+            unreachable!();
+        };
+        if let Err(err) = self.write_encoded_until(&frame, &mut written, deadline) {
+            if err == WsError::Timeout {
+                self.recv_state.phase = FramePhase::PendingPong { frame, written };
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn write_encoded_until(
         &mut self,
-        opcode: u8,
-        payload: &[u8],
+        frame: &[u8],
+        written: &mut usize,
         deadline: Option<Instant>,
-        rng: &dyn RandomSource,
     ) -> Result<(), WsError> {
-        let mut mask = [0u8; 4];
-        rng.fill_bytes(&mut mask)?;
-
-        let mut frame = Vec::with_capacity(14 + payload.len());
-        frame.push(0x80 | (opcode & 0x0f)); // FIN = 1, RSV = 0
-        if payload.len() <= 125 {
-            #[expect(clippy::cast_possible_truncation, reason = "payload.len() <= 125 fits in u8")]
-            frame.push(0x80 | (payload.len() as u8));
-        } else if let Ok(len16) = u16::try_from(payload.len()) {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&len16.to_be_bytes());
-        } else {
-            let len64 = u64::try_from(payload.len()).map_err(|_| WsError::MessageTooLarge)?;
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&len64.to_be_bytes());
-        }
-        frame.extend_from_slice(&mask);
-        for (idx, &byte) in payload.iter().enumerate() {
-            frame.push(byte ^ mask[idx & 3]);
-        }
-
-        let mut written = 0usize;
-        while written < frame.len() {
+        while *written < frame.len() {
             self.apply_deadline(deadline)?;
-            match self.stream.write(&frame[written..]) {
+            match self.stream.write(&frame[*written..]) {
                 Ok(0) => return Err(WsError::UnexpectedEof),
-                Ok(n) => written += n,
+                Ok(n) => *written += n,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) => return Err(map_io_error(&err)),
             }
@@ -687,6 +670,20 @@ impl<S: DeadlineIo> WsStream<S> {
             }
         }
         Ok(())
+    }
+
+    fn write_frame_until(
+        &mut self,
+        opcode: u8,
+        payload: &[u8],
+        deadline: Option<Instant>,
+        rng: &dyn RandomSource,
+    ) -> Result<(), WsError> {
+        // Finish any partially written Pong before starting a new outbound frame (`F553`).
+        self.flush_pending_pong_until(deadline)?;
+        let frame = encode_masked_frame(opcode, payload, rng)?;
+        let mut written = 0usize;
+        self.write_encoded_until(&frame, &mut written, deadline)
     }
 
     fn read_resumable(
@@ -717,6 +714,30 @@ impl<S: DeadlineIo> WsStream<S> {
         }
         Ok(())
     }
+}
+
+fn encode_masked_frame(opcode: u8, payload: &[u8], rng: &dyn RandomSource) -> Result<Vec<u8>, WsError> {
+    let mut mask = [0u8; 4];
+    rng.fill_bytes(&mut mask)?;
+
+    let mut frame = Vec::with_capacity(14 + payload.len());
+    frame.push(0x80 | (opcode & 0x0f)); // FIN = 1, RSV = 0
+    if payload.len() <= 125 {
+        #[expect(clippy::cast_possible_truncation, reason = "payload.len() <= 125 fits in u8")]
+        frame.push(0x80 | (payload.len() as u8));
+    } else if let Ok(len16) = u16::try_from(payload.len()) {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&len16.to_be_bytes());
+    } else {
+        let len64 = u64::try_from(payload.len()).map_err(|_| WsError::MessageTooLarge)?;
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&len64.to_be_bytes());
+    }
+    frame.extend_from_slice(&mask);
+    for (idx, &byte) in payload.iter().enumerate() {
+        frame.push(byte ^ mask[idx & 3]);
+    }
+    Ok(frame)
 }
 
 #[cfg(test)]

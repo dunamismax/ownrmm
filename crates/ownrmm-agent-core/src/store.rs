@@ -102,6 +102,23 @@ pub enum StoreError {
     EncodeFailed,
 }
 
+impl StoreError {
+    /// Whether this error permanently prevents reading a spooled output or parameter record (`PR-148`,
+    /// `F012`, `F606`), as opposed to a transient storage failure (such as a scanner lock or temporary I/O error).
+    #[must_use]
+    pub const fn is_permanent_output_read_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(StorageError::NotFound | StorageError::TooLarge)
+                | Self::Corrupt
+                | Self::IntegrityMismatch
+                | Self::KindMismatch
+                | Self::UnsupportedFormat
+                | Self::OutputMismatch
+        )
+    }
+}
+
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -792,32 +809,110 @@ fn coalesce_output_chunks(chunks: &[SpooledOutputChunk]) -> Vec<SpooledOutputChu
     merged
 }
 
+/// Magic prefix identifying compact binary `KIND_JOB_OUTPUT` payloads (`F607`).
+/// Legacy v1 payloads are canonical JSON objects starting with `{`, so this prefix is unambiguous.
+const JOB_OUTPUT_BIN_MAGIC: &[u8; 6] = b"ORJO2\0";
+
 fn encode_job_output_spool(
     job_id: &Id,
     chunks: &[SpooledOutputChunk],
     total_output_bytes: Option<u64>,
 ) -> Result<Vec<u8>, StoreError> {
     let coalesced = coalesce_output_chunks(chunks);
-    let mut arr = Vec::with_capacity(coalesced.len());
-    for chunk in &coalesced {
-        let mut c = BTreeMap::new();
-        let stream_name = match chunk.stream {
-            Stream::Stdout => "stdout",
-            Stream::Stderr => "stderr",
-        };
-        c.insert("data".to_owned(), Value::Str(b64_encode(&chunk.data)));
-        c.insert("stream".to_owned(), Value::Str(stream_name.to_owned()));
-        arr.push(Value::Object(c));
-    }
-    let mut obj = BTreeMap::new();
-    obj.insert("chunks".to_owned(), Value::Array(arr));
-    obj.insert("job_id".to_owned(), Value::Str(job_id.to_string()));
+    let non_empty: Vec<&SpooledOutputChunk> = coalesced.iter().filter(|c| !c.data.is_empty()).collect();
+    let count = u32::try_from(non_empty.len()).map_err(|_| StoreError::EncodeFailed)?;
+    let data_bytes: usize = non_empty.iter().fold(0usize, |acc, c| acc.saturating_add(c.data.len()));
+    let mut inner =
+        Vec::with_capacity(35usize.saturating_add(non_empty.len().saturating_mul(5)).saturating_add(data_bytes));
+    inner.extend_from_slice(JOB_OUTPUT_BIN_MAGIC);
+    inner.extend_from_slice(&job_id.to_bytes());
     if let Some(total) = total_output_bytes {
-        let total_i64 = i64::try_from(total).map_err(|_| StoreError::EncodeFailed)?;
-        obj.insert("total_bytes".to_owned(), Value::Int(total_i64));
+        inner.push(1);
+        inner.extend_from_slice(&total.to_be_bytes());
+    } else {
+        inner.push(0);
     }
-    let inner = json::to_canonical(&Value::Object(obj));
+    inner.extend_from_slice(&count.to_be_bytes());
+    for chunk in non_empty {
+        let stream_bit: u8 = match chunk.stream {
+            Stream::Stdout => 0x00,
+            Stream::Stderr => 0x80,
+        };
+        if chunk.data.len() <= 127 {
+            #[expect(clippy::cast_possible_truncation, reason = "chunk.data.len() <= 127 fits in 7 bits")]
+            let tag = stream_bit | (chunk.data.len() as u8);
+            inner.push(tag);
+        } else {
+            let len32 = u32::try_from(chunk.data.len()).map_err(|_| StoreError::EncodeFailed)?;
+            inner.push(stream_bit);
+            inner.extend_from_slice(&len32.to_be_bytes());
+        }
+        inner.extend_from_slice(&chunk.data);
+    }
     seal_record(KIND_JOB_OUTPUT, &inner, MAX_JOB_OUTPUT_RECORD_BYTES)
+}
+
+fn decode_job_output_binary(expected_job_id: &Id, inner: &[u8]) -> Result<(Vec<SpooledOutputChunk>, u64), StoreError> {
+    let cap = usize::try_from(OUTPUT_CAP_BYTES).unwrap_or(262_144);
+    let mut pos = JOB_OUTPUT_BIN_MAGIC.len();
+    let id_slice = inner.get(pos..pos + 16).ok_or(StoreError::Corrupt)?;
+    pos += 16;
+    if id_slice != expected_job_id.to_bytes() {
+        return Err(StoreError::Corrupt);
+    }
+    let flags = *inner.get(pos).ok_or(StoreError::Corrupt)?;
+    pos += 1;
+    let stored_total = match flags {
+        0 => None,
+        1 => {
+            let bytes: [u8; 8] =
+                inner.get(pos..pos + 8).ok_or(StoreError::Corrupt)?.try_into().map_err(|_| StoreError::Corrupt)?;
+            pos += 8;
+            Some(u64::from_be_bytes(bytes))
+        }
+        _ => return Err(StoreError::Corrupt),
+    };
+    let count_bytes: [u8; 4] =
+        inner.get(pos..pos + 4).ok_or(StoreError::Corrupt)?.try_into().map_err(|_| StoreError::Corrupt)?;
+    pos += 4;
+    let count = usize::try_from(u32::from_be_bytes(count_bytes)).map_err(|_| StoreError::Corrupt)?;
+    if count > cap {
+        return Err(StoreError::Corrupt);
+    }
+    let mut chunks = Vec::with_capacity(count.min(4_096));
+    let mut total = 0usize;
+    for _ in 0..count {
+        let tag = *inner.get(pos).ok_or(StoreError::Corrupt)?;
+        pos += 1;
+        let stream = if (tag & 0x80) == 0 { Stream::Stdout } else { Stream::Stderr };
+        let len7 = usize::from(tag & 0x7f);
+        let chunk_len = if len7 != 0 {
+            len7
+        } else {
+            let len_bytes: [u8; 4] =
+                inner.get(pos..pos + 4).ok_or(StoreError::Corrupt)?.try_into().map_err(|_| StoreError::Corrupt)?;
+            pos += 4;
+            let len = usize::try_from(u32::from_be_bytes(len_bytes)).map_err(|_| StoreError::Corrupt)?;
+            if len == 0 {
+                return Err(StoreError::Corrupt);
+            }
+            len
+        };
+        total = total.checked_add(chunk_len).ok_or(StoreError::Corrupt)?;
+        if total > cap {
+            return Err(StoreError::Corrupt);
+        }
+        let end = pos.checked_add(chunk_len).ok_or(StoreError::Corrupt)?;
+        let data = inner.get(pos..end).ok_or(StoreError::Corrupt)?.to_vec();
+        pos = end;
+        chunks.push(SpooledOutputChunk { stream, data });
+    }
+    if pos != inner.len() {
+        return Err(StoreError::Corrupt);
+    }
+    let kept_u64 = total as u64;
+    let total_bytes = stored_total.map_or(kept_u64, |v| v.max(kept_u64));
+    Ok((chunks, total_bytes))
 }
 
 fn decode_job_output_spool_with_total(
@@ -825,6 +920,9 @@ fn decode_job_output_spool_with_total(
     raw: &[u8],
 ) -> Result<(Vec<SpooledOutputChunk>, u64), StoreError> {
     let inner = open_record(KIND_JOB_OUTPUT, raw, MAX_JOB_OUTPUT_RECORD_BYTES, MAX_JOB_OUTPUT_RECORD_BYTES)?;
+    if inner.starts_with(JOB_OUTPUT_BIN_MAGIC) {
+        return decode_job_output_binary(expected_job_id, &inner);
+    }
     let Value::Object(members) = json::parse(&inner, MAX_JOB_OUTPUT_RECORD_BYTES).map_err(|_| StoreError::Corrupt)?
     else {
         return Err(StoreError::Corrupt);
@@ -1438,14 +1536,10 @@ impl AgentStore {
             .insert(result.job_id.clone(), SpooledResult { result, recorded_seq, accounted_bytes, has_output_file });
 
         let encoded_index = encode_results_spool(next_seq, &next_entries)?;
-        if let Err((stage, err)) = write_atomic_staged(storage, RESULTS_SPOOL_PATH, &encoded_index, rng) {
-            // Only remove the newly written output file if results.spool was NOT yet replaced; if replace
-            // already succeeded and only sync_dir failed, leaving output.spool avoids orphaning a committed entry.
-            if has_output_file && stage == AtomicWriteStage::PreReplace {
-                let _ = storage.remove_file(&output_path);
-            }
-            return Err(err);
-        }
+        // F605: do NOT delete `jobs/<id>/output.spool` if replacing `results.spool` fails at PreReplace:
+        // `journal.mark_final` may already have committed this job's final state, and `output.spool` is
+        // the only durable copy of its output (cleaned up by `sweep_orphan_job_files` once acked/expired).
+        write_atomic(storage, RESULTS_SPOOL_PATH, &encoded_index, rng)?;
 
         self.spool_next_seq = next_seq;
         self.spool_entries = next_entries;

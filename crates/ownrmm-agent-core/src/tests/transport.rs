@@ -2058,3 +2058,150 @@ fn pr_4_extract_spki_handles_v1_and_large_spki_and_rejects_truncated_wrapper() {
     let truncated_cert = seq(&[&tbs]);
     assert!(crate::tls::extract_spki_der(&truncated_cert).is_err());
 }
+
+/// F553 (`PR-64`): `WsStream::recv_until` must preserve the encoded masked Pong frame and byte offset across
+/// `WsError::Timeout` during both partial `write()` and `flush()`, and must flush a pending Pong before any
+/// subsequent `send_text` frame.
+#[test]
+fn f553_pr_64_ws_resumes_partial_pong_write_and_flush_without_corruption() {
+    use crate::ws::DeadlineIo;
+
+    struct ControlledWsIo {
+        incoming: Vec<u8>,
+        read_pos: usize,
+        written: Arc<Mutex<Vec<u8>>>,
+        write_limit_once: Option<usize>,
+        fail_next_write: bool,
+        fail_flush_once: bool,
+    }
+
+    impl Read for ControlledWsIo {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.read_pos >= self.incoming.len() {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "no more incoming bytes"));
+            }
+            let take = buf.len().min(self.incoming.len() - self.read_pos);
+            buf[..take].copy_from_slice(&self.incoming[self.read_pos..self.read_pos + take]);
+            self.read_pos += take;
+            Ok(take)
+        }
+    }
+
+    impl Write for ControlledWsIo {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_next_write {
+                self.fail_next_write = false;
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "write timeout"));
+            }
+            if let Some(limit) = self.write_limit_once.take() {
+                let take = limit.min(buf.len());
+                self.written.lock().expect("lock").extend_from_slice(&buf[..take]);
+                self.fail_next_write = true;
+                return Ok(take);
+            }
+            self.written.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush_once {
+                self.fail_flush_once = false;
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "flush timeout"));
+            }
+            Ok(())
+        }
+    }
+
+    impl DeadlineIo for ControlledWsIo {
+        fn set_io_timeout(&self, _timeout: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Build incoming stream: server Ping("ping-resume-123") followed by server Text("after-pong").
+    let mut wire_in = Vec::new();
+    write_server_ws_frame(&mut wire_in, true, 0x9, false, 0, b"ping-resume-123");
+    write_server_ws_frame(&mut wire_in, true, 0x1, false, 0, b"after-pong");
+
+    // Case 1: partial Pong write (3 bytes accepted, then WouldBlock) -> resumed on next recv_until.
+    {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let io = ControlledWsIo {
+            incoming: wire_in.clone(),
+            read_pos: 0,
+            written: Arc::clone(&written),
+            write_limit_once: Some(3),
+            fail_next_write: false,
+            fail_flush_once: false,
+        };
+        let mut ws = WsStream::new(io, Vec::new(), 65_536, 65_536);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(ws.recv_until(Some(deadline), &OsRandom), Err(WsError::Timeout));
+        assert_eq!(
+            ws.recv_until(Some(deadline), &OsRandom),
+            Ok(WsMessage::Text(b"after-pong".to_vec())),
+            "second recv_until must finish Pong and deliver Text"
+        );
+        let buf = written.lock().expect("lock").clone();
+        let mut cursor = io::Cursor::new(buf);
+        let (op, payload) = read_client_ws_frame(&mut cursor).expect("single valid masked Pong");
+        assert_eq!((op, payload.as_slice()), (0xA, b"ping-resume-123".as_slice()));
+        assert_eq!(
+            cursor.position() as usize,
+            cursor.get_ref().len(),
+            "F553: zero extra or corrupted framing bytes after resumed Pong"
+        );
+    }
+
+    // Case 2: Pong write completes, then flush() returns WouldBlock once -> must NOT emit duplicate Pong!
+    {
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let io = ControlledWsIo {
+            incoming: wire_in,
+            read_pos: 0,
+            written: Arc::clone(&written),
+            write_limit_once: None,
+            fail_next_write: false,
+            fail_flush_once: true,
+        };
+        let mut ws = WsStream::new(io, Vec::new(), 65_536, 65_536);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(ws.recv_until(Some(deadline), &OsRandom), Err(WsError::Timeout));
+        assert_eq!(ws.recv_until(Some(deadline), &OsRandom), Ok(WsMessage::Text(b"after-pong".to_vec())));
+        let buf = written.lock().expect("lock").clone();
+        let mut cursor = io::Cursor::new(buf);
+        let (op, payload) = read_client_ws_frame(&mut cursor).expect("single valid masked Pong");
+        assert_eq!((op, payload.as_slice()), (0xA, b"ping-resume-123".as_slice()));
+        assert_eq!(
+            cursor.position() as usize,
+            cursor.get_ref().len(),
+            "F553: flush timeout must NOT send a duplicate Pong frame"
+        );
+    }
+
+    // Case 3: partial Pong write followed by send_text must finish Pong before writing Text.
+    {
+        let mut ping_only = Vec::new();
+        write_server_ws_frame(&mut ping_only, true, 0x9, false, 0, b"pong-first");
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let io = ControlledWsIo {
+            incoming: ping_only,
+            read_pos: 0,
+            written: Arc::clone(&written),
+            write_limit_once: Some(3),
+            fail_next_write: false,
+            fail_flush_once: false,
+        };
+        let mut ws = WsStream::new(io, Vec::new(), 65_536, 65_536);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        assert_eq!(ws.recv_until(Some(deadline), &OsRandom), Err(WsError::Timeout));
+        ws.send_text(b"hello-after-pong", &OsRandom).expect("send_text flushes pending Pong first");
+        let buf = written.lock().expect("lock").clone();
+        let mut cursor = io::Cursor::new(buf);
+        let (op1, p1) = read_client_ws_frame(&mut cursor).expect("first frame is Pong");
+        assert_eq!((op1, p1.as_slice()), (0xA, b"pong-first".as_slice()));
+        let (op2, p2) = read_client_ws_frame(&mut cursor).expect("second frame is Text");
+        assert_eq!((op2, p2.as_slice()), (0x1, b"hello-after-pong".as_slice()));
+        assert_eq!(cursor.position() as usize, cursor.get_ref().len());
+    }
+}

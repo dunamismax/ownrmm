@@ -1565,7 +1565,12 @@ impl InventoryDeliveryEngine {
                 }
             };
 
-            let chunks: Vec<Vec<u8>> = canonical_bytes.chunks(INVENTORY_CHUNK_BYTES).map(<[u8]>::to_vec).collect();
+            let max_raw_chunk = max_raw_chunk_bytes(ctx.limits);
+            if max_raw_chunk == 0 {
+                self.retry_after_mono_ms.insert(sec, mono_now_ms.saturating_add(PAYLOAD_REJECTED_BACKOFF_MS));
+                continue;
+            }
+            let chunks: Vec<Vec<u8>> = canonical_bytes.chunks(max_raw_chunk).map(<[u8]>::to_vec).collect();
             let Ok(chunk_count) = u16::try_from(chunks.len()) else {
                 self.retry_after_mono_ms.insert(sec, mono_now_ms.saturating_add(PAYLOAD_REJECTED_BACKOFF_MS));
                 continue;
@@ -1575,6 +1580,17 @@ impl InventoryDeliveryEngine {
                 continue;
             }
 
+            // `InventoryDailyServices::validate` requires standard `INVENTORY_CHUNK_BYTES` slicing when
+            // multi-chunk; keep the daily marker whenever chunk 0 satisfies it, otherwise fall back to
+            // ordinary `inventory.chunk` frames so reduced `frame_bytes_to_server` never kills the session.
+            let daily_cycle = if sec == InventorySection::Services
+                && (max_raw_chunk == INVENTORY_CHUNK_BYTES || canonical_bytes.len() <= max_raw_chunk)
+            {
+                self.daily_cycle
+            } else {
+                None
+            };
+
             let mut active = InFlightSection {
                 section: sec,
                 generation: entry.generation,
@@ -1583,7 +1599,7 @@ impl InventoryDeliveryEngine {
                 time_source: entry.time_source,
                 total_bytes: entry.total_bytes,
                 chunk_count,
-                daily_cycle: if sec == InventorySection::Services { self.daily_cycle } else { None },
+                daily_cycle,
                 chunks,
                 started_mono_ms: mono_now_ms,
                 last_send_mono_ms: mono_now_ms,
@@ -1601,6 +1617,19 @@ impl InventoryDeliveryEngine {
 
         Ok(())
     }
+}
+
+/// Conservative upper bound on JSON envelope bytes surrounding `data` in `InventoryChunk` and
+/// `InventoryDailyServices` frames (worst-case serialized envelope is ~356 bytes).
+const INVENTORY_CHUNK_ENVELOPE_OVERHEAD_BYTES: usize = 512;
+
+/// Computes the maximum raw chunk size whose base64url-encoded `InventoryChunk` / `InventoryDailyServices`
+/// frame fits inside `limits.frame_bytes_to_server`, capped at [`INVENTORY_CHUNK_BYTES`] (`PR-140`, `IN-9`, `F097`).
+fn max_raw_chunk_bytes(limits: &EffectiveLimits) -> usize {
+    let budget = usize::try_from(limits.frame_bytes_to_server)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(INVENTORY_CHUNK_ENVELOPE_OVERHEAD_BYTES);
+    (budget / 4).saturating_mul(3).min(INVENTORY_CHUNK_BYTES)
 }
 
 fn send_inventory_chunk(

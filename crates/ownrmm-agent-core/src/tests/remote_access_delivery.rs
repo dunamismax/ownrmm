@@ -545,3 +545,143 @@ fn al_46_what_is_seen_of_rustdesk_goes_out_before_the_inventory() {
         |start: &str| names.iter().position(|name| name.starts_with(start)).unwrap_or_else(|| panic!("{names:?}"));
     assert!(first("remote_access.report") < first("inventory."), "{names:?}");
 }
+
+#[test]
+fn f021_al_46_1_pr_189_aged_fifo_head_dropped_beyond_poll_interval() {
+    let mut cfg = AgentLoopConfig::new("agent.example", Version::new(0, 1, 0));
+    cfg.remote_access_poll_interval_ms = 300_000;
+    cfg.remote_access_change_check_interval_ms = 60_000;
+    cfg.remote_access_ack_timeout_ms = 30_000;
+    let (mut agent, mut driver, mut transport) = enrolled_agent(21, cfg);
+
+    let decode_reports = |frames: &[Vec<u8>]| -> Vec<ownrmm_proto::remote_access::RemoteAccessReport> {
+        frames
+            .iter()
+            .filter_map(|b| decode_agent_frame(b, &EffectiveLimits::BUILT_IN).ok())
+            .filter_map(|f| match f.frame {
+                AgentFrame::RemoteAccessReport(r) => Some(*r),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // Session 1 (t = 0 s): queue report #1 (alpha.exe), disconnect before ack.
+    let t1_start = driver.clock.now_ms();
+    driver.set_running_processes(ObservedProcesses {
+        status: ObservationStatus::Ok,
+        executables: vec!["alpha.exe".to_owned()],
+    });
+    let t1 = transport.push_session(
+        make_welcome(NOW_MS, vec![REMOTE_ACCESS_FEATURE.to_owned()]),
+        vec![ScriptedRecv::Closed { code: Some(1006), reason: "drop".to_owned() }],
+    );
+    let _ = agent.step(&mut driver, &mut transport);
+    let r1 = decode_reports(&t1.sent_frames());
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1[0].processes.executables, vec!["alpha.exe"]);
+
+    // Session 2 (t = t1 + 100 s, gap < 300 s): change to beta.exe, disconnect before ack -> queues report #2.
+    let advance_to = |clock: &SimulatedClock, target: u64| {
+        let now = clock.now_ms();
+        if target > now {
+            clock.advance_both_ms(target - now);
+        }
+    };
+    advance_to(&driver.clock, t1_start + 100_000);
+    let t2_start = driver.clock.now_ms();
+    driver.set_running_processes(ObservedProcesses {
+        status: ObservationStatus::Ok,
+        executables: vec!["beta.exe".to_owned()],
+    });
+    let _t2 = transport.push_session(
+        make_welcome(NOW_MS + 100_000, vec![REMOTE_ACCESS_FEATURE.to_owned()]),
+        vec![ScriptedRecv::Closed { code: Some(1006), reason: "drop".to_owned() }],
+    );
+    let _ = agent.step(&mut driver, &mut transport);
+
+    // Session 3 (t = t1 + 200 s, gap < 300 s): change to gamma.exe, disconnect before ack -> queues report #3.
+    advance_to(&driver.clock, t1_start + 200_000);
+    let t3_start = driver.clock.now_ms();
+    driver.set_running_processes(ObservedProcesses {
+        status: ObservationStatus::Ok,
+        executables: vec!["gamma.exe".to_owned()],
+    });
+    let _t3 = transport.push_session(
+        make_welcome(NOW_MS + 200_000, vec![REMOTE_ACCESS_FEATURE.to_owned()]),
+        vec![ScriptedRecv::Closed { code: Some(1006), reason: "drop".to_owned() }],
+    );
+    let _ = agent.step(&mut driver, &mut transport);
+    assert_eq!(agent.remote_access_engine().pending_len(), 3, "all three reports (< 300 s) queued before Session 4");
+
+    // Session 4 (t = t1 + 310 s): report #1 age = 310 s (>= 300 s -> DROPPED),
+    // report #2 age = 210 s (< 300 s -> KEPT), report #3 age = 110 s (< 300 s -> KEPT).
+    advance_to(&driver.clock, t1_start + 310_000);
+    assert!(driver.clock.now_ms() - t1_start >= 300_000);
+    assert!(driver.clock.now_ms() - t2_start < 300_000);
+    assert!(driver.clock.now_ms() - t3_start < 300_000);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let clock = Arc::clone(&driver.clock);
+    let session = AutoAckRemoteAccessSession {
+        clock: Arc::clone(&clock),
+        start_mono_ms: clock.now_ms(),
+        sent: Arc::clone(&sent),
+        steps: Vec::new(),
+        step_idx: 0,
+        next_server_seq: 1,
+        pending_acks: Vec::new(),
+    };
+    transport
+        .push_custom_session(make_welcome(NOW_MS + 310_000, vec![REMOTE_ACCESS_FEATURE.to_owned()]), Box::new(session));
+    let _ = agent.step(&mut driver, &mut transport);
+
+    let delivered = decode_reports(&sent.lock().expect("sent lock"));
+    assert_eq!(delivered.len(), 2, "F021: aged report #1 (>= 300 s) must be dropped, leaving #2 and #3");
+    assert_eq!(
+        delivered[0].processes.executables,
+        vec!["beta.exe"],
+        "F021: FIFO head must not deliver aged alpha.exe beyond 5-minute break limit"
+    );
+    assert_eq!(delivered[1].processes.executables, vec!["gamma.exe"]);
+
+    // Short-retry preservation (< 300 s): on a fresh connection sequence, report_id stays identical across a < 300 s disconnect.
+    let mut cfg_short = AgentLoopConfig::new("agent.example", Version::new(0, 1, 0));
+    cfg_short.remote_access_poll_interval_ms = 300_000;
+    cfg_short.remote_access_change_check_interval_ms = 60_000;
+    let (mut agent_s, mut driver_s, mut transport_s) = enrolled_agent(22, cfg_short);
+    let ts_start = driver_s.clock.now_ms();
+    driver_s.set_running_processes(ObservedProcesses {
+        status: ObservationStatus::Ok,
+        executables: vec!["delta.exe".to_owned()],
+    });
+    let t_short1 = transport_s.push_session(
+        make_welcome(NOW_MS, vec![REMOTE_ACCESS_FEATURE.to_owned()]),
+        vec![ScriptedRecv::Closed { code: Some(1006), reason: "drop".to_owned() }],
+    );
+    let _ = agent_s.step(&mut driver_s, &mut transport_s);
+    let short1 = decode_reports(&t_short1.sent_frames());
+    assert_eq!(short1.len(), 1);
+    let expected_id = short1[0].report_id.clone();
+
+    advance_to(&driver_s.clock, ts_start + 60_000);
+    assert!(driver_s.clock.now_ms() - ts_start < 300_000);
+    let t_short2 = transport_s.push_session(
+        make_welcome(NOW_MS + 60_000, vec![REMOTE_ACCESS_FEATURE.to_owned()]),
+        vec![ScriptedRecv::Closed { code: Some(1000), reason: "done".to_owned() }],
+    );
+    let _ = agent_s.step(&mut driver_s, &mut transport_s);
+    let short2 = decode_reports(&t_short2.sent_frames());
+    assert_eq!(short2.len(), 1);
+    assert_eq!(short2[0].report_id, expected_id, "short retry (< 300 s) must preserve report_id");
+
+    // When all queued reports age past 300 s before reconnect, due_initial emits a fresh report with a new report_id.
+    advance_to(&driver_s.clock, ts_start + 305_000);
+    let t_fresh = transport_s.push_session(
+        make_welcome(NOW_MS + 305_000, vec![REMOTE_ACCESS_FEATURE.to_owned()]),
+        vec![ScriptedRecv::Closed { code: Some(1000), reason: "done".to_owned() }],
+    );
+    let _ = agent_s.step(&mut driver_s, &mut transport_s);
+    let fresh = decode_reports(&t_fresh.sent_frames());
+    assert_eq!(fresh.len(), 1);
+    assert_ne!(fresh[0].report_id, expected_id, "aged-out queue must emit a fresh report on due_initial");
+    assert_eq!(fresh[0].processes.executables, vec!["delta.exe"]);
+}

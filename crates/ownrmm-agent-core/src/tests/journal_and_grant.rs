@@ -2863,3 +2863,84 @@ fn p1_6g_pr_150_agent_refuses_proto_reserved_env_prefixes_and_sweeps_staged_wind
     }
     assert_eq!(driver.processes.spawn_count, 0);
 }
+
+#[test]
+fn f666_pr_78_pr_80_pr_231_startup_recovery_registers_failed_mark_final_in_ending() {
+    let mut driver = SimulatedDriver::new(666);
+    let dev = test_id(0x66);
+    enroll_driver(&driver, &dev, 0x66);
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+
+    let base = 1_762_000_000_000u64;
+    let job_id = test_id(0x67);
+    let offer = make_offer(job_id.clone(), base - 1_000, base + 10_000);
+    let pre_crash_output = b"output-before-crash".to_vec();
+
+    // Persist a Running job + live output.spool to simulate a crash mid-execution.
+    {
+        let mut agent0 = AgentLoop::open(cfg.clone(), &driver).expect("open0");
+        agent0
+            .store_mut()
+            .journal_mut()
+            .accept_offer(&driver.storage, &offer, None, driver.os_info.family, offer.output_cap_bytes, &*driver.rng)
+            .expect("accept");
+        agent0.store_mut().journal_mut().mark_running(&driver.storage, &job_id, &*driver.rng).expect("running");
+        crate::store::write_live_output_spool(
+            &driver.storage,
+            &job_id,
+            &[SpooledOutputChunk { stream: Stream::Stdout, data: pre_crash_output.clone() }],
+            pre_crash_output.len() as u64,
+            &*driver.rng,
+        )
+        .expect("live spool");
+    }
+
+    // Fail journal.cache writes persistently during startup recovery (and fail results.spool too to test unspooled path).
+    driver.storage.inject_fault(FaultRule::persistent(JOURNAL_PATH, WriteFault::SyncFile(StorageError::NoSpace)));
+    driver.storage.inject_fault(FaultRule::persistent(
+        crate::store::RESULTS_SPOOL_PATH,
+        WriteFault::SyncFile(StorageError::NoSpace),
+    ));
+
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open after crash");
+
+    // 1. Even though journal.cache still says Running on disk, job_handler MUST know it is Interrupted via self.ending!
+    assert_eq!(
+        agent.job_handler().lookup_known_job(agent.store(), &job_id),
+        Some(AgentJobState::Interrupted),
+        "F666: failed mark_final in recover_on_startup MUST register Interrupted in self.ending"
+    );
+
+    // 2. Advance past expires_ms and connect online while journal.cache still fails -> MUST NOT overwrite with Expired!
+    let core = MockServerCore::new();
+    core.lock().expect("lock").jobs.insert(job_id.clone(), ServerJobState::new(offer.expires_ms));
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    {
+        let mut sess = MockJobSession::new(
+            Arc::clone(&core),
+            Arc::clone(&driver.clock),
+            base + 20_000,
+            Arc::new(AtomicBool::new(true)),
+        );
+        sess.max_idle_ticks = 3;
+        transport.push_custom_session(make_welcome(base + 20_000, 60, true), Box::new(sess));
+        let _ = agent.step(&mut driver, &mut transport);
+    }
+    let server_res = core.lock().expect("lock").jobs.get(&job_id).expect("job").results.last().cloned();
+    assert_eq!(
+        server_res.as_ref().map(|r| r.state),
+        Some(AgentJobState::Interrupted),
+        "F666: expire_unstarted_jobs must NOT overwrite startup-recovered Interrupted job with Expired"
+    );
+
+    // 3. Restore storage writes and advance 30 s offline -> write_ends MUST persist Interrupted into journal.cache!
+    driver.storage.clear_faults();
+    driver.clock.advance_both_ms(30_000);
+    transport.push_channel_error(TransportError::TcpFailed(std::io::ErrorKind::ConnectionRefused));
+    let _ = agent.step(&mut driver, &mut transport);
+    assert_eq!(
+        agent.store().journal().get(&job_id).map(|e| e.state),
+        Some(AgentJobState::Interrupted),
+        "F666: offline retry after 30 s must persist Interrupted into journal.cache"
+    );
+}

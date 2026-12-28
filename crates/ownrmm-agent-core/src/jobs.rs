@@ -34,9 +34,9 @@ use crate::agent::{JobFlushState, JobOfferHandler, JobSessionCtx};
 use crate::journal::{
     JournalEntry, KeptJob, KeptSignature, MAX_RESULT_RECORD_BYTES, came_unsigned, delete_params_file,
     delete_script_file, job_script_path, read_and_verify_job_inputs, read_install_names, read_takes_back,
-    sweep_orphan_job_files,
+    sweep_orphan_job_files_preserving,
 };
-use crate::os::{AgentDriver, LogEvent, ProcessError, ProcessExit, ProcessHandle, ProcessSpec};
+use crate::os::{AgentDriver, LogEvent, ProcessError, ProcessExit, ProcessHandle, ProcessSpec, StorageError};
 use crate::patch::InstallRequest;
 use crate::restart::{RequestOutcome, RestartRequest};
 use crate::store::{
@@ -235,6 +235,13 @@ enum Ending {
     Journal { result: Box<JobResult>, output: Vec<SpooledOutputChunk>, acked: bool },
 }
 
+/// Per-job unwritten end with its own retry deadline (`H14-01`, `PR-231.7`, `SI-71.2`).
+#[derive(Debug, Clone)]
+struct PendingEnding {
+    next_try_mono_ms: u64,
+    kind: Ending,
+}
+
 /// How long an end that could not be written waits until it is tried again: into the ledger (`SI-71`, item 2), or into the
 /// journal (`PR-141`).
 const END_AGAIN_MS: u64 = 30_000;
@@ -273,11 +280,12 @@ pub struct JobEngine {
     offline_since_ms: Option<u64>,
     cut_off: bool,
     /// Jobs that are over, but for something that could not be written: the ledger, which could not be read either
-    /// (`SI-71`, item 2), or the journal. They start nothing, and their end is tried again. At most as many as the agent
+    /// (`SI-71`, item 2), or the journal. Each carries its own retry deadline (`H14-01`). At most as many as the agent
     /// holds (`PR-76`).
-    ending: BTreeMap<Id, Ending>,
-    /// When those that are `ending` are tried again.
-    end_again_mono_ms: u64,
+    ending: BTreeMap<Id, PendingEnding>,
+    /// Orphan job IDs whose `params.bin` failed transiently during journal-loss recovery and must be
+    /// preserved from startup deletion (`F012`).
+    preserve_orphan_params: BTreeSet<Id>,
     /// Until when a job that met a refusal that can pass is not judged again (`SI-68`): its files and its signature are read
     /// anew each time. A change of the PC's trust ends the wait.
     judge_again: BTreeMap<Id, u64>,
@@ -449,28 +457,12 @@ impl JobEngine {
                 restart: None,
             };
 
-            match store.journal_mut().mark_final(storage, result.clone(), rng) {
-                Ok(()) => {
-                    interrupted_jobs = interrupted_jobs.saturating_add(1);
-                }
-                Err(StoreError::Storage(se)) => {
-                    driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
-                }
-                Err(_) => {}
-            }
-
-            if let Err(err) = store.spool_result(storage, result, &chunks, rng) {
-                match err {
-                    StoreError::SpoolFull(_) => {
-                        driver
-                            .log()
-                            .record(LogEvent::SpoolFull { entries: store.spool_len(), bytes: store.spool_bytes() });
-                    }
-                    StoreError::Storage(se) => {
-                        driver.log().record(LogEvent::StoreFailure { area: "spool", error: se });
-                    }
-                    _ => {}
-                }
+            // F666: route startup recovery through `keep_end` so a failed `mark_final` registers
+            // `Ending::Journal` in `self.ending`, retries offline/online every 30 s, and cannot be
+            // overwritten by `expire_unstarted_jobs`.
+            let _ = self.keep_end(driver, store, &result, &chunks);
+            if store.journal().get(&job_id).is_some_and(|e| e.state.is_final()) {
+                interrupted_jobs = interrupted_jobs.saturating_add(1);
             }
         }
 
@@ -497,7 +489,9 @@ impl JobEngine {
 
         let spooled_ids: BTreeSet<Id> =
             store.spooled_results_fifo().into_iter().map(|e| e.result.job_id.clone()).collect();
-        let cleaned_orphans = sweep_orphan_job_files(storage, store.journal(), &spooled_ids);
+        let cleaned_orphans =
+            sweep_orphan_job_files_preserving(storage, store.journal(), &spooled_ids, &self.preserve_orphan_params);
+        self.preserve_orphan_params.clear();
 
         if interrupted_jobs > 0 || cleaned_orphans > 0 {
             driver.log().record(LogEvent::JournalRecovered { interrupted_jobs, cleaned_orphans });
@@ -525,8 +519,10 @@ impl JobEngine {
     fn prune_unspooled_sent_times(&mut self, store: &AgentStore) {
         self.unspooled_sent_at_mono_ms.retain(|job_id, _| {
             store.spooled_result(job_id).is_none()
-                && (matches!(self.ending.get(job_id), Some(Ending::Journal { acked: false, .. }))
-                    || store.journal().get(job_id).is_some_and(|e| e.state.is_final() && !e.result_acked))
+                && (matches!(
+                    self.ending.get(job_id),
+                    Some(PendingEnding { kind: Ending::Journal { acked: false, .. }, .. })
+                ) || store.journal().get(job_id).is_some_and(|e| e.state.is_final() && !e.result_acked))
         });
     }
 
@@ -585,7 +581,7 @@ impl JobEngine {
         check: Option<CheckRefusal>,
     ) -> Option<JobResult> {
         // How it ended is settled already, and only waits for the journal.
-        if matches!(self.ending.get(job_id), Some(Ending::Journal { .. })) {
+        if matches!(self.ending.get(job_id), Some(PendingEnding { kind: Ending::Journal { .. }, .. })) {
             return None;
         }
         let storage = driver.storage();
@@ -634,10 +630,10 @@ impl JobEngine {
         Some(result)
     }
 
-    /// Tries to end a job again in a while.
-    fn end_later(&mut self, driver: &dyn AgentDriver, job_id: &Id, ending: Ending) {
-        self.ending.insert(job_id.clone(), ending);
-        self.end_again_mono_ms = driver.mono_clock().now_ms().saturating_add(END_AGAIN_MS);
+    /// Tries to end a job again in a while with its own per-job deadline (`H14-01`).
+    fn end_later(&mut self, driver: &dyn AgentDriver, job_id: &Id, kind: Ending) {
+        let next_try_mono_ms = driver.mono_clock().now_ms().saturating_add(END_AGAIN_MS);
+        self.ending.insert(job_id.clone(), PendingEnding { next_try_mono_ms, kind });
     }
 
     /// Writes how a job ended into the journal and the spool, and gives whether the spool has it. **While the journal does not
@@ -678,6 +674,12 @@ impl JobEngine {
             Err(StoreError::Storage(error)) => {
                 driver.log().record(LogEvent::StoreFailure { area: "spool", error });
             }
+            Err(StoreError::EncodeFailed) => {
+                driver.log().record(LogEvent::StoreFailure {
+                    area: "spool",
+                    error: StorageError::Io(std::io::ErrorKind::InvalidData),
+                });
+            }
             Err(_) => {}
         }
         false
@@ -685,14 +687,16 @@ impl JobEngine {
 
     /// Tries again to write the ends that the journal does not have, also without a connection.
     fn write_ends(&mut self, driver: &dyn AgentDriver, store: &mut AgentStore) {
-        let now = driver.mono_clock().now_ms();
-        if self.ending.is_empty() || now < self.end_again_mono_ms {
+        if self.ending.is_empty() {
             return;
         }
+        let now = driver.mono_clock().now_ms();
         let (storage, rng) = (driver.storage(), driver.rng());
-        let mut is_left = false;
-        self.ending.retain(|job_id, ending| {
-            let Ending::Journal { result, output, acked } = ending else { return true };
+        self.ending.retain(|job_id, pending| {
+            let Ending::Journal { result, output, acked } = &mut pending.kind else { return true };
+            if now < pending.next_try_mono_ms {
+                return true;
+            }
             if !*acked && store.spooled_result(job_id).is_none() {
                 Self::spool(driver, store, result, output);
             }
@@ -702,7 +706,9 @@ impl JobEngine {
                 }
                 // One that is gone from the journal, or over there, has nothing to wait for.
                 let waits = store.journal().get(job_id).is_some_and(|entry| !entry.state.is_final());
-                is_left |= waits;
+                if waits {
+                    pending.next_try_mono_ms = now.saturating_add(END_AGAIN_MS);
+                }
                 return waits;
             }
             if *acked {
@@ -711,14 +717,11 @@ impl JobEngine {
             false
         });
         self.prune_unspooled_sent_times(store);
-        if is_left {
-            self.end_again_mono_ms = now.saturating_add(END_AGAIN_MS);
-        }
     }
 
     /// Whether the end of this job waits for the journal, and how it ended.
     fn unwritten_end(&self, job_id: &Id) -> Option<&JobResult> {
-        match self.ending.get(job_id)? {
+        match &self.ending.get(job_id)?.kind {
             Ending::Journal { result, .. } => Some(result),
             Ending::Ledger { .. } => None,
         }
@@ -752,10 +755,19 @@ impl JobEngine {
                     acked_offset: proc.acked_offset.min(result.output_kept_bytes),
                     result_sent: false,
                     in_flight_ends: proc.in_flight_ends.clone(),
+                    read_retry_after_mono_ms: None,
                 },
             );
         }
         result
+    }
+
+    fn log_live_output_spool_error(driver: &dyn AgentDriver, err: StoreError) {
+        let error = match err {
+            StoreError::Storage(se) => se,
+            _ => StorageError::Io(std::io::ErrorKind::InvalidData),
+        };
+        driver.log().record(LogEvent::StoreFailure { area: "spool", error });
     }
 
     fn drain_process_output(
@@ -779,9 +791,12 @@ impl JobEngine {
             proc.output_bytes = proc.output_bytes.saturating_add(discarded);
             dirty = true;
         }
-        if dirty && let Some(proc) = running.get(job_id) {
-            let _ =
-                write_live_output_spool(driver.storage(), job_id, &proc.kept_chunks, proc.output_bytes, driver.rng());
+        if dirty
+            && let Some(proc) = running.get(job_id)
+            && let Err(err) =
+                write_live_output_spool(driver.storage(), job_id, &proc.kept_chunks, proc.output_bytes, driver.rng())
+        {
+            Self::log_live_output_spool_error(driver, err);
         }
     }
 
@@ -920,7 +935,7 @@ impl JobEngine {
     /// connection and at most once in 30 seconds across rapid reconnects (`PR-231`, item 7).
     fn tell_unwritten_ends(&mut self, ctx: &mut JobSessionCtx<'_>) -> Result<(), TransportError> {
         let mono_now = ctx.driver.mono_clock().now_ms();
-        let untold = self.ending.iter().filter_map(|(job_id, ending)| match ending {
+        let untold = self.ending.iter().filter_map(|(job_id, pending)| match &pending.kind {
             Ending::Journal { result, acked: false, .. }
                 if ctx.store.spooled_result(job_id).is_none() && self.can_send_unspooled(job_id, mono_now) =>
             {
@@ -947,15 +962,20 @@ impl JobEngine {
             return Ok(());
         };
 
-        // 0. End what could not be ended before.
-        let is_due = mono_now >= self.end_again_mono_ms;
+        // 0. End what could not be ended before (`H14-01`: independent per-job deadlines for Journal and Ledger).
         self.write_ends(ctx.driver, ctx.store);
-        if is_due {
-            for (job_id, ending) in self.ending.clone() {
-                if let Ending::Ledger { state, check } = ending {
-                    self.finish_unstarted_online(ctx, &job_id, state, check)?;
+        let due_ledger: Vec<(Id, AgentJobState, Option<CheckRefusal>)> = self
+            .ending
+            .iter()
+            .filter_map(|(job_id, pending)| match &pending.kind {
+                Ending::Ledger { state, check } if mono_now >= pending.next_try_mono_ms => {
+                    Some((job_id.clone(), *state, check.clone()))
                 }
-            }
+                _ => None,
+            })
+            .collect();
+        for (job_id, state, check) in due_ledger {
+            self.finish_unstarted_online(ctx, &job_id, state, check)?;
         }
         self.tell_unwritten_ends(ctx)?;
 
@@ -1389,6 +1409,14 @@ impl JobEngine {
 
         for res in unacked {
             let id = res.job_id.clone();
+            // F605: if `output.spool` survived a transient `results.spool` write failure, try re-spooling
+            // it now so `flush_spooled_results` streams `JobOutput` before `JobResult` (`PR-85`, `PR-129`).
+            if res.output_kept_bytes > 0
+                && let Ok((chunks, _)) = read_raw_output_spool(ctx.driver.storage(), &id)
+                && Self::spool(ctx.driver, ctx.store, &res, &chunks)
+            {
+                continue;
+            }
             let _ = ctx.send_frame(None, AgentFrame::JobResult(res))?;
             self.record_unspooled_sent(id, mono_now);
         }
@@ -1410,6 +1438,10 @@ impl JobEngine {
 }
 
 impl JobOfferHandler for JobEngine {
+    fn preserve_orphan_params(&mut self, job_ids: &BTreeSet<Id>) {
+        self.preserve_orphan_params = job_ids.clone();
+    }
+
     fn on_startup(&mut self, driver: &dyn AgentDriver, store: &mut AgentStore) {
         self.recover_on_startup(driver, store);
     }
@@ -1562,7 +1594,7 @@ impl JobOfferHandler for JobEngine {
         ctx: &mut JobSessionCtx<'_>,
     ) -> Result<(), TransportError> {
         // The server asks for an end that the journal does not have yet (`PR-89`, `PR-136`, `PR-148`, `PR-231` item 7).
-        if let Some(Ending::Journal { result, acked, .. }) = self.ending.get_mut(job_id) {
+        if let Some(PendingEnding { kind: Ending::Journal { result, acked, .. }, .. }) = self.ending.get_mut(job_id) {
             if ctx.store.spooled_result(job_id).is_some() {
                 apply_spooled_reminder(ctx.flush_states, job_id, result.output_kept_bytes, reminder_received);
             } else {
@@ -1830,14 +1862,16 @@ impl JobOfferHandler for JobEngine {
                 proc.output_bytes = proc.output_bytes.saturating_add(discarded_after);
                 spool_dirty = true;
             }
-            if spool_dirty {
-                let _ = write_live_output_spool(
+            if spool_dirty
+                && let Err(err) = write_live_output_spool(
                     ctx.driver.storage(),
                     job_id,
                     &proc.kept_chunks,
                     proc.output_bytes,
                     ctx.driver.rng(),
-                );
+                )
+            {
+                Self::log_live_output_spool_error(ctx.driver, err);
             }
             let res = self.record_running_final(
                 ctx.driver,
@@ -1917,7 +1951,7 @@ impl JobOfferHandler for JobEngine {
     ) {
         self.unspooled_sent.remove(job_id);
         self.unspooled_sent_at_mono_ms.remove(job_id);
-        if let Some(Ending::Journal { output, acked, .. }) = self.ending.get_mut(job_id) {
+        if let Some(PendingEnding { kind: Ending::Journal { output, acked, .. }, .. }) = self.ending.get_mut(job_id) {
             *acked = true;
             output.clear();
         }
@@ -2018,6 +2052,18 @@ impl JobOfferHandler for JobEngine {
             consider(mono_now_ms.saturating_add(50));
         }
 
+        // H14-01: schedule wakeups for per-job unwritten journal/ledger retry deadlines.
+        for pending in self.ending.values() {
+            match pending.kind {
+                Ending::Journal { .. } => consider(pending.next_try_mono_ms),
+                Ending::Ledger { .. } => {
+                    if server_now_ms.is_some() {
+                        consider(pending.next_try_mono_ms);
+                    }
+                }
+            }
+        }
+
         // Only consider start-request timers and expiry deadlines when online with a valid server-time estimate
         // (`TM-41`: prevents 1 ms busy-spinning while offline or when an attempt cannot currently ask).
         if let Some(now_ms) = server_now_ms {
@@ -2086,7 +2132,11 @@ impl JobOfferHandler for JobEngine {
     }
 
     fn on_trust_changed(&mut self, driver: &dyn AgentDriver, store: &mut AgentStore, trust: &mut TrustKeeper) -> usize {
-        self.end_again_mono_ms = 0;
+        for pending in self.ending.values_mut() {
+            if matches!(pending.kind, Ending::Ledger { .. }) {
+                pending.next_try_mono_ms = 0;
+            }
+        }
         self.judge_again.clear();
         // `SI-72`: while the record cannot be read, the PC may have left the mode.
         if !matches!(trust.trust(), Trust::In(_)) {
@@ -2126,6 +2176,7 @@ fn apply_spooled_reminder(
                 acked_offset: acked,
                 result_sent: false,
                 in_flight_ends: VecDeque::new(),
+                read_retry_after_mono_ms: None,
             },
         );
     } else {

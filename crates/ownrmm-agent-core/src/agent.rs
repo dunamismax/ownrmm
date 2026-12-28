@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use ownrmm_policy::UpdateSettings;
 use ownrmm_proto::backup::{BACKUP_FEATURE, backup_negotiated};
 use ownrmm_proto::channel::{
-    AgentFrame, AgentInfo, Bye, ErrorFrame, FrameError, Framed, Heartbeat, Hello, PolicyAck, SeqCheck, ServerFrame,
-    Welcome, close, decode_server_frame,
+    AgentFrame, AgentInfo, Bye, Disk, ErrorFrame, FrameError, Framed, Heartbeat, Hello, PolicyAck, SeqCheck,
+    ServerFrame, Welcome, close, decode_server_frame,
 };
 use ownrmm_proto::encoding::{Bytes, Id, OsFamily, Version};
 use ownrmm_proto::enroll::{EnrollFacts, EnrollmentToken};
@@ -65,7 +65,7 @@ use crate::inventory::{
     DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS, InventoryDeliveryEngine, InventorySessionCtx,
 };
 use crate::jobs::JobEngine;
-use crate::journal::{KeptSignature, orphaned_statements};
+use crate::journal::{KeptSignature, delete_params_file, job_dir_path, orphaned_statements, read_takes_back_result};
 use crate::notice::NoticeEngine;
 use crate::os::{AgentDriver, KeySlot, LogEvent};
 use crate::patch::{
@@ -401,6 +401,8 @@ pub struct JobFlushState {
     pub result_sent: bool,
     /// End offsets of in-flight `job.output` pieces on this connection, for `PR-87` overlap rewind.
     pub in_flight_ends: VecDeque<u64>,
+    /// Bounded retry deadline after a transient storage read error on `output.spool` (`F606`).
+    pub read_retry_after_mono_ms: Option<u64>,
 }
 
 /// Live session context passed to [`JobOfferHandler`] hooks during an authenticated channel session.
@@ -495,6 +497,10 @@ impl JobSessionCtx<'_> {
 /// start-grant feature check, `PR-135`/`PR-150` validation, interpreter support, and spool-full backpressure)
 /// before invoking [`Self::on_offer_checked`] / [`Self::on_valid_offer`].
 pub trait JobOfferHandler: fmt::Debug {
+    /// Records orphan job IDs whose `params.bin` failed transiently during journal-loss recovery so
+    /// [`Self::on_startup`] preserves them from deletion (`F012`).
+    fn preserve_orphan_params(&mut self, _job_ids: &BTreeSet<Id>) {}
+
     /// Called once during [`AgentLoop::open`] after opening [`AgentStore`] for startup recovery (`PR-78`).
     fn on_startup(&mut self, _driver: &dyn AgentDriver, _store: &mut AgentStore) {}
 
@@ -993,6 +999,10 @@ pub struct AgentLoop<H = JobEngine> {
     trust: TrustKeeper,
     updates: UpdateEngine,
     held: HeldFrames,
+    /// Orphan job IDs whose `params.bin` was transiently unreadable after journal loss (`F012`), retried
+    /// until readable/withdrawn or permanently gone.
+    pending_orphan_withdrawals: BTreeSet<Id>,
+    next_orphan_withdrawal_mono_ms: u64,
     next_connection_id: u64,
 }
 
@@ -1092,10 +1102,16 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         job_handler.take_installs(config.features.iter().any(|feature| feature == INSTALL_FEATURE));
         let updates = UpdateEngine::open(driver);
         let mut trust = TrustKeeper::open(driver, updates.phase());
+        let mut pending_orphan_withdrawals = BTreeSet::new();
         if report.journal_id_regenerated {
             // The server hears that these are lost. What they kept is about to be deleted, so it is used now (`SI-71`).
-            for withdrawn in orphaned_statements(driver.storage(), store.journal()) {
+            let orphaned = orphaned_statements(driver.storage(), store.journal());
+            for withdrawn in orphaned.statements {
                 let _ = trust.over(&withdrawn, driver);
+            }
+            if !orphaned.unreadable_jobs.is_empty() {
+                job_handler.preserve_orphan_params(&orphaned.unreadable_jobs);
+                pending_orphan_withdrawals = orphaned.unreadable_jobs;
             }
         }
         job_handler.on_startup(driver, &mut store);
@@ -1139,6 +1155,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             trust,
             updates,
             held: HeldFrames::default(),
+            pending_orphan_withdrawals,
+            next_orphan_withdrawal_mono_ms: 0,
             next_connection_id: 1,
         })
     }
@@ -1368,8 +1386,61 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
     }
 
+    /// Retries withdrawing any orphan `params.bin` files that were transiently unreadable when the
+    /// journal was lost (`F012`, `SI-71` item 3).
+    fn retry_orphan_withdrawals(&mut self, driver: &dyn AgentDriver, mono_now: u64, force: bool) {
+        if self.pending_orphan_withdrawals.is_empty() || (!force && mono_now < self.next_orphan_withdrawal_mono_ms) {
+            return;
+        }
+        let storage = driver.storage();
+        let mut still_unreadable = BTreeSet::new();
+        let pending = std::mem::take(&mut self.pending_orphan_withdrawals);
+        for job_id in pending {
+            if self.store.journal().get(&job_id).is_some() {
+                continue;
+            }
+            match read_takes_back_result(storage, &job_id) {
+                Ok(Some(over)) => {
+                    // Per `SI-71` item 3, attempt to record the withdrawal before deleting `params.bin`;
+                    // ledger-write failure still cleans up the orphan file.
+                    let _ = self.trust.over(&over, driver);
+                    delete_params_file(storage, &job_id);
+                    if self.store.spooled_result(&job_id).is_none() {
+                        let _ = storage.remove_dir(&job_dir_path(&job_id));
+                    }
+                }
+                Ok(None) => {
+                    delete_params_file(storage, &job_id);
+                    if self.store.spooled_result(&job_id).is_none() {
+                        let _ = storage.remove_dir(&job_dir_path(&job_id));
+                    }
+                }
+                Err(err) if err.is_permanent_output_read_error() => {
+                    delete_params_file(storage, &job_id);
+                    if self.store.spooled_result(&job_id).is_none() {
+                        let _ = storage.remove_dir(&job_dir_path(&job_id));
+                    }
+                }
+                Err(StoreError::Storage(se)) => {
+                    driver.log().record(LogEvent::StoreFailure { area: "journal", error: se });
+                    still_unreadable.insert(job_id);
+                }
+                Err(_) => {
+                    still_unreadable.insert(job_id);
+                }
+            }
+        }
+        self.pending_orphan_withdrawals = still_unreadable;
+        if !self.pending_orphan_withdrawals.is_empty() {
+            self.next_orphan_withdrawal_mono_ms = mono_now.saturating_add(ORPHAN_WITHDRAWAL_RETRY_MS);
+        }
+    }
+
     /// Lets the rest of the agent go by what the PC trusts now (`SI-60`, `SI-62`).
     fn follow_trust(&mut self, driver: &dyn AgentDriver) {
+        if !self.pending_orphan_withdrawals.is_empty() {
+            self.next_orphan_withdrawal_mono_ms = 0;
+        }
         let allowed = self.trust.allows_unsigned();
         if self.job_handler.on_trust_changed(driver, &mut self.store, &mut self.trust) > 0 {
             driver.log().record(LogEvent::UnsignedRefused { what: "waiting_scripts" });
@@ -1586,6 +1657,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         self.patch_engine.reset(driver);
         self.restart.stand_down(driver, &self.patch_engine);
         self.pending_remote_uninstall = None;
+        self.pending_orphan_withdrawals.clear();
+        self.next_orphan_withdrawal_mono_ms = 0;
         self.backoff.reset();
         self.time_estimator = ServerTimeEstimator::new();
         driver.log().record(LogEvent::IdentityReset);
@@ -1749,6 +1822,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         // offline inventory changes (`IN-9`, `P1.6f`), and run local enforcement of any verified cached policy
         // before dialing (`TM-19`).
         self.job_handler.on_offline_tick(driver, &mut self.store);
+        let offline_mono = driver.mono_clock().now_ms();
+        self.retry_orphan_withdrawals(driver, offline_mono, false);
         self.tick_trust(driver);
         self.poll_inventory_offline(driver);
         self.maybe_enforce_policy(driver, false);
@@ -1995,6 +2070,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                     self.patch_engine.reset(driver);
                     self.restart.stand_down(driver, &self.patch_engine);
                     self.pending_remote_uninstall = None;
+                    self.pending_orphan_withdrawals.clear();
+                    self.next_orphan_withdrawal_mono_ms = 0;
                 }
                 driver.erase_enrollment_token();
                 self.backoff.reset();
@@ -2312,7 +2389,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         let interval_s = opened.welcome.heartbeat_interval_s;
         let silence_limit_ms = u64::from(interval_s).saturating_mul(2_000);
         let mut next_heartbeat_mono_ms = if self.updates.phase().on_probation() {
-            let hb = self.build_heartbeat(driver);
+            let hb = self.build_heartbeat(driver, &opened.effective_limits, send_seq);
             if let Err(err) = send_agent_frame(
                 opened.session.as_mut(),
                 &opened.effective_limits,
@@ -2327,6 +2404,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         } else {
             schedule_first_heartbeat(auth_mono_ms, interval_s, false, driver.rng())
         };
+
+        self.retry_orphan_withdrawals(driver, auth_mono_ms, false);
 
         if has_signed_mode {
             reported_trust = Some(self.trust.changes());
@@ -2519,6 +2598,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
 
             // What an administrator asks for here comes before the next script (`SI-57`), and the server hears of it.
+            self.retry_orphan_withdrawals(driver, mono_now, false);
             self.tick_trust(driver);
             if has_signed_mode && reported_trust != Some(self.trust.changes()) {
                 reported_trust = Some(self.trust.changes());
@@ -2753,7 +2833,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
 
             // PR-59, PR-60: send jittered heartbeat when due.
             if mono_now >= next_heartbeat_mono_ms {
-                let hb = self.build_heartbeat(driver);
+                let hb = self.build_heartbeat(driver, &opened.effective_limits, send_seq);
                 if let Err(err) = send_agent_frame(
                     opened.session.as_mut(),
                     &opened.effective_limits,
@@ -2770,6 +2850,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             // Compute next wake bound so timers, heartbeats, jobs, enforcement, and silence checks stay accurate.
             let silence_due = last_server_frame_mono_ms.saturating_add(silence_limit_ms);
             let mut next_wake = next_heartbeat_mono_ms.min(silence_due);
+            if !self.pending_orphan_withdrawals.is_empty() {
+                next_wake = next_wake.min(self.next_orphan_withdrawal_mono_ms);
+            }
+            for retry_at in flush_states.values().filter_map(|s| s.read_retry_after_mono_ms) {
+                next_wake = next_wake.min(retry_at);
+            }
             if let Some(pol_wake) = self.policy_engine.next_wake_mono_ms(
                 mono_now,
                 &self.store,
@@ -3724,6 +3810,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                             acked_offset: acked,
                             result_sent: false,
                             in_flight_ends: VecDeque::new(),
+                            read_retry_after_mono_ms: None,
                         },
                     );
                     (JobAck::Duplicate { job_id: rem.job_id, state: entry.result.state }, false)
@@ -3762,6 +3849,16 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             && let Err(reason) = full.check_times(server_now_ms)
         {
             return (JobAck::Refused { job_id: full.job_id, reason }, false);
+        }
+
+        // F012: before judging or accepting an offer, flush any pending orphan `params.bin` withdrawals;
+        // if this job ID's orphan `params.bin` is still transiently unreadable, refuse `Busy` so the new
+        // offer cannot overwrite it before its prior statement is withdrawn.
+        if !self.pending_orphan_withdrawals.is_empty() {
+            self.retry_orphan_withdrawals(driver, frame_mono_ms, true);
+            if self.pending_orphan_withdrawals.contains(&full.job_id) {
+                return (JobAck::Refused { job_id: full.job_id, reason: AckReason::Busy }, false);
+            }
         }
 
         // `SI-29`, `SI-67`: in signed-script mode an operator signed exactly this, or it goes no further.
@@ -3823,6 +3920,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
     ) -> Result<(), TransportError> {
         let piece_cap = usize::try_from(limits.output_piece_bytes).unwrap_or(16_384).max(1);
         let window_cap = limits.output_window_bytes.max(1);
+        let mono_now = driver.mono_clock().now_ms();
 
         let entries: Vec<_> = self.store.spooled_results_fifo().into_iter().cloned().collect();
         for entry in entries {
@@ -3831,8 +3929,12 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             let kept = entry.result.output_kept_bytes;
 
             if kept > 0 && state.acked_offset < kept {
+                if state.read_retry_after_mono_ms.is_some_and(|retry_at| mono_now < retry_at) {
+                    continue;
+                }
                 match self.store.read_spooled_output(driver.storage(), job_id) {
                     Ok(chunks) => {
+                        state.read_retry_after_mono_ms = None;
                         send_output_window(
                             session,
                             limits,
@@ -3845,11 +3947,23 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                             driver.rng(),
                         )?;
                     }
-                    Err(_) => {
-                        // PR-148: if spool file is missing/unreadable, waive output precondition so result
-                        // still reaches the server.
+                    Err(err) if err.is_permanent_output_read_error() => {
+                        state.read_retry_after_mono_ms = None;
+                        // PR-148: if spool file is permanently missing/corrupt/mismatched, waive output
+                        // precondition so result still reaches the server.
                         state.acked_offset = kept;
                         state.sent_offset = kept;
+                    }
+                    Err(StoreError::Storage(se)) => {
+                        // F606: transient read failure must NOT mark output delivered; log, keep state
+                        // unchanged, and retry after bounded backoff (`PR-85`, `PR-129`).
+                        driver.log().record(LogEvent::StoreFailure { area: "spool", error: se });
+                        state.read_retry_after_mono_ms = Some(mono_now.saturating_add(SPOOL_READ_RETRY_MS));
+                        continue;
+                    }
+                    Err(_) => {
+                        state.read_retry_after_mono_ms = Some(mono_now.saturating_add(SPOOL_READ_RETRY_MS));
+                        continue;
                     }
                 }
             }
@@ -3877,23 +3991,27 @@ impl<H: JobOfferHandler> AgentLoop<H> {
         }
     }
 
-    fn build_heartbeat(&self, driver: &dyn AgentDriver) -> Heartbeat {
+    fn build_heartbeat(&self, driver: &dyn AgentDriver, limits: &EffectiveLimits, seq: u64) -> Heartbeat {
         const MAX_JSON_U64: u64 = MAX_INT as u64;
         let t = driver.telemetry();
         let mem_total_kib = t.mem_total_kib.min(MAX_JSON_U64);
         let mem_used_kib = t.mem_used_kib.min(mem_total_kib);
-        let disks = t
+        let mut disks: Vec<Disk> = t
             .disks
             .into_iter()
             .filter(|d| !d.mount.is_empty() && d.mount.len() <= 128)
-            .take(16)
             .map(|mut d| {
                 d.total_kib = d.total_kib.min(MAX_JSON_U64);
                 d.free_kib = d.free_kib.min(d.total_kib);
                 d
             })
             .collect();
-        Heartbeat {
+        // H01-04: keep drive roots ahead of deep folder mounts while preserving relative order, then
+        // trim trailing disks until the encoded frame fits within `limits.heartbeat_bytes` (`PR-59`, `PR-60`).
+        disks.sort_by_key(|d| !is_drive_root_mount(&d.mount));
+        disks.truncate(16);
+
+        let mut hb = Heartbeat {
             time_ms: driver.wall_clock().unix_ms().min(MAX_JSON_U64),
             uptime_s: t.uptime_s.min(MAX_JSON_U64),
             cpu_permille: t.cpu_permille.min(1000),
@@ -3903,8 +4021,29 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             policy_sha256: self.store.policy_sha256(),
             pending_reboot: t.pending_reboot,
             jobs_running: self.job_handler.jobs_running(),
+        };
+        while !hb.disks.is_empty()
+            && (Framed { seq, re: None, frame: AgentFrame::Heartbeat(hb.clone()) }).encode(limits).is_err()
+        {
+            let _ = hb.disks.pop();
         }
+        hb
     }
+}
+
+/// Bounded retry backoff for transient `output.spool` read errors (`F606`).
+const SPOOL_READ_RETRY_MS: u64 = 5_000;
+/// Bounded retry backoff for transiently unreadable orphan `params.bin` files after journal loss (`F012`).
+const ORPHAN_WITHDRAWAL_RETRY_MS: u64 = 30_000;
+
+/// Returns `true` for an ordinary drive root (`C:\`, `D:/`, `C:`, `/`) as opposed to a deep folder mount.
+fn is_drive_root_mount(mount: &str) -> bool {
+    if mount == "/" {
+        return true;
+    }
+    let b = mount.as_bytes();
+    (b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+        || (b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))
 }
 
 fn load_or_finish_active_key(

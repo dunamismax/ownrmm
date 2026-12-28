@@ -147,6 +147,12 @@ struct ObservedSnapshot {
     rustdesk: ObservedRustDeskState,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingReport {
+    report: RemoteAccessReport,
+    enqueued_mono_ms: u64,
+}
+
 /// Bounded in-memory scheduler, change detector, and upload queue for `remote-access.v1`
 /// (`PR-187`, `PR-188`, `PR-189`).
 #[derive(Debug, Clone)]
@@ -157,7 +163,7 @@ pub struct RemoteAccessEngine {
     last_snapshot: Option<ObservedSnapshot>,
     session_initial_poll_done: bool,
     change_hint_pending: bool,
-    pending: VecDeque<RemoteAccessReport>,
+    pending: VecDeque<PendingReport>,
     in_flight: Option<InFlightRemoteAccessReport>,
     paused_for_session: bool,
     max_pending: usize,
@@ -269,6 +275,10 @@ impl RemoteAccessEngine {
             self.pending.clear();
             self.in_flight = None;
         }
+        // AL-46.1 / Q-50 / F021: drop any queued report that has aged past the 5-minute break limit,
+        // even when a newer queued report kept `last_report_mono_ms` recent.
+        self.drop_aged_pending(mono_now, poll_interval);
+
         if due_periodic || due_initial || due_change {
             self.session_initial_poll_done = true;
             self.change_hint_pending = false;
@@ -307,33 +317,50 @@ impl RemoteAccessEngine {
                     if report.validate().is_ok() {
                         self.last_report_mono_ms = Some(mono_now);
                         self.last_snapshot = Some(snapshot);
-                        self.enqueue_report(report);
+                        self.enqueue_report(report, mono_now);
                     }
                 }
             }
         }
 
-        self.flush_head(ctx, mono_now)
+        self.flush_head(ctx, mono_now, poll_interval)
     }
 
-    fn enqueue_report(&mut self, report: RemoteAccessReport) {
+    fn drop_aged_pending(&mut self, mono_now: u64, poll_interval: u64) {
+        self.pending.retain(|entry| {
+            let keep = mono_now.saturating_sub(entry.enqueued_mono_ms) < poll_interval;
+            if !keep && self.in_flight.as_ref().is_some_and(|f| f.report_id == entry.report.report_id) {
+                self.in_flight = None;
+            }
+            keep
+        });
+    }
+
+    fn enqueue_report(&mut self, report: RemoteAccessReport, enqueued_mono_ms: u64) {
         while self.pending.len() >= self.max_pending {
             if let Some(evicted) = self.pending.pop_front()
-                && self.in_flight.as_ref().is_some_and(|f| f.report_id == evicted.report_id)
+                && self.in_flight.as_ref().is_some_and(|f| f.report_id == evicted.report.report_id)
             {
                 self.in_flight = None;
             }
         }
-        self.pending.push_back(report);
+        self.pending.push_back(PendingReport { report, enqueued_mono_ms });
     }
 
-    fn flush_head(&mut self, ctx: &mut RemoteAccessSessionCtx<'_>, mono_now: u64) -> Result<(), TransportError> {
+    fn flush_head(
+        &mut self,
+        ctx: &mut RemoteAccessSessionCtx<'_>,
+        mono_now: u64,
+        poll_interval: u64,
+    ) -> Result<(), TransportError> {
         if !ctx.has_remote_access || self.paused_for_session {
             return Ok(());
         }
 
+        self.drop_aged_pending(mono_now, poll_interval);
+
         loop {
-            let Some(head) = self.pending.front().cloned() else {
+            let Some(head) = self.pending.front().map(|entry| entry.report.clone()) else {
                 self.in_flight = None;
                 return Ok(());
             };
@@ -366,7 +393,7 @@ impl RemoteAccessEngine {
     }
 
     fn remove_matching(&mut self, report_id: &Id) {
-        if let Some(pos) = self.pending.iter().position(|r| &r.report_id == report_id) {
+        if let Some(pos) = self.pending.iter().position(|r| &r.report.report_id == report_id) {
             let _ = self.pending.remove(pos);
         }
         if self.in_flight.as_ref().is_some_and(|f| &f.report_id == report_id) {
@@ -377,7 +404,7 @@ impl RemoteAccessEngine {
     /// Processes an incoming `remote_access.report_ack` frame (`PR-189`).
     pub fn on_report_ack(&mut self, ack: &RemoteAccessReportAck, _re: Option<u64>) {
         let matches_inflight = self.in_flight.as_ref().is_some_and(|f| f.report_id == ack.report_id);
-        let matches_pending = self.pending.iter().any(|r| r.report_id == ack.report_id);
+        let matches_pending = self.pending.iter().any(|r| r.report.report_id == ack.report_id);
         if !matches_inflight && !matches_pending {
             return;
         }

@@ -269,10 +269,18 @@ struct CommitHook {
     callback: Box<dyn FnOnce() + Send>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReadFaultRule {
+    path_prefix: String,
+    error: StorageError,
+    once: bool,
+}
+
 #[derive(Default)]
 struct SimFsState {
     files: BTreeMap<String, Vec<u8>>,
     faults: VecDeque<FaultRule>,
+    read_faults: VecDeque<ReadFaultRule>,
     commit_hooks: VecDeque<CommitHook>,
     quota_bytes: Option<usize>,
     /// Temporary paths whose removal is suppressed once (simulating an abrupt power cut leaving an orphan).
@@ -308,6 +316,15 @@ impl SimFsState {
         }
         Some(fault)
     }
+
+    fn take_matching_read_fault(&mut self, path: &str) -> Option<StorageError> {
+        let idx = self.read_faults.iter().position(|r| path.starts_with(&r.path_prefix))?;
+        let error = self.read_faults[idx].error;
+        if self.read_faults[idx].once {
+            let _ = self.read_faults.remove(idx);
+        }
+        Some(error)
+    }
 }
 
 /// In-memory [`Storage`] with atomic replace semantics, optional disk quota, corruption helpers, and
@@ -331,10 +348,25 @@ impl SimulatedStorage {
         }
     }
 
+    /// Arms a one-shot read fault matching logical paths starting with `path_prefix`.
+    pub fn inject_read_fault_once(&self, path_prefix: impl Into<String>, error: StorageError) {
+        if let Ok(mut st) = self.state.lock() {
+            st.read_faults.push_back(ReadFaultRule { path_prefix: path_prefix.into(), error, once: true });
+        }
+    }
+
+    /// Arms a persistent read fault matching logical paths starting with `path_prefix`.
+    pub fn inject_read_fault_persistent(&self, path_prefix: impl Into<String>, error: StorageError) {
+        if let Ok(mut st) = self.state.lock() {
+            st.read_faults.push_back(ReadFaultRule { path_prefix: path_prefix.into(), error, once: false });
+        }
+    }
+
     /// Clears all armed fault-injection rules.
     pub fn clear_faults(&self) {
         if let Ok(mut st) = self.state.lock() {
             st.faults.clear();
+            st.read_faults.clear();
         }
     }
 
@@ -485,7 +517,10 @@ impl Storage for SimulatedStorage {
 
     fn read_file(&self, path: &str, max_bytes: usize) -> Result<Vec<u8>, StorageError> {
         let _ = validate_relative_path(path)?;
-        let st = self.state.lock().map_err(|_| StorageError::Io(std::io::ErrorKind::Other))?;
+        let mut st = self.state.lock().map_err(|_| StorageError::Io(std::io::ErrorKind::Other))?;
+        if let Some(err) = st.take_matching_read_fault(path) {
+            return Err(err);
+        }
         let data = st.files.get(path).ok_or(StorageError::NotFound)?;
         if data.len() > max_bytes {
             return Err(StorageError::TooLarge);

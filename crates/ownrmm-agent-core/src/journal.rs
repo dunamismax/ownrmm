@@ -809,20 +809,57 @@ pub fn read_install_names(storage: &dyn Storage, entry: &JournalEntry) -> Result
     if are_install_names(&updates) { Ok(updates) } else { Err(StoreError::Corrupt) }
 }
 
+/// Outcome of inspecting surviving `jobs/<id>/params.bin` files after journal loss (`PR-137`, `SI-71` item 3).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OrphanedStatements {
+    /// Readable statements extracted from orphaned `params.bin` files to withdraw into the ledger.
+    pub statements: Vec<Over>,
+    /// Orphan job IDs whose `params.bin` failed to read with a transient storage error and must be
+    /// preserved from startup deletion until readable/withdrawn or permanently gone (`F012`).
+    pub unreadable_jobs: BTreeSet<Id>,
+}
+
+/// Reads what a waiting job uses up when it ends without a process (`SI-71`), distinguishing absent
+/// (`Ok(None)`) and permanent format/size errors from transient [`StorageError`]s (`F012`).
+///
+/// # Errors
+///
+/// Returns [`StoreError`] when `params.bin` cannot be read or decoded (except [`StorageError::NotFound`],
+/// which returns `Ok(None)`).
+pub fn read_takes_back_result(storage: &dyn Storage, job_id: &Id) -> Result<Option<Over>, StoreError> {
+    let raw = match storage.read_file(&job_params_path(job_id), MAX_JOB_PARAMS_RECORD_BYTES) {
+        Ok(raw) => raw,
+        Err(StorageError::NotFound) => return Ok(None),
+        Err(err) => return Err(StoreError::Storage(err)),
+    };
+    let params = decode_job_params(job_id, &raw)?;
+    Ok(params.signed.and_then(|signed| signed.takes_back))
+}
+
 /// What a waiting job uses up when it ends without a process (`SI-71`). `None` when that was not kept, or cannot be read.
 #[must_use]
 pub fn read_takes_back(storage: &dyn Storage, job_id: &Id) -> Option<Over> {
-    let raw = storage.read_file(&job_params_path(job_id), MAX_JOB_PARAMS_RECORD_BYTES).ok()?;
-    decode_job_params(job_id, &raw).ok()?.signed?.takes_back
+    read_takes_back_result(storage, job_id).ok().flatten()
 }
 
 /// What the jobs use up of which the journal knows nothing. That is every job that waited
-/// when the journal was lost (`PR-137`, `SI-71`).
+/// when the journal was lost (`PR-137`, `SI-71`). Transiently unreadable `params.bin` files are
+/// returned in [`OrphanedStatements::unreadable_jobs`] so cleanup preserves them for retry (`F012`).
 #[must_use]
-pub fn orphaned_statements(storage: &dyn Storage, journal: &JobJournal) -> Vec<Over> {
+pub fn orphaned_statements(storage: &dyn Storage, journal: &JobJournal) -> OrphanedStatements {
     let dirs = storage.list_dir("jobs").unwrap_or_default();
-    let unknown = dirs.iter().filter_map(|name| Id::parse(name).ok()).filter(|job_id| journal.get(job_id).is_none());
-    unknown.filter_map(|job_id| read_takes_back(storage, &job_id)).collect()
+    let mut out = OrphanedStatements::default();
+    for job_id in dirs.iter().filter_map(|name| Id::parse(name).ok()).filter(|job_id| journal.get(job_id).is_none()) {
+        match read_takes_back_result(storage, &job_id) {
+            Ok(Some(over)) => out.statements.push(over),
+            Ok(None) => {}
+            Err(err) if err.is_permanent_output_read_error() => {}
+            Err(_) => {
+                out.unreadable_jobs.insert(job_id);
+            }
+        }
+    }
+    out
 }
 
 /// Whether a waiting job is known to have been offered without a statement (`SI-72`). A file that cannot be read says
@@ -855,6 +892,17 @@ pub fn delete_script_file(storage: &dyn Storage, job_id: &Id) {
 /// - deletes `params.bin` and `script` for every directory whose job is NOT `Accepted` in `journal`;
 /// - removes any `jobs/<dir>` whose identifier is in neither `journal` nor `spooled_job_ids`.
 pub fn sweep_orphan_job_files(storage: &dyn Storage, journal: &JobJournal, spooled_job_ids: &BTreeSet<Id>) -> usize {
+    sweep_orphan_job_files_preserving(storage, journal, spooled_job_ids, &BTreeSet::new())
+}
+
+/// Like [`sweep_orphan_job_files`], while preserving `params.bin` (and its job directory) for every job ID
+/// in `preserve_params` whose `params.bin` was transiently unreadable during journal-loss recovery (`F012`).
+pub fn sweep_orphan_job_files_preserving(
+    storage: &dyn Storage,
+    journal: &JobJournal,
+    spooled_job_ids: &BTreeSet<Id>,
+    preserve_params: &BTreeSet<Id>,
+) -> usize {
     let Ok(dirs) = storage.list_dir("jobs") else {
         return 0;
     };
@@ -864,10 +912,11 @@ pub fn sweep_orphan_job_files(storage: &dyn Storage, journal: &JobJournal, spool
         let parsed_id = Id::parse(&dir_name).ok();
         let in_journal = parsed_id.as_ref().and_then(|id| journal.get(id));
         let in_spool = parsed_id.as_ref().is_some_and(|id| spooled_job_ids.contains(id));
+        let keep_params = parsed_id.as_ref().is_some_and(|id| preserve_params.contains(id));
 
         let is_accepted = matches!(in_journal, Some(e) if e.state == AgentJobState::Accepted);
         if !is_accepted {
-            if storage.remove_file(&format!("{dir_rel}/params.bin")).is_ok() {
+            if !keep_params && storage.remove_file(&format!("{dir_rel}/params.bin")).is_ok() {
                 cleaned = cleaned.saturating_add(1);
             }
             if storage.remove_file(&format!("{dir_rel}/script")).is_ok() {
@@ -887,7 +936,8 @@ pub fn sweep_orphan_job_files(storage: &dyn Storage, journal: &JobJournal, spool
             }
         }
 
-        let keep_dir = in_spool || matches!(in_journal, Some(e) if !e.state.is_final() || !e.result_acked);
+        let keep_dir =
+            keep_params || in_spool || matches!(in_journal, Some(e) if !e.state.is_final() || !e.result_acked);
         if !keep_dir && storage.remove_dir(&dir_rel).is_ok() {
             cleaned = cleaned.saturating_add(1);
         }

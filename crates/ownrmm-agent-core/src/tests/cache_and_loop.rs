@@ -2080,3 +2080,404 @@ fn p2_6b_pr_60_pr_149_heartbeat_sanitizes_missing_disks_and_discontinuous_counte
     let sample2 = MetricSampleValues::from_heartbeat(hb2).expect("missing-disk converts");
     assert_eq!((sample2.disk_used_bytes, sample2.disk_total_bytes), (0, 0));
 }
+
+#[test]
+fn f605_pr_80_pr_85_pr_108_failed_results_spool_replace_preserves_output_spool() {
+    // Part A: `AgentStore::spool_result` failing `results.spool` at PreReplace MUST NOT delete `jobs/<id>/output.spool`,
+    //         and reopening via `AgentLoop::open` re-spools the surviving output.spool so JobOutput precedes JobResult.
+    let storage = SimulatedStorage::new();
+    let rng = SimulatedRandom::new(605);
+    let schemas = default_schemas();
+    let (mut store, _) = AgentStore::open(&storage, &schemas, SpoolLimits::DEFAULT, &rng).expect("open");
+    let job_id = test_id(0x55);
+    let payload = b"durable-job-output-bytes".to_vec();
+    let chunks = vec![SpooledOutputChunk { stream: Stream::Stdout, data: payload.clone() }];
+    let res = JobResult {
+        job_id: job_id.clone(),
+        state: AgentJobState::Finished,
+        exit_code: Some(0),
+        started_ms: Some(1_760_070_000_000),
+        finished_ms: 1_760_070_001_000,
+        output_bytes: payload.len() as u64,
+        output_kept_bytes: payload.len() as u64,
+        output_sha256: Sha256Hex::of(&payload),
+        check: None,
+        updates: None,
+        restart: None,
+    };
+    storage.inject_fault(FaultRule::once(
+        RESULTS_SPOOL_PATH,
+        WriteFault::ReplaceFile { error: StorageError::InterruptedReplace, leave_temp_orphan: false },
+    ));
+    assert_eq!(
+        store.spool_result(&storage, res.clone(), &chunks, &rng),
+        Err(StoreError::Storage(StorageError::InterruptedReplace))
+    );
+    let out_path = format!("jobs/{job_id}/output.spool");
+    assert!(
+        storage.raw_file(&out_path).is_some(),
+        "F605: PreReplace failure on results.spool MUST NOT delete jobs/<id>/output.spool"
+    );
+
+    // Part B: Same-process reconnect (without restart) when journal has final entry + surviving output.spool
+    //         and results.spool is now writable MUST re-spool and deliver JobOutput BEFORE JobResult.
+    let mut driver = SimulatedDriver::new(606);
+    let dev = test_id(0x56);
+    let _ = enroll_driver_directly(&driver, &dev, 0x56);
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    let mut agent = AgentLoop::open(cfg.clone(), &driver).expect("open");
+    let base = 1_760_070_000_000u64;
+    let j2 = test_id(0x57);
+    let offer2 = FullOffer {
+        job_id: j2.clone(),
+        created_ms: base - 1_000,
+        expires_ms: base + 600_000,
+        timeout_s: 60,
+        output_cap_bytes: 65_536,
+        script: Script {
+            interpreter: Interpreter::Powershell,
+            body: "echo hi".to_owned(),
+            body_sha256: Sha256Hex::of(b"echo hi"),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            secret_env: Vec::new(),
+            stdin: None,
+        },
+    };
+    agent
+        .store_mut()
+        .journal_mut()
+        .accept_offer(&driver.storage, &offer2, None, driver.os_info.family, offer2.output_cap_bytes, &*driver.rng)
+        .expect("accept");
+    agent.store_mut().journal_mut().mark_running(&driver.storage, &j2, &*driver.rng).expect("running");
+    let res2 = JobResult {
+        job_id: j2.clone(),
+        state: AgentJobState::Finished,
+        exit_code: Some(0),
+        started_ms: Some(base),
+        finished_ms: base + 1_000,
+        output_bytes: payload.len() as u64,
+        output_kept_bytes: payload.len() as u64,
+        output_sha256: Sha256Hex::of(&payload),
+        check: None,
+        updates: None,
+        restart: None,
+    };
+    agent.store_mut().journal_mut().mark_final(&driver.storage, res2.clone(), &*driver.rng).expect("mark_final");
+    driver.storage.inject_fault(FaultRule::once(
+        RESULTS_SPOOL_PATH,
+        WriteFault::ReplaceFile { error: StorageError::InterruptedReplace, leave_temp_orphan: false },
+    ));
+    assert!(agent.store_mut().spool_result(&driver.storage, res2, &chunks, &*driver.rng).is_err());
+    assert!(agent.store().spooled_result(&j2).is_none());
+
+    // Now results.spool is healthy; reconnect on the SAME AgentLoop instance without restarting!
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let t = transport.push_session(
+        make_welcome(base + 5_000, 60, true),
+        vec![
+            ScriptedRecv::Text(
+                Framed {
+                    seq: 1,
+                    re: None,
+                    frame: ServerFrame::JobOutputAck(JobOutputAck {
+                        job_id: j2.clone(),
+                        received: payload.len() as u64,
+                    }),
+                }
+                .encode(&EffectiveLimits::BUILT_IN)
+                .expect("out ack"),
+            ),
+            ScriptedRecv::Text(
+                Framed { seq: 2, re: None, frame: ServerFrame::JobResultAck(JobRef { job_id: j2.clone() }) }
+                    .encode(&EffectiveLimits::BUILT_IN)
+                    .expect("res ack"),
+            ),
+            ScriptedRecv::Closed { code: Some(1001), reason: "done".to_owned() },
+        ],
+    );
+    let _ = agent.step(&mut driver, &mut transport);
+    let sent = decode_sent_agent_frames(&t.sent_frames());
+    let out_pos = sent.iter().position(|f| matches!(&f.frame, AgentFrame::JobOutput(o) if o.job_id == j2));
+    let res_pos = sent.iter().position(|f| matches!(&f.frame, AgentFrame::JobResult(r) if r.job_id == j2));
+    assert!(out_pos.is_some(), "F605: surviving output.spool must be re-spooled and streamed before JobResult");
+    assert!(res_pos.is_some(), "JobResult must be sent after JobOutput");
+    assert!(out_pos < res_pos, "F605: JobOutput must precede JobResult (PR-129)");
+    assert!(
+        driver.storage.raw_file(&format!("jobs/{j2}/output.spool")).is_none(),
+        "output.spool cleaned up after job.result_ack"
+    );
+}
+
+#[test]
+fn f606_pr_85_pr_129_pr_148_transient_output_spool_read_error_retries_without_waiving() {
+    let mut driver = SimulatedDriver::new(6060);
+    let dev = test_id(0x60);
+    let _ = enroll_driver_directly(&driver, &dev, 0x60);
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+
+    let job_id = test_id(0x61);
+    let payload = b"must-stream-before-result-after-transient-io".to_vec();
+    let chunks = vec![SpooledOutputChunk { stream: Stream::Stdout, data: payload.clone() }];
+    let res = JobResult {
+        job_id: job_id.clone(),
+        state: AgentJobState::Finished,
+        exit_code: Some(0),
+        started_ms: Some(1_760_080_000_000),
+        finished_ms: 1_760_080_001_000,
+        output_bytes: payload.len() as u64,
+        output_kept_bytes: payload.len() as u64,
+        output_sha256: Sha256Hex::of(&payload),
+        check: None,
+        updates: None,
+        restart: None,
+    };
+    agent.store_mut().spool_result(&driver.storage, res, &chunks, &*driver.rng).expect("spool");
+
+    // Inject a one-shot transient I/O error on reading jobs/<id>/output.spool.
+    let out_path = format!("jobs/{job_id}/output.spool");
+    driver.storage.inject_read_fault_once(out_path.clone(), StorageError::Io(std::io::ErrorKind::Other));
+
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let t = transport.push_session(
+        make_welcome(1_760_080_005_000, 60, true),
+        vec![
+            // Advance past bounded 5 s retry backoff so tick retries read_spooled_output and streams JobOutput.
+            ScriptedRecv::Tick { advance_ms: 5_000 },
+            ScriptedRecv::Text(
+                Framed {
+                    seq: 1,
+                    re: None,
+                    frame: ServerFrame::JobOutputAck(JobOutputAck {
+                        job_id: job_id.clone(),
+                        received: payload.len() as u64,
+                    }),
+                }
+                .encode(&EffectiveLimits::BUILT_IN)
+                .expect("out ack"),
+            ),
+            ScriptedRecv::Text(
+                Framed { seq: 2, re: None, frame: ServerFrame::JobResultAck(JobRef { job_id: job_id.clone() }) }
+                    .encode(&EffectiveLimits::BUILT_IN)
+                    .expect("res ack"),
+            ),
+            ScriptedRecv::Closed { code: Some(1001), reason: "done".to_owned() },
+        ],
+    );
+    let _ = agent.step(&mut driver, &mut transport);
+
+    let sent = decode_sent_agent_frames(&t.sent_frames());
+    let out_pos = sent.iter().position(|f| matches!(&f.frame, AgentFrame::JobOutput(o) if o.job_id == job_id));
+    let res_pos = sent.iter().position(|f| matches!(&f.frame, AgentFrame::JobResult(r) if r.job_id == job_id));
+    assert!(
+        out_pos.is_some(),
+        "F606: transient StorageError on output.spool MUST NOT waive JobOutput; expected JobOutput after retry"
+    );
+    assert!(res_pos.is_some(), "JobResult must still be delivered after JobOutput");
+    assert!(out_pos < res_pos, "F606: JobOutput must precede JobResult");
+    assert!(
+        driver.log.events().iter().any(|e| matches!(e, LogEvent::StoreFailure { area: "spool", .. })),
+        "F606: transient read failure must log StoreFailure"
+    );
+    assert!(driver.storage.raw_file(&out_path).is_none(), "output.spool removed on job.result_ack");
+
+    // Control (`PR-148`): permanent corruption (IntegrityMismatch) STILL waives output precondition and sends JobResult.
+    let job_corrupt = test_id(0x62);
+    let res_c = JobResult {
+        job_id: job_corrupt.clone(),
+        state: AgentJobState::Finished,
+        exit_code: Some(0),
+        started_ms: Some(1_760_080_010_000),
+        finished_ms: 1_760_080_011_000,
+        output_bytes: payload.len() as u64,
+        output_kept_bytes: payload.len() as u64,
+        output_sha256: Sha256Hex::of(&payload),
+        check: None,
+        updates: None,
+        restart: None,
+    };
+    agent.store_mut().spool_result(&driver.storage, res_c, &chunks, &*driver.rng).expect("spool corrupt");
+    let corrupt_path = format!("jobs/{job_corrupt}/output.spool");
+    driver.storage.overwrite_raw(corrupt_path, b"{corrupt".to_vec());
+    let t2 = transport.push_session(
+        make_welcome(1_760_080_020_000, 60, true),
+        vec![
+            ScriptedRecv::Text(
+                Framed { seq: 1, re: None, frame: ServerFrame::JobResultAck(JobRef { job_id: job_corrupt.clone() }) }
+                    .encode(&EffectiveLimits::BUILT_IN)
+                    .expect("res ack"),
+            ),
+            ScriptedRecv::Closed { code: Some(1001), reason: "done".to_owned() },
+        ],
+    );
+    let _ = agent.step(&mut driver, &mut transport);
+    let sent2 = decode_sent_agent_frames(&t2.sent_frames());
+    assert!(
+        sent2.iter().any(|f| matches!(&f.frame, AgentFrame::JobResult(r) if r.job_id == job_corrupt)),
+        "PR-148 control: permanently corrupt output.spool must waive output and deliver JobResult"
+    );
+}
+
+#[test]
+fn f607_pr_85_pr_108_alternating_stream_256kib_output_fits_spool_and_keeps_v1_compat() {
+    let storage = SimulatedStorage::new();
+    let rng = SimulatedRandom::new(607);
+    let schemas = default_schemas();
+    let (mut store, _) = AgentStore::open(&storage, &schemas, SpoolLimits::DEFAULT, &rng).expect("open");
+
+    // Worst-case legal alternating 1-byte stdout/stderr stream totaling OUTPUT_CAP_BYTES (262,144 bytes).
+    let cap = 262_144usize;
+    let mut chunks = Vec::with_capacity(cap);
+    let mut flat = Vec::with_capacity(cap);
+    for i in 0..cap {
+        let b = (i % 251) as u8;
+        let stream = if i % 2 == 0 { Stream::Stdout } else { Stream::Stderr };
+        chunks.push(SpooledOutputChunk { stream, data: vec![b] });
+        flat.push(b);
+    }
+
+    let job_id = test_id(0x67);
+    let res = JobResult {
+        job_id: job_id.clone(),
+        state: AgentJobState::Finished,
+        exit_code: Some(0),
+        started_ms: Some(1_760_090_000_000),
+        finished_ms: 1_760_090_001_000,
+        output_bytes: 300_000,
+        output_kept_bytes: cap as u64,
+        output_sha256: Sha256Hex::of(&flat),
+        check: None,
+        updates: None,
+        restart: None,
+    };
+
+    store
+        .spool_result(&storage, res.clone(), &chunks, &rng)
+        .expect("F607: worst-case 262,144 alternating 1-byte chunks MUST fit within 1 MiB output.spool");
+    let raw = storage.raw_file(&format!("jobs/{job_id}/output.spool")).expect("output.spool written");
+    assert!(raw.len() <= 1024 * 1024, "sealed record ({} B) must stay within 1 MiB", raw.len());
+
+    let (reopened, _) = AgentStore::open(&storage, &schemas, SpoolLimits::DEFAULT, &rng).expect("reopen");
+    let decoded = reopened.read_spooled_output(&storage, &job_id).expect("read_spooled_output");
+    assert_eq!(decoded, chunks, "F607: round-tripped alternating chunks must match byte-for-byte");
+
+    let (raw_chunks, total_bytes) =
+        crate::store::read_raw_output_spool(&storage, &job_id).expect("read_raw_output_spool");
+    assert_eq!(raw_chunks, chunks);
+    assert_eq!(total_bytes, 300_000, "total_output_bytes including discarded excess must round-trip");
+
+    // Backward compatibility: legacy v1 JSON `job_output` record must still decode cleanly.
+    let v1_job = test_id(0x68);
+    let v1_payload = b"legacy-v1-json-output";
+    let mut c_obj = BTreeMap::new();
+    c_obj.insert("data".to_owned(), Value::Str(ownrmm_proto::encoding::b64_encode(v1_payload)));
+    c_obj.insert("stream".to_owned(), Value::Str("stderr".to_owned()));
+    let mut root = BTreeMap::new();
+    root.insert("chunks".to_owned(), Value::Array(vec![Value::Object(c_obj)]));
+    root.insert("job_id".to_owned(), Value::Str(v1_job.to_string()));
+    root.insert("total_bytes".to_owned(), Value::Int(500));
+    let v1_inner = json::to_canonical(&Value::Object(root));
+    let v1_sealed = crate::store::seal_record("job_output", &v1_inner, 1024 * 1024).expect("seal v1");
+    storage.overwrite_raw(format!("jobs/{v1_job}/output.spool"), v1_sealed);
+    let (v1_chunks, v1_total) = crate::store::read_raw_output_spool(&storage, &v1_job).expect("decode legacy v1");
+    assert_eq!(v1_chunks, vec![SpooledOutputChunk { stream: Stream::Stderr, data: v1_payload.to_vec() }]);
+    assert_eq!(v1_total, 500);
+}
+
+#[test]
+fn h01_04_pr_59_pr_60_heartbeat_trims_escaped_folder_mounts_to_heartbeat_bytes() {
+    use ownrmm_proto::channel::{Disk, decode_agent_frame};
+
+    let mut driver = SimulatedDriver::new(104);
+    let dev = test_id(0x04);
+    let _ = enroll_driver_directly(&driver, &dev, 0x04);
+
+    // 16 valid disks: 15 deep 128-byte folder mounts with heavy backslash escaping + drive roots C:\ and D:\.
+    // Put D:\ after the folder mounts to verify drive roots are preserved ahead of folder mounts when trimming!
+    let mut disks = vec![Disk { mount: "C:\\".to_owned(), total_kib: 500_000_000_000, free_kib: 250_000_000_000 }];
+    for i in 0..15u8 {
+        // 128 raw bytes with heavy backslash escaping so 15 mounts + drive root exceed 4,096 B heartbeat_bytes.
+        let mut mount = format!("C:\\{i:02}");
+        while mount.len() < 128 {
+            mount.push('\\');
+        }
+        assert_eq!(mount.len(), 128);
+        disks.push(Disk { mount, total_kib: 99_999_999_999, free_kib: 88_888_888_888 });
+    }
+    disks.push(Disk { mount: "D:\\".to_owned(), total_kib: 100_000_000_000, free_kib: 50_000_000_000 });
+    driver.telemetry.disks = disks;
+
+    // 1. Probation heartbeat (`Phase::Committed`) under built-in 4,096 B `heartbeat_bytes`.
+    let cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    *driver.update_phase.lock().expect("phase") = ownrmm_proto::update::Phase::Committed;
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+
+    let t1 = transport.push_session(
+        make_welcome(1_760_100_000_000, 60, false),
+        vec![
+            ScriptedRecv::Text(
+                Framed {
+                    seq: 1,
+                    re: Some(2),
+                    frame: ServerFrame::HeartbeatAck(HeartbeatAck { server_time_ms: 1_760_100_000_000 }),
+                }
+                .encode(&EffectiveLimits::BUILT_IN)
+                .expect("ack"),
+            ),
+            ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: "done".to_owned() },
+        ],
+    );
+    let step1 = agent.step(&mut driver, &mut transport);
+    assert!(
+        matches!(step1, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(1001), .. }),
+        "H01-04: probation heartbeat must trim disks instead of failing encode and killing session (got {step1:?})"
+    );
+    let frames1: Vec<_> = t1
+        .sent_frames()
+        .iter()
+        .map(|raw| decode_agent_frame(raw, &EffectiveLimits::BUILT_IN).expect("valid heartbeat frame"))
+        .collect();
+    let hb1 = frames1
+        .iter()
+        .find_map(|f| match &f.frame {
+            AgentFrame::Heartbeat(hb) => Some(hb),
+            _ => None,
+        })
+        .expect("probation heartbeat sent");
+    assert!(hb1.disks.iter().any(|d| d.mount == "C:\\"), "C:\\ drive root must be kept");
+    assert!(hb1.disks.iter().any(|d| d.mount == "D:\\"), "D:\\ drive root must be kept ahead of folder mounts");
+
+    // 2. Regular heartbeat under negotiated reduced `heartbeat_bytes = 1_024`.
+    *driver.update_phase.lock().expect("phase") = ownrmm_proto::update::Phase::default();
+    let mut agent2 =
+        AgentLoop::open(AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0)), &driver).expect("open2");
+    let mut welcome2 = make_welcome(1_760_100_100_000, 10, false);
+    welcome2.limits.heartbeat_bytes = Some(1_024);
+    let eff2 = welcome2.limits.effective();
+    let t2 = transport.push_session(
+        welcome2,
+        vec![
+            ScriptedRecv::Tick { advance_ms: 11_000 },
+            ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: "done".to_owned() },
+        ],
+    );
+    let step2 = agent2.step(&mut driver, &mut transport);
+    assert!(
+        matches!(step2, LoopStep::SessionEnded { ending: ConnectionEnding::CloseCode(1001), .. }),
+        "H01-04: regular heartbeat under 1,024 B limit must trim disks cleanly (got {step2:?})"
+    );
+    let hb2_raw = t2
+        .sent_frames()
+        .into_iter()
+        .find(|raw| matches!(decode_agent_frame(raw, &eff2), Ok(f) if matches!(f.frame, AgentFrame::Heartbeat(_))))
+        .expect("regular heartbeat sent within 1,024 B");
+    assert!(hb2_raw.len() <= 1_024, "encoded heartbeat ({} B) must fit 1,024 B", hb2_raw.len());
+    let hb2 = match decode_agent_frame(&hb2_raw, &eff2).expect("decode").frame {
+        AgentFrame::Heartbeat(hb) => hb,
+        _ => unreachable!(),
+    };
+    assert!(hb2.disks.iter().any(|d| d.mount == "C:\\"));
+    assert!(hb2.disks.iter().any(|d| d.mount == "D:\\"));
+}

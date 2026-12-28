@@ -1430,3 +1430,73 @@ fn in_9_failed_routine_read_before_daily_probe_keeps_services_owed() {
     assert_eq!(d.last(), Some(due + 15_000));
     assert_eq!(cycle(&d.driver), None);
 }
+
+#[test]
+fn f097_pr_140_in_9_reduced_frame_bytes_to_server_slices_inventory_chunks() {
+    let mut cfg = AgentLoopConfig::new("agent.example.test", Version::new(0, 1, 0));
+    cfg.inventory_collect_interval_ms = 60_000;
+    cfg.inventory_full_refresh_interval_ms = DEFAULT_INVENTORY_FULL_REFRESH_INTERVAL_MS;
+    cfg.inventory_ack_timeout_ms = DEFAULT_INVENTORY_ACK_TIMEOUT_MS;
+    let mut driver = SimulatedDriver::new(97);
+    let mut transport = SimulatedTransport::new(Arc::clone(&driver.clock));
+    let token = EnrollmentToken::from_random(&[0x97; 32]);
+    driver.enrollment_token = Some(token);
+    let device_id = Id::parse("09070907-0000-4000-8000-000000000097").expect("device id");
+    transport.push_enroll(Ok(EnrollResult::Enrolled(EnrollResponse { device_id, server_time_ms: EPOCH })));
+    let mut agent = AgentLoop::open(cfg, &driver).expect("open");
+    assert!(matches!(agent.step(&mut driver, &mut transport), LoopStep::Enrolled(_)));
+
+    // Make a ~40 KiB software section (> 32 KiB raw so default 32 KiB chunks encode to ~44 KiB > 32 KiB limit).
+    let sw = make_multi_chunk_software("f097", 200);
+    let sw_bytes = sw.canonical_bytes().expect("canonical sw");
+    assert!(sw_bytes.len() > 32 * 1024, "fixture must exceed 32 KiB raw (got {})", sw_bytes.len());
+    driver.set_inventory_section(sw);
+
+    let state = Arc::new(Mutex::new(MockInventoryServerState::default()));
+    let mut welcome =
+        welcome_with_features(EPOCH, vec![INVENTORY_FEATURE.to_owned(), DAILY_SERVICES_FEATURE.to_owned()]);
+    welcome.limits.frame_bytes_to_server = Some(32 * 1024);
+    let eff = welcome.limits.effective();
+    let mut sess = InteractiveInventorySession::new(Arc::clone(&state), Arc::clone(&driver.clock), 16);
+    sess.limits = eff;
+    transport.push_custom_session(welcome, Box::new(sess));
+
+    let step = agent.step(&mut driver, &mut transport);
+    assert!(
+        matches!(step, LoopStep::SessionEnded { ending: crate::retry::ConnectionEnding::CloseCode(1000), .. }),
+        "F097: reduced frame_bytes_to_server (32 KiB) must NOT abort session with ProtocolEncode (got {step:?})"
+    );
+    let st = state.lock().expect("state");
+    assert!(
+        st.current.contains_key(&InventorySection::Software),
+        "F097: multi-chunk software section must complete under 32 KiB frame_bytes_to_server"
+    );
+    let sw_chunks: Vec<_> = st.chunks_received.iter().filter(|c| c.section == InventorySection::Software).collect();
+    assert!(sw_chunks.len() >= 2, "software must split into >= 2 smaller chunks");
+    for c in &sw_chunks {
+        assert!(c.data.0.len() < 32 * 1024, "chunk raw size {} must shrink below 32 KiB", c.data.0.len());
+    }
+    drop(st);
+
+    // Extreme small frame_bytes_to_server (2,048 B: large enough for hello, too small for 40 KiB software within
+    // INVENTORY_MAX_CHUNKS=32) backs off cleanly instead of crashing the session with ProtocolEncode.
+    let sw2 = make_multi_chunk_software("f097-tiny", 200);
+    driver.set_inventory_section(sw2);
+    driver.clock.advance_both_ms(60_000);
+    let state2 = Arc::new(Mutex::new(MockInventoryServerState::default()));
+    let mut welcome2 = welcome_with_features(EPOCH + 60_000, vec![INVENTORY_FEATURE.to_owned()]);
+    welcome2.limits.frame_bytes_to_server = Some(2_048);
+    let eff2 = welcome2.limits.effective();
+    let mut sess2 = InteractiveInventorySession::new(Arc::clone(&state2), Arc::clone(&driver.clock), 4);
+    sess2.limits = eff2;
+    transport.push_custom_session(welcome2, Box::new(sess2));
+    let step2 = agent.step(&mut driver, &mut transport);
+    assert!(
+        matches!(step2, LoopStep::SessionEnded { ending: crate::retry::ConnectionEnding::CloseCode(1000), .. }),
+        "F097: extreme tiny frame_bytes_to_server must back off cleanly instead of killing session (got {step2:?})"
+    );
+    assert!(
+        !state2.lock().expect("state2").current.contains_key(&InventorySection::Software),
+        "F097: software exceeding INVENTORY_MAX_CHUNKS under 2,048 B limit must back off cleanly"
+    );
+}

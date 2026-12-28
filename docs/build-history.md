@@ -15,6 +15,12 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Track W · Fix `web/e2e/rollouts-server.e2e.ts` CI restart 502 race (CI run `52221536658`, job `161488513664`).**
+
+- Fixed the `Q-180, Q-248, Q-254` real-server rollout test in `web/e2e/rollouts-server.e2e.ts` where clicking `Refresh` triggered `RolloutView`'s `.then(onrefresh)` (`listReleases` + `listRollouts`) right as `stack.crash()` killed `ownrmm-server`, causing the loopback TLS proxy to return two `502 Bad Gateway` console errors and fail `expect(errors).toEqual([])`.
+- Saved `const rolloutUrl = page.url()`, navigated to `about:blank` before `await stack.crash()` (so `settleBeforeNavigating` lets in-flight requests finish before the server stops and unloads the page during restart), and returned via `await page.goto(rolloutUrl, { waitUntil: 'networkidle' })` afterward while keeping `expect(errors).toEqual([])` completely strict.
+- Verified in an isolated `/tmp` scratch copy (`git archive HEAD`, APFS-cloned `web/node_modules`, copying only `web/e2e/rollouts-server.e2e.ts`, with disposable PostgreSQL 18.7 `UTF8`/`C` locale and `DATABASE_URL` unset, torn down cleanly): `pnpm check` (0 errors/warnings), `pnpm lint`, `pnpm test` (36 files / 384 passed), `pnpm build` (strict CSP on 18 pages), `pnpm e2e --project chromium` (192 passed / 20 `@server` skipped / 0 failed), and `OWNRMM_E2E_STACK_REQUIRED=1 pnpm e2e:server e2e/rollouts-server.e2e.ts` (15/15 passed across `chromium`, `chromium-phone`, `firefox`, `webkit`, `webkit-phone`), leaving held `W03` drafts and repo `web/build` untouched.
+
 **2026-12-28 · Tracks D, S · Wave M2-C2 server channel, streams, terminals, sessions, and turns fixes (`F476`, `F527`, `F538`, `F539`, `F546`, `F597`, `F598`, `F504`, `F520`).**
 
 - Fixed fence-loss presence batching (`F476`, `MT-241.1–2`) in `crates/ownrmm-server/src/presence.rs` by re-checking `self.epoch() != Some(epoch)` before each batch in `flush_once` and returning `bool` from `mark_flushed` so fence loss halts subsequent batches immediately while keeping entries dirty for the next epoch; fixed per-job secret audit metadata (`F527`, `Q-29`, `D-15`, `TM-50`, `PR-144.5`) in `crates/ownrmm-db/src/jobs.rs` by adding `"secret_env"` parameter names (never values/digests) to all 6 per-job audit record builders (`job.state_corrected`, `AckReason::Unknown` `job.lost`, `AckReason::Expired` `job.expired`, `AckReason::Unsupported|Invalid` `job.refused`, `Unauthorized` `job.refused`, and 30-day sweep `job.lost`) with zero SQL changes.

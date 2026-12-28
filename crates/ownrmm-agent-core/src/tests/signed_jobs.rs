@@ -1055,3 +1055,145 @@ fn pr_74_a_statement_that_no_file_takes_leaves_nothing_behind() {
     assert_eq!(machine.acks(1), [JobAck::Refused { job_id: job(1), reason: AckReason::Invalid }]);
     assert!(machine.driver.storage.all_paths().iter().all(|path| !path.starts_with("jobs/")));
 }
+
+#[test]
+fn f012_si_71_pr_137_unreadable_params_survives_journal_loss_until_withdrawn() {
+    // 1. Transient read failure on surviving params.bin during journal-loss startup MUST preserve params.bin
+    //    and retry withdrawal once readable, refusing re-offers of the waiting statement.
+    let (machine, offer) = waiting();
+    let frame = machine.offered(offer);
+    let params_path = job_params_path(&job(1));
+    assert!(machine.driver.storage.raw_file(&params_path).is_some());
+    assert!(machine.driver.storage.truncate_file("journal.cache", 9));
+    machine.driver.storage.inject_read_fault_persistent(params_path.clone(), StorageError::PermissionDenied);
+
+    let mut machine = machine.restarted();
+    assert!(
+        machine.driver.storage.raw_file(&params_path).is_some(),
+        "F012: transiently unreadable params.bin must NOT be deleted during journal-loss cleanup"
+    );
+
+    // Clear the transient read fault and reconnect with a re-offer of the same signed statement.
+    machine.driver.storage.clear_faults();
+    machine.session(vec![frame]);
+    assert_eq!(
+        (machine.acks(1), machine.spawned()),
+        (vec![refused(1, "withdrawn", None)], 0),
+        "F012: preserved params.bin must withdraw statement before re-offer can run"
+    );
+    assert!(
+        machine.driver.storage.raw_file(&params_path).is_none(),
+        "F012: params.bin must be cleaned up once withdrawn"
+    );
+
+    // 2. Control: permanently corrupt params.bin on journal loss IS cleaned up immediately.
+    let (machine_corrupt, _) = waiting();
+    let corrupt_path = job_params_path(&job(1));
+    machine_corrupt.driver.storage.overwrite_raw(corrupt_path.clone(), b"{corrupt".to_vec());
+    assert!(machine_corrupt.driver.storage.truncate_file("journal.cache", 9));
+    let machine_corrupt = machine_corrupt.restarted();
+    assert!(
+        machine_corrupt.driver.storage.raw_file(&corrupt_path).is_none(),
+        "F012 control: corrupt params.bin must still be cleaned up on journal loss"
+    );
+
+    // 3. Control (`SI-71` item 3): readable params.bin whose ledger write fails keeps SI-71 item 3 semantics.
+    let (machine_ledger_fail, offer_lf) = waiting();
+    let frame_lf = machine_ledger_fail.offered(offer_lf);
+    let lf_path = job_params_path(&job(1));
+    assert!(machine_ledger_fail.driver.storage.truncate_file("journal.cache", 9));
+    machine_ledger_fail
+        .driver
+        .storage
+        .inject_fault(FaultRule::once(TRUST_RECORD_PATH, WriteFault::SyncFile(StorageError::NoSpace)));
+    let mut machine_ledger_fail = machine_ledger_fail.restarted();
+    assert!(
+        machine_ledger_fail.driver.storage.raw_file(&lf_path).is_none(),
+        "SI-71 item 3: readable params.bin is deleted even when trust ledger write fails"
+    );
+    machine_ledger_fail.session(vec![frame_lf]);
+    assert_eq!(machine_ledger_fail.spawned(), 1);
+}
+
+#[test]
+fn h14_01_pr_231_7_si_71_2_failing_journal_end_does_not_starve_ledger_end() {
+    // 1. Failing Ending::Journal (job 1) MUST NOT starve Ending::Ledger (job 2) retries after 30 s.
+    let mut machine = Machine::in_mode();
+    machine.core.lock().expect("server").auto_answer_start_requests = false;
+    let now = machine.wall();
+    let o1 = rich_offer(1, now);
+    let o2 = rich_offer(2, now);
+    let f1 = machine.offered(o1);
+    let f2 = machine.offered(o2);
+    machine.session(vec![f1, f2]);
+    assert_eq!(machine.state(1), Some(AgentJobState::Accepted));
+    assert_eq!(machine.state(2), Some(AgentJobState::Accepted));
+
+    // Start only job 1; once it enters running, fail journal.cache writes persistently so its exit enters Ending::Journal.
+    machine.core.lock().expect("server").auto_answer_start_requests = true;
+    let storage_cb = machine.driver.storage.clone();
+    let j1 = job(1);
+    machine.on_request = Some(Box::new(move |_, req| {
+        if req.job_id == j1 {
+            storage_cb.on_commit_once("journal.cache", {
+                let s = storage_cb.clone();
+                move || {
+                    s.inject_fault(FaultRule::persistent("journal.cache", WriteFault::SyncFile(StorageError::NoSpace)));
+                }
+            });
+        }
+    }));
+    // Fail trust.cache writes for job 2's cancel so job 2 enters Ending::Ledger.
+    machine
+        .driver
+        .storage
+        .inject_fault(FaultRule::once(TRUST_RECORD_PATH, WriteFault::SyncFile(StorageError::NoSpace)));
+    // Wait until job 1 finishes (into Ending::Journal), cancel job 2 (into Ending::Ledger), then advance 35 s
+    // while keeping journal.cache failing persistently (trust.cache is now healthy because its fault was `once`).
+    let idle = vec![
+        IdleAction::Recv(ScriptedRecv::Tick { advance_ms: 50 }),
+        IdleAction::Recv(ScriptedRecv::Tick { advance_ms: 50 }),
+        IdleAction::Recv(ScriptedRecv::Tick { advance_ms: 35_000 }),
+        IdleAction::Recv(ScriptedRecv::Tick { advance_ms: 1_000 }),
+    ];
+    machine.session_then(vec![ServerFrame::JobCancel(JobRef { job_id: job(2) })], idle);
+
+    assert_eq!(
+        machine.ended(2),
+        Some((AgentJobState::Cancelled, None)),
+        "H14-01: job 2 Ending::Ledger must retry and complete independently of job 1's failing Ending::Journal"
+    );
+    assert_eq!(
+        machine.ended(1),
+        Some((AgentJobState::Finished, None)),
+        "job 1 must still report Finished via unspooled/spooled path"
+    );
+
+    // 2. Per-job deadlines: two Ending::Journal failures 25 s apart must let the earlier one retry at t=30 s (not t=55 s).
+    let mut m2 = Machine::outside();
+    let now2 = m2.wall();
+    let a1 = unsigned(make_offer(job(11), now2, now2 + HOUR));
+    let a2 = unsigned(make_offer(job(12), now2, now2 + HOUR));
+    m2.core.lock().expect("server").auto_answer_start_requests = false;
+    m2.session(vec![a1, a2]);
+    // Fail journal writes persistently and cancel job 11 at t=0.
+    m2.driver.storage.inject_fault(FaultRule::persistent("journal.cache", WriteFault::SyncFile(StorageError::NoSpace)));
+    m2.session(vec![ServerFrame::JobCancel(JobRef { job_id: job(11) })]);
+    assert_eq!(m2.state(11), Some(AgentJobState::Accepted));
+    // Advance 25 s and cancel job 12 (registers Ending::Journal with deadline t=55 s).
+    m2.driver.clock.advance_both_ms(25_000);
+    m2.session(vec![ServerFrame::JobCancel(JobRef { job_id: job(12) })]);
+    assert_eq!(m2.state(12), Some(AgentJobState::Accepted));
+    // Restore journal writes and advance 5 s (total t=30 s: job 11 is due, job 12 is not due until t=55 s).
+    m2.driver.storage.clear_faults();
+    m2.driver.clock.advance_both_ms(5_000);
+    let mut offline_transport = SimulatedTransport::new(Arc::clone(&m2.driver.clock));
+    offline_transport
+        .push_channel_error(crate::transport::TransportError::TcpFailed(std::io::ErrorKind::ConnectionRefused));
+    let _ = m2.agent.step(&mut m2.driver, &mut offline_transport);
+    assert_eq!(
+        m2.state(11),
+        Some(AgentJobState::Cancelled),
+        "H14-01: job 11 must retry at its own 30 s deadline instead of being pushed to 55 s by job 12"
+    );
+}
