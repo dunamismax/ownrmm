@@ -64,6 +64,14 @@ struct ThisPc<'a> {
 
 impl Surroundings for ThisPc<'_> {
     fn send(&mut self, action: &LocalTrustAction, clock_confirmed: bool) -> Result<LocalTrustOutcome, String> {
+        self.send_with_weaker(action, clock_confirmed).map(|(outcome, _)| outcome)
+    }
+
+    fn send_with_weaker(
+        &mut self,
+        action: &LocalTrustAction,
+        clock_confirmed: bool,
+    ) -> Result<(LocalTrustOutcome, Vec<String>), String> {
         if !matches!(query_service_current_state(self.service_name), Ok(SERVICE_RUNNING | SERVICE_START_PENDING)) {
             return Err("the agent is not running. Start it first: ownrmm-agent start".to_owned());
         }
@@ -78,8 +86,8 @@ impl Surroundings for ThisPc<'_> {
                 let _ = wake_service(self.service_name);
                 wake_again = Instant::now() + Duration::from_secs(5);
             }
-            if let Some(outcome) = trust_local::take_answer(&self.storage, &request.request_id) {
-                return Ok(outcome);
+            if let Some(answer) = trust_local::take_answer_with_weaker(&self.storage, &request.request_id) {
+                return Ok(answer);
             }
             thread::sleep(Duration::from_millis(200));
         }
@@ -87,7 +95,7 @@ impl Surroundings for ThisPc<'_> {
             return Err("the agent did not answer in two minutes. Nothing was changed.".to_owned());
         }
         // It may have answered in this very moment.
-        trust_local::take_answer(&self.storage, &request.request_id).ok_or_else(|| {
+        trust_local::take_answer_with_weaker(&self.storage, &request.request_id).ok_or_else(|| {
             "the agent took the request and did not answer, so it is not known whether anything was changed. Run: \
              ownrmm-agent trust show"
                 .to_owned()

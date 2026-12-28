@@ -3002,4 +3002,99 @@ mod tests {
         // Empty input must be refused cleanly.
         assert!(parse_enrollment_token_reader(b"   \r\n".as_slice()).is_err());
     }
+
+    #[test]
+    fn p4_7b_pf_3_pr_270_pf_23_hooks_and_order() {
+        use std::collections::BTreeSet;
+
+        use crate::os::msi_setup::{CONFIG_FILE_NAME, PROOF_FILE_NAME, REMOVAL_MARK, clear_state_three_pass};
+        use crate::os::trust_local::format_policy_refusal_event;
+        use ownrmm_agent_core::trust::TRUST_RECORD_PATH;
+        use ownrmm_proto::intent::{PROTECTION_FLOOR_FEATURE, SIGNED_MODE_FEATURE};
+        use ownrmm_proto::policy_report::POLICY_REPORT_FEATURE;
+
+        // PR-270: feature list stays within the 16-slot Hello/Welcome cap and announces protection-floor.v1.
+        let config = AgentLoopConfig::new("agent.test.invalid", AGENT_VERSION);
+        assert!(config.features.len() <= 16, "too many features: {:?}", config.features);
+        for required in [PROTECTION_FLOOR_FEATURE, SIGNED_MODE_FEATURE, POLICY_REPORT_FEATURE] {
+            assert!(
+                config.features.iter().any(|name| name == required),
+                "missing feature {required}: {:?}",
+                config.features
+            );
+        }
+
+        // PF-3: refusal event caps formatted setting names strictly at 32, includes count, and leaks zero values.
+        let many: Vec<String> = (0..40).map(|i| format!("defender.setting_{i:02}")).collect();
+        let msg = format_policy_refusal_event(&many, 40);
+        assert!(msg.contains("count=40"), "{msg}");
+        for i in 0..32 {
+            assert!(msg.contains(&format!("defender.setting_{i:02}")), "missing setting {i}: {msg}");
+        }
+        for i in 32..40 {
+            assert!(!msg.contains(&format!("defender.setting_{i:02}")), "setting {i} exceeded 32 cap: {msg}");
+        }
+
+        let dirty = vec![
+            "defender.pua_protection".to_owned(),
+            "defender.realtime_protection=off".to_owned(),
+            "defender.exclusion_paths:C:\\secret".to_owned(),
+            "defender.BAD_UPPER".to_owned(),
+            "defender.ctl\nline".to_owned(),
+        ];
+        let clean_msg = format_policy_refusal_event(&dirty, 5);
+        assert!(clean_msg.contains("count=5"), "{clean_msg}");
+        let (_, listed) = clean_msg.split_once(": ").expect("has setting list");
+        assert_eq!(listed, "defender.pua_protection.");
+        for forbidden in ["off", "secret", "BAD_UPPER", "ctl", "line", "=", ":", "\n"] {
+            assert!(!listed.contains(forbidden), "leaked `{forbidden}` in `{listed}`");
+        }
+        assert_eq!(format_policy_refusal_event(&[], 0), "Policy refused by protection floor (count=0).");
+
+        // PF-23 item 1 / PR-274 item 4: three-pass removal deletes config.json strictly before trust.cache,
+        // and a failure on pass 2 stops immediately and leaves trust.cache intact.
+        let make_files = || {
+            BTreeSet::from([
+                REMOVAL_MARK,
+                PROOF_FILE_NAME,
+                CONFIG_FILE_NAME,
+                TRUST_RECORD_PATH,
+                "policy.cache",
+                "other.bin",
+            ])
+        };
+
+        let mut files = make_files();
+        let mut deleted_order = Vec::new();
+        let res = clear_state_three_pass::<&'static str>(|keep| {
+            let removed: Vec<&'static str> = files.iter().copied().filter(|name| !keep.contains(name)).collect();
+            for name in removed {
+                files.remove(name);
+                deleted_order.push(name);
+            }
+            Ok(())
+        });
+        assert_eq!(res, Ok(()));
+        let cfg_pos = deleted_order.iter().position(|n| *n == CONFIG_FILE_NAME).expect("config.json deleted");
+        let trust_pos = deleted_order.iter().position(|n| *n == TRUST_RECORD_PATH).expect("trust.cache deleted");
+        assert!(cfg_pos < trust_pos, "config.json must be deleted before trust.cache: {deleted_order:?}");
+        assert_eq!(files, BTreeSet::from([REMOVAL_MARK, PROOF_FILE_NAME]));
+
+        // Failure on pass 2 leaves trust.cache, removal.pending, and folder.id intact.
+        let mut files = make_files();
+        let mut pass = 0usize;
+        let failed = clear_state_three_pass(|keep| {
+            pass += 1;
+            if pass == 2 {
+                return Err("config_in_use");
+            }
+            files.retain(|name| keep.contains(name));
+            Ok(())
+        });
+        assert_eq!(failed, Err("config_in_use"));
+        assert_eq!(pass, 2, "must stop after pass 2 failure");
+        assert!(files.contains(TRUST_RECORD_PATH), "trust.cache must survive pass 2 failure: {files:?}");
+        assert!(files.contains(CONFIG_FILE_NAME), "config.json remains on pass 2 failure: {files:?}");
+        assert!(files.contains(REMOVAL_MARK) && files.contains(PROOF_FILE_NAME));
+    }
 }

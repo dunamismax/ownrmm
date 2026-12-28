@@ -1034,6 +1034,17 @@ pub trait AgentDriver: fmt::Debug {
     /// Leaves the answer where whoever asked looks for it.
     fn answer_local_trust_request(&mut self, _request_id: &Id, _outcome: LocalTrustOutcome) {}
 
+    /// Same as [`Self::answer_local_trust_request`], carrying setting names weaker than a new PC's floor start
+    /// when joining or starting a new record (`docs/spec/protection-floor.md`, section 4). Names only, zero values.
+    fn answer_local_trust_request_with_weaker(
+        &mut self,
+        request_id: &Id,
+        outcome: LocalTrustOutcome,
+        _weaker: &[String],
+    ) {
+        self.answer_local_trust_request(request_id, outcome);
+    }
+
     /// Operating-system metadata reported in `hello` (`PR-65`).
     fn os_info(&self) -> OsInfo;
 

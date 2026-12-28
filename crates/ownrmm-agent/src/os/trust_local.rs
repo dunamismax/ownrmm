@@ -11,15 +11,25 @@ use ownrmm_agent_core::os::{Storage, StorageError};
 use ownrmm_agent_core::store::write_atomic;
 use ownrmm_agent_core::trust::{ENFORCES, LocalTrustAction, LocalTrustOutcome, LocalTrustRequest, Trust, TrustText};
 use ownrmm_proto::encoding::Id;
-use ownrmm_proto::intent::{DevicePinCode, TrustAnchor};
+use ownrmm_proto::intent::protection::EXCEPTIONS_BYTES;
+use ownrmm_proto::intent::{DevicePinCode, MAX_FLOOR_SETTING_NAMES, TrustAnchor};
 use ownrmm_proto::json::{self, MAX_INT, Value};
+use ownrmm_proto::sign::{Envelope, Purpose};
 
 /// How far a request's time may be from the service's own clock (`SI-57`, item 1).
 pub(super) const REQUEST_AGE_MS: u64 = 5 * 60 * 1000;
+/// Largest request file (`trust-*.request`).
 pub(super) const MAX_FILE_BYTES: usize = 2 * 1024;
+/// Largest answer file (`trust-*.answer`), sized for up to 32 setting names of 128 bytes each (`PR-273`).
+const MAX_ANSWER_BYTES: usize = 8 * 1024;
 const PREFIX: &str = "trust-";
 const REQUEST: &str = ".request";
 const ANSWER: &str = ".answer";
+
+fn is_setting_wire_name(name: &str) -> bool {
+    let allowed = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.');
+    (1..=128).contains(&name.len()) && name.bytes().all(allowed)
+}
 
 fn request_name(id: &Id) -> String {
     format!("{PREFIX}{id}{REQUEST}")
@@ -38,7 +48,11 @@ pub(super) fn number(value: u64) -> Value {
 }
 
 pub(super) fn read(raw: &[u8]) -> Option<BTreeMap<String, Value>> {
-    match json::parse(raw, MAX_FILE_BYTES) {
+    read_with_limit(raw, MAX_FILE_BYTES)
+}
+
+fn read_with_limit(raw: &[u8], limit: usize) -> Option<BTreeMap<String, Value>> {
+    match json::parse(raw, limit) {
         Ok(Value::Object(members)) => Some(members),
         _ => None,
     }
@@ -136,8 +150,20 @@ pub fn forget_answers(storage: &dyn Storage) {
 
 /// Leaves the answer for whoever asked.
 pub fn leave_answer(storage: &dyn Storage, rng: &dyn RandomSource, id: &Id, outcome: LocalTrustOutcome) {
+    leave_answer_with_weaker(storage, rng, id, outcome, &[]);
+}
+
+/// Leaves the answer together with any setting names that were weaker than a new PC's floor start when joining
+/// (`docs/spec/protection-floor.md`, section 4). Only sanitized `[a-z0-9_.-]{1,128}` names are stored (at most 32).
+pub fn leave_answer_with_weaker(
+    storage: &dyn Storage,
+    rng: &dyn RandomSource,
+    id: &Id,
+    outcome: LocalTrustOutcome,
+    weaker: &[String],
+) {
     let word = |word: &str| ("outcome", Value::Str(word.to_owned()));
-    let members = match outcome {
+    let mut members = match outcome {
         LocalTrustOutcome::Done => vec![word("done")],
         LocalTrustOutcome::Unchanged => vec![word("unchanged")],
         LocalTrustOutcome::OtherAnchor => vec![word("other_anchor")],
@@ -150,18 +176,32 @@ pub fn leave_answer(storage: &dyn Storage, rng: &dyn RandomSource, id: &Id, outc
             members
         }
     };
+    let clean: Vec<Value> = weaker
+        .iter()
+        .filter(|name| is_setting_wire_name(name))
+        .take(MAX_FLOOR_SETTING_NAMES)
+        .map(|name| Value::Str(name.clone()))
+        .collect();
+    if !clean.is_empty() && outcome == LocalTrustOutcome::Done {
+        members.push(("weaker", Value::Array(clean)));
+    }
     let _ = write_atomic(storage, &answer_name(id), &object(members), rng);
 }
 
 /// Reads and removes the answer to a request, once it is there.
 pub fn take_answer(storage: &dyn Storage, id: &Id) -> Option<LocalTrustOutcome> {
+    take_answer_with_weaker(storage, id).map(|(outcome, _)| outcome)
+}
+
+/// Reads and removes the answer together with any sanitized weaker-than-start setting names (`PF-1`, section 4).
+pub fn take_answer_with_weaker(storage: &dyn Storage, id: &Id) -> Option<(LocalTrustOutcome, Vec<String>)> {
     let name = answer_name(id);
-    let raw = match storage.read_file(&name, MAX_FILE_BYTES) {
+    let raw = match storage.read_file(&name, MAX_ANSWER_BYTES) {
         Ok(raw) => raw,
         Err(StorageError::NotFound | StorageError::InterruptedReplace) => return None,
         Err(_) => return None,
     };
-    let members = read(&raw)?;
+    let members = read_with_limit(&raw, MAX_ANSWER_BYTES)?;
     let outcome = match text(&members, "outcome")? {
         "done" => LocalTrustOutcome::Done,
         "unchanged" => LocalTrustOutcome::Unchanged,
@@ -174,8 +214,19 @@ pub fn take_answer(storage: &dyn Storage, id: &Id) -> Option<LocalTrustOutcome> 
         }
         _ => return None,
     };
+    let weaker = match members.get("weaker") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::Str(name) if is_setting_wire_name(name) => Some(name.clone()),
+                _ => None,
+            })
+            .take(MAX_FLOOR_SETTING_NAMES)
+            .collect(),
+        _ => Vec::new(),
+    };
     let _ = storage.remove_file(&name);
-    Some(outcome)
+    Some((outcome, weaker))
 }
 
 /// A `trust` command that changes something, as it was typed.
@@ -197,6 +248,18 @@ pub trait Surroundings {
     ///
     /// A text for the administrator when there was no answer.
     fn send(&mut self, action: &LocalTrustAction, clock_confirmed: bool) -> Result<LocalTrustOutcome, String>;
+    /// Same as [`Self::send`], also returning any setting names weaker than a new PC's floor start (`PF-1`, section 4).
+    ///
+    /// # Errors
+    ///
+    /// A text for the administrator when there was no answer.
+    fn send_with_weaker(
+        &mut self,
+        action: &LocalTrustAction,
+        clock_confirmed: bool,
+    ) -> Result<(LocalTrustOutcome, Vec<String>), String> {
+        self.send(action, clock_confirmed).map(|outcome| (outcome, Vec::new()))
+    }
     /// Shows a line and reads what is typed after it. `None` when nobody can type.
     fn ask(&mut self, question: &str) -> Option<String>;
     /// Shows a line.
@@ -239,7 +302,7 @@ pub fn carry_out(command: &LocalTrustCommand, pc: &mut dyn Surroundings) -> Resu
     }
     let mut clock_confirmed = command.accept_clock;
     loop {
-        let outcome = pc.send(&command.action, clock_confirmed)?;
+        let (outcome, weaker) = pc.send_with_weaker(&command.action, clock_confirmed)?;
         let problem = match outcome {
             LocalTrustOutcome::Done => {
                 match &command.action {
@@ -248,6 +311,12 @@ pub fn carry_out(command: &LocalTrustCommand, pc: &mut dyn Surroundings) -> Resu
                         let until = shown_time(ownrmm_agent_core::trust::mark_of(pc.wall_ms()));
                         pc.say("Done. This PC is in signed-script mode.");
                         pc.say(&format!("It refuses everything that is signed until {until}."));
+                        if !weaker.is_empty() {
+                            let names = weaker.join(", ");
+                            pc.say(&format!(
+                                "Note: the held policy accepted settings weaker than a new PC's floor start: {names}"
+                            ));
+                        }
                     }
                 }
                 return Ok(());
@@ -317,6 +386,60 @@ pub fn shown_time(ms: u64) -> String {
     let month = if march_month < 10 { march_month + 3 } else { march_month - 9 };
     let year = year_of_era + era * 400 + u64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02} {:02}:{:02} UTC", minute / 60, minute % 60)
+}
+
+/// Formats a Windows Application Event Log message for a protection-floor policy refusal (`PF-3`).
+///
+/// Includes `count` and at most `MAX_FLOOR_SETTING_NAMES` (32) validated `[a-z0-9_.-]{1,128}` setting names
+/// (`PR-273`). Rejects any entry outside that grammar so zero policy values or control characters can leak into the log.
+#[cfg(any(windows, test))]
+#[must_use]
+pub fn format_policy_refusal_event(settings: &[String], count: u32) -> String {
+    let names: Vec<&str> = settings
+        .iter()
+        .map(String::as_str)
+        .filter(|name| is_setting_wire_name(name))
+        .take(MAX_FLOOR_SETTING_NAMES)
+        .collect();
+    if names.is_empty() {
+        format!("Policy refused by protection floor (count={count}).")
+    } else {
+        format!("Policy refused by protection floor (count={count}): {}.", names.join(", "))
+    }
+}
+
+fn sanitize_key_id(raw: &str) -> String {
+    raw.bytes()
+        .filter(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        .take(64)
+        .map(char::from)
+        .collect()
+}
+
+fn summarize_exceptions_list(envelope: &Envelope) -> String {
+    let key_id = sanitize_key_id(&envelope.key_id);
+    let key_label = if key_id.is_empty() { "unknown" } else { key_id.as_str() };
+    let parsed = envelope
+        .unverified_payload(Purpose::Protection)
+        .ok()
+        .and_then(|bytes| json::parse(bytes, EXCEPTIONS_BYTES).ok())
+        .and_then(|value| match value {
+            Value::Object(members) => {
+                let expires_ms = time(&members, "expires_ms")?;
+                let count = match members.get("exceptions") {
+                    Some(Value::Array(items)) => items.len(),
+                    _ => return None,
+                };
+                Some((expires_ms, count))
+            }
+            _ => None,
+        });
+    match parsed {
+        Some((expires_ms, count)) => {
+            format!("signer {key_label}, expires {} ({expires_ms}), count {count}", shown_time(expires_ms))
+        }
+        None => format!("signer {key_label}, unreadable"),
+    }
 }
 
 /// Non-secret enrolled device identity from `identity.cache` used by `trust show` (`SI-58`, `SI-111`).
@@ -439,11 +562,24 @@ pub fn describe(
             for (rule_id, signed_ms) in rules {
                 line(format_args!("Taken back   the rule {rule_id}, as signed until {}", shown_time(signed_ms)));
             }
+            if record.protection_floor().is_some() {
+                line(format_args!("Protection floor: active"));
+            } else {
+                line(format_args!("Protection floor: none"));
+            }
+            if let Some(envelope) = record.exceptions_list() {
+                line(format_args!("Exceptions list: {}", summarize_exceptions_list(envelope)));
+            }
+            if let Some(request_id) = record.removal_in_progress() {
+                line(format_args!("Removal in progress: {request_id}"));
+            }
             // `SI-73`. What it does not check is said here as well, or somebody takes the mode for more than it is.
             line(format_args!("Checks       each {} before it starts", ENFORCES.join(", ")));
-            line(format_args!(
-                "Does not     refuse a policy that weakens this PC's protection. That comes in a later version."
-            ));
+            if record.protection_floor().is_none() {
+                line(format_args!(
+                    "Does not     refuse a policy that weakens this PC's protection. That comes in a later version."
+                ));
+            }
         }
     }
     line(format_args!("Clock        this PC says it is {}", shown_time(wall_ms)));
@@ -603,13 +739,14 @@ mod tests {
             "is in signed-script mode.",
             &anchor().to_string(),
             "none yet",
+            "Protection floor: active",
             "each script before it starts",
-            "refuse a policy that weakens",
             "until 2025-12-24 00:20 UTC",
             "2025-12-24 00:00 UTC",
         ] {
             assert!(inside.contains(part), "{part}: {inside}");
         }
+        assert!(!inside.contains("refuse a policy that weakens"), "{inside}");
         assert!(show(&Trust::Unreadable(None), TrustText::Absent).contains("CANNOT READ"));
         assert!(show(&Trust::Out(None), TrustText::Unsigned).contains("chose that"));
         let left = Trust::Out(Some(Box::new(record(None).left())));
@@ -697,5 +834,155 @@ mod tests {
         ] {
             assert_eq!(shown_time(ms), shown);
         }
+    }
+
+    #[test]
+    fn pf_3_pf_13_pf_23_trust_show_reports_floor_exceptions_and_removal_without_values() {
+        use ownrmm_agent_core::store::seal_record;
+        use ownrmm_agent_core::trust::TRUST_RECORD_PATH;
+        use ownrmm_proto::intent::protection::in_order;
+        use ownrmm_proto::intent::{Exception, Ledger, StoredTrust, TenantExceptions};
+        use ownrmm_proto::json::Value;
+
+        let active = TrustRecord::joining(anchor(), None, None, 0);
+        let active_out = describe(&Trust::In(Box::new(active)), &TrustText::Absent, None, None, 0).unwrap();
+        assert!(active_out.contains("Protection floor: active\n"), "{active_out}");
+        assert!(!active_out.contains("Exceptions list:"), "{active_out}");
+        assert!(!active_out.contains("Removal in progress:"), "{active_out}");
+
+        // Format-1/2 record without a protection floor reports `none`.
+        let no_floor = StoredTrust {
+            anchor: Some(anchor()),
+            key_list: None,
+            change_serial: 0,
+            floor_ms: 0,
+            ledger: Ledger::default(),
+            protection_floor: None,
+            exceptions_list: None,
+            newest_exceptions: None,
+            removal_in_progress: None,
+        };
+        let storage = SimulatedStorage::new();
+        let sealed = seal_record("trust", &no_floor.to_bytes().unwrap(), 3 * 1024 * 1024).unwrap();
+        storage.overwrite_raw(TRUST_RECORD_PATH, sealed);
+        let read_none = TrustRecord::read(&storage, 0).unwrap().unwrap();
+        let none_out = describe(&Trust::In(Box::new(read_none)), &TrustText::Absent, None, None, 0).unwrap();
+        assert!(none_out.contains("Protection floor: none\n"), "{none_out}");
+
+        // Exceptions list shows signer key_id, expires_ms, and count — ZERO policy values — plus removal_in_progress.
+        let op_key = SigningKey::from_seed(KeyFamily::Operator, &[9; 32]);
+        let expires_ms = 1_798_761_599_000;
+        let canary = "canary-secret-exclusion-value";
+        let list = TenantExceptions {
+            tenant_id: anchor().tenant_id().clone(),
+            signed_ms: 1_766_534_400_000,
+            expires_ms,
+            exceptions: in_order(vec![
+                Exception {
+                    family: "defender".to_owned(),
+                    setting: "pua_protection".to_owned(),
+                    value: Value::Str("off".to_owned()),
+                    until_ms: None,
+                },
+                Exception {
+                    family: "defender".to_owned(),
+                    setting: "exclusion_paths".to_owned(),
+                    value: Value::Str(canary.to_owned()),
+                    until_ms: None,
+                },
+            ]),
+        };
+        let env = list.sign(&op_key).unwrap();
+        let key_id = env.key_id.clone();
+        let req_id = Id::from_bytes([0x42; 16]);
+        let with_all =
+            StoredTrust { exceptions_list: Some(env), removal_in_progress: Some(req_id.clone()), ..no_floor };
+        let sealed_all = seal_record("trust", &with_all.to_bytes().unwrap(), 3 * 1024 * 1024).unwrap();
+        storage.overwrite_raw(TRUST_RECORD_PATH, sealed_all);
+        let read_all = TrustRecord::read(&storage, 0).unwrap().unwrap();
+        let all_out = describe(&Trust::In(Box::new(read_all)), &TrustText::Absent, None, None, 0).unwrap();
+        assert!(
+            all_out.contains(&format!(
+                "Exceptions list: signer {key_id}, expires 2026-12-31 23:59 UTC ({expires_ms}), count 2\n"
+            )),
+            "{all_out}"
+        );
+        assert!(all_out.contains(&format!("Removal in progress: {req_id}\n")), "{all_out}");
+        assert!(!all_out.contains(canary), "exception value leaked: {all_out}");
+        assert!(!all_out.contains("pua_protection"), "setting leaked: {all_out}");
+        assert!(!all_out.contains("exclusion_paths"), "setting leaked: {all_out}");
+
+        // Corrupt exceptions payload falls back safely without leaking payload bytes.
+        let corrupt_env = Envelope {
+            purpose: Purpose::Protection.as_str().to_owned(),
+            key_id: "deadbeef\nINJECTED".to_owned(),
+            payload: ownrmm_proto::encoding::Bytes(b"{bad json secret".to_vec()),
+            signature: ownrmm_proto::encoding::FixedBytes([0u8; 64]),
+        };
+        let summary = summarize_exceptions_list(&corrupt_env);
+        assert_eq!(summary, "signer deadbeefINJECTED, unreadable");
+        assert!(!summary.contains("secret"));
+        assert!(!summary.contains('\n'));
+    }
+
+    #[test]
+    fn pf_1_trust_join_weaker_answer_round_trips_max_32_names_and_prints_them() {
+        use ownrmm_agent_core::sim::{SimulatedRandom, SimulatedStorage};
+
+        let storage = SimulatedStorage::new();
+        let rng = SimulatedRandom::new(7);
+        let id = Id::from_bytes([0x19; 16]);
+
+        // 32 maximal 128-byte setting names exceed MAX_FILE_BYTES (2 KiB) and must round-trip via MAX_ANSWER_BYTES.
+        let mut names: Vec<String> = (0..32).map(|i| format!("defender.{i:02}_{}", "a".repeat(116))).collect();
+        names.push("defender.dropped_33".to_owned());
+        names.push("bad value=secret!".to_owned());
+        leave_answer_with_weaker(&storage, &rng, &id, LocalTrustOutcome::Done, &names);
+        let (outcome, got) = take_answer_with_weaker(&storage, &id).expect("answer must fit and decode");
+        assert_eq!(outcome, LocalTrustOutcome::Done);
+        assert_eq!(got.len(), MAX_FLOOR_SETTING_NAMES);
+        assert_eq!(got[0], names[0]);
+        assert!(got.iter().all(|name| !name.contains("secret") && !name.contains("dropped_33")));
+
+        // `carry_out` displays weaker setting names to the administrator on `Join`.
+        struct WeakerDesk {
+            weaker: Vec<String>,
+            said: Vec<String>,
+        }
+        impl Surroundings for WeakerDesk {
+            fn send(&mut self, _: &LocalTrustAction, _: bool) -> Result<LocalTrustOutcome, String> {
+                Ok(LocalTrustOutcome::Done)
+            }
+            fn send_with_weaker(
+                &mut self,
+                _: &LocalTrustAction,
+                _: bool,
+            ) -> Result<(LocalTrustOutcome, Vec<String>), String> {
+                Ok((LocalTrustOutcome::Done, self.weaker.clone()))
+            }
+            fn ask(&mut self, _: &str) -> Option<String> {
+                Some("yes".to_owned())
+            }
+            fn say(&mut self, line: &str) {
+                self.said.push(line.to_owned());
+            }
+            fn wall_ms(&self) -> u64 {
+                0
+            }
+            fn wait_for_time(&mut self) -> bool {
+                false
+            }
+        }
+        let mut desk = WeakerDesk {
+            weaker: vec!["defender.exclusion_paths".to_owned(), "defender.pua_protection".to_owned()],
+            said: Vec::new(),
+        };
+        let command = LocalTrustCommand { action: LocalTrustAction::Join(anchor()), yes: true, accept_clock: false };
+        carry_out(&command, &mut desk).expect("carry_out");
+        assert!(
+            desk.said.iter().any(|line| line.contains("defender.exclusion_paths, defender.pua_protection")),
+            "{:?}",
+            desk.said
+        );
     }
 }

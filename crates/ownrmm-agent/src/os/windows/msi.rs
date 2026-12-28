@@ -69,6 +69,9 @@ const EVENT_KEPT: u32 = 101;
 const EVENT_REMOVED: u32 = 102;
 const EVENT_REMOVED_OFFLINE: u32 = 103;
 const EVENT_WAITS_FOR_RESTART: u32 = 104;
+/// A policy was refused by the protection floor (`PF-3`). Disjoint from setup (100–104), [`Refusal`] (110–131), and
+/// recovery (140–141).
+pub(super) const EVENT_POLICY_REFUSED: u32 = 150;
 /// What `ownrmm-agent.exe` is called while it waits for its deletion. The clean-up script knows the name too.
 const REMOVED_EXTENSION: &str = "exe.removed";
 /// What the program of a failed upgrade or repair is called until the last rollback action deletes it.
@@ -1119,8 +1122,9 @@ pub(super) fn finish_console_removal(root: &Path, exe: &Path) -> Result<(), Stop
     // The console's removal has waited until an update was over (UP-19). Its files may still be there.
     clear_update(exe, None).map_err(|err| incomplete(err.stuck()))?;
     // If it does not all go, the mark stays: whoever comes next knows that this identity is finished.
-    Patience::new()
-        .repeat(Stuck::in_use, || clear_state(root, &[REMOVAL_MARK, PROOF_FILE_NAME]))
+    // Three passes guarantee `config.json` is deleted before `trust.cache` regardless of `fs::read_dir` order
+    // (`PF-23`, item 1; `PR-274`, item 4).
+    msi_setup::clear_state_three_pass(|keep| Patience::new().repeat(Stuck::in_use, || clear_state(root, keep)))
         .map_err(incomplete)?;
     // Once the mark is gone the scripts may install again, under the program's own name.
     set_aside(exe, &exe.with_extension(REMOVED_EXTENSION)).map_err(incomplete)?;

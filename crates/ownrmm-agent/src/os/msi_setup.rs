@@ -1260,6 +1260,32 @@ pub fn self_check_portable() -> Result<(), String> {
     }
 }
 
+/// The three `keep` lists used by `finish_console_removal` so `config.json` is strictly deleted before
+/// `trust.cache` regardless of `fs::read_dir` order (`PF-23`, item 1; `PR-274`, item 4).
+#[cfg(any(windows, test))]
+#[must_use]
+pub const fn removal_keep_passes() -> [&'static [&'static str]; 3] {
+    [
+        &[REMOVAL_MARK, PROOF_FILE_NAME, CONFIG_FILE_NAME, TRUST_RECORD_PATH],
+        &[REMOVAL_MARK, PROOF_FILE_NAME, TRUST_RECORD_PATH],
+        &[REMOVAL_MARK, PROOF_FILE_NAME],
+    ]
+}
+
+/// Executes [`removal_keep_passes`] in order, stopping immediately on the first error so a failure in pass 1 or 2
+/// leaves `trust.cache` intact (`PF-23`, item 1; `PR-274`, item 4).
+///
+/// # Errors
+///
+/// The first error returned by `clear_pass`.
+#[cfg(any(windows, test))]
+pub fn clear_state_three_pass<E>(mut clear_pass: impl FnMut(&[&str]) -> Result<(), E>) -> Result<(), E> {
+    for keep in removal_keep_passes() {
+        clear_pass(keep)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "msi_setup_tests.rs"]
 mod tests;

@@ -1418,7 +1418,16 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             );
             // The scripts first: whoever asked may be told only what is already so.
             self.follow_trust(driver);
-            driver.answer_local_trust_request(&request.request_id, outcome);
+            let weaker = if outcome == crate::trust::LocalTrustOutcome::Done
+                && matches!(
+                    request.action,
+                    crate::trust::LocalTrustAction::Join(_) | crate::trust::LocalTrustAction::NewRecord(_)
+                ) {
+                ownrmm_policy::format_setting_names(self.trust.weaker_than_start()).0
+            } else {
+                Vec::new()
+            };
+            driver.answer_local_trust_request_with_weaker(&request.request_id, outcome, &weaker);
         }
         let changes = self.trust.changes();
         self.trust.tick(driver);

@@ -54,6 +54,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FindFirstVolumeW, FindNextVolumeW, FlushFileBuffers, GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
     OPEN_ALWAYS, OPEN_EXISTING, READ_CONTROL, ReadFile, WriteFile,
 };
+use windows_sys::Win32::System::EventLog::EVENTLOG_WARNING_TYPE;
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows_sys::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{CreateEventW, GetSystemTimes, SetEvent, WaitForMultipleObjects};
@@ -1283,6 +1284,11 @@ impl AgentDriver for WindowsAgentDriver {
         }
     }
 
+    fn log_policy_refusal(&mut self, settings: &[String], count: u32) {
+        let message = trust_local::format_policy_refusal_event(settings, count);
+        super::msi::log_event(EVENTLOG_WARNING_TYPE, super::msi::EVENT_POLICY_REFUSED, &message);
+    }
+
     fn pending_enrollment_token(&self) -> Option<EnrollmentToken> {
         read_protected_enroll_token(&self.enroll_token_path)
     }
@@ -1352,6 +1358,15 @@ impl AgentDriver for WindowsAgentDriver {
 
     fn answer_local_trust_request(&mut self, request_id: &Id, outcome: LocalTrustOutcome) {
         trust_local::leave_answer(&self.storage, &self.rng, request_id, outcome);
+    }
+
+    fn answer_local_trust_request_with_weaker(
+        &mut self,
+        request_id: &Id,
+        outcome: LocalTrustOutcome,
+        weaker: &[String],
+    ) {
+        trust_local::leave_answer_with_weaker(&self.storage, &self.rng, request_id, outcome, weaker);
     }
 
     fn awake_ms(&self) -> u64 {
