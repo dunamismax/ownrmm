@@ -19,6 +19,7 @@ pub mod remote_access_parse;
 pub mod rustdesk_id;
 pub mod rustdesk_service;
 pub mod service_path;
+pub mod terminal_ipc;
 pub mod throttle;
 pub mod trust_local;
 pub mod uninstall_actor;
@@ -489,6 +490,19 @@ pub fn run_notice(args: &[String]) -> bool {
 /// Shows the notice before a restart (unsupported on non-Windows platforms).
 #[cfg(not(windows))]
 pub fn run_notice(_args: &[String]) -> bool {
+    false
+}
+
+/// Runs the short-lived per-terminal ConPTY host process (`RT-64`, `Q-205`). `false` if invoked without its
+/// parent-supplied control pipe or with invalid arguments/handles.
+#[cfg(windows)]
+pub fn run_terminal_host(args: &[String]) -> bool {
+    windows::run_terminal_host(args)
+}
+
+/// Runs the short-lived per-terminal ConPTY host process (unsupported on non-Windows platforms).
+#[cfg(not(windows))]
+pub fn run_terminal_host(_args: &[String]) -> bool {
     false
 }
 

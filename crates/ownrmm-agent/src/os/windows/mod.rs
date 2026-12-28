@@ -42,6 +42,7 @@ pub mod wmi;
 pub mod wua;
 
 pub use notice_window::run as run_notice;
+pub use terminal::run_host as run_terminal_host;
 #[cfg(feature = "windows-updates")]
 mod restarting;
 #[cfg(feature = "windows-updates")]

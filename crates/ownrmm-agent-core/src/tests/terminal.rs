@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use ownrmm_proto::terminal::{TerminalEnd, TerminalRefusal, TerminalShell, TerminalSize};
 
 use crate::terminal::{
-    INPUT_BUFFER_BYTES, NotStarted, OUTPUT_BUFFER_BYTES, Pty, PtyHost, TerminalBackend as _, TerminalEnding,
+    INPUT_BUFFER_BYTES, NotStarted, OUTPUT_BUFFER_BYTES, Pty, PtyExit, PtyHost, TerminalBackend as _, TerminalEnding,
     TerminalKey, TerminalLimits, TerminalStatus, Terminals,
 };
 
@@ -48,7 +48,7 @@ struct Manner {
 struct Inside {
     printed: Vec<u8>,
     typed: Vec<u8>,
-    exit: Option<Option<i64>>,
+    exit: Option<PtyExit>,
     is_tree_gone: bool,
     is_host_gone: bool,
     may_go: bool,
@@ -86,7 +86,11 @@ impl Console {
     }
 
     fn exits(&self, code: i64) {
-        self.change(|inside| inside.exit = Some(Some(code)));
+        self.change(|inside| inside.exit = Some(PtyExit::Exited(Some(code))));
+    }
+
+    fn helper_fails(&self) {
+        self.change(|inside| inside.exit = Some(PtyExit::Failed));
     }
 
     fn typed(&self) -> Vec<u8> {
@@ -142,12 +146,12 @@ impl Pty for Held {
         self.0.change(|inside| inside.size = Some(size));
     }
 
-    fn wait_for_exit(&self, most: Duration) -> Option<Option<i64>> {
+    fn wait_for_exit(&self, most: Duration) -> Option<PtyExit> {
         assert!(!self.0.manner.wait_panics, "a test's panic");
         let inside = self.0.inside();
         let is_there = |it: &mut Inside| it.exit.is_none() && !it.is_tree_gone;
         let (inside, _) = self.0.changed.wait_timeout_while(inside, most, is_there).expect("the console");
-        inside.exit.or(inside.is_tree_gone.then_some(Some(1)))
+        inside.exit.or(inside.is_tree_gone.then_some(PtyExit::Exited(Some(1))))
     }
 
     fn end_tree(&self) {
@@ -784,4 +788,20 @@ fn rt_34_the_tree_is_ended_before_the_close_begins() {
         assert!(scene.ending(key).tree_ended);
         assert_eq!(console.inside().calls.first(), Some(&"tree"));
     }
+}
+
+/// `RT-64`: an unexpected helper failure while the output buffer is completely full (`RT-23`) ends the terminal
+/// immediately as `Failed`, wakes the blocked reader thread without deadlock, and cleans up everything.
+#[test]
+fn rt_64_helper_failure_with_full_output_buffer_ends_as_failed_without_deadlock() {
+    let mut scene = Scene::new(Manner { floods: true, ..Manner::default() });
+    let (key, console) = scene.runs(LONG);
+    until("the output buffer fills up", || scene.terminals.output_waiting(key) == OUTPUT_BUFFER_BYTES);
+    console.helper_fails();
+    let ending = scene.ending(key);
+    assert_eq!(
+        ending,
+        TerminalEnding { why: TerminalEnd::Failed, exit_code: None, tree_ended: true, output_dropped: false }
+    );
+    scene.nothing_is_left(key);
 }

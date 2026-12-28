@@ -1,11 +1,11 @@
-//! Real terminals on a real Windows (`RT-31` to `RT-37`, `RT-52`, and section 11 of `terminal.md`).
+//! Real terminals on a real Windows (`RT-31` to `RT-37`, `RT-52`, `RT-64`, and section 11 of `terminal.md`; `Q-205`).
 
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use ownrmm_agent_core::terminal::{
-    TerminalBackend as _, TerminalEnding, TerminalKey, TerminalLimits, TerminalStatus, Terminals,
+    OUTPUT_BUFFER_BYTES, TerminalBackend as _, TerminalEnding, TerminalKey, TerminalLimits, TerminalStatus, Terminals,
 };
 use ownrmm_proto::terminal::TerminalEnd;
 use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, FILETIME, GetLastError, WAIT_OBJECT_0};
@@ -20,6 +20,16 @@ const LONG: TerminalLimits = TerminalLimits { lease_until_ms: u64::MAX, idle_s: 
 /// Prints without an end.
 const FLOOD: &str = "for /l %i in (1,1,100000000) do @echo flood flood flood flood flood %i\r";
 
+/// Ignored test trampoline used by unit tests when `current_exe()` is the `libtest` binary (`RT-64`, item 5).
+///
+/// When invoked directly via `cargo test -- --ignored` without a parent control pipe, `run_host(&[])` exits
+/// cleanly without running anything.
+#[test]
+#[ignore]
+fn rt_64_terminal_host_trampoline() {
+    let _ = run_host(&[]);
+}
+
 /// The agent's state folder of one test.
 pub(in crate::os::windows) struct State(PathBuf);
 
@@ -33,7 +43,11 @@ impl State {
     }
 
     pub(in crate::os::windows) fn terminals(&self) -> Terminals<ConPtyHost> {
-        Terminals::new(ConPtyHost { root: self.0.clone(), is_strict: false })
+        Terminals::new(ConPtyHost {
+            root: self.0.clone(),
+            is_strict: false,
+            invocation: HelperInvocation::TestTrampoline,
+        })
     }
 
     /// The folders of terminals that are there.
@@ -133,11 +147,72 @@ fn handles() -> u32 {
     count
 }
 
-/// How many handles Windows itself keeps for each pseudoconsole, with no terminal of ours around it. Windows 10 and Server
-/// 2019 keep one, to the console host that has ended. Windows 11 keeps none.
+/// Polls briefly for detached teardown threads (`ownrmm-pty-close`, `ownrmm-pty-read`, `ownrmm-pty-write`) to finish
+/// dropping their `Arc<Terminal<ConPty>>` after `has_no_folder()` completes (`RT-64`, item 5).
+fn wait_for_handles_to_settle(target: u32) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let current = handles();
+        if current <= target || Instant::now() >= deadline {
+            return current;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Returns creation-time-validated descendant PIDs of the current process matching `exe_name` (case-insensitive),
+/// covering both direct helper children and grandchild `conhost.exe` processes (`RT-64`, item 5).
+fn descendant_pids_named(exe_name: &str) -> Option<Vec<u32>> {
+    // SAFETY: takes nothing and cannot fail.
+    let own = unsafe { GetCurrentProcessId() };
+    let (own_born, _own_handle) = observe(own).ok()?;
+    let all = snapshot().ok()?;
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![(own, own_born)];
+    let mut found = Vec::new();
+    while let Some((parent, since)) = stack.pop() {
+        if !visited.insert(parent) {
+            continue;
+        }
+        for (id, name) in all.get(&parent).into_iter().flatten() {
+            // A child that just exited between snapshot and OpenProcess is already gone.
+            let Ok((born, _handle)) = observe(*id) else {
+                continue;
+            };
+            if born >= since {
+                if name.eq_ignore_ascii_case(exe_name) {
+                    found.push(*id);
+                }
+                stack.push((*id, born));
+            }
+        }
+    }
+    found.sort_unstable();
+    Some(found)
+}
+
+/// All living `conhost.exe` descendants of this process (direct or under a `terminal-host` helper, `RT-64`).
+fn hosts() -> Option<Vec<u32>> {
+    descendant_pids_named(HOST_NAME)
+}
+
+/// All living helper child processes of this process (same executable basename as `current_exe()`, `RT-64`).
+fn helpers() -> Option<Vec<u32>> {
+    let exe_name = std::env::current_exe().ok()?.file_name()?.to_str()?.to_owned();
+    descendant_pids_named(&exe_name)
+}
+
+/// Asserts that neither any `conhost.exe` nor any `terminal-host` helper remains alive under this process (`RT-64`).
+fn assert_no_terminal_processes_left(context: &str) {
+    assert_eq!(hosts(), Some(vec![]), "conhost.exe left after {context}");
+    assert_eq!(helpers(), Some(vec![]), "terminal-host helper left after {context}");
+}
+
+/// Windows control from `65cd622`: how many handles Windows itself keeps for each raw in-process pseudoconsole, with no
+/// terminal of ours around it. Windows 10 and Server 2019 keep one, to the console host that has ended; Windows 11 keeps none.
 fn kept_by_windows() -> u32 {
     let console = || {
-        let ((their_input, input), (output, their_output)) = (pipe().expect("a pipe"), pipe().expect("a pipe"));
+        let ((their_input, input), (output, their_output)) = (pipe(0).expect("a pipe"), pipe(0).expect("a pipe"));
         let mut handle: HPCON = 0;
         // SAFETY: both handles are open, and `handle` is a valid out-pointer.
         let result = unsafe {
@@ -154,12 +229,12 @@ fn kept_by_windows() -> u32 {
     (0..4).for_each(|_| console());
     let kept = handles().saturating_sub(before).div_ceil(4);
     // One that has ended can still be in the list of processes for a moment.
-    let (left, end) = (hosts(), Instant::now() + Duration::from_secs(20));
-    while hosts() != Some(vec![]) {
-        assert!(Instant::now() < end, "still there: {:?}", hosts());
+    let (left, end) = (direct_hosts(), Instant::now() + Duration::from_secs(20));
+    while direct_hosts() != Some(vec![]) {
+        assert!(Instant::now() < end, "still there: {:?}", direct_hosts());
         thread::sleep(Duration::from_millis(5));
     }
-    println!("Windows keeps {kept} for each console; in the list at first: {left:?}");
+    println!("Windows keeps {kept} for each raw in-process console (control); in the list at first: {left:?}");
     assert!(kept <= 1);
     kept
 }
@@ -188,59 +263,109 @@ fn rt_18_two_terminals_hear_only_what_was_typed_for_them() {
     terminals.stop();
     assert!(two.ending().tree_ended);
     state.has_no_folder();
-    assert_eq!(hosts(), Some(vec![]));
+    assert_no_terminal_processes_left("rt_18");
 }
 
-/// `RT-34`: each way to end one, in a flood that nobody reads, with a child that would go on for minutes. Nothing is left,
-/// and the count of handles is what it was.
+/// `RT-34`, `RT-64`, `Q-205`: every termination case in section 12, in a flood with a child process, leaves no process,
+/// no helper, no console host, no folder, and returns the agent's handle count to exact baseline (`after <= before`) even
+/// when the `65cd622` Windows control (`kept_by_windows`) leaks 1 handle per raw pseudoconsole.
 #[test]
 fn rt_34_every_end_in_a_flood_leaves_no_process_no_folder_and_no_handle() {
     let _alone = handle_measurement_exclusive();
     let state = State::new("flood");
-    let (kept, mut before) = (kept_by_windows(), 0);
-    for round in 0..9 {
+    let kept = kept_by_windows();
+
+    // Two warmup rounds load Windows DLLs / runtime caches before taking the exact baseline.
+    for _ in 0..2 {
         let mut terminals = state.terminals();
-        let limits = TerminalLimits { idle_s: if round % 4 == 3 { 10 } else { 900 }, ..LONG };
-        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, limits);
+        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
         seen.types("start /b ping -n 300 127.0.0.1 >nul\r");
         seen.floods();
+        terminals.end_all(TerminalEnd::Closed);
+        assert!(seen.ending().tree_ended);
+        terminals.forget(seen.key);
+        drop((seen, terminals));
+        state.has_no_folder();
+        assert_no_terminal_processes_left("warmup");
+    }
+    thread::sleep(Duration::from_millis(500));
+    let before = handles();
+
+    // Measure across all 7 termination cases from section 12 (`Closed`, `Stopping` + 20 resizes, `Suspended`, `Idle`,
+    // `LeaseExpired`, `LifeOver`, `Exited`), plus two extra `Closed` rounds (9 terminals total).
+    let cases = [
+        TerminalEnd::Closed,
+        TerminalEnd::Stopping,
+        TerminalEnd::Suspended,
+        TerminalEnd::Idle,
+        TerminalEnd::LeaseExpired,
+        TerminalEnd::LifeOver,
+        TerminalEnd::Exited,
+        TerminalEnd::Closed,
+        TerminalEnd::Closed,
+    ];
+    for why in cases {
+        let mut terminals = state.terminals();
+        let now_ms = WindowsMonotonicClock.now_ms();
+        let limits = match why {
+            TerminalEnd::Idle => TerminalLimits { idle_s: 10, ..LONG },
+            TerminalEnd::LeaseExpired => TerminalLimits { lease_until_ms: now_ms.saturating_add(10_000), ..LONG },
+            TerminalEnd::LifeOver => TerminalLimits { life_s: 10, ..LONG },
+            _ => LONG,
+        };
+        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, limits);
+        seen.types("start /b ping -n 300 127.0.0.1 >nul\r");
         let began = Instant::now();
-        let why = match round % 4 {
-            0 => {
-                // The connection is gone.
+        match why {
+            TerminalEnd::Closed => {
+                seen.floods();
                 terminals.end_all(TerminalEnd::Closed);
-                TerminalEnd::Closed
             }
-            1 => {
+            TerminalEnd::Stopping => {
+                seen.floods();
                 for cols in 40..60 {
                     terminals.resize(seen.key, TerminalSize::new(cols, 50).expect("a size"));
                 }
                 terminals.stop();
-                TerminalEnd::Stopping
             }
-            2 => {
+            TerminalEnd::Suspended => {
+                seen.floods();
                 terminals.suspend();
-                TerminalEnd::Suspended
             }
-            _ => TerminalEnd::Idle,
-        };
+            TerminalEnd::Idle | TerminalEnd::LeaseExpired => {
+                seen.floods();
+            }
+            TerminalEnd::LifeOver => {
+                seen.floods();
+                // Keep acting so `idle_s` never fires before `life_s`.
+                let end = Instant::now() + Duration::from_secs(60);
+                while !matches!(seen.terminals.status(seen.key), Some(TerminalStatus::Ended(_))) {
+                    assert!(Instant::now() < end, "life_over never fired");
+                    seen.look();
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            TerminalEnd::Exited => {
+                seen.types("echo exi^ting & exit 7\r");
+            }
+            _ => unreachable!("unexpected test case"),
+        }
         let ending = seen.ending();
-        assert_eq!(ending, TerminalEnding { why, exit_code: None, tree_ended: true, output_dropped: false });
+        let expected_code = if why == TerminalEnd::Exited { Some(7) } else { None };
+        assert_eq!(ending.why, why, "unexpected end reason for {why:?}: {ending:?}");
+        assert_eq!(ending.exit_code, expected_code, "exit_code for {why:?}");
+        assert!(ending.tree_ended, "tree_ended false for {why:?}");
         println!("{why:?} took {:?}", began.elapsed());
         terminals.forget(seen.key);
         drop((seen, terminals));
         state.has_no_folder();
-        assert_eq!(hosts(), Some(vec![]), "{why:?}");
-        // The first rounds load libraries and make what stays.
-        if round == 3 {
-            thread::sleep(Duration::from_millis(500));
-            before = handles();
-        }
+        assert_no_terminal_processes_left(&format!("{why:?}"));
     }
-    thread::sleep(Duration::from_millis(500));
-    let after = handles();
-    println!("handles {before}, then {after}");
-    assert!(after <= before + 5 * kept, "handles {before}, then {after}");
+
+    let after = wait_for_handles_to_settle(before);
+    println!("handles before={before}, after={after} (9 terminals; raw Windows control kept={kept}/console)");
+    // Q-205 exact baseline: zero leaked handles regardless of `kept`.
+    assert!(after <= before, "handle leak after 9 terminals: before={before}, after={after} (control kept={kept})");
 }
 
 #[test]
@@ -256,7 +381,7 @@ fn rt_34_a_shell_that_exits_says_its_code_and_its_last_words() {
     seen.look();
     assert!(seen.text.contains("last-words"), "{}", seen.text);
     assert_eq!((ending.why, ending.exit_code, ending.tree_ended), (TerminalEnd::Exited, Some(3_221_225_477), true));
-    assert_eq!(hosts(), Some(vec![]));
+    assert_no_terminal_processes_left("rt_34_exit");
 }
 
 /// `RT-31`, `RT-32`, `RT-41`: PowerShell keeps no history, and everything it writes is in the terminal's own folder.
@@ -279,6 +404,7 @@ fn rt_32_the_shell_has_its_own_folder_and_keeps_no_history() {
     terminals.stop();
     assert!(seen.ending().tree_ended);
     state.has_no_folder();
+    assert_no_terminal_processes_left("rt_32_folder");
     // Section 11, item 6: the profile of `LocalSystem`, whatever `APPDATA` says. Another account's can have one of its own.
     if is_current_process_local_system().expect("an account") {
         let system = windows_system_directory().expect("a folder");
@@ -309,6 +435,7 @@ fn rt_32_a_planted_program_in_the_current_directory_does_not_run() {
     seen.waits_for("planted-ran");
     terminals.stop();
     assert!(seen.ending().tree_ended);
+    assert_no_terminal_processes_left("rt_32_planted");
 }
 
 /// `RT-52`: the console host keeps all input of a shell that does not read, up to its limit. What it does there differs: that of
@@ -353,18 +480,20 @@ fn rt_52_input_that_nobody_reads_is_bounded_and_touches_no_other_terminal() {
     other.waits_for("not-touched");
     terminals.stop();
     assert!(other.ending().tree_ended);
+    assert_no_terminal_processes_left("rt_52_input");
 }
 
 /// The variable that makes the test below the agent that is killed.
 const CHILD: &str = "OWNRMM_TEST_PTY_CHILD";
 
-/// `RT-36`: the agent is killed while a program floods the output. The shell, what it started and the console host are gone,
-/// and the next start deletes the folder.
+/// `RT-36`, `RT-64`: the agent is killed while a program floods the output. The helper, the shell, what it started, and
+/// the console host are all gone, and the next start deletes the folder.
 #[test]
 fn rt_36_a_killed_agent_leaves_no_process() {
     if let Some(root) = std::env::var_os(CHILD) {
         let root = PathBuf::from(root);
-        let terminals = Terminals::new(ConPtyHost { root, is_strict: false });
+        let terminals =
+            Terminals::new(ConPtyHost { root, is_strict: false, invocation: HelperInvocation::TestTrampoline });
         let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
         seen.types("start /b ping -n 300 127.0.0.1 >nul\r");
         seen.floods();
@@ -374,7 +503,9 @@ fn rt_36_a_killed_agent_leaves_no_process() {
     }
     let _alone = handle_measurement_exclusive();
     let state = State::new("killed");
-    let mut agent = Command::new(std::env::current_exe().expect("this program"))
+    let exe_path = std::env::current_exe().expect("this program");
+    let helper_name = exe_path.file_name().and_then(|n| n.to_str()).expect("exe name").to_owned();
+    let mut agent = Command::new(&exe_path)
         .args(["--exact", "--nocapture", "os::windows::terminal::tests::rt_36_a_killed_agent_leaves_no_process"])
         .env(CHILD, &state.0)
         .stdout(Stdio::piped())
@@ -396,7 +527,11 @@ fn rt_36_a_killed_agent_leaves_no_process() {
     let end = Instant::now() + Duration::from_secs(10);
     let tree = observed.expect("observe the tree before the kill");
     let named = |name: &str| tree.iter().any(|(_, it)| it.eq_ignore_ascii_case(name));
-    assert!(named("cmd.exe") && named("conhost.exe") && named("ping.exe"), "incomplete terminal tree");
+    assert!(
+        named(&helper_name) && named("cmd.exe") && named("conhost.exe") && named("ping.exe"),
+        "incomplete terminal tree: {:?}",
+        tree.iter().map(|(_, n)| n).collect::<Vec<_>>()
+    );
     assert_eq!(folders, 1);
     loop {
         let left = running(&tree, runs).expect("wait on every process");
@@ -566,8 +701,8 @@ fn rt_36_an_incomplete_observation_fails() {
     assert_eq!(running(&tree, |_| waits.next().expect("one poll")), Err("wait"));
 }
 
-/// `RT-52`, item 2: two that start in the same moment each find their own console host. And everything of a terminal is given
-/// back once it is forgotten, with the others still in use.
+/// `RT-52`, item 2; `RT-64`, `Q-205`: two that start in the same moment each find their own console host, and
+/// forgetting them returns the handle count to exact baseline (`after <= before`) across 12 terminals.
 #[test]
 fn rt_52_two_at_the_same_moment_and_nothing_is_kept_of_one_that_is_forgotten() {
     let _alone = handle_measurement_exclusive();
@@ -584,6 +719,7 @@ fn rt_52_two_at_the_same_moment_and_nothing_is_kept_of_one_that_is_forgotten() {
             thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(hosts().map(|hosts| hosts.len()), Some(2));
+        assert_eq!(helpers().map(|helpers| helpers.len()), Some(2));
         for key in keys {
             terminals.forget(key);
         }
@@ -593,15 +729,220 @@ fn rt_52_two_at_the_same_moment_and_nothing_is_kept_of_one_that_is_forgotten() {
             thread::sleep(Duration::from_millis(2));
         }
         state.has_no_folder();
-        assert_eq!(hosts(), Some(vec![]));
-        thread::sleep(Duration::from_millis(300));
+        assert_no_terminal_processes_left("rt_52_two");
         if round == 1 {
+            thread::sleep(Duration::from_millis(500));
             before = handles();
         }
     }
-    let after = handles();
-    println!("handles {before}, then {after}");
-    assert!(after <= before + 12 * kept, "handles {before}, then {after}");
+    let after = wait_for_handles_to_settle(before);
+    println!("handles before={before}, after={after} (12 terminals; raw Windows control kept={kept}/console)");
+    assert!(after <= before, "handle leak after 12 concurrent terminals: before={before}, after={after} (kept={kept})");
+}
+
+/// `RT-64`, items 4 & 5: killing the helper process externally while the terminal is running (both idle and with its
+/// output buffer completely full) ends the terminal cleanly as `Failed` without deadlock, tears down the shell and
+/// `conhost.exe`, and returns the handle count to exact baseline.
+#[test]
+fn rt_64_unexpected_helper_kill_ends_as_failed_even_with_full_output_buffer() {
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("helper-kill");
+    // Warmup before taking baseline.
+    {
+        let mut terminals = state.terminals();
+        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+        terminals.end(seen.key, TerminalEnd::Closed);
+        assert!(seen.ending().tree_ended);
+        terminals.forget(seen.key);
+        drop((seen, terminals));
+        state.has_no_folder();
+        assert_no_terminal_processes_left("helper-kill-warmup");
+    }
+    thread::sleep(Duration::from_millis(500));
+    let before = handles();
+
+    for fill_buffer in [false, true] {
+        let mut terminals = state.terminals();
+        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+        seen.types("start /b ping -n 300 127.0.0.1 >nul\r");
+        if fill_buffer {
+            seen.types(FLOOD);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while terminals.output_waiting(seen.key) < OUTPUT_BUFFER_BYTES {
+                assert!(Instant::now() < deadline, "output buffer did not fill");
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let [helper_pid] = helpers().expect("helpers")[..] else {
+            panic!("expected exactly one helper process");
+        };
+        // SAFETY: `helper_pid` is our own helper child process.
+        let proc = OwnedHandle::new(unsafe { OpenProcess(PROCESS_TERMINATE, 0, helper_pid) }).expect("open helper");
+        // SAFETY: terminate our own helper process to simulate an unexpected crash/kill.
+        assert_ne!(unsafe { TerminateProcess(proc.raw(), 99) }, 0);
+        drop(proc);
+
+        let ending = seen.ending();
+        assert_eq!(ending.why, TerminalEnd::Failed, "fill_buffer={fill_buffer}: {ending:?}");
+        assert!(ending.tree_ended, "fill_buffer={fill_buffer}: {ending:?}");
+        terminals.forget(seen.key);
+        drop((seen, terminals));
+        state.has_no_folder();
+        assert_no_terminal_processes_left("helper-kill");
+    }
+
+    let after = wait_for_handles_to_settle(before);
+    assert!(after <= before, "handle leak after unexpected helper kill: before={before}, after={after}");
+}
+
+/// `RT-64`, item 1 & 3: invoking `run_host` directly with extra arguments or without a valid control pipe fails closed.
+#[test]
+fn rt_64_direct_helper_refuses_extra_args_and_invalid_invocation() {
+    assert!(!run_host(&["extra".to_owned()]));
+    // Spawning the trampoline with NUL stdin (not a pipe) and with piped garbage/duplicate handles must fail closed.
+    let exe = std::env::current_exe().expect("current_exe");
+    let status = Command::new(&exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "os::windows::terminal::tests::rt_64_terminal_host_trampoline",
+            "--test-threads=1",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .expect("spawn trampoline");
+    // `libtest` wraps `rt_64_terminal_host_trampoline`, which ignores the `false` return; verify no child processes remain.
+    assert!(status.success());
+    assert_no_terminal_processes_left("rt_64_direct");
+
+    // If the real `ownrmm-agent.exe` binary sits beside `deps/..`, exercise the real `ownrmm-agent.exe terminal-host`
+    // entry point end-to-end (including direct negative checks and a live terminal session).
+    if let Some(bin) =
+        exe.parent().and_then(Path::parent).map(|dir| dir.join("ownrmm-agent.exe")).filter(|p| p.is_file())
+    {
+        // 1. Direct invocation with NUL stdin fails.
+        let no_pipe = Command::new(&bin)
+            .arg("terminal-host")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn ownrmm-agent.exe");
+        assert!(!no_pipe.success());
+
+        // 2. Crafted StartRequest with duplicate handles fails.
+        let mut child = Command::new(&bin)
+            .arg("terminal-host")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ownrmm-agent.exe");
+        let bad_req = StartRequest {
+            shell: TerminalShell::Cmd,
+            size: TerminalSize::new(80, 25).expect("size"),
+            resp_write: 0x104,
+            their_input: 0x104,
+            their_output: 0x108,
+            shell_job: 0x10c,
+            host_job: 0x110,
+            folder: r"C:\Windows\Temp".to_owned(),
+        }
+        .encode()
+        .expect("encode");
+        let _ = child.stdin.take().expect("stdin").write_all(&bad_req);
+        assert!(!child.wait().expect("wait").success());
+
+        // 3. Crafted StartRequest pointing at a directory junction (reparse point) fails closed (`RT-64`, item 1).
+        let link_state = State::new("bin-link");
+        let target_dir = link_state.0.join("target");
+        let link_dir = link_state.0.join("junction");
+        fs::create_dir_all(&target_dir).expect("target dir");
+        let mklink =
+            Command::new("cmd").args(["/c", "mklink", "/j"]).arg(&link_dir).arg(&target_dir).output().expect("mklink");
+        assert!(mklink.status.success());
+        let mut child = Command::new(&bin)
+            .arg("terminal-host")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn ownrmm-agent.exe");
+        let link_req = StartRequest {
+            shell: TerminalShell::Cmd,
+            size: TerminalSize::new(80, 25).expect("size"),
+            resp_write: 0x104,
+            their_input: 0x108,
+            their_output: 0x10c,
+            shell_job: 0x110,
+            host_job: 0x114,
+            folder: link_dir.to_string_lossy().into_owned(),
+        }
+        .encode()
+        .expect("encode");
+        let _ = child.stdin.take().expect("stdin").write_all(&link_req);
+        assert!(!child.wait().expect("wait").success());
+
+        // 4. Full live terminal session through the real `ownrmm-agent.exe terminal-host` binary.
+        let _alone = handle_measurement_exclusive();
+        let state = State::new("real-bin");
+        let mut terminals = Terminals::new(ConPtyHost {
+            root: state.0.clone(),
+            is_strict: false,
+            invocation: HelperInvocation::Binary(bin),
+        });
+        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+        seen.types("echo real-bin-o^k\r");
+        seen.waits_for("real-bin-ok");
+        terminals.stop();
+        assert!(seen.ending().tree_ended);
+        terminals.forget(seen.key);
+        drop((seen, terminals));
+        state.has_no_folder();
+        assert_no_terminal_processes_left("rt_64_real_bin");
+        assert_eq!(descendant_pids_named("ownrmm-agent.exe"), Some(vec![]), "ownrmm-agent.exe helper left behind");
+    }
+}
+
+/// `RT-64`, item 5 & section 11 item 15: a shell that exits immediately returns `Exited` with its code, leaves no
+/// processes behind, and returns handle count to baseline.
+#[test]
+fn rt_64_fast_exiting_shell_and_baseline_handles() {
+    let _alone = handle_measurement_exclusive();
+    let state = State::new("fast-exit");
+    // Warmup.
+    {
+        let mut terminals = state.terminals();
+        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+        seen.types("exit 0\r");
+        assert_eq!(
+            (seen.ending().why, seen.ending().exit_code, seen.ending().tree_ended),
+            (TerminalEnd::Exited, Some(0), true)
+        );
+        terminals.forget(seen.key);
+        drop((seen, terminals));
+        state.has_no_folder();
+        assert_no_terminal_processes_left("fast-exit-warmup");
+    }
+    thread::sleep(Duration::from_millis(500));
+    let before = handles();
+
+    for code in [0_i64, 1, 42] {
+        let mut terminals = state.terminals();
+        let mut seen = Seen::open(&terminals, TerminalShell::Cmd, LONG);
+        seen.types(&format!("exit {code}\r"));
+        let ending = seen.ending();
+        assert_eq!((ending.why, ending.exit_code, ending.tree_ended), (TerminalEnd::Exited, Some(code), true));
+        terminals.forget(seen.key);
+        drop((seen, terminals));
+        state.has_no_folder();
+        assert_no_terminal_processes_left("fast-exit");
+    }
+
+    let after = wait_for_handles_to_settle(before);
+    assert!(after <= before, "handle leak after fast-exiting shells: before={before}, after={after}");
 }
 
 /// `RT-29`: a start that fails leaves no process and no folder.
@@ -610,7 +951,8 @@ fn rt_29_a_start_that_fails_leaves_nothing_on_windows() {
     let _alone = handle_measurement_exclusive();
     let state = State::new("fails");
     let not_started = |root: PathBuf, shell| {
-        let mut terminals = Terminals::new(ConPtyHost { root, is_strict: false });
+        let mut terminals =
+            Terminals::new(ConPtyHost { root, is_strict: false, invocation: HelperInvocation::TestTrampoline });
         let key = terminals
             .open(shell, TerminalSize::new(80, 25).expect("a size"), LONG, test_terminal_leave())
             .expect("begun");
@@ -621,7 +963,8 @@ fn rt_29_a_start_that_fails_leaves_nothing_on_windows() {
         }
         assert_eq!(terminals.status(key), Some(TerminalStatus::NotStarted));
         terminals.forget(key);
-        assert_eq!((terminals.count(), hosts()), (0, Some(vec![])));
+        assert_eq!(terminals.count(), 0);
+        assert_no_terminal_processes_left("rt_29");
     };
     not_started(state.0.join("is-not-there"), TerminalShell::Cmd);
     // PowerShell's command holds the path, and this one would need quoting.

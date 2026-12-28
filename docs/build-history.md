@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Track O · CI fix: split `Rust gate (Linux)` into parallel workspace and server jobs.**
+
+- Diagnosed the `30m0s` timeouts on `3c65068` (`52356521056`) and `72fae5e` (`52365923586`) as runner-speed variance combined with workspace test growth rather than a test hang or failure: every test passed (2,956 workspace + 387 `ownrmm-proto --all-features` on `72fae5e`), and GitHub cancelled the job during the final `sqlx-prepare.sh --check` step (~30m38s vs 19m47s on fast runner `52355161816`, with `ownrmm-server` alone taking 7m25s–10m42s).
+- Split `ownrmm-server` into a parallel `rust-linux-server` (`Rust gate (Linux, server)`) job running `cargo test -p ownrmm-server --locked` against the same digest-pinned PostgreSQL 18.7 service (`OWNRMM_TEST_DATABASE_REQUIRED=1`, `ci-postgres-version.sh`), while `rust-linux` runs `fmt`, workspace clippy, `cargo test --workspace --exclude ownrmm-server --locked`, `ownrmm-proto --all-features`, and `sqlx-prepare.sh --check`; raised both jobs' `timeout-minutes` from `30` to `40`.
+- Added an offline check in `scripts/test-ci-filter.sh` asserting that `rust-linux` and `rust-linux-server` cover the entire workspace without dropping any check or `OWNRMM_TEST_DATABASE_REQUIRED=1`, and verified exact test-count parity locally (`2217 + 753 = 2970 == 2970`).
+- Passed the full §4 Deploy & CI gate (`shellcheck`, `actionlint`, `check-workflows.sh`, `test-check-workflows.sh` 51/51, `test-ci-filter.sh` 160/160, `test-ci-postgres-version.sh` 12/12, plus all remaining offline CI script suites).
+
 **2026-12-28 · Tracks P, D, S, A, W · `P4.7b` complete in code (Commits 1–6: `protection-floor.v1`, migration `0045`, `PF-1`–`PF-27`).**
 
 - Landed all 6 commits of `P4.7b`: specs (`PR-270`–`PR-275`, `MT-280`–`MT-285`, `SI-56`/`SI-62`/`SI-117`/`SI-33` with `Q-87` second reading folding 16 findings), contracts & `PF-24` removal (`ownrmm-proto`, 311,120 decode fuzz runs / 0 crashes), `ownrmm-policy` (`StoredFloor`, `FloorCommit`, `apply_to_defender`/`floor_only_defender`/`apply_to_windows_update`, `diff_defender_in_mode`), `ownrmm-agent-core` (format 3 `trust.cache`, probation refusal `on_probation`, atomic ledger-before-floor commits, `PF-23` signed removal & startup resume, `PF-5`/`PR-275` `raised_settings`, `UP-9` `KNOWS_FLOOR`), `ownrmm-agent` (`EVENT_POLICY_REFUSED=150`, three-pass `finish_console_removal`, `trust show`/`trust join` floor & weaker-name display), and Commit 6 (`0045_protection_floor.sql`, `MT-280`–`MT-285`, `ownrmm-cli signing take-back` for `pc`/`remove_agent`, minimal `web/` `BelowFloor` display).

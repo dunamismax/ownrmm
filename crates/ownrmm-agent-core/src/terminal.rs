@@ -67,6 +67,15 @@ pub trait PtyHost: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotStarted;
 
+/// What [`Pty::wait_for_exit`] observed (`RT-33`, `RT-39`, `RT-64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtyExit {
+    /// The shell process itself exited, with its exit code if readable.
+    Exited(Option<i64>),
+    /// The pseudoconsole host or helper process failed unexpectedly while the shell was running.
+    Failed,
+}
+
 /// One pseudo-terminal with the shell in it. Dropping it gives everything back.
 pub trait Pty: Send + Sync + 'static {
     /// Waits for output and gives how many bytes came. 0: the pipe has broken, and nothing comes any more.
@@ -78,8 +87,8 @@ pub trait Pty: Send + Sync + 'static {
     /// Sets the size. This can wait.
     fn resize(&self, size: TerminalSize);
 
-    /// Waits this long for the shell to exit. The inner value is its code, if it could be read.
-    fn wait_for_exit(&self, most: Duration) -> Option<Option<i64>>;
+    /// Waits this long for the shell to exit or the pseudoconsole helper to fail (`RT-64`).
+    fn wait_for_exit(&self, most: Duration) -> Option<PtyExit>;
 
     /// Ends every process of the shell's tree. It does not wait.
     fn end_tree(&self);
@@ -460,12 +469,12 @@ impl<P: Pty> Terminal<P> {
             let mut state = self.state();
             if let Some(why) = state.over(host.now_ms()) {
                 state.begin_to_end(why);
-            } else if let Some(code) = exit {
+            } else if let Some(PtyExit::Exited(code)) = exit {
                 if state.why.is_none() {
                     state.exit_code = code;
                 }
                 state.begin_to_end(TerminalEnd::Exited);
-            } else if state.is_broken {
+            } else if matches!(exit, Some(PtyExit::Failed)) || state.is_broken {
                 state.begin_to_end(TerminalEnd::Failed);
             }
         }

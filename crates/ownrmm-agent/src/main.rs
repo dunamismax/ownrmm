@@ -2000,6 +2000,13 @@ fn main() -> ExitCode {
     {
         return if os::run_notice(rest) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
+    // The per-terminal ConPTY host process (`RT-64`, `Q-205`). Takes no further arguments and reads its startup
+    // request from the parent-supplied control pipe on standard input.
+    if let Some((first, rest)) = args.split_first()
+        && first == "terminal-host"
+    {
+        return if os::run_terminal_host(rest) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     match parse_args(args) {
         Ok(Command::Probe) => run_probe(),
         Ok(Command::SelfCheck) => run_self_check(),
