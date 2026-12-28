@@ -23,6 +23,7 @@ import type {
 } from '../src/lib/api/types.ts';
 import { ASR_RULES } from '../src/lib/console/policy.ts';
 import { seedSignedMode } from './lib/signed-mode.ts';
+import { seedUpdates } from './lib/updates-mock.ts';
 import { settleBeforeNavigating, watch, WCAG_TAGS } from './lib/watch.ts';
 
 // P2.5b Playwright flow tests (fixture-backed, runs in `pnpm e2e` across all 5 browser projects).
@@ -1046,6 +1047,144 @@ test.describe('P2.5b policy editing, preview, conflict recovery, and step-up flo
 		await expect(page.getByTestId('global-policy-preview-no-weaken-notice')).toBeVisible();
 
 		await expectAccessibleNoInline(page);
+		expect(seen.errors).toEqual([]);
+		expect(seen.foreign(baseURL)).toEqual([]);
+	});
+
+	test('shows WU-73 restart notice caveats and remaining gaps beside restart_policy in both themes with strict CSP', async ({
+		page,
+		baseURL
+	}) => {
+		const session = makeSession('super_admin');
+		const seen = watch(page);
+		await page.addInitScript(() => {
+			localStorage.setItem('ownrmm.session', '1');
+		});
+
+		await seedSignedMode(page);
+		await seedUpdates(page, TENANT_A);
+		await page.route('**/api/v1/session', (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify(session)
+			})
+		);
+		await page.route('**/api/v1/account/factors', (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ password: true, totp: true, passkeys: [] } satisfies AccountFactors)
+			})
+		);
+		await page.route('**/api/v1/tenants', (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					items: [
+						{
+							id: TENANT_A,
+							name: 'Harbour Clinic',
+							archived: false,
+							sites: 1,
+							devices: 1,
+							signed_script_mode: false
+						}
+					],
+					next_cursor: null
+				} satisfies ApiPage<TenantSummary>)
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/sites`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					items: [{ id: SITE_A1, name: 'Harbour North', created_ms: NOW_MS }],
+					next_cursor: null
+				} satisfies ApiPage<SiteInfo>)
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/devices**`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: [], next_cursor: null } satisfies ApiPage<DeviceSummary>)
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/tags**`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({ items: [], next_cursor: null } satisfies ApiPage<TagInfo>)
+			})
+		);
+		await page.route(`**/api/v1/tenants/${TENANT_A}/policy-assignments**`, (route) =>
+			route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					items: [],
+					next_cursor: null
+				} satisfies ApiPage<PolicyAssignmentInfo>)
+			})
+		);
+		const updatePolicySummary: PolicySummary = {
+			id: POLICY_1,
+			family: 'windows_update',
+			name: 'Clinic Patching',
+			version: 1,
+			updated_by: session.operator.id,
+			updated_ms: NOW_MS
+		};
+		await page.route(`**/api/v1/tenants/${TENANT_A}/policies**`, (route) => {
+			const url = new URL(route.request().url());
+			if (url.pathname.endsWith(`/${POLICY_1}`)) {
+				return route.fulfill({
+					status: 200,
+					contentType: 'application/json',
+					body: JSON.stringify({
+						...updatePolicySummary,
+						document: { enforcement_mode: { value: 'observe' } },
+						tenant_revision: 1,
+						warnings: []
+					} satisfies PolicyInfo)
+				});
+			}
+			const family = url.searchParams.get('family') ?? '';
+			return route.fulfill({
+				status: 200,
+				contentType: 'application/json',
+				body: JSON.stringify({
+					items: family === 'windows_update' ? [updatePolicySummary] : [],
+					next_cursor: null
+				} satisfies ApiPage<PolicySummary>)
+			});
+		});
+
+		await page.goto('/policies', { waitUntil: 'networkidle' });
+		await page.getByLabel('Policy family').selectOption('windows_update');
+		await expect(
+			page.getByRole('heading', { level: 1, name: 'Windows Update policies' })
+		).toBeVisible();
+
+		const restartSelect = page.getByLabel('Restarts', { exact: true });
+		await expect(restartSelect).toBeVisible();
+		await expect(restartSelect).toHaveAccessibleDescription(/files open over the network/i);
+		await expect(restartSelect).toHaveAccessibleDescription(/SSH or PowerShell remoting/i);
+		await expect(restartSelect).toHaveAccessibleDescription(/without a user session/i);
+		await expect(restartSelect).toHaveAccessibleDescription(/window_only/);
+		await expect(restartSelect).toHaveAccessibleDescription(/earlier accepted restart/i);
+		await expect(restartSelect).toHaveAccessibleDescription(
+			/between the final check and the shutdown call/i
+		);
+
+		await page.emulateMedia({ colorScheme: 'light' });
+		await expectAccessibleNoInline(page);
+		await page.emulateMedia({ colorScheme: 'dark' });
+		await expectAccessibleNoInline(page);
+
 		expect(seen.errors).toEqual([]);
 		expect(seen.foreign(baseURL)).toEqual([]);
 	});

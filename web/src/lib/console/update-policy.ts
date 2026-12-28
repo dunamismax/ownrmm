@@ -165,7 +165,8 @@ export const UPDATE_SETTINGS: ReadonlyArray<UpdateSettingSpec> = [
 		label: 'Restarts',
 		section: 'restart',
 		builtin: 'suppress',
-		description: 'Whether OwnRMM restarts a PC that an update of its own needs restarted.',
+		description:
+			'Whether OwnRMM restarts a PC that an update of its own needs restarted. Notices reach Windows user sessions only: people with files open over the network, working over SSH or PowerShell remoting, or running tasks without a user session are not signed in and get no notice — use “After the notice, in a maintenance window” (window_only) for such PCs. Two gaps remain: Windows can carry out an earlier accepted restart after someone else has signed in, and someone who signs in between the final check and the shutdown call cannot be seen.',
 		options: [
 			{ value: 'suppress', label: 'Never by policy' },
 			{ value: 'window_only', label: 'After the notice, in a maintenance window' },

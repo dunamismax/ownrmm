@@ -336,6 +336,7 @@ struct ProxyHooks {
 
 struct TlsAgentProxy {
     addr: SocketAddr,
+    upstream: Arc<Mutex<SocketAddr>>,
     hooks: Arc<ProxyHooks>,
     stop: Arc<AtomicBool>,
     accept_thread: Option<JoinHandle<()>>,
@@ -346,6 +347,7 @@ impl TlsAgentProxy {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind TLS proxy");
         listener.set_nonblocking(true).expect("nonblocking listener");
         let addr = listener.local_addr().expect("proxy addr");
+        let upstream_shared = Arc::new(Mutex::new(upstream));
         let stop = Arc::new(AtomicBool::new(false));
         let hooks = Arc::new(ProxyHooks {
             captured_agent_bytes: Arc::new(Mutex::new(Vec::new())),
@@ -363,6 +365,7 @@ impl TlsAgentProxy {
         });
 
         let hooks_bg = Arc::clone(&hooks);
+        let upstream_bg = Arc::clone(&upstream_shared);
         let accept_thread = thread::spawn(move || {
             let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !hooks_bg.stop.load(Ordering::SeqCst) {
@@ -374,8 +377,9 @@ impl TlsAgentProxy {
                         }
                         let cfg = Arc::clone(&server_config);
                         let h = Arc::clone(&hooks_bg);
+                        let target = *upstream_bg.lock().expect("upstream lock");
                         workers.push(thread::spawn(move || {
-                            proxy_one_connection(client_tcp, cfg, upstream, h);
+                            proxy_one_connection(client_tcp, cfg, target, h);
                         }));
                     }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -389,7 +393,11 @@ impl TlsAgentProxy {
             }
         });
 
-        Self { addr, hooks, stop, accept_thread: Some(accept_thread) }
+        Self { addr, upstream: upstream_shared, hooks, stop, accept_thread: Some(accept_thread) }
+    }
+
+    fn set_upstream(&self, addr: SocketAddr) {
+        *self.upstream.lock().expect("upstream lock") = addr;
     }
 
     fn captured_bytes(&self) -> Vec<Vec<u8>> {
@@ -1044,6 +1052,8 @@ fn run_psql(url: &str, sql: &str) {
 struct RealServerHarness {
     admin_url: String,
     db_name: String,
+    server_bin: PathBuf,
+    web_url: String,
     server_child: Child,
     server_logs: Arc<Mutex<Vec<String>>>,
     _log_thread: JoinHandle<()>,
@@ -1052,6 +1062,75 @@ struct RealServerHarness {
     ca: TestCa,
     server_pin: Sha256Hex,
     session_cookie: String,
+}
+
+struct SpawnedServer {
+    child: Child,
+    logs: Arc<Mutex<Vec<String>>>,
+    log_thread: JoinHandle<()>,
+    agent_addr: SocketAddr,
+    operator_addr: SocketAddr,
+}
+
+fn spawn_server_process(server_bin: &Path, web_url: &str) -> SpawnedServer {
+    let mut server_child = Command::new(server_bin)
+        .arg("serve")
+        .env_remove("DATABASE_URL")
+        .env_remove("OWNRMM_STATE_DIR")
+        .env("OWNRMM_DATABASE_URL", web_url)
+        .env("OWNRMM_AGENT_LISTEN", "127.0.0.1:0")
+        .env("OWNRMM_OPERATOR_LISTEN", "127.0.0.1:0")
+        .env("OWNRMM_AGENT_PROXY_SECRET", AGENT_MARK)
+        .env("OWNRMM_OPERATOR_PROXY_SECRET", OPERATOR_MARK)
+        .env("OWNRMM_OPERATOR_ORIGIN", OPERATOR_ORIGIN)
+        .env("OWNRMM_AGENT_ORIGIN", AGENT_ORIGIN)
+        .env("OWNRMM_SEALING_KEYS", SEALING_KEYS)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ownrmm-server serve");
+
+    let stderr = server_child.stderr.take().expect("server stderr");
+    let server_logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let logs_bg = Arc::clone(&server_logs);
+    let log_thread = thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            logs_bg.lock().expect("lock logs").push(line);
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (agent_addr, operator_addr) = loop {
+        assert!(Instant::now() < deadline, "ownrmm-server did not log started in time: {:?}", server_logs.lock());
+        let snapshot = server_logs.lock().expect("lock logs").clone();
+        let mut agent: Option<SocketAddr> = None;
+        let mut operator: Option<SocketAddr> = None;
+        let mut started = false;
+        for line in &snapshot {
+            if let Ok(Value::Object(map)) = json::parse(line.as_bytes(), 8192) {
+                if map.get("event") == Some(&Value::Str("started".to_owned())) {
+                    started = true;
+                }
+                if map.get("event") == Some(&Value::Str("listening".to_owned()))
+                    && let (Some(Value::Str(kind)), Some(Value::Str(addr_s))) =
+                        (map.get("listener"), map.get("address"))
+                    && let Ok(parsed) = addr_s.parse::<SocketAddr>()
+                {
+                    if kind == "agent" {
+                        agent = Some(parsed);
+                    } else if kind == "operator" {
+                        operator = Some(parsed);
+                    }
+                }
+            }
+        }
+        if started && let (Some(a), Some(o)) = (agent, operator) {
+            break (a, o);
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+
+    SpawnedServer { child: server_child, logs: server_logs, log_thread, agent_addr, operator_addr }
 }
 
 impl RealServerHarness {
@@ -1135,63 +1214,8 @@ impl RealServerHarness {
             .to_owned();
 
         // Spawn real `ownrmm-server serve`.
-        let mut server_child = Command::new(&server_bin)
-            .arg("serve")
-            .env_remove("DATABASE_URL")
-            .env_remove("OWNRMM_STATE_DIR")
-            .env("OWNRMM_DATABASE_URL", &web_url)
-            .env("OWNRMM_AGENT_LISTEN", "127.0.0.1:0")
-            .env("OWNRMM_OPERATOR_LISTEN", "127.0.0.1:0")
-            .env("OWNRMM_AGENT_PROXY_SECRET", AGENT_MARK)
-            .env("OWNRMM_OPERATOR_PROXY_SECRET", OPERATOR_MARK)
-            .env("OWNRMM_OPERATOR_ORIGIN", OPERATOR_ORIGIN)
-            .env("OWNRMM_AGENT_ORIGIN", AGENT_ORIGIN)
-            .env("OWNRMM_SEALING_KEYS", SEALING_KEYS)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn ownrmm-server serve");
-
-        let stderr = server_child.stderr.take().expect("server stderr");
-        let server_logs = Arc::new(Mutex::new(Vec::<String>::new()));
-        let logs_bg = Arc::clone(&server_logs);
-        let log_thread = thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                logs_bg.lock().expect("lock logs").push(line);
-            }
-        });
-
-        // Wait until `ownrmm-server` logs both `listening` addresses and `started`.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let (agent_addr, operator_addr) = loop {
-            assert!(Instant::now() < deadline, "ownrmm-server did not log started in time: {:?}", server_logs.lock());
-            let snapshot = server_logs.lock().expect("lock logs").clone();
-            let mut agent: Option<SocketAddr> = None;
-            let mut operator: Option<SocketAddr> = None;
-            let mut started = false;
-            for line in &snapshot {
-                if let Ok(Value::Object(map)) = json::parse(line.as_bytes(), 8192) {
-                    if map.get("event") == Some(&Value::Str("started".to_owned())) {
-                        started = true;
-                    }
-                    if map.get("event") == Some(&Value::Str("listening".to_owned()))
-                        && let (Some(Value::Str(kind)), Some(Value::Str(addr_s))) =
-                            (map.get("listener"), map.get("address"))
-                        && let Ok(parsed) = addr_s.parse::<SocketAddr>()
-                    {
-                        if kind == "agent" {
-                            agent = Some(parsed);
-                        } else if kind == "operator" {
-                            operator = Some(parsed);
-                        }
-                    }
-                }
-            }
-            if started && let (Some(a), Some(o)) = (agent, operator) {
-                break (a, o);
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
+        let SpawnedServer { child: server_child, logs: server_logs, log_thread, agent_addr, operator_addr } =
+            spawn_server_process(&server_bin, &web_url);
 
         // Sign in as super_admin (gets a fresh 5-minute step-up session cookie under Q-44).
         let sign_in_body = json::encode(
@@ -1212,6 +1236,8 @@ impl RealServerHarness {
         Some(Self {
             admin_url,
             db_name,
+            server_bin,
+            web_url,
             server_child,
             server_logs,
             _log_thread: log_thread,
@@ -1221,6 +1247,19 @@ impl RealServerHarness {
             server_pin,
             session_cookie,
         })
+    }
+
+    /// Restarts the real `ownrmm-server` subprocess against the same PostgreSQL database and repoints the TLS proxy.
+    fn restart_server(&mut self) {
+        let _ = self.server_child.kill();
+        let _ = self.server_child.wait();
+        let SpawnedServer { child: server_child, logs: server_logs, log_thread, agent_addr, operator_addr } =
+            spawn_server_process(&self.server_bin, &self.web_url);
+        self.server_child = server_child;
+        self.server_logs = server_logs;
+        self._log_thread = log_thread;
+        self.operator_addr = operator_addr;
+        self.proxy.set_upstream(agent_addr);
     }
 
     fn agent_transport(&self) -> LiveTransport {
@@ -1576,11 +1615,28 @@ impl MonotonicClock for OffsetMonotonicClock {
 }
 
 #[derive(Debug)]
+struct AwakeOffsetClock {
+    mono: Arc<OffsetMonotonicClock>,
+    lag_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl MonotonicClock for AwakeOffsetClock {
+    fn now_ms(&self) -> u64 {
+        self.mono.now_ms().saturating_sub(self.lag_ms.load(Ordering::SeqCst))
+    }
+
+    fn counts_sleep(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Debug)]
 struct RealFsSimDriver {
     inner: SimulatedDriver,
     storage: Arc<FsStorage>,
     keys: SimulatedFsKeyCustody,
     mono: Arc<OffsetMonotonicClock>,
+    awake_lag_ms: Arc<std::sync::atomic::AtomicU64>,
     wall: SystemWallClock,
     rng: OsRandom,
     skip_sleep: bool,
@@ -1597,10 +1653,20 @@ impl RealFsSimDriver {
             storage,
             keys,
             mono: Arc::new(OffsetMonotonicClock::new()),
+            awake_lag_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             wall: SystemWallClock,
             rng: OsRandom,
             skip_sleep: true,
         }
+    }
+
+    fn awake_clock(&self) -> Arc<dyn MonotonicClock> {
+        Arc::new(AwakeOffsetClock { mono: Arc::clone(&self.mono), lag_ms: Arc::clone(&self.awake_lag_ms) })
+    }
+
+    fn simulate_sleep_ms(&self, delta_ms: u64) {
+        self.mono.fast_forward_ms(delta_ms);
+        self.awake_lag_ms.fetch_add(delta_ms, Ordering::SeqCst);
     }
 
     fn with_defender_backend(mut self, backend: SimulatedDefenderBackend) -> Self {
@@ -1724,6 +1790,15 @@ impl AgentDriver for RealFsSimDriver {
     }
     fn patch_backend(&mut self) -> Option<&mut dyn crate::patch::PatchBackend> {
         self.inner.patch_backend()
+    }
+    fn local_clock(&self) -> Box<dyn ownrmm_policy::windows::LocalClock> {
+        self.inner.local_clock()
+    }
+    fn awake_ms(&self) -> u64 {
+        self.mono.now_ms().saturating_sub(self.awake_lag_ms.load(Ordering::SeqCst))
+    }
+    fn is_on_battery(&self) -> bool {
+        self.inner.is_on_battery()
     }
     fn start_inventory_collection(
         &mut self,
@@ -5928,4 +6003,1236 @@ fn q_264_q_50_df_50_df_65_al_14_short_outage_offline_buffered_and_reconnect_refr
     assert_eq!(agent.enforced_count(), enforced_before_replay, "online lost-ACK replay must trigger ZERO extra cycle");
     assert_eq!(query_db_report(&harness), Some((5, false)));
     assert_eq!(get_detail(&harness).status, ComplianceStatus::Compliant);
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// P3.2d5 · Open the door: real-server proofs for both acceptance criteria
+// ---------------------------------------------------------------------------------------------------------
+
+fn utc_window_json(start_utc_ms: u64, length_minutes: u16) -> String {
+    const WEEKDAYS: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+    let days = start_utc_ms / 86_400_000;
+    let wd = WEEKDAYS[((days + 3) % 7) as usize];
+    let start_minute = ((start_utc_ms / 60_000) % 1_440) as u16;
+    format!(r#"{{"days":["{wd}"],"start_minute":{start_minute},"length_minutes":{length_minutes}}}"#)
+}
+
+fn all_day_window_json() -> &'static str {
+    r#"{"days":["monday","tuesday","wednesday","thursday","friday","saturday","sunday"],"start_minute":0,"length_minutes":1440}"#
+}
+
+fn p3_2d5_installed_updates(windows: &crate::sim::SimulatedPatchBackend) -> Vec<ownrmm_proto::patch::UpdateIdentity> {
+    use ownrmm_proto::patch::OperationKind;
+    let machine = windows.0.lock().expect("machine");
+    let installs: Vec<u64> =
+        machine.requests.iter().filter(|r| r.kind == OperationKind::Install).map(|r| r.number).collect();
+    machine
+        .orders
+        .iter()
+        .filter(|order| installs.contains(&order.number))
+        .flat_map(|order| order.updates.clone())
+        .collect()
+}
+
+fn p3_2d5_create_wu_policy(harness: &RealServerHarness, tenant: &Id, name: &str, doc_json: &str) -> Id {
+    let body = format!(r#"{{"family":"windows_update","name":"{name}","document":{doc_json}}}"#);
+    let resp = operator_request(
+        harness.operator_addr,
+        "POST",
+        &format!("/api/v1/tenants/{tenant}/policies"),
+        Some(&harness.session_cookie),
+        Some(body.as_bytes()),
+    );
+    assert_eq!(resp.status, 201, "create windows_update policy: {}", String::from_utf8_lossy(&resp.body));
+    let Value::Object(map) = json::parse(&resp.body, 65_536).expect("parse policy") else {
+        panic!("expected PolicyInfo object");
+    };
+    let Some(Value::Str(id_str)) = map.get("id") else {
+        panic!("missing policy id");
+    };
+    Id::parse(id_str).expect("policy id")
+}
+
+#[derive(Debug)]
+struct HoldablePatchBackend {
+    inner: crate::sim::SimulatedPatchBackend,
+    hold_ready: Arc<AtomicBool>,
+    held: std::collections::VecDeque<crate::patch::PatchEvent>,
+}
+
+impl HoldablePatchBackend {
+    fn new(inner: crate::sim::SimulatedPatchBackend, hold_ready: Arc<AtomicBool>) -> Self {
+        Self { inner, hold_ready, held: std::collections::VecDeque::new() }
+    }
+}
+
+impl crate::patch::PatchBackend for HoldablePatchBackend {
+    fn start_scan(&mut self, request: crate::patch::ScanRequest) -> bool {
+        self.inner.start_scan(request)
+    }
+    fn request_abort(&mut self, number: u64) {
+        self.inner.request_abort(number);
+    }
+    fn start_look(&mut self, busy: bool) -> bool {
+        self.inner.start_look(busy)
+    }
+    fn name_boot(&mut self) -> bool {
+        self.inner.name_boot()
+    }
+    fn name_boot_apart(&mut self) -> crate::patch::RawBoot {
+        self.inner.name_boot_apart()
+    }
+    fn start_work(&mut self, request: crate::patch::WorkRequest) -> bool {
+        self.inner.start_work(request)
+    }
+    fn go_on(&mut self, order: crate::patch::WorkOrder) -> bool {
+        self.inner.go_on(order)
+    }
+    fn start_hold(&mut self, order: crate::patch::HoldOrder) -> bool {
+        self.inner.start_hold(order)
+    }
+    fn stand_down(&mut self, number: u64) {
+        self.inner.stand_down(number);
+    }
+    fn poll(&mut self) -> Option<crate::patch::PatchEvent> {
+        if !self.hold_ready.load(Ordering::SeqCst)
+            && let Some(ev) = self.held.pop_front()
+        {
+            return Some(ev);
+        }
+        while let Some(ev) = self.inner.poll() {
+            if self.hold_ready.load(Ordering::SeqCst) && matches!(ev, crate::patch::PatchEvent::Ready(_)) {
+                self.held.push_back(ev);
+                continue;
+            }
+            return Some(ev);
+        }
+        None
+    }
+    fn thread_died(&mut self) -> bool {
+        self.inner.thread_died()
+    }
+}
+
+fn p3_2d5_update_wu_policy(
+    harness: &RealServerHarness,
+    tenant: &Id,
+    policy_id: &Id,
+    name: &str,
+    base_version: u64,
+    doc_json: &str,
+) -> u64 {
+    let preview_body = format!(r#"{{"kind":"update_policy","policy_id":"{policy_id}","document":{doc_json}}}"#);
+    let preview = operator_request(
+        harness.operator_addr,
+        "POST",
+        &format!("/api/v1/tenants/{tenant}/policies/preview"),
+        Some(&harness.session_cookie),
+        Some(preview_body.as_bytes()),
+    );
+    assert_eq!(preview.status, 200, "preview policy: {}", String::from_utf8_lossy(&preview.body));
+    let Value::Object(pmap) = json::parse(&preview.body, 2 << 20).expect("parse preview") else {
+        panic!("expected preview object");
+    };
+    let Some(Value::Int(tenant_rev)) = pmap.get("tenant_revision") else {
+        panic!("missing tenant_revision");
+    };
+    let put_body = format!(
+        r#"{{"name":"{name}","document":{doc_json},"base_version":{base_version},"base_tenant_revision":{tenant_rev},"base_global_version":null}}"#
+    );
+    let resp = operator_request(
+        harness.operator_addr,
+        "PUT",
+        &format!("/api/v1/tenants/{tenant}/policies/{policy_id}"),
+        Some(&harness.session_cookie),
+        Some(put_body.as_bytes()),
+    );
+    assert_eq!(resp.status, 200, "update windows_update policy: {}", String::from_utf8_lossy(&resp.body));
+    let Value::Object(rmap) = json::parse(&resp.body, 256_000).expect("parse update resp") else {
+        panic!("expected update object");
+    };
+    let Some(Value::Object(pol)) = rmap.get("policy") else {
+        panic!("missing policy in update response");
+    };
+    let Some(Value::Int(ver)) = pol.get("version") else {
+        panic!("missing version");
+    };
+    u64::try_from(*ver).expect("non-negative version")
+}
+
+fn p3_2d5_assign_site_policy(
+    harness: &RealServerHarness,
+    tenant: &Id,
+    site: &Id,
+    policy_id: &Id,
+    base_policy_version: u64,
+) {
+    let body = format!(
+        r#"{{"policy_id":"{policy_id}","target":{{"level":"site","site_id":"{site}"}},"base_policy_version":{base_policy_version},"base_tenant_revision":null,"base_global_version":null}}"#
+    );
+    let resp = operator_request(
+        harness.operator_addr,
+        "PUT",
+        &format!("/api/v1/tenants/{tenant}/policy-assignments"),
+        Some(&harness.session_cookie),
+        Some(body.as_bytes()),
+    );
+    assert_eq!(resp.status, 200, "assign site policy: {}", String::from_utf8_lossy(&resp.body));
+}
+
+fn p3_2d5_approve_tenant_update(harness: &RealServerHarness, tenant: &Id, update_id: &Id) {
+    let decision = format!(
+        r#""key":"update:{update_id}","decision":"approve","through_revision":1,"released_through_ms":null,"locked":false,"target":{{"level":"tenant"}}"#
+    );
+    let look = operator_request(
+        harness.operator_addr,
+        "POST",
+        &format!("/api/v1/tenants/{tenant}/update-decisions/preview"),
+        Some(&harness.session_cookie),
+        Some(format!(r#"{{"kind":"decide",{decision}}}"#).as_bytes()),
+    );
+    assert_eq!(look.status, 200, "preview approve: {}", String::from_utf8_lossy(&look.body));
+    let Value::Object(lmap) = json::parse(&look.body, 1 << 20).expect("parse preview") else {
+        panic!("expected object");
+    };
+    let base = |key: &str| match lmap.get(key) {
+        Some(Value::Int(v)) => *v,
+        other => panic!("{key}: {other:?}"),
+    };
+    let commit_body = format!(
+        r#"{{{decision},"reason":"P3.2d5 proof","base_tenant_revision":{},"base_global_version":{}}}"#,
+        base("tenant_revision"),
+        base("global_version")
+    );
+    let committed = operator_request(
+        harness.operator_addr,
+        "POST",
+        &format!("/api/v1/tenants/{tenant}/update-decisions"),
+        Some(&harness.session_cookie),
+        Some(commit_body.as_bytes()),
+    );
+    assert_eq!(committed.status, 200, "commit approve: {}", String::from_utf8_lossy(&committed.body));
+}
+
+/// Enrolls a scout PC in `site` so the real server records the offered updates (`Q-187`) before approvals are
+/// created, letting subsequent test PCs receive the complete compiled policy + approvals on their very first
+/// `PolicySet` without waiting for `policy_set_min_interval` (60 s).
+fn p3_2d5_seed_offered_updates(
+    harness: &RealServerHarness,
+    tenant: &Id,
+    site: &Id,
+    updates: Vec<crate::patch::RawUpdate>,
+) {
+    use super::patch::{found, plain};
+    use super::patch_work::boot;
+    use crate::patch::{RawEnvironment, RawMachine};
+    use ownrmm_proto::api::DeviceUpdatesResponse;
+
+    let expected = updates.len();
+    let tok = harness.create_enrollment_token(tenant, site, 1);
+    let windows = crate::sim::SimulatedPatchBackend::default();
+    {
+        let mut inside = windows.0.lock().expect("machine");
+        inside.environment = RawEnvironment { boot: boot(99), ..plain() };
+        inside.search = Some(found(2, &[], updates));
+        inside.machine = RawMachine { busy: Some(false), restart_first: Some(false), ..RawMachine::default() };
+    }
+    let dir = TempDir::new("ownrmm-p32d5-scout");
+    let mut driver = RealFsSimDriver::new(dir.path.clone(), "p32d5-scout");
+    driver.inner.patch = Some(Box::new(windows));
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("scout token"));
+    let mut agent = AgentLoop::open(restarting_config(), &driver).expect("open scout");
+    let LoopStep::Enrolled(scout_id) = agent.step(&mut driver, &mut harness.agent_transport()) else {
+        panic!("scout enrolled");
+    };
+    let _ = run_agent_until(harness, agent, driver, "scout scan delivered", &|| {
+        let reply = operator_request(
+            harness.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{tenant}/devices/{scout_id}/updates"),
+            Some(&harness.session_cookie),
+            None,
+        );
+        reply.status == 200
+            && json::decode::<DeviceUpdatesResponse>(&reply.body, 1 << 20)
+                .ok()
+                .and_then(|r| r.snapshot)
+                .is_some_and(|s| s.updates.len() == expected)
+    });
+}
+
+fn p3_2d5_desk_people_see(desk: &super::notice::SimDesk, seen: &mut std::collections::BTreeSet<usize>) {
+    use crate::notice::Said;
+    let count = desk.pc().processes.len();
+    for idx in 0..count {
+        let should_say = {
+            let pc = desk.pc();
+            let p = &pc.processes[idx];
+            !seen.contains(&idx) && !p.was_ended && !p.is_gone && p.id.is_some()
+        };
+        if should_say {
+            desk.say(idx, Said::Shown);
+            seen.insert(idx);
+        }
+    }
+}
+
+fn p3_2d5_active_process_for(desk: &super::notice::SimDesk, logon_num: u64) -> Option<usize> {
+    let target_logon = 100 + logon_num;
+    let pc = desk.pc();
+    pc.processes
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, p)| (p.logon == target_logon && !p.was_ended && !p.is_gone && p.id.is_some()).then_some(idx))
+}
+
+fn p3_2d5_restart_status(
+    agent: &AgentLoop,
+) -> Option<(ownrmm_proto::patch::RestartState, Option<ownrmm_proto::patch::RestartProblem>)> {
+    match agent.patch_engine().report().expect("report").restart {
+        ownrmm_proto::patch::RestartReport::Needed(r) => Some((r.state, r.problem)),
+        _ => None,
+    }
+}
+
+fn p3_2d5_tick_offline(
+    agent: &mut AgentLoop,
+    driver: &mut RealFsSimDriver,
+    desk: &super::notice::SimDesk,
+    seen: &mut std::collections::BTreeSet<usize>,
+    total_ms: u64,
+    step_ms: u64,
+) {
+    let mut elapsed = 0u64;
+    while elapsed < total_ms {
+        let dt = step_ms.min(total_ms - elapsed);
+        driver.mono.fast_forward_ms(dt);
+        p3_2d5_desk_people_see(desk, seen);
+        agent.tick_patch(driver);
+        agent.tick_restart(driver, false);
+        p3_2d5_desk_people_see(desk, seen);
+        elapsed += dt;
+    }
+}
+
+/// `P3.2d5` Criterion 1 (`WU-4`, `WU-41`, `WU-63`, `WU-71`, `WU-74`, `WU-150`, `WU-153`, `PR-146`, `P2.4`):
+/// Disconnects the agent after it receives and confirms an enforcing `windows_update` policy with an approval,
+/// a maintenance window, and `notify` restart rules from the real server. Proves the disconnected agent enforces
+/// its cached approvals, maintenance window, and reboot limits, survives an agent restart while still disconnected,
+/// and starts no newly approved work while the server clock estimate is uncertain.
+#[test]
+fn p3_2d5_c1_disconnected_enforces_cached_policy_across_restart_and_waits_when_time_uncertain() {
+    use super::notice::{SimDesk, person};
+    use super::patch::{HOUR, found, plain};
+    use super::patch_work::{MINUTE, boot, downloaded, item, operation, who};
+    use super::restart::Room;
+    use crate::notice::NoticeKind;
+    use crate::patch::{RawEnvironment, RawMachine, RawUpdate};
+    use ownrmm_proto::api::DeviceUpdatesResponse;
+    use ownrmm_proto::patch::{BlockedReason, RestartProblem};
+    use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
+
+    let Some(harness) = RealServerHarness::start() else {
+        return;
+    };
+
+    const DAY_MS: u64 = 24 * HOUR;
+    let now_ms = SystemWallClock.unix_ms();
+    let tenant = harness.create_tenant("P32d5 Criterion 1").id;
+    let site = harness.create_site(&tenant, "Lab Site");
+    let make_update = |n: u32| RawUpdate { changed_ms: Some(now_ms - 30 * DAY_MS), ..downloaded(n) };
+
+    // Seed offered updates on the real server (`Q-187`) and approve ONLY u1 and u3 (leaving u2 unapproved).
+    p3_2d5_seed_offered_updates(&harness, &tenant, &site.id, vec![make_update(1), make_update(2), make_update(3)]);
+    p3_2d5_approve_tenant_update(&harness, &tenant, who(1, 1).update_id());
+    p3_2d5_approve_tenant_update(&harness, &tenant, who(3, 1).update_id());
+
+    // Two 3-hour maintenance windows:
+    //   Window 1: [now+2h .. now+5h] (used on boot 1 while disconnected)
+    //   Window 2: [now+6h .. now+9h] (fresh slot ID used after reboot/restart on boot 2, WU-36)
+    let window1_json = utc_window_json(now_ms + 2 * HOUR, 180);
+    let window2_json = utc_window_json(now_ms + 6 * HOUR, 180);
+    let doc_json = format!(
+        r#"{{"enforcement_mode":{{"value":"enforce","locked":false}},"ring_approval":{{"standard":{{"value":"manual","locked":false}}}},"maintenance_windows":{{"value":[{window1_json},{window2_json}],"locked":false}},"restart_policy":{{"value":"notify","locked":false}},"notice_minutes":{{"value":5,"locked":false}},"snooze_minutes":{{"value":15,"locked":false}},"snooze_limit":{{"value":2,"locked":false}},"away_sessions":{{"value":"wait","locked":false}}}}"#
+    );
+    let policy_id = p3_2d5_create_wu_policy(&harness, &tenant, "C1 Offline Enforcing", &doc_json);
+    harness.assign_tenant_policy(&tenant, &policy_id, 1);
+
+    let tok = harness.create_enrollment_token(&tenant, &site.id, 1);
+    let windows = crate::sim::SimulatedPatchBackend::default();
+    {
+        let mut inside = windows.0.lock().expect("machine");
+        inside.environment = RawEnvironment { boot: boot(1), ..plain() };
+        // Offer u1 (approved) and u2 (unapproved) first; u3 (approved) is introduced for the post-resume check.
+        inside.search = Some(found(2, &[], vec![make_update(1), make_update(2)]));
+        inside.works = true;
+        inside.machine = RawMachine {
+            busy: Some(false),
+            restart_first: Some(false),
+            free_bytes: Some(100 << 30),
+            metered: Some(false),
+            ..RawMachine::default()
+        };
+        inside.outcome = operation(2, true, vec![item(2, 0, true)]);
+    }
+
+    let state_dir = TempDir::new("ownrmm-p32d5-c1");
+    let desk1 = SimDesk::with(&[1]);
+    let room1 = Room::with(desk1.clone());
+    let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "p32d5-c1-agent");
+    room1.lives_by_mono(driver.awake_clock());
+    driver.inner.notices = Some(Box::new(room1.clone()));
+    driver.inner.patch = Some(Box::new(windows.clone()));
+    driver.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+    driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("valid token"));
+
+    let mut agent = AgentLoop::open(restarting_config(), &driver).expect("open agent");
+    let LoopStep::Enrolled(device_id) = agent.step(&mut driver, &mut harness.agent_transport()) else {
+        panic!("expected Enrolled");
+    };
+
+    let updates_of = || -> DeviceUpdatesResponse {
+        let reply = operator_request(
+            harness.operator_addr,
+            "GET",
+            &format!("/api/v1/tenants/{tenant}/devices/{device_id}/updates"),
+            Some(&harness.session_cookie),
+            None,
+        );
+        assert_eq!(reply.status, 200, "{}", String::from_utf8_lossy(&reply.body));
+        json::decode(&reply.body, 1 << 20).expect("DeviceUpdatesResponse")
+    };
+    let log = driver.inner.log.clone();
+    let (mut agent, mut driver) =
+        run_agent_until(&harness, agent, driver, "enforcing policy + approvals confirmed on agent", &|| {
+            let seen = updates_of();
+            seen.can_install
+                && seen.snapshot.is_some_and(|s| s.updates.len() == 2)
+                && log.events().iter().any(|ev| matches!(ev, LogEvent::PolicyAccepted { .. }))
+        });
+    let approved_sha = agent.store().policy().expect("approved policy").sha256;
+    assert_eq!(p3_2d5_installed_updates(&windows), [], "nothing installed while outside window");
+
+    // 1. Disconnect the agent from the real server (`proxy.set_network_cut(true)`).
+    harness.proxy.set_network_cut(true);
+    let mut seen1 = std::collections::BTreeSet::new();
+
+    // Outside the maintenance window (+40 min, still 1h20m before window): zero installs, BlockedReason::NoWindow.
+    p3_2d5_tick_offline(&mut agent, &mut driver, &desk1, &mut seen1, 40 * MINUTE, 30_000);
+    assert_eq!(p3_2d5_installed_updates(&windows), [], "disconnected agent must not install outside window");
+    assert_eq!(agent.patch_engine().report().expect("report").blocked, Some(BlockedReason::NoWindow));
+    assert!(driver.inner.restarts.is_empty());
+
+    // Inside the maintenance window (+95 min -> T0+2h15m): step until approved u1 installs (never unapproved u2),
+    // then step at 1 s intervals so WU-158's 5 s final check completes cleanly after the 5-minute notice!
+    for _ in 0..300 {
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk1, &mut seen1, 30_000, 30_000);
+        if !p3_2d5_installed_updates(&windows).is_empty() {
+            break;
+        }
+    }
+    assert_eq!(
+        p3_2d5_installed_updates(&windows),
+        [who(1, 1)],
+        "disconnected agent must install approved u1 and skip unapproved u2 inside window"
+    );
+    p3_2d5_tick_offline(&mut agent, &mut driver, &desk1, &mut seen1, 7 * MINUTE, 1_000);
+    assert!(
+        room1.shows().iter().any(|(_, kind)| *kind == NoticeKind::Policy),
+        "disconnected agent must show policy restart notice"
+    );
+    assert_eq!(driver.inner.restarts, [true], "disconnected agent must restart once after notice expires");
+
+    // 2. Simulate PC reboot (boot 2) + agent restart from disk while STILL disconnected!
+    //    Windows rolled u1 back at boot (`installed = false, restart_required = false`), so u1 is still offered on boot(2).
+    drop(agent);
+    {
+        let mut inside = windows.0.lock().expect("machine");
+        inside.environment.boot = boot(2);
+        inside.search = Some(found(2, &[], vec![make_update(1), make_update(2)]));
+        let rolled_back = RawUpdate { installed: Some(false), restart_required: Some(false), ..make_update(1) };
+        inside.checks.insert(who(1, 1), found(2, &[], vec![rolled_back]).expect("rollback check"));
+    }
+    let desk2 = SimDesk::with(&[1]);
+    let room2 = Room::with(desk2.clone());
+    let mut driver2 = RealFsSimDriver::new(state_dir.path.clone(), "p32d5-c1-agent");
+    room2.lives_by_mono(driver2.awake_clock());
+    driver2.inner.notices = Some(Box::new(room2.clone()));
+    driver2.inner.patch = Some(Box::new(windows.clone()));
+    driver2.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+
+    let mut agent2 = AgentLoop::open(restarting_config(), &driver2).expect("reopen agent after reboot");
+    assert_eq!(agent2.store().policy().expect("cached policy survived restart").sha256, approved_sha);
+    let mut seen2 = std::collections::BTreeSet::new();
+
+    // Immediately after restart while disconnected, server clock estimate is UNCERTAIN (`PR-146`, `P2.4`):
+    // must load cached policy (`enforces() == true`) yet start ZERO newly approved installs or restarts!
+    p3_2d5_tick_offline(&mut agent2, &mut driver2, &desk2, &mut seen2, 45 * MINUTE, 30_000);
+    assert!(agent2.patch_engine().enforces(), "restarted agent loaded cached enforcing policy");
+    assert_eq!(
+        p3_2d5_installed_updates(&windows),
+        [who(1, 1)],
+        "PR-146: restarted disconnected agent must start zero newly approved work while time is uncertain"
+    );
+    assert!(driver2.inner.restarts.is_empty(), "must not restart while time is uncertain");
+    assert!(room2.shows().is_empty());
+
+    // Re-anchor time via a brief `Welcome` (verifying ZERO `policy.set` frames sent by server -> policy stays
+    // 100% from disk cache!) and immediately disconnect again (`set_network_cut(true)`).
+    harness.proxy.clear_ws_frames();
+    harness.proxy.set_network_cut(false);
+    let log2 = driver2.inner.log.clone();
+    let (mut agent2, mut driver2) = run_agent_until(&harness, agent2, driver2, "re-anchor Welcome time", &|| {
+        log2.events().iter().any(|ev| matches!(ev, LogEvent::ChannelAuthenticated { .. }))
+    });
+    harness.proxy.set_network_cut(true);
+    let policy_sets_on_reconnect =
+        decoded_server_frames(&harness.proxy).iter().filter(|f| matches!(f.frame, ServerFrame::PolicySet(_))).count();
+    assert_eq!(policy_sets_on_reconnect, 0, "server must not resend unchanged policy; enforcement uses disk cache");
+
+    // Still disconnected on boot(2): outside the window (+40 min -> still before T0+2h window) -> zero new installs!
+    p3_2d5_tick_offline(&mut agent2, &mut driver2, &desk2, &mut seen2, 40 * MINUTE, 30_000);
+    assert_eq!(
+        p3_2d5_installed_updates(&windows),
+        [who(1, 1)],
+        "restarted disconnected agent must still enforce cached window outside window"
+    );
+
+    // Inside Window 2 (advance +6h into [T0+6h..T0+9h], a fresh slot past rollback backoff):
+    // cached approval re-installs u1 (skipping unapproved u2), and the WU-74/WU-153 1-per-revision reboot limit
+    // survived the reboot & restart -> ZERO second restart!
+    p3_2d5_tick_offline(&mut agent2, &mut driver2, &desk2, &mut seen2, 340 * MINUTE, 30_000);
+    assert_eq!(
+        p3_2d5_installed_updates(&windows),
+        [who(1, 1), who(1, 1)],
+        "restarted disconnected agent must install approved u1 from cached policy and never unapproved u2: report={:?}",
+        agent2.patch_engine().report()
+    );
+    p3_2d5_tick_offline(&mut agent2, &mut driver2, &desk2, &mut seen2, 15 * MINUTE, 10_000);
+    assert!(
+        driver2.inner.restarts.is_empty(),
+        "WU-74/WU-153: reboot limit must survive reboot & restart (no second policy restart for rolled-back u1)"
+    );
+    assert!(room2.shows().is_empty(), "must not show restart notice when revision reboot limit is exhausted");
+    assert_eq!(p3_2d5_restart_status(&agent2).and_then(|(_, p)| p), Some(RestartProblem::StillRequired));
+
+    // 3. While still inside the open window and disconnected, trigger a sleep/resume on the non-sleep-counting
+    //    monotonic clock (`PR-146` -> UncertainResume) and offer approved u3: must start ZERO newly approved work!
+    driver2.inner.resume_pending.store(true, Ordering::SeqCst);
+    let mut cut_transport = harness.agent_transport();
+    let _ = agent2.step(&mut driver2, &mut cut_transport);
+    assert!(
+        driver2.inner.log.events().iter().any(|ev| matches!(ev, LogEvent::UncertainResume)),
+        "PR-146: resume on non-sleep-counting clock must invalidate server time estimate"
+    );
+    {
+        let mut inside = windows.0.lock().expect("machine");
+        inside.search = Some(found(2, &[], vec![make_update(2), make_update(3)]));
+    }
+    desk2.pc().people = vec![person(1)];
+    p3_2d5_tick_offline(&mut agent2, &mut driver2, &desk2, &mut seen2, 30 * MINUTE, 30_000);
+    assert_eq!(
+        p3_2d5_installed_updates(&windows),
+        [who(1, 1), who(1, 1)],
+        "P2.4/PR-146: must start zero newly approved work (u3) while server time is uncertain"
+    );
+}
+
+/// `P3.2d5` Criterion 2 (`WU-4`, `WU-41`, `WU-47`, `WU-74` to `WU-83`, `WU-90`, `WU-152` to `WU-160`, `P6.4`):
+/// Proves against a real server:
+/// 1. Under `P6.4`'s `observe` policy: neither installs updates nor starts reboots (even with eligible approved
+///    updates, open window, and pending reboot).
+/// 2. Under `enforce`: immediately re-checks policy/window right before install and right before restart;
+///    never interrupts an in-progress WUA install when the window closes; never catches up a missed reboot.
+/// 3. Notice edge cases: locked user (`away_sessions = wait` blocks restart), newly connected user resets and
+///    gets full notice time, stale reply (old `notice_id`) ignored, lost notice (process dies -> re-shown after
+///    wait, no premature restart), conflicting replies (`RestartNow` + `Snooze` -> snooze wins), and snoozes
+///    survive a reboot.
+#[test]
+fn p3_2d5_c2_observe_blocks_all_work_rechecks_snooze_survives_reboot_and_notice_edge_cases() {
+    use super::notice::{SimDesk, person};
+    use super::patch::{HOUR, found, plain};
+    use super::patch_work::{MINUTE, boot, downloaded, item, operation, who};
+    use super::restart::Room;
+    use crate::notice::{Answer, Said};
+    use crate::patch::{RawEnvironment, RawMachine, RawUpdate};
+    use ownrmm_proto::patch::{OutcomeState, PatchControl, RestartProblem, RestartState};
+    use ownrmm_proto::policy::WINDOWS_UPDATE_FAMILY;
+
+    let Some(mut harness) = RealServerHarness::start() else {
+        return;
+    };
+
+    const DAY_MS: u64 = 24 * HOUR;
+    let now_ms = SystemWallClock.unix_ms();
+    let tenant = harness.create_tenant("P32d5 Criterion 2").id;
+    let site_observe = harness.create_site(&tenant, "Observe Site");
+    let site_recheck_install = harness.create_site(&tenant, "Recheck Install Policy Site");
+    let site_window = harness.create_site(&tenant, "Window Only Site");
+    let site_recheck_restart = harness.create_site(&tenant, "Recheck Restart Policy Site");
+    let site_notify = harness.create_site(&tenant, "Notify Site");
+    let make_update = |n: u32| RawUpdate { changed_ms: Some(now_ms - 30 * DAY_MS), ..downloaded(n) };
+
+    // Seed u1 and u2 and approve both at the tenant level so every site receives the approvals on its first PolicySet.
+    p3_2d5_seed_offered_updates(&harness, &tenant, &site_observe.id, vec![make_update(1), make_update(2)]);
+    p3_2d5_approve_tenant_update(&harness, &tenant, who(1, 1).update_id());
+    p3_2d5_approve_tenant_update(&harness, &tenant, who(2, 1).update_id());
+
+    // 1. P6.4 observation-only policy (`observe`), always-open window, notify restarts.
+    let observe_doc = format!(
+        r#"{{"enforcement_mode":{{"value":"observe","locked":false}},"maintenance_windows":{{"value":[{}],"locked":false}},"restart_policy":{{"value":"notify","locked":false}},"notice_minutes":{{"value":5,"locked":false}},"snooze_minutes":{{"value":60,"locked":false}},"snooze_limit":{{"value":2,"locked":false}},"away_sessions":{{"value":"wait","locked":false}}}}"#,
+        all_day_window_json()
+    );
+    let pol_obs = p3_2d5_create_wu_policy(&harness, &tenant, "C2 Observe", &observe_doc);
+    p3_2d5_assign_site_policy(&harness, &tenant, &site_observe.id, &pol_obs, 1);
+
+    // 1b. Initially enforcing policy flipped to `observe` on the real server while an install is prepared (`WU-41`).
+    let enforce_suppress_doc = format!(
+        r#"{{"enforcement_mode":{{"value":"enforce","locked":false}},"maintenance_windows":{{"value":[{}],"locked":false}},"restart_policy":{{"value":"suppress","locked":false}}}}"#,
+        all_day_window_json()
+    );
+    let pol_recheck_install =
+        p3_2d5_create_wu_policy(&harness, &tenant, "C2 Recheck Install Policy", &enforce_suppress_doc);
+    p3_2d5_assign_site_policy(&harness, &tenant, &site_recheck_install.id, &pol_recheck_install, 1);
+
+    // 2. Enforce + `window_only` with five 60-minute windows:
+    //    - Window 1 [now+5m .. now+65m]: proves WU-41 immediate window re-check right before install.
+    //    - Window 2 [now+2h .. now+3h]: proves WU-47 never interrupts an in-progress WUA install on window close.
+    //    - Window 3 [now+4h .. now+5h]: proves WU-78 awake window re-check withdraws notice when deadline moves past close.
+    //    - Window 4 [now+6h .. now+7h]: proves WU-79/WU-158 awake window re-check right before restart call (no sleep).
+    //    - Window 5 [now+8h .. now+9h]: proves WU-81 never catches up a missed reboot across sleep/window close.
+    let w1 = utc_window_json(now_ms + 5 * MINUTE, 60);
+    let w2 = utc_window_json(now_ms + 2 * HOUR, 60);
+    let w3 = utc_window_json(now_ms + 4 * HOUR, 60);
+    let w4 = utc_window_json(now_ms + 6 * HOUR, 60);
+    let w5 = utc_window_json(now_ms + 8 * HOUR, 60);
+    let window_doc = format!(
+        r#"{{"enforcement_mode":{{"value":"enforce","locked":false}},"maintenance_windows":{{"value":[{w1},{w2},{w3},{w4},{w5}],"locked":false}},"restart_policy":{{"value":"window_only","locked":false}},"notice_minutes":{{"value":5,"locked":false}},"snooze_minutes":{{"value":60,"locked":false}},"snooze_limit":{{"value":2,"locked":false}},"away_sessions":{{"value":"wait","locked":false}}}}"#
+    );
+    let pol_win = p3_2d5_create_wu_policy(&harness, &tenant, "C2 Window Only", &window_doc);
+    p3_2d5_assign_site_policy(&harness, &tenant, &site_window.id, &pol_win, 1);
+
+    // 3. Enforce + `notify` (always-open window, 5-min notice, 60-min snooze, limit 2, `away_sessions = wait`).
+    let notify_doc = format!(
+        r#"{{"enforcement_mode":{{"value":"enforce","locked":false}},"maintenance_windows":{{"value":[{}],"locked":false}},"restart_policy":{{"value":"notify","locked":false}},"notice_minutes":{{"value":5,"locked":false}},"snooze_minutes":{{"value":60,"locked":false}},"snooze_limit":{{"value":2,"locked":false}},"away_sessions":{{"value":"wait","locked":false}}}}"#,
+        all_day_window_json()
+    );
+    let pol_recheck_restart = p3_2d5_create_wu_policy(&harness, &tenant, "C2 Recheck Restart Policy", &notify_doc);
+    p3_2d5_assign_site_policy(&harness, &tenant, &site_recheck_restart.id, &pol_recheck_restart, 1);
+    let pol_notify = p3_2d5_create_wu_policy(&harness, &tenant, "C2 Notify", &notify_doc);
+    p3_2d5_assign_site_policy(&harness, &tenant, &site_notify.id, &pol_notify, 1);
+
+    // -------------------------------------------------------------------------------------------------
+    // Part 1: Under P6.4's `observe` policy, neither installs updates nor starts reboots.
+    // -------------------------------------------------------------------------------------------------
+    {
+        let tok = harness.create_enrollment_token(&tenant, &site_observe.id, 1);
+        let windows = crate::sim::SimulatedPatchBackend::default();
+        {
+            let mut inside = windows.0.lock().expect("machine");
+            inside.environment = RawEnvironment { boot: boot(1), restart_required: Some(true), ..plain() };
+            inside.search = Some(found(2, &[], vec![make_update(1), make_update(2)]));
+            inside.works = true;
+            inside.machine = RawMachine {
+                busy: Some(false),
+                restart_first: Some(true),
+                free_bytes: Some(100 << 30),
+                metered: Some(false),
+                ..RawMachine::default()
+            };
+        }
+        let dir = TempDir::new("ownrmm-p32d5-c2-obs");
+        let desk = SimDesk::with(&[1]);
+        let room = Room::with(desk.clone());
+        let mut driver = RealFsSimDriver::new(dir.path.clone(), "p32d5-c2-obs");
+        room.lives_by_mono(driver.awake_clock());
+        driver.inner.notices = Some(Box::new(room.clone()));
+        driver.inner.patch = Some(Box::new(windows.clone()));
+        driver.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+        driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("token"));
+
+        let mut agent = AgentLoop::open(restarting_config(), &driver).expect("open obs agent");
+        assert!(matches!(agent.step(&mut driver, &mut harness.agent_transport()), LoopStep::Enrolled(_)));
+        let log = driver.inner.log.clone();
+        let (mut agent, mut driver) = run_agent_until(&harness, agent, driver, "observe policy delivered", &|| {
+            log.events().iter().any(|ev| matches!(ev, LogEvent::PolicyAccepted { .. }))
+                && log.events().iter().any(|ev| matches!(ev, LogEvent::PatchScanFinished { .. }))
+        });
+        let mut seen = std::collections::BTreeSet::new();
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 45 * MINUTE, 30_000);
+        assert_eq!(agent.patch_engine().report().expect("report").control, PatchControl::Observe);
+        {
+            let m = windows.0.lock().expect("machine");
+            assert!(m.requests.is_empty() && m.orders.is_empty(), "P6.4 observe must never prepare or install");
+        }
+        assert!(room.shows().is_empty(), "P6.4 observe must never show a restart notice");
+        assert!(driver.inner.restarts.is_empty(), "P6.4 observe must never restart");
+    }
+
+    // -------------------------------------------------------------------------------------------------
+    // Part 1b: Immediate policy re-check right before install (`WU-41`): flip policy on the real server
+    //          from `enforce` to `observe` while u1 is prepared (`Ready` held before `go_on`) -> agent
+    //          receives `observe` from the real server and stands down with zero `orders`!
+    // -------------------------------------------------------------------------------------------------
+    {
+        let tok = harness.create_enrollment_token(&tenant, &site_recheck_install.id, 1);
+        let windows = crate::sim::SimulatedPatchBackend::default();
+        {
+            let mut inside = windows.0.lock().expect("machine");
+            inside.environment = RawEnvironment { boot: boot(1), ..plain() };
+            inside.search = Some(found(2, &[], vec![make_update(1)]));
+            inside.works = true;
+            inside.machine = RawMachine {
+                busy: Some(false),
+                restart_first: Some(false),
+                free_bytes: Some(100 << 30),
+                metered: Some(false),
+                ..RawMachine::default()
+            };
+        }
+        let hold_ready = Arc::new(AtomicBool::new(true));
+        let dir = TempDir::new("ownrmm-p32d5-c2-pol-install");
+        let mut driver = RealFsSimDriver::new(dir.path.clone(), "p32d5-c2-pol-install");
+        driver.inner.patch = Some(Box::new(HoldablePatchBackend::new(windows.clone(), Arc::clone(&hold_ready))));
+        driver.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+        driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("token"));
+
+        let mut agent = AgentLoop::open(restarting_config(), &driver).expect("open recheck-install agent");
+        assert!(matches!(agent.step(&mut driver, &mut harness.agent_transport()), LoopStep::Enrolled(_)));
+        let log = driver.inner.log.clone();
+        let (mut agent, mut driver) = run_agent_until(&harness, agent, driver, "enforce policy delivered", &|| {
+            log.events().iter().any(|ev| matches!(ev, LogEvent::PolicyAccepted { .. }))
+                && log.events().iter().any(|ev| matches!(ev, LogEvent::PatchScanFinished { .. }))
+        });
+        let sha_enforce = agent.store().policy().expect("enforce policy").sha256;
+
+        // Step until u1 is prepared (`requests.len() == 1`, `Ready` held before `go_on`).
+        for _ in 0..200 {
+            driver.mono.fast_forward_ms(1_000);
+            agent.tick_patch(&mut driver);
+            if !windows.0.lock().expect("machine").requests.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(windows.0.lock().expect("machine").requests.len(), 1, "u1 must be prepared under enforce");
+        assert!(windows.0.lock().expect("machine").orders.is_empty(), "order must not start while Ready is held");
+
+        // Flip policy on the real server from `enforce` -> `observe`, restart server to deliver immediately,
+        // wait for the real server to push `PolicySet` v2 (`observe`) to the agent.
+        let _ = p3_2d5_update_wu_policy(
+            &harness,
+            &tenant,
+            &pol_recheck_install,
+            "C2 Recheck Install Policy",
+            1,
+            &observe_doc,
+        );
+        harness.restart_server();
+        let (mut agent, mut driver) = run_agent_until(&harness, agent, driver, "observe v2 delivered", &|| {
+            log.events()
+                .iter()
+                .any(|ev| matches!(ev, LogEvent::PolicyAccepted { sha256, .. } if *sha256 != sha_enforce))
+        });
+
+        // Release `Ready`: PatchEngine immediately re-checks live policy (`observe`) right before `go_on` -> stands down!
+        hold_ready.store(false, Ordering::SeqCst);
+        driver.mono.fast_forward_ms(1_000);
+        agent.tick_patch(&mut driver);
+        assert_eq!(agent.patch_engine().report().expect("report").control, PatchControl::Observe);
+        {
+            let m = windows.0.lock().expect("machine");
+            assert!(m.orders.is_empty(), "WU-41: policy flip enforce->observe before go_on must issue zero orders");
+            assert_eq!(m.stood_down.len(), 1, "WU-41: prepared install must stand down when policy flips to observe");
+        }
+    }
+
+    // -------------------------------------------------------------------------------------------------
+    // Part 2: Under `enforce` (`window_only`): immediate re-check before install (`WU-41`), never
+    //         interrupt in-progress WUA install when window closes (`WU-47`), never catch up a missed
+    //         reboot (`WU-81`).
+    // -------------------------------------------------------------------------------------------------
+    {
+        let tok = harness.create_enrollment_token(&tenant, &site_window.id, 1);
+        let windows = crate::sim::SimulatedPatchBackend::default();
+        {
+            let mut inside = windows.0.lock().expect("machine");
+            inside.environment = RawEnvironment { boot: boot(1), ..plain() };
+            inside.search = Some(found(2, &[], vec![make_update(1)]));
+            inside.works = true;
+            inside.work_hangs = true;
+            inside.machine = RawMachine {
+                busy: Some(false),
+                restart_first: Some(false),
+                free_bytes: Some(100 << 30),
+                metered: Some(false),
+                ..RawMachine::default()
+            };
+            inside.outcome = operation(2, true, vec![item(2, 0, true)]);
+        }
+        let dir = TempDir::new("ownrmm-p32d5-c2-win");
+        let desk = SimDesk::with(&[1]);
+        let room = Room::with(desk.clone());
+        let mut driver = RealFsSimDriver::new(dir.path.clone(), "p32d5-c2-win");
+        room.lives_by_mono(driver.awake_clock());
+        driver.inner.notices = Some(Box::new(room.clone()));
+        driver.inner.patch = Some(Box::new(windows.clone()));
+        driver.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+        driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("token"));
+
+        let mut agent = AgentLoop::open(restarting_config(), &driver).expect("open win agent");
+        assert!(matches!(agent.step(&mut driver, &mut harness.agent_transport()), LoopStep::Enrolled(_)));
+        let log = driver.inner.log.clone();
+        let (mut agent, mut driver) = run_agent_until(&harness, agent, driver, "window_only policy delivered", &|| {
+            log.events().iter().any(|ev| matches!(ev, LogEvent::PolicyAccepted { .. }))
+                && log.events().iter().any(|ev| matches!(ev, LogEvent::PatchScanFinished { .. }))
+        });
+        let mut seen = std::collections::BTreeSet::new();
+
+        // 2a. Immediate re-check right before install (`WU-41`): step into Window 1 (+5m..+65m) until u1 is
+        //     prepared (`requests.len() == 1`), then advance 65 min past Window 1 end before `go_on` -> stands down!
+        for _ in 0..600 {
+            driver.mono.fast_forward_ms(1_000);
+            agent.tick_patch(&mut driver);
+            if !windows.0.lock().expect("machine").requests.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(windows.0.lock().expect("machine").requests.len(), 1, "must prepare u1 inside Window 1");
+        assert!(windows.0.lock().expect("machine").orders.is_empty());
+        // Advance past Window 1 end (still well before Window 2 at +2h) -> stands down on first tick after close.
+        driver.mono.fast_forward_ms(65 * MINUTE);
+        agent.tick_patch(&mut driver);
+        {
+            let m = windows.0.lock().expect("machine");
+            assert!(m.orders.is_empty(), "WU-41: must re-check window immediately before install");
+            assert_eq!(m.stood_down.len(), 1, "WU-41: prepared install must stand down when window closes");
+        }
+
+        // 2b. Never interrupt an in-progress WUA install when Window 2 closes (`WU-47`):
+        //     advance into Window 2 (+65 min -> T0+2h05m) until install order starts, then close Window 2 (+65 min).
+        for _ in 0..1_000 {
+            driver.mono.fast_forward_ms(10_000);
+            agent.tick_patch(&mut driver);
+            if !windows.0.lock().expect("machine").orders.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(windows.0.lock().expect("machine").orders.len(), 1, "u1 install must start inside Window 2");
+        // Advance 65 min in 30s steps so Window 2 closes completely while WUA install is running.
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 65 * MINUTE, 30_000);
+        assert!(
+            windows.0.lock().expect("machine").aborted.is_empty(),
+            "WU-47: must NEVER interrupt an in-progress WUA install when the window closes"
+        );
+        windows.end_work();
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 10_000, 2_000);
+        assert!(
+            agent
+                .patch_engine()
+                .report()
+                .expect("report")
+                .outcomes
+                .iter()
+                .any(|o| o.identity == who(1, 1) && o.state == OutcomeState::RestartPending),
+            "u1 must finish cleanly to RestartPending after Window 2 closed mid-install"
+        );
+        assert!(room.shows().is_empty() && driver.inner.restarts.is_empty(), "closed window starts no restart");
+
+        // 2c. Awake window re-check immediately before restart under `window_only` (ZERO simulated sleep!):
+        //     - Window 3 [now+4h..now+5h]: user 1 noticing; user 2 signs in, then user 3 signs in with < 5 min
+        //       left so the new 5-min deadline moves past window close -> notices withdrawn immediately and zero
+        //       restarts once window closes (`WU-78`).
+        //     - Window 4 [now+6h..now+7h]: notice completes ~10 s before Window 4 closes, enters Step::Telling
+        //       (`RestartState::Restarting`), and Window 4 closes while AWAKE in 1 s steps right before the
+        //       `WU-79`/`WU-158` shutdown call -> notices withdrawn and zero restarts (`awake_lag_ms == 0`).
+        desk.pc().people[0].is_away = true;
+        for _ in 0..500 {
+            p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 30_000, 30_000);
+            if agent.patch_engine().open_window().is_some_and(|w| w.left_ms <= 10 * MINUTE + 30_000) {
+                break;
+            }
+        }
+        assert!(
+            agent
+                .patch_engine()
+                .open_window()
+                .is_some_and(|w| w.left_ms > 10 * MINUTE && w.left_ms <= 10 * MINUTE + 30_000),
+            "must reach final 10m30s of Window 3 while awake"
+        );
+        desk.pc().people[0].is_away = false;
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 5_000, 1_000);
+        let p_w3 = p3_2d5_active_process_for(&desk, 1).expect("notice must start in Window 3");
+        // Advance AWAKE 3m30s (left_ms ~6m45s, before 5-min deadline): user 2 signs in -> fresh 5-min notice!
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 3 * MINUTE + 30_000, 15_000);
+        desk.pc().people.push(person(2));
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 10_000, 2_000);
+        assert!(desk.pc().processes[p_w3].was_ended);
+        let p_w3_u1 = p3_2d5_active_process_for(&desk, 1).expect("fresh Window 3 notice for user 1");
+        let p_w3_u2 = p3_2d5_active_process_for(&desk, 2).expect("fresh Window 3 notice for user 2");
+        // Advance AWAKE 3m (left_ms ~3m35s < 5 min, still 2 min before deadline): user 3 signs in ->
+        // new 5-min notice cannot fit before Window 3 closes -> withdrawn immediately (`WU-78`)!
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 3 * MINUTE, 15_000);
+        desk.pc().people.push(person(3));
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 10_000, 2_000);
+        assert!(
+            desk.pc().processes[p_w3_u1].was_ended && desk.pc().processes[p_w3_u2].was_ended,
+            "WU-78: notices withdrawn when awake deadline passes window close"
+        );
+        // Advance AWAKE past Window 3 close (+5 min in 15 s steps): zero restarts, zero sleep lag!
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 5 * MINUTE, 15_000);
+        assert!(agent.patch_engine().open_window().is_none(), "Window 3 must now be closed");
+        assert!(driver.inner.restarts.is_empty(), "WU-78: awake window close must cause zero restarts");
+        assert_eq!(driver.awake_lag_ms.load(Ordering::SeqCst), 0, "Window 3 check must stay 100% awake");
+
+        // Window 4 [now+6h..now+7h]: notice expires ~10 s before Window 4 closes and enters Step::Telling
+        // (`RestartState::Restarting`); Window 4 closes while 100% AWAKE right before WU-79's shutdown call!
+        desk.pc().people = vec![person(1)];
+        desk.pc().people[0].is_away = true;
+        for _ in 0..500 {
+            p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 30_000, 30_000);
+            if agent.patch_engine().open_window().is_some_and(|w| w.left_ms <= 10 * MINUTE + 30_000) {
+                break;
+            }
+        }
+        desk.pc().people[0].is_away = false;
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 5_000, 1_000);
+        let _p_w4_first = p3_2d5_active_process_for(&desk, 1).expect("notice must start in Window 4");
+        // Advance AWAKE in 1 s steps until ~5m10s remain in Window 4, then user 2 signs in -> fresh 5-min notice
+        // expires at ~10 s before Window 4 closes!
+        for _ in 0..400 {
+            p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 1_000, 1_000);
+            if agent.patch_engine().open_window().is_some_and(|w| w.left_ms <= 5 * MINUTE + 10_000) {
+                break;
+            }
+        }
+        desk.pc().people.push(person(2));
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 3_000, 1_000);
+        let p_w4_u1 = p3_2d5_active_process_for(&desk, 1).expect("fresh Window 4 notice for user 1");
+        let p_w4_u2 = p3_2d5_active_process_for(&desk, 2).expect("fresh Window 4 notice for user 2");
+        // Hold IsBusy look briefly in Step::Telling so Window 4 closes right before WU-79/WU-158 step 4!
+        windows.0.lock().expect("machine").looks_hang = true;
+        let mut saw_restarting = false;
+        for _ in 0..330 {
+            p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 1_000, 1_000);
+            if p3_2d5_restart_status(&agent).map(|(s, _)| s) == Some(RestartState::Restarting) {
+                saw_restarting = true;
+            }
+            if agent.patch_engine().open_window().is_none() {
+                break;
+            }
+        }
+        assert!(saw_restarting, "must enter Step::Telling (Restarting) right before Window 4 closes");
+        assert!(agent.patch_engine().open_window().is_none(), "Window 4 must close while in Step::Telling");
+        windows.0.lock().expect("machine").looks_hang = false;
+        windows.push(crate::patch::PatchEvent::Look(Box::new(RawEnvironment {
+            boot: boot(1),
+            busy: Some(false),
+            ..plain()
+        })));
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 10_000, 1_000);
+        assert!(
+            desk.pc().processes[p_w4_u1].was_ended && desk.pc().processes[p_w4_u2].was_ended,
+            "WU-79: notices withdrawn when Window 4 closes right before restart call"
+        );
+        assert_eq!(p3_2d5_restart_status(&agent).map(|(s, _)| s), Some(RestartState::Pending));
+        assert!(
+            driver.inner.restarts.is_empty(),
+            "WU-79: awake window close right before restart call must cause zero restarts"
+        );
+        assert_eq!(driver.awake_lag_ms.load(Ordering::SeqCst), 0, "Window 4 check must stay 100% awake");
+
+        // 2d. Never catch up a missed reboot (`WU-81`): advance into Window 5 [now+8h..now+9h],
+        //     wait for 5-min notice to start, then simulate sleep for 65 min (past deadline AND Window 5 end!).
+        //     Notice must be withdrawn and ZERO restarts occur!
+        desk.pc().people = vec![person(1)];
+        let mut p_missed = None;
+        for _ in 0..400 {
+            p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 30_000, 30_000);
+            if let Some(idx) = p3_2d5_active_process_for(&desk, 1) {
+                p_missed = Some(idx);
+                break;
+            }
+        }
+        let p_missed = p_missed.expect("notice must start when Window 5 opens");
+        // Sleep 65 minutes: past BOTH the 5-min notice deadline AND the entire 60-min Window 5 end!
+        driver.simulate_sleep_ms(65 * MINUTE);
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 30_000, 5_000);
+        assert!(desk.pc().processes[p_missed].was_ended, "WU-81: notice must be withdrawn after sleep gap");
+        assert!(
+            driver.inner.restarts.is_empty(),
+            "WU-81: must NEVER catch up a missed reboot after sleep/window close"
+        );
+    }
+
+    // -------------------------------------------------------------------------------------------------
+    // Part 2e: Immediate policy re-check right before restart (`WU-75`, `WU-79`): flip policy on the
+    //          real server from `enforce`/`notify` to `observe`/`suppress` while `Noticing` -> agent
+    //          receives the updated policy from the real server, withdraws notices, and never restarts!
+    // -------------------------------------------------------------------------------------------------
+    {
+        let tok = harness.create_enrollment_token(&tenant, &site_recheck_restart.id, 1);
+        let windows = crate::sim::SimulatedPatchBackend::default();
+        {
+            let mut inside = windows.0.lock().expect("machine");
+            inside.environment = RawEnvironment { boot: boot(1), ..plain() };
+            inside.search = Some(found(2, &[], vec![make_update(1)]));
+            inside.works = true;
+            inside.machine = RawMachine {
+                busy: Some(false),
+                restart_first: Some(false),
+                free_bytes: Some(100 << 30),
+                metered: Some(false),
+                ..RawMachine::default()
+            };
+            inside.outcome = operation(2, true, vec![item(2, 0, true)]);
+        }
+        let dir = TempDir::new("ownrmm-p32d5-c2-pol-restart");
+        let desk = SimDesk::with(&[1]);
+        let room = Room::with(desk.clone());
+        let mut driver = RealFsSimDriver::new(dir.path.clone(), "p32d5-c2-pol-restart");
+        room.lives_by_mono(driver.awake_clock());
+        driver.inner.notices = Some(Box::new(room.clone()));
+        driver.inner.patch = Some(Box::new(windows.clone()));
+        driver.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+        driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("token"));
+
+        let mut agent = AgentLoop::open(restarting_config(), &driver).expect("open recheck-restart agent");
+        assert!(matches!(agent.step(&mut driver, &mut harness.agent_transport()), LoopStep::Enrolled(_)));
+        let log = driver.inner.log.clone();
+        let (mut agent, mut driver) = run_agent_until(&harness, agent, driver, "notify policy delivered", &|| {
+            log.events().iter().any(|ev| matches!(ev, LogEvent::PolicyAccepted { .. }))
+                && log.events().iter().any(|ev| matches!(ev, LogEvent::PatchScanFinished { .. }))
+        });
+        let sha_notify = agent.store().policy().expect("notify policy").sha256;
+        let mut seen = std::collections::BTreeSet::new();
+
+        // Advance past 30-min settle until notice is actively shown on user 1's screen (`RestartState::Noticing`).
+        let mut p_noticing = None;
+        for _ in 0..120 {
+            p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 30_000, 30_000);
+            if let Some(idx) = p3_2d5_active_process_for(&desk, 1) {
+                p_noticing = Some(idx);
+                break;
+            }
+        }
+        let p_noticing = p_noticing.expect("notice must start under enforce/notify");
+        // Advance 4 min (1 min left before restart deadline -> still Noticing, 0 restarts).
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 4 * MINUTE, 15_000);
+        assert_eq!(p3_2d5_restart_status(&agent).map(|(s, _)| s), Some(RestartState::Noticing));
+        assert!(driver.inner.restarts.is_empty());
+
+        // Flip policy on the real server to `observe` + `suppress`, restart server to push immediately,
+        // wait for the real server to deliver `PolicySet` v2 while `Noticing`!
+        let suppress_doc = format!(
+            r#"{{"enforcement_mode":{{"value":"observe","locked":false}},"maintenance_windows":{{"value":[{}],"locked":false}},"restart_policy":{{"value":"suppress","locked":false}}}}"#,
+            all_day_window_json()
+        );
+        let _ = p3_2d5_update_wu_policy(
+            &harness,
+            &tenant,
+            &pol_recheck_restart,
+            "C2 Recheck Restart Policy",
+            1,
+            &suppress_doc,
+        );
+        harness.restart_server();
+        let (mut agent, mut driver) =
+            run_agent_until(&harness, agent, driver, "suppress/observe v2 delivered", &|| {
+                log.events()
+                    .iter()
+                    .any(|ev| matches!(ev, LogEvent::PolicyAccepted { sha256, .. } if *sha256 != sha_notify))
+            });
+
+        // Advance 5 more min past original notice deadline: notice withdrawn and ZERO restarts!
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 5 * MINUTE, 5_000);
+        assert!(
+            desk.pc().processes[p_noticing].was_ended,
+            "WU-75/WU-79: notice must be withdrawn immediately when policy flips to observe/suppress"
+        );
+        assert_eq!(agent.patch_engine().report().expect("report").control, PatchControl::Observe);
+        assert_eq!(p3_2d5_restart_status(&agent).map(|(s, _)| s), Some(RestartState::Pending));
+        assert!(driver.inner.restarts.is_empty(), "WU-75/WU-79: policy flip before restart must cause zero restarts");
+    }
+
+    // -------------------------------------------------------------------------------------------------
+    // Part 3: Under `enforce` (`notify`): locked user, newly connected user (+ session re-check),
+    //         stale reply, lost notice, conflicting replies (`RestartNow` + `Snooze`), and snooze
+    //         surviving a reboot (`WU-76`, `WU-77`, `WU-78`, `WU-79`, `WU-80`, `WU-90`, `WU-160`).
+    // -------------------------------------------------------------------------------------------------
+    {
+        let tok = harness.create_enrollment_token(&tenant, &site_notify.id, 1);
+        let windows = crate::sim::SimulatedPatchBackend::default();
+        {
+            let mut inside = windows.0.lock().expect("machine");
+            inside.environment = RawEnvironment { boot: boot(1), ..plain() };
+            inside.search = Some(found(2, &[], vec![make_update(1)]));
+            inside.works = true;
+            inside.machine = RawMachine {
+                busy: Some(false),
+                restart_first: Some(false),
+                free_bytes: Some(100 << 30),
+                metered: Some(false),
+                ..RawMachine::default()
+            };
+            inside.outcome = operation(2, true, vec![item(2, 0, true)]);
+        }
+        let state_dir = TempDir::new("ownrmm-p32d5-c2-notify");
+        let desk = SimDesk::with(&[1]);
+        desk.pc().people[0].is_away = true; // start locked to prove 3a right after u1 installs
+        let room = Room::with(desk.clone());
+        let mut driver = RealFsSimDriver::new(state_dir.path.clone(), "p32d5-c2-notify");
+        room.lives_by_mono(driver.awake_clock());
+        driver.inner.notices = Some(Box::new(room.clone()));
+        driver.inner.patch = Some(Box::new(windows.clone()));
+        driver.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+        driver.inner.enrollment_token = Some(EnrollmentToken::parse(&tok.token).expect("token"));
+
+        let mut agent = AgentLoop::open(restarting_config(), &driver).expect("open notify agent");
+        assert!(matches!(agent.step(&mut driver, &mut harness.agent_transport()), LoopStep::Enrolled(_)));
+        let log = driver.inner.log.clone();
+        let (mut agent, mut driver) = run_agent_until(&harness, agent, driver, "notify policy delivered", &|| {
+            log.events().iter().any(|ev| matches!(ev, LogEvent::PolicyAccepted { .. }))
+                && log.events().iter().any(|ev| matches!(ev, LogEvent::PatchScanFinished { .. }))
+        });
+        let mut seen = std::collections::BTreeSet::new();
+
+        // Advance 40 min (past 30-min settle -> u1 installs and creates an Ownrmm restart need; user 1 is LOCKED).
+        // Note: u1 may finish installing during the initial connected handshake (so the server confirms its outcome
+        // and clears it from `report.outcomes`), so verify via both `windows` orders and the live `Ownrmm` restart need.
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 40 * MINUTE, 30_000);
+        assert_eq!(p3_2d5_installed_updates(&windows), [who(1, 1)], "u1 must install on notify site");
+        assert!(
+            matches!(
+                agent.patch_engine().report().expect("report").restart,
+                ownrmm_proto::patch::RestartReport::Needed(r)
+                    if r.cause == ownrmm_proto::patch::RestartCause::Ownrmm
+            ),
+            "u1 install must produce an Ownrmm restart need: report={:?}",
+            agent.patch_engine().report()
+        );
+
+        // 3a. Locked user (`away_sessions = wait` blocks restart, `WU-77`).
+        assert!(desk.pc().processes.is_empty(), "WU-77: locked user with away_sessions=wait gets no notice process");
+        assert!(driver.inner.restarts.is_empty());
+        assert_eq!(p3_2d5_restart_status(&agent), Some((RestartState::Pending, Some(RestartProblem::SessionAway))));
+
+        // Unlock user 1 -> notice starts for user 1.
+        desk.pc().people[0].is_away = false;
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 30_000, 5_000);
+        let p_old = p3_2d5_active_process_for(&desk, 1).expect("notice started for unlocked user 1");
+
+        // 3b. Newly connected user resets and gets full notice time (`WU-78`, `WU-79` session re-check).
+        //     Advance 4m30s (30s before user 1's 5-min deadline), then user 2 signs in!
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 4 * MINUTE + 30_000, 15_000);
+        desk.pc().people.push(person(2));
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 15_000, 5_000);
+        assert!(desk.pc().processes[p_old].was_ended, "WU-78: old notice withdrawn when user 2 signed in");
+        let p_u1 = p3_2d5_active_process_for(&desk, 1).expect("fresh notice for user 1");
+        let p_u2 = p3_2d5_active_process_for(&desk, 2).expect("fresh notice for user 2");
+        assert_ne!(p_u1, p_old);
+        // Advance 2 min (past p_old's 5-min deadline, only 2 min into fresh 5-min round) -> must NOT restart!
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 2 * MINUTE, 15_000);
+        assert!(driver.inner.restarts.is_empty(), "WU-78: newly connected user must get full notice time");
+        assert_eq!(p3_2d5_restart_status(&agent).map(|(s, _)| s), Some(RestartState::Noticing));
+
+        // 3c. Stale reply (old `notice_id` on withdrawn process `p_old`) MUST be ignored (`WU-160` row 19).
+        desk.say(p_old, Said::Answer(Answer::RestartNow));
+        desk.say(p_u2, Said::Answer(Answer::RestartNow));
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 30_000, 5_000);
+        assert!(driver.inner.restarts.is_empty(), "WU-160 row 19: stale reply on old notice_id must be ignored");
+        assert_eq!(p3_2d5_restart_status(&agent).map(|(s, _)| s), Some(RestartState::Noticing));
+
+        // 3d. Lost notice (process dies -> re-shown after 15-min wait, no premature restart, `WU-90`, `WU-160` row 3).
+        {
+            let mut pc = desk.pc();
+            pc.processes[p_u1].is_pipe_broken = true;
+            pc.processes[p_u1].is_gone = true;
+        }
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 30_000, 5_000);
+        assert!(driver.inner.restarts.is_empty(), "WU-90: lost notice must not cause premature restart");
+        assert_eq!(p3_2d5_restart_status(&agent), Some((RestartState::Pending, Some(RestartProblem::NoticeFailed))));
+        assert_eq!(agent.patch_engine().restart_notes().lost, 1);
+        let shows_after_lost = room.shows().len();
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 10 * MINUTE, 30_000);
+        assert_eq!(room.shows().len(), shows_after_lost, "WU-90: must wait 15 min before re-showing lost notice");
+        assert!(driver.inner.restarts.is_empty());
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 6 * MINUTE, 15_000);
+        assert!(room.shows().len() > shows_after_lost, "WU-90: lost notice must be re-shown after wait");
+        let p_u1_retry = p3_2d5_active_process_for(&desk, 1).expect("re-shown notice for user 1");
+        let p_u2_retry = p3_2d5_active_process_for(&desk, 2).expect("re-shown notice for user 2");
+
+        // 3e. Conflicting replies (`RestartNow` + `Snooze` -> snooze wins, `WU-76`).
+        desk.say(p_u1_retry, Said::Answer(Answer::RestartNow));
+        desk.say(p_u2_retry, Said::Answer(Answer::Snooze));
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 20_000, 5_000);
+        assert!(driver.inner.restarts.is_empty(), "WU-76: Snooze must beat RestartNow");
+        assert_eq!(p3_2d5_restart_status(&agent).map(|(s, _)| s), Some(RestartState::Snoozed));
+        assert_eq!(agent.patch_engine().restart_notes().snoozes_used, 1);
+        assert!(agent.patch_engine().restart_notes().snooze.is_some());
+
+        // 3f. Snoozes survive a reboot (`WU-80`, `WU-83`): reboot PC (`boot(2)`), restart agent from disk,
+        //     install u2 (`RestartPending`), verify pre-boot snooze blocks any notice until snooze expires and
+        //     preserves `snoozes_used == 1`, then unanimous `RestartNow` restarts cleanly!
+        drop(agent);
+        {
+            let mut inside = windows.0.lock().expect("machine");
+            inside.environment.boot = boot(2);
+            inside.search = Some(found(2, &[], vec![make_update(2)]));
+            // u1 still requires a restart after boot (`WU-80`, `WU-83`), so the need persists while u2 installs.
+            let still_waits = RawUpdate { installed: Some(false), restart_required: Some(true), ..make_update(1) };
+            inside.checks.insert(who(1, 1), found(2, &[], vec![still_waits]).expect("still waits check"));
+            inside.works = false;
+            inside.work_hangs = false;
+            inside.outcome = operation(2, true, vec![item(2, 0, true)]);
+        }
+        let desk_boot2 = SimDesk::with(&[1, 2]);
+        let room_boot2 = Room::with(desk_boot2.clone());
+        let mut driver_boot2 = RealFsSimDriver::new(state_dir.path.clone(), "p32d5-c2-notify");
+        room_boot2.lives_by_mono(driver_boot2.awake_clock());
+        driver_boot2.inner.notices = Some(Box::new(room_boot2.clone()));
+        driver_boot2.inner.patch = Some(Box::new(windows.clone()));
+        driver_boot2.inner.policy_schemas.insert(WINDOWS_UPDATE_FAMILY.to_owned(), 1);
+
+        let agent_boot2 = AgentLoop::open(restarting_config(), &driver_boot2).expect("reopen after reboot");
+        assert_eq!(agent_boot2.patch_engine().restart_notes().snoozes_used, 1, "WU-80: snooze count survived reboot");
+        assert!(agent_boot2.patch_engine().restart_notes().snooze.is_some(), "WU-80: snooze deadline survived reboot");
+
+        let log_boot2 = driver_boot2.inner.log.clone();
+        let (mut agent_boot2, mut driver_boot2) =
+            run_agent_until(&harness, agent_boot2, driver_boot2, "post-reboot Welcome time", &|| {
+                log_boot2.events().iter().any(|ev| matches!(ev, LogEvent::ChannelAuthenticated { .. }))
+            });
+        harness.proxy.set_network_cut(true);
+        windows.0.lock().expect("machine").works = true;
+        let mut seen_boot2 = std::collections::BTreeSet::new();
+
+        // Advance 40 min post-boot (past 30-min settle -> u2 installs to RestartPending, still 20 min before
+        // the 60-min surviving snooze expires!): zero notices, zero restarts, snoozes_used stays 1!
+        p3_2d5_tick_offline(&mut agent_boot2, &mut driver_boot2, &desk_boot2, &mut seen_boot2, 40 * MINUTE, 30_000);
+        assert!(
+            agent_boot2
+                .patch_engine()
+                .report()
+                .expect("report")
+                .outcomes
+                .iter()
+                .any(|o| o.identity == who(2, 1) && o.state == OutcomeState::RestartPending),
+            "u2 must install to RestartPending on boot(2)"
+        );
+        assert_eq!(agent_boot2.patch_engine().restart_notes().snoozes_used, 1, "WU-80: snoozes_used stays 1");
+        assert!(room_boot2.shows().is_empty(), "WU-80: no notice may start before pre-boot snooze expires");
+        assert!(driver_boot2.inner.restarts.is_empty());
+
+        // Advance 22 more min (past 60-min surviving snooze expiry): notice starts for both users with snoozes_used == 1!
+        p3_2d5_tick_offline(&mut agent_boot2, &mut driver_boot2, &desk_boot2, &mut seen_boot2, 22 * MINUTE, 15_000);
+        assert_eq!(room_boot2.shows().len(), 1, "notice must start once surviving snooze expires");
+        assert_eq!(agent_boot2.patch_engine().restart_notes().snoozes_used, 1);
+        let p_b2_u1 = p3_2d5_active_process_for(&desk_boot2, 1).expect("post-snooze notice for user 1");
+        let p_b2_u2 = p3_2d5_active_process_for(&desk_boot2, 2).expect("post-snooze notice for user 2");
+        desk_boot2.say(p_b2_u1, Said::Answer(Answer::RestartNow));
+        desk_boot2.say(p_b2_u2, Said::Answer(Answer::RestartNow));
+        p3_2d5_tick_offline(&mut agent_boot2, &mut driver_boot2, &desk_boot2, &mut seen_boot2, 20_000, 1_000);
+        assert_eq!(driver_boot2.inner.restarts, [true], "unanimous RestartNow after surviving snooze restarts once");
+    }
 }

@@ -36,6 +36,10 @@ set -euo pipefail
 # found no directory from an earlier one), the executable's size, the build
 # tools the runner had, and on Windows the DLLs the executable imports.
 
+# Expected door position for the plain Windows build (`WU-4`, `P3.2d5`):
+# `closed` while `windows-updates` is off by default; flip to `open` when it becomes a default feature.
+EXPECTED_DOOR=closed
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
@@ -43,6 +47,11 @@ fail() {
   echo "ERROR: $*" >&2
   exit 1
 }
+
+case "$EXPECTED_DOOR" in
+  closed | open) ;;
+  *) fail "EXPECTED_DOOR must be 'closed' or 'open', got: $EXPECTED_DOOR" ;;
+esac
 
 fixture=no
 if [[ "${1:-}" == --dynamic-crt ]]; then
@@ -101,8 +110,12 @@ if [[ "$fixture" == yes ]]; then
   [[ "$windows" == yes ]] || fail "--dynamic-crt is for a Windows target, and this build is for $built_for"
   echo "Building ownrmm-agent for $built_for against the C runtime's DLLs..."
   # RUSTFLAGS replaces the flags of .cargo/config.toml, which link it statically.
-  # With `windows-updates`, so that the same build shows a second check that it can fail (below).
-  RUSTFLAGS="-C target-feature=-crt-static" "${build[@]}" --features windows-updates
+  # Build the opposite door position so the same fixture proves agent-cannot-install.sh rejects it.
+  if [[ "$EXPECTED_DOOR" == closed ]]; then
+    RUSTFLAGS="-C target-feature=-crt-static" "${build[@]}" --features windows-updates
+  else
+    RUSTFLAGS="-C target-feature=-crt-static" "${build[@]}" --no-default-features
+  fi
   if output="$(./scripts/pe-imports.sh --no-c-runtime "$exe" 2>&1)"; then
     echo "$output"
     fail "the import check passed an executable that was linked against the C runtime's DLLs"
@@ -112,9 +125,16 @@ if [[ "$fixture" == yes ]]; then
     || fail "the import check failed on that executable, but not for importing vcruntime"
   refused="$(sed -n 's/.*imports the C runtime from a DLL: \(.*\)\. The agent.*/\1/p' <<< "$output" | tr ' ' ',')"
   echo "The import check refused it, as it must."
-  ./scripts/agent-cannot-install.sh --can "$exe"
-  if ./scripts/agent-cannot-install.sh --windows "$exe" > /dev/null 2>&1; then
-    fail "an executable that can install updates passed as one that cannot"
+  if [[ "$EXPECTED_DOOR" == closed ]]; then
+    ./scripts/agent-cannot-install.sh --expect-open --windows "$exe"
+    if ./scripts/agent-cannot-install.sh --expect-closed --windows "$exe" > /dev/null 2>&1; then
+      fail "an executable built with windows-updates passed --expect-closed"
+    fi
+  else
+    ./scripts/agent-cannot-install.sh --expect-closed --windows "$exe"
+    if ./scripts/agent-cannot-install.sh --expect-open --windows "$exe" > /dev/null 2>&1; then
+      fail "an executable built with --no-default-features passed --expect-open"
+    fi
   fi
   echo "agent-build fixture=dynamic-crt target=$built_for host=$host check=refused runtime_imports=$refused"
   exit 0
@@ -145,12 +165,12 @@ else
   echo "Not run: built for $built_for, and this runner is $host."
 fi
 
-# `WU-4`: nothing that is shipped can download or install an update yet.
+# `WU-4`, `P3.2d5`: verify the plain build matches EXPECTED_DOOR.
 ./scripts/agent-cannot-install.sh --self-test
 if [[ "$windows" == yes ]]; then
-  ./scripts/agent-cannot-install.sh --windows "$exe"
+  ./scripts/agent-cannot-install.sh "--expect-$EXPECTED_DOOR" --windows "$exe"
 else
-  ./scripts/agent-cannot-install.sh "$exe"
+  ./scripts/agent-cannot-install.sh --expect-closed "$exe"
 fi
 
 # `PR-98`: an update is signed with a key that only the owner has.

@@ -51,6 +51,8 @@ pub(super) struct RoomState {
     turns: u32,
     /// It looks by itself whenever it is asked, at the time of this clock.
     clock: Option<Arc<SimulatedClock>>,
+    /// Or at the time of any monotonic/awake clock (used by real-server tests).
+    mono: Option<Arc<dyn MonotonicClock>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -67,6 +69,16 @@ impl Room {
     /// Lets it look by itself.
     pub(super) fn lives_by(&self, clock: &Arc<SimulatedClock>) {
         self.state().clock = Some(Arc::clone(clock));
+    }
+
+    /// Lets it look by itself at any [`MonotonicClock`].
+    pub(super) fn lives_by_mono(&self, clock: Arc<dyn MonotonicClock>) {
+        self.state().mono = Some(clock);
+    }
+
+    /// Each notice that was ordered, in awake time.
+    pub(super) fn shows(&self) -> Vec<(u64, NoticeKind)> {
+        self.state().shows.clone()
     }
 
     fn state(&self) -> MutexGuard<'_, RoomState> {
@@ -114,9 +126,12 @@ impl NoticeBackend for Room {
     }
 
     fn facts(&self) -> Option<NoticeFacts> {
-        let clock = self.state().clock.clone();
-        if let Some(clock) = clock {
-            self.state().desk.pc().now_ms = clock.now_ms();
+        let now = {
+            let state = self.state();
+            state.mono.as_ref().map(|clock| clock.now_ms()).or_else(|| state.clock.as_ref().map(|clock| clock.now_ms()))
+        };
+        if let Some(now) = now {
+            self.state().desk.pc().now_ms = now;
             self.look();
         }
         self.state().facts.clone()

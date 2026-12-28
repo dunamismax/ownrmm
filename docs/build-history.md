@@ -15,6 +15,13 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+**2026-12-28 · Track W · `P4.6` Commit 2 console UI: tenant opt-out warning/step-up, first-operator walkthrough, durable job signer provenance (`MT-277` item 6, `MT-278`, `MT-279` item 3).**
+
+- Updated tenant creation in `web/src/routes/+page.svelte`, `api.ts`, and `store.svelte.ts`: defaults to signed-script mode without step-up, adds an unchecked-by-default `"Create without signed-script mode"` checkbox that reveals a plain `role="alert"` warning and submits `signed_script_mode: false` through `StepUpDialog` with automatic replay, and renders `"Signed scripts"` / `"Unsigned scripts allowed"` badges on both the selected tenant panel and the All tenants table.
+- Built `web/src/lib/console/signing/SigningWalkthrough.svelte` (strict CSP, zero inline styles, copyable tenant ID, explicit `SI-6` no-trust-line warning, 4 progress-tracked stages using the real `ownrmm-cli` commands) and integrated it into `SigningKeysPanel.svelte` (fed by `SignedModeCounts.svelte` without duplicate requests) and the tenant overview when `signed_script_mode` is true and `key_list === null`.
+- Displayed durable `MT-279` script signer provenance (`describeJobSignature` in `signing.ts`) as plain text on `/jobs` and `/jobs/[tenantId]/[jobId]` (visible to auditors per `MT-88`, covering active signer, removed key, unsigned script, and non-script jobs), updated `RequireSignatures.svelte` confirmation copy for `MT-278` queued unsigned job cancellation, and ticked `P4.6` criterion 1 in `BUILD.md`.
+- Passed the full §4 Web + 5-browser `@server` gate (`pnpm check` 0 errors/warnings, `pnpm lint`, `pnpm test` 36 files / 392 passed, `pnpm build` strict CSP across 18 pages, `pnpm e2e --project chromium` 198 passed incl. WCAG 2.2 AA light & dark, and `OWNRMM_E2E_STACK_REQUIRED=1 pnpm e2e:server e2e/signing-server.e2e.ts` 5/5 across all 5 browsers on disposable PG 18.7).
+
 **2026-12-28 · Tracks P, D, S, A, W · `P4.6` Commit 1 (default signed-script mode, `MT-277`–`MT-279`, `MT-156`, `SI-33`, `SI-117`) and `41febee` `ubuntu-vm` deploy + reproducible release verification.**
 
 - Deployed `41febee` (`ownrmm-server` migrations `0037`–`0043` and `https://ownrmm.com`) to `ubuntu-vm` (`audit verify` 3 chains / 0 broken, `sealing verify` 3 rows / 0 failures, `event: "releases", count: 0` trusting `f70ebc75df3fd617` and `e234d5bfdb6bf3f7`, zero `releases_off` warning); CI run `52297609203` passed 18/18 green and `./scripts/compare-release.sh --keys f70ebc75df3fd617,e234d5bfdb6bf3f7 41febee... lab-win11-ent` matched all 7 x64 release files byte-for-byte (`ALL THE SAME`, `0.1.0`, ready for owner MacBook signing).

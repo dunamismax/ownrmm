@@ -17,6 +17,7 @@ import {
 	weakeningKindLabel,
 	weakeningPassLabel
 } from './policy.ts';
+import { UPDATE_SETTINGS } from './update-policy.ts';
 
 const DEVICE_ID = 'dddddddd-dddd-4ddd-8ddd-ddddddddddd1';
 const TENANT_ID = '11111111-1111-4111-8111-111111111111';
@@ -263,5 +264,18 @@ describe('Compiled Defender document parsing and provenance formatting', () => {
 		expect(weakeningPassLabel('locks_ignored')).toContain('MT-63');
 		expect(compileErrorLabel('set_limit_exceeded')).toContain('64-entry');
 		expect(policyRefusalLabel('hash_mismatch')).toContain('Hash mismatch');
+	});
+
+	it('states WU-73 non-session caveats and the two remaining gaps beside restart_policy', () => {
+		const spec = UPDATE_SETTINGS.find((s) => s.path === 'restart_policy');
+		expect(spec).toBeDefined();
+		const text = spec?.description ?? '';
+		expect(text).toMatch(/files open over the network/i);
+		expect(text).toMatch(/SSH/i);
+		expect(text).toMatch(/PowerShell remoting/i);
+		expect(text).toMatch(/without a user session/i);
+		expect(text).toMatch(/window_only/);
+		expect(text).toMatch(/earlier accepted restart/i);
+		expect(text).toMatch(/between the final check and the shutdown call/i);
 	});
 });
