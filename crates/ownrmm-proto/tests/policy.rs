@@ -122,7 +122,8 @@ fn pr_93_pr_171_refusal_reasons_step_precedence_and_strict_envelope() {
     );
 
     // Step 1: mismatched SHA-256 -> `HashMismatch`.
-    let ps_bad_hash = PolicySet { version: 1, sha256: Sha256Hex([0xff; 32]), document: Bytes(base_bytes.clone()) };
+    let ps_bad_hash =
+        PolicySet { version: 1, sha256: Sha256Hex([0xff; 32]), document: Bytes(base_bytes.clone()), statement: None };
     assert_eq!(
         CompiledPolicyDocument::decode_policy_set(&ps_bad_hash, &device, &supported_v1()),
         Err(PolicyRefusal::HashMismatch)

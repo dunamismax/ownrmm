@@ -38,7 +38,7 @@ fn pr_183_pr_184_pr_185_roundtrip_all_uninstall_frames_and_feature_tags() {
     let limits = EffectiveLimits::BUILT_IN;
 
     // 1. Server -> Agent: agent.uninstall (non-reply)
-    let cmd = AgentUninstall { request_id: sample_id(1), requested_at_ms: 1_800_000_000_000 };
+    let cmd = AgentUninstall { request_id: sample_id(1), requested_at_ms: 1_800_000_000_000, statement: None };
     let cmd_frame = Framed { seq: 3, re: None, frame: ServerFrame::AgentUninstall(cmd.clone()) };
     assert_eq!(cmd_frame.frame.type_name(), "agent.uninstall");
     assert_eq!(cmd_frame.frame.feature(), Some(UNINSTALL_FEATURE));

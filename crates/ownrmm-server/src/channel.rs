@@ -3624,6 +3624,7 @@ async fn dispatch_pending_uninstall_if_any(
         ServerFrame::AgentUninstall(AgentUninstall {
             request_id: req.id.clone(),
             requested_at_ms: req.requested_at_ms,
+            statement: None,
         }),
         state.bounds.channel_write_timeout,
     )

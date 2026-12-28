@@ -183,12 +183,7 @@ fn mt_62_pr_92_pr_95_compile_on_assignment_changed_hash_rate_limit_and_deferred_
         let compiled1 =
             CompiledPolicyDocument::decode_policy_set(&set1, &device_id, &schemas).expect("decode compiled policy v1");
         assert!(matches!(compiled1.families.get(DEFENDER_FAMILY), Some(CompiledFamily::Defender { .. })));
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set1.sha256))).await;
         seq += 1;
         assert_no_pending_server_frame(&mut ws).await;
 
@@ -229,12 +224,7 @@ fn mt_62_pr_92_pr_95_compile_on_assignment_changed_hash_rate_limit_and_deferred_
             panic!("expected defender family in compiled v2");
         };
         assert_eq!(settings.pua_protection.value, ownrmm_proto::policy::PolicyValue::Known(ProtectionMode::Block));
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set2.sha256))).await;
         seq += 1;
         assert_no_pending_server_frame(&mut ws).await;
 
@@ -270,12 +260,7 @@ fn mt_62_pr_92_pr_95_compile_on_assignment_changed_hash_rate_limit_and_deferred_
         let set3 = recv_policy_set(&mut ws).await;
         assert_ne!(set3.sha256, set2.sha256);
         assert_eq!(set3.version, set2.version + 1);
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set3.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set3.sha256))).await;
         assert_no_pending_server_frame(&mut ws).await;
 
         {
@@ -353,11 +338,7 @@ fn pr_93_pr_95_incompatible_family_omits_defender_and_refusal_suppresses_until_c
         ws.send_agent_frame(
             seq,
             None,
-            AgentFrame::PolicyAck(PolicyAck {
-                sha256: set1.sha256,
-                accepted: false,
-                reason: Some(PolicyRefusal::UnsupportedSchema),
-            }),
+            AgentFrame::PolicyAck(PolicyAck::rejected(set1.sha256, PolicyRefusal::UnsupportedSchema)),
         )
         .await;
         seq += 1;
@@ -397,16 +378,8 @@ fn pr_93_pr_95_incompatible_family_omits_defender_and_refusal_suppresses_until_c
         assert_eq!(set1_retry.sha256, set1.sha256);
 
         // Refuse H1 again on v0.2.0 -> suppressed again.
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck {
-                sha256: set1.sha256,
-                accepted: false,
-                reason: Some(PolicyRefusal::Invalid),
-            }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::rejected(set1.sha256, PolicyRefusal::Invalid)))
+            .await;
         seq += 1;
         assert_no_pending_server_frame(&mut ws).await;
 
@@ -430,12 +403,7 @@ fn pr_93_pr_95_incompatible_family_omits_defender_and_refusal_suppresses_until_c
 
         let set2 = recv_policy_set(&mut ws).await;
         assert_ne!(set2.sha256, set1.sha256);
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set2.sha256))).await;
         assert_no_pending_server_frame(&mut ws).await;
 
         {
@@ -495,16 +463,8 @@ fn pr_93_pr_94_pr_175_stale_policy_ack_accepted_and_refused_never_suppress_curre
 
         // 1. Stale refusal of H1: must write NO refusal against H2 and must not send an error frame.
         tokio::time::sleep(Duration::from_millis(80)).await;
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck {
-                sha256: set1.sha256,
-                accepted: false,
-                reason: Some(PolicyRefusal::Invalid),
-            }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::rejected(set1.sha256, PolicyRefusal::Invalid)))
+            .await;
         seq += 1;
         // Server re-delivers current H2 because H2 is neither acked nor refused.
         let set2_after_stale_refusal = recv_policy_set(&mut ws).await;
@@ -518,12 +478,7 @@ fn pr_93_pr_94_pr_175_stale_policy_ack_accepted_and_refused_never_suppress_curre
 
         // 2. Stale acceptance of H1: records reported_policy_sha256 = H1 and re-delivers current H2.
         tokio::time::sleep(Duration::from_millis(80)).await;
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set1.sha256))).await;
         seq += 1;
         let set2_after_stale_accept = recv_policy_set(&mut ws).await;
         assert_eq!(set2_after_stale_accept.sha256, set2.sha256);
@@ -535,12 +490,7 @@ fn pr_93_pr_94_pr_175_stale_policy_ack_accepted_and_refused_never_suppress_curre
         }
 
         // 3. Current acceptance of H2 completes delivery cleanly.
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set2.sha256))).await;
         assert_no_pending_server_frame(&mut ws).await;
         {
             let mut tx = scope.begin_read(&world.db).await.expect("read");
@@ -581,12 +531,7 @@ fn pr_95_pr_175_reconnect_and_heartbeat_policy_delivery() {
         )
         .await;
         let set1 = recv_policy_set(&mut ws).await;
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set1.sha256))).await;
         assert_no_pending_server_frame(&mut ws).await;
         drop(ws);
 
@@ -619,12 +564,7 @@ fn pr_95_pr_175_reconnect_and_heartbeat_policy_delivery() {
         .await;
         let set2 = recv_policy_set(&mut ws).await;
         assert_ne!(set2.sha256, set1.sha256);
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set2.sha256))).await;
         assert_no_pending_server_frame(&mut ws).await;
         drop(ws);
 
@@ -647,12 +587,7 @@ fn pr_95_pr_175_reconnect_and_heartbeat_policy_delivery() {
         send_heartbeat_and_read_ack(&mut ws, &mut seq, hb).await;
         let set2_redelivered = recv_policy_set(&mut ws).await;
         assert_eq!(set2_redelivered.sha256, set2.sha256);
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set2.sha256))).await;
         assert_no_pending_server_frame(&mut ws).await;
 
         drop(ws);
@@ -681,12 +616,7 @@ fn pr_173_pr_174_df_56_policy_report_ingest_all_nine_states_idempotency_stale_an
             connect_and_hello(&world, &device_id, &key, defender_hello(&[POLICY_REPORT_FEATURE], schemas, None), true)
                 .await;
         let set1 = recv_policy_set(&mut ws).await;
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set1.sha256))).await;
         seq += 1;
 
         let setting_names = [
@@ -737,6 +667,7 @@ fn pr_173_pr_174_df_56_policy_report_ingest_all_nine_states_idempotency_stale_an
             collected_offline: false,
             settings,
             defender: Some(sample_defender_observation()),
+            raised_settings: Vec::new(),
         };
 
         // 1. Accept seq 1 with all 9 DF-56 states.
@@ -796,6 +727,7 @@ fn pr_173_pr_174_df_56_policy_report_ingest_all_nine_states_idempotency_stale_an
             collected_offline: false,
             settings: BTreeMap::new(),
             defender: None,
+            raised_settings: Vec::new(),
         };
         let ack_fam = send_report_and_read_ack(&mut ws, &mut seq, bad_family).await;
         assert_eq!(ack_fam.status, PolicyReportAckStatus::Rejected);
@@ -864,6 +796,7 @@ fn pr_173_pr_174_df_56_policy_report_ingest_all_nine_states_idempotency_stale_an
             collected_offline: false,
             settings: BTreeMap::new(),
             defender: Some(sample_defender_observation()),
+            raised_settings: Vec::new(),
         };
         let ack_empty = send_report_and_read_ack(&mut ws, &mut seq, empty).await;
         assert_eq!(ack_empty.status, PolicyReportAckStatus::Accepted);
@@ -910,12 +843,7 @@ fn pr_120_pr_149_pr_177_bidirectional_peer_compatibility() {
 
             // Core policy delivery still works unchanged (`PR-149`).
             let set1 = recv_policy_set(&mut ws).await;
-            ws.send_agent_frame(
-                seq,
-                None,
-                AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
-            )
-            .await;
+            ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set1.sha256))).await;
             seq += 1;
 
             // Sending `policy.report` without negotiating `policy.report.v1` -> `error` `not_allowed`, stays open.
@@ -930,6 +858,7 @@ fn pr_120_pr_149_pr_177_bidirectional_peer_compatibility() {
                 collected_offline: false,
                 settings: BTreeMap::new(),
                 defender: Some(sample_defender_observation()),
+                raised_settings: Vec::new(),
             };
             let report_seq = seq;
             seq += 1;
@@ -973,12 +902,7 @@ fn pr_120_pr_149_pr_177_bidirectional_peer_compatibility() {
 
             // Core policy delivery still works.
             let set1 = recv_policy_set(&mut ws).await;
-            ws.send_agent_frame(
-                seq,
-                None,
-                AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
-            )
-            .await;
+            ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set1.sha256))).await;
             seq += 1;
 
             // Sending `policy.report` against an old server returns `error` `not_allowed` and stays open.
@@ -993,6 +917,7 @@ fn pr_120_pr_149_pr_177_bidirectional_peer_compatibility() {
                 collected_offline: false,
                 settings: BTreeMap::new(),
                 defender: Some(sample_defender_observation()),
+                raised_settings: Vec::new(),
             };
             let report_seq = seq;
             seq += 1;
@@ -1053,13 +978,7 @@ fn p2_4_wrong_device_peer_isolation_same_tenant_and_foreign_tenant() {
         )
         .await;
         let set_a1 = recv_policy_set(&mut ws_a1).await;
-        ws_a1
-            .send_agent_frame(
-                seq_a1,
-                None,
-                AgentFrame::PolicyAck(PolicyAck { sha256: set_a1.sha256, accepted: true, reason: None }),
-            )
-            .await;
+        ws_a1.send_agent_frame(seq_a1, None, AgentFrame::PolicyAck(PolicyAck::accepted(set_a1.sha256))).await;
         seq_a1 += 1;
 
         let rep_a1_id = new_id().expect("id");
@@ -1084,6 +1003,7 @@ fn p2_4_wrong_device_peer_isolation_same_tenant_and_foreign_tenant() {
                 },
             )]),
             defender: Some(sample_defender_observation()),
+            raised_settings: Vec::new(),
         };
         let ack_a1 = send_report_and_read_ack(&mut ws_a1, &mut seq_a1, rep_a1.clone()).await;
         assert_eq!(ack_a1.status, PolicyReportAckStatus::Accepted);
@@ -1190,11 +1110,7 @@ fn p2_4_wrong_device_peer_isolation_same_tenant_and_foreign_tenant() {
                 .send_agent_frame(
                     *seq_other,
                     None,
-                    AgentFrame::PolicyAck(PolicyAck {
-                        sha256: set_a1.sha256,
-                        accepted: false,
-                        reason: Some(PolicyRefusal::Invalid),
-                    }),
+                    AgentFrame::PolicyAck(PolicyAck::rejected(set_a1.sha256, PolicyRefusal::Invalid)),
                 )
                 .await;
             *seq_other += 1;
@@ -1203,11 +1119,7 @@ fn p2_4_wrong_device_peer_isolation_same_tenant_and_foreign_tenant() {
 
             world.state().0.clock.advance_ms(200);
             ws_other
-                .send_agent_frame(
-                    *seq_other,
-                    None,
-                    AgentFrame::PolicyAck(PolicyAck { sha256: set_a1.sha256, accepted: true, reason: None }),
-                )
+                .send_agent_frame(*seq_other, None, AgentFrame::PolicyAck(PolicyAck::accepted(set_a1.sha256)))
                 .await;
             *seq_other += 1;
             let redeliver2 = recv_policy_set(ws_other).await;
@@ -1287,12 +1199,7 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
         )
         .await;
         let set1 = recv_policy_set(&mut ws).await;
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set1.sha256))).await;
         seq += 1;
 
         let r1_id = new_id().expect("id");
@@ -1317,6 +1224,7 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
                 },
             )]),
             defender: Some(sample_defender_observation()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_report_and_read_ack(&mut ws, &mut seq, rep1.clone()).await.status,
@@ -1387,6 +1295,7 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
                 },
             )]),
             defender: Some(sample_defender_observation()),
+            raised_settings: Vec::new(),
         };
         let ack2 = send_report_and_read_ack(&mut ws, &mut seq, rep2_old_offline).await;
         assert_eq!(ack2.status, PolicyReportAckStatus::Accepted);
@@ -1421,6 +1330,7 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
             collected_offline: false,
             settings: BTreeMap::new(),
             defender: Some(sample_defender_observation()),
+            raised_settings: Vec::new(),
         };
         rep2_conflict.policy_sha256 = None;
         let ack_stale2 = send_report_and_read_ack(&mut ws, &mut seq, rep2_conflict).await;
@@ -1438,12 +1348,7 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
         }
 
         // 4. Device accepts `H2` and submits fresh Day-180 report (`seq = 3`, `policy_sha256 = H2`) -> converged!
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set2.sha256))).await;
         seq += 1;
 
         let r3_id = new_id().expect("id");
@@ -1468,6 +1373,7 @@ fn p2_4_pr_146_pr_149_tm_52_180_day_stale_peer_reconnect_policy_update_and_stale
                 },
             )]),
             defender: Some(sample_defender_observation()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_report_and_read_ack(&mut ws, &mut seq, rep3_converged).await.status,
@@ -1542,12 +1448,7 @@ fn mt_62_pr_95_uncertain_commit_of_policy_assignment_or_recompile_still_wakes_co
         )
         .await;
         let set1 = recv_policy_set(&mut ws).await;
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set1.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set1.sha256))).await;
         seq += 1;
         assert_no_pending_server_frame(&mut ws).await;
 
@@ -1607,12 +1508,7 @@ fn mt_62_pr_95_uncertain_commit_of_policy_assignment_or_recompile_still_wakes_co
         let set2 = got_set2.expect("F166: expected policy.set H2 after uncertain assignment commit");
         assert!(got_hb_ack, "expected heartbeat.ack alongside policy.set H2");
         assert_ne!(set2.sha256, set1.sha256);
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set2.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set2.sha256))).await;
         seq += 1;
         assert_no_pending_server_frame(&mut ws).await;
 
@@ -1651,12 +1547,7 @@ fn mt_62_pr_95_uncertain_commit_of_policy_assignment_or_recompile_still_wakes_co
             .await
             .expect("F166: uncertain global policy commit must still trigger recompiler sweep and wake device");
         assert_ne!(set_global.sha256, set2.sha256);
-        ws.send_agent_frame(
-            seq,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: set_global.sha256, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set_global.sha256))).await;
         seq += 1;
 
         // 3. Direct recompiler uncertain commit (`recompiler.rs:296-302`):

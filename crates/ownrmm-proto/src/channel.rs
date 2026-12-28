@@ -8,7 +8,11 @@ use crate::backup::{BACKUP_FEATURE, BackupReport, BackupReportAck};
 use crate::encoding::{Arch, Bytes, FixedBytes, Id, OsFamily, Sha256Hex, Version, is_name, require, text_within};
 use crate::error::{DecodeError, EncodeError};
 use crate::event_log::{EVENT_LOG_FEATURE, EventLogReport, EventLogReportAck};
-use crate::intent::{SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustReportFrame, TrustWithdraw};
+use crate::intent::protection::{EXCEPTIONS_BYTES, validate_floor_setting_names};
+use crate::intent::{
+    PROTECTION_FLOOR_FEATURE, SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustExceptions, TrustKeys,
+    TrustReportFrame, TrustWithdraw, check_envelope,
+};
 use crate::inventory::{
     DAILY_SERVICES_FEATURE, INVENTORY_FEATURE, InventoryAck, InventoryChunk, InventoryDailyServices,
 };
@@ -413,7 +417,7 @@ pub struct HeartbeatAck {
     pub server_time_ms: u64,
 }
 
-/// `policy.set`: the device's compiled policy, whole (PR-92).
+/// `policy.set`: the device's compiled policy, whole (PR-92, PR-272).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicySet {
     /// A per-device count of stored documents. It is outside the hashed bytes (MT-62).
@@ -422,11 +426,28 @@ pub struct PolicySet {
     pub sha256: Sha256Hex,
     /// The compiled policy's exact bytes: at most 262,144.
     pub document: Bytes,
+    /// Optional per-PC protection statement (`PR-272`, `PF-14`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub statement: Option<Envelope>,
 }
 
 impl PolicySet {
     fn validate(&self) -> Result<(), DecodeError> {
-        require(self.document.0.len() <= POLICY_BYTES)
+        require(self.document.0.len() <= POLICY_BYTES)?;
+        if let Some(statement) = &self.statement {
+            check_envelope(statement, Purpose::Protection, EXCEPTIONS_BYTES).map_err(|_| DecodeError::Invalid)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn from_value(value: Value) -> Result<Self, DecodeError> {
+        let Value::Object(members) = &value else { return Err(DecodeError::NotAnObject) };
+        require(
+            !["version", "sha256", "document", "statement"]
+                .iter()
+                .any(|name| matches!(members.get(*name), Some(Value::Null))),
+        )?;
+        json::from_value(value)
     }
 
     /// Whether `sha256` is the hash of `document`. An agent that finds it is not answers `hash_mismatch` and
@@ -437,7 +458,7 @@ impl PolicySet {
     }
 }
 
-/// Why an agent refused a policy (PR-93).
+/// Why an agent refused a policy (PR-93, PR-273).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "typescript"), derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
@@ -448,9 +469,11 @@ pub enum PolicyRefusal {
     Invalid,
     /// A family in it has a major schema version the agent does not read.
     UnsupportedSchema,
+    /// The document weakens a setting below the PC's protection floor (`PR-273`, `PF-3`).
+    BelowFloor,
 }
 
-/// `policy.ack` (PR-93, PR-94).
+/// `policy.ack` (PR-93, PR-94, PR-273).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyAck {
     /// The hash the `policy.set` carried.
@@ -460,11 +483,95 @@ pub struct PolicyAck {
     /// Why not, when it does not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<PolicyRefusal>,
+    /// Setting names weakened below the floor (at most 32, strictly ascending, never values; `PR-273`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weakened_settings: Vec<String>,
+    /// Total count of weakened settings (`>= weakened_settings.len()`, or `0` before policy diff; `PR-273`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weakened_count: Option<u32>,
+    /// Optional short `Refusal` or `TrustRefusal` name (`^[a-z_]{1,32}$`; `PR-273`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    /// Optional clock or member name (`^[a-z0-9_.-]{1,64}$`; `PR-273`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl PolicyAck {
+    /// An accepted acknowledgement (`PR-93`).
+    #[must_use]
+    pub const fn accepted(sha256: Sha256Hex) -> Self {
+        Self {
+            sha256,
+            accepted: true,
+            reason: None,
+            weakened_settings: Vec::new(),
+            weakened_count: None,
+            check: None,
+            detail: None,
+        }
+    }
+
+    /// A rejected acknowledgement without `below_floor` details (`PR-93`).
+    #[must_use]
+    pub const fn rejected(sha256: Sha256Hex, reason: PolicyRefusal) -> Self {
+        Self {
+            sha256,
+            accepted: false,
+            reason: Some(reason),
+            weakened_settings: Vec::new(),
+            weakened_count: None,
+            check: None,
+            detail: None,
+        }
+    }
+
+    /// A `below_floor` rejection acknowledgement (`PR-273`).
+    #[must_use]
+    pub fn below_floor(
+        sha256: Sha256Hex,
+        weakened_settings: Vec<String>,
+        weakened_count: Option<u32>,
+        check: Option<String>,
+        detail: Option<String>,
+    ) -> Self {
+        Self {
+            sha256,
+            accepted: false,
+            reason: Some(PolicyRefusal::BelowFloor),
+            weakened_settings,
+            weakened_count,
+            check,
+            detail,
+        }
+    }
+
     fn validate(&self) -> Result<(), DecodeError> {
-        require(self.accepted == self.reason.is_none())
+        require(self.accepted == self.reason.is_none())?;
+        if self.reason != Some(PolicyRefusal::BelowFloor) {
+            return require(
+                self.weakened_settings.is_empty()
+                    && self.weakened_count.is_none()
+                    && self.check.is_none()
+                    && self.detail.is_none(),
+            );
+        }
+        validate_floor_setting_names(&self.weakened_settings)?;
+        require(self.weakened_count.is_none_or(|c| c as usize >= self.weakened_settings.len()))?;
+        require(self.check.as_deref().is_none_or(|s| is_name(s, 32, |b| b.is_ascii_lowercase() || b == b'_')))?;
+        require(self.detail.as_deref().is_none_or(|s| {
+            is_name(s, 64, |b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.'))
+        }))
+    }
+
+    pub(crate) fn from_value(value: Value) -> Result<Self, DecodeError> {
+        let Value::Object(members) = &value else { return Err(DecodeError::NotAnObject) };
+        require(
+            !["sha256", "accepted", "reason", "weakened_settings", "weakened_count", "check", "detail"]
+                .iter()
+                .any(|name| matches!(members.get(*name), Some(Value::Null))),
+        )?;
+        json::from_value(value)
     }
 }
 
@@ -674,6 +781,8 @@ pub enum ServerFrame {
     BackupReportAck(BackupReportAck),
     /// `trust.keys`, of the feature `signed-mode.v1` (PR-201).
     TrustKeys(Box<TrustKeys>),
+    /// `trust.exceptions`, of the feature `protection-floor.v1` (PR-271).
+    TrustExceptions(Box<TrustExceptions>),
     /// `trust.change`, of the feature `signed-mode.v1` (PR-201).
     TrustChange(Box<TrustChangeFrame>),
     /// `trust.withdraw`, of the feature `signed-mode.v1` (PR-201).
@@ -879,7 +988,7 @@ impl AgentFrame {
             "job.start_request" => json::from_value(value).map(Self::JobStartRequest),
             "inventory.chunk" => json::from_value(value).map(Self::InventoryChunk),
             "inventory.daily_services" => json::from_value(value).map(Self::InventoryDailyServices),
-            "policy.ack" => json::from_value(value).map(Self::PolicyAck),
+            "policy.ack" => PolicyAck::from_value(value).map(Self::PolicyAck),
             "policy.report" => PolicyReport::from_value(value).map(|r| Self::PolicyReport(Box::new(r))),
             "event_log.report" => EventLogReport::from_value(value).map(|r| Self::EventLogReport(Box::new(r))),
             "agent.uninstall_report" => {
@@ -925,6 +1034,7 @@ impl ServerFrame {
             Self::PatchReportAck(_) => "patch.report_ack",
             Self::BackupReportAck(_) => "backup.report_ack",
             Self::TrustKeys(_) => "trust.keys",
+            Self::TrustExceptions(_) => "trust.exceptions",
             Self::TrustChange(_) => "trust.change",
             Self::TrustWithdraw(_) => "trust.withdraw",
             Self::UpdateOffer(_) => "update.offer",
@@ -952,6 +1062,7 @@ impl ServerFrame {
             Self::PatchReportAck(_) => Some(PATCH_FEATURE),
             Self::BackupReportAck(_) => Some(BACKUP_FEATURE),
             Self::TrustKeys(_) | Self::TrustChange(_) | Self::TrustWithdraw(_) => Some(SIGNED_MODE_FEATURE),
+            Self::TrustExceptions(_) => Some(PROTECTION_FLOOR_FEATURE),
             Self::UpdateOffer(_) => Some(UPDATE_FEATURE),
             Self::TerminalOpen(_)
             | Self::TerminalInput(_)
@@ -997,6 +1108,7 @@ impl ServerFrame {
             Self::TerminalResize(resize) => resize.validate(),
             Self::TerminalLease(lease) => lease.validate(),
             Self::BackupReportAck(ack) => ack.validate(),
+            Self::TrustExceptions(exceptions) => exceptions.validate(),
             Self::Bye(bye) => require(bye.retry_after_s <= 3600),
             Self::Error(error) => error.validate(),
             Self::HeartbeatAck(_)
@@ -1031,6 +1143,7 @@ impl ServerFrame {
             Self::PatchReportAck(ack) => ack.to_value().map(Into::into),
             Self::BackupReportAck(ack) => to_object(ack),
             Self::TrustKeys(keys) => to_object(keys),
+            Self::TrustExceptions(exceptions) => exceptions.to_value().map(Into::into),
             Self::TrustChange(change) => to_object(change),
             Self::TrustWithdraw(withdraw) => to_object(withdraw),
             Self::UpdateOffer(offer) => to_object(offer),
@@ -1127,7 +1240,7 @@ pub fn decode_server_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fra
         "job.start_grant" => json::from_value(head.value).map(ServerFrame::JobStartGrant),
         "job.start_refusal" => json::from_value(head.value).map(ServerFrame::JobStartRefusal),
         "inventory.ack" => json::from_value(head.value).map(ServerFrame::InventoryAck),
-        "policy.set" => json::from_value(head.value).map(ServerFrame::PolicySet),
+        "policy.set" => PolicySet::from_value(head.value).map(ServerFrame::PolicySet),
         "policy.report_ack" => PolicyReportAck::from_value(head.value).map(ServerFrame::PolicyReportAck),
         "event_log.report_ack" => EventLogReportAck::from_value(head.value).map(ServerFrame::EventLogReportAck),
         "agent.uninstall" => AgentUninstall::from_value(head.value).map(ServerFrame::AgentUninstall),
@@ -1138,6 +1251,9 @@ pub fn decode_server_frame(bytes: &[u8], limits: &EffectiveLimits) -> Result<Fra
         "patch.report_ack" => PatchReportAck::from_value(head.value).map(ServerFrame::PatchReportAck),
         "backup.report_ack" => json::from_value(head.value).map(ServerFrame::BackupReportAck),
         "trust.keys" => json::from_value(head.value).map(|keys| ServerFrame::TrustKeys(Box::new(keys))),
+        "trust.exceptions" => {
+            TrustExceptions::from_value(head.value).map(|exceptions| ServerFrame::TrustExceptions(Box::new(exceptions)))
+        }
         "trust.change" => json::from_value(head.value).map(|change| ServerFrame::TrustChange(Box::new(change))),
         "trust.withdraw" => json::from_value(head.value).map(|taken| ServerFrame::TrustWithdraw(Box::new(taken))),
         "update.offer" => json::from_value(head.value).map(ServerFrame::UpdateOffer),

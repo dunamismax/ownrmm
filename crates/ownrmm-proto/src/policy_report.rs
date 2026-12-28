@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::channel::Hello;
 use crate::encoding::{Id, Sha256Hex, is_name, require, text_within};
 use crate::error::{DecodeError, EncodeError};
+use crate::intent::{MAX_FLOOR_SETTING_NAMES, validate_floor_setting_names};
 use crate::inventory::InventoryTimeSource;
 use crate::json::{self, MAX_INT, Value};
 use crate::policy::{ASR_RULES, DEFENDER_FAMILY, ExclusionKind, SchemaVersion};
@@ -432,6 +433,8 @@ pub struct PolicyReport {
     pub settings: BTreeMap<String, PolicySettingReport>,
     /// Defender family-level observation (required iff `family == "defender"`).
     pub defender: Option<DefenderReportObservation>,
+    /// Settings raised above the held policy by the protection floor (`PR-275`, `PF-5`). Omitted when empty.
+    pub raised_settings: Vec<String>,
 }
 
 /// Status of a `policy.report_ack` reply (`PR-174`).
@@ -1122,7 +1125,7 @@ impl PolicyReport {
         } else {
             require(self.defender.is_none())?;
         }
-        Ok(())
+        validate_floor_setting_names(&self.raised_settings)
     }
 
     /// Parses a `policy.report` frame body from a strict JSON [`Value`], ignoring unknown members (`PR-12`)
@@ -1162,6 +1165,22 @@ impl PolicyReport {
             Some(raw) => Some(DefenderReportObservation::from_value(raw)?),
         };
 
+        let raised_settings = match map.get("raised_settings") {
+            None => Vec::new(),
+            Some(Value::Array(items)) => {
+                require(!items.is_empty() && items.len() <= MAX_FLOOR_SETTING_NAMES)?;
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::Str(name) = item else {
+                        return Err(DecodeError::Invalid);
+                    };
+                    out.push(name.clone());
+                }
+                out
+            }
+            Some(_) => return Err(DecodeError::Invalid),
+        };
+
         let report = Self {
             report_id,
             sequence,
@@ -1173,6 +1192,7 @@ impl PolicyReport {
             collected_offline,
             settings,
             defender,
+            raised_settings,
         };
         report.validate()?;
         Ok(report)
@@ -1208,6 +1228,12 @@ impl PolicyReport {
         map.insert("settings".to_owned(), Value::Object(settings_map));
         if let Some(defender) = &self.defender {
             map.insert("defender".to_owned(), defender.to_value());
+        }
+        if !self.raised_settings.is_empty() {
+            map.insert(
+                "raised_settings".to_owned(),
+                Value::Array(self.raised_settings.iter().cloned().map(Value::Str).collect()),
+            );
         }
         Ok(Value::Object(map))
     }

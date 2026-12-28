@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::{Id, Sha256Hex, require};
 use crate::error::DecodeError;
+use crate::intent::{MAX_FLOOR_SETTING_NAMES, validate_floor_setting_names};
 use crate::inventory::InventoryTimeSource;
 use crate::json::{MAX_INT, Value};
 
@@ -1408,6 +1409,8 @@ pub struct PatchReport {
     pub restarts_left: Option<u8>,
     /// The last restart that was OwnRMM's own, if this agent knows of one (`PR-304`).
     pub last_restart: Option<LastRestart>,
+    /// Settings raised above the held policy by the protection floor (`PR-275`, `PF-5`). Omitted when empty.
+    pub raised_settings: Vec<String>,
 }
 
 names! {
@@ -1571,7 +1574,7 @@ impl PatchReport {
             time_in_range(window.end_ms)?;
             require(window.start_ms < window.end_ms)?;
         }
-        Ok(())
+        validate_floor_setting_names(&self.raised_settings)
     }
 
     /// Reads a report from the members of its frame.
@@ -1605,6 +1608,15 @@ impl PatchReport {
             restarts_left: members
                 .optional("restarts_left", |value| u8::try_from(uint(value)?).map_err(|_| DecodeError::Invalid))?,
             last_restart: members.optional("last_restart", read_last_restart)?,
+            raised_settings: members
+                .optional("raised_settings", |value| {
+                    let Value::Array(items) = value else {
+                        return Err(DecodeError::Invalid);
+                    };
+                    require(!items.is_empty() && items.len() <= MAX_FLOOR_SETTING_NAMES)?;
+                    items.into_iter().map(text).collect()
+                })?
+                .unwrap_or_default(),
         };
         out.validate()?;
         Ok(out)
@@ -1664,6 +1676,9 @@ impl PatchReport {
         }
         if let Some(last) = &self.last_restart {
             out.put("last_restart", write_last_restart(last)?);
+        }
+        if !self.raised_settings.is_empty() {
+            out.list("raised_settings", &self.raised_settings, |name| Ok(Value::Str(name.clone())))?;
         }
         Ok(out.done())
     }

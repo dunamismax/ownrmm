@@ -95,6 +95,7 @@ fn make_report(
         collected_offline: false,
         defender: Some(sample_observation()),
         settings: settings.into_iter().collect(),
+        raised_settings: Vec::new(),
     }
 }
 
@@ -299,12 +300,7 @@ fn df_65_q_50_heartbeat_resumed_device_stays_stale_and_excluded_from_compliant()
 
         // Acknowledge policy and submit a compliant Defender report at T0.
         let t0 = world.now_ms();
-        ws.send_agent_frame(
-            2,
-            None,
-            AgentFrame::PolicyAck(PolicyAck { sha256: compiled_sha, accepted: true, reason: None }),
-        )
-        .await;
+        ws.send_agent_frame(2, None, AgentFrame::PolicyAck(PolicyAck::accepted(compiled_sha))).await;
         let report_1 = make_report(
             1,
             Some(compiled_sha),

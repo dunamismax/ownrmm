@@ -307,12 +307,7 @@ fn mt_156_mt_278_signed_mode_cancels_queued_unsigned_and_governs_all_three_rule_
             hello.policy_schemas = [("defender".to_owned(), 1), ("windows_update".to_owned(), 1)].into_iter().collect();
             ws.send_agent_frame(1, None, AgentFrame::Hello(Box::new(hello))).await;
             let ServerFrame::PolicySet(set) = ws.recv_server_frame().await.frame else { panic!("expected policy.set") };
-            ws.send_agent_frame(
-                2,
-                None,
-                AgentFrame::PolicyAck(PolicyAck { sha256: set.sha256, accepted: true, reason: None }),
-            )
-            .await;
+            ws.send_agent_frame(2, None, AgentFrame::PolicyAck(PolicyAck::accepted(set.sha256))).await;
             // Wait until the server has persisted `reported_policy_sha256` before disconnecting.
             for _ in 0..50 {
                 let d_reply = world

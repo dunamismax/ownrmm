@@ -275,20 +275,6 @@
 		},
 		"statement_id": "55555555-5555-4555-8555-555555555555"
 	},
-	"restart": {
-		"format": 1,
-		"kind": "restart",
-		"tenant_id": "11111111-1111-4111-8111-111111111111",
-		"signed_ms": 1799999940000,
-		"expires_ms": 1800086400000,
-		"target": {
-			"device_id": "33333333-3333-4333-8333-333333333333",
-			"device_key": "1dg2Au3lmvoZI-eyP-i6aTeRp-FXpdZAdN-cokcgjPw",
-			"hostname": "RÉCEPTION-1"
-		},
-		"statement_id": "55555555-5555-4555-8555-555555555555",
-		"away_sessions": "wait"
-	},
 	"slots": [
 		{
 			"zone": "America/New_York",
@@ -5631,40 +5617,6 @@
 		},
 		{
 			"check": "pc_statement",
-			"name": "a restart",
-			"expect": "ok",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "b2fRT2YoE_8sKvzcOIRDxXx1oDOY7JqTrLdnLrCoPyUK8eFFpXsGpfj5rb14IwxeMzed4ZPM7slhN6ceKGPeBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart that waits for nobody",
-			"expect": "ok",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoiYWZ0ZXJfbm90aWNlIiwiZXhwaXJlc19tcyI6MTgwMDA4NjQwMDAwMCwiZm9ybWF0IjoxLCJraW5kIjoicmVzdGFydCIsInNpZ25lZF9tcyI6MTc5OTk5OTk0MDAwMCwic3RhdGVtZW50X2lkIjoiNTU1NTU1NTUtNTU1NS00NTU1LTg1NTUtNTU1NTU1NTU1NTU1IiwidGFyZ2V0Ijp7ImRldmljZV9pZCI6IjMzMzMzMzMzLTMzMzMtNDMzMy04MzMzLTMzMzMzMzMzMzMzMyIsImRldmljZV9rZXkiOiIxZGcyQXUzbG12b1pJLWV5UC1pNmFUZVJwLUZYcGRaQWROLWNva2NnalB3IiwiaG9zdG5hbWUiOiJSw4lDRVBUSU9OLTEifSwidGVuYW50X2lkIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIn0",
-				"signature": "YwdI609ooBAeWJXELl-qOfo8aagwLQUaghm3RqitJhgKaGOs5pEqW52E04whFBpYBNzJ-TK6EKqOXvhM2t4QCQ"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "after_notice"
-			}
-		},
-		{
-			"check": "pc_statement",
 			"name": "exceptions for another PC",
 			"expect": "wrong_device",
 			"envelope": {
@@ -6014,226 +5966,12 @@
 		},
 		{
 			"check": "pc_statement",
-			"name": "a restart for another PC",
-			"expect": "wrong_device",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiI0NDQ0NDQ0NC00NDQ0LTQ0NDQtODQ0NC00NDQ0NDQ0NDQ0NDQiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "9DZnPHtEy_6_jq6e3lQArz4eeik8JNUIpU74POOUfN9crM8j9d8XUV2gkmVMLAYnoVy1UI_LQYTUYWy-o8_WAw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart after a reinstall",
-			"expect": "wrong_device",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "b2fRT2YoE_8sKvzcOIRDxXx1oDOY7JqTrLdnLrCoPyUK8eFFpXsGpfj5rb14IwxeMzed4ZPM7slhN6ceKGPeBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			},
-			"pc": {
-				"device_key": "WP7dSo0RUWX2CIaf26k2Ioe8pVyMjK-Z7HChHGdni-c"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart for a PC of another name",
-			"expect": "wrong_hostname",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiTEFCLVBDIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "CI1v1YQwjbB0qhGLzOdqcQIgL4sYfQHrRH2yeLKAD2pwnqioOKfnh3d9uXPUlwDuzIfHtzso7nzqxop3xsyrCQ"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart for another tenant",
-			"expect": "wrong_tenant",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjIyMjIyMjIyLTIyMjItNDIyMi04MjIyLTIyMjIyMjIyMjIyMiJ9",
-				"signature": "2KNlYipOE0-zcklhM5KhmDzytmDOgyueXYoLzZk2QM8rxbcErES_isHmadglyHLQC9FL9aSg-yAcbnV8OCxGBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart signed at the mark",
-			"expect": "too_old",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "b2fRT2YoE_8sKvzcOIRDxXx1oDOY7JqTrLdnLrCoPyUK8eFFpXsGpfj5rb14IwxeMzed4ZPM7slhN6ceKGPeBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			},
-			"pc": {
-				"mark_ms": 1799999940000
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart that has ended",
-			"expect": "expired:server",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "b2fRT2YoE_8sKvzcOIRDxXx1oDOY7JqTrLdnLrCoPyUK8eFFpXsGpfj5rb14IwxeMzed4ZPM7slhN6ceKGPeBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			},
-			"pc": {
-				"server_ms": 1800086400000
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart by the server's own key",
-			"expect": "unknown_signer",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "fb8faa42fe93cd74",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "TfEQHWhIe-dJWNu1YmnBfCRWH-KoQ0mcD0omWlieBqVYPVdKw0PJgjrtSviMAKF56fgl-CrDRBm-dTOUi_EyAQ"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart without a key list",
-			"expect": "no_key_list",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "b2fRT2YoE_8sKvzcOIRDxXx1oDOY7JqTrLdnLrCoPyUK8eFFpXsGpfj5rb14IwxeMzed4ZPM7slhN6ceKGPeBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			},
-			"pc": {
-				"list": null
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart without a time",
-			"expect": "no_time",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "b2fRT2YoE_8sKvzcOIRDxXx1oDOY7JqTrLdnLrCoPyUK8eFFpXsGpfj5rb14IwxeMzed4ZPM7slhN6ceKGPeBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			},
-			"pc": {
-				"server_ms": null
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart with a member nobody knows",
-			"expect": "malformed",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcmNlIjp0cnVlLCJmb3JtYXQiOjEsImtpbmQiOiJyZXN0YXJ0Iiwic2lnbmVkX21zIjoxNzk5OTk5OTQwMDAwLCJzdGF0ZW1lbnRfaWQiOiI1NTU1NTU1NS01NTU1LTQ1NTUtODU1NS01NTU1NTU1NTU1NTUiLCJ0YXJnZXQiOnsiZGV2aWNlX2lkIjoiMzMzMzMzMzMtMzMzMy00MzMzLTgzMzMtMzMzMzMzMzMzMzMzIiwiZGV2aWNlX2tleSI6IjFkZzJBdTNsbXZvWkktZXlQLWk2YVRlUnAtRlhwZFpBZE4tY29rY2dqUHciLCJob3N0bmFtZSI6IlLDiUNFUFRJT04tMSJ9LCJ0ZW5hbnRfaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEifQ",
-				"signature": "FlM5fOax9wI7h2FNbmk-NgRQ8GWUq-WM9RfP7i1u7ivNqXyW-om4wyACnAqtQdxNGVqH8ainUFEiTLJZD_VTAg"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a tenant's list as a restart",
-			"expect": "mismatch:kind",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJleGNlcHRpb25zIjpbeyJmYW1pbHkiOiJhX2xhdGVyX2ZhbWlseSIsInNldHRpbmciOiJzb21ldGhpbmciLCJ2YWx1ZSI6IngifSx7ImZhbWlseSI6ImRlZmVuZGVyIiwic2V0dGluZyI6ImRyaWZ0X2ludGVydmFsX21pbnV0ZXMiLCJ2YWx1ZSI6NjB9LHsiZmFtaWx5IjoiZGVmZW5kZXIiLCJzZXR0aW5nIjoiZXhjbHVzaW9uX3BhdGhzIiwidmFsdWUiOiJDOlxcQ2xpbmljXFxEb25uw6llcyJ9LHsiZmFtaWx5IjoiZGVmZW5kZXIiLCJzZXR0aW5nIjoibmV0d29ya19wcm90ZWN0aW9uIiwidW50aWxfbXMiOjE4MDA2MDQ4MDAwMDAsInZhbHVlIjoib2ZmIn0seyJmYW1pbHkiOiJ3aW5kb3dzX3VwZGF0ZSIsInNldHRpbmciOiJ1cGRhdGVfcGxhbiIsInZhbHVlIjp7ImVuZm9yY2VtZW50X21vZGUiOiJlbmZvcmNlIiwibWFpbnRlbmFuY2Vfd2luZG93cyI6W119fV0sImV4cGlyZXNfbXMiOjE4Mjg5NDQwMDAwMDAsImZvcm1hdCI6MSwia2luZCI6InRlbmFudCIsInNpZ25lZF9tcyI6MTc5NzQwODAwMDAwMCwidGVuYW50X2lkIjoiMTExMTExMTEtMTExMS00MTExLTgxMTEtMTExMTExMTExMTExIn0",
-				"signature": "zZSDbOFWBaCPPc98G0ztajN5HpZ1rxXt8CDcSN7b4qWu-JbceaOouRhl1YaDya-UyJXr34sO5CVYWn6I126hAw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
 			"name": "a removal that nobody signed",
 			"expect": "unsigned",
 			"envelope": null,
 			"asked": {
 				"do": "remove",
 				"request_id": "55555555-5555-4555-8555-555555555555"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart that nobody signed",
-			"expect": "unsigned",
-			"envelope": null,
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
 			}
 		},
 		{
@@ -6249,38 +5987,6 @@
 			"asked": {
 				"do": "remove",
 				"request_id": "55555555-5555-4555-8555-555555555555"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart as a removal",
-			"expect": "mismatch:kind",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "b2fRT2YoE_8sKvzcOIRDxXx1oDOY7JqTrLdnLrCoPyUK8eFFpXsGpfj5rb14IwxeMzed4ZPM7slhN6ceKGPeBw"
-			},
-			"asked": {
-				"do": "remove",
-				"request_id": "55555555-5555-4555-8555-555555555555"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a removal as a restart",
-			"expect": "mismatch:kind",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJleHBpcmVzX21zIjoxODAwNjA0ODAwMDAwLCJmb3JtYXQiOjEsImtpbmQiOiJyZW1vdmVfYWdlbnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "u57bqXsg7bK0sqNdaDe46I8mP0Fob9-Zx7Qy2Xxmv77tfHgIEIYdzHToj9OSkJHTMAV3lB_e3_NRq1c7SSimAg"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
 			}
 		},
 		{
@@ -6314,57 +6020,6 @@
 		},
 		{
 			"check": "pc_statement",
-			"name": "a restart under another job",
-			"expect": "mismatch:job_id",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "b2fRT2YoE_8sKvzcOIRDxXx1oDOY7JqTrLdnLrCoPyUK8eFFpXsGpfj5rb14IwxeMzed4ZPM7slhN6ceKGPeBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "66666666-6666-4666-8666-666666666666",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart with a later end",
-			"expect": "mismatch:expires_ms",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "b2fRT2YoE_8sKvzcOIRDxXx1oDOY7JqTrLdnLrCoPyUK8eFFpXsGpfj5rb14IwxeMzed4ZPM7slhN6ceKGPeBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400001,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart that waits for nobody and was signed to wait",
-			"expect": "mismatch:away_sessions",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY0MDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "b2fRT2YoE_8sKvzcOIRDxXx1oDOY7JqTrLdnLrCoPyUK8eFFpXsGpfj5rb14IwxeMzed4ZPM7slhN6ceKGPeBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "after_notice"
-			}
-		},
-		{
-			"check": "pc_statement",
 			"name": "no item at all",
 			"expect": "malformed",
 			"envelope": {
@@ -6394,23 +6049,6 @@
 		},
 		{
 			"check": "pc_statement",
-			"name": "a restart that says nothing of who is away",
-			"expect": "malformed",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJleHBpcmVzX21zIjoxODAwMDg2NDAwMDAwLCJmb3JtYXQiOjEsImtpbmQiOiJyZXN0YXJ0Iiwic2lnbmVkX21zIjoxNzk5OTk5OTQwMDAwLCJzdGF0ZW1lbnRfaWQiOiI1NTU1NTU1NS01NTU1LTQ1NTUtODU1NS01NTU1NTU1NTU1NTUiLCJ0YXJnZXQiOnsiZGV2aWNlX2lkIjoiMzMzMzMzMzMtMzMzMy00MzMzLTgzMzMtMzMzMzMzMzMzMzMzIiwiZGV2aWNlX2tleSI6IjFkZzJBdTNsbXZvWkktZXlQLWk2YVRlUnAtRlhwZFpBZE4tY29rY2dqUHciLCJob3N0bmFtZSI6IlLDiUNFUFRJT04tMSJ9LCJ0ZW5hbnRfaWQiOiIxMTExMTExMS0xMTExLTQxMTEtODExMS0xMTExMTExMTExMTEifQ",
-				"signature": "W7nHDO04Ah_sPGdxEQ52q54HcCTXUbEYkewSNTQcQdRgsUrz9kbeEey55w8UmDR-ZCZR5bnvDpPe7LyHV5tTBw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
 			"name": "exceptions for more than 30 days",
 			"expect": "malformed",
 			"envelope": {
@@ -6421,40 +6059,6 @@
 			},
 			"asked": {
 				"do": "exceptions"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart for 24 hours and 10 minutes",
-			"expect": "ok",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY5NDAwMDAsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "s8FvPvw6WWYIJcZLA8_-34ZmyfGTsMrlkDtT77r2PDvLvKcVsLNtQm62C37iy6vLk0sIxx5xlgp1x5oW1X-5Bw"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086940000,
-				"away_sessions": "wait"
-			}
-		},
-		{
-			"check": "pc_statement",
-			"name": "a restart for longer",
-			"expect": "malformed",
-			"envelope": {
-				"purpose": "ownrmm.v1.protection",
-				"key_id": "26ce089dbd6ba3a4",
-				"payload": "eyJhd2F5X3Nlc3Npb25zIjoid2FpdCIsImV4cGlyZXNfbXMiOjE4MDAwODY5NDAwMDEsImZvcm1hdCI6MSwia2luZCI6InJlc3RhcnQiLCJzaWduZWRfbXMiOjE3OTk5OTk5NDAwMDAsInN0YXRlbWVudF9pZCI6IjU1NTU1NTU1LTU1NTUtNDU1NS04NTU1LTU1NTU1NTU1NTU1NSIsInRhcmdldCI6eyJkZXZpY2VfaWQiOiIzMzMzMzMzMy0zMzMzLTQzMzMtODMzMy0zMzMzMzMzMzMzMzMiLCJkZXZpY2Vfa2V5IjoiMWRnMkF1M2xtdm9aSS1leVAtaTZhVGVScC1GWHBkWkFkTi1jb2tjZ2pQdyIsImhvc3RuYW1lIjoiUsOJQ0VQVElPTi0xIn0sInRlbmFudF9pZCI6IjExMTExMTExLTExMTEtNDExMS04MTExLTExMTExMTExMTExMSJ9",
-				"signature": "c2j6j3aN3X2PBwR440LSVCZwk0dZH5R005DMHTyuN4rlJkpEukm99bjJiYBJ_RQxpSv22IKW5Di07Wo5XF4-AQ"
-			},
-			"asked": {
-				"do": "restart",
-				"job_id": "55555555-5555-4555-8555-555555555555",
-				"expires_ms": 1800086400000,
-				"away_sessions": "wait"
 			}
 		}
 	]

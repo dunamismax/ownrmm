@@ -1,8 +1,8 @@
-//! What an operator signs so that a PC accepts less protection, a removal of its agent or a restart
-//! (`docs/spec/protection-floor.md`, `PF-13` to `PF-25`).
+//! What an operator signs so that a PC accepts less protection or a removal of its agent
+//! (`docs/spec/protection-floor.md`, `PF-13` to `PF-25`, with `PF-24` withdrawn).
 //!
-//! **No agent calls this yet.** `P4.7b` does. Which setting an [`Exception`] covers is decided in
-//! `ownrmm_policy::floor`, which knows every policy value: here an item is only read and never judged.
+//! Which setting an [`Exception`] covers is decided in `ownrmm_policy::floor`, which knows every policy value: here an
+//! item is only read and never judged.
 
 use serde::{Deserialize, Serialize};
 
@@ -10,8 +10,8 @@ use super::ledger::Ledger;
 use super::script::{Pc, Target};
 use super::trust::KeyList;
 use super::{
-    Field, KEY_LIST_LIFE_MS, Opened, Refusal, SIGNER_CLOCK_MS, SMALL_STATEMENT_BYTES, STATEMENT_LIFE_MS, body,
-    check_envelope, life_is_valid, open_with, read_payload, take_kind, write_payload,
+    Field, KEY_LIST_LIFE_MS, Opened, Refusal, SMALL_STATEMENT_BYTES, STATEMENT_LIFE_MS, body, check_envelope,
+    life_is_valid, open_with, read_payload, take_kind, write_payload,
 };
 use crate::encoding::{Id, Sha256Hex, is_name, require};
 use crate::error::{DecodeError, EncodeError};
@@ -27,14 +27,26 @@ pub const EXCEPTIONS_BYTES: usize = 128 * KIB;
 pub const EXCEPTION_ITEMS: usize = 1024;
 /// The longest life of a tenant's exceptions list, and the latest end of an item: 400 days.
 pub const EXCEPTIONS_LIFE_MS: u64 = KEY_LIST_LIFE_MS;
-/// The longest life of a signed restart: the 24 hours of its job (`WU-93`), and a signer's clock (`PF-24`).
-pub const RESTART_LIFE_MS: u64 = 24 * 60 * 60 * 1000 + SIGNER_CLOCK_MS;
+/// Most setting names carried in `weakened_settings` or `raised_settings` (`PR-273`, `PR-275`).
+pub const MAX_FLOOR_SETTING_NAMES: usize = 32;
+
+/// Validates `weakened_settings` or `raised_settings`: at most 32 names, strictly ascending (unique), each 1..=128
+/// ASCII characters from `[a-z0-9_.-]` (`PR-273`, `PR-275`).
+///
+/// # Errors
+///
+/// [`DecodeError::Invalid`] if the list exceeds bounds, is unsorted, has duplicates, or has a bad name.
+pub fn validate_floor_setting_names(names: &[String]) -> Result<(), DecodeError> {
+    let allowed = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-' | b'.');
+    require(names.len() <= MAX_FLOOR_SETTING_NAMES)?;
+    require(names.iter().all(|name| is_name(name, 128, allowed)))?;
+    require(names.windows(2).all(|pair| matches!(pair, [first, second] if first < second)))
+}
 
 const KIND_TENANT: &str = "tenant";
 const KIND_PC: &str = "pc";
 const KIND_REMOVE: &str = "remove_agent";
-const KIND_RESTART: &str = "restart";
-const KINDS: [&str; 4] = [KIND_TENANT, KIND_PC, KIND_REMOVE, KIND_RESTART];
+const KINDS: [&str; 3] = [KIND_TENANT, KIND_PC, KIND_REMOVE];
 
 /// One item: a setting may be as low as `value` (`PF-15`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,16 +65,16 @@ pub struct Exception {
 }
 
 /// [`Value`] in a typed body. What is read here came out of [`json::parse`], and what is written goes through it.
-mod wire_value {
+pub(super) mod wire_value {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
     use super::{Value, json};
 
-    pub(super) fn serialize<S: Serializer>(value: &Value, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(in crate::intent) fn serialize<S: Serializer>(value: &Value, serializer: S) -> Result<S::Ok, S::Error> {
         serde_json::Value::from(value.clone()).serialize(serializer)
     }
 
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
+    pub(in crate::intent) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Value, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
         json::from_serde(&value).map_err(|_| D::Error::custom("not a value of the protocol"))
     }
@@ -171,38 +183,23 @@ pub struct NewestList {
     payload_sha256: Sha256Hex,
 }
 
-/// Whether people who are signed in and away are waited for (`WU-77`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AwaySessions {
-    /// Nobody is restarted while somebody is away.
-    Wait,
-    /// Their notice counts like any other.
-    AfterNotice,
-}
-
-/// What an operator allows on one PC, once (`PF-14`, `PF-23`, `PF-24`).
+/// What an operator allows on one PC, once (`PF-14`, `PF-23`; `PF-24` withdrawn).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PcAct {
     /// Its next policy may be this much below the floor: 1 to 1,024 items, [`in_order`].
     Exceptions(Vec<Exception>),
     /// Its agent may be removed.
     RemoveAgent,
-    /// It may be restarted.
-    Restart {
-        /// As the operator chose for this one request (`WU-93`).
-        away_sessions: AwaySessions,
-    },
 }
 
-/// A statement for one PC (`PF-14`, `PF-23`, `PF-24`).
+/// A statement for one PC (`PF-14`, `PF-23`; `PF-24` withdrawn).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PcStatement {
     /// The tenant.
     pub tenant_id: Id,
     /// The one PC.
     pub target: Target,
-    /// For a removal the `request_id`, for a restart the `job_id`.
+    /// For a removal the `request_id`.
     pub statement_id: Id,
     /// When it was signed, by the signer's clock.
     pub signed_ms: u64,
@@ -222,8 +219,6 @@ struct PcWire {
     expires_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exceptions: Option<Vec<Exception>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    away_sessions: Option<AwaySessions>,
 }
 
 impl PcStatement {
@@ -243,16 +238,14 @@ impl PcStatement {
                 (STATEMENT_LIFE_MS, !items.is_empty() && items_are_valid(items, self.signed_ms))
             }
             PcAct::RemoveAgent => (STATEMENT_LIFE_MS, true),
-            PcAct::Restart { away_sessions: _ } => (RESTART_LIFE_MS, true),
         };
         act && self.target.is_valid() && life_is_valid(self.signed_ms, self.expires_ms, longest_ms)
     }
 
     pub(crate) fn to_payload(&self) -> Result<Vec<u8>, EncodeError> {
-        let (kind, max_bytes, exceptions, away_sessions) = match &self.act {
-            PcAct::Exceptions(items) => (KIND_PC, EXCEPTIONS_BYTES, Some(items.clone()), None),
-            PcAct::RemoveAgent => (KIND_REMOVE, SMALL_STATEMENT_BYTES, None, None),
-            PcAct::Restart { away_sessions } => (KIND_RESTART, SMALL_STATEMENT_BYTES, None, Some(*away_sessions)),
+        let (kind, max_bytes, exceptions) = match &self.act {
+            PcAct::Exceptions(items) => (KIND_PC, EXCEPTIONS_BYTES, Some(items.clone())),
+            PcAct::RemoveAgent => (KIND_REMOVE, SMALL_STATEMENT_BYTES, None),
         };
         let wire = PcWire {
             tenant_id: self.tenant_id.clone(),
@@ -261,7 +254,6 @@ impl PcStatement {
             signed_ms: self.signed_ms,
             expires_ms: self.expires_ms,
             exceptions,
-            away_sessions,
         };
         write_payload(&wire, Some(kind), max_bytes)
     }
@@ -277,10 +269,9 @@ impl PcStatement {
             return Err(Refusal::Malformed);
         }
         let wire: PcWire = body(members)?;
-        let act = match (kind.as_str(), wire.exceptions, wire.away_sessions) {
-            (KIND_PC, Some(items), None) => PcAct::Exceptions(items),
-            (KIND_REMOVE, None, None) => PcAct::RemoveAgent,
-            (KIND_RESTART, None, Some(away_sessions)) => PcAct::Restart { away_sessions },
+        let act = match (kind.as_str(), wire.exceptions) {
+            (KIND_PC, Some(items)) => PcAct::Exceptions(items),
+            (KIND_REMOVE, None) => PcAct::RemoveAgent,
             _ => return Err(Refusal::Malformed),
         };
         let statement = Self {
@@ -358,7 +349,7 @@ impl Unused {
     pub fn exceptions(&self) -> &[Exception] {
         match &self.statement.act {
             PcAct::Exceptions(items) => items,
-            PcAct::RemoveAgent | PcAct::Restart { .. } => &[],
+            PcAct::RemoveAgent => &[],
         }
     }
 }
@@ -399,7 +390,7 @@ pub fn check_pc_exceptions(envelope: &Envelope, pc: &Pc<'_>) -> Result<Unused, R
     let unused = check_statement(Some(envelope), pc)?;
     match unused.statement.act {
         PcAct::Exceptions(_) => Ok(unused),
-        PcAct::RemoveAgent | PcAct::Restart { .. } => Err(Refusal::Mismatch(Field::Kind)),
+        PcAct::RemoveAgent => Err(Refusal::Mismatch(Field::Kind)),
     }
 }
 
@@ -414,41 +405,7 @@ pub fn check_removal(envelope: Option<&Envelope>, request_id: &Id, pc: &Pc<'_>) 
     match unused.statement.act {
         PcAct::RemoveAgent if unused.statement.statement_id == *request_id => Ok(unused),
         PcAct::RemoveAgent => Err(Refusal::Mismatch(Field::RequestId)),
-        PcAct::Exceptions(_) | PcAct::Restart { .. } => Err(Refusal::Mismatch(Field::Kind)),
-    }
-}
-
-/// The restart that the server asks for, as it was sent (`WU-93`).
-#[derive(Debug, Clone, Copy)]
-pub struct RestartAsked<'a> {
-    /// The job.
-    pub job_id: &'a Id,
-    /// The job's end.
-    pub expires_ms: u64,
-    /// What it says about people who are away.
-    pub away_sessions: AwaySessions,
-}
-
-/// Judges a restart that the server asks for (`PF-24`).
-///
-/// # Errors
-///
-/// As [`check_removal`].
-pub fn check_restart(envelope: Option<&Envelope>, asked: &RestartAsked<'_>, pc: &Pc<'_>) -> Result<Unused, Refusal> {
-    let unused = check_statement(envelope, pc)?;
-    // Taking the value apart makes a member that is added later, and not compared here, an error.
-    let RestartAsked { job_id, expires_ms, away_sessions } = asked;
-    let PcAct::Restart { away_sessions: signed } = unused.statement.act else {
-        return Err(Refusal::Mismatch(Field::Kind));
-    };
-    let compared = [
-        (unused.statement.statement_id == **job_id, Field::JobId),
-        (unused.statement.expires_ms == *expires_ms, Field::ExpiresMs),
-        (signed == *away_sessions, Field::AwaySessions),
-    ];
-    match compared.into_iter().find(|(same, _)| !same) {
-        Some((_, field)) => Err(Refusal::Mismatch(field)),
-        None => Ok(unused),
+        PcAct::Exceptions(_) => Err(Refusal::Mismatch(Field::Kind)),
     }
 }
 

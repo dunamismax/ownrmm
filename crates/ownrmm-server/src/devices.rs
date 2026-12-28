@@ -372,6 +372,7 @@ async fn try_uninstall(
                                     ServerFrame::AgentUninstall(AgentUninstall {
                                         request_id: push_req_id,
                                         requested_at_ms: push_req_ms,
+                                        statement: None,
                                     }),
                                 )
                                 .is_ok()

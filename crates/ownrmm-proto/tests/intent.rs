@@ -212,14 +212,6 @@ fn si_30_every_vector_gets_the_answer_that_the_other_implementation_wrote() {
                 match asked["do"].as_str().expect("text") {
                     "exceptions" => check_pc_exceptions(&envelope.expect("an envelope"), &machine.pc()),
                     "remove" => check_removal(envelope.as_ref(), &from(&asked["request_id"]), &machine.pc()),
-                    "restart" => {
-                        let asked = RestartAsked {
-                            job_id: &from(&asked["job_id"]),
-                            expires_ms: from(&asked["expires_ms"]),
-                            away_sessions: from(&asked["away_sessions"]),
-                        };
-                        check_restart(envelope.as_ref(), &asked, &machine.pc())
-                    }
                     other => panic!("nothing to do: {other}"),
                 }
                 .map(|_| "ok")
@@ -230,7 +222,7 @@ fn si_30_every_vector_gets_the_answer_that_the_other_implementation_wrote() {
         assert_eq!(got, case["expect"].as_str().expect("text"), "{name}");
         *answers.entry(got).or_default() += 1;
     }
-    assert_eq!(answers.values().sum::<usize>(), 303);
+    assert_eq!(answers.values().sum::<usize>(), 281);
     // Every reason that does not need a used statement, and every bound member, is among them.
     let reasons: BTreeSet<&str> = answers.keys().map(|answer| answer.split(':').next().unwrap_or(answer)).collect();
     for reason in [
@@ -269,7 +261,6 @@ fn si_30_every_vector_gets_the_answer_that_the_other_implementation_wrote() {
         "output_cap_bytes",
         "kind",
         "request_id",
-        "away_sessions",
     ] {
         assert!(answers.contains_key(&format!("mismatch:{member}")), "no vector changes {member} alone");
     }
@@ -841,8 +832,6 @@ fn pf_13_pf_14_this_crate_writes_and_signs_the_same_bytes_as_the_other_implement
     let lower = pc_statement(&vectors["pc_exceptions"], lower);
     assert_eq!(lower.sign(&alice).expect("signs"), case("pc_statement", "exceptions for one PC"));
     assert_eq!(removal(&vectors).sign(&alice).expect("signs"), case("pc_statement", "a removal"));
-    let restart = pc_statement(&vectors["restart"], PcAct::Restart { away_sessions: AwaySessions::Wait });
-    assert_eq!(restart.sign(&alice).expect("signs"), case("pc_statement", "a restart"));
 }
 
 #[test]
@@ -911,7 +900,7 @@ fn pf_14_pf_25_a_statement_for_one_pc_is_used_once_and_can_be_withdrawn() {
 /// The fuzz target's first inputs reach the readers, and what they accept has one form.
 #[test]
 fn si_20_the_fuzz_seeds_go_through_every_reader() {
-    let seeds: [&[u8]; 11] = [
+    let seeds: [&[u8]; 10] = [
         include_bytes!("../fuzz/seeds/intent-statement.json"),
         include_bytes!("../fuzz/seeds/intent-withdrawal.json"),
         include_bytes!("../fuzz/seeds/intent-leave.json"),
@@ -922,7 +911,6 @@ fn si_20_the_fuzz_seeds_go_through_every_reader() {
         include_bytes!("../fuzz/seeds/intent-ledger.json"),
         include_bytes!("../fuzz/seeds/intent-exceptions.json"),
         include_bytes!("../fuzz/seeds/intent-removal.json"),
-        include_bytes!("../fuzz/seeds/intent-restart.json"),
     ];
     for seed in seeds {
         ownrmm_proto::fuzz::decode_everything(seed);

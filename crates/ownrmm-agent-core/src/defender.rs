@@ -2308,6 +2308,7 @@ fn build_defender_policy_report(
         collected_offline: false,
         settings,
         defender: Some(defender_obs),
+        raised_settings: Vec::new(),
     };
 
     let build_limits = EffectiveLimits {

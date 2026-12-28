@@ -365,6 +365,7 @@ pub fn pending_policy_set(delivery: &DevicePolicyDeliveryState) -> Option<Policy
         version: compiled.version,
         sha256: Sha256Hex(compiled.sha256),
         document: Bytes(compiled.document.clone()),
+        statement: None,
     })
 }
 

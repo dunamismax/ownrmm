@@ -517,6 +517,7 @@ fn df_56_pr_174_commit_policy_report_round_trips_all_nine_states_idempotency_sta
             collected_offline: false,
             defender: Some(sample_defender_obs()),
             settings,
+            raised_settings: Vec::new(),
         };
         let row_ids: Vec<Id> = (0..9u32).map(|i| new_id(400 + i)).collect();
 
@@ -644,6 +645,7 @@ fn df_56_pr_174_commit_policy_report_round_trips_all_nine_states_idempotency_sta
             collected_offline: false,
             defender: Some(sample_defender_obs()),
             settings: BTreeMap::new(),
+            raised_settings: Vec::new(),
         };
         let mut tx = scope.begin(&db).await.expect("begin empty");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("tenant"), Some(false));
@@ -1141,6 +1143,7 @@ fn mt_127_df_65_compliance_matrix_rollups_staleness_and_x_sa_guards() {
             collected_offline: false,
             defender: Some(sample_obs()),
             settings,
+            raised_settings: Vec::new(),
         };
         let ids1 = [new_id(702), new_id(703), new_id(704)];
         let outcome = tx
@@ -1276,6 +1279,7 @@ fn mt_127_df_65_compliance_matrix_rollups_staleness_and_x_sa_guards() {
             collected_offline: false,
             defender: Some(sample_obs()),
             settings: BTreeMap::new(),
+            raised_settings: Vec::new(),
         };
         let mut tx = scope1.begin(&db).await.expect("tx empty");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
@@ -1539,6 +1543,7 @@ fn mt_127_df_65_q_264_offline_buffered_persistence_and_cross_classifier_parity()
             collected_offline: true,
             defender: Some(sample_obs()),
             settings: compliant_settings.clone(),
+            raised_settings: Vec::new(),
         };
         let out = tx
             .commit_policy_report(&CommitPolicyReportInput {
@@ -1655,6 +1660,7 @@ fn mt_127_df_65_q_264_offline_buffered_persistence_and_cross_classifier_parity()
             collected_offline: true,
             defender: Some(sample_obs()),
             settings: compliant_settings.clone(),
+            raised_settings: Vec::new(),
         };
         let mut tx = scope1.begin(&db).await.expect("tx mismatch");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
@@ -1702,6 +1708,7 @@ fn mt_127_df_65_q_264_offline_buffered_persistence_and_cross_classifier_parity()
             collected_offline: false,
             defender: Some(sample_obs()),
             settings: compliant_settings,
+            raised_settings: Vec::new(),
         };
         let mut tx = scope1.begin(&db).await.expect("tx online");
         assert_eq!(tx.lock_tenant(Hold::Shared).await.expect("lock"), Some(false));
@@ -1821,10 +1828,7 @@ fn pr_175_4_mt_114_3_mt_122_3_locked_reads_see_post_wait_compiled_policy() {
             let mut tx2 = scope_ack.begin(&db_ack).await.expect("tx2");
             assert_eq!(tx2.lock_tenant(Hold::Shared).await.expect("t2"), Some(false));
             let outcome = tx2
-                .record_policy_ack(
-                    &dev_ack,
-                    &PolicyAck { sha256: Sha256Hex(hash1), accepted: false, reason: Some(PolicyRefusal::Invalid) },
-                )
+                .record_policy_ack(&dev_ack, &PolicyAck::rejected(Sha256Hex(hash1), PolicyRefusal::Invalid))
                 .await
                 .expect("ack");
             tx2.commit().await.expect("commit tx2");

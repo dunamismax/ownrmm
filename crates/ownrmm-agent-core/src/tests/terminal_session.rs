@@ -1088,7 +1088,7 @@ fn rt_38_an_uninstall_ends_a_terminal_and_waits_only_until_it_is_over() {
                 Says::Nothing(25)
             }
             3 => {
-                let uninstall = AgentUninstall { request_id: test_id(0x55), requested_at_ms: SERVER };
+                let uninstall = AgentUninstall { request_id: test_id(0x55), requested_at_ms: SERVER, statement: None };
                 Says::Frame(ServerFrame::AgentUninstall(uninstall))
             }
             // No other one is opened from here on (`RT-15`).

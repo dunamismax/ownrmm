@@ -3396,7 +3396,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                 match validate_policy_set(&policy_set, self.store.identity().device_id(), &supported, max_bytes) {
                     Err(reason) => {
                         driver.log().record(LogEvent::PolicyRefused { sha256: policy_set.sha256, reason });
-                        let ack = PolicyAck { sha256: policy_set.sha256, accepted: false, reason: Some(reason) };
+                        let ack = PolicyAck::rejected(policy_set.sha256, reason);
                         send_agent_frame(session, limits, send_seq, None, AgentFrame::PolicyAck(ack), driver.rng())
                             .err()
                             .map(|e| e.to_connection_ending())
@@ -3410,7 +3410,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                         if self.store.policy().is_some_and(|cur| cur.sha256 == sha256)
                             && !self.policy_engine.is_corrupt_cache_report_pending()
                         {
-                            let ack = PolicyAck { sha256, accepted: true, reason: None };
+                            let ack = PolicyAck::accepted(sha256);
                             return send_agent_frame(
                                 session,
                                 limits,
@@ -3433,7 +3433,7 @@ impl<H: JobOfferHandler> AgentLoop<H> {
                                 driver.log().record(LogEvent::PolicyAccepted { sha256, version });
                                 // Schedule immediate enforcement of the newly verified policy (`PR-94`, `DF-50`).
                                 self.policy_engine.on_policy_accepted(frame_mono_ms);
-                                let ack = PolicyAck { sha256, accepted: true, reason: None };
+                                let ack = PolicyAck::accepted(sha256);
                                 send_agent_frame(
                                     session,
                                     limits,
@@ -3788,6 +3788,8 @@ impl<H: JobOfferHandler> AgentLoop<H> {
             }
             // `AgentUninstall` is handled directly in `run_authenticated_session` above.
             ServerFrame::AgentUninstall(_) | ServerFrame::AgentUninstallAck(_) => None,
+            // Handled in P4.7b Commit 5; `protection-floor.v1` is not advertised yet so feature gating rejects it.
+            ServerFrame::TrustExceptions(_) => None,
         }
     }
 

@@ -590,25 +590,18 @@ having('an empty text', 'malformed', [defender('exclusion_paths', '')]);
 having('a control character', 'malformed', [defender('exclusion_paths', 'C:\\A\u0085')]);
 having('a setting with a letter it cannot have', 'malformed', [defender('Exclusion_paths', 'C:\\A')]);
 
-// --- A statement for one PC (PF-14, PF-23 to PF-25). `asked` is what the server wants done. ---
+// --- A statement for one PC (PF-14, PF-23, PF-25; PF-24 withdrawn). `asked` is what the server wants done. ---
 const forPc = { ...without(exceptions, 'exceptions'), target: statement.target, statement_id: JOB };
 const once = { signed_ms: NOW - MINUTE, expires_ms: NOW + 7 * DAY };
 const pcExceptions = { ...forPc, ...once, kind: 'pc', exceptions: items };
 const removal = { ...forPc, ...once, kind: 'remove_agent' };
-const restart = { ...forPc, signed_ms: NOW - MINUTE, expires_ms: NOW + DAY, kind: 'restart', away_sessions: 'wait' };
 const lower = { do: 'exceptions' };
 const remove = { do: 'remove', request_id: JOB };
-const reboot = { do: 'restart', job_id: JOB, expires_ms: restart.expires_ms, away_sessions: 'wait' };
 const act = (name, expect, payload, asked, change = {}) =>
 	add('pc_statement', name, expect, { envelope: protect(payload), asked, ...change });
 act('exceptions for one PC', 'ok', pcExceptions, lower);
 act('a removal', 'ok', removal, remove);
-act('a restart', 'ok', restart, reboot);
-act('a restart that waits for nobody', 'ok', { ...restart, away_sessions: 'after_notice' }, {
-	...reboot,
-	away_sessions: 'after_notice'
-});
-for (const [what, payload, asked] of [['exceptions', pcExceptions, lower], ['a removal', removal, remove], ['a restart', restart, reboot]]) {
+for (const [what, payload, asked] of [['exceptions', pcExceptions, lower], ['a removal', removal, remove]]) {
 	act(`${what} for another PC`, 'wrong_device', { ...payload, target: { ...payload.target, device_id: OTHER_DEVICE } }, asked);
 	act(`${what} after a reinstall`, 'wrong_device', payload, asked, { pc: { device_key: b64(reinstalled.raw) } });
 	act(`${what} for a PC of another name`, 'wrong_hostname', { ...payload, target: { ...payload.target, hostname: 'LAB-PC' } }, asked);
@@ -622,27 +615,12 @@ for (const [what, payload, asked] of [['exceptions', pcExceptions, lower], ['a r
 	act(`a tenant's list as ${what}`, 'mismatch:kind', exceptions, asked);
 }
 act('a removal that nobody signed', 'unsigned', removal, remove, { envelope: null });
-act('a restart that nobody signed', 'unsigned', restart, reboot, { envelope: null });
 act('exceptions as a removal', 'mismatch:kind', pcExceptions, remove);
-act('a restart as a removal', 'mismatch:kind', restart, remove);
-act('a removal as a restart', 'mismatch:kind', removal, reboot);
 act('a removal as exceptions', 'mismatch:kind', removal, lower);
 act('a removal under another request', 'mismatch:request_id', removal, { ...remove, request_id: OTHER_JOB });
-act('a restart under another job', 'mismatch:job_id', restart, { ...reboot, job_id: OTHER_JOB });
-act('a restart with a later end', 'mismatch:expires_ms', restart, { ...reboot, expires_ms: reboot.expires_ms + 1 });
-act('a restart that waits for nobody and was signed to wait', 'mismatch:away_sessions', restart, {
-	...reboot,
-	away_sessions: 'after_notice'
-});
 act('no item at all', 'malformed', { ...pcExceptions, exceptions: [] }, lower);
 act('a removal with items', 'malformed', { ...removal, exceptions: items }, remove);
-act('a restart that says nothing of who is away', 'malformed', without(restart, 'away_sessions'), reboot);
 act('exceptions for more than 30 days', 'malformed', { ...pcExceptions, expires_ms: once.signed_ms + 30 * DAY + 10 * MINUTE + 1 }, lower);
-act('a restart for 24 hours and 10 minutes', 'ok', { ...restart, expires_ms: restart.signed_ms + DAY + 10 * MINUTE }, {
-	...reboot,
-	expires_ms: restart.signed_ms + DAY + 10 * MINUTE
-});
-act('a restart for longer', 'malformed', { ...restart, expires_ms: restart.signed_ms + DAY + 10 * MINUTE + 1 }, reboot);
 
 const line = (text) => `${text}.${sha256(text).toString('hex').slice(0, 8)}`;
 const vectors = {
@@ -671,7 +649,6 @@ const vectors = {
 	exceptions,
 	pc_exceptions: pcExceptions,
 	removal,
-	restart,
 	slots,
 	cases
 };

@@ -122,6 +122,10 @@ impl Machine {
             change_serial: 0,
             floor_ms: self.clocks.signed_floor_ms,
             ledger: self.ledger.clone(),
+            protection_floor: None,
+            exceptions_list: None,
+            newest_exceptions: None,
+            removal_in_progress: None,
         };
         self.ledger = StoredTrust::from_bytes(&stored.to_bytes().expect("a record")).expect("the same").ledger;
     }
@@ -537,7 +541,17 @@ fn si_82_the_largest_record_fits() {
         }
     }
     let pc = Machine::new();
-    let stored = StoredTrust { anchor: Some(pc.anchor), key_list: None, change_serial: 0, floor_ms: NOW, ledger };
+    let stored = StoredTrust {
+        anchor: Some(pc.anchor),
+        key_list: None,
+        change_serial: 0,
+        floor_ms: NOW,
+        ledger,
+        protection_floor: None,
+        exceptions_list: None,
+        newest_exceptions: None,
+        removal_in_progress: None,
+    };
     let bytes = stored.to_bytes().expect("it fits");
     // Half of the room is left for the key list, the ledger and what `P4.7b` adds (SI-56, item 2).
     assert!(bytes.len() < TRUST_RECORD_BYTES / 2, "{} bytes", bytes.len());
@@ -549,8 +563,17 @@ fn si_82_a_record_that_knows_no_rule_is_one_that_an_older_agent_reads() {
     let mut pc = Machine::new();
     let format = |pc: &Machine| -> (u64, bool) {
         let ledger = pc.ledger.clone();
-        let stored =
-            StoredTrust { anchor: Some(pc.anchor.clone()), key_list: None, change_serial: 0, floor_ms: 0, ledger };
+        let stored = StoredTrust {
+            anchor: Some(pc.anchor.clone()),
+            key_list: None,
+            change_serial: 0,
+            floor_ms: 0,
+            ledger,
+            protection_floor: None,
+            exceptions_list: None,
+            newest_exceptions: None,
+            removal_in_progress: None,
+        };
         let json: Json = serde_json::from_slice(&stored.to_bytes().expect("a record")).expect("JSON");
         (json["format"].as_u64().expect("a number"), json["ledger"].get("rules").is_some())
     };
@@ -563,7 +586,17 @@ fn si_82_a_record_that_knows_no_rule_is_one_that_an_older_agent_reads() {
     assert_eq!(format(&pc), (2, true));
     // Each format says which of the two it is, and nothing passes for the other.
     let ledger = pc.ledger.clone();
-    let stored = StoredTrust { anchor: Some(pc.anchor.clone()), key_list: None, change_serial: 0, floor_ms: 0, ledger };
+    let stored = StoredTrust {
+        anchor: Some(pc.anchor.clone()),
+        key_list: None,
+        change_serial: 0,
+        floor_ms: 0,
+        ledger,
+        protection_floor: None,
+        exceptions_list: None,
+        newest_exceptions: None,
+        removal_in_progress: None,
+    };
     let text = String::from_utf8(stored.to_bytes().expect("a record")).expect("text");
     assert!(StoredTrust::from_bytes(text.replace("\"format\":2", "\"format\":1").as_bytes()).is_err());
 }

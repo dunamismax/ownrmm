@@ -630,7 +630,9 @@ impl From<TrustRefusal> for CheckRefusal {
     fn from(refusal: TrustRefusal) -> Self {
         let detail = match refusal {
             TrustRefusal::Check(refusal) => refusal.detail(),
-            TrustRefusal::NotInMode | TrustRefusal::NoRecord | TrustRefusal::NotStored => None,
+            TrustRefusal::NotInMode | TrustRefusal::NoRecord | TrustRefusal::NotStored | TrustRefusal::OnProbation => {
+                None
+            }
         };
         Self { reason: refusal.reason().to_owned(), detail: detail.map(str::to_owned) }
     }

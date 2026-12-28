@@ -59,6 +59,7 @@ pub(super) fn report(byte: u8, sequence: u64, now: u64) -> PatchReport {
         missed_window: None,
         restarts_left: None,
         last_restart: None,
+        raised_settings: Vec::new(),
     }
 }
 

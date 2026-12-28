@@ -192,6 +192,10 @@ impl TrustRecord {
             change_serial: self.change_serial,
             floor_ms: self.floor.at(mono_ms),
             ledger: self.ledger.clone(),
+            protection_floor: None,
+            exceptions_list: None,
+            newest_exceptions: None,
+            removal_in_progress: None,
         };
         let sealed =
             seal_record(KIND_TRUST, &stored.to_bytes().map_err(|_| StoreError::EncodeFailed)?, MAX_FILE_BYTES)?;

@@ -1177,6 +1177,7 @@ const fn is_reply_frame(frame: &ServerFrame) -> bool {
         | ServerFrame::UpdateOffer(_)
         | ServerFrame::AgentUninstall(_)
         | ServerFrame::TrustKeys(_)
+        | ServerFrame::TrustExceptions(_)
         | ServerFrame::TrustChange(_)
         | ServerFrame::TrustWithdraw(_)
         | ServerFrame::TerminalOpen(_)

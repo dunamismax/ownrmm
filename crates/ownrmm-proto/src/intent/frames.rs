@@ -5,15 +5,18 @@
 use serde::{Deserialize, Serialize};
 
 use super::Refusal;
+use super::protection::EXCEPTIONS_BYTES;
 use super::trust::{Reported, TrustReport};
 use crate::encoding::{is_name, require};
 use crate::error::DecodeError;
 use crate::job::AgentJobState;
 use crate::json::{self, MAX_INT, Value};
-use crate::sign::Envelope;
+use crate::sign::{Envelope, Purpose};
 
 /// The feature that every `trust.*` frame belongs to (`PR-200`).
 pub const SIGNED_MODE_FEATURE: &str = "signed-mode.v1";
+/// The feature that protection-floor enforcement and `trust.exceptions` belong to (`PR-270`).
+pub const PROTECTION_FLOOR_FEATURE: &str = "protection-floor.v1";
 /// The most names in what a PC enforces (`PR-202`).
 pub const ENFORCED_NAMES: usize = 8;
 
@@ -24,11 +27,65 @@ pub fn signed_mode_negotiated(agent_features: &[String], server_features: &[Stri
     listed(agent_features) && listed(server_features)
 }
 
+/// Whether both peers announced [`PROTECTION_FLOOR_FEATURE`].
+#[must_use]
+pub fn protection_floor_negotiated(agent_features: &[String], server_features: &[String]) -> bool {
+    let listed = |features: &[String]| features.iter().any(|name| name == PROTECTION_FLOOR_FEATURE);
+    listed(agent_features) && listed(server_features)
+}
+
 /// `trust.keys`: the tenant's list of operators' keys, as the root key signed it (`PR-201`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustKeys {
     /// Judged by `SI-13`.
     pub key_list: Envelope,
+}
+
+/// `trust.exceptions`: the tenant's signed exceptions list (`PR-271`, `PF-13`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustExceptions {
+    /// Judged by `PF-18`. Purpose `ownrmm.v1.protection`, `kind = "tenant"`, max 128 KiB.
+    pub exceptions_list: Envelope,
+}
+
+impl TrustExceptions {
+    /// Checks envelope purpose, key hint, and payload size limit (`PR-271`).
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`] if the envelope is not a bounded `ownrmm.v1.protection` envelope.
+    pub fn validate(&self) -> Result<(), DecodeError> {
+        super::check_envelope(&self.exceptions_list, Purpose::Protection, EXCEPTIONS_BYTES)
+            .map_err(|_| DecodeError::Invalid)
+    }
+
+    /// Reads `trust.exceptions` from a parsed [`Value`], refusing explicit `null` (`PR-57`, `PR-271`).
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError`] if the frame is not an object, has explicit `null`, or has a malformed envelope.
+    pub fn from_value(value: Value) -> Result<Self, DecodeError> {
+        refuse_null(&value, &["exceptions_list"])?;
+        if let Value::Object(members) = &value
+            && let Some(env) = members.get("exceptions_list")
+        {
+            refuse_null(env, &["purpose", "key_id", "payload", "signature"])?;
+        }
+        let frame: Self = json::from_value(value)?;
+        frame.validate()?;
+        Ok(frame)
+    }
+
+    /// Writes `trust.exceptions` as a strict [`Value`] object (`PR-271`).
+    ///
+    /// # Errors
+    ///
+    /// [`DecodeError::Invalid`] if validation or conversion fails.
+    pub fn to_value(&self) -> Result<Value, DecodeError> {
+        self.validate()?;
+        let value = serde_json::to_value(self).map_err(|_| DecodeError::Invalid)?;
+        json::from_serde(&value)
+    }
 }
 
 /// `trust.change`: a `leave` or a `replace_root` (`PR-201`).
@@ -54,6 +111,8 @@ pub enum TrustRefusal {
     NoRecord,
     /// It could not write its record, so nothing has changed.
     NotStored,
+    /// An agent update is on probation (`PR-271`, `UP-19`, `PF-9`).
+    OnProbation,
     /// A check said no.
     Check(Refusal),
 }
@@ -66,6 +125,7 @@ impl TrustRefusal {
             Self::NotInMode => "not_in_mode",
             Self::NoRecord => "no_record",
             Self::NotStored => "not_stored",
+            Self::OnProbation => "on_probation",
             Self::Check(refusal) => refusal.reason(),
         }
     }
@@ -75,7 +135,7 @@ impl TrustRefusal {
     #[must_use]
     pub const fn outcome(self) -> Option<AgentJobState> {
         match self {
-            Self::NotInMode | Self::NoRecord | Self::NotStored => None,
+            Self::NotInMode | Self::NoRecord | Self::NotStored | Self::OnProbation => None,
             Self::Check(refusal) => refusal.outcome(),
         }
     }

@@ -74,6 +74,7 @@ fn report(n: u32, sequence: u64) -> PatchReport {
         missed_window: None,
         restarts_left: None,
         last_restart: None,
+        raised_settings: Vec::new(),
     }
 }
 

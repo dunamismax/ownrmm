@@ -557,7 +557,7 @@ fn decode_cached_policy(
     };
     let stored_device_id = Id::parse(stored_dev).map_err(|_| StoreError::Corrupt)?;
 
-    let policy_set = PolicySet { version, sha256, document: ownrmm_proto::encoding::Bytes(document) };
+    let policy_set = PolicySet { version, sha256, document: ownrmm_proto::encoding::Bytes(document), statement: None };
     let verified = validate_policy_set(&policy_set, expected_device_id, supported_schemas, POLICY_BYTES)
         .map_err(|_| StoreError::Corrupt)?;
     if verified.device_id != stored_device_id {

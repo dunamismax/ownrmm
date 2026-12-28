@@ -879,7 +879,7 @@ fn up_2_a_policy_that_comes_after_the_self_check_waits_until_it_is_clear_what_be
     let mut pc = Pc::new();
     pc.updates().prints = None;
     let document = policy_for(&pc);
-    let policy = PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document) };
+    let policy = PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document), statement: None };
     let mut does = whole_way(offer(1, &release(6, FILE)));
     does.extend([Next::Sends(ServerFrame::PolicySet(policy)), Next::Waits(1_000)]);
     pc.session(does);
@@ -888,7 +888,7 @@ fn up_2_a_policy_that_comes_after_the_self_check_waits_until_it_is_clear_what_be
     assert_eq!(accepted(&pc), 0, "it is not answered, so the server sends it again");
     // The candidate never answers, and the policy that comes now is taken in the same connection.
     let document = policy_for(&pc);
-    let policy = PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document) };
+    let policy = PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document), statement: None };
     pc.session(vec![Next::Sends(ServerFrame::PolicySet(policy)), Next::Waits(30_000), Next::Waits(1), Next::Waits(1)]);
     assert_eq!(accepted(&pc), 1);
     assert!(pc.agent.store().policy().is_some());
@@ -966,7 +966,8 @@ fn up_3_a_pc_that_enrolls_anew_does_not_speak_of_the_old_ones_update() {
 #[test]
 fn pr_185_a_removal_that_the_console_asked_for_goes_before_the_update() {
     let mut pc = Pc::new();
-    let removal = AgentUninstall { request_id: a_transaction(8), requested_at_ms: pc.driver.clock.unix_ms() };
+    let removal =
+        AgentUninstall { request_id: a_transaction(8), requested_at_ms: pc.driver.clock.unix_ms(), statement: None };
     // The candidate is being asked when the request arrives, so that waits. Then the update must not go on.
     pc.updates().prints = None;
     let mut does = whole_way(offer(1, &release(6, FILE)));
@@ -1127,6 +1128,7 @@ fn up_19_a_candidate_on_probation_takes_no_work_and_stores_nothing() {
         version: 1,
         sha256: Sha256Hex::of(&document),
         document: Bytes(document.clone()),
+        statement: None,
     });
     let everything = |policy: ServerFrame| {
         vec![
@@ -1135,6 +1137,7 @@ fn up_19_a_candidate_on_probation_takes_no_work_and_stores_nothing() {
             Next::Sends(ServerFrame::AgentUninstall(AgentUninstall {
                 request_id: a_transaction(8),
                 requested_at_ms: now,
+                statement: None,
             })),
             Next::Sends(policy),
             Next::Waits(1),
@@ -1159,8 +1162,12 @@ fn up_19_a_candidate_on_probation_takes_no_work_and_stores_nothing() {
 
     // The update ends during a connection: what this connection has sent is taken now, and the newest counts.
     let phase = Arc::clone(&pc.driver.update_phase);
-    let old =
-        ServerFrame::PolicySet(PolicySet { version: 0, sha256: Sha256Hex::of(b"{}"), document: Bytes(b"{}".to_vec()) });
+    let old = ServerFrame::PolicySet(PolicySet {
+        version: 0,
+        sha256: Sha256Hex::of(b"{}"),
+        document: Bytes(b"{}".to_vec()),
+        statement: None,
+    });
     *phase.lock().expect("a phase") = Phase::NoUpdate;
     pc.driver.clock.advance_both_ms(1);
     let mut does = vec![Next::Sends(old), Next::Sends(policy)];
@@ -1191,7 +1198,7 @@ fn up_19_once_it_stays_a_candidate_takes_jobs_and_what_is_to_be_stored_still_wai
     let mut pc = pc.restarted();
     let now = pc.driver.clock.unix_ms();
     let document = policy_for(&pc);
-    let policy = PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document) };
+    let policy = PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document), statement: None };
     pc.session(vec![
         Next::Sends(ServerFrame::JobOffer(JobOffer::Full(Box::new(make_offer(a_transaction(7), now, now + HOUR))))),
         Next::Sends(ServerFrame::PolicySet(policy)),
@@ -1233,7 +1240,7 @@ fn up_9_the_self_check_names_each_file_that_it_cannot_read_and_writes_nothing() 
     let now = pc.driver.clock.unix_ms();
     let job = ServerFrame::JobOffer(JobOffer::Full(Box::new(make_offer(a_transaction(7), now, now + HOUR))));
     let document = policy_for(&pc);
-    let policy = PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document) };
+    let policy = PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document), statement: None };
     pc.session(vec![Next::Sends(job), Next::Sends(ServerFrame::PolicySet(policy)), Next::Waits(1)]);
     let schemas = pc.driver.policy_schemas();
     let storage = &pc.driver.storage;
@@ -1638,7 +1645,8 @@ fn f608_up_9_pr_151_missing_identity_cache_refuses_self_check() {
         let mut pc = Pc::new();
         if with_policy {
             let document = policy_for(&pc);
-            let policy = PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document) };
+            let policy =
+                PolicySet { version: 1, sha256: Sha256Hex::of(&document), document: Bytes(document), statement: None };
             pc.session(vec![Next::Sends(ServerFrame::PolicySet(policy)), Next::Waits(1)]);
         }
         let schemas = pc.driver.policy_schemas();

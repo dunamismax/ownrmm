@@ -113,6 +113,7 @@ fn report() -> PatchReport {
             result: LastRestartResult::Restarted,
             started_again: Some(true),
         }),
+        raised_settings: Vec::new(),
     }
 }
 
@@ -133,6 +134,7 @@ fn smallest() -> PatchReport {
         missed_window: None,
         restarts_left: None,
         last_restart: None,
+        raised_settings: Vec::new(),
         ..report()
     }
 }

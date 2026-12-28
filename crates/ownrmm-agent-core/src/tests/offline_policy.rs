@@ -461,7 +461,12 @@ fn p2_4b_df_55_pr_108_corrupt_cache_discarded_reported_never_applied_and_corrupt
     bad_hash_ps.document.0[0] = b'X';
 
     let bad_json_bytes = b"not-valid-json".to_vec();
-    let bad_json_ps = PolicySet { version: 3, sha256: Sha256Hex::of(&bad_json_bytes), document: Bytes(bad_json_bytes) };
+    let bad_json_ps = PolicySet {
+        version: 3,
+        sha256: Sha256Hex::of(&bad_json_bytes),
+        document: Bytes(bad_json_bytes),
+        statement: None,
+    };
 
     let wrong_device_ps = compile_policy_set(&test_id(0xee), 4, DefenderPolicyDocument::default());
 
@@ -1152,6 +1157,7 @@ fn p2_4_pr_94_duplicate_policy_set_causes_no_repeated_action() {
                     version: 1,
                     sha256: ps.sha256,
                     document: Bytes(b"{\"tampered\":true}".to_vec()),
+                    statement: None,
                 }),
             )),
             ScriptedRecv::Tick { advance_ms: 10 },
@@ -1985,6 +1991,7 @@ fn h03_02_df_50_df_55_pr_173_policy_reports_spool_accepts_legal_under_4mib_repor
                 unmanaged_asr_rules: BTreeMap::new(),
                 unlisted_exclusions: unlisted,
             }),
+            raised_settings: Vec::new(),
         };
         report.validate().expect("legal PR-173 report");
         let framed = Framed { seq: 1, re: None, frame: AgentFrame::PolicyReport(Box::new(report.clone())) }

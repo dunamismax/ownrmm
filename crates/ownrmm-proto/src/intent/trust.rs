@@ -5,6 +5,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+use super::protection::{EXCEPTIONS_BYTES, PcStatement};
 use super::script::{Pc, Target};
 use super::{
     Clocks, KEY_LIST_BYTES, KEY_LIST_ENTRIES, KEY_LIST_LIFE_MS, Refusal, SMALL_STATEMENT_BYTES, STATEMENT_LIFE_MS,
@@ -273,6 +274,22 @@ impl KeyList {
     #[must_use]
     pub fn script_key(&self, key_id: &str) -> Option<&PublicKey> {
         self.script_keys().find(|key| key.key_id() == key_id)
+    }
+
+    /// Verifies a protection statement for one PC (`pc` or `remove_agent`) against the script keys on this list for
+    /// this list's tenant, whatever the time (`MT-284` item 1). Rejects `kind = "tenant"`.
+    ///
+    /// # Errors
+    ///
+    /// The [`Refusal`] of the first check that failed.
+    pub fn protection_statement(&self, envelope: &Envelope) -> Result<PcStatement, Refusal> {
+        check_envelope(envelope, Purpose::Protection, EXCEPTIONS_BYTES)?;
+        let opened = open_with(envelope, Purpose::Protection, self.script_keys())?;
+        let statement = PcStatement::from_payload(opened.bytes)?;
+        if statement.tenant_id != *self.tenant_id() {
+            return Err(Refusal::WrongTenant);
+        }
+        Ok(statement)
     }
 
     /// Whether `anchor` is the one whose root key signed this list, for the same tenant.

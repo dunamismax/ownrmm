@@ -77,7 +77,7 @@ impl Pc {
 
     /// Says that it holds a policy. The server has read it when this returns.
     pub(super) async fn confirm(&mut self, set: &PolicySet) {
-        let ack = PolicyAck { sha256: set.sha256, accepted: true, reason: None };
+        let ack = PolicyAck::accepted(set.sha256);
         self.send(AgentFrame::PolicyAck(ack)).await;
         self.settle().await;
     }

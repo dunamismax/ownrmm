@@ -689,7 +689,7 @@ fn rt_51_a_remote_uninstall_waits_for_the_cycle() {
         let sent = decode_sent_frames(&session.sent_frames());
         sent.iter().filter(|frame| matches!(frame.frame, AgentFrame::AgentUninstallReport(_))).count()
     };
-    let uninstall = AgentUninstall { request_id: test_id(0x55), requested_at_ms: 1_760_000_010_000 };
+    let uninstall = AgentUninstall { request_id: test_id(0x55), requested_at_ms: 1_760_000_010_000, statement: None };
     assert_eq!(connect(&mut scene, &mut transport, vec![ServerFrame::AgentUninstall(uninstall)]), 0);
     assert_eq!(connect(&mut scene, &mut transport, vec![]), 0, "also after a new connection");
     scene.answer();
@@ -831,7 +831,7 @@ fn rt_51_a_remote_uninstall_lets_the_cycle_write_no_more() {
     scene.tick();
     scene.is_asked();
     let mut transport = SimulatedTransport::new(Arc::clone(&scene.driver.clock));
-    let uninstall = AgentUninstall { request_id: test_id(0x55), requested_at_ms: 1_760_000_010_000 };
+    let uninstall = AgentUninstall { request_id: test_id(0x55), requested_at_ms: 1_760_000_010_000, statement: None };
     transport.push_session(
         make_welcome(1_760_000_010_000, vec![UNINSTALL_FEATURE.to_owned()]),
         vec![

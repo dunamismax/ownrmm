@@ -1816,7 +1816,7 @@ impl CompiledPolicyDocument {
     pub fn to_policy_set(&self, version: u64) -> Result<PolicySet, EncodeError> {
         let bytes = self.encode_canonical()?;
         let sha256 = Sha256Hex::of(&bytes);
-        Ok(PolicySet { version, sha256, document: Bytes(bytes) })
+        Ok(PolicySet { version, sha256, document: Bytes(bytes), statement: None })
     }
 
     /// Verifies and decodes a `policy.set` frame for an agent (`PR-93`, `PR-171`).

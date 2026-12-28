@@ -10,7 +10,7 @@
 //! - [`script`]: the statement for one run of one script, its withdrawal, and the check.
 //! - [`rule`]: the statement for a rule, which runs many times, and the times of a schedule.
 //! - [`ledger`]: which statements were used, and what ran of each rule.
-//! - [`protection`]: what lets a PC accept less protection, a removal of its agent or a restart (`PF-n`).
+//! - [`protection`]: what lets a PC accept less protection or a removal of its agent (`PF-n`, `PF-24` withdrawn).
 //! - [`record`]: the form in which a PC keeps all of it.
 //! - [`changes`]: trust changes on their way from the root holder to the PCs.
 //! - [`frames`]: what the channel carries about a PC's trust.
@@ -49,15 +49,17 @@ pub use changes::{
     TRUST_PCS_FILE_BYTES, TrustChangesFile, TrustPc, TrustPcsFile, stored_trust_change,
 };
 pub use frames::{
-    SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustKeys, TrustRefusal, TrustReportFrame, TrustState,
-    TrustWithdraw, signed_mode_negotiated,
+    PROTECTION_FLOOR_FEATURE, SIGNED_MODE_FEATURE, TrustAck, TrustChangeFrame, TrustExceptions, TrustKeys,
+    TrustRefusal, TrustReportFrame, TrustState, TrustWithdraw, protection_floor_negotiated, signed_mode_negotiated,
 };
 pub use ledger::{Ledger, Over, Started};
 pub use protection::{
-    AwaySessions, ENFORCES_PROTECTION, Exception, MayAct, NewestList, PcAct, PcStatement, RestartAsked,
-    TenantExceptions, Unused, check_pc_exceptions, check_removal, check_restart, check_tenant_exceptions,
+    ENFORCES_PROTECTION, Exception, MAX_FLOOR_SETTING_NAMES, MayAct, NewestList, PcAct, PcStatement, TenantExceptions,
+    Unused, check_pc_exceptions, check_removal, check_tenant_exceptions, validate_floor_setting_names,
 };
-pub use record::{KEPT_STATEMENT_BYTES, KeptStatement, StoredTrust, TRUST_RECORD_BYTES};
+pub use record::{
+    KEPT_STATEMENT_BYTES, KeptStatement, StoredEntry, StoredFloor, StoredOne, StoredTrust, TRUST_RECORD_BYTES,
+};
 pub use request::{
     AcceptedStatement, CodeText, KEY_LIST_FILE_BYTES, KeyListFile, OpenSigningRequest, RequestProblem,
     SIGNED_REQUEST_BYTES, SIGNING_REQUEST_BYTES, SIGNING_TARGETS, SecretAsked, SendWithdrawals, SignedRequest,
@@ -200,7 +202,7 @@ impl SignedFloor {
     }
 }
 
-/// The member of an offer or a request that is not what was signed (`SI-30`, row 16; `PF-23`, `PF-24`).
+/// The member of an offer or a request that is not what was signed (`SI-30`, row 16; `PF-23`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(missing_docs, reason = "each is the member it is named after")]
 pub enum Field {
@@ -216,7 +218,6 @@ pub enum Field {
     OutputCapBytes,
     Kind,
     RequestId,
-    AwaySessions,
 }
 
 impl Field {
@@ -236,7 +237,6 @@ impl Field {
             Self::OutputCapBytes => "output_cap_bytes",
             Self::Kind => "kind",
             Self::RequestId => "request_id",
-            Self::AwaySessions => "away_sessions",
         }
     }
 }
@@ -381,7 +381,7 @@ struct Opened<'e> {
 }
 
 /// Row 5 of `SI-30`: the purpose, the `key_id` and the size, before any arithmetic.
-fn check_envelope(envelope: &Envelope, purpose: Purpose, max_bytes: usize) -> Result<(), Refusal> {
+pub(crate) fn check_envelope(envelope: &Envelope, purpose: Purpose, max_bytes: usize) -> Result<(), Refusal> {
     let payload = envelope.unverified_payload(purpose).map_err(|_| Refusal::Malformed)?;
     if payload.len() > max_bytes { Err(Refusal::Malformed) } else { Ok(()) }
 }

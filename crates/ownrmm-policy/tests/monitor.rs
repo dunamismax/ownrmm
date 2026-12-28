@@ -107,6 +107,7 @@ fn sample_policy_report(
         collected_offline: false,
         settings,
         defender: Some(defender),
+        raised_settings: Vec::new(),
     }
 }
 

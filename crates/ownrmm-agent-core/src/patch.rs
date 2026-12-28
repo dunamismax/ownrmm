@@ -2146,6 +2146,7 @@ impl PatchEngine {
             missed_window: None,
             restarts_left: None,
             last_restart: None,
+            raised_settings: Vec::new(),
         });
         report.collected = collected;
         report.control = self.control(&report);

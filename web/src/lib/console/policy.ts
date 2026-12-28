@@ -1555,5 +1555,7 @@ export function policyRefusalLabel(reason: PolicyRefusal): string {
 			return 'Invalid policy document';
 		case 'unsupported_schema':
 			return 'Unsupported schema version on agent';
+		case 'below_floor':
+			return 'Below the device protection floor';
 	}
 }

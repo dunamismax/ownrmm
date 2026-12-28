@@ -170,6 +170,7 @@ fn sample_report_all_nine_states() -> PolicyReport {
         collected_offline: false,
         settings,
         defender: Some(sample_observation()),
+        raised_settings: Vec::new(),
     }
 }
 

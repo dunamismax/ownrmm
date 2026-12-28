@@ -334,6 +334,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(obs),
+                raised_settings: Vec::new(),
             }
         };
 
@@ -578,6 +579,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(tp_false_obs.clone()),
+                raised_settings: Vec::new(),
             };
             assert_eq!(send_policy_report(&mut ws1, &mut s1, rep).await.status, PolicyReportAckStatus::Accepted);
             assert!(
@@ -606,6 +608,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(tp_false_obs.clone()),
+                raised_settings: Vec::new(),
             };
             assert_eq!(send_policy_report(&mut ws2, &mut s2, rep).await.status, PolicyReportAckStatus::Accepted);
             let alerts =
@@ -634,6 +637,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(tp_false_obs.clone()),
+                raised_settings: Vec::new(),
             };
             assert_eq!(send_policy_report(&mut ws3, &mut s3, rep1).await.status, PolicyReportAckStatus::Accepted);
             assert!(
@@ -672,6 +676,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(obs_srv_24),
+                raised_settings: Vec::new(),
             };
             assert_eq!(send_policy_report(&mut ws3, &mut s3, rep2).await.status, PolicyReportAckStatus::Accepted);
             let tp_alerts = fetch_alerts(
@@ -707,6 +712,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(obs_srv_25),
+                raised_settings: Vec::new(),
             };
             assert_eq!(send_policy_report(&mut ws3, &mut s3, rep3).await.status, PolicyReportAckStatus::Accepted);
             let sig_alerts =
@@ -742,6 +748,7 @@ fn al_14_df_14_df_43_p2_6c_defender_signature_age_and_tamper_protection_exact_bo
                 collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(tp_false_obs),
+                raised_settings: Vec::new(),
             };
             assert_eq!(send_policy_report(&mut ws3, &mut s3, rep4).await.status, PolicyReportAckStatus::Accepted);
             let tp_after = fetch_alert_detail(world, &sa_s, &tenant, &tp_alerts[0].id).await;
@@ -804,6 +811,7 @@ fn al_14_defender_alerts_follow_the_tenant_policy_with_both_families() {
                     tamper_protected: Some(protected),
                     ..clean_defender_obs()
                 }),
+                raised_settings: Vec::new(),
             };
             // One millisecond before four hours, then exactly at the age limit when the grace period ends.
             let sig_query = format!("kind=defender_signature_age&device_id={device}");
@@ -920,6 +928,7 @@ fn al_2_al_14_df_34_df_41_df_49_p2_6c_defender_exclusions_authority_and_off_find
                 collected_offline: false,
                 settings,
                 defender: Some(obs),
+                raised_settings: Vec::new(),
             }
         };
 
@@ -1360,6 +1369,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
             collected_offline: false,
             settings: s_off,
             defender: Some(tp_off_obs.clone()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(send_policy_report(&mut ws, &mut ws_seq, r1.clone()).await.status, PolicyReportAckStatus::Accepted);
 
@@ -1418,6 +1428,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
                 collected_offline: false,
                 settings: clean_settings(),
                 defender: Some(clean_defender_obs()),
+                raised_settings: Vec::new(),
             };
             assert_eq!(send_policy_report(&mut ws, &mut ws_seq, rep).await.status, PolicyReportAckStatus::Accepted);
             let det_still = fetch_alert_detail(&owned, &sa_s, &tenant, &tp_e1).await;
@@ -1455,6 +1466,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
                     collected_offline: false,
                     settings,
                     defender: Some(obs),
+                    raised_settings: Vec::new(),
                 }
             };
 
@@ -1630,6 +1642,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
             collected_offline: false,
             settings: clean_settings(),
             defender: Some(tp_off_obs.clone()),
+            raised_settings: Vec::new(),
         };
         {
             let scope = TenantScope::for_operator(&owned.db, &admin.id, &tenant).await.expect("scope").expect("t");
@@ -1688,6 +1701,7 @@ fn al_4_al_6_al_7_al_8_al_9_al_14_p2_6c_defender_lifecycle_replay_stale_ack_flap
             collected_offline: false,
             settings: clean_settings(),
             defender: Some(tp_off_obs.clone()),
+            raised_settings: Vec::new(),
         };
         let rev_eval =
             evaluate_defender_policy_report(owned.state(), &tenant, &dev_crash, &rev_rep, None, owned.now_ms())
@@ -1770,16 +1784,8 @@ fn al_14_q_264_offline_buffered_defender_report_ignored_until_connected_refresh(
             ServerFrame::PolicySet(set) => set.sha256,
             other => panic!("expected PolicySet, got {other:?}"),
         };
-        ws.send_agent_frame(
-            2,
-            None,
-            AgentFrame::PolicyAck(ownrmm_proto::channel::PolicyAck {
-                sha256: compiled_sha,
-                accepted: true,
-                reason: None,
-            }),
-        )
-        .await;
+        ws.send_agent_frame(2, None, AgentFrame::PolicyAck(ownrmm_proto::channel::PolicyAck::accepted(compiled_sha)))
+            .await;
 
         let mut ws_seq = 3u64;
         // 1. Open an AL-14.5 Tamper Protection off alert via a fresh connected report.
@@ -1796,6 +1802,7 @@ fn al_14_q_264_offline_buffered_defender_report_ignored_until_connected_refresh(
             collected_offline: false,
             settings: clean_settings(),
             defender: Some(tp_off),
+            raised_settings: Vec::new(),
         };
         assert_eq!(send_policy_report(&mut ws, &mut ws_seq, open_rep).await.status, PolicyReportAckStatus::Accepted);
 
@@ -1827,6 +1834,7 @@ fn al_14_q_264_offline_buffered_defender_report_ignored_until_connected_refresh(
             collected_offline: true,
             settings: clean_settings(),
             defender: Some(clean_defender_obs()),
+            raised_settings: Vec::new(),
         };
         let eval_offline =
             evaluate_defender_policy_report(owned.state(), &tenant, &device_id, &offline_healthy, None, owned.now_ms())
@@ -1857,6 +1865,7 @@ fn al_14_q_264_offline_buffered_defender_report_ignored_until_connected_refresh(
             collected_offline: false,
             settings: clean_settings(),
             defender: Some(clean_defender_obs()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws, &mut ws_seq, online_healthy).await.status,
@@ -1907,6 +1916,7 @@ fn df_43_al_14_5_server_2022_builtin_tamper_protection_exempt_until_explicit_ove
             collected_offline: false,
             settings: clean_settings(),
             defender: Some(tp_false_obs.clone()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(send_policy_report(&mut ws, &mut seq, rep1).await.status, PolicyReportAckStatus::Accepted);
         assert!(
@@ -1935,6 +1945,7 @@ fn df_43_al_14_5_server_2022_builtin_tamper_protection_exempt_until_explicit_ove
             collected_offline: false,
             settings: clean_settings(),
             defender: Some(tp_false_obs),
+            raised_settings: Vec::new(),
         };
         assert_eq!(send_policy_report(&mut ws, &mut seq, rep2).await.status, PolicyReportAckStatus::Accepted);
         let alerts =
@@ -2039,6 +2050,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: false,
             settings: server_undeclared_settings(),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws_srv, &mut seq_srv, rep1.clone()).await.status,
@@ -2097,6 +2109,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: false,
             settings: server_undeclared_settings(),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(send_policy_report(&mut ws_srv, &mut seq_srv, rep2).await.status, PolicyReportAckStatus::Accepted);
         let det2 = fetch_alert_detail(world, &cookie, &tenant, &srv_alert_id).await;
@@ -2134,6 +2147,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: false,
             settings: BTreeMap::new(),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         r_seq += 1;
         assert_eq!(
@@ -2158,6 +2172,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
                 setting_row(ComplianceState::Error, None, Some("status_read_error")),
             )]),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         r_seq += 1;
         assert_eq!(
@@ -2185,6 +2200,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
                 ),
             ]),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         r_seq += 1;
         assert_eq!(
@@ -2206,6 +2222,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: false,
             settings: clean_settings(),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         r_seq += 1;
         assert_eq!(
@@ -2227,6 +2244,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: true,
             settings: clean_settings(),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         r_seq += 1;
         assert_eq!(
@@ -2270,6 +2288,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: false,
             settings: s_declared_defender,
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         r_seq += 1;
         assert_eq!(
@@ -2297,6 +2316,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: false,
             settings: server_undeclared_settings(),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws_3p, &mut seq_3p, rep_3p_open).await.status,
@@ -2327,6 +2347,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
                 ),
             ]),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws_3p, &mut seq_3p, rep_third_party).await.status,
@@ -2361,6 +2382,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: false,
             settings: observe_settings.clone(),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws_obs, &mut seq_obs, rep_obs_1).await.status,
@@ -2388,6 +2410,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: false,
             settings: server_undeclared_settings(),
             defender: Some(srv_obs.clone()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws_obs, &mut seq_obs, rep_obs_2).await.status,
@@ -2409,6 +2432,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: false,
             settings: observe_settings,
             defender: Some(srv_obs),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws_obs, &mut seq_obs, rep_obs_3).await.status,
@@ -2434,6 +2458,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
             collected_offline: false,
             settings: clean_settings(),
             defender: Some(clean_defender_obs()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(send_policy_report(&mut ws_c1, &mut seq_c1, rep_c1).await.status, PolicyReportAckStatus::Accepted);
         assert!(
@@ -2476,6 +2501,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
                 setting_row(ComplianceState::NotEnforced, None, Some("server_antivirus_undeclared")),
             )]),
             defender: Some(obs_wsc_down),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_wsc_1).await.status,
@@ -2515,6 +2541,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
                 ),
             ]),
             defender: Some(obs_wsc_ok),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_wsc_2).await.status,
@@ -2544,6 +2571,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
                 setting_row(ComplianceState::DefenderOff, None, None),
             )]),
             defender: Some(clean_defender_obs()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_off_2).await.status,
@@ -2570,6 +2598,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
                     setting_row(ComplianceState::Error, None, Some(reason)),
                 )]),
                 defender: Some(clean_defender_obs()),
+                raised_settings: Vec::new(),
             };
             assert_eq!(
                 send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_err).await.status,
@@ -2599,6 +2628,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
                 setting_row(ComplianceState::ManagedElsewhere, Some(PolicyOwner::OtherAntivirus), None),
             )]),
             defender: Some(clean_defender_obs()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_me).await.status, PolicyReportAckStatus::Accepted);
         let me_alert_id = alert_incident_id(&tenant, &format!("defender_managed_elsewhere:{dev_wsc}"), 1);
@@ -2620,6 +2650,7 @@ fn al_14_6_df_60_q_267_defender_server_undeclared_lifecycle() {
                 setting_row(ComplianceState::Error, None, Some("security_center_read_error")),
             )]),
             defender: Some(clean_defender_obs()),
+            raised_settings: Vec::new(),
         };
         assert_eq!(
             send_policy_report(&mut ws_wsc, &mut seq_wsc, rep_me_err).await.status,

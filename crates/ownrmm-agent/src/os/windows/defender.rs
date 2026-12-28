@@ -885,8 +885,10 @@ pub fn verify_offline_policy_lab(
         // DPAPI-cached policy intact on disk and in memory (`PR-93`, `DF-55`)!
         let mut bad_bytes = canonical_bytes;
         bad_bytes[0] = b'X';
-        let bad_hash_set = PolicySet { version: 2, sha256: good_sha, document: Bytes(bad_bytes.clone()) };
-        let bad_json_set = PolicySet { version: 3, sha256: Sha256Hex::of(&bad_bytes), document: Bytes(bad_bytes) };
+        let bad_hash_set =
+            PolicySet { version: 2, sha256: good_sha, document: Bytes(bad_bytes.clone()), statement: None };
+        let bad_json_set =
+            PolicySet { version: 3, sha256: Sha256Hex::of(&bad_bytes), document: Bytes(bad_bytes), statement: None };
         let r1 = validate_policy_set(&bad_hash_set, Some(&lab_device_id), &schemas, POLICY_BYTES);
         let r2 = validate_policy_set(&bad_json_set, Some(&lab_device_id), &schemas, POLICY_BYTES);
         let still_good = agent.store().policy_sha256() == Some(good_sha)

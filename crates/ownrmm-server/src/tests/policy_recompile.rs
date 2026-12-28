@@ -93,12 +93,7 @@ async fn recv_policy_set(ws: &mut TestWsClient) -> PolicySet {
 async fn ack_policy_set(ws: &mut TestWsClient, seq: &mut u64, set: &PolicySet) {
     let sent_seq = *seq;
     *seq += 1;
-    ws.send_agent_frame(
-        sent_seq,
-        None,
-        AgentFrame::PolicyAck(PolicyAck { sha256: set.sha256, accepted: true, reason: None }),
-    )
-    .await;
+    ws.send_agent_frame(sent_seq, None, AgentFrame::PolicyAck(PolicyAck::accepted(set.sha256))).await;
     assert_no_pending_server_frame(ws).await;
 }
 

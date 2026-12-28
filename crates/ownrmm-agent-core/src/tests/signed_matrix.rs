@@ -280,7 +280,8 @@ fn si_33_si_117_hostile_server_execution_matrix_refuses_all_unsigned_and_runs_on
         active: true,
     });
     // 6. agent.uninstall
-    let remote_uninstall = ServerFrame::AgentUninstall(AgentUninstall { request_id: job(0x20), requested_at_ms: now });
+    let remote_uninstall =
+        ServerFrame::AgentUninstall(AgentUninstall { request_id: job(0x20), requested_at_ms: now, statement: None });
     // 7. Untrusted update.offer (signed by an untrusted release key)
     let untrusted_manifest =
         sign_manifest(&release_key(99), &signed_update_release(9, b"evil")).expect("sign untrusted manifest");
@@ -291,6 +292,7 @@ fn si_33_si_117_hostile_server_execution_matrix_refuses_all_unsigned_and_runs_on
         version: 1,
         sha256: Sha256Hex::of(&policy_bytes),
         document: Bytes(policy_bytes),
+        statement: None,
     });
     let install_updates = ServerFrame::JobOffer(JobOffer::Install(Box::new(InstallOffer {
         job_id: job(0x30),
@@ -635,7 +637,11 @@ fn si_117_si_62_uninstall_leave_linear_across_missing_receipt_and_refused_in_sig
         &mut agent,
         &mut driver,
         &[UNINSTALL_FEATURE, SIGNED_MODE_FEATURE],
-        vec![ServerFrame::AgentUninstall(AgentUninstall { request_id: req_id.clone(), requested_at_ms: now })],
+        vec![ServerFrame::AgentUninstall(AgentUninstall {
+            request_id: req_id.clone(),
+            requested_at_ms: now,
+            statement: None,
+        })],
         close::GOING_AWAY,
     );
     let report_id = sent1
@@ -690,7 +696,11 @@ fn si_117_si_62_uninstall_leave_linear_across_missing_receipt_and_refused_in_sig
         &mut agent2,
         &mut driver2,
         &[UNINSTALL_FEATURE, SIGNED_MODE_FEATURE],
-        vec![ServerFrame::AgentUninstall(AgentUninstall { request_id: req_id2, requested_at_ms: now })],
+        vec![ServerFrame::AgentUninstall(AgentUninstall {
+            request_id: req_id2,
+            requested_at_ms: now,
+            statement: None,
+        })],
         close::GOING_AWAY,
     );
     let report_id2 = sent2

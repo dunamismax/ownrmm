@@ -254,7 +254,11 @@ fn pr_182_hello_advertises_uninstall_v1_and_rejects_unnegotiated_agent_uninstall
             ScriptedRecv::Text(encode_server(
                 1,
                 None,
-                ServerFrame::AgentUninstall(AgentUninstall { request_id: req_id, requested_at_ms: NOW_MS }),
+                ServerFrame::AgentUninstall(AgentUninstall {
+                    request_id: req_id,
+                    requested_at_ms: NOW_MS,
+                    statement: None,
+                }),
             )),
             ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: "done".to_owned() },
         ],
@@ -348,7 +352,11 @@ fn pr_183_pr_184_pr_185_remote_uninstall_report_ack_kills_jobs_closes_1000_and_t
         vec![ScriptedRecv::Text(encode_server(
             1,
             None,
-            ServerFrame::AgentUninstall(AgentUninstall { request_id: req_id.clone(), requested_at_ms: NOW_MS }),
+            ServerFrame::AgentUninstall(AgentUninstall {
+                request_id: req_id.clone(),
+                requested_at_ms: NOW_MS,
+                statement: None,
+            }),
         ))],
         2,
         UninstallReportReplyPlan::Ack {
@@ -405,7 +413,11 @@ fn pr_185_remote_uninstall_rejected_does_not_uninstall_and_keeps_channel_open() 
             ScriptedRecv::Text(encode_server(
                 1,
                 None,
-                ServerFrame::AgentUninstall(AgentUninstall { request_id: req_id, requested_at_ms: NOW_MS }),
+                ServerFrame::AgentUninstall(AgentUninstall {
+                    request_id: req_id,
+                    requested_at_ms: NOW_MS,
+                    statement: None,
+                }),
             )),
             ScriptedRecv::Closed { code: Some(close::GOING_AWAY), reason: "server stop".to_owned() },
         ],
@@ -443,7 +455,11 @@ fn pr_184_pr_185_pr_186_remote_uninstall_lost_ack_retries_with_same_report_id_an
         vec![ScriptedRecv::Text(encode_server(
             1,
             None,
-            ServerFrame::AgentUninstall(AgentUninstall { request_id: req_id.clone(), requested_at_ms: NOW_MS }),
+            ServerFrame::AgentUninstall(AgentUninstall {
+                request_id: req_id.clone(),
+                requested_at_ms: NOW_MS,
+                statement: None,
+            }),
         ))],
         2,
         UninstallReportReplyPlan::DropBeforeAck { code: Some(close::GOING_AWAY) },
@@ -752,7 +768,11 @@ fn pr_185_ignores_mismatched_ack_and_unrelated_frames_while_awaiting_receipt() {
         vec![ScriptedRecv::Text(encode_server(
             1,
             None,
-            ServerFrame::AgentUninstall(AgentUninstall { request_id: req_id.clone(), requested_at_ms: NOW_MS }),
+            ServerFrame::AgentUninstall(AgentUninstall {
+                request_id: req_id.clone(),
+                requested_at_ms: NOW_MS,
+                statement: None,
+            }),
         ))],
         2,
         UninstallReportReplyPlan::Ack {

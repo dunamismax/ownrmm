@@ -73,7 +73,8 @@ pub(crate) fn parse_ring(text: &str) -> Result<DeviceRing, Error> {
 fn refusal_str(reason: PolicyRefusal) -> &'static str {
     match reason {
         PolicyRefusal::HashMismatch => "hash_mismatch",
-        PolicyRefusal::Invalid => "invalid",
+        // MT-282: `below_floor` persists `policy_refused_reason = 'invalid'` (details live in Commit 3 columns).
+        PolicyRefusal::Invalid | PolicyRefusal::BelowFloor => "invalid",
         PolicyRefusal::UnsupportedSchema => "unsupported_schema",
     }
 }

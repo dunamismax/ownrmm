@@ -241,7 +241,7 @@ impl CompiledPolicy {
     /// `MT-62`).
     #[must_use]
     pub fn to_policy_set(&self, version: u64) -> PolicySet {
-        PolicySet { version, sha256: self.sha256, document: Bytes(self.canonical_bytes.clone()) }
+        PolicySet { version, sha256: self.sha256, document: Bytes(self.canonical_bytes.clone()), statement: None }
     }
 }
 

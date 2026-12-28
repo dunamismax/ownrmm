@@ -260,8 +260,13 @@ fn everything_unsigned(machine: &Machine) -> Vec<ServerFrame> {
     vec![
         ServerFrame::JobOffer(JobOffer::Full(Box::new(offer))),
         ServerFrame::JobStartGrant(StartGrant { job_id: job(1), nonce: StartNonce(FixedBytes([1; 32])) }),
-        ServerFrame::AgentUninstall(AgentUninstall { request_id: job(2), requested_at_ms: now }),
-        ServerFrame::PolicySet(PolicySet { version: 1, sha256: Sha256Hex::of(&policy), document: Bytes(policy) }),
+        ServerFrame::AgentUninstall(AgentUninstall { request_id: job(2), requested_at_ms: now, statement: None }),
+        ServerFrame::PolicySet(PolicySet {
+            version: 1,
+            sha256: Sha256Hex::of(&policy),
+            document: Bytes(policy),
+            statement: None,
+        }),
         // Another root's list, change and withdrawal, and one that calls itself something else.
         keys(list(9, 900, now, &[9])),
         keys(as_root.clone()),
@@ -687,7 +692,11 @@ fn si_57_a_record_that_could_not_be_read_for_a_moment_is_looked_at_again_and_nev
 #[test]
 fn si_62_a_removal_from_before_the_join_is_told_once_more_and_then_it_is_over() {
     let removal = |machine: &Machine| {
-        ServerFrame::AgentUninstall(AgentUninstall { request_id: job(2), requested_at_ms: machine.wall() })
+        ServerFrame::AgentUninstall(AgentUninstall {
+            request_id: job(2),
+            requested_at_ms: machine.wall(),
+            statement: None,
+        })
     };
     let told = |machine: &Machine| {
         machine.sent.iter().filter(|sent| matches!(sent.frame, AgentFrame::AgentUninstallReport(_))).count()

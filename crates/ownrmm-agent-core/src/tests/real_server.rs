@@ -2401,8 +2401,12 @@ fn p1_5_q_55_local_reset_and_tm_52_six_month_resume_with_changed_zone_stale_sche
             "{{\"device_id\":\"{dev}\",\"families\":{{\"defender\":{{\"schema_version\":\"99.0\",\"settings\":{{}}}}}},\"format_version\":1,\"sources\":[{{\"family\":\"defender\",\"level\":\"builtin\",\"policy_version\":1}}]}}"
         )
         .into_bytes();
-        let bad_policy =
-            PolicySet { version: 2, sha256: Sha256Hex::of(&bad_schema_doc), document: Bytes(bad_schema_doc) };
+        let bad_policy = PolicySet {
+            version: 2,
+            sha256: Sha256Hex::of(&bad_schema_doc),
+            document: Bytes(bad_schema_doc),
+            statement: None,
+        };
         let offer = FullOffer {
             job_id: Id::from_bytes([0xcd; 16]),
             created_ms: base_ms - 1_000,
@@ -6898,16 +6902,17 @@ fn p3_2d5_c2_observe_blocks_all_work_rechecks_snooze_survives_reboot_and_notice_
         desk.pc().people[0].is_away = false;
         p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 5_000, 1_000);
         let _p_w4_first = p3_2d5_active_process_for(&desk, 1).expect("notice must start in Window 4");
-        // Advance AWAKE in 1 s steps until ~5m10s remain in Window 4, then user 2 signs in -> fresh 5-min notice
-        // expires at ~10 s before Window 4 closes!
+        // Advance AWAKE in 1 s steps until ~5m15s remain in Window 4, then user 2 signs in -> fresh 5-min notice
+        // expires ~10 s before Window 4 closes!
         for _ in 0..400 {
             p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 1_000, 1_000);
-            if agent.patch_engine().open_window().is_some_and(|w| w.left_ms <= 5 * MINUTE + 10_000) {
+            if agent.patch_engine().open_window().is_some_and(|w| w.left_ms <= 5 * MINUTE + 15_000) {
                 break;
             }
         }
         desk.pc().people.push(person(2));
-        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 3_000, 1_000);
+        // Tick strictly past RestartEngine's STEP_MS (5 s) so the new session is always polled regardless of phase.
+        p3_2d5_tick_offline(&mut agent, &mut driver, &desk, &mut seen, 6_000, 1_000);
         let p_w4_u1 = p3_2d5_active_process_for(&desk, 1).expect("fresh Window 4 notice for user 1");
         let p_w4_u2 = p3_2d5_active_process_for(&desk, 2).expect("fresh Window 4 notice for user 2");
         // Hold IsBusy look briefly in Step::Telling so Window 4 closes right before WU-79/WU-158 step 4!

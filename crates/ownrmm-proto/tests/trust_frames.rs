@@ -151,6 +151,10 @@ fn si_56_the_largest_record_leaves_most_of_the_room() {
         change_serial: (1 << 53) - 1,
         floor_ms: (1 << 53) - 1,
         ledger,
+        protection_floor: None,
+        exceptions_list: None,
+        newest_exceptions: None,
+        removal_in_progress: None,
     };
     let bytes = stored.to_bytes().expect("a record");
     assert!(bytes.len() * 5 < TRUST_RECORD_BYTES, "PF-13: {} bytes", bytes.len());

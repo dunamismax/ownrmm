@@ -387,14 +387,10 @@ fn every_agent_frame() -> Vec<Framed<AgentFrame>> {
             }),
         ),
         (None, AgentFrame::JobResult(job_result())),
-        (Some(9), AgentFrame::PolicyAck(PolicyAck { sha256: Sha256Hex::of(b"policy"), accepted: true, reason: None })),
+        (Some(9), AgentFrame::PolicyAck(PolicyAck::accepted(Sha256Hex::of(b"policy")))),
         (
             Some(9),
-            AgentFrame::PolicyAck(PolicyAck {
-                sha256: Sha256Hex::of(b"policy"),
-                accepted: false,
-                reason: Some(PolicyRefusal::UnsupportedSchema),
-            }),
+            AgentFrame::PolicyAck(PolicyAck::rejected(Sha256Hex::of(b"policy"), PolicyRefusal::UnsupportedSchema)),
         ),
         (
             None,
@@ -443,6 +439,7 @@ fn every_server_frame() -> Vec<Framed<ServerFrame>> {
                 version: 3,
                 sha256: Sha256Hex::of(b"{\"v\":1}"),
                 document: Bytes(b"{\"v\":1}".to_vec()),
+                statement: None,
             }),
         ),
         (None, ServerFrame::UpdateOffer(UpdateOffer { manifest })),
@@ -1225,15 +1222,29 @@ fn pr_79_and_pr_86_results_and_output_are_held_to_their_ranges() {
 
 #[test]
 fn pr_93_a_policy_whose_hash_does_not_match_is_still_a_frame_the_agent_can_answer() {
-    let set = PolicySet { version: 1, sha256: Sha256Hex::of(b"another document"), document: Bytes(b"{}".to_vec()) };
+    let set = PolicySet {
+        version: 1,
+        sha256: Sha256Hex::of(b"another document"),
+        document: Bytes(b"{}".to_vec()),
+        statement: None,
+    };
     assert!(!set.hash_matches());
     let bytes = Framed { seq: 1, re: None, frame: ServerFrame::PolicySet(set) }.encode(&LIMITS).expect("encodes");
     assert!(
         matches!(decode_server_frame(&bytes, &LIMITS).expect("decodes").frame, ServerFrame::PolicySet(set) if !set.hash_matches())
     );
-    let too_big = PolicySet { version: 1, sha256: Sha256Hex::of(b""), document: Bytes(vec![b' '; 262_145]) };
+    let too_big =
+        PolicySet { version: 1, sha256: Sha256Hex::of(b""), document: Bytes(vec![b' '; 262_145]), statement: None };
     assert!(Framed { seq: 1, re: None, frame: ServerFrame::PolicySet(too_big) }.encode(&LIMITS).is_err());
-    let contradictory = PolicyAck { sha256: Sha256Hex::of(b""), accepted: true, reason: Some(PolicyRefusal::Invalid) };
+    let contradictory = PolicyAck {
+        sha256: Sha256Hex::of(b""),
+        accepted: true,
+        reason: Some(PolicyRefusal::Invalid),
+        weakened_settings: Vec::new(),
+        weakened_count: None,
+        check: None,
+        detail: None,
+    };
     assert!(Framed { seq: 1, re: Some(1), frame: AgentFrame::PolicyAck(contradictory) }.encode(&LIMITS).is_err());
     assert!(
         Framed {
@@ -1590,8 +1601,9 @@ fn any_agent_frame() -> impl Strategy<Value = AgentFrame> {
             },
         );
     let refusals = vec![PolicyRefusal::HashMismatch, PolicyRefusal::Invalid, PolicyRefusal::UnsupportedSchema];
-    let policy_ack = (any_sha(), prop::option::of(prop::sample::select(refusals)))
-        .prop_map(|(sha256, reason)| PolicyAck { sha256, accepted: reason.is_none(), reason });
+    let policy_ack = (any_sha(), prop::option::of(prop::sample::select(refusals))).prop_map(|(sha256, reason)| {
+        reason.map_or_else(|| PolicyAck::accepted(sha256), |reason| PolicyAck::rejected(sha256, reason))
+    });
     let states = vec![
         UpdateState::Refused,
         UpdateState::Downloading,
@@ -1707,8 +1719,10 @@ fn any_server_frame() -> impl Strategy<Value = ServerFrame> {
     );
     let reminder = (any_id(), any_int(), any_int())
         .prop_map(|(job_id, expires_ms, received)| JobOffer::Reminder(Reminder { job_id, expires_ms, received }));
-    let policy = (any_int(), any_sha(), prop::collection::vec(any::<u8>(), 0..300))
-        .prop_map(|(version, sha256, document)| PolicySet { version, sha256, document: Bytes(document) });
+    let policy =
+        (any_int(), any_sha(), prop::collection::vec(any::<u8>(), 0..300)).prop_map(|(version, sha256, document)| {
+            PolicySet { version, sha256, document: Bytes(document), statement: None }
+        });
     let envelope = (
         any_name(".-", 30),
         any_text(20),

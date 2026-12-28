@@ -113,7 +113,7 @@ pub(super) fn make_policy_doc(device_id: &Id, schemas: &[(&str, &str)], extra_se
 
 fn make_policy_set(device_id: &Id, version: u64, schemas: &[(&str, &str)], marker: &str) -> PolicySet {
     let doc = make_policy_doc(device_id, schemas, marker);
-    PolicySet { version, sha256: Sha256Hex::of(&doc), document: Bytes(doc) }
+    PolicySet { version, sha256: Sha256Hex::of(&doc), document: Bytes(doc), statement: None }
 }
 
 fn make_verified_policy(device_id: &Id, version: u64, marker: &str) -> VerifiedPolicy {
@@ -850,7 +850,8 @@ fn tm_19_pr_93_pr_108_policy_validation_storage_fault_and_offline_enforcement() 
 
     // Before any policy arrives, agent enforces nothing (`PR-93`).
     let v1 = make_policy_set(&dev, 1, &[("defender", "1.0")], "v1");
-    let bad_hash = PolicySet { version: 2, sha256: Sha256Hex::of(b"wrong-hash"), document: v1.document.clone() };
+    let bad_hash =
+        PolicySet { version: 2, sha256: Sha256Hex::of(b"wrong-hash"), document: v1.document.clone(), statement: None };
     let wrong_device = make_policy_set(&other_dev, 3, &[("defender", "1.0")], "wrong-dev");
     let unsupported_major = make_policy_set(&dev, 4, &[("defender", "2.0")], "major-2");
     let unknown_family = make_policy_set(&dev, 5, &[("firewall", "1.0")], "unknown-fam");

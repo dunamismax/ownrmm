@@ -2561,9 +2561,9 @@ fn wu_4_no_policy_frame_or_cached_policy_starts_an_install() {
     let document = document.into_bytes();
     let good_hash = Sha256Hex::of(&document);
     let policies = [
-        PolicySet { version: 1, sha256: good_hash, document: Bytes(document.clone()) },
-        PolicySet { version: 2, sha256: Sha256Hex::of(b"another"), document: Bytes(document.clone()) },
-        PolicySet { version: 3, sha256: Sha256Hex::of(b"{"), document: Bytes(b"{".to_vec()) },
+        PolicySet { version: 1, sha256: good_hash, document: Bytes(document.clone()), statement: None },
+        PolicySet { version: 2, sha256: Sha256Hex::of(b"another"), document: Bytes(document.clone()), statement: None },
+        PolicySet { version: 3, sha256: Sha256Hex::of(b"{"), document: Bytes(b"{".to_vec()), statement: None },
     ];
     for policy in policies {
         let mut agent = willing();
@@ -2760,7 +2760,10 @@ fn wu_39_a_remote_uninstall_waits_for_an_install() {
     }
     let request_id = Id::parse("00000001-0000-4000-8000-000000000902").expect("an id");
     let mut script = vec![wait(1_000); 8];
-    script.push(server(1, ServerFrame::AgentUninstall(AgentUninstall { request_id, requested_at_ms: NOW_MS })));
+    script.push(server(
+        1,
+        ServerFrame::AgentUninstall(AgentUninstall { request_id, requested_at_ms: NOW_MS, statement: None }),
+    ));
     script.extend(vec![wait(60_000); 5]);
     let uninstalls = |frames: &[Framed<AgentFrame>]| {
         frames.iter().filter(|f| matches!(&f.frame, AgentFrame::AgentUninstallReport(_))).count()

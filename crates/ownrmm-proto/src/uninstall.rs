@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::encoding::{Id, require};
 use crate::error::DecodeError;
+use crate::intent::{SMALL_STATEMENT_BYTES, check_envelope};
 use crate::inventory::InventoryTimeSource;
-use crate::json::{MAX_INT, Value};
+use crate::json::{self, MAX_INT, Value};
+use crate::sign::{Envelope, Purpose};
 
 /// Optional protocol v1 feature carrying remote uninstall commands and pre-removal reports
 /// (`PR-122`, `PR-182`).
@@ -375,7 +377,7 @@ impl UninstallActorReport {
     }
 }
 
-/// `agent.uninstall`: server → agent operator-initiated remote uninstall command (`PR-183`).
+/// `agent.uninstall`: server → agent operator-initiated remote uninstall command (`PR-183`, `PR-274`).
 ///
 /// Feature `uninstall.v1`, non-reply frame. Carries zero operator PII or internal operator IDs (`TM-34`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -384,35 +386,47 @@ pub struct AgentUninstall {
     pub request_id: Id,
     /// Server timestamp when the operator requested removal (`0..=(2^53 − 1)`, `PR-15`).
     pub requested_at_ms: u64,
+    /// Optional signed `remove_agent` statement (`PR-274`, `PF-23`; max 4 KiB).
+    pub statement: Option<Envelope>,
 }
 
 impl AgentUninstall {
-    /// Validates `PR-183` bounds.
+    /// Validates `PR-183` and `PR-274` bounds.
     ///
     /// # Errors
     ///
-    /// [`DecodeError::Invalid`] if `requested_at_ms` exceeds `PR-17` `MAX_INT`.
+    /// [`DecodeError::Invalid`] if `requested_at_ms` exceeds `PR-17` `MAX_INT` or `statement` is invalid.
     pub fn validate(&self) -> Result<(), DecodeError> {
-        require(self.requested_at_ms <= MAX_INT_U64)
+        require(self.requested_at_ms <= MAX_INT_U64)?;
+        if let Some(statement) = &self.statement {
+            check_envelope(statement, Purpose::Protection, SMALL_STATEMENT_BYTES).map_err(|_| DecodeError::Invalid)?;
+        }
+        Ok(())
     }
 
-    /// Decodes an [`AgentUninstall`] from a parsed [`Value`] ignoring unknown object members (`PR-12`, `PR-183`).
+    /// Decodes an [`AgentUninstall`] from a parsed [`Value`] ignoring unknown object members (`PR-12`, `PR-183`,
+    /// `PR-274`) and refusing explicit `null` for `statement` (`PR-57`).
     ///
     /// # Errors
     ///
-    /// [`DecodeError`] on missing required fields, wrong types, or out-of-range integers.
+    /// [`DecodeError`] on missing required fields, wrong types, explicit `null`, or out-of-range integers.
     pub fn from_value(value: Value) -> Result<Self, DecodeError> {
         let Value::Object(mut obj) = value else {
             return Err(DecodeError::NotAnObject);
         };
         let request_id = Id::parse(&take_string(&mut obj, "request_id")?)?;
         let requested_at_ms = take_u64(&mut obj, "requested_at_ms")?;
-        let cmd = Self { request_id, requested_at_ms };
+        let statement = match obj.remove("statement") {
+            None => None,
+            Some(Value::Null) => return Err(DecodeError::Invalid),
+            Some(val) => Some(json::from_value(val)?),
+        };
+        let cmd = Self { request_id, requested_at_ms, statement };
         cmd.validate()?;
         Ok(cmd)
     }
 
-    /// Serializes this command into a `serde_json::Value` object (`PR-183`).
+    /// Serializes this command into a `serde_json::Value` object (`PR-183`, `PR-274`).
     ///
     /// # Errors
     ///
@@ -422,6 +436,10 @@ impl AgentUninstall {
         let mut map = serde_json::Map::new();
         map.insert("request_id".to_owned(), serde_json::Value::String(self.request_id.as_str().to_owned()));
         map.insert("requested_at_ms".to_owned(), serde_json::Value::Number(self.requested_at_ms.into()));
+        if let Some(statement) = &self.statement {
+            let value = serde_json::to_value(statement).map_err(|_| DecodeError::Invalid)?;
+            map.insert("statement".to_owned(), value);
+        }
         Ok(serde_json::Value::Object(map))
     }
 }

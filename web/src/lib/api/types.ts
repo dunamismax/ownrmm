@@ -3261,7 +3261,7 @@ export type SetTerminalPolicyRequest = {
  */
 technician_terminals: boolean, };
 
-export type PolicyRefusal = "hash_mismatch" | "invalid" | "unsupported_schema";
+export type PolicyRefusal = "hash_mismatch" | "invalid" | "unsupported_schema" | "below_floor";
 
 export type ApiPolicyTarget = { "level": "tenant", } | { "level": "site", 
 /**
