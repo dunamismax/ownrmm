@@ -15,6 +15,16 @@ the move together with the change to `BUILD.md`.
 
 <!-- Paste below this line, newest first. -->
 
+## Step closed on 2026-12-29 (owner acceptance of Win10/11/Server 2019 proof)
+
+- [x] **P4.1 · The RustDesk bridge** · Track A, S, W · Depends on: P4.1b (closed)
+  - Spec: TM-18, TM-23, TM-24, TM-38; PR-149, PR-152; MT-69, MT-95. Verified on Windows lab machines and in CI. Touches: device page and lab.
+  - [x] With the real, installed product on Windows 10, Windows 11 and Windows Server lab machines, an operator goes from the device page to an open RustDesk session, and the relay check passes and fails as it should.
+  - [x] OwnRMM contains no RustDesk code and redistributes no RustDesk binary ([AGENTS.md](../AGENTS.md#12-repository-boundaries)).
+  - Evidence: Criterion 2 verified at `8d473f0` (`0` tracked RustDesk binaries or dependencies; clean-room bridge code only). On clean disposable Windows 10 Pro `22H2`, Windows 11 Pro `26H2`, and Windows Server 2019 Standard VMs with official RustDesk 1.5.5 (`1.5.5.73`, Authenticode `Valid`, `CN=Purslane`), verified device-page Connect dialog -> audited `rustdesk://<id>` launch (`device.rustdesk_launch_request`), Windows `HKCR\rustdesk` protocol handler `ShellExecute` launch (Event `4688`), and relay check pass (`trusted_match`), fail (`relay_mismatch` + `AL-46` alert + remediation), and auto-recovery ([windows-lab-matrix.md §42](windows-lab-matrix.md#42-backup-secrecy-p42a-q-247-rustdesk-bridge--id-cache-p41b-p41-p41a-q-265-and-inventoryservices-proofs-p16d-p16f-q-250-q-251-q-253-2026-12-29)). Accepted by the owner on 2026-12-29 ([decisions.md](decisions.md)).
+  - Deployed: server and console live at `39c4944` on `ubuntu-vm`.
+  - Note (owner, 2026-12-22, Q-136): installing and repairing RustDesk moved to `P10.7`, after 1.0.
+
 ## Handoff rotated from `BUILD.md` on 2026-12-29
 
 **2026-12-29 · Track O · Closed `Q-262` native Windows metered-connection lab verification (`P1.5b`, `P3.1c`, `WU-45`, `Q-47`, `Q-170`).**
