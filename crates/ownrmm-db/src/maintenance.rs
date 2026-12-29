@@ -9,11 +9,12 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use ownrmm_proto::audit::{AuditActor, AuditChain, ChainError, ChainVerifier};
-use ownrmm_proto::encoding::Id;
+use ownrmm_proto::encoding::{Id, sha256};
 use ownrmm_proto::json::Value;
 use sqlx::postgres::{PgConnectOptions, PgConnection};
 use sqlx::types::Uuid;
 use sqlx::{Connection, Postgres, Transaction};
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::audit::{self, AuditRecord, ChainHead, Row};
@@ -23,7 +24,7 @@ use crate::cross_tenant;
 use crate::error::{Error, ErrorKind};
 use crate::migrate::become_owner;
 use crate::platform::normalize_email;
-use crate::recovery::AuditAnchor;
+use crate::recovery::{AnchorFreshnessError, AuditAnchor};
 use crate::terminals::{TerminalEndReason, TerminalEnding, end_open_of};
 
 /// How many entries a verifier reads at a time.
@@ -73,7 +74,7 @@ pub enum AnchorCheckMode {
 pub enum AnchorMismatch {
     /// A chain present in the anchor is absent from the database.
     MissingChain(AuditChain),
-    /// A chain exists in the database that was not in the anchor (`Exact` mode only).
+    /// A chain exists in the database that was not in the anchor (`Exact` and `PrefixExtension` modes).
     UnexpectedChain(AuditChain),
     /// The chain's entry count disagrees with the anchor (not equal in `Exact`, or behind in `PrefixExtension`).
     EntryCount {
@@ -606,6 +607,51 @@ pub struct SealedColumnFailure {
     pub missing_key: bool,
 }
 
+/// Target row specification for synthetic sealed-value verification (`MT-321`, `TM-34`, `Q-48`).
+#[derive(Clone)]
+pub struct SyntheticSealedCheck {
+    /// Sealed column to inspect.
+    pub place: SealedPlace,
+    /// Row primary-key identifier (`operator_id` for `operator_totp`, `id` otherwise).
+    pub row_id: Id,
+    /// Expected SHA-256 digest of the decrypted plaintext (held in `Zeroizing`, never printed).
+    pub expected_sha256: Zeroizing<[u8; 32]>,
+}
+
+impl std::fmt::Debug for SyntheticSealedCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyntheticSealedCheck")
+            .field("place", &self.place)
+            .field("row_id", &self.row_id)
+            .field("expected_sha256", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Outcome of verifying one synthetic sealed target row (`MT-321`). Never carries any plaintext or digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntheticCheckOutcome {
+    /// Target `(column, row_id)` was not found (or its sealed column was `NULL`).
+    NotFound,
+    /// Target row opened cleanly and its plaintext SHA-256 matched in constant time.
+    Matched {
+        /// Sealing key version that decrypted the row.
+        key_version: i32,
+    },
+    /// Target row was present in the database, but failed key lookup or AEAD decryption.
+    FailedOpen {
+        /// Sealing key version recorded beside the ciphertext.
+        key_version: i32,
+        /// `true` if `OWNRMM_SEALING_KEYS` lacked `key_version`; `false` on AEAD failure.
+        missing_key: bool,
+    },
+    /// Target row opened cleanly, but its decrypted plaintext SHA-256 did not match the expected digest.
+    DigestMismatch {
+        /// Sealing key version that decrypted the row.
+        key_version: i32,
+    },
+}
+
 /// Summary of verifying every sealed column in the database against `OWNRMM_SEALING_KEYS` (Q-48, R-13).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SealedColumnsReport {
@@ -613,6 +659,8 @@ pub struct SealedColumnsReport {
     pub checked: BTreeMap<&'static str, u64>,
     /// Rows that failed to open (empty when all rows opened cleanly).
     pub failures: Vec<SealedColumnFailure>,
+    /// Optional targeted synthetic row check outcome (`MT-321`).
+    pub synthetic_check: Option<SyntheticCheckOutcome>,
 }
 
 impl SealedColumnsReport {
@@ -622,10 +670,10 @@ impl SealedColumnsReport {
         self.checked.values().copied().sum()
     }
 
-    /// `true` when every checked sealed row opened cleanly.
+    /// `true` when every checked sealed row opened cleanly and any requested synthetic row check matched.
     #[must_use]
     pub fn is_ok(&self) -> bool {
-        self.failures.is_empty()
+        self.failures.is_empty() && matches!(self.synthetic_check, None | Some(SyntheticCheckOutcome::Matched { .. }))
     }
 }
 
@@ -652,19 +700,40 @@ fn open_sealed_row(
     })
 }
 
-fn check_sealed_row(
-    keys: &SealingKeys,
-    place: SealedPlace,
-    row_id: Uuid,
-    bytes: Vec<u8>,
-    key_version: i32,
-    failures: &mut Vec<SealedColumnFailure>,
-) {
-    // Wrap decrypted plaintext in Zeroizing and drop immediately: verification confirms key availability and
-    // AEAD integrity only (`TM-34`, `MT-310`).
-    match open_sealed_row(keys, place, row_id, bytes, key_version) {
-        Ok(plaintext) => drop(plaintext),
-        Err(failure) => failures.push(failure),
+struct SealedVerifyState<'a> {
+    failures: Vec<SealedColumnFailure>,
+    synthetic_target: Option<&'a SyntheticSealedCheck>,
+    synthetic_outcome: Option<SyntheticCheckOutcome>,
+}
+
+impl SealedVerifyState<'_> {
+    fn check_row(&mut self, keys: &SealingKeys, place: SealedPlace, row_id: Uuid, bytes: Vec<u8>, key_version: i32) {
+        let is_target =
+            self.synthetic_target.is_some_and(|target| target.place == place && target.row_id == convert::id(row_id));
+        // Wrap decrypted plaintext in Zeroizing and drop immediately: verification confirms key availability and
+        // AEAD integrity (and optional constant-time synthetic digest match) only (`TM-34`, `MT-310`, `MT-321`).
+        match open_sealed_row(keys, place, row_id, bytes, key_version) {
+            Ok(plaintext) => {
+                if is_target && let Some(target) = self.synthetic_target {
+                    let actual_digest = Zeroizing::new(sha256(&plaintext));
+                    let matched = bool::from(actual_digest.as_slice().ct_eq(target.expected_sha256.as_slice()));
+                    drop(actual_digest);
+                    self.synthetic_outcome = Some(if matched {
+                        SyntheticCheckOutcome::Matched { key_version }
+                    } else {
+                        SyntheticCheckOutcome::DigestMismatch { key_version }
+                    });
+                }
+                drop(plaintext);
+            }
+            Err(failure) => {
+                if is_target {
+                    self.synthetic_outcome =
+                        Some(SyntheticCheckOutcome::FailedOpen { key_version, missing_key: failure.missing_key });
+                }
+                self.failures.push(failure);
+            }
+        }
     }
 }
 
@@ -672,9 +741,17 @@ fn zeroed_sealed_counts() -> BTreeMap<&'static str, u64> {
     SealedPlace::ALL.iter().map(|place| (place.column_name(), 0u64)).collect()
 }
 
-async fn verify_sealed_columns_in_tx(tx: &mut PgConnection, keys: &SealingKeys) -> Result<SealedColumnsReport, Error> {
+async fn verify_sealed_columns_in_tx(
+    tx: &mut PgConnection,
+    keys: &SealingKeys,
+    synthetic_target: Option<&SyntheticSealedCheck>,
+) -> Result<SealedColumnsReport, Error> {
     let mut checked = zeroed_sealed_counts();
-    let mut failures = Vec::new();
+    let mut state = SealedVerifyState {
+        failures: Vec::new(),
+        synthetic_target,
+        synthetic_outcome: synthetic_target.map(|_| SyntheticCheckOutcome::NotFound),
+    };
 
     // 1. operator_totp.seed_sealed
     let mut after: Option<Uuid> = None;
@@ -697,13 +774,12 @@ async fn verify_sealed_columns_in_tx(tx: &mut PgConnection, keys: &SealingKeys) 
         let count = checked.entry(SealedPlace::OperatorTotpSeed.column_name()).or_insert(0);
         for row in rows {
             *count = count.saturating_add(1);
-            check_sealed_row(
+            state.check_row(
                 keys,
                 SealedPlace::OperatorTotpSeed,
                 row.operator_id,
                 row.seed_sealed,
                 row.seed_key_version,
-                &mut failures,
             );
         }
     }
@@ -732,13 +808,12 @@ async fn verify_sealed_columns_in_tx(tx: &mut PgConnection, keys: &SealingKeys) 
         let count = checked.entry(SealedPlace::CeremonyPendingSeed.column_name()).or_insert(0);
         for row in rows {
             *count = count.saturating_add(1);
-            check_sealed_row(
+            state.check_row(
                 keys,
                 SealedPlace::CeremonyPendingSeed,
                 row.id,
                 row.pending_seed_sealed,
                 row.pending_seed_key_version,
-                &mut failures,
             );
         }
     }
@@ -767,14 +842,7 @@ async fn verify_sealed_columns_in_tx(tx: &mut PgConnection, keys: &SealingKeys) 
         let count = checked.entry(SealedPlace::JobSecretEnv.column_name()).or_insert(0);
         for row in rows {
             *count = count.saturating_add(1);
-            check_sealed_row(
-                keys,
-                SealedPlace::JobSecretEnv,
-                row.id,
-                row.secret_env_sealed,
-                row.secret_key_version,
-                &mut failures,
-            );
+            state.check_row(keys, SealedPlace::JobSecretEnv, row.id, row.secret_env_sealed, row.secret_key_version);
         }
     }
 
@@ -802,14 +870,7 @@ async fn verify_sealed_columns_in_tx(tx: &mut PgConnection, keys: &SealingKeys) 
         let count = checked.entry(SealedPlace::AlertRouteSecret.column_name()).or_insert(0);
         for row in rows {
             *count = count.saturating_add(1);
-            check_sealed_row(
-                keys,
-                SealedPlace::AlertRouteSecret,
-                row.id,
-                row.secret_sealed,
-                row.secret_key_version,
-                &mut failures,
-            );
+            state.check_row(keys, SealedPlace::AlertRouteSecret, row.id, row.secret_sealed, row.secret_key_version);
         }
     }
 
@@ -837,18 +898,17 @@ async fn verify_sealed_columns_in_tx(tx: &mut PgConnection, keys: &SealingKeys) 
         let count = checked.entry(SealedPlace::JobStatementSalt.column_name()).or_insert(0);
         for row in rows {
             *count = count.saturating_add(1);
-            check_sealed_row(
+            state.check_row(
                 keys,
                 SealedPlace::JobStatementSalt,
                 row.id,
                 row.statement_salt_sealed,
                 row.secret_key_version,
-                &mut failures,
             );
         }
     }
 
-    Ok(SealedColumnsReport { checked, failures })
+    Ok(SealedColumnsReport { checked, failures: state.failures, synthetic_check: state.synthetic_outcome })
 }
 
 /// Verifies that every non-null sealed column across the entire database opens cleanly under `keys`, without
@@ -859,20 +919,42 @@ async fn verify_sealed_columns_in_tx(tx: &mut PgConnection, keys: &SealingKeys) 
 /// A database error. Rows that fail decryption or lack their key version are returned in
 /// [`SealedColumnsReport::failures`].
 pub async fn verify_sealed_columns(url: &str, keys: &SealingKeys) -> Result<SealedColumnsReport, Error> {
-    let options = PgConnectOptions::from_str(url)
-        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
-    verify_sealed_columns_with(options, keys).await
+    verify_sealed_columns_checked(url, keys, None).await
 }
 
+/// Like [`verify_sealed_columns`], with an optional targeted synthetic row SHA-256 check (`MT-321`).
+///
+/// # Errors
+///
+/// A database error. Failures are returned in [`SealedColumnsReport`].
+pub async fn verify_sealed_columns_checked(
+    url: &str,
+    keys: &SealingKeys,
+    synthetic_target: Option<&SyntheticSealedCheck>,
+) -> Result<SealedColumnsReport, Error> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    verify_sealed_columns_checked_with(options, keys, synthetic_target).await
+}
+
+#[cfg(test)]
 pub(crate) async fn verify_sealed_columns_with(
     options: PgConnectOptions,
     keys: &SealingKeys,
+) -> Result<SealedColumnsReport, Error> {
+    verify_sealed_columns_checked_with(options, keys, None).await
+}
+
+pub(crate) async fn verify_sealed_columns_checked_with(
+    options: PgConnectOptions,
+    keys: &SealingKeys,
+    synthetic_target: Option<&SyntheticSealedCheck>,
 ) -> Result<SealedColumnsReport, Error> {
     let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
     become_owner(&mut connection).await?;
     let mut tx = connection.begin().await?;
     sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY").execute(&mut *tx).await?;
-    let report = verify_sealed_columns_in_tx(&mut tx, keys).await?;
+    let report = verify_sealed_columns_in_tx(&mut tx, keys, synthetic_target).await?;
     tx.rollback().await?;
     connection.close().await?;
     Ok(report)
@@ -884,11 +966,24 @@ pub(crate) async fn verify_sealed_columns_with(
 ///
 /// What [`verify_sealed_columns`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
 pub fn verify_sealed_columns_blocking(url: &str, keys: &SealingKeys) -> Result<SealedColumnsReport, Error> {
+    verify_sealed_columns_checked_blocking(url, keys, None)
+}
+
+/// [`verify_sealed_columns_checked`] for `ownrmm-cli` (`MT-321`).
+///
+/// # Errors
+///
+/// What [`verify_sealed_columns_checked`] returns, and [`ErrorKind::Unavailable`] if no runtime could be started.
+pub fn verify_sealed_columns_checked_blocking(
+    url: &str,
+    keys: &SealingKeys,
+    synthetic_target: Option<&SyntheticSealedCheck>,
+) -> Result<SealedColumnsReport, Error> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
-        .block_on(verify_sealed_columns(url, keys))
+        .block_on(verify_sealed_columns_checked(url, keys, synthetic_target))
 }
 
 /// Default batch size for [`reseal_sealed_columns`] (`MT-311`).
@@ -1111,7 +1206,7 @@ pub(crate) async fn check_sealing_key_retire_with(
     let status = sealing_key_status_in_tx(&mut tx).await?;
     let blocking_rows = status.rows_for_version(version_i32);
     let verification_without_key = match &reduced {
-        Some(reduced_keys) => Some(verify_sealed_columns_in_tx(&mut tx, reduced_keys).await?),
+        Some(reduced_keys) => Some(verify_sealed_columns_in_tx(&mut tx, reduced_keys, None).await?),
         None => None,
     };
 
@@ -2462,17 +2557,21 @@ pub fn restore_disable_operator_blocking(url: &str, email: &str, now_ms: u64) ->
         .block_on(restore_disable_operator(url, email, now_ms))
 }
 
-/// Pre-release mechanical checks of a restored database (TM-53, TM-33, Q-48, Q-56).
+/// Pre-release mechanical checks of a restored database (TM-53, TM-33, UP-41, Q-48, Q-56, MT-320, MT-322).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RestoreReadinessReport {
     /// End-to-end audit verification (plus optional anchor prefix-extension mismatches).
     pub audit: AnchorVerificationReport,
+    /// Optional anchor freshness/skew failure when `--max-anchor-age-secs` was enforced (`MT-320`).
+    pub anchor_freshness: Option<AnchorFreshnessError>,
     /// Sealing-key verification across all five sealed columns in [`SealedPlace::ALL`].
     pub sealed: SealedColumnsReport,
     /// Unrevoked operator sessions remaining in `app.sessions` (must be 0).
     pub active_sessions: u64,
     /// Unconsumed ceremonies remaining in `app.ceremonies` (must be 0).
     pub open_ceremonies: u64,
+    /// Unspent, unreplaced setup tokens remaining in `app.operator_setup_tokens` (must be 0; `MT-322`).
+    pub live_setup_tokens: u64,
     /// Unfinished jobs remaining in `app.jobs` (must be 0).
     pub unfinished_jobs: u64,
     /// Non-null `jobs.secret_env_sealed` values remaining (must be 0).
@@ -2481,6 +2580,8 @@ pub struct RestoreReadinessReport {
     pub waiting_trust_changes: u64,
     /// Signed rules that are still enabled (must be 0; `MT-176`, item 5).
     pub enabled_signed_rules: u64,
+    /// Agent rollouts still in `running` state (must be 0; `UP-41`, `MT-322`).
+    pub running_rollouts: u64,
     /// Terminals that the database calls open (must be 0; `MT-160`, item 5).
     pub open_terminals: u64,
 }
@@ -2490,13 +2591,16 @@ impl RestoreReadinessReport {
     #[must_use]
     pub fn is_ready(&self) -> bool {
         self.audit.is_ok()
+            && self.anchor_freshness.is_none()
             && self.sealed.is_ok()
             && self.active_sessions == 0
             && self.open_ceremonies == 0
+            && self.live_setup_tokens == 0
             && self.unfinished_jobs == 0
             && self.sealed_job_secrets == 0
             && self.waiting_trust_changes == 0
             && self.enabled_signed_rules == 0
+            && self.running_rollouts == 0
             && self.open_terminals == 0
     }
 }
@@ -2516,7 +2620,7 @@ pub enum RestoreReleaseResult {
 }
 
 /// The rows that keep a restored server closed, in the order of [`RestoreReadinessReport`].
-async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 7], Error> {
+async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 9], Error> {
     let active_sessions =
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.sessions WHERE revoked_at IS NULL"#)
             .fetch_one(&mut *tx)
@@ -2525,6 +2629,13 @@ async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 7], Er
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.ceremonies WHERE consumed_at IS NULL"#)
             .fetch_one(&mut *tx)
             .await?;
+    let live_setup_tokens = sqlx::query_scalar!(
+        r#"SELECT count(*) AS "count!"
+           FROM app.operator_setup_tokens
+           WHERE spent_at IS NULL AND replaced_at IS NULL"#
+    )
+    .fetch_one(&mut *tx)
+    .await?;
     let unfinished_jobs = sqlx::query_scalar!(
         r#"SELECT count(*) AS "count!"
            FROM app.jobs
@@ -2544,6 +2655,10 @@ async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 7], Er
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.rules WHERE enabled AND signed_at IS NOT NULL"#)
             .fetch_one(&mut *tx)
             .await?;
+    let running_rollouts =
+        sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.agent_rollouts WHERE state = 'running'"#)
+            .fetch_one(&mut *tx)
+            .await?;
     let open_terminals =
         sqlx::query_scalar!(r#"SELECT count(*) AS "count!" FROM app.terminals WHERE ended_at IS NULL"#)
             .fetch_one(&mut *tx)
@@ -2551,18 +2666,21 @@ async fn count_quarantine_blockers(tx: &mut PgConnection) -> Result<[u64; 7], Er
     Ok([
         convert::unsigned(active_sessions)?,
         convert::unsigned(open_ceremonies)?,
+        convert::unsigned(live_setup_tokens)?,
         convert::unsigned(unfinished_jobs)?,
         convert::unsigned(sealed_job_secrets)?,
         convert::unsigned(waiting_trust_changes)?,
         convert::unsigned(enabled_signed_rules)?,
+        convert::unsigned(running_rollouts)?,
         convert::unsigned(open_terminals)?,
     ])
 }
 
 /// Mechanically checks all TM-53 release gates (intact audit chains, optional anchor prefix-extension match,
-/// sealing-key verification across all sealed columns, 0 active sessions, 0 unfinished jobs, 0 sealed job
-/// secrets, 0 open terminals). Only when every gate passes does it append `restore.quarantine_released` to the platform audit
-/// chain and return the new [`ChainHead`] for `audit-watermark.json`.
+/// sealing-key verification across all sealed columns, 0 active sessions, 0 open ceremonies, 0 live setup
+/// tokens, 0 unfinished jobs, 0 sealed job secrets, 0 waiting trust changes, 0 enabled signed rules, 0
+/// running rollouts, 0 open terminals). Only when every gate passes does it append `restore.quarantine_released`
+/// to the platform audit chain and return the new [`ChainHead`] for `audit-watermark.json`.
 ///
 /// # Errors
 ///
@@ -2573,19 +2691,52 @@ pub async fn release_restore_quarantine(
     anchor: Option<&AuditAnchor>,
     now_ms: u64,
 ) -> Result<RestoreReleaseResult, Error> {
-    let options = PgConnectOptions::from_str(url)
-        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
-    release_restore_quarantine_with(options, keys, anchor, now_ms).await
+    release_restore_quarantine_with_age(url, keys, anchor, None, now_ms).await
 }
 
+/// Like [`release_restore_quarantine`], additionally enforcing [`AuditAnchor::check_freshness`] when both
+/// `anchor` and `max_anchor_age_secs` are supplied (`MT-320`).
+///
+/// # Errors
+///
+/// A database error. Failed gates (including stale or future-skewed anchors) return
+/// `Ok(RestoreReleaseResult::Blocked(_))`.
+pub async fn release_restore_quarantine_with_age(
+    url: &str,
+    keys: &SealingKeys,
+    anchor: Option<&AuditAnchor>,
+    max_anchor_age_secs: Option<u64>,
+    now_ms: u64,
+) -> Result<RestoreReleaseResult, Error> {
+    let options = PgConnectOptions::from_str(url)
+        .map_err(|_| Error::new(ErrorKind::Unavailable, "the connection settings are not valid"))?;
+    release_restore_quarantine_with_options(options, keys, anchor, max_anchor_age_secs, now_ms).await
+}
+
+#[cfg(test)]
 pub(crate) async fn release_restore_quarantine_with(
     options: PgConnectOptions,
     keys: &SealingKeys,
     anchor: Option<&AuditAnchor>,
     now_ms: u64,
 ) -> Result<RestoreReleaseResult, Error> {
+    release_restore_quarantine_with_options(options, keys, anchor, None, now_ms).await
+}
+
+pub(crate) async fn release_restore_quarantine_with_options(
+    options: PgConnectOptions,
+    keys: &SealingKeys,
+    anchor: Option<&AuditAnchor>,
+    max_anchor_age_secs: Option<u64>,
+    now_ms: u64,
+) -> Result<RestoreReleaseResult, Error> {
     let mut connection = PgConnection::connect_with(&options.application_name("ownrmm-cli")).await?;
     become_owner(&mut connection).await?;
+
+    let anchor_freshness = match (anchor, max_anchor_age_secs) {
+        (Some(anchor), Some(max_age)) => anchor.check_freshness(now_ms, max_age).err(),
+        _ => None,
+    };
 
     // Phase 1: complete read-only verification in one consistent snapshot.
     let mut read_tx = connection.begin().await?;
@@ -2600,27 +2751,32 @@ pub(crate) async fn release_restore_quarantine_with(
             AnchorVerificationReport { reports, mismatches: Vec::new() }
         }
     };
-    let sealed = verify_sealed_columns_in_tx(&mut read_tx, keys).await?;
+    let sealed = verify_sealed_columns_in_tx(&mut read_tx, keys, None).await?;
     let [
         active_sessions,
         open_ceremonies,
+        live_setup_tokens,
         unfinished_jobs,
         sealed_job_secrets,
         waiting_trust_changes,
         enabled_signed_rules,
+        running_rollouts,
         open_terminals,
     ] = count_quarantine_blockers(&mut read_tx).await?;
     read_tx.rollback().await?;
 
     let mut readiness = RestoreReadinessReport {
         audit,
+        anchor_freshness,
         sealed,
         active_sessions,
         open_ceremonies,
+        live_setup_tokens,
         unfinished_jobs,
         sealed_job_secrets,
         waiting_trust_changes,
         enabled_signed_rules,
+        running_rollouts,
         open_terminals,
     };
     if !readiness.is_ready() {
@@ -2628,22 +2784,34 @@ pub(crate) async fn release_restore_quarantine_with(
         return Ok(RestoreReleaseResult::Blocked(readiness));
     }
 
-    // Phase 2: lock platform_state, re-check zero active sessions / ceremonies / unfinished jobs, and record release.
+    // Phase 2: lock platform_state, re-check zero blockers, and record release.
     let mut write_tx = connection.begin().await?;
     sqlx::query!("SELECT singleton FROM app.platform_state WHERE singleton FOR NO KEY UPDATE")
         .fetch_one(&mut *write_tx)
         .await?;
     let counts = count_quarantine_blockers(&mut write_tx).await?;
     if counts.iter().any(|count| *count > 0) {
-        let [active_now, ceremonies_now, unfinished_now, secrets_now, changes_now, rules_now, terminals_now] = counts;
+        let [
+            active_now,
+            ceremonies_now,
+            setup_tokens_now,
+            unfinished_now,
+            secrets_now,
+            changes_now,
+            rules_now,
+            rollouts_now,
+            terminals_now,
+        ] = counts;
         write_tx.rollback().await?;
         connection.close().await?;
         readiness.active_sessions = active_now;
         readiness.open_ceremonies = ceremonies_now;
+        readiness.live_setup_tokens = setup_tokens_now;
         readiness.unfinished_jobs = unfinished_now;
         readiness.sealed_job_secrets = secrets_now;
         readiness.waiting_trust_changes = changes_now;
         readiness.enabled_signed_rules = rules_now;
+        readiness.running_rollouts = rollouts_now;
         readiness.open_terminals = terminals_now;
         return Ok(RestoreReleaseResult::Blocked(readiness));
     }
@@ -2682,9 +2850,25 @@ pub fn release_restore_quarantine_blocking(
     anchor: Option<&AuditAnchor>,
     now_ms: u64,
 ) -> Result<RestoreReleaseResult, Error> {
+    release_restore_quarantine_with_age_blocking(url, keys, anchor, None, now_ms)
+}
+
+/// [`release_restore_quarantine_with_age`] for `ownrmm-cli` (`MT-320`).
+///
+/// # Errors
+///
+/// What [`release_restore_quarantine_with_age`] returns, and [`ErrorKind::Unavailable`] if no runtime could be
+/// started.
+pub fn release_restore_quarantine_with_age_blocking(
+    url: &str,
+    keys: &SealingKeys,
+    anchor: Option<&AuditAnchor>,
+    max_anchor_age_secs: Option<u64>,
+    now_ms: u64,
+) -> Result<RestoreReleaseResult, Error> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|_| Error::new(ErrorKind::Unavailable, "no runtime could be started"))?
-        .block_on(release_restore_quarantine(url, keys, anchor, now_ms))
+        .block_on(release_restore_quarantine_with_age(url, keys, anchor, max_anchor_age_secs, now_ms))
 }

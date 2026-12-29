@@ -431,6 +431,7 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         assert_eq!(readiness.sealed_job_secrets, 1);
         assert_eq!(readiness.waiting_trust_changes, 1);
         assert_eq!(readiness.enabled_signed_rules, 1);
+        assert_eq!(readiness.running_rollouts, 1);
         assert_eq!(readiness.open_terminals, 1);
 
         // Run restore_quarantine_db: voids sessions and ceremonies, ends jobs as lost, erases secret_env_sealed,
@@ -560,11 +561,82 @@ fn tm_53_pr_148_q_56_restore_quarantine_withdrawals_and_release_gates() {
         assert!(matches!(blocked_terminal, RestoreReleaseResult::Blocked(r) if r.open_terminals == 1));
         must(&mut admin, "DELETE FROM app.terminals WHERE ended_at IS NULL").await;
 
-        // Release with GOOD sealing keys and anchor (prefix-extension!) SUCCEEDS and returns the new platform head!
-        let released = maintenance::release_restore_quarantine_with(
+        // A running agent rollout alone keeps quarantine closed (UP-41, MT-322).
+        must(&mut admin, &format!("UPDATE app.agent_rollouts SET state = 'running' WHERE id = '{ROLLOUT}'")).await;
+        let blocked_rollout = maintenance::release_restore_quarantine_with(
             database.migration_options(),
             &good_keys,
             Some(&anchor),
+            T0 + 58,
+        )
+        .await
+        .expect("a running rollout");
+        assert!(matches!(blocked_rollout, RestoreReleaseResult::Blocked(r) if r.running_rollouts == 1));
+        must(&mut admin, &format!("UPDATE app.agent_rollouts SET state = 'paused' WHERE id = '{ROLLOUT}'")).await;
+
+        // A live setup token alone keeps quarantine closed (MT-322).
+        must(
+            &mut admin,
+            &format!(
+                "INSERT INTO app.operator_setup_tokens (id, operator_id, token_sha256, issued_at, expires_at)
+                 VALUES (gen_random_uuid(), '{ADMIN}', decode('{}', 'hex'), now(), now() + interval '1 hour')",
+                "cd".repeat(32),
+            ),
+        )
+        .await;
+        let blocked_setup = maintenance::release_restore_quarantine_with(
+            database.migration_options(),
+            &good_keys,
+            Some(&anchor),
+            T0 + 59,
+        )
+        .await
+        .expect("a live setup token");
+        assert!(matches!(blocked_setup, RestoreReleaseResult::Blocked(r) if r.live_setup_tokens == 1));
+        must(
+            &mut admin,
+            "UPDATE app.operator_setup_tokens SET replaced_at = now() WHERE spent_at IS NULL AND replaced_at IS NULL",
+        )
+        .await;
+
+        // A stale or future-skewed anchor keeps quarantine closed without appending platform audit rows (MT-320).
+        let head_before_stale = platform::platform_audit_head(&db).await.expect("head before stale");
+        let blocked_stale = maintenance::release_restore_quarantine_with_options(
+            database.migration_options(),
+            &good_keys,
+            Some(&anchor),
+            Some(60),
+            anchor.captured_at_ms + 60_000,
+        )
+        .await
+        .expect("stale anchor");
+        assert!(matches!(
+            blocked_stale,
+            RestoreReleaseResult::Blocked(r)
+                if r.anchor_freshness == Some(crate::recovery::AnchorFreshnessError::Stale { age_secs: 60, max_age_secs: 60 })
+        ));
+        let blocked_future = maintenance::release_restore_quarantine_with_options(
+            database.migration_options(),
+            &good_keys,
+            Some(&anchor),
+            Some(60),
+            anchor.captured_at_ms - 300_001,
+        )
+        .await
+        .expect("future anchor");
+        assert!(matches!(
+            blocked_future,
+            RestoreReleaseResult::Blocked(r)
+                if r.anchor_freshness == Some(crate::recovery::AnchorFreshnessError::FutureTimestamp { ahead_secs: 301 })
+        ));
+        assert_eq!(platform::platform_audit_head(&db).await.expect("head after stale"), head_before_stale);
+
+        // Release with GOOD sealing keys and fresh anchor (prefix-extension!) SUCCEEDS and returns the new platform head!
+        let released = maintenance::release_restore_quarantine_with_options(
+            database.migration_options(),
+            &good_keys,
+            Some(&anchor),
+            Some(3_600),
             T0 + 60,
         )
         .await

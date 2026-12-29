@@ -37,6 +37,58 @@ const ANCHOR_FILE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Current schema version for `audit-watermark.json`, `quarantine.json` and anchor files.
 const FORMAT_VERSION: i64 = 1;
 
+/// Upper bound on `--max-anchor-age-secs` (365 days; `MT-320`).
+pub const MAX_ANCHOR_MAX_AGE_SECS: u64 = 31_536_000;
+/// Maximum allowed forward clock skew on an anchor's `captured_at_ms` (5 minutes; `MT-320`, `MT-95`).
+pub const MAX_ANCHOR_FUTURE_SKEW_MS: u64 = 300_000;
+
+/// Why an [`AuditAnchor`] failed freshness or clock-skew validation (`MT-320`, `TM-33`, `Q-17`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnchorFreshnessError {
+    /// Caller supplied `max_age_secs` outside `1..=MAX_ANCHOR_MAX_AGE_SECS`.
+    InvalidMaxAge,
+    /// Current wall clock is unavailable (`now_ms == 0`).
+    ClockUnavailable,
+    /// Anchor carries `captured_at_ms == 0`.
+    MissingTimestamp,
+    /// Anchor timestamp lies at or beyond `MAX_ANCHOR_FUTURE_SKEW_MS` ahead of current UTC time.
+    FutureTimestamp {
+        /// Whole seconds (rounded up) ahead of `now_ms`.
+        ahead_secs: u64,
+    },
+    /// Anchor age is at or above `max_age_secs` (`MT-95` equality-denies).
+    Stale {
+        /// Observed whole seconds since `captured_at_ms`.
+        age_secs: u64,
+        /// Caller-enforced maximum age in seconds.
+        max_age_secs: u64,
+    },
+}
+
+impl fmt::Display for AnchorFreshnessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::InvalidMaxAge => {
+                write!(f, "max_anchor_age_secs must be between 1 and {MAX_ANCHOR_MAX_AGE_SECS}")
+            }
+            Self::ClockUnavailable => f.write_str("current UTC clock is unavailable"),
+            Self::MissingTimestamp => f.write_str("anchor captured_at_ms is zero"),
+            Self::FutureTimestamp { ahead_secs } => {
+                write!(
+                    f,
+                    "anchor captured_at_ms is ahead of current UTC clock by {ahead_secs}s (limit {}s)",
+                    MAX_ANCHOR_FUTURE_SKEW_MS / 1_000
+                )
+            }
+            Self::Stale { age_secs, max_age_secs } => {
+                write!(f, "anchor is stale: age={age_secs}s >= max_age={max_age_secs}s")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AnchorFreshnessError {}
+
 /// Name of the platform audit watermark file inside `OWNRMM_STATE_DIR`.
 pub const WATERMARK_FILE: &str = "audit-watermark.json";
 /// Name of the quarantine latch file inside `OWNRMM_STATE_DIR`.
@@ -383,6 +435,38 @@ impl AuditAnchor {
         chains.push(platform);
         chains.extend(tenants.into_values());
         Ok(Self { captured_at_ms, chains })
+    }
+
+    /// Checks that this anchor's `captured_at_ms` is neither stale (`age >= max_age_secs`) nor ahead of
+    /// current UTC time by `MAX_ANCHOR_FUTURE_SKEW_MS` or more (`MT-320`, `MT-95`, `TM-33`, `Q-17`).
+    ///
+    /// Returns the non-negative anchor age in whole seconds (clamped at `0` when within the allowed future
+    /// clock-skew window).
+    ///
+    /// # Errors
+    ///
+    /// [`AnchorFreshnessError`] on invalid `max_age_secs`, unavailable clock, missing timestamp, future skew,
+    /// or staleness.
+    pub fn check_freshness(&self, now_ms: u64, max_age_secs: u64) -> Result<u64, AnchorFreshnessError> {
+        if !(1..=MAX_ANCHOR_MAX_AGE_SECS).contains(&max_age_secs) {
+            return Err(AnchorFreshnessError::InvalidMaxAge);
+        }
+        if now_ms == 0 {
+            return Err(AnchorFreshnessError::ClockUnavailable);
+        }
+        if self.captured_at_ms == 0 {
+            return Err(AnchorFreshnessError::MissingTimestamp);
+        }
+        if self.captured_at_ms >= now_ms.saturating_add(MAX_ANCHOR_FUTURE_SKEW_MS) {
+            let ahead_secs = (self.captured_at_ms - now_ms).div_ceil(1_000);
+            return Err(AnchorFreshnessError::FutureTimestamp { ahead_secs });
+        }
+        let age_ms = now_ms.saturating_sub(self.captured_at_ms);
+        let max_age_ms = max_age_secs.saturating_mul(1_000);
+        if age_ms >= max_age_ms {
+            return Err(AnchorFreshnessError::Stale { age_secs: age_ms / 1_000, max_age_secs });
+        }
+        Ok(age_ms / 1_000)
     }
 
     /// Reads an anchor from disk.
@@ -738,6 +822,54 @@ mod tests {
             problem: Some(crate::maintenance::ChainProblem::Head),
         }];
         assert!(AuditAnchor::from_reports(&broken, 1).is_err());
+    }
+
+    #[test]
+    fn mt_320_anchor_freshness_enforces_exact_staleness_skew_and_zero_clock_bounds() {
+        let base_ms: u64 = 1_800_000_000_000;
+        let make = |captured_at_ms: u64| AuditAnchor {
+            captured_at_ms,
+            chains: vec![AnchorChain { chain: AuditChain::Platform, entries: 1, head: [0xaa; 32] }],
+        };
+
+        // Invalid max_age_secs bounds fail closed.
+        assert_eq!(make(base_ms).check_freshness(base_ms, 0), Err(AnchorFreshnessError::InvalidMaxAge));
+        assert_eq!(
+            make(base_ms).check_freshness(base_ms, MAX_ANCHOR_MAX_AGE_SECS + 1),
+            Err(AnchorFreshnessError::InvalidMaxAge)
+        );
+        assert_eq!(make(base_ms).check_freshness(base_ms, u64::MAX), Err(AnchorFreshnessError::InvalidMaxAge));
+
+        // Zero clock or zero anchor timestamp fail closed.
+        assert_eq!(make(base_ms).check_freshness(0, 60), Err(AnchorFreshnessError::ClockUnavailable));
+        assert_eq!(make(0).check_freshness(0, 60), Err(AnchorFreshnessError::ClockUnavailable));
+        assert_eq!(make(0).check_freshness(base_ms, 60), Err(AnchorFreshnessError::MissingTimestamp));
+
+        // Staleness boundary (MT-95 equality denies): 59_999 ms passes, 60_000 ms fails.
+        assert_eq!(make(base_ms - 59_999).check_freshness(base_ms, 60), Ok(59));
+        assert_eq!(
+            make(base_ms - 60_000).check_freshness(base_ms, 60),
+            Err(AnchorFreshnessError::Stale { age_secs: 60, max_age_secs: 60 })
+        );
+        assert_eq!(
+            make(base_ms - 129_600_000).check_freshness(base_ms, 129_600),
+            Err(AnchorFreshnessError::Stale { age_secs: 129_600, max_age_secs: 129_600 })
+        );
+        assert_eq!(make(base_ms - 129_599_999).check_freshness(base_ms, 129_600), Ok(129_599));
+
+        // Future skew boundary (MT-95 equality denies): 299_999 ms ahead passes as 0s, 300_000 ms and 300_001 ms fail.
+        assert_eq!(make(base_ms + 299_999).check_freshness(base_ms, 60), Ok(0));
+        assert_eq!(
+            make(base_ms + 300_000).check_freshness(base_ms, 60),
+            Err(AnchorFreshnessError::FutureTimestamp { ahead_secs: 300 })
+        );
+        assert_eq!(
+            make(base_ms + 300_001).check_freshness(base_ms, 60),
+            Err(AnchorFreshnessError::FutureTimestamp { ahead_secs: 301 })
+        );
+
+        // Upper valid max_age_secs bound succeeds.
+        assert_eq!(make(base_ms - 1_000).check_freshness(base_ms, MAX_ANCHOR_MAX_AGE_SECS), Ok(1));
     }
 
     #[test]

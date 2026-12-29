@@ -3,26 +3,132 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ownrmm_db::credentials::SealingKeys;
+use ownrmm_db::credentials::{SealedPlace, SealingKeys};
 use ownrmm_db::cross_tenant::OUTPUT_PURGE_BATCH;
 use ownrmm_db::maintenance::{
     AnchorCheckMode, AnchorMismatch, ChainReport, DEFAULT_RESEAL_BATCH_SIZE, HostDeviceRevoke, HostOperatorDisable,
-    MAX_RESEAL_BATCH_SIZE, ResealOptions, RestoreReadinessReport, RestoreReleaseResult,
-    check_sealing_key_retire_blocking, release_restore_quarantine_blocking, reseal_sealed_columns_blocking,
-    restore_disable_operator_blocking, restore_quarantine_db_blocking, restore_revoke_device_blocking,
-    sealing_key_status_blocking, verify_audit_chains_against_anchor_blocking, verify_audit_chains_at_snapshot_blocking,
-    verify_audit_chains_blocking, verify_sealed_columns_blocking, with_snapshot_blocking,
+    MAX_RESEAL_BATCH_SIZE, ResealOptions, RestoreReadinessReport, RestoreReleaseResult, SyntheticCheckOutcome,
+    SyntheticSealedCheck, check_sealing_key_retire_blocking, release_restore_quarantine_with_age_blocking,
+    reseal_sealed_columns_blocking, restore_disable_operator_blocking, restore_quarantine_db_blocking,
+    restore_revoke_device_blocking, sealing_key_status_blocking, verify_audit_chains_against_anchor_blocking,
+    verify_audit_chains_at_snapshot_blocking, verify_audit_chains_blocking, verify_sealed_columns_checked_blocking,
+    with_snapshot_blocking,
 };
-use ownrmm_db::recovery::{AuditAnchor, AuditWatermark, QuarantineReason, QuarantineState, StateDir};
+use ownrmm_db::recovery::{
+    AuditAnchor, AuditWatermark, MAX_ANCHOR_MAX_AGE_SECS, QuarantineReason, QuarantineState, StateDir,
+};
 use ownrmm_proto::audit::AuditChain;
 use ownrmm_proto::encoding::{Id, hex_encode};
 use zeroize::Zeroizing;
 
 use crate::{SEALING_KEYS_VARIABLE, URL_VARIABLE, render};
+
+/// Maximum file size accepted for `--expected-sha256-file` (`MT-321`).
+const EXPECTED_SHA256_FILE_MAX_BYTES: u64 = 256;
+
+/// Parses a strictly canonical positive base-10 integer (`[1-9][0-9]*`, no `+`, no leading `0`; `MT-320`, `MT-321`).
+fn parse_canonical_positive_u64(raw: &str) -> Option<u64> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes[0] == b'0' || !bytes.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    raw.parse::<u64>().ok().filter(|&v| v >= 1)
+}
+
+fn parse_max_anchor_age_secs(raw: &str) -> Result<u64, ExitCode> {
+    let Some(secs) = parse_canonical_positive_u64(raw) else {
+        eprintln!(
+            "ownrmm-cli: --max-anchor-age-secs must be a canonical integer between 1 and {MAX_ANCHOR_MAX_AGE_SECS}"
+        );
+        return Err(ExitCode::from(2));
+    };
+    if secs > MAX_ANCHOR_MAX_AGE_SECS {
+        eprintln!("ownrmm-cli: --max-anchor-age-secs must be between 1 and {MAX_ANCHOR_MAX_AGE_SECS}");
+        return Err(ExitCode::from(2));
+    }
+    Ok(secs)
+}
+
+fn hex_nibble_lower(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// Reads a single 64-char lowercase hex SHA-256 digest from a regular, non-symlink file `<= 256` bytes into a
+/// `Zeroizing<[u8; 32]>` without ever printing its contents (`MT-321`, `TM-34`).
+fn read_expected_sha256_file(path: &Path) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+    let lmeta = fs::symlink_metadata(path).map_err(|_| "expected SHA-256 file could not be inspected")?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return Err("expected SHA-256 path must be a regular non-symlink file");
+    }
+    if lmeta.len() > EXPECTED_SHA256_FILE_MAX_BYTES {
+        return Err("expected SHA-256 file exceeds 256 bytes");
+    }
+    let file = File::open(path).map_err(|_| "expected SHA-256 file could not be opened")?;
+    let fmeta = file.metadata().map_err(|_| "expected SHA-256 file metadata could not be read")?;
+    if !fmeta.is_file() || fmeta.len() > EXPECTED_SHA256_FILE_MAX_BYTES {
+        return Err("expected SHA-256 path must be a regular file of at most 256 bytes");
+    }
+    let mut raw = Zeroizing::new(Vec::new());
+    file.take(EXPECTED_SHA256_FILE_MAX_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| "expected SHA-256 file could not be read")?;
+    if raw.len() as u64 > EXPECTED_SHA256_FILE_MAX_BYTES {
+        return Err("expected SHA-256 file exceeds 256 bytes");
+    }
+    // Trim trailing CR/LF only; reject leading/embedded whitespace or extra lines.
+    let mut trimmed = raw.as_slice();
+    while let Some((&last, rest)) = trimmed.split_last() {
+        if last == b'\n' || last == b'\r' {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    if trimmed.len() != 64 {
+        return Err("expected SHA-256 file must contain exactly 64 lowercase hex characters");
+    }
+    let mut digest = Zeroizing::new([0u8; 32]);
+    let (pairs, _) = trimmed.as_chunks::<2>();
+    for (slot, &[hi_b, lo_b]) in digest.iter_mut().zip(pairs) {
+        let (Some(hi), Some(lo)) = (hex_nibble_lower(hi_b), hex_nibble_lower(lo_b)) else {
+            return Err("expected SHA-256 file must contain only lowercase hexadecimal characters");
+        };
+        *slot = (hi << 4) | lo;
+    }
+    Ok(digest)
+}
+
+/// Complete, non-secret `threat-model.md` section 6 item 12 post-backup reconciliation checklist (`MT-322`).
+const RESTORE_RECONCILIATION_CHECKLIST: &str = "\
+TM-53 / threat-model.md §6 item 12 post-backup withdrawal & loss reconciliation checklist:
+  [MECHANICALLY RECONCILED by restore quarantine-db, gated by restore release]
+    1. Operator sign-outs, active sessions, open ceremonies, and live setup tokens -> voided.
+    2. Cancelled / unfinished jobs -> ended as 'lost'; jobs.secret_env_sealed and statement_salt_sealed erased (PR-148, Q-56).
+    3. Open interactive terminals -> ended with terminal.close audit entries (MT-160).
+    4. Running agent rollouts -> paused (UP-41).
+    5. Pending signed-mode trust changes -> deleted (MT-173); re-upload from root holder file if still wanted.
+    6. Enabled signed rules -> disabled with signatures kept (MT-176); re-upload post-backup taken-back-*.json before re-enabling.
+  [RECONCILE OFFLINE BEFORE RELEASE from the separate change record, or LOST]
+    7. Device revocations -> ownrmm-cli restore revoke-device <tenant_id> <device_id> (OWNRMM_MIGRATION_DATABASE_URL).
+    8. Disabled operators -> ownrmm-cli restore disable-operator <email> (OWNRMM_MIGRATION_DATABASE_URL).
+    9. Changed or removed passwords / second factors (TOTP/passkeys) -> ownrmm-cli operator recover <email> (OWNRMM_DATABASE_URL; run BEFORE restore quarantine-db to wipe old factors and void the temporary token, then re-issue after reopen).
+  [RE-ENTER VIA CONSOLE ON REOPEN with public agent origin blocked at proxy, or ACCEPTED LOST within RPO]
+   10. Revoked enrollment tokens, removed operator roles, and archived tenants.
+   11. Withdrawn script approvals, withdrawn Windows Update approvals, and new update holds/declines (MT-181).
+   12. Deleted/edited unsigned schedules/rules and policy/Defender exclusion tightenings.
+   13. Rotated operator signing key lists, removed tenant protection exceptions (PF-n), and per-PC taken-back-*.json withdrawals (MT-284).
+  [LOST WITHIN BACKUP RPO (no server-side reconstruction)]
+   14. Devices enrolled after the backup snapshot -> agents receive 4401 and refuse automatic re-enrollment until locally reset and re-enrolled by an administrator (PR-133, Q-55).
+";
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
@@ -69,11 +175,13 @@ fn describe_mismatch(mismatch: &AnchorMismatch) -> String {
     }
 }
 
-/// `ownrmm-cli audit verify [--snapshot <ID>] [--anchor <FILE>] [--anchor-prefix <FILE>] [--write-anchor <FILE>]`
+/// `ownrmm-cli audit verify [--snapshot <ID>] [--anchor <FILE>] [--anchor-prefix <FILE>]
+/// [--max-anchor-age-secs <N>] [--write-anchor <FILE>]`
 pub(crate) fn audit_verify_args(args: &[&str]) -> ExitCode {
     let mut snapshot: Option<&str> = None;
     let mut anchor_exact: Option<&str> = None;
     let mut anchor_prefix: Option<&str> = None;
+    let mut max_anchor_age_secs: Option<u64> = None;
     let mut write_anchor: Option<&str> = None;
 
     let mut i = 0;
@@ -87,6 +195,10 @@ pub(crate) fn audit_verify_args(args: &[&str]) -> ExitCode {
             "--snapshot" if snapshot.is_none() => snapshot = Some(value),
             "--anchor" if anchor_exact.is_none() => anchor_exact = Some(value),
             "--anchor-prefix" if anchor_prefix.is_none() => anchor_prefix = Some(value),
+            "--max-anchor-age-secs" if max_anchor_age_secs.is_none() => match parse_max_anchor_age_secs(value) {
+                Ok(secs) => max_anchor_age_secs = Some(secs),
+                Err(code) => return code,
+            },
             "--write-anchor" if write_anchor.is_none() => write_anchor = Some(value),
             _ => {
                 eprintln!("ownrmm-cli: unknown or repeated audit verify option: {flag}");
@@ -102,6 +214,10 @@ pub(crate) fn audit_verify_args(args: &[&str]) -> ExitCode {
     }
     if snapshot.is_some() && (anchor_exact.is_some() || anchor_prefix.is_some()) {
         eprintln!("ownrmm-cli: --snapshot cannot be combined with --anchor or --anchor-prefix");
+        return ExitCode::from(2);
+    }
+    if max_anchor_age_secs.is_some() && anchor_exact.is_none() && anchor_prefix.is_none() {
+        eprintln!("ownrmm-cli: --max-anchor-age-secs requires --anchor or --anchor-prefix");
         return ExitCode::from(2);
     }
 
@@ -121,6 +237,7 @@ pub(crate) fn audit_verify_args(args: &[&str]) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
+        let freshness = max_anchor_age_secs.map(|max_age| anchor.check_freshness(now_ms(), max_age));
         match verify_audit_chains_against_anchor_blocking(&url, &anchor, mode) {
             Ok(verified) => {
                 let (text, intact) = render(&verified.reports);
@@ -128,7 +245,18 @@ pub(crate) fn audit_verify_args(args: &[&str]) -> ExitCode {
                 for mismatch in &verified.mismatches {
                     eprintln!("ANCHOR MISMATCH  {}", describe_mismatch(mismatch));
                 }
-                if !intact || !verified.mismatches.is_empty() {
+                let mut freshness_ok = true;
+                match freshness {
+                    Some(Ok(age_secs)) => {
+                        println!("anchor freshness: ok (captured_at_ms={} age_secs={age_secs})", anchor.captured_at_ms);
+                    }
+                    Some(Err(error)) => {
+                        freshness_ok = false;
+                        eprintln!("ANCHOR FRESHNESS  {error}");
+                    }
+                    None => {}
+                }
+                if !intact || !verified.mismatches.is_empty() || !freshness_ok {
                     return ExitCode::from(1);
                 }
                 if let Some(out) = write_anchor
@@ -482,9 +610,69 @@ pub(crate) fn backup_snapshot(dump_file: &str, anchor_file: &str) -> ExitCode {
     }
 }
 
-/// `ownrmm-cli sealing verify`: verifies every non-null sealed column opens with `OWNRMM_SEALING_KEYS`
-/// without printing any plaintext secret or key material (Q-48, R-13, TM-34, MT-310, MT-312).
-pub(crate) fn sealing_verify() -> ExitCode {
+/// `ownrmm-cli sealing verify [--min-rows <N>] [--check-row <column>:<uuid> --expected-sha256-file <FILE>]`:
+/// verifies every non-null sealed column opens with `OWNRMM_SEALING_KEYS` without printing any plaintext secret,
+/// key material, or digest hex (Q-48, R-13, TM-34, MT-310, MT-312, MT-321).
+pub(crate) fn sealing_verify(args: &[&str]) -> ExitCode {
+    let mut min_rows: Option<u64> = None;
+    let mut check_row_raw: Option<&str> = None;
+    let mut expected_sha256_file: Option<&str> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i];
+        let Some(&value) = args.get(i + 1) else {
+            eprintln!("ownrmm-cli: {flag} requires a value");
+            return ExitCode::from(2);
+        };
+        match flag {
+            "--min-rows" if min_rows.is_none() => {
+                let Some(parsed) = parse_canonical_positive_u64(value) else {
+                    eprintln!("ownrmm-cli: --min-rows must be a canonical positive integer");
+                    return ExitCode::from(2);
+                };
+                min_rows = Some(parsed);
+            }
+            "--check-row" if check_row_raw.is_none() => check_row_raw = Some(value),
+            "--expected-sha256-file" if expected_sha256_file.is_none() => expected_sha256_file = Some(value),
+            _ => {
+                eprintln!("ownrmm-cli: unknown or repeated sealing verify option: {flag}");
+                return ExitCode::from(2);
+            }
+        }
+        i += 2;
+    }
+
+    let synthetic_check = match (check_row_raw, expected_sha256_file) {
+        (Some(spec), Some(file_path)) => {
+            let Some((col_name, row_uuid)) = spec.split_once(':') else {
+                eprintln!("ownrmm-cli: --check-row must have the form <table.column>:<uuid>");
+                return ExitCode::from(2);
+            };
+            let Some(place) = SealedPlace::parse_column_name(col_name) else {
+                eprintln!("ownrmm-cli: unknown sealed column for --check-row: {col_name}");
+                return ExitCode::from(2);
+            };
+            let Ok(row_id) = Id::parse(row_uuid) else {
+                eprintln!("ownrmm-cli: --check-row row identifier must be a valid UUID");
+                return ExitCode::from(2);
+            };
+            let expected_sha256 = match read_expected_sha256_file(Path::new(file_path)) {
+                Ok(digest) => digest,
+                Err(problem) => {
+                    eprintln!("ownrmm-cli: --expected-sha256-file: {problem}");
+                    return ExitCode::from(2);
+                }
+            };
+            Some(SyntheticSealedCheck { place, row_id, expected_sha256 })
+        }
+        (None, None) => None,
+        _ => {
+            eprintln!("ownrmm-cli: --check-row and --expected-sha256-file must be provided together");
+            return ExitCode::from(2);
+        }
+    };
+
     let Some(url) = env_required(URL_VARIABLE) else {
         eprintln!("ownrmm-cli: {URL_VARIABLE} is not set");
         return ExitCode::from(2);
@@ -494,7 +682,7 @@ pub(crate) fn sealing_verify() -> ExitCode {
         Err(code) => return code,
     };
 
-    match verify_sealed_columns_blocking(&url, &keys) {
+    match verify_sealed_columns_checked_blocking(&url, &keys, synthetic_check.as_ref()) {
         Ok(report) => {
             for (column, count) in &report.checked {
                 println!("checked {column}: {count} rows");
@@ -506,8 +694,51 @@ pub(crate) fn sealing_verify() -> ExitCode {
                     failure.column, failure.row_id, failure.key_version
                 );
             }
-            println!("sealing verify: {} rows checked, {} failures", report.total_checked(), report.failures.len());
-            if report.is_ok() { ExitCode::SUCCESS } else { ExitCode::from(1) }
+            let total = report.total_checked();
+            let mut ok = report.is_ok();
+            if let Some(target) = &synthetic_check
+                && let Some(outcome) = report.synthetic_check
+            {
+                match outcome {
+                    SyntheticCheckOutcome::Matched { key_version } => {
+                        println!(
+                            "synthetic sealed check: ok (column={} row={} key_version=v{key_version})",
+                            target.place.column_name(),
+                            target.row_id
+                        );
+                    }
+                    SyntheticCheckOutcome::NotFound => {
+                        eprintln!(
+                            "SYNTHETIC SEALED FAILURE  column={}  row={}  reason=missing_row",
+                            target.place.column_name(),
+                            target.row_id
+                        );
+                    }
+                    SyntheticCheckOutcome::FailedOpen { key_version, missing_key } => {
+                        let reason = if missing_key { "missing_key_version" } else { "decrypt_failed" };
+                        eprintln!(
+                            "SYNTHETIC SEALED FAILURE  column={}  row={}  key_version={key_version}  reason={reason}",
+                            target.place.column_name(),
+                            target.row_id
+                        );
+                    }
+                    SyntheticCheckOutcome::DigestMismatch { key_version } => {
+                        eprintln!(
+                            "SYNTHETIC SEALED FAILURE  column={}  row={}  key_version={key_version}  reason=digest_mismatch",
+                            target.place.column_name(),
+                            target.row_id
+                        );
+                    }
+                }
+            }
+            if let Some(min) = min_rows
+                && total < min
+            {
+                ok = false;
+                eprintln!("SEALED FAILURE  min_rows_not_met  checked={total}  min_rows={min}");
+            }
+            println!("sealing verify: {total} rows checked, {} failures", report.failures.len());
+            if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
         }
         Err(error) => {
             eprintln!("ownrmm-cli: sealing verification failed: {error}");
@@ -838,6 +1069,16 @@ pub(crate) fn restore_disable_operator(email: &str) -> ExitCode {
     }
 }
 
+/// `ownrmm-cli restore checklist` (`MT-322`, `threat-model.md` §6 item 12).
+pub(crate) fn restore_checklist(args: &[&str]) -> ExitCode {
+    if !args.is_empty() {
+        eprintln!("usage: ownrmm-cli restore checklist");
+        return ExitCode::from(2);
+    }
+    print!("{RESTORE_RECONCILIATION_CHECKLIST}");
+    ExitCode::SUCCESS
+}
+
 fn print_blockers(readiness: &RestoreReadinessReport) {
     let (text, intact) = render(&readiness.audit.reports);
     if !intact {
@@ -845,6 +1086,9 @@ fn print_blockers(readiness: &RestoreReadinessReport) {
     }
     for mismatch in &readiness.audit.mismatches {
         eprintln!("BLOCKED  anchor: {}", describe_mismatch(mismatch));
+    }
+    if let Some(freshness) = readiness.anchor_freshness {
+        eprintln!("BLOCKED  anchor_freshness: {freshness}");
     }
     for failure in &readiness.sealed.failures {
         let kind = if failure.missing_key { "missing_key_version" } else { "decrypt_failed" };
@@ -863,6 +1107,12 @@ fn print_blockers(readiness: &RestoreReadinessReport) {
         eprintln!(
             "BLOCKED  open_ceremonies={} (run `ownrmm-cli restore quarantine-db` first)",
             readiness.open_ceremonies
+        );
+    }
+    if readiness.live_setup_tokens > 0 {
+        eprintln!(
+            "BLOCKED  live_setup_tokens={} (run `ownrmm-cli restore quarantine-db` first)",
+            readiness.live_setup_tokens
         );
     }
     if readiness.unfinished_jobs > 0 {
@@ -889,6 +1139,12 @@ fn print_blockers(readiness: &RestoreReadinessReport) {
             readiness.enabled_signed_rules
         );
     }
+    if readiness.running_rollouts > 0 {
+        eprintln!(
+            "BLOCKED  running_rollouts={} (run `ownrmm-cli restore quarantine-db` first)",
+            readiness.running_rollouts
+        );
+    }
     if readiness.open_terminals > 0 {
         eprintln!(
             "BLOCKED  open_terminals={} (run `ownrmm-cli restore quarantine-db` first)",
@@ -897,16 +1153,17 @@ fn print_blockers(readiness: &RestoreReadinessReport) {
     }
 }
 
-/// `ownrmm-cli restore release --state-dir <DIR> --confirm-withdrawals-reconciled [--anchor <FILE>]`
+/// `ownrmm-cli restore release --state-dir <DIR> --confirm-withdrawals-reconciled [--anchor <FILE> [--max-anchor-age-secs <N>]]`
 pub(crate) fn restore_release(args: &[&str]) -> ExitCode {
     let mut state_dir_arg: Option<&str> = None;
     let mut anchor_arg: Option<&str> = None;
+    let mut max_anchor_age_secs: Option<u64> = None;
     let mut confirmed = false;
 
     let mut i = 0;
     while i < args.len() {
         match args[i] {
-            "--confirm-withdrawals-reconciled" => {
+            "--confirm-withdrawals-reconciled" if !confirmed => {
                 confirmed = true;
                 i += 1;
             }
@@ -926,6 +1183,17 @@ pub(crate) fn restore_release(args: &[&str]) -> ExitCode {
                 anchor_arg = Some(val);
                 i += 2;
             }
+            "--max-anchor-age-secs" if max_anchor_age_secs.is_none() => {
+                let Some(&val) = args.get(i + 1) else {
+                    eprintln!("ownrmm-cli: --max-anchor-age-secs requires a value");
+                    return ExitCode::from(2);
+                };
+                match parse_max_anchor_age_secs(val) {
+                    Ok(secs) => max_anchor_age_secs = Some(secs),
+                    Err(code) => return code,
+                }
+                i += 2;
+            }
             other => {
                 eprintln!("ownrmm-cli: unknown or repeated restore release option: {other}");
                 return ExitCode::from(2);
@@ -935,11 +1203,17 @@ pub(crate) fn restore_release(args: &[&str]) -> ExitCode {
 
     let Some(dir) = state_dir_arg else {
         eprintln!(
-            "usage: ownrmm-cli restore release --state-dir <ABS_DIR> --confirm-withdrawals-reconciled [--anchor <FILE>]"
+            "usage: ownrmm-cli restore release --state-dir <ABS_DIR> --confirm-withdrawals-reconciled \
+             [--anchor <FILE> [--max-anchor-age-secs <N>]]"
         );
         return ExitCode::from(2);
     };
+    if max_anchor_age_secs.is_some() && anchor_arg.is_none() {
+        eprintln!("ownrmm-cli: --max-anchor-age-secs requires --anchor");
+        return ExitCode::from(2);
+    }
     if !confirmed {
+        eprint!("{RESTORE_RECONCILIATION_CHECKLIST}");
         eprintln!(
             "ownrmm-cli: refusing to release TM-53 quarantine without --confirm-withdrawals-reconciled \
              (apply post-backup revocations and disables from the change record first)"
@@ -978,12 +1252,25 @@ pub(crate) fn restore_release(args: &[&str]) -> ExitCode {
                 return ExitCode::from(2);
             }
         },
-        None => None,
+        None => {
+            eprintln!(
+                "WARNING: releasing TM-53 quarantine without --anchor (TM-33 off-host audit anchor check skipped)"
+            );
+            None
+        }
     };
 
-    match release_restore_quarantine_blocking(&url, &keys, anchor.as_ref(), now_ms()) {
+    let release_now_ms = now_ms();
+    match release_restore_quarantine_with_age_blocking(
+        &url,
+        &keys,
+        anchor.as_ref(),
+        max_anchor_age_secs,
+        release_now_ms,
+    ) {
         Ok(RestoreReleaseResult::Blocked(readiness)) => {
             print_blockers(&readiness);
+            eprint!("{RESTORE_RECONCILIATION_CHECKLIST}");
             eprintln!("ownrmm-cli: TM-53 quarantine remains armed");
             ExitCode::from(1)
         }
@@ -996,8 +1283,12 @@ pub(crate) fn restore_release(args: &[&str]) -> ExitCode {
                 eprintln!("ownrmm-cli: quarantine.json could not be removed: {error}");
                 return ExitCode::from(2);
             }
+            print!("{RESTORE_RECONCILIATION_CHECKLIST}");
+            let anchor_age_note = anchor.as_ref().map_or_else(String::new, |a| {
+                format!(" anchor_age_secs={}", release_now_ms.saturating_sub(a.captured_at_ms) / 1_000)
+            });
             println!(
-                "TM-53 quarantine released: chains={} sealed_rows={} watermark_seq={} head={}",
+                "TM-53 quarantine released: chains={} sealed_rows={} watermark_seq={} head={}{anchor_age_note}",
                 readiness.audit.reports.len(),
                 readiness.sealed.total_checked(),
                 platform_head.seq,
@@ -1054,5 +1345,55 @@ mod tests {
         assert!(parse_pg_url("postgres://[]:5432/ownrmm").is_err());
         assert!(parse_pg_url("postgres://[::1]:notaport/ownrmm").is_err());
         assert!(parse_pg_url("postgres:///ownrmm?port=abc").is_err());
+    }
+
+    #[test]
+    fn mt_320_mt_321_canonical_positive_u64_and_expected_sha256_file_reader() {
+        assert_eq!(parse_canonical_positive_u64("1"), Some(1));
+        assert_eq!(parse_canonical_positive_u64("129600"), Some(129_600));
+        assert_eq!(parse_canonical_positive_u64("0"), None);
+        assert_eq!(parse_canonical_positive_u64("01"), None);
+        assert_eq!(parse_canonical_positive_u64("+1"), None);
+        assert_eq!(parse_canonical_positive_u64("-1"), None);
+        assert_eq!(parse_canonical_positive_u64(" 1"), None);
+        assert_eq!(parse_canonical_positive_u64(""), None);
+
+        let work = std::env::temp_dir().join(format!("ownrmm-cli-sha-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).expect("work dir");
+
+        let good_hex = "ab".repeat(32);
+        let good_path = work.join("good.sha256");
+        fs::write(&good_path, format!("{good_hex}\n")).expect("write good");
+        let parsed = read_expected_sha256_file(&good_path).expect("parse good");
+        assert_eq!(*parsed, [0xab; 32]);
+
+        let crlf_path = work.join("crlf.sha256");
+        fs::write(&crlf_path, format!("{good_hex}\r\n")).expect("write crlf");
+        assert_eq!(*read_expected_sha256_file(&crlf_path).expect("parse crlf"), [0xab; 32]);
+
+        let upper_path = work.join("upper.sha256");
+        fs::write(&upper_path, format!("{}\n", "AB".repeat(32))).expect("write upper");
+        assert!(read_expected_sha256_file(&upper_path).is_err());
+
+        let short_path = work.join("short.sha256");
+        fs::write(&short_path, "abcd\n").expect("write short");
+        assert!(read_expected_sha256_file(&short_path).is_err());
+
+        let big_path = work.join("big.sha256");
+        fs::write(&big_path, vec![b'a'; 300]).expect("write big");
+        assert!(read_expected_sha256_file(&big_path).is_err());
+
+        assert!(read_expected_sha256_file(&work).is_err(), "directory must be rejected");
+        assert!(read_expected_sha256_file(&work.join("missing.sha256")).is_err());
+
+        #[cfg(unix)]
+        {
+            let link_path = work.join("link.sha256");
+            std::os::unix::fs::symlink(&good_path, &link_path).expect("symlink");
+            assert!(read_expected_sha256_file(&link_path).is_err(), "symlink must be rejected");
+        }
+
+        let _ = fs::remove_dir_all(&work);
     }
 }

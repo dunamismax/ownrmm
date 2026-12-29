@@ -127,10 +127,13 @@ ON THE SERVER
                  Exits 0 if it issued the token, 1 if nobody has the address or the operator is
                  disabled, 2 if it could not run.
 
-  audit verify [--snapshot <ID>] [--anchor <FILE>] [--anchor-prefix <FILE>] [--write-anchor <FILE>]
+  audit verify [--snapshot <ID>] [--anchor <FILE>] [--anchor-prefix <FILE>]
+               [--max-anchor-age-secs <1..=31536000>] [--write-anchor <FILE>]
                  Verify every audit chain end to end: the platform's and each tenant's.
                  Reads the migration role's connection string from OWNRMM_MIGRATION_DATABASE_URL
                  and only reads the database, in one READ ONLY transaction.
+                 When --max-anchor-age-secs is set (with --anchor or --anchor-prefix), also fails
+                 closed if the anchor is stale (age >= limit) or future-skewed (>= 300 s ahead).
                  Exits 0 if every chain verifies (and matches any anchor), 1 if any does not,
                  2 if it could not run.
 
@@ -139,8 +142,12 @@ ON THE SERVER
                  run pg_dump --snapshot against that exact snapshot, and write the dump and
                  independent audit anchor file atomically. Reads OWNRMM_MIGRATION_DATABASE_URL.
 
-  sealing verify Verify every non-null sealed column opens with OWNRMM_SEALING_KEYS without
-                 printing any secret. Reads OWNRMM_MIGRATION_DATABASE_URL and OWNRMM_SEALING_KEYS.
+  sealing verify [--min-rows <N>] [--check-row <column>:<uuid> --expected-sha256-file <FILE>]
+                 Verify every non-null sealed column opens with OWNRMM_SEALING_KEYS without
+                 printing any secret. Optional --min-rows refuses vacuous 0/low-row passes;
+                 --check-row + --expected-sha256-file verifies a specific synthetic sealed row's
+                 decrypted SHA-256 in constant time without printing plaintext or digest hex.
+                 Reads OWNRMM_MIGRATION_DATABASE_URL and OWNRMM_SEALING_KEYS.
 
   sealing status Report per-column row counts by sealing key version across all five sealed columns
                  (active and archived tenants). Reads OWNRMM_MIGRATION_DATABASE_URL and optional
@@ -169,10 +176,16 @@ ON THE SERVER
   restore disable-operator <email>
                  Apply a post-backup operator disable on the host while offline in quarantine.
 
-  restore release --state-dir <abs-dir> --confirm-withdrawals-reconciled [--anchor <FILE>]
-                 Mechanically verify audit chains, anchor, sealing keys, zero active sessions and
-                 zero unfinished jobs, record restore.quarantine_released, update audit-watermark.json
-                 and clear quarantine.json.";
+  restore checklist
+                 Print the threat-model.md section 6 item 12 post-backup withdrawal and loss
+                 reconciliation checklist (no database connection required).
+
+  restore release --state-dir <abs-dir> --confirm-withdrawals-reconciled
+                  [--anchor <FILE> [--max-anchor-age-secs <1..=31536000>]]
+                 Mechanically verify audit chains, anchor (and optional freshness), sealing keys,
+                 and all nine TM-53 quarantine blockers, print the section 6 item 12 reconciliation
+                 checklist, record restore.quarantine_released, update audit-watermark.json and
+                 clear quarantine.json.";
 
 fn main() -> ExitCode {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
@@ -183,7 +196,7 @@ fn main() -> ExitCode {
     match arguments.as_slice() {
         ["audit", "verify", rest @ ..] => recovery::audit_verify_args(rest),
         ["backup", "snapshot", dump_file, anchor_file] => recovery::backup_snapshot(dump_file, anchor_file),
-        ["sealing", "verify"] => recovery::sealing_verify(),
+        ["sealing", "verify", rest @ ..] => recovery::sealing_verify(rest),
         ["sealing", "status"] => recovery::sealing_status(),
         ["sealing", "reseal", rest @ ..] => recovery::sealing_reseal(rest),
         ["sealing", "check-retire", rest @ ..] => recovery::sealing_check_retire(rest),
@@ -191,6 +204,7 @@ fn main() -> ExitCode {
         ["restore", "quarantine-db"] => recovery::restore_quarantine_db(),
         ["restore", "revoke-device", tenant, device] => recovery::restore_revoke_device(tenant, device),
         ["restore", "disable-operator", email] => recovery::restore_disable_operator(email),
+        ["restore", "checklist", rest @ ..] => recovery::restore_checklist(rest),
         ["restore", "release", rest @ ..] => recovery::restore_release(rest),
         ["release", "add", store, program] => release_store::add(store, program),
         ["bootstrap", email, name] => bootstrap(email, name),

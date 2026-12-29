@@ -1701,6 +1701,44 @@ impl TestDatabase {
         let _ = admin.close().await;
     }
 
+    /// Consistently rewrites entry `seq = 1` and `app.audit_chain_heads` for a single-entry tenant audit chain
+    /// as the database superuser (`P6.3c`, `TM-33`): proves that plain `audit verify` passes while anchored
+    /// verification catches the rewritten history (`HashMismatch`).
+    ///
+    /// # Panics
+    ///
+    /// If PostgreSQL refuses the rewrite.
+    pub async fn rewrite_tenant_audit_chain_seq1(
+        &self,
+        tenant_id: &ownrmm_proto::encoding::Id,
+        action: &str,
+        time_ms: i64,
+        prev_hash: &[u8; 32],
+        entry_hash: &[u8; 32],
+    ) {
+        let mut admin = self.connect_as_superuser(true).await;
+        let tid = tenant_id.as_str();
+        let prev_hex = ownrmm_proto::encoding::hex_encode(prev_hash);
+        let head_hex = ownrmm_proto::encoding::hex_encode(entry_hash);
+        let statements = vec![
+            format!(
+                "UPDATE app.audit_events
+                 SET id = encode(substring(decode('{head_hex}', 'hex') FROM 1 FOR 16), 'hex')::uuid,
+                     time_ms = {time_ms}, actor_kind = 'system', actor_id = NULL, action = '{action}',
+                     target_kind = NULL, target_id = NULL, detail = '{{}}'::json,
+                     prev_hash = decode('{prev_hex}', 'hex'), entry_hash = decode('{head_hex}', 'hex')
+                 WHERE tenant_id = '{tid}'::uuid AND seq = 1"
+            ),
+            format!(
+                "UPDATE app.audit_chain_heads
+                 SET seq = 1, head_hash = decode('{head_hex}', 'hex')
+                 WHERE tenant_id = '{tid}'::uuid"
+            ),
+        ];
+        execute_each(&mut admin, statements).await;
+        let _ = admin.close().await;
+    }
+
     /// Seeds both stale (> 30 d sessions/setup tokens, > 24 h ceremonies, with `sa_view_uses`) and
     /// retained (recent/active) auth rows for server maintenance worker tests (`P6.3a`, `MT-313`, `MT-314`).
     ///

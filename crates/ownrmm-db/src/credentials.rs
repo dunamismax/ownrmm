@@ -259,6 +259,12 @@ impl SealedPlace {
         self.name()
     }
 
+    /// Parses an exact canonical `table.column` name from [`SealedPlace::ALL`] (`MT-321`).
+    #[must_use]
+    pub fn parse_column_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|place| place.column_name() == name)
+    }
+
     /// Unqualified PostgreSQL table name inside schema `app`.
     #[must_use]
     pub const fn table_name(self) -> &'static str {

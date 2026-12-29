@@ -187,7 +187,7 @@ TENANT_ID="$(curl -fsS \
   -H "x-ownrmm-proxy: $OP_MARK" -H "x-ownrmm-client-address: 127.0.0.1" \
   -H "origin: https://rmm.example.test" -H "cookie: $SESSION_COOKIE" \
   -H "content-type: application/json" \
-  -d '{"name":"Disposable Clinic"}' \
+  -d '{"name":"Disposable Clinic","signed_script_mode":false}' \
   "http://127.0.0.1:$OP_PORT/api/v1/tenants" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')"
 
 SITE_ID="$(curl -fsS \
